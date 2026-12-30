@@ -2660,30 +2660,48 @@ impl Writer<'_> {
     /// whose geometry effects need more than is left for the comparisons ([`Self::outline_fits`],
     /// [`ImageLook::NoWork`]).
     fn found_style(&mut self, n: &Node, orig: &Node) -> Option<FoundStyle> {
-        if !outline_compared(orig) {
+        let warped = warped_image(orig);
+        if !warped && !outline_compared(orig) {
             return self.style_read(n, orig);
         }
-        let mark = self.definitions_mark();
-        let style = self.style_read(n, orig)?;
-        if self.outline_fits(orig) {
-            return Some(style);
+        // The pieces of an image's drawn look have its id: no style is looked for on them once it is refused.
+        if self.outlines_fit.get(&orig.id) != Some(&None) {
+            let mark = self.definitions_mark();
+            let style = self.style_read(n, orig)?;
+            if self.outline_fits(orig) {
+                return Some(style);
+            }
+            self.definitions_rollback(mark);
         }
-        self.definitions_rollback(mark);
-        self.warn(OUTLINE_WORK);
+        self.drawn_warps += usize::from(warped);
+        self.warn(if warped { WARPED_IMAGES } else { OUTLINE_WORK });
         None
     }
 
     /// Do the geometry effects of `orig` fit in what is left for this file's comparisons with drawn
-    /// looks ([`crate::import::save_work`])? What they make is taken from it, once for each object. An
-    /// object too large for the reader to compare ([`crate::import::outlines_countable`]) doesn't, and
-    /// takes nothing.
+    /// looks ([`crate::import::save_work`])? What they make is taken from it, once for each object, and
+    /// for a [`warped_image`] once more for each four pages it is on: the reader draws such an image again
+    /// on each page, with four times as much for all of them, as [`crate::import::image_draws_as`] has it.
+    /// An image is on no page in a group being written with an art style. When that group is written again
+    /// without its style, the image takes what its pages add. An object that didn't fit once doesn't fit
+    /// later. One too large for the reader to compare ([`crate::import::outlines_countable`]) doesn't fit,
+    /// and takes nothing.
     fn outline_fits(&mut self, orig: &Node) -> bool {
-        if let Some(fits) = self.outlines_fit.get(&orig.id) {
-            return *fits;
-        }
-        let fits = crate::import::outlines_countable(orig) && self.work_left().work_out(orig).is_some();
-        self.outlines_fit.insert(orig.id, fits);
-        fits
+        let warped = warped_image(orig);
+        let taken = match self.outlines_fit.get(&orig.id) {
+            Some(None) => return false,
+            Some(taken) => *taken,
+            None if warped || crate::import::outlines_countable(orig) => self.work_left().work_out(orig).map(|cost| (cost, 0)),
+            None => None,
+        };
+        let extra = if warped { self.image_pages(orig) / 4 } else { 0 };
+        let taken = taken.and_then(|(cost, before)| {
+            let more = extra.saturating_sub(before);
+            let work = vectorcraft_effects::EffectWork::new(cost.anchors().saturating_mul(more), cost.lines().saturating_mul(more));
+            self.work_left().take(work).then_some((cost, before.max(extra)))
+        });
+        self.outlines_fit.insert(orig.id, taken);
+        taken.is_some()
     }
 
     /// What geometry effects may still make for this file's comparisons with drawn looks.
@@ -5230,11 +5248,11 @@ impl Writer<'_> {
             self.warn(super::on_path::ON_PATH);
         }
         let at_q = self.state;
-        // The reader compares a group with Transform copies in a mask as a whole, including its
-        // members and their masks. The group's own mask is written outside this scope.
+        // The reader compares some groups in a mask as a whole, including their members and the
+        // members' masks. The group's own mask is written outside this scope.
         let together = self.mask_members_compared_together;
         self.mask_members_compared_together |=
-            !self.in_look && !self.in_definition() && self.mask_pages.contains_key(&orig.id) && crate::import::transform_copies(&orig.appearance) > 0;
+            !self.in_look && !self.in_definition() && self.mask_pages.contains_key(&orig.id) && crate::import::compared_whole_in_mask(orig);
         self.line(if *clip { "q" } else { "u" });
         if *clip {
             self.clipped(children);
@@ -6599,19 +6617,18 @@ mod tests {
         member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(at(70.0), true)));
         let mut group = Node::group(doc.alloc_id(), vec![Arc::new(member)]);
         let copies = vectorcraft_effects::new_effect("distort.transform", &serde_json::json!({"moveH": 20.0, "copies": 1})).unwrap();
-        for (compared, expected) in [(false, 0), (true, 128)] {
+        let shadow = vectorcraft_effects::new_effect("stylize.dropShadow", &serde_json::json!({})).unwrap();
+        // A move without copies has the group compared as a whole for its member's mask.
+        for (effects, expected) in [(vec![], 0), (vec![shadow], 0), (vec![orig.appearance.effects[0].clone()], 128), (vec![copies], 128)] {
             let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
             (w.hidden, w.nest, w.mask_level) = (3, 1, Some((1, 1)));
             w.styled.insert(orig.id, Arc::new(orig.clone()));
-            w.mask_pages.insert(orig.id, 128);
-            if compared {
-                group.appearance.effects.push(copies.clone());
-                w.mask_pages.insert(group.id, 128);
-            }
+            w.mask_pages.extend([(orig.id, 128), (group.id, 128)]);
+            group.appearance.effects = effects;
             w.mask_comparisons_left = 128;
             w.styled_members(&group, &group);
-            assert!(w.body.contains("1 (Anon 1) XW"), "compared group {compared}");
-            assert_eq!(w.mask_comparisons_left, expected, "compared group {compared}");
+            assert!(w.body.contains("1 (Anon 1) XW"), "{:?}", group.appearance.effects);
+            assert_eq!(w.mask_comparisons_left, expected, "{:?}", group.appearance.effects);
         }
 
         // The image is compared with the artboard it is on, not with one that only its shadow reaches, and

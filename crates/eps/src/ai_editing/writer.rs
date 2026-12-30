@@ -959,9 +959,10 @@ pub(super) struct Writer<'a> {
     /// What geometry effects may still make to compare objects with their drawn looks
     /// ([`crate::import::save_work`]), until [`Self::warped_type`] holds it.
     effect_work: vectorcraft_effects::EffectWork,
-    /// The objects whose outline the reader compares with their drawn look's, each with whether that
-    /// fitted in what was left ([`Self::outline_fits`]).
-    outlines_fit: HashMap<NodeId, bool>,
+    /// The objects whose outline the reader compares with their drawn look's, and the images with one
+    /// Warp, each with what one drawing of it takes and how many more drawings were taken for its pages
+    /// ([`Self::outline_fits`]). `None`: that didn't fit in what was left.
+    outlines_fit: HashMap<NodeId, Option<(vectorcraft_effects::EffectWork, usize)>>,
     /// How many more strokes of type with an Art brush may be written live, and how much more brush
     /// art they may draw: what the reader has for one file ([`crate::import::MAX_BRUSHED_TYPE`],
     /// [`crate::import::MAX_BRUSHED_ART`]).

@@ -25647,6 +25647,94 @@ fn paths_with_zig_zag_share_one_budget_for_their_effects() {
     assert_eq!(live(&open(&short)), [1, 1, 0]);
 }
 
+/// Images with one Warp take what it makes from the budget on saving, as often as opening draws them again
+/// for the artboards they are on: with just enough for three all stay live, also when opening has no more
+/// than four times that, and with an anchor less the last is written as its drawn look, with a warning.
+#[test]
+fn images_with_a_warp_share_the_budget_for_effects() {
+    use crate::import::{OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
+    use vectorcraft_effects::EffectWork;
+    let mut doc = Document::new(200.0, 100.0);
+    for i in 1..8 {
+        let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
+        doc.artboards.push(Artboard { id: doc.next_artboard_id(), rect, ..doc.artboards[0].clone() });
+    }
+    for _ in 0..3 {
+        let photo = arched_photo(&mut doc);
+        put(&mut doc, photo);
+    }
+    let save = |work: EffectWork| {
+        let before = SAVE_WORK_LIMIT.replace(work);
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        SAVE_WORK_LIMIT.set(before);
+        (p.data, warnings.iter().any(|w| w == writer::WARPED_IMAGES))
+    };
+    let live = |data: &[u8], work: EffectWork| {
+        let before = OPEN_WORK_LIMIT.replace(work);
+        let (back, _) = crate::ai_alone(data).unwrap();
+        OPEN_WORK_LIMIT.set(before);
+        back.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect::<Vec<usize>>()
+    };
+    let lines = 1_000_000;
+    let mut plenty = EffectWork::new(100_000, lines);
+    let one = plenty.work_out(&doc.layers[0].children().unwrap()[0]).unwrap().anchors();
+    assert!(one > 0);
+
+    // Opening draws each once, and once more on each of the eight artboards and the box of the art.
+    let all = 3 * (1 + 8 / 4) * one;
+    let (data, warned) = save(EffectWork::new(all, lines));
+    assert!(!warned);
+    assert_eq!(live(&data, EffectWork::new(4 * all, lines)), [1, 1, 1]);
+    let (short, warned) = save(EffectWork::new(all - 1, lines));
+    assert!(warned);
+    assert_eq!(live(&short, EffectWork::new(4 * all, lines)), [1, 1, 0]);
+}
+
+/// An image with a Warp in a group that the object limit cuts is on no artboard while the group is written
+/// with its style, and on all of them once the group is written without it: it takes what the artboards
+/// add then. With room for that it stays live, also when opening has no more than four times the budget,
+/// and with room for one drawing less it is written as its drawn look, with a warning.
+#[test]
+fn a_warped_image_in_a_cut_group_takes_the_budget_for_its_artboards() {
+    use crate::import::{OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
+    use vectorcraft_effects::EffectWork;
+    let mut doc = one_swatch_document(200.0, 100.0);
+    for i in 1..8 {
+        let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
+        doc.artboards.push(Artboard { id: doc.next_artboard_id(), rect, ..doc.artboards[0].clone() });
+    }
+    let photo = arched_photo(&mut doc);
+    let lines = 1_000_000;
+    let one = EffectWork::new(100_000, lines).work_out(&photo).unwrap().anchors();
+    assert!(one > 0);
+    let mut members = vec![photo];
+    for i in 0..3 {
+        let x = 110.0 + 20.0 * f64::from(i);
+        members.push(square(&mut doc, Rect::new(x, 10.0, x + 10.0, 20.0), SKY));
+    }
+    let mut g = group(&mut doc, members, false);
+    g.appearance.effects = vec![drop_shadow()];
+    put(&mut doc, g);
+    // One object too few for the group with its style.
+    let max = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap() - 1;
+
+    // Opening draws the image once, and once more on each of the eight artboards and the box of the art.
+    let all = 1 + 8 / 4;
+    for (drawings, live) in [(all, vec!["warp.arc"]), (all - 1, vec![])] {
+        let before = SAVE_WORK_LIMIT.replace(EffectWork::new(drawings * one, lines));
+        let out = export_within(&doc, &opts(), max);
+        SAVE_WORK_LIMIT.set(before);
+        let out = out.unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::WARPED_IMAGES), live.is_empty(), "{drawings}: {:?}", out.warnings);
+        let before = OPEN_WORK_LIMIT.replace(EffectWork::new(4 * drawings * one, lines));
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        OPEN_WORK_LIMIT.set(before);
+        let mut kept = vec![];
+        back.layers[0].walk(&mut |n| kept.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+        assert_eq!(kept, live, "{drawings}");
+    }
+}
+
 /// How many effects the fills and strokes of `n` and of the objects in it have.
 fn row_effects_in(n: &Node) -> usize {
     let own: usize = n.appearance.items.iter().map(|i| i.effects().len()).sum();
@@ -31252,6 +31340,30 @@ fn a_shadowed_image_at_the_object_limit_loses_its_shadow() {
     }
 }
 
+/// An image keeps its shadow below a path that has no room for its own: the path is written without its
+/// shadow, with warnings, and nothing is left out.
+#[test]
+fn a_shadowed_path_at_the_object_limit_leaves_an_image_its_shadow() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let photo = warped_photo(&mut doc, vec![drop_shadow()]);
+    put(&mut doc, photo);
+    let mut path = square(&mut doc, Rect::new(120.0, 20.0, 160.0, 60.0), SKY);
+    path.appearance.effects = vec![drop_shadow()];
+    put(&mut doc, path);
+    let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    // The path takes three objects with its shadow and one without.
+    for (max, path_effects) in [(all, 1), (all - 1, 0), (all - 2, 0)] {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        for warning in [writer::OBJECT_LIMIT, writer::EFFECTS] {
+            assert_eq!(out.warnings.iter().any(|w| w == warning), max < all, "room for {max} of {all}, {warning}: {:?}", out.warnings);
+        }
+        let (back, notes) = crate::ai_alone(&out.program).unwrap();
+        let [photo, path] = back.layers[0].children().unwrap().as_slice() else { panic!("room for {max} of {all}: {:#?}", lines(&back)) };
+        assert!(matches!(photo.kind, NodeKind::Image(_)), "room for {max} of {all}: {:?}", photo.kind);
+        assert_eq!([photo, path].map(|n| n.appearance.effects.len()), [1, path_effects], "room for {max} of {all}: {notes:?}");
+    }
+}
+
 /// `doc`, which holds one object, saved without a warning about effects and opened again as one
 /// image with the same effects and settings, drawing as it did.
 fn read_back_live(what: &str, doc: &Document) -> Document {
@@ -32555,41 +32667,55 @@ fn masked_images_past_the_comparisons_with_artboards_are_written_as_they_draw() 
     }
 }
 
-/// A group with Transform copies in a mask takes 128 comparisons. A photo in its member's mask
-/// is compared as part of the group, leaving room for 15 independently compared photos.
+/// A group in a mask, linked to a graphic style whose Transform makes a copy, is written live and takes
+/// 128 comparisons, which leaves room for 15 transformed photos. With an opacity mask on its member, the
+/// group is written as it draws, with the photo in that mask: neither takes comparisons, which leaves
+/// room for 16.
 #[test]
-fn a_compared_group_in_a_mask_includes_its_members_masks() {
-    let mut doc = Document::new(200.0, 100.0);
-    for i in 1..128 {
-        let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
-        doc.artboards.push(Artboard { id: doc.next_artboard_id(), rect, ..doc.artboards[0].clone() });
-    }
-    let moved = |doc: &mut Document| warped_photo(doc, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))]);
-    let below = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0), SKY);
-    put(&mut doc, below);
-    let photo = moved(&mut doc);
-    let member = masked_square(&mut doc, photo);
-    let other = square(&mut doc, Rect::new(20.0, 60.0, 60.0, 80.0), SKY);
-    let art = group(&mut doc, vec![member, other], false);
-    let copies = fx("distort.transform", serde_json::json!({"moveH": 80.0, "copies": 1}));
-    let masked = masked_square(&mut doc, with_effects(art, &[copies]));
-    put(&mut doc, masked);
-    let photos = (0..15).map(|_| moved(&mut doc)).collect();
-    let art = group(&mut doc, photos, false);
-    let masked = masked_square(&mut doc, art);
-    put(&mut doc, masked);
-
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(!out.warnings.iter().any(|w| w == writer::MASK_COMPARISONS), "{:?}", out.warnings);
-    let (back, notes) = crate::ai_alone(&out.program).unwrap();
-    let (mut groups, mut images) = (0, 0);
-    vectorcraft_doc::swatches::walk_with_masks(&back.layers[0], &mut |n| {
-        if n.appearance.effects.iter().any(|e| e.id == "distort.transform") {
-            groups += usize::from(matches!(n.kind, NodeKind::Group { .. }));
-            images += usize::from(matches!(n.kind, NodeKind::Image(_)));
+fn a_group_in_a_mask_takes_comparisons_only_where_its_style_is_written() {
+    // Whether the member has a mask, the photos in the next mask, and the groups and photos written live.
+    for (masked_member, photos, live) in [(false, 15, (1, 15)), (false, 16, (1, 15)), (true, 16, (0, 16)), (true, 17, (0, 16))] {
+        let what = format!("masked member {masked_member}, {photos} photos");
+        let mut doc = Document::new(200.0, 100.0);
+        for i in 1..128 {
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
+            doc.artboards.push(Artboard { id: doc.next_artboard_id(), rect, ..doc.artboards[0].clone() });
         }
-    });
-    assert_eq!((groups, images), (1, 16), "{notes:?}");
+        let moved = |doc: &mut Document| warped_photo(doc, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))]);
+        let below = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0), SKY);
+        put(&mut doc, below);
+        let mut member = square(&mut doc, Rect::new(10.0, 10.0, 70.0, 50.0), SKY);
+        if masked_member {
+            let photo = moved(&mut doc);
+            member = with_mask(member, photo);
+        }
+        let other = square(&mut doc, Rect::new(20.0, 60.0, 60.0, 80.0), SKY);
+        let copied = fx("distort.transform", serde_json::json!({"moveH": 80.0, "copies": 1}));
+        let mut art = with_effects(group(&mut doc, vec![member, other], false), &[copied]);
+        let mut style = vectorcraft_doc::GraphicStyle::new("Repeated", (*art.appearance).clone());
+        style.id = 9;
+        doc.graphic_styles.push(style);
+        art.extras_mut().graphic_style = Some(9);
+        let masked = masked_square(&mut doc, art);
+        put(&mut doc, masked);
+        let art = (0..photos).map(|_| moved(&mut doc)).collect();
+        let art = group(&mut doc, art, false);
+        let masked = masked_square(&mut doc, art);
+        put(&mut doc, masked);
+
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::MASK_COMPARISONS), photos > live.1, "{what}: {:?}", out.warnings);
+        let (back, notes) = crate::ai_alone(&out.program).unwrap();
+        let (mut groups, mut images) = (0, 0);
+        vectorcraft_doc::swatches::walk_with_masks(&back.layers[0], &mut |n| {
+            if n.appearance.effects.iter().any(|e| e.id == "distort.transform") {
+                groups += usize::from(matches!(n.kind, NodeKind::Group { .. }));
+                images += usize::from(matches!(n.kind, NodeKind::Image(_)));
+            }
+        });
+        assert_eq!((groups, images), live, "{what}: {notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("drawn look")), "{what}: {notes:?}");
+    }
 }
 
 /// The three transformed photos in a group with a drop shadow take 128 page comparisons each.
@@ -33717,9 +33843,10 @@ fn a_mask_is_written_without_room_for_its_arts_style() {
     let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
     let doc = make(vec![drop_shadow()]);
     let (bare, all) = (read(&make(vec![])), read(&doc));
-    assert!(bare + 1 < all, "{bare} {all}");
-    // The styled art's look is a group: without room for it and the object, neither is written.
-    for max in bare + 1..=all {
+    assert!(bare < all, "{bare} {all}");
+    // The styled art's look is a group: without room for it and the object, the art is written without
+    // its style.
+    for max in bare..=all {
         let (text, styled) = with_a_style(&export_within(&doc, &opts(), max).unwrap().program);
         assert!(text.contains("(AI9_Mask)"), "room for {max} of {all}: {text}");
         assert!(styled == (max == all), "room for {max} of {all}: {text}");

@@ -123,7 +123,7 @@ pub(crate) use read::{
     MAX_PLACED_ELSEWHERE, default_black, font_name, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, program_artboard,
     read_eps_locks, read_leaving_out, read_locks, read_over_page, read_program, scale_perspective, shortened_inks, slot_frame, slot_of, take_plane,
 };
-pub use read::{compared_in_mask, outlines_countable};
+pub use read::{compared_in_mask, compared_whole_in_mask, outlines_countable};
 #[cfg(any(test, feature = "work-count"))]
 pub use style::ART_STYLE_PARSES;
 pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
