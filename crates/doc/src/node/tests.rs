@@ -3475,3 +3475,32 @@ fn a_clipping_path_keeps_a_stroke_of_no_weight_that_its_effect_paints() {
         assert_eq!(path.clip_paint().stroke.is_some(), kept, "{what} on a path");
     }
 }
+
+/// Groups that clip to where their two squares overlap, beside a path: with few points there is a part
+/// for each choice of squares. With many, the parts stop before their copies of the path pass the
+/// limit, and the region still ends at the squares and the path.
+#[test]
+fn the_parts_of_a_clipping_path_copy_a_bounded_number_of_path_elements() {
+    let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default()));
+    let overlap = |id| {
+        let mut group = Node::group(NodeId(id), vec![square(1, 0.0), square(2, 10.0)]);
+        group.extras_mut().clip_intersect = true;
+        Arc::new(group)
+    };
+    let parts = |points: usize| {
+        let mut outline: Vec<Point> = (0..points).map(|i| Point::new(200.0 + 100.0 * i as f64 / points as f64, 0.0)).collect();
+        outline.extend([Point::new(300.0, 0.0), Point::new(300.0, 20.0), Point::new(200.0, 20.0)]);
+        let path = Node::path(NodeId(3), PathData::single(craft_geom::SubPath::polyline(&outline, true)), Appearance::default());
+        let members = std::iter::once(Arc::new(path)).chain((10..18).map(overlap)).collect();
+        Node::group(NodeId(4), members).clip_parts(None)
+    };
+    let (few, many) = (parts(1), parts(100_000));
+    assert_eq!(few.len(), 256);
+    assert!((2..256).contains(&many.len()), "{} parts", many.len());
+    let elements: usize = many.iter().flatten().map(|(path, _)| path.elements().len()).sum();
+    assert!((100_000..=super::clip::MAX_CLIP_PART_ELEMENTS).contains(&elements), "{elements} elements");
+    for (what, parts) in [("few points", few), ("many points", many)] {
+        let shown = |x: f64| parts.iter().all(|part| part.iter().any(|(shape, _)| shape.contains(Point::new(x, 10.0))));
+        assert_eq!([15.0, 100.0, 250.0].map(shown), [true, false, true], "{what}");
+    }
+}

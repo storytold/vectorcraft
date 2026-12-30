@@ -86,7 +86,7 @@ pub fn clip_outline_for_output(clip: &Node) -> Option<(BezPath, FillRule)> {
 }
 
 /// [`clip_outline`] of a clipping path that a live geometry effect or a Pathfinder operation
-/// reshapes, or that clips by its members' overlap ([`Node::clips_by_overlap`]), which needs
+/// reshapes, or that clips by an overlap of members ([`Node::holds_clip_overlap`]), which needs
 /// booleans to measure; `None` when neither: nothing `clip` clips by has a geometry effect of its
 /// own or on a fill or stroke, a Pathfinder effect or a compound shape's area, no live object it
 /// clips by can hold one ([`Node::live_clip_has_effects`]), and it does not clip by an overlap. A
@@ -102,7 +102,7 @@ fn reshaped_clip_outline_reserving(clip: &Node, reserve: Option<&dyn Fn(usize) -
     if reserve.is_some_and(|charge| !charge(0)) {
         return Some(None);
     }
-    if applied.is_none() && !clip.clips_by_overlap() && !live_member_has(clip, &|n| n.live_clip_has_effects(&has_clip_geometry)) {
+    if applied.is_none() && !clip.holds_clip_overlap() && !live_member_has(clip, &|n| n.live_clip_has_effects(&has_clip_geometry)) {
         return None;
     }
     let live_effects = |n: &Node| live_effects_applied(n, reserve);
@@ -1167,7 +1167,7 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
         }
     }
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    let reshaped = reshaped || (container && !n.clips_by_overlap() && crate::has_geometry(&n.appearance.effects));
+    let reshaped = reshaped || (container && !crate::reshape::reshapes_overlap(n) && crate::has_geometry(&n.appearance.effects));
     if let Some(charge) = reserve
         && reshaped
         && crate::has_pathfinder(n)
@@ -1268,13 +1268,13 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     // Strokes do not clip: an envelope in it clips by its paths.
     let _paths = crate::reshape::PathShapes::enter();
     // A group's or layer's effects reshape each of its members (a clip group's its clipping
-    // path), as an export evaluates them; otherwise they reshape its region, below. A group that
-    // clips by its members' overlap has its effects reshape that overlap, below, so copies an
+    // path), as an export evaluates them; otherwise they reshape its region, below. A plain group
+    // that clips by its members' overlap has its effects reshape that overlap, below, so copies an
     // effect makes of its members are not intersected with each other. The evaluation gives a
     // placed document as its art, so those among the members are given as their frames first, and
     // type without the bars that it does not clip by. What the clipping type of a clip group in it
     // paints would become art beside that clip group, so it is left out.
-    if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !cur.clips_by_overlap() {
+    if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !crate::reshape::reshapes_overlap(cur) {
         let letters = crate::without_bars(cur);
         let regions = crate::reshape::clipping_by_type_regions(&letters);
         let framed = regions.with_placed_frames(Some(&crate::reshape::clipping_glyph_region));

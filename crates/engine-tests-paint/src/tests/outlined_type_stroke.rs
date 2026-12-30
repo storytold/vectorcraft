@@ -490,7 +490,8 @@ fn moved_crossed_type_clips_by_its_stroke_under_a_group_outline_stroke() {
 /// Type in a group that clips by the overlap of its members clips the same live and outlined, with
 /// Outline Stroke on that group, on the clip group and on a group around it. The effect of the overlap
 /// group follows the edges of the overlap, which has the contours of the fonts. The other two follow
-/// the outside of the letters, unless the overlap group has effects of its own.
+/// the outside of the letters, unless the overlap group has effects of its own. Each shows the same
+/// region as the clipping path of another clip group (`nested`).
 #[test]
 fn crossed_type_in_an_overlap_group_clips_the_same_under_each_outline_stroke() {
     /// Outline Stroke on the overlap group, the clip group and the group around it, whether the type is
@@ -510,7 +511,7 @@ fn crossed_type_in_an_overlap_group_clips_the_same_under_each_outline_stroke() {
         ([false, false, true], true, (85, 80), (80, 108)),
     ];
     let orange = || Appearance::basic(fill(), fill(), 200.0);
-    for (on, moved, shown, open) in cases {
+    for ((on, moved, shown, open), nested) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
         let stroked = CharStyle { stroke_width: 6.0, ..style(StrokeOf::Characters) };
         let text = vectorcraft_text::test_fonts::crossed_type(ORIGIN, false, stroked).unwrap();
         let mut s = placed(text, StrokeOf::Characters, 1.0);
@@ -519,7 +520,7 @@ fn crossed_type_in_an_overlap_group_clips_the_same_under_each_outline_stroke() {
         }
         let file = s.doc_mut().unwrap();
         let d = Arc::make_mut(&mut file.doc);
-        let ids = [d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id()];
+        let ids = [d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id()];
         let outline = |params| Effect { id: "path.outlineStroke".into(), params, visible: true };
         // The outline of the stroke of this line covers the page.
         let mut line = craft_geom::BezPath::new();
@@ -541,13 +542,18 @@ fn crossed_type_in_an_overlap_group_clips_the_same_under_each_outline_stroke() {
         around.appearance.effects.extend(on[2].then(|| outline(json!({}))));
         *text = around;
         file.selection.objects = vec![ids[4]];
+        if nested {
+            let page = Node::path(ids[5], shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), orange());
+            *text = Node::new(ids[6], NodeKind::Group { children: vec![Arc::new(text.clone()), Arc::new(page)], clip: true });
+            file.selection.objects = vec![ids[6]];
+        }
 
         let check = |d: &Document, what: &str| {
             let image = render_artboard(d);
             let [red, _, blue] = image.over_white(shown.0, shown.1);
-            assert!(red > 200 && blue < 150, "{on:?}, moved {moved}, {what}: the art shows at {shown:?}: red {red}, blue {blue}");
+            assert!(red > 200 && blue < 150, "{on:?}, moved {moved}, nested {nested}, {what}: the art shows at {shown:?}: red {red}, blue {blue}");
             let blue = image.over_white(open.0, open.1)[2];
-            assert!(blue > 200, "{on:?}, moved {moved}, {what}: the page shows at {open:?}: blue {blue}");
+            assert!(blue > 200, "{on:?}, moved {moved}, nested {nested}, {what}: the page shows at {open:?}: blue {blue}");
         };
         check(&s.doc().unwrap().doc, "live");
         s.execute("type.createOutlines", &json!({})).unwrap();

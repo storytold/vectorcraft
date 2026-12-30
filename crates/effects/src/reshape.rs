@@ -5820,10 +5820,18 @@ pub fn outlining_clip_in<T>(doc: &Document, holder: Option<NodeId>, outline: imp
 }
 
 /// Do the geometry effects of `n`, a group in a clipping path, reshape the overlap of its members as
-/// one path ([`Node::clips_by_overlap`])? Without such effects its members stay apart until the
-/// effects around it have reshaped each of them.
+/// one path ([`is_overlap_group`])? Without such effects its members stay apart until the effects
+/// around it have reshaped each of them. So do the members of an overlap group that is the clipping
+/// path of a clip group with effects, wherever that clip group lies.
 pub(crate) fn reshapes_overlap(n: &Node) -> bool {
-    n.clips_by_overlap() && crate::has_geometry(&n.appearance.effects)
+    is_overlap_group(n) && crate::has_geometry(&n.appearance.effects)
+}
+
+/// Is `n` a plain group that clips to where its own members overlap
+/// ([`vectorcraft_doc::NodeExtras::clip_intersect`])? A clip group whose clipping path is such a
+/// group is none ([`Node::clips_by_overlap`]).
+fn is_overlap_group(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.extras().clip_intersect
 }
 
 /// The type's flat glyph outlines, without its underline and strikethrough bars, before its own
@@ -6374,7 +6382,7 @@ pub(crate) fn clip_bounds(doc: Option<&Document>, n: &Node) -> Option<Rect> {
 }
 
 /// The reference box of an effect on `art`, whose [`clip_bounds`] are `None` because groups in it clip by
-/// the overlap of their members ([`Node::clips_by_overlap`]) and those do not overlap, as a line that
+/// the overlap of their members ([`Node::holds_clip_overlap`]) and those do not overlap, as a line that
 /// encloses nothing overlaps no other member: the box around the objects that shape the visible members of
 /// such groups ([`Node::clip_shapes`]). The effect reshapes each member on its own, after which they can
 /// overlap. `None` when `art` has no such group or its members have no box.
@@ -6389,7 +6397,7 @@ pub(crate) fn apart_overlap_bounds(art: &Node) -> Option<Rect> {
         }
     }
     match art.clipping_path() {
-        Some(clip) if clip.clips_by_overlap() => shapes_box(clip),
+        Some(clip) if clip.holds_clip_overlap() => shapes_box(clip),
         Some(_) => None,
         // As in the bounds of art, the hidden members of a layer do not count and those of a group do.
         None => art
@@ -10297,7 +10305,8 @@ impl Step<'_> {
                 if object.geometric_bounds().is_none() {
                     return;
                 }
-                let (made, count) = copy_object(object, m, copies, copy_scaling(options), max.minus(used.minus(before)), &self.room);
+                let copy = if is_overlap_group(object) { copy_overlap_group } else { copy_object };
+                let (made, count) = copy(object, m, copies, copy_scaling(options), max.minus(used.minus(before)), &self.room);
                 *used = used.minus(before).plus(made);
                 took = true;
                 short |= counts(object.id) && count < copies;
@@ -10609,7 +10618,8 @@ struct MaskStep<'a> {
 /// images ([`crate::member_images::has_place`]), alone or in the group around all the images of the object
 /// ([`crate::member_images::is_around_own_images`])? The art of an image or a path is a group of
 /// paths, and of clip groups of an image, that all have its id. The pieces that Expand Appearance puts
-/// in the document have ids of their own.
+/// in the document have ids of their own. A group that clips to where its members overlap
+/// ([`is_overlap_group`]) is copied whole too, so that a copy of one member does not clip another member.
 fn is_whole_object(n: &Node) -> bool {
     /// Do the pieces of `n` all have `id`? `image` is set when one is an image.
     fn pieces(n: &Node, id: NodeId, image: &mut bool) -> bool {
@@ -10626,7 +10636,8 @@ fn is_whole_object(n: &Node) -> bool {
     }
     let mut image = false;
     matches!(n.kind, NodeKind::Group { .. })
-        && (crate::member_images::has_place(n)
+        && (is_overlap_group(n)
+            || crate::member_images::has_place(n)
             || crate::member_images::is_around_own_images(n)
             || n.extras().drawn_object && (n.extras().drawn_instance || pieces(n, n.id, &mut image) && (image || has_own_linked_mask(n))))
 }
@@ -11383,6 +11394,41 @@ fn copy_object(
         }
     }
     (made, count)
+}
+
+/// [`copy_object`] of `overlap`, a clipping path that clips to where its members overlap
+/// ([`is_overlap_group`]). The group that holds the copies takes its place as the clipping path, shown or
+/// hidden, with its text wrap options, and clips to what the copies cover together. Each copy clips
+/// to where its own members overlap ([`Node::holds_clip_overlap`]).
+fn copy_overlap_group(
+    overlap: &mut Node,
+    m: Affine,
+    copies: usize,
+    scaling: vectorcraft_doc::Scaling,
+    budget: Budget,
+    room: &Cell<isize>,
+) -> (Budget, usize) {
+    let (clipping, visible, wrap) = (overlap.is_clipping_path(), overlap.visible, overlap.extras().wrap);
+    let made = copy_object(overlap, m, copies, scaling, budget, room);
+    if is_overlap_group(overlap) {
+        // There was no room for the group.
+        return made;
+    }
+    for copy in overlap.children_mut().into_iter().flatten() {
+        let copy = Arc::make_mut(copy);
+        // A hidden clipping path clips, and a hidden member of a group does not.
+        copy.visible = true;
+        copy.set_clipping_path(false);
+        if wrap.is_some() {
+            copy.extras_mut().wrap = None;
+        }
+    }
+    overlap.visible = visible;
+    overlap.set_clipping_path(clipping);
+    if wrap.is_some() {
+        overlap.extras_mut().wrap = wrap;
+    }
+    made
 }
 
 /// How many nodes a Transform effect's copies can add to `art`, the art of opacity masks counted,

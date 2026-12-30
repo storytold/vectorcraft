@@ -1105,7 +1105,8 @@ impl MappedBounds<'_, '_> {
     /// The region clipping path `clip` clips to. A group that clips by its members' overlap adds the
     /// box that the mapped boxes of the shapes of all of them ([`Self::add_clip_shapes`]) and of
     /// [`Node::clip_box`] share. A member that reaches beyond the horizon does not count where the box
-    /// of the overlap lies in front of it.
+    /// of the overlap lies in front of it. A group or layer that holds such a group adds the region of
+    /// each of its members.
     fn add_clip(&mut self, clip: &Arc<Node>) -> Option<()> {
         if let NodeKind::Group { clip: true, .. } = &clip.kind {
             return clip.clipping_path().map_or(Some(()), |c| self.add_clip(c));
@@ -1116,7 +1117,7 @@ impl MappedBounds<'_, '_> {
             let mut shared = overlap;
             for c in clip.children().into_iter().flatten().filter(|c| c.visible) {
                 let mut member = MappedBounds { bounds: None, ..*self };
-                if member.add_clip_shapes(c).is_none() {
+                if member.add_clip(c).is_none() {
                     overlap?;
                     continue;
                 }
@@ -1127,6 +1128,9 @@ impl MappedBounds<'_, '_> {
             }
             self.bounds = craft_geom::union_opt(self.bounds, shared);
             return Some(());
+        }
+        if clip.holds_clip_overlap() {
+            return clip.clip_members().try_for_each(|c| self.add_clip(c));
         }
         self.add_clip_shapes(clip)
     }
@@ -2009,16 +2013,24 @@ mod tests {
         let mut wide = Node::group(d.alloc_id(), wide);
         wide.extras_mut().clip_intersect = true;
         let clip_by_overlap = NodeKind::Group { children: vec![Arc::new(wide), boxed(&mut d, large)], clip: true };
-        // The second member is a clip group. It counts by the union of its two clipping paths, which only
-        // share a side.
-        let sides = vec![boxed(&mut d, Rect::new(100.0, 90.0, 150.0, 200.0)), boxed(&mut d, Rect::new(150.0, 90.0, 230.0, 200.0))];
+        // The second member is a clip group, which clips to where its two clipping paths overlap.
+        // What the two cover together reaches past the place inside the first member too.
+        let sides = vec![boxed(&mut d, Rect::new(100.0, 80.0, 230.0, 200.0)), boxed(&mut d, Rect::new(60.0, 90.0, 200.0, 230.0))];
         let mut sides = Node::group(d.alloc_id(), sides);
         sides.extras_mut().clip_intersect = true;
-        let nested = NodeKind::Group { children: vec![Arc::new(sides), boxed(&mut d, large)], clip: true };
-        let members = vec![boxed(&mut d, Rect::new(80.0, 100.0, 200.0, 220.0)), Arc::new(Node::new(d.alloc_id(), nested))];
+        let nested = Arc::new(Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(sides), boxed(&mut d, large)], clip: true }));
+        let members = vec![boxed(&mut d, Rect::new(80.0, 100.0, 230.0, 220.0)), nested];
         let mut members = Node::group(d.alloc_id(), members);
         members.extras_mut().clip_intersect = true;
         let clip_by_nested = NodeKind::Group { children: vec![Arc::new(members), boxed(&mut d, large)], clip: true };
+        // A plain group adds the overlap of a clip group in it to the rest of the place.
+        let sides = vec![boxed(&mut d, Rect::new(100.0, 80.0, 230.0, 150.0)), boxed(&mut d, Rect::new(60.0, 100.0, 200.0, 230.0))];
+        let mut sides = Node::group(d.alloc_id(), sides);
+        sides.extras_mut().clip_intersect = true;
+        let nested = Arc::new(Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(sides), boxed(&mut d, large)], clip: true }));
+        let beside = vec![nested, boxed(&mut d, Rect::new(100.0, 150.0, 200.0, 200.0))];
+        let beside = Arc::new(Node::group(d.alloc_id(), beside));
+        let clip_by_group_of_nested = NodeKind::Group { children: vec![beside, boxed(&mut d, large)], clip: true };
         grid(2).store(&mut d);
         set_attachment(d.node_mut(path).unwrap(), Plane::Left, 0.0);
         let g = PerspectiveGrid::current(&d);
@@ -2029,6 +2041,7 @@ mod tests {
             ("clip group with a group of paths", clip_by_group),
             ("clip group with overlapping paths", clip_by_overlap),
             ("clip group with a nested clip group", clip_by_nested),
+            ("clip group with a group that holds a nested clip group", clip_by_group_of_nested),
         ];
         for (what, kind) in objects {
             let id = d.alloc_id();

@@ -3877,7 +3877,7 @@ fn clip_holds_plugin_effect(d: &Document, clip: &Node, seen: &mut HashSet<String
 
 /// Does a clipping region hold a plug-in effect? Everything in a group or layer with a geometry
 /// effect counts, the art that a clip group in it clips included, as that effect is baked into each
-/// member. A group that clips by the overlap of its members has the overlap reshaped instead. The
+/// member. A plain group that clips by the overlap of its members has the overlap reshaped instead. The
 /// effects of a path's or compound path's fills and strokes shape the region, shown or hidden; with
 /// `items` unset (the paths of a compound path) they do not, nor do those of type. The effects in a
 /// live object's contributing sources count when its own or an enclosing geometry effect bakes
@@ -3902,9 +3902,10 @@ fn clip_region_holds_plugin_effect(
     let hidden = takes_hidden_source(clip, false);
     let enveloped = matches!(clip.kind, NodeKind::Envelope { .. });
     let baked = |c: &Node| (hidden || adds_to_region(clip, c, cut)) && baked_art_holds_plugin_effect(c, true, cut, hidden, blended, false, enveloped);
+    let joined = !clip.clips() && clip.clips_by_overlap();
     region_takes_plugin_effect(clip, items, false)
         || ((cut || (bakes_region && vectorcraft_doc::live::is_live(clip))) && clip.children().into_iter().flatten().skip(shaper).any(|c| baked(c)))
-        || (is_container(clip) && geometry && !clip.clips_by_overlap() && holds_plugin_effect(d, clip, true, seen, keep))
+        || (is_container(clip) && geometry && !joined && holds_plugin_effect(d, clip, true, seen, keep))
         || effects::clip_members(clip).any(|(_, c)| clip_region_holds_plugin_effect(d, c, items && !compound, bakes_region, seen, keep))
 }
 

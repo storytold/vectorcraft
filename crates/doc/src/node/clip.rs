@@ -2,6 +2,7 @@ use super::kind::NodeKind;
 use super::{Appearance, Arc, BezPath, FillRule, Node, NodeId, ObjectAttributes, Outliner, Rect, shapes};
 use crate::appearance::effects_leave_pixels;
 use crate::live::{Hooks, MAX_GENERATED, expanded_clip_group, expanded_with_placed_frames, is_live, with_generation_budget};
+use std::cell::Cell;
 use std::collections::HashSet;
 
 /// Unites filled regions (each under its own fill rule) into one path filled non-zero. Booleans
@@ -11,6 +12,37 @@ pub type Uniter<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> BezPath;
 /// Intersects filled regions (each under its own fill rule) into one path filled non-zero: what
 /// all of them cover. Booleans live above this crate (`craft-pathops`), so callers supply it.
 pub type Intersector<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> BezPath;
+
+/// The most parts that [`Node::clip_parts`] makes to combine the overlaps that the members of a group
+/// or layer clip to.
+const MAX_CLIP_PARTS: usize = 256;
+
+/// The most path elements that one [`Node::clip_parts`] copies to combine the overlaps that members
+/// clip to: each part of a group or layer holds the shapes of all its members. A shape counts as one
+/// element more than its path has.
+pub(super) const MAX_CLIP_PART_ELEMENTS: usize = 1 << 20;
+
+/// The shapes of a part of a clip region, each with its fill rule ([`Node::clip_parts`]).
+type ClipPart = Vec<(BezPath, FillRule)>;
+
+/// Makes `together` each of its parts with each part of `parts`. False, and nothing changes, when they
+/// would be more than [`MAX_CLIP_PARTS`] or copy more path elements than `left`.
+fn combine_parts(together: &mut Vec<ClipPart>, parts: &[ClipPart], left: &Cell<usize>) -> bool {
+    let elements = |parts: &[ClipPart]| parts.iter().flatten().map(|(path, _)| path.elements().len() + 1).sum::<usize>();
+    // A single part is added to those in place.
+    let copies = if parts.len() == 1 { 0 } else { parts.len() };
+    let copied = elements(together).saturating_mul(copies).saturating_add(elements(parts).saturating_mul(together.len()));
+    let Some(rest) = left.get().checked_sub(copied).filter(|_| together.len().saturating_mul(parts.len()) <= MAX_CLIP_PARTS) else {
+        return false;
+    };
+    left.set(rest);
+    if let [part] = parts {
+        together.iter_mut().for_each(|combined| combined.extend_from_slice(part));
+    } else {
+        *together = together.iter().flat_map(|a| parts.iter().map(move |b| [a.as_slice(), b.as_slice()].concat())).collect();
+    }
+    true
+}
 
 /// What the region of a clipping path takes from the crates above this one
 /// ([`Node::clip_outline_with`]).
@@ -79,25 +111,53 @@ impl Node {
         }
     }
 
+    /// Whether the region this object clips to takes booleans to measure because it clips to where
+    /// members overlap ([`Self::clips_by_overlap`]) or a member of it does, at any depth of the groups
+    /// and layers that shape its region. Such a member adds its own overlap to the region.
+    pub fn holds_clip_overlap(&self) -> bool {
+        self.clips_by_overlap() || self.clip_members().any(|c| c.holds_clip_overlap())
+    }
+
     /// The parts of the region this object clips to as the clipping path of a clip group: the
     /// region is what every part covers, and each part covers the union of its shapes
     /// ([`Self::clip_shapes`]). A group that clips by its members' overlap
     /// ([`Self::clips_by_overlap`]) has one part for each visible member, and none when no member
-    /// is visible (it then clips to nothing). Anything else has one part, its shapes.
+    /// is visible (it then clips to nothing). A group or layer that holds such a group
+    /// ([`Self::holds_clip_overlap`]) has parts for what its members clip to together. Where those are
+    /// more than `MAX_CLIP_PARTS`, or the shapes copied for them hold more than
+    /// `MAX_CLIP_PART_ELEMENTS`, a member counts by the union of its shapes instead of its overlap, and
+    /// where even that is too much, all of the members do. Anything else has one part, its shapes.
     pub fn clip_parts(&self, text: Outliner) -> Vec<Vec<(BezPath, FillRule)>> {
-        self.clip_parts_with(ClipHooks { text, ..Default::default() })
+        self.clip_parts_within(text, &Cell::new(MAX_CLIP_PART_ELEMENTS))
     }
 
-    fn clip_parts_with(&self, hooks: ClipHooks) -> Vec<Vec<(BezPath, FillRule)>> {
-        match &self.kind {
-            NodeKind::Group { clip: true, .. } if self.clips_by_overlap() => {
-                self.clipping_path().map(|c| c.clip_parts_with(hooks)).unwrap_or_default()
-            }
-            NodeKind::Group { children, clip: false } if self.clips_by_overlap() => {
-                children.iter().filter(|c| c.visible).map(|c| c.clip_shapes_with(hooks)).collect()
-            }
-            _ => vec![self.clip_shapes_with(hooks)],
+    /// [`Self::clip_parts`] with `left` path elements still to copy.
+    fn clip_parts_within(&self, text: Outliner, left: &Cell<usize>) -> Vec<ClipPart> {
+        /// The parts of member `c`. One that clips to nothing has a part without shapes.
+        fn parts_of(c: &Node, text: Outliner, left: &Cell<usize>) -> Vec<ClipPart> {
+            let parts = c.clip_parts_within(text, left);
+            if parts.is_empty() { vec![vec![]] } else { parts }
         }
+        if !self.holds_clip_overlap() {
+            return vec![self.clip_shapes(text)];
+        }
+        if matches!(self.kind, NodeKind::Group { clip: true, .. }) {
+            return self.clipping_path().map(|c| c.clip_parts_within(text, left)).unwrap_or_default();
+        }
+        if self.clips_by_overlap() {
+            return self.clip_members().flat_map(|c| parts_of(c, text, left)).collect();
+        }
+        // A point is in one of several members when it is in one member's part for every choice of a
+        // part of each.
+        let (overlaps, plain): (Vec<_>, Vec<_>) = self.clip_members().partition(|c| c.holds_clip_overlap());
+        let mut together = vec![plain.into_iter().flat_map(|c| c.clip_shapes(text)).collect::<Vec<_>>()];
+        for member in overlaps {
+            let parts = parts_of(member, text, left);
+            if !combine_parts(&mut together, &parts, left) && !combine_parts(&mut together, &[member.clip_shapes(text)], left) {
+                return vec![self.clip_shapes(text)];
+            }
+        }
+        together
     }
 
     /// [`Self::clip_shapes`] with everything `hooks` supplies.
@@ -350,7 +410,7 @@ impl Node {
     /// The members of this group or layer that shape the region it clips to: the visible ones after
     /// a Shaper group's source art, or a clip group's clipping path, shown or hidden. None for other
     /// objects.
-    fn clip_members(&self) -> impl Iterator<Item = &Arc<Node>> {
+    pub fn clip_members(&self) -> impl Iterator<Item = &Arc<Node>> {
         let members: &[Arc<Node>] = match &self.kind {
             NodeKind::Group { clip: true, .. } => self.clipping_path().map(std::slice::from_ref).unwrap_or_default(),
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
@@ -386,8 +446,10 @@ impl Node {
     /// by the renderer and the SVG and PDF writers so every output clips alike. One shape keeps its
     /// own rule; several are united by `unite` (filled non-zero). A group that clips by its
     /// members' overlap ([`Self::clip_parts`]) has each member's shapes united that way, and the
-    /// members' regions intersected by `intersect` (filled non-zero). `None` when there is nothing
-    /// to clip by, members that do not overlap included: the clipped art is then hidden.
+    /// members' regions intersected by `intersect` (filled non-zero). So has one that is a member of the
+    /// group or layer that clips, at any depth ([`Self::holds_clip_overlap`]): its overlap is one of the
+    /// shapes. `None` when there is nothing to clip by, members that do not overlap included: the
+    /// clipped art is then hidden.
     pub fn clip_outline(&self, text: Outliner, unite: Uniter, intersect: Intersector) -> Option<(BezPath, FillRule)> {
         self.clip_outline_with(ClipHooks { text, ..Default::default() }, unite, intersect)
     }
@@ -395,24 +457,36 @@ impl Node {
     /// [`Self::clip_outline`] with everything `hooks` supplies: the geometry effects in the live
     /// objects it clips by can reshape the region too.
     pub fn clip_outline_with(&self, hooks: ClipHooks, unite: Uniter, intersect: Intersector) -> Option<(BezPath, FillRule)> {
-        let one = |mut shapes: Vec<(BezPath, FillRule)>| match shapes.len() {
-            0 => None,
-            1 => shapes.pop(),
-            _ => Some((unite(&shapes), FillRule::NonZero)),
-        };
-        let mut parts = self.clip_parts_with(hooks);
-        if hooks.reserve.is_some_and(|reserve| !reserve(0)) {
-            return None;
+        if matches!(self.kind, NodeKind::Group { clip: true, .. }) {
+            return self.clipping_path()?.clip_outline_with(hooks, unite, intersect);
         }
-        if parts.len() == 1 {
-            return parts.pop().and_then(one);
+        let refused = || hooks.reserve.is_some_and(|reserve| !reserve(0));
+        if !self.clips_by_overlap() {
+            let mut shapes = vec![];
+            self.push_clip_regions(hooks, unite, intersect, &mut shapes);
+            if refused() || shapes.len() < 2 {
+                return shapes.pop().filter(|_| !refused());
+            }
+            return Some((unite(&shapes), FillRule::NonZero));
         }
-        let regions = parts.into_iter().map(one).collect::<Option<Vec<_>>>()?;
-        if regions.is_empty() {
-            return None;
+        let mut regions = self.clip_members().map(|c| c.clip_outline_with(hooks, unite, intersect)).collect::<Option<Vec<_>>>()?;
+        if refused() || regions.len() < 2 {
+            return regions.pop().filter(|_| !refused());
         }
         let overlap = intersect(&regions);
         (!overlap.elements().is_empty()).then_some((overlap, FillRule::NonZero))
+    }
+
+    /// Add to `out` the shapes this object clips by ([`Self::clip_shapes_with`]), with the overlap of
+    /// each member that clips by one ([`Self::clips_by_overlap`]) as one shape.
+    fn push_clip_regions(&self, hooks: ClipHooks, unite: Uniter, intersect: Intersector, out: &mut Vec<(BezPath, FillRule)>) {
+        if self.clips_by_overlap() {
+            out.extend(self.clip_outline_with(hooks, unite, intersect));
+        } else if self.holds_clip_overlap() {
+            self.clip_members().for_each(|c| c.push_clip_regions(hooks, unite, intersect, out));
+        } else {
+            self.push_clip_shapes(hooks, out);
+        }
     }
 
     /// What this object paints as the clipping path of a clip group, shared by the renderer and

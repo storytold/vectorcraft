@@ -1002,6 +1002,12 @@ fn safe_mode_preflight_checks_live_sources_in_an_overlap_mask() {
     let mut outer = Node::new(NodeId(106), NodeKind::Group { children: vec![Arc::new(overlap(&blend)), art], clip: true });
     outer.appearance.effects.push(geometry.clone());
     assert!(holds(&outer));
+    // That effect is baked into the art which the clip group clips as well.
+    let plain = Node::path(NodeId(101), shape(), Appearance::default_art());
+    let mut outer = Node::new(NodeId(106), NodeKind::Group { children: vec![Arc::new(overlap(&plain)), Arc::new(source.clone())], clip: true });
+    assert!(!holds(&outer));
+    outer.appearance.effects.push(geometry.clone());
+    assert!(holds(&outer));
 
     // A Pathfinder effect and a compound shape bake what their visible operands draw.
     let clipped = |art: &Node| {

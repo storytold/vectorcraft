@@ -916,26 +916,28 @@ impl Node {
         Some(appearance.stroked_bounds(b, || self.stroke_path().unwrap_or_default()))
     }
 
-    /// The geometric box of the art this object clips as the clipping path of a clip group: the
-    /// union of the geometric boxes of the objects that shape the region ([`Node::clip_shapes`]),
-    /// or for a group that clips by its members' overlap
-    /// ([`crate::NodeExtras::clip_intersect`]) the box of the region where its visible members
-    /// overlap, measured when the engine has registered how ([`crate::hit::set_clip_region`]), else
-    /// the box all of its visible members' boxes share. Symbol instances, guides and the hidden
-    /// members of a group add nothing, also in a blend, envelope, Repeat or Intertwine group, unless
-    /// it is too large to evaluate for its box. `None` when no object shapes the region or the
-    /// members share no box: the clipped art is then hidden.
+    /// The geometric box of the region this object clips to as a clipping path. A clip group uses
+    /// its clipping path's box. A group that clips by its members' overlap, or a group or layer
+    /// that holds one ([`Node::holds_clip_overlap`]), uses the measured region when available
+    /// ([`crate::hit::set_clip_region`]). Otherwise an overlap group uses the box shared by all
+    /// its clipping members, and an enclosing group or layer uses the union of its clipping
+    /// members' boxes ([`Node::clip_members`]). Other objects use the union of their clipping
+    /// shapes' geometric boxes ([`Node::clip_shapes`]). Symbol instances, guides and hidden
+    /// members add nothing, including in a blend, envelope, Repeat or Intertwine group unless
+    /// it is too large to evaluate for its box. `None` means the clipped art is hidden.
     pub fn clip_box(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
-        let measure = |n: &Node| n.geometric(symbols);
         match &self.kind {
             NodeKind::Group { clip: true, .. } => return self.clipping_path()?.clip_box(symbols),
-            NodeKind::Group { clip: false, .. } if self.extras().clip_intersect => {}
-            _ => return self.clip_geometric_box(&measure),
+            _ if self.holds_clip_overlap() => {}
+            _ => return self.clip_geometric_box(&|n| n.geometric(symbols)),
         }
         if let Some(measured) = crate::hit::overlap_clip_box(self) {
             return measured;
         }
-        let mut boxes = self.children()?.iter().filter(|c| c.visible).map(|c| c.clip_geometric_box(&measure));
+        let mut boxes = self.clip_members().map(|c| c.clip_box(symbols));
+        if !self.clips_by_overlap() {
+            return boxes.fold(None, craft_geom::union_opt);
+        }
         let first = boxes.next()??;
         boxes.try_fold(first, |acc, b| {
             let b = b?;

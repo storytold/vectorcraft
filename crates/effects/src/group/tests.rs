@@ -8773,6 +8773,29 @@ fn art_whose_mask_would_take_fewer_copies_keeps_its_shape() {
     assert_eq!(member.extras().mask.as_deref().unwrap().art.geometric_bounds(), square, "and so does its mask");
 }
 
+/// The same where the mask's art, copied whole, is a clip group whose clipping path holds a group that
+/// clips by the overlap of members that do not overlap: its copies count although it shows nothing yet.
+#[test]
+fn art_whose_mask_of_members_apart_would_take_fewer_copies_keeps_its_shape() {
+    let transform = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30, "copies": 1}), visible: true };
+    let part = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default()));
+    let mut overlap = Node::group(NodeId(5), vec![part(6, 0.0), part(7, 20.0)]);
+    overlap.extras_mut().clip_intersect = true;
+    let clip = Node::group(NodeId(9), vec![Arc::new(overlap)]);
+    let clipped = Node::new(NodeId(4), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(white_square(8))], clip: true });
+    let mask_art = Node::group(NodeId(3), vec![Arc::new(clipped)]);
+    assert_eq!(mask_art.geometric_bounds(), None, "the members do not overlap");
+    let member = masked_by(Node::group(NodeId(2), vec![Arc::new(white_square(1))]), mask_art.clone(), true);
+    let mut art = Node::group(NodeId(10), vec![Arc::new(member)]);
+    let one = crate::Budget::of(white_square(1).path_data().unwrap()).lines;
+    // Room for the path, the three squares of its mask and a copy of the path, not for a copy of the mask.
+    let budget = crate::Budget { anchors: usize::MAX / 4, lines: 7 * one };
+    crate::reshape::reshape_leaves_within(&mut art, &[&transform], budget, None);
+    let member = &art.children().unwrap()[0];
+    assert_eq!(member.geometric_bounds(), Some(Rect::new(0.0, 0.0, 10.0, 10.0)), "the path keeps its shape");
+    assert_eq!(*member.extras().mask.as_deref().unwrap().art, mask_art, "and so does its mask");
+}
+
 /// The copies of a path with a linked mask count the art of the mask each copy carries against the
 /// budget: they stop where the masks would pass it.
 #[test]
