@@ -1606,9 +1606,11 @@ mod tests {
         assert!(live::subtree_has_live(&live::with_generation_budget(0, || draw(&shown))));
     }
 
-    /// A nested clip group contributes only its clipping path when it shapes a clipping region.
+    /// The plane takes the shown art that a nested clip group clips, also when that group is a clipping path,
+    /// as a geometry effect of the instance does, so that it is on the plane once the clip is released. A
+    /// hidden repeat there stays live and takes no budget.
     #[test]
-    fn a_plane_skips_repeats_that_do_not_shape_a_nested_clip() {
+    fn a_plane_takes_the_shown_repeats_that_a_nested_clip_group_clips() {
         let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         let draw = |member| {
             let art = Node::group(NodeId(40), vec![Arc::new(member)]);
@@ -1624,11 +1626,11 @@ mod tests {
             let mut repeat = repeat.clone();
             repeat.visible = visible;
             let art = clipping(make_clip(repeat));
-            assert!(live::subtree_has_live(&draw(art.clone())), "the clipped repeat stays live, visible: {visible}");
+            assert_eq!(live::subtree_has_live(&draw(art.clone())), !visible, "the clipped repeat, visible: {visible}");
             live::with_generation_budget(0, || {
                 let refusals = live::generation_refusals();
                 draw(art);
-                assert_eq!(live::generation_refusals(), refusals, "the clipped repeat takes no budget, visible: {visible}");
+                assert_eq!(live::generation_refusals() == refusals, !visible, "the budget of the clipped repeat, visible: {visible}");
             });
         }
     }

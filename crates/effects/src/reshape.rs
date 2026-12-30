@@ -8333,6 +8333,22 @@ fn as_art_carrying(
     n: &Node,
     symbol_art: Option<&Node>,
     outline: OutlineHook,
+    within: (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>),
+    flags: (bool, bool, Option<&mut bool>, OutlinePaint),
+) -> Option<(Node, crate::Carry)> {
+    // The live objects of an instance in perspective are evaluated before its geometry effects, and those
+    // left after them ([`live_members_on_plane`]): both take from one budget.
+    let shares = on_own_plane(n) && symbol_art.is_some_and(holds_evaluated_members);
+    sharing_generation(shares, || art_carrying(symbols, paint_doc, n, symbol_art, outline, within, flags))
+}
+
+/// [`as_art_carrying`] within the generation budget that is running.
+fn art_carrying(
+    symbols: Option<&Document>,
+    paint_doc: Option<&Document>,
+    n: &Node,
+    symbol_art: Option<&Node>,
+    outline: OutlineHook,
     (nodes, shown, reserve): (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>),
     (apart, pieces, mut complete, paint): (bool, bool, Option<&mut bool>, OutlinePaint),
 ) -> Option<(Node, crate::Carry)> {

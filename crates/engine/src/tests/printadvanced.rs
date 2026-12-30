@@ -2328,6 +2328,45 @@ fn simulated_character_outlines_add_the_effects_of_an_instance_to_the_bent_strok
     assert_eq!(taken, [["stylize.outerGlow"]]);
 }
 
+/// The Outline Stroke of an instance runs before the plane of the instance around it takes the art. The
+/// filled path that it makes of a stroke takes the glow on the stroke of the outer instance and not the
+/// shadow on its fill, also when the inner instance is in perspective.
+#[test]
+fn simulated_character_outlines_add_the_effects_of_an_instance_to_the_strokes_that_a_nested_one_outlines() {
+    use vectorcraft_render::effects::new_effect;
+
+    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    for projected in [false, true] {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut line = patch(&mut doc, "Line", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        line.appearance = Appearance::basic(Paint::None, magenta.clone(), 4.0).into();
+        define(&mut doc, "Line", line);
+        let mut inner = instance(&mut doc, "Inner", "Line", Affine::IDENTITY);
+        inner.appearance.effects.push(new_effect("path.outlineStroke", &json!({})).unwrap());
+        if projected {
+            attach_projection(&mut inner, PRINT_PLANE.to_array());
+        }
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(inner)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+        placed.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+        placed.appearance.fill_mut().unwrap().effects.push(new_effect("stylize.dropShadow", &json!({})).unwrap());
+        placed.appearance.stroke_mut().unwrap().effects.push(new_effect("stylize.outerGlow", &json!({})).unwrap());
+        attach_projection(&mut placed, PRINT_PLANE.to_array());
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+
+        let mut taken = vec![];
+        doc.layers[0].walk(&mut |n| {
+            for i in n.appearance.items.iter().filter(|i| i.paint() == &magenta) {
+                taken.push((i.is_fill(), i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
+            }
+        });
+        assert_eq!(taken, [(true, vec!["stylize.outerGlow".to_string()])], "inner instance in perspective: {projected}");
+    }
+}
+
 fn check_the_effects_of_an_instance_on_a_plane() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeId};
 
