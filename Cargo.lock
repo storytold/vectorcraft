@@ -9219,6 +9219,7 @@ dependencies = [
  "craft-font-store",
  "craft-geom",
  "craft-html",
+ "craft-i18n",
  "craft-image-codecs",
  "craft-jxl",
  "craft-material-source",
@@ -11624,6 +11625,7 @@ name = "xtask"
 version = "0.25.3"
 dependencies = [
  "craft-fonts-build",
+ "resvg",
  "serde_json",
  "tempfile",
 ]

@@ -532,7 +532,9 @@ struct Written {
 /// written again with the graphs drawn with designs as their art, so that the definitions take no room
 /// from the art. The data holds one brush library, which the brushes of placed files join
 /// ([`vectorcraft_brush::carry_placed_brushes`]). When the copies that all the clipping paths make do not
-/// fit in the limit on generated objects, the clipping paths are written without them.
+/// fit in the limit on generated objects, the clipping paths are written without them. A stroke that
+/// the characters of type have inside or outside their outlines is written as the type object's own where
+/// an art style holds it ([`writer::with_own_strokes`]).
 fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep_wraps: bool, eps_page: Option<Rect>) -> Result<Written, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
@@ -541,7 +543,10 @@ fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep
     // The writer holds the region of each clip group.
     let fits = vectorcraft_effects::measured_without_clip_copies(&source);
     let source = fits.as_ref().unwrap_or(&source);
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, live, eps_page, &Refused::default()));
+    let own_strokes = writer::with_own_strokes(source);
+    let (source, own_strokes) = own_strokes.as_ref().map_or((source, None), |(doc, ids)| (doc, Some(ids)));
+    let refused = Refused { own_strokes: own_strokes.cloned().unwrap_or_default(), ..Refused::default() };
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, live, eps_page, &refused));
     let (mut out, _) = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
@@ -554,13 +559,15 @@ fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep
 
 /// The graphic styles the data is written again without ([`export_held_inner`]): the names whose
 /// styles with pattern fills are left out, the names of the styles past those the list holds, which
-/// objects are written without, and how many times names were added.
+/// objects are written without, and how many times names were added. `own_strokes` is the same each
+/// time: the type whose characters' stroke is the object's own ([`writer::with_own_strokes`]).
 #[derive(Default)]
 struct Refused {
     names: HashSet<String>,
     past: HashSet<String>,
     times: usize,
     pattern_links: Option<PatternLinkPlan>,
+    own_strokes: HashSet<NodeId>,
 }
 
 #[derive(Clone)]
@@ -575,7 +582,13 @@ impl Refused {
     /// ([`writer::Writer::patterned_panel_styles`]). Names already here change nothing, and the
     /// objects linked to the styles of those in [`Self::past`] stay without their links.
     fn again(&self, whole: bool, late: HashSet<String>, past: HashSet<String>) -> Option<Self> {
-        let mut again = Self { names: self.names.clone(), past: self.past.clone(), times: self.times + 1, pattern_links: self.pattern_links.clone() };
+        let mut again = Self {
+            names: self.names.clone(),
+            past: self.past.clone(),
+            times: self.times + 1,
+            pattern_links: self.pattern_links.clone(),
+            own_strokes: self.own_strokes.clone(),
+        };
         let (names, mut added) = if whole { (&mut again.names, late) } else { (&mut again.past, past) };
         added.retain(|name| !names.contains(name) && !self.past.contains(name));
         let any = !added.is_empty();
@@ -814,6 +827,7 @@ fn export_held_inner(
     w.reserve_swatch_gradients();
     (w.applied_groups, w.defined_groups) = (applied_groups, defined_groups);
     w.styled = styled.clone();
+    w.own_strokes = refused.own_strokes.clone();
     if scale == 1.0 {
         w.warped_art = writer::WarpedArt::of(doc, &symbol_styled, &pattern_styled, &w.warped_patterns);
     }
@@ -901,6 +915,7 @@ fn export_held_inner(
             past: refused.past.clone(),
             times: refused.times + 1,
             pattern_links: Some(PatternLinkPlan { ids, listed }),
+            own_strokes: refused.own_strokes.clone(),
         })
     });
     if let Some(refused) = again {

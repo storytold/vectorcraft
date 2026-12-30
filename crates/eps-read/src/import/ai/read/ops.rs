@@ -1488,7 +1488,7 @@ impl<'a> Reader<'a> {
             self.part_looks.extend(part_waits.then(|| {
                 let none_waiting = std::collections::BTreeMap::new();
                 let look = waiting_look(&look, &object, (!hidden).then_some(copies), states, &none_waiting, &self.alpha_masked);
-                (object.id, PartLook { look, boxes: left_out.into_iter().collect() })
+                (object.id, PartLook { look, boxes: left_out.map(|b| (object.id, b)).into_iter().collect() })
             }));
             // Now the object itself, not a copy an enclosing look's `strip` would remove, and so is
             // what it holds.

@@ -29,6 +29,22 @@ fn default_is_listed_first_and_protected() {
 }
 
 #[test]
+fn default_is_on_the_regions_paper_and_not_on_the_paper_kept_last() {
+    let mut s = Session::new();
+    s.use_print_region(&crate::cmd::print::Region::from_tag("de-DE"));
+    s.prefs.last_print_paper = [("media".to_string(), json!("legal"))].into_iter().collect();
+    s.execute("print.presets.save", &json!({"name": "New"})).unwrap();
+    s.execute("print.presets.save", &json!({"name": "American", "settings": {"media": "letter"}})).unwrap();
+    let v = s.execute("print.presets.list", &json!({})).unwrap();
+    let row = |i: usize| (v["presets"][i]["settings"]["media"].clone(), v["presets"][i]["changed"].clone());
+    assert_eq!(row(0), (json!("a4"), json!([])), "[Default]");
+    assert_eq!(row(1), (json!("a4"), json!([])), "a new preset starts from [Default]");
+    assert_eq!(row(2), (json!("letter"), json!([{"option": "media", "value": "letter"}])));
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    assert_eq!(s.execute("print.setup", &json!({"preset": DEFAULT_PRESET})).unwrap()["settings"]["media"], "a4");
+}
+
+#[test]
 fn presets_save_change_rename_and_delete() {
     let mut s = Session::new();
     let v = s.execute("print.presets.save", &json!({"settings": {"media": "a4", "marks": {"trim": true}}})).unwrap();

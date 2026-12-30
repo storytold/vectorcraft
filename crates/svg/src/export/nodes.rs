@@ -421,6 +421,12 @@ fn type_shows_below_items(n: &Node) -> bool {
     node_appearances(n).skip(1).any(|ap| ap.items.iter().any(item_shows)) || (!below.iter().any(item_shows) && contents())
 }
 
+/// Whether `n` is type without characters and inline art whose frame or path paints nothing.
+fn is_empty_type(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().all(|r| r.text.is_empty() && r.inline.is_none()))
+        && !node_appearances(n).skip(1).any(|ap| ap.items.iter().any(item_shows))
+}
+
 /// Can a fill or stroke of `n`, or inline art of its type, blend with the art below it? Brush art
 /// and inline art count as if they had a blend mode.
 fn blends_inside(n: &Node) -> bool {
@@ -1189,7 +1195,7 @@ fn take_sole_blend(n: &mut Node, regions: &ClipRegions) -> bool {
         return false;
     }
     let mut brushed = false;
-    for i in n.appearance.items.iter_mut().filter(|i| item_paints(i)) {
+    for i in n.appearance.items.iter_mut().filter(|i| item_shows(i)) {
         match i {
             AppearanceItem::Fill(f) => f.blend = BlendMode::Normal,
             AppearanceItem::Stroke(s) => {
@@ -1957,10 +1963,14 @@ impl Writer<'_> {
         let children = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. }));
         let Some(children) = children else {
             // Its own paint, that of a type path and the art it shows by name.
-            let own = node_appearances(n).any(|ap| ap.items.iter().any(|i| item_paints(i) && i.blend() != BlendMode::Normal));
+            // A fully transparent one is in the file and has nothing to blend.
+            let blends = |draws: fn(&AppearanceItem) -> bool| {
+                node_appearances(n).any(|ap| ap.items.iter().any(|i| draws(i) && i.blend() != BlendMode::Normal))
+            };
+            let (own, own_written) = (blends(item_shows), blends(item_paints));
             let shown = self.blends_shown(n);
             let sole = if own && !shown.written { self.sole_blend(n) } else { None };
-            return BlendsInside { any: own || shown.any, written: own || shown.written, sole, ..shown };
+            return BlendsInside { any: own || shown.any, written: own_written || shown.written, sole, ..shown };
         };
         let live = !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         let changed = self.changed_paths.get() || live || !n.appearance.effects.is_empty() || n.extras().shaper.is_some();
@@ -2216,7 +2226,7 @@ impl Writer<'_> {
     /// where an effect works on more than the blended paint.
     fn sole_blend(&self, n: &Node) -> Option<BlendMode> {
         if matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
-            let mut painted = n.appearance.items.iter().filter(|i| item_paints(i));
+            let mut painted = n.appearance.items.iter().filter(|i| item_shows(i));
             let item = painted.next().filter(|_| painted.next().is_none())?;
             let mut effects = n.appearance.effects.iter().chain(item.effects());
             return (item.blend() != BlendMode::Normal && !effects.any(|e| e.visible)).then(|| item.blend());
@@ -2264,7 +2274,7 @@ impl Writer<'_> {
     /// of `n` below it, loses nothing when `n` has nothing below it, and [`Self::warn_lost_blends`] tells
     /// what it loses when SVG isolates `n`.
     fn warn_lost_item_blends(&mut self, n: &Node, isolated: bool) {
-        if self.hidden || self.tiny() || !is_leaf_that_blends(n) || shapeless(n) {
+        if self.hidden || self.tiny() || !is_leaf_that_blends(n) || shapeless(n) || is_empty_type(n) {
             return;
         }
         let filtered = |i: &AppearanceItem| {

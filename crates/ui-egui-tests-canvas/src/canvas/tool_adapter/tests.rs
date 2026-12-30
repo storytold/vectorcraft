@@ -360,30 +360,56 @@ fn a_hold_on_the_canvas_adds_nothing_to_a_control_requests_stroke() {
     }
 }
 
-/// Use Precise Cursors or Caps Lock, or both, gives the Blob Brush and the Eraser only the crosshair. With both off, each
-/// shows its tip.
+/// How far the brush tip round the plain crosshair reaches to the side and up from the pointer, in screen points, where the
+/// pointer the canvas last asked for is that.
+fn precise_tip(ctx: &egui::Context) -> Option<egui::Vec2> {
+    use craft::behavior::{Cursor, PaintedCursor, RingTone};
+    let Some(Cursor::Painted(PaintedCursor::Ringed { pointer, rings, tone: RingTone::BlackOnWhite, .. })) = craft::ui::runtime::cursor::current(ctx)
+    else {
+        return None;
+    };
+    let [ring] = &rings[..] else { return None };
+    (*pointer == PaintedCursor::Crosshair).then(|| ring.points.iter().fold(egui::Vec2::ZERO, |far, p| far.max(p.to_vec2().abs())))
+}
+
+/// Use Precise Cursors or Caps Lock, or both, gives the Blob Brush, the Eraser and a liquify tool the crosshair with the
+/// outline of the tip round it, at the tip's size, angle and roundness and at the zoom. With both off, each shows its tip.
 #[test]
-fn precise_cursors_hide_the_brush_tip_outline() {
+fn precise_cursors_keep_the_brush_tip_round_the_crosshair() {
     use craft::ui::runtime::windows::WindowHost;
-    let crosshair = Some(crate::cursors::tool_cursor(vectorcraft_tools::Cursor::Crosshair));
-    for tool in ["blobBrush", "eraser"] {
+    use serde_json::json;
+    // Each tip is 20 pt wide and 40 pt tall.
+    let upright = [("size", 40), ("angle", 90), ("roundness", 50)];
+    for (tool, options) in [("blobBrush", &upright[..]), ("eraser", &upright[..]), ("warp", &[("width", 20), ("height", 40)][..])] {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         app.select_tool(tool);
+        for (option, value) in options {
+            app.session.set_tool_option(option, &json!(value));
+        }
         let ctx = crate::testing::ui_context();
         frame(&mut app, &ctx, vec![]);
-        let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
-        for (preference, caps_lock) in [(false, false), (true, false), (false, true), (true, true), (false, false)] {
-            app.run("prefs.set", serde_json::json!({"key": "usePreciseCursors", "value": preference})).unwrap();
-            WindowHost::of(&ctx).set_caps_lock(Some(caps_lock));
-            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
-            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
-            let precise = preference || caps_lock;
-            let case = format!("{tool}, Use Precise Cursors {preference}, Caps Lock {caps_lock}");
-            assert_eq!(app.session.caps_lock, caps_lock, "{case}: the session takes the host's Caps Lock state");
-            assert_eq!(app.view_info().precise, precise, "{case}");
-            assert_eq!(shows_tip(&ctx), !precise, "{case}");
-            assert_eq!(craft::ui::runtime::cursor::current(&ctx) == crosshair, precise, "{case}");
+        for zoom in [100, 250] {
+            app.run("view.setZoom", json!({"zoom": zoom, "center": [200, 150]})).unwrap();
+            frame(&mut app, &ctx, vec![]);
+            let view = app.canvas_view().unwrap();
+            let at = view.to_screen(Point::new(200.0, 150.0));
+            let want = view.to_screen(Point::new(210.0, 170.0)) - at;
+            for (preference, caps_lock) in [(false, false), (true, false), (false, true), (true, true), (false, false)] {
+                app.run("prefs.set", json!({"key": "usePreciseCursors", "value": preference})).unwrap();
+                WindowHost::of(&ctx).set_caps_lock(Some(caps_lock));
+                frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+                frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
+                let case = format!("{tool} at {zoom}%, Use Precise Cursors {preference}, Caps Lock {caps_lock}");
+                assert_eq!(app.session.caps_lock, caps_lock, "{case}: the session takes the host's Caps Lock state");
+                if preference || caps_lock {
+                    let far = precise_tip(&ctx).unwrap_or_else(|| panic!("{case}: {:?}", craft::ui::runtime::cursor::current(&ctx)));
+                    // The ring is a polygon, whose sides are up to a tenth of a point inside the ellipse.
+                    assert!((far - want).abs().max_elem() < 0.15, "{case}: {far:?}, not {want:?}");
+                } else {
+                    assert!(shows_tip(&ctx), "{case}: {:?}", craft::ui::runtime::cursor::current(&ctx));
+                }
+            }
         }
     }
 }
@@ -427,7 +453,6 @@ fn drawing_tools_show_their_own_glyph_over_the_canvas() {
 #[test]
 fn the_caps_lock_command_gives_the_brushes_the_crosshair() {
     use craft::ui::runtime::windows::WindowHost;
-    let crosshair = Some(crate::cursors::tool_cursor(vectorcraft_tools::Cursor::Crosshair));
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
     app.select_tool("blobBrush");
@@ -440,22 +465,18 @@ fn the_caps_lock_command_gives_the_brushes_the_crosshair() {
     app.run("view.capsLock", serde_json::json!({"on": true})).unwrap();
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
     assert!(app.session.caps_lock, "the host's unchanged state leaves the command's in place");
-    assert!(!shows_tip(&ctx));
-    assert_eq!(craft::ui::runtime::cursor::current(&ctx), crosshair);
+    assert!(precise_tip(&ctx).is_some(), "{:?}", craft::ui::runtime::cursor::current(&ctx));
     app.run("view.capsLock", serde_json::json!({"on": false})).unwrap();
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
     assert!(shows_tip(&ctx));
-    assert_ne!(craft::ui::runtime::cursor::current(&ctx), crosshair);
     // With the host's Caps Lock on, the command turns it off for the tools and the canvas's pointer alike.
     WindowHost::of(&ctx).set_caps_lock(Some(true));
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
-    assert!(!shows_tip(&ctx));
-    assert_eq!(craft::ui::runtime::cursor::current(&ctx), crosshair);
+    assert!(precise_tip(&ctx).is_some(), "{:?}", craft::ui::runtime::cursor::current(&ctx));
     app.run("view.capsLock", serde_json::json!({"on": false})).unwrap();
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
     assert!(!app.session.caps_lock);
     assert!(shows_tip(&ctx));
-    assert_ne!(craft::ui::runtime::cursor::current(&ctx), crosshair);
 }
 
 /// A `view.capsLock` call that runs before the first canvas pass stays in place, whichever value it sets, until the

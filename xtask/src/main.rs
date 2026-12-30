@@ -61,8 +61,8 @@ commands:
   catalog-rows    check the language catalogs for the rows that tests need: fail on a string in a list such as
                   UI_STRINGS that a catalog has no row for (xtask/src/test_lint/catalog_rows.rs)
   icons           check the icons of the command buttons a toolbar can hold, the panels, the effects and the option
-                  buttons: fail on a button without one, and on an icon that is missing, unused or shared
-                  (xtask/src/test_lint/icons.rs)
+                  buttons: fail on a button without one, on an icon that is missing, unused or shared, and on a
+                  drawing in assets/icons that is too small or larger than its box (xtask/src/test_lint/icons.rs)
   i18n-report     list the strings each language's catalog lacks, shown in English (fails only on a
                   broken scan; ci runs it too)
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift

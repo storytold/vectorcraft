@@ -47,7 +47,7 @@ use craft_geom::{Affine, Rect as DRect, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
 use vectorcraft_doc::Unit;
-use vectorcraft_engine::cmd::print::{IMAGE_CHECK_RETRY, PAPER, PreviewArtCache, document_inks, preview_with_art};
+use vectorcraft_engine::cmd::print::{IMAGE_CHECK_RETRY, PreviewArtCache, document_inks, preview_with_art};
 use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
 use vectorcraft_pdf::{
     Choice, Emulsion, FontDownload, Media, Orientation, Origin, OutputMode, PostScriptLevel, PrintArtboards, PrintDataFormat, PrintImage,
@@ -72,9 +72,6 @@ pub(crate) const SECTIONS: [&str; 8] =
 const PRINTER_OPTIONS: &str = "printerOptions";
 /// The chosen printer's driver options as the Printer Options section lists them (the pump fills it).
 const OFFERED: &str = "__printerOptions";
-
-/// The default print settings as JSON: what a field an agent left out reads as.
-static DEFAULTS: LazyLock<Value> = LazyLock::new(|| serde_json::to_value(PrintSettings::default()).unwrap_or_default());
 
 /// The rows of every section: the keys `form::fields_of` and `form::json_of` map by.
 static KEYS: LazyLock<Vec<Param>> = LazyLock::new(|| {
@@ -176,6 +173,8 @@ struct Open {
     /// The unit the Summary's lengths were last written in (`None`: not written yet). It falls behind `unit` while
     /// another drawing is active, and the Summary is written again on the return to this one.
     summary_unit: Option<Unit>,
+    /// The [Default] preset's settings as JSON, which the Summary compares the options with.
+    defaults: Value,
     /// The printer discovery still running on a background job. The dialog takes its list once it has arrived, so
     /// PDF File stays available while the system's printers are looked up.
     discovery: Option<mpsc::Receiver<Vec<Printer>>>,
@@ -560,6 +559,18 @@ fn printer_paper<'a>(fields: &DialogFields, papers: &'a [Paper]) -> Option<&'a P
     papers.iter().find(|p| p.key == key)
 }
 
+/// The width and height of the paper the Size row names, one of the printer's `papers` or one of the dialog's own;
+/// `None` for Custom, whose size is the one in Width and Height.
+fn chosen_size(fields: &DialogFields, papers: &[Paper]) -> Option<(f64, f64)> {
+    printer_paper(fields, papers).map(|p| (p.width, p.height)).or_else(|| Media::from_name(fields.text("media")?)?.size())
+}
+
+/// Whether `a` and `b` print the same: equal, Width and Height aside when Size is one of the dialog's own papers,
+/// which has its own size.
+fn same_settings(a: &PrintSettings, b: &PrintSettings) -> bool {
+    a == b || (a.media.size().is_some() && PrintSettings { width: b.width, height: b.height, ..a.clone() } == *b)
+}
+
 /// The driver's keyword for the paper the Size row names, for the job to ask the queue for: the printer's own paper
 /// (`printer:CR80`), or the driver's paper of the size of one of the dialog's own papers (`letter` on a driver that lists
 /// `Letter`), or CUPS's custom size for one the user saved in macOS. `None` when the driver lists no such paper, or names
@@ -642,26 +653,18 @@ fn printer_of(destination: &Destination) -> String {
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document")?;
     // The settings saved with the document, every field filled in (if never set up: the defaults on the paper printed
-    // or kept last).
+    // or kept last, else on the region's).
     let saved: PrintSettings = match &st.doc.print_setup {
         Some(v) => serde_json::from_value(v.clone()).unwrap_or_default(),
-        None => last_paper(&app.session.prefs.last_print_paper),
+        None => app.session.first_print_settings(),
     };
     // The saved preset these settings are, if any (else [Default], shown as [Custom] if they differ).
-    let preset = app.session.prefs.print_presets.iter().find(|p| p.settings == saved).map_or(DEFAULT_PRESET, |p| p.name.as_str()).to_string();
+    let presets = &app.session.prefs.print_presets;
+    let preset = presets.iter().find(|p| p.settings == saved).or_else(|| presets.iter().find(|p| same_settings(&p.settings, &saved)));
+    let preset = preset.map_or(DEFAULT_PRESET, |p| p.name.as_str()).to_string();
     let fields = fields_of(&saved)?;
     let document = st.uid;
     start(app, PrintMode::Print, Some(document), fields, preset, Default::default())
-}
-
-/// The default print settings on the paper `print.setup` kept last (`kept`); the defaults alone when it is empty or
-/// no longer reads (an older or edited preferences file).
-fn last_paper(kept: &Map<String, Value>) -> PrintSettings {
-    let mut v = serde_json::to_value(PrintSettings::default()).unwrap_or_default();
-    if let Some(fields) = v.as_object_mut() {
-        fields.extend(kept.iter().filter(|(k, _)| PAPER.contains(&k.as_str())).map(|(k, x)| (k.clone(), x.clone())));
-    }
-    serde_json::from_value::<PrintSettings>(v).ok().filter(|set| set.check().is_ok()).unwrap_or_default()
 }
 
 /// Open the preset editor on the saved preset `name`, or on a new preset starting from `preset`
@@ -692,6 +695,7 @@ fn start(
 ) -> Result<Value, String> {
     let dialogs = app.dialogs().ok_or("no window to show the dialog in")?;
     let ctx = app.ui_ctx.clone().ok_or("no window to show the dialog in")?;
+    let defaults = serde_json::to_value(app.session.default_print_settings()).map_err(|e| e.to_string())?;
     let background = shared_printers(app).is_some();
     let (printers, service) = if background { (listed(Vec::new(), true), true) } else { destinations(app) };
     let mut state = State::default();
@@ -760,6 +764,7 @@ fn start(
         id,
         unit,
         summary_unit: None,
+        defaults,
         mode,
         document,
         preset,
@@ -794,7 +799,7 @@ fn start(
 }
 
 /// The settings as dialog fields: a section's settings (`output: {mode}`) under the rows' dotted keys
-/// (`output.mode`).
+/// (`output.mode`). Width and Height show the size of `media`; a PPD's page sizes hide those rows.
 pub(super) fn fields_of(set: &PrintSettings) -> Result<DialogFields, String> {
     match serde_json::to_value(set).map_err(|e| e.to_string())? {
         Value::Object(mut map) => {
@@ -804,6 +809,9 @@ pub(super) fn fields_of(set: &PrintSettings) -> Result<DialogFields, String> {
             flatten_into("", map, &mut flat);
             let mut fields = form::fields_of(&KEYS, &flat);
             fields.set(PRINTER_OPTIONS, FieldValue::Json(options));
+            let (width, height) = set.paper();
+            fields.set("width", width);
+            fields.set("height", height);
             local_ppd(&mut fields, !cfg!(target_arch = "wasm32"));
             Ok(fields)
         }
@@ -926,7 +934,8 @@ fn local_ppd(fields: &mut DialogFields, files_available: bool) {
     }
 }
 
-/// The print settings the fields stand for (`print.setup`'s `settings`).
+/// The print settings the fields stand for (`print.setup`'s `settings`). Width and Height go with a custom size only:
+/// they show the size of the dialog's own papers, and the settings keep their earlier values under those.
 pub(super) fn settings(fields: &DialogFields) -> Value {
     let browser_fields = cfg!(target_arch = "wasm32").then(|| {
         let mut fields = fields.clone();
@@ -940,6 +949,10 @@ pub(super) fn settings(fields: &DialogFields) -> Value {
     // A printer's own paper prints as a custom size: the pump keeps Width and Height at its size.
     if p.get("media").and_then(Value::as_str).is_some_and(|m| m.starts_with(PRINTER_PAPER)) {
         p.insert("media".into(), json!(Media::Custom.id()));
+    }
+    if p.get("media").and_then(Value::as_str).and_then(Media::from_name).is_some_and(|m| m.size().is_some()) {
+        p.remove("width");
+        p.remove("height");
     }
     let options = p.remove(PRINTER_OPTIONS);
     let mut out = nested(p);
@@ -1116,26 +1129,28 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     }
     let level2 = hold_level2(dialogs, open, &mut d.settings);
     browse_ppd(app, dialogs, open.id);
-    // One of the printer's papers: Width and Height hold its size, which is what prints.
+    // Width and Height hold the size of the paper that Size names, which is what prints.
     let papers = &open.papers.1;
     if let Some(s) = on(dialogs, |p| {
         let fields = p.fields_mut();
-        let paper = printer_paper(fields, papers)?;
+        let (width, height) = chosen_size(fields, papers)?;
         let size = (fields.number("width"), fields.number("height"));
-        (size != (Some(paper.width), Some(paper.height))).then(|| {
-            fields.set("width", paper.width);
-            fields.set("height", paper.height);
+        (size != (Some(width), Some(height))).then(|| {
+            fields.set("width", width);
+            fields.set("height", height);
             settings(fields)
         })
     })
     .flatten()
     {
         d.settings = s;
+        // The rows were drawn before this pass, so the next frame shows the size.
+        ctx.request_repaint();
     }
     if open.mode == PrintMode::Print {
         let same = serde_json::from_value::<PrintSettings>(d.settings.clone())
             .ok()
-            .is_some_and(|s| app.session.print_preset_settings(&open.preset) == Some(s));
+            .is_some_and(|s| app.session.print_preset_settings(&open.preset).is_some_and(|preset| same_settings(&preset, &s)));
         let held = same.then_some(open.preset.as_str());
         let language = crate::i18n::current();
         let presets = &app.session.prefs.print_presets;
@@ -1300,7 +1315,7 @@ fn write_summary(
         ctx.request_repaint();
     }
     let inks = pv.map_or(&open.refused_inks, |v| &v["documentInks"]).clone();
-    let [pages, options, warnings] = summary_texts(pv, settings, has_doc, open.unit);
+    let [pages, options, warnings] = summary_texts(pv, settings, &open.defaults, has_doc, open.unit);
     on(dialogs, |p| {
         p.set_field("__summary.pages", pages.into());
         p.set_field("__summary.options", options.into());
@@ -1839,7 +1854,8 @@ fn accept(app: &mut VectorcraftApp, open: &Open, submission: Submission) -> Resu
 
 /// `settings` with an empty choice for each driver option the kept settings (the document's, or the preset's being
 /// edited) name and `settings` leaves out. The settings go over the kept ones key by key, so a driver option the dialog
-/// took back would come back from them: the empty choice leaves it to the printer.
+/// took back would come back from them: the empty choice leaves it to the printer. A Width or Height of the document's
+/// that can't be read is replaced too ([`replace_unreadable_size`]).
 fn with_dropped_cleared(app: &VectorcraftApp, open: &Open, mut settings: Value) -> Value {
     let saved: Vec<String> = match open.mode {
         PrintMode::PresetEditor if open.editing.is_empty() => vec![],
@@ -1856,7 +1872,22 @@ fn with_dropped_cleared(app: &VectorcraftApp, open: &Open, mut settings: Value) 
             .unwrap_or_default(),
     };
     clear_dropped(&mut settings, saved);
+    // The preset editor's preview goes over the document's settings as well.
+    if let Some(saved) = app.session.active().and_then(|d| d.doc.print_setup.as_ref()) {
+        replace_unreadable_size(&mut settings, saved);
+    }
     settings
+}
+
+/// Gives `settings` the default Width or Height for one it leaves out that is not a number in `saved`, the document's
+/// settings: they go over those, which would be refused.
+fn replace_unreadable_size(settings: &mut Value, saved: &Value) {
+    let default = PrintSettings::default();
+    for (key, side) in [("width", default.width), ("height", default.height)] {
+        if settings.get(key).is_none() && saved.get(key).is_some_and(|v| !v.is_number()) {
+            settings[key] = json!(side);
+        }
+    }
 }
 
 /// Gives each driver option in `saved` that `settings` leaves out an empty choice.
@@ -2656,8 +2687,9 @@ pub(super) fn changed_lines(changed: &[Value], unit: Unit) -> Vec<String> {
         .collect()
 }
 
-/// The Summary's pages, options and warnings texts for the preview `pv` of `settings`.
-fn summary_texts(pv: Result<&Value, &String>, settings: &Value, has_doc: bool, unit: Unit) -> [String; 3] {
+/// The Summary's pages, options and warnings texts for the preview `pv` of `settings`; the options are those that differ
+/// from `defaults`.
+fn summary_texts(pv: Result<&Value, &String>, settings: &Value, defaults: &Value, has_doc: bool, unit: Unit) -> [String; 3] {
     let lang = crate::i18n::current();
     let warn = |w: &str| format!("⚠ {}", crate::i18n::message(lang, w));
     let pages = match pv {
@@ -2670,7 +2702,7 @@ fn summary_texts(pv: Result<&Value, &String>, settings: &Value, has_doc: bool, u
         Err(e) => warn(e),
     };
     let mut changed = vec![];
-    vectorcraft_engine::cmd::fileio::pdf::changed("", settings, &DEFAULTS, &mut changed);
+    vectorcraft_engine::cmd::fileio::pdf::changed("", settings, defaults, &mut changed);
     changed.sort_by_key(|c| section_of(c["option"].as_str().unwrap_or_default()).0);
     labelled(&mut changed);
     let options = if changed.is_empty() { tl!("Every option is at its default.").to_string() } else { changed_lines(&changed, unit).join("\n") };

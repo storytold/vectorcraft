@@ -1118,6 +1118,55 @@ fn shape_builder_pointer_leaves_after_a_drag_held_for_a_merge() {
     }
 }
 
+/// A move after a drag held for a merge keeps the cursor swatches at the pointer while the drag is replayed and once its
+/// own merge is applied. A click held after the move takes them to where it was made, once it is replayed; a press held
+/// after it and dropped does not.
+#[test]
+fn shape_builder_swatches_stay_at_a_move_made_after_a_held_drag() {
+    use PointerKind::{Down, Drag, Move, Up};
+    let v = ViewInfo::default();
+    let ringed = |s: &mut Session| {
+        s.overlays(v).iter().find_map(|o| if let vectorcraft_tools::Overlay::Swatch { p, selected: true, .. } = o { Some(p.x) } else { None })
+    };
+    let cases: [(&[(PointerKind, f64)], f64); 4] = [
+        (&[], 135.0),
+        (&[(Down, 175.0), (Up, 175.0)], 175.0),
+        (&[(Down, 175.0)], 135.0),
+        // A double-click event does not move the hover.
+        (&[(PointerKind::DoubleClick, 175.0)], 135.0),
+    ];
+    for (after, last) in cases {
+        let mut s = session();
+        s.select_tool("shapeBuilder", v).unwrap();
+        let values = json!({"pickColorFrom": "swatches", "cursorSwatchPreview": true});
+        s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": values})).unwrap();
+        square_row(&mut s);
+        click_row(&mut s, v);
+        let drag_start = s.input_count();
+        for (kind, x) in [(Down, 75.0), (Drag, 95.0), (Up, 95.0)] {
+            s.pointer(&PointerEvent::new(kind, x, 10.0), v).unwrap();
+        }
+        let release = s.input_count();
+        s.pointer(&PointerEvent::new(Move, 135.0, 10.0), v).unwrap();
+        assert_eq!(ringed(&mut s), Some(135.0), "the move is made at once");
+        for &(kind, x) in after {
+            s.pointer(&PointerEvent::new(kind, x, 10.0), v).unwrap();
+        }
+        if matches!(after, [(Down, _)]) {
+            s.drop_tool_press(v).unwrap();
+        }
+        s.tool_poll(v, true).unwrap(); // Apply the first merge.
+        assert!(!s.input_applied(drag_start, release), "the drag is still held");
+        s.tool_poll(v, true).unwrap(); // Replay the drag, whose release starts the next merge.
+        assert!(s.tool_editing(), "the drag's merge is computed");
+        assert_eq!(ringed(&mut s), Some(135.0), "the replayed drag leaves the swatches at the move: {after:?}");
+        while s.tool_waiting() {
+            s.tool_poll(v, true).unwrap();
+        }
+        assert_eq!(ringed(&mut s), Some(last), "held after the move: {after:?}");
+    }
+}
+
 /// Gestures and arrow keys that come while a merge is computed on another thread are held and
 /// made after it, in order: the document is the one they make one after the other, and the
 /// events count as made once they are and the merge they start is applied.

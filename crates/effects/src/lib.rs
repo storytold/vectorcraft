@@ -68,6 +68,7 @@ pub mod stroke;
 mod stylize;
 pub mod svg_filter;
 mod tile_work;
+mod touching;
 pub mod trap;
 mod type_combine;
 mod type_overlap;
@@ -90,8 +91,8 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, Stroke
 
 pub use adjust::{
     ADJUSTMENTS, CHANNELS, CURVE_POINT_LIMIT, ColorMap, ImageHook, RecoloredImage, adjust, adjust_evaluated_art, adjust_in_document,
-    adjusts_evaluated_art, color_map, curve_at, curve_points, evaluate_to_adjust, has_adjustment, is_adjustment, is_channel, normalized_curve_points,
-    with_recolored_images,
+    adjusts_evaluated_art, color_map, curve_at, curve_points, evaluate_to_adjust, has_adjustment, holds_adjustment, is_adjustment, is_channel,
+    normalized_curve_points, with_recolored_images,
 };
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
@@ -120,7 +121,7 @@ pub use clip::{
     ElementSeams, PieceAlpha, WarpSeams, blends_with_its_group, clip_has_effects, clip_members, clip_outline, clip_outline_for_output,
     clip_paint_effects, clip_paints, clip_paints_kept, clipped_warp_piece, clips_partly, expand_clipping, expanded_clip, geometric_clip_outline,
     intersect as intersect_regions, knockout_outline_box, knockout_silhouette, moved_clip_region, outline_clip_glyphs,
-    paints_within_knockout_outline, reshaped_clip_outline, shown_clip_paint, shows_linked_stand_in, shows_white, unread_warp_pieces,
+    paints_within_knockout_outline, reads_strokes, reshaped_clip_outline, shown_clip_paint, shows_linked_stand_in, shows_white, unread_warp_pieces,
     warp_pieces_show_through, warp_pieces_translucent, without_clipped_raster,
 };
 pub use distort::{
@@ -229,6 +230,7 @@ pub use tile_work::{
     DashPen, FREE_PERIOD_COPIES, MIN_GRADIENT_BAND, PeriodCopies, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeArt,
     TypePieces, TypeStrokes, type_as_outlines, type_beside_text,
 };
+pub use touching::{TooManyEdges, WIDEST_CLOSED_GAP, close_gaps, close_shape_gaps, joining_precision};
 pub use trap::TRAP;
 pub use type_combine::{combined_type_outline, combined_type_pieces, has_letters};
 pub use type_overlap::glyphs_overlap;

@@ -274,6 +274,34 @@ fn a_clipped_gradient_that_follows_an_outline_moves_with_the_whole_art() {
     assert!(bounds.is_some_and(|b| close(b, Rect::new(75.0, 75.0, 175.0, 175.0), 1e-6)), "{bounds:?}");
 }
 
+/// A color adjustment recolors the gradient that follows the whole art of a cut piece with the piece, on the
+/// clipping group and on the art in it, so that the mesh keeps its gradient.
+#[test]
+fn a_color_adjustment_recolors_the_whole_art_of_a_cut_piece() {
+    let cut = |art: Node| clip_group(10, Rect::new(100.0, 100.0, 150.0, 200.0), art);
+    let art = filled_square(contour(20.0));
+    let mut row = art.clone();
+    row.appearance.fill_mut().unwrap().effects.push(crate::new_effect(crate::addons::color::INVERT, &json!({})).unwrap());
+    let inverted = |n: Node| with(n, crate::addons::color::INVERT, json!({}));
+    let seen = |n: Node| {
+        let made = three_d_meshes(&with(n, EXTRUDE, json!({}))).unwrap();
+        let stops = |paint: &Paint| match paint {
+            Paint::Gradient(g) => g.gradient.stops.iter().map(|s| s.color.to_hex()).collect(),
+            _ => vec![],
+        };
+        let whole = mesh_outline(&made[0]).map(|art| stops(&art.appearance.fill_paint())).unwrap_or_default();
+        (made[0].averaged, made[0].paint.as_ref().map(|p| stops(&p.paint)).unwrap_or_default(), whole)
+    };
+    let turned = |colors: [Color; 2]| colors.map(|c| c.to_hex()).to_vec();
+    let (plain, inverse) =
+        (turned([Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)]), turned([Color::rgb(0.0, 1.0, 1.0), Color::rgb(1.0, 1.0, 0.0)]));
+    assert_eq!(seen(cut(art.clone())), (false, plain.clone(), plain));
+    let want = (false, inverse.clone(), inverse);
+    for (what, n) in [("on the group", inverted(cut(art.clone()))), ("on the art", cut(inverted(art))), ("on the fill", cut(row))] {
+        assert_eq!(seen(n), want, "{what}");
+    }
+}
+
 /// Each copy a Transform effect makes of art with a contour gradient, or with one along its stroke,
 /// has a gradient that follows the copy.
 #[test]
@@ -2527,7 +2555,8 @@ fn transform_copies_in_perspective_are_made_up_to_the_work_limit() {
         let (out, _) = resolved_on_planes(&d, "Copied", 1);
         (COPIES_MADE.get(), out)
     };
-    let (copies, _) = made(256);
+    let (copies, out) = made(256);
+    assert_eq!(out, Ok(()), "within the limit nothing is refused");
     assert!(copies > 0, "within the limit the copies are made");
     let (copies, out) = made(260);
     assert!(out.is_err_and(|e| e.contains("hold too many objects")));

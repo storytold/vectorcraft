@@ -10,7 +10,7 @@ use kurbo::Shape;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::source::Chunks;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask};
-use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with};
+use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with, pdf_with_catalog};
 
 use crate::*;
 
@@ -1892,6 +1892,77 @@ fn the_inks_of_a_mask_leave_a_profile_that_no_imported_page_paints_with() {
         let [gray] = grays[..] else { panic!("{second}, {pages:?}: {grays:?}") };
         let want = if takes { through_file } else { through_front };
         assert!((gray - want).abs() < 0.01, "{second}, {pages:?}: {gray}, not {want}");
+    }
+}
+
+/// The inks of a mask go through the CMYK profile that only the art of a layer that is off paints with where the
+/// import keeps that art, which is when the document takes the profile.
+#[test]
+fn the_inks_of_a_mask_leave_a_profile_that_only_art_left_out_paints_with() {
+    use vectorcraft_color::cms;
+
+    let icc = made_up_cmyk_profile("Mask Test");
+    let front = cms::for_document(None, Some(cms::DEVICE_CMYK));
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let squared = |cms: Arc<cms::Cms>| cms::with_active(cms, || crate::import_mask::luminance(&cyan)).powi(2);
+    let (through_file, through_front) = (squared(Arc::new(front.with_cmyk_icc(&icc).unwrap())), squared(front.clone()));
+    assert!((through_file - through_front).abs() > 0.02, "{through_file} {through_front}");
+
+    let g = first_extra(1);
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>";
+    let (group, profile) = (stream(form, "1 0 0 0 k 0 0 50 50 re f"), cmyk_profile_object(&icc));
+    let resources = format!(
+        "/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /TR << /FunctionType 2 /Domain [0 1] /N 2 >> /G {g} 0 R >> >> >> \
+         /ColorSpace << /P [/ICCBased {} 0 R] >> /Properties << /Off {} 0 R >>",
+        g + 1,
+        g + 2
+    );
+    let content = "/OC /Off BDC /P cs 1 0 0 0 scn 0 0 10 10 re f EMC /GS0 gs 1 0 0 rg 0 0 100 100 re f";
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, content) };
+    let catalog = format!("/OCProperties << /OCGs [{0} 0 R] /D << /Order [{0} 0 R] /OFF [{0} 0 R] >> >> ", g + 2);
+    let file = pdf_with_catalog(&[page], &[&group, &profile, "<< /Type /OCG /Name (Off) >>"], &catalog, None);
+    for (layers, want) in [(true, through_file), (false, through_front)] {
+        let d = cms::with_active(front.clone(), || open_with(&file, |o| o.layers = layers)).document;
+        let tagged = d.color_profiles.cmyk.as_deref().is_some_and(|name| name.contains("Mask Test"));
+        assert_eq!(tagged, layers, "layers {layers}");
+        let grays: Vec<f32> = mask_fills(&the_mask(&d).1.art).iter().map(|f| f.1).collect();
+        let [gray] = grays[..] else { panic!("layers {layers}: {grays:?}") };
+        assert!((gray - want).abs() < 0.01, "layers {layers}: {gray}, not {want}");
+    }
+}
+
+/// A mask of a gradient in inks that stays a mask, over other art of a knockout group, notes no color settings
+/// as ones that its inks went through. One that becomes the opacity of stops does.
+#[test]
+fn a_gradient_mask_kept_in_a_knockout_group_notes_no_color_settings() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::source_icc::watch_inks;
+
+    let axial = |space: &str, from: &str, to: &str| {
+        format!(
+            "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace {space} /Coords [0 0 100 0] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [{from}] /C1 [{to}] /N 1 >> >> >>"
+        )
+    };
+    let g = first_extra(1);
+    let resources = format!(
+        "/Pattern << /A {} /M {} >> /ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {g} 0 R >> >> >>",
+        axial("/DeviceRGB", "1 0 0", "0 0 1"),
+        axial("/DeviceCMYK", "1 0 0 0", "0 0 0 0"),
+    );
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB";
+    let mask = stream(&format!("{form} >>"), "/Pattern cs /M scn 0 0 100 100 re f");
+    for knockout in [false, true] {
+        let group = stream(
+            &format!("{form} /K {knockout} >> /Resources << {resources} >>"),
+            "0 1 0 rg 0 0 100 100 re f /GS0 gs /Pattern cs /A scn 0 0 100 100 re f",
+        );
+        let file = one_page("/Fm Do", &format!("{resources} /XObject << /Fm {} 0 R >>", g + 1), &[&mask, &group]);
+        let front = cms::for_document(None, Some(cms::DEVICE_CMYK));
+        let (d, noted) = watch_inks(|| cms::with_active(front, || open(&file)));
+        let masks = all(&d).iter().filter(|n| n.extras().mask.is_some()).count();
+        assert_eq!(masks, usize::from(knockout), "knockout {knockout}");
+        assert_eq!(noted.is_some_and(|noted| noted.settings().is_some()), !knockout, "knockout {knockout}");
     }
 }
 
