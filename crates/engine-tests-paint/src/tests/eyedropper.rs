@@ -1775,6 +1775,57 @@ fn a_click_on_a_word_of_other_type_copies_that_word() {
     }
 }
 
+/// The selected part of a dynamic symbol instance takes the clicked character's fill and stroke, and an Alt-click with
+/// nothing selected gives them again.
+#[test]
+fn a_dynamic_symbol_part_takes_and_remembers_the_clicked_character() {
+    let mut s = session();
+    let src = mixed_type(&mut s, 300.0, false);
+    s.execute("text.setRangeStyle", &json!({"id": src.0, "start": 2, "end": 4, "stroke": "#00ff00", "strokeWidth": 2})).unwrap();
+    let [a, b, target] = [10.0, 80.0, 150.0].map(|x| rect(&mut s, x));
+    let inst = id_of(s.execute("symbol.new", &json!({"name": "Pair", "ids": [a.0, b.0], "type": "dynamic"})).unwrap());
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    assert_eq!(s.execute("appearance.copyFrom", &json!({"source": src.0, "at": 2})).unwrap()["ids"], json!([inst.0]));
+    let instance = node(&s, inst);
+    let [part] = instance.extras().symbol_overrides.as_slice() else { panic!("expected one part override") };
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
+    let green = Paint::solid(Color::rgb8(0, 255, 0));
+    assert_eq!(part.path, [1]);
+    assert_eq!((&part.fill, &part.stroke), (&Some(red.clone()), &Some(green.clone())));
+
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": target.0, "reverse": true})).unwrap();
+    let appearance = node(&s, target).appearance;
+    assert_eq!((appearance.fill_paint(), appearance.stroke_paint(), appearance.stroke_width()), (red, green, 2.0));
+}
+
+/// A graph label that took the style of its own character keeps it, its rows and its opacity when the graph is redrawn.
+#[test]
+fn a_graph_label_keeps_its_clicked_character_paint_after_redrawing() {
+    let mut s = session();
+    let csv = ",2024\nQ1,3\nQ2,5";
+    let graph = id_of(s.execute("graph.create", &json!({"type": "column", "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap());
+    let label = |s: &Session| {
+        let graph = node(s, graph);
+        let axes = graph.children().unwrap().iter().find(|n| n.name.as_deref() == Some("Axes")).unwrap();
+        axes.children().unwrap().iter().find(|n| matches!(&n.kind, NodeKind::Text(t) if t.plain_text() == "Q1")).unwrap().id
+    };
+    let id = label(&s);
+    s.execute("appearance.addFill", &json!({"ids": [id.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [id.0], "index": 0, "color": "#ffff00"})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 40})).unwrap();
+    s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 1, "end": 2, "fill": "#ff0000", "stroke": "#00ff00", "strokeWidth": 2})).unwrap();
+    let before = node(&s, id);
+    s.execute("appearance.copyFrom", &json!({"source": id.0, "at": 1, "ids": [id.0]})).unwrap();
+    s.execute("graph.setData", &json!({"id": graph.0, "csv": ",2024\nQ1,4\nQ2,6"})).unwrap();
+    let id = label(&s);
+    assert_eq!(run_styles(&s, id), [run_style("Q1", "#ff0000", 0.0)]);
+    let text = sampled_type(&s, id);
+    assert_eq!((text.first_style().stroke.clone(), text.first_style().stroke_width), (Paint::solid(Color::rgb8(0, 255, 0)), 2.0));
+    let after = node(&s, id);
+    assert_eq!((&after.appearance.items, after.opacity), (&before.appearance.items, 0.4));
+}
+
 /// With characters of the clicked type highlighted, only they take the clicked word's style, also when the type is
 /// translucent.
 #[test]
@@ -1828,20 +1879,67 @@ fn the_sampled_character_must_be_in_the_source() {
     let mut s = session();
     let id = mixed_type(&mut s, 10.0, false);
     let other = rect(&mut s, 300.0);
-    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
-    for params in [
-        json!({"source": id.0, "at": 4}),
-        json!({"source": id.0, "at": "2"}),
-        json!({"source": id.0, "at": 2, "reverse": true}),
-        json!({"source": other.0, "at": 0}),
+    let empty = id_of(s.execute("text.create", &json!({"x": 150, "y": 300, "text": ""})).unwrap());
+    let missing = NodeId(u64::MAX);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": id.0, "at": 2})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": id.0, "at": 0, "defaultsOnly": true})).unwrap();
+    let bad = |message: &str| format!("invalid parameters for `appearance.copyFrom`: {message}");
+    let past_end = "`at` is past the end of the text of `source`";
+    let null = "`at` must be a number, not null";
+    for (params, expected, replay) in [
+        (json!({"source": id.0, "at": 4}), bad(past_end), false),
+        (json!({"source": id.0, "at": "2"}), bad("`at` must be a number, not \"2\""), false),
+        (json!({"source": id.0, "at": null}), bad(null), false),
+        (json!({"source": id.0, "at": null}), bad(null), true),
+        (json!({"source": id.0, "at": 2, "reverse": true}), bad("`at` cannot be combined with `reverse`, which copies onto `source`"), false),
+        (json!({"source": other.0, "at": 0}), bad("`at` needs type as `source`"), false),
+        (json!({"source": empty.0, "at": 0}), bad(past_end), false),
+        (json!({"source": missing.0, "at": 0}), EngineError::NoNode(missing).to_string(), false),
     ] {
-        let error = s.execute("appearance.copyFrom", &params).unwrap_err().to_string();
-        assert!(error.contains("`at`"), "{params}: {error}");
+        let (before, undo, defaults) = (s.doc().unwrap().doc.clone(), undo_len(&s), s.paint.clone());
+        let result = if replay { s.replay("appearance.copyFrom", &params) } else { s.execute("appearance.copyFrom", &params) };
+        assert_eq!(result.unwrap_err().to_string(), expected, "{params}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_len(&s), undo);
+        assert_eq!(s.paint, defaults);
+        s.execute("appearance.copyFrom", &json!({"source": other.0, "reverse": true})).unwrap();
+        assert_eq!(fill_hex(&node(&s, other), None), "#ff0000");
     }
-    assert_eq!(s.doc().unwrap().doc, before);
+    let undo = undo_len(&s);
     s.execute("appearance.copyFrom", &json!({"source": id.0, "at": 2, "defaultsOnly": true})).unwrap();
     assert_eq!(s.paint.fill.color().unwrap().to_hex(), "#ff0000");
     assert_eq!(undo_len(&s), undo);
+}
+
+/// The ink data of a run's fill and stroke stays with a paint that is not copied and comes with one that is.
+#[test]
+fn character_attributes_keep_the_target_paint_metadata() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[], &[]);
+    let dst = type_with_rows(&mut s, 10.0, "#0000ff", &[], &[]);
+    s.edit("Paint sources", |d, _| {
+        for (id, fill, stroke, tracking) in [(src, Color::WHITE, Color::BLACK, 200.0), (dst, Color::BLACK, Color::WHITE, 0.0)] {
+            let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not type") };
+            let style = &mut t.runs[0].style;
+            style.tracking = tracking;
+            style.stroke = Paint::solid(stroke);
+            style.stroke_width = 2.0;
+            style.fill_plate_source = Some(Box::new(Paint::solid(fill)));
+            style.stroke_plate_source = Some(Box::new(Paint::solid(stroke)));
+            style.fill_source_inks = Some(Arc::new(vec![(fill, Some("Fill ink".into()))]));
+            style.stroke_source_inks = Some(Arc::new(vec![(stroke, Some("Stroke ink".into()))]));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut expected = sampled_type(&s, dst).first_style();
+    expected.tracking = 200.0;
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0], "apply": {"character": true, "appearance": false}})).unwrap();
+    assert_eq!(sampled_type(&s, dst).first_style(), expected);
+
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0]})).unwrap();
+    assert_eq!(sampled_type(&s, dst).first_style(), sampled_type(&s, src).first_style());
 }
 
 /// A glyph chosen for one character stays when type takes other attributes in the same face, and goes with the face or
@@ -1874,6 +1972,23 @@ fn a_copied_style_keeps_the_glyph_chosen_for_a_character() {
         assert_eq!(t.first_style().tracking, 50.0);
         assert_eq!(t.first_style().glyph_alternate, kept.then(|| chosen.clone()));
     }
+}
+
+/// Shift+Alt-click appends the clicked character's fill and stroke as rows, and leaves the clicked type as it is.
+#[test]
+fn an_append_uses_the_clicked_character_and_keeps_the_source() {
+    let mut s = session();
+    let src = mixed_type(&mut s, 300.0, false);
+    s.execute("text.setRangeStyle", &json!({"id": src.0, "start": 2, "end": 4, "stroke": "#00ff00", "strokeWidth": 2})).unwrap();
+    let dst = type_with_rows(&mut s, 10.0, "#000000", &[], &[("#ffffff", None)]);
+    let before = node(&s, src);
+    s.execute("select.set", &json!({"ids": [src.0, dst.0]})).unwrap();
+    click_last_character(&mut s, src, Mods { shift: true, alt: true, ..Default::default() });
+    let target = node(&s, dst);
+    assert_eq!(rows_around(&target), (vec![], vec!["#ffffff".into(), "#ff0000".into(), "#00ff00".into()]));
+    assert_eq!(target.appearance.stroke_width(), 2.0);
+    assert_eq!(run_styles(&s, dst), [run_style("Type", "#000000", 0.0)]);
+    assert_eq!(node(&s, src), before);
 }
 
 /// Shift+Alt-click adds each row of type on its side of the other type's characters, the characters' fill on top of

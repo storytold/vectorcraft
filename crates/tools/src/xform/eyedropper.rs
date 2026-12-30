@@ -1153,14 +1153,19 @@ fn mixed_type_style(n: &Node, p: Point) -> Option<(&vectorcraft_doc::TextObject,
 
 /// Whether the source, clicked at `p`, has fill or stroke paint for an attribute sample.
 pub(crate) fn has_sampleable_paint(cx: &ToolContext, id: vectorcraft_doc::NodeId, p: Point) -> bool {
-    cx.doc.node(id).is_some_and(|n| match mixed_type_style(n, crate::direct::to_stored(cx, id) * p) {
-        // The type's topmost row of a kind goes before the character's paint of that kind, as in the copy.
-        Some((_, st)) => {
-            let fill = n.appearance.fill().map_or(&st.fill, |f| &f.paint);
-            let stroke = n.appearance.stroke().map_or(&st.stroke, |k| &k.paint);
-            !(fill.is_none() && stroke.is_none())
+    cx.doc.node(id).is_some_and(|n| {
+        if let NodeKind::Text(t) = &n.kind
+            && n.extras().colorize.is_none()
+        {
+            let st = mixed_type_style(n, crate::direct::to_stored(cx, id) * p).map(|(_, st)| st).or_else(|| t.proxy_styles().next());
+            return [true, false].into_iter().any(|fill| {
+                n.appearance
+                    .paint_at(None, fill)
+                    .or_else(|| st.map(|st| if fill { &st.fill } else { &st.stroke }))
+                    .is_some_and(|paint| !paint.is_none())
+            });
         }
-        None => [false, true].into_iter().any(|stroke| n.proxy_paint_only(stroke, None).is_some_and(|paint| !paint.is_none())),
+        [false, true].into_iter().any(|stroke| n.proxy_paint_only(stroke, None).is_some_and(|paint| !paint.is_none()))
     })
 }
 
@@ -2015,21 +2020,39 @@ mod tests {
         assert!(plain.iter().zip(drawn).all(|(a, b)| a.abs_diff(b) <= 1), "{plain:?} and {drawn:?}");
     }
 
-    /// The bucket samples a character with paint only when no unpainted row of the type stands in for that paint.
+    /// The bucket gives the topmost row precedence over character paint.
     #[test]
     fn an_unpainted_type_row_stands_in_for_the_paint_of_a_character() {
-        use vectorcraft_doc::{AppearanceItem, FillLayer, TextObject, TextRun};
+        use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer, TextObject, TextRun};
 
         let mut d = Document::new(500.0, 500.0);
         let (layer, id) = (d.layers[0].id, d.alloc_id());
-        let mut text = TextObject::point(Point::new(100.0, 200.0), "Ty", Default::default());
         let red = Paint::solid(Color::rgb8(255, 0, 0));
-        text.runs.push(TextRun::new("pe", vectorcraft_doc::CharStyle { fill: red.clone(), ..Default::default() }));
-        d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        let text = TextObject::point(Point::new(100.0, 200.0), "Ty", Default::default());
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(text.clone())))).unwrap();
         let (s, p) = (Selection::default(), paint());
-        for (row, sampled) in [(Paint::None, false), (red, true)] {
-            d.node_mut(id).unwrap().appearance.items = vec![AppearanceItem::Fill(FillLayer::new(row))];
-            assert_eq!(has_sampleable_paint(&cx(&d, &s, &p), id, Point::new(101.0, 198.0)), sampled);
+        for fill in [true, false] {
+            let style = |paint| {
+                if fill {
+                    vectorcraft_doc::CharStyle { size: 40.0, fill: paint, ..Default::default() }
+                } else {
+                    vectorcraft_doc::CharStyle { size: 40.0, fill: Paint::None, stroke: paint, stroke_width: 1.0, ..Default::default() }
+                }
+            };
+            for mixed in [false, true] {
+                for (character, row, sampled) in [(red.clone(), Paint::None, false), (Paint::None, red.clone(), true)] {
+                    let n = d.node_mut(id).unwrap();
+                    let NodeKind::Text(t) = &mut n.kind else { panic!("not type") };
+                    **t = text.clone();
+                    t.runs[0].style = style(character);
+                    if mixed {
+                        t.runs.push(TextRun::new("pe", style(row.clone())));
+                    }
+                    n.appearance.items =
+                        vec![if fill { AppearanceItem::Fill(FillLayer::new(row)) } else { AppearanceItem::Stroke(StrokeLayer::new(row, 1.0)) }];
+                    assert_eq!(has_sampleable_paint(&cx(&d, &s, &p), id, Point::new(101.0, 198.0)), sampled);
+                }
+            }
         }
     }
 

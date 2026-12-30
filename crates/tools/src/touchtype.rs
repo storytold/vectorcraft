@@ -276,8 +276,10 @@ impl TouchTypeTool {
     /// the nearest one in the object clicked.
     fn char_at(&self, cx: &ToolContext, p: Point) -> Option<(NodeId, usize)> {
         let h = hit_test(cx.doc, p, vectorcraft_doc::hit::HitOptions { type_path_only: false, ..cx.hit_options() })?;
-        let t = text_of(cx, h.leaf)?;
-        Some((h.leaf, char_under(&self.layout(t), t.xf.inverse() * p)?))
+        let n = cx.doc.node(h.leaf)?;
+        let NodeKind::Text(t) = &n.kind else { return None };
+        let local = TypeTool::node_layout_point(n, t, crate::direct::to_stored(cx, h.leaf) * p)?;
+        Some((h.leaf, char_under(&self.layout(t), local)?))
     }
 
     /// The handle of `b` (of an object drawn through `xf`) under `p`, document space.

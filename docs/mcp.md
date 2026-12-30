@@ -15531,11 +15531,11 @@ The Eyedropper: `appearance.copyFrom {source}` copies what the Eyedropper Option
 selection (`ids`). With type as `source`, `at` (a byte offset in its text) names the character that gives the character
 and paragraph attributes, the fill and the stroke; without it, the first run and the first paragraph give them. A click
 with the tool on type whose characters or paragraphs differ sends the character under the pointer, or the nearest one in
-that type. When `source` is itself selected, highlighted or in `ids`, `at` also gives those attributes to its other
-characters and paragraphs (to the highlighted ones only, when characters are highlighted). Its own rows, effects,
-object opacity and blend mode stay, each paragraph keeps the number its list starts at, and a click that changes nothing
-records no undo step. `at` cannot be combined with `reverse`, and with `append` `source` does not change. A Shift-click
-on type with several colors samples the color of the character there.
+that type. When `source` is also a target, `at` gives those attributes to its other characters and paragraphs, or only
+to its highlighted characters when some are highlighted and `ids` is omitted. When type takes its own character's
+attributes, its rows, effects, object opacity and blend mode stay, and each paragraph keeps the number its list starts
+at. A click that changes nothing records no undo step. `at` cannot be combined with `reverse`, and with `append`
+`source` does not change. A Shift-click on type with several colors samples the color of the character there.
 `reverse: true` copies the selection's attributes onto `source` (Alt-click), or with nothing selected
 what the last copy without `reverse` picked up (a copy made then, kept for the session), and `append: true` adds
 the source's fills, strokes and effects on top of each target's stack (Shift+Alt-click); from type to type, except onto a
