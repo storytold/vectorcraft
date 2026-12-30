@@ -183,9 +183,6 @@ pub fn pieces_join(n: &Node) -> bool {
 /// Whether `n` wraps type by one piece, or by few enough to join, where it is a clipping path, because it or
 /// a group in it clips to where its members overlap.
 pub fn clip_pieces_join(n: &Node) -> bool {
-    if n.clips_by_overlap() {
-        return true;
-    }
     if !n.holds_clip_overlap() {
         return false;
     }

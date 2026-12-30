@@ -695,7 +695,6 @@ const OVERLAP_KEEPS: &[Keep] = &[
         function: "clipping_ancestor_reshapes_runs",
         why: "it looks at the effects of each group around the type by itself",
     },
-    Keep { file: "crates/flatten/src/wraps.rs", function: "clips_in_one_piece", why: "it asks for the groups in it in the same condition" },
     Keep { file: "crates/flatten/src/wraps.rs", function: "wraps_clip_region", why: "it looks at each member by itself" },
     Keep {
         file: "crates/render/src/fx/bounds.rs",
