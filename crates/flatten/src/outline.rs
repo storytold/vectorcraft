@@ -239,8 +239,8 @@ pub fn outlined_stroke(
         }
         return Ok(Some(art));
     }
-    let outline =
-        vectorcraft_render::effects::stroke::try_outline_region(path, rule, st).map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))?;
+    // As close to the stroke as other outlines are where the art is placed.
+    let outline = vectorcraft_render::effects::try_live_outline_region(path, rule, st).map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))?;
     if outline.is_empty() {
         return Ok(None);
     }

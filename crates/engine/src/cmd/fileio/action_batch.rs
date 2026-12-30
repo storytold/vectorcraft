@@ -1020,7 +1020,7 @@ impl SameDocument {
     /// When the steps played on the document opened for the source file at `path` (`played`: the
     /// file's row), adds its art to the document as a group named after the file. The row then gives
     /// the group's id as `placed`. The file's document is closed without saving it either way.
-    /// `warnings` holds the file's open warnings and collects any placement warning.
+    /// `warnings` starts with the file's opening warnings and also collects placement warnings.
     fn place(&self, s: &mut Session, label: &str, path: &str, warnings: &mut Vec<String>, played: Result<Value>) -> Result<Value> {
         const C: &str = "action.batch";
         let art = played.and_then(|row| {
@@ -1037,8 +1037,9 @@ impl SameDocument {
         let placed = art.and_then(|(mut row, group)| {
             active?;
             let before = self.still_placed(s.doc()?);
-            let (id, warning) = crate::cmd::place::add_group(s, label, group, &before, C)?;
-            warnings.extend(warning.map(str::to_owned));
+            let (id, mut added) = crate::cmd::place::add_group(s, label, group, &before, C)?;
+            added.retain(|warning| !warnings.contains(warning));
+            warnings.append(&mut added);
             self.placed.borrow_mut().push((id, super::file_name(path)));
             row["placed"] = json!(id.0);
             Ok(row)
@@ -3321,7 +3322,7 @@ mod tests {
         let path = path.to_string_lossy();
         s.execute("document.open", &json!({"path": path})).unwrap();
         same.source.set(Some(s.active().unwrap().uid));
-        let row = same.place(s, "Icons", &path, &mut Vec::new(), Ok(json!({}))).unwrap();
+        let row = same.place(s, "Icons", &path, &mut vec![], Ok(json!({}))).unwrap();
         vectorcraft_doc::NodeId(row["placed"].as_u64().unwrap())
     }
 

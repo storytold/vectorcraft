@@ -5,7 +5,7 @@ use craft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, PathSeg, Point,
 use craft_pathops::addons::pathtools::insert_at;
 use serde_json::{Map, Value};
 use vectorcraft_doc::random_transform::share;
-pub(crate) use vectorcraft_doc::random_transform::{MAX_MOVE, MAX_SCALE, SCALE_SHARES_SWAPPED};
+pub(crate) use vectorcraft_doc::random_transform::{MAX_MOVE, MAX_SCALE, RANDOM_SETTLED, SCALE_SHARES_SWAPPED};
 use vectorcraft_doc::segment_length::{segment_length, segment_param, segment_point};
 use vectorcraft_doc::{Appearance, Effect};
 
@@ -543,11 +543,6 @@ pub fn transform_growth(effects: &[vectorcraft_doc::Effect], seed: Option<u64>) 
 /// move goes through once Random has taken its shares ([`crate::placed`]).
 pub(crate) const MOVE_MAP: &str = "moveMap";
 
-/// The parameter of a Transform effect whose values are the ones that Random took
-/// ([`settle_random`]). Placements treat it as one with Random on ([`is_random`]), so that the art
-/// looks as it did, until the effect is edited ([`edit_settled`]).
-pub(crate) const RANDOM_SETTLED: &str = "randomSettled";
-
 /// Prepares the stored params `cur` of effect `id` for the values `new`: a Transform effect that
 /// gets another value has values of its own, no longer the ones Random took, so
 /// [`RANDOM_SETTLED`] goes, also from `new`. It stays with the values that the effect has already,
@@ -576,39 +571,6 @@ fn same_value(a: &Value, b: &Value) -> bool {
 /// settled ([`RANDOM_SETTLED`]).
 pub(crate) fn is_random(p: &Value) -> bool {
     flag(p, "random", false) || flag(p, RANDOM_SETTLED, false)
-}
-
-/// Gives the Transform effect with params `p`, and those it stores
-/// ([`vectorcraft_doc::random_transform::RASTER_BEFORE`]), the values that Random takes for `seed`,
-/// with Random off and [`RANDOM_SETTLED`] on: [`transform_affine`] of it is the same, whatever the
-/// seed. Without Random an effect stays.
-pub(crate) fn settle_random(p: &mut Value, seed: u64) {
-    let stored = p.get_mut(vectorcraft_doc::random_transform::RASTER_BEFORE).and_then(Value::as_array_mut);
-    for e in stored.into_iter().flatten().filter(|e| e.get("id").and_then(Value::as_str) == Some("distort.transform")) {
-        if let Some(p) = e.get_mut("params") {
-            settle_random(p, seed);
-        }
-    }
-    if !flag(p, "random", false) {
-        return;
-    }
-    let m = move_values(p);
-    let (h, v) = if flag(p, SCALE_SHARES_SWAPPED, false) { (1, 0) } else { (0, 1) };
-    let scale = |key: &str, k: u64| 100.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) - 100.0) * share(seed, k);
-    let settled = [
-        ("scaleH", scale("scaleH", h)),
-        ("scaleV", scale("scaleV", v)),
-        ("moveH", m.x * share(seed, 2)),
-        ("moveV", m.y * share(seed, 3)),
-        ("rotate", num(p, "rotate", 0.0) * share(seed, 4)),
-    ];
-    for (key, value) in settled {
-        if p.get(key).is_some() {
-            p[key] = value.into();
-        }
-    }
-    p["random"] = false.into();
-    p[RANDOM_SETTLED] = true.into();
 }
 
 /// The move of the Transform effect with params `p`, within the largest it takes, before its

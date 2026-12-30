@@ -522,6 +522,8 @@ fn refresh_after_edit(
 ) -> Result<(Option<cmd::inline::Resolved>, bool, Option<&'static str>)> {
     // Clips keep their clipping paths, or stop clipping without them.
     cmd::refresh_clips(before, Arc::make_mut(doc))?;
+    // Placed documents forget what Transform effects that are gone from around them did to their art.
+    vectorcraft_render::effects::drop_stale_around(before, Arc::make_mut(doc));
     // The variants of an edited symbol take its options before their instances go on the pixel grid,
     // and its art as snapped before anything measures them.
     let mut wrap = cmd::textwrap::WrapRefreshBudget::new();

@@ -144,7 +144,7 @@ pub use passes::{beside_pixels, draws_art_again, inner_glow_over_soft_paint, las
 pub use piece_boxes::PieceBoxes;
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{
-    TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, has_random, place_as_objects, place_from_file, plain_transforms, settle_random,
+    TileSlices, draw_mask_art, draw_rendered_mask_art, drop_stale_around, effect_reach, place_as_objects, place_from_file, plain_transforms,
 };
 pub use placed_image::PlacedImage;
 pub use placement::pinned_gradient_item;
@@ -241,8 +241,8 @@ pub(crate) use geometry::{Budget, HiddenArt, apply_counted, painted_run_needs_do
 pub use geometry::{
     Carry, GeomContext, IncompleteEffect, STROKE_BOUNDS, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying,
     apply_geometry_bez_showing, apply_geometry_carrying, apply_geometry_with, is_id_seeded, keep_parts, live_outlines_failed, measuring_effects,
-    note_incomplete_effect, noting_incomplete_effects, requires_complete_outlines, requires_whole_effects, takes_stroke_bounds, try_live_outlines,
-    try_whole_effects, whole_effects_failed,
+    note_incomplete_effect, noting_incomplete_effects, requires_complete_outlines, requires_whole_effects, takes_stroke_bounds,
+    try_live_outline_region, try_live_outlines, try_whole_effects, whole_effects_failed, with_outlines_placed,
 };
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};

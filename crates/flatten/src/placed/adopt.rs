@@ -397,21 +397,41 @@ fn canon_own(dst: &Document, n: &Node) -> Node {
 }
 
 /// Is the definition art `ours` of `dst` the art `theirs` to place, whatever ids they have
-/// ([`canon_linked`]), with the names that [`canon_own`] gives `ours`?
-fn same_art(dst: &Document, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
+/// ([`canon_linked`]), with the names that [`canon_own`] gives `ours`? Both are compared as [`settled`]
+/// with `limit` gives them.
+fn same_art(dst: &Document, ours: &[Arc<Node>], theirs: &[Arc<Node>], limit: usize) -> bool {
     if ours.len() != theirs.len() {
         return false;
     }
-    let mut own = canon_linked(dst, ours);
+    let settle = |parts: &[Arc<Node>]| {
+        let mut remaining = limit;
+        settled(parts, &mut remaining)
+    };
+    let mut own = canon_linked(dst, &settle(ours));
     own.iter_mut().for_each(|n| name_template_sources(n, &|name| dst.variant_base(name)));
-    own == canon_linked(dst, theirs)
+    own == canon_linked(dst, &settle(theirs))
+}
+
+/// The art `parts` of one definition with its random Transform effects as its objects draw them there
+/// before it gets ids of another document.
+fn settled(parts: &[Arc<Node>], remaining: &mut usize) -> Vec<Arc<Node>> {
+    let mut parts = parts.to_vec();
+    super::settle_random_parts(&mut parts, remaining);
+    parts
+}
+
+/// How many objects [`settled`] may add to the art of a symbol. The blends of a dynamic one stay blends:
+/// its instances refer to the objects in it by their places.
+fn symbol_limit(dynamic: bool) -> usize {
+    if dynamic { 0 } else { vectorcraft_doc::live::max_generated() }
 }
 
 /// Do symbol `ours` of `dst` and symbol `theirs` to place draw the same, with their connectors
 /// attached to the same objects of the art, whatever ids it has ([`same_art`])?
 fn same_symbol(dst: &Document, ours: &Symbol, theirs: &Symbol) -> bool {
     let Symbol { name, art, dynamic } = ours;
-    *name == theirs.name && *dynamic == theirs.dynamic && same_art(dst, std::slice::from_ref(art), std::slice::from_ref(&theirs.art))
+    let (ours, limit) = (std::slice::from_ref(art), symbol_limit(*dynamic));
+    *name == theirs.name && *dynamic == theirs.dynamic && same_art(dst, ours, std::slice::from_ref(&theirs.art), limit)
 }
 
 /// The variant has to rebuild the fitted art and retain its symbol options. Structural validity
@@ -437,7 +457,7 @@ fn adopted_variant(doc: &Document, variants: &VariantLookup, symbol: &Symbol) ->
 /// attached to the same objects of the art, whatever ids it has ([`same_art`])?
 fn same_pattern(dst: &Document, ours: &PatternDef, theirs: &PatternDef) -> bool {
     let bare = |p: &PatternDef| PatternDef { art: vec![], ..p.clone() };
-    bare(ours) == bare(theirs) && same_art(dst, &ours.art, &theirs.art)
+    bare(ours) == bare(theirs) && same_art(dst, &ours.art, &theirs.art, vectorcraft_doc::live::max_generated())
 }
 
 /// Is brush `ours` of `dst` brush `theirs` to place, once its art has the names that `theirs` has
@@ -450,7 +470,15 @@ fn same_brush(dst: &Document, ours: &Brush, theirs: &Brush) -> bool {
 
 /// Do graph designs `a` and `b` draw the same, whatever ids their art has ([`canon`])?
 fn same_design(dst: &Document, a: &GraphDesign, b: &GraphDesign) -> bool {
-    Arc::ptr_eq(&a.art, &b.art) || canon(dst, &a.art) == canon(dst, &b.art)
+    let design = |g: &GraphDesign| settled_one(&g.art, &mut vectorcraft_doc::live::max_generated());
+    Arc::ptr_eq(&a.art, &b.art) || canon(dst, &design(a)) == canon(dst, &design(b))
+}
+
+/// [`settled`] for the one object `art`.
+fn settled_one(art: &Arc<Node>, remaining: &mut usize) -> Arc<Node> {
+    let mut art = art.clone();
+    super::settle_random_parts(std::slice::from_mut(&mut art), remaining);
+    art
 }
 
 /// Does art `a` use a resource that `m` (images, symbols, patterns, brushes, swatches, graph
@@ -1606,15 +1634,21 @@ fn lacking_designs(d: &Document, brushes: &[Brush], beside: &[&Node]) -> BTreeSe
 
 /// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
 /// `nodes` at the names they got. The perspective grid of `src` stays there, so `nodes` leave its
-/// planes ([`leave_planes`]). → the keys of images and placed documents that changed, each with its
-/// new one.
-pub fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<BTreeMap<String, String>> {
+/// planes ([`leave_planes`]). Returns the renamed image and placed document keys and whether a blend
+/// in a copied definition outside a dynamic symbol could not keep the random values of its keys.
+pub fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<(BTreeMap<String, String>, bool)> {
     adopt_beside(dst, src, nodes, &[], cmd)
 }
 
 /// [`adopt`] for art shown with the art `beside`, which names the resources of `dst` and is not
 /// stored in it.
-pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node], beside: &[&Node], cmd: &str) -> Result<BTreeMap<String, String>> {
+pub(super) fn adopt_beside(
+    dst: &mut Document,
+    src: &Document,
+    nodes: &mut [Node],
+    beside: &[&Node],
+    cmd: &str,
+) -> Result<(BTreeMap<String, String>, bool)> {
     let composites = !src.composite_fonts.is_empty() || !dst.composite_fonts.is_empty();
     let source_variants = VariantLookup::default();
     let (used, mut src_brushes, families, dimension_families) = collect_resources(src, nodes, composites, true, Some(&source_variants));
@@ -1775,12 +1809,18 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
             share_file_font(target, blob);
         }
     }
+    let mut remaining = vectorcraft_doc::live::max_generated();
+    let mut random_blend_refused = false;
     let new_symbols = copies(&symbols);
     for &(old, new) in &new_symbols {
         if let Some(mut def) = src.symbols.iter().find(|s| s.name == old).cloned() {
             def.name = new.to_string();
             refs(Arc::make_mut(&mut def.art), &mut rename);
             // The art takes ids of `dst`: those of `src` may name objects of `dst` already.
+            let mut dynamic_room = 0;
+            let room = if def.dynamic { &mut dynamic_room } else { &mut remaining };
+            let refused = super::settle_random_parts(std::slice::from_mut(&mut def.art), room);
+            random_blend_refused |= refused && !def.dynamic;
             def.art = Arc::new(dst.reid_with_connectors(&def.art));
             dst.symbols.push(def);
             SymbolOptions::of(src, old).give(dst, new);
@@ -1803,6 +1843,7 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
             for a in &mut def.art {
                 refs(Arc::make_mut(a), &mut rename);
             }
+            random_blend_refused |= super::settle_random_parts(&mut def.art, &mut remaining);
             def.art = dst.reid_connector_parts(&def.art).into_iter().map(Arc::new).collect();
             dst.patterns.push(def);
         }
@@ -1811,6 +1852,7 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
         if let Some(mut def) = src.graph_designs.iter().find(|g| g.name == old).cloned() {
             def.name = new.to_string();
             refs(Arc::make_mut(&mut def.art), &mut rename);
+            random_blend_refused |= super::settle_random_parts(std::slice::from_mut(&mut def.art), &mut remaining);
             def.art = Arc::new(dst.reid(&def.art));
             dst.graph_designs.push(def);
         }
@@ -1835,7 +1877,8 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
     }
     share_sources(dst, src, &swatches);
     leave_planes(nodes);
-    Ok(images.iter().filter_map(|(old, (new, _))| new.as_ref().filter(|new| *new != old).map(|new| (old.clone(), new.clone()))).collect())
+    let renamed = images.iter().filter_map(|(old, (new, _))| new.as_ref().filter(|new| *new != old).map(|new| (old.clone(), new.clone()))).collect();
+    Ok((renamed, random_blend_refused))
 }
 
 /// A brush of a placed file: the key of the file ([`StrokeLayer::brush_placement`]) and the name the

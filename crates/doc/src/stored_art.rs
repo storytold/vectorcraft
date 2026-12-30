@@ -788,6 +788,23 @@ impl Document {
         enclosing
     }
 
+    /// The objects around stored object `id` ([`Self::stored_node`]) in its art, outermost first. For one
+    /// in opacity-mask art, those in the mask art alone.
+    pub fn stored_ancestors(&self, id: NodeId) -> Vec<&Node> {
+        let mut around: Vec<&Node> = vec![];
+        let Some((place, steps)) = self.stored_path(id) else { return around };
+        let Some((mut n, _)) = self.stored_roots().find(|(_, r)| *r == place.root) else { return around };
+        for step in &steps {
+            match step {
+                Step::Mask => around.clear(),
+                Step::Child(_) => around.push(n),
+            }
+            let Some(next) = at(n, std::slice::from_ref(step)) else { break };
+            n = next;
+        }
+        around
+    }
+
     /// Gives the stored objects whose id is 0 or already taken by an object before them a new id, so
     /// every stored object can be named by its id. The layer tree's objects come first, then those
     /// outside it (in opacity-mask art and in the art of symbols, graph designs and patterns), whose

@@ -1558,8 +1558,8 @@ fn verified_placed_file(
 /// the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored. Art that nests too deep there is merged or left out, as placing
-/// does, and `warnings` get the notes of that, each once. Random effects follow the new ids of their
-/// objects.
+/// does, and `warnings` get the notes of that, each once. Random Transform
+/// effects keep the results they have on the canvas ([`vectorcraft_flatten::placed::settle_random`]).
 pub(crate) fn expand(d: &mut Document, id: NodeId, warnings: &mut Vec<String>, cmd: &str) -> Result<()> {
     let mut passes = Passes { warnings: std::mem::take(warnings), ..Default::default() };
     let done = expand_all(d, &[id], &mut passes, cmd, |_, _| Ok(()));
@@ -1580,15 +1580,11 @@ pub(crate) struct Passes {
     pub(crate) discard_paint: bool,
     /// The placed documents and blends that Object › Expand leaves as they are.
     pub(crate) kept: HashSet<NodeId>,
-    /// Fix random effects at the results they have on the canvas
-    /// ([`settle_random`](vectorcraft_render::effects::settle_random)), as Object › Expand does.
-    pub(crate) settle: bool,
 }
 
 impl Passes {
-    /// What Object › Expand starts with.
     pub(crate) fn new(discard_paint: bool) -> Self {
-        Self { discard_paint, settle: true, ..Self::default() }
+        Self { discard_paint, ..Self::default() }
     }
 }
 
@@ -1650,10 +1646,7 @@ fn expand_copies(
     if flows_between_layers && !passes.warnings.iter().any(|w| w == FLOWS_BETWEEN_LAYERS) {
         passes.warnings.push(FLOWS_BETWEEN_LAYERS.to_owned());
     }
-    if passes.settle {
-        vectorcraft_flatten::settle_resources(&mut src);
-        nodes.iter_mut().for_each(vectorcraft_render::effects::settle_random);
-    }
+    let random_blend_refused = vectorcraft_flatten::placed::settle_random(&mut nodes);
     let spent = passes.spent.entry(file_id(p)).or_default();
     // The transforms the copies are placed by, and the one of each copy.
     let mut placements: Vec<Affine> = vec![];
@@ -1672,11 +1665,13 @@ fn expand_copies(
         copies.push((id, at, clip));
     }
     let mut fitted = super::symbols::fit_all(&mut src, &mut nodes, &placements, spent, cmd)?;
-    fitted.adopt(d, &src, &mut nodes, cmd)?;
+    let definition_blend_refused = fitted.adopt(d, &src, &mut nodes, cmd)?;
+    vectorcraft_flatten::placed::note_random_blend_refused(&mut passes.warnings, random_blend_refused || definition_blend_refused);
     let mut dimensions = false;
     for node in &nodes {
         node.walk(&mut |n| dimensions |= n.extras().dimension.is_some());
     }
+    let fitted_objects: usize = nodes.iter().map(Node::count_with_masks).sum();
     // The depths at which the art is within the nesting caps.
     let mut fits = BTreeSet::new();
     for (id, at, clip) in copies {
@@ -1689,9 +1684,12 @@ fn expand_copies(
             children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));
         }
         let art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() });
-        let planned = art.count_with_masks();
-        let mut art = vectorcraft_engine_art::placed_as_objects(d, art, placements[at]);
-        // Paths whose effects can't follow the placement are the art of the effects now.
+        // The group, its clipping path and the art as read.
+        let planned = 1 + usize::from(clip.is_some()) + fitted_objects;
+        let (mut art, strokes_kept) = vectorcraft_flatten::placed::place_art(d, id, art, placements[at])?;
+        vectorcraft_flatten::placed::note_strokes_kept(&mut passes.warnings, strokes_kept);
+        // Stretched strokes are outlines now, and paths whose effects can't follow the placement are the
+        // art of the effects.
         charge(id, art.count_with_masks().saturating_sub(planned))?;
         art.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
@@ -1704,6 +1702,7 @@ fn expand_copies(
         // The parts of a placed document never knock each other out.
         out.knockout = vectorcraft_doc::live::group_knockout(&out, d.stored_in_knockout_group(id));
         out.kind = art.kind;
+        out.drop_marks_of_other_kinds();
         if let Some(depth) = d.stored_depth(id)
             && !fits.contains(&depth)
             && !super::limit_placed(d, &mut out, depth, &mut passes.warnings)?

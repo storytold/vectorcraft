@@ -22895,12 +22895,7 @@ places into the same folder. That file finds them by name,
 and Package warns when one is copied under another name: the copy then shows the file of that name, or its preview.
 Saving the file in the app updates the open documents that place it. `links.embed` (the Links panel's Break Link)
 turns one into the editable copy placing without link gives, its symbols, patterns, swatches and images joining
-the document; so does `object.expand`. The objects get new ids, so Transform effects with Random on give other
-results after `links.embed`. `object.expand` turns Random off and keeps the results the canvas showed. Effects in
-blends, repeats and Intertwine groups and on a fill or stroke of a symbol instance keep Random on and can give other
-results. Where the document is placed, the `randomSettled` that `object.expand` stores in an effect makes it follow the
-placement as with Random on; `effect.setParams` drops it when a value changes. The copy of a document cropped to its
-artboard or page is clipped to it
+the document; so does `object.expand`. The copy of a document cropped to its artboard or page is clipped to it
 everywhere. The copy of a document placed at the bounds of its art is clipped to the placed document's frame in a
 clipping path, by which the path keeps clipping. `object.expand` turns a blend that holds placed documents into its
 steps first, so each step is an editable copy placed as the canvas draws it. The objects of those copies count toward
@@ -22926,9 +22921,30 @@ it.
 
 In the copy's art outside its symbols, the Transform, Twist and raster effects follow a placement that turns the art or
 scales its width and height by different amounts, as the placed file shows them. When a path's Transform, warp, Tweak or
-Free Distort effect can't follow the placement, the path becomes the art that the effect makes. Stroke widths and the
-distances of the other effects take the mean scale there too. A move over 10,000,000 pt on either axis is shortened to
-that limit.
+Free Distort effect can't follow the placement, the path becomes the art that the effect makes. The distances of the
+other effects take the mean scale there too. A move over 10,000,000 pt on either axis is shortened to that limit.
+
+When the placement scales width and height by different amounts, the strokes of paths, compound paths and compound
+shapes in that art become filled outlines, stretched as the placed file shows them. The own fills and strokes of a group
+that holds such a stroke, or that strokes its members, become paths among its members first. These strokes stay strokes
+and take the mean scale: those of type, clipping paths, connectors, dimensions, graphs, Shaper groups, objects on a path
+and live objects such as blends and repeats, those of hidden objects and of objects in hidden groups, those of paths,
+compound paths and compound shapes with their own 3D effect, those under a geometry, 3D or Pathfinder effect of a group,
+and, with a warning, a stroke that is too complex to outline. So do all strokes when a geometry or 3D effect of the
+placed document, or an effect, an envelope, a blend or the own paint of what holds it, makes other art of the document.
+`file.place` without `link` treats the strokes the same way when `replace` gives a document the uneven scale of the
+placed document or image that it replaces.
+
+A `distort.transform` with `random` on in the file, in the art of its symbols, patterns and graph designs too, becomes
+one with the values that it takes in the file and `random` off, also when it is hidden. It gets `randomSettled`, which
+makes it follow the placement as with `random` on; `effect.setParams` drops that when a value changes. A blend whose key
+objects have a visible effect of this kind becomes a group of its key objects and steps when they fit the object limit
+and the blend has no color adjustment of its own. The effects of blends that stay live, those in the sources of repeats
+and those on a fill or stroke of a symbol instance keep `random` on, and can give other results.
+Blends in dynamic symbols stay live. Copied definitions share one object limit per resource adoption. Making a placed
+document editable warns once if a blend in the placed art or a copied non-dynamic definition stays live because of the
+limit or a color adjustment. `file.place` without `link` does the same, and `action.batch` adds the warning to
+the row of a file that it places. Expanding an envelope around a placed document gives no such warning.
 
 `object.expand` fits the symbols of a file to all the copies it makes of that file together, the steps of blends
 included, and copies for which a symbol draws the same share its definition. The strokes in a symbol's art scale with
@@ -31350,8 +31366,9 @@ can fail instead, changing nothing, when it also expands symbol instances. When 
 document placed directly in the envelope can be read, both commands fail and change nothing. `object.expand` also fails
 for one placed in that document, and `object.envelope.expand` leaves the art of that one out.
 Transform effects with Random on in that art keep the results the canvas showed, with Random off, except a move that is
-shortened as described below. Effects in blends, repeats and Intertwine groups and on a fill or stroke of a symbol instance
-keep Random on and can give other results.
+shortened as described below. A blend whose key objects have such an effect becomes a group of its key objects and steps,
+as for `links.embed`. The effects of blends that stay live, those in the sources of repeats and those on a fill or stroke
+of a symbol instance keep Random on and can give other results.
 The images, symbols, patterns, swatches, brushes, graph designs and composite fonts that the art uses join the document.
 Where the document has a different image, symbol, pattern, brush, graph design or composite font of the same name, the
 new one gets a free name (`Star 2`), as does a design whose name a graph in the document gives for a design that the

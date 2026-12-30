@@ -1481,7 +1481,7 @@ thread_local! {
 
 /// Evaluate art that `placed` then places: its stroke outlines are as close to the strokes there as
 /// other outlines are, however much `placed` enlarges them.
-pub(crate) fn with_outlines_placed<T>(placed: craft_geom::Affine, evaluate: impl FnOnce() -> T) -> T {
+pub fn with_outlines_placed<T>(placed: craft_geom::Affine, evaluate: impl FnOnce() -> T) -> T {
     struct Restore(craft_geom::Affine);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1500,7 +1500,7 @@ pub(crate) fn outlines_placed() -> craft_geom::Affine {
 
 /// The filled outline of stroke `st` along `path` as the art being evaluated is placed
 /// ([`with_outlines_placed`]), with an error for a stroke too complex to outline completely.
-pub(crate) fn try_live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Result<PathData, stroke::TooComplex> {
+pub fn try_live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Result<PathData, stroke::TooComplex> {
     stroke::try_outline_region_placed(path, rule, st, OUTLINES_PLACED.get())
 }
 

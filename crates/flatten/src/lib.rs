@@ -111,7 +111,6 @@ pub use apply::{
 };
 pub use files::{live_instance_warning, unread_warning};
 pub use options::{FlattenOptions, OverWhite, can_hold_group_effects};
-pub use placed::live_art::settle_resources;
 pub use presets::{FlattenerPreset, PRESET_EXTS, PRESET_FORMAT};
 pub use replaced::FlattenedArt;
 pub use report::{

@@ -128,6 +128,32 @@ fn a_copied_node_keeps_every_field() {
     }
 }
 
+/// What the Transform effects around a placed document do to its art is saved with it, and not with
+/// other objects.
+#[test]
+fn what_is_done_around_a_placed_document_is_saved_and_read_back() {
+    let placed = crate::PlacedDocument {
+        link: crate::LinkInfo::new("/art/badge.vectorcraft"),
+        key: "badge".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 10.0,
+        height: 10.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let mut n = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(placed)));
+    assert!(serde_json::to_value(&n).unwrap().get("placed_around").is_none(), "not written unset");
+    let around = [Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]), Affine::scale_non_uniform(4.0, 1.0), Affine::scale_non_uniform(1.0, 4.0)];
+    n.extras_mut().placed_around = Some(Box::new(around));
+    let saved = serde_json::to_value(&n).unwrap();
+    let back: Node = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(back.extras().placed_around.as_deref(), Some(&around));
+    let mut group = serde_json::to_value(Node::group(NodeId(2), vec![])).unwrap();
+    group["placed_around"] = saved["placed_around"].clone();
+    assert!(serde_json::from_value::<Node>(group).unwrap().extras().placed_around.is_none(), "a group has no such field");
+}
+
 /// An image that shows its inks through the profile its file embeds is saved and read back that
 /// way; an image saved without the field, or with it false, shows them through the working
 /// profile, and the field is not read for other objects.

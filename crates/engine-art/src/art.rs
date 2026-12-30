@@ -96,9 +96,10 @@ pub fn placed(mut node: Node, m: Affine) -> Node {
 
 /// [`placed`] for `node`, the art of a placed document that becomes objects of `d`: its effects follow a
 /// placement that turns the art or scales it unevenly, as the canvas draws them
-/// ([`vectorcraft_effects::place_as_objects`]).
-pub fn placed_as_objects(d: &mut Document, mut node: Node, m: Affine) -> Node {
-    if vectorcraft_effects::place_as_objects(&mut node, d, m, |n, scale| place(n, m, scale)) {
+/// ([`vectorcraft_effects::place_as_objects`]). `within` is the placed document, when effects reshape its
+/// art.
+pub fn placed_as_objects(d: &mut Document, mut node: Node, m: Affine, within: Option<&Node>) -> Node {
+    if vectorcraft_effects::place_as_objects(&mut node, d, m, within, |n, scale| place(n, m, scale)) {
         vectorcraft_effects::fresh_ids(d, &mut node, &mut HashSet::from([NodeId(0)]));
     }
     node
