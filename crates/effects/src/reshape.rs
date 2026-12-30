@@ -6597,13 +6597,14 @@ impl MarkedFrames {
     /// Take the Crop Marks off the clipping type of `n` ([`unmark_type`]) when that type reveals nothing
     /// and a fill or stroke around `n`, art that is made as `self` says, paints shapes. Type without
     /// characters clips by a path without contours, for which print makes no clip group
-    /// ([`try_separate_type_clip_reserving`]). A group of clipping pieces whose members do not overlap has
-    /// no region at all. Without a clip group beside it ([`painted_clip_inner`]), the frame of the type is
-    /// one of the shapes that the fill or stroke paints.
+    /// ([`try_separate_type_clip_reserving`]). Without a clip group beside it ([`painted_clip_inner`]), the
+    /// frame of the type is one of the shapes that the fill or stroke paints. A group of clipping pieces
+    /// whose members do not overlap has no region at all, and its art carries the marks instead
+    /// ([`carry_marks`]).
     fn unmark_empty_clip(self, n: &mut Node) {
         let painted_around = self == Self::Carried || (self == Self::Members && CARRIED_FRAMES.get());
         let Some(at) = n.clipping_path_index().filter(|_| painted_around) else { return };
-        let reveals = |clip: &Node| clip_region_path(clip).is_some_and(|region| region.path_data().is_some_and(|path| !path.subpaths.is_empty()));
+        let reveals = |clip: &Node| clip_region_path(clip).is_none_or(|region| region.path_data().is_some_and(|path| !path.subpaths.is_empty()));
         let Some(clip) = n.children().and_then(|ch| ch.get(at)) else { return };
         if !clip.visible || !clip.clips_as_type() || !holds_marked_type(clip) || reveals(clip) {
             return;
@@ -6943,6 +6944,17 @@ fn carry_marks(n: &mut Node, id: NodeId) {
     members.extend(guides);
 }
 
+/// Make the Crop Marks in `separated`, what print makes of clip group or clipping layer `n`, marks that it
+/// carries ([`carry_marks`]), as on the canvas, where `n` clips to no region and `frames` says that a fill
+/// or stroke around it paints shapes. Returns how many groups that can add.
+pub fn carry_marks_without_region(n: &Node, separated: &mut Node, frames: MarkedFrames) -> usize {
+    let clip = n.clipping_path().filter(|clip| frames == MarkedFrames::Carried && clip.clips_as_type() && holds_marked_type(clip));
+    let Some(clip) = clip.filter(|clip| clip_region_path(clip).is_none()) else { return 0 };
+    carry_marks(separated, clip.id);
+    // The object that carries the marks, the group of what paints in it, and that of the marks.
+    3
+}
+
 /// Mark `art`, which clipping type paints, and the objects in it
 /// ([`vectorcraft_doc::NodeExtras::clip_type_paint`]).
 pub(crate) fn mark_clip_paint(art: &mut Node) {
@@ -7094,13 +7106,12 @@ fn framed_type_art(doc: Option<&Document>, n: &Node, frames: MarkedFrames) -> Op
 }
 
 /// Groups the frame and characters of [`framed_type_art`] before the group's effects apply.
-/// With [`MarkedFrames::Carried`], returns `None` for a painted frame or for type that a live object made
-/// without an ID and that print gave one ([`vectorcraft_doc::NodeExtras::untold_marks`]).
+/// With [`MarkedFrames::Carried`], returns `None` for a painted frame.
 pub fn framed_type_group(doc: Option<&Document>, n: &Node, frames: MarkedFrames) -> Option<Node> {
     let has_frame = match frames {
         MarkedFrames::LeftOut => false,
         MarkedFrames::Members => true,
-        MarkedFrames::Carried => !n.extras().untold_marks && !has_painted_type_frame(n),
+        MarkedFrames::Carried => !has_painted_type_frame(n),
     };
     if has_frame { marked_frame_group(doc, n, true) } else { None }
 }
@@ -8581,7 +8592,10 @@ impl<'a> ItemPieces<'a> {
         let marked = cuts_to_stroke || !moves_art.is_empty();
         image.extras_mut().image_marks = marked.then(|| Box::new(ImageMarks { moves_art, cuts_to_stroke, ..Default::default() }));
         crate::raster::blend_image(&mut image, blend);
-        ((places_own_image(&image) || images_row_copies(&image)) && self.room.take(&image)).then_some(image)
+        // The copies that a fill or stroke makes of itself without raster effects are one path, not the
+        // objects that such copies of `n` are.
+        let one_path = geometry_makes_copies(item.effects()) && placed_stage(&image).is_some_and(|stage| copies_in_image_end(&stage).is_some());
+        ((places_own_image(&image) && !one_path || images_row_copies(&image)) && self.room.take(&image)).then_some(image)
     }
 
     /// Make a member of the fills and strokes since the last one, when one of them draws anything.
@@ -8625,14 +8639,15 @@ fn fixed_transforms(n: &Node, path: &PathData, before: &[Effect], after: &[Effec
 /// of it as the renderer draws one? Not when `n` without the Transform effects that place it is drawn through
 /// art of several objects ([`has_transform_art`]) that is no image either.
 pub(crate) fn places_own_image(n: &Node) -> bool {
-    if places_no_image(n) {
-        return false;
-    }
+    !places_no_image(n) && placed_stage(n).is_some_and(|stage| !has_transform_art(&stage) || own_image_group(&stage).is_some())
+}
+
+/// `n` without the Transform effects that place its image ([`crate::staged`]), also when raster effects
+/// follow those ([`own_image_group`]).
+fn placed_stage(n: &Node) -> Option<Node> {
     let group = own_image_group(n);
     let image = group.as_ref().and_then(|g| g.children()?.first()).map_or(n, |c| &**c);
-    let Some(at) = crate::rasterize_stage(image) else { return false };
-    let stage = crate::staged(image, &at);
-    !has_transform_art(&stage) || own_image_group(&stage).is_some()
+    crate::rasterize_stage(image).map(|at| crate::staged(image, &at))
 }
 
 /// Do the effects of `image`, a fill or stroke as a path of its own ([`ItemPieces::image_of`]), place an
@@ -8697,9 +8712,9 @@ fn inlines_place_images(doc: Option<&Document>, n: &Node) -> bool {
 ///
 /// Returns `None` also for a path drawn as one path, a path whose preceding effects place another
 /// image, a path whose copies carry the raster effects before them ([`copied_raster_at`]), or a path with
-/// a fill or stroke whose raster effects its copies carry or whose image is placed. The split requires a visible Rasterize effect after it. If the list has more than
-/// [`MAX_RASTERIZE`] visible Rasterize effects, they must all follow the split so the same effects
-/// survive the limit.
+/// a fill or stroke whose raster effects its copies carry or whose image is placed. The split requires a
+/// visible Rasterize effect after it. If the list has more than [`MAX_RASTERIZE`] visible Rasterize
+/// effects, they must all follow the split so the same effects survive the limit.
 pub(crate) fn copies_in_image_end(n: &Node) -> Option<usize> {
     // Checked first: this runs for every object drawn.
     if n.extras().image_marks.as_ref().is_none_or(|marks| marks.images <= marks.symbol_images) {

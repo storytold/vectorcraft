@@ -3405,8 +3405,8 @@ fn reshaped_and_mask_art_keeps_the_crop_marks_of_an_unpainted_type_frame() {
 }
 
 /// Reshaped live objects draw Crop Marks on unpainted type frames on the canvas and in print.
-/// A repeat makes copies of the type without IDs. In a filled group those copies lose their marks,
-/// and the group still leaves their frames unpainted.
+/// A repeat makes copies of the type without IDs. In a filled group those copies keep their marks too,
+/// and the group leaves their frames unpainted.
 #[test]
 fn print_draws_the_crop_marks_of_unpainted_type_frames_in_reshaped_live_objects() {
     use vectorcraft_doc::{RepeatKind, RepeatSpec, Symbol};
@@ -3485,14 +3485,22 @@ fn print_draws_the_crop_marks_of_unpainted_type_frames_in_reshaped_live_objects(
     let pathfinder = || Appearance { effects: vec![fx("pathfinder.add", json!({}))], ..Default::default() };
     let cases = [
         ("the type", None, None, (1, 1)),
-        ("a filled group", Some(filled()), None, (0, 1)),
+        ("a filled group", Some(filled()), None, (1, 1)),
         ("a Pathfinder group", Some(pathfinder()), None, (0, 0)),
-        ("in a filled group", None, Some(filled()), (0, 1)),
+        ("in a filled group", None, Some(filled()), (1, 1)),
         ("in a Pathfinder group", None, Some(pathfinder()), (0, 0)),
     ];
     for (what, inside, around, (repeat_frames, blend_frames)) in cases {
         check_case(&format!("Repeat, {what}"), inside.as_ref(), around.as_ref(), repeat_frames, repeat);
         check_case(&format!("Blend, {what}"), inside.as_ref(), around.as_ref(), blend_frames, blend);
+    }
+    // The steps have no ids, and keep the marks of the type that they draw.
+    let steps = |member: Node| {
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), ..Default::default() };
+        NodeKind::Blend { children: vec![Arc::new(member.clone()), Arc::new(member)], spec: Box::new(spec) }
+    };
+    for (what, around) in [("the type", None), ("in a filled group", Some(filled()))] {
+        check_case(&format!("Blend with steps, {what}"), None, around.as_ref(), 5, steps);
     }
 }
 

@@ -184,7 +184,7 @@ pub struct NodeExtras {
     pub marks_around: Option<std::sync::Arc<Node>>,
     /// While print outlines characters: a live object made this object with the id 0, and print gave it
     /// an id of its own. As without an id, the crop marks that its copies carry are not told apart from
-    /// its shapes, and its type carries no frame. Copies keep it. Documents do not save it.
+    /// its shapes. Copies keep it. Documents do not save it.
     pub untold_marks: bool,
     /// While print outlines characters: the pieces that this group holds are told by the ids they shared
     /// before print gave them ids of their own. They are a copy and the crop marks it carries, or a clip
@@ -456,8 +456,9 @@ pub struct NodeExtras {
     pub raised_copy: bool,
     /// The group holds the flat pieces of one object with a visible 3D effect: type as its outlines, a
     /// path with a pattern fill as its tiles, a blend as its keys and steps, an envelope as its bent
-    /// art, a repeat as its copies, or another live object as its art. The object's Pathfinder effects combine the faces built from the
-    /// pieces, and leave the pieces apart when none can be built. Documents do not save it.
+    /// art, a repeat as its copies, or another live object as its art. The object's Pathfinder effects
+    /// combine the faces built from the pieces, and leave the pieces apart when none can be built.
+    /// Documents do not save it.
     pub object_pieces: bool,
     /// The object is the outlines of type that an envelope bends, or one of them. A 3D effect builds
     /// the faces of the group as those of one object, as it does for the type outside an envelope.

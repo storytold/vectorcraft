@@ -1175,7 +1175,7 @@ fn simulated_character_outlines_budget_row_effect_expansion() {
         define(&mut doc, "Placement", placed);
         let carrier = text(&mut doc, true, &["Placement"]);
         insert(&mut doc, carrier);
-        vectorcraft_pdf::printed_document(&doc, &settings(json!({"advanced": {"overprints": "simulate"}}))).into_owned()
+        doc
     };
 
     for inline in [false, true] {
@@ -1192,6 +1192,9 @@ fn simulated_character_outlines_budget_row_effect_expansion() {
         assert!(preserved, "hidden Repeat stays live with row effects active");
 
         let mut small = fixture(2, true, inline, false);
+        // Print bakes the art of inline graphics before it outlines the characters.
+        let set = settings(json!({"advanced": {"overprints": "simulate"}}));
+        let mut baked = vectorcraft_pdf::printed_document(&small, &set).into_owned();
         let mut combined = small.clone();
         let carrier = combined.layers[0].children().unwrap()[0].clone();
         let copy = combined.reid(&carrier);
@@ -1200,14 +1203,31 @@ fn simulated_character_outlines_budget_row_effect_expansion() {
         assert!(result.is_err_and(|error| error.to_string().contains("print artwork limit")), "both placements share the budget");
 
         outline_simulated_characters("file.print", &mut small, 20).unwrap();
-        let mut painted = 0;
+        let mut lefts = vec![];
         small.layers[0].walk(&mut |node| {
             if node.name.as_deref() == Some("Chip") {
                 assert_eq!(node.appearance.fill().unwrap().effects[0].id, "distort.transform");
-                painted += 1;
+                lefts.push(node.geometric_bounds().unwrap().x0);
             }
         });
-        assert_eq!(painted, 4);
+        assert_eq!(lefts.len(), 4);
+
+        outline_simulated_characters("file.print", &mut baked, 100).unwrap();
+        let mut moved = vec![];
+        baked.layers[0].walk(&mut |node| {
+            if node.name.as_deref() == Some("Chip") {
+                // The chip's outline without paint stays in its place beside the fill.
+                node.walk(&mut |part| {
+                    if part.appearance.fill().is_some_and(|fill| !fill.paint.is_none()) {
+                        moved.push(part.geometric_bounds().unwrap().x0);
+                    }
+                });
+            }
+        });
+        assert_eq!(moved.len(), 4, "inline: {inline}");
+        for (moved, left) in moved.iter().zip(&lefts) {
+            assert!((moved - left - 3.0).abs() < 1e-6, "inline: {inline}: a baked chip is at {moved}, from {left}");
+        }
 
         let mut plain = fixture(500, false, inline, false);
         outline_simulated_characters("file.print", &mut plain, 10).unwrap();
@@ -2463,8 +2483,8 @@ fn printed_marks_and_fills(doc: &mut Document, fill: &Paint) -> (usize, Vec<Rect
 }
 
 /// The fill of a group in symbol art paints the letters of area type in it, or the region that they clip
-/// to, and not the frame that only Crop Marks draw. The frame keeps its marks, but for clipping type
-/// without characters and type in a repeat.
+/// to, and not the frame that only Crop Marks draw. The frame keeps its marks, in each copy of a repeat
+/// and in clipping pieces that do not overlap too, but for clipping type without characters.
 #[test]
 fn simulated_character_outlines_leave_marked_type_frames_out_of_group_fills() {
     use vectorcraft_doc::{Effect, RepeatSpec};
@@ -2474,6 +2494,14 @@ fn simulated_character_outlines_leave_marked_type_frames_out_of_group_fills() {
         let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(framed), Arc::new(clipped)]);
         clip.set_clips(true);
         clip
+    }
+    // The type and a square far from it have no region in common to clip to.
+    fn clip_apart(doc: &mut Document, framed: Node) -> Node {
+        let far = patch(doc, "Far piece", Color::BLACK, CROP_MARKED_FRAME.with_origin((900.0, 900.0)));
+        let mut pieces = Node::group(doc.alloc_id(), vec![Arc::new(framed), Arc::new(far)]);
+        pieces.extras_mut().clip_pieces = true;
+        pieces.extras_mut().clip_intersect = true;
+        clip(doc, pieces)
     }
     fn empty_clip(doc: &mut Document, mut framed: Node) -> Node {
         let NodeKind::Text(t) = &mut framed.kind else { panic!("expected text") };
@@ -2517,8 +2545,11 @@ fn simulated_character_outlines_leave_marked_type_frames_out_of_group_fills() {
         ("type", plain, true, false, 1),
         ("type in an instance without effects", plain, false, false, 1),
         ("type in an inline graphic", inline, false, false, 1),
-        ("type in a repeat", repeat, true, false, 0),
-        ("type in a repeat that stays live", repeat, false, false, 0),
+        ("clipping pieces without a region", clip_apart, true, true, 1),
+        ("clipping pieces without a region in an instance without effects", clip_apart, false, true, 1),
+        ("type in a repeat", repeat, true, false, 9),
+        // The repeat copies the one frame in it.
+        ("type in a repeat that stays live", repeat, false, false, 1),
     ];
     let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
     for (what, member, effected, empty, marks) in cases {
@@ -2581,10 +2612,10 @@ fn simulated_character_outlines_keep_marked_type_frames_beside_the_letters() {
     }
 }
 
-/// In a filled group in the document, the type of a blend's keys keeps its marked frame and the steps have
-/// none, also with a geometry effect of a group around the filled group.
+/// In a filled group in the document, the type of a blend's keys and steps keeps its marked frame, as on the
+/// canvas, also with a geometry effect of a group around the filled group.
 #[test]
-fn simulated_character_outlines_keep_marks_of_blend_keys_in_filled_groups() {
+fn simulated_character_outlines_keep_marks_of_blends_in_filled_groups() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
 
     let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
@@ -2610,7 +2641,7 @@ fn simulated_character_outlines_keep_marks_of_blend_keys_in_filled_groups() {
         insert(&mut doc, around);
 
         let (marked, fills) = printed_marks_and_fills(&mut doc, &blue);
-        assert_eq!(marked, 2, "the marked frames in {what}");
+        assert_eq!(marked, 5, "the marked frames in {what}");
         assert!(!fills.is_empty(), "the fill paints the letters in {what}");
         for fill in fills {
             assert!(fill.width() < CROP_MARKED_FRAME.width() / 2.0, "the fill does not paint the frame in {what}: {fill:?}");
