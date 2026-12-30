@@ -6,7 +6,7 @@ use serde_json::json;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
-use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Effect, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, Node, NodeId, NodeKind};
 use vectorcraft_testkit::raster::render_region;
 
 use crate::*;
@@ -184,6 +184,59 @@ fn separations_warn_about_a_mesh_on_the_artboards_that_print() {
         for (set, expected) in [(range("1", 0.0), 1), (range("2", 0.0), 0), (range("1-2", 0.0), 1), (range("2", 72.0), 1)] {
             assert_eq!(ink_warnings(d, &set), expected, "{what}, range {}, bleed {:?}", set.range, set.bleed);
         }
+    }
+}
+
+/// A file whose mesh lost its ink gives the warning when a brush on the printed artboard shows it, also when the file is
+/// placed on another artboard too.
+#[test]
+fn separations_warn_about_a_mesh_in_a_file_that_a_brush_shows() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument, placed_document};
+
+    let set: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}, "artboards": "range", "range": "1"})).unwrap();
+    let square = |id: u64, paint: Paint| {
+        let look = Appearance::basic(paint, Paint::None, 0.0);
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look)
+    };
+    for (key, brushed, beside, expected) in
+        [("mesh-in-brush", true, false, 1), ("mesh-in-brush-and-beside", true, true, 1), ("mesh-beside", false, true, 0)]
+    {
+        let mut d = mesh_doc(&Paint::solid(CYAN), &Paint::solid(CYAN), &[("Gold", ORANGE)], None);
+        let mut second = d.artboards[0].clone();
+        second.id += 1;
+        second.rect = Rect::new(1000.0, 0.0, 1200.0, 100.0);
+        d.artboards.push(second);
+        d.insert(d.default_layer(), 0, square(901, linked("Gold", ORANGE))).unwrap();
+        let placed = |x: f64| PlacedDocument {
+            link: LinkInfo::new("/art/mesh.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 20.0,
+            height: 20.0,
+            xf: craft_geom::Affine::translate((x, 0.0)),
+            placement: Default::default(),
+        };
+        let mut piece = square(1, Paint::solid(CYAN));
+        piece.extras_mut().mesh_ink_sources = Some(Arc::new(vec![(ORANGE, Some("Gold".into()))]));
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        let art = Node::group(NodeId(0), vec![Arc::new(piece)]);
+        placed_document::prime(&placed(0.0), blob.bytes.clone(), (Document::new(20.0, 20.0), art, Rect::new(0.0, 0.0, 20.0, 20.0)));
+        d.images.insert(key.into(), blob);
+        let file = |id: u64, x: f64| Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed(x))));
+        store(&mut d, &[Brush { name: "Files".into(), kind: BrushKind::Scatter(Scatter { art: file(1, 0.0), ..Default::default() }) }]);
+        if brushed {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("Files".into());
+            let line = Node::path(NodeId(902), shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), look);
+            d.insert(d.default_layer(), 0, line).unwrap();
+        }
+        if beside {
+            d.insert(d.default_layer(), 0, file(903, 1050.0)).unwrap();
+        }
+        assert_eq!(ink_warnings(&d, &set), expected, "{key}");
     }
 }
 

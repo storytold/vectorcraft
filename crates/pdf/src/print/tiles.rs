@@ -183,7 +183,8 @@ fn rows(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
 }
 
 /// The patterns that `n` itself draws with: those of its shown rows and its characters, and, where it is a symbol
-/// instance, those that its overrides give the shown rows of the objects in the art of its symbol. `symbol` finds that art.
+/// instance, those of the shown rows of the shown objects in the art of its symbol that its overrides change. `symbol`
+/// finds that art.
 pub(super) fn drawn_patterns<'a>(n: &Node, symbol: impl FnOnce(&str) -> Option<&'a Node>) -> BTreeSet<String> {
     fn add(n: &Node, names: &mut BTreeSet<String>) {
         let runs = if let NodeKind::Text(t) = &n.kind { t.runs.as_slice() } else { &[] };
@@ -201,11 +202,20 @@ pub(super) fn drawn_patterns<'a>(n: &Node, symbol: impl FnOnce(&str) -> Option<&
         && overrides_with_pattern(n)
         && let Some(art) = symbol(name)
     {
-        for part in vectorcraft_doc::symbol_overrides::changed_parts(art, &n.extras().symbol_overrides) {
-            add(&part, &mut names);
+        for o in n.extras().symbol_overrides.iter().filter(|o| shows_part(art, &o.path)) {
+            for part in vectorcraft_doc::symbol_overrides::changed_parts(art, std::slice::from_ref(o)) {
+                add(&part, &mut names);
+            }
         }
     }
     names
+}
+
+/// Does an instance of a symbol with the art `art` draw the object at `path` in it: is neither that object nor a group
+/// around it hidden? The root of the art is drawn whether or not it is shown.
+fn shows_part(art: &Node, path: &[u32]) -> bool {
+    let part = |end| vectorcraft_doc::symbol_overrides::part(art, &path[..end]);
+    (1..=path.len()).all(|end| part(end).is_some_and(|n| n.visible))
 }
 
 /// The strokes of `n` that name a brush.
@@ -551,6 +561,33 @@ mod tests {
     use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, NodeId, OpacityMask, PlacedDocument, RepeatKind, RepeatSpec, Symbol, TileType};
 
     use super::*;
+
+    /// An instance draws with the patterns of the parts that it changes, but not with those of a hidden part or of one
+    /// in a hidden group. It draws the root of its symbol's art also when that is hidden.
+    #[test]
+    fn an_instance_draws_with_the_patterns_of_shown_parts() {
+        use vectorcraft_doc::symbol_overrides::SymbolOverride;
+
+        let tiles = |name: &str| Paint::Pattern { pattern: name.into(), xf: Default::default() };
+        let drawn = |root: bool, group: bool, part: bool| {
+            let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut path = Node::path(NodeId(1), square, Appearance::basic(tiles("Yellow"), Paint::solid(Color::BLACK), 1.0));
+            path.visible = part;
+            let mut inner = Node::group(NodeId(2), vec![Arc::new(path)]);
+            inner.visible = group;
+            let mut art = Node::group(NodeId(3), vec![Arc::new(inner)]);
+            art.visible = root;
+            let mut instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Default::default() });
+            let change = SymbolOverride { path: vec![0, 0], stroke: Some(tiles("Black")), ..Default::default() };
+            instance.extras_mut().symbol_overrides.push(change);
+            drawn_patterns(&instance, |_| Some(&art)).into_iter().collect::<Vec<_>>()
+        };
+        let both = ["Black", "Yellow"];
+        assert_eq!(drawn(true, true, true), both);
+        assert_eq!(drawn(false, true, true), both);
+        assert_eq!(drawn(true, false, true), [""; 0]);
+        assert_eq!(drawn(true, true, false), [""; 0]);
+    }
 
     fn place(doc: &mut Document, key: &str, file: Document, art: Node) -> Node {
         let frame = file.artboards[0].rect;

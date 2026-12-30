@@ -224,7 +224,8 @@ pub(super) struct LegacyText {
     near_cmap: bool,
     /// Characters were left out, as their CMap can't be read ([`TypeState::unread_cmap`]).
     unread_cmap: bool,
-    /// Characters were left out so in any rendering mode: the letters that stay aren't the whole mask ([`Self::unread_mask`]).
+    /// Characters were left out so, or past [`MAX_CHARS`], in any rendering mode: the letters that stay aren't the whole
+    /// mask ([`Self::unread_mask`]).
     left_out: bool,
     /// [`MAX_CHARS`] left characters out.
     cut: bool,
@@ -2036,6 +2037,8 @@ impl Reader<'_> {
             self.unreadable("type in a pattern", false);
         } else {
             t.cut = true;
+            t.left_out = true;
+            t.clips |= (4..=7).contains(&self.type_state.render);
         }
     }
 
@@ -2179,6 +2182,25 @@ mod tests {
             let NodeKind::Text(text) = &reader.frames[0].children[0].kind else { panic!("type") };
             assert_eq!(text.plain_text(), story, "{left}");
             assert_eq!(reader.type_state.chars, MAX_CHARS - left + story.len(), "{left}");
+            assert_eq!(reader.warnings, warnings, "{left}");
+        }
+    }
+
+    /// Type used as a mask that is cut at the allowance clips nothing, with a warning, also when none of its
+    /// characters have room. The letters that stay aren't the whole mask.
+    #[test]
+    fn a_mask_cut_at_the_allowance_does_not_clip() {
+        let cut = vec![TYPE_CUT, UNREAD_MASK_NOT_CLIPPED];
+        for (left, texts, clips, warnings) in [(3, 1, 1, vec![]), (2, 1, 0, cut.clone()), (0, 0, 0, cut)] {
+            let mut reader = Reader::new(b"");
+            reader.open(Kind::Group, false).expect("open");
+            reader.type_state.chars = MAX_CHARS - left;
+            reader.type_state.render = 7;
+            reader.begin_text(&[V::Num(0.0)], false);
+            reader.add_chars(false, "ABC".to_string());
+            reader.end_text(false).expect("within the limits");
+            let group = &reader.frames[0];
+            assert_eq!((group.children.len(), group.clips.len()), (texts, clips), "{left}");
             assert_eq!(reader.warnings, warnings, "{left}");
         }
     }
