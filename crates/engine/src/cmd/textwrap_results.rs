@@ -84,16 +84,15 @@ pub(super) fn fit_made_wraps(before: &Document, d: &mut Document, ids: impl Into
 /// not count the object in `ids`, such as one in a blend.
 fn grown_around(before: &Document, d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let mut seen = HashSet::new();
-    let mut grown = vec![];
-    for around in ids.iter().flat_map(|id| d.ancestry(*id).unwrap_or_default()) {
-        if seen.insert(around)
-            && let (Some(from), Some(n)) = (before.node(around), d.node(around))
-            && is_wrap_object(n)
-            && wrap_outline_units(n) > wrap_outline_units(from)
-        {
-            grown.push(around);
-        }
-    }
+    let paths = d.index_paths(ids.iter().copied());
+    let mut grown: Vec<NodeId> = ids.iter().filter_map(|id| d.ancestry_at(paths.get(id)?)).flatten().collect();
+    grown.retain(|around| seen.insert(*around) && d.node(*around).is_some_and(is_wrap_object));
+    // `before` lacks the objects that the edit made, and each one looked up on its own would search all of it.
+    let from = before.index_paths(grown.iter().copied());
+    grown.retain(|around| {
+        let from = from.get(around).and_then(|path| before.node_at(path));
+        d.node(*around).zip(from).is_some_and(|(n, from)| wrap_outline_units(n) > wrap_outline_units(from))
+    });
     grown
 }
 

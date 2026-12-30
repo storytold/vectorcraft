@@ -126,7 +126,7 @@ fn variant_name(base: &str, swaps: &[SymbolSwap]) -> String {
 }
 
 /// `art` without what a layout around wrap objects gives its area type: the wrap shapes, and the
-/// measured bounds of type that is no wrap object itself.
+/// measured layout of type that is no wrap object itself.
 fn without_wrap(art: &Arc<Node>) -> Arc<Node> {
     fn strip(n: &mut Arc<Node>) {
         let n = Arc::make_mut(n);
@@ -135,7 +135,10 @@ fn without_wrap(art: &Arc<Node>) -> Arc<Node> {
             && matches!(t.kind, TextKind::Area { .. })
         {
             t.wrap.clear();
-            t.cached_bounds = t.cached_bounds.filter(|_| measured);
+            if !measured {
+                (t.cached_bounds, t.cached_ink, t.cached_fit) = (None, None, None);
+                t.cached_baselines.clear();
+            }
         }
         n.children_mut().into_iter().flatten().for_each(strip);
     }
@@ -313,7 +316,7 @@ fn already_flows(base: &Arc<Node>, own: &Arc<Node>, swapped: &Arc<Node>) -> bool
     !same_stored_wrap_inputs(base, swapped) && same_but_ids(&[without_wrap(own)], &[without_wrap(swapped)])
 }
 
-/// Give the area type of `art` that wraps around other objects the shapes and measured bounds of the type in
+/// Give the area type of `art` that wraps around other objects the shapes and measured layout of the type in
 /// the same place of `from`. Groups that hold another number of objects there keep theirs.
 fn take_type_shapes(art: &mut Arc<Node>, from: &Node) {
     let n = Arc::make_mut(art);
@@ -323,7 +326,8 @@ fn take_type_shapes(art: &mut Arc<Node>, from: &Node) {
         && matches!(t.kind, TextKind::Area { .. })
     {
         t.wrap.clone_from(&old.wrap);
-        t.cached_bounds = old.cached_bounds;
+        (t.cached_bounds, t.cached_ink, t.cached_fit) = (old.cached_bounds, old.cached_ink, old.cached_fit);
+        t.cached_baselines.clone_from(&old.cached_baselines);
     }
     if let (Some(children), Some(old)) = (n.children_mut(), from.children())
         && children.len() == old.len()

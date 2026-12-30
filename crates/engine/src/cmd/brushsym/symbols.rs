@@ -2841,7 +2841,7 @@ mod tests {
             s.execute("symbol.edit", &json!({"name": "Card"})).unwrap();
             let reply = {
                 let _limit = crate::cmd::textwrap::FitLimit::for_edits(limit);
-                s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap()
+                s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap_or_else(|e| panic!("{limit}, {shown} shown, {dot_wrap:?}: {e}"))
             };
             assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "{limit}");
             assert_eq!(card_type(&s), expected, "{limit}");
