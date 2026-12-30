@@ -219,7 +219,8 @@ fn note_flattened_contours(doc: &Document, o: &FlattenOptions, pages: Option<&[R
     // No sheet means that no artwork is printed.
     if drew_contours && pages.is_none_or(|pages| !pages.is_empty()) {
         let areas = super::print::shown_areas(pages.unwrap_or_default(), false);
-        let flattener = (o.line_art_ppi.min(o.gradient_ppi), false);
+        // Print output leaves the layers at 0% opacity out of the flattening.
+        let flattener = (o.line_art_ppi.min(o.gradient_ppi), true);
         let flatten = |art: &Document| flatten_document_noting_undecoded(art, o, pages, None).ok().and_then(|(flat, _)| flat);
         for warning in flattened_contour_warnings_over(doc, &areas, flattener, HiddenArtwork::Omitted, flatten) {
             if !output.losses.iter().any(|loss| loss == warning) {

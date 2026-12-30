@@ -14620,7 +14620,13 @@ overlaps, counting 1 pt around each object for antialiasing. It also holds each 
 overlaps a member in the same way and lies above that member but below the group's topmost object.
 Objects without transparency that overlap only others without transparency stay as they are. Overlapping objects of
 which one is inside a clip group or clipping layer form one group, with transparency or without; groups without
-transparency stay as they are. Each other group becomes one group of atomic regions: paths filled with the flat colour the art showed there (over
+transparency stay as they are. Art at 0% opacity and a see-through path made into a guide are no transparency: an object
+that holds no other transparency stays as it is, and so does the art below it. Art at 0% opacity counts where it changes
+what is drawn: in a knockout group, on a page with Knockout Group on, in a live object, and in a group or layer with
+effects, or with a fill or stroke of its own that paints the shapes of its members. Art at 0% opacity in the art of a
+symbol, in a placed document or in a pattern tile counts as other see-through art there does. An object with text wrap options in
+a group counts too, and so does art in a group with those options. Guides in `ids` are left alone, and
+the command fails when `ids` holds nothing but guides, hidden objects and locked objects. Each other group becomes one group of atomic regions: paths filled with the flat colour the art showed there (over
 white, which blend modes do not read; over nothing, keeping alpha, with `preserveAlpha: true`), plus one image where gradients, patterns, images,
 opacity masks or raster effects reach (clipped to those regions with `clipComplexRegions`, a rectangle without).
 A region where one linear or radial gradient fill (not dithered) is the only such art is a path filled with that
@@ -14803,7 +14809,8 @@ It does not retry when a visible fill has an Outline Stroke effect and leaving t
 stroke that effect takes its settings from (the topmost painted stroke). If the retry
 leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
-without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
+without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes, and so
+does one at 0% opacity that does not count as transparency.
 An outline failure does not stop the command when a clipping path around the art hides it by its bounding box: the art
 is outside that box, or the path clips to nothing. A failure in art that is inside the box counts even where the path
 itself hides the art, as in a corner of the box around a circle. There are two exceptions. A member of a blend, envelope
@@ -14818,7 +14825,8 @@ art makes the command fail too. Any other hidden one that makes too many objects
 object that holds it. One that clips also keeps its type then, while `textToOutlines` outlines the type in one that does
 not clip. With `strokesToOutlines` off, a visible one in the clipping path of a group or layer that the next rule leaves
 out for its 0% opacity also stays live with its type, unless a fill or stroke of a group or layer around it paints its
-region. Flattening a group leaves out the hidden art in it.
+region. Flattening a group leaves out the hidden art in it, and the guides and the art at 0% opacity in it that do not
+count as transparency. An outline failure in that art does not stop the command, also with `strokesToOutlines` on.
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
@@ -16467,8 +16475,9 @@ template sublayers out of its `counts`, its `regions` and their bounds. It count
 one object, and each layer with transparency of its own as one object, as a PDF file without transparency flattens them.
 Three kinds of layers at the top of the document are counted the way EPS export and print output flatten them.
 One is a layer whose Isolate Blending or Knockout Group can change how its art looks. The second is a layer with an
-effect that only reshapes its art, such as Transform. The third is a layer whose own fills or strokes lose an
-overprint that shows because `overprints` is `discard` or `simulate`, or because `overprints` is not given and
+effect that only reshapes its art, such as Transform. The third is a layer with a visible fill or stroke of its own
+that has a paint: a see-through object above that overlaps only that paint counts the art it paints in `allAffected`.
+Overprints are dropped when `overprints` is `discard` or `simulate`, or when `overprints` is not given and
 `preserveOverprints` is off. When both are given, `overprints` decides.
 An overprint shows when its fill or stroke is visible, has a paint and an opacity above 0%, and reaches art. A fill or
 stroke of a layer or group reaches the paths, type and area of the clipping path in it, but not an image or a symbol
@@ -16493,10 +16502,18 @@ or the options change overprints of a fill or stroke of the layer's own that sho
 more than once in `regions`, once for each set of overlapping objects. Objects in a set without transparency that
 only the outline or overprint options change are listed with their own `id`, unless the layer has a clipping mask or
 the options also change overprints of its own that show. `expandedPatterns` lists a pattern in a fill or stroke of the layer's own
-with the layer's `id`, also when the set holds one object. When the layer has an effect that only reshapes its art, the
-bounds of a set are where the canvas draws it. An object listed by itself inside a layer, group or set with an effect
-has the bounds it has without that effect. The art of a top layer at 0% opacity is not counted, because EPS export
-and print output do not flatten it. A PDF 1.3, PDF/X-1a or PDF/X-3 export can still flatten the art below such a layer.
+with the layer's `id`, also when the set holds one object. The bounds of an object, layer or set are where the canvas
+draws it with its live effects, such as Transform or Drop Shadow, and with its brush art. Paths made into guides are not
+in those bounds. An object inside a group or layer with an effect that moves or reshapes its art has the bounds of
+that object where the effect puts it. When the effect leaves no piece of the object, as when a Pathfinder effect joins it
+with one in front, the object has the bounds it has without the effects around it. Art whose effects make more copies
+than an export writes is measured without its effects. A clipping mask around an object does not cut the bounds of
+that object. The art of a top layer at 0% opacity is not counted, because
+EPS export and print output do not flatten it. Exports to PDF 1.3, PDF/X-1a and PDF/X-3 leave it out, unless Knockout
+Group is on for the page and Opacity & Mask Define Knockout Shape is off for the layer.
+An object, group or sublayer at 0% opacity is not counted either, and does not make the art
+below it count, unless `object.flattenTransparency` counts it as transparency. The report on the whole document measures
+the group around it without it, and exports that flatten transparency leave it out. Paths made into guides are not counted.
 A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. The report takes a layer in
 `ids` as `object.flattenTransparency` does. A report on `ids` can include the art of template
 layers. The command returns `counts` of transparent objects, all affected objects, patterns, outlined strokes and type, rasterized

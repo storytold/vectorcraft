@@ -1037,7 +1037,11 @@ fn encode_carrying_at(
         &shown,
         hidden,
         || write_pages(cmd, &art, opts, p, &regions, hidden),
-        |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| (o.line_art_ppi.min(o.gradient_ppi), false))),
+        // Count layers at 0% opacity when they knock out art below them.
+        |written| {
+            let (_, options, ..) = written.as_ref().ok()?;
+            options.as_ref().map(|o| (o.line_art_ppi.min(o.gradient_ppi), false))
+        },
         |art| {
             let (flat, ..) = flatten_for(cmd, art, &set, p, &regions).ok()?;
             // As in write_pages, crop the art to the exact page areas before preparing raster effects.
