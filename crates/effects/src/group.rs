@@ -503,6 +503,7 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
         if inside {
             without_transparency(&mut art);
         }
+        settle_graphics(paint, nodes, &mut art);
         let first = out.len();
         in_symbol_of(n, || operand_leaves(doc, &art, hook, nodes, paint, out));
         // Visible geometry that a Pathfinder or geometry effect removes still takes part, also when a
@@ -622,10 +623,11 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
             // and blend mode. A symbol's art has nothing left for `hook` to give.
             let art = |h: OutlineHook| match &n.kind {
                 NodeKind::SymbolInstance { .. } => plain_instance_art(doc, n, h, nodes),
-                _ => h(n),
+                _ => type_art(doc, n, h, nodes),
             };
             if let Some(mut art) = hook.and_then(art) {
                 without_transparency(&mut art);
+                settle_graphics(paint, nodes, &mut art);
                 let first = out.len();
                 in_symbol_of(n, || operand_leaves(doc, &art, None, nodes, paint, out));
                 for l in out.iter_mut().skip(first) {
@@ -634,6 +636,56 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
             }
         }
     }
+}
+
+/// The art that type or another object `n` takes part as: what `hook` gives, and for type with the art of
+/// its inline graphics for [`leaves`], which [`settle_graphics`] counts in `nodes`. In a clipping path, which
+/// clips to the letters, and past the limit of `nodes`, type is its letters alone.
+fn type_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
+    let whole = || {
+        let NodeKind::Text(t) = &n.kind else { return None };
+        let doc = doc?;
+        // Symbols that `nodes` has no room for are not placed.
+        let graphics = t.runs.iter().filter_map(|r| doc.symbol(&r.inline.as_ref()?.symbol));
+        let least = graphics.fold(0u64, |sum, symbol| sum.saturating_add(symbol.art.count_with_masks() as u64));
+        if least > nodes.left() {
+            nodes.spend();
+            return None;
+        }
+        crate::reshape::outline_text_beside_graphics(doc, n)
+    };
+    let letters_alone = !nodes.are_for_leaves() || makes_region() || nodes.spent();
+    let art = if letters_alone { None } else { whole() };
+    art.or_else(|| hook(n))
+}
+
+/// Count the art of the inline graphics in `art`, the art of an object for [`leaves`], in `nodes`. Past its
+/// limit and in a clipping path they are left out. Where the operation joins the shapes of an object
+/// ([`OwnPaint::joins`]) they go below the letters of their type: the shape then has the style of the type,
+/// which is in front.
+fn settle_graphics(paint: Option<&OwnPaint>, nodes: &SymbolNodes, art: &mut Node) {
+    /// Call `change` on the members of each group in `n` that does not clip and is not in a graphic.
+    fn each_group(n: &mut Node, change: fn(&mut Vec<Arc<Node>>)) {
+        let clips = n.clips();
+        let Some(children) = n.children_mut() else { return };
+        if !clips {
+            change(children);
+        }
+        for c in children.iter_mut().filter(|c| is_container(c) && !c.extras().inline_art) {
+            each_group(Arc::make_mut(c), change);
+        }
+    }
+    let mut objects = 0;
+    crate::reshape::each_inline(art, &mut |graphic| objects += graphic.count_with_masks() as u64);
+    if objects == 0 {
+        return;
+    }
+    if makes_region() || !nodes.charge_count(objects) {
+        each_group(art, |members| members.retain(|c| !c.extras().inline_art));
+    } else if paint.is_some_and(|p| p.joins) {
+        each_group(art, |members| members.sort_by_key(|c| !c.extras().inline_art));
+    }
+    crate::reshape::unmark_inlines(art);
 }
 
 /// `art`, a group or layer whose paths [`leaves`] draws inside the object it is the art of
@@ -696,6 +748,9 @@ struct OwnPaint {
     area_segments: Cell<usize>,
     /// Does the operation give the same whichever member is in front ([`paints_by_order`])?
     unordered: bool,
+    /// Does the operation join the shapes of each member to one, in the style of the one in front
+    /// ([`is_shape_mode`])?
+    joins: bool,
 }
 
 impl OwnPaint {
@@ -707,6 +762,7 @@ impl OwnPaint {
             lines: op == PathfinderOp::Divide,
             crops: op == PathfinderOp::Crop,
             unordered: !paints_by_order(op),
+            joins: is_shape_mode(op),
             ..Default::default()
         }
     }
@@ -1417,7 +1473,7 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
         NodeKind::Text(t) if (hook.is_some() || outlined) && n.combines_letters() && crate::type_combine::has_letters(t) => true,
         NodeKind::Text(_) => {
             let art = match hook {
-                Some(h) => h(n),
+                Some(h) => type_art(doc, n, h, nodes),
                 None if outlined || crate::has_geometry(&n.appearance.effects) => crate::outline_text(n),
                 None => None,
             };
@@ -1817,7 +1873,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
     let outline: OutlineHook = &marked;
     match &n.kind {
         // The outline supplies the operand even when the effect removes every letter.
-        NodeKind::Text(_) if fx.is_empty() && combines_letters => hook?(n),
+        NodeKind::Text(_) if fx.is_empty() && combines_letters => type_art(doc, n, hook?, nodes),
         // A path with a live-effect plug-in that paints its pieces: the group of its pieces, each
         // with its own paints, as the renderer draws it.
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } if !fx.is_empty() => {
@@ -2088,10 +2144,26 @@ pub(crate) fn compound_shape_area_within(doc: Option<&Document>, n: &Node, room:
         let placed = member_art_within(doc, m, Some(&fits))?;
         if crate::solids::spend_sliced_anchors(doc, m, &placed) { Some(placed) } else { refuse() }
     };
+    if !spend_inline_anchors(doc, n) {
+        return None;
+    }
     let charges = RepeaterCharges::now();
     let (area, shapes) = combined_members(doc, n, Some(&hook), &nodes).inspect_err(|_| charges.take_back()).ok()?;
     let placed = usize::try_from(before.saturating_sub(nodes.left())).unwrap_or(usize::MAX);
     Some((area, placed.saturating_add(shapes)))
+}
+
+/// Count the anchors of the inline graphics that [`type_art`] places for the type in `n` among the steps left
+/// for 3D geometry. `false` when they do not fit. Those of hidden type and of type in a clipping path are not
+/// placed, so they count nothing.
+fn spend_inline_anchors(doc: Option<&Document>, n: &Node) -> bool {
+    if makes_region() || adds_no_shape(n) {
+        return true;
+    }
+    match &n.kind {
+        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).all(|g| crate::solids::spend_art_anchors(doc, &g.symbol)),
+        _ => art_members(n).all(|c| spend_inline_anchors(doc, c)),
+    }
 }
 
 /// The area of [`compound_shape_area_in`] and how many shapes its members gave, or what that gives

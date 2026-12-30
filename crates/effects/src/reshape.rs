@@ -2699,6 +2699,29 @@ pub fn outline_text_with_complete_graphics(doc: &Document, n: &Node) -> Option<N
     with_complete_inlines(|| outline_text_with_marked_graphics(doc, n))
 }
 
+/// [`outline_text`] of type `n` with the art of its inline graphics, whose groups are marked
+/// [`vectorcraft_doc::NodeExtras::inline_art`]. A limit leaves out the graphics that it leaves out on the
+/// canvas, and an evaluation that requires whole effects ([`crate::try_whole_effects`]) then fails. `None`
+/// for type without inline graphics, and at the depth limit of graphics inside graphics.
+pub(crate) fn outline_text_beside_graphics(doc: &Document, n: &Node) -> Option<Node> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    if t.runs.iter().all(|r| r.inline.is_none()) {
+        return None;
+    }
+    let Some(frame) = InlineFrame::enter() else {
+        note_inlines_past_depth(doc, t);
+        return None;
+    };
+    let around = INLINES_DROPPED.replace(false);
+    let art = outline_text_as_drawn(doc, n, &frame, (OutlineUse::Shapes, OutlinePaint::Standard), &InstanceRowEffects::default());
+    let dropped = INLINES_DROPPED.get();
+    INLINES_DROPPED.set(around || dropped);
+    if dropped {
+        crate::note_incomplete_effect();
+    }
+    art
+}
+
 /// The art of each inline graphic of type `n`, a group of plain art where the canvas draws it in the
 /// type, without the geometry effects and the perspective of `n`. Empty for type without inline graphics.
 /// `None` when a limit left some of the art out ([`outline_text_with_complete_graphics`]).

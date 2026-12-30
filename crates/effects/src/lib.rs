@@ -219,7 +219,7 @@ pub use tile_work::{
     type_as_outlines, type_beside_text,
 };
 pub use trap::TRAP;
-pub use type_combine::{combined_type_outline, combined_type_pieces};
+pub use type_combine::{combined_type_outline, combined_type_pieces, has_letters};
 pub use type_overlap::glyphs_overlap;
 pub use type_paths::{TypeOnOnePath, TypePaths, outlines_as_one_path, pieces_of_rows};
 pub use type_reach::{

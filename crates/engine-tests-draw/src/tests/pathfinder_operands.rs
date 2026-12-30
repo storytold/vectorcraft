@@ -187,18 +187,20 @@ fn divide_takes_inline_art_with_the_type_and_group_transforms() {
 }
 
 /// Crop removes the letter, which still takes part in Intersect as an operand without area.
-/// Type consisting only of the inline square contributes just the square.
+/// Type with only the inline square, or with a space beside it, contributes just the square.
 #[test]
 fn intersect_keeps_an_empty_letter_operand_beside_inline_art() {
     for reshape in [false, true] {
-        for has_letter in [false, true] {
+        for letters in ["", " ", "H"] {
             let mut s = session();
             let back = rect(&mut s, Rect::new(0.0, 0.0, 400.0, 200.0), blue());
             let text = type_with_square(&mut s, true);
             edit(&mut s, text, |n| {
-                if !has_letter {
-                    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+                let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+                if letters.is_empty() {
                     t.runs.retain(|r| r.inline.is_some());
+                } else {
+                    t.runs[0].text = letters.into();
                 }
                 n.appearance.effects.push(Effect { id: "pathfinder.crop".into(), params: json!({}), visible: true });
             });
@@ -207,13 +209,71 @@ fn intersect_keeps_an_empty_letter_operand_beside_inline_art() {
                 transform(&mut s, g, json!({"scaleH": 200.0, "reference": 0}));
             }
             select(&mut s, &[g]);
-            if has_letter {
+            if letters == "H" {
                 let error = s.execute("object.pathfinder.intersect", &json!({})).unwrap_err().to_string();
                 assert!(error.contains("empty result"), "reshaped: {reshape}, {error}");
             } else {
                 let made = pieces(&mut s, "intersect");
                 assert_area(area(&made, &red()), if reshape { 3_200.0 } else { 1_600.0 });
             }
+        }
+    }
+}
+
+/// A live Pathfinder effect takes type with its inline graphics: Add as one shape in the style of the type,
+/// Divide as the letters and the red square. The same goes for type with a Pathfinder or a Transform effect
+/// of its own, and for type in a group with a Transform effect.
+#[test]
+fn a_live_effect_takes_type_with_its_inline_graphics() {
+    let letter = letter_area();
+    for (own, grouped) in [(None, false), (Some("pathfinder.add"), false), (Some("distort.transform"), false), (Some("distort.transform"), true)] {
+        for (op, blue_area, red_area) in [("pathfinder.add", letter + 1_600.0 + 400.0, 0.0), ("pathfinder.divide", letter, 1_600.0 + 400.0)] {
+            let mut s = session();
+            let back = rect(&mut s, Rect::new(300.0, 300.0, 320.0, 320.0), red());
+            let text = type_with_square(&mut s, true);
+            let front = if grouped { group(&mut s, &[text]) } else { text };
+            if let Some(own) = own {
+                let params = if own == "distort.transform" { json!({"moveH": 30.0}) } else { json!({}) };
+                edit(&mut s, front, |n| n.appearance.effects.push(Effect { id: own.into(), params, visible: true }));
+            }
+            let g = group(&mut s, &[back, front]);
+            edit(&mut s, g, |n| n.appearance.effects.push(Effect { id: op.into(), params: json!({}), visible: true }));
+            let doc = &s.doc().unwrap().doc;
+            let hook = |n: &Node| vectorcraft_render::effects::outline_object(Some(doc), n);
+            let drawn = vectorcraft_render::effects::pathfinder_children(Some(doc), doc.node(g).unwrap(), Some(&hook)).unwrap();
+            let drawn: Vec<Node> = drawn.iter().map(|n| Node::clone(n)).collect();
+            let got = [area(&drawn, &blue()), area(&drawn, &red())];
+            let near = (got[0] - blue_area).abs() < 1.0 && (got[1] - red_area).abs() < 1.0;
+            assert!(near, "{op} around type with {own:?}, in a group: {grouped}: {got:?}, want {blue_area} and {red_area}");
+        }
+    }
+}
+
+/// The area of a compound shape has the inline graphics of the type in it.
+#[test]
+fn a_compound_shape_takes_type_with_its_inline_graphics() {
+    let mut s = session();
+    let back = rect(&mut s, Rect::new(300.0, 300.0, 320.0, 320.0), red());
+    let text = type_with_square(&mut s, true);
+    select(&mut s, &[back, text]);
+    let shape = made(&s.execute("object.compoundShape.make", &json!({})).unwrap());
+    let doc = &s.doc().unwrap().doc;
+    let hook = |n: &Node| vectorcraft_render::effects::outline_object(Some(doc), n);
+    let area = vectorcraft_render::effects::compound_shape_area(Some(doc), doc.node(shape).unwrap(), Some(&hook)).unwrap();
+    assert_area(craft_pathops::area(&area, craft_geom::FillRule::NonZero).abs(), letter_area() + 1_600.0 + 400.0);
+}
+
+/// In a group with a Pathfinder effect type counts as its letters and each of its inline graphics, for Trap
+/// too, as the effect takes them.
+#[test]
+fn inline_graphics_in_a_group_with_a_pathfinder_effect_are_counted() {
+    for (graphic, want) in [(false, 1), (true, 2)] {
+        let mut s = session();
+        let text = type_with_square(&mut s, graphic);
+        let g = group(&mut s, &[text]);
+        edit(&mut s, g, |n| n.appearance.effects.push(Effect { id: "pathfinder.divide".into(), params: json!({}), visible: true }));
+        for taker in [OperandTaker::ShapeMode, OperandTaker::Pathfinder, OperandTaker::Trap] {
+            assert_eq!(operand_count(&s.doc().unwrap().doc, &[g], taker), want, "{taker:?}, graphic: {graphic}");
         }
     }
 }
@@ -392,8 +452,8 @@ fn a_raised_area_past_a_limit_stops_the_operation() {
     }
 }
 
-/// Type with inline graphics nested deeper than the canvas draws them stops the operation, alone and in a
-/// group that a Transform effect reshapes.
+/// Type with inline graphics nested deeper than the canvas draws them stops the operation, alone, in a group
+/// that a Transform effect reshapes, in a compound shape and in a group with a Pathfinder effect.
 #[test]
 fn inline_graphics_past_the_depth_limit_stop_the_operation() {
     let mut s = session();
@@ -413,17 +473,24 @@ fn inline_graphics_past_the_depth_limit_stop_the_operation() {
     })
     .unwrap();
     s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": deepest})).unwrap();
-    for reshaped in [false, true] {
-        let mut selected = text;
-        if reshaped {
-            selected = group(&mut s, &[text]);
-            transform(&mut s, selected, json!({"scaleH": 200.0, "reference": 0}));
-        }
-        select(&mut s, &[selected]);
+    let refused = |s: &mut Session, selected| {
+        select(s, &[selected]);
         for op in ["unite", "divide"] {
-            assert_past_a_limit(&mut s, op);
+            assert_past_a_limit(s, op);
         }
-    }
+    };
+    refused(&mut s, text);
+    let around = group(&mut s, &[text]);
+    edit(&mut s, around, |n| n.extras_mut().compound_shape = true);
+    refused(&mut s, around);
+    edit(&mut s, around, |n| {
+        n.extras_mut().compound_shape = false;
+        n.appearance.effects.push(Effect { id: "pathfinder.divide".into(), params: json!({}), visible: true });
+    });
+    refused(&mut s, around);
+    edit(&mut s, around, |n| n.appearance.effects.clear());
+    transform(&mut s, around, json!({"scaleH": 200.0, "reference": 0}));
+    refused(&mut s, around);
 }
 
 /// Symbols that hold more art than the effects of a group take stop the operation, in the group itself and in

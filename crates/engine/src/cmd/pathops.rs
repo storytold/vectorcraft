@@ -442,7 +442,7 @@ fn reshaped_group(d: &Document, n: &Node, graphics: Graphics, budget: &SymbolArt
         (art.opacity, art.blend) = (1.0, BlendMode::Normal);
     }
     art.appearance.effects.retain(|e| !effects::is_geometry(&e.id));
-    if !shows_leaf(&art) && shows_shape(d, n) {
+    if !shows_leaf(&art) && shows_shape_in(d, n, graphics.includes_inline()) {
         art.children_mut()?.push(Arc::new(left_empty(n.id)));
     }
     Some(art)
@@ -870,15 +870,28 @@ fn paint_as_compound_shape(n: &Node, pieces: &mut [Node]) {
 
 /// Does `n` show a shape that a Pathfinder operation can take, whatever the effects on it, in its
 /// groups and in the art of its symbol instances leave? A clipping path is such a shape only in a
-/// layer with a Pathfinder effect, which takes it as a member.
+/// layer with a Pathfinder effect, which takes it as a member. The inline graphics of type are such
+/// shapes in a compound shape or an object with a Pathfinder effect, which take them with the letters.
+/// Elsewhere type shows only its letters here, and the operation takes the graphics separately.
 fn shows_shape(d: &Document, n: &Node) -> bool {
+    shows_shape_in(d, n, false)
+}
+
+/// [`shows_shape`] with the inline graphics of all type in `n` when `combined`, as for `n` in a compound shape
+/// or an object with a Pathfinder effect.
+fn shows_shape_in(d: &Document, n: &Node, combined: bool) -> bool {
     use vectorcraft_render::effects;
     if !n.visible {
         return false;
     }
     match &n.kind {
-        NodeKind::Group { .. } | NodeKind::Layer { .. } if last_operation(n).is_none() => unclipping_shapes(n).any(|c| shows_shape(d, c)),
-        NodeKind::Group { .. } | NodeKind::Layer { .. } => shape_members(n).any(|c| shows_shape(d, c)),
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if last_operation(n).is_none() => {
+            let combined = combined || n.is_compound_shape();
+            unclipping_shapes(n).any(|c| shows_shape_in(d, c, combined))
+        }
+        // Type that clips is its letters alone.
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => shape_members(n).any(|c| shows_shape_in(d, c, !n.clips_by(c))),
+        NodeKind::Text(t) if !combined => effects::has_letters(&d.inline_resolved(t)),
         _ => {
             let hook = |c: &Node| effects::outline_object(Some(d), c);
             effects::takes_part(Some(d), n, Some(&hook))

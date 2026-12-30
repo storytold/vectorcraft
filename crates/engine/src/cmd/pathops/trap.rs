@@ -221,8 +221,12 @@ impl TrapArt {
             let own = |s: &Shape| Some((self.steps.get(*self.objects.get(s.object)?.place.last()?)?.id, s.object));
             let mut objects: HashMap<NodeId, usize> = inside.iter().filter_map(own).collect();
             objects.extend(inside.iter().map(|s| (s.node.id, s.object)));
-            let mut operands = Operands::of_letters(d);
+            let mut operands = Operands::of_trap(d);
             operands.take(n, None)?;
+            // The area of a compound shape or a Pathfinder effect can be missing the art left out.
+            if operands.symbols_left_out && inside.iter().any(|s| self.is_combined(d, s)) {
+                return Err(super::operands::symbols_past_limit());
+            }
             let shown = operands.leaves.into_iter().filter(|(leaf, _)| has_points(leaf));
             let made = shown.filter_map(|(node, clip)| {
                 // The art of a symbol instance, blend or envelope has none: Trap does not take those.
@@ -238,6 +242,12 @@ impl TrapArt {
             }
         }
         Ok(())
+    }
+
+    /// Is `shape` of a compound shape, or of an object that a live Pathfinder effect combines?
+    fn is_combined(&self, d: &Document, shape: &Shape) -> bool {
+        let Some(own) = self.objects.get(shape.object).and_then(|o| o.place.last()).and_then(|s| self.steps.get(*s)) else { return false };
+        own.combined || d.node(own.id).is_some_and(|n| n.is_compound_shape() || super::last_operation(n).is_some())
     }
 
     /// Does a live Pathfinder effect of `step`, or of an object around it, combine its members?

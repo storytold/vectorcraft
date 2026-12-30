@@ -12970,6 +12970,68 @@ fn a_compound_shape_in_a_repeat_or_type_in_a_symbol_takes_part_as_one_shape() {
     }
 }
 
+/// Type takes part with the shapes of its inline graphics, which count toward the limit on symbol art. Past
+/// that limit, and in a clipping path, it is its letters alone, and the type here has none. The same goes for
+/// type with a Transform effect.
+#[test]
+fn the_inline_graphics_of_type_take_part_up_to_the_limit_on_symbol_art() {
+    let two = Node::group(NodeId(20), vec![sq(21, 0.0, Color::BLACK), sq(22, 30.0, Color::BLACK)]);
+    let doc = doc_with_symbols(vec![("two", two)]);
+    let mut text = TextObject::point(Point::new(100.0, 100.0), "", CharStyle::default());
+    text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("two"), CharStyle::default()));
+    let text = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    for (what, room, region, want) in [("on the page", 100, false, (2, false)), ("no room", 2, false, (0, true)), ("clipping", 100, true, (0, false))]
+    {
+        for n in [text.clone(), with_effect(text.clone(), scaled(50.0))] {
+            let nodes = SymbolNodes::default();
+            nodes.restart_with(room);
+            let mut found = vec![];
+            in_region(region, || leaves(Some(&doc), &n, Some(&hook), &nodes, &mut found));
+            let effects = n.appearance.effects.len();
+            assert_eq!((found.len(), nodes.spent()), want, "{what} with {effects} effects");
+            if want.0 > 0 {
+                assert!(nodes.left() < room, "{what} with {effects} effects: {} left", nodes.left());
+            }
+        }
+    }
+}
+
+/// Combining a compound shape for a 3D effect counts the anchors in the art of the inline graphics of its
+/// type, except for hidden type and type in a clipping path, whose graphics are not placed.
+#[test]
+fn a_compound_shape_counts_the_anchors_of_the_inline_graphics_it_places() {
+    // The hidden circle of many points takes no part in the area, but placing the art moves its anchors.
+    let art = |points: i32| {
+        let mut dense = kurbo::BezPath::new();
+        dense.move_to((1.0, 0.0));
+        (1..points).for_each(|i| dense.line_to((f64::from(i).cos(), f64::from(i).sin())));
+        let mut dense = Node::path(NodeId(22), PathData::from_bezpath(&dense), Appearance::default());
+        dense.visible = false;
+        Node::group(NodeId(20), vec![sq(21, 0.0, Color::BLACK), Arc::new(dense)])
+    };
+    let text = |symbol: &str, visible: bool| {
+        let mut t = TextObject::point(Point::new(100.0, 100.0), "", CharStyle::default());
+        t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new(symbol), CharStyle::default()));
+        let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        n.visible = visible;
+        Arc::new(n)
+    };
+    let doc = doc_with_symbols(vec![("few", art(10)), ("many", art(1_000))]);
+    let steps = |member: Arc<Node>| {
+        let shape = compound_of(10, vec![sq(2, 0.0, Color::BLACK), member]);
+        let before = vectorcraft_three_d::geometry_work();
+        assert!(compound_shape_area_within(Some(&doc), &shape, 1000).is_some());
+        vectorcraft_three_d::geometry_work() - before
+    };
+    let clipping =
+        |symbol| Arc::new(Node::new(NodeId(3), NodeKind::Group { children: vec![text(symbol, true), sq(4, 0.0, Color::BLACK)], clip: true }));
+    let shown = steps(text("many", true)) - steps(text("few", true));
+    assert!(shown >= 990, "{shown} steps more for 990 more anchors");
+    assert_eq!(steps(text("many", false)) - steps(text("few", false)), 0, "hidden type");
+    assert_eq!(steps(clipping("many")) - steps(clipping("few")), 0, "type in a clipping path");
+}
+
 /// A path without paint beside the compound shape takes part as a shape of its own and still cuts, and
 /// a compound shape without paint takes part as its area.
 #[test]
