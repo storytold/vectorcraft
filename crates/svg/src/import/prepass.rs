@@ -1,5 +1,5 @@
 use super::convert::{MADE_UP_ID, href};
-use super::layers::{INKSCAPE, marked_layer};
+use super::layers::{GUIDE_LAYER, INKSCAPE, marked_layer};
 use super::{
     Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, SVG_NS, XNode, css, css_transform, files, outlined,
     roxmltree, server_transform, symbol_units, vector_effect,
@@ -7,6 +7,7 @@ use super::{
 use crate::export::KnockoutMark;
 use std::collections::hash_map::Entry;
 
+mod empty_layers;
 mod id_styles;
 mod shown_links;
 pub(super) use id_styles::{root_style, styles_room, styles_room_after};
@@ -45,6 +46,11 @@ pub(super) struct Found {
     pub(super) scripts: Vec<String>,
     /// Ids of the `<g>` elements marked as layers ([`marked_layer`]).
     pub(super) sublayers: HashSet<String>,
+    /// The id of the clip path that keeps layers in the tree while clipping away all their art.
+    pub(super) empty_layer_clip: Option<String>,
+    /// The numbers on the `<g>` elements of the layers that saved guides name by number
+    /// ([`GUIDE_LAYER`]), by the element's id.
+    pub(super) guide_marks: HashMap<String, String>,
     /// The marks on the `<g>` elements of knockout groups ([`KNOCKOUT`](crate::export::KNOCKOUT)) in
     /// a file that is as our export wrote it, by the element's id. For those in a `<symbol>`, whose
     /// ids usvg drops, by the id of the `<mask>` that [`mark_in_symbol`] gives them.
@@ -143,6 +149,18 @@ impl Edits {
         match n.attributes().find(|a| a.name() == name && a.namespace().is_none()) {
             Some(a) => self.list.push((a.range_value(), value.to_string())),
             None => self.insert(tag_name_end(svg, n), format!(" {name}=\"{value}\"")),
+        }
+    }
+
+    /// Put the elements `text` at the end of what element `n` (in `svg`) holds.
+    fn append_in(&mut self, svg: &str, n: XNode, text: &str) {
+        let range = n.range();
+        let written = svg.get(range.clone()).unwrap_or_default();
+        if !n.has_children() && written.ends_with("/>") {
+            let name = svg.get(range.start + 1..tag_name_end(svg, n)).unwrap_or_default();
+            self.replace(range.end - 2..range.end, format!(">{text}</{name}>"));
+        } else if let Some(end) = written.rfind("</") {
+            self.insert(range.start + end, text.to_string());
         }
     }
 
@@ -266,6 +284,7 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 ///   nested `<svg>` or `<switch>` goes in a `<g>` recorded for it ([`hidden_objects`]), with up to
 ///   `room` of them in one another;
 /// * shapes with a non-scaling stroke get an id when they have none, recorded ([`vector_effect`]);
+/// * top-level layers that usvg would leave out get what keeps them in its tree ([`empty_layers`]);
 /// * objects with event attributes get an id when they have none, recorded with them
 ///   ([`user_events`]), and the `<script>` links are recorded ([`linked_scripts`]);
 /// * so do objects with attributes in other applications' namespaces ([`foreign`]);
@@ -307,7 +326,9 @@ pub(super) fn prepass<'s>(
     let foreign_attrs = markers.contains("xmlns:") && has_foreign_attributes(xml);
     let attribute_selectors = has_attribute_selectors(xml);
     let ellipses = !attribute_selectors && ["<circle", ":circle", "<ellipse", ":ellipse"].iter().any(|t| markers.contains(t));
+    let empty_clips = empty_layers::empty_clip_paths(markers, xml);
     if !css_transform
+        && empty_clips.is_empty()
         && !not
         && !server_transforms
         && !events
@@ -369,7 +390,14 @@ pub(super) fn prepass<'s>(
     if markers.contains("script") {
         found.scripts = linked_scripts(xml, &mut found.warnings);
     }
-    found.sublayers = elements().filter(|g| marked_layer(*g)).map(|g| edits.id(svg, g)).collect();
+    let root_start = xml.root_element().range().start;
+    // An id is not written into the value of an entity, whose quotes it could end.
+    let named = |g: &XNode| g.range().start >= root_start || g.attribute("id").is_some_and(|id| !id.is_empty());
+    found.sublayers = elements().filter(|g| marked_layer(*g)).filter(named).map(|g| edits.id(svg, g)).collect();
+    let guide_layers =
+        elements().filter(|g| g.tag_name().name() == "g" && g.range().start >= root_start).filter_map(|g| Some((g, g.attribute(GUIDE_LAYER)?)));
+    found.guide_marks = guide_layers.map(|(g, mark)| (edits.id(svg, g), mark.to_string())).collect();
+    let room = room.saturating_sub(empty_layers::keep(svg, markers, xml, &empty_clips, &mut edits, &mut found, room));
     if intact {
         found.knockouts = knockout_marks(svg, xml, &mut edits);
     }
@@ -523,13 +551,18 @@ pub(super) const UNCLIPPED: &str = "vectorcraft-id-unclipped";
 /// them: usvg leaves out a group whose clip path has nothing to show.
 const OWN_LOOK: &str = "display:inline;visibility:visible;transform:translate(0);clip-path:none";
 
-/// Where the end tag of the root of `xml` (the text `svg`) starts, and the root's prefix, with its `:`. `None` for
-/// a root without an end tag.
+/// Where the end tag of the root of `xml` (the text `svg`) starts, and the root's prefix ([`prefix_of`]).
+/// `None` for a root without an end tag.
 fn end_of_root(svg: &str, xml: &roxmltree::Document) -> Option<(usize, String)> {
     let root = xml.root_element();
     let end = svg.get(..root.range().end)?.rfind("</")?;
-    let name = svg.get(root.range().start + 1..tag_name_end(svg, root)).unwrap_or_default();
-    Some((end, name.rsplit_once(':').map(|(prefix, _)| format!("{prefix}:")).unwrap_or_default()))
+    Some((end, prefix_of(svg, root)))
+}
+
+/// The namespace prefix of element `n` as `svg` writes it, with its `:`; empty for none.
+fn prefix_of(svg: &str, n: XNode) -> String {
+    let name = svg.get(n.range().start + 1..tag_name_end(svg, n)).unwrap_or_default();
+    name.rsplit_once(':').map(|(prefix, _)| format!("{prefix}:")).unwrap_or_default()
 }
 
 /// The ids of the clip paths of the groups export marked as not isolated

@@ -962,7 +962,8 @@ fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool, glow_gain
 /// `recorded` holds the values recorded for this filter. Returns `None` when a primitive does
 /// something the effects cannot represent.
 fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, recorded: Option<&FilterMetadata>) -> Option<V> {
-    let glow_gain = recorded.and_then(|m| m.glow_gain);
+    // usvg stores the transfer slope in single precision.
+    let glow_gain = recorded.and_then(|m| m.glow_gain).map(|gain| gain as f32);
     // An Inner Glow blends with the art as our export wrote it, and gets its mode from the record.
     let glow_blends = |mode, over: &V, under: &V| {
         matches!((over, under), (V::Paint { clipped: true, .. }, V::Graphic))

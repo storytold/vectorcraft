@@ -245,6 +245,35 @@ impl Writer<'_> {
         }
     }
 
+    /// Number the layers of the saved guides that the file gives no name to find them by: unnamed
+    /// ones, ones whose name XML can't hold or another layer has too, and all with Minimal object ids.
+    /// Called after the named objects' ids are taken.
+    pub(super) fn assign_guide_marks(&mut self) {
+        let guides = self.saved_guides();
+        if guides.is_empty() {
+            return;
+        }
+        // How many layers have each name.
+        let mut names: HashMap<String, usize> = HashMap::new();
+        self.doc.walk(|n| {
+            if let Some(name) = n.name.as_ref().filter(|_| n.is_layer()) {
+                *names.entry(name.clone()).or_default() += 1;
+            }
+        });
+        let is_unique = |name: &str| valid_xml_value(name) && names.get(name) == Some(&1);
+        let mut marks = HashMap::new();
+        for layer in guides.into_iter().filter_map(|g| g.layer) {
+            if marks.contains_key(&layer) {
+                continue;
+            }
+            let is_named = self.names.contains_key(&layer) && self.doc.node(layer).and_then(|n| n.name.as_deref()).is_some_and(is_unique);
+            if !is_named {
+                marks.insert(layer, marks.len() + 1);
+            }
+        }
+        self.guide_marks = marks;
+    }
+
     /// Whether the element of `n` goes without the object's identity: this is a copy of the object, or
     /// another element has it.
     pub(super) fn identity_hidden(&self, n: &Node) -> bool {
@@ -255,7 +284,8 @@ impl Writer<'_> {
     /// differ from it (spaces, punctuation, duplicates, the unique prefix).
     /// The id of `n`'s element (with its name when the id isn't it), then the object's own data
     /// as `data-*` attributes. Sublayers, and layers without an id or with opacity, a blend mode, a
-    /// mask or raster effects, also have their import marker ([`crate::import::SUBLAYER`]). An object written as
+    /// mask or raster effects, also have their import marker ([`crate::import::SUBLAYER`]), and those in
+    /// [`Writer::guide_marks`] their number. An object written as
     /// several elements, such as the pieces of a bent image, has its id on the first; another one
     /// that has the name itself gets an id of its own from it, and the rest have none. An element
     /// written without the object's identity still says that it blends with the art below
@@ -300,6 +330,8 @@ impl Writer<'_> {
             } else if (element_id.is_none() || !plain || self.wrapped_layer == Some(n.id)) && !self.opts.editor_markers {
                 let _ = write!(out, " {}=\"layer\"", crate::import::SUBLAYER);
             }
+            let mark = self.guide_marks.get(&n.id).map(|mark| format!(" {}=\"{mark}\"", crate::import::GUIDE_LAYER));
+            out.push_str(&mark.unwrap_or_default());
         }
         out.push_str(self.mixes(n));
         let classes: Vec<&str> = n
@@ -570,13 +602,8 @@ impl Writer<'_> {
         if !self.opts.preserve_editing {
             return vec![];
         }
-        let board = self.opts.artboard.and_then(|i| doc.artboards.get(i)).map(|a| a.id);
-        let keep_artboard = board.is_some() || doc.artboards.len() == 1;
-        let guides: Vec<_> = doc
-            .ruler_guides()
-            .into_iter()
-            .filter(|g| g.pos.is_finite() && (board.is_none() || g.artboard.is_none_or(|a| Some(a) == board)))
-            .collect();
+        let keep_artboard = self.written_artboard().is_some() || doc.artboards.len() == 1;
+        let guides = self.saved_guides();
         let root_reopens_in_pixels = self.opts.responsive || self.opts.units.is_none_or(|u| u == crate::SizeUnit::Px);
         if doc.units == vectorcraft_doc::Unit::Pixels && root_reopens_in_pixels && guides.is_empty() {
             return vec![];
@@ -615,8 +642,10 @@ impl Writer<'_> {
             if g.locked {
                 s.push_str(" locked=\"true\"");
             }
-            // The layer by name: the layers reopen as new objects.
-            if let Some(name) = g.layer.and_then(|id| doc.node(id)).and_then(|n| n.name.as_deref()).filter(|n| valid_xml_value(n)) {
+            // The layer by its number or its name: the layers reopen as new objects.
+            if let Some(mark) = g.layer.and_then(|id| self.guide_marks.get(&id)) {
+                s.push_str(&format!(" layer-mark=\"{mark}\""));
+            } else if let Some(name) = g.layer.and_then(|id| doc.node(id)).and_then(|n| n.name.as_deref()).filter(|n| valid_xml_value(n)) {
                 s.push_str(&format!(" layer=\"{}\"", xml_attr_escape(name)));
             }
             s.push_str("/>");
@@ -624,6 +653,22 @@ impl Writer<'_> {
         }
         lines.push((2, "</vectorcraft:settings>".into()));
         lines
+    }
+
+    /// The id of the one artboard written, `None` for the bounds of all art.
+    fn written_artboard(&self) -> Option<u32> {
+        self.opts.artboard.and_then(|i| self.doc.artboards.get(i)).map(|a| a.id)
+    }
+
+    /// The ruler guides [`Self::settings`] keeps; none without Preserve Editing.
+    fn saved_guides(&self) -> Vec<vectorcraft_doc::Guide> {
+        if !self.opts.preserve_editing {
+            return vec![];
+        }
+        let board = self.written_artboard();
+        let mut guides = self.doc.ruler_guides();
+        guides.retain(|g| g.pos.is_finite() && (board.is_none() || g.artboard.is_none_or(|a| Some(a) == board)));
+        guides
     }
 
     pub(super) fn path_d(&self, p: &PathData, m: Affine) -> String {
