@@ -40,9 +40,7 @@ pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
 
 /// Whether an overlap clip, `clip` itself or one in it, leaves out members that are too complex to combine.
 pub fn clips_partly(clip: &Node) -> bool {
-    let mut can_overlap = vectorcraft_doc::live::subtree_has_live(clip);
-    clip.walk(&mut |n| can_overlap |= n.clips_by_overlap());
-    if !can_overlap {
+    if !clip.holds_clip_overlap() && !vectorcraft_doc::live::subtree_has_live(clip) {
         return false;
     }
 
@@ -1388,7 +1386,7 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     let hooks = ClipHooks { text: Some(&outline), live_effects: Some(&live_effects), bent_effects: Some(&bent_effects), reserve };
     let (bp, rule) = cur.clip_outline_with(hooks, &unite, &intersect)?;
     let g = PathData::from_bezpath(&bp);
-    let mut p = if let Some(whole) = n.extras().measured_as.as_deref().filter(|_| cur.clips_by_overlap()) {
+    let mut p = if let Some(whole) = n.extras().measured_as.as_deref().filter(|_| crate::reshape::reshapes_overlap(cur)) {
         let mut p = region_path(n.id, g, rule);
         reshape_overlap(&mut p, n, whole);
         p

@@ -2067,6 +2067,24 @@ fn a_size_with_open_clips_holds_the_overlap_of_a_picked_path() {
     assert!((region.x0 - 40.0).abs() < 1e-6 && (region.x1 - 55.0).abs() < 1e-6, "{region:?}");
 }
 
+/// A group in an open clipping path that clips to where its members overlap counts by that region, and the
+/// member beside it keeps its paint.
+#[test]
+fn an_open_clipping_path_holds_the_overlap_of_a_group_in_it() {
+    let square = |id, x| {
+        let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 10.0)), stroke))
+    };
+    let mut overlap = Node::group(NodeId(903), vec![square(901, 0.0), square(902, 40.0)]);
+    overlap.extras_mut().clip_intersect = true;
+    let clip = Node::group(NodeId(905), vec![Arc::new(overlap), square(904, 100.0)]);
+    let drawn = crate::effects::drawn_clip(true, &clip).unwrap();
+    let [region, beside] = drawn.children().unwrap().as_slice() else { panic!("the group and the member beside it") };
+    let b = region.geometric_bounds().unwrap();
+    assert!((b.x0 - 40.0).abs() < 1e-6 && (b.x1 - 50.0).abs() < 1e-6, "{b:?}");
+    assert_eq!(*beside, square(904, 100.0));
+}
+
 /// The picked clipping paths share the room for their copies: one that does not fit after the first is
 /// measured without them, but what a path or its holder paints keeps its copies.
 #[test]

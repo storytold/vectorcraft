@@ -6529,7 +6529,7 @@ pub(crate) fn reshapes_overlap(n: &Node) -> bool {
 /// Is `n` a plain group that clips to where its own members overlap
 /// ([`vectorcraft_doc::NodeExtras::clip_intersect`])? A clip group whose clipping path is such a
 /// group is none ([`Node::clips_by_overlap`]).
-fn is_overlap_group(n: &Node) -> bool {
+pub(crate) fn is_overlap_group(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.extras().clip_intersect
 }
 
