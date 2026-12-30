@@ -7,10 +7,11 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, TextWrap};
 use vectorcraft_flatten::wraps::holds_wrap;
 pub(super) use vectorcraft_flatten::wraps::{
-    WRAPS_DROPPED, append_warning, holds_objects, is_wrap_object, note_dropped, pieces_keep, set_wrap_alone, shared_by_wrap_objects, warn_dropped,
-    with_dropped, wrapped_units, wraps_clip_region,
+    WRAPS_DROPPED, append_warning, holds_objects, is_wrap_object, note_dropped, pieces_keep, set_wrap_alone, shared_by_wrap_objects, stops_joining,
+    warn_dropped, with_dropped, wrapped_units, wraps_clip_region,
 };
 
+use super::intertwine::fit_expanded_wraps;
 use super::textwrap::WrapRefreshBudget;
 
 /// Puts `warning` in `reply`, and [`WRAPS_DROPPED`] after it when `dropped`. `warningDetails` lists them
@@ -82,6 +83,41 @@ pub(super) fn drop_costly_wraps(before: &Document, d: &mut Document, made: &[Nod
     dropped
 }
 
+/// Takes text wrap options off flattened art, as far as the edit from `before` to `d` needs it to fit the
+/// work limit. A Repeat that became its copies is a group with the id and the options it had, and such
+/// groups lose theirs first. The objects `made` lose theirs only when the edit does not fit without those
+/// of the groups. The paths `covered`, which are there only for type to run around, go when the group
+/// around them has no options. Says whether an object among `made` lost its options.
+pub(super) fn fit_flattened_wraps(before: &Document, d: &mut Document, made: &[NodeId], covered: &HashSet<NodeId>) -> crate::Result<bool> {
+    let layers: Vec<NodeId> = before.layers.iter().map(|layer| layer.id).collect();
+    fit_expanded_wraps(before, d, &layers)?;
+    let dropped = drop_costly_wraps(before, d, made, covered);
+    if dropped {
+        fit_expanded_wraps(before, d, &layers)?;
+    }
+    if !covered.is_empty() {
+        remove_unused_wrap_paths(d, covered);
+    }
+    Ok(dropped)
+}
+
+/// Removes the paths `covered` from the groups that have no text wrap options.
+fn remove_unused_wrap_paths(d: &mut Document, covered: &HashSet<NodeId>) {
+    let mut around = Vec::new();
+    for layer in &d.layers {
+        layer.walk(&mut |n| {
+            if n.extras().wrap.is_none() && n.children().into_iter().flatten().any(|c| covered.contains(&c.id)) {
+                around.push(n.id);
+            }
+        });
+    }
+    for id in around {
+        if let Some(members) = d.node_mut(id).and_then(Node::children_mut) {
+            members.retain(|c| !covered.contains(&c.id));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -92,7 +128,8 @@ mod tests {
     use vectorcraft_flatten::wraps::on_copy;
 
     use super::{
-        WRAPS_DROPPED, drop_costly_wraps, note_dropped, pieces_keep, shared_by_all, shared_by_wrap_objects, warn_dropped, with_dropped, wraps_whole,
+        WRAPS_DROPPED, drop_costly_wraps, fit_flattened_wraps, note_dropped, pieces_keep, shared_by_all, shared_by_wrap_objects, warn_dropped,
+        with_dropped, wraps_whole,
     };
     use crate::cmd::textwrap::FitLimit;
     use crate::{NodeId, Session};
@@ -733,7 +770,7 @@ mod tests {
         s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.extras().wrap).collect()
     }
 
-    /// Outline Stroke, Expand, Expand Appearance and Delete Brush with Expand Strokes warn once when
+    /// Outline Stroke, Expand, Expand Appearance, Expand Brush Strokes and Delete Brush with Expand Strokes warn once when
     /// the outlines of both selected objects are past the limit, and neither has the options.
     /// Within the limit both keep them, without a warning.
     #[test]
@@ -744,18 +781,166 @@ mod tests {
             ("object.path.outlineStroke", json!({}), stroked, 4500),
             ("object.expand", json!({"object": false, "fill": false}), stroked, 4500),
             ("effect.expandAppearance", json!({}), four_fills, 1300),
+            ("object.expandBrush", json!({}), filled, 4500),
             ("brush.delete", json!({"name": oval, "expandStrokes": true}), four_fills, 1300),
         ];
         for (command, params, art, past) in cases {
             for (count, kept) in [(10, true), (past, false)] {
                 let (mut s, ids) = wrapped(|d| [(); 2].map(|()| art(d, count)).into());
-                if command == "brush.delete" {
+                if ["object.expandBrush", "brush.delete"].contains(&command) {
                     run(&mut s, "brush.apply", json!({"name": oval, "ids": ids}));
                 }
                 let made = run(&mut s, command, params.clone());
                 assert_eq!(top_wraps(&s), [kept.then_some(NEAR); 2], "{command} {count}");
                 assert_warns(&made, !kept, &format!("{command} {count}"));
             }
+        }
+    }
+
+    /// Expand Brush Strokes moves the options of a path or compound shape to the group of its brush art,
+    /// which has them once. When wrapping the type below around the brush art is too much work, no object has
+    /// them, and the command warns.
+    #[test]
+    fn expanded_brush_strokes_have_the_text_wrap_of_their_object_once() {
+        for compound in [false, true] {
+            for (limit, kept) in [(MAX_WRAP_WORK, true), (20, false)] {
+                let case = format!("compound shape {compound}, {limit}");
+                let (mut s, t) = page();
+                let mut id = rectangle(&mut s, [0, 100, 100, 100], "#336699", false, None);
+                if compound {
+                    let other = rectangle(&mut s, [50, 100, 100, 100], "#336699", false, None);
+                    run(&mut s, "select.set", json!({"ids": [id, other]}));
+                    id = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+                    run(&mut s, "paint.setFill", json!({"color": "#336699", "ids": [id]}));
+                }
+                run(&mut s, "brush.apply", json!({"name": "10 pt. Oval", "ids": [id]}));
+                run(&mut s, "object.textWrap.make", json!({"ids": [id], "offset": NEAR.offset}));
+                let made = {
+                    let _limit = FitLimit::set(limit);
+                    run(&mut s, "object.expandBrush", json!({"ids": [id]}))
+                };
+                let group = node(&s, made["ids"][0].as_u64().unwrap());
+                assert!(group.children().is_some_and(|children| children.len() > 1), "{case}: the filled shape and its brush art");
+                let found: Vec<TextWrap> = wraps(&group).into_iter().map(|(wrap, _)| wrap).collect();
+                assert_eq!((group.extras().wrap, found), (kept.then_some(NEAR), if kept { vec![NEAR] } else { vec![] }), "{case}");
+                assert_eq!(starts(&s, t).is_empty(), !kept, "{case}");
+                assert_warns(&made, !kept, &case);
+            }
+        }
+    }
+
+    /// Expand Appearance and Delete Brush with Expand Strokes finish when wrapping the type below around the
+    /// brush art is too much work. The art then has no options, and the command warns.
+    #[test]
+    fn brush_art_of_expand_appearance_and_delete_brush_drops_a_text_wrap_past_the_work_limit() {
+        for command in ["effect.expandAppearance", "brush.delete"] {
+            for (limit, kept) in [(MAX_WRAP_WORK, true), (20, false)] {
+                let case = format!("{command}, {limit}");
+                let (mut s, t) = page();
+                let id = rectangle(&mut s, [0, 100, 100, 100], "#336699", false, None);
+                run(&mut s, "brush.apply", json!({"name": "10 pt. Oval", "ids": [id]}));
+                run(&mut s, "object.textWrap.make", json!({"ids": [id], "offset": NEAR.offset}));
+                let params = if command == "brush.delete" { json!({"name": "10 pt. Oval", "expandStrokes": true}) } else { json!({"ids": [id]}) };
+                let made = {
+                    let _limit = FitLimit::set(limit);
+                    run(&mut s, command, params)
+                };
+                let group = node(&s, id);
+                assert!(group.children().is_some_and(|children| children.len() > 1), "{case}: the filled shape and its brush art");
+                let found: Vec<TextWrap> = wraps(&group).into_iter().map(|(wrap, _)| wrap).collect();
+                assert_eq!(found, kept.then_some(NEAR).into_iter().collect::<Vec<_>>(), "{case}");
+                assert_eq!(starts(&s, t).is_empty(), !kept, "{case}");
+                assert_warns(&made, !kept, &case);
+            }
+        }
+    }
+
+    /// Type can only run closer to a group when its pieces are few enough to join. The commands that expand
+    /// brush strokes keep a negative offset up to that size and drop the options with a warning past it.
+    #[test]
+    fn expanded_brush_strokes_drop_a_negative_offset_when_their_pieces_are_too_many_to_join() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        let oval = "10 pt. Oval";
+        let commands = [
+            ("object.expandBrush", json!({})),
+            ("effect.expandAppearance", json!({})),
+            ("brush.delete", json!({"name": oval, "expandStrokes": true})),
+        ];
+        for (command, params) in commands {
+            // The art of 100 triangles is too large to join, and within the limit for keeping other options.
+            for (count, kept) in [(1, true), (100, false)] {
+                let case = format!("{command}, {count}");
+                let (mut s, ids) = wrapped(|d| vec![filled(d, count)]);
+                run(&mut s, "brush.apply", json!({"name": oval, "ids": ids}));
+                run(&mut s, "object.textWrap.options", json!({"ids": ids, "offset": wrap.offset, "invert": wrap.invert}));
+                let made = run(&mut s, command, params.clone());
+                let group = s.doc().unwrap().doc.layers[0].children().unwrap()[0].clone();
+                let children = group.children().unwrap();
+                assert!(children.len() > 1, "{case}: the filled triangles and their brush art");
+                let units = wrap_outline_units(&group);
+                assert!(units < MAX_TAKEN_WRAP, "{case}: {units}");
+                assert_eq!(units <= 800, kept, "{case}: {units}");
+                assert_eq!(top_wraps(&s), [kept.then_some(wrap)], "{case}");
+                assert_eq!(children.iter().filter(|child| child.holds_text_wrap()).count(), 0, "{case}");
+                assert_warns(&made, !kept, &case);
+            }
+        }
+    }
+
+    /// Flatten Transparency of a Repeat, or of type that is a source of one, replaces the Repeat with its
+    /// copies when it outlines the type. The copies are in a group with the options of the Repeat, unless
+    /// wrapping the type below around all their outlines is too much work.
+    #[test]
+    fn a_flattened_repeat_drops_a_text_wrap_past_the_work_limit() {
+        for (limit, kept, whole) in [(MAX_WRAP_WORK, true, false), (60, false, false), (MAX_WRAP_WORK, true, true), (60, false, true)] {
+            let case = format!("{limit}, the whole Repeat {whole}");
+            let (mut s, _) = page();
+            let source = run(&mut s, "text.create", json!({"x": 20, "y": 120, "text": "a", "size": 12}))["id"].as_u64().unwrap();
+            let repeat = s
+                .edit("Add", |d, _| {
+                    let source = d.remove(NodeId(source))?;
+                    let spec = vectorcraft_doc::RepeatSpec::grid(vec![std::sync::Arc::new(filled(d, 10)), source], 5.0, 5.0);
+                    let mut repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+                    repeat.extras_mut().wrap = Some(NEAR);
+                    let layer = d.default_layer();
+                    Ok(d.insert(layer, usize::MAX, repeat)?.0)
+                })
+                .unwrap();
+            let made = {
+                let _limit = FitLimit::set(limit);
+                let id = if whole { repeat } else { source };
+                run(&mut s, "object.flattenTransparency", json!({"ids": [id], "textToOutlines": true}))
+            };
+            let group = node(&s, repeat);
+            assert!(matches!(group.kind, NodeKind::Group { .. }), "{case}");
+            assert_eq!(group.extras().wrap, kept.then_some(NEAR), "{case}");
+            assert_warns(&made, !kept, &case);
+        }
+    }
+
+    #[test]
+    fn covered_paths_go_with_wrap_options_dropped_inside_an_expanded_repeat() {
+        let (s, t) = page();
+        let mut before = Document::clone(&s.doc().unwrap().doc);
+        let (layer, at, _) = before.position(NodeId(t)).unwrap();
+        let [repeat, source] = [(); 2].map(|()| before.alloc_id());
+        let spec = vectorcraft_doc::RepeatSpec::grid(vec![square(source.0, None).into()], 5.0, 5.0);
+        before.insert(layer, at + 1, Node::new(repeat, NodeKind::Repeat(spec))).unwrap();
+
+        for (limit, kept) in [(MAX_WRAP_WORK, true), (0, false)] {
+            let mut d = before.clone();
+            let [covered, other, wrapped] = [(); 3].map(|()| d.alloc_id());
+            let mut around = group(Some(NEAR), vec![square(covered.0, None), square(other.0, None)]);
+            around.id = wrapped;
+            d.remove(repeat).unwrap();
+            d.insert(layer, at + 1, Node::group(repeat, vec![around.into()])).unwrap();
+
+            let _limit = FitLimit::set(limit);
+            let (_, dropped) = with_dropped(|| fit_flattened_wraps(&before, &mut d, &[wrapped], &HashSet::from([covered]))).unwrap();
+            assert_eq!(dropped, !kept);
+            assert_eq!(d.node(wrapped).unwrap().extras().wrap, kept.then_some(NEAR));
+            assert_eq!(d.node(covered).is_some(), kept);
+            assert!(d.node(other).is_some());
         }
     }
 

@@ -24,9 +24,10 @@ use super::appearance::{
     item_target, item_target_at, reference_of, targets_contents, with_reference,
 };
 use super::expand::has_seeded;
+use super::intertwine::fit_freed_wraps;
 use super::pathops::with_trim_param;
 use super::rasterfx;
-use super::textwrap_results::WRAPS_DROPPED;
+use super::textwrap_results::{WRAPS_DROPPED, stops_joining, with_dropped};
 use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, check_switches, cmd, fileio, has_doc, str_param, switch_or};
 
 /// The name of the `svg.filter` effect drawing `xml`: its `<filter>` id. An effect names the
@@ -2614,12 +2615,14 @@ pub(crate) fn expand_node(d: &mut Document, id: NodeId, brushes: &[vectorcraft_b
 /// Live Paint group, graph, dimension or Objects on Path group makes its art from stay as they are,
 /// and so do the members of a group or layer with fills, strokes or geometry effects of its own,
 /// clipping paths and type. An error when one of the objects can't be expanded in full. Returns
-/// whether the outline limit drops the text wrap options of an object ([`Node::take_text_wrap`]).
+/// whether an object lost its text wrap options to a limit ([`expanded_node`], [`fit_freed_wraps`]).
 pub(super) fn expand_brush_strokes(d: &mut Document, names: &[String]) -> Result<bool> {
+    let before = d.clone();
     let brushes = vectorcraft_brush::library(d);
     let mut raster = RasterBudget::new();
+    let mut expanded = vec![];
     let colorized_ok = super::paint::check_colorized(d).is_ok();
-    expand_brushed_art(d, names, &brushes, &mut raster)?;
+    expand_brushed_art(d, names, &brushes, &mut expanded, &mut raster)?;
     let reason = if raster.strokes_left > 0 {
         "a stroke is too complex to outline"
     } else if raster.patterns_left > 0 {
@@ -2630,13 +2633,21 @@ pub(super) fn expand_brush_strokes(d: &mut Document, names: &[String]) -> Result
         "the images of raster effects would take too much memory"
     } else {
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("Expand Strokes", e))?;
-        return Ok(raster.wrap_dropped);
+        let ((), fitted) = with_dropped(|| fit_freed_wraps(&before, d, expanded))?;
+        return Ok(raster.wrap_dropped || fitted);
     };
     Err(EngineError::Other(format!("Expand Strokes: {reason}")))
 }
 
-/// [`expand_brush_strokes`] of the layers of `d`, their opacity masks first.
-fn expand_brushed_art(d: &mut Document, names: &[String], brushes: &[vectorcraft_brush::Brush], raster: &mut RasterBudget) -> Result<()> {
+/// [`expand_brush_strokes`] of the layers of `d`, their opacity masks first. `out` gets the objects whose
+/// appearance expands.
+fn expand_brushed_art(
+    d: &mut Document,
+    names: &[String],
+    brushes: &[vectorcraft_brush::Brush],
+    out: &mut Vec<NodeId>,
+    raster: &mut RasterBudget,
+) -> Result<()> {
     let (mut objects, mut masked) = (vec![], vec![]);
     d.layers.iter().for_each(|n| find_brushed(n, names, &mut objects, &mut masked));
     for id in masked {
@@ -2644,7 +2655,7 @@ fn expand_brushed_art(d: &mut Document, names: &[String], brushes: &[vectorcraft
         // Expansion finds an object by its place in the layers, so the mask's art takes theirs meanwhile.
         let layers = std::mem::replace(&mut d.layers, vec![art]);
         d.drop_lookup_cache();
-        let done = expand_brushed_art(d, names, brushes, raster);
+        let done = expand_brushed_art(d, names, brushes, out, raster);
         let art = std::mem::replace(&mut d.layers, layers).pop();
         d.drop_lookup_cache();
         done?;
@@ -2667,7 +2678,7 @@ fn expand_brushed_art(d: &mut Document, names: &[String], brushes: &[vectorcraft
         if hidden && let Some(n) = d.node_mut(id) {
             n.visible = true;
         }
-        expand_node(d, id, brushes, &mut vec![], raster);
+        expand_node(d, id, brushes, out, raster);
         if hidden && let Some(n) = d.node_mut(id) {
             n.visible = false;
         }
@@ -3063,7 +3074,8 @@ fn holds_seeded(d: &Document, n: &Node) -> bool {
 /// stroke outline failure or an incomplete geometry effect. `raster` counts objects left for each of those reasons. `out` gets the
 /// objects whose appearance expands, by places in the walk of the expanded `n`, `n`'s first when
 /// its own does. The objects `skip` lists are not expanded. The art keeps `n`'s text wrap options
-/// ([`Node::take_text_wrap`]), or `raster` records that the outline limit drops them.
+/// ([`Node::take_text_wrap`]), or `raster` records that the outline limit drops them or that its pieces are too
+/// many to join for a negative offset or an inverted wrap ([`stops_joining`]).
 fn expanded_node(
     d: &mut Document,
     n: Node,
@@ -3079,7 +3091,11 @@ fn expanded_node(
         return None;
     };
     if let Some(from) = wrapped {
-        let dropped = m.take_text_wrap(&from);
+        let mut dropped = m.take_text_wrap(&from);
+        if stops_joining(&from, &m) {
+            m.extras_mut().wrap = None;
+            dropped = true;
+        }
         // The parts of a group keep options of their own. Those of any other object hold copies of
         // its options, which go in either case.
         let of_parts = is_container(&from) && raster.wrap_dropped;
@@ -4296,6 +4312,8 @@ fn expand_appearance_of(
             return Err(nothing_expanded(&raster, !held.is_empty()));
         }
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("Expand Appearance", e))?;
+        let ((), fitted) = with_dropped(|| fit_freed_wraps(&before, d, out.iter().copied()))?;
+        raster.wrap_dropped |= fitted;
         Ok((out, skip.sampled_copies))
     });
     objects.left = raster.objects_left;

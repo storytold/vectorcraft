@@ -149,6 +149,13 @@ pub fn pieces_keep(wrap: TextWrap, pieces: &[Arc<Node>], source_units: usize) ->
     units <= source_units.max(MAX_TAKEN_WRAP) && (!(wrap.invert || wrap.offset < 0.0) || joins())
 }
 
+/// Whether type runs into, or inside, the joined area of `source` as its options ask, and cannot do so
+/// with `art`, which has the same options and too many pieces to join.
+pub fn stops_joining(source: &Node, art: &Node) -> bool {
+    let joins = |n: &Node| wrap_outline_units(n) <= MAX_JOINED_UNITS || wrap_members(n).len() < 2;
+    art.extras().wrap.is_some_and(|w| w.invert || w.offset < 0.0) && !joins(art) && joins(source)
+}
+
 pub fn holds_wrap(n: &Node) -> bool {
     n.extras().wrap.is_some() || n.children().into_iter().flatten().any(|c| holds_wrap(c))
 }

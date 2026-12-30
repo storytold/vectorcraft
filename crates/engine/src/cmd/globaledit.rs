@@ -1591,10 +1591,23 @@ pub(crate) fn propagate(
         super::object::keep_compound_aligned(d, *id, Scaling::default());
     }
     keep_series_changes(before, d, &result.edited);
-    if matches!(mesh_effect, MeshEffect::Expand(_)) && !result.edited.is_empty() {
-        super::live::check_mesh_document_budget(d)?;
-    }
     Ok(result)
+}
+
+/// After Expand Gradient Mesh, fit the text wraps of the selected meshes and their Global Edit peers
+/// to the work limit, then check the saved size of the result. Other mesh effects skip these steps.
+pub(crate) fn settle_expanded_meshes(
+    before: &Document,
+    d: &mut Arc<Document>,
+    mesh_effect: MeshEffect<'_>,
+    selected: &[NodeId],
+    spread: &[NodeId],
+) -> Result<()> {
+    if !matches!(mesh_effect, MeshEffect::Expand(_)) {
+        return Ok(());
+    }
+    super::intertwine::fit_freed_wraps(before, Arc::make_mut(d), selected.iter().chain(spread).copied())?;
+    super::live::check_mesh_document_budget(d)
 }
 
 /// Store on their graphs what the members `edited`, and the objects in them, took on the paths directly in a graph

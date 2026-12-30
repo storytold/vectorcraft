@@ -2472,6 +2472,45 @@ mod tests {
         }
     }
 
+    /// The type below wraps around the bounds of a gradient mesh, and around each piece of the group it
+    /// expands into. A small mesh keeps its options. When the pieces are too much work for all the area type
+    /// below, the group loses them, and the mesh is expanded with a warning.
+    #[test]
+    fn an_expanded_gradient_mesh_drops_a_text_wrap_past_the_work_limit() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{GradientMesh, Node};
+
+        for (command, p) in [("object.mesh.expand", json!({})), ("object.expand", json!({"fill": false, "stroke": false}))] {
+            for (patches, kept) in [(1, true), (9, false)] {
+                let name = format!("{command}, {patches} x {patches}");
+                let (mut s, t, _) = type_page();
+                let made = s
+                    .edit("Add", |d, _| {
+                        let square = shapes::rectangle(Rect::new(0.0, 450.0, 90.0, 540.0));
+                        let shade = |p: craft_geom::Point| (Color::rgb((p.x / 90.0) as f32, ((p.y - 450.0) / 90.0) as f32, 0.5), 1.0);
+                        let mesh = GradientMesh::for_path_with(&square, patches, patches, &shade).unwrap();
+                        let mut mesh = Node::new(d.alloc_id(), NodeKind::Mesh(mesh));
+                        mesh.extras_mut().wrap = Some(WRAP);
+                        let layer = d.default_layer();
+                        Ok(d.insert(layer, usize::MAX, mesh)?.0)
+                    })
+                    .unwrap();
+                if !kept {
+                    crowd(&mut s, t);
+                }
+                run(&mut s, "select.set", json!({"ids": [made]}));
+                let reply = run(&mut s, command, p.clone());
+                assert_eq!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), !kept, "{name}: {reply}");
+                let group = s.doc().unwrap().doc.node(NodeId(made)).unwrap();
+                assert!(matches!(group.kind, NodeKind::Group { clip: false, .. }), "{name}");
+                assert_eq!(group.extras().wrap, kept.then_some(WRAP), "{name}");
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(wrap_of(&s, made), Some(WRAP), "{name}: undone");
+            }
+        }
+    }
+
     /// Merge Selected with the rows of a layer and of an object in a live object or compound path of
     /// that layer moves the object into the layer with the text wrap options it gave that object. One
     /// Undo brings back what was there. An Intertwine group left with one member gives them to that

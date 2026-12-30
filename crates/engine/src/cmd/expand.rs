@@ -46,7 +46,7 @@ use super::effectcmd::{
     STROKES_LEFT,
 };
 use super::faces::{KeptFaces, Unexpanded};
-use super::intertwine::{Arrivals, fit_expanded_wraps};
+use super::intertwine::{Arrivals, fit_expanded_wraps, fit_freed_wraps};
 use super::menucmds::squash;
 use super::object::as_clipping_path;
 use super::pathops::{assemble, node_path, outlinable, outline_stroke_except, replace_leaves, styled_copy, with_transparency, with_trim_param};
@@ -1392,8 +1392,11 @@ fn expand_selected_meshes(s: &mut Session, held: &HashSet<NodeId>) -> Result<boo
         return Ok(false);
     }
     s.edit("Expand", |d, _| {
+        let before = d.clone();
         let limit = super::live::mesh_budget(d);
-        super::live::expand_meshes(d, &meshes, limit).map(|count| count != 0)
+        let count = super::live::expand_meshes(d, &meshes, limit)?;
+        fit_freed_wraps(&before, d, meshes.iter().copied())?;
+        Ok(count != 0)
     })
 }
 
