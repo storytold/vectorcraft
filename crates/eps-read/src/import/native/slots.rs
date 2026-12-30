@@ -42,7 +42,8 @@ pub(super) const SHOWN_NOT_ON_PAGE: &str =
 /// single paths of compound paths, the look of type
 /// whose art style wasn't read, an effect that isn't read and has no drawing, glyphs of a font it
 /// carries that aren't drawn, characters in a CMap VectorCraft doesn't have, which can be other ones
-/// in the document, or the page's type that no text object takes or may not take)?
+/// in the document, brushes left out or without some of their settings, or the page's type that no
+/// text object takes or may not take)?
 /// Writing the document over the file would lose it for good.
 pub fn is_loss(note: &str) -> bool {
     note.ends_with(TEXT_LEFT_OUT)
@@ -51,9 +52,12 @@ pub fn is_loss(note: &str) -> bool {
         || note.starts_with(ai::WARPED_TYPE_DRAWN)
         || note.starts_with(ai::WARPED_TYPE_KEPT)
         || crate::import::is_graphic_style_tile_loss(note)
+        || ai::is_brush_loss(note)
         || note.contains(SYMBOLS_LEFT_OUT)
         || note.ends_with(ai::TYPE_STYLE_UNREAD)
         || [ai::NESTED_MASK_LEFT_OUT, ai::PATHS_MASK_LEFT_OUT, ai::TYPE_MASK_LEFT_OUT, ai::PATH_EFFECTS_LEFT_OUT].iter().any(|n| note.ends_with(n))
+        || note.ends_with(ai::GROUP_FILLS_CUT)
+        || note.ends_with(ai::GROUP_CLIPS_NOT_JOINED)
         || note == PAGE_TYPE_LEFT_OUT
         || note == PAGE_TYPE_UNCHECKED
         || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
@@ -108,15 +112,33 @@ pub(crate) fn with_mask_copies<T>(budget: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// `names` for a note: the first few, and how many more.
-pub(super) fn few(names: BTreeSet<String>) -> String {
+/// `names` for a note: the first few, and how many more there are.
+fn few(names: BTreeSet<String>) -> (String, usize) {
     const SHOWN: usize = 5;
     let more = names.len().saturating_sub(SHOWN);
-    let mut list: Vec<String> = names.into_iter().take(SHOWN).collect();
-    if more > 0 {
-        list.push(format!("{more} more"));
+    let list: Vec<String> = names.into_iter().take(SHOWN).collect();
+    (list.join(", "), more)
+}
+
+/// The note on the art in hidden layers that is left out, which `kinds` name; `None` when there are none.
+pub(super) fn hidden_art_note(kinds: BTreeSet<String>) -> Option<String> {
+    if kinds.is_empty() {
+        return None;
     }
-    list.join(", ")
+    let (kinds, n) = few(kinds);
+    Some(if n > 0 { format!("{ART_LEFT_OUT} ({kinds}, {n} more), left out of them") } else { format!("{ART_LEFT_OUT} ({kinds}), left out of them") })
+}
+
+/// The note on the art of layers that show that is left out, which `kinds` name.
+pub(super) fn left_out_art_note(kinds: BTreeSet<String>) -> String {
+    let (kinds, n) = few(kinds);
+    if n > 0 { format!("{SHOWN_ART_LEFT_OUT} ({kinds}, {n} more)") } else { format!("{SHOWN_ART_LEFT_OUT} ({kinds})") }
+}
+
+/// The note on the symbols `names`, which are left out for their type.
+pub(super) fn symbols_note(names: BTreeSet<String>) -> String {
+    let (names, n) = few(names);
+    if n > 0 { format!("{SYMBOLS_LEFT_OUT} ({names}, {n} more)") } else { format!("{SYMBOLS_LEFT_OUT} ({names})") }
 }
 
 /// A text slot of the layers.
@@ -893,7 +915,11 @@ fn joined_file_fonts(pieces: &[&vectorcraft_doc::TextObject]) -> Option<Option<B
                 return None;
             }
             if let Some(font) = font {
+                // test-lint: allow repeat-scan-in-loop the list holds at most MAX_FILE_FONTS (64) fonts
                 if !fonts.contains(font) {
+                    if fonts.len() == MAX_FILE_FONTS {
+                        return None;
+                    }
                     fonts.push(font.clone());
                 }
                 if let Some(face) = piece.file_fonts.as_ref().and_then(|f| f.face(&font.key)) {
@@ -904,9 +930,6 @@ fn joined_file_fonts(pieces: &[&vectorcraft_doc::TextObject]) -> Option<Option<B
                 }
             }
         }
-    }
-    if fonts.len() > MAX_FILE_FONTS {
-        return None;
     }
     if fonts.is_empty() {
         return Some(None);
@@ -1008,6 +1031,38 @@ pub(super) fn path_glyph_box(node: &Node, text: &vectorcraft_doc::TextObject, la
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pieces of type join while their fonts fit the limit of one text, and a font named again takes no more room.
+    #[test]
+    fn joined_type_keeps_at_most_the_fonts_one_text_can_name() {
+        let pieces: Vec<vectorcraft_doc::TextObject> = (0..=MAX_FILE_FONTS)
+            .map(|i| {
+                let family = format!("Family {i}");
+                let style = vectorcraft_doc::CharStyle { font_family: family.clone(), ..Default::default() };
+                let font = FileFont { family, style: style.font_style.clone(), key: format!("font {i}") };
+                let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "a", style);
+                text.file_fonts = Some(Box::new(FileFonts::new(vec![font], "a")));
+                text
+            })
+            .collect();
+        let (last, fitting) = pieces.split_last().unwrap();
+        let mut joined: Vec<&vectorcraft_doc::TextObject> = fitting.iter().chain([&pieces[0]]).collect();
+        assert_eq!(joined_file_fonts(&joined).flatten().expect("the fonts fit").fonts.len(), MAX_FILE_FONTS);
+        joined.push(last);
+        assert!(joined_file_fonts(&joined).is_none());
+    }
+
+    /// The notes on left-out art and symbols name the first five kinds or names, and say how many more there are.
+    #[test]
+    fn notes_name_the_first_five_and_count_the_rest() {
+        let names = |n: usize| -> BTreeSet<String> { ["a", "b", "c", "d", "e", "f", "g"].into_iter().take(n).map(String::from).collect() };
+        assert_eq!(hidden_art_note(names(0)), None);
+        for (n, list) in [(2, "(a, b)"), (5, "(a, b, c, d, e)"), (7, "(a, b, c, d, e, 2 more)")] {
+            assert_eq!(hidden_art_note(names(n)), Some(format!("{ART_LEFT_OUT} {list}, left out of them")));
+            assert_eq!(left_out_art_note(names(n)), format!("{SHOWN_ART_LEFT_OUT} {list}"));
+            assert_eq!(symbols_note(names(n)), format!("{SYMBOLS_LEFT_OUT} {list}"));
+        }
+    }
 
     /// `n` with every id in it 0, its masks' art included.
     fn without_ids(n: &Node) -> Node {

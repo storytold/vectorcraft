@@ -1100,8 +1100,9 @@ impl Texts {
 
     /// The named character sheets with the attributes ([`CHAR_STYLE_ATTRS`]) that each and the
     /// sheets it is based on set ([`set_by`]), at the values type in the style has and the scales
-    /// [`Self::paragraph_style_defs`] takes.
-    pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
+    /// [`Self::paragraph_style_defs`] takes, in data that VectorCraft wrote or not (`own_data`).
+    pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64, own_data: bool) -> Vec<TextStyleDef> {
+        let inherits_weight = self.styles_inherit_weights(own_data) && (own_data || !self.paragraphs_turn_strokes_off());
         self.char_sheets
             .iter()
             .zip(&self.char_style_names)
@@ -1110,10 +1111,28 @@ impl Texts {
                 let set = set_by(sheet, &self.char_sheets, MAX_SHEETS_BASED_ON, "6", |s| sheet_index(based_on_char(s), &self.char_sheets));
                 let style = self.character_style(Some(sheet), MAX_SHEETS_BASED_ON, &[]);
                 let own_scale = scale * style_scale(name, NORMAL_CHAR_STYLE, own_scales, unlinked);
-                let attrs = set_char_attrs(style, &set, own_scale, scale, name == NORMAL_CHAR_STYLE)?;
-                (!attrs.is_empty() || name != NORMAL_CHAR_STYLE).then(|| TextStyleDef::new(name, attrs))
+                let normal = name == NORMAL_CHAR_STYLE;
+                let attrs = set_char_attrs(style, &set, own_scale, scale, normal, inherits_weight && !normal)?;
+                (!attrs.is_empty() || !normal).then(|| TextStyleDef::new(name, attrs))
             })
             .collect()
+    }
+
+    /// Does a style whose sheet gives a stroke without a weight leave the weight to the styles under it? In
+    /// other apps' files Normal's sheet gives such type a weight that the Normal style has only with a stroke
+    /// ([`set_char_attrs`]): without one, the style gets the weight itself.
+    fn styles_inherit_weights(&self, own_data: bool) -> bool {
+        own_data || self.style(None).stroke.is_some()
+    }
+
+    /// Does a paragraph sheet turn the stroke of its type off without the weight 0? The style then sets that
+    /// weight ([`set_char_attrs`]), but stroked type over it has the one that the sheets give, so a character
+    /// style with a stroke has to set it.
+    fn paragraphs_turn_strokes_off(&self) -> bool {
+        self.para_sheets
+            .iter()
+            .filter_map(|sheet| sheet.get("5")?.get("32"))
+            .any(|characters| matches!(characters.get("57"), Some(Val::Bool(false))) && characters.get("63").and_then(Val::num) != Some(0.0))
     }
 
     /// The unique named paragraph styles with the attributes ([`PARA_STYLE_ATTRS`]) that each and
@@ -1125,6 +1144,7 @@ impl Texts {
     /// ([`set_char_attrs`]), at the values type in the paragraph style alone has.
     pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64, own_data: bool) -> Vec<TextStyleDef> {
         let normal = self.para(None);
+        let inherits_weight = self.styles_inherit_weights(own_data);
         let single_word = |para: &Para| para_style(para, 1.0).justification.single_word;
         self.para_sheets
             .iter()
@@ -1152,7 +1172,7 @@ impl Texts {
                 if !characters.is_empty() {
                     let given = self.para_characters(Some(sheet));
                     let style = self.character_style(None, 0, &given);
-                    def.char_attrs = set_char_attrs(style, &characters, own_scale, scale, false).unwrap_or_default();
+                    def.char_attrs = set_char_attrs(style, &characters, own_scale, scale, false, inherits_weight).unwrap_or_default();
                 }
                 Some(def)
             })
@@ -3633,7 +3653,7 @@ const CHAR_STYLE_ATTRS: &[(&[&str], &[&str])] = &[
     (&["49"], &["akiLeft"]),
     (&["50"], &["akiRight"]),
     (&["53", "56"], &["fill"]),
-    (&["54", "57"], &["stroke", "stroke_width"]),
+    (&["54", "57"], &["stroke"]),
     (&["60"], &["overprint_stroke"]),
     (&["61"], &["stroke_cap"]),
     (&["62"], &["stroke_join"]),
@@ -3711,15 +3731,25 @@ fn set_by<'a>(sheet: &'a Val, sheets: &'a [Val], max: usize, attributes: &str, b
 
 /// The attributes ([`CHAR_STYLE_ATTRS`]) that a style sets whose sheets hold the character attributes
 /// `set`, at the values of `style`, type in the style, with its lengths scaled by `scale` on a page of
-/// scale `page`. `normal`: the style is `[Normal Character Style]`.
-fn set_char_attrs(mut style: Style, set: &[&Val], scale: f64, page: f64, normal: bool) -> Option<serde_json::Map<String, serde_json::Value>> {
+/// scale `page`. `normal`: the style is `[Normal Character Style]`. `inherits_weight`: a stroke that they
+/// give without a weight has that of the styles under it; the style sets the weight otherwise, and it sets
+/// none (0) beside a stroke turned off.
+fn set_char_attrs(
+    mut style: Style,
+    set: &[&Val],
+    scale: f64,
+    page: f64,
+    normal: bool,
+    inherits_weight: bool,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
     // The definition holds what the style and the ones it is based on set. A paint that only
     // the defaults give isn't in it, so it takes none of the file's room for paints.
     let gives = |keys: [&str; 2]| set.iter().any(|f| keys.iter().any(|k| f.get(k).is_some()));
     if !gives(["53", "56"]) {
         style.fill_paint = None;
     }
-    if !gives(["54", "57"]) {
+    let gives_stroke = gives(["54", "57"]);
+    if !gives_stroke {
         style.stroke_paint = None;
     }
     // A run places the source pattern or gradient in its own text frame.
@@ -3762,6 +3792,12 @@ fn set_char_attrs(mut style: Style, set: &[&Val], scale: f64, page: f64, normal:
                 attrs.insert((*field).into(), value.clone());
             }
         }
+    }
+    if gives_stroke
+        && (c.stroke.is_none() || !inherits_weight)
+        && let Some(width) = values.get("stroke_width")
+    {
+        attrs.insert("stroke_width".into(), width.clone());
     }
     Some(attrs)
 }
@@ -4490,6 +4526,9 @@ mod tests {
         for def in &defs[4..] {
             assert_eq!(json!(def.attrs), json!({"left_indent": 6.0}), "{}", def.name);
         }
+        // In VectorCraft's own data the weight is that of the styles under it.
+        let own_defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, true);
+        assert_eq!((own_defs[3].name.as_str(), json!(own_defs[3].char_attrs)), ("Outlined", json!({"stroke": red})));
 
         let sheets = [("Normal", "/5 << /32 << /4 false /5 20 /38 0 >> >>")];
         let texts = with_para_sheets("/1 14 /4 true", &sheets, "/32 << /4 false /5 12 /38 0 >>");
@@ -4591,7 +4630,7 @@ mod tests {
         use serde_json::json;
         let stroke = "/57 true /54 << /0 << /0 1 /1 [ 1.0 1.0 0.0 0.0 ] >> >>";
         let red = json!(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
-        let defs = |normal: &str, sheets: &[(&str, String)]| {
+        let defs_in = |own_data: bool, normal: &str, sheets: &[(&str, String)]| {
             let sheet = |name: &str, rest: &str| read(format!("/0 ({name}) {rest}").as_bytes()).unwrap();
             let mut char_sheets = vec![sheet("Normal, localized", &format!("/6 << {normal} >>"))];
             char_sheets.extend(sheets.iter().map(|(name, rest)| sheet(name, rest)));
@@ -4611,8 +4650,9 @@ mod tests {
                 mojikumi_sets: vec![],
                 scripts: Scripts::default(),
             };
-            texts.character_style_defs(2.0, &HashMap::new(), 1.0)
+            texts.character_style_defs(2.0, &HashMap::new(), 1.0, own_data)
         };
+        let defs = |normal: &str, sheets: &[(&str, String)]| defs_in(false, normal, sheets);
         let d = DocSetup::default();
         // Each sheet over a Normal that is stroked, turned and optically kerned, and what it gives.
         let cases = [
@@ -4698,6 +4738,36 @@ mod tests {
             given,
             [(NORMAL_CHAR_STYLE, normal), ("Bare", bare), ("Stroked", all(json!({}))), ("Turned", all(json!({"rotation": 45.0}))), ("Own", own)]
         );
+
+        // The style leaves the weight to Normal where Normal has it, and in VectorCraft's own data. One that
+        // turns the stroke off has no weight.
+        let (bare, weighed) = ("/57 false /63 1", format!("{stroke} /63 3"));
+        let weighed = weighed.as_str();
+        for (own_data, normal, keys, attrs) in [
+            (false, weighed, stroke, json!({"stroke": red})),
+            (true, weighed, stroke, json!({"stroke": red})),
+            (true, bare, stroke, json!({"stroke": red})),
+            (false, bare, stroke, json!({"stroke": red, "stroke_width": 2.0})),
+            (true, bare, weighed, json!({"stroke": red, "stroke_width": 6.0})),
+            (true, bare, "/57 false", json!({"stroke": Paint::None, "stroke_width": 0.0})),
+        ] {
+            let read_defs = defs_in(own_data, normal, &[("Own", format!("/5 0 /6 << {keys} >>"))]);
+            assert_eq!(read_defs.last().map(|def| json!(def.attrs)), Some(attrs), "{own_data}, {normal}, {keys}");
+        }
+        // It sets Normal's weight where a paragraph style turns the stroke off and gives no weight 0.
+        for (off, attrs) in [
+            ("/57 false", json!({"stroke": red, "stroke_width": 6.0})),
+            ("/57 false /63 1", json!({"stroke": red, "stroke_width": 6.0})),
+            ("/57 false /63 0", json!({"stroke": red})),
+            ("/63 1", json!({"stroke": red})),
+        ] {
+            let plain = format!("/5 << /32 << {off} >> >> /6 0");
+            let mut texts = with_para_sheets(weighed, &[("Normal", ""), ("Plain", plain.as_str())], "/32 << /38 0 >>");
+            texts.char_sheets.push(read(format!("/0 (Own) /5 0 /6 << {stroke} >>").as_bytes()).unwrap());
+            texts.char_style_names.push(Some("Own".to_string()));
+            let read_defs = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false);
+            assert_eq!(read_defs.last().map(|def| json!(def.attrs)), Some(attrs), "{off}");
+        }
 
         // Normal's own Tate-chu-yoko and rotated baseline direction are the document's.
         for (keys, attrs) in [
@@ -5244,7 +5314,7 @@ mod tests {
             ..patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), type_paint(tiny))]))
         };
         for (scale, has_fill) in [(1.0, true), (10.0, false)] {
-            let defs = texts.character_style_defs(scale, &HashMap::new(), 1.0);
+            let defs = texts.character_style_defs(scale, &HashMap::new(), 1.0, false);
             assert_eq!(defs.len(), 1, "{scale}");
             assert_eq!(defs[0].attrs.get("size").and_then(serde_json::Value::as_f64), Some(8.0 * scale), "{scale}");
             assert_eq!(defs[0].attrs.contains_key("fill"), has_fill, "{scale}: {:?}", defs[0].attrs);
@@ -5387,6 +5457,7 @@ mod tests {
                 1.0,
                 &HashMap::new(),
                 1.0,
+                false,
             );
             assert_eq!(defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Title"]);
             (defs[0].attrs.get("fill").cloned(), defs[0].attrs.get("stroke").cloned())
@@ -5403,7 +5474,7 @@ mod tests {
         let title = format!("/0 (Title) /6 << /53 {} >>", black("Dots"));
         let char_sheets = vec![read(b"/0 (Normal)").unwrap(), read(title.as_bytes()).unwrap()];
         let char_style_names = style_names(&char_sheets, NORMAL_CHAR_STYLE);
-        let defs = Texts { char_sheets, char_style_names, paints, ..patterned_texts() }.character_style_defs(1.0, &HashMap::new(), 1.0);
+        let defs = Texts { char_sheets, char_style_names, paints, ..patterned_texts() }.character_style_defs(1.0, &HashMap::new(), 1.0, false);
         assert_eq!(defs.len(), 1);
         assert!(!dots.left_out(), "nor of a pattern");
     }
@@ -5427,7 +5498,7 @@ mod tests {
             // Only the style asked about has a name, so only it is defined.
             let char_style_names = (0..sheets.len()).map(|i| (i == style).then(|| "Style".to_string())).collect();
             let texts = Texts { char_sheets, char_style_names, ..patterned_texts() }.with_paints(HashMap::from([("Ink".to_string(), paint)]));
-            let defs = texts.character_style_defs(1.0, &HashMap::new(), 1.0);
+            let defs = texts.character_style_defs(1.0, &HashMap::new(), 1.0, false);
             assert_eq!(defs.len(), 1);
             let mut notes = vec![];
             texts.note_paints_left_out(&mut notes);

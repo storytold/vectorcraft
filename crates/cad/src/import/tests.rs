@@ -1266,6 +1266,16 @@ fn multiline_text_wider_than_its_column_is_reported() {
 }
 
 #[test]
+fn a_caret_line_feed_keeps_mtext_paragraphs_separate() {
+    let e = [(0, "MTEXT"), (10, "0"), (20, "0"), (40, "3.5"), (1, "First^JSecond^J^JFourth")];
+    let r = open(&entities(&e), &points());
+    let nodes = leaves(&r.document);
+    let [node] = &nodes[..] else { panic!("expected a single text object") };
+    let NodeKind::Text(t) = &node.kind else { panic!("not text: {:?}", node.kind) };
+    assert_eq!(t.plain_text(), "First\nSecond\n\nFourth");
+}
+
+#[test]
 fn multiline_text_with_a_tab_is_measured_at_its_own_size() {
     // At about 5 pt (capitals 3.5 high), the 36 pt tab stop alone exceeds 30 units. At 10 pt scaled
     // back by half, the stop would be at 18 units and leave room for the b.

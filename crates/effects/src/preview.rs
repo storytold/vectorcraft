@@ -71,13 +71,13 @@ use crate::raster::drawn_rasterize;
 use crate::reshape::{art_cost, geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
-    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, art_stage_maps,
-    container_outer_effects, copies_carry_raster, crop_marks_art, cuts_to_stroke, drawn_container, draws, evaluate_container, expanded_live_group,
-    expanded_live_group_charged, finish_solids, has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry,
-    has_instance_row_raster, has_item_geometry, has_outer_crop_marks, has_pathfinder, has_revolve, has_solid, has_transform_art, has_type_row_raster,
-    is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, placed_image_group, places_art_images,
-    raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, solids_may_carry_raster, stage_maps, staged,
-    without_carried_marks, without_clipped_raster, without_outer_crop_marks,
+    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, addons::halftone::with_dot_reach, apply_geometry_carrying, apply_geometry_with,
+    art_stage_maps, container_outer_effects, copies_carry_raster, crop_marks_art, cuts_to_stroke, drawn_container, draws, evaluate_container,
+    expanded_live_group, expanded_live_group_charged, finish_solids, has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks,
+    has_geometry, has_instance_row_raster, has_item_geometry, has_outer_crop_marks, has_pathfinder, has_revolve, has_solid, has_transform_art,
+    has_type_row_raster, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, placed_image_group,
+    places_art_images, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, solids_may_carry_raster,
+    stage_maps, staged, without_carried_marks, without_clipped_raster, without_outer_crop_marks,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -2402,15 +2402,17 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 .filter(|c| c.visible || self.in_symbol_art.get())
                 .fold(None, |acc, c| union_opt(acc, self.member_extent(c))),
             // The frame or path of clipping type and the clipping path's strokes paint outside the
-            // clip with their own effects. In symbol art and in a live object, the renderer's image also has
-            // the room of a clipping path that geometry effects reshape, with the path's own raster effects.
+            // clip with their own effects, and the image holds the region that a clipping path reshaped by
+            // geometry effects clips to. In symbol art and in a live object, the renderer's image also has
+            // the room of that path's strokes and own raster effects.
             NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => self.bending(false, || {
                 let mut b = self.visual_bounds(n);
                 let whole = self.in_symbol_art.get() || self.in_live_object.get();
-                if let Some(clip) = art.clipping_path().filter(|c| whole && needs_bake(c)) {
-                    let outset = clip.appearance.outset();
+                if let Some(clip) = art.clipping_path().filter(|c| needs_bake(c)) {
+                    let outset = if whole { clip.appearance.outset() } else { 0.0 };
                     let region = clip_region_box(clip).map(|r| r.inflate(outset, outset));
-                    let painted = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }).then(|| self.member_extent(clip)).flatten();
+                    let leaf = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+                    let painted = (whole && leaf).then(|| self.member_extent(clip)).flatten();
                     b = union_opt(union_opt(b, region), painted);
                 }
                 crate::clip_paint_effects(art).iter().fold(b, |b, part| union_opt(b, self.member_extent(part)))
@@ -2498,10 +2500,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if self.in_symbol_art.get()
             && let Some(b) = self.leaf_reach(n)
         {
-            return Some(b);
+            return Some(with_dot_reach(self.symbols.document(), n, b));
         }
         if let Some((solids, around)) = self.solids_of(n) {
-            return Some(self.grown_extent(self.raster_extent(&solids)?, &around));
+            return Some(with_dot_reach(self.symbols.document(), n, self.grown_extent(self.raster_extent(&solids)?, &around)));
         }
         // The copies of a live object that carry its raster effects are measured with them in its art.
         if vectorcraft_doc::live::is_live(n)
@@ -2516,7 +2518,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
             NodeKind::Group { .. } | NodeKind::Layer { .. } => container_outer_effects(Some(self.symbols.document()), n),
             _ => Cow::Borrowed(ran.as_deref().unwrap_or(n).appearance.effects.as_slice()),
         };
-        Some(self.grown_extent(self.image_extent(n)?, &raster_effects_of(&own, n.id.0)))
+        let b = self.grown_extent(self.image_extent(n)?, &raster_effects_of(&own, n.id.0));
+        Some(with_dot_reach(self.symbols.document(), n, b))
     }
 
     /// The area the renderer takes for path or compound path `n` with effects in symbol art: the box
@@ -2643,10 +2646,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
             crate::white_image_outline(effects, self.image_extent(n), ppi, n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
         };
         if let Some(group) = self.placed_group(n) {
-            return white(&group).or_else(|| match group.children().map(|c| &c[..])? {
+            let image = || match group.children().map(|c| &c[..])? {
                 [image] => self.image_places(image),
-                _ => Some((self.images_together(&group)?, vec![Affine::IDENTITY])),
-            });
+                _ => None,
+            };
+            let together = || Some((self.images_together(&group)?, vec![Affine::IDENTITY]));
+            return white(&group).or_else(image).or_else(together);
         }
         if let Some(RasterStage { node, maps }) = self.raster_stage(n).as_deref() {
             let outline = || match leaf_geometry(node) {
@@ -3240,19 +3245,18 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(Node::group(n.id, group.children()?.iter().filter_map(shape).collect()))
     }
 
-    /// The shape of path or compound path `n` where Transform effects make the image of its Rasterize
-    /// effect smaller ([`Self::raster_stage`]), with or without raster effects after them: the art in the
-    /// image in each place, its strokes as wide as in the image. Where a place scales the image unevenly, a
-    /// stroke is as wide as its widest part there, so that the shape covers all that is drawn. Without the
-    /// image those effects leave the strokes as wide as they are. `None` when `n` paints no stroke, when no
-    /// place is smaller in every direction or one is flattened, for art drawn in 3D, and past
-    /// [`Budget::EFFECTS`].
+    /// The shape of `n`, a path, compound path, type, image or symbol instance, where Transform effects
+    /// make the image of its Rasterize effect smaller ([`Self::raster_stage`]), with or without raster
+    /// effects after them: the art in the image in each place, its strokes as wide as in the image. Where
+    /// a place scales the image unevenly, a stroke is as wide as its widest part there, so that the shape
+    /// covers all that is drawn. Without the image those effects leave the strokes as wide as they are.
+    /// `None` when `n` paints no stroke ([`can_paint_stroke`]), when no place is smaller in every direction
+    /// or one is flattened, for art drawn in 3D, and past [`Budget::EFFECTS`]. For type, images and
+    /// symbol instances, also `None` when the art shows symbols with 9-slice guides, and when a place
+    /// changes the layout of a Repeat in it or the live corners in a symbol that it shows.
     fn shrunk_image_art(&self, n: &Node) -> Option<Node> {
-        let ap = &n.appearance;
-        let leaf = matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. });
-        if !leaf
-            || !ap.effects.iter().any(|e| e.visible && e.id == crate::RASTERIZE)
-            || !ap.items.iter().any(|i| !i.is_fill() && paints(i))
+        if !can_paint_stroke(n)
+            || !n.appearance.effects.iter().any(|e| e.visible && e.id == crate::RASTERIZE)
             || has_transform_art(n)
             || has_solid(n)
             || has_revolve(n)
@@ -3269,18 +3273,55 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if stage.maps.iter().any(flat) || !scales.iter().any(|k| *k < 1.0 - 1e-9) {
             return None;
         }
-        let art = self.own_art(&stage.node).map(|(art, _)| art).or_else(|| path_art(&stage.node))?;
+        let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let mut art = self.art_in_image(&stage.node)?;
+        if !path {
+            // The image scales as pixels, so live corners scale with their paths.
+            keep_stored_paths(&mut art);
+            // Art stretched through 9-slice guides takes another shape when it is scaled, and so do Repeats
+            // and the live corners in symbols, except those that an even scale leaves alike.
+            let alike = |m: &Affine| {
+                let [a, b, c, d, ..] = m.as_coeffs();
+                a > 0.0 && (a - d).abs() < 1e-9 && b.abs() < 1e-9 && c.abs() < 1e-9 && !self.symbols.rebuilds_at_uniform_scale(&art, a)
+            };
+            if self.symbols.draws_sliced_symbols(&art) || (self.symbols.rebuilds_when_scaled(&art) && !stage.maps.iter().all(alike)) {
+                return None;
+            }
+        }
+        // An object without a path, such as an instance in the art, counts as one anchor.
+        let cost_of = |c: &Node| c.path_data().map_or(Budget { anchors: 1, lines: 0 }, Budget::of);
         let mut cost = Budget { anchors: 0, lines: 0 };
-        art.walk(&mut |c| cost = c.path_data().map_or(cost, |p| cost.plus(Budget::of(p))));
+        art.walk(&mut |c| cost = cost.plus(cost_of(c)));
         if !Budget::EFFECTS.shared_by(stage.maps.len()).fits(cost) {
             return None;
         }
         let place = |(m, k): (&Affine, &f64)| {
             let mut placed = art.clone();
-            placed.transform(*m, Scaling { strokes: true, stroke_scale: Some(*k), ..Default::default() });
+            placed.transform(*m, Scaling { strokes: true, stroke_scale: Some(*k), symbol_art_strokes: true, ..Default::default() });
             Arc::new(placed)
         };
         Some(Node::group(n.id, stage.maps.iter().zip(&scales).map(place).collect()))
+    }
+
+    /// The art that the image of `n` is made from, `n` being an object whose Transform effects that place
+    /// the image are hidden ([`RasterStage::node`]). Type is its outlines and an instance its symbol's art,
+    /// with the geometry effects in them applied, so that a placement scales what those effects draw.
+    fn art_in_image(&self, n: &Node) -> Option<Node> {
+        let doc = Some(self.symbols.document());
+        let own = || self.own_art(n).map(|(art, _)| art);
+        let art = match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => return own().or_else(|| path_art(n)),
+            NodeKind::Text(_) if !reshapes(n) => crate::reshape::marked_frame_art(doc, n, true).or_else(|| outline_art(doc, n, None))?,
+            // The objects in the art stay as they are, so that those with an image of their own are
+            // measured by it.
+            NodeKind::SymbolInstance { symbol, xf } if !reshapes(n) => {
+                self.charge_instance()?;
+                let art = self.shown_symbol_art(n)?;
+                Node::group(n.id, vec![Arc::new(self.symbols.document().place_symbol_art(symbol, &art, *xf)?)])
+            }
+            _ => own()?,
+        };
+        Some(self.drawn_art(&art).unwrap_or(art))
     }
 
     /// Text with its painted type path measured separately, applying the frame's geometry effects.
@@ -3340,6 +3381,33 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let background = background.or(paint.background).map(Arc::new);
         let strokes = strokes.or(paint.stroke).map(Arc::new);
         Some(Node::group(n.id, background.into_iter().chain(std::iter::once(Arc::new(clip.only_fills()))).chain(strokes).collect()))
+    }
+}
+
+/// Whether `n` is a path, compound path, type or an image that paints a stroke, on its characters, their
+/// inline graphics or its frame included, or a symbol instance, whose art can have strokes.
+fn can_paint_stroke(n: &Node) -> bool {
+    let strokes = |ap: &Appearance| ap.items.iter().any(|i| !i.is_fill() && paints(i));
+    match &n.kind {
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Image(_) => strokes(&n.appearance),
+        NodeKind::Text(t) => {
+            strokes(&n.appearance)
+                || t.runs.iter().any(|r| r.inline.is_some() || r.style.has_stroke())
+                || t.type_path_appearance().is_some_and(strokes)
+        }
+        NodeKind::SymbolInstance { .. } => true,
+        _ => false,
+    }
+}
+
+/// Make the paths in `n`, those in its members included, plain paths of the shape they have.
+fn keep_stored_paths(n: &mut Node) {
+    if let NodeKind::Path { live, .. } = &mut n.kind {
+        *live = None;
+    } else if let Some(children) = n.children_mut() {
+        for c in children {
+            keep_stored_paths(Arc::make_mut(c));
+        }
     }
 }
 

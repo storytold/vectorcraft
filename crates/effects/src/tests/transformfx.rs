@@ -8,7 +8,7 @@ use vectorcraft_doc::arrow::stroke_pieces;
 use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, Node, NodeId, NodeKind};
 
 use crate::distort::{TransformOptions, transform_map, transform_move};
-use crate::{bake_document, expand_outlined, has_transform_art, has_transform_options, reshape, transform_places};
+use crate::{bake_document, expand_outlined, has_transform_art, has_transform_options, reshape, transform_from_result, transform_places};
 
 fn transform(params: Value) -> Effect {
     Effect { id: "distort.transform".into(), params, visible: true }
@@ -110,6 +110,34 @@ fn each_copy_scales_its_stroke_once_more() {
     // Without the option the copies keep the original's weight.
     let plain = stroked(json!({"scaleH": 200, "scaleV": 200, "copies": 2}));
     assert!(!has_transform_art(&plain));
+}
+
+/// The map of a Transform effect is found again from the art it drew: about the center, about a
+/// corner of the bounds before it, about bounds with the room of a shadow before it, and mirrored. One
+/// that moves at random or flattens the art has none.
+#[test]
+fn a_transform_is_found_again_from_what_it_drew() {
+    let path = PathData::new(vec![SubPath::polyline(&[Point::new(10.0, 20.0), Point::new(70.0, 30.0), Point::new(25.0, 90.0)], true)]);
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 30.0, "y": 0.0, "blur": 5.0, "opacity": 100.0}), visible: true };
+    let cases = [
+        vec![transform(json!({"moveH": 5.0, "moveV": -3.0}))],
+        vec![transform(json!({"rotate": 30.0, "scaleH": 150.0, "scaleV": 60.0, "moveH": 7.0}))],
+        vec![transform(json!({"rotate": 30.0, "scaleH": 150.0, "scaleV": 60.0, "moveH": 7.0, "reference": 0}))],
+        vec![transform(json!({"reflectX": true, "scaleV": 200.0, "reference": 2}))],
+        vec![shadow, transform(json!({"rotate": 45.0, "scaleH": 50.0}))],
+    ];
+    for effects in cases {
+        let at = effects.len() - 1;
+        let params = crate::raster::geometry_params(&effects, &effects[at], None, 0);
+        let (map, _) = transform_map(path.bounds().unwrap(), &params, 0);
+        let drawn = path.transformed(map);
+        let found = transform_from_result(&effects, at, |back| drawn.transformed(back).bounds()).unwrap();
+        let apart = found.as_coeffs().iter().zip(map.as_coeffs()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(apart < 1e-9, "{effects:?}: {found:?} for {map:?}");
+    }
+    for params in [json!({"moveH": 5.0, "random": true}), json!({"scaleH": 0.0})] {
+        assert_eq!(transform_from_result(&[transform(params.clone())], 0, |_| path.bounds()), None, "{params}");
+    }
 }
 
 /// The places of an object are where its art draws it, the original first and each copy with its

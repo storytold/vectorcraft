@@ -16,9 +16,9 @@ use vectorcraft_doc::{Document, Effect, StrokeLayer, SymbolOverride, TextKind, T
 use vectorcraft_text::TextLayout;
 
 use super::bounds::{
-    any_shown_symbol, apply, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art,
+    any_shown_symbol, apply, dots_reach, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art,
     painted_reach, paints, places, ran, rasterize_stage, repeat_brush_room, shown_symbol_art_holds, spread, staged_reach, stages_art,
-    symbol_art_holds, symbol_counts_images, with_own_raster_reach, with_raster_reach,
+    symbol_art_holds, symbol_art_holds_beside, symbol_counts_images, with_own_raster_reach, with_raster_reach,
 };
 use super::predicates::{has_fx, has_object_fx, keeps_undrawn};
 use super::{Affine, AppearanceItem, GeomContext, Node, NodeId, NodeKind, Rect, Shape, SymbolBoxes, effects};
@@ -133,11 +133,11 @@ pub(super) fn path_brush_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
     measured(symbols, |m| m.strokes(n, &bare, &path))
 }
 
-/// The limit on objects, anchors and bytes of type for a row of a scatter or art brush in
-/// [`each_brushed_stroke`], and the starting limit shared by all brushes in [`each_brushed_stroke_in_art`].
-/// Without a shared limit, pattern brushes make all their pieces, as do scatter and art brushes
-/// on unchanged paths other than type while their row has room. With a shared limit, every brush
-/// uses that room.
+/// The limit on objects, anchors and bytes of type for a brushed row in [`each_brushed_stroke`], and
+/// the starting limit shared by all brushes in [`each_brushed_stroke_in_art`]. Without a shared limit,
+/// pattern brushes make all their pieces along each path until the pieces along the copies of the
+/// object use up the limit of the row. Scatter and art brushes make all theirs on unchanged paths
+/// other than type while their row has room. With a shared limit, every brush uses that room.
 const COPIED_PIECES: usize = 200_000;
 
 /// Calls `f` with each stroke that `n` of `doc` paints with a brush that has art of its own, and the
@@ -151,7 +151,9 @@ const COPIED_PIECES: usize = 200_000;
 /// `layout` is that of type `n` when the caller has it. `f` also gets where the output draws the stroke
 /// against its pieces: [`BrushPlace::Anywhere`] when an effect of `n` other than a geometry effect draws
 /// it, the brush places its copies at random along a path that effects change, or a scatter or art brush,
-/// whose every copy shows the same art, has more copies than the limit on them. A transparent piece gives
+/// whose every copy shows the same art, has more copies than the limit on them. Once a pattern brush has
+/// used up that limit, `f` gets the art of each tile that it uses along each further copy of the object
+/// once, as drawn [`BrushPlace::Anywhere`]. A transparent piece gives
 /// its brush art in a group with zero opacity. Strokes without a width give none. `n` counts as visible,
 /// as the output draws the art of a symbol. `brushes` keeps the brushes of `doc` it looks up.
 pub fn each_brushed_stroke(
@@ -227,28 +229,88 @@ fn brushed_strokes(
     }
 }
 
-/// The art that blend, envelope, repeat, Intertwine or symbol instance `n` draws, where it draws it, with
-/// the brushes on its strokes, for [`each_brushed_stroke_in_art`]. It leaves out the Crop Marks around
-/// `n`. The objects made come off `left`. `symbols`: those of the document that holds `n`. `None` for
-/// another kind of object, without a brushed stroke in what `n` shows, and when the art needs more than
-/// `left`. Also `None` for `n` in perspective, with a 3D effect, a Vector Bevel or a Vector Halftone, for
-/// a live object whose effects are only raster effects or color adjustments, and when it shows a placed
-/// document, whose brushes are those of its own file.
-pub fn live_brush_art(symbols: &SymbolBoxes, n: &Node, left: &mut usize) -> Option<Node> {
-    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
-    let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. });
-    if !(instance || live) || *left == 0 || !shows_brushed_stroke(symbols, n) {
+/// `n` without its effects that draw its art again in place or around it, and how far they draw past that
+/// art: a Vector Halftone alone, or the raster effects, color adjustments and Crop Marks of an object that
+/// has no other visible effects. The brushes of `n` draw within that distance of those of the object given
+/// back. `None` when it has none of these effects, and with a Vector Bevel. `None` as well when another
+/// effect reshapes the art, and with a pixel filter, such as a Radial Blur, an SVG filter or Crystallize,
+/// which can carry the colors of a piece farther. `bounds` gives where an object paints.
+pub fn beneath_effects(n: &Node, bounds: impl FnOnce(&Node) -> Option<Rect>) -> Option<(Node, f64)> {
+    use effects::addons::halftone::{HALFTONE, Halftone};
+    if effects::has_vector_bevel(n) {
         return None;
     }
-    let other_art = effects::exports_three_d(n) || effects::has_vector_bevel(n) || effects::addons::halftone::has_halftone(n);
-    if other_art || n.projection().is_some() || effects::shows_placed_document(symbols, n) {
+    let mut object = n.clone();
+    if let Some(halftone) = Halftone::of(n) {
+        object.appearance.effects.retain(|e| e.id != HALFTONE);
+        return Some((object, halftone.unclipped_dot_reach()));
+    }
+    let in_place = |e: &Effect| e.id == effects::CROP_MARKS || effects::is_adjustment(&e.id) || effects::is_raster(&e.id);
+    let mut shown = n.appearance.effects.iter().filter(|e| e.visible).peekable();
+    if shown.peek().is_none() || !shown.all(in_place) {
+        return None;
+    }
+    if effects::raster_effects_of(&n.appearance.effects, n.id.0).iter().any(|fx| matches!(fx, effects::RasterFx::Pixel(_))) {
+        return None;
+    }
+    object.appearance.effects.clear();
+    let reach = effects::outset(&n.appearance.effects, bounds(&object).unwrap_or_default(), n.id.0);
+    Some((object, reach))
+}
+
+/// The art that the Vector Bevel of `n` of `doc` draws, or without one the art that its 3D effect builds,
+/// with the brushes that the effect keeps on strokes. `None` without such an effect, and when it draws
+/// nothing of its own. The objects made come off `left`, and art that needs more is `None` too.
+pub fn kept_brush_art(doc: &Document, n: &Node, left: &mut usize) -> Option<Node> {
+    if *left == 0 || !(effects::has_vector_bevel(n) || effects::exports_three_d(n)) {
+        return None;
+    }
+    charged_art(left, || kept_art(doc, n))
+}
+
+/// The art that `make` gives, whose objects come off `left`.
+fn charged_art(left: &mut usize, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
+    let made = || {
+        let art = effects::measuring_effects(|| effects::measuring_three_d_members(make));
+        let count = art.as_ref().map_or(0, Node::count_with_masks);
+        (art, count)
+    };
+    vectorcraft_doc::live::with_inner_placement_work(left, made)?.0
+}
+
+/// [`kept_brush_art`] without a limit on the objects made.
+fn kept_art(doc: &Document, n: &Node) -> Option<Node> {
+    if effects::has_vector_bevel(n) {
+        return effects::vector_bevel_art(doc, n);
+    }
+    let solids = effects::exports_three_d(n).then(|| effects::three_d_bounds_art_in(Some(doc), n)).flatten()?;
+    Some(effects::finish_solids(Some(doc), solids).0)
+}
+
+/// The art that blend, envelope, repeat, Intertwine or symbol instance `n` draws, where it draws it, with
+/// the brushes on its strokes, for [`each_brushed_stroke_in_art`]. Also that of a placed document which
+/// effects reshape. It leaves out the Crop Marks around `n`. The objects made come off `left`. `symbols`:
+/// those of the document that holds `n`. `None` for another kind of object, without a brushed stroke in
+/// what `n` shows, and when the art needs more than `left`. Also `None` for `n` with a Vector Halftone,
+/// and for a live object whose effects are only raster effects or color adjustments
+/// ([`beneath_effects`]).
+pub fn live_brush_art(symbols: &SymbolBoxes, n: &Node, left: &mut usize) -> Option<Node> {
+    let kept = effects::exports_three_d(n) || effects::has_vector_bevel(n);
+    let shows_art = match n.kind {
+        NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
+            true
+        }
+        NodeKind::PlacedDocument(_) => kept || effects::has_geometry(&n.appearance.effects),
+        _ => false,
+    };
+    if !shows_art || *left == 0 || effects::addons::halftone::has_halftone(n) || !shows_brushed_stroke(symbols, n) {
         return None;
     }
     let doc = Some(symbols.document());
     let unmarked = effects::has_outer_crop_marks(n).then(|| effects::without_outer_crop_marks(n));
     let n = unmarked.as_ref().unwrap_or(n);
     let has_effects = has_object_fx(n);
-    if live && !has_effects {
+    if !has_effects && !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         return effects::measuring_effects(|| effects::expanded_live_group_charged(doc, n, left)).map(|(art, _)| art);
     }
     // The copy of a symbol's art is counted before it is made. Art that does not fit uses up what is
@@ -259,25 +321,23 @@ pub fn live_brush_art(symbols: &SymbolBoxes, n: &Node, left: &mut usize) -> Opti
         *left = 0;
         return None;
     }
-    let make = || {
+    charged_art(left, || {
+        if kept {
+            return kept_art(symbols.document(), n);
+        }
         let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return effects::reshape(doc, n, None) };
         let art_of = if has_effects { effects::instance_as_drawn } else { effects::instance_as_art };
         symbols.measure_art(symbol, |source| art_of(doc, n, Some(&dynamic_art(source, n))))?
-    };
-    let made = || {
-        let art = effects::measuring_effects(|| effects::measuring_three_d_members(make));
-        let count = art.as_ref().map_or(0, Node::count_with_masks);
-        (art, count)
-    };
-    vectorcraft_doc::live::with_inner_placement_work(left, made)?.0
+    })
 }
 
 /// Whether `n`, an object in it or the art of a symbol that they show has a stroke with a brush, on its
-/// own shape or on the type path of type.
+/// own shape or on the type path of type, or is a placed document that can have one.
 fn shows_brushed_stroke(symbols: &SymbolBoxes, n: &Node) -> bool {
     let brushed = |c: &Node| {
         let on_type_path = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
         vectorcraft_brush::has_brush(c)
+            || file_can_hold_brush(symbols.document(), c)
             || matches!(&c.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(|a| a.items.iter().any(on_type_path)))
     };
     let mut found = false;
@@ -316,17 +376,31 @@ fn beveled_in_solid(doc: &Document, n: &Node) -> Option<Node> {
 }
 
 /// Whether `n` or an object in it has a brushed stroke, or shows a symbol, whose art can have one: a
-/// symbol instance, or type with an inline graphic. `symbols`: those of the document that holds `n`.
+/// symbol instance, or type with an inline graphic. A placed document counts when the art of its file
+/// can have one. `symbols`: those of the document that holds `n`.
 pub fn can_hold_brush(symbols: &SymbolBoxes, n: &Node) -> bool {
     let mut found = false;
-    n.walk(&mut |c| {
-        found = found
-            || match &c.kind {
-                NodeKind::SymbolInstance { .. } => true,
-                NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => true,
-                _ => vectorcraft_brush::reach(symbols, c) > 0.0,
-            };
-    });
+    n.walk(&mut |c| found = found || object_can_hold_brush(symbols, c) || file_can_hold_brush(symbols.document(), c));
+    found
+}
+
+/// [`can_hold_brush`] of `n` itself, without the objects in it and the file of a placed document.
+fn object_can_hold_brush(symbols: &SymbolBoxes, n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::SymbolInstance { .. } => true,
+        NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => true,
+        _ => vectorcraft_brush::reach(symbols, n) > 0.0,
+    }
+}
+
+/// Whether `n` is a placed document of `doc` whose file can have a brushed stroke. A document placed in
+/// that file counts as having one.
+fn file_can_hold_brush(doc: &Document, n: &Node) -> bool {
+    let NodeKind::PlacedDocument(p) = &n.kind else { return false };
+    let Some(read) = p.art_read(Some(doc)).0 else { return false };
+    let symbols = read.doc.symbol_boxes();
+    let mut found = false;
+    read.art.walk(&mut |c| found = found || matches!(c.kind, NodeKind::PlacedDocument(_)) || object_can_hold_brush(&symbols, c));
     found
 }
 
@@ -537,12 +611,6 @@ impl BrushedStrokes<'_> {
             let row = self.row(n, (index, item), source, piece_paints && stroke.opacity > 0.0);
             // Effects that reshape a stroke of type make other art of the type.
             let own_effects: &[Effect] = if is_type { &[] } else { &stroke.effects };
-            if !same_art && self.room.is_some_and(|room| room.0.get() == 0) {
-                path = path.or_else(|| node_bezpath(n).map(|path| effected_path(self.doc, n, &path)));
-                let Some(path) = &path else { return };
-                self.give_tiles(stroke, &reshaped(own_effects, path, &ctx.item(item)), row.paints);
-                continue;
-            }
             let changed = row.has_effects || source.is_some_and(|source| !source.appearance.items.contains(item));
             let place = if changed {
                 // A piece of `source` need not carry the effects that draw it.
@@ -565,12 +633,16 @@ impl BrushedStrokes<'_> {
                 path = node_bezpath(n).map(|path| effected_path(self.doc, n, &path));
             }
             let Some(path) = &path else { return };
-            // Pattern brushes make all their pieces without a shared limit. Scatter and art
+            let path = reshaped(own_effects, path, &ctx.item(item));
+            if !same_art && copies.left == 0 && (budgeted || self.room.is_some()) {
+                self.give_tiles(stroke, &path, row.paints);
+                continue;
+            }
+            // Pattern brushes make all their pieces along a path without a shared limit. Scatter and art
             // brushes make all their pieces on unchanged paths other than type while the row has room.
             let whole = !same_art && self.room.is_none() || same_art && !is_type && place == Place::Kept && copies.left > 0;
             let most = if whole { usize::MAX } else { copies.left.max(1) };
             let mut room = most;
-            let path = reshaped(own_effects, path, &ctx.item(item));
             let Some(pieces) = self.brushes.pieces_along(self.doc, &path, stroke, &mut room) else { continue };
             copies.left = copies.left.saturating_sub(most - room);
             if let Some(shared) = self.room {
@@ -594,7 +666,7 @@ impl BrushedStrokes<'_> {
     }
 
     /// Gives each tile that the pattern brush of `stroke` uses along `path` once, for a brush whose pieces
-    /// do not fit in the shared limit.
+    /// do not fit in the limit.
     fn give_tiles(&mut self, stroke: &StrokeLayer, path: &BezPath, paints: bool) {
         if let Some(tiles) = self.brushes.tiles_along(self.doc, path, stroke) {
             self.give_art(stroke, BrushPlace::Anywhere, tiles, paints);
@@ -838,7 +910,7 @@ impl Measure<'_, '_> {
             return self.object(&art);
         }
         if effects::addons::halftone::has_halftone(n) {
-            let reach = effects::addons::halftone::reach(n);
+            let reach = dots_reach(self.symbols, n);
             return self.object(&effects::addons::halftone::split(n).0).map(|b| b.inflate(reach, reach));
         }
         if effects::has_revolve(n) || effects::has_solid(n) {
@@ -856,14 +928,17 @@ impl Measure<'_, '_> {
         if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
             return self.live(n);
         }
-        if effects::has_container_appearance(n) {
+        // A group of reshaped art whose image its Transform effects place is measured in those places.
+        let places_art = stages_art(n) && (effects::placed_image_group(n).is_some() || effects::rasterize_stage(n).is_some());
+        if effects::has_container_appearance(n) && !places_art {
             return self.container(n);
         }
         self.painted_object(n)
     }
 
     /// [`Self::object`] of `n` other than a blend, an envelope, a repeat, or a group or layer with an
-    /// appearance of its own: measured by the art its effects make, or by its own strokes and members.
+    /// appearance of its own that places no image: measured by the art its effects make, or by its own
+    /// strokes and members.
     fn painted_object(&self, n: &Node) -> Option<Rect> {
         let doc = self.symbols.document();
         if effects::has_painted_effects(n)
@@ -1296,9 +1371,9 @@ impl Measure<'_, '_> {
     /// How many times wider the brush art in `n` gets, and in the symbols it shows, when its strokes
     /// get `strokes` times wider and its paths `paths` times longer. Placed files and raster effects
     /// scale as the paths do, and an art brush with Scale Proportionately widens with its path too.
-    /// Each shown symbol uses its kept answer about proportional brushes unless its art holds a brush
-    /// from an unprepared placed file at any depth. Reading that file can change the answer
-    /// ([`Document::placed_brush_owner`]).
+    /// Each symbol, at any depth, uses its kept answer about proportional brushes unless its art holds
+    /// a brush from an unprepared placed file, itself or in the symbols it shows. Reading that file can
+    /// change the answer ([`Document::placed_brush_owner`]).
     fn art_growth(&self, n: &Node, strokes: f64, paths: f64) -> f64 {
         use std::ops::ControlFlow::{Break, Continue};
         let doc = self.symbols.document();
@@ -1317,10 +1392,16 @@ impl Measure<'_, '_> {
         };
         let whole = |c: &Node| matches!(c.kind, NodeKind::PlacedDocument(_)) || effects::has_raster_effects(c);
         let unkept = OnceCell::new();
-        let holds_proportional = |name: &str| {
+        let kind = "proportional art brush";
+        let settled = |name: &str| {
             let changes = symbol_art_holds(self.symbols, name, "brush of an unprepared file", &unprepared);
-            let symbols = if changes { unkept.get_or_init(|| self.symbols.unmeasured()) } else { self.symbols };
-            symbol_art_holds(symbols, name, "proportional art brush", &proportional)
+            (!changes).then(|| symbol_art_holds(self.symbols, name, kind, &proportional))
+        };
+        let holds_proportional = |name: &str| {
+            settled(name).unwrap_or_else(|| {
+                let symbols = unkept.get_or_init(|| self.symbols.unmeasured());
+                symbol_art_holds_beside(symbols, name, kind, &proportional, &settled)
+            })
         };
         let mut as_paths = false;
         let widened = n.try_walk(&mut |c| {
@@ -2346,6 +2427,32 @@ mod tests {
         assert!((after - 8.0).abs() < 1e-9, "after the file is read: {after}");
         let second_cost = searched.get() - first;
         assert!(second_cost < settled_size, "the second measurement searches {second_cost} objects for a settled symbol of size {settled_size}");
+    }
+
+    /// `Mixed` holds a brush from a placed file that is not read and shows `Settled`, a symbol of 20
+    /// brushed lines. Each measurement of an enlarged instance of `Mixed` searches the group and the two
+    /// objects of `Mixed` again, and uses the kept answer for `Settled`.
+    #[test]
+    fn a_symbol_with_an_unread_placed_brush_keeps_the_answers_of_the_symbols_it_shows() {
+        let mut line = brushed_line(1, "Grows");
+        line.appearance.stroke_mut().unwrap().brush_placement = Some("brush-file-never-read".into());
+        let mut doc = Document::new(200.0, 100.0);
+        add_symbol(&mut doc, "Mixed", vec![line, instance_of(2, "Settled")]);
+        add_symbol(&mut doc, "Settled", (3..23).map(|id| brushed_line(id, "3 pt. Round")).collect());
+        let instance = stretched(instance_of(100, "Mixed"));
+        let symbols = doc.symbol_boxes();
+        let searched = &super::super::bounds::SYMBOL_OBJECTS_SEARCHED;
+        let measure = || {
+            let before = searched.get();
+            measured(&symbols, |m| {
+                let growth = m.effect_scale(&instance) / std::f64::consts::SQRT_2;
+                assert!((growth - 2.0).abs() < 1e-9, "{growth}");
+            });
+            searched.get() - before
+        };
+        let first = measure();
+        assert!(first >= 24, "the first measurement searches both symbols: {first}");
+        assert_eq!([measure(), measure()], [3, 3]);
     }
 
     /// Past the placement budget, the room for the brush art of an instance grows with its Transform

@@ -23,8 +23,9 @@ use super::{
     shading_gradient,
 };
 use crate::import_fonts::{FileProgram, program_facts};
+use crate::import_reach::GlyphInk;
 use crate::import_scan::MAX_NESTING;
-use crate::import_text::{LineFacts, LineStrokes, outlines_glyph, same_opacity};
+use crate::import_text::{ApartLine, LineFacts, LineStrokes, StrokeOver, outlines_glyph, same_opacity};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
 use vectorcraft_doc::TextObject;
 use vectorcraft_doc::source::{Chunks, Room};
@@ -35,18 +36,18 @@ use vectorcraft_text::FileFontInfo;
 /// beyond them the oldest is finished, and strokes over its glyphs come in as type of their own.
 /// They are the lines its fill pass finished, besides the open one: a `TJ` over up to 65 lines is
 /// filled and stroked, one over more is a filled object and a stroked one for each part. The
-/// pass's first stroke goes over a glyph finished so, which can match a glyph kept (a `TJ` that
-/// draws it again where it began): a first stroke that may go over one of them is type of its own
-/// too, and ends the pass ([`Builder::hold_stroke`]).
+/// pass's first stroke goes over a glyph finished so, and a later glyph of the operator can be the same
+/// at the same place (a `TJ` that draws it again where it began): a first stroke that may go over one of
+/// those finished is type of its own too, and ends the pass ([`Builder::hold_stroke`]).
 const MAX_PARKED: usize = 64;
 
 /// The most strokes of a stroke pass held to be matched to the glyphs they go over
-/// ([`Builder::hold_stroke`]): beyond them, those held are matched to the last glyphs filled one
-/// after another that they go over, with as many glyphs filled from there on as strokes held
-/// ([`Builder::replayed`]), and the pass goes on from there. The last such run is taken: the
-/// operator's fill pass is the one right before its stroke pass. An operator that fills the same
-/// run of more than this many glyphs twice at the same places may have its first strokes matched
-/// to its second copy; such a pass is matched as well as it can be, not exactly.
+/// ([`Builder::hold_stroke`]): beyond them, those held are matched, and the pass goes on from there.
+/// Strokes of an operator that fills its glyphs too go over those in order. Others are matched to the
+/// last glyphs filled one after another that they go over, with as many glyphs filled from there on as
+/// strokes held ([`Builder::replayed`]). Glyphs that one operator fills twice at the same places and
+/// another one strokes, more than this many, may have the first strokes on the second copy: they are
+/// matched as well as they can be, not exactly.
 const MAX_HELD: usize = 4096;
 
 /// The most glyphs [`Builder::replayed`] compares to the strokes held, for bounded work on
@@ -477,6 +478,7 @@ impl<'p> Builder<'p> {
         // itself, so it stays.
         if self.scan.overprints && self.paint_at != self.scan.paints.len() {
             children.iter_mut().for_each(vectorcraft_doc::overprint::clear_paint_overprints);
+            self.clear_spacing_overprints(&children);
             self.warn(OVERPRINT_UNREAD);
         }
         let groups = std::mem::take(&mut self.root_groups);
@@ -498,6 +500,19 @@ impl<'p> Builder<'p> {
             self.drawn.clear();
         }
         parts
+    }
+
+    /// The lines of type in `nodes` knock out in the runs that they are spaced again from too
+    /// ([`LineFacts::respace`]).
+    fn clear_spacing_overprints(&mut self, nodes: &[Arc<Node>]) {
+        let mut left: Vec<&Arc<Node>> = nodes.iter().collect();
+        while let Some(n) = left.pop() {
+            left.extend(n.children().into_iter().flatten());
+            let Some(spacing) = self.lines.get_mut(&n.id).and_then(|facts| facts.respace.as_deref_mut()) else { continue };
+            for r in &mut spacing.runs {
+                (r.style.overprint_fill, r.style.overprint_stroke) = (false, false);
+            }
+        }
     }
 
     /// Finish the open runs and frames → the root frame's children.
@@ -749,7 +764,12 @@ impl<'p> Builder<'p> {
 
     /// The text object of `n`.
     fn of_text(&self, n: &Node) -> OfText {
-        self.lines.get(&n.id).map_or(OfText::No, |l| l.knockout_object.map_or(OfText::Untold, OfText::Object))
+        let Some(line) = self.lines.get(&n.id) else { return OfText::No };
+        match (line.knockout_object, line.apart) {
+            (Some(object), _) => OfText::Object(object),
+            (None, Some(apart)) => OfText::Apart(apart),
+            (None, None) => OfText::Untold,
+        }
     }
 
     /// Do a fill and a stroke of one path, drawn by an operator each in one blend mode, each have it in the
@@ -2783,7 +2803,7 @@ impl<'p> Builder<'p> {
                 Some((s, i)) if s == slot => i.saturating_add(1),
                 _ => 0,
             };
-            let i = self.line_at(slot)?.next_filled(from, h.font, h.at, h.opacity, &h.text, h.actual)?;
+            let i = self.line_at(slot)?.next_filled(from, h.over())?;
             Some((slot, i))
         })
     }
@@ -2797,7 +2817,7 @@ impl<'p> Builder<'p> {
                 Some((s, i)) if s == slot => i,
                 _ => usize::MAX,
             };
-            let i = self.line_at(slot)?.last_filled(until, h.font, h.at, h.opacity, &h.text, h.actual)?;
+            let i = self.line_at(slot)?.last_filled(until, h.over())?;
             Some((slot, i))
         })
     }
@@ -2808,10 +2828,11 @@ impl<'p> Builder<'p> {
     /// over none then, it isn't held either: it goes over the line as it stands).
     ///
     /// The reader fills all the glyphs of a text-showing operator, then strokes the same glyphs
-    /// in the same order (fill and stroke rendering, #8015). Which glyph a stroke goes over is
-    /// only told once the pass has ended: a `TJ` can draw the same glyph at the same place twice
-    /// (its kerning goes back), and an operator can fill and stroke a glyph where one filled
-    /// before it stands, which is matched by its font, place and text alone (#8543).
+    /// in the same order (fill and stroke rendering, #8015), so each stroke goes over the first glyph
+    /// of its operator that it may go over after the one before it, also where the `TJ` draws the
+    /// same glyph at the same place twice (its kerning goes back). Which glyph a stroke without an
+    /// operator ([`StrokeOver::operator`]) goes over is only told once the pass has ended: it is
+    /// matched by its font, place and text alone (#8543).
     ///
     /// The first stroke after lines were finished beyond [`MAX_PARKED`] ([`Self::park_text`])
     /// that may go over a glyph of theirs may be the start of their stroke pass, which no longer
@@ -2819,7 +2840,7 @@ impl<'p> Builder<'p> {
     /// are the pass's strokes after it. Any other first stroke there is matched as ever: no
     /// stroke pass is due over those lines once another stroke is drawn.
     pub(super) fn hold_stroke(&mut self, mut h: HeldStroke) -> bool {
-        if self.lost.take().is_some_and(|lost| lost.may_stroke(h.font, h.at, h.opacity, &h.text, h.actual)) {
+        if self.lost.take().is_some_and(|lost| lost.may_stroke(h.over())) {
             self.end_fills();
             return false;
         }
@@ -2838,11 +2859,11 @@ impl<'p> Builder<'p> {
     }
 
     /// Match the strokes held ([`Self::hold_stroke`]) to the glyphs they go over, now that their
-    /// stroke pass has ended, and stroke them. The pass strokes the glyphs filled last, in the
-    /// order they were filled: each stroke goes over the last glyph it may go over that is filled
-    /// before the one the stroke after it goes over. So a `TJ` that draws a glyph twice at the
-    /// same place strokes each where it filled it, and a glyph filled and stroked where one
-    /// filled before it stands strokes the one filled last (#8015, #8543). Glyphs of a span that
+    /// stroke pass has ended, and stroke them. A stroke whose operator fills its glyphs too goes over
+    /// the glyph found as it was held. The others stroke the glyphs filled last, in the order they
+    /// were filled: each goes over the last glyph it may go over that is filled before the one the
+    /// stroke after it goes over. So the glyphs of a word filled twice at the same place and then
+    /// stroked are those filled last (#8015, #8543). Glyphs of a span that
     /// wait for its end are placed first ([`Self::place_span`]): something else is drawn after them.
     pub(super) fn settle_strokes(&mut self) {
         self.place_span();
@@ -2854,10 +2875,11 @@ impl<'p> Builder<'p> {
     /// may go over, in order, with at least as many glyphs filled from the first of them on as
     /// there are strokes held. The pass replays its operator's fill pass, the glyphs filled
     /// last, one right after another, right before the pass, so the strokes don't go over a
-    /// glyph filled before those, nor skip one. Glyphs are matched whichever operator filled them:
-    /// an operator before it that filled the same glyphs at the same places stays unstroked, as
-    /// the first glyphs of the pass are the last such run the pass still has room for. `None`
-    /// when there are none, or beyond [`MAX_REPLAY_WORK`].
+    /// glyph filled before those, nor skip one. For strokes without an operator
+    /// ([`StrokeOver::operator`]), whichever operator filled the glyphs: one before it that filled
+    /// the same glyphs at the same places stays unstroked, as the first glyphs of the pass are the
+    /// last such run the pass still has room for. `None` when there are none, or beyond
+    /// [`MAX_REPLAY_WORK`].
     fn replayed(&self, held: &[HeldStroke]) -> Option<Vec<(usize, usize)>> {
         let (head, rest) = held.split_first()?;
         let mut work = 0usize;
@@ -2897,7 +2919,7 @@ impl<'p> Builder<'p> {
                     return None;
                 }
                 at = self.after_fill(at);
-                if !self.line_at(at.0).is_some_and(|line| line.fills_at(at.1, h.font, h.at, h.opacity, &h.text, h.actual)) {
+                if !self.line_at(at.0).is_some_and(|line| line.fills_at(at.1, h.over())) {
                     break;
                 }
                 places.push(at);
@@ -2909,9 +2931,9 @@ impl<'p> Builder<'p> {
         None
     }
 
-    /// [`Self::settle_strokes`], each stroke matched to the last glyph it may go over (`last`),
-    /// or, when too many are held ([`Self::hold_stroke`]), as the start of a pass that goes on
-    /// ([`Self::replayed`]).
+    /// [`Self::settle_strokes`], each stroke without an operator ([`StrokeOver::operator`]) matched to
+    /// the last glyph it may go over (`last`), or, when too many are held ([`Self::hold_stroke`]), as
+    /// the start of a pass that goes on ([`Self::replayed`]).
     fn settle(&mut self, last: bool) {
         if self.held.is_empty() {
             return;
@@ -2921,12 +2943,15 @@ impl<'p> Builder<'p> {
         if last {
             let mut before = None;
             for h in held.iter().rev() {
-                let Some(p) = self.last_fill(before, h) else { break };
+                let found = if h.operator.is_some() { Some(h.first) } else { self.last_fill(before, h) };
+                let Some(p) = found else { break };
                 places.push(p);
                 before = Some(p);
             }
             places.reverse();
-        } else if let Some(p) = self.replayed(&held) {
+        } else if held.iter().all(|h| h.operator.is_none())
+            && let Some(p) = self.replayed(&held)
+        {
             places = p;
         }
         // Each held stroke goes over the first glyph it may go over after the one before it
@@ -2961,6 +2986,10 @@ impl<'p> Builder<'p> {
                     } else {
                         line.note_stroke(h.opacity, ink);
                     }
+                } else if let Some(g) = &h.glyph {
+                    line.note_raised(g.reach(), || g.ink(), &mut self.line_pairs_left);
+                } else {
+                    line.note_blank_stroke();
                 }
                 // Its outline goes with the line's, in case the line comes in as outlines.
                 glyphs.extend(h.glyph);
@@ -3018,6 +3047,7 @@ impl<'p> Builder<'p> {
                 // Told by its glyphs: other operators may have begun since then.
                 if let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) {
                     facts.knockout_object = first.text.object.filter(|&object| glyphs.iter().all(|g| g.text.object == Some(object)));
+                    facts.apart = apart_line(&glyphs, !strokes.is_empty());
                     facts.fill_stroke = glyphs.iter().all(|g| g.text.fill_stroke).then_some((first.text.operator, last.text.operator));
                     let mut strokes = glyphs.iter().filter(|g| g.stroke.is_some()).peekable();
                     facts.strokes_own_fills = strokes.peek().is_some() && strokes.all(|g| g.text.fill_stroke);
@@ -3173,6 +3203,14 @@ impl<'p> Builder<'p> {
         drawn().is_some_and(|glyph| line.covers(glyph.reach(), || glyph.ink(), &mut self.line_pairs_left))
     }
 
+    /// [`Self::under_strokes`] for the glyph of a Type 3 font with cache key `key`, which `on_page` maps to
+    /// the page, if it was read ([`Type3Sizes::read_ink`](super::type3_size::Type3Sizes::read_ink)).
+    pub(super) fn type3_under_strokes(&mut self, key: u128, on_page: Affine) -> bool {
+        let Some(line) = self.text.as_mut().filter(|line| line.has_strokes_over()) else { return false };
+        let Some((reach, outline)) = self.type3_sizes.ink(key, on_page) else { return false };
+        line.covers(reach, || GlyphInk::new(reach, outline.map(|path| on_page * path)), &mut self.line_pairs_left)
+    }
+
     /// Type `t` of a finished line, which told `facts`, comes in at `opacity`, and the lines of
     /// `strokes` over it ([`TextLine::split_strokes`]), which are of its text object and operators.
     /// `round_stroke`: the area of its round strokes. `replaced`: that of the strokes that replace fills of
@@ -3185,13 +3223,13 @@ impl<'p> Builder<'p> {
         strokes: LineStrokes,
         (round_stroke, replaced): (Option<Rect>, Option<Rect>),
     ) {
-        let LineFacts { knockout_object, fill_stroke, strokes_own_fills, .. } = facts;
+        let LineFacts { knockout_object, apart, fill_stroke, strokes_own_fills, .. } = facts;
         let line = self.id();
         if let Some(bounds) = round_stroke {
             self.pages.round_strokes.insert(line, bounds);
         }
         let over = strokes.finish(&t, &facts).into_iter().map(|(t, opacity, told)| {
-            let facts = LineFacts { knockout_object, fill_stroke, strokes_own_fills, as_drawn: None, over: Some(line), ..told };
+            let facts = LineFacts { knockout_object, apart, fill_stroke, strokes_own_fills, as_drawn: None, over: Some(line), ..told };
             (t, opacity, facts)
         });
         for (t, opacity, facts) in std::iter::once((t, opacity, facts)).chain(over) {
@@ -4264,8 +4302,12 @@ impl<'p> Builder<'p> {
             fill: if stroke.is_none() { paint } else { None },
             stroke,
         };
+        let over = drawn_in.filter(|_| self.reads_type3_ink()).map(|paint| {
+            self.type3_sizes.read_ink(t3, paint);
+            ctm * glyph_transform
+        });
         if authored {
-            let mut letter = ActualLetter { own: text, key: t3_key, art: vec![], reach: None, see_through: false, objects: 0 };
+            let mut letter = ActualLetter { own: text, key: t3_key, art: vec![], reach: None, over, see_through: false, objects: 0 };
             if let Some(paint) = drawn_in
                 && !self.read_letter_again(&mut letter, t3, &at, transforms, paint, (&look, opacity))
             {
@@ -4275,17 +4317,23 @@ impl<'p> Builder<'p> {
             return true;
         }
         let text = visual_glyph_text(text);
-        let place = |line: &mut TextLine| !line.over_fill && line.push(&look, at, opacity, advance, &text);
+        let shown = self.glyph_text();
+        let operator = shown.fill_stroke.then_some(shown.operator);
+        let place = |line: &mut TextLine| {
+            line.operator = operator;
+            !line.over_fill && line.push(&look, at, opacity, advance, &text)
+        };
         self.settle_strokes();
         self.glyphs.close();
         self.flush_type3();
         if let (Some(s), Some(line)) = (&look.stroke, &mut self.text)
             && look.fill.is_none()
-            && line.stroke_filled(font_key, at, opacity, &text, s.clone(), overprint)
+            && line.stroke_filled(StrokeOver { font: font_key, at, opacity, text: &text, actual: None, operator }, s.clone(), overprint)
         {
             return true;
         }
-        if !self.text.as_mut().is_some_and(place) {
+        let covered = over.is_some_and(|on_page| self.type3_under_strokes(t3_key, on_page));
+        if covered || !self.text.as_mut().is_some_and(place) {
             self.flush_text();
             let mut line = TextLine::new(at, opacity);
             place(&mut line);
@@ -4438,13 +4486,16 @@ impl<'p> Builder<'p> {
         // A font kept with the document shapes them in logical order.
         let logical = text.clone();
         let text = if top.is_none() { visual_glyph_text(text) } else { text };
-        let place = |line: &mut TextLine| match top {
-            Some(top) => line.push_upright(&look, at, opacity, Upright { top }, &text),
-            None => line.push(&look, at, opacity, advance, &text),
-        };
-        let stroking = look.fill.is_none() && look.stroke.is_some();
         let shown = self.glyph_text();
         let operator = shown.fill_stroke.then_some(shown.operator);
+        let place = |line: &mut TextLine| {
+            line.operator = operator;
+            match top {
+                Some(top) => line.push_upright(&look, at, opacity, Upright { top }, &text),
+                None => line.push(&look, at, opacity, advance, &text),
+            }
+        };
+        let stroking = look.fill.is_none() && look.stroke.is_some();
         // A see-through stroke, or one over a see-through fill, goes on a line of such strokes
         // alone: [`import_lines`] makes one object of it and the line filled below it.
         let over_fill = stroking && self.fill_pass.stroke(operator, key, at, opacity, &text);
@@ -4460,7 +4511,7 @@ impl<'p> Builder<'p> {
         {
             let glyph = glyph_run(o, m, drawn.clone(), opacity, ctm, overprint, shown);
             let (text, stroke) = (text.clone(), s.clone());
-            let h = HeldStroke { font: key, at, opacity, text, stroke, overprint, glyph, actual: None, apart: false, first: (0, 0) };
+            let h = HeldStroke { font: key, at, opacity, text, stroke, overprint, glyph, actual: None, operator, apart: false, first: (0, 0) };
             if self.hold_stroke(h) {
                 return true;
             }
@@ -4471,7 +4522,7 @@ impl<'p> Builder<'p> {
         if let (Some(s), Some(line)) = (&look.stroke, &mut self.text)
             && stroking
             && !separate_pass
-            && line.stroke_filled(key, at, opacity, &text, s.clone(), overprint)
+            && line.stroke_filled(StrokeOver { font: key, at, opacity, text: &text, actual: None, operator }, s.clone(), overprint)
         {
             // Kept as outlines like the glyphs filled only (below), upright ones too: a vertical
             // line with a glyph its kept font can't hold comes in as all its outlines.
@@ -4555,6 +4606,24 @@ impl<'p> Builder<'p> {
             && self.font_names.get(&key).is_none_or(|info| info.face.is_none())
             && !vectorcraft_text::FontDb::global().overrides_file_font(&look.family, &look.style)
     }
+}
+
+/// The line of type with these `glyphs` as [`LineFacts::apart`]. `split`: some of its strokes come off it.
+fn apart_line(glyphs: &[GlyphRun], split: bool) -> Option<ApartLine> {
+    let (first, last) = (glyphs.first()?.text.operator, glyphs.last()?.text.operator);
+    let mut operators = HashMap::new();
+    for glyph in glyphs {
+        if glyph.text.object.is_some() {
+            return None;
+        }
+        if glyph.text.fill_stroke {
+            let (fills, strokes) = operators.entry(glyph.text.operator).or_insert((false, false));
+            *fills |= glyph.stroke.is_none();
+            *strokes |= glyph.stroke.is_some();
+        }
+    }
+    let parted = operators.values().any(|&(fills, strokes)| fills != strokes || (strokes && split));
+    Some(ApartLine { first, last, parted })
 }
 
 /// Is `stroke`, over a glyph of an ActualText span, unlike the one on the text of the glyph's part, which

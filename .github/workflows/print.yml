@@ -1,6 +1,8 @@
 name: Desktop printing
 on:
+  # A label starts a pull request's tests (start-ci.yml).
   pull_request:
+    types: [synchronize, labeled]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -28,15 +30,25 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-# A newer push to a PR branch cancels its older run.
+# A newer push to a PR branch cancels its older run. Adding a label that starts no tests gets a group
+# of its own, so it never cancels a real run.
 concurrency:
-  group: print-${{ github.ref }}
+  group: print-${{ github.event.action == 'labeled' && !contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name) && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # Lets a pull request's tests start once every review thread is resolved.
+  start:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/start-ci.yml
+
   # Desktop printing on Windows, through the suite's shared gate: clippy in the `lint` job and the
   # tests in the `gate` job, side by side. On pushes to main, the weekly run and manual runs on main,
   # the `gate` job saves the cache; pull requests restore it and never save one.
   windows:
+    needs: start
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:

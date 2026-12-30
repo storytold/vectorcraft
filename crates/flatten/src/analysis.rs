@@ -196,7 +196,7 @@ fn keep_in_mask(n: &Node, bounds: &mut Vec<Rect>, painted: impl FnOnce(&Node) ->
 /// Whether `n` has visible effects that do more than change colors or move the whole art, so that
 /// where one member of `n` is does not tell where it shows. The copies of a Transform count: a copy
 /// of a clipping path can show art that the original hides.
-fn effects_mix_members(n: &Node) -> bool {
+pub(super) fn effects_mix_members(n: &Node) -> bool {
     let moves = |e: &Effect| effects::transform_translation(e).is_some_and(|(_, copies)| copies == 0);
     n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && i.effects().iter().any(changes_reach))
         || n.appearance.effects.iter().any(|e| changes_reach(e) && !moves(e))
@@ -281,7 +281,7 @@ pub struct Scratch {
     pub painted_clips: HashSet<NodeId>,
     /// Nested artwork calls, including groups inside symbol definitions.
     depth: usize,
-    /// Preparation exposes decorated placements while preserving live painting until rendering.
+    /// Preparation preserves live painting until rendering.
     preparing: bool,
     /// The prepared art is only inspected, never drawn: brush strokes under live parents become
     /// their art too.
@@ -441,7 +441,6 @@ impl Scratch {
     }
 
     /// Prepare art for inspection or raster coverage with shared resources and expansion budget.
-    /// Open decorated placements here; planning keeps them as single objects.
     /// Keep strokes as paths under live parents and where they supply clipping geometry.
     pub fn prepared_art(&mut self, n: &Node, preserve_strokes: bool) -> Node {
         let previous = (self.preparing, self.preserve_strokes);
@@ -496,7 +495,7 @@ impl Scratch {
 
     /// `n` as plain filled shapes: type outlined, symbol instances and placed documents replaced by
     /// their art, live objects evaluated and strokes outlined (brush strokes as their art), each keeping the
-    /// object's transparency. Decorated placements stay whole during planning.
+    /// object's transparency.
     /// A path or compound clipping path stays intact: outlining its
     /// strokes would change the clip region and lose which paint belongs inside or outside it. One with
     /// a brush stroke becomes its region, with what it paints as art beside it
@@ -509,8 +508,9 @@ impl Scratch {
     /// [`Self::plain_in`] for `root` of `source`, with the opacity, knockout, effects and paint of the
     /// groups and layers around it that isolation leaves out, and with their effects' use of 3D art
     /// ([`Faces`]). `n` is baked, with the 3D art those groups and layers ask for
-    /// ([`effects::bake_isolated_document`]). They do not reshape what is still live in it, such as a
-    /// symbol instance without geometry effects, so that draws its 3D art as on its own.
+    /// ([`effects::bake_isolated_document`]). They do not reshape the 3D art of what is still live in it,
+    /// such as a symbol instance without geometry effects whose symbol shows an object with a 3D effect, so
+    /// that draws its 3D art as on its own.
     pub fn plain_root(&mut self, n: &Node, source: &Document, root: NodeId, output: Option<OutlineOutput<'_>>) -> Node {
         let previous = (self.ancestor_opacity, self.parent_knockout, self.in_shapes, self.faces);
         (self.ancestor_opacity, self.parent_knockout) = enclosing_transparency(source, root);
@@ -1349,15 +1349,11 @@ impl Scratch {
     /// The art placed document `n` (`p`) shows as plain art in one group with `n`'s transparency,
     /// its resources named as [`Document::with_placed_art`] names them in `doc`. A color linked to
     /// a swatch that `doc` defines differently keeps its look, unlinked.
-    /// `None` when there is no art to show, or during planning when `n` has its own paint. In a
-    /// clipping path, it is the frame `n` clips by.
+    /// `None` when there is no art to show. In a clipping path, it is the frame `n` clips by. A placed
+    /// document draws only its file's art, so the art has none of the fills and strokes of `n`.
     fn placed_art(&mut self, n: &Node, p: &PlacedDocument, output: Option<OutlineOutput<'_>>) -> Option<Node> {
         if self.clipping {
             return n.placed_frame();
-        }
-        let decorated = n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
-        if decorated && !self.preparing {
-            return None;
         }
         // Resource preparation supplies the read.
         let read = p.art_read(Some(&self.doc)).0?;
@@ -1375,14 +1371,6 @@ impl Scratch {
         let hooks = vectorcraft_doc::live::Hooks { symbols: Some(&self.doc), ..Default::default() };
         let mut g = carry(&self.doc, n, vectorcraft_doc::live::expanded_group_hooks(&copy, hooks), false);
         g.children().filter(|c| !c.is_empty())?;
-        // Own paint follows the placement's frame, not the bounds of its source artwork.
-        // Prepare it in the parent's resources before borrowing the placed file's brushes.
-        let own = decorated.then(|| {
-            let mut frame = Node::path(self.doc.alloc_id(), super::shapes::rectangle(p.natural()).transformed(p.xf), (*n.appearance).clone());
-            frame.appearance.effects.clear();
-            let parent = OutlineParent { node: n, child: frame.id, outer: output.and_then(|o| o.parent) };
-            self.plain_in(&frame, output.map(|o| OutlineOutput { parent: Some(&parent), ..o }))
-        });
         // Its type is set in the file's composite fonts and its strokes are painted with the file's
         // brushes.
         let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
@@ -1493,11 +1481,6 @@ impl Scratch {
         if !masks_fit {
             self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_MASK_OBJECTS.into()));
         }
-        if let Some(own) = own
-            && let Some(children) = g.children_mut()
-        {
-            children.push(Arc::new(own));
-        }
         self.refresh_image_alpha();
         let outer = (self.placed_xf, self.in_placed);
         (self.placed_xf, self.in_placed) = (placed_xf, true);
@@ -1588,6 +1571,8 @@ impl Scratch {
         // Each shape is found by an id of its own.
         let n = self.doc.reid(n);
         let tmp = expand_transparent_tile_images(&isolated_doc(&self.doc, vec![n]), &self.o).ok()??;
+        // The tiles can paint with copies of the patterns that the expansion added.
+        self.doc.patterns.clone_from(&tmp.patterns);
         tmp.layers.first()?.children()?.first().map(|n| (**n).clone())
     }
 }
@@ -1933,11 +1918,49 @@ fn outlined_text_within(doc: &Document, n: &Node, graphics: &Cell<u64>, faces: b
 
 /// Type `n` in a clipping path as a path of the region the canvas clips by
 /// ([`effects::clip_outline`]): its letters, without what else the type paints. Type that gives no
-/// region gives its outlines, which then hold nothing to clip by.
+/// region gives its outlines, which then hold nothing to clip by, or without letters an empty path.
 pub(super) fn outlined_clipping_text(doc: &Document, n: &Node) -> Option<Node> {
-    let Some(mut region) = effects::clip_region_path(n) else { return outlined_text(doc, n, true) };
+    let Some(mut region) = effects::clip_region_path(n) else {
+        let outlines = outlined_text(doc, n, true)?;
+        if outlines.children().is_none_or(|pieces| !pieces.is_empty()) {
+            return Some(outlines);
+        }
+        return Some(carry(doc, n, Node::path(n.id, PathData::default(), Appearance::default()), true));
+    };
     region.set_clipping_path(n.is_clipping_path());
     Some(region)
+}
+
+/// Clipping type `n` of `d` without the fills and strokes of its characters, when it has no glyphs,
+/// underline or strikethrough bars or inline graphics that they draw: [`Node::clip_paint`] then gives
+/// no part for them, which would become a group without objects. The type keeps its frame's paint and
+/// its effects. `None` for type that keeps its fills and strokes and for other objects.
+fn without_undrawn_paint(d: &Document, n: &Node) -> Option<Node> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    if !n.paints_as_clip() {
+        return None;
+    }
+    let fonts = vectorcraft_text::FontDb::global();
+    let resolved = d.inline_resolved(t);
+    let layout = vectorcraft_text::layout(fonts, &resolved);
+    // A graphic whose symbol the document lacks draws nothing.
+    let holds_graphic = || {
+        let placed = layout.inlines.iter().filter_map(|inline| resolved.runs.get(inline.run)?.inline.as_ref());
+        let names: HashSet<&str> = placed.map(|graphic| graphic.symbol.as_str()).collect();
+        !names.is_empty() && d.symbols.iter().any(|s| names.contains(s.name.as_str()))
+    };
+    let draws = layout.glyphs.iter().chain(&layout.ruby).any(|g| !g.outline.elements().is_empty() || g.image.is_some() || g.colour.is_some())
+        || holds_graphic()
+        || !vectorcraft_text::decorations(&layout, fonts, &resolved).is_empty();
+    if draws {
+        return None;
+    }
+    let mut unpainted = n.clone();
+    effects::clear_clipping_text_paint(&mut unpainted);
+    if let NodeKind::Text(unpainted) = &mut unpainted.kind {
+        unpainted.type_path_paint.clone_from(&t.type_path_paint);
+    }
+    Some(unpainted)
 }
 
 /// Whether object `root` of `source` is at 0% opacity, or in a group or layer that is, and knocks
@@ -2454,10 +2477,11 @@ fn outline_text_as(
     let piece = |d: &mut Document, n: &Node| {
         if matches!(n.kind, NodeKind::Text(_)) { outlined_text_within(d, n, graphics, faces).map(|(art, _)| art) } else { None }
     };
-    if let Clips::Holder(holder) = clips
-        && let Some(out) = separate_in_place(d, holder, &text, &piece, finish)
-    {
-        return Some(out);
+    if let Clips::Holder(holder) = clips {
+        let unpainted = without_undrawn_paint(d, &text);
+        if let Some(out) = separate_in_place(d, holder, unpainted.as_ref().unwrap_or(&text), &piece, finish) {
+            return Some(out);
+        }
     }
     let region = !matches!(clips, Clips::Nothing);
     let (outlines, from, wrap_dropped) = match live {
@@ -2476,6 +2500,10 @@ fn outline_text_as(
         }
     };
     let mut outlines = Node { visible: from.visible, locked: from.locked, ..d.reid(&outlines) };
+    // A clip finds the object that replaces its clipping path by the mark.
+    if d.parent_of(from.id).and_then(|parent| d.node(parent)).is_some_and(|parent| parent.clips_by(&from)) {
+        outlines.set_clipping_path(true);
+    }
     let painted = if region { vec![] } else { vec![outlines.clone()] };
     finish(&mut outlines);
     let out = OutlinedInPlace { wrap_dropped, id: outlines.id, painted, moved: None };
@@ -2489,8 +2517,9 @@ fn outline_text_as(
 /// put in pieces by its stored paint, the pieces staying hidden. Art with a random Transform effect
 /// is baked here while it still has the source id that seeds the effect, except characters of type
 /// on a plane (`on_plane`), which the caller outlines through the checked path with that seed. The
-/// other characters of that art stay type for the caller to outline. Returns `None` for other type
-/// and an error if a piece's geometry cannot be baked in full.
+/// other characters of that art stay type for the caller to outline. Type without letters gives no
+/// art of its fills and strokes ([`without_undrawn_paint`]). Returns `None` for other type and an
+/// error if a piece's geometry cannot be baked in full.
 pub fn separate_clipping_type(d: &mut Document, id: NodeId, on_plane: bool) -> Result<Option<OutlinedInPlace>, effects::IncompleteEffect> {
     let Clips::Holder(holder) = clips_by(d, id) else { return Ok(None) };
     let Some(text) = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_))).cloned() else { return Ok(None) };
@@ -2531,7 +2560,8 @@ pub fn separate_clipping_type(d: &mut Document, id: NodeId, on_plane: bool) -> R
             }
         }
     };
-    let outlines = separate_in_place(d, holder, &text, &seeded, &|_| {});
+    let unpainted = without_undrawn_paint(d, &text);
+    let outlines = separate_in_place(d, holder, unpainted.as_ref().unwrap_or(&text), &seeded, &|_| {});
     if let Some(out) = &outlines
         && let Some((wrapper, clip)) = out.moved
         && let Some(node) = d.node_mut(wrapper)
@@ -2789,6 +2819,10 @@ pub fn separate_clipping_pieces(
     if !matches!(source.kind, NodeKind::Group { .. }) || !source.clips_as_type() {
         return Ok(None);
     }
+    // Skip laying out the group when the target type has no paint to separate.
+    if d.node(id).and_then(|n| without_undrawn_paint(d, n)).is_some_and(|unpainted| !effects::clip_paints(&Node { visible: true, ..unpainted })) {
+        return Ok(None);
+    }
     let mut shown = holder_node.clone();
     let Some(first) = shown.children_mut().and_then(|children| children.get_mut(at)) else { return Ok(None) };
     let first = Arc::make_mut(first);
@@ -2803,7 +2837,7 @@ pub fn separate_clipping_pieces(
         }
         selected
     };
-    prepare_clipping_pieces(first, &mut extracts, &mut stays, &mut hidden);
+    prepare_clipping_pieces(d, first, &mut extracts, &mut stays, &mut hidden);
     if !progresses {
         return Ok(None);
     }
@@ -2853,12 +2887,23 @@ pub fn separate_clipping_pieces(
     Ok(Some(out))
 }
 
-/// Show the type to extract and the groups around it. Leave the other type out of the paint.
-fn prepare_clipping_pieces(n: &mut Node, selected: &mut dyn FnMut(&Node) -> bool, stays: &mut bool, hidden: &mut HashSet<NodeId>) -> bool {
+/// Show the type to extract and the groups around it. Leave the other type and the paint that type
+/// has no letters for ([`without_undrawn_paint`]) out of the paint.
+fn prepare_clipping_pieces(
+    d: &Document,
+    n: &mut Node,
+    selected: &mut dyn FnMut(&Node) -> bool,
+    stays: &mut bool,
+    hidden: &mut HashSet<NodeId>,
+) -> bool {
     let extracts = match &mut n.kind {
         NodeKind::Text(_) => {
             let extracts = selected(n);
-            if !extracts {
+            if extracts {
+                if let Some(unpainted) = without_undrawn_paint(d, n) {
+                    *n = unpainted;
+                }
+            } else {
                 effects::clear_clipping_text_paint(n);
                 *stays = true;
             }
@@ -2867,7 +2912,7 @@ fn prepare_clipping_pieces(n: &mut Node, selected: &mut dyn FnMut(&Node) -> bool
         NodeKind::Group { children, clip: false } => {
             let mut extracts = false;
             for child in children {
-                extracts |= prepare_clipping_pieces(Arc::make_mut(child), selected, stays, hidden);
+                extracts |= prepare_clipping_pieces(d, Arc::make_mut(child), selected, stays, hidden);
             }
             extracts
         }
@@ -2894,7 +2939,7 @@ fn stays_apart(d: &Document, group: &Node, outlined: &dyn Fn(NodeId) -> bool) ->
         let is_type = matches!(n.kind, NodeKind::Text(_));
         let paint;
         let parts = if is_type {
-            paint = n.clip_paint();
+            paint = without_undrawn_paint(d, n).as_ref().unwrap_or(n).clip_paint();
             [paint.background.as_ref(), paint.fill.as_ref(), paint.stroke.as_ref()]
         } else {
             [n.appearance.paints_members().then_some(n), None, None]
@@ -3037,16 +3082,18 @@ fn separate_in_place(
     let at = shown.clipping_path_index()?;
     let first = Arc::make_mut(shown.children_mut()?.get_mut(at)?);
     // Hidden type gives its frame only while it is shown: the pieces are hidden again below.
-    first.visible = true;
+    *first = Node { visible: true, ..text.clone() };
     // Retrying without effects always gives a glyph region, empty when there are no letters.
     let region = effects::clip_region_path(text).is_some();
     let frame = first.clip_paint().background;
+    let marks = first.clip_crop_marks();
     if !region {
-        first.appearance.effects.clear();
+        // The Crop Marks stay, so that they are a piece of their own.
+        first.appearance.effects.retain(|e| marks.is_some() && e.id == effects::CROP_MARKS);
     }
     let mut separated = effects::separate_type_clip(&shown)?;
     if !region {
-        clip_all_away(&mut separated, text, frame.as_ref());
+        clip_all_away(&mut separated, text, frame.as_ref(), marks.as_ref());
     }
     keep_sublayers(&mut separated);
     let mut out = OutlinedInPlace { wrap_dropped: false, id: text.id, painted: vec![], moved: None };
@@ -3059,18 +3106,27 @@ fn separate_in_place(
 }
 
 /// Empty the region in `n`, the group or layer that `text` clipped, put in pieces without its
-/// effects, and give the pieces that paint those effects: `frame` is the type's frame with them.
-fn clip_all_away(n: &mut Node, text: &Node, frame: Option<&Node>) {
+/// effects but Crop Marks, and give the pieces that paint those effects: `frame` is the type's frame with
+/// them, below the clip group in `n`, and `marks` the box of its Crop Marks, above it.
+fn clip_all_away(n: &mut Node, text: &Node, frame: Option<&Node>, marks: Option<&Node>) {
     let (holder, clip_at) = (n.id, n.clipping_path_index());
+    let mut above = false;
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         if c.id == holder {
-            clip_all_away(Arc::make_mut(c), text, frame);
+            clip_all_away(Arc::make_mut(c), text, frame, marks);
+            above = true;
         } else if c.id == text.id {
             let c = Arc::make_mut(c);
-            match (&mut c.kind, frame) {
+            match (&mut c.kind, if above { marks } else { frame }) {
                 (NodeKind::Path { path, .. }, _) if clip_at == Some(i) => *path = Default::default(),
-                (NodeKind::Text(_), _) => c.appearance.effects = text.appearance.effects.clone(),
-                (_, Some(frame)) => *c = frame.clone(),
+                (NodeKind::Text(_), _) => {
+                    c.appearance.effects = text.appearance.effects.clone();
+                    if !above {
+                        // The fills are in the clip group, and the marks draw over it.
+                        c.appearance.effects.retain(|e| !e.visible || e.id != effects::CROP_MARKS);
+                    }
+                }
+                (_, Some(piece)) => *c = piece.clone(),
                 _ => {}
             }
         }
@@ -4519,6 +4575,43 @@ mod tests {
     }
 
     #[test]
+    fn expanded_tiles_keep_their_pattern_definitions() {
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+
+        let mut d = Document::new(40.0, 40.0);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut path = black_square(&mut d, tile);
+        for level in 1..=5 {
+            let name = format!("Level {level}");
+            let mut art = vec![Arc::new(path)];
+            if level == 5 {
+                let mut strip = black_square(&mut d, Rect::new(0.0, 0.0, 10.0, 2.0));
+                strip.opacity = 0.5;
+                art.push(Arc::new(strip));
+            }
+            d.patterns.push(PatternDef { tile, ..PatternDef::new(&name, art) });
+            path = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(pattern_paint(&name), Paint::None, 0.0));
+        }
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, path.clone()).unwrap();
+        let mut sc = Scratch::new(d, Default::default());
+
+        let expanded = sc.tiles_expanded(&path).unwrap();
+
+        let mut names = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(&expanded, &mut |n| {
+            for i in &n.appearance.items {
+                if let Paint::Pattern { pattern, .. } = i.paint() {
+                    names.push(pattern.as_str());
+                }
+            }
+        });
+        assert!(!names.is_empty());
+        assert!(names.iter().all(|name| sc.doc.pattern(name).is_some()), "tile patterns: {names:?}");
+    }
+
+    #[test]
     fn plain_symbols_share_a_budget_and_release_the_current_path() {
         let mut d = Document::new(10.0, 10.0);
         let art = Node::group(d.alloc_id(), vec![]);
@@ -5260,8 +5353,8 @@ mod tests {
 
     /// A root converted without its layer gives the image of a rendered member in its symbol's art,
     /// or its shaded faces when the layer has an effect that reshapes paths only. That effect does not
-    /// reach the art of an instance without a geometry effect of its own, nor art in a painted group or
-    /// layer.
+    /// reach the 3D art that an instance without a geometry effect of its own shows, nor art in a painted
+    /// group or layer.
     #[test]
     fn rendered_members_in_a_root_follow_the_effects_of_its_layer() {
         use serde_json::json;

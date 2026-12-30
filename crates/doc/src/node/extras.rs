@@ -101,6 +101,10 @@ pub struct ImageMarks {
     /// The raster effects of the object are those of its one stroke: Feather, Inner Glow and Rasterize
     /// with Create Clipping Mask cut to the outline of what the stroke paints, not to the path.
     pub cuts_to_stroke: bool,
+    /// The object is a group of the art that type, a placed image or a symbol instance draws under the
+    /// geometry effects around it. Its Rasterize image is made of that art, and its Transform effects
+    /// place the image as they place that of the object the art is of.
+    pub placed_art: bool,
     /// The blend mode that the pixels of the object's raster effects are drawn with: that of the fill
     /// or stroke the object is made of. Its shadows and glows are drawn with their own.
     pub blend: vectorcraft_color::BlendMode,
@@ -108,7 +112,16 @@ pub struct ImageMarks {
 
 impl Default for ImageMarks {
     fn default() -> Self {
-        Self { draws: 1, images: 0, symbol_images: 0, moves_art: Vec::new(), items_stay: false, cuts_to_stroke: false, blend: Default::default() }
+        Self {
+            draws: 1,
+            images: 0,
+            symbol_images: 0,
+            moves_art: Vec::new(),
+            items_stay: false,
+            cuts_to_stroke: false,
+            placed_art: false,
+            blend: Default::default(),
+        }
     }
 }
 
@@ -142,6 +155,10 @@ pub struct NodeExtras {
     /// With [`Self::drawn_object`]: the object is a symbol instance, whose pieces have the ids of its
     /// symbol's art. Copies keep it. Documents do not save it.
     pub drawn_instance: bool,
+    /// This node is a Transform effect copy of a template layer or one of its descendants.
+    /// ID repair clears the mark and gives eligible copies new IDs so the source keeps its own.
+    /// Documents do not save the mark.
+    pub effect_copy: bool,
     /// While the images that Transform effects place are measured, drawn or exported: how often those
     /// around this object draw it, and which of its Transform effects place none. Copies keep it.
     /// Documents do not save it, and nothing in a document sets it.
@@ -150,6 +167,13 @@ pub struct NodeExtras {
     /// effect and, last, the art that effect draws. The effects around it take only that art into their
     /// reference box. Copies keep it. Documents do not save it.
     pub measured_by_last: bool,
+    /// While effects run on art: this group holds an object and, last, the crop marks that it carries,
+    /// also where the objects of the art have the id 0. Copies keep it. Documents do not save it.
+    pub carries_marks: bool,
+    /// On the box that the Crop Marks of clipping type with inline graphics go around
+    /// ([`Node::clip_paint`]): that type, to measure how far its graphics paint past the box in a
+    /// document. Copies keep it. Documents do not save it.
+    pub marks_around: Option<std::sync::Arc<Node>>,
     /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
     /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
     /// Copies keep them. Documents do not save them.
@@ -173,6 +197,9 @@ pub struct NodeExtras {
     /// During AI import, this is the root art of an unlinked mask in the layer's reduced units.
     /// Documents do not save this flag.
     pub compact_unlinked_mask: bool,
+    /// During AI import, this group is the drawn steps of a blend that waits to become live, and these are
+    /// the bounds of the live blend. Area type keeps out of them. Documents do not save them.
+    pub blend_box: Option<Rect>,
     /// During AI import, the id that the linked image of a placed file was read under. Copies keep it, also
     /// those with ids of their own, so what the import knows of the placed file goes for them too.
     /// Documents do not save it.
@@ -223,9 +250,15 @@ pub struct NodeExtras {
     /// effects still use the stroke row after an Envelope maps this path. Documents do not save
     /// this flag.
     pub outlined_text_stroke: bool,
+    /// Art that type paints as a clipping path, in the temporary art of a symbol instance: the
+    /// effects of the instance's fill and stroke do not go on it. Documents do not save this flag.
+    pub clip_type_paint: bool,
     /// What this shape is from, while an Effect › Pathfinder effect that removes strokes evaluates
     /// its members. Copies keep it. Documents do not save it.
     pub shape_source: Option<ShapeSource>,
+    /// The group or layer that this object paints one fill or stroke of, in art evaluated for a writer
+    /// that draws the outlines several of them share once. Copies keep it. Documents do not save it.
+    pub paint_row_of: Option<NodeId>,
     /// The members of Intertwines that this shape is part of, from the innermost Intertwine out, while an
     /// Effect › Pathfinder effect takes members that pass over each other. Copies keep it. Documents do
     /// not save it.
@@ -347,6 +380,10 @@ pub struct NodeExtras {
     /// knockout group its knockout shape is the whole area of its triangle, not only where the
     /// image is opaque ([`Node::knockout_outline`]).
     pub warp_piece: bool,
+    /// As a warp piece, the corners of the triangle it was cut with, as fractions of the width and height
+    /// of its image. The triangle reaches past the piece's cell of the image, and past the image itself
+    /// at its edge. `None` for a piece of a file that does not hold it ([`crate::live::cut_outline`]).
+    pub warp_outline: Option<[[f32; 2]; 3]>,
     /// A group of the pieces a clipping path's fills and strokes draw once their geometry effects
     /// are applied, one path or compound path per fill and stroke, or of the painted frames of one story:
     /// as the clipping path of a clip group it paints those pieces as the path or the type paints its
@@ -453,8 +490,11 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     mask_copied_whole: None,
     drawn_object: false,
     drawn_instance: false,
+    effect_copy: false,
     image_marks: None,
     measured_by_last: false,
+    carries_marks: false,
+    marks_around: None,
     inside_symbols: None,
     kept_shape: false,
     flat_of: None,
@@ -462,6 +502,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     expanded_mesh_session: None,
     mask: None,
     compact_unlinked_mask: false,
+    blend_box: None,
     placed_image: None,
     trace: None,
     wrap: None,
@@ -477,7 +518,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     operand_instance: false,
     converted_type: false,
     outlined_text_stroke: false,
+    clip_type_paint: false,
     shape_source: None,
+    paint_row_of: None,
     woven: Vec::new(),
     hidden_text_strokes: false,
     pixelated: false,
@@ -516,6 +559,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     pixel_aligned: false,
     color_mask: None,
     warp_piece: false,
+    warp_outline: None,
     clip_pieces: false,
     clip_intersect: false,
     clip_wrapper: false,
@@ -716,7 +760,7 @@ impl Node {
     }
 
     /// Does type find text wrap options in this object: its own, or those of a shown object in a group?
-    fn shows_text_wrap(&self) -> bool {
+    pub fn shows_text_wrap(&self) -> bool {
         self.visible
             && (self.extras().wrap.is_some()
                 || matches!(self.kind, NodeKind::Group { .. }) && self.children().into_iter().flatten().any(|c| c.shows_text_wrap()))

@@ -3,6 +3,7 @@
 
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
+use vectorcraft_doc::Node;
 use vectorcraft_doc::live::EnvelopeKind;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 use vectorcraft_trace::Raster;
@@ -981,6 +982,259 @@ fn a_patch_checks_the_surface_of_a_mockup_inserted_in_parts() {
     let result = s.execute("document.patch", &patch).unwrap();
     let copy = NodeId(result["ids"][0].as_u64().unwrap());
     assert_eq!(mesh(&mut s, copy), laid);
+}
+
+/// Two Mockups with surfaces of their own exchange their artwork, by an order patch: each lays what
+/// it gets on its own surface.
+#[test]
+fn a_patch_that_swaps_the_artwork_of_two_mockups_lays_it_on_the_new_surfaces() {
+    let (mut s, .., first) = mockup();
+    let photo = place(&mut s, "wall.png", (0.0, 0.0, 400.0), folds(20.0, 0.1));
+    let square = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    select(&mut s, &[photo, square]);
+    let second = id_of(&s.execute("object.mockup.make", &json!({})).unwrap());
+    let corners = json!([[50, 60], [250, 50], [260, 250], [40, 240]]);
+    s.execute("object.mockup.set", &json!({"id": second.0, "corners": corners})).unwrap();
+    let ids = [first, second];
+    let meshes = ids.map(|id| mesh(&mut s, id));
+    assert_ne!(meshes[0], meshes[1]);
+
+    let parts = ids.map(|id| s.doc().unwrap().doc.children(Some(id)).unwrap().iter().map(|n| n.id.0).collect::<Vec<_>>());
+    let mut patch = replacing(&mut s, json!(null));
+    patch.as_object_mut().unwrap().remove("replace");
+    patch["order"] = json!([
+        {"parent": first.0, "children": [parts[0][0], parts[1][1]]},
+        {"parent": second.0, "children": [parts[1][0], parts[0][1]]},
+    ]);
+    s.execute("document.patch", &patch).unwrap();
+    assert_eq!(info(&mut s, first)["artwork"], json!(parts[1][1]));
+    assert_eq!(info(&mut s, second)["artwork"], json!(parts[0][1]));
+    assert_eq!(ids.map(|id| mesh(&mut s, id)), meshes);
+}
+
+/// The points of the mesh of the Mockup `group`, wherever it is stored.
+fn mesh_in(group: &Node) -> Vec<Point> {
+    let NodeKind::Envelope { kind, .. } = &group.children().unwrap()[1].kind else { panic!("an envelope") };
+    let EnvelopeKind::Mesh { points, .. } = &**kind else { panic!("a mesh") };
+    points.clone()
+}
+
+/// A Mockup with the surface that it gets from new corners and the mesh that it had before, and the
+/// mesh that belongs to the new surface.
+fn surface_without_its_mesh(s: &mut Session, id: NodeId) -> (Node, Vec<Point>) {
+    let mut node = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let corners = json!([[50, 60], [250, 50], [260, 250], [40, 240]]);
+    s.execute("object.mockup.set", &json!({"id": id.0, "corners": corners})).unwrap();
+    let set = s.doc().unwrap().doc.node(id).unwrap();
+    node.extras_mut().mockup = set.extras().mockup.clone();
+    let laid = mesh_in(set);
+    assert_ne!(mesh_in(&node), laid);
+    (node, laid)
+}
+
+/// The square `id` under an opacity mask with the art `art`.
+fn masked(s: &Session, id: NodeId, art: &Node) -> Node {
+    let mut node = s.doc().unwrap().doc.node(id).unwrap().clone();
+    node.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art.clone(), true)));
+    node
+}
+
+/// A Mockup that a patch sends in the art of a symbol, a pattern or an opacity mask has its artwork
+/// laid on its surface, as one in a layer has.
+#[test]
+fn a_patch_lays_the_mockups_in_symbols_patterns_and_masks() {
+    let (mut s, .., id) = mockup();
+    let (art, laid) = surface_without_its_mesh(&mut s, id);
+    let square = rect(&mut s, 300.0, 300.0, 40.0, 40.0);
+    let parent = s.doc().unwrap().doc.parent_of(square).unwrap();
+    let node = json!(masked(&s, square, &art));
+    let mut patch = replacing(&mut s, node.clone());
+    patch["insert"] = json!([{"parent": parent.0, "node": node}]);
+    patch["symbols"] = json!([{"name": "Cup", "art": art}]);
+    patch["patterns"] = json!([{"name": "Cups", "tile": [0, 0, 400, 400], "art": [art]}]);
+    let copy = NodeId(s.execute("document.patch", &patch).unwrap()["ids"][0].as_u64().unwrap());
+
+    let d = &s.doc().unwrap().doc;
+    let symbol = d.symbols.iter().find(|symbol| symbol.name == "Cup").unwrap();
+    assert_eq!(mesh_in(&symbol.art), laid, "in a symbol");
+    assert_eq!(mesh_in(&d.pattern("Cups").unwrap().art[0]), laid, "in a pattern");
+    for (id, what) in [(square, "a replaced object"), (copy, "an inserted object")] {
+        let mask = d.node(id).unwrap().extras().mask.as_deref().unwrap();
+        assert_eq!(mesh_in(&mask.art), laid, "in the mask of {what}");
+    }
+}
+
+/// The canvas ends for a mask, which lies on the page, and not for the art of a symbol.
+#[test]
+fn a_patch_refuses_a_mockup_beyond_the_canvas_in_a_mask() {
+    let (mut s, .., id) = mockup();
+    let square = rect(&mut s, 300.0, 300.0, 40.0, 40.0);
+    let d = &s.doc().unwrap().doc;
+    let mut art = d.node(id).unwrap().clone();
+    let photo = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+    photo.transform(craft_geom::Affine::translate((d.coord_limit(), 0.0)), false);
+    let old = mesh_in(&art);
+    let node = json!(masked(&s, square, &art));
+    let mut patch = replacing(&mut s, node);
+    refused(&mut s, "document.patch", patch.clone(), "artwork reaches beyond the canvas");
+
+    patch.as_object_mut().unwrap().remove("replace");
+    patch["symbols"] = json!([{"name": "Cup", "art": art}]);
+    s.execute("document.patch", &patch).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let laid = mesh_in(&d.symbols.iter().find(|symbol| symbol.name == "Cup").unwrap().art);
+    assert!(laid[0].x > old[0].x + d.coord_limit() / 2.0, "the artwork follows its photo: {:?}", laid[0]);
+
+    // A mask in the symbol's art is in the symbol's space.
+    let nested = masked(&s, square, &art);
+    let mut patch = replacing(&mut s, json!(null));
+    patch.as_object_mut().unwrap().remove("replace");
+    patch["symbols"] = json!([{"name": "Cup", "art": nested}]);
+    s.execute("document.patch", &patch).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let symbol = d.symbols.iter().find(|symbol| symbol.name == "Cup").unwrap();
+    assert_eq!(mesh_in(&symbol.art.extras().mask.as_deref().unwrap().art), laid);
+}
+
+/// The ruler guides in the art of a symbol or pattern are left out before its Mockups are laid: a
+/// guide in the group of one does not keep the mesh that was sent.
+#[test]
+fn a_patch_lays_a_stored_mockup_that_was_sent_with_a_ruler_guide() {
+    let (mut s, .., id) = mockup();
+    let (mut art, laid) = surface_without_its_mesh(&mut s, id);
+    let guide = NodeKind::RulerGuide { vertical: true, pos: 30.0, angle: 0.0, artboard: None };
+    art.children_mut().unwrap().push(Arc::new(Node::new(NodeId(900), guide)));
+    let mut patch = replacing(&mut s, json!(null));
+    patch.as_object_mut().unwrap().remove("replace");
+    patch["symbols"] = json!([{"name": "Cup", "art": art}]);
+    patch["patterns"] = json!([{"name": "Cups", "tile": [0, 0, 400, 400], "art": [art]}]);
+    s.execute("document.patch", &patch).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let symbol = d.symbols.iter().find(|symbol| symbol.name == "Cup").unwrap();
+    for stored in [&symbol.art, &d.pattern("Cups").unwrap().art[0]] {
+        assert_eq!(stored.children().unwrap().len(), 2);
+        assert_eq!(mesh_in(stored), laid);
+    }
+}
+
+/// Nor does a guide let a surface that can't be used into the art of a symbol or pattern.
+#[test]
+fn a_patch_refuses_a_stored_mockup_with_a_ruler_guide_and_an_unusable_surface() {
+    let (mut s, .., id) = mockup();
+    let mut art = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let guide = NodeKind::RulerGuide { vertical: true, pos: 30.0, angle: 0.0, artboard: None };
+    art.children_mut().unwrap().push(Arc::new(Node::new(NodeId(900), guide)));
+    let mut extras = art.extras_mut();
+    let spec = extras.mockup.as_mut().unwrap();
+    spec.corners = [(0.0, 0.0), (1.0, 0.0), (0.5, 1.0), (0.0, 1.0)].map(Point::from);
+    spec.placement.y = -1.0;
+    drop(extras);
+
+    let mut patch = replacing(&mut s, json!(null));
+    patch.as_object_mut().unwrap().remove("replace");
+    let symbols = json!([{"name": "Cup", "art": art}]);
+    let patterns = json!([{"name": "Cups", "tile": [0, 0, 400, 400], "art": [art]}]);
+    for (key, definitions) in [("symbols", symbols), ("patterns", patterns)] {
+        let mut patch = patch.clone();
+        patch[key] = definitions;
+        refused(&mut s, "document.patch", patch, "the settings of a Mockup can't be used");
+    }
+}
+
+/// An insert that a patch leaves out, into a group that only the preview of a drag has, is not laid:
+/// its Mockup beyond the canvas does not refuse the rest of the patch.
+#[test]
+fn a_patch_does_not_lay_an_insert_it_leaves_out() {
+    let (mut s, .., id) = mockup();
+    let square = rect(&mut s, 300.0, 300.0, 40.0, 40.0);
+    let other = rect(&mut s, 350.0, 300.0, 40.0, 40.0);
+    let d = &s.doc().unwrap().doc;
+    let layer = d.parent_of(square).unwrap();
+    let mut art = d.node(id).unwrap().clone();
+    let photo = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+    photo.transform(craft_geom::Affine::translate((d.coord_limit(), 0.0)), false);
+    let node = json!(masked(&s, square, &art));
+    let mut renamed = json!(d.node(other).unwrap());
+    renamed["name"] = json!("Other");
+    let before: Vec<_> = d.children(Some(layer)).unwrap().iter().map(|n| n.id).collect();
+
+    select(&mut s, &[square]);
+    s.begin_interaction("Group").unwrap();
+    s.preview("object.group", &json!({})).unwrap();
+    let children = s.doc().unwrap().doc.children(Some(layer)).unwrap();
+    let group = children.iter().map(|n| n.id).find(|id| !before.contains(id)).unwrap();
+    let mut patch = replacing(&mut s, renamed);
+    patch["insert"] = json!([{"parent": group.0, "node": node}]);
+    let result = s.execute("document.patch", &patch).unwrap();
+    assert_eq!(result["skippedInserts"], json!([0]));
+    assert_eq!(s.doc().unwrap().doc.node(other).unwrap().name.as_deref(), Some("Other"));
+}
+
+/// A patch leaves an unchanged Mockup in a locked object's mask alone and fits the mesh in a copy.
+/// It refuses a mesh-only change that doesn't fit and accepts one that repairs the stale mesh.
+#[test]
+fn a_patch_leaves_an_unchanged_mockup_in_a_mask_as_it_is() {
+    let (mut s, .., id) = mockup();
+    let surface = s.doc().unwrap().doc.node(id).unwrap().extras().mockup.clone();
+    let (art, laid) = surface_without_its_mesh(&mut s, id);
+    let old = mesh_in(&art);
+    let square = rect(&mut s, 300.0, 300.0, 40.0, 40.0);
+    let other = rect(&mut s, 350.0, 300.0, 40.0, 40.0);
+    let mut node = masked(&s, square, &art);
+    node.locked = true;
+    s.edit("Mask", |d, _| {
+        *d.node_mut(square).unwrap() = node;
+        d.fix_next_id();
+        Ok(())
+    })
+    .unwrap();
+    let sent = s.doc().unwrap().doc.node(square).unwrap().clone();
+    let parent = s.doc().unwrap().doc.parent_of(square).unwrap();
+    let mut patch = replacing(&mut s, json!(sent));
+    patch["remove"] = json!([other.0]);
+    patch["insert"] = json!([{"parent": parent.0, "node": sent}]);
+    let copy = NodeId(s.execute("document.patch", &patch).unwrap()["ids"][0].as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(other).is_none());
+    let in_mask = |id: NodeId| mesh_in(&d.node(id).unwrap().extras().mask.as_deref().unwrap().art);
+    assert_eq!(in_mask(square), old);
+    assert_eq!(in_mask(copy), laid);
+
+    let mut back = d.node(copy).unwrap().clone();
+    let mut bent = d.node(square).unwrap().clone();
+    let group = Arc::make_mut(&mut bent.extras_if_any().unwrap().mask.as_mut().unwrap().art);
+    let NodeKind::Envelope { kind, .. } = &mut Arc::make_mut(&mut group.children_mut().unwrap()[1]).kind else { panic!("an envelope") };
+    let EnvelopeKind::Mesh { points, .. } = &mut **kind else { panic!("a mesh") };
+    points[0].x -= 5.0;
+    let mut patch = replacing(&mut s, json!(bent));
+    patch["editLocked"] = json!(true);
+    refused(&mut s, "document.patch", patch, "stays on its surface");
+
+    let copy_mask = back.extras().mask.as_deref().unwrap();
+    let NodeKind::Envelope { kind: fitted, .. } = &copy_mask.art.children().unwrap()[1].kind else { panic!("an envelope") };
+    let mut repaired = sent;
+    let group = Arc::make_mut(&mut repaired.extras_if_any().unwrap().mask.as_mut().unwrap().art);
+    let NodeKind::Envelope { kind, .. } = &mut Arc::make_mut(&mut group.children_mut().unwrap()[1]).kind else { panic!("an envelope") };
+    kind.clone_from(fitted);
+    let mut patch = replacing(&mut s, json!(repaired));
+    patch["editLocked"] = json!(true);
+    s.execute("document.patch", &patch).unwrap();
+    let mask = s.doc().unwrap().doc.node(square).unwrap().extras().mask.as_deref().unwrap();
+    assert_eq!(mesh_in(&mask.art), laid);
+
+    // The copy is laid again when its surface changes or it gets another envelope.
+    for envelope in [None, Some(NodeId(900))] {
+        let group = Arc::make_mut(&mut back.extras_if_any().unwrap().mask.as_mut().unwrap().art);
+        group.extras_mut().mockup = surface.clone();
+        if let Some(id) = envelope {
+            Arc::make_mut(&mut group.children_mut().unwrap()[1]).id = id;
+        }
+        let mut patch = replacing(&mut s, json!(back));
+        patch["editLocked"] = json!(true);
+        s.execute("document.patch", &patch).unwrap();
+        let mask = s.doc().unwrap().doc.node(copy).unwrap().extras().mask.as_deref().unwrap();
+        assert_eq!(mesh_in(&mask.art), old);
+    }
 }
 
 /// Saved and opened, a Mockup keeps its surface, relief and artwork, and can still be changed.

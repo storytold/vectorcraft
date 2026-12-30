@@ -421,21 +421,8 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
             let reach = || slice_reach(&mut app.canvas.slice_reach, st.uid, &st.doc, inputs, interaction);
             st.doc.slice_layout(|_| st.plugin_effects.view(reach))
         });
-        // A single explicit slice needs only one membership check. For multiple slices, index the
-        // selection once rather than scanning it separately for each slice (auto slices have no id).
-        let selected = layout
-            .iter()
-            .filter_map(|a| a.id)
-            .nth(1)
-            .is_some()
-            .then(|| st.selection.slices.iter().chain(&st.selection.objects).copied().collect::<HashSet<_>>());
-        // A targeted layer's slice is selected alone, not the slices of the art its target selects.
-        let targeted = app.session.targeted_layer_slice();
-        let is_selected = |id| match (targeted, &selected) {
-            (Some(layer), _) => id == layer,
-            (None, Some(ids)) => ids.contains(&id),
-            (None, None) => st.selection.slices.contains(&id) || st.selection.objects.contains(&id),
-        };
+        let selected: HashSet<NodeId> =
+            if layout.iter().any(|a| a.id.is_some()) { st.selected_slice_ids().into_iter().collect() } else { HashSet::new() };
         let prefs = &app.session.prefs;
         m.slice_color = Some(Srgba::from(pref_color(&prefs.slice_line_color, Color32::from_rgb(0xff, 0x3f, 0x3f))));
         m.slice_numbers = prefs.show_slice_numbers;
@@ -447,7 +434,7 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
             };
             // PLAN: `SliceItem::id` is `Option<u32>`; a stored slice's node id is `NodeId(u64)`.
             m.slices.push(SliceItem::new(a.number, a.id.and_then(|id| u32::try_from(id.0).ok()), a.rect, origin));
-            if a.id.is_some_and(is_selected) {
+            if a.id.is_some_and(|id| selected.contains(&id)) {
                 m.slice_selected.push(a.number);
             }
         }

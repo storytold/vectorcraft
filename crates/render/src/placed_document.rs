@@ -8,7 +8,8 @@
 //!
 //! On screen ([`RenderOptions::progressive_placed`]): a placed document can't be edited, so what
 //! it shows is cached as a bitmap per file, color context and zoom step (a power of two, in device
-//! pixels per point), shared by objects showing that file with the same color settings and profiles. Images inside it whose pixels can't be
+//! pixels per point), shared by objects showing that file with the same color settings, profiles,
+//! readable files and saved preview ([`shown_key`]). Images inside it whose pixels can't be
 //! decoded are drawn as crossed boxes in the bitmap when the frame marks them
 //! ([`RenderOptions::mark_undecoded_images`]), and the bitmaps with and without marks are kept
 //! apart. A bitmap of a file that draws plug-in effects or type is made again once a plug-in is
@@ -29,7 +30,8 @@
 //! tell of that read as they do of a bitmap ([`Renderer::ask_for_placed_files`]).
 //!
 //! A document opened with only its placed documents' previews ([`ImageBlob::is_proxy`]) shows them
-//! up to their resolution; past it the file is read again in the background
+//! up to their resolution in the color settings they were made or first drawn in; past it, and in
+//! other color settings, the file is read again in the background
 //! ([`vectorcraft_doc::placed_document::full_bytes`]), the preview standing in until then (and for
 //! good when the file can't be found). Placed documents inside a placed document are drawn the
 //! same way, up to [`MAX_DEPTH`] deep; deeper ones show their previews. Exact canvas drawing uses
@@ -45,7 +47,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_doc::placed_document::{MAX_DEPTH, MAX_PLACED_READS, RESOURCE_PREFIX, ReadDocument, Scoped, capture_scope, unnumbered};
+use vectorcraft_doc::placed_document::{
+    MAX_DEPTH, MAX_PLACED_READS, OutputReads, RESOURCE_PREFIX, ReadDocument, Scoped, capture_scope, output_reads, unnumbered,
+};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind, PlacedDocument, SymbolBoxes};
 use vello_cpu::{Pixmap, RenderContext, kurbo, peniko};
 
@@ -71,9 +75,129 @@ const MIN_STEP: f64 = 1.0 / 64.0;
 /// ([`crate::RenderOptions::mark_undecoded_images`]), whether images are smoothed
 /// ([`crate::RenderOptions::smooth_images`]), whether black-and-white colorized images keep
 /// hard pixels ([`crate::RenderOptions::hard_image_masks`]) and whether pure CMYK black shows as
-/// RGB black ([`crate::RenderOptions::rich_black`]), plus the color settings and profile generation
-/// and the stroke trimming setting in effect.
+/// RGB black ([`crate::RenderOptions::rich_black`]), plus what else decides its colors and files
+/// ([`shown_key`]) and the stroke trimming setting in effect.
 type BitmapKey = (String, u64, Images, u64, bool);
+
+/// What a bitmap of `p`'s file (`blob`) shows besides the file: the color settings and profile
+/// generation of `cms`, the files that the calling thread may read, the folder that the file's links
+/// start in, and the saved preview that stands in when the file can't be read.
+fn shown_key(cms: &vectorcraft_color::cms::Cms, p: &PlacedDocument, blob: Option<&ImageBlob>) -> u64 {
+    use vectorcraft_doc::placed_document::{caller_number, link_folder, saved_preview};
+    let preview = blob.and_then(saved_preview).map(preview_id);
+    let mut h = DefaultHasher::new();
+    (crate::color_settings_key(cms), caller_number(), link_folder(&p.link.path), preview).hash(&mut h);
+    h.finish()
+}
+
+/// The most buffers whose [`preview_id`] is remembered.
+const PREVIEW_IDS: usize = 4096;
+
+/// A number for the contents of a saved preview: equal previews in two buffers have the same one.
+fn preview_id(bytes: &Arc<Vec<u8>>) -> u64 {
+    /// By the buffer's address, which no other buffer has while the weak pointer is kept.
+    type Ids = HashMap<usize, (Weak<Vec<u8>>, u64)>;
+    static IDS: LazyLock<Mutex<Ids>> = LazyLock::new(Default::default);
+    let at = Arc::as_ptr(bytes).addr();
+    if let Some((_, id)) = lock(&IDS).get(&at) {
+        return *id;
+    }
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    let id = h.finish();
+    let mut ids = lock(&IDS);
+    if ids.len() >= PREVIEW_IDS {
+        ids.retain(|_, (bytes, _)| bytes.strong_count() > 0);
+        if ids.len() >= PREVIEW_IDS {
+            ids.clear();
+        }
+    }
+    ids.insert(at, (Arc::downgrade(bytes), id));
+    id
+}
+
+/// The color settings that each saved preview is right in, by the file it shows ([`file_preview`]).
+static PREVIEW_COLORS: LazyLock<Mutex<PreviewColors>> = LazyLock::new(Default::default);
+/// The most previews whose colors are remembered, and the most color settings of each.
+const PREVIEW_COLORS_KEPT: (usize, usize) = (4096, 8);
+
+/// See [`PREVIEW_COLORS`].
+#[derive(Default)]
+struct PreviewColors {
+    /// By [`file_preview`]: when each was looked up last, and its color settings ([`preview_colors`]).
+    previews: HashMap<u64, (u64, Vec<u64>)>,
+    clock: u64,
+}
+
+impl PreviewColors {
+    /// The color settings that preview `id` is right in, marked used.
+    fn of(&mut self, id: u64) -> &mut Vec<u64> {
+        self.clock += 1;
+        if self.previews.len() >= PREVIEW_COLORS_KEPT.0
+            && !self.previews.contains_key(&id)
+            && let Some(oldest) = self.previews.iter().min_by_key(|(_, (used, _))| *used).map(|(id, _)| *id)
+        {
+            self.previews.remove(&oldest);
+        }
+        let (used, colors) = self.previews.entry(id).or_default();
+        *used = self.clock;
+        colors
+    }
+}
+
+/// What decides the colors of a preview made with `cms`: its RGB and CMYK profiles, the intent and the
+/// black point compensation.
+fn preview_colors(cms: &vectorcraft_color::cms::Cms) -> u64 {
+    use vectorcraft_color::cms::ProfileKind;
+    let profiles = [ProfileKind::Rgb, ProfileKind::Cmyk].map(|kind| cms.source_profile_identity(kind));
+    let mut h = DefaultHasher::new();
+    (profiles, cms.settings().intent, cms.settings().bpc).hash(&mut h);
+    h.finish()
+}
+
+/// The [`PREVIEW_COLORS`] entry of the saved preview `bytes` of file `key`: another file with an equal
+/// preview can show others in the same color settings.
+fn file_preview(key: &str, bytes: &Arc<Vec<u8>>) -> u64 {
+    let mut h = DefaultHasher::new();
+    (key, preview_id(bytes)).hash(&mut h);
+    h.finish()
+}
+
+/// Remember that the saved preview `bytes` shows file `key` as the color settings `cms` do.
+pub fn note_preview_colors(key: &str, bytes: &Arc<Vec<u8>>, cms: &vectorcraft_color::cms::Cms) {
+    let (id, now) = (file_preview(key, bytes), preview_colors(cms));
+    let mut kept = lock(&PREVIEW_COLORS);
+    let colors = kept.of(id);
+    if !colors.contains(&now) {
+        if colors.len() >= PREVIEW_COLORS_KEPT.1 {
+            colors.remove(0);
+        }
+        colors.push(now);
+    }
+}
+
+/// Whether the saved preview `bytes` shows file `key` as the color settings `cms` do. `None` when
+/// nothing is known of it ([`note_preview_colors`]).
+pub fn preview_shows(key: &str, bytes: &Arc<Vec<u8>>, cms: &vectorcraft_color::cms::Cms) -> Option<bool> {
+    let (id, now) = (file_preview(key, bytes), preview_colors(cms));
+    let mut kept = lock(&PREVIEW_COLORS);
+    kept.previews.contains_key(&id).then(|| kept.of(id).contains(&now))
+}
+
+/// [`preview_shows`] in the active color settings. A preview of which nothing is known, as one of a
+/// document just opened, counts as made with those it is first drawn in.
+fn preview_shows_now(key: &str, bytes: &Arc<Vec<u8>>) -> bool {
+    let cms = vectorcraft_color::cms::active();
+    let (id, now) = (file_preview(key, bytes), preview_colors(&cms));
+    let mut kept = lock(&PREVIEW_COLORS);
+    let colors = kept.of(id);
+    if colors.is_empty() {
+        colors.push(now);
+        true
+    } else {
+        colors.contains(&now)
+    }
+}
 
 /// How a bitmap's images are drawn: (marked when undecoded, smoothed
 /// ([`crate::RenderOptions::image_smoothing`]), image masks kept hard), and whether the art's pure
@@ -88,9 +212,10 @@ type Images = (bool, (bool, bool), bool, bool);
 /// to it were found ([`vectorcraft_doc::placed_document::stand_ins_revision`]). All are taken
 /// before the art is drawn. A bitmap whose inputs have changed since, also while it was drawn,
 /// is made again, and shown until the new one is ready. A bitmap scaled from the file's saved
-/// preview reads none of these and counts as up to date. It records whether it stands in for a
-/// file that could not be read ([`Bitmaps::keep_drawn`]). A bitmap drawn without an image for want
-/// of memory for its inks is never up to date, so the image is drawn once there is memory.
+/// preview reads none of these. It records whether it stands in for a file that could not be read
+/// ([`Bitmaps::keep_drawn`]) and becomes out of date when its read pause ends. A bitmap drawn
+/// without an image for want of memory for its inks is never up to date, so the image is drawn once
+/// there is memory.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Inputs {
     plugins: Option<u64>,
@@ -112,6 +237,9 @@ struct Inputs {
     image_places: bool,
     /// The contour gradients in the pixels that were not drawn at their resolution.
     contours: ContourCounts,
+    /// The [`shown_key`] without a preview, for a bitmap drawn from its file: beside another saved
+    /// preview the file shows the same ([`Bitmaps::adopt`]).
+    from_file: Option<u64>,
 }
 
 impl Inputs {
@@ -288,15 +416,15 @@ pub(crate) fn scheduled(key: &str) -> usize {
     lock(&SCHEDULED).get(key).copied().unwrap_or(0)
 }
 
-/// Mark the bitmaps of file `key` at zoom `step`, with and without marks on undecoded images, as
-/// not kept past [`MAX_BYTES`].
+/// Mark the bitmaps of `object`'s file (`blob`) at zoom `step`, with and without marks on undecoded
+/// images, as not kept past [`MAX_BYTES`].
 #[cfg(test)]
-pub(crate) fn mark_unkept(key: &str, step: f64) {
+pub(crate) fn mark_unkept(object: &PlacedDocument, blob: &ImageBlob, step: f64) {
     for mark in [false, true] {
         for (smooth, hard) in [(false, false), (false, true), (true, false), (true, true)] {
-            let colors = crate::color_settings_key(&vectorcraft_color::cms::active());
+            let shown = shown_key(&vectorcraft_color::cms::active(), object, Some(blob));
             for (shrunk, rich) in [(false, false), (false, true), (true, false), (true, true)] {
-                lock(&UNKEPT).insert((key.to_string(), step.to_bits(), (mark, (smooth, shrunk), hard, rich), colors, trims_inner_lobes()));
+                lock(&UNKEPT).insert((object.key.clone(), step.to_bits(), (mark, (smooth, shrunk), hard, rich), shown, trims_inner_lobes()));
             }
         }
     }
@@ -327,6 +455,26 @@ impl Bitmaps {
         let b = self.map.get_mut(k)?;
         b.used = clock;
         Some((b.pm.clone(), b.inputs))
+    }
+
+    /// Keep a bitmap drawn from the file beside another saved preview as bitmap `k` too, when there is
+    /// no bitmap `k`. `from_file` is what [`Inputs::from_file`] of such a bitmap is.
+    fn adopt(&mut self, k: &BitmapKey, from_file: u64) {
+        if self.map.contains_key(k) {
+            return;
+        }
+        let same = |other: &BitmapKey| (&other.0, other.1, other.2, other.4) == (&k.0, k.1, k.2, k.4);
+        let Some(b) = self.map.iter().find(|(other, b)| b.inputs.from_file == Some(from_file) && same(other)).map(|(_, b)| b) else {
+            return;
+        };
+        let size = b.pm.width() as usize * b.pm.height() as usize * 4;
+        if self.bytes + size > MAX_BYTES {
+            return;
+        }
+        self.clock += 1;
+        let adopted = Bitmap { pm: b.pm.clone(), step: b.step, used: self.clock, inputs: b.inputs };
+        self.bytes += size;
+        self.map.insert(k.clone(), adopted);
     }
 
     /// The nearest zoom step for the same file, image options and color context. Prefer the
@@ -371,11 +519,18 @@ impl Bitmaps {
     /// Keep bitmap `k`, drawn from its file, when the file can't be read to make it again: it
     /// records the plug-in revision, layout inputs, stroke trimming key and stand-in revision read
     /// before the attempt where it recorded them before, so changes during the attempt still make
-    /// it out of date. One without an image for want of memory for its inks counts as up to date,
+    /// it out of date. It also records the pause after the failed read. One without an image for
+    /// want of memory for its inks counts as up to date during the pause,
     /// since the image can't be drawn without the file. Return its updated inputs, or `None` when
     /// there is no such bitmap, or it was itself scaled from the preview, or it lacks an image and
     /// there is a `preview` to replace it.
-    fn keep_drawn(&mut self, k: &BitmapKey, (plugins, fonts, trim, stand_ins): InputsNow, preview: bool) -> Option<Inputs> {
+    fn keep_drawn(
+        &mut self,
+        k: &BitmapKey,
+        (plugins, fonts, trim, stand_ins): InputsNow,
+        preview: bool,
+        ended_pauses: Option<u64>,
+    ) -> Option<Inputs> {
         let b = self.map.get_mut(k).filter(|b| !(b.inputs.unread || preview && b.inputs.no_inks))?;
         self.clock += 1;
         b.inputs.no_inks = false;
@@ -383,7 +538,7 @@ impl Bitmaps {
         b.inputs.fonts = b.inputs.fonts.map(|_| fonts);
         b.inputs.trim = b.inputs.trim.map(|_| trim);
         b.inputs.stand_ins = b.inputs.stand_ins.map(|_| stand_ins);
-        b.inputs.ended_pauses = b.inputs.ended_pauses.map(|_| pauses_ended());
+        b.inputs.ended_pauses = ended_pauses.or_else(|| b.inputs.ended_pauses.map(|_| pauses_ended()));
         b.used = self.clock;
         Some(b.inputs)
     }
@@ -437,6 +592,8 @@ struct Job {
     scope: Option<Scoped>,
     /// The color context the requesting frame used to key this bitmap.
     cms: Arc<vectorcraft_color::cms::Cms>,
+    /// The bitmap's [`Inputs::from_file`] when it is drawn from the file. 0 for the read of a file.
+    from_file: u64,
 }
 
 /// Device pixels per point of `object`'s box its preview `bytes` have.
@@ -524,22 +681,19 @@ thread_local! {
     static CANVAS_FRAME: Cell<bool> = const { Cell::new(false) };
     /// [`stand_ins`].
     static STAND_INS: Cell<u64> = const { Cell::new(0) };
-    /// How many [`CanvasReads`] are alive on this thread.
-    static READ_SCOPES: Cell<u32> = const { Cell::new(0) };
-    /// The files, by [`unread_key`], that the outermost of them has had read at once for effects and
-    /// live objects ([`tries_again`]).
-    static TRIED: RefCell<HashSet<(String, String)>> = RefCell::default();
+    /// The files, by [`unread_key`], that the render or export of this number ([`output_reads`]) has had
+    /// read at once for effects and live objects ([`tries_again`]).
+    static TRIED: RefCell<(u64, HashSet<(String, String)>)> = RefCell::default();
     /// Whether this thread draws or reads for a later canvas frame ([`CanvasReads::for_canvas`]).
     static FOR_CANVAS: Cell<bool> = const { Cell::new(false) };
     /// How many times drawing on this thread starts or encounters a paused file read or uses a
     /// pattern tile with unread files for a canvas frame.
     static PAUSED_READS: Cell<u64> = const { Cell::new(0) };
-    /// How many outermost [`CanvasReads`] this thread has had: a number for each render.
-    static RENDERS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// While alive, controls whether exact placed-file reads go to a worker ([`read_later`]).
-/// Pattern tiles and sampled art inherit the frame's setting.
+/// Pattern tiles and sampled art inherit the frame's setting. A file that can't be read is tried once
+/// while the outermost one is alive, or once for the export it belongs to ([`OutputReads`]).
 #[must_use]
 pub(crate) struct CanvasReads {
     /// Whether reads went to a worker before.
@@ -548,6 +702,7 @@ pub(crate) struct CanvasReads {
     for_canvas: bool,
     /// Whether what was drawn before was a canvas frame ([`Self::frame`]).
     canvas_frame: bool,
+    _output: OutputReads,
 }
 
 impl CanvasReads {
@@ -566,13 +721,7 @@ impl CanvasReads {
     }
 
     fn set(later: bool) -> Self {
-        let around = READ_SCOPES.get();
-        READ_SCOPES.set(around + 1);
-        if around == 0 {
-            TRIED.with_borrow_mut(HashSet::clear);
-            RENDERS.set(RENDERS.get().wrapping_add(1));
-        }
-        Self { later: CANVAS.replace(later), for_canvas: FOR_CANVAS.get(), canvas_frame: CANVAS_FRAME.get() }
+        Self { later: CANVAS.replace(later), for_canvas: FOR_CANVAS.get(), canvas_frame: CANVAS_FRAME.get(), _output: OutputReads::begin() }
     }
 
     /// Reads files at once for a bitmap or a file that a canvas frame asked for. A file that could not
@@ -589,18 +738,25 @@ impl Drop for CanvasReads {
         CANVAS.set(self.later);
         FOR_CANVAS.set(self.for_canvas);
         CANVAS_FRAME.set(self.canvas_frame);
-        READ_SCOPES.set(READ_SCOPES.get().saturating_sub(1));
     }
 }
 
 /// Whether the render on this thread, which reads files at once, reads `p`'s file (`blob`) again when
-/// the last read could not read it or a file placed in it: once in each render. A canvas frame that
-/// reads files at once does not, since that would read it in every frame.
+/// the last read could not read it or a file placed in it: once in each render, or once in all the
+/// renders of an export ([`OutputReads`]). A canvas frame that reads files at once does not, since that
+/// would read it in every frame.
 fn tries_again(p: &PlacedDocument) -> bool {
     if CANVAS_FRAME.get() && !FOR_CANVAS.get() {
         return false;
     }
-    let first = READ_SCOPES.get() == 0 || TRIED.with_borrow_mut(|tried| tried.insert(unread_key(p)));
+    let first = output_reads().is_none_or(|output| {
+        TRIED.with_borrow_mut(|(of, tried)| {
+            if std::mem::replace(of, output) != output {
+                tried.clear();
+            }
+            tried.insert(unread_key(p))
+        })
+    });
     first && holds_unreadable(p)
 }
 
@@ -629,16 +785,85 @@ struct NestedReads {
     pauses: VecDeque<u64>,
     /// [`pauses_ended`].
     ended: u64,
+    /// The files of the document drawn that show the preview of a file whose read failed, each with
+    /// when the first of the pauses after those reads ends. Up to [`MAX_NESTED_FILES`].
+    waiting: HashMap<String, u64>,
 }
 
 impl NestedReads {
-    /// Counts the pauses that have ended by now.
+    /// Counts the pauses that have ended by now. The generation changes for each file of a document
+    /// that waits for one of them, so that a screen draws it again and asks for its files.
     fn count_ended(&mut self) {
         let now = crate::clock::now();
         let over = self.pauses.partition_point(|end| *end <= now);
         self.pauses.drain(..over);
         self.ended = self.ended.wrapping_add(over as u64);
+        self.waiting.retain(|host, end| {
+            let waits = *end > now;
+            if !waits {
+                made(host);
+            }
+            waits
+        });
     }
+}
+
+/// Have `host`, a file of the document drawn, drawn again at `end`, or before, when a pause it waits for
+/// already ends earlier ([`NestedReads::waiting`]).
+fn wait_for_pause(waiting: &mut HashMap<String, u64>, host: String, end: u64) {
+    if waiting.len() < MAX_NESTED_FILES || waiting.contains_key(&host) {
+        waiting.entry(host).and_modify(|first| *first = end.min(*first)).or_insert(end);
+    }
+}
+
+/// Have `host` drawn again once the pause after the last read of the file of `key` ends.
+fn wait_for_file(host: String, key: &NestedKey) {
+    let mut nested = lock(&NESTED);
+    let NestedReads { files, waiting, .. } = &mut *nested;
+    if let Some(file) = files.get(key).filter(|file| !file.reading) {
+        wait_for_pause(waiting, host, file.last_read.saturating_add(NESTED_READS_PAUSE));
+    }
+}
+
+/// Have `host` drawn again once the first of the pauses begun so far ends, when its bitmap, made with
+/// `inputs`, shows a file whose read is paused: the bitmap is out of date then ([`pauses_ended`]), and is
+/// made again. The pauses that end within [`PAUSES_TOGETHER`] of the first count as one. When none is
+/// left, a pause begins here: a bitmap that stays because its own file can't be parsed, or may not be
+/// read, begins none itself ([`Bitmaps::keep_drawn`]).
+fn wait_for_pauses(host: &str, inputs: Option<Inputs>) {
+    let Some(shown) = inputs.and_then(|inputs| inputs.ended_pauses) else { return };
+    let mut nested = lock(&NESTED);
+    let NestedReads { pauses, waiting, ended, .. } = &mut *nested;
+    if pauses.is_empty() && shown == *ended {
+        pauses.push_back(crate::clock::now().saturating_add(NESTED_READS_PAUSE));
+    }
+    let Some(first) = pauses.front().copied() else { return };
+    let together = first.saturating_add(PAUSES_TOGETHER);
+    let end = pauses.iter().copied().take_while(|end| *end <= together).last().unwrap_or(first);
+    wait_for_pause(waiting, host.to_owned(), end);
+}
+
+/// The file of the document drawn that shows `p` where this thread draws: the outermost file it draws
+/// inside, or `p` itself.
+fn shown_by(p: &PlacedDocument) -> String {
+    HOST.with_borrow(|host| host.clone().unwrap_or_else(|| p.key.clone()))
+}
+
+/// Changes the [`generation`] for the files whose pause after a failed read has ended, so that a frame
+/// drawn next shows them again and has them read again.
+pub fn end_due_pauses() {
+    lock(&NESTED).count_ended();
+}
+
+/// How long until the first pause ends that a file shown on screen waits for ([`end_due_pauses`]).
+/// `None` when none does, and in the browser, which reads no linked file again.
+pub fn next_pause_end() -> Option<std::time::Duration> {
+    if cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    let first = lock(&NESTED).waiting.values().min().copied()?;
+    let left = first.saturating_sub(crate::clock::now()).min(NESTED_READS_PAUSE);
+    Some(std::time::Duration::from_micros(left))
 }
 
 /// The status of a placed-file read requested by a canvas frame.
@@ -651,6 +876,8 @@ struct NestedRead {
     reads: u8,
     /// When the last read attempt ended, whether it succeeded or failed ([`crate::clock::now`]).
     last_read: u64,
+    /// When the pause ends that followed the last failed read for a bitmap ([`read_for_bitmap`]).
+    bitmap_pause: u64,
     /// The files of the document drawn that show it, which draw again once it is read.
     hosts: HashSet<String>,
 }
@@ -665,6 +892,9 @@ static NESTED_IDLE: Condvar = Condvar::new();
 const MAX_NESTED_READS: u8 = 4;
 /// The pause after a failed read or the last of [`MAX_NESTED_READS`] reads, in microseconds.
 const NESTED_READS_PAUSE: u64 = 60_000_000;
+/// How far apart the ends of pauses can be, in microseconds, for a bitmap to be made again once for all
+/// of them ([`wait_for_pauses`]).
+const PAUSES_TOGETHER: u64 = 1_000_000;
 /// How many files [`NESTED`] holds before those not being read are forgotten.
 const MAX_NESTED_FILES: usize = 4096;
 
@@ -705,9 +935,11 @@ fn read_later(p: &PlacedDocument, blob: &ImageBlob, reshaped: bool) -> Later {
         if nested.files.len() >= MAX_NESTED_FILES && !nested.files.contains_key(&key) {
             nested.files.retain(|_, file| file.reading);
         }
-        let file = nested.files.entry(key).or_default();
+        let NestedReads { files, waiting, reading, .. } = &mut *nested;
+        let file = files.entry(key).or_default();
         if file.failed {
             if crate::clock::now().saturating_sub(file.last_read) < NESTED_READS_PAUSE {
+                wait_for_pause(waiting, shown_by(p), file.last_read.saturating_add(NESTED_READS_PAUSE));
                 return Later::Unreadable;
             }
             file.failed = false;
@@ -718,11 +950,11 @@ fn read_later(p: &PlacedDocument, blob: &ImageBlob, reshaped: bool) -> Later {
             }
             file.reads = 0;
         }
-        file.hosts.insert(HOST.with_borrow(|host| host.clone().unwrap_or_else(|| p.key.clone())));
+        file.hosts.insert(shown_by(p));
         if std::mem::replace(&mut file.reading, true) {
             return Later::Asked;
         }
-        nested.reading += 1;
+        *reading += 1;
     }
     let scope = Some(capture_scope());
     let job = NestedJob { object: p.clone(), blob: blob.clone(), reshaped, depth: depth(), scope, cms: vectorcraft_color::cms::active() };
@@ -754,8 +986,19 @@ pub(crate) fn pauses_ended() -> u64 {
 #[cfg(test)]
 pub(crate) fn end_pauses() {
     let mut nested = lock(&NESTED);
-    nested.files.values_mut().for_each(|file| file.last_read = 0);
+    nested.files.values_mut().for_each(|file| {
+        file.last_read = 0;
+        file.bitmap_pause = 0;
+    });
     nested.pauses.iter_mut().for_each(|end| *end = 0);
+    nested.waiting.values_mut().for_each(|end| *end = 0);
+}
+
+/// [`wait_for_pauses`] for a bitmap of `host` made now that shows a file whose read is paused.
+#[cfg(test)]
+pub(crate) fn wait_with_bitmap(host: &str) {
+    let ended_pauses = Some(pauses_ended());
+    wait_for_pauses(host, Some(Inputs { ended_pauses, ..Inputs::default() }));
 }
 
 /// Have a canvas frame that draws `depth` placed documents deep ask for `p`'s file (`blob`) for an
@@ -804,7 +1047,7 @@ fn read_nested(mut job: NestedJob) {
         let hosts = {
             let mut nested = lock(&NESTED);
             nested.count_ended();
-            let NestedReads { files, reading, pauses, .. } = &mut *nested;
+            let NestedReads { files, reading, pauses, waiting, .. } = &mut *nested;
             let Some(file) = files.get_mut(&key) else { return };
             let hosts = std::mem::take(&mut file.hosts);
             if !done || hosts.is_empty() {
@@ -812,6 +1055,9 @@ fn read_nested(mut job: NestedJob) {
                 file.failed = !done;
                 file.reads = file.reads.saturating_add(u8::from(done));
                 file.last_read = crate::clock::now();
+                for host in hosts {
+                    wait_for_pause(waiting, host, file.last_read.saturating_add(NESTED_READS_PAUSE));
+                }
                 if !done || again || file.reads >= MAX_NESTED_READS {
                     pauses.push_back(file.last_read.saturating_add(NESTED_READS_PAUSE));
                 }
@@ -821,6 +1067,11 @@ fn read_nested(mut job: NestedJob) {
                     NESTED_IDLE.notify_all();
                 }
                 return;
+            }
+            if again {
+                // A frame can draw them before this read counts as ended ([`wait_for_file`]).
+                let end = crate::clock::now().saturating_add(NESTED_READS_PAUSE);
+                hosts.iter().for_each(|host| wait_for_pause(waiting, host.clone(), end));
             }
             hosts
         };
@@ -946,17 +1197,21 @@ fn render_inside_marked(
 }
 
 /// `object`'s file (`blob`) as a bitmap of `step` device pixels per point of its box: from its
-/// preview when that is all there is and is fine enough, else from the file (read again when
-/// needed; the preview when it can't be). Images whose pixels can't be decoded are drawn as
-/// crossed boxes when its first flag is set, and images are smoothed when its second is. With it,
-/// what the art read from outside the file ([`Inputs`]), taken before the art is drawn.
+/// preview when that is all there is, is fine enough and shows the active color settings
+/// ([`preview_shows_now`]), else from the file (read again when needed; the preview when it can't be).
+/// Images whose pixels can't be decoded are drawn as crossed boxes when its first flag is set, and
+/// images are smoothed when its second is. With it, what the art read from outside the file
+/// ([`Inputs`]), taken before the art is drawn.
 fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, images: Images) -> Option<(Pixmap, Inputs)> {
     let (w, h) = (pixels(object.width * step), pixels(object.height * step));
     let preview = if blob.is_proxy() { Some(blob.bytes.clone()) } else { blob.proxy.clone() };
-    let wanted_file = !blob.is_proxy() || step > preview_density(object, &blob.bytes) * 1.01;
+    let other_colors = preview.as_ref().is_some_and(|preview| !preview_shows_now(&object.key, preview));
+    let wanted_file = !blob.is_proxy() || other_colors || step > preview_density(object, &blob.bytes) * 1.01;
     let stand_ins = Some(vectorcraft_doc::placed_document::stand_ins_revision());
-    let Some(e) = wanted_file.then(|| read_in_turn(object, blob)).flatten() else {
-        return crate::paint::decode_pixmap_fit(&preview?, w, h).map(|pm| (pm, Inputs { unread: wanted_file, ..Inputs::default() }));
+    let (ended, paused) = (pauses_ended(), PAUSED_READS.get());
+    let Some(e) = wanted_file.then(|| read_for_bitmap(object, blob, || read_in_turn(object, blob))).flatten() else {
+        let ended_pauses = (PAUSED_READS.get() != paused).then_some(ended);
+        return crate::paint::decode_pixmap_fit(&preview?, w, h).map(|pm| (pm, Inputs { unread: wanted_file, ended_pauses, ..Inputs::default() }));
     };
     draft_sensitive(&object.key, &e);
     let (draws_plugins, draws_type) = reads_outside(&e);
@@ -970,7 +1225,6 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
     // The renderer's own counts: this thread's also count each tile and raster made for the art, so
     // they would depend on which of those were kept from before.
     let before = r.stats.contours();
-    let (ended, paused) = (pauses_ended(), PAUSED_READS.get());
     let img = render_inside_marked(r, &e.doc, &e.art, w, h, view, images)?;
     let ended_pauses = (PAUSED_READS.get() != paused).then_some(ended);
     let no_inks = crate::DecodeFailures::since(failed).no_memory_for_inks();
@@ -980,7 +1234,8 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
         f();
     }
     let data = img.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| vello_cpu::color::PremulRgba8 { r, g, b, a }).collect();
-    let inputs = Inputs { plugins, fonts, trim, stand_ins, ended_pauses, unread: false, no_inks, image_places: e.holds_image_places(), contours };
+    let image_places = e.holds_image_places();
+    let inputs = Inputs { plugins, fonts, trim, stand_ins, ended_pauses, unread: false, no_inks, image_places, contours, from_file: None };
     Some((Pixmap::from_parts(data, w, h), inputs))
 }
 
@@ -1027,9 +1282,15 @@ fn run(r: &mut Renderer, mut job: Job) {
         for attempt in 0..4 {
             let stand_ins = vectorcraft_doc::placed_document::stand_ins_revision();
             let inputs_before = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key(), stand_ins);
-            let bitmap = make(r, &job.object, &job.blob, job.step, job.key.2);
-            let kept = bitmap.as_ref().filter(|(_, inputs)| inputs.unread).and_then(|_| lock(&BITMAPS).keep_drawn(&job.key, inputs_before, true));
-            pause_kept(kept);
+            let (ended, paused) = (pauses_ended(), PAUSED_READS.get());
+            let mut bitmap = make(r, &job.object, &job.blob, job.step, job.key.2);
+            if let Some((_, inputs)) = &mut bitmap {
+                inputs.from_file = inputs.trim.map(|_| job.from_file);
+            }
+            let kept = bitmap
+                .as_ref()
+                .filter(|(_, inputs)| inputs.unread)
+                .and_then(|(_, inputs)| lock(&BITMAPS).keep_drawn(&job.key, inputs_before, true, inputs.ended_pauses));
             let inputs = match (bitmap, kept) {
                 (_, Some(inputs)) => Some(inputs),
                 (Some(made_bitmap), None) => {
@@ -1046,14 +1307,15 @@ fn run(r: &mut Renderer, mut job: Job) {
                     Some(inputs)
                 }
                 (None, None) => {
-                    let kept = lock(&BITMAPS).keep_drawn(&job.key, inputs_before, false);
-                    pause_kept(kept);
+                    let ended_pauses = (PAUSED_READS.get() != paused).then_some(ended);
+                    let kept = lock(&BITMAPS).keep_drawn(&job.key, inputs_before, false, ended_pauses);
                     if kept.is_none() {
                         lock(&FAILED).insert(job.key.clone());
                     }
                     kept
                 }
             };
+            wait_for_pauses(&job.key.0, inputs);
             let mut pending = lock(&PENDING);
             if lock(&RETRY).remove(&job.key) && inputs.is_some_and(|inputs| !inputs.current()) && attempt < 3 {
                 continue;
@@ -1177,9 +1439,11 @@ fn run_here(job: Job) {
 #[cfg(test)]
 pub(crate) fn make_here(object: &PlacedDocument, blob: ImageBlob, step: f64, scope: Scoped) {
     let cms = vectorcraft_color::cms::active();
-    let key = (object.key.clone(), step.to_bits(), (false, (true, false), true, false), crate::color_settings_key(&cms), trims_inner_lobes());
+    let shown = shown_key(&cms, object, Some(&blob));
+    let key = (object.key.clone(), step.to_bits(), (false, (true, false), true, false), shown, trims_inner_lobes());
     lock(&PENDING).insert(key.clone());
-    run_here(Job { key, object: object.clone(), blob, step, keep: 0, scope: Some(scope), cms });
+    let from_file = shown_key(&cms, object, None);
+    run_here(Job { key, object: object.clone(), blob, step, keep: 0, scope: Some(scope), cms, from_file });
 }
 
 /// Could a bitmap of file `key` not be made?
@@ -1200,8 +1464,11 @@ fn read_placed_at_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> O
         return None;
     }
     if !reads_later() {
-        let bytes = if depth == 0 { full_bytes_cached(p, blob) } else { full_bytes(p, blob) };
-        return read(p, &bytes?);
+        if depth == 0 {
+            return read(p, &full_bytes_cached(p, blob)?);
+        }
+        // No turn is taken: art is drawn here also while another file is read in its turn.
+        return read_for_bitmap(p, blob, || read(p, &full_bytes(p, blob)?));
     }
     let bytes = full_bytes_cached(p, blob);
     if depth == 0 {
@@ -1267,6 +1534,42 @@ fn read_in_turn(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<ReadDocument
         arrived(&p.key, false);
     };
     vectorcraft_doc::placed_document::read_in_turn(p, blob, waits)
+}
+
+/// What `read` gives of `p`'s file (`blob`) for a bitmap. For a canvas bitmap, a file that is linked and
+/// could not be read is not tried again before [`NESTED_READS_PAUSE`] is over, unless its bytes are at
+/// hand by then, and the bitmap is made again after that ([`Inputs::ended_pauses`]).
+fn read_for_bitmap(p: &PlacedDocument, blob: &ImageBlob, read: impl FnOnce() -> Option<Arc<ReadDocument>>) -> Option<Arc<ReadDocument>> {
+    use vectorcraft_doc::placed_document::{could_not_be_read, full_bytes_cached};
+
+    if !FOR_CANVAS.get() || !blob.is_proxy() {
+        return read();
+    }
+    let key = nested_key(p, blob, false);
+    let mark_paused = || PAUSED_READS.set(PAUSED_READS.get().wrapping_add(1));
+    let missing = || full_bytes_cached(p, blob).is_none();
+    let end = lock(&NESTED).files.get(&key).map_or(0, |file| file.bitmap_pause);
+    if end > crate::clock::now() && missing() {
+        mark_paused();
+        return None;
+    }
+    let file = read();
+    if file.is_none() && could_not_be_read(p) && missing() {
+        let mut nested = lock(&NESTED);
+        nested.count_ended();
+        if nested.files.len() >= MAX_NESTED_FILES && !nested.files.contains_key(&key) {
+            nested.files.retain(|_, file| file.reading);
+        }
+        let end = crate::clock::now().saturating_add(NESTED_READS_PAUSE);
+        nested.files.entry(key).or_default().bitmap_pause = end;
+        // In the browser the clock stays at zero, so these pauses have one end.
+        if nested.pauses.back() != Some(&end) {
+            nested.pauses.push_back(end);
+        }
+        drop(nested);
+        mark_paused();
+    }
+    file
 }
 
 /// Record that a background read of file `key` has begun to load it (`loads`), or waits for another.
@@ -1370,18 +1673,18 @@ fn any_read(files: &Unread) -> bool {
 }
 
 /// The read mode and number of ended pauses when a pattern tile starts drawing. Outside a canvas frame
-/// also the render it is drawn in.
+/// also the render or export it is drawn in ([`output_reads`]).
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct TileReads(bool, u64, Option<u64>);
 
 /// The [`TileReads`] of a tile whose draw begins now.
 pub(crate) fn tile_reads() -> TileReads {
     let canvas = reads_later() || CANVAS_FRAME.get() || FOR_CANVAS.get();
-    TileReads(reads_later(), pauses_ended(), if canvas { None } else { Some(RENDERS.get()) })
+    TileReads(reads_later(), pauses_ended(), if canvas { None } else { output_reads() })
 }
 
 /// A tile with unread files is out of date when a file can be shown, a pause ends, or the read mode
-/// changes. Outside a canvas frame, only the render that draws it uses it.
+/// changes. Outside a canvas frame, only the render or export that draws it uses it.
 pub(crate) fn out_of_date(files: &Unread, reads: TileReads) -> bool {
     !files.is_empty() && (any_read(files) || reads != tile_reads())
 }
@@ -1462,6 +1765,8 @@ fn note_pause(p: &PlacedDocument, blob: &ImageBlob) {
     if !needs_pause(p) {
         return;
     }
+    // The bitmap of the file that this one is placed in waits for the pause itself ([`wait_for_pauses`]).
+    let waits = depth() == 0 && holds_unreadable(p);
     let key = nested_key(p, blob, true);
     let mut nested = lock(&NESTED);
     nested.count_ended();
@@ -1470,18 +1775,13 @@ fn note_pause(p: &PlacedDocument, blob: &ImageBlob) {
     }
     let now = crate::clock::now();
     nested.files.entry(key).or_default().last_read = now;
-    nested.pauses.push_back(now.saturating_add(NESTED_READS_PAUSE));
-    PAUSED_READS.set(PAUSED_READS.get().wrapping_add(1));
-}
-
-/// Begin [`NESTED_READS_PAUSE`] for a bitmap that stays ([`Bitmaps::keep_drawn`]) with the inputs
-/// `kept` and shows a file whose read is paused: it is asked for again once that is over.
-fn pause_kept(kept: Option<Inputs>) {
-    if kept.is_some_and(|inputs| inputs.ended_pauses.is_some()) {
-        let mut nested = lock(&NESTED);
-        nested.count_ended();
-        nested.pauses.push_back(crate::clock::now().saturating_add(NESTED_READS_PAUSE));
+    let end = now.saturating_add(NESTED_READS_PAUSE);
+    nested.pauses.push_back(end);
+    if waits {
+        wait_for_pause(&mut nested.waiting, p.key.clone(), end);
     }
+    drop(nested);
+    PAUSED_READS.set(PAUSED_READS.get().wrapping_add(1));
 }
 
 /// Whether `doc` stores only the preview of `p`'s file and the file's bytes are not at hand for this
@@ -1651,9 +1951,17 @@ pub(crate) fn read_reshaped_files(symbols: &SymbolBoxes, art: &Node) {
 /// given up on, or that has a file placed in it that could not be read, is tried again once
 /// [`NESTED_READS_PAUSE`] has elapsed since.
 fn leave_reshaped_file(p: &PlacedDocument, blob: &ImageBlob) {
+    let key = nested_key(p, blob, true);
+    // The document that shows a file still unread is drawn again once the pause ends.
+    let leave = || {
+        if holds_unreadable(p) {
+            wait_for_file(shown_by(p), &key);
+        }
+        note_known_unread(p);
+    };
     if !wants_read(p, true) {
-        if !wants_read_after_pause(p) || !pause_over(&nested_key(p, blob, true)) {
-            return note_known_unread(p);
+        if !wants_read_after_pause(p) || !pause_over(&key) {
+            return leave();
         }
         if let Some(known) = lock(&FILE_READS).get_mut(&unread_key(p)) {
             known.times = 0;
@@ -1662,7 +1970,7 @@ fn leave_reshaped_file(p: &PlacedDocument, blob: &ImageBlob) {
     read_later(p, blob, true);
     // Read here where no worker started.
     if !wants_read(p, true) {
-        return note_known_unread(p);
+        return leave();
     }
     STAND_INS.set(STAND_INS.get().wrapping_add(1));
     if read_of_file(p).is_none() {
@@ -1843,7 +2151,8 @@ fn read_at_hand(f: &Frame, p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
 fn bitmap_key(f: &Frame, p: &PlacedDocument, cms: &vectorcraft_color::cms::Cms) -> Option<(BitmapKey, f64)> {
     let step = step(mean_scale(f.view * p.xf))?;
     let images = (f.opts.mark_undecoded_images, f.opts.image_smoothing(), f.opts.hard_image_masks, f.ink == Ink::RichBlack);
-    Some(((p.key.clone(), step.to_bits(), images, crate::color_settings_key(cms), trims_inner_lobes()), step))
+    let shown = shown_key(cms, p, f.doc.images.get(&p.key));
+    Some(((p.key.clone(), step.to_bits(), images, shown, trims_inner_lobes()), step))
 }
 
 /// Have the file of `p` read again in the background when images are around `n`, which `f` just drew
@@ -1876,7 +2185,7 @@ fn ask_for_file(f: &Frame, p: PlacedDocument, wanted: impl Fn(&PlacedDocument) -
     }
     let Some(blob) = f.doc.images.get(&p.key).cloned() else { return };
     let (scope, cms) = (Some(capture_scope()), vectorcraft_color::cms::active());
-    schedule(Job { key, object: p, blob, step: 0.0, keep, scope, cms });
+    schedule(Job { key, object: p, blob, step: 0.0, keep, scope, cms, from_file: 0 });
 }
 
 /// Whether drafts can change placed documents' art, by key: found once, when a bitmap or a draft
@@ -1885,7 +2194,7 @@ static DRAFT_SENSITIVE: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(D
 
 /// Whether a draft can change the art `e` read for the file under `key`, kept for [`draft_changes`].
 fn draft_sensitive(key: &str, e: &vectorcraft_doc::placed_document::ReadDocument) -> bool {
-    let can = crate::pattern::draft_can_change(&e.doc, std::slice::from_ref(&e.art));
+    let can = crate::pattern::draft_can_change(&e.doc.symbol_boxes(), std::slice::from_ref(&e.art));
     let mut known = lock(&DRAFT_SENSITIVE);
     if known.len() >= 1024 {
         known.clear();
@@ -2286,8 +2595,13 @@ impl Renderer {
         if lock(&UNKEPT).contains(&key) {
             return false;
         }
+        let known = lock(&BITMAPS).map.contains_key(&key);
+        let from_file = (!known).then(|| shown_key(&cms, p, None));
         let (found, nearest, keep) = {
             let mut b = lock(&BITMAPS);
+            if let Some(from_file) = from_file {
+                b.adopt(&key, from_file);
+            }
             // The clock when this frame first drew a placed document's bitmap.
             let keep = *self.placed_frame.get_or_insert(b.clock);
             let found = b.for_display(&key);
@@ -2307,7 +2621,8 @@ impl Renderer {
             // step's doesn't count as lacking an image: drawing again wouldn't make it either.
             _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|(pm, drawn)| (pm, Inputs { no_inks: false, ..drawn }))),
             _ => {
-                schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: Some(capture_scope()), cms });
+                let from_file = shown_key(&cms, p, None);
+                schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: Some(capture_scope()), cms, from_file });
                 // Made here and now (no threads), or meanwhile the one made before or another step's,
                 // or one made now that is already out of date.
                 let mut b = lock(&BITMAPS);
@@ -2560,9 +2875,9 @@ mod tests {
         assert!(b.for_display(&key(1.0)).unwrap().2.no_inks, "that one lacks an image");
         let stand_ins = vectorcraft_doc::placed_document::stand_ins_revision();
         let now = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key(), stand_ins);
-        assert!(b.keep_drawn(&key(1.0), now, true).is_none(), "the preview replaces it");
+        assert!(b.keep_drawn(&key(1.0), now, true, None).is_none(), "the preview replaces it");
         assert!(!b.map[&key(1.0)].inputs.current(), "nothing changed yet");
-        let kept = b.keep_drawn(&key(1.0), now, false).expect("there is nothing better to show");
+        let kept = b.keep_drawn(&key(1.0), now, false, None).expect("there is nothing better to show");
         assert!(kept.current() && !b.for_display(&key(1.0)).unwrap().1, "it is not made again for nothing");
     }
 
@@ -2584,12 +2899,12 @@ mod tests {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
         let k: BitmapKey = ("a".into(), 1f64.to_bits(), (false, (true, false), true, false), 0, false);
-        assert!(b.keep_drawn(&k, (7, 9, 3, 5), true).is_none(), "there is no bitmap to keep");
+        assert!(b.keep_drawn(&k, (7, 9, 3, 5), true, None).is_none(), "there is no bitmap to keep");
         let then = 8;
         let out_of_date = Inputs { fonts: Some(then), trim: Some(2), stand_ins: Some(4), ..Inputs::default() };
         assert!(b.insert(k.clone(), (Pixmap::new(10, 10), out_of_date), 1.0, 0, limits));
         let unread = Inputs { unread: true, ..Inputs::default() };
-        let kept = b.keep_drawn(&k, (7, 9, 3, 5), true).expect("the bitmap drawn from the file stays");
+        let kept = b.keep_drawn(&k, (7, 9, 3, 5), true, None).expect("the bitmap drawn from the file stays");
         assert_eq!(kept.fonts, Some(9), "the font inputs read before the attempt are stored");
         assert_eq!(kept.trim, Some(3), "and the stroke trimming key");
         assert_eq!(kept.stand_ins, Some(5), "and the revision of the art that stands in");
@@ -2602,7 +2917,7 @@ mod tests {
         b.map.clear();
         b.bytes = 0;
         assert!(b.insert(k.clone(), (Pixmap::new(4, 4), unread), 1.0, 0, limits));
-        assert!(b.keep_drawn(&k, (7, 9, 4, 5), true).is_none(), "the bitmap itself is unread");
+        assert!(b.keep_drawn(&k, (7, 9, 4, 5), true, None).is_none(), "the bitmap itself is unread");
         assert!(b.insert(k.clone(), (Pixmap::new(10, 10), Inputs::default()), 1.0, 0, limits));
         assert_eq!(b.get(&k).map(|(pm, _)| pm.width()), Some(10), "drawn from the file in place of the preview");
         assert_eq!(b.bytes, 400);

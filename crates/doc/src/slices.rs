@@ -18,6 +18,7 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 
+use crate::marks::TrimMarks;
 use crate::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 
 /// Below this a slice edge or size is no edge or size (points).
@@ -131,6 +132,33 @@ impl Node {
     pub fn slice_for_art(&self) -> Option<Box<SliceOptions>> {
         self.extras().slice.as_ref().filter(|slice| slice.kind != SliceKind::HtmlText).cloned()
     }
+
+    /// The object whose slice this object stands for: itself when it has slice options, or the object
+    /// that has them in a group of just that object and the crop marks above it
+    /// ([`TrimMarks::GROUP_NAME`]), which Expand Appearance makes of an object with Crop Marks. That
+    /// slice covers the object without its marks. The object can be such a group itself.
+    pub fn sliced(&self) -> Option<&Node> {
+        let mut n = self;
+        while n.extras().slice.is_none() {
+            let NodeKind::Group { children, clip: false } = &n.kind else { return None };
+            let [object, marks] = children.as_slice() else { return None };
+            if !is_trim_marks_group(marks) {
+                return None;
+            }
+            n = object;
+        }
+        Some(n)
+    }
+}
+
+/// Is `n` a group of crop marks as [`TrimMarks::group`] makes it: unfilled paths under its name?
+fn is_trim_marks_group(n: &Node) -> bool {
+    let NodeKind::Group { children, clip: false } = &n.kind else { return false };
+    n.name.as_deref() == Some(TrimMarks::GROUP_NAME)
+        && !children.is_empty()
+        && children.iter().all(|child| {
+            matches!(child.kind, NodeKind::Path { .. }) && !child.appearance.items.iter().any(|item| item.is_fill() && !item.paint().is_none())
+        })
 }
 
 /// A user slice: a rectangle drawn with the Slice tool or made by an Object → Slice command.
@@ -228,6 +256,18 @@ impl Document {
     /// Is `id` a user slice or an object with slice options?
     pub fn is_slice(&self, id: NodeId) -> bool {
         self.slice(id).is_some() || self.node(id).is_some_and(|n| n.extras().slice.is_some())
+    }
+    /// The slice that `id` stands for: a user slice, an object with slice options, or the object in a
+    /// group with its crop marks ([`Node::sliced`]).
+    pub fn slice_named(&self, id: NodeId) -> Option<NodeId> {
+        if self.slice(id).is_some() { Some(id) } else { self.node(id)?.sliced().map(|n| n.id) }
+    }
+    /// The outermost group of object slice `id` and its crop marks, which stands for the slice
+    /// ([`Node::sliced`]).
+    pub fn slice_group(&self, id: NodeId) -> Option<NodeId> {
+        let around = self.ancestry(id)?;
+        let stands = |group: &&NodeId| self.node(**group).and_then(Node::sliced).is_some_and(|n| n.id == id);
+        around.iter().rev().skip(1).take_while(stands).last().copied()
     }
     /// The options of slice `id` (user or object).
     pub fn slice_options(&self, id: NodeId) -> Option<&SliceOptions> {

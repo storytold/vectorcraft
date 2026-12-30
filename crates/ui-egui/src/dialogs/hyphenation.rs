@@ -35,7 +35,9 @@ fn rows(lengths: LengthUnits, zone: bool) -> Vec<Param> {
     let on = |param: Param| param.enabled_when(FLAGS[0], FieldValue::Bool(true));
     let count =
         |(key, lo, hi): (&str, i64, i64), label, default, unit| on(Param::new(key, label, ParamKind::int(Some(lo), Some(hi), default)).unit(unit));
-    let zone_row = on(Param::number(NUMBERS[4].0, tl!("Hyphenation Zone:"), 0.0, 1.0, 2).length(lengths).bounds(Some(0.0), None));
+    let zone_row = on(Param::number(NUMBERS[4].0, tl!("Hyphenation Zone:"), 0.0, 1.0, 2)
+        .length(lengths)
+        .bounds(Some(0.0), Some(vectorcraft_doc::text::MAX_PARA_DISTANCE)));
     vec![
         Param::new(FLAGS[0], tl!("Hyphenation"), ParamKind::bool(false)),
         count(NUMBERS[0], tl!("Words Longer Than:"), 5, UnitKind::Letters),
@@ -124,4 +126,31 @@ fn params(fields: &DialogFields, initial: &DialogFields) -> Map<String, Value> {
         }
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyphenation_zone_accepts_its_bounds_through_the_dialog() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({})).unwrap();
+        let text = app.run("text.create", json!({"x": 10, "y": 10, "text": "Hyphenation"})).unwrap();
+        app.run("select.set", json!({"ids": [text["id"]]})).unwrap();
+        app.run("text.setFormat", json!({"composer": "singleLine", "hyphenate": true})).unwrap();
+
+        app.run("ui.hyphenation", json!({})).unwrap();
+        let ctx = app.ui_ctx().clone().unwrap();
+        let dialog = craft::ui::dialog::dialog_id(KIND);
+        let limit = vectorcraft_doc::text::MAX_PARA_DISTANCE;
+        let key = "hyphenationZone";
+        app.dialogs().unwrap().with(|host| {
+            assert!(host.set_json_field(&ctx, dialog, key, json!(-1)).is_err());
+            assert!(host.set_json_field(&ctx, dialog, key, json!(limit + 1.0)).is_err());
+            host.set_json_field(&ctx, dialog, key, json!(0)).unwrap();
+        });
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[(key, json!(limit))], true);
+        assert_eq!(crate::panels::paragraph::shared_hyphenation_zone(&app), Some(limit));
+    }
 }

@@ -28,7 +28,7 @@ use super::fileio::{self, create_dir, extension, read_file, write_file, write_ne
 use super::menucmds::squash;
 use super::package::free_name;
 use super::patternlib;
-use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, relink_ramp, relink_ramps, swatch_json};
+use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, map_swatch_paints, relink_ramp, relink_ramps, swatch_json};
 use super::textwrap::AddedWrap;
 use super::{Color, CommandSpec, Result, Session, always, bad, cmd, has_doc, switch_or, text_param};
 
@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Swatches",
             ["Window", "Swatch Libraries"],
             None,
-            "{library: id or name, names?: [swatch or colour group names in the library] (default: all of it; a group comes as a colour group, a single swatch ungrouped), apply?: \"fill\"|\"stroke\" (also apply the first one to the selection and the defaults, as paint.setFill / paint.setStroke), focus?: true (with apply: false keeps the active proxy), defaultsOnly?: bool (with apply: apply it to the defaults only, as paint.setFill does; the journal records it for swatches applied while the Live Paint Bucket is the active tool)} copy library swatches into the document as one undo step. A swatch the document already has (same name and paint, and for a color the same process, global or spot kind, or a numbered copy of that name with the same color when the name has another color there) isn't added again; a name taken by another swatch gets a number (\"Clay 1 2\"); a tint or gradient whose global or spot color comes in under a numbered name, or is in the document as such a numbered copy, links to that copy; a global or spot color it links to that the document lacks comes in with it. A pattern swatch brings its pattern, as pasting art painted with it does: the same pattern the document has is used, also when its art links to the document's own color of a name, and a name another pattern or swatch has gets a number; a global or spot color its art links to whose name the document gives another color comes in numbered, skipping the names of the library's other swatches, and the pattern links to it, not to a numbered copy that is the library's other swatch of that name; a swatch of a numbered library name that the art brings, such as a tint \"Ink 2\" or a pattern's swatch when its pattern comes in under another name, keeps that name when the document does not use it, and a pattern swatch or a pattern the art is painted with that comes in numbered skips the library's other names too → {library, added: [names in the document, the colors patterns, tints and gradients brought included], existing: [names already there], applied?: name, warning?: as symbol.addFromLibrary}",
+            "{library: id or name, names?: [swatch or colour group names in the library] (default: all of it; a group comes as a colour group, a single swatch ungrouped), apply?: \"fill\"|\"stroke\" (also apply the first one to the selection and the defaults, as paint.setFill / paint.setStroke), focus?: true (with apply: false keeps the active proxy), defaultsOnly?: bool (with apply: apply it to the defaults only, as paint.setFill does; the journal records it for swatches applied while the Live Paint Bucket is the active tool)} copy library swatches into the document as one undo step. A swatch the document already has (same name and paint, and for a color the same process, global or spot kind, or a numbered copy of that name with the same color when the name has another color there) isn't added again; a name taken by another swatch gets a number (\"Clay 1 2\"); a tint or gradient whose global or spot color comes in under a numbered name, or is in the document as such a numbered copy, links to that copy; a global or spot color it links to that the document lacks comes in with it; it has the color the document shows for a Lab spot color it links to (swatch.spotOptions), as a pattern's art does. A pattern swatch brings its pattern, as pasting art painted with it does: the same pattern the document has is used, also when its art links to the document's own color of a name, and a name another pattern or swatch has gets a number; a global or spot color its art links to whose name the document gives another color comes in numbered, skipping the names of the library's other swatches, and the pattern links to it, not to a numbered copy that is the library's other swatch of that name; a swatch of a numbered library name that the art brings, such as a tint \"Ink 2\" or a pattern's swatch when its pattern comes in under another name, keeps that name when the document does not use it, and a pattern swatch or a pattern the art is painted with that comes in numbered skips the library's other names too → {library, added: [names in the document, the colors patterns, tints and gradients brought included], existing: [names already there], applied?: name, warning?: as symbol.addFromLibrary}",
             has_doc,
             add
         ),
@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Swatch Library…",
             ["Window", "Swatches"],
             None,
-            "{path?, format?: \"vcswatches\" (lossless JSON: color models, global, spot, gradients, groups) | \"gpl\" (8-bit RGB palette; groups as `# Group:` comments) | \"ase\" (swatch exchange, binary: solid colors in their own model (RGB, CMYK, Lab, Gray) as global, spot or process colors, and color groups; gradients are left out, and a tint swatch is saved as the color it shows) | \"css\" (custom properties on :root; adds stops where neighboring stops of a Classic gradient use two spot inks, showing them printed over each other. Perceptual and hue gradients keep their own mix); gpl and css hold the colors the document shows (a Lab spot color as its CMYK equivalent when Spot Colors uses CMYK values) (default: the path's extension, else vcswatches), names?: [swatch or color group names] (default: all; None and patterns are never saved), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's swatches as a library → {path, format, count: the swatches written (gpl and ase hold solid colors only, and css leaves freeform gradients out), library?: id when saved to the user folder}; without path or user → {data: the file's text, format, count}, or {dataBase64, format, count} for ase",
+            "{path?, format?: \"vcswatches\" (lossless JSON: color models, global, spot, gradients, groups) | \"gpl\" (8-bit RGB palette; groups as `# Group:` comments) | \"ase\" (swatch exchange, binary: solid colors in their own model (RGB, CMYK, Lab, Gray) as global, spot or process colors, and color groups; gradients are left out, and a tint swatch is saved as the color it shows) | \"css\" (custom properties on :root; adds stops where neighboring stops of a Classic gradient use two spot inks, showing them printed over each other. Perceptual and hue gradients keep their own mix); gpl and css hold the colors the document shows (a Lab spot color as its CMYK equivalent when Spot Colors uses CMYK values) (default: the path's extension, else vcswatches), names?: [swatch or color group names] (default: all; None and patterns are never saved), name?: library name (default: the document's), user?: false (save into the user library folder. VectorCraft lists vcswatches, gpl and ase files there under User Defined. CSS files are written there and do not appear under User Defined)} save the document's swatches as a library → {path, format, count: the swatches written (gpl and ase hold solid colors only, and css leaves freeform and contour gradients out), warnings: [text] (css: when gradients need more than 16384 stops, the warning names the first 20 affected swatches and counts the rest), library?: id when saved to the user folder}; without path or user → {data: the file's text, format, count, warnings}, or {dataBase64, format, count, warnings} for ase",
             has_doc,
             save
         ),
@@ -867,6 +867,15 @@ pub(super) fn names_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
     names.ok_or_else(|| bad(cmd, "`names` must be a list of names"))
 }
 
+/// [`names_param`] for names that older versions recorded without checking them: a saved step leaves out
+/// what is not a list of strings, and the entries of the list that are not strings.
+pub(super) fn recorded_names(p: &Value, cmd: &str) -> Result<Vec<String>> {
+    if !crate::cmd::is_reading_saved_step() {
+        return names_param(p, cmd);
+    }
+    Ok(p["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect())
+}
+
 fn library_param(s: &Session, p: &Value, cmd: &str) -> Result<(LibraryInfo, Arc<SwatchLibrary>)> {
     let key = text_param(p, "library", cmd)?.ok_or_else(|| bad(cmd, "missing `library` (see swatch.library.list)"))?;
     library(s, key).ok_or_else(|| bad(cmd, format!("no swatch library `{key}` (see swatch.library.list)")))
@@ -915,10 +924,12 @@ fn document_library(d: &vectorcraft_doc::Document, names: &[String], name: Strin
 /// `format` that holds only the colors on screen: a gradient with two spot inks printed over each
 /// other ([`inks::shown_gradient`]), in at most [`MAX_SPREAD_STOPS`] stops or as many as it has of
 /// its own, and a spot color as its linked art shows it
-/// ([`vectorcraft_doc::Document::linked_color`]).
-fn show_colors(d: &vectorcraft_doc::Document, lib: &mut SwatchLibrary, format: PaletteFormat) {
+/// ([`vectorcraft_doc::Document::linked_color`]). Gives the positions in [`SwatchLibrary::iter`] of
+/// the gradients that needed more stops than that.
+fn show_colors(d: &vectorcraft_doc::Document, lib: &mut SwatchLibrary, format: PaletteFormat) -> Vec<usize> {
+    let mut limited = Vec::new();
     let swatches = lib.swatches.iter_mut().chain(lib.groups.iter_mut().flat_map(|g| &mut g.swatches));
-    for w in swatches.filter(|w| format.holds(&w.paint)) {
+    for (i, w) in swatches.enumerate().filter(|(_, w)| format.holds(&w.paint)) {
         match &mut w.paint {
             Paint::Solid { color, swatch: None, .. } => *color = d.linked_color(*color, w.spot),
             Paint::Gradient(g) => {
@@ -931,18 +942,37 @@ fn show_colors(d: &vectorcraft_doc::Document, lib: &mut SwatchLibrary, format: P
                             ..GradientStop::new(offset, Color::from_display_rgb(color.to_rgb()))
                         })
                         .collect();
-                    g.gradient = shown.fitted(MAX_SPREAD_STOPS.max(g.gradient.stops.len())).into_owned();
+                    let (fitted, thinned) = shown.fitted_thinned(MAX_SPREAD_STOPS.max(g.gradient.stops.len()));
+                    g.gradient = fitted.into_owned();
+                    if thinned {
+                        limited.push(i);
+                    }
                 }
             }
             _ => {}
         }
     }
+    limited
+}
+
+/// The warning that the gradient swatches `names` are written without some of the stops that show
+/// their colors; `None` without names. It names the first 20 and counts the rest.
+fn stop_limit_warning(names: &[String]) -> Option<String> {
+    const NAMED: usize = 20;
+    let (named, rest) = names.split_at(names.len().min(NAMED));
+    let (mut list, limit) = (named.join(", "), MAX_SPREAD_STOPS);
+    if !rest.is_empty() {
+        list += &format!(" and {} more", rest.len());
+    }
+    (!names.is_empty()).then(|| format!("some color stops were left out of gradient swatches that need more than {limit} of them in CSS: {list}"))
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.library.save";
     let path = text_param(p, "path", C)?;
-    let format = match text_param(p, "format", C)?.or_else(|| path.map(|p| p.rsplit_once('.').map_or("", |(_, e)| e))).filter(|f| !f.is_empty()) {
+    let file = path.and_then(|p| std::path::Path::new(p).file_name()?.to_str());
+    let ext = file.and_then(|f| f.rsplit_once('.').map(|(_, ext)| ext)).filter(|f| !f.is_empty());
+    let format = match text_param(p, "format", C)?.or(ext) {
         Some(f) => PaletteFormat::parse(f).ok_or_else(|| bad(C, format!("unknown format `{f}` (vcswatches, gpl, ase or css)")))?,
         None => PaletteFormat::Native,
     };
@@ -951,15 +981,18 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
     let mut lib = document_library(&st.doc, &names, name, false, C)?;
     // The colors on screen are those of the document's own profiles.
-    let bytes = with_active(doc_cms(&st.doc), || {
-        if matches!(format, PaletteFormat::Gpl | PaletteFormat::Css) {
-            show_colors(&st.doc, &mut lib, format);
-        }
-        palette_io::write(&lib, format)
+    let (bytes, limited) = with_active(doc_cms(&st.doc), || {
+        let limited = if matches!(format, PaletteFormat::Gpl | PaletteFormat::Css) { show_colors(&st.doc, &mut lib, format) } else { vec![] };
+        let written = palette_io::write_noting(&lib, format)?;
+        // A gradient cut to fit the limit can need stops for its opacity too: it is named once.
+        let limited: BTreeSet<_> = limited.into_iter().chain(written.limited).collect();
+        Ok((written.bytes, limited))
     })
-    .map_err(|e| bad(C, e))?;
+    .map_err(|e: String| bad(C, e))?;
     let data = if format.binary() { FileData::Binary(bytes) } else { FileData::Text(String::from_utf8_lossy(&bytes).into_owned()) };
-    let mut out = json!({"format": format.id(), "count": lib.iter().filter(|w| format.holds(&w.paint)).count()});
+    let limited_names: Vec<_> = lib.iter().enumerate().filter(|(i, _)| limited.contains(i)).map(|(_, w)| w.name.clone()).collect();
+    let warnings: Vec<String> = stop_limit_warning(&limited_names).into_iter().collect();
+    let mut out = json!({"format": format.id(), "count": lib.iter().filter(|w| format.holds(&w.paint)).count(), "warnings": warnings});
     s.swatch_libraries.write(p, &lib.name, format.id(), data, &mut out, C)?;
     Ok(out)
 }
@@ -1011,7 +1044,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
         // A `.ai`, EPS or PostScript file without a palette of its own opens with the default swatches.
         let defaults = matches!(loaded.format.id, "ai" | "ait" | "eps" | "ps") && has_only_default_swatches(&loaded.doc);
         let mut lib = document_library(&loaded.doc, &[], stem(file).to_string(), true, C)?;
-        let doc_designs = super::clipboard::resources::graph_design_library(&loaded.doc);
+        let doc_designs = super::clipboard::resources::graph_design_library(&loaded.doc).map_err(|e| bad(C, e.to_string()))?;
         if defaults || lib.is_empty() {
             // A document with graph designs loads for them, with no swatches.
             if doc_designs.is_none() {
@@ -1426,6 +1459,99 @@ fn linked_names(p: &Paint) -> Vec<&str> {
     }
 }
 
+/// The Lab spot colors that paints of a library link to, by name, and how a document's Spot Colors option shows them.
+/// A library stores a tint or gradient stop with the color its spot color had in the document it was saved from: the Lab
+/// color, or the CMYK equivalent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LabSpots {
+    /// The Lab color of each spot color.
+    spots: BTreeMap<String, Color>,
+    /// Whether the document shows them in Lab values ([`vectorcraft_doc::Document::spot_use_lab`]).
+    use_lab: bool,
+}
+
+impl LabSpots {
+    /// The Lab spot colors that `paints`, those of swatches of `lib`, link to, as `d` shows them: a name is the library's
+    /// first swatch of it when that is a global or spot color, else the first one of `d`, as `swatch.library.add` links
+    /// them.
+    pub fn of<'a>(d: &vectorcraft_doc::Document, lib: &'a SwatchLibrary, paints: impl Iterator<Item = &'a Paint>) -> Self {
+        let mut names: HashSet<&str> = paints.flat_map(linked_names).collect();
+        if names.is_empty() {
+            return Self::default();
+        }
+        let (own, process): (Vec<&Swatch>, Vec<_>) = lib.iter().filter(|w| names.remove(w.name.as_str())).partition(|w| w.global || w.spot);
+        names.extend(process.iter().map(|w| w.name.as_str()));
+        Self::among(d, own.into_iter().chain(d.swatches_iter().filter(|w| names.remove(w.name.as_str()))))
+    }
+
+    /// The Lab spot colors among `swatches`, as `d` shows them.
+    fn among<'a>(d: &vectorcraft_doc::Document, swatches: impl Iterator<Item = &'a Swatch>) -> Self {
+        let lab = swatches.filter(|w| w.spot).filter_map(|w| match w.paint {
+            Paint::Solid { color: color @ Color::Lab { .. }, swatch: None, .. } => Some((w.name.clone(), color)),
+            _ => None,
+        });
+        Self { spots: lab.collect(), use_lab: d.spot_use_lab }
+    }
+
+    /// `paint` with each color linked to one of these swatches as a tint of the color the document shows for the swatch;
+    /// `None` when `paint` has those colors.
+    pub fn shown(&self, paint: &Paint) -> Option<Paint> {
+        if self.spots.is_empty() || matches!(paint, Paint::Pattern { .. } | Paint::None) {
+            return None;
+        }
+        let mut out = paint.clone();
+        out.map_links_keeping_mixes(&mut self.follow());
+        (out != *paint).then_some(out)
+    }
+
+    /// Recolors the colors linked to these swatches as [`Self::shown`] shows them; true when a color changed.
+    fn follow(&self) -> impl FnMut(&mut Color, &mut Option<String>, &mut f32) -> bool + '_ {
+        let mut inks: HashMap<&str, Color> = HashMap::new();
+        move |color, link, tint| {
+            let Some((name, lab)) = link.as_deref().and_then(|n| self.spots.get_key_value(n)) else { return false };
+            let ink = if self.use_lab { *lab } else { *inks.entry(name.as_str()).or_insert_with(|| vectorcraft_doc::Document::cmyk_ink(*lab)) };
+            let new = ink.tinted(*tint);
+            std::mem::replace(color, new) != new
+        }
+    }
+}
+
+/// `lib` with its tints and gradients in the colors that document `d` shows them in ([`LabSpots`]); `None` when they
+/// stay as they are.
+fn shown_library(d: &vectorcraft_doc::Document, lib: &SwatchLibrary) -> Option<SwatchLibrary> {
+    let labs = LabSpots::of(d, lib, lib.iter().map(|w| &w.paint));
+    if labs.spots.is_empty() {
+        return None;
+    }
+    let mut out = lib.clone();
+    let mut follow = labs.follow();
+    let swatches = out.swatches.iter_mut().chain(out.groups.iter_mut().flat_map(|g| &mut g.swatches));
+    for w in swatches {
+        w.paint.map_links_keeping_mixes(&mut follow);
+    }
+    Some(out)
+}
+
+/// `src`, the document that holds a library's patterns, with the art of the patterns in the colors that document `d`
+/// shows it in ([`LabSpots`]); `None` when it stays as it is.
+pub fn shown_patterns(d: &vectorcraft_doc::Document, src: &vectorcraft_doc::Document) -> Option<vectorcraft_doc::Document> {
+    // Lab values are the same in both; a CMYK equivalent can come from another profile.
+    if d.spot_use_lab && src.spot_use_lab {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let labs = LabSpots::among(d, src.swatches_iter().filter(|w| seen.insert(w.name.as_str())));
+    if labs.spots.is_empty() {
+        return None;
+    }
+    let mut out = src.clone();
+    out.spot_use_lab = d.spot_use_lab;
+    let mut follow = labs.follow();
+    let changed = map_swatch_paints(&mut out, &mut |p| p.map_links_keeping_mixes(&mut follow)) > 0;
+    // The option also decides the colors between stops of different inks.
+    (changed || src.spot_use_lab != d.spot_use_lab).then_some(out)
+}
+
 /// Paint `p` with each link to a swatch that `links` names changed to the name it maps to.
 fn relinked(p: &Paint, links: &HashMap<String, String>) -> Paint {
     let mut out = p.clone();
@@ -1566,12 +1692,16 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let focus = switch_or(p, "focus", true, C)?;
     switch_or(p, "defaultsOnly", false, C)?;
+    let d = &s.doc()?.doc;
+    // The tints, gradients and pattern art come in with the colors that art linked to the same swatches shows here.
+    let lib = shown_library(d, &lib).map_or(lib, Arc::new);
     let picked = picked(&lib, &names_param(p, C)?, C)?;
     // Swatches the document already has (same name and paint; for a pattern swatch, a swatch of the
     // same pattern) are reused, not added again. The patterns are in a built-in pattern library's
     // document, or in the document a loaded library was read from.
     let patterns = patternlib::library_doc(&info.id).or_else(|| s.swatch_libraries.pattern_doc(&info.id));
-    let d = &s.doc()?.doc;
+    let picks_pattern = picked.iter().any(|(_, w)| matches!(w.paint, Paint::Pattern { .. }));
+    let patterns = patterns.map(|src| picks_pattern.then(|| shown_patterns(d, &src)).flatten().map_or(src, Arc::new));
     let DocSwatches { by_name, copies } = DocSwatches::new(d, |_| true);
     let lib_by_name = library_by_name(&lib, |_| true);
     // A swatch a pattern's art brings under a numbered name skips the library's numbered names,
@@ -2077,6 +2207,15 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn stop_limit_warning_names_up_to_twenty_swatches() {
+        let names: Vec<String> = (1..=22).map(|i| format!("Swatch {i}")).collect();
+        assert!(stop_limit_warning(&[]).is_none());
+        let warning = stop_limit_warning(&names[..20]).unwrap();
+        assert!(warning.ends_with(&names[..20].join(", ")), "{warning}");
+        assert_eq!(stop_limit_warning(&names).unwrap(), format!("{warning} and 2 more"));
+    }
 
     fn brought(pairs: &[(&str, &str)]) -> Brought {
         let mut b = Brought::default();

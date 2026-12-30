@@ -18,8 +18,8 @@ use super::buildcmds::LivePaintMove;
 use super::intertwine::Placed;
 use super::layerpanel::{ClippingPathsAround, is_clipping_path};
 use super::{
-    CommandSpec, Result, Session, bad, bool_or, check_numbers, check_switches, checked_id, checked_ids_param, checked_node, checked_nodes_param, cmd,
-    color_value, f64_or, has_doc, has_selection, ids_param, index, object_param, ok, str_param, switch_or,
+    CommandSpec, Result, Session, at_least, bad, bool_or, check_numbers, check_switches, checked_id, checked_ids_param, checked_node,
+    checked_nodes_param, cmd, color_value, f64_or, has_doc, has_selection, ids_param, index, object_param, ok, str_param, switch_or,
 };
 use crate::EngineError;
 
@@ -51,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Selection",
             ["Window", "Layers"],
             None,
-            "{ids?|id?} delete rows: layers, sublayers, groups or objects with what they hold (default: the highlighted rows, else the current layer). The last layer stays → {deleted}",
+            "{ids?|id?} delete rows: layers, sublayers, groups or objects with what they hold (default: the highlighted rows, else the current layer). The last layer stays. An object among them, shown or hidden, on a locked artboard is an error, and nothing is deleted → {deleted}",
             has_doc,
             delete_rows
         ),
@@ -168,7 +168,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Artboard Options…",
             ["Window", "Artboards"],
             None,
-            "{index | artboards: [{index, name?, color?, guideLabel?, locked?, showCenterMark?, showCrossHairs?, showVideoSafeAreas?, videoRulerPixelAspectRatio?, x?, y?, width?, height?}…] (several artboards in one undo step, each with its own fields; the art on each before any of them changes (as artboard.move takes it) goes with it, and an object on several goes with the first listed that moves or scales its art), name?, color?: color (\"#rrggbb\", {c,m,y,k}, … as the paint commands take, #rrggbbaa and #rgba refused: the background color the canvas draws the artboard's paper in, multiplied with the Simulate Colored Paper color while that is on. Supported artboard exports and printing include it by default. This includes raster exports with `selectedOnly: true` when the output area is an artboard. Set `includeArtboardFill: false` on the export or print command to omit it. Exports cropped to selection bounds, artwork bounds, or an explicit raster region leave it out, as do formats that do not support artboard fills) | null (no background color), guideLabel?: name | \"#rrggbb\" | null (the guide label: the canvas draws the artboard's own guides (guide.add with artboard) in this color instead of the guide color preference, selected ones still in the selection color; a layer color's name spelled exactly as Layer Options lists it (\"Light Blue\", \"Red\", …) or #rrggbb; null for none, which new artboards and older files have; screen-only, so exports and print leave it out; it can change on a locked artboard; an invalid value anywhere in the list changes nothing), locked?: bool (the Artboards panel's lock column: a locked artboard keeps its rectangle (a new x, y, width or height is an error unless locked is false), can't be moved, deleted or cut, and Rearrange and Fit to Artwork Bounds leave it as it is; the art on it (each object of a layer or sublayer whose bounds with strokes overlap it, a group as one object) acts as locked art until it is unlocked: clicks, marquees, select.set, select.all and the tools pass over it (art drawn or pasted onto it stays selected and editable until a selection leaves it out or it is moved off the locked artboards), it is deselected, and when another artboard moves or scales it stays unless lockedAndHidden), showCenterMark?: bool (Artboard Options' Show Center Mark: the canvas draws a mark at the artboard's center), showCrossHairs?: bool (Show Cross Hairs: the canvas draws a line from the middle of each side through the center), showVideoSafeAreas?: bool (Show Video Safe Areas: the canvas draws the action-safe area 3.5% and the title-safe area 5% in from each edge, as EBU R 95 sets them; the three are screen-only, as the artboard's edges are: exports and print leave them out), videoRulerPixelAspectRatio?: number 0.1–10 (Video Ruler Pixel Aspect Ratio: the width of one video pixel over its height, which View › Rulers › Show Video Rulers counts the artboard in; default 1, square pixels), x?, y?, width?, height?, moveArt?: bool (default false; a position-only change moves the art on the artboard, as artboard.move takes it, with its artboard, and the artboard's own screen print marks group wherever it lies, while another artboard's group lying on it stays with its own), scaleArt?: bool (Scale Artwork with Artboard: resized, the artboard takes the art on it, as artboard.move takes it (locked and hidden art only with lockedAndHidden?: bool, default prefs moveLockedWithArtboard) and its guides from its old rectangle onto the new one, each side by its own ratio; strokes/corners/patterns as object.scale), strokes?: bool, symbolArtStrokes?: bool, corners?: bool, patterns?: bool (the four as object.scale, for art that moves or scales with the artboard), lockedAndHidden?: bool (locked and hidden art moves along; default: the preference; recorded in the journal so a replay matches)} → null, or with scaleArt {scaled: the art scaled}; no undo step when nothing changes; an error, with nothing changed, when a move takes an artboard from inside the drawing area to outside it. A move changes both edges on either axis. A resize that keeps the opposite edge in place is not checked.",
+            "{index | artboards: [{index, name?, color?, guideLabel?, locked?, showCenterMark?, showCrossHairs?, showVideoSafeAreas?, videoRulerPixelAspectRatio?, x?, y?, width?, height?}…] (several artboards in one undo step, each with its own fields; the art on each before any of them changes (as artboard.move takes it) goes with it, and an object on several goes with the first listed that moves or scales its art), name?, color?: color (\"#rrggbb\", {c,m,y,k}, … as the paint commands take, #rrggbbaa and #rgba refused: the background color the canvas draws the artboard's paper in, multiplied with the Simulate Colored Paper color while that is on. Supported artboard exports and printing include it by default. This includes raster exports with `selectedOnly: true` when the output area is an artboard. Set `includeArtboardFill: false` on the export or print command to omit it. Exports cropped to selection bounds, artwork bounds, or an explicit raster region leave it out, as do formats that do not support artboard fills) | null (no background color), guideLabel?: name | \"#rrggbb\" | null (the guide label: the canvas draws the artboard's own guides (guide.add with artboard) in this color instead of the guide color preference, selected ones still in the selection color; a layer color's name spelled exactly as Layer Options lists it (\"Light Blue\", \"Red\", …) or #rrggbb; null for none, which new artboards and older files have; screen-only, so exports and print leave it out; it can change on a locked artboard; an invalid value anywhere in the list changes nothing), locked?: bool (the Artboards panel's lock column: a locked artboard keeps its rectangle (a new x, y, width or height is an error unless locked is false), can't be moved, deleted or cut, and Rearrange and Fit to Artwork Bounds leave it as it is; the art on it (each object of a layer or sublayer whose bounds with strokes overlap it, a group as one object) acts as locked art until it is unlocked: clicks, marquees, select.set, select.all and the tools pass over it (art drawn or pasted onto it stays selected and editable until a selection leaves it out or it is moved off the locked artboards), it is deselected, and when another artboard moves or scales it stays unless lockedAndHidden), showCenterMark?: bool (Artboard Options' Show Center Mark: the canvas draws a mark at the artboard's center), showCrossHairs?: bool (Show Cross Hairs: the canvas draws a line from the middle of each side through the center), showVideoSafeAreas?: bool (Show Video Safe Areas: the canvas draws the action-safe area 3.5% and the title-safe area 5% in from each edge, as EBU R 95 sets them; the three are screen-only, as the artboard's edges are: exports and print leave them out), videoRulerPixelAspectRatio?: number 0.1–10 (Video Ruler Pixel Aspect Ratio: the width of one video pixel over its height, which View › Rulers › Show Video Rulers counts the artboard in; default 1, square pixels), x?, y?, width?, height? (pt, 1 or more: a smaller side is an error unless the artboard has it already), keepOwnSize?: bool (true in the journal's step of a call that gave such a side, so a replay keeps it too while the artboard has it), moveArt?: bool (default false; a position-only change moves the art on the artboard, as artboard.move takes it, with its artboard, and the artboard's own screen print marks group wherever it lies, while another artboard's group lying on it stays with its own), scaleArt?: bool (Scale Artwork with Artboard: resized, the artboard takes the art on it, as artboard.move takes it (locked and hidden art only with lockedAndHidden?: bool, default prefs moveLockedWithArtboard) and its guides from its old rectangle onto the new one, each side by its own ratio; strokes/corners/patterns as object.scale), strokes?: bool, symbolArtStrokes?: bool, corners?: bool, patterns?: bool (the four as object.scale, for art that moves or scales with the artboard), lockedAndHidden?: bool (locked and hidden art moves along; default: the preference; recorded in the journal so a replay matches)} → null, or with scaleArt {scaled: the art scaled}; no undo step when nothing changes; an error, with nothing changed, when a move takes an artboard from inside the drawing area to outside it. A move changes both edges on either axis. A resize that keeps the opposite edge in place is not checked.",
             has_doc,
             artboard_set
         ),
@@ -446,7 +446,7 @@ fn check_options(cmd: &str, p: &Value, xml_id: bool) -> Result<()> {
     {
         return Err(bad(cmd, "`dimImages` is a percentage or false"));
     }
-    let name = super::text_param(p, "name", cmd)?;
+    let name = super::recorded_text(p, "name", cmd)?;
     if xml_id
         && let Some(name) = name.filter(|n| !n.trim().is_empty())
         && !vectorcraft_doc::xml_id::is_valid(name)
@@ -656,6 +656,20 @@ fn new_sublayer(s: &mut Session, p: &Value) -> Result<Value> {
     add_layer(s, p, C, "New Sublayer", |_| Ok((Some(parent), index)))
 }
 
+/// The error of a deletion of an object on a locked artboard.
+pub(crate) const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
+
+/// Refuses command `cmd`, which deletes `rows` with what they hold, when an object among that is on
+/// a locked artboard. The error lists the first 20 such objects.
+pub(super) fn refuse_on_locked_artboard(d: &Document, rows: &[NodeId], cmd: &str) -> Result<()> {
+    let held = d.locked_artboards().held_in(rows, 20);
+    if held.is_empty() {
+        return Ok(());
+    }
+    let list = held.iter().map(|i| i.0.to_string()).collect::<Vec<_>>().join(", ");
+    Err(bad(cmd, format!("{ON_LOCKED_ARTBOARD}: {list}")))
+}
+
 fn delete_rows(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = rows_param(s, p, "layer.delete")?;
     let st = s.doc()?;
@@ -667,6 +681,7 @@ fn delete_rows(s: &mut Session, p: &Value) -> Result<Value> {
     if st.doc.layers.iter().all(|l| listed.contains(&l.id)) {
         return Err(EngineError::Other("a document needs at least one layer".into()));
     }
+    refuse_on_locked_artboard(&st.doc, &ids, "layer.delete")?;
     s.edit("Delete Selection", |d, sel| {
         // The guides on the deleted layers go with them.
         d.remove_many(&ids)?;
@@ -717,7 +732,7 @@ fn highlight(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.highlight";
     let mut ids = ids_param(p, "ids", C)?.ok_or_else(|| bad(C, "missing ids"))?;
     ids.truncate(MAX_ROWS);
-    let mode = super::text_param(p, "mode", C)?.unwrap_or("set");
+    let mode = super::recorded_text(p, "mode", C)?.unwrap_or("set");
     let st = s.doc_mut()?;
     ids.retain(|id| st.doc.node(*id).is_some());
     let mut rows = st.highlighted_rows();
@@ -1121,7 +1136,7 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
     };
     ids.truncate(MAX_ROWS);
     let target = object_param(p, "target", C)?.ok_or_else(|| bad(C, "missing target"))?;
-    let place = match super::text_param(p, "place", C)?.unwrap_or("inside") {
+    let place = match super::recorded_text(p, "place", C)?.unwrap_or("inside") {
         "above" => Place::Above,
         "below" => Place::Below,
         "inside" | "into" => Place::Inside,
@@ -1245,7 +1260,7 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Null) => None,
         _ => object_param(p, "parent", C)?,
     };
-    let index = super::index_opt(p, "index", C)?.unwrap_or(usize::MAX);
+    let index = super::recorded_index(p, "index", C)?.unwrap_or(usize::MAX);
     let plan = NodeMove::plan(&s.doc()?.doc, id, parent, index, C)?;
     s.edit(plan.label(), |d, sel| plan.apply(d, sel))?;
     ok()
@@ -1359,12 +1374,20 @@ fn rect_unclamped(p: &Value, default: Rect) -> Rect {
     Rect::new(x, y, x + w, y + h)
 }
 
-/// [`rect_unclamped`] with each supplied side raised to at least 1 pt, as `artboard.setProps` uses it.
-/// A side left out keeps `default`'s, even below 1 pt.
-fn rect_from(p: &Value, default: Rect) -> Rect {
+/// Reads a rectangle and checks each supplied side. An omitted side keeps its current length.
+/// With `keeps_own`, an exact match keeps the current length before the 1e-6 pt tolerance at 1 pt applies.
+/// A live call rejects other sides below 1 pt. A saved step uses the nearest limit.
+fn rect_from(p: &Value, default: Rect, keeps_own: bool, cmd: &str) -> Result<Rect> {
     let r = rect_unclamped(p, default);
-    let floor = |key: &str, side: f64| if p.get(key).and_then(Value::as_f64).is_some() { side.max(1.0) } else { side };
-    Rect::new(r.x0, r.y0, r.x0 + floor("width", r.width()), r.y0 + floor("height", r.height()))
+    // A side worked out from two edges can be 1 pt less a rounding error.
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-6;
+    let side = |key: &str, own: f64| match p.get(key).and_then(Value::as_f64) {
+        Some(v) if keeps_own && v == own => Ok(own),
+        Some(v) if near(v, 1.0) => Ok(v.max(1.0)),
+        Some(v) if !(keeps_own && near(v, own)) => at_least(v, key, 1.0, cmd),
+        _ => Ok(own),
+    };
+    Ok(Rect::new(r.x0, r.y0, r.x0 + side("width", default.width())?, r.y0 + side("height", default.height())?))
 }
 
 /// An artboard command's `color` param, its background color: None when absent, `Some(None)` for
@@ -1626,6 +1649,15 @@ impl ArtboardEdit<'_> {
     }
 }
 
+/// Whether `q`, one artboard's part of `artboard.setProps`, gives that artboard a side below 1 pt that it has already.
+fn gives_own_short_side(s: &Session, q: &Value) -> bool {
+    let Ok(d) = s.doc().map(|st| &st.doc) else { return false };
+    let Ok(index) = super::panelcmds::artboard_index(d, q, "artboard.setProps") else { return false };
+    let own = |r: Rect| [("width", r.width()), ("height", r.height())];
+    let gives = |(key, own): (&str, f64)| own < 1.0 && q.get(key).and_then(Value::as_f64).is_some_and(|v| (v - own).abs() <= 1e-6);
+    d.artboards.get(index).is_some_and(|a| own(a.rect).into_iter().any(gives))
+}
+
 fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
     // One artboard (`index` and its fields), or several (`artboards`, each with its own fields).
     let entries: Vec<&Value> = match p.get("artboards") {
@@ -1644,6 +1676,10 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
     let scale_art = bool_or(p, "scaleArt", false);
     // Locked and hidden art too?
     let all = bool_or(p, "lockedAndHidden", s.prefs.move_locked_with_artboard);
+    let keeps_own = super::keeps_own_size(p, "artboard.setProps")?;
+    if keeps_own && entries.iter().any(|q| gives_own_short_side(s, q)) {
+        s.note_journal(super::KEEP_OWN_SIZE, json!(true));
+    }
     let d = &s.doc()?.doc;
     // Each artboard's art is the art on it before any of them changes; an object on several of
     // them goes with the first one listed that moves or scales its art.
@@ -1659,7 +1695,7 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
         let color = artboard_color(q, "artboard.setProps")?;
         // The guide label likewise; a locked artboard's can change, as its name can.
         let guide_label = artboard_guide_label(q, "artboard.setProps")?;
-        let now = rect_from(q, was);
+        let now = rect_from(q, was, keeps_own, "artboard.setProps")?;
         let lock = q.get("locked").and_then(Value::as_bool);
         let (center_mark, cross_hairs) = (q.get("showCenterMark").and_then(Value::as_bool), q.get("showCrossHairs").and_then(Value::as_bool));
         let (safe_areas, pixel_aspect) = (q.get("showVideoSafeAreas").and_then(Value::as_bool), video_pixel_aspect(q, "artboard.setProps")?);
@@ -1857,12 +1893,14 @@ fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
-/// Artboard `index` (default: the first) fits the selected art ([`crate::DocState::selected_art_bounds`]).
+/// Artboard `index` (default: the first) fits the selected art ([`crate::DocState::selected_art_bounds`]). It is at
+/// least 1 pt wide and high, around a straight line too.
 fn artboard_fit_sel(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let i = if p.get("index").is_none() { 0 } else { super::panelcmds::artboard_index(&st.doc, p, "artboard.fitToSelection")? };
     let b = st.selected_art_bounds().ok_or_else(|| EngineError::Other("no selection bounds".into()))?;
-    s.execute("artboard.setProps", &json!({"index": i, "x": b.x0, "y": b.y0, "width": b.width(), "height": b.height()}))
+    let (w, h) = (b.width().max(1.0), b.height().max(1.0));
+    s.execute("artboard.setProps", &json!({"index": i, "x": b.x0, "y": b.y0, "width": w, "height": h}))
 }
 
 #[cfg(test)]

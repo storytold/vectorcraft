@@ -283,9 +283,9 @@ context. It replaces the context's font definitions, so an embedder's own faces 
 (`ui_fonts().app_face(…)`) before it is installed.
 
 - The workspace declares `vectorcraft-text` and `vectorcraft-engine` without default features, so
-  each crate that wants the fonts asks for them (the apps, and `vectorcraft-testkit` for tests);
-  a crate whose tests lay type out asks for `bundled-fonts` in its dev-dependencies (or gets it
-  through `vectorcraft-testkit`).
+  each crate that wants the fonts asks for them (the apps, and `vectorcraft-testkit` and
+  `vectorcraft-testkit-core` for tests); a crate whose tests lay type out asks for `bundled-fonts`
+  in its dev-dependencies (or gets it through one of the two testkits).
 - `cargo xtask ci`'s `no-bundled-fonts` step also checks that `vectorcraft-ui-egui` and
   `vectorcraft-mcp` without their default features turn them on nowhere, for any target
   (`cargo tree -p vectorcraft-ui-egui --no-default-features --target all -e features,normal -i
@@ -369,16 +369,18 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   English string).
 - A missing translation shows the English text until a translator adds the row, and fails no build. A few tests
   do fail on a missing row: every catalog with `complete_menus` needs the `UI_STRINGS` rows
-  (`strings_the_ui_shows_are_in_every_complete_catalog`) and the save panel's file types
+  (`strings_the_ui_shows_are_in_every_complete_catalog`), the PDF page box names
+  (`every_complete_catalog_names_the_page_boxes`) and the save panel's file types
   (`save_panel_file_types_are_in_complete_catalogs`), and every language in `COMPLETE_MESSAGES` needs the
   cutting-banner and recovery messages (`banner_and_recovery_messages_are_translated_in_every_complete_catalog`)
   and the script warning question (`script_warning_off_question_is_translated`). `cargo xtask i18n-report` prints, per language, the strings its catalog lacks (menu strings,
   `tl!` and `tl_later!` literals and literals given to `tr`, plural forms given to `trn`, undo step names, menu labels,
-  render-site labels, status and error messages, font messages, PostScript error meanings, default swatch names,
+  render-site labels, status and error messages, the parts of a message that have rows of their own (such as `variable-kind`
+  and `liquify-tool`), font messages, PostScript error meanings, default swatch names,
   the PDF page box names, which need rows with the context `page-box`, run-time choice names), and `cargo xtask ci` prints the same list in its `i18n-report` step.
   The report is the test `i18n::tests::untranslated_report`, run with `--nocapture`; it fails only when a
-  scan finds too few strings to be working. Tests don't check one language's exact wording: a test that needs a
-  translation compares with the catalog lookup (`tr(lang, "English")`).
+  scan finds too few strings to be working. The glossary terms in `TERMS` are checked word for word;
+  any other test that needs a translation compares with the catalog lookup (`tr(lang, "English")`) where it can.
 - `cargo xtask catalog-rows`, a step of `cargo xtask ci`, finds the missing rows of the tests above from the text of the
   sources and the catalogs, without building the interface. It also reads the words and menu paths written in
   `palette.rs` that the Command Palette's tests need in every catalog. It lists each string with the catalogs that have
@@ -413,7 +415,11 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   or by an exact `@msg` row when the catalog has one (`i18n::note`). A feature the app does not know is the
   message `Unknown feature: {name}`, whose name is not translated. A template needs text
   between any two placeholders, since the catalog cannot tell where `{a}{b}` splits: make the message with the
-  side-by-side values joined into one (`unknown parameter `{key}``, where `key` is `marks.ofset`). The catalog
+  side-by-side values joined into one (`unknown parameter `{key}``, where `key` is `marks.ofset`), and write one
+  whole message for each case where a value would be a piece of the sentence (`and others`, `and {n} more`). Name the
+  count after a list of names `{n}` and translate the message with a `@msgplural` row: its `{n}` takes only a number,
+  while a `@msg` row can split `Arts and Crafts and 2 more` at the first `and`. After a list of numbers, such as ids,
+  the count can have another name, and `{n}` is the number the plural follows. The catalog
   leaves out a row whose template has two placeholders in a row or no text; `i18n::tests` fails on such a row
   and on such a message, and the untranslated report counts it as missing. A value that starts with
   `{` is translated only when it has an exact row, so a JSON object stays as it is; a value that starts with `[` is
@@ -485,9 +491,11 @@ The pull request gate runs on Linux and gives each test a process of its own. Th
 
 - `clock-step`: test code adds to a `SystemTime`, or takes from it, a duration that is not a whole number of 100 ns steps. Windows drops the rest, so `clock + Duration::from_nanos(1)` equals `clock` there. Use `Duration::from_nanos(100)` or more. The rule works out the nanoseconds through constants, locals, sums and products. An `Instant` and a plain `Duration` can take any step.
 - `shared-folder`: two tests of one file use the same folder under `std::env::temp_dir()`, and one of them, or the function that makes the folder, removes it. A process id in the name does not tell two tests of one process apart. Use `vectorcraft_testkit::TempDir`, or give each test a name of its own.
-- `shared-color`: a unit test assigns a document color profile (`edit.assignProfile`), or changes Color Settings, in the process it shares. Other tests then convert colors through that profile, also when the change is made inside `cms::with_active`. Start the test with `if !in_own_process("path::of::the_test") { return; }` (`crate::tests::in_own_process` in the engine and the renderer, `crate::testing::in_own_process` in the app). A test that starts its child process itself has to do so, and return, in the branch that runs without the child's variable or argument: `if std::env::var_os(CHILD).is_none() { … return; }`.
+- `shared-color`: a unit test assigns a document color profile (`edit.assignProfile`), or changes Color Settings, in the process it shares. Other tests then convert colors through that profile, also when the change is made inside `cms::with_active`. Start the test with `if !in_own_process("path::of::the_test") { return; }` (`crate::tests::in_own_process` in the engine and the renderer, `crate::testing::in_own_process` in the app). A test that starts its child process itself has to do so, and return, in the branch that runs without the child's variable or argument: `if std::env::var_os(CHILD).is_none() { … return; }`. The rule also reports a test that makes the change through a function of its file. Put the guard in each test and not in the function: a guard there starts the test it names, and another test that calls the function then checks nothing.
 - `shared-state`: a test changes another setting of the whole process with nothing that holds the tests beside it back: the hyphenation exceptions, the trimming of inner stroke lobes, the font folders, the proof view, the language pack backend, Safe Mode, or, in an integration test, a language other than English. Start the test with `in_own_process`, or hold a guard from its first line (`let _serial = serial();`) that every test reading the setting takes. A guard does not restore the setting: put the earlier value back before the guard goes away, also when the test fails, in the `Drop` of a value declared after the guard. `SETTERS` in `xtask/src/test_lint/shared_state.rs` lists the functions. The rule leaves out the only test of a file in the `tests` folder itself, and a call that sets the value in use again. In a unit test of an engine crate, a guard is not enough for a change of the fonts or the Language packs, because the documents of the tests beside it get a new revision: the commands of `FONT_COMMANDS` in the same file (such as `text.rescanFonts`), the `fontsFolder` preference, `loadDocumentFonts` as a preference or in an open and the `load_document_fonts` field (each unless set to `false`), `use_document_fonts`, `fonts_changed`, `packs_changed` and `packs::set_backend`, also with the backend in use, need `in_own_process`.
 - `cache-key`: two tests of one file call `placed_document::prime` with one literal key. The cache of placed files belongs to the process, so each test can draw the file of the other. Give each test a key of its own. The rule follows the key through the `PlacedDocument`, locals, constants, and the parameters of the file's functions and closures. It does not follow a key from `format!` or an `if`, or compare the keys of two files. It does not report two tests that each keep the guard of one lock, such as `serial()` or `TURN.lock()`, in a local until they use the key. Name a lock of another file by the same path in both tests.
+
+The name in `in_own_process` has to be that of the test the guard is in, with all its modules, or without any for a helper that adds them. A guard that names another test starts that one and returns, so the test checks nothing. The last four rules report such a guard and do not count that test beside another one.
 
 A value the rules cannot work out is not reported, and neither is a change to shared state that a test makes through a helper function, except for `cache-key`. `cargo xtask test-lint` does not find these two cases, so check for them in review:
 
@@ -586,9 +594,11 @@ For `effect.apply` and `appearance.addEffect`, the rule also checks the keys of 
 
 Apart from the functions that it takes from an `include!` or an import, the rule reads one file at a time: it reports a key in a function that gives the error to its caller with a `?` and that only other files call, even when a test there expects the refusal. Functions that call each other count as called by other files when nothing else in the file calls them. To give such a key on purpose, write `// test-lint: allow unlisted-param <reason>` on the line above it.
 
-`cargo xtask command-params`, a step of `cargo xtask ci`, checks the whole workspace, because an edit of a params text can break a test that the change does not touch. It fails on each hit of `unlisted-param` and of `unknown-command`, and on each parameter that the code of a command reads and its text does not list. `Session::execute` refuses such a parameter, or for a command in `UNCHECKED` the text hides it. Only the `{…}` at the start of the text, and one that follows it after `or` or `|`, lists parameters: a key that the prose after it describes is refused too. The step reads a text with the engine's own code (`crates/engine/src/cmd/params/text.rs`).
+`cargo xtask command-params`, a step of `cargo xtask ci`, checks the whole workspace, because an edit of a params text can break a test that the change does not touch. It fails on each hit of `unlisted-param`, of `unknown-command`, of `unread-params` and of `missing-param` ([Code that the pull request's checks refuse](#code-that-the-pull-requests-checks-refuse)), and on each parameter that the code of a command reads and its text does not list. `Session::execute` refuses such a parameter, or for a command in `UNCHECKED` the text hides it. Only the `{…}` at the start of the text, and one that follows it after `or` or `|`, lists parameters: a key that the prose after it describes is refused too. The step reads a text with the engine's own code (`crates/engine/src/cmd/params/text.rs`).
 
 The step follows the second parameter of the function or closure that runs a command, `p`, into the engine's functions that take it as `p` or `&p`, and reports `p.get("key")`, `p.contains_key("key")` and `p["key"]`, also with the key in a constant or given to a function (`bool_or(p, "key", false)`). It does not report a read that a command which lists the key reaches too, or that other code can reach: a function that the engine also calls with a value of its own, or that it passes as a value. It does not follow a method (`self.apply(p)`), and it leaves out a read that code leaves to saved steps (`if s.replaying() { … }`, or after `if !s.replaying() { return … }`), because saved steps can hold keys that `execute` refuses.
+
+The lint also fails on a hit of `unread-params`, which reports a command of the engine whose params text cannot be read. Each entry of the `{…}` starts with a key, and a comma outside brackets, quotes and backticks starts the next entry. In `{ids?: two or more objects, in any order}`, `in any order` is no key, so `execute` accepts any parameter of a command without a parameter schema. Put such a note between brackets: `{ids? (two or more objects, in any order)}`. The rule also reports a text that is not a string literal, a constant of the file or a `concat!` of these. The text can be away from the command, so a change of any line of the file counts. To keep such a text on purpose, write `// test-lint: allow unread-params <reason>` on the line above the command's id.
 
 ### Commands that do not exist
 
@@ -772,6 +782,20 @@ The rule also reports a copy that `.into()` turns into a type that shares its by
 
 The rule does not report a copy of part of the bytes. It does not find a copy named by a `let` before it goes into the `Arc`. It also does not find `Arc::from(bytes)`. It does not check the type that `.into()` makes, or the type of a `bytes` field. When the bytes are few, no caller holds an `Arc`, or the copy is a buffer that the function changes, write `// test-lint: allow copied-file <reason>` on the line above the copy.
 
+### Renderers that keep closed documents
+
+`kept-renderer` also reads the code that ships. It reports a `static`, also in a `thread_local!`, whose type holds a `vectorcraft_render::Renderer`, such as `RefCell<Renderer>`. A renderer keeps the objects it drew for its next frames, so one in a `static` keeps the objects of a closed document. Write `thread_local! { static RENDERER: KeptRenderer = KeptRenderer::new(); }` with the `KeptRenderer` of `vectorcraft_render`, and draw with its `borrow_mut()`. When a document closes, the interface calls `release_kept_renderers`, which empties only the `KeptRenderer`s on the calling thread. A worker thread must release its own renderers.
+
+The rule follows the imports of the file, and the type aliases, structs and enums that the file declares. It does not follow a type that another file declares or that a path names through an inline module (`preview::Cache`), and it does not read `crates/render`. It takes the arguments of a type of the file as held, so it also reports `WeakHandle<Renderer>` after `type WeakHandle<T> = Weak<T>;`. It does not find a renderer that is held in another way, such as the ones of the canvas and the render workers: the code that runs when a document closes (`crates/ui-egui/src/closed_memory.rs`) has to empty each of those by itself. When a renderer draws no part of a document, write `// test-lint: allow kept-renderer <reason>` on the line above the `static`.
+
+### Texture caches emptied when they are full
+
+`cleared-cache` also reads the code that ships. It reports a `clear()` anywhere in the then block of a fullness check such as `if cache.len() > 256` or `if (cache.len()) == MAX`, including inside nested blocks and closures. Equality with a literal zero is left out. A window that shows more pictures than the limit then makes all of them again on each frame, also when nobody touches the app. Keep the pictures in a `craft_ui::primitives::TextureStore`, or remove only the entries that the frame has not drawn.
+
+The rule checks the declared types of the list and the values added to it. It looks for `TextureHandle` or a name that starts or ends with `Texture`, excluding known metadata types such as `TextureId` and `TextureOptions`. An added value also counts if it keeps the result of a `load_texture` call, including a texture loaded inside `map` and stored in a local. It does not find a limit that another function checks, a texture added through `entry`, or a map that is replaced with a new one. When the cache can be emptied, write `// test-lint: allow cleared-cache <reason>` on the line above the `clear()`.
+
+`idle_floating_windows_make_no_textures` in `crates/ui-egui-tests-panels/src/panel_docking/idle_textures.rs` starts with a document showing one rectangle. It opens Layers and Properties in windows of their own, and in separate runs it opens Layers and a document in windows of their own. It checks for texture uploads, missing textures, changes in textures held, and queued uploads or frees while the scene is idle.
+
 ### Threads that cannot start
 
 `thread-spawn` also reads the code that ships. It reports `std::thread::spawn` and the `spawn` of a `std::thread::scope`, called or passed on as a value (`jobs.map(thread::spawn)`). Both panic when the system can start no more threads. Start the thread with `std::thread::Builder::new().spawn(…)`, or with `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on the current thread, or report that it cannot be done.
@@ -800,9 +824,19 @@ The rule follows the locals of one function, also into the text of `format!("{no
 
 `shared-method` below reports `RandomState::new()` and `RandomState::default()`.
 
+### Command params outside their range
+
+`number_or(p, "sides", 6.0, C)?.clamp(3.0, 1000.0)` draws a triangle for `{"sides": 2}` and returns no error. Read the param with `number_in(p, "sides", 6.0, (3.0, 1000.0), C)?`, or check a number that another reader gives with `in_range(n, "sides", (3.0, 1000.0), C)?`. For a param with only a least value, use `number_at_least(p, "radius", 0.0, 0.0, C)?` or `at_least(n, "radius", 0.0, C)?`. All four give an error that names the param and its range, and use the nearest end only while a saved step plays. Write the range in the command's params text.
+
+- `clamped-param` reads the code of the engine's commands that ships (`crates/engine/src/cmd`), in the lines a change has. It reports a `clamp`, `max` or `min` on a number that a reader such as `number_or` or `f64_req`, or `p.get("key")`, gives in the same expression for a literal key, also after arithmetic in parentheses, in the closure of a `map` and as the fallback of `unwrap_or` or `map_or`. It does not report a value that goes into a local first or comes from a branch of an `if`, a closure's parameter that got another number or went through `in_range` or `at_least` before the limit, a number that a closure gives in place of the param (`.map(|_| 0.5)`), another value that a function or closure makes from the param, such as the length of a list, or a limited number that is only compared. When the params text says that the nearest end counts, write `// test-lint: allow clamped-param <reason>` on the line above.
+
 ### Paths written with `/`
 
 `path-slash` reads the code that ships. It reports `replace('\\', "/")` on the text of a path from `to_string_lossy`, `to_str` or `display`, in one expression or through one local. Only Windows writes `\` between the names of a path. On other systems it is a character of a file's name, and the changed text names another file. Replace it only where `cfg!(windows)`, as `with_slashes` in `crates/ui-dialogs/src/io/export.rs` does. The rule does not follow a path that a function gets as text.
+
+### Links read without their namespace
+
+`foreign-href` reads the code that ships. It reports `attribute("href")` and `attribute_node("href")`, which give the first `href` of an XML element in any namespace: `old` on `<a xlink:href="old" href="new">`. A plain `href` wins over an `xlink:href` in either order (<https://www.w3.org/TR/SVG2/linking.html#XLinkRefAttrs>). In the SVG import, take the link from `link` or `link_of` in `crates/svg/src/import/budget.rs`. The rule does not follow a name from a constant or a local. When the code has to read the link as a library does, write `// test-lint: allow foreign-href <reason>` on the line above.
 
 ### Settings of a file that cannot be used
 
@@ -827,6 +861,7 @@ When nothing the user can see is lost, or another command warned already, write 
 | `egui::Grid`, `ui.columns(…)`, `ui.columns_const(…)` | `craft::ui::layout_components::Grid`, which puts its cells one under another where they do not fit beside each other |
 | The host services `reveal`, `open_file`, `open_file_url`, `open_in_photocraft` and `open_in_application`, the open and reveal functions of `craft::platform::open`, and `std::process::Command::new` in the interface | `io::reveal_path`, `io::open_in_app` or `io::open_original`, which refuse a control request |
 | `io::file_url` in `ui-egui` and `ui-dialogs`, for a file to open in the browser | `io::save::view_written` in `ui-egui`, which opens a written file only for a person; a dialog leaves the opening to `ui-egui` |
+| `panels::color_key()` and `vectorcraft_render::color_settings_key(cms)` in `ui-egui` and `ui-dialogs`, for the key of a picture of art | `panels::picture_key()`, or `panels::picture_key_of(cms)` for a picture in the colors of its own document, which also change when a plug-in is installed or removed. Add `panels::definitions(doc)` where the art can draw symbols, patterns, brushes or images by name, and `panels::node_version(node)` for the object. `COLOR_KEYS` in the same file lists the keys that stay as they are: those of colors, paints and outlines, and those with the plug-ins beside the color settings |
 | `RandomState::new`, `RandomState::default` of the standard library | `getrandom::fill` or `getrandom::u64`. In the web app `RandomState` has the same keys at each load, and it reports no error when the system has no random numbers |
 
 The two layout rows cover all shipped code in `crates/ui-egui/src/` and `crates/ui-dialogs/src/`.
@@ -849,6 +884,16 @@ A method row matches the name on every type, and so does a field assignment row:
 
 The lint fails on a hit of `dropped-refusal`, which reads the code of `crates/ui-egui` and `crates/ui-dialogs` that ships. It reports a statement that drops the result (`.ok();`, `let _ = …;`) of a `run` with a literal id that starts with `ui.` or that `OPENERS` in `xtask/src/test_lint/dropped_refusal.rs` lists. It also reports a call whose result is dropped of a function in `LIVE_EDITS` of that file, such as `try_live_run`, which returns why an edit is refused. The rule does not report the other commands of the app, such as `view.setZoom`, or a `run` whose id is not a literal. When the refusal needs no message, write `// test-lint: allow dropped-refusal <reason>` above the statement.
 
+### Dialog rows and number fields that take a wrong value
+
+`ui.dialog.set` sets the fields of an open dialog. The dialog framework checks the values of its own rows. It stores any value for a row that the app draws with `Param::custom`, unless the row has `.on_set(rule)`. The rule converts and stores the value, or returns the refusal. `crates/ui-dialogs/src/set_rules.rs` has the common ones: `set_number_in`, `set_count_in`, `set_flag` and `set_choice`. A refused number names the range it takes.
+
+The lint fails on a hit of `unchecked-row` in the shipped code of `crates/ui-egui` and `crates/ui-dialogs`: a `Param::custom` row without `.on_set(…)` that has `.companions(…)`, or that shows a `Select`, a `Segmented` or an `id_select`, also through a function of the file. When OK refuses a wrong value itself, write `// test-lint: allow unchecked-row <reason>` above the row.
+
+It also fails on a hit of `dropped-range` in the same code. A `NumberField` that holds a typed value within its range gives the message for it in `out_of_range`. The rule reports code that reads only the events of the field, such as `NumberField::new(…).show(ui).edit.events`. It also reports a `Param::custom` row that shows a `NumberField` and calls `cx.gesture(…)` without `cx.unparsed(typed.edit.unparsed)`: OK would then use the value from before the text. A custom row that calls `cx.unparsed(…)` passes, as it cannot pass the range message on. Allow a case with `// test-lint: allow dropped-range <reason>`.
+
+A hit of either rule on an unchanged line also fails the lint when the base did not have it, for example after a change to a later statement that reads the field's events.
+
 ### Menu choices that stay in English
 
 The `label()` of a type outside the interface, such as `Dither::label`, gives an English text. Translate it where a menu or a radio row shows it: `Entry::new(dither, tl!(dither.label()))`.
@@ -857,9 +902,9 @@ The `label()` of a type outside the interface, such as `Dither::label`, gives an
 
 ### Command params of the wrong type
 
-`str_param(p, "axis").unwrap_or("vertical")` gives the default for `{"axis": 5}`, so the command runs with a value nobody asked for and returns no error. In the engine, read an optional param with `text_param`, `trimmed_param`, `number_or`, `switch_or` or `index_opt`, or with `choice` for a fixed list of values. In the interface, use `opt_text`, `opt_texts` and `opt_bool`. They give an error for a value of another type.
+`str_param(p, "axis").unwrap_or("vertical")` gives the default for `{"axis": 5}`, so the command runs with a value nobody asked for and returns no error. In the engine, read an optional param with `text_param`, `trimmed_param`, `number_or`, `switch_or` or `index_opt`, or with `choice` for a fixed list of values. In the interface, use `opt_text`, `opt_texts` and `opt_bool`. They give an error for a value of another type. When a command that is recorded in actions read a param without this check in an earlier version, use `recorded_switch_or`, `recorded_text`, `recorded_number_or`, `recorded_index`, `trimmed_param` or `list_param`: they give the same error, and a saved step still plays with the default. For a list of texts, use `recorded_texts` when the earlier version left out the entries that are not strings: a saved step still leaves them out. `texts_param` refuses such an entry in a saved step too, and takes only a value that is not a list as left out. A check of the same param before one of these readers has to let the saved step through as well, unless the earlier version had that check too. A command with a parameter schema needs none of them: `Session::execute` checks new calls and saved steps against the schema before the command runs.
 
-- `ignored-type` reads the code of the commands that ships (`crates/engine/src/cmd` and `crates/ui-egui/src/menus`), in the lines a change has. It reports a `str_param` with a literal key, and `p.get("key").and_then(Value::as_…)`, when the result goes to a fallback such as `unwrap_or`, `map_or`, `is_some` or `== Some(…)`, or to a `match` that accepts `None` without an error. It reads the arms in order and checks the first one whose pattern has `None` or `_`, including as an alternative. It goes on to the next arms when that arm has a guard and returns an error, or when its guard holds only for a param that was left out. It skips an `if` that tests `is_none()` and directly returns an error. It does not report a key that the same function also gives to another call with the params, such as `check_numbers(p, &["size"], C)`, a result that an `ok_or_else` or an `if let` takes, or a key that is not a literal. These do not count as such a call: a `p.get("size").is_some()`, a call in a function declared inside that function, and another `str_param` or `and_then(Value::as_…)` read that does not lead to an error. When another function checked the value, write `// test-lint: allow ignored-type <reason>` on the line above.
+- `ignored-type` reads the code of the commands that ships (`crates/engine/src/cmd` and `crates/ui-egui/src/menus`), in the lines a change has. It reports a `bool_or(p, "key", …)` and an `f64_or(p, "key", …)` with a literal key, which are for params that are already checked. It also reports a `str_param` with a literal key, and `p.get("key").and_then(Value::as_…)`, when the result goes to a fallback such as `unwrap_or`, `map_or`, `is_some` or `== Some(…)`, or to a `match` that accepts `None` without an error. It reads the arms in order and checks the first one whose pattern has `None` or `_`, including as an alternative. It goes on to the next arms when that arm has a guard and returns an error, or when its guard holds only for a param that was left out. It skips an `if` that tests `is_none()` and directly returns an error. It does not report a key that the same function also gives to another call with the same params object, such as `check_numbers(p, &["size"], C)`, also when a loop or an iterator over a list of keys makes the call, a result that an `ok_or_else` or an `if let` takes, or a key that is not a literal. These do not count as such a call: a `p.get("size").is_some()`, a call in a function declared inside that function or in a closure that is not called, a call whose error the code drops (`let _ = switch_or(…);`, `switch_or(…).ok();` or `switch_or(…).unwrap_or(false)`), and another `bool_or`, `f64_or`, `str_param` or `and_then(Value::as_…)` read that does not lead to an error. When another function checked the value, write `// test-lint: allow ignored-type <reason>` on the line above.
 
 ### Params read inside an edit
 
@@ -868,6 +913,85 @@ The `label()` of a type outside the interface, such as `Dither::label`, gives an
 `param-in-edit` reads the code of `crates/engine` that ships. It reports calls and method chains that use the JSON params when their errors leave the edit closure through a `?`, a `return` or the end of the closure. A chain such as `p.get("rows").map(parse_rows).transpose()?` can pass on a parser error. The rule follows a local that borrows or clones the JSON, and a local called `params` or like the parameter that a function makes from it. The local can be inside the closure or before the edit. It takes the result of a function whose name ends in `_param` or `_or`, or starts with `parse` or `checked`, as a checked value.
 
 The rule checks methods named `edit` or `edit_…` except those in `NO_EDIT` in `xtask/src/test_lint/param_in_edit.rs`. Add functions that run their closure after ending typing to `EDITS` in that file. `edit_counted`, `gradient::edit_characters` and their callers, including the freeform commands, can check the closure before ending typing. When an edit needs the JSON params inside its closure, write `// test-lint: allow param-in-edit <reason>` on the line above.
+
+### Code that the pull request's checks refuse
+
+Five rules read the source for faults that the compiler, Clippy or a test finds only in a build of the whole workspace. The lint fails on a hit of any of them.
+
+- `complex-type` reports a type that Clippy's `type_complexity` refuses, with its score. The highest score that Clippy accepts is 250. A named type, a tuple, a slice and an array count 10 times their depth, a function pointer 50 times and a `dyn` 20 times. A `dyn` whose trait takes a reference without a lifetime also counts 50 times. Give a part of the type a name with a `type` alias or a struct.
+- `fixed-chunks` reports `chunks_exact(4)` and `chunks_exact_mut(4)`, also with a constant of the file in the block that declares it, which Clippy's `chunks_exact_to_as_chunks` refuses. Use `as_chunks::<4>().0` or `as_chunks_mut::<4>().0`, and `.1` for the bytes that are left over.
+- `test-only-fn` reports a `pub(crate)`, `pub(super)` or `pub(in …)` function that only the tests of its crate use, when the change adds the function, narrows its visibility or removes its last use outside them. The build without the tests fails on it as dead code. It reads names, so a function with the name of another one that is in use is not reported.
+- `missing-param` reports a run of a command in a test that leaves out a parameter the command needs, such as `s.execute("graph.create", &json!({"type": "pie"})).unwrap()` without `x` and `y`. A command needs the keys that its function reads with a `…_req` function and a `?` before anything that can end it without an error. The rule reads the runs that `unlisted-param` reads, when the `json!` is written out.
+- `missing-field` reports a struct or a variant written without a field that the change adds to it, in any file of the workspace. Outside GitHub Actions it also compares the lines that the change adds with `upstream/main`, or with `origin/main` when there is no `upstream`: fetch that branch first, and merge it when the rule names a field that only it has. `--all` leaves this rule out.
+
+To keep such code, write `// test-lint: allow <rule> <reason>` on the line above it. For `complex-type`, an `#[allow(clippy::type_complexity)]` on the item is enough, and for `test-only-fn` an `#[allow(dead_code)]`. Both also count on the `mod` that loads the file, and at the top of a file above it. An `allow` of a group that has the lint counts too, such as `clippy::all`, `unused` or `warnings`. When a change removes such an `allow` from a file above, neither rule reports the types and functions that the change leaves as they are.
+
+### Source files that no module loads
+
+The compiler does not read a `.rs` file that no `mod` loads, so its tests do not run and no build fails. `unloaded-file` reports each such file of a package under `apps`, `crates` and `xtask`, at every run and whatever the change is. Load the file with a `mod`, or delete it.
+
+A file counts as loaded when a target of the package leads to it. The targets are `src/lib.rs`, `src/main.rs`, the build script, the files of `src/bin`, `tests`, `examples` and `benches`, and the paths in `Cargo.toml`. From there the rule follows `mod name;`, `#[path = "…"]`, `cfg_attr` with a path, and `include!` of a path in the source tree. A module that a `cfg` leaves out counts as loaded.
+
+The rule does not follow a `mod $name;` in a macro. For a file that is loaded in such a way, write `// test-lint: allow unloaded-file <reason>` on its first line.
+
+## When CI runs
+
+Opening a pull request, pushing to it or reopening it starts the `gate / lint` check (`cargo xtask ci checks`), the
+[light tests](#light-tests) and the checks that take a minute or two and build no part of the app: `advisories.yml`,
+`house-rules.yml`, `nightly-check.yml`, `nix.yml`, `packaging-lint.yml` and `release-rpm-smoke.yml`, each for the
+files it covers.
+
+The other builds and the full tests start when a person with triage access to the repository adds a label:
+
+| Label | What it starts |
+|---|---|
+| `run-ci` | The tests of the crates that the changes reach, and the platform workflows whose files the pull request changes |
+| `full-ci` | The tests of every crate, the same platform workflows, and the macOS nightly build |
+
+1. The author answers the review, and every review thread is resolved. An outdated thread also has to be resolved.
+2. The person adds the label. The check `start / review threads` fails when a thread is unresolved or the threads
+   cannot be read, and then no test starts. Its log has the number of unresolved threads and a link to each one, or
+   the reason why they could not be read.
+3. To start the tests again, for example after a new push or after resolving the last thread, remove the label and
+   add it again. While `full-ci` is on the pull request, `run-ci` also tests every crate.
+
+A push cancels the tests of the older commit, and does not start them for the new commit. Until they are
+started, the checks have names such as `gate (not started)`, and there is no check named `gate / gate (ubuntu-24.04)`.
+GitHub starts nothing for the label when the message of the pull request's last commit has `[skip ci]`; push a commit
+without it first.
+
+Pushes to `main`, the scheduled runs, the release branches and the runs started by hand on the Actions page do not wait
+for a label. A new workflow that builds or tests pull requests calls `.github/workflows/start-ci.yml` in a job named
+`start`, and its other jobs need that job. `packaging/check-app-specific.sh` fails when one does not.
+
+### Light tests
+
+The light tests are the tests of the crates that a pull request changes, on its head merged with the newest base. A
+crate counts as changed when it owns a changed file, or reads one that `[package.metadata.craft] reads` in its
+`Cargo.toml` names. The crates that depend on it are left to the full tests, so a pass here does not replace the check
+`gate / gate (ubuntu-24.04)`.
+
+- Every push to a pull request, from a fork too, starts them as the check
+  `light tests / changed crates (ubuntu-24.04)`. The summary of the run says how many tests passed, or names the
+  ones that failed. The label that starts the full tests skips them, and the check is then called
+  `light tests (not started)`.
+- A push whose last commit message has `[skip ci]` starts nothing. A person who can start workflows then runs the lint
+  checks and the light tests by hand. The results are the commit statuses `lint` and `tests` of the head commit:
+
+  ```sh
+  gh workflow run lint.yml -f pr=<number>
+  gh workflow run pr-tests.yml -f pr=<number>
+  ```
+
+- A head that conflicts with the base is tested alone when the tests are started by hand, and the status says so.
+- A change of the documentation, the workflows or the assets runs no test and passes, unless a crate reads the file.
+- A change of the root `Cargo.toml`, the toolchain, `.cargo` or `.config`, or in more crates than the job has time for,
+  also runs no test here. The check passes, and its result says that the full CI tests the change. A crate that only
+  reads a changed file is left out when it does not fit beside the others. `xtask/src/changed.rs` has the limit.
+
+`cargo xtask ci changed upstream/main` runs the same tests on your computer, for the committed and the uncommitted
+changes of tracked files. With `list` after it, the command only prints the crates. It needs
+[cargo-nextest](https://nexte.st).
 
 ## Tests
 
@@ -879,13 +1003,23 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   doesn't run. `cargo xtask ci` runs the same two as its `test` and `doctests` steps. nextest ends a
   test that runs for 30 minutes as failed (`slow-timeout` in `.config/nextest.toml`); `cargo test` has
   no such limit.
-- On a pull request and on main, CI builds the tests in one job for each group of crates in
-  `xtask/src/gate_groups.rs`: `interface` (`vectorcraft-ui-egui` and `-tests`), `engine`
-  (`vectorcraft-engine` and its test crates) and `rest`, which has every crate that no other group
+- On main, and on a pull request [once a label starts them](#when-ci-runs), CI builds the tests in
+  one job for each group of crates in `xtask/src/gate_groups.rs`: `interface` (`vectorcraft-ui-egui`), `interface-tests` (its test
+  crates), `engine` (`vectorcraft-engine`), `engine-tests` (its test crates and
+  `vectorcraft-engine-test-support`), `formats` (`vectorcraft-effects`, `-eps`, `-eps-read`, `-js`,
+  `-pdf`, `-render`, `-svg`, `-three-d` and `-trace`, which need neither the engine nor the
+  interface) and `rest`,
+  which has every crate that no other group
   names. The job of `rest` is called `gate / build (ubuntu-24.04)`. Each job runs its tests as soon as
-  its own build ends. On a pull request a job tests the crates of its group that the changes reach,
-  and passes without a build when they reach none. `gate / gate (ubuntu-24.04)` passes when all three
-  passed.
+  its own build ends. With the label `run-ci` a job tests the crates of its group that the changes
+  reach, and passes without a build when they reach none. `gate / gate (ubuntu-24.04)` passes when all six
+  passed. On main, once `gate / build` has passed, `gate / cache replace` shows a warning when
+  the branch has no gate cache entry from after that job's start.
+- The test helpers that do not need `vectorcraft-engine` are in `crates/testkit-core`, and those that
+  work on a session are in `crates/testkit`, which exports the first ones too. The `-eps`, `-eps-read`,
+  `-format`, `-pdf`, `-render` and `-svg` crates take `vectorcraft-testkit-core` under the name
+  `vectorcraft-testkit`. A test of theirs that needs a session goes in a `vectorcraft-engine-tests`
+  crate.
 - `cargo xtask ci group engine` builds and runs one group as CI does, and `cargo xtask shards` lists
   the groups and fails when `.github/workflows/ci.yml` does not match them. A new crate needs no change
   there: it is in `rest` until a group names it. A group that does not test the desktop app also
@@ -1008,12 +1142,13 @@ in the code:
 | `while x < end { x += step }` on floats (`while_float`, a nursery lint) | count the passes first and loop over the count, or `#[allow(clippy::while_float, reason = "…")]` on the loop with what limits its passes |
 | `std::env::args()` (`disallowed-methods` in `clippy.toml`) | `std::env::args_os()`: `args` panics on an argument that is not Unicode |
 | `TcpStream::try_clone()` (`disallowed-methods` in `clippy.toml`) | read and write through one handle: `&TcpStream` implements `Read` and `Write`, and `BufReader::get_ref` returns the stream it reads. On Windows, child processes inherit the copy and hold the connection open after it is closed |
+| egui image loaders, image constructors, image widgets and buttons, and `include_image!` (`disallowed-methods` and `disallowed-macros` in `clippy.toml`) | the icons of `craft_ui`, or `egui::Image::from_texture`. egui's loaders remake an image drawn at more than one size when windows with different pass counts are open |
 
-The last three also apply to tests and examples.
+The last four also apply to tests and examples.
 
 `clippy.toml` allows `unwrap`, `expect` and `panic` inside `#[test]` and `#[cfg(test)]` code.
 Integration tests (`tests/it/main.rs` and the test files that are binaries of their own), examples
-and the `testkit` crate opt out with
+and the `testkit` and `testkit-core` crates opt out with
 `#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]`. Tests use `panic!("…")`
 instead of `unreachable!()`.
 

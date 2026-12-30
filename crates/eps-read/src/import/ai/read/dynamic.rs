@@ -7,7 +7,10 @@
 use super::document::slot_of;
 use super::ops::appearance_from_art_style;
 use super::types::{INSTANCE_CHANGES_LEFT_OUT, line_width};
-use super::{Appearance, AppearanceItem, Arc, BlendMode, CustomArrowhead, HashMap, HashSet, Knockout, Node, NodeId, NodeKind, Obj, Paint, Reader, V};
+use super::{
+    Appearance, AppearanceItem, Arc, BlendMode, CustomArrowhead, FillLayer, HashMap, HashSet, Knockout, Node, NodeId, NodeKind, Obj, Paint, Reader,
+    V, is_look_slot,
+};
 use crate::import::ai::style::{ArtStyle, StyleItem};
 use vectorcraft_doc::{MAX_DEPTH, SymbolOverride, symbol_overrides};
 
@@ -28,14 +31,16 @@ struct Changes {
     list: Vec<SymbolOverride>,
     /// The paths of the parts the file gives a style there, read or not.
     named: HashSet<Vec<u32>>,
+    /// The paths of the text slots `list` gives a fill.
+    type_fills: Vec<Vec<u32>>,
     /// `list` is all of the changes.
     whole: bool,
 }
 
-/// The paths in symbol art `art` of the objects `ids` names. An object no path reaches is left out,
-/// and so is one after type in its group or after the type in a group round it: the import takes a
-/// text slot that gets no type out, which moves the objects after it. Art nested deeper than
-/// [`MAX_DEPTH`], whose deepest groups the import merges, has no paths.
+/// The paths in symbol art `art` of the objects `ids` names. An object no path reaches is left out.
+/// A text slot has one, and so have the objects after it: one object takes its place in a dynamic symbol,
+/// an empty group where it gets no type. Art nested deeper than [`MAX_DEPTH`], whose deepest groups the
+/// import merges, has no paths.
 pub(super) fn part_paths(art: &Node, ids: Vec<(NodeId, String)>) -> Parts {
     /// Whether the groups of `n` stay as they are nested.
     fn walk(n: &Node, path: &mut Vec<u32>, ids: &HashMap<NodeId, String>, out: &mut Parts) -> bool {
@@ -48,9 +53,6 @@ pub(super) fn part_paths(art: &Node, ids: Vec<(NodeId, String)>) -> Parts {
         for (i, c) in (0u32..).zip(n.children().into_iter().flatten()) {
             if path.len() + 1 >= MAX_DEPTH {
                 return false;
-            }
-            if slot_of(c.name.as_deref()).is_some() {
-                break;
             }
             path.push(i);
             let kept = walk(c, path, ids, out);
@@ -66,8 +68,7 @@ pub(super) fn part_paths(art: &Node, ids: Vec<(NodeId, String)>) -> Parts {
     if !walk(art, &mut vec![], &ids, &mut out) {
         return Parts::new();
     }
-    // An object without a path (after type, in a compound path or an opacity mask) counts as one
-    // that has the id too.
+    // An object without a path (in a compound path or an opacity mask) counts as one that has the id too.
     let mut owners: HashMap<&str, usize> = HashMap::new();
     let mut todo = vec![art];
     while let Some(n) = todo.pop() {
@@ -120,12 +121,22 @@ impl Reader<'_> {
             // The symbols are all read once the layers start, so an instance in a symbol's art
             // can't be matched to its symbol's parts yet.
             let read = o.obj(CHANGES).filter(|_| self.symbol.is_none()).and_then(|map| self.overrides_of(map, &symbol, k));
-            let Changes { list, named, whole } = read.unwrap_or_default();
+            let Changes { list, named, type_fills, whole } = read.unwrap_or_default();
             all &= whole;
-            if let Some(n) = self.last_object().filter(|n| !list.is_empty() || !n.extras().symbol_overrides.is_empty()) {
-                let kept = &mut n.extras_mut().symbol_overrides;
-                kept.retain(|c| !named.contains(&c.path));
-                kept.extend(list);
+            if let Some(n) = self.last_object() {
+                if !list.is_empty() || !n.extras().symbol_overrides.is_empty() {
+                    let kept = &mut n.extras_mut().symbol_overrides;
+                    kept.retain(|c| !named.contains(&c.path));
+                    kept.extend(list);
+                }
+                let id = n.id;
+                if !named.is_empty() {
+                    // Only the trailing entries belong to the instance just read.
+                    let start = self.type_fills.iter().rposition(|(owner, _)| *owner != id).map_or(0, |i| i + 1);
+                    let given = self.type_fills.split_off(start);
+                    self.type_fills.extend(given.into_iter().filter(|(_, path)| !named.contains(path)));
+                }
+                self.type_fills.extend(type_fills.into_iter().map(|path| (id, path)));
             }
         }
         if !all {
@@ -153,7 +164,13 @@ impl Reader<'_> {
             let path = key.as_deref().and_then(|key| parts.get(key)?.as_ref()).filter(|path| out.named.insert(path.to_vec()));
             match path.and_then(|path| read(path, value)) {
                 Some(change) if change.is_empty() => {}
-                Some(change) => out.list.push(change),
+                Some(change) => {
+                    let filled = change.fill.as_ref().is_some_and(|p| !p.is_none());
+                    if filled && symbol_overrides::part(art, &change.path).is_some_and(|n| slot_of(n.name.as_deref()).is_some()) {
+                        out.type_fills.push(change.path.clone());
+                    }
+                    out.list.push(change);
+                }
                 None => out.whole = false,
             }
         }
@@ -165,12 +182,13 @@ impl Reader<'_> {
 /// the file's `arrowheads`. The style's strokes are at the instance's scale. `None` when the style
 /// differs from the part in more than its top fill's and stroke's paints, its opacity and its
 /// blending mode, when it paints with a gradient, a pattern or a brush, and when either of them
-/// overprints.
+/// overprints. A text slot changes as [`slot_paints`] says.
 fn part_change(part: &Node, st: &ArtStyle, arrowheads: &HashMap<String, Option<Arc<CustomArrowhead>>>, k: f64) -> Option<SymbolOverride> {
     let unpainted = |ap: &Appearance| ap.items.iter().all(|i| i.paint().is_none());
     let mut look = appearance_from_art_style(st, &HashMap::new(), arrowheads, |_, _, _| None)?;
+    let slot = slot_of(part.name.as_deref()).is_some();
     match part.kind {
-        _ if slot_of(part.name.as_deref()).is_some() => return None,
+        _ if slot => {}
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {}
         NodeKind::Group { .. } if unpainted(&look) && unpainted(&part.appearance) => {}
         _ => return None,
@@ -199,27 +217,52 @@ fn part_change(part: &Node, st: &ArtStyle, arrowheads: &HashMap<String, Option<A
     // The reader keeps these two on groups only: they don't change how one path paints. A style
     // without transparency doesn't tell a group's Off from its Neutral.
     let knockout = st.transparency.map_or(part.knockout != Knockout::On, |(.., knockout)| knockout == part.knockout);
-    if matches!(part.kind, NodeKind::Group { .. }) && (isolate != part.isolate || !knockout) {
+    if (slot || matches!(part.kind, NodeKind::Group { .. })) && (isolate != part.isolate || !knockout) {
         return None;
+    }
+    let change =
+        SymbolOverride { opacity: (opacity != part.opacity).then_some(opacity), blend: (blend != part.blend).then_some(blend), ..Default::default() };
+    if slot {
+        let [fill, stroke] = slot_paints(part, st, &look)?;
+        return Some(SymbolOverride { fill, stroke, ..change });
     }
     let paints = |ap: &Appearance| {
         let of = |p: Option<&Paint>| p.cloned().unwrap_or(Paint::None);
         (of(ap.fill().map(|f| &f.paint)), of(ap.stroke().map(|s| &s.paint)))
     };
     let ((fill, stroke), (old_fill, old_stroke)) = (paints(&look), paints(&part.appearance));
-    let change = SymbolOverride {
-        path: vec![],
-        fill: (fill != old_fill).then_some(fill),
-        stroke: (stroke != old_stroke).then_some(stroke),
-        opacity: (opacity != part.opacity).then_some(opacity),
-        blend: (blend != part.blend).then_some(blend),
-        ..Default::default()
-    };
+    let change = SymbolOverride { fill: (fill != old_fill).then_some(fill), stroke: (stroke != old_stroke).then_some(stroke), ..change };
     // The part's paint alone, with the change on it, has to be the style's.
     let mut alone = Node::group(part.id, vec![]);
     alone.appearance = part.appearance.clone();
     symbol_overrides::apply(&mut alone, std::slice::from_ref(&change));
     same_paint(&alone.appearance, &look).then_some(change)
+}
+
+/// The fill and stroke that make the characters of text slot `part` look as art style `st` says, whose
+/// paints are those of `look`: none where the style hides the characters, and its solid fill where that
+/// alone paints them instead. Both stay as they are (`None`) where the style shows the characters under the
+/// paints the slot has. `None` for any other style: what it paints over the characters depends on their own
+/// paints. `None` also for type that a look draws.
+fn slot_paints(part: &Node, st: &ArtStyle, look: &Appearance) -> Option<[Option<Paint>; 2]> {
+    let painted = |ap: &Appearance| ap.items.iter().any(|i| !i.paint().is_none());
+    if is_look_slot(part.name.as_deref()) {
+        return None;
+    }
+    if !st.contents_hidden {
+        let alike = same_paint(&part.appearance, look) && (!painted(look) || part.appearance.contents_index == look.contents_index);
+        return alike.then_some([None, None]);
+    }
+    if painted(&part.appearance) || matches!(part.kind, NodeKind::Text(_)) {
+        return None;
+    }
+    let mut paints = look.items.iter().filter(|i| !i.paint().is_none());
+    let fill = match (paints.next(), paints.next()) {
+        (None, _) => Paint::None,
+        (Some(AppearanceItem::Fill(f)), None) if matches!(f.paint, Paint::Solid { .. }) && *f == FillLayer::new(f.paint.clone()) => f.paint.clone(),
+        _ => return None,
+    };
+    Some([Some(fill), Some(Paint::None)])
 }
 
 /// Do `a` and `b` paint alike, whatever the fills and strokes without paint in them? Stroke weights
@@ -252,10 +295,9 @@ mod tests {
     use super::*;
     use crate::import::ai::read::document::TEXT_SLOT;
 
-    /// The import takes an empty text slot out of its group, so an object after one has no path a
-    /// change can count on.
+    /// One object takes the place of a text slot, so a slot and the objects after it have paths.
     #[test]
-    fn parts_after_type_have_no_path() {
+    fn type_and_the_parts_after_it_have_paths() {
         let node = |id: u32, name: Option<&str>| {
             let mut n = Node::group(NodeId(id.into()), vec![]);
             n.name = name.map(str::to_string);
@@ -264,11 +306,10 @@ mod tests {
         let inner = Node::group(NodeId(10), vec![node(1, None), node(2, Some(TEXT_SLOT)), node(3, None)]);
         let art = Node::group(NodeId(20), vec![Arc::new(inner), node(4, None)]);
         let named = |ids: &[(u64, &str)]| ids.iter().map(|(id, key)| (NodeId(*id), (*key).to_string())).collect();
-        let parts = part_paths(&art, named(&[(1, "before"), (3, "after"), (4, "outside")]));
-        assert_eq!(parts.get("before"), Some(&Some(vec![0, 0])));
-        assert_eq!(parts.get("after"), None);
-        assert_eq!(parts.get("outside"), Some(&Some(vec![1])), "its own group holds no type");
-        // An object without a path has its id all the same.
+        let parts = part_paths(&art, named(&[(1, "before"), (2, "type"), (3, "after"), (4, "outside")]));
+        for (id, path) in [("before", vec![0, 0]), ("type", vec![0, 1]), ("after", vec![0, 2]), ("outside", vec![1])] {
+            assert_eq!(parts.get(id), Some(&Some(path)), "{id}");
+        }
         let parts = part_paths(&art, named(&[(1, "twice"), (3, "twice"), (4, "outside")]));
         assert_eq!(parts.get("twice"), Some(&None), "one id before and after type");
         assert_eq!(parts.get("outside"), Some(&Some(vec![1])));

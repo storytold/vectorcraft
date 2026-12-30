@@ -301,7 +301,7 @@
 //! symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their
 //! own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a
 //! clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose
-//! 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects,
+//! 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects, effects that change their shape,
 //! instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art,
 //! instances that scale their symbol or the part between its 9-slice guides more than 100 times,
 //! instances that stretch symbols painted with freeform gradients or turn them by other than quarter
@@ -736,10 +736,11 @@ fn export_held_inner(
         }
         d
     });
+    let shaped_symbols = writer::ShapedSymbols::of(live);
     let mut file_blends = writer::FileBlends::default();
     let (mut full_size_symbols, mut full_size) = (HashSet::new(), HashMap::new());
     if scale != 1.0 {
-        full_size_symbols = writer::symbols_at_full_size(doc, &mut file_blends);
+        full_size_symbols = writer::symbols_at_full_size(doc, &shaped_symbols.bakeable().collect(), &mut file_blends);
         full_size = writer::counted_at_full_size(doc, &doc.layers, &full_size_symbols, &mut file_blends, 1.0 / scale);
     }
     // Symbols are defined at their own size, whatever the canvas.
@@ -777,6 +778,7 @@ fn export_held_inner(
     w.take_baked_copies(copies);
     w.symbol_doc = symbol_doc;
     w.live = live;
+    w.shaped_symbols = shaped_symbols;
     w.symbol_grids = symbol_grids;
     w.texts.set_para_styles(doc, scale);
     if w.texts.loses_para_styles() {
@@ -1055,13 +1057,34 @@ impl Templates<'_> {
     /// which names none of them.
     fn find(&mut self, n: &Arc<Node>, end: u64) {
         if n.is_template() && n.id != NodeId(0) && n.id.0 < end {
-            self.layers.entry(n.id).or_insert_with(|| n.clone());
+            self.layers.entry(n.id).or_insert_with(|| Self::without_template_copies(n, end).unwrap_or_else(|| n.clone()));
         }
         if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children } = &n.kind {
             for c in children {
                 self.find(c, end);
             }
         }
+    }
+
+    /// Remove copied template layers from the kept subtree, cloning only changed containers.
+    fn without_template_copies(n: &Node, end: u64) -> Option<Arc<Node>> {
+        let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children }) = &n.kind else {
+            return None;
+        };
+        let mut held = None;
+        for (i, c) in children.iter().enumerate() {
+            if c.is_template() && c.id != NodeId(0) && c.id.0 >= end {
+                held.get_or_insert_with(|| children[..i].to_vec());
+            } else if let Some(new) = Self::without_template_copies(c, end) {
+                held.get_or_insert_with(|| children[..i].to_vec()).push(new);
+            } else if let Some(held) = &mut held {
+                held.push(c.clone());
+            }
+        }
+        let held = held?;
+        let mut new = n.clone();
+        *new.children_mut()? = held;
+        Some(Arc::new(new))
     }
 
     /// Note the ids in `n`, other than those of its emptied template layers.
@@ -1112,7 +1135,8 @@ impl Templates<'_> {
 
 /// `printed`, which is `doc` without the art of its template sublayers, baked, with the template
 /// sublayers of `full`, which is `doc` baked with their art, in their places. Of the copies that an
-/// effect makes of a template layer, the lowest one is kept: the farthest from the original.
+/// effect makes of a template layer none is kept, only the original
+/// ([`vectorcraft_doc::NodeExtras::effect_copy`]).
 fn with_template_sublayers(mut full: Document, mut printed: Document, doc: &Document) -> Document {
     // The template sublayers left out of a symbol's art count in the size that type gives the symbol.
     full.keep_inline_sizes_of(doc);

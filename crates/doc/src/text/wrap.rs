@@ -3,7 +3,7 @@
 //! wrap objects above it in the group and above the group.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
@@ -340,9 +340,18 @@ impl OverlapBudget {
     }
 }
 
+/// Is `n` a group that wraps by its members? The drawn steps of a blend that waits to become live
+/// wrap by the bounds of that blend ([`crate::NodeExtras::blend_box`]).
+fn wraps_by_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. }) && n.extras().blend_box.is_none()
+}
+
 /// Outline of a wrap object in document coordinates: its paths, or its bounds for other art.
 fn outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData) {
     match &n.kind {
+        NodeKind::Group { .. } if !wraps_by_members(n) => {
+            out.subpaths.extend(n.extras().blend_box.into_iter().flat_map(|b| shapes::rectangle(b).subpaths))
+        }
         NodeKind::Path { path, guide: false, .. } => {
             out.subpaths.extend(path.subpaths.iter().filter(|sp| sp.closed || sp.anchors.len() > 2).cloned())
         }
@@ -393,6 +402,7 @@ fn member_outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData, ends
             }
         };
     match &n.kind {
+        NodeKind::Group { .. } if !wraps_by_members(n) => push(budget, out, ends, outline, n),
         NodeKind::Group { children, clip: false } => {
             for child in children.iter().filter(|child| child.visible) {
                 member_outline(child, budget, out, ends);
@@ -479,7 +489,7 @@ impl Source<'_> {
             return (budget.area(clip).as_ref().clone(), vec![]);
         }
         let (mut pd, mut member_ends) = (PathData::default(), vec![]);
-        if matches!(self.node.kind, NodeKind::Group { .. }) {
+        if wraps_by_members(self.node) {
             member_outline(self.node, budget, &mut pd, &mut member_ends);
             member_ends.pop();
         } else {
@@ -552,6 +562,7 @@ fn collect<'a>(n: &'a Node, overlap: Option<&'a Arc<Node>>, out: &mut Vec<Item<'
 /// them.
 fn outline_size(n: &Node, budget: &mut OverlapBudget) -> (usize, usize) {
     match &n.kind {
+        NodeKind::Group { .. } if !wraps_by_members(n) => (4, 1),
         NodeKind::Path { path, guide: false, .. } => path
             .subpaths
             .iter()
@@ -659,7 +670,7 @@ fn items_work(items: &[Item<'_>], count_subpaths: bool, count_outlines: bool, do
                 let (anchors, subpaths) = source.size(&mut budget);
                 let units = anchors.saturating_add(if count_subpaths { subpaths } else { 0 }).saturating_add(1);
                 // A group can store at most one member boundary per subpath.
-                let units = units.saturating_add(if matches!(source.node.kind, NodeKind::Group { .. }) { subpaths } else { 0 });
+                let units = units.saturating_add(if wraps_by_members(source.node) { subpaths } else { 0 });
                 if count_outlines {
                     total = total.saturating_add(units);
                 }
@@ -780,6 +791,20 @@ pub fn wrap_ids_with_area_type_below(doc: &Document) -> impl Iterator<Item = Nod
             Item::Text(_) => None,
         })
     })
+}
+
+/// The area text objects on `doc`'s layers that [`resolve_wrap`] gives wrap shapes. No shape is copied
+/// into text space.
+pub fn wrapped_area_type(doc: &Document) -> HashSet<NodeId> {
+    let mut wrapped = HashSet::new();
+    for layer in &doc.layers {
+        each_text([layer.as_ref()], |n, above| {
+            if !above.is_empty() {
+                wrapped.insert(n.id);
+            }
+        });
+    }
+    wrapped
 }
 
 /// Whether any of the wrap objects in `ids` has area type below it in its layer, or in the innermost group with wrap

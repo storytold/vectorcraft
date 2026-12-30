@@ -47,6 +47,7 @@ pub mod canvas;
 mod caught;
 pub mod chrome;
 mod closed_docs;
+mod closed_memory;
 pub(crate) mod color_fields;
 pub mod community;
 pub mod control;
@@ -83,6 +84,7 @@ pub mod icon_data;
 pub mod icons;
 mod ink_retry;
 pub mod io;
+pub mod kept_fonts;
 pub mod keymap;
 pub mod language_packs;
 pub mod layout_migration;
@@ -146,6 +148,7 @@ mod type_editing;
 mod ui_fonts;
 pub mod unsaved;
 pub mod updates_ui;
+mod whats_new;
 pub mod workspaces;
 
 #[cfg(test)]
@@ -289,6 +292,8 @@ pub struct VectorcraftApp {
     home_previews: Option<canvas::RecentPreviews>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates_rt: updates_ui::Runtime,
+    /// The What's New list.
+    whats_new: whats_new::Runtime,
     /// The status bar's frame rate ([`frame_rate`]).
     frame_rate: frame_rate::FrameRate,
     /// Hover position in document coordinates.
@@ -342,6 +347,12 @@ pub struct VectorcraftApp {
     /// Set by [`Self::font_watch`] when it found fonts installed or removed, until the documents' fonts are scanned
     /// again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// [`session_fonts::changes`] when the documents last took up the fonts added in the browser.
+    pub(crate) session_fonts_seen: u64,
+    /// Web: the fonts the browser keeps between visits.
+    pub(crate) kept_fonts: kept_fonts::KeptFonts,
+    /// Web: the line about missing fonts in the status bar, while it is up to date.
+    pub(crate) missing_fonts_notice: Option<dialogs::missing_fonts::Notice>,
     /// When to scan the installed fonts again after a first scan that failed.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) scan_retry: app::fonts::ScanRetry,
@@ -391,6 +402,8 @@ pub struct VectorcraftApp {
     pub(crate) close_waits: unsaved::Waiting,
     /// What File › Reopen Closed Document needs beside the documents the session keeps.
     pub(crate) closed_docs: closed_docs::ClosedDocs,
+    /// What the next frame drops of documents that closed.
+    pub(crate) closed_memory: closed_memory::ClosedMemory,
     /// The Preferences window, while it is open.
     pub(crate) prefs: Option<Box<prefs_dialog::PrefsWindow>>,
     /// The preferences the interface last applied, to apply only what changed.

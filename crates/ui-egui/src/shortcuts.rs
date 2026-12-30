@@ -30,11 +30,9 @@ const ONCE_PER_PRESS: [&str; 3] = [crate::panels::actions::PLAY_ACTION, switches
 /// command runs as its menu item does. While the window is stopped after an error, only the commands their gate lets
 /// through run. The command of a key whose text was typed ([`crate::caches::CanvasCache::typed_first_text`]) does not run.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
-    // Alt alone types characters (Option on macOS), so it counts with the plain keys. So does a chord with AltGr held.
-    if let Some(right_alt) = &app.canvas.typed_first_text
-        && fired.source == FireSource::Key
+    if fired.source == FireSource::Key
         && fired.phase != FirePhase::Release
-        && (!(fired.mods.cmd || fired.mods.ctrl) || fired.mods.alt && right_alt.as_ctrl_alt && right_alt.held_at(fired.place))
+        && app.canvas.typed_first_text.as_ref().is_some_and(|first| first.took(fired))
     {
         return;
     }
@@ -295,6 +293,28 @@ impl RightAlt {
             }
         }
         held.unwrap_or(self.down_after)
+    }
+}
+
+/// The keys of the pass that typed the first text of an edit ([`crate::type_editing::show`]).
+#[derive(Clone, Debug)]
+pub(crate) struct FirstText {
+    pub(crate) right_alt: RightAlt,
+    /// The places, among the pass's events, of the presses that typed and deleted nothing there, of those keys' releases and
+    /// of the clipboard events sent in place of a key.
+    pub(crate) idle: Vec<usize>,
+}
+
+impl FirstText {
+    /// Whether the key or the text that fired `fired` typed or deleted text, so the command does not run. A chord with Cmd
+    /// or Ctrl types only while AltGr is held. A shortcut at the place of no key event came from text, as an on-screen
+    /// keyboard sends it.
+    fn took(&self, fired: &Fired) -> bool {
+        if fired.mods.cmd || fired.mods.ctrl {
+            fired.mods.alt && self.right_alt.as_ctrl_alt && self.right_alt.held_at(fired.place)
+        } else {
+            fired.place.is_none_or(|place| !self.idle.contains(&place))
+        }
     }
 }
 

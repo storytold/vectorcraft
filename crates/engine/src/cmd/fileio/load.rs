@@ -1592,14 +1592,24 @@ impl<'a> FileBytes<'a> {
         }
     }
 
+    /// Whether keeping this file as a shared buffer allocates another copy.
+    pub fn copies_to_shared(self) -> bool {
+        match self {
+            Self::Borrowed(_) => true,
+            Self::Shared(bytes) => has_excess_capacity(bytes),
+        }
+    }
+
     /// Returns the file bytes to keep after this read. Reuses a shared buffer if its spare capacity
     /// is at most one eighth of the file size. Copies borrowed bytes and shared bytes with more
     /// spare capacity.
     pub fn to_shared(self) -> Arc<Vec<u8>> {
-        match self {
-            Self::Borrowed(bytes) => Arc::new(bytes.to_vec()),
-            Self::Shared(bytes) if has_excess_capacity(bytes) => Arc::new(bytes.to_vec()),
-            Self::Shared(bytes) => Arc::clone(bytes),
+        if let Self::Shared(bytes) = self
+            && !self.copies_to_shared()
+        {
+            Arc::clone(bytes)
+        } else {
+            Arc::new(self.bytes().to_vec())
         }
     }
 
@@ -4013,20 +4023,16 @@ const KEPT_NOT_SHOWN: &str = "the CMYK profile the image embeds was kept, and it
 /// has them, and the document is not assigned the profile. An image whose embedded profile can't
 /// convert keeps showing its inks through the working CMYK profile, or the one the document is
 /// assigned, with a note saying so → the notes, each once. Under other policies the images are left as
-/// they are, and so are those of a document that opens in CMYK mode, which shows every image's inks
-/// through its own profile, with a note when the answer to the file's question keeps their profile.
+/// they are ([`ImagePolicies::open`] sets those it could not convert), and so are those of a document
+/// that opens in CMYK mode, which shows every image's inks through its own profile, with a note when
+/// the answer to the file's question keeps their profile.
 fn show_embedded_cmyk_profiles(policies: &ImagePolicies, d: &mut Document) -> Vec<String> {
     if !policies.own_profiles() {
         let chosen = policies.keeps_cmyk_profiles() && policies.chosen(true);
         let kept = chosen && d.images.values().any(|blob| blob.cmyk_icc_profile().is_some());
         return if kept { vec![KEPT_NOT_SHOWN.to_owned()] } else { Vec::new() };
     }
-    let other = if d.color_profiles.cmyk.is_some() { super::imagepolicy::DOCUMENT_PROFILE } else { "working CMYK profile" };
-    let (keys, notes) = super::imagepolicy::shown_through_own_profile(other, &d.images);
-    if !keys.is_empty() {
-        d.edit_nodes_where(|n| matches!(&n.kind, NodeKind::Image(im) if keys.contains(&im.key)), |n| n.extras_mut().embedded_profile = true);
-    }
-    notes
+    super::imagepolicy::show_opened_through_own_profile(d, |_, _| true)
 }
 
 /// The PDF `name` (`bytes`, read from `path`) opened with `linkPages`: its pages as placed documents
@@ -4452,7 +4458,7 @@ pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
         Some(path) => (path, reader::input(path, &Value::Null, || super::read_document_file(path))?),
         None => {
             if let Some(data) = str_param(p, "dataBase64") {
-                let name = crate::cmd::text_param(p, "name", "file.newFromTemplate")?.unwrap_or("Untitled");
+                let name = crate::cmd::text_or_null(p, "name", "file.newFromTemplate")?.unwrap_or("Untitled");
                 super::check_document_data(name, data, super::freehand_input_limit())?;
             }
             let src = source(p, "file.newFromTemplate")?;
@@ -4610,13 +4616,20 @@ pub(crate) fn check_not_lossy_overwrite(st: &crate::DocState, target: &str, p: &
 
 /// The refusal to write `target`, a file the document was read from, when reading it left out `losses`.
 fn lossy_overwrite(target: &str, losses: &[String], cmd: &str) -> EngineError {
-    let what = losses_summary(losses);
-    bad(
-        cmd,
-        format!(
-            "{target} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway"
+    match listed_losses(losses) {
+        (what, 0) => bad(
+            cmd,
+            format!(
+                "{target} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway"
+            ),
         ),
-    )
+        (what, n) => bad(
+            cmd,
+            format!(
+                "{target} is the file this document was read from, and reading it left things out ({what}; {n} more): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway"
+            ),
+        ),
+    }
 }
 
 /// The files the document was read from and what reading each left out, when a write to one of them
@@ -4649,13 +4662,19 @@ pub fn overwrite_losses<'a>(st: &'a crate::DocState, target: &str, p: &Value) ->
     if bool_or(p, "acknowledgeLoss", false) { None } else { document_losses(st, target, p) }
 }
 
-/// Up to three of `losses`, quoted, and how many more.
+/// Up to three of `losses`, quoted, and how many more, as one English text.
 pub fn losses_summary(losses: &[String]) -> String {
-    let mut what = losses.iter().take(3).map(|n| format!("“{n}”")).collect::<Vec<_>>().join("; ");
-    if losses.len() > 3 {
-        what.push_str(&format!("; {} more", losses.len() - 3));
+    match listed_losses(losses) {
+        (what, 0) => what,
+        (what, more) => format!("{what}; {more} more"),
     }
-    what
+}
+
+/// Up to three of `losses`, quoted, and how many more there are, for a message that has a wording for each case.
+pub(crate) fn listed_losses(losses: &[String]) -> (String, usize) {
+    const NAMED: usize = 3;
+    let what = losses.iter().take(NAMED).map(|n| format!("“{n}”")).collect::<Vec<_>>().join("; ");
+    (what, losses.len().saturating_sub(NAMED))
 }
 
 /// The real path of the file at `path` when it is there. An export makes the folders its files go

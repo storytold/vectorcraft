@@ -634,7 +634,7 @@ pub fn poll(app: &mut VectorcraftApp) {
                 continue;
             }
         }
-        c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, (c.path, c.origin), c.place.as_ref(), c.placed_in));
+        c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, (c.path, c.origin), c.place.as_ref(), c.placed_in, c.hidden));
         if !may_switch(app) {
             return;
         }

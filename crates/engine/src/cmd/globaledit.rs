@@ -117,7 +117,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, Nod
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::wand::{fill_of, stroke_of};
-use super::{CommandSpec, Result, Session, bad, bool_or, checked_id, cmd, has_doc};
+use super::{CommandSpec, Result, Session, bad, checked_id, cmd, has_doc, recorded_switch_or};
 
 const C: &str = "select.globalEdit";
 const OPTIONS: &str = "select.globalEditOptions";
@@ -183,9 +183,9 @@ impl Options {
     /// These options with the ones `p` gives, checked against `d`'s artboards.
     fn with(&self, p: &Value, d: &Document, cmd: &str) -> Result<Self> {
         let mut o = self.clone();
-        o.appearance = bool_or(p, "appearance", o.appearance);
-        o.size = bool_or(p, "size", o.size);
-        o.include_canvas = bool_or(p, "includeCanvas", o.include_canvas);
+        o.appearance = recorded_switch_or(p, "appearance", o.appearance, cmd)?;
+        o.size = recorded_switch_or(p, "size", o.size, cmd)?;
+        o.include_canvas = recorded_switch_or(p, "includeCanvas", o.include_canvas, cmd)?;
         match p.get("artboards") {
             None | Some(Value::Null) => {}
             Some(Value::String(s)) if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("all") => o.artboards = None,
@@ -1016,6 +1016,7 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
                 overprint,
                 source_inks: _,
                 mesh_inks: _,
+                mesh_source: _,
                 plate_source: _,
                 darkened: _,
                 open: _,
@@ -1373,6 +1374,7 @@ impl GiveContext<'_> {
         }
         let original = peer.clone();
         let peer_xf = self.transform_in_peer_frame(xf);
+        peer.start_corner_axes(self.before.corner_placement(peer.id), Some((peer_xf, scaling.repeater_extent)));
         if matches!(self.mesh_effect, MeshEffect::Distort(_)) {
             super::xform::warp_affine_node(peer, peer_xf, &|child| !self.protect_child(child, true, true))?;
         } else {
@@ -1449,6 +1451,7 @@ fn give_mesh(a: &Node, b: &Node, placed: &Node, n: &mut Node, ctx: &GiveContext<
     let (NodeKind::Mesh(before), NodeKind::Mesh(after), NodeKind::Mesh(peer)) = (&a.kind, &b.kind, &mut n.kind) else { return Ok(()) };
     if let Some((xf, scaling)) = ctx.recorded_transform(a.id) {
         let peer_xf = ctx.transform_in_peer_frame(xf);
+        n.start_corner_axes(ctx.before.corner_placement(n.id), Some((peer_xf, scaling.repeater_extent)));
         if matches!(ctx.mesh_effect, MeshEffect::Distort(_)) {
             super::xform::transform_for_distort(n, peer_xf, &|_| true)?;
         } else {

@@ -60,7 +60,7 @@ const SPECK: f64 = 0.02;
 /// by its contours.
 const RUN_OUTLINES: usize = 48;
 /// A letter may be turned this much from the image, radians: a scan lies slightly askew.
-const ASKEW: f64 = 0.1;
+pub(super) const ASKEW: f64 = 0.1;
 /// The most matched letters beside a part that set its line: more than half of them must agree on it.
 const MAX_BESIDE: usize = 3;
 /// How far from a part a letter beside it may lie, over the part's height: letters farther along its
@@ -864,7 +864,7 @@ impl Image {
 }
 
 /// `path` with the turn `turn` of its image taken back, so the image's rows lie level.
-fn level(path: &BezPath, turn: f64) -> BezPath {
+pub(super) fn level(path: &BezPath, turn: f64) -> BezPath {
     Affine::rotate(-turn) * path.clone()
 }
 
@@ -984,26 +984,30 @@ fn column_ink(path: &BezPath, b: Rect) -> Option<Vec<f64>> {
 }
 
 /// [`column_ink`] at `columns` columns `step` wide, the first starting at `x0`, of a part `height` high.
-fn ink_from(path: &BezPath, height: f64, x0: f64, step: f64, columns: f64) -> Option<Vec<f64>> {
+/// The elements of `path` past the one that reaches the limit are not read.
+fn ink_from(path: impl IntoIterator<Item = PathEl>, height: f64, x0: f64, step: f64, columns: f64) -> Option<Vec<f64>> {
     if !step.is_finite() || step <= 0.0 {
         return Some(vec![]);
     }
     let mut crossed: Vec<Vec<f64>> = vec![vec![]; columns as usize];
-    let mut count = 0usize;
+    let count = std::cell::Cell::new(0usize);
     let mut cross = |a: Point, z: Point| {
         let (l, r) = if a.x <= z.x { (a, z) } else { (z, a) };
         // The columns whose middle lies from `l`, itself included, to `r`.
         let column = |x: f64| ((x - x0) / step - 0.5).ceil().clamp(0.0, columns) as usize;
         for (k, at) in crossed.iter_mut().enumerate().take(column(r.x)).skip(column(l.x)) {
-            count += 1;
-            if count <= MAX_CROSSINGS {
-                let x = x0 + (k as f64 + 0.5) * step;
-                at.push(l.y + (x - l.x) / (r.x - l.x) * (r.y - l.y));
+            // Past the limit the part is not measured, so the rest of its columns are not visited.
+            if count.get() > MAX_CROSSINGS {
+                return;
             }
+            count.set(count.get() + 1);
+            let x = x0 + (k as f64 + 0.5) * step;
+            at.push(l.y + (x - l.x) / (r.x - l.x) * (r.y - l.y));
         }
     };
     let (mut start, mut last) = (Point::ZERO, Point::ZERO);
-    kurbo::flatten(path, (height * 1e-3).max(f64::MIN_POSITIVE), |el| match el {
+    let within = path.into_iter().take_while(|_| count.get() <= MAX_CROSSINGS);
+    kurbo::flatten(within, (height * 1e-3).max(f64::MIN_POSITIVE), |el| match el {
         PathEl::MoveTo(p) => {
             cross(last, start);
             (start, last) = (p, p);
@@ -1019,7 +1023,7 @@ fn ink_from(path: &BezPath, height: f64, x0: f64, step: f64, columns: f64) -> Op
         _ => {}
     });
     cross(last, start);
-    if count > MAX_CROSSINGS {
+    if count.get() > MAX_CROSSINGS {
         return None;
     }
     let ink = |mut ys: Vec<f64>| -> f64 {

@@ -14,13 +14,14 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::LineInfo;
 
+use super::edit::check_named_editable;
 use super::object::choice;
 use super::textedit::CharChange;
 use super::threads::ThreadIndex;
 use super::typecmd::{area_text, block_gaps, needed_room, refresh_bounds};
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, find_command, has_clipboard, has_doc, has_selection, index_opt, named_id,
-    named_ids, number_or, object_param, switch_or, targets, text_param,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, find_command, has_clipboard, has_doc, has_selection, in_range, index_opt,
+    named_id, named_ids, number_in, object_param, switch_or, targets, text_param,
 };
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -48,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Area Type",
             ["Type"],
             None,
-            "{ids?|id?} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, which change where paragraphs are aligned to different sides, a line its alignment justifies stretches to the room between its indents, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
+            "{ids?|id? (point type that is hidden, locked or on a locked artboard is refused)} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, which change where paragraphs are aligned to different sides, a line its alignment justifies stretches to the room between its indents, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
             |s| has_selected_text_kind(s, |kinds| kinds.point, "select point type"),
             to_area
         ),
@@ -57,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Point Type",
             ["Type"],
             None,
-            "{ids?|id?} area type → point type; soft line wraps become line breaks, also the one before text that does not fit, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
+            "{ids?|id? (area type that is hidden, locked or on a locked artboard is refused)} area type → point type; soft line wraps become line breaks, also the one before text that does not fit, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
             |s| has_selected_text_kind(s, |kinds| kinds.area, "select area type"),
             to_point
         ),
@@ -66,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Type on a Path Options…",
             ["Type", "Type on a Path"],
             None,
-            "{ids?|id?, start?: -1000000..1 (below 0 only on an open path), end?: 0..1|null, flip?: bool, effect?: rainbow|skew|3dRibbon|stairStep|gravity, alignToPath?: ascender|descender|center|baseline, spacing?: pt} set the selected type on a path's options: start and end place its start and end brackets as fractions of the path's length (end null: the end of the path, or once round a closed path); on an open path a start below 0 starts the text that far before the path's start, and the characters whose middle falls before it are not drawn (on a closed path it is the path's start), and flip then turns the type to the other side of its path (the path runs the other way, the brackets swap ends); alignToPath runs each character's em box top (ascender), font bounding box bottom (descender), half the height of its H's top above the baseline (center) or baseline along the path, by the character's own font, size and vertical scale (vertical type: half an em either way, or none for center); none given: query → the first object's {start, end, flip: false, effect, alignToPath, spacing}",
+            "{ids?|id?, start?: -1000000..1 (below 0 only on an open path), end?: 0..1|null, flip?: bool, effect?: rainbow|skew|3dRibbon|stairStep|gravity, alignToPath?: ascender|descender|center|baseline, spacing?: pt -1000..1000} set the selected type on a path's options: start and end place its start and end brackets as fractions of the path's length (end null: the end of the path, or once round a closed path); on an open path a start below 0 starts the text that far before the path's start, and the characters whose middle falls before it are not drawn (on a closed path it is the path's start), and flip then turns the type to the other side of its path (the path runs the other way, the brackets swap ends); alignToPath runs each character's em box top (ascender), font bounding box bottom (descender), half the height of its H's top above the baseline (center) or baseline along the path, by the character's own font, size and vertical scale (vertical type: half an em either way, or none for center); none given: query → the first object's {start, end, flip: false, effect, alignToPath, spacing}",
             |s| has_selected_text_kind(s, |kinds| kinds.on_path, "select type on a path"),
             path_options
         ),
@@ -279,6 +280,17 @@ fn texts(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
         return Err(bad(cmd, "no text objects selected"));
     }
     Ok(t)
+}
+
+/// Is there type among `ids` ([`texts`]) of the kind `cmd` converts, which `takes` tells? Type of that
+/// kind that the params `p` name, itself or by an object holding it, and that can't be edited is an
+/// error ([`check_named_editable`]).
+fn converts(s: &Session, p: &Value, ids: &[NodeId], takes: fn(&TextKind) -> bool, cmd: &str) -> Result<bool> {
+    let d = &s.doc()?.doc;
+    let taken = |id: &NodeId| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if takes(&t.kind));
+    let found: Vec<NodeId> = ids.iter().copied().filter(taken).collect();
+    check_named_editable(s, p, &found, cmd)?;
+    Ok(!found.is_empty())
 }
 
 fn ids_json(ids: &[NodeId]) -> Value {
@@ -876,10 +888,10 @@ fn smart_punctuation(s: &mut Session, p: &Value) -> Result<Value> {
 // ---------- Area / Point conversion ----------
 
 fn to_area(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = texts(s, p, "type.convertToAreaType")?;
+    const C: &str = "type.convertToAreaType";
+    let ids = texts(s, p, C)?;
     // With no point type among the objects, the document and its undo history stay as they are.
-    let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, TextKind::Point))) {
+    if !converts(s, p, &ids, |kind| matches!(kind, TextKind::Point), C)? {
         return Ok(ids_json(&ids));
     }
     s.edit("Convert To Area Type", |d, _| {
@@ -1360,10 +1372,10 @@ fn overflow_wrap(lay: &vectorcraft_text::TextLayout, plain: &str) -> Option<usiz
 }
 
 fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = texts(s, p, "type.convertToPointType")?;
+    const C: &str = "type.convertToPointType";
+    let ids = texts(s, p, C)?;
     // With no area type among the objects, the document and its undo history stay as they are.
-    let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, TextKind::Area { .. }))) {
+    if !converts(s, p, &ids, |kind| matches!(kind, TextKind::Area { .. }), C)? {
         return Ok(ids_json(&ids));
     }
     s.edit("Convert To Point Type", |d, _| {
@@ -1687,19 +1699,17 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
     let fraction = |k: &str| -> Result<Option<f64>> {
         match p.get(k) {
             None | Some(Value::Null) => Ok(None),
-            Some(v) => v.as_f64().filter(|x| x.is_finite()).map(|x| Some(x.clamp(0.0, 1.0))).ok_or_else(|| bad(C, format!("`{k}` is a number 0..1"))),
+            Some(v) => in_range(v.as_f64().ok_or_else(|| bad(C, format!("`{k}` is a number 0..1")))?, k, (0.0, 1.0), C).map(Some),
         }
     };
     // On an open path the text may start before the path's start (below 0, see
     // `TextKind::path_text_start`); on a closed path a start below 0 is the path's start.
     let start = match crate::cmd::given(p, "start") {
         None => None,
-        Some(v) => Some(
-            v.as_f64()
-                .filter(|x| x.is_finite())
-                .map(|x| x.clamp(-vectorcraft_doc::PATH_LEAD_MAX, 1.0))
-                .ok_or_else(|| bad(C, "`start` is a number up to 1 (below 0: before an open path's start)"))?,
-        ),
+        Some(v) => {
+            let start = v.as_f64().ok_or_else(|| bad(C, "`start` is a number up to 1 (below 0: before an open path's start)"))?;
+            Some(in_range(start, "start", (-vectorcraft_doc::PATH_LEAD_MAX, 1.0), C)?)
+        }
     };
     let start_on = |path: &craft_geom::PathData, v: f64| if path.is_closed() { v.max(0.0) } else { v };
     // `end: null` puts the end bracket back at the end of the path.
@@ -1715,7 +1725,7 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let spacing = match crate::cmd::given(p, "spacing") {
         None => None,
-        Some(_) => Some(number_or(p, "spacing", 0.0, C)?.clamp(-1000.0, 1000.0)),
+        Some(_) => Some(number_in(p, "spacing", 0.0, (-1000.0, 1000.0), C)?),
     };
     // Without a flip, when every object already has every value given, the document and its undo
     // history stay as they are.

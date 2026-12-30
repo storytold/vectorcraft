@@ -9,17 +9,19 @@
 //! The rule follows the key from `prime` back to a string literal: through the `PlacedDocument`,
 //! locals, and the parameters of functions and closures of the file. A key that it cannot follow,
 //! such as one from `format!` or an `if`, is not reported, and neither is a key that another file of
-//! the crate uses. A test that runs in a process of its own (`in_own_process`) and an ignored one are
-//! left out, and so are two tests that hold one lock. A guard is a local whose whole value is a
-//! call with `lock` or `serial` as a word of its name, until its block ends or a `drop` takes it; a
-//! read guard (`fonts_steady()`) keeps no test back. The modules and imports of the file lead to the
-//! lock, as in `shared-folder`: write one path to a lock of another file in both tests.
+//! the crate uses. A test that runs in a process of its own (`in_own_process` with the name of that
+//! test) and an ignored one are left out, and so are two tests that hold one lock. A test whose
+//! `in_own_process` names another test uses no key: the rule reports that test alone. A guard is a
+//! local whose whole value is a call with `lock` or `serial` as a word of its name, until its block
+//! ends or a `drop` takes it; a read guard (`fonts_steady()`) keeps no test back. The modules and
+//! imports of the file lead to the lock, as in `shared-folder`: write one path to a lock of another
+//! file in both tests.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, never_runs, path_start, runs, source, unborrowed};
-use super::shared_process::{Scope, ignored, isolated, literal, one_item};
+use super::shared_process::{Scope, idle_hit, ignored, literal, one_item, starts_itself};
 use super::{
     File, Hit, Rule, annotation_start, block_close, calls_at, contains, enclosing_open, in_regions, is_ident, let_pattern_end, matching, norm,
     skip_ws, split_args, statement_end, statement_start, words,
@@ -55,6 +57,8 @@ struct Search<'a> {
     all: Vec<Callable>,
     /// The mutexes of the file.
     mutexes: OnceCell<Scope>,
+    /// The tests by their index that start another test before they use a key, each with that use.
+    idle: RefCell<BTreeMap<usize, usize>>,
 }
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
@@ -62,7 +66,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     if !contains(m, b"prime") || !contains(m, b"PlacedDocument") {
         return vec![];
     }
-    let search = Search { file, all: callables(m), mutexes: OnceCell::new() };
+    let search = Search { file, all: callables(m), mutexes: OnceCell::new(), idle: RefCell::default() };
     let mut keys: BTreeMap<String, Vec<Key>> = BTreeMap::new();
     for (at, name, method) in calls_at(m, 0, m.len()) {
         if name != "prime" || method || m[..at].trim_ascii_end().ends_with(b"fn") || !in_regions(&file.regions, at) {
@@ -93,6 +97,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         }
         hits.push(hit);
     }
+    hits.extend(search.idle.into_inner().into_iter().map(|(test, at)| idle_hit(file, &file.tests[test], at, Rule::CacheKey)));
     hits
 }
 
@@ -190,7 +195,7 @@ impl Search<'_> {
         }
         if let Some((text, _)) = literal(self.file, from).filter(|&(_, end)| end == to) {
             let mut through = vec![];
-            let tests = self.tests(at.at, &at.held, &mut vec![], &mut through);
+            let tests = self.tests(at.at, &at.held, None, &mut vec![], &mut through);
             return vec![Key { text, at: from, tests, through }];
         }
         let Some(name) = std::str::from_utf8(&m[from..to]).ok().filter(|name| name.bytes().all(is_ident)) else { return vec![] };
@@ -246,21 +251,36 @@ impl Search<'_> {
     }
 
     /// The tests that come to `at` with the locks `held`. `route` holds the functions between `at`
-    /// and the key, and `through` those of every route.
-    fn tests(&self, at: usize, held: &BTreeSet<String>, route: &mut Vec<usize>, through: &mut Vec<Span>) -> Tests {
+    /// and the key, and `through` those of every route. `idle` is a use of the key on the route that a guard
+    /// for another test keeps from running.
+    fn tests(&self, at: usize, held: &BTreeSet<String>, mut idle: Option<usize>, route: &mut Vec<usize>, through: &mut Vec<Span>) -> Tests {
         let file = self.file;
         if never_runs(file, &self.all, at) {
             return Tests::new();
         }
         let own = holder(&self.all, at);
-        // Code in a closure or a function of the test counts where that runs.
-        let direct = |open: usize| own.is_none_or(|own| self.all[own].body.0 <= open);
         if let Some(index) = file.tests.iter().position(|t| t.open < at && at < t.close) {
             let t = &file.tests[index];
-            if ignored(file, t) || isolated(file, t, at) {
+            let from = own.map_or(t.open, |own| self.all[own].body.0.max(t.open));
+            let open = own
+                .map(|own| self.all[own].body.1)
+                .filter(|&close| file.m[close] == b'}')
+                .and_then(|close| enclosing_open(&file.m, close))
+                .filter(|&open| from <= open && open < at)
+                .unwrap_or(from);
+            let itself = starts_itself(file, t, (open, at));
+            if ignored(file, t) || itself == Some(true) {
                 return Tests::new();
             }
-            if direct(t.open) {
+            if itself == Some(false) {
+                idle = Some(at);
+            }
+            // A guard inside a local function or closure counts when a call reaches it.
+            if from == t.open {
+                if let Some(at) = idle {
+                    self.idle.borrow_mut().entry(index).and_modify(|first| *first = at.min(*first)).or_insert(at);
+                    return Tests::new();
+                }
                 return Tests::from([(index, held | &self.guards(&file.exec, (t.open, at)))]);
             }
         }
@@ -275,7 +295,7 @@ impl Search<'_> {
         let mut found = Tests::new();
         route.push(own);
         for run in runs(self.file, &self.all, own) {
-            add(&mut found, self.tests(run, &held, route, through));
+            add(&mut found, self.tests(run, &held, idle, route, through));
         }
         route.pop();
         found
@@ -437,6 +457,7 @@ fn without_conversions(m: &[u8], (from, to): Span) -> Span {
 
 #[cfg(test)]
 mod tests {
+    use super::super::shared_process::STARTS_ANOTHER;
     use super::super::{Ctx, finish, lint_file, touches};
     use std::collections::BTreeSet;
 
@@ -549,6 +570,46 @@ mod tests {
         // A test that caches a new version of its own file.
         assert_eq!(pair(file, &format!("{k}\n{k}"), "other();"), 0);
         assert_eq!([pair(file, k, &k.replace("\"k\"", "\"\\x6b\"")), pair(file, k, &k.replace("\"k\"", "\"\\\\x6b\""))], [1, 0], "an escaped `k`");
+    }
+
+    /// `b` starts `a` and returns, so only `a` puts a file in the cache.
+    #[test]
+    fn a_guard_for_another_test_is_reported_for_the_test_that_has_it() {
+        let told = |name: &str, uses: &str| -> Vec<(String, String)> {
+            let src = format!(
+                "fn put(key: &str) {{\nprime(&PlacedDocument {{ key: key.to_owned(), width: 1.0 }}, bytes, read);\n}}\n#[test]\nfn a() {{\nput(\"k\");\n}}\n\
+                 #[test]\nfn b() {{\nif !in_own_process(\"tests::{name}\") {{\nreturn;\n}}\n{uses}\n}}\n"
+            );
+            hits(&src).into_iter().map(|hit| (hit.test, hit.note)).collect()
+        };
+        for uses in ["put(\"k\");", "put(\"k\");\nput(\"other\");", "let again = || put(\"k\");\nagain();"] {
+            let found = told("a", uses);
+            assert_eq!(found.len(), 1, "{uses}: {found:?}");
+            assert!(found[0].0 == "b" && found[0].1.starts_with(STARTS_ANOTHER), "{uses}: {found:?}");
+            assert_eq!(told("b", uses), [], "its own name: {uses}");
+        }
+        // The first call of `fill` is before the guard, which is above the function.
+        let before = "fill();\nif !in_own_process(\"tests::b\") {\nreturn;\n}\nfn fill() {\nput(\"k\");\n}";
+        let helper = "fn put(key: &str) {\nprime(&PlacedDocument { key: key.to_owned(), width: 1.0 }, bytes, read);\n}\n";
+        assert_eq!(pair(helper, "put(\"k\");", before), 1, "a use before the guard");
+        let after = before.replacen("fill();\n", "", 1).replacen("fn fill", "fill();\nfn fill", 1);
+        assert_eq!(pair(helper, "put(\"k\");", &after), 0, "a use after it");
+    }
+
+    #[test]
+    fn a_local_process_guard_counts_only_when_called() {
+        let put = "prime(&file(\"k\"), bytes, read);";
+        for guard in
+            [format!("if in_own_process(\"tests::other\") {{\n{put}\n}}"), format!("if !in_own_process(\"tests::other\") {{ return; }}\n{put}")]
+        {
+            for helper in [format!("fn fill() {{\n{guard}\n}}"), format!("let fill = || {{\n{guard}\n}};")] {
+                assert_eq!(pair(LOCKS, put, &helper), 0);
+                assert_eq!(pair(LOCKS, put, &format!("{helper}\nlet unused = || fill();")), 0);
+                let found = hits(&format!("{LOCKS}#[test]\nfn a() {{\n{put}\n}}\n#[test]\nfn b() {{\n{helper}\nfill();\n}}"));
+                assert_eq!(found.len(), 1);
+                assert!(found[0].test == "b" && found[0].note.starts_with(STARTS_ANOTHER));
+            }
+        }
     }
 
     /// A file with a mutex, a function that gives its guard, and one that gives the mutex.

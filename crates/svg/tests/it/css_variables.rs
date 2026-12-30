@@ -220,6 +220,30 @@ fn variables_a_use_would_change_are_named() {
     assert_eq!(drawn("", &body), ("red", vec![]));
 }
 
+/// A warning names three variables and says when there are others.
+#[test]
+fn a_warning_names_three_variables() {
+    let properties = ["fill", "stroke", "stroke-width", "opacity"];
+    let named = |warnings: &[String], start: &str| {
+        let [warning] = warnings else { panic!("one warning: {warnings:?}") };
+        let names = warning.strip_prefix(start).unwrap_or_else(|| panic!("{warning}"));
+        let (names, others) = names.strip_suffix(" and others").map_or((names, false), |names| (names, true));
+        (names.split(", ").count(), others)
+    };
+    for (count, others) in [(3, false), (4, true)] {
+        let given = &properties[..count];
+        let unset: String = given.iter().map(|p| format!(r#" {p}="var(--{p})""#)).collect();
+        let warnings = drawn("", &format!("{RECT}{unset}/>")).1;
+        assert_eq!(named(&warnings, "CSS variables without a usable value were left out: "), (3, others), "{warnings:?}");
+
+        let used: String = given.iter().map(|p| format!(r#" {p}="var(--{p}, inherit)""#)).collect();
+        let set: String = given.iter().map(|p| format!("--{p}:1;")).collect();
+        let body = format!(r##"<symbol id="s">{RECT}{used}/></symbol><use href="#s" style="{set}"/>"##);
+        let warnings = drawn("", &body).1;
+        assert_eq!(named(&warnings, "CSS variables set on or around a <use> don't change what it shows: "), (3, others), "{warnings:?}");
+    }
+}
+
 /// What is written for usvg doesn't change what the file's own selectors match.
 #[test]
 fn selectors_match_the_attributes_as_they_are_written() {

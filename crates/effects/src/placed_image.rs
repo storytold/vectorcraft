@@ -39,7 +39,9 @@ impl PlacedImage {
         let image = group.as_ref().and_then(|g| g.children()?.first()).map_or(n, |c| &**c);
         let at = crate::rasterize_stage(image)?;
         let mut art = crate::staged(image, &at);
-        if !raster::moves_art(&art).is_empty() || (crate::has_transform_art(&art) && crate::placed_image_group(&art).is_none()) {
+        // An image of the copies of several objects is not made of one path.
+        let copies = reshape::copies_in_image_end(&art).is_some();
+        if copies || !raster::moves_art(&art).is_empty() || (crate::has_transform_art(&art) && crate::placed_image_group(&art).is_none()) {
             return None;
         }
         let effects = &image.appearance.effects;

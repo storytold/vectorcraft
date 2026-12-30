@@ -230,11 +230,11 @@ fn a_postscript_job_says_when_a_see_through_image_is_flattened() {
     }
 }
 
-/// A PostScript job reports a flattened image for a pattern fill whose tile image is see-through
-/// only when the fill is expanded. A scaled fill whose tile also holds a symbol instance is not, and
-/// neither is a fill in a layer at 0% opacity or off the printed artboard.
+/// A PostScript job reports a flattened image for a pattern fill whose tile image is see-through,
+/// also for a scaled fill whose tile holds a symbol instance too, which is not expanded. It reports none
+/// for a fill in a layer at 0% opacity or off the printed artboard.
 #[test]
-fn a_postscript_job_reports_pattern_tile_images_only_when_the_fill_is_expanded() {
+fn a_postscript_job_reports_pattern_tile_images_only_when_the_fill_is_flattened() {
     use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
     use vectorcraft_doc::{Node, NodeId, NodeKind};
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -243,7 +243,7 @@ fn a_postscript_job_reports_pattern_tile_images_only_when_the_fill_is_expanded()
         r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="200" viewBox="0 0 400 200"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="32" height="32"><image width="32" height="32" xlink:href="data:image/png;base64,{tile}"/></pattern></defs><rect x="32" y="32" width="128" height="96" fill="url(#p)"/></svg>"##
     );
     for (symbol, opacity, away, reported) in
-        [(false, 1.0, false, true), (true, 1.0, false, false), (false, 0.0, false, false), (false, 1.0, true, false)]
+        [(false, 1.0, false, true), (true, 1.0, false, true), (false, 0.0, false, false), (false, 1.0, true, false)]
     {
         let mut s = Session::new();
         s.execute("document.open", &json!({"name": "p.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();

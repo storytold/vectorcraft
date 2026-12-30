@@ -111,6 +111,43 @@ fn process_art_over_spot_art_blends_on_each_plate() {
     check(&mut s, &[((40, 40), &[("Red Ink", 100)]), ((90, 90), &[("Red Ink", 50), ("Cyan", 50)]), ((140, 140), &[("Cyan", 50)])]);
 }
 
+/// The pieces that an effect cuts a gradient mesh into, under translucent art and over it, print the
+/// same amounts on a flattened plate as on one with live transparency.
+#[test]
+fn flattened_pieces_of_a_mesh_keep_the_inks_they_mix() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
+    for under in [true, false] {
+        let mut s = session();
+        square(&mut s, 40.0, 60.0, json!({"color": {"c": 0, "m": 100, "y": 0, "k": 0}}));
+        run(&mut s, "transparency.set", json!({"opacity": 50}));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let bounds = craft_geom::shapes::rectangle(Rect::new(20.0, 60.0, 180.0, 120.0));
+        let mut mesh = GradientMesh::for_path(&bounds, 1, 1, Color::cmyk(1.0, 0.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        for row in 0..=1 {
+            let i = mesh.idx(row, 0);
+            mesh.points[i].set_paint(&Paint::Solid { color: Color::cmyk(0.0, 0.9, 0.8, 0.0), swatch: Some("Red Ink".into()), tint: 1.0 });
+        }
+        let mut node = Node::new(doc.alloc_id(), NodeKind::Mesh(mesh));
+        let params = json!({"offset": 1});
+        node.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+        doc.insert(doc.default_layer(), if under { 0 } else { usize::MAX }, node).unwrap();
+
+        let points = [(50, 80), (90, 80), (120, 110), (165, 110)];
+        for ink in INKS {
+            let (flat, v) = plate(&mut s, "flattened pdf", ink, "medium");
+            let live = plate(&mut s, "pdf", ink, "medium").0;
+            let [flat, live] = [flat, live].map(|page| points.map(|at| ink_at(&page, at)));
+            assert!(flat.iter().zip(live).all(|(a, b)| (a - b).abs() <= 4), "under {under}, {ink}: {flat:?}, not {live:?}");
+            if ink == "Red Ink" {
+                let covered = if under { 30..=50 } else { 60..=100 };
+                assert!(covered.contains(&flat[0]) && flat[3] < 25, "under {under}: {flat:?}");
+            }
+            assert!(!v["warnings"].to_string().contains("spot"), "under {under}, {ink}: {}", v["warnings"]);
+        }
+    }
+}
+
 #[test]
 fn a_shadow_leaves_the_object_over_it_in_its_ink() {
     for (fill, ink) in [(red_ink(), "Red Ink"), (black(), "Black")] {
@@ -355,6 +392,137 @@ fn skip_blank_keeps_an_artboard_with_crop_marks_around_unpainted_art() {
         .unwrap();
         let v = run(&mut s, "print.preview", json!({"format": "pdf", "settings": {"skipBlank": true}}));
         assert_eq!(v["pages"].as_u64(), Some(pages), "{holder} at {area:?}, visible: {visible}");
+    }
+}
+
+/// Crop Marks inside a symbol or repeat, and those on the copies that a Transform effect makes, print
+/// with Skip Blank Artboards where their lines are: an artboard with the lines prints, and one between
+/// the lines around larger art is blank. The marks around art in a scaled instance keep their size.
+#[test]
+fn skip_blank_counts_crop_marks_inside_an_object_where_their_lines_are() {
+    let (within, beyond) = (Rect::new(350.0, 50.0, 450.0, 150.0), Rect::new(250.0, -50.0, 550.0, 250.0));
+    let beside = Rect::new(285.0, 50.0, 297.0, 150.0);
+    // The marks end 27 pt from the art, at x = 287. Marks scaled by 3 would end at x = 341.
+    let short = Rect::new(200.0, 50.0, 260.0, 150.0);
+    for kind in ["symbol", "scaled symbol", "nested symbol", "repeat", "copies", "copies of a group"] {
+        for (area, pages) in [(within, 2), (beyond, 1), (beside, 2), (short, 1)] {
+            // The second copy of the repeat is on the artboard in these two.
+            if kind == "repeat" && (area == beside || area == short) {
+                continue;
+            }
+            let mut s = session();
+            if area == beside {
+                // The empty artboard is checked before the one the marks reach.
+                run(&mut s, "artboard.new", json!({"x": 2000, "y": 0, "width": 200, "height": 200}));
+            }
+            run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+            square(&mut s, 20.0, 100.0, black());
+            let copied = kind.starts_with("copies");
+            // Each symbol starts at the size that places it on the area after scaling. The copies
+            // start above the artboards, and the second copy is on the area.
+            let shape = match kind {
+                "scaled symbol" => Rect::new(area.x0 * 2.0, area.y0 * 2.0, area.x1 * 2.0, area.y1 * 2.0),
+                "nested symbol" => Rect::new(area.x0 / 3.0, area.y0 / 3.0, area.x1 / 3.0, area.y1 / 3.0),
+                _ if copied => Rect::new(area.x0, area.y0 - 1000.0, area.x1, area.y1 - 1000.0),
+                _ => area,
+            };
+            let made = json!({"x": shape.x0, "y": shape.y0, "width": shape.width(), "height": shape.height()});
+            let path = run(&mut s, "shape.rectangle", made)["id"].clone();
+            let marked = if kind == "copies of a group" { run(&mut s, "object.group", json!({"ids": [path]}))["id"].clone() } else { path.clone() };
+            let (path, marked) = (NodeId(path.as_u64().unwrap()), NodeId(marked.as_u64().unwrap()));
+            s.edit("Leave only the marks", |d, _| {
+                d.node_mut(path).unwrap().appearance.items.clear();
+                let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+                let effects = &mut d.node_mut(marked).unwrap().appearance.effects;
+                effects.push(effect("cropMarks", json!({})));
+                if copied {
+                    effects.push(effect("distort.transform", json!({"moveV": 1000, "copies": 1})));
+                }
+                Ok(())
+            })
+            .unwrap();
+            if kind.ends_with("symbol") {
+                let mut instance = run(&mut s, "symbol.new", json!({"name": "Marked", "ids": [marked.0]}))["id"].as_u64().unwrap();
+                if kind == "nested symbol" {
+                    instance = run(&mut s, "symbol.new", json!({"name": "Nested", "ids": [instance]}))["id"].as_u64().unwrap();
+                }
+                let scale = match kind {
+                    "scaled symbol" => 0.5,
+                    "nested symbol" => 3.0,
+                    _ => 1.0,
+                };
+                s.edit("Scale the instance", |d, _| {
+                    let NodeKind::SymbolInstance { xf, .. } = &mut d.node_mut(NodeId(instance)).unwrap().kind else {
+                        panic!("the instance of the symbol")
+                    };
+                    *xf = Affine::scale(scale) * *xf;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            if kind == "repeat" {
+                run(&mut s, "object.repeat.grid", json!({"ids": [marked.0], "rows": 1, "cols": 2, "hSpacing": 100}));
+            }
+            let v = run(&mut s, "print.preview", json!({"format": "pdf", "settings": {"skipBlank": true}}));
+            assert_eq!(v["pages"].as_u64(), Some(pages), "{kind} at {area:?}");
+        }
+    }
+}
+
+#[test]
+fn skip_blank_keeps_pages_reached_only_by_rotated_symbol_crop_marks() {
+    let mut s = session();
+    square(&mut s, 20.0, 100.0, black());
+    // A 20 pt square rotated 45 degrees about its corner at (345, 100) spans
+    // x = 345 ± 20/√2 (about 330.86 to 359.14) and y = 100 to 100 + 40/√2
+    // (about 128.28). The marks are upright around that box: the horizontal
+    // ones at its bottom edge run 9 to 27 pt out from its sides, x = 303.86
+    // to 321.86 and 368.14 to 386.14 at y = 128.28.
+    // Both pages meet these lines and lie outside the square's box.
+    run(&mut s, "artboard.new", json!({"x": 365, "y": 119, "width": 15, "height": 16}));
+    run(&mut s, "artboard.new", json!({"x": 310, "y": 119, "width": 15, "height": 16}));
+    s.edit("Place a rotated symbol with Crop Marks", |d, _| {
+        let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let marks = vectorcraft_doc::Effect { id: "cropMarks".into(), params: json!({}), visible: true };
+        let look = vectorcraft_doc::Appearance { items: vec![], effects: vec![marks], ..Default::default() };
+        let art = std::sync::Arc::new(Node::path(d.alloc_id(), shape, look));
+        let symbol = String::from("Marked");
+        d.symbols.push(vectorcraft_doc::Symbol { name: symbol.clone(), art, dynamic: false });
+        let xf = Affine::translate((345.0, 100.0)) * Affine::rotate(std::f64::consts::FRAC_PI_4);
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol, xf });
+        let layer = std::sync::Arc::make_mut(&mut d.layers[0]);
+        layer.children_mut().unwrap().push(std::sync::Arc::new(instance));
+        Ok(())
+    })
+    .unwrap();
+    let v = run(&mut s, "print.preview", json!({"format": "pdf", "settings": {"skipBlank": true}}));
+    assert_eq!(v["pages"].as_u64(), Some(3));
+}
+
+#[test]
+fn skip_blank_counts_a_flood_between_marked_copies() {
+    for flood in [false, true] {
+        let mut s = session();
+        run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+        square(&mut s, 20.0, 100.0, black());
+        let path = square(&mut s, 240.0, 20.0, black());
+        let group = run(&mut s, "object.group", json!({"ids": [path]}))["id"].as_u64().unwrap();
+        s.edit("Set the effects of the group", |d, _| {
+            let effects = &mut d.node_mut(NodeId(group)).unwrap().appearance.effects;
+            let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+            effects.push(effect("cropMarks", json!({})));
+            effects.push(effect("distort.transform", json!({"moveH": 320, "moveV": -200, "copies": 1})));
+            if flood {
+                let xml = r#"<filter id="f" filterUnits="userSpaceOnUse" x="220" y="20" width="400" height="280">
+                    <feFlood x="220" y="20" width="400" height="280"/>
+                </filter>"#;
+                effects.push(effect("svg.filter", json!({"xml": xml})));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let v = run(&mut s, "print.preview", json!({"format": "pdf", "settings": {"skipBlank": true}}));
+        assert_eq!(v["pages"].as_u64(), Some(if flood { 2 } else { 1 }), "flood: {flood}");
     }
 }
 
@@ -1130,6 +1298,48 @@ fn an_expanded_overprinting_gradient_leaves_the_ink_below_it() {
         run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
         // The 80 steps are 2 pt wide, so no pixel lies on an edge between two.
         check_expanded(&mut s, &format!("{stops}"), ("object.expand", json!({"steps": 80})), 8);
+    }
+}
+
+/// The default steps are narrower than a pixel. Those of an overprinting gradient in one ink go on a little under the
+/// next ones, so the art below doesn't show through at their edges, and the plates still have the tints.
+#[test]
+fn the_narrow_steps_of_an_overprinting_gradient_hide_the_art_below_them() {
+    let tint = |tint: i32| red_to(json!({"offset": 1, "swatch": "Red Ink", "tint": tint}));
+    for (kind, mode) in ["linear", "radial", "diamond", "conic"].into_iter().flat_map(|kind| ["rgb", "cmyk"].map(|mode| (kind, mode))) {
+        let mut s = two_inks(mode);
+        let below = if mode == "cmyk" { json!({"c": 0, "m": 0, "y": 0, "k": 100}) } else { json!("#000000") };
+        square(&mut s, 0.0, 200.0, json!({"color": below}));
+        let id = square(&mut s, 20.0, 160.0, json!({"gradient": {"kind": kind, "stops": tint(20)}}));
+        run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
+        let postscript = |s: &mut Session| {
+            let plate = plate_among(s, &TWO_INKS, "postscript", "Red Ink", "medium").0;
+            [30, 60, 120, 150, 170].map(|x| ink_at(&plate, (x, 96)))
+        };
+        let before = postscript(&mut s);
+        check_expanded(&mut s, &format!("{mode}, {kind}"), ("object.expand", json!({})), 4);
+        let after = postscript(&mut s);
+        let off = before.iter().zip(after).map(|(a, b)| (a - b).abs()).max().unwrap();
+        assert!(off <= 3, "{mode}, {kind}: {after:?}, not {before:?}");
+    }
+}
+
+/// An export tells of the spot inks that outlined strokes lose only for strokes on its pages.
+#[test]
+fn an_export_says_nothing_about_the_inks_of_a_stroke_outside_its_artboard() {
+    for (command, more) in [("document.exportPdf", json!({"compatibility": "1.3", "preserveEditing": false})), ("document.exportEps", json!({}))] {
+        for (x, warns) in [(300, false), (0, true)] {
+            let mut s = two_inks("rgb");
+            run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+            let id = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+            run(&mut s, "object.move", json!({"ids": [id], "dx": x, "dy": 0}));
+            let mut p = more.clone();
+            p["artboard"] = json!(0);
+            p["flattener"] = json!({"strokesToOutlines": true});
+            let warnings = run(&mut s, command, p)["warnings"].to_string();
+            let told = warnings.contains("became process colors") || warnings.contains("written in process colors");
+            assert_eq!(told, warns, "{command}, {x}: {warnings}");
+        }
     }
 }
 

@@ -17,11 +17,11 @@ use vectorcraft_eps::{EpsFile, EpsOptions, Level, Overprint, Preview, Raster, Re
 use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
-    FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, SPOTS_IN_PROCESS, brush_art_shows_transparency, expand_tiles_noting, flatten_expanded_noting_in,
-    flatten_source_noting_in, live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
+    FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, SPOTS_IN_PROCESS, drawn_art_shows_transparency, expand_tiles_noting, flatten_expanded_noting_in,
+    flatten_source_noting_in, live_instance_warning,
 };
 use super::super::links::LinkBase;
-use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
+use super::super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, str_param, switch_or};
 use super::load::{EDITING_DAMAGED, err, importing_drawing, restore};
 use super::reader::{Eps, Read, Reading, Source};
 use super::{ArtboardPick, Encoded, FormatOption, file_name};
@@ -271,12 +271,17 @@ pub fn check_scoped_export(p: &Value, command: &str) -> Result<()> {
 
 /// Refuse editing copies of cropped exports before scheduling any file work.
 pub fn check_editable_scope(doc: &Document, p: &Value) -> Result<()> {
+    editable_scope(doc, p, || switch_or(p, "selectedOnly", false, C))
+}
+
+/// [`check_editable_scope`] with `selected_only` read when the file is to be editable.
+fn editable_scope(doc: &Document, p: &Value, selected_only: impl FnOnce() -> Result<bool>) -> Result<()> {
     let set = params(p)?;
     if editable_requested(p, C)?
         && (doc.artboards.len() != 1
             || set.use_artboards == Some(true)
             || (set.use_artboards != Some(false) && set.boards.resolve(doc.artboards.len()).map_err(|e| bad(C, e))?.is_some())
-            || switch_or(p, "selectedOnly", false, C)?)
+            || selected_only()?)
     {
         return Err(bad(C, EDITABLE_SCOPE));
     }
@@ -440,8 +445,13 @@ pub(super) fn check_save_options(doc: &Document, p: &Value) -> Result<()> {
 }
 
 fn check_artwork_scope(doc: &Document, p: &Value, saving: bool) -> Result<()> {
-    check_editable_scope(doc, p)?;
-    if saving && bool_or(p, "selectedOnly", false) {
+    if !saving {
+        return check_editable_scope(doc, p);
+    }
+    // A null option of a save counts as left out.
+    let selected_only = !matches!(p.get("selectedOnly"), Some(Value::Null)) && switch_or(p, "selectedOnly", false, C)?;
+    editable_scope(doc, p, || Ok(selected_only))?;
+    if selected_only {
         return Err(bad(C, "EPS Save writes all artwork: use document.export for selected-only EPS"));
     }
     Ok(())
@@ -510,9 +520,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let shows_transparency = written.layers.iter().any(|l| set.flatten.shows_transparency(&written, l));
     let transparent = shows_transparency
         || written.layers.iter().any(|l| set.flatten.draws_see_through_image(l))
-        || placed_art_shows_transparency(&written, &set.flatten)
-        || symbol_art_shows_transparency(&written, &set.flatten)
-        || brush_art_shows_transparency(&written, &set.flatten);
+        || drawn_art_shows_transparency(&written, &set.flatten, &regions);
     let trim_regions = if pages.iter().any(|(b, _, _)| b.is_some()) { regions.as_slice() } else { &[] };
     // The EPS pages write the objects within 1 pt of their area when the art is not cropped.
     let shown: Vec<_> = if trim_regions.is_empty() || !vectorcraft_render::effects::stroke::trims_inner_lobes() {

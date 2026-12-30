@@ -155,7 +155,7 @@ impl MappedGraphic {
 
     /// Where the graphic's art goes in the face's plane, for symbol art whose bounds are `art` on an
     /// object whose bounds have center `center`.
-    fn placement(&self, art: Rect, center: Point) -> Affine {
+    pub(super) fn placement(&self, art: Rect, center: Point) -> Affine {
         let place = Affine::translate((center.x + self.x, center.y + self.y))
             * Affine::rotate(-self.rotation.to_radians())
             * Affine::scale(self.scale / 100.0)
@@ -765,8 +765,8 @@ fn piece_to(out: &mut BezPath, s: CubicBez, map: &FaceMap, splits: usize) -> Opt
 /// Pattern tiles keep their colors: the document's pattern draws them. A graphic with a missing
 /// symbol draws nothing. `elements` counts the path elements
 /// the effect's graphics have drawn so far, after a perspective cuts their curves. Every call
-/// for one effect shares `elements` and `symbols`. `None` when there is nothing to draw or the
-/// element count passes [`MAX_ELEMENTS`].
+/// for one effect shares `elements` and `symbols`. An error means the element count would pass
+/// [`MAX_ELEMENTS`].
 pub(super) fn face_art(
     symbols: &mut SymbolArt<'_>,
     id: NodeId,
@@ -775,9 +775,10 @@ pub(super) fn face_art(
     center: Point,
     caps: &[&Facet],
     elements: &mut usize,
-) -> Option<Node> {
-    let light = caps.first()?.illumination;
-    let highlight = caps.first()?.highlight.map(|h| h.flat.map(|v| v.clamp(0.0, 1.0) as f32));
+) -> Result<Option<Node>, ()> {
+    let Some(first) = caps.first() else { return Ok(None) };
+    let light = first.illumination;
+    let highlight = first.highlight.map(|h| h.flat.map(|v| v.clamp(0.0, 1.0) as f32));
     let affine = map.local_affine(center).filter(|_| map.is_affine());
     let mut children = vec![];
     for g in graphics.iter().filter(|g| g.face == face) {
@@ -796,15 +797,15 @@ pub(super) fn face_art(
         let Some(local) = local else { continue };
         let gradient_map = local * place;
         for piece in pieces.iter() {
-            let placed = piece.path.transformed(place);
             // Each anchor draws at least one element. A perspective cuts curves into more, and
             // straight lines stay one each: the path may take what is left of the limit, and is
             // counted as it is drawn. Past the limit, the face draws nothing.
-            let least: usize = placed.subpaths.iter().map(|s| s.anchors.len()).sum();
+            let least: usize = piece.path.subpaths.iter().map(|s| s.anchors.len()).sum();
             let before = *elements;
             if before.saturating_add(least) > MAX_ELEMENTS {
-                return None;
+                return Err(());
             }
+            let placed = piece.path.transformed(place);
             let room = MAX_ELEMENTS - before;
             let mut rule = piece.rule;
             let mapped = match map_path(&placed, map, affine, room) {
@@ -830,10 +831,15 @@ pub(super) fn face_art(
             };
             let mapped = match mapped {
                 Ok(mapped) => mapped,
-                Err(NotMapped::Full) => return None,
+                Err(NotMapped::Full) => {
+                    worked(room);
+                    return Err(());
+                }
                 Err(NotMapped::Behind) => continue,
             };
-            *elements = before.saturating_add(mapped.elements().len());
+            let drawn = mapped.elements().len();
+            *elements = before.saturating_add(drawn);
+            worked(drawn.saturating_add(crate::revolve::paint_bytes(&piece.paint) / COPIED_BYTES));
             let mut paint = piece.paint.clone();
             vectorcraft_doc::recolor::map_paint(&mut paint, &|c| {
                 let mut shown = crate::lighting::lit_rgb(c.to_rgb(), light);
@@ -861,7 +867,7 @@ pub(super) fn face_art(
         }
     }
     if children.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut clip = BezPath::new();
     for cap in caps {
@@ -874,7 +880,7 @@ pub(super) fn face_art(
         clip.extend(outline.iter());
     }
     let clip = Node::path(id, PathData::from_bezpath(&clip), Appearance::default());
-    Some(Node::new(id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(Node::group(id, children))], clip: true }))
+    Ok(Some(Node::new(id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(Node::group(id, children))], clip: true })))
 }
 
 /// The graphics on one face of a solid's mesh ([`super::SolidMesh`]): those mapped onto `face`,
@@ -1570,6 +1576,11 @@ fn triangle_map(from: &[Point], to: &[Point]) -> Option<Affine> {
 fn counterclockwise(t: &[Point]) -> Option<[Point; 3]> {
     let [a, b, c] = <[Point; 3]>::try_from(t).ok()?;
     Some(if (b - a).cross(c - a) < 0.0 { [a, c, b] } else { [a, b, c] })
+}
+
+/// Does symbol `name` of `doc` draw anything as a graphic?
+pub(super) fn draws_art(doc: &Document, name: &str) -> bool {
+    SymbolArt::new(Some(doc)).pieces(name).is_some_and(|read| read.is_ok_and(|pieces| pieces.iter().any(|p| p.draws)))
 }
 
 /// The bounds of the art symbol `name` of `doc` draws as a graphic, in the symbol's coordinates.

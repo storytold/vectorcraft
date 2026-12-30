@@ -586,7 +586,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     Divider::horizontal().show(ui);
     let distribute = distribute_icons();
     crate::panels::subheading(tl!("Distribute Objects:")).show(ui, |ui, _| button_groups(ui, &[&distribute[..3], &distribute[3..]]));
-    if part_hidden(app, HIDE_OPTIONS) {
+    if options_hidden(app) {
         return;
     }
     Divider::horizontal().show(ui);
@@ -657,10 +657,15 @@ fn button_groups(ui: &mut Ui, groups: &[&[(&'static str, Button)]]) {
     });
 }
 
+/// Whether Hide Options is on.
+pub(crate) fn options_hidden(app: &VectorcraftApp) -> bool {
+    part_hidden(app, HIDE_OPTIONS)
+}
+
 /// Ends Hide Options, which takes away the Distribute Spacing row and its Push Together buttons; returns whether it was
 /// on.
 pub(super) fn show_options(app: &mut VectorcraftApp) -> bool {
-    let hidden = part_hidden(app, HIDE_OPTIONS);
+    let hidden = options_hidden(app);
     set_part_hidden(app, HIDE_OPTIONS, false);
     hidden
 }
@@ -712,7 +717,7 @@ pub(super) fn more_options(app: &VectorcraftApp, ui: &mut Ui) {
 /// hidden. The measurement rows reflect their preferences, and Cancel Key Object is available
 /// while there is a key. The rows of [`option_rows`] take theirs from the command catalog.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
-    let hidden = part_hidden(app, HIDE_OPTIONS);
+    let hidden = options_hidden(app);
     let prefs = &app.session.prefs;
     states.set(CommandRef::new("ui.align.hideOptions"), CommandState::new().title(if hidden { tl!("Show Options") } else { tl!("Hide Options") }));
     states.set(CommandRef::new("ui.align.usePreviewBounds"), CommandState::new().checked(prefs.use_preview_bounds).title(tl!("Use Preview Bounds")));
@@ -745,7 +750,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
     }
     match id {
         "ui.align.hideOptions" => {
-            let hidden = part_hidden(app, HIDE_OPTIONS);
+            let hidden = options_hidden(app);
             set_part_hidden(app, HIDE_OPTIONS, !hidden);
         }
         "ui.align.cancelKeyObject" => return Some(app.run("select.key", json!({}))),

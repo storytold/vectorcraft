@@ -477,6 +477,22 @@ pub fn unprinted_paint(d: &Document, g: &Gradient, s: &GradientStop) -> Option<P
     Some(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))))
 }
 
+/// Do solid steps `a` and `b` print the same inks, so that no other ink shows where one overprints the other?
+pub fn print_same_inks(a: &GradientStop, b: &GradientStop) -> bool {
+    let inks = |s: &GradientStop| {
+        let swatch = s.swatch.clone().filter(|_| s.tint > NO_INK);
+        let on = |v: [f32; 4]| v.map(|v| v > NO_INK);
+        // The color of a tint says nothing about its plates.
+        let color = match s.color {
+            _ if swatch.is_some() => None,
+            Color::Cmyk { c, m, y, k } => Some(on([c, m, y, k])),
+            c => Some([!is_white(&c); 4]),
+        };
+        (swatch, s.plates.map_or([false; 4], on), color)
+    };
+    inks(a) == inks(b)
+}
+
 /// Is `g` one color of a spot ink with process inks ([`flat_paint`]), or 0% of a swatch
 /// ([`unprinted_paint`])? Expanding it would only repeat it. A freeform gradient draws its points, not its stops.
 pub fn is_flat_mix(g: &Gradient) -> bool {

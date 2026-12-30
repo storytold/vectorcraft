@@ -434,6 +434,45 @@ fn shape_builder_merge_leaves_a_locked_group_member() {
     assert!((area(&s, merged) - 10000.0).abs() < 1.0, "A whole: {}", area(&s, merged));
 }
 
+/// A selected path of a compound path with a hidden or locked path in it is left out by the commands and
+/// the tool, which keep the compound path as it is while they merge the other objects.
+#[test]
+fn shape_builder_leaves_a_compound_path_with_a_protected_path() {
+    for hide in [true, false] {
+        let mut s = session();
+        let (a, b) = two(&mut s);
+        let (c, e) = (rect(&mut s, 300.0, 300.0, 50.0, 50.0), rect(&mut s, 80.0, 0.0, 100.0, 100.0));
+        s.execute("select.set", &json!({"ids": [b.0, c.0]})).unwrap();
+        let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let select = |s: &mut Session| s.doc_mut().unwrap().selection.set([a, b, e]);
+        let regions = |s: &mut Session| s.execute("shapeBuilder.regions", &json!({})).unwrap()["regions"].as_array().unwrap().len();
+        select(&mut s);
+        let whole = regions(&mut s);
+        s.edit("t", |d, _| {
+            let n = d.node_mut(c).unwrap();
+            if hide {
+                n.visible = false;
+            } else {
+                n.locked = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        select(&mut s);
+        assert_eq!(regions(&mut s), 3, "hidden: {hide}: only the two squares, which overlap");
+        assert!(whole > 3, "the compound path counts while its paths are editable: {whole}");
+
+        let (before, steps) = (node(&s, compound), s.doc().unwrap().history.undo.len());
+        let v = ViewInfo::default();
+        s.select_tool("shapeBuilder", v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 25.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 170.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 170.0, 50.0), v).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "hidden: {hide}: the squares merge");
+        assert!(node(&s, compound) == before, "hidden: {hide}: the compound path stays as it was");
+    }
+}
+
 /// Members of a clip group merge as the clipping path shows them, and the merged shape stays inside
 /// the group, whose clipping path stays.
 #[test]
@@ -4680,6 +4719,92 @@ fn live_paint_fill_by_ids_refuses_a_point_only_a_masked_path_encloses() {
     let err = s.execute("livePaint.fill", &params).unwrap_err();
     assert!(err.to_string().contains("no Live Paint face at that point"), "{err}");
     assert_unchanged(&mut s, &mut before, "fill by ids at a masked point");
+}
+
+/// Open paths that a mask hides where they enclose the point together make no Live Paint group. Shown
+/// lines that enclose it do.
+#[test]
+fn live_paint_fill_by_ids_refuses_a_point_that_only_masked_lines_enclose() {
+    let mut s = session();
+    let triangle = |s: &mut Session| [line(s, (5.0, 0.0), (55.0, 100.0)), line(s, (95.0, 0.0), (45.0, 100.0)), line(s, (0.0, 10.0), (100.0, 10.0))];
+    let hidden = triangle(&mut s);
+    let mask = rect(&mut s, -20.0, -20.0, 40.0, 140.0);
+    s.execute("object.clippingMask.make", &json!({"ids": [hidden[0].0, hidden[1].0, hidden[2].0, mask.0]})).unwrap();
+    let front = rect(&mut s, 200.0, 0.0, 50.0, 50.0);
+    redo_waiting_and_saved(&mut s, front);
+    let mut before = snapshot(&s);
+    let mut ids: Vec<u64> = hidden.iter().chain([&front]).map(|id| id.0).collect();
+    let err = s.execute("livePaint.fill", &json!({"ids": ids, "point": [50, 30], "color": "#00ff00"})).unwrap_err();
+    assert!(err.to_string().contains("no Live Paint face at that point"), "{err}");
+    assert_unchanged(&mut s, &mut before, "fill by ids inside masked lines");
+
+    ids.extend(triangle(&mut s).map(|id| id.0));
+    let r = s.execute("livePaint.fill", &json!({"ids": ids, "point": [50, 30], "color": "#00ff00"})).unwrap();
+    let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
+    assert_eq!(fill_of(&s, NodeId(r["face"].as_u64().unwrap())), green);
+}
+
+/// A mask that cuts a path into too many pieces makes filling by ids fail before the group is made.
+#[test]
+fn live_paint_fill_by_ids_reports_too_many_shown_pieces() {
+    const BARS: usize = 100;
+    let mut s = session();
+    // Each segment of the zigzag crosses every bar of the mask.
+    let segments = craft_pathops::SHAPE_BUILDER_MAX_MAP_EDGES / BARS + 1;
+    let points: Vec<_> = (0..=segments).map(|i| Point::new(1000.0 * (i % 2) as f64, 0.05 * i as f64)).collect();
+    let zigzag = PathData::single(craft_geom::SubPath::polyline(&points, false));
+    let bar = |k: usize| craft_geom::shapes::rectangle(Rect::new(10.0 * k as f64 + 2.0, -5.0, 10.0 * k as f64 + 7.0, 80.0)).subpaths;
+    let bars = PathData::new((0..BARS).flat_map(bar).collect());
+    let [zigzag, bars] = [zigzag, bars].map(|path| {
+        s.edit("Add path", |d, _| {
+            let id = d.alloc_id();
+            d.insert(d.default_layer(), usize::MAX, Node::path(id, path, vectorcraft_doc::Appearance::default_art()))?;
+            Ok(id)
+        })
+        .unwrap()
+    });
+    s.execute("object.clippingMask.make", &json!({"ids": [zigzag.0, bars.0]})).unwrap();
+    let front = rect(&mut s, 2000.0, 0.0, 50.0, 50.0);
+    redo_waiting_and_saved(&mut s, front);
+    let mut before = snapshot(&s);
+    let mut params = json!({"ids": [zigzag.0, front.0], "point": [50, 100], "color": "#00ff00"});
+    let too_many = craft_pathops::TooManyPieces.to_string();
+    let err = s.execute("livePaint.fill", &params).unwrap_err();
+    assert!(err.to_string().contains(&too_many), "{err}");
+    assert_unchanged(&mut s, &mut before, "fill by ids with too many shown pieces");
+
+    // Without its mask, the path is not too much: there is no face at the point.
+    params["outline"] = json!(true);
+    let err = s.execute("livePaint.fill", &params).unwrap_err();
+    assert!(!err.to_string().contains(&too_many), "{err}");
+}
+
+/// A mask of type shows its letters and not the holes in them, for a fill and for an edge.
+#[test]
+fn live_paint_fill_and_stroke_skip_the_hole_of_a_letter_that_clips() {
+    use kurbo::Shape as _;
+
+    let mut s = session();
+    let text = NodeId(s.execute("text.create", &json!({"x": 100, "y": 300, "text": "O", "size": 200})).unwrap()["id"].as_u64().unwrap());
+    let letter = vectorcraft_render::effects::clip_outline(&node(&s, text)).unwrap().0.bounding_box();
+    let (hole, ink) = (letter.center(), Point::new(letter.x0 + 0.02 * letter.width(), letter.center().y));
+    // Two faces with an edge between them that runs through the middle of the letter.
+    let halves = [(0.0, hole.y), (hole.y, 600.0 - hole.y)].map(|(y, height)| rect(&mut s, 0.0, y, 600.0, height));
+    s.execute("select.set", &json!({"ids": halves.map(|id| id.0)})).unwrap();
+    let g = NodeId(s.execute("livePaint.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.arrange.bringToFront", &json!({"ids": [text.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({"ids": [g.0, text.0]})).unwrap();
+    redo_waiting_and_saved(&mut s, g);
+    let mut before = snapshot(&s);
+    for id in ["livePaint.fill", "livePaint.strokeEdge"] {
+        let at = |p: Point| json!({"group": g.0, "point": [p.x, p.y + 1.0], "color": "#00ff00"});
+        assert!(s.execute(id, &at(hole)).is_err(), "{id} in the hole");
+        assert_unchanged(&mut s, &mut before, id);
+        assert_eq!(s.execute(id, &at(ink)).unwrap()["count"], 1, "{id} on the letter");
+        s.execute("edit.undo", &json!({})).unwrap();
+        redo_waiting_and_saved(&mut s, g);
+        before = snapshot(&s);
+    }
 }
 
 #[test]

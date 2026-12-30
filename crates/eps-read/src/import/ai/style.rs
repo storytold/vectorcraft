@@ -345,18 +345,12 @@ impl ArtStyle {
     }
 
     /// Does it paint a stroke with a gradient whose place its drawn look can't tell? Type isn't read
-    /// with such a style. The gradient paints another fill or stroke too, so one that the look has may
-    /// be that one's, or an effect, on the object or on one fill or stroke, may move it (Transform,
-    /// Free Distort, a Warp), so the look has it where the effect left it.
+    /// with such a style. A Free Distort or a Warp, on the object or on one fill or stroke, bends it, so
+    /// the look has it where the effect left it. [`super::type_places`] finds the place of one that a
+    /// Transform moves or that paints another fill or stroke too.
     pub fn unplaced_gradient_stroke(&self) -> bool {
-        let mut stroked = self.items.iter().filter_map(stroke_gradient).peekable();
-        if stroked.peek().is_none() {
-            return false;
-        }
-        let moves = |e: &Effect| e.visible && (matches!(e.id.as_str(), "distort.transform" | "distort.freeDistort") || e.id.starts_with("warp."));
-        let filled = self.items.iter().filter_map(|i| if let StyleItem::Gradient { name, .. } = i { name.as_deref() } else { None });
-        let mut painted: std::collections::HashSet<&str> = filled.collect();
-        self.effects.iter().chain(self.looks.iter().flat_map(|l| &l.effects)).any(moves) || stroked.any(|name| !painted.insert(name))
+        let bends = |e: &Effect| e.visible && (e.id == "distort.freeDistort" || e.id.starts_with("warp."));
+        self.items.iter().any(gradient_stroke) && self.effects.iter().chain(self.looks.iter().flat_map(|l| &l.effects)).any(bends)
     }
 }
 
@@ -2053,6 +2047,13 @@ fn gradient_stroke(item: &StyleItem) -> bool {
     stroke_gradient(item).is_some()
 }
 
+impl StyleItem {
+    /// The name of the gradient that it fills or strokes with.
+    pub fn gradient_name(&self) -> Option<&str> {
+        if let StyleItem::Gradient { name, .. } = self { name.as_deref() } else { stroke_gradient(self) }
+    }
+}
+
 /// The name of the gradient that `item` strokes with ([`named_gradient_paint`]).
 fn stroke_gradient(item: &StyleItem) -> Option<&str> {
     match item {
@@ -2185,7 +2186,8 @@ const CALLIGRAPHIC_ENTRIES: [&str; 14] = [
 
 /// A Calligraphic brush's filter `f` as the stroke it paints: `None` when it isn't a stroke in a
 /// color, names no Calligraphic brush, holds an entry or a width that isn't read, or its settings
-/// aren't all there as numbers. An angle relative to the path isn't read.
+/// aren't all there as numbers. Unknown variation codes and angles relative to the path keep the
+/// drawn look.
 fn calligraphic_stroke(f: &Filter) -> Option<StyleItem> {
     let real = |key: &str| entry(f, key, Kind::Real).ok().flatten();
     let code = |key: &str| entry(f, key, Kind::Int).ok().flatten();
@@ -2208,6 +2210,9 @@ fn calligraphic_stroke(f: &Filter) -> Option<StyleItem> {
     let values = [real("Angle")?, real("Roundness")?, real("Diameter")?];
     let variation = [real("AngleVariation")?, real("RoundnessVariation")?, real("DiameterVariation")?].map(f64::abs);
     let codes = [code("AngleDependsOn")?, code("RoundnessDependsOn")?, code("DiameterDependsOn")?];
+    if codes.into_iter().any(|code| super::brush::variation(code).is_none()) {
+        return None;
+    }
     Some(StyleItem::Stroke {
         paint: f.stroke.clone()?,
         width: f.width,

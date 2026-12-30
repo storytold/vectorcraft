@@ -21,7 +21,7 @@ use vectorcraft_render::effects::stroke::{
 };
 
 use super::super::links::{LinkBase, LinkPaths};
-use super::super::{CommandSpec, Result, Session, always, bad, bool_or, bristle_strokes, clock_date, cmd, date_param, has_doc, str_param};
+use super::super::{CommandSpec, Result, Session, always, bad, bool_or, bristle_strokes, clock_date, cmd, date_param, has_doc, str_param, switch_or};
 use super::load::{WrittenFile, load_source_with};
 use super::{
     ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, LossySource, file_stem, format, format_for_name, is_loss_of,
@@ -275,14 +275,20 @@ fn checked(cmd: &str, f: &str) -> Result<&'static Format> {
 }
 
 /// Resolve a save of the active document from `{path?, format?, options?, useRememberedOptions?}` (see the commands'
-/// params docs).
+/// params docs). While `s` plays saved steps, the params are read as those of a saved step, also when the app plans the
+/// save itself.
 pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
+    crate::cmd::reading_saved_step(s.replaying(), || read_save_plan(s, mode, p))
+}
+
+/// [`save_plan`] once the readers know whether `p` is a saved step.
+fn read_save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     let cmd = mode.command();
     let st = s.doc()?;
     let source = st.confirmed_doc();
     let path = str_param(p, "path").map(str::to_string);
     let saved_template = mode == SaveMode::Template && crate::cmd::is_reading_saved_step();
-    let asked = if saved_template { str_param(p, "format") } else { crate::cmd::text_param(p, "format", cmd)? };
+    let asked = crate::cmd::recorded_text(p, "format", cmd)?;
     let format = match (mode, asked, path.as_deref().and_then(format_for_name)) {
         (SaveMode::Template, f, by_name) => match f.map_or(by_name, format).filter(|f| TEMPLATE_FORMATS.contains(&f.id)) {
             Some(f) => f,
@@ -316,6 +322,20 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
             given.extend(
                 o.iter().filter(|(k, v)| !v.is_null() && k.as_str() != "path" && reads_option(format, k)).map(|(k, v)| (k.clone(), v.clone())),
             );
+        }
+    }
+    // A saved step's value of another type is the default. The document remembers the options, and a
+    // later save refuses such a value.
+    if s.replaying() {
+        let switch = if format.id == "eps" { "selectedOnly" } else { "separateArtboards" };
+        if let Some(v) = given.get_mut(switch).filter(|v| !v.is_null() && !v.is_boolean()) {
+            *v = json!(false);
+        }
+        // The other formats always refused such a `range`.
+        if matches!(format.id, "vectorcraft" | "template")
+            && let Some(v) = given.get_mut("range").filter(|v| !v.is_string())
+        {
+            *v = Value::Null;
         }
     }
     let use_remembered = match p.get("useRememberedOptions") {
@@ -895,11 +915,16 @@ impl<W: std::io::Write> std::io::Write for StopsWhenCancelled<W> {
 /// The artboards a native or `.ai` save also writes to files of their own: with
 /// `separateArtboards`, those `range` names (default all).
 fn separate_boards(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Vec<usize>> {
-    // A legacy .ai file is a file per artboard already.
-    if !is_native(f) || f.id == "eps" || !bool_or(p, "separateArtboards", false) || super::legacy_ai::wanted(cmd, f, p)? {
+    // A legacy .ai file is a file per artboard already, and doesn't read the switch.
+    if !is_native(f) || f.id == "eps" || super::legacy_ai::wanted(cmd, f, p)? {
         return Ok(vec![]);
     }
-    let range = crate::cmd::text_param(p, "range", cmd)?.filter(|r| !r.trim().is_empty()).map(str::to_string);
+    // A null option counts as left out, as in the other options of a save.
+    let separate = !matches!(p.get("separateArtboards"), Some(Value::Null)) && switch_or(p, "separateArtboards", false, cmd)?;
+    if !separate {
+        return Ok(vec![]);
+    }
+    let range = crate::cmd::text_or_null(p, "range", cmd)?.filter(|r| !r.trim().is_empty()).map(str::to_string);
     let n = doc.artboards.len();
     let picked = ArtboardPick { range, ..Default::default() }.resolve(n).map_err(|e| bad(cmd, e))?;
     Ok(picked.unwrap_or_else(|| (0..n).collect()))
@@ -934,7 +959,7 @@ impl ArtboardNotes {
     }
 
     /// The notes, each naming its artboards as `doc` does, with the number of one whose name another artboard has too.
-    fn texts(self, doc: &Document) -> impl Iterator<Item = String> {
+    fn board_notes(self, doc: &Document) -> impl Iterator<Item = String> {
         self.0.into_iter().map(|(text, boards)| {
             let shared = |name: &str| doc.artboards.iter().filter(|a| a.name.trim() == name).count() > 1;
             let name = |b: &usize| match doc.artboards.get(*b).map(|a| a.name.trim()).filter(|n| !n.is_empty()) {
@@ -943,10 +968,10 @@ impl ArtboardNotes {
                 None => (b + 1).to_string(),
             };
             let names = boards.iter().take(Self::NAMED).map(name).collect::<Vec<_>>().join(", ");
-            match boards.len() {
-                1 => format!("in the file of artboard {names}: {text}"),
-                n if n <= Self::NAMED => format!("in the files of artboards {names}: {text}"),
-                n => format!("in the files of artboards {names} and {} more: {text}", n - Self::NAMED),
+            match (boards.len(), boards.len().saturating_sub(Self::NAMED)) {
+                (1, _) => format!("in the file of artboard {names}: {text}"),
+                (_, 0) => format!("in the files of artboards {names}: {text}"),
+                (_, n) => format!("in the files of artboards {names} and {n} more: {text}"),
             }
         })
     }
@@ -979,7 +1004,7 @@ fn numbered_in_document(note: String, board: usize) -> String {
 }
 
 /// Is `w` a warning that linked images or placed documents are output as their previews?
-fn tells_of_previews(w: &str) -> bool {
+pub(crate) fn tells_of_previews(w: &str) -> bool {
     use crate::cmd::{links, place::document};
     let Some(count) = w.split(' ').next().and_then(|n| n.parse().ok()) else { return false };
     let mut texts = Vec::new();
@@ -1202,7 +1227,7 @@ pub(super) fn encode_ai_art_page(cmd: &str, f: &Format, doc: &Document, p: &Valu
     if !bool_or(p, "pdfCompatible", true) {
         return Err(bad(cmd, ART_PAGE_NEEDS_PDF));
     }
-    let Some((art, q)) = super::pdf::art_page(cmd, doc, &ai_pdf_params(p, false))? else { return Ok(None) };
+    let Some((art, q)) = super::pdf::art_page(cmd, doc, &ai_pdf_params(p, false), base)? else { return Ok(None) };
     let mut enc = encode_ai_pages(cmd, f, &art, &q, base, false)?;
     enc.setting_notes.push(AI_EDITING_NEEDS_THE_ARTBOARDS.to_string());
     Ok(Some(enc))
@@ -1528,6 +1553,7 @@ impl SaveJob {
     /// those artboards ([`ArtboardNotes`]), and each artboard's file that shows previews of linked
     /// files is named with them, also where the whole document's file does too.
     pub fn encode(&self) -> Result<Encoded> {
+        let _output = vectorcraft_doc::placed_document::OutputReads::begin();
         let (encoded, fallback) = with_lobe_fallback(|| -> Result<Encoded> {
             let mut enc = self.encode_one(&self.doc)?;
             let drawn = if self.boards.is_empty() { DrawnBoxes::default() } else { DrawnBoxes::of(&self.doc) };
@@ -1542,8 +1568,8 @@ impl SaveJob {
                 let name = self.doc.artboards.get(b).map_or("", |a| a.name.as_str());
                 enc.warnings.extend(previews.into_iter().map(|w| format!("the file of artboard {} “{name}”: {w}", b + 1)));
             }
-            enc.warnings.extend(lost.texts(&self.doc));
-            enc.setting_notes.extend(settings.texts(&self.doc));
+            enc.warnings.extend(lost.board_notes(&self.doc));
+            enc.setting_notes.extend(settings.board_notes(&self.doc));
             Ok(enc)
         });
         let mut enc = encoded?;
@@ -2172,9 +2198,9 @@ fn carried_to_new_documents(key: &str) -> bool {
 fn format_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.formatOptions";
     let st = s.active();
-    let id = crate::cmd::text_param(p, "format", C)?.or(st.map(|d| d.format)).unwrap_or("vectorcraft");
+    let id = crate::cmd::recorded_text(p, "format", C)?.or(st.map(|d| d.format)).unwrap_or("vectorcraft");
     let f = format(id)
-        .filter(|f| f.write || SAVE_FORMATS.contains(&f.id) || TEMPLATE_FORMATS.contains(&f.id))
+        .filter(|f| super::writes(f) || SAVE_FORMATS.contains(&f.id) || TEMPLATE_FORMATS.contains(&f.id))
         .ok_or_else(|| bad(C, format!("`{id}` is no writable format (see document.formats)")))?;
     // A document not yet saved as a native file starts from the native options used last.
     let mut saved = st.filter(|d| d.format == f.id).map(remembered_save_options).filter(|m| !m.is_empty()).or_else(|| {

@@ -126,7 +126,7 @@ fn a_canceled_wait_for_import_options_leaves_the_closed_version_listed() {
     std::fs::write(&path, &pages).unwrap();
     assert_eq!(run(&mut app, LAST, json!({})), json!({"pending": "reopenClosed"}));
     // Another file asks for its pages before the answer.
-    assert!(crate::dialogs::import_opens::offer(&mut app, "b.pdf", &pages, None, &json!({})));
+    assert!(crate::dialogs::import_opens::offer(&mut app, "b.pdf", &pages, None, &json!({})).unwrap());
     answer_changed(&mut app, PromptChoice::Alternate);
     assert!(!app.import_opens.is_empty(), "the file waits for the other one's question: {}", app.ui.status);
     run(&mut app, "file.cancelOpen", json!({}));
@@ -152,7 +152,7 @@ fn canceled_import_options_leave_the_closed_version_listed() {
     run(&mut app, LAST, json!({}));
     answer_changed(&mut app, PromptChoice::Alternate);
     assert!(io::being_opened(&app, &path), "the file asks for its pages: {}", app.ui.status);
-    assert!(crate::dialogs::import_opens::offer(&mut app, "b.pdf", &pages, None, &json!({})));
+    assert!(crate::dialogs::import_opens::offer(&mut app, "b.pdf", &pages, None, &json!({})).unwrap());
     assert!(!app.import_opens.is_empty(), "the other file waits");
     let ctx = app.ui_ctx.clone().unwrap();
     app.dialogs().unwrap().with(|h| {
@@ -178,6 +178,9 @@ fn a_document_being_read_keeps_its_place_when_the_list_is_cleared() {
         let folder = TempDir::new("reopen-cleared");
         let mut app = app();
         let path = saved(&mut app, &folder, "a.vectorcraft");
+        let uid = app.session.active().unwrap().uid;
+        app.saves.written_beside.insert(uid, vec!["beside.png".into()]);
+        let ctx = app.ui_ctx.clone().unwrap();
         new_doc(&mut app, "B");
         app.sync_views();
         (app.views[0].zoom, app.views[0].fitted) = (3.0, true);
@@ -189,6 +192,10 @@ fn a_document_being_read_keeps_its_place_when_the_list_is_cleared() {
             assert_eq!(app.opening.pending.len(), 1);
             run(&mut app, "file.clearRecent", json!({}));
             assert!(listed(&app).is_empty() && !menus::enabled(&app, LAST));
+            assert!(app.closed_docs.is_reading(uid));
+            app.sync_views();
+            crate::closed_memory::release(&mut app, &ctx);
+            assert!(app.saves.has_records(uid) && app.closed_memory.keeps_records(), "the read keeps the save records");
             if cancel {
                 run(&mut app, "file.cancelOpen", json!({}));
             } else {
@@ -196,6 +203,8 @@ fn a_document_being_read_keeps_its_place_when_the_list_is_cleared() {
             }
         });
         if cancel {
+            crate::closed_memory::release(&mut app, &ctx);
+            assert!(!app.saves.has_records(uid) && !app.closed_memory.keeps_records(), "canceling the read releases the records");
             io::open_path(&mut app, &path).unwrap();
             assert_eq!(titles(&app), ["B", "a.vectorcraft"]);
             assert!(app.views[1].zoom != 3.0);
@@ -203,6 +212,140 @@ fn a_document_being_read_keeps_its_place_when_the_list_is_cleared() {
             assert_eq!((titles(&app), app.views[0].zoom), (vec!["a.vectorcraft".to_owned(), "B".into()], 3.0));
         }
     }
+}
+
+/// The records of a closed document's saves stay while it can be reopened, and go once it can't.
+#[test]
+fn save_records_go_when_the_closed_document_can_no_longer_reopen() {
+    let mut app = app();
+    let ctx = app.ui_ctx.clone().unwrap();
+    new_doc(&mut app, "A");
+    rect(&mut app);
+    let uid = app.session.active().unwrap().uid;
+    app.tick(&ctx);
+    app.saves.written_beside.insert(uid, vec!["beside.png".into()]);
+    close(&mut app, 0);
+    app.tick(&ctx);
+    assert_eq!(listed(&app).len(), 1);
+    assert!(app.saves.has_records(uid) && app.closed_memory.keeps_records());
+
+    run(&mut app, LAST, json!({}));
+    app.tick(&ctx);
+    assert!(app.saves.has_records(uid) && !app.closed_memory.keeps_records(), "the reopened document has them again");
+
+    close(&mut app, 0);
+    app.tick(&ctx);
+    app.session.clear_closed(&[]);
+    app.tick(&ctx);
+    assert!(!app.saves.has_records(uid) && !app.closed_memory.keeps_records());
+}
+
+/// Save records stay while the closed document still has a save flow and go once the flow ends.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_save_flow_keeps_the_closed_documents_records() {
+    let mut app = app();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let picker = crate::tests::picks::scripted(&mut app);
+    new_doc(&mut app, "A");
+    rect(&mut app);
+    let uid = app.session.active().unwrap().uid;
+    app.sync_views();
+    app.saves.written_beside.insert(uid, vec!["beside.png".into()]);
+    run(&mut app, "file.saveAs", json!({}));
+    assert_eq!(picker.requests().len(), 1, "the save waits for a file name");
+
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    app.session.clear_closed(&[]);
+    app.sync_views();
+    crate::closed_memory::release(&mut app, &ctx);
+    assert!(app.saves.written_beside.contains_key(&uid) && app.closed_memory.keeps_records());
+
+    io::save::pump(&mut app, &ctx);
+    crate::closed_memory::release(&mut app, &ctx);
+    assert!(!app.saves.has_records(uid) && !app.closed_memory.keeps_records());
+}
+
+/// A background write keeps the closed document's save records until its result is applied.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_background_write_keeps_the_closed_documents_save_records() {
+    let mut app = app();
+    let (started, writing) = std::sync::mpsc::channel();
+    let (resume, waiting) = std::sync::mpsc::channel();
+    let waiting = std::sync::Mutex::new(waiting);
+    app.services.write_shared = Some(std::sync::Arc::new(move |path, bytes| {
+        started.send(()).map_err(|e| e.to_string())?;
+        waiting.lock().unwrap().recv().map_err(|e| e.to_string())?;
+        std::fs::write(path, bytes).map_err(|e| e.to_string())
+    }));
+    crate::testing::background::threaded(&mut app);
+    app.session.prefs.background_save = true;
+    let ctx = app.ui_ctx.clone().unwrap();
+    let folder = TempDir::new("closed-background-save");
+    let path = folder.join("a.vectorcraft");
+    new_doc(&mut app, "A");
+    rect(&mut app);
+    app.sync_views();
+    let uid = app.session.active().unwrap().uid;
+    app.saves.written_beside.insert(uid, vec!["beside.png".into()]);
+    assert_eq!(run(&mut app, "file.saveAs", json!({"path": path.to_string_lossy()}))["background"], true);
+    writing.recv().unwrap();
+
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    app.session.clear_closed(&[]);
+    app.sync_views();
+    crate::closed_memory::release(&mut app, &ctx);
+    assert!(app.saves.written_beside.contains_key(&uid) && app.closed_memory.keeps_records());
+
+    resume.send(()).unwrap();
+    crate::background::wait_all(&mut app);
+    assert!(app.saves.written_beside[&uid].is_empty(), "the write recorded the files it saved beside the document");
+    crate::closed_memory::release(&mut app, &ctx);
+    assert!(!app.saves.has_records(uid) && !app.closed_memory.keeps_records());
+}
+
+/// Closing a document drops its asset thumbnails and keeps those of the open document.
+#[test]
+fn closing_a_document_drops_its_asset_thumbnails() {
+    use vectorcraft_ui_dialogs::panels::asset_export::{paint_thumb, testing::thumb_count};
+
+    let mut app = app();
+    app.now_override = Some(0.0);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let draw = |app: &VectorcraftApp| {
+        let state = app.session.active().unwrap();
+        let asset = &state.doc.assets[0];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let painter = ui.ctx().layer_painter(egui::LayerId::background());
+            let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(40.0, 40.0));
+            paint_thumb(&painter, (state.uid, state.revision), &state.doc, asset, rect);
+        });
+        assert!(
+            out.shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Mesh(mesh) if out.textures_delta.set.iter().any(|(id, _)| *id == mesh.texture_id)))
+        );
+        out.textures_delta.clear();
+    };
+    for name in ["A", "B"] {
+        new_doc(&mut app, name);
+        let id = run(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20}))["id"].clone();
+        run(&mut app, "assets.add", json!({"ids": [id], "name": name}));
+        app.tick(&ctx);
+        draw(&app);
+    }
+    assert_eq!(thumb_count(), 2);
+
+    close(&mut app, 1);
+    app.tick(&ctx);
+    assert_eq!(titles(&app), ["A"]);
+    assert_eq!(thumb_count(), 1);
+    close(&mut app, 0);
+    app.tick(&ctx);
+    assert_eq!(thumb_count(), 0);
 }
 
 /// A document made from the file as a template while the closed one's file is read is a new one: the closed document

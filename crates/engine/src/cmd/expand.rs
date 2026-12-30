@@ -27,17 +27,17 @@ use vectorcraft_doc::open_fills::{CLOSED_PARTS, OPEN_PARTS, clear_open_fills, jo
 use vectorcraft_doc::random_transform::settle_own;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, TextObject};
-pub(super) use vectorcraft_flatten::expand::{bake_seeded, clear_own_paint, discard_own_paint, drop_unused_paint, refuse_painted};
 use vectorcraft_flatten::expand::{
-    drop_live, expand_patterns_where, expand_pieces, expanded_image, fill_effects, image_at, item_images, only_shapes, pattern_fill, placing_images,
-    unexpanded_copy, with_path,
+    Definitions, drop_live, expand_patterns_where, expand_pieces, expanded_image, fill_effects, image_at, item_images, only_shapes, pattern_fill,
+    placing_images, unexpanded_copy, with_path,
 };
+pub(super) use vectorcraft_flatten::expand::{bake_seeded, clear_own_paint, discard_own_paint, drop_unused_paint, refuse_painted};
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, fill_shape, has_seeded, reshaped};
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns_within, fresh_ids, has_transparent_image_patterns};
 use vectorcraft_flatten::gradient_inks::{
-    InkLayers, InkNotes, InkParts, flat_paint, ink_layers, is_flat_mix, note_inks, note_unlinked, noting_inks, prints_both, settle_links, stacked,
-    unprinted_paint,
+    InkLayers, InkNotes, InkParts, flat_paint, ink_layers, is_flat_mix, note_inks, note_unlinked, noting_inks, print_same_inks, prints_both,
+    settle_links, stacked, unprinted_paint,
 };
 use vectorcraft_flatten::outline::stand_in;
 use vectorcraft_flatten::symbols::MAX_EXPAND_NODES;
@@ -46,7 +46,8 @@ use super::brushsym::InstanceClip;
 use super::dimension::EndedLink;
 use super::edit::selected_roots;
 use super::effectcmd::{
-    EFFECT_INCOMPLETE, EFFECTS_LEFT, EffectObjects, PATTERN_NESTING_LIMIT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT, STROKE_TOO_COMPLEX, STROKES_LEFT,
+    EFFECT_INCOMPLETE, EFFECTS_LEFT, EffectObjects, FACES_LEFT, PATTERN_NESTING_LIMIT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT, STROKE_TOO_COMPLEX,
+    STROKES_LEFT,
 };
 use super::intertwine::Arrivals;
 use super::menucmds::{run_raw, squash};
@@ -82,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand…",
             ["Object"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances, and so does an instance that is a clipping path or in one, where it adds nothing to the region: one in an envelope there stays undistorted, and a repeat's copies with sampled colors stay linked), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand; Expand fails and changes nothing if a perspective type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or if the art of an inline graphic they reshape can't be made in full), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches, graph designs and images joining the document (in a clipping path, clipped to their frames, by which the path keeps clipping; a blend that holds placed documents → its steps first, so each step is a copy placed as the canvas draws it, the strokes, effects, pattern tiles and opacity masks in the art of its symbols included. A symbol whose art changes for the copies' sizes, turns or places joins as several definitions; Expand fails and changes nothing past 4,096 of them (1024 when all the copies have one place, turn and size, and for the copies outside the art of symbol instances when those do) besides one for each symbol of the file, or past the size limits for placing a file's symbols). Expand fails and changes nothing if that, or the tiles of a pattern fill, puts an object that object.intertwine.make refuses in an Intertwine group that stays one (the repeats and Intertwine groups in the art of placed documents and symbol instances become plain groups first). With Object on and Stroke off, Expand fails if a stroke too complex to outline or a geometry effect that can't be applied in full stops Expand Appearance and no other step changes the art. Expand fails and changes nothing if an envelope's content has a geometry effect that can't be applied in full), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline, or when its tiles would hold more than 10,000,000 objects, path and mesh points and bytes of text, with the art of their opacity masks. A path whose geometry effects can't be applied in full keeps its gradient and pattern fills, with a warning, or an error when nothing else changes. A path in a compound shape keeps them too: the compound shape does not paint them. A fill that Don't Fill Open Paths hides stays a fill, on a path of the open subpaths when the path has closed ones too), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline or a geometry effect on a path with strokes can't be applied in full), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked. The art looks as before: where the fills and strokes of a group or layer would paint other shapes once Object expands what it holds, they become paths among its members first; when they can't (the group is not selected, or its effects reshape its members), those objects stay live, listed in `leftLive`, and Expand fails when nothing else changes. They become paths for the strokes that Stroke outlines as well, as object.path.outlineStroke says, and a path that keeps its strokes for that is listed too → {ids, linkedSampledSymbols?, leftLive?, warning? (a stroke outline was too complex to trim, from Expand Appearance, fills left because a geometry effect could not be applied in full, sampled symbol copies stayed linked, the art of a placed document nested too deep and was merged or left out, objects stayed live, or the new art lost text wrap options because wrapping text around it would take too much work), warningDetails? (the same warnings as separate strings in order)}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances, and so does an instance that is a clipping path or in one, where it adds nothing to the region: one in an envelope there stays undistorted, and a repeat's copies with sampled colors stay linked), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand; Expand fails and changes nothing if a perspective type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or if the art of an inline graphic they reshape can't be made in full), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches, graph designs and images joining the document (in a clipping path, clipped to their frames, by which the path keeps clipping; a blend that holds placed documents → its steps first, so each step is a copy placed as the canvas draws it, the strokes, effects, pattern tiles and opacity masks in the art of its symbols included. A symbol whose art changes for the copies' sizes, turns or places joins as several definitions; Expand fails and changes nothing past 4,096 of them (1024 when all the copies have one place, turn and size, and for the copies outside the art of symbol instances when those do) besides one for each symbol of the file, or past the size limits for placing a file's symbols). Expand fails and changes nothing if that, or the tiles of a pattern fill, puts an object that object.intertwine.make refuses in an Intertwine group that stays one (the repeats and Intertwine groups in the art of placed documents and symbol instances become plain groups first). With Object on and Stroke off, Expand fails if a stroke too complex to outline or a geometry effect that can't be applied in full stops Expand Appearance and no other step changes the art. Expand fails and changes nothing if an envelope's content has a geometry effect that can't be applied in full), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline, or when its tiles would hold more than 10,000,000 objects, path and mesh points and bytes of text, with the art of their opacity masks. A path whose geometry effects can't be applied in full keeps its gradient and pattern fills, with a warning, or an error when nothing else changes. A path in a compound shape keeps them too: the compound shape does not paint them. A fill that Don't Fill Open Paths hides stays a fill, on a path of the open subpaths when the path has closed ones too), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline or a geometry effect on a path with strokes can't be applied in full), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked. The art looks as before: where the fills and strokes of a group or layer would paint other shapes once Object expands what it holds, they become paths among its members first; when they can't (the group is not selected, or its effects reshape its members), those objects stay live, listed in `leftLive`, and Expand fails when nothing else changes. They become paths for the strokes that Stroke outlines as well, as object.path.outlineStroke says, and a path that keeps its strokes for that is listed too → {ids, linkedSampledSymbols?, leftLive?, warning? (a stroke outline was too complex to trim, from Expand Appearance, objects that Expand Appearance left because the faces of a 3D effect around them would change, fills left because a geometry effect could not be applied in full, sampled symbol copies stayed linked, the art of a placed document nested too deep and was merged or left out, objects stayed live, or the new art lost text wrap options because wrapping text around it would take too much work), warningDetails? (the same warnings as separate strings in order)}",
             has_selection,
             expand
         ),
@@ -1375,6 +1376,7 @@ impl AppearanceExpansion {
             Err(error) if matches!(&error, EngineError::Other(message) if message == RASTER_EFFECTS_LEFT) => {
                 Ok(Self::Skipped { error, warning: RASTER_EFFECTS_LEFT })
             }
+            Err(error) if matches!(&error, EngineError::Other(message) if message == FACES_LEFT) => Ok(Self::Skipped { error, warning: FACES_LEFT }),
             // Expand still refuses to leave a process color on a grayscale image with transparency.
             Err(e) if super::paint::is_colorize_refusal(&e) => Err(e),
             Err(_) => Ok(Self::NoWarning),
@@ -1429,6 +1431,12 @@ struct FillEffects {
 }
 
 impl FillEffects {
+    /// Does path `l` keep its fills because Expand Appearance left it to keep 3D faces,
+    /// or because it is in a compound shape ([`only_shapes`])? `own_fill` tells whether it has a fill to expand.
+    fn stays(&self, d: &Document, l: &Node, own_fill: bool) -> bool {
+        self.objects.held.contains(&l.id) || ((own_fill || vectorcraft_render::effects::has_painted_effects(l)) && only_shapes(d, l))
+    }
+
     /// [`effect_objects`] of path `l`, whose fills or strokes that `picked` picks expand: none when it has
     /// none of its own (`own`). `None` for a path that stays whole.
     fn objects_of(&self, d: &Document, l: &Node, own: bool, picked: impl Fn(&AppearanceItem) -> bool) -> Option<usize> {
@@ -1444,6 +1452,9 @@ impl FillEffects {
         let stroke = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if outlinable(st));
         if !l.appearance.items.iter().any(stroke) {
             return false;
+        }
+        if self.objects.held.contains(&l.id) {
+            return true;
         }
         let left = self.objects_of(d, l, true, stroke).and_then(|objects| self.objects.left.checked_sub(objects));
         self.objects.left = left.unwrap_or(self.objects.left);
@@ -1508,7 +1519,7 @@ fn expand_gradient_fills(s: &mut Session, to: GradientTo, effects: &mut FillEffe
             let (id, n) = replace_leaves(d, *r, |d, l| {
                 let drawn = d.leaf_with_open_fills_hidden(l);
                 let own_fill = drawn.appearance.items.iter().any(|i| gradient_fill(i).is_some());
-                if (own_fill || vectorcraft_render::effects::has_painted_effects(l)) && only_shapes(d, l) {
+                if effects.stays(d, l, own_fill) {
                     return Ok(None);
                 }
                 let objects = effects.objects_of(d, &drawn, own_fill, |i| gradient_fill(i).is_some());
@@ -1787,7 +1798,7 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
                 vec![Node::new(d.alloc_id(), NodeKind::Mesh(mesh))]
             }
             GradientTo::Objects(n) => frame
-                // Steps that overprint lie side by side: over each other, the ink of one would print through the next.
+                // Where the inks change, steps that overprint lie side by side: the ink of one would print through the next.
                 .pieces(&mixed, n as usize, runs, in_layers && overprint)
                 .into_iter()
                 .map(|(shape, stop)| {
@@ -1837,11 +1848,16 @@ fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()
             let (id, n) = replace_leaves(d, *r, |d, l| {
                 let drawn = d.leaf_with_open_fills_hidden(l);
                 let own_fill = drawn.appearance.items.iter().any(|i| pattern_fill(d, i).is_some());
-                if (own_fill || vectorcraft_render::effects::has_painted_effects(l)) && only_shapes(d, l) {
+                if effects.stays(d, l, own_fill) {
                     return Ok(None);
                 }
                 let objects = effects.objects_of(d, &drawn, own_fill, |i| pattern_fill(d, i).is_some());
-                Ok(with_whole_effects(effects, objects, own_fill, || expand_patterns(d, &drawn).map(|art| with_open_parts(d, l, &drawn, art))))
+                let definitions = Definitions::of(d);
+                let art = with_whole_effects(effects, objects, own_fill, || expand_patterns(d, &drawn).map(|art| with_open_parts(d, l, &drawn, art)));
+                if art.is_none() {
+                    definitions.restore(d);
+                }
+                Ok(art)
             })?;
             ids.push(id);
             changed += n;
@@ -2168,21 +2184,49 @@ impl Frame {
     /// end, for a radial one, nested ellipses (largest first), for a conic one, wedges around the
     /// center from each band's start to the seam, for a diamond one, nested squares (largest
     /// first). Each paints over the ones below except its band, so no seam shows between bands.
-    /// With translucent stops, or `apart`, each shape is just its band, so nothing doubles up. Stops repeated
+    /// A translucent shape is just its band, so nothing doubles up. With `apart`, a shape goes on for a short way
+    /// ([`LAP`]), and only under shapes that print the same inks ([`print_same_inks`]). Stops repeated
     /// in `runs` ([`padded_on`]) get the same whole number of bands in each run ([`band_edges`]).
     fn pieces(&self, g: &Gradient, n: usize, runs: Option<(f64, usize)>, apart: bool) -> Vec<(PathData, GradientStop)> {
-        let opaque = !apart && g.stops.iter().all(|s| s.opacity >= 1.0);
-        let color = |e: &[f64], k: usize| {
-            let (a, b) = (e.get(k).copied().unwrap_or(0.0), e.get(k + 1).copied().unwrap_or(1.0));
-            g.stop_at(((a + b) / 2.0) as f32)
+        let opaque = g.stops.iter().all(|s| s.opacity >= 1.0);
+        let colors = |e: &[f64]| -> Vec<GradientStop> {
+            e.windows(2).map(|w| g.stop_at(((w.first().copied().unwrap_or(0.0) + w.last().copied().unwrap_or(1.0)) / 2.0) as f32)).collect()
+        };
+        // A plate keeps the darker of two overprinting tints, so there a shape goes on for a short way only.
+        let lap = |scale: f64| if apart { LAP / scale.max(1e-9) } else { f64::INFINITY };
+        // For each band, the first and the last one that it shares its shape with.
+        let shared = |stops: &[GradientStop]| -> Vec<(usize, usize)> {
+            let joined = |w: &[GradientStop]| opaque && (!apart || matches!(w, [a, b] if print_same_inks(a, b)));
+            // Whether each band is joined to the next one.
+            let mut joins: Vec<bool> = stops.windows(2).map(joined).collect();
+            joins.push(false);
+            let (mut first, mut last, mut before) = (0, 0, false);
+            let mut runs = Vec::with_capacity(stops.len());
+            for (k, joined) in joins.iter().enumerate().take(stops.len()) {
+                first = if before { first } else { k };
+                before = *joined;
+                runs.push((first, k));
+            }
+            for ((k, joined), run) in joins.iter().enumerate().zip(&mut runs).rev() {
+                last = if *joined { last } else { k };
+                run.1 = last;
+            }
+            runs
         };
         if let Some((geom, b, _)) = &self.conic {
             // Evenly spaced around the turn, as the wedges are.
             let n = band_edges(0.0, 1.0, n, runs).len().saturating_sub(1);
+            let stops: Vec<GradientStop> = geom.conic_wedges(*b, n, false).into_iter().map(|(_, t)| g.stop_at(t as f32)).collect();
+            let runs = shared(&stops);
             return geom
-                .conic_wedges(*b, n, opaque)
+                .conic_wedges_until(*b, n, |k, n| {
+                    let end = runs.get(k).map_or(k, |run| run.1) + 1;
+                    let lap = if apart { CONIC_LAP * n as f64 } else { f64::INFINITY };
+                    ((k + 1) as f64 + lap).min(end as f64)
+                })
                 .into_iter()
-                .map(|(pts, t)| (PathData::single(SubPath::polyline(&pts, true)), g.stop_at(t as f32)))
+                .zip(stops)
+                .map(|((pts, _), stop)| (PathData::single(SubPath::polyline(&pts, true)), stop))
                 .collect();
         }
         if let Some((frame, b, reach)) = &self.diamond {
@@ -2195,51 +2239,68 @@ impl Frame {
                 let pts: Vec<Point> = [0.0, 0.25, 0.5, 0.75].iter().map(|&u| *frame * (diamond_perimeter(u).to_vec2() * t).to_point()).collect();
                 SubPath::polyline(&pts, true)
             };
-            return (0..edges.len().saturating_sub(1))
+            let stops = colors(&edges);
+            let runs = shared(&stops);
+            let lap = lap(frame.determinant().abs().sqrt());
+            return stops
+                .into_iter()
+                .zip(runs)
+                .enumerate()
                 .rev()
-                .map(|k| {
+                .map(|(k, (stop, (inner, _)))| {
                     let mut shape = PathData::single(square(edges.get(k + 1).copied().unwrap_or(*reach)));
-                    if !opaque && k > 0 {
-                        let mut hole = square(edges.get(k).copied().unwrap_or(0.0));
+                    let at = |k: usize| edges.get(k).copied().unwrap_or(0.0);
+                    let inner = (at(k) - lap).max(at(inner));
+                    if inner > 0.0 {
+                        let mut hole = square(inner);
                         hole.reverse();
                         shape.subpaths.push(hole);
                     }
-                    (shape, color(&edges, k))
+                    (shape, stop)
                 })
                 .collect();
         }
         let edges = band_edges(self.t0, self.t1, n, runs);
-        let bands = edges.len().saturating_sub(1);
+        let stops = colors(&edges);
+        let runs = shared(&stops);
+        let bands = stops.into_iter().zip(runs).enumerate();
         let edge = |k: usize| edges.get(k).copied().unwrap_or(self.t1);
+        let lap = lap(self.along.hypot());
         if self.radial {
             let ellipse = |t: f64| {
                 let c = self.focal + (self.start - self.focal) * t;
                 let m = Affine::new([self.along.x * t, self.along.y * t, self.across.x * t, self.across.y * t, c.x, c.y]);
                 shapes::ellipse(Rect::new(-1.0, -1.0, 1.0, 1.0)).transformed(m)
             };
-            return (0..bands)
+            return bands
                 .rev()
-                .map(|k| {
+                .map(|(k, (stop, (inner, _)))| {
                     let mut shape = ellipse(edge(k + 1));
-                    if !opaque && k > 0 {
-                        let mut hole = ellipse(edge(k)).subpaths.remove(0);
+                    let inner = (edge(k) - lap).max(edge(inner));
+                    if inner > 0.0 {
+                        let mut hole = ellipse(inner).subpaths.remove(0);
                         hole.reverse();
                         shape.subpaths.push(hole);
                     }
-                    (shape, color(&edges, k))
+                    (shape, stop)
                 })
                 .collect();
         }
-        (0..bands)
-            .map(|k| {
-                let a = edge(k);
-                let b = if opaque { self.t1 } else { edge(k + 1) };
+        bands
+            .map(|(k, (stop, (_, last)))| {
+                let (a, b) = (edge(k), (edge(k + 1) + lap).min(edge(last + 1)));
                 let pts = [self.at(a, self.s0), self.at(b, self.s0), self.at(b, self.s1), self.at(a, self.s1)];
-                (PathData::single(SubPath::polyline(&pts, true)), color(&edges, k))
+                (PathData::single(SubPath::polyline(&pts, true)), stop)
             })
             .collect()
     }
 }
+
+/// How far a step of an overprinting gradient goes on under the next one, in points: enough to hide the art below
+/// at the smoothed edges of the two.
+const LAP: f64 = 1.0;
+/// The same around a conic gradient, as a part of a turn.
+const CONIC_LAP: f64 = 0.004;
 
 /// The point a fraction `u` (0..1) of the way around the square with corners (1, 0), (0, 1),
 /// (-1, 0) and (0, -1), from the first: a diamond gradient's last stop in its frame.

@@ -188,6 +188,8 @@ impl VectorcraftApp {
                 content_bounds_sources: Default::default(),
                 variable_rows: None,
                 three_d_exportable: None,
+                three_d_renders: None,
+                three_d_clearable: None,
                 pixel_aligned: None,
                 symbol_instances: None,
                 plugin_keys: Default::default(),
@@ -242,6 +244,8 @@ impl VectorcraftApp {
                 global_edit_count: None,
                 shape_angle: None,
                 shape_edit_target: None,
+                blend_selected: None,
+                selected_shapes: None,
                 radius_corners: None,
                 selected_rectangles: None,
                 trace_presets: None,
@@ -294,6 +298,7 @@ impl VectorcraftApp {
             home_previews: None,
             #[cfg(not(target_arch = "wasm32"))]
             updates_rt: Default::default(),
+            whats_new: Default::default(),
             frame_rate: Default::default(),
             hover_doc: None,
             clipboard_out: None,
@@ -315,6 +320,9 @@ impl VectorcraftApp {
             screen_pick: craft::color_ui::ui::ScreenPick::new(),
             font_watch: None,
             fonts_changed: Default::default(),
+            session_fonts_seen: crate::session_fonts::changes(),
+            kept_fonts: Default::default(),
+            missing_fonts_notice: None,
             #[cfg(not(target_arch = "wasm32"))]
             scan_retry: Default::default(),
             font_preview_owner: None,
@@ -342,6 +350,7 @@ impl VectorcraftApp {
             closing: None,
             close_waits: Default::default(),
             closed_docs: Default::default(),
+            closed_memory: Default::default(),
             prefs: None,
             applied_prefs: None,
             menus: Default::default(),
@@ -770,6 +779,7 @@ impl VectorcraftApp {
         let now = self.now();
         self.perf.fps = self.frame_rate.frame(now, self.perf.frame_ms / 1000.0);
         self.sync_views();
+        crate::closed_memory::release(self, ctx);
         self.canvas.selection_descriptions.retain(|uid, _| self.view_uids.contains(uid));
         // With no document open too, so closing the last one stops the host reading the tablet. A
         // held press, whose previews change the document each frame, keeps what it was told.
@@ -932,6 +942,7 @@ impl VectorcraftApp {
                 ctx.request_repaint();
             }
         }
+        panel_docking::check_switched_strips(self);
         // In the next frame's first pass, as production's one-pass frames did: a second pass of the frame that asked
         // for it (one a background run's result can bring) doesn't open it early.
         if ctx.current_pass_index() == 0
@@ -1211,6 +1222,7 @@ impl VectorcraftApp {
         if self.session.active().map(|st| (st.uid, st.revision)) != drawn_document {
             ctx.request_repaint();
         }
+        crate::whats_new::show(self, ui);
         prefs_dialog::show(self, ui);
         crate::shortcut_editor::show(self, ui);
         credits::open_taken_link(self);

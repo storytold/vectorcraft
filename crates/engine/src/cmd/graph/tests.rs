@@ -895,7 +895,7 @@ fn a_design_library_keeps_the_sources_color_for_a_default_swatch_name() {
     src.execute("paint.setFill", &json!({"swatch": name, "ids": [r]})).unwrap();
     src.execute("select.set", &json!({"ids": [r]})).unwrap();
     src.execute("graph.design", &json!({"new": "Green"})).unwrap();
-    let lib = crate::cmd::clipboard::resources::graph_design_library(&src.doc().unwrap().doc).unwrap();
+    let lib = crate::cmd::clipboard::resources::graph_design_library(&src.doc().unwrap().doc).unwrap().unwrap();
     let named: Vec<_> = lib.swatches.iter().filter(|w| w.name == name).collect();
     assert_eq!(named.len(), 1, "one swatch named {name}");
     assert_eq!(named[0].paint, mine);
@@ -914,7 +914,7 @@ fn a_design_library_keeps_the_sources_color_for_a_default_swatch_name() {
     src.execute("paint.setFill", &json!({"swatch": grouped, "ids": [r]})).unwrap();
     src.execute("select.set", &json!({"ids": [r]})).unwrap();
     src.execute("graph.design", &json!({"new": "Grouped"})).unwrap();
-    let lib = crate::cmd::clipboard::resources::graph_design_library(&src.doc().unwrap().doc).unwrap();
+    let lib = crate::cmd::clipboard::resources::graph_design_library(&src.doc().unwrap().doc).unwrap().unwrap();
     let all: Vec<_> = lib.swatches.iter().chain(lib.swatch_groups.iter().flat_map(|g| g.swatches.iter())).filter(|w| w.name == grouped).collect();
     assert_eq!(all.len(), 1, "one swatch named {grouped}");
 }

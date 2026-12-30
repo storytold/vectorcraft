@@ -21,7 +21,9 @@ use super::super::place::{adopt::leave_planes, group_styled_layers, pt_per_px};
 use super::super::{fileio, links};
 use super::nothing_left;
 use super::private::PRIVATE;
-use super::{Clipboard, CommandSpec, ImportStamp, Result, Session, always, bad, cmd, f64_or, has_doc, looks_like_svg, optional_point, str_param};
+use super::{
+    Clipboard, CommandSpec, ImportStamp, Result, Session, always, bad, cmd, has_doc, looks_like_svg, optional_point, recorded_number_or, str_param,
+};
 
 /// Plain text: a type-only copy's text, else the SVG markup (Include SVG Code).
 pub const TEXT: &str = "text/plain";
@@ -257,9 +259,10 @@ const COPY_PNG_SIDE: f64 = 4096.0;
 const MIN_COPY_PNG_SCALE: f64 = 0.01;
 /// What Copy says when the art is too large for its PNG.
 const TOO_LARGE_FOR_PNG: &str = "The art is too large to copy as a picture: other apps get no PNG of it";
-/// What Copy says when the formats would hold the opacity mask that the objects share too many times
-/// ([`Clipboard::mask_note`]).
-const TOO_MANY_MASK_COPIES: &str = "The objects share an opacity mask that is too large to copy for each of them: other apps get no art";
+/// What Copy says when the formats would hold an opacity mask that the objects, or those in the art of the
+/// patterns and symbols they use, share too many times ([`Clipboard::mask_note`]).
+const TOO_MANY_MASK_COPIES: &str =
+    "The objects, or the patterns and symbols they use, share an opacity mask that is too large to copy for each object: other apps get no art";
 /// The note of a picture cut to the objects' visual bounds ([`Clipboard::cropped`]).
 const CUT_TO_VISUAL_BOUNDS: &str =
     "The copied art reaches past the largest canvas: its picture is cut to the objects' visual bounds, and any art outside them is left out";
@@ -485,9 +488,9 @@ impl Clipboard {
     /// and art that reaches past the largest canvas, get their visual bounds ([`Self::bounds`], which
     /// also place a paste), with the note [`CUT_TO_VISUAL_BOUNDS`] when those leave out art. `None`
     /// when there are no objects or their visual bounds have no area. An error when the document would
-    /// copy the opacity masks the objects share into too many objects ([`Self::check_mask_copies`]).
+    /// copy the opacity masks the objects share into too many objects ([`Self::check_document_masks`]).
     fn cropped(&self) -> Result<Option<(Document, Rect, Vec<String>)>> {
-        self.check_mask_copies(1)?;
+        self.check_document_masks()?;
         let Some(visual) = self.bounds().filter(has_area) else { return Ok(None) };
         let doc = self.shown_document();
         // The visual bounds, with room for rounding.
@@ -575,7 +578,7 @@ impl Clipboard {
     /// Path coordinates are already points. Give even a horizontal or vertical
     /// unpainted path a non-empty artboard without changing its scale.
     fn legacy_paths(&self) -> Option<Vec<u8>> {
-        if !self.has_legacy_paths() || self.check_mask_copies(1).is_err() {
+        if !self.has_legacy_paths() || self.check_document_masks().is_err() {
             return None;
         }
         let mut b = self.bounds()?;
@@ -597,13 +600,13 @@ impl Clipboard {
     /// looks. The app asks for the types on the UI thread, so the art is measured by its visual
     /// bounds, without its brush art and effects: a PNG that those make too large is listed here and
     /// left out when it is made ([`Self::flavour_data`]). Objects that share too large an opacity mask
-    /// ([`Self::check_mask_copies`]) offer only the text of type.
+    /// ([`Self::check_document_masks`]) offer only the text of type.
     pub fn flavour_types(&self, svg: bool, pdf: bool, emf: bool) -> Vec<&'static str> {
         if !self.has_art() {
             return vec![];
         }
         let type_only = self.nodes.iter().all(type_only);
-        if self.check_mask_copies(1).is_err() {
+        if self.check_document_masks().is_err() {
             return if type_only { vec![TEXT] } else { vec![] };
         }
         let text = (svg && self.image_bytes() <= COPY_TEXT_IMAGE_BYTES) || type_only;
@@ -662,9 +665,9 @@ impl Clipboard {
     }
 
     /// The note of a Copy that makes no formats of its art, because each would copy the opacity masks
-    /// the objects share into too many objects ([`Self::check_mask_copies`]). `None` for other copies.
+    /// the objects share into too many objects ([`Self::check_document_masks`]). `None` for other copies.
     pub fn mask_note(&self) -> Option<String> {
-        self.check_mask_copies(1).is_err().then(|| TOO_MANY_MASK_COPIES.to_string())
+        self.check_document_masks().is_err().then(|| TOO_MANY_MASK_COPIES.to_string())
     }
 
     /// One of [`Self::flavour_types`], made; without data when it can't be made (art too large to
@@ -791,9 +794,10 @@ fn data_param(p: &Value, cmd: &str) -> Result<Vec<u8>> {
 }
 
 fn export_png(s: &mut Session, p: &Value) -> Result<Value> {
-    let scale = f64_or(p, "scale", 1.0);
+    const C: &str = "clipboard.exportPng";
+    let scale = recorded_number_or(p, "scale", 1.0, C)?;
     if !(scale > 0.0 && scale <= 64.0) {
-        return Err(bad("clipboard.exportPng", "scale must be a number above 0, at most 64"));
+        return Err(bad(C, "scale must be a number above 0, at most 64"));
     }
     Ok(match s.clipboard_png(scale)? {
         Some((png, w, h, warnings)) => {
@@ -1022,7 +1026,7 @@ impl Session {
 
 fn import_image(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "clipboard.importImage";
-    if let Some(m) = crate::cmd::text_param(p, "mime", C)?.filter(|m| !m.starts_with("image/") || *m == SVG) {
+    if let Some(m) = crate::cmd::recorded_text(p, "mime", C)?.filter(|m| !m.starts_with("image/") || *m == SVG) {
         return Err(bad(C, format!("`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText")));
     }
     let ImageRead(img, imported) = match s.image_hand_off.take() {
@@ -1378,7 +1382,7 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         None => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(C, "editingData must be true or false"))?,
     };
-    let password = crate::cmd::text_param(p, "password", C)?.map(str::to_string);
+    let password = crate::cmd::recorded_text(p, "password", C)?.map(str::to_string);
     let opts = fileio::LoadOptions { password, ..Default::default() };
     let fonts = super::super::fonts::generation();
     // A copied .ai file pastes every object of its editing data, as document.open reads the file.

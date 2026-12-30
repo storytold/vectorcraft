@@ -122,6 +122,44 @@ impl SymbolOverride {
         }
     }
 
+    /// Returns whether the ordered overrides give `n` paint and leave it drawing at nonzero
+    /// opacity. Groups, layers, paths, and compound paths use the resulting appearance. Type
+    /// uses the final fill and stroke overrides.
+    pub(crate) fn draws_with_overrides(n: &Node, overrides: &[&Self]) -> bool {
+        if Self::overridden_opacity(overrides).unwrap_or(n.opacity) <= 0.0
+            || !overrides.iter().any(|o| o.paints() && [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none()))
+        {
+            return false;
+        }
+        if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            if !matches!(n.kind, NodeKind::Text(_)) {
+                return false;
+            }
+            let mut ordered = overrides.iter().rev().filter(|o| o.paints());
+            let fill = ordered.clone().find_map(|o| o.fill.as_ref());
+            let stroke = ordered.find_map(|o| o.stroke.as_ref());
+            return [fill, stroke].into_iter().flatten().any(|p| !p.is_none());
+        }
+        let mut shell = Node::group(n.id, vec![]);
+        shell.appearance = n.appearance.clone();
+        shell.opacity = n.opacity;
+        for o in overrides {
+            o.apply(&mut shell, None, None);
+        }
+        shell.appearance.paints_members()
+    }
+
+    /// Returns the last finite opacity from an override without a tint, clamped to the range
+    /// from 0 to 1.
+    pub(crate) fn overridden_opacity(overrides: &[&Self]) -> Option<f32> {
+        overrides.iter().rev().filter(|o| o.tint.is_none()).find_map(|o| o.object_opacity())
+    }
+
+    /// Returns the opacity clamped to the range from 0 to 1, or `None` if absent or nonfinite.
+    fn object_opacity(&self) -> Option<f32> {
+        self.opacity.filter(|o| o.is_finite()).map(|o| o.clamp(0.0, 1.0))
+    }
+
     /// An empty group with the appearance of `n`, an object other than type, as this override paints
     /// it at the widest: a stroke without a weight that it paints is 1 pt wide even when it has a
     /// paint, which another override of the same object can take away before.
@@ -173,8 +211,8 @@ impl SymbolOverride {
                 }
             }
         }
-        if let Some(o) = self.opacity.filter(|o| o.is_finite()) {
-            n.opacity = o.clamp(0.0, 1.0);
+        if let Some(o) = self.object_opacity() {
+            n.opacity = o;
         }
         if let Some(b) = self.blend {
             n.blend = b;
@@ -272,6 +310,14 @@ pub fn part<'a>(art: &'a Node, path: &[u32]) -> Option<&'a Node> {
         return None;
     }
     path.iter().try_fold(art, |n, &i| groups_children(n)?.get(i as usize).map(|c| &**c))
+}
+
+/// Is the object at `path` in symbol art `art` one that Direct Selection reaches: neither it nor a
+/// group or layer around it is hidden, locked or a template? The root's own visibility does not
+/// count, since an instance draws the root of its art even when that is hidden ([`root_shown`]).
+pub fn reachable_part(art: &Node, path: &[u32]) -> bool {
+    let reached = |k: usize| part(art, &path[..k]).is_some_and(|n| (k == 0 || n.visible) && !n.locked && !n.is_template());
+    (0..=path.len()).all(reached)
 }
 
 /// [`part`], to change (the nodes on the way are copied when shared).
@@ -631,23 +677,25 @@ pub(crate) fn overridden_reach(art: &Node, inst: &Node, typed: TypeReach) -> (f6
 pub(crate) enum PaintExtent {
     None,
     Solid,
-    /// The contour's outset bits and whether it paints sharp corners.
+    /// The contour's extent and whether the gradient draws color for mapped symbol art.
     Gradient {
         outset_bits: u64,
         sharp: bool,
+        draws_color: bool,
     },
     /// The pattern's name: 9-slice guides place an object whose pattern draws symbol art in one piece.
     Pattern(String),
 }
 
 impl PaintExtent {
-    fn of(paint: &Paint) -> Self {
+    /// The [`PaintExtent`] of `paint`.
+    pub(crate) fn of(paint: &Paint) -> Self {
         match paint {
             Paint::None => PaintExtent::None,
             Paint::Solid { .. } => PaintExtent::Solid,
             Paint::Gradient(_) => {
                 let (outset, sharp) = paint.contour().map_or((0.0, false), |contour| (contour.outset(), contour.is_sharp()));
-                PaintExtent::Gradient { outset_bits: outset.to_bits(), sharp }
+                PaintExtent::Gradient { outset_bits: outset.to_bits(), sharp, draws_color: crate::coverage::draws_color(paint) }
             }
             Paint::Pattern { pattern, .. } => PaintExtent::Pattern(pattern.clone()),
         }
@@ -987,6 +1035,11 @@ pub fn with_source_inks<T>(run: impl FnOnce() -> T) -> T {
     run()
 }
 
+/// Whether [`with_source_inks`] runs.
+pub(crate) fn tracks_source_inks() -> bool {
+    TRACK_INKS.with(std::cell::Cell::get)
+}
+
 /// Allocate attribution only in an export diagnostic scope. Generated copies can share it.
 pub fn source_inks(make: impl FnOnce() -> Vec<(Color, Option<String>)>) -> crate::PaintSources {
     TRACK_INKS.with(std::cell::Cell::get).then(|| Arc::new(make()))
@@ -1069,6 +1122,10 @@ fn tint_node_paint(
             AppearanceItem::Fill(f) => {
                 f.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
                 mix(&mut f.paint, &mut f.source_inks);
+                if amount >= 1.0 {
+                    // The stain covers every ink of a mesh piece.
+                    f.mesh_inks = None;
+                }
             }
             AppearanceItem::Stroke(s) => {
                 s.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
@@ -1245,6 +1302,14 @@ mod tests {
     use crate::NodeId;
     use craft_geom::{Rect, shapes};
     use vectorcraft_color::{Gradient, GradientPaint};
+
+    #[test]
+    fn overridden_opacity_skips_nonfinite_values_and_tints() {
+        let valid = SymbolOverride { opacity: Some(0.5), ..Default::default() };
+        let nonfinite = SymbolOverride { opacity: Some(f32::NAN), ..Default::default() };
+        let tint = SymbolOverride { opacity: Some(0.0), tint: Some(1.0), ..Default::default() };
+        assert_eq!(SymbolOverride::overridden_opacity(&[&valid, &nonfinite, &tint]), Some(0.5));
+    }
 
     /// An override of a clip group's clipping path widens what the art shows by the path's stroke,
     /// wherever the path lies; one of the art it clips does not.
@@ -1898,6 +1963,20 @@ mod tests {
         assert_eq!(paints(&[0]), (green.clone(), red.clone()), "its own fill goes over the tint");
         assert_eq!(paints(&[1, 0]), (red.clone(), red));
         assert_eq!(paints(&[1, 1]), (blue, green), "the kept object");
+    }
+
+    #[test]
+    fn the_paint_key_distinguishes_clear_and_visible_gradients() {
+        let key = |opacity| {
+            let mut gradient = Gradient::default();
+            for stop in &mut gradient.stops {
+                stop.opacity = opacity;
+            }
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            paint_key(&[SymbolOverride { fill: Some(paint), ..Default::default() }])
+        };
+        assert_ne!(key(0.0), key(1.0));
+        assert_eq!(key(0.5), key(1.0));
     }
 
     /// Only an override that takes an object to 0% opacity or from it counts, the last one of an

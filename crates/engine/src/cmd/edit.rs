@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, SymbolBoxes, Unit};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, Unit};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::meshedit::EditPoints;
 
@@ -778,6 +778,9 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     let settled = match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
         Some((cmd, p)) => match s.preview(&cmd, &p) {
             Ok(v) => {
+                if by_tool {
+                    s.mark_pen_endpoint(&cmd);
+                }
                 if let Some(w) = v.get("warning").and_then(Value::as_str) {
                     s.note_settled_warning(w);
                 }
@@ -1298,8 +1301,13 @@ pub(crate) fn no_symbol_part(s: &Session) -> std::result::Result<(), String> {
 pub(crate) fn selected_roots_to_transform(s: &Session) -> Result<Vec<NodeId>> {
     refuse_symbol_part(s)?;
     let st = s.doc()?;
-    let (ids, paths) = placed_in_paint_order(&st.doc, &st.selection.objects);
-    Ok(roots_placed(&st.doc, ids, &paths, |_, _| true))
+    Ok(transform_roots(&st.doc, &st.selection))
+}
+
+/// Returns the selected transform roots in paint order, without checking for a selected symbol part.
+pub(crate) fn transform_roots(doc: &Document, selection: &Selection) -> Vec<NodeId> {
+    let (ids, paths) = placed_in_paint_order(doc, &selection.objects);
+    roots_placed(doc, ids, &paths, |_, _| true)
 }
 
 /// Shape Pathfinder can replace selected members of a Repeater's compound boundary in place.
@@ -1319,8 +1327,7 @@ pub(crate) fn selected_roots_for_pathfinder(s: &Session) -> Result<Vec<NodeId>> 
 
 /// The objects of `objects` that are in `doc`, in paint order as
 /// [`vectorcraft_doc::Selection::in_paint_order`] gives them, with their places in the tree. One
-/// walk finds the places for both the order and [`roots_placed`] ([`roots_within`] after
-/// `in_paint_order` walks the tree twice).
+/// walk finds the places for both the order and [`roots_placed`].
 fn placed_in_paint_order(doc: &Document, objects: &[NodeId]) -> (Vec<NodeId>, HashMap<NodeId, Vec<usize>>) {
     let paths = doc.index_paths(objects.iter().copied());
     let mut ids: Vec<NodeId> = objects.iter().copied().filter(|id| paths.contains_key(id)).collect();
@@ -1342,14 +1349,9 @@ pub(crate) fn selected_roots_inside(s: &Session, root: NodeId, members: bool) ->
     Ok(roots_placed(&st.doc, ids, &paths, |compound, _| members || compound == root))
 }
 
-/// The top-level objects among `ids` (in paint order): compound-path members stand for their
-/// compound, and ids whose ancestor is also listed, and layers, are dropped.
-pub(crate) fn roots_of(doc: &Document, ids: Vec<NodeId>) -> Vec<NodeId> {
-    roots_within(doc, ids, |_, _| false)
-}
-
-/// [`roots_of`] the objects of `ids` that are in `doc`, in paint order whatever the order they are
-/// listed in.
+/// The top-level objects among the `ids` that are in `doc`, in paint order whatever the order they
+/// are listed in: compound-path members stand for their compound, and ids whose ancestor is also
+/// listed, and layers, are dropped.
 pub(crate) fn roots_in_paint_order(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let (ids, paths) = placed_in_paint_order(doc, ids);
     roots_placed(doc, ids, &paths, |_, _| false)
@@ -1386,15 +1388,9 @@ pub(crate) fn editable_roots(doc: &Document, ids: &[NodeId], cmd: &str) -> Resul
     Ok(roots_in_paint_order(doc, ids))
 }
 
-/// [`roots_of`]; a compound path's member listed stays itself when `keep_member` holds for the
-/// compound's id or the member's id.
-fn roots_within(doc: &Document, ids: Vec<NodeId>, keep_member: impl Fn(NodeId, NodeId) -> bool) -> Vec<NodeId> {
-    // Every id's place in the tree, found in one walk (a lookup per id is a walk per id).
-    let paths = doc.index_paths(ids.iter().copied());
-    roots_placed(doc, ids, &paths, keep_member)
-}
-
-/// [`roots_within`] with `paths`, the places of `ids` in `doc`'s tree, found already.
+/// The top-level objects among `ids`, which are in paint order with their places in `doc`'s tree in
+/// `paths` ([`placed_in_paint_order`]), as [`roots_in_paint_order`] gives them. A compound path's
+/// member listed stays itself when `keep_member` holds for the compound's id and the member's.
 fn roots_placed(doc: &Document, ids: Vec<NodeId>, paths: &HashMap<NodeId, Vec<usize>>, keep_member: impl Fn(NodeId, NodeId) -> bool) -> Vec<NodeId> {
     without_inner(doc, compounds_placed(doc, ids, paths, keep_member))
         .filter(|(_, path)| path.as_deref().and_then(|p| doc.node_at(p)).is_some_and(|n| !n.is_layer()))
@@ -1403,8 +1399,8 @@ fn roots_placed(doc: &Document, ids: Vec<NodeId>, paths: &HashMap<NodeId, Vec<us
 }
 
 /// The objects and layers of `ids` that are in `doc`, each once, in paint order, less those whose
-/// ancestor is also listed. A compound path's member stands for its compound, as in [`roots_of`],
-/// which drops the layers.
+/// ancestor is also listed. A compound path's member stands for its compound, as in
+/// [`roots_in_paint_order`], which drops the layers.
 pub(crate) fn outermost_in_paint_order(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let (ids, paths) = placed_in_paint_order(doc, ids);
     without_inner(doc, compounds_placed(doc, ids, &paths, |_, _| false)).map(|(id, _)| id).collect()
@@ -1435,9 +1431,9 @@ fn compounds_placed(
 }
 
 /// `ids` in the order given, less those whose ancestor is also listed: an object listed with a
-/// group that holds it is dropped, as [`roots_of`] drops it from a selection. Nothing else is
-/// dropped or replaced: unlike `roots_of`, it keeps layers, ids that aren't in the document and
-/// compound-path members.
+/// group that holds it is dropped, as [`roots_in_paint_order`] drops it from a selection. Nothing
+/// else is dropped or replaced: unlike `roots_in_paint_order`, it keeps layers, ids that aren't in
+/// the document and compound-path members.
 pub(crate) fn outermost(doc: &Document, ids: Vec<NodeId>) -> Vec<NodeId> {
     let paths = doc.index_paths(ids.iter().copied());
     let placed = ids.into_iter().map(|id| (id, paths.get(&id).cloned())).collect();
@@ -1520,12 +1516,12 @@ fn clipboard_node_on_artboard(node: &Node, doc: &Document, symbols: &SymbolBoxes
 
 /// Pasteboard art of `doc` in `clip` keeps its document coordinates in an in-place paste. A plain group's combined
 /// bounds can straddle an artboard even when all of its members are on the pasteboard. Objects that share too large an
-/// opacity mask ([`Clipboard::check_mask_copies`]) are measured with the fonts of `doc`.
+/// opacity mask ([`Clipboard::check_document_masks`]) are measured with the fonts of `doc`.
 fn keep_pasteboard_place(clip: &mut Clipboard, doc: &Document) {
     if clip.nodes.is_empty() || clip.source_artboard.is_none() {
         return;
     }
-    let copied = (!doc.unresolved_fonts.is_empty() && clip.check_mask_copies(1).is_ok()).then(|| clip.measuring_document());
+    let copied = (!doc.unresolved_fonts.is_empty() && clip.check_document_masks().is_ok()).then(|| clip.measuring_document());
     let symbols = copied.as_ref().unwrap_or(doc).symbol_boxes();
     if !clip.nodes.iter().any(|node| clipboard_node_on_artboard(node, doc, &symbols)) {
         clip.source_artboard = None;
@@ -1907,7 +1903,7 @@ fn drop_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let at = point("at")?;
     let profile = super::colormgmt::PasteProfile::param(p, CMD)?;
     let clip = drop_clip(s, p, CMD)?;
-    clip.check_mask_copies(1)?;
+    clip.check_paste_masks(s.doc()?, 1)?;
     let bounds = clip.bounds().ok_or_else(|| bad(CMD, "the art has no bounds"))?;
     let center = bounds.center() + Vec2::new(at[0] - grab[0], at[1] - grab[1]);
     if !center.x.is_finite() || !center.y.is_finite() {
@@ -2005,7 +2001,10 @@ fn paste(s: &mut Session, p: &Value, mode: PasteMode) -> Result<Value> {
     let profile = super::colormgmt::PasteProfile::param(p, mode.label())?;
     // Before the colors are converted, which copies each object's mask. `paste_clip` counts every
     // artboard it pastes on.
-    s.clipboard.check_mask_copies(1)?;
+    match s.doc() {
+        Ok(st) => s.clipboard.check_paste_masks(st, 1)?,
+        Err(_) => s.clipboard.check_mask_copies(1)?,
+    }
     // Taken out of the session for the edit (and put back whatever happens).
     let clip = std::mem::take(&mut s.clipboard);
     // A bitmap another app copied follows Color Settings' policies in the document it goes into.
@@ -2062,6 +2061,7 @@ pub(crate) fn report_paste_profiles(reply: &mut Value, report: Vec<Value>) {
 pub(crate) fn place_clip(s: &mut Session, clip: &Clipboard, center: craft_geom::Point) -> Result<Value> {
     let choices = SwatchChoices::parse(PasteMode::Library.label(), &json!({}))?;
     let st = s.doc()?;
+    clip.check_paste_masks(st, 1)?;
     let (converted, _) = super::colormgmt::paste_profiles(clip, &st.doc, None, true, clip.source_doc == Some(st.uid));
     let mut reply = paste_clip(s, &json!({ "center": [center.x, center.y] }), PasteMode::Library, converted.as_ref().unwrap_or(clip), &choices)?;
     append_read_warnings(&mut reply, clip.read_warnings.clone());
@@ -2265,7 +2265,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
     } else {
         vec![Affine::IDENTITY]
     };
-    clip.check_mask_copies(placements.len())?;
+    clip.check_paste_masks(s.doc()?, placements.len())?;
     let (ids, imported, artboards, into) = s.edit(mode.label(), |d, sel| {
         // Converted colors are compared with the document's resources, as another document's are
         // (`Clipboard::import_into`); its images are still the document's own.

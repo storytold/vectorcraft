@@ -429,6 +429,7 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("type.findFont", "dc-find-font"),
     ("type.compareFonts", "dc-compare-fonts"),
     ("type.addSessionFonts", "dc-add-font-files"),
+    ("type.addedFonts", "dc-added-fonts"),
     ("type.compositeFonts.set", "dc-composite-fonts"),
     ("type.kinsokuSets.set", "dc-kinsoku"),
     ("type.mojikumiSets.set", "dc-mojikumi"),
@@ -898,6 +899,7 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     // Help
     ("help.commandPalette", "search"),
     ("help.discover", "dc-help"),
+    ("help.whatsNew", "bell"),
     ("help.checkForUpdates", "refresh"),
     // Command Palette commands: Variables, Data Sets, add-ons, plug-ins, scripts, keyboard shortcuts, the Tools
     // panel, tools, preferences and Learn
@@ -957,6 +959,7 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("tool.quickPen.arcLarger", "dc-quick-pen-arc-larger"),
     ("tool.quickPen.arcSmaller", "dc-quick-pen-arc-smaller"),
     ("tool.selectLastSelection", "dc-select-last-tool"),
+    ("tool.settings", "dc-tool-settings"),
     ("tool.switchSelectionTools", "dc-switch-selection-tools"),
     ("tool.toggleTouchMode", "dc-touch-mode-toggle"),
     ("prefs.reset", "dc-prefs-reset"),
@@ -1200,6 +1203,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-add-font-files", include_bytes!("../../../../assets/icons/dc-add-font-files.svg")),
     ("dc-add-points-crossings", include_bytes!("../../../../assets/icons/dc-add-points-crossings.svg")),
     ("dc-add-selection-as-characters", include_bytes!("../../../../assets/icons/dc-add-selection-as-characters.svg")),
+    ("dc-added-fonts", include_bytes!("../../../../assets/icons/dc-added-fonts.svg")),
     ("dc-align-in-place-center", include_bytes!("../../../../assets/icons/dc-align-in-place-center.svg")),
     ("dc-align-in-place-left", include_bytes!("../../../../assets/icons/dc-align-in-place-left.svg")),
     ("dc-align-in-place-right", include_bytes!("../../../../assets/icons/dc-align-in-place-right.svg")),
@@ -2095,6 +2099,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-tile-edge-color", include_bytes!("../../../../assets/icons/dc-tile-edge-color.svg")),
     ("dc-tile-windows", include_bytes!("../../../../assets/icons/dc-tile-windows.svg")),
     ("dc-toggle-fill-stroke", include_bytes!("../../../../assets/icons/dc-toggle-fill-stroke.svg")),
+    ("dc-tool-settings", include_bytes!("../../../../assets/icons/dc-tool-settings.svg")),
     ("dc-toolbar-advanced", include_bytes!("../../../../assets/icons/dc-toolbar-advanced.svg")),
     ("dc-toolbar-compact", include_bytes!("../../../../assets/icons/dc-toolbar-compact.svg")),
     ("dc-toolbar-double-column", include_bytes!("../../../../assets/icons/dc-toolbar-double-column.svg")),

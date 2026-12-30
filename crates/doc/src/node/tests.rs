@@ -29,6 +29,7 @@ fn extras_are_written_flat_in_order() {
         e.envelope_edit_margin = Some([0.5, 0.5, 0.25, 0.25]);
         e.pixel_aligned = true;
         e.warp_piece = true;
+        e.warp_outline = Some([[-0.125, 0.0], [0.5, 0.0], [0.5, 0.75]]);
         e.clip_pieces = true;
     }
     /// The top-level keys of a JSON object, in the order written.
@@ -82,6 +83,7 @@ fn extras_are_written_flat_in_order() {
         "envelope_edit_margin",
         "pixel_aligned",
         "warp_piece",
+        "warp_outline",
         "clip_pieces",
     ];
     assert_eq!(keys, order);
@@ -160,13 +162,23 @@ fn image_marks_are_not_saved_or_read() {
     let saved = serde_json::to_value(&plain).unwrap();
     let mut marked = plain.clone();
     let blend = vectorcraft_color::BlendMode::Multiply;
-    let marks = crate::ImageMarks { draws: 7, images: 2, symbol_images: 1, moves_art: vec![0], items_stay: true, cuts_to_stroke: true, blend };
+    let marks = crate::ImageMarks {
+        draws: 7,
+        images: 2,
+        symbol_images: 1,
+        moves_art: vec![0],
+        items_stay: true,
+        cuts_to_stroke: true,
+        placed_art: true,
+        blend,
+    };
     marked.extras_mut().image_marks = Some(Box::new(marks));
     assert_ne!(marked, plain);
     assert_eq!(serde_json::to_value(&marked).unwrap(), saved);
     let mut file = saved;
     file["image_marks"] = serde_json::json!({
-        "draws": 0, "images": 0, "symbol_images": 0, "moves_art": [0], "items_stay": true, "cuts_to_stroke": true, "blend": "Multiply",
+        "draws": 0, "images": 0, "symbol_images": 0, "moves_art": [0], "items_stay": true, "cuts_to_stroke": true, "placed_art": true,
+        "blend": "Multiply",
     });
     let back: Node = serde_json::from_value(file).unwrap();
     assert!(back.extras().image_marks.is_none());
@@ -2439,17 +2451,270 @@ fn crop_marks_alone_draw_over_the_art_that_an_object_clips() {
         let paint = pieces.clip_paint();
         let part = paint.stroke.unwrap_or_else(|| panic!("{what}: the marks draw in a group"));
         let group = paint.fill.expect("the fill draws in a group");
-        assert!(group.appearance.has_crop_marks(), "{what}: the fill keeps the group's marks");
+        assert!(!group.appearance.has_crop_marks(), "{what}: the group's marks leave the fill");
         for child in group.children().unwrap() {
             child.walk(&mut |piece| assert!(!piece.appearance.has_crop_marks(), "{what}: the fill pieces have no marks"));
         }
-        assert!(!part.appearance.has_crop_marks(), "{what}: the stroke omits the group's marks");
-        let members = part.children().unwrap();
-        assert_eq!(members.len(), 1, "{what}: the stroke omits the unmarked piece");
-        assert!(members[0].appearance.has_crop_marks(), "{what}: the stroke keeps the marked piece");
-        assert_eq!(part.geometric_bounds(), n.geometric_bounds(), "{what}, in a group");
+        assert!(part.appearance.has_crop_marks(), "{what}: the group's marks are with the strokes");
+        let marked: Vec<bool> = part.children().unwrap().iter().map(|c| c.appearance.has_crop_marks()).collect();
+        assert_eq!(marked, [true, false], "{what}: the group's marks go around the unmarked piece too");
+        assert!(part.children().unwrap()[1].appearance.effects.is_empty(), "{what}: the unmarked piece paints nothing");
+        assert_eq!(part.geometric_bounds(), pieces.geometric_bounds(), "{what}, in a group");
         assert!(!pieces.strokes_as_clip(), "{what}, in a group: no stroke paints");
+        pieces.appearance.effects = vec![effect("rasterize", true)];
+        let part = pieces.clip_paint().stroke.unwrap_or_else(|| panic!("{what}: the piece's marks draw"));
+        assert_eq!(part.children().unwrap().len(), 1, "{what}: without marks of the group, the unmarked piece is left out");
+        assert_eq!(part.appearance.effects, pieces.appearance.effects, "{what}: the group's effects apply to the piece's marks");
+        let alone = pieces.clip_crop_marks().unwrap_or_else(|| panic!("{what}: the piece's marks draw alone"));
+        assert!(alone.appearance.effects.is_empty(), "{what}: the group's effects paint nothing without a region");
     }
+}
+
+/// The Crop Marks of a group of a clipping path's pieces go around all its pieces, also those that no
+/// stroke paints. Without the strokes ([`Node::clip_crop_marks`]) they go around what the strokes paint,
+/// and only the effects that change the shape of the pieces stay.
+#[test]
+fn crop_marks_of_a_group_of_clipping_pieces_go_around_all_of_them() {
+    let effect = |id: &str| crate::Effect { id: id.into(), params: serde_json::json!({}), visible: true };
+    let square = |id: u64, x: f64, stroke: Paint| {
+        let path = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+        Arc::new(Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::BLACK), stroke, 4.0)))
+    };
+    let (stroked, plain) = (square(1, 0.0, Paint::solid(Color::WHITE)), square(2, 30.0, Paint::None));
+    let reach = stroked.visual_bounds().unwrap();
+    assert!(reach.x0 < -1.0, "the stroke reaches past the square: {reach:?}");
+    let mut pieces = Node::group(NodeId(5), vec![stroked, plain]);
+    pieces.extras_mut().clip_pieces = true;
+    let ids = ["rasterize", "path.outlineStroke", "stylize.scribble", crate::marks::CROP_MARKS];
+    pieces.appearance.effects = ids.map(effect).to_vec();
+
+    let paint = pieces.clip_paint();
+    let (fill, stroke) = (paint.fill.unwrap(), paint.stroke.unwrap());
+    assert!(!fill.appearance.has_crop_marks(), "the marks are not inside the clip");
+    assert!(stroke.appearance.has_crop_marks(), "the marks draw over the clipped art");
+    let painted: Vec<bool> = stroke.children().unwrap().iter().map(|c| c.strokes_as_clip()).collect();
+    assert_eq!(painted, [true, false], "the piece without a stroke is there for the marks");
+    assert_eq!(stroke.geometric_bounds(), Some(Rect::new(0.0, 0.0, 40.0, 10.0)));
+
+    let marks = pieces.clip_crop_marks().unwrap();
+    let kept: Vec<&str> = marks.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(kept, ids[1..], "only the effects that change shapes stay beside the marks");
+    let painted: Vec<bool> = marks.children().unwrap().iter().map(|c| c.strokes_as_clip()).collect();
+    assert_eq!(painted, [false, false], "no stroke is drawn with the marks");
+    assert_eq!(marks.geometric_bounds(), Some(reach.union(Rect::new(30.0, 0.0, 40.0, 10.0))));
+
+    // An image clips by its frame, which the marks go around without its pixels.
+    let xf = Affine::translate((50.0, 0.0));
+    let image = crate::ImageObject { key: "pic".into(), width: 10, height: 20, xf, link: None, placement: Default::default(), pixels: None };
+    let mut framed = pieces.clone();
+    framed.children_mut().unwrap().push(Arc::new(Node::new(NodeId(3), NodeKind::Image(Box::new(image)))));
+    let stroke = framed.clip_paint().stroke.unwrap();
+    assert!(matches!(stroke.children().unwrap()[2].kind, NodeKind::Path { .. }), "the image is not drawn over the art");
+    assert_eq!(stroke.geometric_bounds(), Some(Rect::new(0.0, 0.0, 60.0, 20.0)));
+
+    pieces.appearance.effects[3].visible = false;
+    assert!(pieces.clip_crop_marks().is_none(), "hidden Crop Marks draw nothing");
+    let bounds = pieces.clip_paint().stroke.unwrap().visual_bounds().unwrap();
+    assert_eq!((bounds.x0, bounds.y0), (reach.x0, reach.y0), "the stroke still draws");
+}
+
+#[test]
+fn crop_marks_of_a_group_of_clipping_pieces_skip_hidden_stroked_pieces() {
+    let near = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 4.0);
+    let shown = Node::path(NodeId(1), shapes::rectangle(near), look.clone());
+    let mut hidden = Node::path(NodeId(2), shapes::rectangle(Rect::new(100.0, 0.0, 110.0, 10.0)), look);
+    hidden.visible = false;
+    let mut pieces = Node::group(NodeId(3), vec![Arc::new(shown), Arc::new(hidden)]);
+    pieces.extras_mut().clip_pieces = true;
+    pieces.appearance.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true });
+
+    let paint = pieces.clip_paint();
+    let stroke = paint.stroke.unwrap();
+    assert_eq!(stroke.children().unwrap().len(), 1);
+    assert_eq!(stroke.geometric_bounds(), Some(near));
+    let fill = paint.fill.unwrap();
+    assert_eq!(fill.children().unwrap().len(), 2);
+    assert!(!fill.children().unwrap()[1].visible);
+}
+
+#[test]
+fn crop_marks_of_a_group_of_clipping_pieces_keep_group_paint_off_unpainted_boxes() {
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let stroked = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+    let plain_bounds = Rect::new(30.0, 0.0, 40.0, 10.0);
+    let plain = Node::path(NodeId(2), shapes::rectangle(plain_bounds), Appearance::default());
+    let mut pieces = Node::group(NodeId(3), vec![Arc::new(stroked), Arc::new(plain)]);
+    pieces.extras_mut().clip_pieces = true;
+    pieces.opacity = 0.5;
+    let blue = Paint::solid(Color::rgb8(0, 0, 255));
+    pieces.appearance.items.push(crate::AppearanceItem::Fill(crate::FillLayer::new(blue.clone())));
+    pieces.appearance.contents_index = Some(1);
+    pieces.appearance.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true });
+
+    let stroke = pieces.clip_paint().stroke.unwrap();
+    assert!(stroke.appearance.items.is_empty());
+    assert_eq!(stroke.appearance.contents_index, None);
+    assert_eq!(stroke.appearance.effects, pieces.appearance.effects);
+    assert_eq!(stroke.opacity, pieces.opacity);
+    let members = stroke.children().unwrap();
+    assert_eq!(members.len(), 2);
+    let inner = &members[0];
+    assert_eq!(inner.id, pieces.id);
+    assert_eq!(inner.appearance.fill().unwrap().paint, blue);
+    assert_eq!(inner.appearance.contents_index, pieces.appearance.contents_index);
+    assert!(inner.appearance.effects.is_empty());
+    let painted = inner.children().unwrap();
+    assert_eq!(painted.len(), 1);
+    assert_eq!(painted[0].id, NodeId(1));
+    assert!(painted[0].strokes_as_clip());
+    assert_eq!(members[1].id, NodeId(2));
+    assert_eq!(members[1].geometric_bounds(), Some(plain_bounds));
+    assert!(members[1].appearance.items.is_empty());
+}
+
+#[test]
+fn crop_marks_split_nested_clipping_pieces_without_marks_of_their_own() {
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let stroked = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+    let plain = Node::path(NodeId(2), shapes::rectangle(Rect::new(30.0, 0.0, 40.0, 10.0)), Appearance::default());
+    let marks = crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true };
+    let mut nested = Node::group(NodeId(3), vec![Arc::new(stroked), Arc::new(plain)]);
+    nested.appearance.effects.push(crate::Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true });
+    let stroke_pass = |nested: Node| {
+        let wrapper = Node::group(NodeId(4), vec![Arc::new(nested)]);
+        let mut pieces = Node::group(NodeId(5), vec![Arc::new(wrapper)]);
+        pieces.extras_mut().clip_pieces = true;
+        pieces.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        pieces.appearance.effects.push(marks.clone());
+        pieces.clip_paint().stroke.unwrap()
+    };
+
+    let stroke = stroke_pass(nested.clone());
+    let [inner, boxes] = stroke.children().unwrap().as_slice() else { panic!("paint and boxes") };
+    let painted = &inner.children().unwrap()[0].children().unwrap()[0];
+    assert_eq!(painted.appearance.effects, nested.appearance.effects);
+    let [piece] = painted.children().unwrap().as_slice() else { panic!("one painted piece") };
+    assert_eq!(piece.id, NodeId(1));
+    let boxed = &boxes.children().unwrap()[0];
+    assert!(boxed.appearance.effects.is_empty());
+    assert!(boxed.appearance.items.is_empty());
+    assert_eq!(boxed.appearance.contents_index, None);
+    let [box_piece] = boxed.children().unwrap().as_slice() else { panic!("one box") };
+    assert_eq!(box_piece.id, NodeId(2));
+
+    let mut transformed = nested.clone();
+    transformed.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: true });
+    let stroke = stroke_pass(transformed.clone());
+    let [inner] = stroke.children().unwrap().as_slice() else { panic!("one paint group") };
+    let whole = &inner.children().unwrap()[0].children().unwrap()[0];
+    assert_eq!(whole.appearance.effects, transformed.appearance.effects);
+    let [painted_piece, box_piece] = whole.children().unwrap().as_slice() else { panic!("both pieces") };
+    assert_eq!((painted_piece.id, box_piece.id), (NodeId(1), NodeId(2)));
+
+    nested.appearance.effects.push(marks.clone());
+    let stroke = stroke_pass(nested);
+    let [inner] = stroke.children().unwrap().as_slice() else { panic!("one paint group") };
+    let marked = &inner.children().unwrap()[0].children().unwrap()[0];
+    assert!(marked.appearance.has_crop_marks());
+    assert_eq!(marked.children().unwrap().len(), 2);
+}
+
+/// Beside a stroked piece, a nested group that is in the stroke pass for Crop Marks alone keeps no effect
+/// that paints without painted input, which would cover the clipped art, and no fill of a group around
+/// it paints it. The marks are those of the outer group or of the piece in the nested one.
+#[test]
+fn crop_marks_of_unstroked_nested_clipping_pieces_draw_nothing_else_over_the_art() {
+    let effect = |id: &str, params| crate::Effect { id: id.into(), params, visible: true };
+    let marks = || effect(crate::marks::CROP_MARKS, serde_json::json!({}));
+    let square = |id: u64, x: f64, look| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look);
+    let stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let filled = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    // The effects of each node with `id` in `n`.
+    let effects_of = |n: &Node, id: u64| {
+        let mut found: Vec<Vec<String>> = vec![];
+        n.walk(&mut |c| {
+            if c.id == NodeId(id) {
+                found.push(c.appearance.effects.iter().map(|e| e.id.clone()).collect());
+            }
+        });
+        found
+    };
+    for (outer_marks, own_fill, reshaped) in [(true, false, false), (true, false, true), (true, true, false), (true, true, true), (false, true, true)]
+    {
+        let what = format!("marks on the outer group {outer_marks}, own fill {own_fill}, reshaped {reshaped}");
+        let mut unstroked = square(2, 30.0, filled.clone());
+        if !outer_marks {
+            unstroked.appearance.effects.push(marks());
+        }
+        let mut nested = Node::group(NodeId(3), vec![Arc::new(unstroked)]);
+        nested.appearance.effects.push(effect("rasterize", serde_json::json!({"background": "white"})));
+        if reshaped {
+            nested.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
+        }
+        let mut pieces = Node::group(NodeId(4), vec![Arc::new(square(1, 0.0, stroked.clone())), Arc::new(nested)]);
+        pieces.extras_mut().clip_pieces = true;
+        if own_fill {
+            pieces.appearance = filled.clone().into();
+        }
+        if outer_marks {
+            pieces.appearance.effects.push(marks());
+        }
+
+        let stroke = pieces.clip_paint().stroke.unwrap();
+        let kept: Vec<String> = if reshaped { vec!["distort.transform".into()] } else { vec![] };
+        assert_eq!(effects_of(&stroke, 3), [kept], "{what}: the nested group is there once, without its white background");
+        let on_piece: Vec<String> = if outer_marks { vec![] } else { vec![crate::marks::CROP_MARKS.into()] };
+        assert_eq!(effects_of(&stroke, 2), [on_piece], "{what}");
+        assert_eq!(stroke.appearance.has_crop_marks(), outer_marks, "{what}");
+        assert!(stroke.appearance.items.is_empty(), "{what}: no paint of the group reaches the unstroked piece");
+        let painted = &stroke.children().unwrap()[0];
+        assert_eq!(effects_of(painted, 1).len(), 1, "{what}: the stroked piece is painted");
+        assert_eq!(effects_of(painted, 2).len(), 0, "{what}: the unstroked piece is not");
+    }
+
+    // Without a stroke, the group itself is there for the marks of its piece alone.
+    let mut marked = square(2, 30.0, filled.clone());
+    marked.appearance.effects.push(marks());
+    let mut pieces = Node::group(NodeId(4), vec![Arc::new(marked)]);
+    pieces.extras_mut().clip_pieces = true;
+    pieces.appearance = filled.into();
+    pieces.appearance.effects.push(effect("rasterize", serde_json::json!({"background": "white"})));
+    let stroke = pieces.clip_paint().stroke.unwrap();
+    assert!(stroke.appearance.effects.is_empty(), "no white background over the art");
+    assert!(stroke.appearance.items.is_empty(), "the group's fill stays in the clip");
+    assert!(stroke.children().unwrap()[0].appearance.has_crop_marks());
+}
+
+/// Crop Marks of clipping type with a painted frame draw once: over the clipped art, and not with the
+/// frame behind it.
+#[test]
+fn crop_marks_of_clipping_type_are_not_drawn_with_its_frame() {
+    let effect = |id: &str| crate::Effect { id: id.into(), params: serde_json::json!({}), visible: true };
+    let mut t = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+    t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let mut n = Node::new(NodeId(9), NodeKind::Text(Box::new(t)));
+    n.appearance.effects = vec![effect("distort.transform"), effect(crate::marks::CROP_MARKS)];
+    let paint = n.clip_paint();
+    assert!(paint.stroke.unwrap().appearance.has_crop_marks());
+    let ids: Vec<String> = paint.background.unwrap().appearance.effects.iter().map(|e| e.id.clone()).collect();
+    assert_eq!(ids, ["distort.transform"], "the frame keeps the other effects");
+}
+
+/// Crop Marks over the clipped art keep a plug-in effect of the clipping path that only changes shapes,
+/// and not one that may paint.
+#[test]
+fn crop_marks_of_a_clipping_path_keep_the_plugin_effects_that_change_its_shape() {
+    crate::hit::set_plugin_reshapes(|id| id == "plugin.test-clip-shape");
+    let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default());
+    n.set_clipping_path(true);
+    n.appearance.effects = ["plugin.test-clip-shape", "plugin.test-clip-paint", crate::marks::CROP_MARKS]
+        .map(|id| crate::Effect { id: id.into(), params: serde_json::json!({}), visible: true })
+        .to_vec();
+    let marks = n.clip_paint().stroke.unwrap();
+    let kept: Vec<&str> = marks.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(kept, ["plugin.test-clip-shape", crate::marks::CROP_MARKS]);
 }
 
 /// The fills of a clipping path or of clipping type hold its strokes as hidden strokes only when an
@@ -3096,6 +3361,21 @@ fn automatic_layer_names_read_the_previous_wire_key() {
     let saved = serde_json::to_value(read).unwrap();
     assert_eq!(saved["auto_layer_name"], 1);
     assert!(saved.get("eps_page_layer").is_none());
+}
+
+/// A number too large for the stored type reads as infinity, which a saved file can't hold.
+#[test]
+fn extras_leave_out_numbers_that_are_not_finite() {
+    let group = serde_json::to_value(Node::group(NodeId(1), vec![])).unwrap();
+    for (key, value) in [
+        ("warp_outline", serde_json::json!([[0.0, 0.0], [1e39, 0.0], [0.5, 0.75]])),
+        ("envelope_edit_margin", serde_json::json!([0.5, 0.5, 1e39, 0.25])),
+    ] {
+        let mut wire = group.clone();
+        wire.as_object_mut().unwrap().insert(key.into(), value);
+        let read: Node = serde_json::from_value(wire).unwrap();
+        assert!(serde_json::to_value(read).unwrap().get(key).is_none(), "{key}");
+    }
 }
 
 /// Frame effects remain background artwork while character pieces omit the frame.

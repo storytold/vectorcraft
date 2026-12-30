@@ -215,6 +215,12 @@ pub fn transform_translation(effect: &vectorcraft_doc::Effect) -> Option<(Vec2, 
         .and_then(|params| transform_move(&params))
 }
 
+/// Whether a visible Transform effect in `effects` moves the patterns of the paints it is on along
+/// (Transform Patterns).
+pub fn moves_patterns(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible && e.id == "distort.transform" && TransformOptions::of(&e.params).patterns)
+}
+
 /// Returns the offsets of successive translation-only Transform effects, with the original first.
 /// Tracks bounds, anchors, and nonempty subpaths to check copy limits without building outlines.
 /// Returns `None` for an unsupported transform or a copy that exceeds the anchor, placement work, or reach limit.
@@ -455,6 +461,33 @@ pub fn transform_places(n: &vectorcraft_doc::Node, most: usize) -> Option<Vec<(A
         places = next;
     }
     Some(places)
+}
+
+/// The map of the Transform effect at `at` of `effects`, worked out from the art as the effect leaves
+/// it: `measure` gives the bounds of that art moved by a map. Its reference point lies on the bounds of
+/// the art before the effect. `None` when the effect moves at random, when its reference point is of
+/// art that a placement turned ([`REFERENCE_MAP`]), when it flattens the art, and without art.
+pub fn transform_from_result(effects: &[Effect], at: usize, measure: impl FnOnce(Affine) -> Option<Rect>) -> Option<Affine> {
+    let e = effects.get(at).filter(|e| e.id == "distort.transform")?;
+    let p = crate::raster::geometry_params(effects, e, None, 0);
+    if is_random(&p) || p.get(REFERENCE_MAP).is_some() {
+        return None;
+    }
+    let turn = transform_affine(Rect::ZERO, &p, 0).with_translation(Vec2::ZERO);
+    if vectorcraft_doc::node::flattens(turn) {
+        return None;
+    }
+    // The art before the effect, moved: the reference point of these bounds is where `turn` takes from
+    // the effect's own reference point with the effect's move added.
+    let bounds = measure(turn.inverse())?;
+    let map = transform_affine(bounds, &p, 0);
+    if pinned_reference(&p).is_some() {
+        return Some(map).filter(Affine::is_finite);
+    }
+    let point = craft_geom::reference_point(crate::raster::reference_box(bounds, &p, 0, Affine::IDENTITY), reference(&p));
+    let moved = map * point - point;
+    let own = turn * point - moved;
+    Some(transform_affine(bounds + (own - point), &p, 0)).filter(Affine::is_finite)
 }
 
 /// How much the visible Transform effects in a list can grow an object, each by its largest copy.

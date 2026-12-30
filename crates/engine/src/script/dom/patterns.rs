@@ -10,13 +10,16 @@
 //!   a `Pattern` renames its swatches of that name, and renaming a swatch does not rename its pattern.
 //!   Removing a `Pattern` removes its swatches, and what it paints is left with no paint. A pattern
 //!   that is being edited cannot be removed.
-//! - The `matrix` of a `PatternColor` holds the whole placement of the pattern: the transformation
-//!   from where its art was drawn to where the paint draws it, in script coordinates with Y up and
-//!   the script's document origin, whatever `app.coordinateSystem` is. Left out, it is the identity.
-//!   A matrix that cannot be undone throws.
-//! - `reflect`, `reflectAngle`, `rotation`, `scaleFactor`, `shearAngle`, `shearAxis`, `shiftAngle`
-//!   and `shiftDistance` always read as `false`, 0 and `[100, 100]`. Any other value given to one
-//!   throws an error that says to use `matrix`.
+//! - The `matrix` of a `PatternColor` read from a paint holds the whole placement of the pattern: the
+//!   transformation from where its art was drawn to where the paint draws it, in script coordinates
+//!   with Y up and the script's document origin, whatever `app.coordinateSystem` is. Left out, it is
+//!   the identity. The other placement members then read as `false`, 0 and `[100, 100]`.
+//! - Assigning a color applies its other placement members to the pattern first, about the same
+//!   origin, and then its `matrix`: the shear by `shearAngle` along the line at `shearAxis`, the
+//!   reflection about the line at `reflectAngle` when `reflect` is true, the counterclockwise
+//!   `rotation`, the scale by `scaleFactor`, and the move by `shiftDistance` points in the direction
+//!   `shiftAngle`, which the scale leaves as it is. Angles are degrees. A `shearAngle` that is a
+//!   right angle, a scale of 0 and a placement that cannot be undone throw.
 //! - The `matrix` of a color read from text places the pattern on the page too, whatever moved or
 //!   turned the text.
 //! - A character or paragraph style has no place on the page, so the `matrix` of a color of a style
@@ -26,14 +29,14 @@
 //!   from the default colors is null when the document does not have the pattern. Assigning a
 //!   `PatternColor` whose `pattern` is null or was never given throws.
 //! - A swatch holds its pattern without a placement, so `Swatch.color` keeps the `pattern` of the
-//!   color and not its `matrix`.
+//!   color and not its `matrix` or its other placement members.
 
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_js::{Data, HostError};
-use vectorcraft_script::dom::matrix::IDENTITY;
-use vectorcraft_script::dom::patterns::{fixed_members, pattern_color};
+use vectorcraft_script::dom::matrix::{IDENTITY, then};
+use vectorcraft_script::dom::patterns::{pattern_color, prototype};
 
 use super::matrix::{self, Matrix};
 use super::transform::on_page;
@@ -69,24 +72,27 @@ pub(super) fn read_color(pattern: Data, xf: Affine, o: Point) -> Outcome<Data> {
     pattern_color(Some(pattern), in_script(xf, o))
 }
 
-/// The `pattern` and the `matrix` of `d` when it is a `PatternColor`, else `None`. Another placement
-/// member with a value of its own throws, and so does a matrix that cannot be undone.
+/// Whether `m` is finite and has a determinant and an inverse a number can hold.
+fn can_be_undone(m: Matrix) -> bool {
+    // Without its translation, which lies about the first artboard's corner and not about the origin.
+    let turn = on_page([m[0], m[1], m[2], m[3], 0.0, 0.0], Point::ORIGIN);
+    m.iter().all(|v| v.is_finite()) && turn.determinant().is_normal() && turn.inverse().is_finite()
+}
+
+/// The `pattern` and the whole placement of `d` when it is a `PatternColor`, else `None`: its other
+/// placement members ([`prototype`]) and then its `matrix`. A placement that cannot be undone throws.
 pub(super) fn parts(d: &Data) -> Outcome<Option<(&Data, Matrix)>> {
     let Some(o) = colors::color_of(d, "PatternColor") else { return Ok(None) };
-    for (key, only) in fixed_members() {
-        let given = colors::property(o, key);
-        if !matches!(given, Data::Undefined) && *given != only {
-            return Err(HostError::Error(format!("PatternColor.{key} is not available yet; place the pattern with PatternColor.matrix")));
-        }
-    }
-    let m = match colors::property(o, "matrix") {
+    let own = match colors::property(o, "matrix") {
         Data::Undefined => IDENTITY,
         d => matrix::matrix(d, "PatternColor.matrix")?,
     };
-    // Without its translation, which lies about the first artboard's corner and not about the origin.
-    let turn = on_page([m[0], m[1], m[2], m[3], 0.0, 0.0], Point::ORIGIN);
-    if !turn.determinant().is_normal() || !turn.inverse().is_finite() {
-        return Err(HostError::Error("PatternColor.matrix cannot be undone: its determinant is 0, or it or the inverse is out of range".into()));
+    let m = then(prototype(o)?, own);
+    // Rounding can give the product with a matrix that cannot be undone a determinant other than 0.
+    if !can_be_undone(own) || !can_be_undone(m) {
+        return Err(HostError::Error(
+            "PatternColor.matrix cannot be undone: with the color's other placement members, its determinant is 0, or it or the inverse is out of range".into(),
+        ));
     }
     Ok(Some((colors::property(o, "pattern"), m)))
 }

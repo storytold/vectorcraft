@@ -1,6 +1,7 @@
 use super::drawn::{DrawnPlace, DrawnSearch};
 use super::glow::inner_glow_filter;
 use super::nodes::{MASK, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width};
+use super::outlined::{EffectGroup, ListedFx};
 use super::output::sanitize_id;
 use super::text::extra_decimals;
 use super::{
@@ -19,11 +20,11 @@ use vectorcraft_doc::symbol_overrides::dynamic_art;
 use vectorcraft_doc::{NodeKind, PatternDef, StandIn, SymbolBoxes};
 
 /// The warning for embedded CMYK images.
-const CMYK_IMAGES: &str = "SVG has only RGB colors: CMYK images are written as sRGB";
+pub const CMYK_IMAGES: &str = "SVG has only RGB colors: CMYK images are written as sRGB";
 /// The warning for CMYK images the file only links to.
 const CMYK_LINKS: &str = "SVG links to CMYK images: browsers show them in other colors or not at all. Embed the images to write them as sRGB";
 /// The warning for embedded CMYK images whose inks there isn't enough memory for.
-const CMYK_NO_MEMORY: &str =
+pub const CMYK_NO_MEMORY: &str =
     "there isn't enough memory for the inks of a CMYK image: it isn't written with the colors the canvas shows, and browsers may not show it";
 
 /// CMYK image `b` in sRGB, with the colors the canvas shows ([`vectorcraft_render::cmyk_rgba`]),
@@ -57,10 +58,12 @@ fn encoded_srgb(b: &ImageBlob, (width, height, mut data): (u32, u32, Vec<u8>)) -
 }
 
 /// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats as
-/// PNG.
+/// PNG. Viewers turn an image by its EXIF orientation, which the canvas does not, so a file with one
+/// is written without it ([`vectorcraft_doc::decode::without_orientation`]).
 fn web_image(b: &ImageBlob) -> Cow<'_, ImageBlob> {
     if matches!(b.mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/svg+xml") {
-        return Cow::Borrowed(b);
+        let untagged = vectorcraft_doc::decode::without_orientation(&b.bytes);
+        return untagged.map_or(Cow::Borrowed(b), |bytes| Cow::Owned(ImageBlob::new(b.mime.clone(), bytes)));
     }
     #[cfg(test)]
     web_image_tests::CONVERTED.set(web_image_tests::CONVERTED.get() + 1);
@@ -438,7 +441,7 @@ impl Writer<'_> {
 
     /// `#rrggbb` for `color` as the canvas shows it ([`Self::shown_solid`]), noted with
     /// [`Self::note_color`].
-    fn hex(&mut self, color: &Color, swatch: Option<&str>) -> String {
+    pub(super) fn hex(&mut self, color: &Color, swatch: Option<&str>) -> String {
         self.note_color(color, swatch);
         self.shown_solid(color).to_hex()
     }
@@ -616,11 +619,11 @@ impl Writer<'_> {
             return Some(link.path.clone());
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty())?;
+        // SVG Source only names its images, so none is converted for it.
+        if self.opts.editor_markers {
+            return Some(self.blob_href(blob));
+        }
         if blob.is_cmyk() {
-            // SVG Source only names its images, so none is converted for it.
-            if self.opts.editor_markers {
-                return Some(self.blob_href(blob));
-            }
             match cmyk_web_image(blob, embedded) {
                 Ok(Some(image)) => {
                     self.warn(CMYK_IMAGES);
@@ -687,14 +690,32 @@ impl Writer<'_> {
         (paint, opacity)
     }
 
-    /// The one paint of `def`, which is nested too deep for its tiles, for a fill or stroke of
-    /// `opacity` ([`PatternDef::stand_in_paint`]): gray for art without a color to take.
-    fn one_paint_pattern(&mut self, def: &PatternDef, opacity: f32) -> (String, f32) {
-        self.pattern_reach = MAX_TILE_DEPTH + 1;
+    /// The paint for a pattern nested too deep for tiles.
+    fn nested_pattern_paint(&self, def: &PatternDef) -> StandIn {
         let doc = self.doc;
         let brushes = vectorcraft_brush::BrushLookup::default();
-        let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
-        let found = found.unwrap_or_else(|| StandIn::plain(Paint::solid(Color::gray(0.5))));
+        def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some()).unwrap_or_else(|| StandIn::plain(Paint::solid(Color::gray(0.5))))
+    }
+
+    /// Whether the SVG fill or stroke value for `paint` is `none`.
+    pub(super) fn writes_no_paint(&self, paint: &Paint) -> bool {
+        match paint {
+            Paint::None => true,
+            Paint::Pattern { pattern, xf } => self.doc.pattern(pattern).is_none_or(|def| {
+                if def.nests_too_deep(*xf, self.pattern_nest) {
+                    self.nested_pattern_paint(def).paint.is_none()
+                } else {
+                    self.pattern_nest >= MAX_TILE_DEPTH
+                }
+            }),
+            _ => false,
+        }
+    }
+
+    /// Writes the paint for a pattern nested too deep for tiles and adjusts its opacity.
+    fn one_paint_pattern(&mut self, def: &PatternDef, opacity: f32) -> (String, f32) {
+        self.pattern_reach = MAX_TILE_DEPTH + 1;
+        let found = self.nested_pattern_paint(def);
         if !found.paint.is_none() {
             self.warn(NESTED_WARNING);
         }
@@ -1244,7 +1265,10 @@ impl Writer<'_> {
         } else {
             let (rgba, cols, rows, mask_dependent) = if freeform {
                 let points = g.freeform_on(b);
-                let mask_dependent = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && points.shared_model() == Some(Model::Lab);
+                // A CMYK document draws its art in inks, but not in a mask. CMYK points show the same in
+                // both on the painted box; past it, the cells at its edge mix in inks or in screen colors.
+                let mask_dependent =
+                    self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && (points.shared_model() != Some(Model::Cmyk) || cover != b);
                 let in_inks = mask_dependent && !self.canvas_space.in_mask;
                 let least = self.drawn_axis_scales();
                 let (rgba, cols, rows, covered) = freeform_pixels(&points, b, cover, self.canvas_placement(), least, in_inks);
@@ -1540,17 +1564,19 @@ impl Writer<'_> {
         if fade.is_none() {
             inner.opacity = 1.0;
             inner.blend = BlendMode::Normal;
-            // The filter's group isolates what is in it.
+        }
+        let isolates = opened.iter().any(|group| group.isolates);
+        if isolates {
             self.warn_lost_blends(n, isolated);
         }
         let enclosing_filter = live_filter_written
             .then(|| std::mem::replace(&mut self.filter_context, super::FilterContext { active: true, symbol_depends_on_filter: None }));
-        self.wrapped = isolated || fade.is_none();
+        self.wrapped = isolated || isolates;
         self.node_body(&inner);
         if let Some(context) = enclosing_filter {
             self.filter_context = context;
         }
-        self.close_filters(opened);
+        self.close_effects(opened);
         if moved || turned.is_some() {
             (self.xf, self.outer_xf, self.decimals) = (xf, outer_xf, decimals);
             self.depth -= 1;
@@ -1566,11 +1592,18 @@ impl Writer<'_> {
     }
 
     /// Open one `<g filter>` per visible raster effect of `n`, or of its fill or stroke `item`,
-    /// outermost last effect. The outermost one takes `fade`, the opacity and
-    /// blend mode of `n` ([`Self::open_filter`]); it is left when no filter is written. Each has
-    /// the attribute `mixes` ([`Self::wrapper_mixes`]). Returns how many groups to close and whether a live
-    /// SVG filter was written.
-    pub(super) fn open_filters(&mut self, n: &Node, item: Option<&AppearanceItem>, fade: &mut Option<Props>, mixes: &str) -> (usize, bool) {
+    /// outermost last effect, or the groups of an effect that starts at the outline of `n`
+    /// ([`Self::open_outlined`]). The outermost one takes `fade`, the opacity and
+    /// blend mode of `n` ([`Self::open_effect`]); it is left when no effect is written. Each has
+    /// the attribute `mixes` ([`Self::wrapper_mixes`]). Returns the groups to close
+    /// ([`Self::close_effects`]) and whether a live SVG filter was written.
+    pub(super) fn open_filters(
+        &mut self,
+        n: &Node,
+        item: Option<&AppearanceItem>,
+        fade: &mut Option<Props>,
+        mixes: &str,
+    ) -> (Vec<EffectGroup>, bool) {
         use vectorcraft_effects::RasterFx;
         let effects = item.map_or(n.appearance.effects.as_slice(), |i| i.effects().as_slice());
         let fx = vectorcraft_effects::raster_effects_of(effects, n.id.0);
@@ -1578,7 +1611,7 @@ impl Writer<'_> {
             if !fx.is_empty() {
                 self.warn("SVG Tiny 1.2 has no filters: shadows, glows, blurs and feathers are left out");
             }
-            return (0, false);
+            return (vec![], false);
         }
         let bounds = self.filtered_bounds(n, effects);
         // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
@@ -1587,7 +1620,9 @@ impl Writer<'_> {
             fx.iter().map(|f| f.outset(bounds.unwrap_or_default()) + if matches!(f, RasterFx::OuterGlow { .. }) { grow } else { 0.0 }).sum::<f64>()
                 + 2.0;
         let region = bounds.map(|b| self.xf.transform_rect_bbox(b).inflate(reach, reach));
-        let mut opened = 0;
+        // Those of a fill or stroke follow what it paints, as on the canvas.
+        let silhouette = if item.is_none() { self.silhouette(n, &fx) } else { None };
+        let mut opened = vec![];
         let mut live_filter_written = false;
         // An SVG filter that is the object's last effect is written as it is ([`Self::filtered`]).
         let whole = item.is_none();
@@ -1632,16 +1667,16 @@ impl Writer<'_> {
                 let def = sf.written_xml(user_box).and_then(|xml| vectorcraft_effects::svg_filter::with_id(&xml, &fid));
                 if let Some(def) = &def {
                     self.def(1, def);
-                    self.open_filter(n, &fid, fade.take(), mixes);
+                    self.open_effect(n, &format!(" filter=\"url(#{fid})\""), fade.take(), mixes);
                     live_filter_written = true;
-                    opened += 1;
+                    opened.push(EffectGroup::isolated());
                 }
                 // Inside the group of a turned user space ([`Self::filtered`]), the object and its
                 // other effects are written as they are, in a group that maps them back to it.
                 if let Some(space) = turned {
                     self.line(&format!("<g transform=\"{}\">", exact_matrix(space.inverse())));
                     self.depth += 1;
-                    opened += 1;
+                    opened.push(EffectGroup::default());
                 }
                 if def.is_some() {
                     continue;
@@ -1664,18 +1699,16 @@ impl Writer<'_> {
                     self.warn("Some Darkness shadows require rendered images to preserve source colors, profiles and gradients");
                 }
             }
+            if let Some((shape, region)) = silhouette.as_ref().zip(region)
+                && let Some(groups) = self.open_outlined(n, ListedFx { fx: &fx, at: k }, shape, region, fade, mixes)
+            {
+                opened.extend(groups);
+                continue;
+            }
             let fid = self.fresh_id("filter");
             let around = blur_room(f);
-            let region_attr = match region.map(|r| r.inflate(around, around)) {
-                Some(r) => format!(
-                    " filterUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"",
-                    self.num(r.x0),
-                    self.num(r.y0),
-                    self.num(r.width()),
-                    self.num(r.height())
-                ),
-                None => String::new(),
-            };
+            let region_attr =
+                region.map(|r| format!(" filterUnits=\"userSpaceOnUse\"{}", self.rect_attrs(r.inflate(around, around)))).unwrap_or_default();
             let flood = match f {
                 RasterFx::DropShadow { color, opacity, darkness: None, .. }
                 | RasterFx::OuterGlow { color, opacity, .. }
@@ -1711,7 +1744,7 @@ impl Writer<'_> {
                     fmt_num(grow, 3),
                     sd(*blur)
                 ),
-                RasterFx::InnerGlow { blur, center, .. } => inner_glow_filter(*blur, *center, &flood, gain.as_deref()),
+                RasterFx::InnerGlow { mode, blur, center, .. } => inner_glow_filter(*blur, *center, &flood, gain.as_deref(), *mode),
                 RasterFx::Feather { radius, wide: true } => wide_feather_filter(*radius),
                 RasterFx::Feather { radius, .. } => {
                     let painted = filters_paint_silhouette(fx.get(..k).unwrap_or_default());
@@ -1720,7 +1753,8 @@ impl Writer<'_> {
                 RasterFx::GaussianBlur { radius, linear } => blur_filter(*radius, *linear),
                 RasterFx::Pixel(_) | RasterFx::Rasterize(_) => continue,
             };
-            // Filters composite normally: a shadow's or glow's other blend mode is recorded for import.
+            // A shadow's or glow's other blend mode is recorded for import. The filter of a shadow or an Outer
+            // Glow composites normally, as what it would blend with is below the object.
             let mode = match f {
                 RasterFx::DropShadow { mode, .. } | RasterFx::OuterGlow { mode, .. } | RasterFx::InnerGlow { mode, .. }
                     if *mode != BlendMode::Normal =>
@@ -1730,8 +1764,8 @@ impl Writer<'_> {
                 _ => String::new(),
             };
             self.def(1, &format!("<filter id=\"{fid}\"{region_attr}{mode}{gain_attr} color-interpolation-filters=\"sRGB\">{body}</filter>"));
-            self.open_filter(n, &fid, fade.take(), mixes);
-            opened += 1;
+            self.open_effect(n, &format!(" filter=\"url(#{fid})\""), fade.take(), mixes);
+            opened.push(EffectGroup::isolated());
         }
         (opened, live_filter_written)
     }
@@ -1761,29 +1795,39 @@ impl Writer<'_> {
 
     /// The box of the brush art in `n`, measured as it is drawn and spread by the raster effects of the
     /// groups it is in. A symbol instance and a brushed object with raster effects of its own get the
-    /// room the canvas leaves for brush art instead. Of a group or layer with a clipping path only the
-    /// clipping path counts ([`vectorcraft_brush::reach_within`]).
+    /// room the canvas leaves for brush art instead. Of a group or layer with a clipping path only what
+    /// the clipping path paints past the clip counts ([`Node::clip_paint`]). Hidden art counts only
+    /// where the options keep it ([`crate::ExportOptions::hidden_layers`]).
     fn brush_box(&self, symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+        if !(n.visible || self.opts.hidden_layers) {
+            return None;
+        }
         let brushed = vectorcraft_brush::has_brush(n);
         let own_effects = has_raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_raster(i.effects()));
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) || (brushed && own_effects) {
             return vectorcraft_render::painted_bounds_with(symbols, n);
         }
         let own = if brushed { vectorcraft_brush::expand(self.doc, n).and_then(|art| art.visual_bounds_with(symbols)) } else { None };
-        let members = match &n.kind {
-            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => children.get(..1).unwrap_or_default(),
-            NodeKind::Compound { .. } => &[],
-            NodeKind::Repeat(r) => r.repeated(),
-            _ => n.children().map_or(&[][..], |c| &c[..]),
-        };
-        let held = members.iter().fold(own, |b, c| craft_geom::union_opt(b, self.brush_box(symbols, c)))?;
+        let with = |b: Option<Rect>, c: &Node| craft_geom::union_opt(b, self.brush_box(symbols, c));
+        let held = if let Some(clip) = n.clipping_path() {
+            let paint = clip.clip_paint();
+            [paint.background, paint.stroke].iter().flatten().fold(own, with)
+        } else {
+            let members = match &n.kind {
+                NodeKind::Compound { .. } => &[],
+                NodeKind::Repeat(r) => r.repeated(),
+                _ => n.children().map_or(&[][..], |c| &c[..]),
+            };
+            members.iter().fold(own, |b, c| with(b, c))
+        }?;
         let line = 72.0 / self.doc.raster_ppi();
         Some(vectorcraft_effects::raster_effects(&n.appearance.effects).iter().fold(held, |b, f| f.spread(b, line)))
     }
 
-    /// Open the group of filter `fid` on `n`. `fade` is the opacity and blend mode of `n` when this
-    /// group holds them; SVG Source finds the object's opacity by the marker on it.
-    fn open_filter(&mut self, n: &Node, fid: &str, fade: Option<Props>, mixes: &str) {
+    /// Open a group for an effect of `n`, which `effect`, its attributes, each after a space, draws. `fade` is the opacity and
+    /// blend mode of `n` when this group holds them; SVG Source finds the object's opacity by the marker
+    /// on it.
+    pub(super) fn open_effect(&mut self, n: &Node, effect: &str, fade: Option<Props>, mixes: &str) {
         let mut attrs = String::new();
         if let Some(props) = fade {
             if self.opts.editor_markers && !self.identity_hidden(n) {
@@ -1791,15 +1835,8 @@ impl Writer<'_> {
             }
             attrs.push_str(&self.attrs(&props));
         }
-        self.line(&format!("<g filter=\"url(#{fid})\"{mixes}{attrs}>"));
+        self.line(&format!("<g{effect}{mixes}{attrs}>"));
         self.depth += 1;
-    }
-
-    pub(super) fn close_filters(&mut self, opened: usize) {
-        for _ in 0..opened {
-            self.depth -= 1;
-            self.line("</g>");
-        }
     }
 
     /// Whether the artwork entering an object or item filter draws an effect matching `found`.
@@ -1877,9 +1914,9 @@ const MAX_FREEFORM_PX: f64 = 1024.0;
 /// [`MAX_FREEFORM_PX`], that many larger pixels span `cover` along that axis.
 /// The canvas's grid sets the colors past the box. Those colors extend from the centers of its
 /// edge cells, whose size depends on the area `placed` gives `b`. When `in_inks` is true, the
-/// canvas can sample Lab points in larger cells ([`Freeform::page_grid`]).
+/// colors show in the inks they separate into ([`vectorcraft_doc::inks::freeform_pixels`]).
 fn freeform_pixels(points: &Freeform, b: Rect, cover: Rect, placed: Affine, least: [f64; 2], in_inks: bool) -> (Vec<u8>, u16, u16, Rect) {
-    use vectorcraft_color::freeform::{PAGE_PX, grid_size, spread_scale};
+    use vectorcraft_color::freeform::{PAGE_PX, grid_size};
     let grid = |w: f64, h: f64| grid_size(Rect::new(0.0, 0.0, w, h), PAGE_PX * w.max(h));
     // An enlarged size has the most cells along its longer side only: the other keeps its own.
     let sizes = [[1.0; 2], axis_scales(placed), least].map(|[x, y]| grid(b.width() * x.max(1.0), b.height() * y.max(1.0)));
@@ -1897,11 +1934,8 @@ fn freeform_pixels(points: &Freeform, b: Rect, cover: Rect, placed: Affine, leas
     let (cols, x0, x1) = along(cols, cell_w, (b.x0, b.x1), (cover.x0, cover.x1));
     let (rows, y0, y1) = along(rows, cell_h, (b.y0, b.y1), (cover.y0, cover.y1));
     let cover = Rect::new(x0, y0, x1, y1);
-    let canvas = points.page_grid(b, placed.determinant().abs().sqrt(), in_inks);
-    let field = points.model_field(spread_scale(b)).padded(b, canvas);
-    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let rgba = field.display_grid(cover, cols, rows).flat_map(|([red, green, blue], a)| [q(red), q(green), q(blue), q(a)]).collect();
-    (rgba, cols, rows, cover)
+    let scale = placed.determinant().abs().sqrt();
+    (vectorcraft_doc::inks::freeform_pixels(points, b, scale, cover, (cols, rows), in_inks), cols, rows, cover)
 }
 
 /// Wedges a conic gradient with opaque stops is written as: one a degree.
@@ -2079,7 +2113,7 @@ pub(super) fn sd(blur: f64) -> String {
 }
 
 /// The primitive of a Gaussian Blur.
-fn blur_filter(radius: f64, linear: bool) -> String {
+pub(super) fn blur_filter(radius: f64, linear: bool) -> String {
     let space = if linear { " color-interpolation-filters=\"linearRGB\"" } else { "" };
     format!("<feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"{}\"{space}/>", sd(radius))
 }
@@ -2113,7 +2147,7 @@ pub(super) fn has_halo(f: &vectorcraft_effects::RasterFx) -> bool {
 /// The primitives of a Feather with the wide fade: a rise from the outline, from a blur that is half
 /// there, times the blurred silhouette over the part of its range that the canvas uses. The silhouette
 /// is solid (alpha × 255 makes any alpha full), so translucent art fades as opaque art does.
-fn wide_feather_filter(radius: f64) -> String {
+pub(super) fn wide_feather_filter(radius: f64) -> String {
     let [edge, soft] = crate::import::WIDE_FEATHER_STEPS;
     let levels = |(share, slope, intercept): (f64, f64, f64), name: &str| {
         format!(
@@ -2130,12 +2164,14 @@ fn wide_feather_filter(radius: f64) -> String {
 
 /// How far past the art the region of an Inner Glow's or a Feather's filter reaches, as far as its blur
 /// does. Neither paints there, but an Inner Glow from the edge blurs the area around the art inwards,
-/// and some renderers draw a blur that is cut at the region's edge differently inside the region too.
-fn blur_room(f: &vectorcraft_effects::RasterFx) -> f64 {
+/// and some renderers draw a blur that is cut at the region's edge differently inside the region too: one
+/// made of several box blurs loses what the first of them moves past that edge.
+pub(super) fn blur_room(f: &vectorcraft_effects::RasterFx) -> f64 {
     use vectorcraft_effects::{RasterFx, pixel::WIDE_FEATHER_BLUR};
     match f {
-        RasterFx::Feather { radius, wide: true } => 3.0 * WIDE_FEATHER_BLUR * radius,
         RasterFx::InnerGlow { blur, .. } | RasterFx::Feather { radius: blur, wide: false } => 1.5 * blur,
+        // Three standard deviations, as for the others.
+        RasterFx::Feather { radius, wide: true } => 3.0 * WIDE_FEATHER_BLUR * radius,
         _ => 0.0,
     }
 }
@@ -2162,6 +2198,11 @@ fn feather_filter(radius: f64, soft: bool) -> String {
             sd(radius)
         );
     }
+    format!("{}{}<feComposite in2=\"fade\" operator=\"in\"/>", feather_fade(radius), blur_filter(radius, false))
+}
+
+/// The primitives of [`feather_filter`] that make the `fade` of a solid silhouette.
+pub(super) fn feather_fade(radius: f64) -> String {
     let solid = "<feComponentTransfer in=\"SourceAlpha\" result=\"shape\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>";
     let mut xml = solid.to_string();
     let mut steps = String::new();
@@ -2174,10 +2215,7 @@ fn feather_filter(radius: f64, soft: bool) -> String {
         ));
         steps.push_str(&format!("<feMergeNode in=\"fade{i}\"/>"));
     }
-    xml.push_str(&format!(
-        "<feMerge result=\"steps\">{steps}</feMerge><feComposite in=\"steps\" in2=\"shape\" operator=\"in\" result=\"fade\"/><feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"{}\"/><feComposite in2=\"fade\" operator=\"in\"/>",
-        sd(radius)
-    ));
+    xml.push_str(&format!("<feMerge result=\"steps\">{steps}</feMerge><feComposite in=\"steps\" in2=\"shape\" operator=\"in\" result=\"fade\"/>"));
     xml
 }
 

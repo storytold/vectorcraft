@@ -10,7 +10,7 @@ use skrifa::raw::TableProvider;
 use skrifa::{FontRef, MetadataProvider};
 use vectorcraft_doc::{NodeKind, TextObject};
 
-use super::tests::{all, bounds, read};
+use super::tests::{all, bounds, fill, objects, read, stroke};
 use super::tests_composite::{FONT, glyph, sfnts, sfnts_of};
 
 /// A program defining Type 42 font `/Plain42` whose `Encoding` gives codes 1 to `names.len()`
@@ -102,6 +102,22 @@ fn glyphs_that_stand_for_no_character_are_drawn_from_the_font() {
     assert!(texts(&r).is_empty());
     let paths = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count();
     assert_eq!(paths, 2);
+}
+
+/// What `kshow`'s procedure draws between glyphs drawn from the font goes after their group,
+/// outside it.
+#[test]
+fn art_a_kshow_procedure_draws_stays_out_of_the_group_of_outlined_glyphs() {
+    let program = font(&[glyph('H').0, alternate_glyph()]);
+    let r = read(&format!(
+        "{program}/Plain42 findfont 40 scalefont setfont 10 20 moveto {{ pop pop currentpoint 2 2 rectfill }} (\\001\\002\\001) kshow"
+    ));
+    let o = super::tests::objects(&r.document);
+    let [glyphs, squares @ ..] = o.as_slice() else { panic!("{o:#?}") };
+    assert_eq!((glyphs.name.as_deref(), glyphs.children().map(Vec::len)), (Some("H\u{2022}H"), Some(3)), "{o:#?}");
+    assert_eq!(squares.len(), 2, "{o:#?}");
+    assert!(squares.iter().all(|n| (bounds(n).width() - 2.0).abs() < 0.01), "{o:#?}");
+    assert!(bounds(&squares[0]).x0 < bounds(&squares[1]).x0, "in the order drawn: {o:#?}");
 }
 
 #[test]
@@ -422,6 +438,16 @@ fn kshow_procedures_kern_live_type() {
         .map(|n| matches!(n.kind, NodeKind::Text(_)))
         .collect();
     assert_eq!(kinds, [true, false]);
+}
+
+#[test]
+fn a_kshow_procedure_stroke_stays_above_live_type() {
+    let r = read("10 20 30 20 rectfill /Helvetica findfont 20 scalefont setfont 10 20 moveto { pop pop 10 20 30 20 rectstroke } (AB) kshow");
+    let o = objects(&r.document);
+    let [filled, text, stroked] = o.as_slice() else { panic!("{o:#?}") };
+    assert!(fill(filled).is_some() && stroke(filled).is_none(), "{filled:#?}");
+    assert!(matches!(&text.kind, NodeKind::Text(t) if t.plain_text() == "AB"), "{text:#?}");
+    assert!(fill(stroked).is_none() && stroke(stroked).is_some(), "{stroked:#?}");
 }
 
 #[test]

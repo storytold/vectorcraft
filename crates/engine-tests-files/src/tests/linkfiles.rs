@@ -533,15 +533,31 @@ fn junk_search_params_never_fail_internally() {
         json!({"folder": root, "ids": [-1]}),
         json!({"folder": root, "ids": [id, id]}),
     ]);
-    let mut started = 0;
     for p in &cases {
         let r = s.execute("links.findFiles", p);
         assert!(!internal(&r), "{p}: {r:?}");
+        // None of the junk values is a time from 1 to 600 seconds, and only `true` is a switch.
+        let junk = p.get("maxSeconds").is_some() || p.get("stop").is_some_and(|stop| !stop.is_boolean());
+        assert!(!junk || matches!(r, Err(EngineError::BadParams { .. })), "{p}: {r:?}");
         if r.is_ok() && p.get("folder").is_some_and(Value::is_string) {
-            started += 1;
             assert_ne!(finished(&mut s)["state"], "searching", "{p}");
         }
     }
-    // None of the junk values is a time from 1 to 600 seconds, so only the other params start a search.
-    assert!(started > 20, "only {started} searches started");
+    for seconds in [0.5, 601.0] {
+        let e = s.execute("links.findFiles", &json!({"folder": root, "maxSeconds": seconds})).unwrap_err().to_string();
+        assert!(e.contains(&format!("`maxSeconds` must be from 1 to 600, not {seconds}")), "{e}");
+    }
+    // The same keys with good values start a search after all of those.
+    for p in [
+        json!({"folder": root}),
+        json!({"folder": root, "maxSeconds": 1}),
+        json!({"folder": root, "maxSeconds": 600}),
+        json!({"folder": root, "stop": false}),
+        json!({"folder": root, "ids": [id]}),
+    ] {
+        let before = s.execute("links.findFiles", &json!({})).unwrap()["id"].clone();
+        let r = s.execute("links.findFiles", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(r["id"].is_u64() && r["id"] != before, "{p}: a search of its own: {r}");
+        assert_ne!(finished(&mut s)["state"], "searching", "{p}");
+    }
 }

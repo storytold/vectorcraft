@@ -19,8 +19,8 @@ mod width;
 
 use std::sync::Arc;
 
-use craft_geom::{Homography, Point, Rect};
-use vectorcraft_doc::{BlendSpec, Document, Node, NodeKind, Scaling, SymbolBoxes};
+use craft_geom::{Affine, Homography, Point, Rect};
+use vectorcraft_doc::{BlendSpec, Document, Node, NodeKind, RepeaterExtent, Scaling, SymbolBoxes};
 
 use crate::Tool;
 
@@ -46,13 +46,24 @@ pub fn create(id: &str) -> Option<Box<dyn Tool>> {
 /// editable points (text, images, symbols, meshes, live objects) get the approximation at their
 /// centre. Live shapes become plain paths.
 pub fn warp_node_with(n: &mut Node, f: &dyn Fn(Point) -> Point) {
+    start_warp_corner_axes(n, Affine::IDENTITY, None);
     warp_node(n, f, None, None);
+}
+
+/// Start corner axes where blends draw the art this tool warp maps. With `h`, type and symbol
+/// instances take a projection and keep their masks in place.
+pub fn start_warp_corner_axes(n: &mut Node, placement: Affine, h: Option<&Homography>) {
+    let by_points = |n: &Node| {
+        matches!(n.kind, NodeKind::Path { .. } | NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Blend { .. })
+            || h.is_some() && matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
+    };
+    n.start_corner_axes_in(placement, h.and_then(affine_of).map(|a| (a, RepeaterExtent::Whole)), Some(&by_points));
 }
 
 /// [`warp_node_with`] for the projective map `h` (perspective): type and symbol instances keep
 /// their flat art and are drawn through `h` (composed with the projection they had). Returns
-/// `false`, and leaves `n` as it is, when the projection of a type or symbol instance in `n` would
-/// have an entry that is not finite.
+/// `false` and leaves `n` as it is when `h` has a nonfinite entry or a zero denominator
+/// everywhere, or when a type or symbol instance's composed projection would be nonfinite.
 pub fn project_node(n: &mut Node, h: &Homography) -> bool {
     project_node_with(n, h, None)
 }
@@ -60,11 +71,20 @@ pub fn project_node(n: &mut Node, h: &Homography) -> bool {
 /// [`project_node`] with the symbol instances in `n` measured by their symbols' art from `symbols`:
 /// a live object that holds instances gets the map's approximation at the centre of its art.
 pub fn project_node_with(n: &mut Node, h: &Homography, symbols: Option<&SymbolBoxes>) -> bool {
-    if !projects_finitely(n, h) {
+    if h.0.iter().flatten().any(|v| !v.is_finite()) || h.0[2] == [0.0; 3] || !projects_finitely(n, h) {
         return false;
     }
+    start_warp_corner_axes(n, Affine::IDENTITY, Some(h));
     warp_node(n, &|p| h.apply(p).unwrap_or(p), Some(h), symbols);
     true
+}
+
+/// The affine map represented by `h`. Returns `None` for a converging map, a zero denominator,
+/// or nonfinite entries in `h` or the resulting affine map.
+pub fn affine_of(h: &Homography) -> Option<Affine> {
+    let [[a, c, e], [b, d, f], [g, i, w]] = h.0;
+    let is_affine = g == 0.0 && i == 0.0 && w != 0.0 && w.is_finite();
+    is_affine.then(|| Affine::new([a / w, b / w, c / w, d / w, e / w, f / w])).filter(Affine::is_finite)
 }
 
 /// Whether every type and symbol instance that [`project_node`] reaches in `n` keeps a projection
@@ -521,6 +541,21 @@ mod tests {
         let Paint::Gradient(g) = n.appearance.fill_paint() else { panic!() };
         let geom = g.geom.expect("pinned before the warp");
         assert!(geom.start.distance(Point::new(0.0, 6.0)) < 1e-9 && geom.end.distance(Point::new(20.0, 6.0)) < 1e-9, "{geom:?}");
+    }
+
+    /// A projection that is not finite, or whose denominator is zero everywhere, leaves the node as it is.
+    #[test]
+    fn an_unusable_projection_is_refused() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let node = Node::path(vectorcraft_doc::NodeId(1), square, Appearance::default_art());
+        let with_last_row = |row| Homography([[1.0, 0.0, 5.0], [0.0, 1.0, 0.0], row]);
+        for row in [[0.0, 0.0, 0.0], [0.0, 0.0, f64::NAN], [f64::INFINITY, 0.0, 1.0]] {
+            let mut n = node.clone();
+            assert!(!project_node(&mut n, &with_last_row(row)), "{row:?}");
+            assert_eq!(n, node, "{row:?}");
+            assert_eq!(affine_of(&with_last_row(row)), None, "{row:?}");
+        }
+        assert_eq!(affine_of(&with_last_row([0.0, 0.0, 1.0])), Some(Affine::translate((5.0, 0.0))));
     }
 
     #[test]

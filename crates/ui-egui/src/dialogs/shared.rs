@@ -133,6 +133,12 @@ impl HostApp for VectorcraftApp {
         crate::plugin_runs::show_notice(self, cmd, answer);
     }
 
+    fn status_with_warnings(&mut self, text: String, answer: &Value) {
+        let warnings = crate::io::notes_of(answer);
+        let parts: Vec<&str> = std::iter::once(text.as_str()).chain(warnings.iter().map(String::as_str)).collect();
+        self.status_with_command_warnings(&parts);
+    }
+
     fn save_command_output(&mut self, cmd: &str, name: &str, params: Value) -> Result<Value, String> {
         crate::io::save_command_output_named(self, cmd, name, params, |_, path| Ok(json!({ "path": path })))
     }

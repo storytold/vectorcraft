@@ -633,7 +633,7 @@ fn later_reads(key: &str) -> Vec<std::thread::ThreadId> {
 
 /// The files the draft tests read again; `draft-3d-missing` cannot be read. Also those whose key
 /// starts with `later-`, also when a file placed in another shows them, once the gate is open: each
-/// reads as its key, `later-missing` cannot be read, the first read of `later-restored` fails, those
+/// reads as its key, those starting with `later-missing` cannot be read, the first read of `later-restored` fails, those
 /// starting with `later-back-` can be read while [`LATER_BACK`] is set, and `later-holds-back`
 /// places one of them. `read-drawn-files-links` is read again only at `/art/moved.vectorcraft`.
 fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
@@ -644,7 +644,7 @@ fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
     if name.starts_with("later-") {
         LATER_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((name.to_string(), std::thread::current().id()));
         wait_for_gate();
-        let missing = name == "later-missing"
+        let missing = name.starts_with("later-missing")
             || (name == "later-restored" && later_reads(name).len() == 1)
             || (name.starts_with("later-back-") && !LATER_BACK.load(std::sync::atomic::Ordering::SeqCst));
         let bytes = match name {
@@ -876,6 +876,139 @@ fn an_export_draws_a_tile_again_once_a_file_in_it_can_be_read() {
     assert_eq!(render(&d, false).pixel(50, 30), [255; 4], "the preview");
     can_read(true);
     assert_ne!(render(&d, false).pixel(50, 30), [255; 4], "the file's art");
+}
+
+/// The renders of one export try a nested file that can't be read once, and share the pattern tile that
+/// shows its preview. The next export does both again.
+#[test]
+fn the_renders_of_one_export_try_a_missing_nested_file_once() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    LATER_BACK.store(false, std::sync::atomic::Ordering::SeqCst);
+    let inner = "later-back-one-export";
+    let d = tiled_placed("nested-one-export", "places-moved later-back-one-export");
+    for export in 1..=2 {
+        let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+        let before = crate::pattern::tiles_drawn();
+        assert_eq!(render(&d, false).pixel(50, 30), [255; 4], "export {export}: the preview");
+        let drawn = crate::pattern::tiles_drawn();
+        assert!(drawn > before, "export {export}: its first render draws the tile");
+        for _ in 0..2 {
+            assert_eq!(render(&d, false).pixel(50, 30), [255; 4], "export {export}: the preview again");
+        }
+        assert_eq!(crate::pattern::tiles_drawn(), drawn, "export {export}: its other renders use that tile");
+        assert_eq!(later_reads(inner).len(), export, "export {export}: one try");
+    }
+}
+
+/// When the pause after a failed read of a nested file ends, the generation changes for the file of the
+/// document that shows it, so that a canvas at rest draws it again. That is so for art drawn in the
+/// frame, for an effect, for a pattern tile and for a bitmap.
+#[test]
+fn a_canvas_at_rest_is_told_when_the_pause_of_a_file_it_shows_ends() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    LATER_BACK.store(false, std::sync::atomic::Ordering::SeqCst);
+    for (key, d, bitmap) in [
+        ("waits-drawn", doc_with("waits-drawn", b"places later-back-waits-drawn"), false),
+        ("waits-moved", doc_with("waits-moved", b"places-moved later-back-waits-moved"), false),
+        ("waits-tile", tiled_placed("waits-tile", "places later-back-waits-tile"), false),
+        ("waits-bitmap", doc_with("waits-bitmap", b"places-bent later-back-waits-bitmap"), true),
+    ] {
+        // The pauses of the files of earlier tests.
+        placed_document::end_pauses();
+        placed_document::end_due_pauses();
+        assert_eq!(placed_document::next_pause_end(), None, "{key}");
+        for _ in 0..3 {
+            if bitmap {
+                render(&d, true);
+            } else {
+                Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &exact_canvas_opts());
+            }
+            settle();
+        }
+        let left = placed_document::next_pause_end().expect("a pause");
+        assert!(left <= std::time::Duration::from_secs(60), "{key}: {left:?}");
+
+        let from = placed_document::generation();
+        let told = || placed_document::made_between(from, placed_document::generation()).expect("what was made");
+        placed_document::end_due_pauses();
+        assert!(told().is_empty(), "{key}: during the pause");
+        placed_document::end_pauses();
+        placed_document::end_due_pauses();
+        assert!(told().contains(key), "{key}: after the pause");
+        assert_eq!(placed_document::next_pause_end(), None, "{key}: told once");
+    }
+}
+
+/// A bitmap that shows a file whose read is paused is made again after a pause, also when no pause that
+/// began before is left, as when the bitmap stays because its own file can't be parsed.
+#[test]
+fn a_bitmap_with_a_paused_file_waits_for_a_pause_of_its_own_when_none_is_left() {
+    let _serial = serial();
+    placed_document::end_pauses();
+    placed_document::end_due_pauses();
+    assert_eq!(placed_document::next_pause_end(), None);
+
+    placed_document::wait_with_bitmap("waits-kept-bitmap");
+    assert!(placed_document::next_pause_end().is_some(), "a pause begins");
+    let from = placed_document::generation();
+    placed_document::end_pauses();
+    placed_document::end_due_pauses();
+    let told = placed_document::made_between(from, placed_document::generation()).expect("what was made");
+    assert!(told.contains("waits-kept-bitmap"), "the canvas is told to redraw");
+    assert_eq!(placed_document::next_pause_end(), None, "told once");
+}
+
+/// A bitmap keeps showing the preview during a failed read's pause and shows the file's art
+/// after a successful retry at the same zoom.
+#[test]
+fn a_bitmap_retries_its_own_file_and_an_ordinary_nested_file_after_the_pause() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let own = "later-back-waits-own-bitmap";
+    for (key, file, d) in [
+        ("waits-ordinary-bitmap", "later-back-waits-ordinary-bitmap", doc_with("waits-ordinary-bitmap", b"places later-back-waits-ordinary-bitmap")),
+        (own, own, preview_only_doc(own)),
+    ] {
+        let can_read = |on| LATER_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+        let frame = || {
+            let pixel = render(&d, true).pixel(50, 30);
+            settle();
+            pixel
+        };
+        let end_pause = || {
+            let from = placed_document::generation();
+            placed_document::end_pauses();
+            placed_document::end_due_pauses();
+            let told = placed_document::made_between(from, placed_document::generation()).expect("what was made");
+            assert!(told.contains(key), "{key}: the canvas is told to redraw");
+            assert_eq!(placed_document::next_pause_end(), None, "{key}: told once");
+        };
+        placed_document::end_pauses();
+        placed_document::end_due_pauses();
+        can_read(false);
+        frame();
+        assert_eq!(frame(), [255; 4], "{key}: the preview");
+        assert_eq!(later_reads(file).len(), 1, "{key}: one read");
+        assert_eq!(placed_document::scheduled(key), 1, "{key}: one bitmap");
+        assert!(placed_document::next_pause_end().is_some(), "{key}: a pause");
+
+        end_pause();
+        assert_eq!(frame(), [255; 4], "{key}: the preview stays during the retry");
+        assert_eq!(later_reads(file).len(), 2, "{key}: one retry while still missing");
+        assert!(placed_document::next_pause_end().is_some(), "{key}: a new pause");
+        can_read(true);
+        assert_eq!(frame(), [255; 4], "{key}: the preview stays during the new pause");
+        assert_eq!(later_reads(file).len(), 2, "{key}: no read during the pause");
+        assert_eq!(placed_document::scheduled(key), 2, "{key}: no new bitmap during the pause");
+
+        end_pause();
+        frame();
+        assert_ne!(frame(), [255; 4], "{key}: the file's art");
+        assert_eq!(later_reads(file).len(), 3, "{key}: one retry after the new pause");
+        assert_eq!(placed_document::scheduled(key), 3, "{key}: one new bitmap");
+    }
 }
 
 /// Canvas frames that read files at once, as in the browser, share a pattern tile that shows the
@@ -3779,6 +3912,94 @@ fn nine_large_bitmaps_on_screen_are_not_made_again() {
     }
 }
 
+/// An 80×40 pixel preview of one color, as fine as the box of [`doc_with`] is drawn, with nothing
+/// else stored of the file.
+fn fine_preview(px: [u8; 4]) -> ImageBlob {
+    let pixels =
+        craft_image_codecs::Image::from_raw(80, 40, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, px.repeat(80 * 40))
+            .expect("an 80×40 image");
+    let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
+    let mut blob = ImageBlob::new("image/png", png.to_vec());
+    blob.proxy = Some(blob.bytes.clone());
+    blob
+}
+
+/// Two documents that store other previews of one file each show their own on screen.
+#[test]
+fn on_screen_each_document_shows_its_own_preview_of_a_file() {
+    let _serial = serial();
+    let key = "own-previews";
+    for color in [[255, 0, 0, 255], [0, 200, 0, 255], [255, 0, 0, 255]] {
+        let mut d = doc_with(key, b"own previews");
+        d.images.insert(key.into(), fine_preview(color));
+        render(&d, true);
+        settle();
+        assert_eq!(render(&d, true).pixel(50, 30), color);
+    }
+    assert_eq!(placed_document::scheduled(key), 2, "a bitmap for each preview");
+}
+
+/// A saved preview stands for its file in the color settings it was made with. In others the file is
+/// read again, though the preview is fine enough, and the preview shows when it can't be.
+#[test]
+fn on_screen_a_file_is_read_again_when_its_preview_shows_other_color_settings() {
+    use vectorcraft_color::cms;
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let settings = [cms::GENERIC_CMYK, cms::DEVICE_CMYK]
+        .map(|cmyk| Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap()));
+    let red = [255, 0, 0, 255];
+    // Both have equal previews: what is known of one is not known of the other file's.
+    for (key, other) in [("later-colors", [0, 0, 255, 255]), ("later-missing-colors", red)] {
+        let mut d = doc_with(key, b"later colors");
+        let blob = fine_preview(red);
+        d.images.insert(key.into(), blob.clone());
+        placed_document::note_preview_colors(key, &blob.bytes, &settings[0]);
+        let shown = |cms: &Arc<cms::Cms>| {
+            cms::with_active(cms.clone(), || {
+                render(&d, true);
+                settle();
+                render(&d, true).pixel(50, 30)
+            })
+        };
+        let before = later_reads(key).len();
+        let first = shown(&settings[0]);
+        assert_eq!(first, red, "{key}: the preview");
+        assert_eq!(later_reads(key).len(), before, "{key}: not read for it");
+        let second = shown(&settings[1]);
+        assert!(later_reads(key).len() > before, "{key}: read in the other settings");
+        assert_eq!(second, other, "{key}: what shows then");
+    }
+}
+
+/// A bitmap made for a caller is not shown to another one, which may read other linked files.
+#[test]
+fn on_screen_callers_that_may_read_other_files_have_bitmaps_of_their_own() {
+    use std::cell::Cell;
+    thread_local! {
+        static CALLER: Cell<u8> = const { Cell::new(0) };
+    }
+    struct Caller(u8);
+    impl vectorcraft_doc::placed_document::ReadScope for Caller {
+        fn same_here(&self) -> bool {
+            self.0 == CALLER.get()
+        }
+    }
+    if !super::in_own_process("tests::placed_document::on_screen_callers_that_may_read_other_files_have_bitmaps_of_their_own") {
+        return;
+    }
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_read_scope(|| Arc::new(Caller(CALLER.get())));
+    let d = doc("caller-bitmaps");
+    let asked = [0, 0, 1, 0, 1].map(|caller| {
+        CALLER.set(caller);
+        render(&d, true);
+        settle();
+        placed_document::scheduled("caller-bitmaps")
+    });
+    assert_eq!(asked, [1, 1, 2, 2, 2]);
+}
+
 /// A bitmap that was not kept (it would have taken the bitmaps past the most they may hold) is
 /// not asked for again: its file draws exactly at that zoom step, at once.
 #[test]
@@ -3787,7 +4008,8 @@ fn a_bitmap_not_kept_draws_exactly_without_being_asked_for() {
     let d = doc("unkept-1");
     render(&d, false);
     // The box is drawn at 2 pixels a point: zoom step 2.
-    placed_document::mark_unkept("unkept-1", 2.0);
+    let NodeKind::PlacedDocument(p) = &d.node(NodeId(50)).unwrap().kind else { panic!("a placed document") };
+    placed_document::mark_unkept(p, &d.images["unkept-1"], 2.0);
     let shown = render(&d, true);
     assert_eq!(&shown.pixel(50, 30)[..3], &[0, 0, 255], "the art, drawn exactly");
     assert_eq!(placed_document::scheduled("unkept-1"), 0, "not asked for");

@@ -5,37 +5,65 @@ use craft::theme::variant::Tone;
 use craft::ui::tile_grid::{BadgeKind, BadgeSlot, TileBadge};
 use egui::{Color32, Rect};
 use serde_json::{Map, Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use vectorcraft_doc::{ColorMode, Document, ExportAsset, Node, NodeId};
 
-/// The addresses of an asset's objects, back to front: the identity of its look.
-type Look = Vec<usize>;
+/// The versions of an asset's objects ([`super::node_version`]), back to front: the identity of its look.
+type Look = Vec<u64>;
 
 /// A document (uid) at one revision.
 type Revision = (u64, u64);
 
 /// The key of an asset thumbnail: its objects' look, the size, a CMYK document with Document Setup ›
-/// Don't Fill Open Paths, the color settings and the stroke trimming generation.
-type ThumbKey = (Look, u32, (bool, bool), u64, u64);
+/// Don't Fill Open Paths, the definitions its objects draw by name ([`super::definitions`]) with the color settings and
+/// plug-ins ([`super::picture_key`]), and the stroke trimming generation.
+type ThumbKey = (Look, u32, (bool, bool), (u64, u64), u64);
 
 /// The asset thumbnails kept, each with which making of it this is
-/// ([`crate::ink_retry::KeptPicture::tries`]): one made again takes the place of the one before.
-type Thumbs = HashMap<ThumbKey, (u64, egui::TextureHandle)>;
+/// ([`crate::ink_retry::KeptPicture::tries`]) and the documents (uid) that showed it: one made again takes the place of
+/// the one before.
+type Thumbs = crate::graphics::ShownPictures<ThumbKey, (u64, egui::TextureHandle, Arc<Mutex<HashSet<u64>>>), 512>;
+
+thread_local! {
+    static THUMBS: crate::graphics::TexCache<Thumbs> = crate::graphics::TexCache::default();
+    static DROPS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Drops the asset thumbnails that none of the `open` documents (uids) showed, also from the recordings of panels.
+pub fn forget_closed_thumbs(open: &[u64]) {
+    let mut dropped = false;
+    THUMBS.with(|c| {
+        c.borrow_mut().retain(|(.., shown_by)| {
+            let shown_by = shown_by.lock().unwrap_or_else(PoisonError::into_inner);
+            let kept = open.iter().any(|uid| shown_by.contains(uid));
+            dropped |= !kept;
+            kept
+        });
+    });
+    if dropped {
+        DROPS.with(|n| n.set(n.get() + 1));
+    }
+}
+
+/// How many times [`forget_closed_thumbs`] has dropped thumbnails. A recorded view of thumbnails is drawn again when this
+/// changes: a closed document that reopens has the same uid and revision.
+pub fn thumb_drops() -> u64 {
+    DROPS.with(Cell::get)
+}
 
 /// Asset `a` of `doc` (document uid and revision `revision`) fitted into `r` on white. Rendered once
-/// per size and look of its objects (an edited object is a new allocation, so its address is a free change
-/// detector, as in the Layers panel) and of the document's color mode (a CMYK document's objects
-/// are drawn through ink planes), the active color settings and profile generation, and stroke trimming,
+/// per size and look of its objects and of the document's color mode (a CMYK document's objects
+/// are drawn through ink planes), its symbols, patterns, brushes, images and swatches, the active color settings and
+/// profile generation, the installed plug-ins and stroke trimming,
 /// and again while it lacks a CMYK image for want of memory ([`crate::ink_retry`]). The panel and Export
 /// for Screens share these pictures, so both show the image once there is memory.
-pub fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Document, a: &ExportAsset, r: Rect) {
+pub fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Arc<Document>, a: &ExportAsset, r: Rect) {
     thread_local! {
-        static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
-        /// The addresses of each asset's objects in one document revision (no tree walks per frame).
+        static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
+        /// The versions of each asset's objects in one document revision (no tree walks per frame).
         static KEYS: RefCell<(Revision, HashMap<u64, Look>)> = RefCell::new(Default::default());
-        static CACHE: crate::graphics::TexCache<Thumbs> = crate::graphics::TexCache::default();
     }
     painter.rect_filled(r, 0.0, Color32::WHITE);
     if !painter.clip_rect().intersects(r) {
@@ -47,24 +75,27 @@ pub fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Document, 
         if k.0 != revision {
             *k = (revision, HashMap::new());
         }
-        k.1.entry(a.id).or_insert_with(|| ids().iter().filter_map(|id| doc.node(*id)).map(|n| std::ptr::from_ref(n) as usize).collect()).clone()
+        k.1.entry(a.id).or_insert_with(|| ids().iter().filter_map(|id| doc.node_arc(*id)).map(super::node_version).collect()).clone()
     });
     let px = (r.width() * painter.ctx().pixels_per_point()).round().max(8.0) as u32;
     let drawn = (doc.color_mode == ColorMode::Cmyk, doc.setup.dont_fill_open_paths);
-    let key = (nodes, px, drawn, super::color_key(), vectorcraft_render::effects::stroke::trim_generation());
+    let by_name = (super::definitions(doc), super::picture_key());
+    let key = (nodes, px, drawn, by_name, vectorcraft_render::effects::stroke::trim_generation());
     let kept = crate::ink_retry::KeptPicture::new(painter.ctx(), "asset-thumbs", &key);
     let tries = kept.tries();
-    let tex = CACHE.with(|c| c.borrow().get(&key).filter(|(made, _)| *made == tries).map(|(_, tex)| tex.clone())).or_else(|| {
+    let ctx = painter.ctx();
+    let shown = THUMBS.with(|c| {
+        c.borrow_mut().get(ctx, &key, |(made, ..)| *made == tries).map(|(_, tex, shown_by)| {
+            shown_by.lock().unwrap_or_else(PoisonError::into_inner).insert(revision.0);
+            tex.clone()
+        })
+    });
+    let tex = shown.or_else(|| {
         let art: Vec<&Node> = ids().iter().filter_map(|id| doc.node(*id)).collect();
         let color = kept.draw(|| RENDERER.with(|rr| thumb_image(&mut rr.borrow_mut(), doc, &art, px)))?;
-        let tex = painter.ctx().load_texture(format!("asset-thumb-{}", a.id), color, egui::TextureOptions::LINEAR);
-        CACHE.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.len() > 512 {
-                c.clear();
-            }
-            c.insert(key, (tries, tex.clone()));
-        });
+        let tex = ctx.load_texture(format!("asset-thumb-{}", a.id), color, egui::TextureOptions::LINEAR);
+        let shown_by = Arc::new(Mutex::new(HashSet::from([revision.0])));
+        THUMBS.with(|c| c.borrow_mut().insert(ctx, key, (tries, tex.clone(), shown_by)));
         Some(tex)
     });
     if let Some(t) = tex {
@@ -172,6 +203,11 @@ pub(crate) fn write_assets(
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
     use super::{Document, Node};
+
+    /// How many asset thumbnails this thread keeps.
+    pub fn thumb_count() -> usize {
+        super::THUMBS.with(|c| c.borrow().len())
+    }
 
     /// `thumb_image` of this module.
     pub fn thumb_image(r: &mut vectorcraft_render::Renderer, doc: &Document, art: &[&Node], px: u32) -> Option<egui::ColorImage> {

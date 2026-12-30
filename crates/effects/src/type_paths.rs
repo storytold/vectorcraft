@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use craft_geom::{Affine, BezPath, Rect, Shape};
 use kurbo::PathEl;
@@ -23,6 +23,7 @@ pub struct TypePaths {
     stroke: Option<BezPath>,
     /// Of each glyph and bar, where its elements end in `fill`, and whether `stroke` holds its outside.
     glyphs: Vec<(usize, bool)>,
+    fills_alike: OnceLock<bool>,
 }
 
 impl TypePaths {
@@ -36,6 +37,7 @@ impl TypePaths {
 
     /// Add `outline`, a glyph or bar. Strokes follow `outside` in place of its contours when given.
     pub(crate) fn push_outline(&mut self, outline: &BezPath, outside: Option<&BezPath>) {
+        let _ = self.fills_alike.take();
         if outside.is_some() && self.stroke.is_none() {
             self.stroke = Some(self.fill.clone());
         }
@@ -79,6 +81,7 @@ impl TypePaths {
 
     /// Move the paths by `xf`.
     pub fn apply_affine(&mut self, xf: Affine) {
+        let _ = self.fills_alike.take();
         self.fill.apply_affine(xf);
         if let Some(stroke) = &mut self.stroke {
             stroke.apply_affine(xf);
@@ -101,9 +104,19 @@ impl TypePaths {
     /// Overlapping boxes can require separate paths if a contour crosses itself or the letters
     /// wind differently. It is false past 20 million pairs of boxes and segments.
     pub fn fills_alike(&self) -> bool {
-        if self.stroke.is_none() {
-            return true;
-        }
+        *self.fills_alike.get_or_init(|| self.stroke.is_none() || !self.letters_oppose(|a, b| a.outside || b.outside))
+    }
+
+    /// Do the letters cover the same area on a path each, filled nonzero, as together on [`Self::fill`]?
+    /// Contours that run against each other leave spots open on one path that a letter on a path of its
+    /// own fills. It is false where [`Self::fills_alike`] can't tell.
+    pub fn letters_fill_alone(&self) -> bool {
+        !self.letters_oppose(|_, _| true)
+    }
+
+    /// Do the boxes of two letters that `counts` holds for overlap where the letters can wind
+    /// differently? True past [`CHECKS`].
+    fn letters_oppose(&self, counts: impl Fn(&Letter<'_>, &Letter<'_>) -> bool) -> bool {
         let mut start = 0;
         let mut letters = Vec::with_capacity(self.glyphs.len());
         for &(end, outside) in &self.glyphs {
@@ -122,17 +135,17 @@ impl TypePaths {
         for (i, a) in letters.iter().enumerate() {
             let end = along(&a.bounds).1;
             for b in letters.get(i + 1..).unwrap_or_default().iter().take_while(|b| along(&b.bounds).0 < end) {
-                if checks == 0 || a.uncovers(b, &mut checks) {
-                    return false;
+                if checks == 0 || (counts(a, b) && a.opposes(b, &mut checks)) {
+                    return true;
                 }
                 checks = checks.saturating_sub(1);
             }
         }
-        true
+        false
     }
 }
 
-/// The most pairs of boxes and segments [`TypePaths::fills_alike`] compares.
+/// The most pairs of boxes and segments [`TypePaths::letters_oppose`] compares.
 const CHECKS: usize = 20_000_000;
 
 /// A glyph or bar of [`TypePaths`].
@@ -146,10 +159,9 @@ struct Letter<'a> {
 }
 
 impl Letter<'_> {
-    /// Can this letter and `other` fill differently together once a stroke's outside replaces the
-    /// contours of one of them?
-    fn uncovers(&self, other: &Self, checks: &mut usize) -> bool {
-        if !(self.outside || other.outside) || self.bounds.intersect(other.bounds).area() <= 0.0 {
+    /// Do the boxes of this letter and `other` overlap, and can the two wind differently?
+    fn opposes(&self, other: &Self, checks: &mut usize) -> bool {
+        if self.bounds.intersect(other.bounds).area() <= 0.0 {
             return false;
         }
         let forward = *self.forward.get_or_init(|| direction(self.contours, checks));
@@ -206,24 +218,33 @@ fn direction(contours: &[PathEl], checks: &mut usize) -> Option<bool> {
     Some(total > 0.0)
 }
 
-/// Whether nonadjacent segments of the flattened contour meet, allowing lobes with opposite winding.
-/// Returns `None` if comparing the segment pairs exceeds `checks`.
+/// Whether nonadjacent segments of the contour meet, allowing lobes with opposite winding. It is
+/// flattened within 1/100000 of its size, so a lobe that is lost is too small to see. Returns `None` if
+/// the segments and the pairs of them to compare exceed `checks`.
 fn crosses_itself(path: &BezPath, checks: &mut usize) -> Option<bool> {
     let bounds = path.bounding_box();
     if bounds.area() <= 0.0 {
         return Some(false);
     }
-    let tolerance = bounds.width().max(bounds.height()) / 1000.0;
+    let tolerance = bounds.width().max(bounds.height()) / 100_000.0;
     let mut lines = segments(path, tolerance);
     lines.retain(|line| line.p0 != line.p1);
     let closing = lines.first().zip(lines.last()).map(|(first, last)| kurbo::Line::new(last.p1, first.p0));
     lines.extend(closing.filter(|line| line.p0 != line.p1));
-    let edges: Vec<_> = lines.iter().map(|line| (line, Rect::from_points(line.p0, line.p1))).collect();
-    for (i, (a, ab)) in edges.iter().enumerate() {
-        let end = edges.len() - usize::from(i == 0);
-        for (b, bb) in edges.get(i + 2..end).unwrap_or_default() {
+    *checks = checks.checked_sub(lines.len())?;
+    // Along the longer side of the contour, each segment has the fewest others beside it.
+    let down = bounds.height() > bounds.width();
+    let along = |b: &Rect| if down { (b.y0, b.y1) } else { (b.x0, b.x1) };
+    let last = lines.len().saturating_sub(1);
+    let mut edges: Vec<_> = lines.iter().enumerate().map(|(at, line)| (at, line, Rect::from_points(line.p0, line.p1))).collect();
+    edges.sort_unstable_by(|(_, _, a), (_, _, b)| along(a).0.total_cmp(&along(b).0));
+    for (i, (at, a, ab)) in edges.iter().enumerate() {
+        let end = along(ab).1;
+        for (beside, b, bb) in edges.get(i + 1..).unwrap_or_default().iter().take_while(|(_, _, b)| along(b).0 <= end) {
             *checks = checks.checked_sub(1)?;
-            if ab.x0 <= bb.x1 && bb.x0 <= ab.x1 && ab.y0 <= bb.y1 && bb.y0 <= ab.y1 && distance(a, b) == 0.0 {
+            let apart = at.abs_diff(*beside);
+            let adjacent = apart == 1 || apart == last;
+            if !adjacent && ab.x0 <= bb.x1 && bb.x0 <= ab.x1 && ab.y0 <= bb.y1 && bb.y0 <= ab.y1 && distance(a, b) == 0.0 {
                 return Some(true);
             }
         }

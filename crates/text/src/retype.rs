@@ -374,6 +374,28 @@ impl RetypeIndex {
         Self::build_unloaded_near(db, face, keys, &[], None)
     }
 
+    /// The index of `outlines`, each drawn in font units in place of the outline of the glyph of a face that
+    /// comes with it: a shape that matches one is that glyph. At most [`MAX_GLYPHS`] outlines of
+    /// [`MAX_FACES`] faces are taken.
+    pub fn of_outlines(outlines: impl IntoIterator<Item = (Arc<FontFace>, u32, char, BezPath)>) -> Self {
+        let mut kept: Vec<Arc<FontFace>> = vec![];
+        let mut entries = vec![];
+        for (face, gid, ch, outline) in outlines.into_iter().take(MAX_GLYPHS) {
+            let at = match kept.iter().position(|k| k.id() == face.id()) {
+                Some(at) => at,
+                None if kept.len() < MAX_FACES => {
+                    kept.push(face);
+                    kept.len() - 1
+                }
+                None => continue,
+            };
+            if let Some(sig) = signatures(&outline, false).into_iter().next() {
+                entries.push(Entry { face: at, gid, ch, sig, drawn: outline_hash(&outline), outline, exact: true });
+            }
+        }
+        Self::indexed(kept, entries)
+    }
+
     /// The near keys an index looks glyphs up by: the first [`MAX_NEAR_KEYS`] of `near` that a
     /// glyph can have.
     fn near_keys(near: &[NearKey]) -> Vec<NearKey> {
@@ -1392,6 +1414,29 @@ struct KeptKeys {
     faces: HashMap<(u64, u32, Option<Script>), FaceKeys>,
 }
 
+fn all_kept_keys() -> &'static std::sync::Mutex<KeptKeys> {
+    static KEPT: std::sync::OnceLock<std::sync::Mutex<KeptKeys>> = std::sync::OnceLock::new();
+    KEPT.get_or_init(Default::default)
+}
+
+/// The keys [`face_keys`] keeps for `face`, those of the characters of `script` alone when one is given. No
+/// glyph is drawn: `None` when they are not kept.
+fn kept_face_keys(db: &FontDb, face: &FontFace, script: Option<Script>) -> Option<FaceKeys> {
+    let generation = db.generation();
+    let whole = {
+        let mut k = all_kept_keys().lock().unwrap_or_else(|e| e.into_inner());
+        if k.generation != generation {
+            *k = KeptKeys { generation, ..Default::default() };
+        }
+        if let Some(keys) = k.faces.get(&(db.id(), face.id(), script)) {
+            return Some(keys.clone());
+        }
+        k.faces.get(&(db.id(), face.id(), None)).cloned()?
+    };
+    let glyphs: HashMap<u32, char> = matched_glyphs(face, script).into_iter().collect();
+    Some(Arc::new(whole.iter().filter_map(|&(gid, _, key, count)| Some((gid, *glyphs.get(&gid)?, key, count))).collect()))
+}
+
 /// [`FaceKeys`] of `face`, worked out once per face (each glyph drawn once, past the outline
 /// cache) and kept: a later Retype samples only the glyphs whose key a selected shape has. Keys
 /// already kept stay while new faces' keys would not fit, so a run over more faces than fit still
@@ -1399,23 +1444,11 @@ struct KeptKeys {
 /// `script`, the keys of its characters alone: taken from the whole face's when those are kept, and
 /// otherwise worked out and kept by script, with no other glyph drawn.
 fn face_keys(db: &FontDb, face: &FontFace, script: Option<Script>) -> FaceKeys {
-    static KEPT: std::sync::OnceLock<std::sync::Mutex<KeptKeys>> = std::sync::OnceLock::new();
-    let kept = KEPT.get_or_init(Default::default);
+    let kept = all_kept_keys();
     let at = (db.id(), face.id(), script);
     let generation = db.generation();
-    let whole = {
-        let mut k = kept.lock().unwrap_or_else(|e| e.into_inner());
-        if k.generation != generation {
-            *k = KeptKeys { generation, ..Default::default() };
-        }
-        if let Some(keys) = k.faces.get(&at) {
-            return keys.clone();
-        }
-        k.faces.get(&(db.id(), face.id(), None)).cloned()
-    };
-    if let Some(whole) = whole {
-        let glyphs: HashMap<u32, char> = matched_glyphs(face, script).into_iter().collect();
-        return Arc::new(whole.iter().filter_map(|&(gid, _, key, count)| Some((gid, *glyphs.get(&gid)?, key, count))).collect());
+    if let Some(keys) = kept_face_keys(db, face, script) {
+        return keys;
     }
     let keys: FaceKeys = Arc::new(drawn_keys(db, face, script).map(|(gid, ch, key, count, _)| (gid, ch, key, count)).collect());
     let mut k = kept.lock().unwrap_or_else(|e| e.into_inner());
@@ -1438,6 +1471,16 @@ fn face_keys(db: &FontDb, face: &FontFace, script: Option<Script>) -> FaceKeys {
         k.faces.insert(at, keys.clone());
     }
     keys
+}
+
+/// The glyphs of `face` that an index matches and that may have several contours, those of the characters of
+/// `script` alone when one is given: the id and character of each. No glyph is drawn for it: the glyphs of one
+/// contour are left out when an index of the face has kept the numbers of contours.
+pub fn glyphs_of_several_contours(db: &FontDb, face: &FontFace, script: Option<Script>) -> Vec<(u32, char)> {
+    match kept_face_keys(db, face, script) {
+        Some(keys) => keys.iter().filter(|(_, _, _, contours)| *contours > 1).map(|&(gid, ch, _, _)| (gid, ch)).collect(),
+        None => matched_glyphs(face, script),
+    }
 }
 
 /// The glyphs of `face` that are matched, under the lowest character that maps to each: its
@@ -3192,6 +3235,20 @@ mod tests {
         assert!(!Script::Japanese.reads(&db, family) && Script::Roman.reads(&db, family));
         db.add_font(crate::test_fonts::ideograph_optical_font().unwrap());
         assert!(!db.installed_family_traits(family).japanese && Script::Japanese.reads(&db, family));
+    }
+
+    #[test]
+    fn an_index_of_given_outlines_matches_them_as_their_glyphs() {
+        let db = FontDb::global();
+        let face = db.face("Source Sans 3", "Regular").unwrap();
+        let several: Vec<char> = glyphs_of_several_contours(db, &face, None).into_iter().map(|(_, ch)| ch).collect();
+        assert_eq!(['i', 'o'].map(|ch| several.contains(&ch)), [true, true]);
+        // An n drawn as the outline of the letter b.
+        let b = db.outline_uncached(&face, face.glyph_for('b'));
+        let index = RetypeIndex::of_outlines([(face.clone(), face.glyph_for('n'), 'n', b.clone())]);
+        let found: Vec<(char, u32, bool)> = index.all_matches(&(Affine::scale(0.03) * b)).iter().map(|m| (m.ch, m.gid, m.exact)).collect();
+        assert_eq!(found, [('n', face.glyph_for('n'), true)]);
+        assert_eq!(index.all_matches(&db.outline_uncached(&face, face.glyph_for('n'))).len(), 0);
     }
 
     /// A face read from an installed file and not loaded is indexed as a loaded one is, and the

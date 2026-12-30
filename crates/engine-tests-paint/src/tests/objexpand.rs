@@ -1031,6 +1031,56 @@ fn reshaped_type_keeps_the_shadow_through_its_lowest_fill_when_expanded() {
     assert!(diff < 100, "{diff} pixels differ");
 }
 
+/// A Transform effect listed after the drop shadow of type scales that shadow's offset on the canvas.
+/// Expand Appearance keeps it, also when a fill below the characters casts a shadow of its own.
+#[test]
+fn a_types_shadow_beside_that_of_its_fill_expands_scaled_by_a_later_transform() {
+    let mut s = session();
+    let style = vectorcraft_doc::text::CharStyle::default();
+    if vectorcraft_text::FontDb::global().face(&style.font_family, &style.font_style).is_none() {
+        eprintln!("skipped: built without a font that draws the type");
+        return;
+    }
+    // The edges of the letters lie between whole pixels. Images that are finer than the canvas after the
+    // Transform effect doubles their size keep them sharp.
+    run(&mut s, "document.rasterEffectsSettings", json!({"resolution": 288}));
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 70, "y": 120, "text": "HI", "size": 60}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    let shadow = |x: f64, y: f64| json!({"x": x, "y": y, "blur": 0, "opacity": 100, "mode": "normal", "color": "#0000ff"});
+    let effect = |id: &str, params: Value| vectorcraft_render::effects::new_effect(id, &params).unwrap();
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    fill.effects.push(effect("stylize.dropShadow", shadow(0.0, 3.0)));
+    s.edit("Fill", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        n.appearance.items = vec![AppearanceItem::Fill(fill)];
+        n.appearance.set_contents_at(1);
+        n.appearance.effects =
+            vec![effect("stylize.dropShadow", shadow(8.0, 0.0)), effect("distort.transform", json!({"scaleH": 200, "scaleV": 200}))];
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let mut live = 0;
+    selected(&s).walk(&mut |n| live += n.appearance.effects.len() + n.appearance.items.iter().map(|i| i.effects().len()).sum::<usize>());
+    assert_eq!(live, 0, "the shadows became images");
+    let after = render(&s);
+    // The images are drawn between whole pixels, which changes the smoothed edges of the shadows. Each pixel
+    // keeps a color between those that it and the pixels around it had. A shadow offset by half as much
+    // would break that in a strip along the letters.
+    let strays = |x: u32, y: u32| {
+        let around: Vec<_> = (y - 1..=y + 1).flat_map(|v| (x - 1..=x + 1).map(move |u| (u, v))).map(|(u, v)| before.pixel(u, v)).collect();
+        after.pixel(x, y).iter().enumerate().any(|(i, q)| {
+            let least = around.iter().map(|p| p[i]).min().unwrap();
+            let most = around.iter().map(|p| p[i]).max().unwrap();
+            *q < least.saturating_sub(64) || *q > most.saturating_add(64)
+        })
+    };
+    let diff = (1..199).flat_map(|y| (1..199).map(move |x| (x, y))).filter(|&(x, y)| strays(x, y)).count();
+    assert_eq!(diff, 0, "{diff} pixels have a color that was not beside them");
+}
+
 #[test]
 fn a_blurred_type_fill_expands_with_its_frame_when_it_multiplies() {
     let style = vectorcraft_doc::text::CharStyle::default();
@@ -1395,6 +1445,27 @@ fn a_shadows_blend_mode_lost_in_an_image_warns_once() {
         run(&mut s, "select.set", json!({"ids": ids}));
         let out = run(&mut s, "effect.expandAppearance", json!({}));
         assert_eq!(out["warningDetails"], warning, "{effects:?}");
+    }
+}
+
+/// The image of a group with a Multiply Inner Glow does not blend the glow with the art behind a
+/// half-transparent member.
+#[test]
+fn a_groups_inner_glow_over_a_translucent_member_warns_when_expanded() {
+    for (opacity, warning) in [(1.0, Value::Null), (0.5, json!([BLEND_LOSS_WARNING]))] {
+        let mut s = session();
+        let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 50, "height": 50}))["id"].as_u64().unwrap());
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "paint.setFill", json!({"color": "#2255cc"}));
+        s.edit("Opacity", |d, _| {
+            d.node_mut(id).unwrap().opacity = opacity;
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "object.group", json!({}));
+        run(&mut s, "effect.apply", json!({"effect": "stylize.innerGlow", "params": {"mode": "multiply", "color": "#888888", "blur": 4}}));
+        let out = run(&mut s, "effect.expandAppearance", json!({}));
+        assert_eq!(out["warningDetails"], warning, "opacity {opacity}: {out}");
     }
 }
 

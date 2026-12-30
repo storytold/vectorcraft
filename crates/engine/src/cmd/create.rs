@@ -116,7 +116,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rectangle",
             [],
             None,
-            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), parent?: id (instead of onLayer: a shown, unlocked layer or group, and the shape goes on top of its contents, whatever the drawing mode; refused: the groups text.create's parent refuses), memberOf?: id (instead of onLayer and parent: a shown, unlocked compound path, compound shape or group, and the shape becomes a path on top of its contents in the same step, with the paint and pixel alignment node.move gives one there; a group on a locked artboard is taken and a compound path on one refused, as node.move does; refused: the other groups parent refuses), radius?: pt, rotation?: deg clockwise about the centre (0: upright), align?: bool = true (false ignores Align New Objects to Pixel Grid), reversed?: bool = false (true: a plain path that runs the other way, as path.reverse makes it), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), parent?: id (instead of onLayer: a shown, unlocked layer or group, and the shape goes on top of its contents, whatever the drawing mode; refused: the groups text.create's parent refuses), memberOf?: id (instead of onLayer and parent: a shown, unlocked compound path, compound shape or group, and the shape becomes a path on top of its contents in the same step, with the paint and pixel alignment node.move gives one there; a group on a locked artboard is taken and a compound path on one refused, as node.move does; refused: the other groups parent refuses), radius?: pt (0 or more), rotation?: deg clockwise about the centre (0: upright), align?: bool = true (false ignores Align New Objects to Pixel Grid), reversed?: bool = false (true: a plain path that runs the other way, as path.reverse makes it), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             rectangle
         ),
@@ -134,7 +134,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Polygon",
             [],
             None,
-            "{cx, cy, radius? (required unless edgeLength is given), edgeLength?: positive pt between adjacent corners (sets size instead of radius), onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), memberOf?: id (as shape.rectangle), reversed?: bool = false (as shape.rectangle), sides=6, rotation?: deg clockwise (0: a corner straight up), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{cx, cy, radius? (required unless edgeLength is given), edgeLength?: positive pt between adjacent corners (sets size instead of radius), onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), memberOf?: id (as shape.rectangle), reversed?: bool = false (as shape.rectangle), sides=6 (3..1000), rotation?: deg clockwise (0: a corner straight up), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             polygon
         ),
@@ -143,7 +143,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Star",
             [],
             None,
-            "{cx, cy, radius1? (required unless edgeLength is given), radius2?: pt (default: half radius1), edgeLength?: positive pt between adjacent anchors (scales both radii proportionally; with no radii, inner:outer is 1:2), onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), memberOf?: id (as shape.rectangle), reversed?: bool = false (as shape.rectangle), points=5, rotation?: deg clockwise (0: a point straight up), select?: bool = true (false keeps the prior selection)} → {id}: a live star (a plain path when reversed or in a compound path) whose points and ratio object.setLiveShape changes",
+            "{cx, cy, radius1? (required unless edgeLength is given), radius2?: pt (default: half radius1), edgeLength?: positive pt between adjacent anchors (scales both radii proportionally; with no radii, inner:outer is 1:2), onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), memberOf?: id (as shape.rectangle), reversed?: bool = false (as shape.rectangle), points=5 (2..1000), rotation?: deg clockwise (0: a point straight up), select?: bool = true (false keeps the prior selection)} → {id}: a live star (a plain path when reversed or in a compound path) whose points and ratio object.setLiveShape changes",
             has_doc,
             star
         ),
@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flare",
             [],
             None,
-            "{cx, cy, diameter=100, opacity=50 (%), brightness=30 (%), growth=20 (%), fuzziness=50 (%), rays=15, longest=300 (%), rayFuzziness=100 (%), rotation=0 (deg, turns the rays clockwise; the bounding box turns with them only at the negative of prefs constrainAngle), x2?, y2? (ring end, both or neither: one alone is an error; else pathLength at direction), pathLength=300, rings=10, largest=50 (%), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{cx, cy, diameter=100 (1 or more), opacity=50 (% 0..100), brightness=30 (% 0..100), growth=20 (% 0..1000), fuzziness=50 (% 0..100), rays=15 (0..50), longest=300 (% 0..1000), rayFuzziness=100 (% 0..100; a setting outside its range is an error), rotation=0 (deg, turns the rays clockwise; the bounding box turns with them only at the negative of prefs constrainAngle), x2?, y2? (ring end, both or neither: one alone is an error; else pathLength at direction), pathLength=300, rings=10 (0..50), largest=50 (% 0..1000), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             super::flare::flare
         ),
@@ -170,7 +170,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Flare",
             [],
             None,
-            "{ids?|id?: flares (default: the selected flares), cx?, cy? (the center, where it is drawn now), x2?, y2? (the rings' end point, where it is drawn now; else pathLength at direction from the center, both where it is drawn now, when either is given; else where it was), diameter?, opacity?, brightness?, growth?, fuzziness?, rays?, longest?, rayFuzziness?, rotation? (deg, turns the rays clockwise; the bounding box keeps its angle), pathLength?, rings?, largest?, direction? (as shape.flare: what is left out stays as it was)} draws each flare again in its place, moved, scaled, rotated, reflected or sheared as it has been since it was drawn, as one undo step (none when nothing changes); a flare whose parts were edited, or that is locked or hidden, is not one → {ids}",
+            "{ids?|id?: flares (default: the selected flares), cx?, cy? (the center, where it is drawn now), x2?, y2? (the rings' end point, where it is drawn now; else pathLength at direction from the center, both where it is drawn now, when either is given; else where it was), diameter?, opacity?, brightness?, growth?, fuzziness?, rays?, longest?, rayFuzziness?, rotation? (deg, turns the rays clockwise; the bounding box keeps its angle), pathLength?, rings?, largest?, direction? (as shape.flare, with the same ranges: what is left out stays as it was)} draws each flare again in its place, moved, scaled, rotated, reflected or sheared as it has been since it was drawn, as one undo step (none when nothing changes); a flare whose parts were edited, or that is locked or hidden, is not one → {ids}",
             has_doc,
             super::flare::edit_flare
         ),
@@ -206,7 +206,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Spiral",
             [],
             None,
-            "{cx, cy, radius, decay=80 (%), segments=10, clockwise?, rotation?: deg clockwise about (cx, cy), select?: bool = true (false keeps the prior selection)} (0: outer end at (cx + radius, cy)) → {id}",
+            "{cx, cy, radius, decay=80 (%), segments=10 (2..1000), clockwise?, rotation?: deg clockwise about (cx, cy), select?: bool = true (false keeps the prior selection)} (0: outer end at (cx + radius, cy)) → {id}",
             has_doc,
             spiral
         ),
@@ -233,7 +233,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rectangular Grid",
             [],
             None,
-            "{x, y, width, height, rows=5, columns=5 (whole numbers; at most 999), rowSkew=0, columnSkew=0 (−500…500 %: + crowds the horizontal dividers toward the top, the vertical ones toward the right), frame=true (the outside as one rectangle, else its four sides), fill=false (the current fill, else none), rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x, y, width, height, rows=5, columns=5 (whole numbers from 0 to 999), rowSkew=0, columnSkew=0 (−500…500 %: + crowds the horizontal dividers toward the top, the vertical ones toward the right), frame=true (the outside as one rectangle, else its four sides), fill=false (the current fill, else none), rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             rect_grid
         ),
@@ -242,7 +242,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Polar Grid",
             [],
             None,
-            "{x, y, width, height, concentric=5, radial=5 (whole numbers; at most 999), concentricSkew=0, radialSkew=0 (−500…500 %: + crowds the ellipses toward the outside, the radial dividers clockwise of the top one), compound=false (the ellipses pair up into compound-path rings), fill=false (the current fill, else none), rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x, y, width, height, concentric=5, radial=5 (whole numbers from 0 to 999), concentricSkew=0, radialSkew=0 (−500…500 %: + crowds the ellipses toward the outside, the radial dividers clockwise of the top one), compound=false (the ellipses pair up into compound-path rings), fill=false (the current fill, else none), rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             polar_grid
         ),
@@ -515,7 +515,7 @@ fn inside_target(st: &crate::DocState) -> Option<NodeId> {
 }
 
 fn draw_mode(s: &mut Session, p: &Value) -> Result<Value> {
-    let mode = match super::text_param(p, "mode", "view.drawMode")? {
+    let mode = match super::recorded_text(p, "mode", "view.drawMode")? {
         Some("behind") => crate::DrawMode::Behind,
         Some("inside") => crate::DrawMode::Inside,
         Some("normal") => crate::DrawMode::Normal,
@@ -603,9 +603,8 @@ fn rect_transform(r: Rect, p: &Value, cmd: &str) -> Result<Affine> {
 }
 
 fn rectangle(s: &mut Session, p: &Value) -> Result<Value> {
-    check_numbers(p, &["radius"], "shape.rectangle")?;
+    let radius = super::number_at_least(p, "radius", 0.0, 0.0, "shape.rectangle")?;
     let r = rect_of(p, "shape.rectangle")?;
-    let radius = f64_or(p, "radius", 0.0).max(0.0);
     let live = LiveShape::Rectangle {
         w: r.width(),
         h: r.height(),
@@ -861,15 +860,20 @@ fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// The whole-number count `p` gives for `key` (`5` or `5.0`), or `default` when it is left out or
-/// null. A fraction, a negative, a non-finite or a non-number is an error rather than the default.
-fn count_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<u64> {
-    let n = number_or(p, key, default as f64, cmd)?;
+/// The nonnegative whole-number count `p` gives for `key` (`5` or `5.0`), read by [`number_or`].
+pub(super) fn count_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
+    let n = number_or(p, key, default, cmd)?;
     if n.is_finite() && n >= 0.0 && n.fract() == 0.0 {
-        Ok(n as u64)
+        Ok(n)
     } else {
         Err(bad(cmd, format!("`{key}` must be a whole number of at least 0, not {n}")))
     }
+}
+
+/// The count of a shape's sides, points or segments, as [`count_or`] reads it: from `least` to 1000.
+fn part_count(p: &Value, key: &str, default: f64, least: f64, cmd: &str) -> Result<u32> {
+    let count = count_or(p, key, default, cmd)?;
+    super::in_range(count, key, (least, 1000.0), cmd).map(|n| n as u32)
 }
 
 fn edge_length(p: &Value, command: &str) -> Result<Option<f64>> {
@@ -887,7 +891,7 @@ fn polygon(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shape.polygon";
     let c = Point::new(f64_req(p, "cx", C)?, f64_req(p, "cy", C)?);
     check_numbers(p, &["rotation"], C)?;
-    let sides = count_or(p, "sides", 6, C)?.clamp(3, 1000) as u32;
+    let sides = part_count(p, "sides", 6.0, 3.0, C)?;
     let edge = edge_length(p, C)?;
     let r = match edge {
         Some(edge) => {
@@ -914,7 +918,7 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
     let mut r1 = if edge.is_some() { number_or(p, "radius1", 1.0, C)? } else { f64_req(p, "radius1", C)? }.abs();
     check_numbers(p, &["radius2", "rotation"], C)?;
     let mut r2 = f64_or(p, "radius2", r1 / 2.0).abs();
-    let n = count_or(p, "points", 5, C)?.clamp(2, 1000) as u32;
+    let n = part_count(p, "points", 5.0, 2.0, C)?;
     if let Some(edge) = edge {
         let largest = r1.max(r2);
         if largest == 0.0 {
@@ -1082,7 +1086,7 @@ fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("shape.spiral", "rotation must be finite"));
     }
     let c = Point::new(f64_req(p, "cx", "shape.spiral")?, f64_req(p, "cy", "shape.spiral")?);
-    let segments = count_or(p, "segments", 10, "shape.spiral")?.clamp(2, 1000) as u32;
+    let segments = part_count(p, "segments", 10.0, 2.0, "shape.spiral")?;
     let path = shapes::spiral(
         c,
         f64_req(p, "radius", "shape.spiral")?,
@@ -1319,14 +1323,16 @@ fn grid_group(s: &mut Session, label: &str, (paths, bbox_angle): (Vec<PathData>,
 
 /// A grid's divider count `count` (5 when absent; a whole number of 0 or more, so 4.0 gives 4, and
 /// anything else, such as null, 2.5, -1 or `"3"`, is an error; at most 999) with its skew `key` in
-/// percent (0 when absent, clamped to ±[`shapes::GRID_SKEW_MAX`]; null is an error).
+/// percent (0 when absent). A live call rejects null and values outside ±[`shapes::GRID_SKEW_MAX`].
+/// A saved step uses the nearest limit.
 fn dividers(p: &Value, count: &str, key: &str, cmd: &str) -> Result<(u32, f64)> {
-    let n = count_or(p, count, 5, cmd)?.min(999) as u32;
+    let n = count_or(p, count, 5.0, cmd)?;
+    let n = super::in_range(n, count, (0.0, 999.0), cmd)? as u32;
     let skew = match super::given(p, key) {
         None => 0.0,
         Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?,
     };
-    Ok((n, skew.clamp(-shapes::GRID_SKEW_MAX, shapes::GRID_SKEW_MAX)))
+    Ok((n, super::in_range(skew, key, (-shapes::GRID_SKEW_MAX, shapes::GRID_SKEW_MAX), cmd)?))
 }
 
 /// A grid's on/off option `key` (`default` when absent), read by [`switch_or`](super::switch_or).
@@ -1543,13 +1549,12 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
     let x = f64_req(p, "x", "text.create")?;
     let y = f64_req(p, "y", "text.create")?;
     super::paint::check_keep_model(p, "text.create")?;
-    check_numbers(p, &["size"], "text.create")?;
     check_switches(p, &["vertical", "placeholder"], "text.create")?;
     super::color_param(p, "color", "text.create")?;
     if let Some(a) = p.get("area") {
         check_numbers(a, &["width", "height"], "text.create")?;
     }
-    let text = super::text_param(p, "text", "text.create")?.unwrap_or("");
+    let text = super::recorded_text(p, "text", "text.create")?.unwrap_or("");
     let mut t = TextObject::point(Point::new(x, y), text, new_type_style(s, p, "text.create")?);
     // Turned about the point (the first baseline's start, an area's top-left corner): type set
     // along a Constrain Angle.
@@ -1653,7 +1658,7 @@ fn preferred_language(s: &Session) -> Option<&'static str> {
 /// at its default, that follows a style whoever set it.
 pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut TextObject) -> Result<()> {
     use vectorcraft_doc::LeadingModel;
-    if let Some(j) = super::text_param(p, "justify", cmd)? {
+    if let Some(j) = super::recorded_text(p, "justify", cmd)? {
         t.para.justify = super::typecmd::justify_param(j).ok_or_else(|| bad(cmd, "justify must be auto|left|center|right|justifyAll"))?;
     }
     let japanese = s.japanese_interface();
@@ -1729,8 +1734,11 @@ fn new_type_attrs<'a>(p: &'a Value, cmd: &str) -> Result<Option<&'a serde_json::
 /// [`super::typecmd::TYPE_SIZES`] is an error.
 pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharStyle> {
     let mut style = s.doc().map_or_else(|_| CharStyle::default(), |d| super::textstyles::normal_char_style(&d.doc));
-    check_numbers(p, &["size"], cmd)?;
-    let (family, face) = (super::text_param(p, "font", cmd)?, super::text_param(p, "style", cmd)?);
+    // A saved step with a size of another type plays with the size new type has.
+    if !super::is_reading_saved_step() {
+        check_numbers(p, &["size"], cmd)?;
+    }
+    let (family, face) = (super::recorded_text(p, "font", cmd)?, super::recorded_text(p, "style", cmd)?);
     let attrs = new_type_attrs(p, cmd)?;
     if let Some(attrs) = attrs {
         let st = s.doc()?;

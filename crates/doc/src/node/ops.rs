@@ -629,9 +629,15 @@ impl Node {
                 self.visual(symbols).map(|b| b.inflate(o, o))
             }
             // The live geometry effects of a clipping path can move or grow the region it clips to
-            // past its plain shape ([`crate::hit::set_clip_region`]).
+            // past its plain shape ([`crate::hit::set_clip_region`]), and the letters of clipping type can
+            // stand out of its frame or away from its path.
             NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
-                craft_geom::union_opt(self.visual(symbols), split_clipping_path(children).and_then(|(c, _)| crate::hit::reshaped_clip_box(c)))
+                let region = split_clipping_path(children).and_then(|(clip, _)| {
+                    let past = clip.letters_past_bounds(symbols);
+                    let letters = (past > 0.0).then(|| clip.geometric(symbols)).flatten().map(|b| b.inflate(past, past));
+                    craft_geom::union_opt(crate::hit::reshaped_clip_box(clip), letters)
+                });
+                craft_geom::union_opt(self.visual(symbols), region)
             }
             // The live geometry effects of the clipping paths in the art can draw it past its box,
             // and the box takes in each shape the art paints with the geometry effects of the
@@ -760,13 +766,8 @@ impl Node {
             }
             NodeKind::Image(im) => Some(im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, im.width as f64, im.height as f64))),
             NodeKind::SymbolInstance { symbol, xf } => {
-                let bounds = symbols.and_then(|s| s.placed_geometric(symbol, *xf)).unwrap_or_else(|| {
-                    // At the work limit this is an estimate of rebuilt live layouts.
-                    match symbols.and_then(|s| Some((s, s.art(symbol)?))) {
-                        Some((s, art)) => s.placed_art_box(symbol, art, *xf),
-                        None => xf.transform_rect_bbox(SYMBOL_SQUARE),
-                    }
-                });
+                // At the work limit this is an estimate of rebuilt live layouts.
+                let bounds = symbols.map_or_else(|| xf.transform_rect_bbox(SYMBOL_SQUARE), |s| s.instance_geometric(self, symbol, *xf));
                 let shown = symbols.and_then(|s| s.shown_by_paint(self, symbol, *xf, Affine::IDENTITY, false));
                 let bounds = match symbols {
                     Some(symbols) if symbols.measures_drawn_envelopes() => symbols.with_shrunk_grids(symbol, *xf, bounds),
@@ -1013,12 +1014,13 @@ impl Node {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(&self.appearance, symbols),
             NodeKind::SymbolInstance { symbol, xf } => {
                 let art = symbols.and_then(|s| Some((s, s.art(symbol)?)));
-                let rebuilt = art.and_then(|(s, art)| {
+                let repainted = art.and_then(|(s, _)| s.repainted_visual(self, symbol, *xf));
+                let rebuilt = art.filter(|_| repainted.is_none()).and_then(|(s, art)| {
                     let scaled = s.art_strokes() && crate::symbol_overrides::scales_art_strokes(self);
                     if scaled { Some(s.stroke_scaled_visual(self, symbol, *xf, art, Affine::IDENTITY)) } else { s.rebuilt_visual(symbol, *xf, art) }
                 });
-                let b = rebuilt.unwrap_or_else(|| match art {
-                    Some((s, art)) if !s.art_strokes() => s.placed_art_box(symbol, art, *xf),
+                let b = repainted.or(rebuilt).unwrap_or_else(|| match art {
+                    Some((s, art)) if !s.art_strokes() => s.instance_box(self, symbol, art, *xf),
                     // A symbol drawn at other than its natural size goes through its 9-slice guides.
                     Some((s, art)) if moves_only(*xf) && s.document().symbol_slice_map_of(symbol, art.frame, *xf).is_none() => {
                         xf.transform_rect_bbox(art.visual)
@@ -1027,14 +1029,14 @@ impl Node {
                         let visual =
                             (!s.geometric_work_limit_hit()).then(|| s.placed_visual(symbol, *xf).or_else(|| s.sliced_visual(symbol, *xf))).flatten();
                         match visual {
-                            Some(v) => v.union(s.placed_art_box(symbol, art, *xf)),
+                            Some(v) => v.union(s.instance_box(self, symbol, art, *xf)),
                             None => s.placement_bounds_estimate(symbol, art, *xf, Affine::IDENTITY, Some(1.0)),
                         }
                     }
                     None => xf.transform_rect_bbox(SYMBOL_SQUARE),
                 });
                 let o = self.appearance.outset() + symbols.map_or(0.0, |s| s.scaled_brush_pad(self, symbol, *xf, Default::default));
-                let shown = symbols.and_then(|s| s.shown_by_paint(self, symbol, *xf, Affine::IDENTITY, true));
+                let shown = symbols.filter(|_| repainted.is_none()).and_then(|s| s.painted_visual(self, symbol, *xf));
                 self.projected(craft_geom::union_opt(Some(b), shown)).map(|b| b.inflate(o, o))
             }
             NodeKind::Text(t) => {
@@ -1061,7 +1063,12 @@ impl Node {
     /// `scaling` says what else scales by the transform's mean scale (a bool: stroke weights
     /// only, see [`Scaling`]).
     pub fn transform(&mut self, a: Affine, scaling: impl Into<Scaling>) {
-        self.transform_scaled(a, &scaling.into(), &mut PlacedSources::default());
+        let sc = scaling.into();
+        if sc.start_corner_axes {
+            // Keys that the blends in this node draw turned.
+            self.start_corner_axes(Affine::IDENTITY, Some((a, sc.repeater_extent)));
+        }
+        self.transform_scaled(a, &sc, &mut PlacedSources::default());
     }
 
     /// Keep the Global Edit grid frame with an affine geometry change.
@@ -1281,6 +1288,11 @@ impl Node {
                     Arc::make_mut(c).transform_scaled(a, sc, placed);
                 }
                 **frame = crate::live::envelope_frame(a * **frame);
+                // A move or a stretch along the page leaves the content as upright as it was: axes would only
+                // turn it in the turned copies of a Repeat around the envelope.
+                if sc.start_corner_axes && crate::live::envelope_frame(a) != Affine::IDENTITY {
+                    kind.start_axes(Affine::IDENTITY);
+                }
                 match &mut **kind {
                     EnvelopeKind::Mesh { points, handles, .. } => {
                         for p in points.iter_mut() {
@@ -1293,18 +1305,7 @@ impl Node {
                             *h = (lin * h.to_point()).to_vec2();
                         }
                     }
-                    EnvelopeKind::TopObject { path, corners, axes } => {
-                        // A move or a stretch along the page leaves the content as upright as it was: axes would
-                        // only turn it in the turned copies of a Repeat around the envelope.
-                        let turns = crate::live::envelope_frame(a) != Affine::IDENTITY;
-                        if sc.start_corner_axes && turns && axes.is_none() {
-                            // Stored corners stay. The axes keep how each side shares out the content through a
-                            // shear, and find the corners again when an edit removes one of their anchors.
-                            if corners.is_none() {
-                                *corners = crate::live::Coons::top_object_corners(path, None, None);
-                            }
-                            *axes = Some(crate::live::CornerAxes::PAGE);
-                        }
+                    EnvelopeKind::TopObject { path, axes, .. } => {
                         *axes = axes.map(|x| x.turned(a));
                         path.transform(a);
                     }

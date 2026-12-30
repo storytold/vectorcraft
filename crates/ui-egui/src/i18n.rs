@@ -793,6 +793,13 @@ fn script_file_message(lang: Lang, text: &str) -> Option<String> {
 /// `variable-kind` row.
 const LEFT_OUT_KINDS: [&str; 4] = ["Visibility", "Linked File", "Graph Data", "Unknown"];
 
+/// The catalog context of [`LEFT_OUT_KINDS`].
+const VARIABLE_KIND_CONTEXT: &str = "variable-kind";
+
+/// The catalog contexts of the patterns that join the entries of [`localized_list`]: two entries, the
+/// middle ones of a longer list, and its last one.
+const VARIABLE_LIST_CONTEXTS: [&str; 3] = ["variable-list-two", "variable-list-middle", "variable-list-end"];
+
 /// The list of kinds in `lang` when `s` is the warning about an SVG's variables that aren't text
 /// and `caps` are its captures. Each entry is a kind of [`LEFT_OUT_KINDS`] or a `trait` the file
 /// names, in backticks with each backtick in it doubled, followed by its count in parentheses; the
@@ -824,7 +831,7 @@ fn left_out_kinds(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<String> 
             rest.split_at(close + 2)
         } else {
             let kind = *LEFT_OUT_KINDS.iter().find(|k| rest.starts_with(**k))?;
-            (catalog.get(lang, "variable-kind", kind).unwrap_or(kind), &rest[kind.len()..])
+            (catalog.get(lang, VARIABLE_KIND_CONTEXT, kind).unwrap_or(kind), &rest[kind.len()..])
         };
         let (count, after) = after.strip_prefix(" (")?.split_once(')')?;
         if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
@@ -881,13 +888,14 @@ fn localized_list(catalog: &I18n, lang: Lang, entries: &[String], end: &str) -> 
     let join = |context: &str, fallback: &str, a: &str, b: &str| {
         fmt_plain(catalog.get(lang, context, "{0}, {1}").unwrap_or(fallback), &[("0", a), ("1", b)])
     };
+    let [two_context, middle_context, end_context] = VARIABLE_LIST_CONTEXTS;
     match entries {
         [] => None,
         [one] => Some(one.clone()),
-        [a, b] => Some(join("variable-list-two", end, a, b)),
+        [a, b] => Some(join(two_context, end, a, b)),
         [first, middle @ .., last] => {
-            let head = middle.iter().fold(first.clone(), |acc, w| join("variable-list-middle", "{0}, {1}", &acc, w));
-            Some(join("variable-list-end", end, &head, last))
+            let head = middle.iter().fold(first.clone(), |acc, w| join(middle_context, "{0}, {1}", &acc, w));
+            Some(join(end_context, end, &head, last))
         }
     }
 }
@@ -899,6 +907,15 @@ const LIQUIFY_TOOLS: [&str; 7] = ["Warp", "Twirl", "Pucker", "Bloat", "Scallop",
 /// The kinds of object that warning lists (the engine's `not_liquified` in
 /// `crates/engine/src/cmd/distortcmds.rs`), each translated by its `liquify-kind` row.
 const LIQUIFY_KINDS: [&str; 9] = ["graphs", "type", "symbols", "images", "meshes", "envelopes", "repeats", "placed documents", "blends"];
+
+/// The catalog context of [`LIQUIFY_KINDS`].
+const LIQUIFY_KIND_CONTEXT: &str = "liquify-kind";
+
+/// The catalog context of [`LIQUIFY_TOOLS`].
+const LIQUIFY_TOOL_CONTEXT: &str = "liquify-tool";
+
+/// The catalog contexts for joining the list of object kinds.
+const LIQUIFY_LIST_CONTEXTS: [&str; 3] = ["liquify-list-two", "liquify-list-middle", "liquify-list-end"];
 
 /// The tool and the list of kinds in `lang` when `s` is Liquify's warning about the objects under
 /// the brush that it left as they were and `caps` are its captures. The kinds keep their order and
@@ -919,22 +936,23 @@ fn liquify_skip_values(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<(St
     let catalog = i18n();
     let words = kinds
         .split(", ")
-        .map(|k| LIQUIFY_KINDS.contains(&k).then(|| catalog.get(lang, "liquify-kind", k).unwrap_or(k)))
+        .map(|k| LIQUIFY_KINDS.contains(&k).then(|| catalog.get(lang, LIQUIFY_KIND_CONTEXT, k).unwrap_or(k)))
         .collect::<Option<Vec<&str>>>()?;
     let join = |context: &str, a: &str, b: &str| {
         let pattern = "{0}, {1}";
         fmt_plain(catalog.get(lang, context, pattern).unwrap_or(pattern), &[("0", a), ("1", b)])
     };
+    let [two_context, middle_context, end_context] = LIQUIFY_LIST_CONTEXTS;
     let list = match words.as_slice() {
         [] => return None,
         [one] => (*one).to_string(),
-        [a, b] => join("liquify-list-two", a, b),
+        [a, b] => join(two_context, a, b),
         [first, middle @ .., last] => {
-            let head = middle.iter().fold((*first).to_string(), |acc, w| join("liquify-list-middle", &acc, w));
-            join("liquify-list-end", &head, last)
+            let head = middle.iter().fold((*first).to_string(), |acc, w| join(middle_context, &acc, w));
+            join(end_context, &head, last)
         }
     };
-    Some((catalog.get(lang, "liquify-tool", tool).unwrap_or(tool).to_string(), list))
+    Some((catalog.get(lang, LIQUIFY_TOOL_CONTEXT, tool).unwrap_or(tool).to_string(), list))
 }
 
 type LastMessage = Mutex<Option<(Lang, Vec<String>, String)>>;

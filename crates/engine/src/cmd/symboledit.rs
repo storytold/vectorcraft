@@ -64,7 +64,7 @@ fn editing_xf(d: &Document, name: &str, xf: Affine) -> Affine {
 /// Enter symbol editing mode (`symbol.edit`).
 pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.edit";
-    let (named, artboard) = (super::text_param(p, "name", C)?, super::index_opt(p, "artboard", C)?.unwrap_or(0));
+    let (named, artboard) = (super::recorded_text(p, "name", C)?, super::recorded_index(p, "artboard", C)?.unwrap_or(0));
     let st = s.doc()?;
     if st.doc.mask_edit.is_some() {
         return Err(bad(C, "stop editing the opacity mask first"));
@@ -188,10 +188,12 @@ fn spreads(art: &Node) -> bool {
 }
 
 /// Enter symbol editing for `name` inside an edit: copy its art, placed by `xf`, onto a new
-/// editing layer and select it. Returns the layer.
+/// editing layer and select it. Returns the layer. An error when the copy would hold too many copies of
+/// the opacity masks the art shares.
 fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance: Option<NodeId>) -> Result<NodeId> {
     let art =
         d.symbols.iter().find(|x| x.name == name).map(|x| x.art.clone()).ok_or_else(|| EngineError::Other(format!("no symbol named `{name}`")))?;
+    super::object::check_shared_masks([&*art])?;
     let group = spreads(&art);
     let parts = match art.children() {
         Some(ch) if group => ch.clone(),
@@ -343,6 +345,11 @@ impl Return {
     /// This return and the returns it holds ([`Return::outer`]), innermost first.
     pub(crate) fn chain(&self) -> impl Iterator<Item = &Return> {
         std::iter::successors(Some(self), |r| r.outer.as_deref())
+    }
+
+    /// Returns the documents held by the redo steps and the starting state of each return in the chain.
+    pub(crate) fn documents(&self) -> impl Iterator<Item = &Arc<Document>> {
+        self.chain().flat_map(|back| back.redo.iter().map(|e| &e.doc).chain(&back.before))
     }
 
     /// Lets the redo steps of the outermost return of the chain go, from link `first` on (0 is this
@@ -804,6 +811,9 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
         let (fitted, fonts) = super::fileio::fit_in_edited_fonts(doc, &source, |fonts| {
             let mut runs = vectorcraft_text::thread::story(&source);
             super::fileio::name_story_fonts(&mut runs, fonts);
+            // The frames of a story with no text can differ in style, and the definition's take each one's.
+            let mut own = super::threads::empty_runs(&source);
+            super::fileio::name_story_fonts(&mut own, fonts);
             let fragment = TypeFragment {
                 runs,
                 paras: vectorcraft_text::thread::story_paras(&source, &[]),
@@ -811,7 +821,7 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             };
             ids.iter()
                 .zip(&targets)
-                .zip(super::threads::fitted_slices(&targets, &fragment, &source))
+                .zip(super::threads::with_own_runs(super::threads::fitted_slices(&targets, &fragment, &source), own))
                 .filter_map(|((id, t), (part, lead))| Some((*id, super::threads::fitted_frame(t, part, lead, t.optical_margin, t.vertical)?)))
                 .collect()
         });
@@ -1023,6 +1033,38 @@ mod tests {
         assert!(plain(&stored[0]).is_empty(), "the definition's first frame is fully wrapped");
         assert_eq!(plain(&stored[1]), story, "the second frame receives the entire story");
         assert!(!plain(doc.node(first).unwrap()).is_empty(), "the editing layer keeps its own split");
+    }
+
+    /// The frames of a story with no text give the symbol's art each their own font, not the first frame's.
+    #[test]
+    fn symbol_writeback_keeps_the_fonts_of_an_empty_storys_frames() {
+        let mut doc = Document::new(300.0, 200.0);
+        let layer = doc.add_layer(Some("Editing"));
+        let (first, second) = (doc.alloc_id(), doc.alloc_id());
+        let frame = |id, x, family: &str, style: &str| {
+            let mut t = TextObject::point(Point::new(x, 0.0), "", Default::default());
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 40.0)) };
+            t.runs[0].style.font_family = family.into();
+            t.runs[0].style.font_style = style.into();
+            Node::new(id, NodeKind::Text(Box::new(t)))
+        };
+        let frames = |style| [frame(first, 0.0, "Source Sans 3", style), frame(second, 150.0, "Source Serif 4", style)];
+        let art = Arc::new(Node::group(doc.alloc_id(), frames("Regular").map(Arc::new).to_vec()));
+        for part in frames("Bold") {
+            doc.insert(Some(layer), usize::MAX, part).unwrap();
+        }
+        doc.text_threads.push(vec![first, second]);
+        let written = reflow_definition_threads(&doc, &art).expect("the art takes the edited style");
+        let fonts: Vec<_> = written
+            .children()
+            .unwrap()
+            .iter()
+            .map(|node| match &node.kind {
+                NodeKind::Text(t) => (t.runs.len(), t.runs[0].style.font_family.clone(), t.runs[0].style.font_style.clone()),
+                _ => panic!("text frame"),
+            })
+            .collect();
+        assert_eq!(fonts, [(1, "Source Sans 3".into(), "Bold".into()), (1, "Source Serif 4".into(), "Bold".into())]);
     }
 
     #[test]

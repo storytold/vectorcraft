@@ -127,11 +127,12 @@ fn export_with_report_inner(
         masks: true,
         tiles: true,
     };
-    // Geometry effects can expand meshes before the page walk. Keep their diagnostic sources
-    // on the baked pieces so only pieces that survive export report lost ink.
+    // Keep mesh and ink sources on pieces that geometry effects make before the page walk.
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
     let doc = scoped.as_ref();
-    let baked = vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::bake_document_placing_symbols(doc, true, layers));
+    let baked = vectorcraft_doc::with_mesh_sources(|| {
+        vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::bake_document_placing_symbols(doc, true, layers))
+    });
     // Baking stops early when cancelled, leaving a half-baked copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let doc = baked.as_ref().unwrap_or(doc);
@@ -267,8 +268,8 @@ fn export_with_report_inner(
         Err(e) => return Err(writer_error(doc, opts, (left_out, split), &long, e)),
     };
     let bytes = crate::forms::finish(bytes, doc, set, layers, overprinted, invisible)?;
-    // After the layers' forms are marked as optional content, which artifacts stay inside.
-    let bytes = if opts.tagged { crate::tags::finish(bytes, doc, set, &tags, &link_tags)? } else { bytes };
+    // Tag the content after the layer forms are marked as optional content.
+    let bytes = if opts.tagged { crate::tags::finish(bytes, doc, set, (&tags, &link_tags), &mut warnings)? } else { bytes };
     // The writer gives the file its creation date as its modification date too.
     let bytes = match opts.modified.filter(|m| Some(*m) != created_at) {
         Some(modified) => crate::post::modification_date(bytes, modified)?,

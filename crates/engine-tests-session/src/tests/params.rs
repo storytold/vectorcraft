@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use crate::cmd::params::{UNCHECKED, check_effect_params, check_keys, check_params, doc_keys};
 use crate::{EngineError, Session, command_specs, find_command};
 
+mod limits;
+
 include!("../../../engine/src/tests/support/params.rs");
 
 fn keys(doc: &str) -> Vec<&str> {
@@ -1241,6 +1243,112 @@ fn an_explicit_null_is_refused_and_only_an_omitted_key_takes_the_default() {
     assert_eq!(anchors(&s, id)[1], (50.0, 0.0));
 }
 
+/// A number of another type is refused with an error that names the key, and changes nothing. A saved step with one plays
+/// with the default.
+#[test]
+fn a_number_given_as_another_type_is_refused_and_a_saved_step_plays() {
+    let (mut s, id) = square();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    for (cmd, key) in [("clipboard.exportPng", "scale"), ("document.exportForWeb.preview", "kbps")] {
+        let default = s.execute(cmd, &json!({})).unwrap();
+        assert_ne!(s.execute(cmd, &json!({key: 2})).unwrap(), default, "{cmd}");
+        for v in [json!("2"), json!(true), json!(null)] {
+            let error = s.execute(cmd, &json!({key: v})).unwrap_err().to_string();
+            assert!(error.contains(&format!("`{key}` must be a number, not {v}")), "{cmd}: {error}");
+            assert_eq!(s.replay(cmd, &json!({key: v})).unwrap(), default, "{cmd} {v}");
+        }
+    }
+    let batch = |artboard: Value| json!({"artboard": artboard, "commands": [{"command": "select.allOnArtboard", "params": {}}]});
+    for v in [json!("0"), json!(0.5), json!(-1), json!(true)] {
+        let error = s.execute("command.batch", &batch(v.clone())).unwrap_err().to_string();
+        assert!(error.contains("`artboard` must be a whole number"), "{v}: {error}");
+        assert!(s.doc().unwrap().selection.objects.is_empty(), "{v}: no step ran");
+    }
+    assert_eq!(s.doc().unwrap().doc, doc);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.replay("command.batch", &batch(json!("0"))).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [crate::NodeId(id)]);
+    // A null counts as left out.
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("command.batch", &batch(json!(null))).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [crate::NodeId(id)]);
+}
+
+/// An index or a count that is negative or written with a decimal point is refused and changes nothing. A saved step with
+/// one plays with the default.
+#[test]
+fn an_index_or_count_that_is_not_whole_is_refused_and_a_saved_step_plays() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 2})).unwrap();
+    let shape = |x: i32| json!({"x": x, "y": x, "width": 10, "height": 10});
+    let ids: Vec<Value> = [0, 20, 60].map(|x| s.execute("shape.rectangle", &shape(x)).unwrap()["id"].clone()).into();
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let align = json!({"horizontal": "left", "to": "artboard"});
+    let harmony = json!({"color": "#3a7bd5", "rule": "triad"});
+    for (cmd, base, key) in [
+        ("object.align", &align, "artboard"),
+        ("object.distribute", &align, "artboard"),
+        ("object.distributeSpacing", &json!({"axis": "horizontal", "to": "artboard"}), "artboard"),
+        ("swatch.move", &json!({"name": "White"}), "to"),
+        ("color.harmony", &harmony, "steps"),
+    ] {
+        for v in [json!(-1), json!(0.5), json!(1.0)] {
+            let mut p = base.clone();
+            p[key] = v;
+            let error = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(error.contains(&format!("`{key}` must be a whole number")), "{cmd} {p}: {error}");
+        }
+    }
+    assert_eq!(s.doc().unwrap().doc, doc);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    let with = |base: &Value, key: &str, v: Value| {
+        let mut p = base.clone();
+        p[key] = v;
+        p
+    };
+    let default = s.execute("color.harmony", &harmony).unwrap();
+    assert_eq!(s.replay("color.harmony", &with(&harmony, "steps", json!(-1))).unwrap(), default);
+    let six = s.execute("color.harmony", &with(&harmony, "steps", json!(6))).unwrap();
+    assert_eq!(six["grid"][0].as_array().map(Vec::len), Some(13));
+    let place = |s: &Session| s.doc().unwrap().doc.swatches.iter().position(|w| w.name == "White").unwrap();
+    s.replay("swatch.move", &json!({"name": "White", "to": 1.0})).unwrap();
+    assert_eq!(place(&s), s.doc().unwrap().doc.swatches.len() - 1);
+    s.execute("swatch.move", &json!({"name": "White", "to": 1})).unwrap();
+    assert_eq!(place(&s), 1);
+    for (cmd, base) in [("object.distribute", &align), ("object.distributeSpacing", &json!({"axis": "horizontal", "to": "artboard"}))] {
+        let mut placed = |p: &Value| {
+            s.replay(cmd, p).unwrap();
+            let lefts = ids.iter().map(|id| {
+                let d = &s.doc().unwrap().doc;
+                d.node(crate::NodeId(id.as_u64().unwrap())).unwrap().geometric_bounds().unwrap().x0
+            });
+            let lefts: Vec<f64> = lefts.collect();
+            s.execute("edit.undo", &json!({})).unwrap();
+            lefts
+        };
+        let without = placed(base);
+        assert_ne!(without, [0.0, 20.0, 60.0], "{cmd}");
+        assert_eq!(placed(&with(base, "artboard", json!(-1))), without, "{cmd}");
+    }
+    // The objects are on the first artboard, which a saved step without a usable index aligns them to.
+    let left = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        d.node(crate::NodeId(ids[2].as_u64().unwrap())).unwrap().geometric_bounds().unwrap().x0
+    };
+    let boards: Vec<f64> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect.x0).collect();
+    assert_eq!(boards.len(), 2);
+    s.replay("object.align", &with(&align, "artboard", json!(-1))).unwrap();
+    assert_eq!(left(&s), boards[0]);
+    s.execute("object.align", &with(&align, "artboard", json!(1))).unwrap();
+    assert_eq!(left(&s), boards[1]);
+}
+
 /// A null `onLayer` keeps its own meaning: the shape is drawn normally on the active layer, outside
 /// the group in isolation mode, and isolation mode is still on afterwards.
 #[test]
@@ -1525,6 +1633,299 @@ fn a_saved_step_with_a_null_still_plays() {
     // The same steps run live are refused.
     assert!(s.execute("command.batch", &json!({"commands": [step]})).is_err());
     assert_eq!(anchors(&s, id).len(), 6);
+}
+
+/// A number outside the range of its param is refused with an error that names the param, the range
+/// and the number, and changes nothing. Both ends of the range are accepted.
+#[test]
+fn a_number_outside_its_range_is_refused() {
+    let (mut s, id) = square();
+    let polygon = |sides: u32| json!({"cx": 50, "cy": 50, "radius": 20, "sides": sides});
+    let calls = [
+        ("shape.polygon", polygon(2), "`sides` must be from 3 to 1000, not 2"),
+        ("shape.polygon", polygon(1001), "`sides` must be from 3 to 1000, not 1001"),
+        (
+            "shape.polygon",
+            json!({"cx": 50, "cy": 50, "radius": 20, "sides": 1e30}),
+            "`sides` must be from 3 to 1000, not 1000000000000000000000000000000",
+        ),
+        ("shape.star", json!({"cx": 50, "cy": 50, "radius1": 20, "points": 1}), "`points` must be from 2 to 1000, not 1"),
+        ("shape.spiral", json!({"cx": 50, "cy": 50, "radius": 20, "segments": 1}), "`segments` must be from 2 to 1000, not 1"),
+        ("path.insertAnchor", json!({"id": id, "segment": 0, "t": 1.5}), "`t` must be from 0 to 1, not 1.5"),
+        ("path.reshapeSegment", json!({"id": id, "segment": 0, "t": -0.5, "dx": 5, "dy": 5}), "`t` must be from 0 to 1, not -0.5"),
+        ("object.blend.spine.reshapeSegment", json!({"segment": 0, "t": 1.5, "dx": 5, "dy": 5}), "`t` must be from 0 to 1, not 1.5"),
+        ("stroke.widthPoint.set", json!({"id": id, "t": 2, "left": 1, "right": 1}), "`t` must be from 0 to 1, not 2"),
+        ("stroke.widthPoint.copy", json!({"id": id, "index": 0, "t": 2}), "`t` must be from 0 to 1, not 2"),
+        ("object.repeat.grid", json!({"rows": 0}), "`rows` must be from 1 to 500, not 0"),
+        ("object.repeat.grid", json!({"cols": 501}), "`cols` must be from 1 to 500, not 501"),
+        ("object.repeat.grid", json!({"cols": 3.5}), "`cols` must be a whole number from 1 to 500, not 3.5"),
+        ("shape.rectangularGrid", json!({"x": 0, "y": 0, "width": 10, "height": 10, "rows": 1000}), "`rows` must be from 0 to 999, not 1000"),
+        ("shape.rectangularGrid", json!({"x": 0, "y": 0, "width": 10, "height": 10, "columns": 1000}), "`columns` must be from 0 to 999, not 1000"),
+        ("shape.polarGrid", json!({"x": 0, "y": 0, "width": 10, "height": 10, "concentric": 1000}), "`concentric` must be from 0 to 999, not 1000"),
+        ("shape.polarGrid", json!({"x": 0, "y": 0, "width": 10, "height": 10, "radial": 1000}), "`radial` must be from 0 to 999, not 1000"),
+        ("object.puppetWarp", json!({"pins": [[0, 0]], "moved": [[5, 5]], "expand": -1}), "`expand` must be from 0 to 1000, not -1"),
+        ("object.puppetWarp.pins", json!({"expand": 1001}), "`expand` must be from 0 to 1000, not 1001"),
+        ("object.envelope.makeWithWarp", json!({"bend": 150}), "`bend` must be from -100 to 100, not 150"),
+        ("object.envelope.makeWithWarp", json!({"horizontalDistortion": -101}), "`horizontalDistortion` must be from -100 to 100, not -101"),
+        ("object.mesh.create", json!({"highlight": -5}), "`highlight` must be from 0 to 100, not -5"),
+        ("object.path.offsetPath", json!({"offset": 5, "miterLimit": 0.5}), "`miterLimit` must be from 1 to 500, not 0.5"),
+        ("addon.contour.set", json!({"offset": 5, "miterLimit": 501}), "`miterLimit` must be from 1 to 500, not 501"),
+        ("object.path.simplify", json!({"cornerAngle": 181}), "`cornerAngle` must be from 0 to 180, not 181"),
+        ("shapeBuilder.merge", json!({"points": [[50, 50]], "erase": true, "tolerance": -1}), "`tolerance` must be from 0 to 1000, not -1"),
+        ("shapeBuilder.merge", json!({"points": [[50, 50]], "tolerance": 1001}), "`tolerance` must be from 0 to 1000, not 1001"),
+        ("livePaint.strokeEdge", json!({"group": id, "point": [50, 0], "tolerance": 1001}), "`tolerance` must be from 0 to 1000, not 1001"),
+        ("edit.colors.adjustBalance", json!({"r": 200}), "`r` must be from -100 to 100, not 200"),
+        ("edit.colors.overprintBlack", json!({"percentage": 101}), "`percentage` must be from 0 to 100, not 101"),
+        ("symbol.adjust", json!({"tool": "size", "points": [[0, 0]], "radius": 0}), "`radius` must be from 1 to 2000, not 0"),
+        ("symbol.adjust", json!({"tool": "size", "points": [[0, 0]], "intensity": 11}), "`intensity` must be from 1 to 10, not 11"),
+        ("artboard.rearrange", json!({"spacing": 200_000}), "`spacing` must be from -100000 to 100000, not 200000"),
+    ];
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let before = state(&s);
+    for (cmd, p, want) in calls {
+        let r = s.execute(cmd, &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == want), "{cmd} {p}: {r:?}");
+        assert!(state(&s) == before, "{cmd} {p} changed the document");
+    }
+    s.execute("path.insertAnchor", &json!({"id": id, "segment": 0, "t": 1})).unwrap();
+    for sides in [3, 1000] {
+        s.execute("shape.polygon", &polygon(sides)).unwrap();
+    }
+}
+
+/// A number past the one limit of its param, or outside the range of a flare, Transform Each or type
+/// setting, is refused with an error that names the param, and changes nothing. The limit is accepted.
+#[test]
+fn a_number_past_its_limit_is_refused() {
+    let (mut s, id) = square();
+    let text = s.execute("text.create", &json!({"x": 20, "y": 200, "text": "abc"})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let flare = |key: &str, count: u32| json!({"cx": 50, "cy": 50, key: count});
+    let rectangle = |radius: i32| json!({"x": 0, "y": 0, "width": 40, "height": 40, "radius": radius});
+    let reshape = |tol: i32| json!({"id": id, "x": 0, "y": 0, "dx": 5, "dy": 5, "tol": tol});
+    let calls = [
+        ("shape.flare", flare("rays", 51), "`rays` must be from 0 to 50, not 51"),
+        ("shape.flare", json!({"cx": 50, "cy": 50, "rays": 1e20}), "`rays` must be from 0 to 50, not 100000000000000000000"),
+        ("shape.flare", flare("rings", 51), "`rings` must be from 0 to 50, not 51"),
+        ("shape.rectangle", rectangle(-5), "`radius` must be 0 or more, not -5"),
+        ("path.reshape", reshape(-1), "`tol` must be 0 or more, not -1"),
+        ("object.mesh.create", json!({"ids": [id], "tolerance": -1}), "`tolerance` must be 0 or more, not -1"),
+        ("object.mesh.addLine", json!({"id": id,"x": 50, "y": 50, "tolerance": -1}), "`tolerance` must be 0 or more, not -1"),
+        ("object.createTrimMarks", json!({"offset": -1}), "`offset` must be 0 or more, not -1"),
+        ("object.createTrimMarks", json!({"length": 0}), "`length` must be 0.1 or more, not 0"),
+        ("object.createTrimMarks", json!({"style": "japanese", "bleed": -1}), "`bleed` must be 0 or more, not -1"),
+        ("object.createTrimMarks", json!({"weight": 0}), "`weight` must be 0.01 or more, not 0"),
+        ("object.transformEach", json!({"rotate": 90, "reference": 9}), "`reference` must be from 0 to 8, not 9"),
+        ("object.transformEach", json!({"rotate": 90, "reference": 1e20}), "`reference` must be from 0 to 8, not 100000000000000000000"),
+        ("object.transformEach", json!({"moveH": 50, "random": true, "seed": 0}), "`seed` must be 1 or more, not 0"),
+        (
+            "object.transformEach",
+            json!({"moveH": 50, "random": true, "seed": 1e20}),
+            "`seed` must be at most 18446744073709551615, not 100000000000000000000",
+        ),
+        ("graph.create", json!({"x": 0, "y": 0, "width": 0.5}), "`width` must be 1 or more, not 0.5"),
+        ("graph.create", json!({"x": 0, "y": 0, "height": -100}), "`height` must be 1 or more, not -100"),
+        ("text.setStyle", json!({"ids": [text], "leading": 0}), "`leading` must be from 0.1 to 5000, not 0"),
+        ("text.setStyle", json!({"ids": [text], "strokeWidth": 1001}), "`strokeWidth` must be from 0 to 1000, not 1001"),
+        ("text.setRangeStyle", json!({"id": text, "start": 0, "end": 2, "leading": 5001}), "`leading` must be from 0.1 to 5000, not 5001"),
+        ("text.setRangeStyle", json!({"id": text, "start": 0, "end": 2, "strokeWidth": -1}), "`strokeWidth` must be from 0 to 1000, not -1"),
+        ("text.newTypeStyle", json!({"leading": 5001}), "`leading` must be from 0.1 to 5000, not 5001"),
+    ];
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let before = state(&s);
+    for (cmd, p, want) in calls {
+        let r = s.execute(cmd, &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == want), "{cmd} {p}: {r:?}");
+        assert!(state(&s) == before, "{cmd} {p} changed the document");
+    }
+    for (cmd, p) in [
+        ("path.reshape", reshape(0)),
+        ("object.transformEach", json!({"moveH": 50, "random": true, "seed": 1, "reference": 8})),
+        ("object.createTrimMarks", json!({"offset": 0, "length": 0.1, "weight": 0.01})),
+        ("text.setStyle", json!({"ids": [text], "leading": 5000, "strokeWidth": 1000})),
+        ("shape.rectangle", rectangle(0)),
+        ("shape.flare", flare("rays", 50)),
+        ("graph.create", json!({"x": 0, "y": 0, "width": 1, "height": 1})),
+    ] {
+        let r = s.execute(cmd, &p);
+        assert!(r.is_ok(), "{cmd} {p}: {r:?}");
+    }
+}
+
+/// A flare whose stored settings hold more rays than `shape.flare` takes can still be edited, while an
+/// edit cannot give it more than 50.
+#[test]
+fn a_flare_stored_with_too_many_rays_stays_editable() {
+    let (mut s, _) = square();
+    let made = s.execute("shape.flare", &json!({"cx": 50, "cy": 50, "rays": 50})).unwrap();
+    let id = crate::NodeId(made["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(id).unwrap().extras_mut().flare.as_deref_mut().unwrap().params["rays"] = json!(60);
+    let r = s.execute("shape.editFlare", &json!({"ids": [id.0], "rays": 51}));
+    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`rays` must be from 0 to 50, not 51"), "{r:?}");
+    s.execute("shape.editFlare", &json!({"ids": [id.0], "rings": 3})).unwrap();
+    let spec = crate::flare_settings(&s.doc().unwrap().doc, id).unwrap();
+    assert_eq!((spec.params["rays"].as_f64(), spec.params["rings"].as_f64()), (Some(50.0), Some(3.0)));
+}
+
+/// Transform Again repeats a Transform Each that a saved step ran with a reference point and a seed
+/// that a new command refuses.
+#[test]
+fn transform_again_repeats_a_saved_transform_each_past_its_limits() {
+    let after = |play: fn(&mut Session, &str, &Value) -> Result<Value, EngineError>, reference: u32, seed: Value| {
+        let (mut s, id) = square();
+        play(&mut s, "object.transformEach", &json!({"rotate": 30, "random": true, "reference": reference, "seed": seed})).unwrap();
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        anchors(&s, id)
+    };
+    for (saved_seed, live_seed) in [(json!(0), json!(1)), (json!(1e20), json!(u64::MAX))] {
+        let saved = after(Session::replay, 9, saved_seed);
+        let live = after(Session::execute, 8, live_seed);
+        assert_eq!(saved, live);
+    }
+}
+
+#[test]
+fn resetting_an_envelope_with_warp_refuses_distortion_outside_its_range() {
+    let (mut s, id) = square();
+    s.execute("object.envelope.makeWithWarp", &json!({"ids": [id]})).unwrap();
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let before = state(&s);
+    let r = s.execute("object.envelope.resetWithWarp", &json!({"verticalDistortion": 101}));
+    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`verticalDistortion` must be from -100 to 100, not 101"), "{r:?}");
+    assert_eq!(state(&s), before);
+}
+
+#[test]
+fn a_grid_repeat_option_or_symbol_spray_number_outside_its_range_is_refused() {
+    use vectorcraft_doc::{NodeKind, RepeatKind};
+
+    let (mut s, id) = square();
+    let symbol = s.execute("symbol.new", &json!({"ids": [id], "name": "Square", "keepArt": true})).unwrap();
+    let grid = s.execute("object.repeat.grid", &json!({"ids": [id]})).unwrap();
+    let grid = crate::NodeId(grid["id"].as_u64().unwrap());
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let before = state(&s);
+    for (cmd, p, want) in [
+        ("object.repeat.options", json!({"rows": 0}), "`rows` must be from 1 to 500, not 0"),
+        ("object.repeat.options", json!({"rows": 4, "cols": 501}), "`cols` must be from 1 to 500, not 501"),
+        ("object.repeat.options", json!({"rows": 2.5}), "`rows` must be a whole number from 1 to 500, not 2.5"),
+        ("object.repeat.options", json!({"cols": -1}), "`cols` must be from 1 to 500, not -1"),
+        ("symbol.spray", json!({"points": [[50, 50]], "name": symbol["name"], "radius": 0}), "`radius` must be from 1 to 2000, not 0"),
+        ("symbol.spray", json!({"points": [[50, 50]], "name": symbol["name"], "scale": 101}), "`scale` must be from 0.01 to 100, not 101"),
+    ] {
+        let r = s.execute(cmd, &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == want), "{cmd} {p}: {r:?}");
+        assert!(state(&s) == before, "{cmd} {p} changed the document");
+    }
+    s.replay("object.repeat.options", &json!({"rows": 2.5, "cols": 501})).unwrap();
+    let node = s.doc().unwrap().doc.node(grid).unwrap();
+    assert!(matches!(&node.kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Grid { rows: 2, cols: 500, .. })));
+}
+
+/// Refused rows or columns leave the typing in progress as it is.
+#[test]
+fn a_refused_grid_count_leaves_the_typing_in_progress() {
+    let (mut s, id) = square();
+    let grid = s.execute("object.repeat.grid", &json!({"ids": [id]})).unwrap();
+    let grid = crate::NodeId(grid["id"].as_u64().unwrap());
+    let text = s.execute("text.create", &json!({"x": 10, "y": 300, "text": "a"})).unwrap()["id"].clone();
+    let view = crate::ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": text, "anchor": 1, "caret": 1}));
+    s.tool_text("b", view).unwrap();
+    s.doc_mut().unwrap().selection.set([grid]);
+    assert!(s.typing_in_progress());
+    let before = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    for p in [json!({"rows": 0}), json!({"cols": 501})] {
+        let r = s.execute("object.repeat.options", &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { .. })), "{p}: {r:?}");
+        assert!(s.typing_in_progress(), "{p}");
+        assert!((s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len()) == before, "{p}");
+    }
+}
+
+/// The options of a radial repeat do not read `rows` and `cols`.
+#[test]
+fn a_radial_repeat_does_not_read_grid_counts() {
+    use vectorcraft_doc::{NodeKind, RepeatKind};
+
+    let (mut s, id) = square();
+    let radial = s.execute("object.repeat.radial", &json!({"ids": [id]})).unwrap();
+    let radial = crate::NodeId(radial["id"].as_u64().unwrap());
+    s.execute("object.repeat.options", &json!({"instances": 5, "rows": 0, "cols": 501})).unwrap();
+    let node = s.doc().unwrap().doc.node(radial).unwrap();
+    assert!(matches!(&node.kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Radial { instances: 5, .. })));
+}
+
+/// A saved step recorded with a number outside its range, as older versions accepted it, plays with
+/// the nearest end of the range.
+#[test]
+fn a_saved_step_with_a_number_outside_its_range_still_plays() {
+    let after = |cmd: &str, saved: Value, live: Value| {
+        let (mut replayed, id) = square();
+        let (mut run, _) = square();
+        for s in [&mut replayed, &mut run] {
+            s.execute("paint.setFill", &json!({"color": "#204060"})).unwrap();
+        }
+        let made = replayed.replay(cmd, &saved).unwrap();
+        assert_eq!(made, run.execute(cmd, &live).unwrap(), "{cmd}");
+        let node = |s: &Session| s.doc().unwrap().doc.node(crate::NodeId(made["id"].as_u64().unwrap_or(id))).cloned();
+        let changed = node(&replayed);
+        assert!(changed.is_some(), "{cmd}");
+        assert!(changed == node(&run), "{cmd}");
+    };
+    let polygon = |sides: u32| json!({"cx": 50, "cy": 50, "radius": 20, "sides": sides});
+    after("shape.polygon", polygon(2), polygon(3));
+    after("object.repeat.grid", json!({"rows": 2.5, "cols": 501}), json!({"rows": 2, "cols": 500}));
+    let grid = |rows: u32| json!({"x": 0, "y": 0, "width": 10, "height": 10, "rows": rows, "columns": 0});
+    after("shape.rectangularGrid", grid(1000), grid(999));
+    after("edit.colors.adjustBalance", json!({"r": 200}), json!({"r": 100}));
+    let flare = |key: &str, count: u32| json!({"cx": 50, "cy": 50, key: count});
+    after("shape.flare", flare("rays", 60), flare("rays", 50));
+    after("shape.flare", flare("rings", 60), flare("rings", 50));
+    let rectangle = |radius: i32| json!({"x": 0, "y": 0, "width": 40, "height": 40, "radius": radius});
+    after("shape.rectangle", rectangle(-5), rectangle(0));
+    after("object.transformEach", json!({"rotate": 30, "reference": 9}), json!({"rotate": 30, "reference": 8}));
+    let transform = |seed: Value| json!({"rotate": 30, "random": true, "seed": seed});
+    after("object.transformEach", transform(json!(1e20)), transform(json!(u64::MAX)));
+    after("object.mesh.create", json!({"tolerance": -1}), json!({"tolerance": 0}));
+    let trim_marks = |offset: f64, length: f64, weight: f64| json!({"offset": offset, "length": length, "weight": weight});
+    after("object.createTrimMarks", trim_marks(-1.0, 0.0, 0.0), trim_marks(0.0, 0.1, 0.01));
+    let graph = |width: f64, height: f64| json!({"x": 10, "y": 10, "width": width, "height": height});
+    after("graph.create", graph(-200.0, 0.5), graph(200.0, 1.0));
+}
+
+#[test]
+fn a_saved_edit_uses_the_limit_for_an_existing_object() {
+    let setup = || {
+        let (mut s, path) = square();
+        let flare = s.execute("shape.flare", &json!({"cx": 50, "cy": 50})).unwrap()["id"].as_u64().unwrap();
+        let text = s.execute("text.create", &json!({"x": 20, "y": 200, "text": "abc"})).unwrap()["id"].as_u64().unwrap();
+        (s, [path, flare, text])
+    };
+    let (mut replayed, ids) = setup();
+    let (mut run, live_ids) = setup();
+    assert_eq!(ids, live_ids);
+    let [path, flare, text] = ids;
+    let reshape = |tol: i32| json!({"id": path, "x": 1, "y": 0, "dx": 5, "dy": 5, "tol": tol});
+    let edit_flare = |rays: u32| json!({"ids": [flare], "rays": rays});
+    let style = |leading: f64, stroke_width: u32| json!({"ids": [text], "leading": leading, "strokeWidth": stroke_width});
+    let range_style = |leading: u32, stroke_width: u32| json!({"id": text, "start": 0, "end": 2, "leading": leading, "strokeWidth": stroke_width});
+    type PlaybackCase = (&'static str, u64, Value, Value);
+    let cases: [PlaybackCase; 4] = [
+        ("path.reshape", path, reshape(-1), reshape(0)),
+        ("shape.editFlare", flare, edit_flare(60), edit_flare(50)),
+        ("text.setRangeStyle", text, range_style(5001, 1001), range_style(5000, 1000)),
+        ("text.setStyle", text, style(0.0, 1001), style(0.1, 1000)),
+    ];
+    for (cmd, id, saved, live) in cases {
+        assert_eq!(replayed.replay(cmd, &saved).unwrap(), run.execute(cmd, &live).unwrap(), "{cmd}");
+        let id = crate::NodeId(id);
+        let saved_node = replayed.doc().unwrap().doc.node(id).unwrap();
+        let live_node = run.doc().unwrap().doc.node(id).unwrap();
+        assert!(saved_node == live_node, "{cmd}");
+    }
 }
 
 /// Local readers share the live-null contract, including mixed requests that could otherwise edit.
@@ -1940,31 +2341,283 @@ fn saved_selection_edits_refuse_a_non_list() {
     assert_eq!(s.doc().unwrap().history.undo.len(), before);
 }
 
-/// A saved step recorded with a null for one of these params plays as if the key was left out.
+/// A switch that is not true or false is refused with an error that names its key, and is not read as its
+/// default. The document, the preferences and the undo history stay as they were.
 #[test]
-fn a_saved_null_text_or_list_plays_as_an_omitted_one() {
-    for (command, params, key) in [
-        ("path.average", json!({"axis": null}), "axis"),
-        ("graphicStyle.new", json!({"name": null}), "name"),
-        ("node.move", json!({"index": null}), "index"),
-        ("select.magicWand", json!({"mode": null}), "mode"),
+fn a_switch_that_is_not_true_or_false_is_refused_not_read_as_its_default() {
+    let (mut s, id) = square();
+    let font = |family: &str| json!({ "family": family });
+    let cases: [(&str, Value, &str); _] = [
+        ("assets.add", json!({"ids": [id]}), "multiple"),
+        ("brush.addFromLibrary", json!({"library": "arrows", "name": "Double Arrow"}), "apply"),
+        ("symbol.addFromLibrary", json!({"library": "basic shapes"}), "place"),
+        ("charStyle.apply", json!({"name": "[Normal Character Style]"}), "clearOverrides"),
+        ("dataset.update", json!({}), "all"),
+        ("document.exportForWeb.preview", json!({"format": "png24"}), "image"),
+        ("document.pdfSettings", json!({}), "includeDocument"),
+        ("file.print", json!({}), "forPrinter"),
+        ("file.saveCopy", json!({"format": "ai"}), "separateArtboards"),
+        ("file.saveCopy", json!({"format": "vectorcraft"}), "separateArtboards"),
+        ("file.saveCopy", json!({"format": "eps"}), "selectedOnly"),
+        ("graphicStyle.setOptions", json!({}), "overrideCharColor"),
+        ("links.findFiles", json!({}), "stop"),
+        ("links.relink", json!({"path": "missing.png"}), "copy"),
+        ("print.tiling.set", json!({}), "reset"),
+        ("select.anchorsMany", json!({"items": []}), "add"),
+        ("select.anchorsMany", json!({"items": [], "mode": "set"}), "add"),
+        ("select.globalEdit", json!({}), "size"),
+        ("select.globalEditOptions", json!({}), "appearance"),
+        ("select.globalEditOptions", json!({}), "includeCanvas"),
+        ("shaper.select", json!({"point": [50, 50]}), "source"),
+        ("text.findFontFiles", json!({}), "stop"),
+        ("text.fonts", json!({}), "selectionOnly"),
+        ("text.replaceFont", json!({"from": font("Source Serif 4"), "to": font("Source Sans 3")}), "selectionOnly"),
+        ("variable.lock", json!({}), "locked"),
+        ("webExport.settings", json!({}), "reset"),
+    ];
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.history.undo.len(), st.selection.clone(), serde_json::to_value(&s.prefs).unwrap(), st.global_edit.is_some())
+    };
+    let before = state(&s);
+    let mut wrong = vec![];
+    for (command, params, key) in cases {
+        for value in [json!("true"), json!(1), Value::Null] {
+            // A null option of a save counts as left out.
+            if value.is_null() && command == "file.saveCopy" {
+                continue;
+            }
+            let mut params = params.clone();
+            params[key] = value;
+            match s.execute(command, &params) {
+                Err(EngineError::BadParams { msg, .. }) if msg.contains(&format!("`{key}`")) => {}
+                other => wrong.push(format!("{command} {params}: {other:?}")),
+            }
+            if state(&s) != before {
+                wrong.push(format!("{command} {params}: the refused call changed something"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A step that an older version recorded with a switch that is not true or false plays with the default.
+#[test]
+fn a_saved_switch_that_is_not_true_or_false_plays_as_an_omitted_one() {
+    for value in [json!("false"), json!(0), Value::Null] {
+        let (mut s, _) = square();
+        // Without `locked` the command turns the lock on.
+        assert_eq!(s.replay("variable.lock", &json!({"locked": value})).unwrap(), json!({"locked": true}), "{value}");
+        assert!(s.doc().unwrap().doc.variables.locked, "{value}");
+    }
+}
+
+/// Steps of a recorded batch play with the default of such a switch, the steps that change nothing included.
+#[test]
+fn a_saved_batch_plays_a_query_with_a_switch_that_is_not_true_or_false() {
+    let (mut s, _) = square();
+    let steps = json!([
+        {"command": "webExport.settings", "params": {"reset": "false"}},
+        {"command": "text.fonts", "params": {"selectionOnly": "false"}},
+        {"command": "document.pdfSettings", "params": {"includeDocument": 0}},
+        {"command": "variable.lock", "params": {"locked": "false"}}
+    ]);
+    let batch = json!({ "commands": steps });
+    assert!(s.execute("command.batch", &batch).is_err());
+    assert!(!s.doc().unwrap().doc.variables.locked);
+    s.replay("command.batch", &batch).unwrap();
+    assert!(s.doc().unwrap().doc.variables.locked);
+}
+
+/// The document remembers the default of a saved step's save switch that is not true or false, so the next save
+/// without options works.
+#[test]
+fn a_save_after_a_saved_step_with_a_wrong_switch_works() {
+    let dir = std::env::temp_dir().join(format!("vc-saved-save-switch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, key) in [("square.vectorcraft", "separateArtboards"), ("square.eps", "selectedOnly")] {
+        let (mut s, _) = square();
+        let mut params = json!({"path": dir.join(file)});
+        params[key] = json!("false");
+        s.replay("file.saveAs", &params).unwrap_or_else(|e| panic!("{params}: {e}"));
+        assert_eq!(s.doc().unwrap().save_options.get(key), Some(&json!(false)), "{file}");
+        s.execute("document.save", &json!({})).unwrap_or_else(|e| panic!("{file}: {e}"));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The app plans a save without a command. It reads the params as those of a saved step while the session plays one:
+/// Save as Template then takes another format, or a value of another type, as the native template.
+#[test]
+fn a_save_planned_during_a_replay_reads_a_saved_step() {
+    use crate::cmd::fileio::{SaveMode, save_plan};
+    let (mut s, _) = square();
+    for format in [json!("pdf"), json!(5), Value::Null] {
+        let params = json!({ "format": format });
+        let refused = save_plan(&s, SaveMode::Template, &params).map(|plan| plan.format.id).unwrap_err().to_string();
+        assert!(refused.contains("`format` must be"), "{format}: {refused}");
+        let outer = s.set_replaying(true);
+        let planned = save_plan(&s, SaveMode::Template, &params).map(|plan| plan.format.id);
+        s.set_replaying(outer);
+        assert_eq!(planned.unwrap(), "template", "{format}");
+        assert!(save_plan(&s, SaveMode::Template, &params).is_err(), "{format}: a new save is refused again");
+    }
+}
+
+/// An EPS save of the selected objects only is refused, with the editable file's own reason when it is asked for.
+#[test]
+fn an_eps_save_refuses_selected_only() {
+    let (mut s, _) = square();
+    for (editable, reason) in [(false, "EPS Save writes all artwork"), (true, "Editable EPS requires the whole document")] {
+        let error = s.execute("file.saveCopy", &json!({"format": "eps", "editableEps": editable, "selectedOnly": true})).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+/// The check for text that Replace Font skips refuses the switch as the command does.
+#[test]
+fn skipped_font_ids_refuses_a_selection_only_that_is_not_true_or_false() {
+    let (s, _) = square();
+    let request = |selection_only: Value| json!({"from": {"family": "Source Serif 4"}, "selectionOnly": selection_only});
+    let error = s.skipped_font_ids(&request(json!("true")), None).unwrap_err().to_string();
+    assert!(error.contains("`selectionOnly` must be true or false"), "{error}");
+    assert_eq!(s.skipped_font_ids(&request(json!(false)), None).unwrap(), []);
+}
+
+/// A null option of a save counts as left out. A legacy `.ai` save does not read `separateArtboards`, so it
+/// accepts any value.
+#[test]
+fn a_save_accepts_a_null_switch_and_a_switch_it_does_not_read() {
+    let (mut s, _) = square();
+    for params in [
+        json!({"format": "vectorcraft", "separateArtboards": null}),
+        json!({"format": "eps", "options": {"selectedOnly": null}}),
+        json!({"format": "eps", "editableEps": true, "options": {"selectedOnly": null}}),
+        json!({"format": "ai", "aiVersion": "7", "separateArtboards": "true"}),
     ] {
+        let saved = s.execute("file.saveCopy", &params).unwrap_or_else(|e| panic!("{params}: {e}"));
+        assert!(saved["dataBase64"].as_str().is_some_and(|data| data.len() > 100), "{params}: {saved}");
+    }
+}
+
+/// A saved step recorded with a null, or with a value of another type, for one of these params plays as if
+/// the key was left out.
+#[test]
+fn a_saved_param_of_another_type_plays_as_an_omitted_one() {
+    let lock = json!([{"command": "variable.lock", "params": {"locked": true}}]);
+    for (command, omitted, key, wrong) in [
+        ("path.average", json!({}), "axis", json!(5)),
+        ("graphicStyle.new", json!({}), "name", json!(5)),
+        ("node.move", json!({}), "index", json!("0")),
+        ("select.magicWand", json!({}), "mode", json!(5)),
+        ("text.create", json!({"x": 0, "y": 0, "text": "Hi"}), "font", json!(5)),
+        ("text.create", json!({"x": 0, "y": 0, "text": "Hi"}), "size", json!("9 pt")),
+        ("perspective.plane.move", json!({"plane": "left", "by": 5}), "objects", json!(5)),
+        ("brush.addFromLibrary", json!({"library": "arrows", "name": "Double Arrow"}), "names", json!(5)),
+        ("text.createInPath", json!({"mode": "area", "text": "Hi"}), "size", json!("9 pt")),
+        ("command.batch", json!({ "commands": lock }), "label", json!(5)),
+        ("prefs.set", json!({"key": "keyboardIncrement", "value": 3}), "values", json!(5)),
+    ] {
+        for value in [Value::Null, wrong] {
+            let (mut s, id) = square();
+            let (mut other, other_id) = square();
+            assert_eq!(id, other_id);
+            let mut omitted = omitted.clone();
+            if command == "text.createInPath" {
+                omitted["path"] = json!(id);
+            }
+            if matches!(command, "node.move" | "select.magicWand") {
+                omitted["id"] = json!(id);
+            }
+            if command == "node.move" {
+                // Without a `parent` the square would go to the top level, which holds only layers.
+                omitted["parent"] = json!(s.doc().unwrap().doc.parent_of(crate::NodeId(id)).unwrap().0);
+            }
+            let mut params = omitted.clone();
+            params[key] = value;
+            let refused = s.execute(command, &params).unwrap_err().to_string();
+            assert!(refused.contains(key), "{command} {params}: {refused}");
+            let played = s.replay(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+            assert_eq!(played, other.execute(command, &omitted).unwrap(), "{command} {params}");
+            assert!(s.doc().unwrap().doc == other.doc().unwrap().doc, "{command} {params}");
+        }
+    }
+}
+
+/// The parameter schema of a view command decides for a new call and for a saved step alike: a null counts as
+/// left out, and a value of another type is refused and changes nothing.
+#[test]
+fn a_view_param_is_read_alike_in_a_new_call_and_in_a_saved_step() {
+    let rename = json!({"name": "Front", "newName": "Back"});
+    let edits = json!({ "edits": [rename] });
+    for (command, omitted, place, key, wrong) in [
+        ("view.saved.new", json!({"center": [0, 0], "zoom": 1}), "", "name", json!(5)),
+        ("view.saved.edit", rename.clone(), "", "edits", json!("Front")),
+        ("view.saved.edit", rename, "", "delete", json!("true")),
+        ("view.saved.edit", edits, "/edits/0", "delete", json!("true")),
+        ("view.saved.edit", json!({"name": "Front", "delete": true}), "", "newName", json!(5)),
+    ] {
+        for saved in [false, true] {
+            let session = || {
+                let (mut s, _) = square();
+                s.execute("view.saved.new", &json!({"name": "Front", "center": [0, 0], "zoom": 1})).unwrap();
+                s
+            };
+            let run = |s: &mut Session, value: &Value| {
+                let mut params = omitted.clone();
+                params.pointer_mut(place).unwrap()[key] = value.clone();
+                if saved { s.replay(command, &params) } else { s.execute(command, &params) }
+            };
+            let (mut s, mut other) = (session(), session());
+            let before = s.doc().unwrap().doc.clone();
+            let refused = run(&mut s, &wrong).unwrap_err().to_string();
+            assert!(refused.contains(key), "{command} {key}, saved {saved}: {refused}");
+            assert!(s.doc().unwrap().doc == before, "{command} {key}, saved {saved}");
+            let played = run(&mut s, &Value::Null).unwrap_or_else(|e| panic!("{command} {key}, saved {saved}: {e}"));
+            assert_eq!(played, other.execute(command, &omitted).unwrap(), "{command} {key}, saved {saved}");
+            assert!(s.doc().unwrap().doc == other.doc().unwrap().doc, "{command} {key}, saved {saved}");
+        }
+    }
+}
+
+/// The commands that read a file from `dataBase64` take a null `name` as left out, and refuse another type, in a
+/// new call and in a saved step.
+#[test]
+fn a_null_name_of_a_file_given_as_data_counts_as_left_out() {
+    let (mut s, _) = square();
+    let native = s.execute("file.saveCopy", &json!({"format": "vectorcraft"})).unwrap()["dataBase64"].clone();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5"/></svg>"#;
+    let svg = json!(vectorcraft_format::base64_encode(svg));
+    for (command, data) in [("document.open", &svg), ("file.place", &svg), ("file.newFromTemplate", &native)] {
+        for saved in [false, true] {
+            let run = |params: Value| {
+                let (mut s, _) = square();
+                let reply = if saved { s.replay(command, &params) } else { s.execute(command, &params) };
+                reply.map(|reply| (reply, s.documents().len()))
+            };
+            let omitted = run(json!({ "dataBase64": data })).unwrap_or_else(|e| panic!("{command}, saved {saved}: {e}"));
+            let null = run(json!({"dataBase64": data, "name": null})).unwrap_or_else(|e| panic!("{command}, saved {saved}: {e}"));
+            assert_eq!(null, omitted, "{command}, saved {saved}");
+            let refused = run(json!({"dataBase64": data, "name": 5})).unwrap_err().to_string();
+            assert!(refused.contains("`name`"), "{command}, saved {saved}: {refused}");
+        }
+    }
+}
+
+/// A patch that an older version recorded with an `editLocked` or a `label` of another type plays with the
+/// defaults. The same patch is refused when it is new.
+#[test]
+fn a_saved_patch_with_a_wrong_switch_or_label_plays() {
+    for (key, value) in [("editLocked", json!("false")), ("editLocked", json!(1)), ("label", json!(5))] {
         let (mut s, id) = square();
-        let (mut other, other_id) = square();
-        assert_eq!(id, other_id);
-        let mut params = params;
-        if matches!(command, "node.move" | "select.magicWand") {
-            params["id"] = json!(id);
-        }
-        if command == "node.move" {
-            // Without a `parent` the square would go to the top level, which holds only layers.
-            params["parent"] = json!(s.doc().unwrap().doc.parent_of(crate::NodeId(id)).unwrap().0);
-        }
-        let mut omitted = params.clone();
-        omitted.as_object_mut().unwrap().remove(key);
-        assert!(s.execute(command, &params).unwrap_err().to_string().contains(key), "{command}: a live null is refused");
-        assert_eq!(s.replay(command, &params).unwrap(), other.execute(command, &omitted).unwrap(), "{command}");
-        assert!(s.doc().unwrap().doc == other.doc().unwrap().doc, "{command}");
+        let base = s.execute("document.inspect", &json!({})).unwrap();
+        let mut patch = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "remove": [id]});
+        patch[key] = value;
+        let refused = s.execute("document.patch", &patch).unwrap_err().to_string();
+        assert!(refused.contains(&format!("`{key}`")), "{patch}: {refused}");
+        assert!(s.doc().unwrap().doc.node(crate::NodeId(id)).is_some(), "{patch}");
+        s.replay("document.patch", &patch).unwrap_or_else(|e| panic!("{patch}: {e}"));
+        assert!(s.doc().unwrap().doc.node(crate::NodeId(id)).is_none(), "{patch}");
     }
 }
 

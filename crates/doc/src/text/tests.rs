@@ -1878,6 +1878,42 @@ fn area_type_in_a_wrap_group_flows_around_the_objects_above_it() {
     assert_eq!(wrap_work(&d), (5 + 5 + 5) + (11 + 5 + 5) + (26 + 5));
 }
 
+/// Area type flows around the bounds of the drawn steps of a blend that waits to become live, also in a
+/// group with wrap options, and around each member of any other group.
+#[test]
+fn area_type_flows_around_the_bounds_of_a_blend_to_be() {
+    use crate::{Document, Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    // The spine of the blend reaches past its steps.
+    let bounds = Rect::new(0.0, 20.0, 100.0, 60.0);
+    for (blend_to_be, in_group) in [(false, false), (false, true), (true, false), (true, true)] {
+        let squares = [(21, 0.0), (22, 90.0)].map(|(id, x)| Arc::new(clip_member(id, Rect::new(x, 40.0, x + 10.0, 60.0))));
+        let mut art = Node::group(NodeId(20), squares.to_vec());
+        art.extras_mut().blend_box = blend_to_be.then_some(bounds);
+        if in_group {
+            art = Node::group(NodeId(30), vec![Arc::new(art)]);
+        }
+        art.extras_mut().wrap = Some(TextWrap::default());
+        let mut d = Document::new(300.0, 300.0);
+        let layer = d.default_layer();
+        for n in [Node::new(NodeId(10), NodeKind::Text(Box::new(area_type()))), art.clone()] {
+            d.insert(layer, usize::MAX, n).unwrap();
+        }
+        resolve_wrap(None, &mut d);
+        let what = format!("a blend to be {blend_to_be}, in a group {in_group}");
+        let shapes = wrap_shapes(&d, NodeId(10));
+        let [shape] = shapes.as_slice() else { panic!("{what}: {shapes:?}") };
+        // One box, or two squares with a boundary between them.
+        let (boxes, boundaries) = if blend_to_be { (1, vec![]) } else { (2, vec![1]) };
+        assert_eq!((shape.path.subpaths.len(), &shape.member_ends), (boxes, &boundaries), "{what}");
+        let around = if blend_to_be { bounds } else { Rect::new(0.0, 40.0, 100.0, 60.0) };
+        assert_eq!(wrap_outline(&art).bounds(), Some(around), "{what}");
+        // Four anchors for each box, one for the shape, and one for each box of a group's members.
+        assert_eq!(wrap_work(&d), 4 * boxes + 1 + if blend_to_be && !in_group { 0 } else { boxes }, "{what}");
+    }
+}
+
 /// A wrap object has type below it only where that type flows around it: one in a group with wrap
 /// options has none when all the type of the group is above it.
 #[test]
@@ -1885,6 +1921,28 @@ fn a_wrap_object_in_a_wrap_group_has_the_type_of_the_group_below_it() {
     let d = wrap_group_with_type();
     let below = [20, 21, 23, 25, 26, 30].map(|id| has_area_type_below(&d, &[crate::NodeId(id)]));
     assert_eq!(below, [true, false, true, true, true, true]);
+}
+
+/// Only the area type below a wrap object with an outline in its layer gets wrap shapes: not that above
+/// it or in another layer, nor that below an open line of two points, which has no outline to wrap around.
+#[test]
+fn only_area_type_below_a_wrap_outline_is_wrapped() {
+    use crate::{Document, Node, NodeId, NodeKind};
+
+    let text = |id: u64| Node::new(NodeId(id), NodeKind::Text(Box::new(area_type())));
+    let line = Node::path(NodeId(23), craft_geom::shapes::line(Point::new(0.0, 0.0), Point::new(50.0, 50.0)), Appearance::default());
+    let [square, line] = [clip_member(20, Rect::new(0.0, 40.0, 10.0, 60.0)), line].map(|mut n| {
+        n.extras_mut().wrap = Some(TextWrap::default());
+        n
+    });
+    let mut d = Document::new(300.0, 300.0);
+    let (layer, other) = (d.layers[0].id, d.add_layer(None));
+    for (layer, n) in [(layer, text(10)), (layer, square), (layer, text(11)), (other, text(12)), (other, line)] {
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let mut found: Vec<u64> = wrapped_area_type(&d).into_iter().map(|id| id.0).collect();
+    found.sort_unstable();
+    assert_eq!(found, [10]);
 }
 
 /// An edit of a layer with type in a group with wrap options gives the shapes that resolving the

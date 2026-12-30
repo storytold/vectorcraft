@@ -436,6 +436,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
             // What follows a save that asked waits for the save that OK runs.
             run_answered(app, SaveQuestion::Losing, false, |app| match then {
                 Some(then) => then(app),
+                // The question about modified links: their files are read off the UI thread.
+                None if command == "links.update" => crate::panels::links::update_from_menu(app, params).map(|()| Value::Null),
                 None => app.run(&command, params),
             })
         }) {

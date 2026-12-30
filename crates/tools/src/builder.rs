@@ -53,13 +53,16 @@ pub use live_paint::{
     LivePaintBucketTool, LivePaintSelectionTool,
 };
 use live_paint::{check_live_paint_options, lp_color, lp_rgb_color};
-pub use live_paint_masks::{live_paint_masks, made_face_shows, shown_edge_near, shown_edges_along, shown_face_at, shown_stretches};
+pub use live_paint_masks::{
+    MasksKey, live_paint_masks, made_face_shows, masks_around, masks_key, shown_edge_near, shown_edges_along, shown_face_at, shown_stretches,
+};
 pub use lookup::{
     EDGE_NAME, FACE_NAME, Face, LIVE_PAINT_NAME, LIVE_PAINT_PREFIX, LP_JOIN_TOL, SOURCES_NAME, builder_members, connected_edges,
     connected_edges_through, drawn_outlines, edge_near, edges, face_at, faces, fill_closes, flood_faces, has_live_paint_outline, is_live_group,
     is_live_paint, live_paint_at, live_paint_takes, lp_stroke_paint, node_outline, outline_snap, path_contains, same_lp_paint, shape_builder_shapes,
     shapes_for, sources, visible_edge_near, visible_edges_along, visible_face_at,
 };
+use map::builder_roots;
 pub use map::{
     BuilderMap, HATCH, HIGHLIGHT_RED, Hit, MergeGeometry, MergeInput, Rest, Touched, gap_search_limited, gap_searches, hatch, maps_built,
     merge_geometry, merge_inputs, merges_computed, sample_polyline, sorted_roots, tolerance_steps,
@@ -331,6 +334,12 @@ fn background_finished() -> Finished {
 /// How close (screen px) the pointer must come to a line piece or an edge to delete it.
 const LINE_TOL_PX: f64 = 4.0;
 
+/// [`LINE_TOL_PX`] in points, as a command's `tolerance`: at most the 1000 pt the commands accept,
+/// which the view reaches below 0.4% zoom.
+fn line_tolerance(cx: &ToolContext) -> f64 {
+    cx.tol(LINE_TOL_PX).min(1000.0)
+}
+
 /// How far (screen px) the pointer may move between press and release for the gesture to be a
 /// click, which with In Merge Mode, Clicking Stroke Splits the Path splits the stroke at the press.
 const CLICK_TOL_PX: f64 = 3.0;
@@ -347,7 +356,7 @@ impl ShapeBuilderTool {
             return None;
         }
         self.cache.get(cx, self.opts.open_filled_as_closed);
-        self.cache.built.map.stroke_at(&self.cache.built.inputs.outlines, p, cx.tol(LINE_TOL_PX)).map(|(_, run)| run)
+        self.cache.built.map.stroke_at(&self.cache.built.inputs.outlines, p, line_tolerance(cx)).map(|(_, run)| run)
     }
 
     /// What the pointer at `p` is over: a stroke a click would split, else what a gesture there
@@ -394,7 +403,7 @@ impl ShapeBuilderTool {
     }
 
     fn line_tol(cx: &ToolContext, alt: bool) -> Option<f64> {
-        alt.then(|| cx.tol(LINE_TOL_PX))
+        alt.then(|| line_tolerance(cx))
     }
 
     /// Starts computing the merge `params` describe on another thread when the map of the
@@ -709,7 +718,7 @@ impl Tool for ShapeBuilderTool {
                     return vec![Action::Status(GAPS_LIMITED.into())];
                 }
                 self.stroke = None;
-                let roots = sorted_roots(cx.doc, &cx.selection.objects);
+                let roots = builder_roots(cx.doc, &cx.selection.objects);
                 let mut params = json!({ "ids": json_ids(&roots), "points": null, "erase": erase, "gap": self.gap() });
                 if let Some((a, b)) = marquee
                     && let Some(o) = params.as_object_mut()
@@ -720,12 +729,11 @@ impl Tool for ShapeBuilderTool {
                     let points = split.map_or(points, |q| vec![q]);
                     params["points"] = Value::Array(points.iter().map(|q| json!([q.x, q.y])).collect());
                 }
-                if let Some(t) = Self::line_tol(cx, erase) {
-                    params["tolerance"] = json!(t);
+                if erase || split.is_some() {
+                    params["tolerance"] = json!(line_tolerance(cx));
                 }
                 if split.is_some() {
                     params["splitStroke"] = json!(true);
-                    params["tolerance"] = json!(cx.tol(LINE_TOL_PX));
                 }
                 if !self.opts.open_filled_as_closed {
                     params["openFilledAsClosed"] = json!(false);

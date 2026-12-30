@@ -53,7 +53,15 @@ mod preview_well;
 mod vertical_writing;
 mod window;
 
+/// The tabs of Create Font, which [`open_at`] opens.
+pub(crate) use window::Tab as SettingsTab;
 pub(crate) use window::View;
+
+/// Opens Create Font on `tab`.
+pub(crate) fn open_at(app: &mut VectorcraftApp, tab: SettingsTab) {
+    app.ui.font_studio.get_or_insert_with(Default::default).open = true;
+    app.ui.font_studio_view.tab = tab;
+}
 
 /// The focused control the Create Font body is scrolling into view, and the body's last scroll to it.
 #[derive(Clone, Debug)]

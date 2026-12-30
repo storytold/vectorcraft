@@ -118,36 +118,61 @@ type NumSlot = fn(&mut DimensionOptions) -> &mut f64;
 struct Num {
     /// The label beside the field.
     label: &'static str,
-    /// The field's accessible name, which tells apart the fields that share a label.
+    /// The field's accessible name, which starts with the label.
     name: &'static str,
+    /// The part of the dimension whose title the accessible name adds, for a field that shares its label with another.
+    part: Option<&'static str>,
     slot: NumSlot,
     min: f64,
     max: f64,
     unit: &'static str,
 }
-const LINE_WEIGHT: Num = Num { label: "Line Weight", name: "Line Weight", slot: |o| &mut o.line_weight, min: 0.1, max: 100.0, unit: "pt" };
-const ARROW_SCALE: Num = Num { label: "Arrow Scale", name: "Arrow Scale", slot: |o| &mut o.arrow_scale, min: 1.0, max: 1000.0, unit: "%" };
-const EXTENSION_WEIGHT: Num =
-    Num { label: "Line Weight", name: "Extension Line Weight", slot: |o| &mut o.extension_weight, min: 0.1, max: 100.0, unit: "pt" };
+const LINE_WEIGHT: Num =
+    Num { label: "Line Weight", name: "Line Weight", part: None, slot: |o| &mut o.line_weight, min: 0.1, max: 100.0, unit: "pt" };
+const ARROW_SCALE: Num =
+    Num { label: "Arrow Scale", name: "Arrow Scale", part: None, slot: |o| &mut o.arrow_scale, min: 1.0, max: 1000.0, unit: "%" };
+const EXTENSION_WEIGHT: Num = Num {
+    label: "Line Weight",
+    name: "Line Weight",
+    part: Some("Extension Lines"),
+    slot: |o| &mut o.extension_weight,
+    min: 0.1,
+    max: 100.0,
+    unit: "pt",
+};
 const EXTENSION_OFFSET: Num =
-    Num { label: "Offset", name: "Extension Offset", slot: |o| &mut o.extension_offset, min: 0.0, max: 10000.0, unit: "pt" };
+    Num { label: "Offset", name: "Offset", part: Some("Extension Lines"), slot: |o| &mut o.extension_offset, min: 0.0, max: 10000.0, unit: "pt" };
 const EXTENSION_LENGTH: Num =
-    Num { label: "Extension", name: "Extension Length", slot: |o| &mut o.extension_length, min: 0.0, max: 10000.0, unit: "pt" };
-const FONT_SIZE: Num = Num { label: "Font Size", name: "Font Size", slot: |o| &mut o.font_size, min: 1.0, max: 1000.0, unit: "pt" };
-const TEXT_OFFSET: Num = Num { label: "Offset", name: "Text Offset", slot: |o| &mut o.text_offset, min: 0.0, max: 10000.0, unit: "pt" };
+    Num { label: "Extension", name: "Extension Length", part: None, slot: |o| &mut o.extension_length, min: 0.0, max: 10000.0, unit: "pt" };
+const FONT_SIZE: Num = Num { label: "Font Size", name: "Font Size", part: None, slot: |o| &mut o.font_size, min: 1.0, max: 1000.0, unit: "pt" };
+const TEXT_OFFSET: Num =
+    Num { label: "Offset", name: "Offset", part: Some("Dimension Text"), slot: |o| &mut o.text_offset, min: 0.0, max: 10000.0, unit: "pt" };
 
-/// A colour of the options: the swatch's name, the key its picker request carries and the colour it edits.
+/// The accessible name of a control that shares its visible `label` with another: the label, then `part`, the title of
+/// what the control belongs to. Both are translated.
+fn named(label: &str, part: &str) -> String {
+    format!("{label}, {part}")
+}
+
+/// A colour of the options: the swatch's name where it has no caption, the title of the part of the dimension it
+/// colors, the key its picker request carries and the colour it edits.
 #[derive(Clone, Copy)]
 struct Tint {
     name: &'static str,
+    part: &'static str,
     key: &'static str,
     slot: fn(&mut DimensionOptions) -> &mut [u8; 3],
     ink: fn(&DimensionInks) -> Option<DimensionInk>,
 }
-const LINE_TINT: Tint = Tint { name: "Line Color", key: "lineColor", slot: |o| &mut o.line_color, ink: |inks| inks.line };
-const EXTENSION_TINT: Tint =
-    Tint { name: "Extension Line Color", key: "extensionColor", slot: |o| &mut o.extension_color, ink: |inks| inks.extension };
-const TEXT_TINT: Tint = Tint { name: "Text Color", key: "textColor", slot: |o| &mut o.text_color, ink: |inks| inks.text };
+const LINE_TINT: Tint = Tint { name: "Line Color", part: "Dimension Lines", key: "lineColor", slot: |o| &mut o.line_color, ink: |inks| inks.line };
+const EXTENSION_TINT: Tint = Tint {
+    name: "Extension Line Color",
+    part: "Extension Lines",
+    key: "extensionColor",
+    slot: |o| &mut o.extension_color,
+    ink: |inks| inks.extension,
+};
+const TEXT_TINT: Tint = Tint { name: "Text Color", part: "Dimension Text", key: "textColor", slot: |o| &mut o.text_color, ink: |inks| inks.text };
 const TINTS: [Tint; 3] = [LINE_TINT, EXTENSION_TINT, TEXT_TINT];
 
 /// What the rows report to their caller, and whether they draw colors as a CMYK document prints them.
@@ -549,7 +574,7 @@ fn units_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
 fn line_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
     field_grid(ui, tl!("Dimension Lines"), e.one_column, |ui| {
         number_row(ui, o, e, LINE_WEIGHT);
-        e.set |= choose(ui, "Line Type", LINE_TYPES, &mut o.line_type);
+        e.set |= choose_in(ui, "Line Type", Some("Dimension Lines"), LINE_TYPES, &mut o.line_type);
         arrow_style_row(ui, o, e);
         number_row(ui, o, e, ARROW_SCALE);
         captioned_color_row(ui, o, e, LINE_TINT);
@@ -559,7 +584,7 @@ fn line_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
 fn extension_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
     field_grid(ui, tl!("Extension Lines"), e.one_column, |ui| {
         number_row(ui, o, e, EXTENSION_WEIGHT);
-        e.set |= choose(ui, "Line Type", LINE_TYPES, &mut o.extension_type);
+        e.set |= choose_in(ui, "Line Type", Some("Extension Lines"), LINE_TYPES, &mut o.extension_type);
         number_row(ui, o, e, EXTENSION_OFFSET);
         number_row(ui, o, e, EXTENSION_LENGTH);
         captioned_color_row(ui, o, e, EXTENSION_TINT);
@@ -700,11 +725,19 @@ fn field_grid(ui: &mut Ui, title: &'static str, one_column: bool, mut fields: im
 
 /// A labelled dropdown over `choices`, whose values are the serde names of `slot`'s type; whether it changed `slot`.
 fn choose<T: Serialize + DeserializeOwned>(ui: &mut Ui, label: &'static str, choices: Choices, slot: &mut T) -> bool {
+    choose_in(ui, label, None, choices, slot)
+}
+
+/// [`choose`] for a dropdown that shares its label with another: its accessible name adds the title `part`.
+fn choose_in<T: Serialize + DeserializeOwned>(ui: &mut Ui, label: &'static str, part: Option<&'static str>, choices: Choices, slot: &mut T) -> bool {
     let entries: Vec<Entry<String>> = choices.iter().map(|&(value, name)| Entry::new(value.to_owned(), tl!(name).to_owned())).collect();
     let current = serde_json::to_value(&*slot).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let role = if part.is_none() { FieldLabelRole::Names } else { FieldLabelRole::Describes };
+    let name = part.map_or_else(|| tl!(label).to_owned(), |part| named(tl!(label), tl!(part)));
     let mut picked = None;
     Field::new(tl!(label))
-        .show(ui, |ui, _| picked = Select::new(tl!(label), Bind::given(current.clone()), &entries).show(ui).events.committed().cloned());
+        .side(SideLabel::new().role(role))
+        .show(ui, |ui, _| picked = Select::new(name.clone(), Bind::given(current.clone()), &entries).show(ui).events.committed().cloned());
     match picked.and_then(|name| serde_json::from_value(Value::String(name)).ok()) {
         Some(value) => {
             *slot = value;
@@ -727,10 +760,12 @@ fn check_row(ui: &mut Ui, label: &'static str, value: &mut bool) -> bool {
 fn number_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, num: Num) {
     let value = *(num.slot)(o);
     let mut out = None;
-    // A field whose visible label repeats another's carries its line in its name, so the label only describes it.
-    let role = if num.name == num.label { FieldLabelRole::Names } else { FieldLabelRole::Describes };
+    // A field whose visible label repeats another's adds its part of the dimension to its name, so the label only
+    // describes it.
+    let role = if num.name == num.label && num.part.is_none() { FieldLabelRole::Names } else { FieldLabelRole::Describes };
+    let name = num.part.map_or_else(|| tl!(num.name).to_owned(), |part| named(tl!(num.name), tl!(part)));
     Field::new(tl!(num.label)).side(SideLabel::new().role(role)).show(ui, |ui, _| {
-        let field = NumberField::new(tl!(num.name), Bind::given(Some(value))).range(num.min..=num.max).unit(num.unit).fixed_decimals(2);
+        let field = NumberField::new(name.clone(), Bind::given(Some(value))).range(num.min..=num.max).unit(num.unit).fixed_decimals(2);
         out = Some(field.show(ui));
     });
     if let Some(NumberOutput { edit, out_of_range, .. }) = out {
@@ -750,23 +785,25 @@ thread_local! {
     static CMYK_SWATCHES: RefCell<HashMap<(u64, [u8; 3]), Srgba>> = RefCell::default();
 }
 
-/// A colour swatch over the colour `tint` names; a click asks for a picker through `e`. With [`Edited::cmyk`] the
+/// A colour swatch over the colour of `tint`, with the accessible name `name`; a click asks for a picker through `e`. With [`Edited::cmyk`] the
 /// swatch draws the color `dimension.update` paints the option color with under the current color settings
 /// ([`dimension_option_paint`]: its CMYK conversion, black as K only). Artwork drawn before a color settings change
 /// keeps its inks until the dimension is drawn again. The swatch still reports and picks the stored RGB color.
-fn color_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, tint: Tint) {
+fn color_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, tint: Tint, name: impl Into<Label>) {
     let [r, g, b] = *(tint.slot)(o);
     let stored = Srgba::from(Rgba::rgb(r, g, b));
     let drawn = if e.cmyk { printed_picker_color(stored, (tint.ink)(&e.inks)) } else { stored };
-    let swatch = Swatch::new(tl!(tint.name), stored).drawn(drawn).picker(tint.key).show(ui);
+    let swatch = Swatch::new(name, stored).drawn(drawn).picker(tint.key).show(ui);
     if let Some(request) = swatch.pick_color {
         e.pick = Some(request);
     }
 }
 
-/// A [`color_row`] after the caption Color, for the dialog.
+/// A [`color_row`] after the caption Color, for the dialog. Its name is the caption and the part of the dimension.
 fn captioned_color_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, tint: Tint) {
-    Field::new(tl!("Color")).side(SideLabel::new().role(FieldLabelRole::Describes)).show(ui, |ui, _| color_row(ui, o, e, tint));
+    Field::new(tl!("Color"))
+        .side(SideLabel::new().role(FieldLabelRole::Describes))
+        .show(ui, |ui, _| color_row(ui, o, e, tint, named(tl!("Color"), tl!(tint.part))));
 }
 
 fn units_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
@@ -793,7 +830,7 @@ fn scale_rows(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
     });
     let mut picked = None;
     Field::new(tl!("Presets")).side(SideLabel::new().role(FieldLabelRole::Describes)).show(ui, |ui, _| {
-        let select = Select::new(tl!("Scale Presets"), Bind::given(o.scale.clone()), &presets).placeholder(tl!("Presets"));
+        let select = Select::new(named(tl!("Presets"), tl!("Scale")), Bind::given(o.scale.clone()), &presets).placeholder(tl!("Presets"));
         picked = select.show(ui).events.committed().cloned();
     });
     if let Some(scale) = picked {
@@ -806,7 +843,7 @@ fn scale_rows(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
 fn line_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, weight: Num, tint: Tint) {
     Row::new().wrap(true).show(ui, |ui, _| {
         number_row(ui, o, e, weight);
-        color_row(ui, o, e, tint);
+        color_row(ui, o, e, tint, tl!(tint.name));
     });
 }
 
@@ -1084,6 +1121,36 @@ mod tests {
         assert!(documents.iter().all(|state| state.doc.dimension_measurement.is_none()));
     }
 
+    /// The controls of Tool Options that share a caption have names that start with it and add their part.
+    #[test]
+    fn controls_with_the_same_caption_are_named_after_it_and_their_part() {
+        fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
+            }
+        }
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let mut panel = crate::tests::panel_harness::Panel::new(app, draw);
+        panel.room(egui::vec2(1000.0, 1400.0));
+        open(&mut panel.app()).unwrap();
+        panel.frame();
+        for name in [
+            "Line Weight",
+            "Line Weight, Extension Lines",
+            "Line Type, Dimension Lines",
+            "Line Type, Extension Lines",
+            "Offset, Extension Lines",
+            "Offset, Dimension Text",
+            "Color, Dimension Lines",
+            "Color, Extension Lines",
+            "Color, Dimension Text",
+            "Presets, Scale",
+        ] {
+            assert!(panel.shows(name), "{name}");
+        }
+    }
+
     #[test]
     fn canceled_tool_options_controls_do_not_leak_into_the_saved_style() {
         use crate::tests::panel_harness::Panel;
@@ -1107,7 +1174,7 @@ mod tests {
             panel.room(egui::vec2(1000.0, 1400.0));
             open(&mut panel.app()).unwrap();
             panel.frame();
-            for name in ["Units", "Precision", "Scale Presets", "Arrow Style"] {
+            for name in ["Units", "Precision", "Presets, Scale", "Arrow Style"] {
                 panel.click_role(name, Role::COMBO_BOX);
                 panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
                 panel.key(if commit { egui::Key::Enter } else { egui::Key::Escape }, egui::Modifiers::NONE);
@@ -1170,7 +1237,7 @@ mod tests {
                 open(&mut panel.app()).unwrap();
                 panel.frame();
             }
-            panel.click("Line Color");
+            panel.click(if options { "Color, Dimension Lines" } else { "Line Color" });
             panel.frame();
             let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
             let picker = dialogs.with(|h| h.get::<ColorPickerDialog>().map(StackDialog::id)).expect("the Color Picker opens");

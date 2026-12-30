@@ -6,7 +6,9 @@
 //! The kept histories share [`Session::history_budget`] with the open documents' and are trimmed
 //! before them ([`Session::trim_closed`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use vectorcraft_doc::ImageBlob;
 
 use super::{Arc, DocState, Document, Session, cmd};
 use crate::history::{Holds, trim_together};
@@ -172,10 +174,83 @@ impl Closed {
     }
 }
 
+/// The images of some documents.
+#[derive(Default)]
+struct HeldImages<'a> {
+    /// Their files and the previews of linked ones, by address.
+    files: HashMap<*const Vec<u8>, &'a Arc<Vec<u8>>>,
+    /// Their keys ([`Document::images`]).
+    keys: HashSet<&'a str>,
+}
+
+impl<'a> HeldImages<'a> {
+    fn add(&mut self, images: &'a BTreeMap<String, ImageBlob>) {
+        for (key, blob) in images {
+            self.keys.insert(key);
+            for file in std::iter::once(&blob.bytes).chain(&blob.proxy) {
+                self.files.insert(Arc::as_ptr(file), file);
+            }
+        }
+    }
+
+    /// Adds the images of the current and saved documents, their history, and any states set aside by an open undo group.
+    fn add_state(&mut self, st: &'a DocState) {
+        let baseline = st.interaction.as_ref().map(|it| &it.doc);
+        let set_aside = st.undo_group.iter().flat_map(|group| group.saved_redo().map(|e| &e.doc).chain(group.symbol_edit_return.documents()));
+        let mut last: Option<&BTreeMap<String, ImageBlob>> = None;
+        for doc in [&st.doc, &st.saved_doc].into_iter().chain(baseline).chain(st.history.documents()).chain(set_aside) {
+            // Few steps change the images.
+            if !last.is_some_and(|last| same_images(last, &doc.images)) {
+                self.add(&doc.images);
+            }
+            last = Some(&doc.images);
+        }
+    }
+}
+
+/// The length of a file and some of its bytes, spread over it.
+type Sample = (usize, [u8; 16]);
+
+/// The [`Sample`] of `file`: equal files have the same.
+fn sample(file: &[u8]) -> Sample {
+    let step = file.len() / 16;
+    (file.len(), std::array::from_fn(|i| file.get(i * step + step / 2).copied().unwrap_or(0)))
+}
+
+/// Whether `a` and `b` have the same keys for the same files in memory.
+fn same_images(a: &BTreeMap<String, ImageBlob>, b: &BTreeMap<String, ImageBlob>) -> bool {
+    let same_proxy = |a: &ImageBlob, b: &ImageBlob| a.proxy.as_ref().map(Arc::as_ptr) == b.proxy.as_ref().map(Arc::as_ptr);
+    a.len() == b.len() && a.iter().zip(b).all(|((k, a), (l, b))| Arc::ptr_eq(&a.bytes, &b.bytes) && same_proxy(a, b) && k == l)
+}
+
 impl Session {
     /// The documents File › Reopen Closed Document can bring back, the one closed last first.
     pub fn closed_documents(&self) -> &[ClosedDocument] {
         &self.closed.docs
+    }
+
+    /// The image files ([`vectorcraft_doc::ImageBlob::bytes`]) that only closed documents can still show: those the listed
+    /// documents and their undo steps hold, and those in files read for placed documents, without the ones an open
+    /// document, its undo steps or the clipboard holds. A file that one of those holds a copy of is left out too: a tab
+    /// that has not been drawn yet shows the same pixels.
+    pub fn images_only_closed(&self) -> Vec<Arc<Vec<u8>>> {
+        let mut closed = HeldImages::default();
+        for st in self.closed.docs.iter().filter_map(|c| c.state.as_deref()) {
+            closed.add_state(st);
+        }
+        let mut open = HeldImages::default();
+        for st in &self.docs {
+            open.add_state(st);
+        }
+        open.add(&self.clipboard.images);
+        let reads = vectorcraft_doc::placed_document::images_of_reads(&open.keys);
+        let mut shown: HashMap<Sample, Vec<&Arc<Vec<u8>>>> = HashMap::new();
+        for file in open.files.into_values().chain(&reads.shown) {
+            shown.entry(sample(file)).or_default().push(file);
+        }
+        // Equal samples are rare for different files, so few are compared whole.
+        let is_shown = |file: &Arc<Vec<u8>>| shown.get(&sample(file)).is_some_and(|like| like.iter().any(|f| Arc::ptr_eq(f, file) || *f == file));
+        closed.files.into_values().chain(&reads.unshown).filter(|file| !is_shown(file)).cloned().collect()
     }
 
     /// The open documents as they are now, for the closes of a Close All that begins now.

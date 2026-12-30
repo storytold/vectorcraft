@@ -97,6 +97,15 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
     Some(set(app, row, params))
 }
 
+/// Sets the on/off preference `key`. One that shows the controls of a row is set as the row's command sets it, which also
+/// ends Hide Options where it keeps them out of sight.
+pub(crate) fn set_setting(app: &mut VectorcraftApp, key: &str, on: bool) -> Result<(), String> {
+    match ROWS.iter().find(|row| row.key == key) {
+        Some(row) => set(app, row, &json!({ "on": on })).map(|_| ()),
+        None => crate::prefs_dialog::set_by_command(app, key, on),
+    }
+}
+
 /// Shows or hides the controls of `row`. A change is reported in the status bar, a live region, since the controls are
 /// away from the menu, the key or the palette that ran the command. A call that changes nothing reports nothing, and any
 /// parameter but `on` is an error that changes nothing.

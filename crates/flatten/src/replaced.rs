@@ -5,9 +5,10 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use vectorcraft_doc::{SymbolBoxes, split_clipping_path};
+use vectorcraft_doc::live::generation_refusals;
+use vectorcraft_doc::{Appearance, AppearanceItem, SymbolBoxes, split_clipping_path};
 
-use super::analysis::{container_carry, has_effects, painted, reach};
+use super::analysis::{container_carry, has_effects, has_outward_contour, painted, reach};
 use super::apply::{ClippedPage, raster_scale};
 use super::compose::is_box;
 use super::options::FlattenOptions;
@@ -16,10 +17,13 @@ use super::{Arc, Document, Effect, FillRule, Node, NodeId, NodeKind, PathData, R
 /// The most work that one check of an output's pages takes: the anchors of the outlines it intersects
 /// and [`OUTLINE_WORK`] for each. Art left when it runs out counts as shown, so that no warning is
 /// missing.
-const MAX_PAGE_WORK: usize = 1 << 19;
+pub(super) const MAX_PAGE_WORK: usize = 1 << 19;
 
 /// What an outline adds to the work besides its anchors.
 const OUTLINE_WORK: usize = 16;
+
+/// The most subpaths of a stroked path that are measured one by one. A path with more counts as one piece.
+const MAX_SUBPATHS: usize = 1 << 10;
 
 #[cfg(test)]
 thread_local! {
@@ -61,8 +65,20 @@ pub(super) struct ReplacedArt {
 
 impl ReplacedArt {
     /// Art that can paint anywhere in `bounds`.
-    fn within(bounds: Rect) -> Self {
+    pub(super) fn within(bounds: Rect) -> Self {
         Self { bounds, outlines: vec![] }
+    }
+
+    /// The bounds of the part inside all of the outlines, or a rectangle around it when they are too
+    /// complex to intersect. `None` when they have no part in common.
+    pub(super) fn shown_bounds(&self) -> Option<Rect> {
+        if self.outlines.is_empty() {
+            return Some(self.bounds);
+        }
+        self.outlines_by_complexity()
+            .into_iter()
+            .fold(ClippedPage::new(self.bounds), |shown, (outline, rule)| shown.clipped_by(outline, *rule))
+            .shown_bounds()
     }
 
     /// The area `path` fills by `rule`. `None` for an empty path.
@@ -86,7 +102,7 @@ impl ReplacedArt {
             return false;
         }
         let mut shown = ClippedPage::new(part);
-        for (outline, rule) in &self.outlines {
+        for (outline, rule) in self.outlines_by_complexity() {
             let cost = outline.anchor_count() + OUTLINE_WORK;
             if cost > *work || vectorcraft_doc::cancel::is_cancelled() {
                 return true;
@@ -99,10 +115,17 @@ impl ReplacedArt {
         }
         true
     }
+
+    /// Simple outlines come first so their shape can narrow the search when a later intersection fails.
+    fn outlines_by_complexity(&self) -> Vec<&(Arc<PathData>, FillRule)> {
+        let mut outlines: Vec<_> = self.outlines.iter().collect();
+        outlines.sort_by_key(|(outline, _)| outline.anchor_count());
+        outlines
+    }
 }
 
 /// Whether one of `pages` (anywhere when `None`) shows part of `art`, looked at with at most `work`.
-fn shown_on(art: &[ReplacedArt], pages: Option<&[Rect]>, mut work: usize) -> bool {
+pub(super) fn shown_on(art: &[ReplacedArt], pages: Option<&[Rect]>, mut work: usize) -> bool {
     art.iter().any(|art| match pages {
         None => art.shows_in(art.bounds, &mut work),
         Some(pages) => pages.iter().any(|page| art.shows_in(art.bounds.intersect(*page), &mut work)),
@@ -135,7 +158,7 @@ impl FlattenedArt {
         let ppi = o.line_art_ppi.min(o.gradient_ppi).max(1.0);
         for layer in &doc.layers {
             let px = reach(layer).map_or(72.0 / ppi, |bounds| 1.0 / raster_scale(bounds, ppi));
-            self.extend(objects.art(layer, effects::PixelGrid { px, line: 72.0 / doc.raster_ppi() }, false));
+            self.extend(objects.art(layer, effects::PixelGrid { px, line: 72.0 / doc.raster_ppi() }, false, None));
         }
     }
 }
@@ -171,28 +194,35 @@ impl Objects<'_> {
         }
     }
 
+    /// Whether `n` is or holds one of the objects, or with `traced` art that can come from one.
+    fn changes(&self, n: &Node, traced: Option<&Traced>) -> bool {
+        traced.map_or_else(|| self.count(n) > 0, |traced| traced.changes(n))
+    }
+
     /// Where the objects in `n`, drawn on `grid`, paint. `tiles`: `n` is in a group of pattern tiles.
-    fn art(&self, n: &Node, grid: effects::PixelGrid, tiles: bool) -> Vec<ReplacedArt> {
+    /// `traced`: `n` is in the art that the effects of a group make, with what tells its objects apart.
+    fn art(&self, n: &Node, grid: effects::PixelGrid, tiles: bool, traced: Option<&Traced>) -> Vec<ReplacedArt> {
         if !n.visible || n.opacity <= 0.0 || n.is_guide() {
             return vec![];
         }
         if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
             // A live object draws its members in other places too.
-            let changed = if tiles { self.tile_changes(n) } else { self.count(n) > 0 };
-            return changed.then(|| Self::leaf_art(n, tiles)).flatten().into_iter().collect();
+            let changed = if tiles { self.tile_changes(n) } else { self.changes(n, traced) };
+            return if changed { Self::leaf_art(n, tiles) } else { vec![] };
         }
-        let tiles = tiles || self.ids.contains(&n.id);
-        if !has_effects(n) {
-            return self.members(n, grid, tiles);
-        }
-        if !tiles && self.count(n) == 0 {
+        // The copies of one object lie in a group with its id, which holds no pattern tiles.
+        let tiles = tiles || traced.map_or(self.ids, |traced| &traced.tiles).contains(&n.id);
+        if !tiles && (traced.is_some() || has_effects(n)) && !self.changes(n, traced) {
             return vec![];
         }
-        let Some(drawn) = self.reshaped(n) else {
+        if !has_effects(n) {
+            return self.members(n, grid, tiles, traced);
+        }
+        let Some((drawn, told)) = self.reshaped(n, tiles, traced.is_some()) else {
             return vectorcraft_render::effect_bounds(&self.symbols, n).map(ReplacedArt::within).into_iter().collect();
         };
         let (carry, grid) = container_carry(&self.symbols, &drawn, grid).unwrap_or((0.0, grid));
-        let mut art = self.members(&drawn, grid, tiles);
+        let mut art = self.members(&drawn, grid, tiles, told.as_ref().or(traced));
         if carry > 0.0 {
             for art in &mut art {
                 *art = ReplacedArt::within(art.bounds.inflate(carry, carry));
@@ -201,58 +231,169 @@ impl Objects<'_> {
         art
     }
 
-    /// The frame of a tile image, or the painted bounds when the frame is unavailable or effects can extend beyond it.
-    fn leaf_art(n: &Node, tiles: bool) -> Option<ReplacedArt> {
+    /// The frame of a tile image, or the painted bounds when the frame is unavailable or effects can extend
+    /// beyond it. Outside of pattern tiles, the area of a path or compound path with only fills, and the painted
+    /// bounds of each subpath of one with strokes.
+    fn leaf_art(n: &Node, tiles: bool) -> Vec<ReplacedArt> {
         if tiles
             && !has_effects(n)
             && let Some(frame) = n.image_frame()
             && let Some(art) = ReplacedArt::filling(PathData::from_bezpath(&frame), FillRule::NonZero)
         {
-            return Some(art);
+            return vec![art];
         }
-        painted(n).map(ReplacedArt::within)
+        let shape = if tiles || has_effects(n) { None } else { Self::shape(n) };
+        shape.and_then(|(path, rule)| Self::shape_art(n, path, rule)).unwrap_or_else(|| painted(n).map(ReplacedArt::within).into_iter().collect())
+    }
+
+    /// The outline of path or compound path `n` and its fill rule.
+    fn shape(n: &Node) -> Option<(PathData, FillRule)> {
+        match &n.kind {
+            NodeKind::Path { path, rule, .. } => Some((path.clone(), *rule)),
+            NodeKind::Compound { children, rule } => {
+                let paths = children.iter().map(|c| c.path_data()).collect::<Option<Vec<_>>>()?;
+                Some((PathData::new(paths.into_iter().flat_map(|p| p.subpaths.iter().cloned()).collect()), *rule))
+            }
+            _ => None,
+        }
+    }
+
+    /// The art of `n`, an object without effects whose outline is `path`: none without a fill or stroke that
+    /// paints. `None` with more than [`MAX_SUBPATHS`] subpaths under a stroke, and when a brush or a contour
+    /// gradient can draw past them.
+    fn shape_art(n: &Node, path: PathData, rule: FillRule) -> Option<Vec<ReplacedArt>> {
+        let mut painting = n.appearance.items.iter().filter(|i| effects::paints(i)).peekable();
+        if painting.peek().is_none() {
+            return Some(vec![]);
+        }
+        if has_outward_contour(n) {
+            return None;
+        }
+        let mut strokes = painting.filter(|i| !i.is_fill()).peekable();
+        if strokes.peek().is_none() {
+            return Some(ReplacedArt::filling(path, rule).into_iter().collect());
+        }
+        if path.subpaths.len() > MAX_SUBPATHS || strokes.any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some())) {
+            return None;
+        }
+        let bounds = path.subpaths.into_iter().map(|subpath| {
+            let mut part = Node::path(n.id, PathData::new(vec![subpath]), Appearance::default());
+            part.appearance = n.appearance.clone();
+            painted(&part).map(ReplacedArt::within)
+        });
+        bounds.collect()
     }
 
     /// Where the objects among the members of group or layer `n` paint inside its clipping path.
-    fn members(&self, n: &Node, grid: effects::PixelGrid, tiles: bool) -> Vec<ReplacedArt> {
+    fn members(&self, n: &Node, grid: effects::PixelGrid, tiles: bool, traced: Option<&Traced>) -> Vec<ReplacedArt> {
         let children = n.children().map_or(&[][..], Vec::as_slice);
         let Some((path, clipped)) = split_clipping_path(children).filter(|_| n.clips()) else {
-            return children.iter().flat_map(|c| self.art(c, grid, tiles)).collect();
+            return children.iter().flat_map(|c| self.art(c, grid, tiles, traced)).collect();
         };
         let clip = || effects::clip_outline(path).map(|(outline, rule)| (PathData::from_bezpath(&outline), rule));
         if tiles {
             let Some((clip, rule)) = clip() else { return vec![] };
             // Art represented by its bounds shares one outline. Other frames retain separate fills,
             // so mirrored frames cannot cancel overlapping frames.
-            let (whole, cut): (Vec<_>, Vec<_>) = clipped.flat_map(|c| self.art(c, grid, true)).partition(|art| art.outlines.is_empty());
+            let (whole, cut): (Vec<_>, Vec<_>) = clipped.flat_map(|c| self.art(c, grid, true, traced)).partition(|art| art.outlines.is_empty());
             let painted = PathData::new(whole.iter().flat_map(|art| shapes::rectangle(art.bounds).subpaths).collect());
             let art = ReplacedArt::filling(painted, FillRule::NonZero).into_iter().chain(cut).collect();
             return ClipArea::new(clip, rule).cut(art);
         }
-        let mut art: Vec<_> = clipped.flat_map(|c| self.art(c, grid, false)).collect();
+        let mut art: Vec<_> = clipped.flat_map(|c| self.art(c, grid, false, traced)).collect();
         if !art.is_empty() {
             art = clip().map_or(vec![], |(clip, rule)| ClipArea::new(clip, rule).cut(art));
         }
         // The clipping path itself paints inside the clip groups around this one alone.
-        art.extend(self.art(path, grid, false));
+        art.extend(self.art(path, grid, false, traced));
         art
     }
 
-    /// Group or layer `n` with its geometry effects applied to its members. `None` when an effect can
-    /// draw the objects in places or shapes that their ids do not lead to.
-    fn reshaped<'n>(&self, n: &'n Node) -> Option<Cow<'n, Node>> {
+    /// Group or layer `n` with its geometry, Pathfinder and plug-in effects applied to its members, and what
+    /// tells the art of the objects from the other art when their ids alone do not. `tiles`: `n` is or is
+    /// in a group of pattern tiles. `made`: `n` is in art that effects made. `None` when an effect draws
+    /// other art, does not run in full, or draws pattern tiles in shapes that do not tell their images.
+    fn reshaped<'n>(&self, n: &'n Node, tiles: bool, made: bool) -> Option<(Cow<'n, Node>, Option<Traced>)> {
         let raster = |e: &Effect| !e.visible || effects::is_raster(&e.id) || effects::is_adjustment(&e.id);
         if n.appearance.effects.iter().all(raster) && !effects::has_pathfinder(n) {
-            return Some(Cow::Borrowed(n));
+            return Some((Cow::Borrowed(n), None));
         }
-        let built_in = |e: &Effect| effects::is_geometry(&e.id) && vectorcraft_plugins::effect::plugin_id(&e.id).is_none();
-        let mut kept = true;
+        let (mut reshapes, mut copies, mut joins) = (true, false, false);
         n.walk(&mut |c| {
             let fx = &c.appearance.effects;
-            kept &= fx.iter().all(|e| raster(e) || built_in(e)) && !effects::geometry_makes_copies(fx) && !effects::has_pathfinder(c);
+            reshapes &= fx.iter().all(|e| raster(e) || effects::is_geometry(&e.id) || effects::is_pathfinder(&e.id));
+            copies |= effects::geometry_makes_copies(fx);
+            joins |= joins_members(c);
         });
-        let drawn = kept.then(|| effects::evaluate_container(Some(self.doc), n)).flatten()?;
-        (self.count(&drawn) == self.count(n)).then_some(Cow::Owned(drawn))
+        if !reshapes || made || (tiles && joins) {
+            return None;
+        }
+        let refusals = generation_refusals();
+        let (drawn, incomplete) = effects::noting_incomplete_effects(|| effects::evaluate_container(Some(self.doc), n));
+        let drawn = drawn?;
+        if incomplete || generation_refusals() != refusals {
+            return None;
+        }
+        if !copies && !joins && self.count(&drawn) == self.count(n) {
+            return Some((Cow::Owned(drawn), None));
+        }
+        let mut traced = Traced::default();
+        self.trace(n, &mut traced);
+        Some((Cow::Owned(drawn), Some(traced)))
+    }
+
+    /// Adds the unchanged objects and the groups of pattern tiles in `n` to `traced`.
+    fn trace(&self, n: &Node, traced: &mut Traced) {
+        let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        if self.ids.contains(&n.id) {
+            if container {
+                traced.tiles.insert(n.id);
+            }
+        } else if self.count(n) == 0 {
+            // Generated art has the id 0, which names no object.
+            n.walk(&mut |c| {
+                if c.id != NodeId(0) {
+                    traced.unchanged.insert(c.id);
+                }
+            });
+        } else if container && !joins_members(n) {
+            traced.painting.insert(n.id);
+            n.children().into_iter().flatten().for_each(|c| self.trace(c, traced));
+        }
+    }
+}
+
+/// Whether an effect of `n` can draw several members of `n` as one piece, which has the id of one of them:
+/// a Pathfinder or plug-in effect, or the operation of a compound shape.
+fn joins_members(n: &Node) -> bool {
+    let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some();
+    effects::has_pathfinder(n) || n.appearance.effects.iter().any(plugin)
+}
+
+/// What tells the objects that flattening changes from the others in the art that the effects of a group
+/// make. The copies and pieces of an object have its id. Art with an id that is not listed counts as
+/// changed.
+#[derive(Default)]
+struct Traced {
+    /// The objects that flattening does not change.
+    unchanged: HashSet<NodeId>,
+    /// The groups that hold changed objects. Only the shapes that their own fills and strokes paint have
+    /// their ids, and flattening does not change those.
+    painting: HashSet<NodeId>,
+    /// The groups of pattern tiles.
+    tiles: HashSet<NodeId>,
+}
+
+impl Traced {
+    /// Whether `n` is or holds art that can come from an object that flattening changes.
+    fn changes(&self, n: &Node) -> bool {
+        if self.unchanged.contains(&n.id) {
+            return false;
+        }
+        match &n.kind {
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| self.changes(c)),
+            _ => !self.painting.contains(&n.id),
+        }
     }
 }
 
@@ -260,7 +401,7 @@ impl Objects<'_> {
 mod tests {
     use craft_geom::{Affine, BezPath, Point};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, CharStyle, GradientMesh, ImageObject, LayerColor, TextObject};
+    use vectorcraft_doc::{CharStyle, GradientMesh, ImageObject, LayerColor, TextObject};
 
     use super::super::compose::Builder;
     use super::*;
@@ -383,9 +524,14 @@ mod tests {
         assert!(!objects.tile_changes(&Node::new(NodeId(1000), NodeKind::Text(Box::new(text)))));
     }
 
-    /// Two squares 100 pt apart in a group with `effect`, the second one changed: `(where it was,
-    /// where the unchanged one is, 100 pt right of where it was)` show changed art.
-    fn shown_with(effect: Option<Effect>) -> [bool; 3] {
+    /// Two squares 100 pt apart in a group with `effect`, the second one changed: whether changed art shows
+    /// where it was, where the unchanged one is, 100 pt right of where it was and in the gap between them.
+    fn shown_with(effect: Option<Effect>) -> [bool; 4] {
+        shown_in(effect, Appearance::default())
+    }
+
+    /// [`shown_with`] for a group whose own fills and strokes are those of `look`.
+    fn shown_in(effect: Option<Effect>, look: Appearance) -> [bool; 4] {
         let mut doc = Document::new(400.0, 100.0);
         let square = |doc: &mut Document, x: f64| {
             let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
@@ -394,23 +540,53 @@ mod tests {
         let (still, changed) = (square(&mut doc, 0.0), square(&mut doc, 100.0));
         let ids = HashSet::from([changed.id]);
         let mut group = Node::group(doc.alloc_id(), vec![Arc::new(still), Arc::new(changed)]);
+        group.appearance = look.into();
         group.appearance.effects.extend(effect);
         let mut layer = Node::layer(doc.alloc_id(), "Art", LayerColor::Preset(0));
         layer.children_mut().unwrap().push(Arc::new(group));
         doc.layers = vec![Arc::new(layer)];
         let mut art = FlattenedArt::default();
         art.add_objects(&doc, &ids, &FlattenOptions::default());
-        [105.0, 5.0, 205.0].map(|x| art.shows_on(Some(&[Rect::new(x, 5.0, x + 10.0, 15.0)])))
+        [105.0, 5.0, 205.0, 55.0].map(|x| art.shows_on(Some(&[Rect::new(x, 5.0, x + 10.0, 15.0)])))
     }
 
-    /// An effect on a group moves the changed object or carries it a little further. Its unchanged
-    /// sibling and the gap between them do not count, except where the effect makes copies.
+    /// A path with only a fill counts where it fills. One with a stroke counts in the bounds of each of
+    /// its subpaths, and in the gap between them with a brush, which can draw past them.
+    #[test]
+    fn the_subpaths_of_a_changed_path_count_apart() {
+        let triangles = PathData::from_bezpath(&BezPath::from_svg("M0 0H100L0 100ZM200 0H300V100Z").unwrap());
+        let shown = |look: Appearance| {
+            let art = Objects::leaf_art(&Node::path(NodeId(1), triangles.clone(), look), false);
+            [(10.0, 10.0), (285.0, 10.0), (85.0, 85.0), (145.0, 45.0)]
+                .map(|(x, y)| shown_on(&art, Some(&[Rect::new(x, y, x + 10.0, y + 10.0)]), MAX_PAGE_WORK))
+        };
+        let stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+        let mut brushed = stroked.clone();
+        brushed.stroke_mut().unwrap().brush = Some("Brush".into());
+        assert_eq!(shown(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)), [true, true, false, false]);
+        assert_eq!(shown(stroked), [true, true, true, false]);
+        assert_eq!(shown(brushed), [true, true, true, true]);
+        assert_eq!(shown(Appearance::default()), [false; 4], "a path without a fill or stroke paints nothing");
+    }
+
+    /// An effect on a group moves or copies the changed object, or carries it a little further. Its
+    /// unchanged sibling, the copies of the sibling and the gaps between them do not count. The pieces
+    /// of a Pathfinder effect all count, without the gaps. The whole group counts with a plug-in effect
+    /// that is not installed.
     #[test]
     fn only_the_changed_object_of_a_group_with_effects_counts() {
         let effect = |id: &str, params| Some(Effect { id: id.into(), params, visible: true });
-        assert_eq!(shown_with(None), [true, false, false]);
-        assert_eq!(shown_with(effect("stylize.feather", serde_json::json!({"radius": 5.0}))), [true, false, false]);
-        assert_eq!(shown_with(effect("distort.transform", serde_json::json!({"moveH": 100.0}))), [false, false, true]);
-        assert_eq!(shown_with(effect("distort.transform", serde_json::json!({"moveH": 100.0, "copies": 1}))), [true, true, true]);
+        assert_eq!(shown_with(None), [true, false, false, false]);
+        assert_eq!(shown_with(effect("stylize.feather", serde_json::json!({"radius": 5.0}))), [true, false, false, false]);
+        assert_eq!(shown_with(effect("distort.transform", serde_json::json!({"moveH": 100.0}))), [false, false, true, false]);
+        assert_eq!(shown_with(effect("distort.transform", serde_json::json!({"moveH": 100.0, "copies": 1}))), [true, false, true, false]);
+        // The copy of the unchanged square lies 100 pt right of the changed one.
+        let apart = effect("distort.transform", serde_json::json!({"moveH": 200.0, "copies": 1}));
+        assert_eq!(shown_with(apart.clone()), [true, false, false, false]);
+        // Flattening does not change what the fill of the group paints on both squares.
+        let filled = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        assert_eq!(shown_in(apart, filled), [true, false, false, false]);
+        assert_eq!(shown_with(effect("pathfinder.add", serde_json::json!({}))), [true, true, false, false]);
+        assert_eq!(shown_with(effect("plugin.test.absent", serde_json::json!({}))), [true, true, false, true]);
     }
 }
