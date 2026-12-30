@@ -173,6 +173,65 @@ fn type_with_raster_effects_redraws_when_its_font_becomes_available() {
     assert_eq!(after, Renderer::new().render(&d, 300, 150, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
 }
 
+/// Feather and Inner Glow clip type to the glyphs of a font that becomes available, whether the
+/// type is drawn between pixels or on whole ones: the art they clip to is made again with the font.
+#[test]
+fn effects_clip_type_to_a_font_that_becomes_available() {
+    let _adding = adding_fonts();
+    const FAMILY: &str = "Feather Serif4";
+    let mut d = Document::new(300.0, 150.0);
+    let l = d.layers[0].id;
+    let effects = [("stylize.feather", serde_json::json!({"radius": 1})), ("stylize.innerGlow", serde_json::json!({"color": "#ff0000", "blur": 2}))];
+    for (i, (id, params)) in effects.into_iter().enumerate() {
+        let style = CharStyle { size: 50.0, font_family: FAMILY.into(), ..Default::default() };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.3, 60.4 + 70.0 * i as f64), "Hamburg", style))));
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+        d.insert(Some(l), i, n).unwrap();
+    }
+    let mut kept = [AntiAlias::Art, AntiAlias::Type].map(|anti_alias| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias, ..Default::default() };
+        let mut r = Renderer::new();
+        let before = r.render(&d, 300, 150, Affine::IDENTITY, &opts).pixels;
+        (opts, r, before)
+    });
+    assert!(vectorcraft_text::FontDb::global().add_font(serif_as(FAMILY)) > 0);
+    for (opts, r, before) in &mut kept {
+        let after = r.render(&d, 300, 150, Affine::IDENTITY, opts).pixels;
+        assert_ne!(*before, after, "{:?}: drawn in the font that arrived", opts.anti_alias);
+        assert_eq!(after, Renderer::new().render(&d, 300, 150, Affine::IDENTITY, opts).pixels, "{:?}: as a new renderer draws it", opts.anti_alias);
+    }
+}
+
+/// A clip group whose clipping path is type clips to the glyphs of a font that becomes available.
+/// The type paints nothing, so only the region it clips to shows.
+#[test]
+fn a_clipping_path_of_type_clips_to_a_font_that_becomes_available() {
+    use vectorcraft_color::{Color, Paint};
+
+    let _adding = adding_fonts();
+    const FAMILY: &str = "Region Serif 4";
+    let mut d = Document::new(300.0, 150.0);
+    let style = CharStyle { size: 60.0, font_family: FAMILY.into(), fill: Paint::None, ..Default::default() };
+    let type_path = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 100.0), "Hamburg", style))));
+    let page = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 150.0));
+    let art = Node::path(d.alloc_id(), page, vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(type_path), Arc::new(art)], clip: true });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    let mut kept = [AntiAlias::Art, AntiAlias::Type].map(|anti_alias| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias, ..Default::default() };
+        let mut r = Renderer::new();
+        let before = r.render(&d, 300, 150, Affine::IDENTITY, &opts).pixels;
+        (opts, r, before)
+    });
+    assert!(vectorcraft_text::FontDb::global().add_font(serif_as(FAMILY)) > 0);
+    for (opts, r, before) in &mut kept {
+        let after = r.render(&d, 300, 150, Affine::IDENTITY, opts).pixels;
+        assert_ne!(*before, after, "{:?}: clipped to the font that arrived", opts.anti_alias);
+        assert_eq!(after, Renderer::new().render(&d, 300, 150, Affine::IDENTITY, opts).pixels, "{:?}: as a new renderer draws it", opts.anti_alias);
+    }
+}
+
 /// Type with Variable Font settings is drawn in a face of their own, which is not a substitute:
 /// Document Setup's highlight of substituted glyphs leaves it alone, and so does Highlight
 /// Alternate Glyphs.
@@ -455,6 +514,39 @@ fn symbol_type_redraws_when_its_font_becomes_available() {
     let after = r.render(&d, 300, 150, Affine::IDENTITY, &opts).pixels;
     assert_ne!(before, after, "drawn in the font that arrived");
     assert_eq!(after, Renderer::new().render(&d, 300, 150, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
+}
+
+/// Feather and Inner Glow on a group clip the type in a symbol instance to the glyphs of a font that
+/// becomes available, whether the type is drawn between pixels or on whole ones.
+#[test]
+fn effects_on_a_group_clip_symbol_type_to_a_font_that_becomes_available() {
+    let _adding = adding_fonts();
+    const FAMILY: &str = "Outline Serif4";
+    let effects = [("stylize.feather", serde_json::json!({"radius": 1})), ("stylize.innerGlow", serde_json::json!({"color": "#ff0000", "blur": 2}))];
+    let mut kept = vec![];
+    for (id, params) in effects {
+        let mut d = Document::new(300.0, 150.0);
+        let style = CharStyle { size: 60.0, font_family: FAMILY.into(), ..Default::default() };
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(-140.0, 25.0), "Hamburg", style))));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Word".into(), art: Arc::new(text) });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Word".into(), xf: Affine::translate((150.3, 75.4)) });
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, group).unwrap();
+        for anti_alias in [AntiAlias::Art, AntiAlias::Type] {
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias, ..Default::default() };
+            let mut r = Renderer::new();
+            let before = r.render(&d, 300, 150, Affine::IDENTITY, &opts).pixels;
+            kept.push((format!("{id} with {anti_alias:?}"), d.clone(), opts, r, before));
+        }
+    }
+    assert!(vectorcraft_text::FontDb::global().add_font(serif_as(FAMILY)) > 0);
+    for (case, d, opts, r, before) in &mut kept {
+        let after = r.render(d, 300, 150, Affine::IDENTITY, opts).pixels;
+        assert_ne!(*before, after, "{case}: drawn in the font that arrived");
+        assert_eq!(after, Renderer::new().render(d, 300, 150, Affine::IDENTITY, opts).pixels, "{case}: as a new renderer draws it");
+    }
 }
 
 /// Type that a geometry effect outlines redraws in a font that becomes available: the art drawn for

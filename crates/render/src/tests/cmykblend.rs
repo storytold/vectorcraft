@@ -173,17 +173,21 @@ const ART: Rect = Rect::new(10.0, 10.0, 50.0, 50.0);
 const PAPER_WHITE: Color = Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 0.0 };
 const BLACK_INK: Color = Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 };
 
-/// The Sketch filters, Neon Glow, Colored Pencil, Glowing Edges and Smart Blur's Edge Only mode draw
+/// The Sketch filters, Neon Glow, Colored Pencil, Glowing Edges, Smart Blur's Edge Only mode and Cutout draw
 /// art in a CMYK document as they draw art of the same screen color in an RGB document, whichever
 /// inks hold it: none, black, the other three, or both.
 #[test]
 fn filters_that_redraw_tones_read_all_the_inks_once() {
     let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
     let relief = [("sketch.basRelief", serde_json::json!({}))];
+    let plaster = [("sketch.plaster", serde_json::json!({}))];
     let neon = [("artistic.neonGlow", serde_json::json!({"glowBrightness": 50}))];
     let glowing = [("stylize.glowingEdges", serde_json::json!({"edgeWidth": 1, "edgeBrightness": 3, "smoothness": 1}))];
     let edges = [("blur.smart", serde_json::json!({"radius": 3, "blurMode": "edgeOnly"}))];
     let pencil = [("artistic.coloredPencil", serde_json::json!({"strokePressure": 15}))];
+    // All of the art becomes one piece in its mean color.
+    let one_piece = [("artistic.cutout", serde_json::json!({"edgeSimplicity": 10}))];
+    let black_and_cyan = vec![(ART, BLACK_INK), (Rect::new(10.0, 10.0, 30.0, 50.0), Color::cmyk(1.0, 0.0, 0.0, 0.0))];
     let white_in_gray = vec![(ART, Color::cmyk(0.0, 0.0, 0.0, 0.3)), (Rect::new(20.0, 20.0, 40.0, 40.0), PAPER_WHITE)];
     // Bare gray paper, and the lightest strokes.
     let no_strokes = [("sketch.chalkCharcoal", serde_json::json!({"chalkArea": 0, "charcoalArea": 0}))];
@@ -192,6 +196,8 @@ fn filters_that_redraw_tones_read_all_the_inks_once() {
     let light_in_black = vec![(ART, BLACK_INK), (Rect::new(20.0, 20.0, 40.0, 40.0), Color::cmyk(0.0, 0.0, 0.0, 0.3))];
     for (art, effects, at) in [
         (white.clone(), &relief, middle),
+        (white.clone(), &plaster, (30, 18)),
+        (vec![(ART, Color::cmyk(0.0, 1.0, 0.0, 0.5))], &plaster, (30, 18)),
         (vec![(ART, BLACK_INK)], &relief, middle),
         (vec![(ART, Color::cmyk(1.0, 1.0, 0.0, 0.0))], &relief, middle),
         (vec![(ART, Color::cmyk(0.0, 1.0, 0.0, 0.5))], &relief, middle),
@@ -206,6 +212,7 @@ fn filters_that_redraw_tones_read_all_the_inks_once() {
         (light_in_black, &edges, (21, 30)),
         (vec![(ART, Color::cmyk(0.0, 1.0, 0.0, 0.5))], &no_strokes, middle),
         (vec![(ART, Color::cmyk(0.0, 1.0, 0.0, 0.5))], &no_pressure, middle),
+        (black_and_cyan, &one_piece, middle),
     ] {
         let [r, g, b, a] = pixel(&filtered(ColorMode::Rgb, &art, effects), at, &opts);
         assert_eq!(a, 255, "{effects:?} on {art:?}");
@@ -364,8 +371,54 @@ fn sketch_filters_are_independent_of_visible_separations() {
     }
 }
 
+/// Separations Preview gives a filter listed after a copying Transform effect the copies in their
+/// own colors, also when the copies carry crop marks: Stamp prints a dark violet square (12..22
+/// across, 24..34 down) and its copy 20 pt to the right black on the Black plate, though violet
+/// holds no black ink. The highest balance has Stamp print violet whole, not as an outline.
+#[test]
+fn sketch_filters_on_copies_with_crop_marks_are_independent_of_visible_separations() {
+    use vectorcraft_color::cms::ProofSetup;
+
+    let opts = RenderOptions {
+        background: None,
+        artboards: false,
+        proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }),
+        ..Default::default()
+    };
+    let violet = Color::cmyk(1.0, 1.0, 0.0, 0.0);
+    let marks = ("cropMarks", serde_json::json!({}));
+    let copies = ("distort.transform", serde_json::json!({"moveH": 20, "copies": 1}));
+    let stamp = ("sketch.stamp", serde_json::json!({"lightDarkBalance": 50}));
+    for on_path in [false, true] {
+        let draw = |effects: &[_]| {
+            let mut d = filtered(ColorMode::Cmyk, &[(Rect::new(12.0, 24.0, 22.0, 34.0), violet)], effects);
+            if on_path {
+                let layer = d.layers[0].id;
+                let group = Arc::make_mut(&mut d.children_mut(Some(layer)).unwrap()[0]);
+                let effects = std::mem::take(&mut group.appearance.effects);
+                Arc::make_mut(&mut group.children_mut().unwrap()[0]).appearance.effects = effects;
+            }
+            Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &opts)
+        };
+        // The mark above the square's left side (15 pt down and up) lies on the edge of two pixels.
+        let marked = |img: &Rendered| (11..=12).any(|x| img.pixel(x, 8)[3] > 0);
+        let plain = draw(&[copies.clone(), stamp.clone()]);
+        assert!(!marked(&plain), "on a path: {on_path}: no marks without Crop Marks");
+        for effects in [vec![marks.clone(), copies.clone(), stamp.clone()], vec![marks.clone(), copies.clone(), marks.clone(), stamp.clone()]] {
+            let img = draw(&effects);
+            assert!(marked(&img), "on a path: {on_path}, {effects:?}: the square has its marks");
+            for x in [17, 37] {
+                let (got, want) = (img.pixel(x, 29), plain.pixel(x, 29));
+                assert!(want[3] == 255 && want[0] < 128, "on a path: {on_path}: the copies without marks print black at {x}: {want:?}");
+                assert!(near(got, want, 2), "on a path: {on_path}, {effects:?} at {x}: {got:?}, expected {want:?}");
+            }
+        }
+    }
+}
+
 /// Separations Preview shows a Darkness shadow of filtered art on the visible plates: the shadow
-/// of black art holds no cyan, and the shadow of a group darkens the art a member's filter reads.
+/// of black art holds no cyan, one listed after a filter has the inks that the filter draws, and the
+/// shadow of a group darkens the art a member's filter reads.
 #[test]
 fn darkness_shadows_of_sketch_filtered_art_follow_visible_separations() {
     use vectorcraft_color::cms::ProofSetup;
@@ -382,9 +435,14 @@ fn darkness_shadows_of_sketch_filtered_art_follow_visible_separations() {
     };
     let relief = ("sketch.basRelief", serde_json::json!({}));
     let at = (55, 55);
-    let got = pixel(&filtered(ColorMode::Cmyk, &[(ART, BLACK_INK)], &[relief, shadow(0)]), at, &on_plate("Cyan"));
-    let want = pixel(&filtered(ColorMode::Cmyk, &[(ART, BLACK_INK)], &[shadow(0)]), at, &on_plate("Cyan"));
-    assert!(near(got, want, 8), "the cyan plate: {got:?}, expected {want:?}");
+    let art = |effects: &[_]| filtered(ColorMode::Cmyk, &[(ART, BLACK_INK)], effects);
+    assert_eq!(pixel(&art(&[shadow(0)]), at, &on_plate("Cyan")), [255; 4], "black art's shadow holds no cyan");
+    // The shadow falls 10 pt right of and below what the filter listed before it draws.
+    let (filter, cast) = (art(std::slice::from_ref(&relief)), art(&[relief, shadow(0)]));
+    for plate in ["Cyan", "Black"] {
+        let (got, want) = (pixel(&cast, at, &on_plate(plate)), pixel(&filter, (45, 45), &on_plate(plate)));
+        assert!(near(got, want, 8), "the {plate} plate: {got:?}, expected {want:?}");
+    }
 
     let mut d = filtered(ColorMode::Cmyk, &[(ART, Color::cmyk(0.0, 0.0, 0.0, 0.2))], &[shadow(100)]);
     let layer = d.layers[0].id;
@@ -835,6 +893,66 @@ fn transparent_bitmap_preserves_white_character_overprints_in_source_colors() {
     assert_eq!(draw(true, true), knocked_out, "Black separation also keeps the knockout control");
 }
 
+/// Characters that overprint in see-through art leave the ink below as solid as it is, in Overprint
+/// Preview and on the plate of that ink. With the previews off, and for characters that knock out,
+/// the ink below them gets lighter. The same renderer draws each view in turn.
+#[test]
+fn overprinting_characters_in_see_through_art_keep_the_ink_below() {
+    use vectorcraft_color::cms::ProofSetup;
+    use vectorcraft_doc::{CharStyle, NodeId, Symbol, TextObject};
+
+    let document = |holder: &str, stroke: bool, overprint: bool| {
+        let mut d = Document::new_with_mode(100.0, 80.0, ColorMode::Cmyk);
+        let below = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 80.0), CYAN);
+        add(&mut d, below);
+        let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+        let style = if stroke {
+            CharStyle { size: 50.0, fill: Paint::None, stroke: yellow, stroke_width: 4.0, overprint_stroke: overprint, ..Default::default() }
+        } else {
+            CharStyle { size: 50.0, fill: yellow, overprint_fill: overprint, ..Default::default() }
+        };
+        let text = TextObject::point(craft_geom::Point::new(20.0, 60.0), "H", style);
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        if holder == "a symbol" {
+            n.id = NodeId(0);
+            d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(n) });
+            n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY });
+        }
+        let groups = match holder {
+            "a group" => 1,
+            "a nested group" => 2,
+            _ => 0,
+        };
+        for _ in 0..groups {
+            n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+        }
+        n.opacity = 0.5;
+        add(&mut d, n);
+        d
+    };
+    let plain = RenderOptions { background: Some([255; 4]), artboards: false, ..Default::default() };
+    let overprint = RenderOptions { overprint_preview: true, ..plain.clone() };
+    let cyan = ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let separated = RenderOptions { proof: Some(cyan), ..overprint.clone() };
+    for holder in ["the type", "a group", "a nested group", "a symbol"] {
+        for stroke in [false, true] {
+            let lighter = |renderer: &mut Renderer, d: &Document, opts: &RenderOptions| {
+                let image = renderer.render(d, 100, 80, Affine::IDENTITY, opts);
+                let solid = u16::from(image.pixel(2, 2)[0]);
+                (0..80).flat_map(|y| (0..100).map(move |x| (x, y))).filter(|&(x, y)| u16::from(image.pixel(x, y)[0]) > solid + 40).count()
+            };
+            let (over, out) = (document(holder, stroke, true), document(holder, stroke, false));
+            let mut renderer = Renderer::new();
+            for (view, opts) in [("Overprint Preview", &overprint), ("the cyan plate", &separated)] {
+                let case = format!("{holder}, stroke {stroke}, {view}");
+                assert!(lighter(&mut renderer, &over, &plain) > 100, "{case}: the preview is off");
+                assert_eq!(lighter(&mut renderer, &over, opts), 0, "{case}: the cyan stays solid");
+                assert!(lighter(&mut renderer, &out, opts) > 100, "{case}: characters that knock out");
+            }
+        }
+    }
+}
+
 #[test]
 fn darkness_shadow_uses_the_finished_transparent_bitmap_coverage() {
     let options = RenderOptions { background: None, artboards: false, ..Default::default() };
@@ -860,6 +978,29 @@ fn darkness_shadow_uses_the_finished_transparent_bitmap_coverage() {
         let raster = Renderer::new().render(&document, 100, 50, Affine::IDENTITY, &options);
         assert_eq!(raster.pixel(20, 20)[3], alpha, "Bitmap coverage for {source:?}, moved: {moved}");
         assert_eq!(raster.pixel(60, 20)[3], alpha, "Darkness must use the finished Bitmap alpha for {source:?}, moved: {moved}");
+    }
+}
+
+/// A midpoint moved between two amounts of black draws as a stop of half the black there does.
+#[test]
+fn a_moved_midpoint_between_blacks_draws_black_ink_alone() {
+    let k = |k| Color::cmyk(0.0, 0.0, 0.0, k);
+    let draw = |kind, dither, stops: Vec<GradientStop>| {
+        let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+        let mut g = Gradient::new(kind, stops);
+        g.dither = dither;
+        let mut n = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::WHITE);
+        n.appearance = vectorcraft_doc::Shared::new(Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0));
+        add(&mut d, n);
+        Renderer::new().render_region(&d, d.artboards[0].rect, 1.0, true).pixels
+    };
+    for (kind, dither) in [(GradientKind::Linear, false), (GradientKind::Linear, true), (GradientKind::Diamond, false)] {
+        for (a, b) in [(k(0.0), k(1.0)), (Color::gray(0.0), Color::gray(1.0))] {
+            let ends = |midpoint| [GradientStop { midpoint, ..GradientStop::new(0.0, a) }, GradientStop::new(1.0, b)];
+            let [first, last] = ends(0.5);
+            let want = draw(kind, dither, vec![first, GradientStop::new(0.25, k(0.5)), last]);
+            assert!(draw(kind, dither, ends(0.25).to_vec()) == want, "{kind:?}, dither {dither}, {a:?} to {b:?}");
+        }
     }
 }
 
@@ -1420,6 +1561,33 @@ fn rich_black_keeps_raw_inks_and_preserved_proof_numbers() {
     let rich = RenderOptions { proof: Some(proof), ..rich };
     let off = RenderOptions { rich_black: false, ..rich.clone() };
     assert_eq!(r.render(&d, 20, 20, Affine::IDENTITY, &rich).pixels, r.render(&d, 20, 20, Affine::IDENTITY, &off).pixels);
+}
+
+/// Rich black draws the coverage pass only for a frame with a pixel of black ink alone at 100%,
+/// opaque or translucent. A frame without one is drawn as with the setting off.
+#[test]
+fn rich_black_draws_no_coverage_pass_without_pure_black() {
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    for (color, opacity, passes) in
+        [(black, 1.0, 3), (black, 0.5, 3), (Color::cmyk(0.0, 0.0, 0.0, 0.9), 1.0, 2), (Color::cmyk(0.6, 0.4, 0.4, 1.0), 1.0, 2)]
+    {
+        let d = doc(ColorMode::Cmyk, None, color, Blend::Normal, opacity);
+        let opts = RenderOptions { rich_black: true, background: None, artboards: false, ..Default::default() };
+        let before = crate::renderer::frame_draws();
+        let rich = Renderer::new().render(&d, 20, 20, Affine::IDENTITY, &opts);
+        assert_eq!(crate::renderer::frame_draws() - before, passes, "{color:?} at {opacity}");
+        let accurate = Renderer::new().render(&d, 20, 20, Affine::IDENTITY, &RenderOptions { rich_black: false, ..opts });
+        assert_eq!(rich.pixels == accurate.pixels, passes == 2, "{color:?} at {opacity}");
+        if passes == 3 {
+            assert_eq!(rich.pixel(10, 10)[..3], [0, 0, 0], "{color:?} at {opacity}");
+        }
+        // On white paper, a thumbnail shows the art as the page does.
+        let art = d.layers[0].children().unwrap()[0].clone();
+        let opts = RenderOptions { rich_black: true, background: Some([255; 4]), ..Default::default() };
+        let page = Renderer::new().render(&d, 20, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+        let thumbnail = Renderer::new().render_node_thumbnail_with(&d, &art, 20, Some([255; 4]), &opts).unwrap().pixel(10, 10);
+        assert!(near(thumbnail, page, 1), "{color:?} at {opacity}: {thumbnail:?}, the page's {page:?}");
+    }
 }
 
 #[test]

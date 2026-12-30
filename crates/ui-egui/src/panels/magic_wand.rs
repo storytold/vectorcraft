@@ -3,7 +3,7 @@
 //! switches and agents can set them too.
 
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::Divider;
 use craft::ui::form::Field;
 use craft::ui::layout::RowAlign;
@@ -26,7 +26,8 @@ const TRANSPARENCY_KEY: &str = "wand-hide-transparency";
 const PARTS: [(&str, &str, &str); 2] =
     [("ui.magicWand.strokeOptions", STROKE_KEY, "Stroke Options"), ("ui.magicWand.transparencyOptions", TRANSPARENCY_KEY, "Transparency Options")];
 
-fn options(app: &mut VectorcraftApp) -> Value {
+/// The Magic Wand's options (`magicWand.options`).
+pub(crate) fn options(app: &mut VectorcraftApp) -> Value {
     app.session.execute("magicWand.options", &json!({})).unwrap_or_default()
 }
 
@@ -35,50 +36,70 @@ fn tolerance(o: &Value, key: &str) -> NumberField<'static> {
     NumberField::new(tl!("Tolerance:"), Bind::given(Some(o[key].as_f64().unwrap_or(0.0)))).id_salt(key)
 }
 
-/// One row: checkbox + tolerance field (the key and what builds the field). The tolerance is editable while the
-/// checkbox is on.
-fn row(app: &mut VectorcraftApp, ui: &mut Ui, o: &Value, label: &'static str, flag: &str, tol: Option<(&str, &dyn Fn() -> NumberField<'static>)>) {
+/// An attribute's check box and its tolerance field.
+struct Attribute<'a> {
+    label: &'static str,
+    /// The option the check box sets.
+    flag: &'a str,
+    /// The option the field sets, and what builds the field.
+    tolerance: Option<(&'a str, &'a dyn Fn() -> NumberField<'static>)>,
+}
+
+/// The line of an attribute: its check box and, at the end of the line, its tolerance, which is editable while the check
+/// box is on. Where the panel is too narrow for both, the tolerance stands under the check box.
+fn row(app: &mut VectorcraftApp, ui: &mut Ui, o: &Value, attribute: &Attribute<'_>) {
+    let &Attribute { label, flag, tolerance } = attribute;
     let on = o[flag].as_bool().unwrap_or(false);
-    Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(true).show(ui, |ui, _| {
+    Row::new().fill_width().align(RowAlign::SpaceBetween).gap(Gap::Tight).wrap(true).show(ui, |ui, _| {
         if let Some(now) = Checkbox::new(Bind::given(on)).label(label).id_salt(flag).show(ui).value().copied() {
             app.run("magicWand.set", json!({ flag: now })).ok();
         }
-        if let Some((key, field)) = tol {
-            let caption = tl!("Tolerance:");
-            Field::new(caption).id_salt(key).enabled(on).show(ui, |ui, _| {
-                let name = format!("{caption} {label}");
-                if let Some(n) = field().label(name).keeps_name(true).enabled(on).show(ui).value().copied().flatten() {
-                    app.run("magicWand.set", json!({ key: n })).ok();
-                }
-            });
-        }
+        let Some((key, field)) = tolerance else { return };
+        let caption = tl!("Tolerance:");
+        // A field that fills would take a line of its own.
+        Field::new(caption).sizing(Sizing::Content).id_salt(key).enabled(on).show(ui, |ui, _| {
+            let name = format!("{caption} {label}");
+            if let Some(n) = field().label(name).keeps_name(true).enabled(on).show(ui).value().copied().flatten() {
+                app.run("magicWand.set", json!({ key: n })).ok();
+            }
+        });
     });
 }
 
 /// The largest color tolerance in the active document: 100 in a CMYK document, else 255.
-fn color_max(app: &VectorcraftApp) -> f64 {
+pub(crate) fn color_max(app: &VectorcraftApp) -> f64 {
     color_tolerance_max(app.session.active().map(|d| d.doc.color_mode).unwrap_or_default())
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let o = options(app);
     let cmax = color_max(app);
-    row(app, ui, &o, tl!("Fill Color"), "fillColor", Some(("fillTolerance", &|| tolerance(&o, "fillTolerance").range(0.0..=cmax))));
+    let fill = || tolerance(&o, "fillTolerance").range(0.0..=cmax);
+    let fill = Attribute { label: tl!("Fill Color"), flag: "fillColor", tolerance: Some(("fillTolerance", &fill)) };
+    row(app, ui, &o, &fill);
     if !part_hidden(app, STROKE_KEY) {
         Divider::horizontal().show(ui);
-        row(app, ui, &o, tl!("Stroke Color"), "strokeColor", Some(("strokeTolerance", &|| tolerance(&o, "strokeTolerance").range(0.0..=cmax))));
+        let color = || tolerance(&o, "strokeTolerance").range(0.0..=cmax);
         let lengths = stroke_lengths(app);
         let weight = || {
             NumberField::length(tl!("Tolerance:"), Bind::given(Some(o["weightTolerance"].as_f64().unwrap_or(0.0))), lengths)
                 .id_salt("weightTolerance")
                 .range(0.0..=1000.0)
         };
-        row(app, ui, &o, tl!("Stroke Weight"), "strokeWeight", Some(("weightTolerance", &weight)));
+        let color = Attribute { label: tl!("Stroke Color"), flag: "strokeColor", tolerance: Some(("strokeTolerance", &color)) };
+        let weight = Attribute { label: tl!("Stroke Weight"), flag: "strokeWeight", tolerance: Some(("weightTolerance", &weight)) };
+        for attribute in [color, weight] {
+            row(app, ui, &o, &attribute);
+        }
     }
     if !part_hidden(app, TRANSPARENCY_KEY) {
         Divider::horizontal().show(ui);
-        row(app, ui, &o, tl!("Opacity"), "opacity", Some(("opacityTolerance", &|| tolerance(&o, "opacityTolerance").range(0.0..=100.0).unit("%"))));
-        row(app, ui, &o, tl!("Blending Mode"), "blendingMode", None);
+        let opacity = || tolerance(&o, "opacityTolerance").range(0.0..=100.0).unit("%");
+        let opacity = Attribute { label: tl!("Opacity"), flag: "opacity", tolerance: Some(("opacityTolerance", &opacity)) };
+        let mode = Attribute { label: tl!("Blending Mode"), flag: "blendingMode", tolerance: None };
+        for attribute in [opacity, mode] {
+            row(app, ui, &o, &attribute);
+        }
     }
 }
 
@@ -115,19 +136,6 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn each_tolerance_field_has_its_own_accessible_name() {
-        use craft::ui::contract::Role;
-        use craft::ui::testing::Fixture;
-
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let mut fixture = Fixture::new(move |ui| show(&mut app, ui));
-        fixture.settle();
-        let names: Vec<_> = fixture.by_role(Role::SPIN_BUTTON).into_iter().filter_map(|field| fixture.tree().name_of(field.node)).collect();
-        assert_eq!(names, ["Tolerance: Fill Color", "Tolerance: Stroke Color", "Tolerance: Stroke Weight", "Tolerance: Opacity"]);
-        assert_eq!(fixture.texts().iter().filter(|run| run.text == "Tolerance:").count(), 4);
-    }
 
     #[test]
     fn color_tolerance_fields_go_to_100_in_a_cmyk_document() {

@@ -6,10 +6,10 @@ use std::sync::Arc;
 use craft_geom::Affine;
 use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
 use vectorcraft_color::cms::{self, Cms, ColorSettings};
-use vectorcraft_doc::cmyk::{jpeg_components, jpeg_with_icc};
+use vectorcraft_doc::cmyk::{jpeg_components, jpeg_with_icc, with_image_room};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
 use vectorcraft_render::{RenderOptions, Renderer};
-use vectorcraft_svg::{ExportOptions, ImageMode, export_full, import};
+use vectorcraft_svg::{CMYK_IMAGES, CMYK_NO_MEMORY, ExportOptions, ImageMode, export_full, import};
 
 /// Pixels a side of one flat area of [`file`].
 const AREA: u32 = 16;
@@ -160,6 +160,36 @@ fn a_cmyk_image_with_alpha_is_written_with_it() {
     let (got, want) = (areas(&images[0].rgba().unwrap().2), canvas(&d));
     assert_eq!(got.map(|p| p[3]), [128; 4]);
     assert!(near(got, want, 2), "{got:?}, the canvas shows {want:?}");
+}
+
+/// Without the memory for a CMYK image's inks a warning says that the image isn't written with the
+/// colors the canvas shows, and no warning says that it is. With the memory it is the other way round.
+#[test]
+fn a_cmyk_image_without_the_memory_for_its_inks_is_reported() {
+    for image in [blob(Format::Jpeg, file(Format::Jpeg)), blob(Format::Tiff, file(Format::Tiff)), blob(Format::Tiff, tiff_with_alpha())] {
+        let d = page(ColorMode::Cmyk, image, &[false]);
+        for (room, lacking) in [(1, true), (usize::MAX, false)] {
+            let warnings = with_image_room(room, || export_full(&d, &ExportOptions::default(), None)).warnings;
+            let what = &d.images["pic"].mime;
+            assert_eq!(warnings.iter().any(|w| w.contains("isn't enough memory for the inks")), lacking, "{what}: {warnings:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("CMYK images are written as sRGB")), !lacking, "{what}: {warnings:?}");
+        }
+    }
+}
+
+#[test]
+fn a_cmyk_tiff_read_in_parts_is_reported() {
+    let row = INKS.map(|inks| inks.repeat(AREA as usize)).concat();
+    let img = Image::from_raw(AREA * 4, AREA, ChannelLayout::Cmyk, SampleType::U8, row.repeat(AREA as usize)).unwrap();
+    let opts = EncodeOptions { tiff_compression: craft_image_codecs::TiffCompression::PackBits, ..Default::default() };
+    let bytes = craft_image_codecs::encode(&img, Format::Tiff, &opts).unwrap();
+    let d = page(ColorMode::Rgb, blob(Format::Tiff, bytes), &[false]);
+    vectorcraft_doc::with_max_raster_alloc(2_000, || {
+        assert!(vectorcraft_doc::cmyk::InkRows::open(&d.images["pic"].bytes).is_some());
+        let warnings = export_full(&d, &ExportOptions::default(), None).warnings;
+        assert!(warnings.iter().any(|w| w.contains(CMYK_NO_MEMORY)), "{warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains(CMYK_IMAGES)), "{warnings:?}");
+    });
 }
 
 /// Linked CMYK files that stay links are named in a warning. With linked images, an embedded CMYK

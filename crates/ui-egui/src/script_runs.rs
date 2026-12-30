@@ -39,6 +39,8 @@ pub fn poll(app: &mut VectorcraftApp) {
     if waiting_for_print(app) {
         return;
     }
+    // A script reads and measures type in the installed fonts.
+    let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
     let name = app.session.script_name().unwrap_or_default();
     let startup = app.session.startup_script_running();
     let shared = share_views(app);
@@ -54,7 +56,8 @@ pub fn poll(app: &mut VectorcraftApp) {
     }
     // A slice that changes the document the Home screen covers shows the document again.
     let covered = crate::menus::covered_document(app);
-    let pumped = app.session.script_pump();
+    // A name that an open dialog holds stays noted as free when the script writes that file.
+    let pumped = vectorcraft_engine::cmd::fileio::NewNames::apart(|| app.session.script_pump());
     crate::menus::reveal_changed(app, covered);
     app.session.script_printers = None;
     app.session.script_workspaces = None;
@@ -179,10 +182,15 @@ pub(crate) fn take_views(app: &mut VectorcraftApp, shared: &[((u64, u64), Window
             continue;
         }
         // The document's canvas after the run, which the script may have changed.
-        let canvas = app.session.documents().iter().find(|st| st.uid == key.0).map_or(before.canvas, |st| st.doc.canvas);
+        let (canvas, is_large) = app
+            .session
+            .documents()
+            .iter()
+            .find(|st| st.uid == key.0)
+            .map_or((before.canvas, false), |st| (st.doc.canvas, !st.doc.canvas.is_infinite() && st.doc.is_large_canvas()));
         if let Some(v) = crate::doc_windows::view_by_id_mut(app, *key) {
             if now.zoom != before.zoom {
-                let (min, max) = canvas.zoom_range();
+                let (min, max) = canvas.zoom_range_for(is_large);
                 v.zoom = (now.zoom * now.zoom_baseline).clamp(min, max);
             }
             v.center = now.center;

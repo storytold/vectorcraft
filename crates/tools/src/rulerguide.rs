@@ -17,7 +17,7 @@ use craft_geom::{Point, Rect, Vec2};
 use serde_json::json;
 use vectorcraft_doc::{Guide, NodeId};
 
-use crate::guides::{PIXEL_ALIGNED, PointSnap, ShownTargets, Targets};
+use crate::guides::{DrawSnap, PIXEL_ALIGNED, ShownTargets, Targets};
 use crate::{Action, Cursor, Overlay, PixelOp, PointerEvent, PointerKind, ToolContext};
 
 /// The ruler guide under `p`, by its index in `guide.list`: the nearest within the selection
@@ -28,7 +28,7 @@ pub fn guide_at(cx: &ToolContext, p: Point) -> Option<usize> {
 
 /// [`guide_at`], with the guide.
 fn guide_under(cx: &ToolContext, p: Point) -> Option<(usize, Guide)> {
-    if !cx.guides {
+    if !cx.guides_pickable {
         return None;
     }
     let tol = cx.pick_tol();
@@ -58,7 +58,7 @@ pub fn marquee_select(cx: &ToolContext, r: Rect, enclosed: bool) -> Option<Actio
 
 /// The editable ruler guides intersecting marquee rectangle `r`, with their `guide.list` indexes.
 fn guides_in_rect(cx: &ToolContext, r: Rect) -> Vec<(usize, Guide)> {
-    if !cx.guides {
+    if !cx.guides_pickable {
         return vec![];
     }
     cx.doc
@@ -68,16 +68,16 @@ fn guides_in_rect(cx: &ToolContext, r: Rect) -> Vec<(usize, Guide)> {
         .filter(|(_, g)| cx.doc.guide_editable(g))
         .filter(|(_, g)| {
             // An empty span (an angled artboard guide that misses its artboard) meets no marquee.
-            g.within(r).is_some_and(|(lo, hi)| cx.doc.guide_span(g).is_none_or(|(a, b)| a <= b && hi >= a && lo <= b))
+            g.within(r).is_some_and(|(lo, hi)| cx.doc.guide_effective_span(g).is_none_or(|(a, b)| a <= b && hi >= a && lo <= b))
         })
         .collect()
 }
 
 /// Does ruler guide `g`, crossed by marquee `r`, run along its line within the marquee? An artboard
-/// guide does when the marquee spans its stretch of the artboard; a canvas guide runs across the
-/// whole canvas and never does.
+/// guide does when the marquee spans its stretch of the artboard; a canvas guide does when the
+/// marquee spans its stretch of the drawing area (never on an infinite canvas).
 fn guide_inside(cx: &ToolContext, r: Rect, g: &Guide) -> bool {
-    let Some((a, b)) = cx.doc.guide_span(g) else { return false };
+    let Some((a, b)) = cx.doc.guide_effective_span(g) else { return false };
     g.within(r).is_some_and(|(lo, hi)| lo <= a.min(b) && a.max(b) <= hi)
 }
 
@@ -166,6 +166,9 @@ impl GuideSnap {
     fn snap(&mut self, cx: &ToolContext, vertical: bool, v: f64, shift: bool) -> f64 {
         self.snapped.clear();
         if shift {
+            if let Some(ticks) = cx.ruler_ticks {
+                return ticks.snap(vertical, v);
+            }
             let origin = cx.ruler_origin;
             let origin = if vertical { origin.x } else { origin.y };
             return origin + cx.unit.snap_to_ruler_tick(v - origin, cx.zoom);
@@ -286,35 +289,29 @@ impl NewGuide {
 }
 
 /// The rulers' origin dragged out of the box where they meet, with any tool: it snaps as a drawn
-/// point does ([`PointSnap::drawn`]), with Smart Guides onto the anchors, centres, edges and paths
+/// point does ([`DrawSnap`]), with Smart Guides onto the anchors, centres, edges and paths
 /// of the art and the artboards or into line with them, with Snap to Point onto the anchors and
-/// along the ruler guides, else onto whole pixels or the grid. The targets are gathered when the
-/// drag begins. It changes nothing: the origin is set where the button is released.
+/// along the ruler guides, else onto whole pixels or the grid. The targets are gathered on the
+/// first move, and again on a move after the document, the window or a snapping option changed.
+/// It changes nothing: the origin is set where the button is released.
+#[derive(Default)]
 pub struct OriginDrag {
-    snap: PointSnap,
-    /// The guides showing what the origin snapped to.
-    guides: Vec<Overlay>,
+    snap: DrawSnap,
 }
 
 impl OriginDrag {
-    pub fn new(cx: &ToolContext) -> Self {
-        Self { snap: PointSnap::drawn(cx), guides: vec![] }
-    }
-
     /// Where the origin goes with the pointer at `p` (none off the canvas).
     pub fn pointer(&mut self, cx: &ToolContext, p: Option<Point>) -> Option<Point> {
         let Some(p) = p else {
-            self.guides.clear();
+            self.snap.clear();
             return None;
         };
-        let (at, guides) = self.snap.snap(cx, p);
-        self.guides = guides;
-        Some(at)
+        Some(self.snap.hover(cx, p, &[], None))
     }
 
     /// The guides showing what the origin snapped to.
     pub fn overlays(&self) -> Vec<Overlay> {
-        self.guides.clone()
+        self.snap.guides().to_vec()
     }
 }
 

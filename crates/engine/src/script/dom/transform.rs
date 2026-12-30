@@ -166,7 +166,7 @@ fn anchor(h: &Host, item: Item, r: Option<Rect>, name: &str) -> std::result::Res
 }
 
 /// The matrix `m` (Y up) as it acts on the page (Y down), about `o`.
-fn on_page(m: Matrix, o: Point) -> Affine {
+pub(super) fn on_page(m: Matrix, o: Point) -> Affine {
     let [a, b, c, d, tx, ty] = m;
     let (b, c, ty) = (0.0 - b, 0.0 - c, 0.0 - ty);
     if [a, b, c, d] == [1.0, 0.0, 0.0, 1.0] {
@@ -192,7 +192,7 @@ fn fits(d: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId, xf: Affine) 
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(d.coord_limit());
     d.node(id).is_some_and(|n| {
         let mut n = n.clone();
-        n.transform(xf, false);
+        n.transform(xf, vectorcraft_doc::Scaling::default().for_edit());
         within(&n, &d.symbol_boxes())
     })
 }

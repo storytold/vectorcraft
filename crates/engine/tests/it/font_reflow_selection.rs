@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::documentfonts::{Search, apply, looked_in_current_folder};
+use vectorcraft_engine::cmd::documentfonts::{Search, SearchClock, apply, looked_in_current_folder, set_search_clock};
 use vectorcraft_text::{FontDb, test_fonts::named_copy};
 
 fn text(session: &mut Session, id: u64) -> String {
@@ -107,7 +107,7 @@ fn check_uneditable_range(family: &str, locked: bool) {
     assert_eq!(first + &middle + &final_frame, story);
     assert!(session.tool_options()["editing"].is_null(), "an unrepresentable type selection ends editing");
     assert_eq!(session.execute("document.inspect", &json!({})).unwrap()["selection"], json!([]));
-    assert_eq!(result["warning"], "The selected characters moved to another frame when the fonts changed. Select them again.");
+    assert_eq!(result["warning"], "The selected characters moved to another frame when the type was laid out again. Select them again.");
     assert_eq!(session.poll_fonts_with_warning().1, None, "the direct refresh already reported the warning");
     if let Ok(result) = session.execute("type.changeCase", &json!({"case": "upper"})) {
         assert_eq!(result["ids"], json!([]));
@@ -137,6 +137,7 @@ fn applying_fonts_for_a_background_document_reports_reflow_of_the_active_selecti
     let background = session.add_document(doc, Some(dir.join("doc.vectorcraft").to_string_lossy().into_owned()));
     let st = &session.documents()[background];
     let uid = st.uid;
+    set_search_clock(SearchClock::Fixed(std::time::Duration::ZERO));
     let found = Search::of(st, None).unwrap().read();
 
     assert!(session.set_active(0));
@@ -149,7 +150,7 @@ fn applying_fonts_for_a_background_document_reports_reflow_of_the_active_selecti
     session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": end}));
 
     let result = apply(&mut session, uid, found).unwrap();
-    assert_eq!(result["warning"], "The selected characters moved to another frame when the fonts changed. Select them again.");
+    assert_eq!(result["warning"], "The selected characters moved to another frame when the type was laid out again. Select them again.");
     assert_eq!(session.doc().unwrap().uid, active);
     assert!(session.tool_options()["editing"].is_null());
     assert!(text(&mut session, c).contains(last));
@@ -256,7 +257,10 @@ fn a_lost_font_reflow_range_is_cleared_before_the_next_batch_step() {
             ]}),
         )
         .unwrap();
-    assert_eq!(result["results"][0]["warning"], "The selected characters moved to another frame when the fonts changed. Select them again.");
+    assert_eq!(
+        result["results"][0]["warning"],
+        "The selected characters moved to another frame when the type was laid out again. Select them again."
+    );
     assert!(result["results"][1]["editing"].is_null(), "the next step cannot act on the old range");
     assert_eq!([a, b, c].iter().map(|id| text(&mut session, *id)).collect::<String>(), story);
 }
@@ -277,7 +281,7 @@ fn automatic_font_poll_warns_when_the_selected_range_cannot_be_retained() {
     assert!(session.tool_options()["editing"].is_null(), "the old range cannot be edited");
     assert_eq!(session.execute("document.inspect", &json!({})).unwrap()["selection"], json!([]));
     assert_eq!([a, b, c].iter().map(|id| text(&mut session, *id)).collect::<String>(), story);
-    assert_eq!(warning, Some("The selected characters moved to another frame when the fonts changed. Select them again."));
+    assert_eq!(warning, Some("The selected characters moved to another frame when the type was laid out again. Select them again."));
     assert_eq!(session.poll_fonts_with_warning().1, None, "the warning is reported once");
 }
 
@@ -292,7 +296,7 @@ fn check_command_side_font_warning(family: &str, array_reply: bool) {
     let area_before = session.execute("text.areaOptions", &json!({"ids": [b]})).unwrap();
     refresh(&mut Session::new(), family);
 
-    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
     if array_reply {
         assert_eq!(session.execute("guide.list", &json!({})).unwrap(), json!([]), "an array reply stays an array");
         assert_eq!(session.poll_fonts_with_warning(), (false, Some(warning)), "the window can report the pending warning");
@@ -361,7 +365,7 @@ fn check_pending_font_warning_on_document_switch(family: &str, close: bool) {
         assert!(session.execute("shape.rectangle", &rectangle).unwrap()["warning"].is_null());
         assert_eq!(session.poll_fonts_with_warning().1, None);
         let activated = session.execute("document.activate", &json!({"index": 0})).unwrap();
-        let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+        let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
         let delivered = session.poll_fonts_with_warning().1;
         assert!(
             (activated["warning"] == warning && delivered.is_none()) || (activated["warning"].is_null() && delivered == Some(warning)),
@@ -392,7 +396,7 @@ fn two_documents_retain_independent_pending_font_warnings() {
     arm_pending_font_warning(&mut session, b, c, first_family);
     assert!(session.set_active(1));
     arm_pending_font_warning(&mut session, d, e, second_family);
-    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
     assert_eq!(session.poll_fonts_with_warning().1, Some(warning));
     assert_eq!(session.poll_fonts_with_warning().1, None);
     assert!(session.set_active(0));
@@ -639,7 +643,7 @@ fn change_case_changes_nothing_when_the_fonts_move_the_selection_out_of_reach() 
         assert_eq!(whole_story(&mut session, frames), story, "{family}");
         assert_eq!(
             session.poll_fonts_with_warning().1,
-            Some("The selected characters moved to another frame when the fonts changed. Select them again."),
+            Some("The selected characters moved to another frame when the type was laid out again. Select them again."),
             "{family}"
         );
     }
@@ -685,7 +689,7 @@ fn check_font_reflow_after_failed_batch(family: &str, locked: bool, open_group: 
     if locked {
         assert!(options["editing"].is_null());
         assert_eq!(session.execute("document.inspect", &json!({})).unwrap()["selection"], json!([]));
-        assert_eq!(warning, Some("The selected characters moved to another frame when the fonts changed. Select them again."));
+        assert_eq!(warning, Some("The selected characters moved to another frame when the type was laid out again. Select them again."));
     } else {
         assert_eq!(options["editing"], c);
         assert_eq!((&options["anchor"], &options["caret"]), (&json!(after + word.len()), &json!(after)));
@@ -743,6 +747,7 @@ fn a_failed_document_font_batch_restores_the_type_range() {
     let (mut session, frames, story, _) = story_with_its_last_middle_word_selected(family, true);
     session.doc_mut().unwrap().links_from = Some(folder.join("story.vectorcraft").to_string_lossy().into_owned());
     let before = session.tool_options();
+    set_search_clock(SearchClock::Fixed(std::time::Duration::ZERO));
     let failed = session
         .execute("command.batch", &json!({"commands": [{"command": "text.useDocumentFonts"}, {"command": "select.set", "params": {"ids": "x"}}]}));
     assert!(failed.unwrap_err().to_string().contains("`select.set`"));

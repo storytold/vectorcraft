@@ -8,7 +8,7 @@ impl VectorcraftApp {
     /// Open a link in the browser (Help → Discord, website, GitHub…).
     pub fn open_url(&mut self, url: &str) {
         self.pending_url = Some(url.to_string());
-        self.ui.status = format!("Opened {url}");
+        self.status(format!("Opened {url}"));
         // The next frame's tick opens it: one asked for in a frame needs another.
         if let Some(ctx) = &self.ui_ctx {
             ctx.request_repaint();
@@ -75,42 +75,26 @@ impl VectorcraftApp {
     /// worker thread and act on the changed ones as Preferences › File Handling › Update Links
     /// says ([`vectorcraft_engine::link_watch`]). Completed scans wait and no new scan starts while a dialog or popup is
     /// open, so an Ask When Modified question never replaces another confirmation. A panel in an icon column's flyout
-    /// does not count ([`Self::dialog_has_keys`]).
+    /// does not count ([`Self::dialog_has_keys`]). The files to read again are read off the UI thread
+    /// ([`crate::placing::update_changed`]), and no new scan of their document starts until its objects show them.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn tick_link_updates(&mut self, ctx: &egui::Context, now: f64) {
+    pub(crate) fn tick_link_updates(&mut self, ctx: &egui::Context, now: f64) {
+        use vectorcraft_engine::link_watch::LinkLook;
         // A scan can finish after another confirmation opens. Keep its result until that dialog or popup closes.
         if self.dialog_has_keys() {
             return;
         }
-        if let Some(r) = self.session.poll_link_scan() {
-            match r {
-                Ok(r) => {
-                    let n = |k: &str| r[k].as_array().map_or(0, Vec::len);
-                    if n("updated") > 0 {
-                        self.status(crate::i18n::msg_n(
-                            n("updated") as u64,
-                            "Updated {n} linked file changed on disk",
-                            "Updated {n} linked files changed on disk",
-                            &[],
-                        ));
-                    }
-                    if n("ask") > 0 {
-                        dialogs::missing_links::ask_update_changed(self, r["ask"].as_array().cloned().unwrap_or_default());
-                    }
-                    if n("modified") > 0 {
-                        self.status(dialogs::missing_links::changed_on_disk_status(n("modified")));
-                    }
-                    self.report_link_scan_warnings(&r);
-                }
-                Err(e) => self.status(e.to_string()),
-            }
+        match self.session.poll_link_look() {
+            Some(LinkLook::Done(found)) => self.report_link_look(&found),
+            Some(LinkLook::Update(changed)) => crate::placing::update_changed(self, changed),
+            None => {}
         }
         let (last_key, focus_key) = (egui::Id::unique("linkWatch.lastScan"), egui::Id::unique("linkWatch.focused"));
         let focused = ctx.input(|i| i.focused);
         let was_focused: bool = ctx.data(|d| d.get_temp(focus_key)).unwrap_or(focused);
         ctx.data_mut(|d| d.insert_temp(focus_key, focused));
         // Applying a completed scan can itself open a question.
-        if self.dialog_has_keys() || self.session.active().is_none() {
+        if self.dialog_has_keys() || self.session.active().is_none() || crate::placing::updates_changed(self) {
             return;
         }
         let last: f64 = ctx.data(|d| d.get_temp(last_key)).unwrap_or(f64::NEG_INFINITY);
@@ -118,7 +102,8 @@ impl VectorcraftApp {
         let (seen_key, doc) = (egui::Id::unique("linkWatch.seen"), self.session.active().map(|d| (d.uid, d.revision)));
         // View › Show Missing Links just turned on: its first scan runs on the worker now, and
         // the canvas repaints from the result (the toggle itself never reads files).
-        if now - last >= 2.0 || (focused && !was_focused) || self.session.missing_link_scan_due() {
+        let due = self.session.missing_link_scan_due() || self.session.link_update_due();
+        if now - last >= 2.0 || (focused && !was_focused) || due {
             // Walking the document's links costs a pass over it: only when a look is due.
             // `start_link_scan` starts none for a document without links, which then doesn't
             // wake the app for looks of its own (any frame still looks once one is due).
@@ -141,6 +126,28 @@ impl VectorcraftApp {
             // never acted on.
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((last + 2.0 - now).clamp(0.0, 2.0)));
         }
+    }
+
+    /// Shows what a look at the linked files found or updated: the counts and the warnings in the status bar,
+    /// and the question about the files to ask about.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn report_link_look(&mut self, r: &serde_json::Value) {
+        let n = |k: &str| r[k].as_array().map_or(0, Vec::len);
+        if n("updated") > 0 {
+            self.status(crate::i18n::msg_n(
+                n("updated") as u64,
+                "Updated {n} linked file changed on disk",
+                "Updated {n} linked files changed on disk",
+                &[],
+            ));
+        }
+        if n("ask") > 0 {
+            dialogs::missing_links::ask_update_changed(self, r["ask"].as_array().cloned().unwrap_or_default());
+        }
+        if n("modified") > 0 {
+            self.status(dialogs::missing_links::changed_on_disk_status(n("modified")));
+        }
+        self.report_link_scan_warnings(r);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -184,63 +191,6 @@ impl VectorcraftApp {
 #[cfg(test)]
 mod tests {
     use super::VectorcraftApp;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// An app whose host opens `file:` URLs by recording them in the returned list.
-    fn app_opening_files() -> (VectorcraftApp, Rc<RefCell<Vec<String>>>) {
-        let opened = Rc::new(RefCell::new(Vec::new()));
-        let seen = Rc::clone(&opened);
-        let services = crate::Services {
-            open_file_url: Some(Box::new(move |url: &str| {
-                seen.borrow_mut().push(url.to_owned());
-                Ok(())
-            })),
-            ..Default::default()
-        };
-        (VectorcraftApp::new(vectorcraft_engine::Session::new(), services), opened)
-    }
-
-    /// The URLs the next frame of `app` asked egui to open.
-    fn opened_in_frame(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<String> {
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.tick(ui.ctx()));
-        out.textures_delta.clear();
-        out.platform_output
-            .commands
-            .into_iter()
-            .filter_map(|c| match c {
-                egui::OutputCommand::OpenUrl(open) => Some(open.url),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// A file the app wrote opens through the host once, outside egui's links, which the UI
-    /// runtime's link opener would drop; a web link still goes to egui.
-    #[test]
-    fn a_written_file_opens_through_the_host_and_a_web_link_through_egui() {
-        let (mut app, files) = app_opening_files();
-        let ctx = crate::testing::ui_context();
-
-        app.open_url("FILE:///tmp/out.pdf");
-        assert!(opened_in_frame(&mut app, &ctx).is_empty(), "the file URL is not handed to egui");
-        assert_eq!(*files.borrow(), ["FILE:///tmp/out.pdf"], "the host opens the file URL");
-        assert!(opened_in_frame(&mut app, &ctx).is_empty());
-        assert_eq!(files.borrow().len(), 1, "a frame without a request opens nothing again");
-
-        app.open_link("help.discord");
-        assert_eq!(opened_in_frame(&mut app, &ctx), ["https://discord.gg/artcraft"]);
-        assert_eq!(files.borrow().len(), 1, "a web link does not reach the file opener");
-    }
-
-    /// Without the host's file opener (the web build), a `file:` URL goes to egui as before.
-    #[test]
-    fn without_a_file_opener_a_file_url_goes_to_egui() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let ctx = crate::testing::ui_context();
-        app.open_url("file:///tmp/out.svg");
-        assert_eq!(opened_in_frame(&mut app, &ctx), ["file:///tmp/out.svg"]);
-    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

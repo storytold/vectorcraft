@@ -4,16 +4,18 @@ use crate::cmd::{
 };
 pub use crate::font_audit::{GlyphFilter, MasterCompatibility, MasterOutline, NamedOutlineIssue, OutlineAudit, OutlineIssue, outline_audit};
 use crate::font_design::GLYPH_LIMIT_ERROR;
-pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS};
-pub use crate::font_import::MAX_FONT_IMPORT_BYTES;
-pub use crate::font_metadata::FontMetadata;
-pub use crate::font_opentype::{Features, GlyphMetrics, Style, VariationSequence};
+pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS, empty_glyph, error_subject, is_reserved_glyph_name};
+pub use crate::font_import::{MAX_FONT_IMPORT_BYTES, MAX_IMPORT_BYTES, MAX_IMPORT_GLYPHS, MAX_IMPORT_SOURCES, mixed_import_warning};
+pub use crate::font_kerning::{KerningClass, KerningClasses, PairAdjustment};
+pub use crate::font_metadata::{FontMetadata, LocalizedField, LocalizedName};
+pub use crate::font_opentype::{Features, GlyphMetrics, LocationInstance, LocationMaster, OPTICAL_SIZES, OpticalRange, Style, VariationSequence};
+pub use crate::font_vertical::{VerticalGlyphMetrics, VerticalWriting};
 pub use craft_font_metrics::{Link as MetricLink, Links as MetricLinks, Metric};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Range, RangeInclusive};
-use vectorcraft_doc::{ARTBOARD_GAP, Appearance, ArtboardSide, Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{ARTBOARD_GAP, Appearance, ArtboardSide, Document, Node, NodeKind, SymbolBoxes, TextObject};
 use write_fonts::tables::glyf::SimpleGlyph;
 
 pub const KEY: &str = "vectorcraftFontDesign";
@@ -84,6 +86,11 @@ fn artboard_character(name: &str) -> Result<Option<char>, String> {
     Ok(name.chars().next().filter(|_| name.chars().count() == 1))
 }
 
+/// Whether a glyph without a character can have `name`.
+pub fn is_glyph_name(name: &str) -> bool {
+    (1..=63).contains(&name.len()) && !name.starts_with('.') && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_'))
+}
+
 /// Artboards with an explicit `glyph:` name identify glyphs independently of the Unicode cmap.
 /// Such glyphs can be reused by several variation sequences without creating nominal mappings.
 pub fn named_glyph_artboards(doc: &Document) -> Result<BTreeMap<&str, usize>, String> {
@@ -91,11 +98,7 @@ pub fn named_glyph_artboards(doc: &Document) -> Result<BTreeMap<&str, usize>, St
     for (index, board) in doc.artboards.iter().enumerate() {
         let Some(name) = board.name.trim().strip_prefix("glyph:") else { continue };
         let name = name.trim();
-        if name.is_empty()
-            || name.len() > 63
-            || name.starts_with('.')
-            || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_'))
-        {
+        if !is_glyph_name(name) {
             return Err(format!("Use a glyph name of 1 to 63 letters, digits, underscores or periods, starting without a period.\n{name}"));
         }
         if glyphs.insert(name, index).is_some() {
@@ -166,7 +169,7 @@ pub(crate) fn assign_glyphs(session: &mut crate::Session, p: &Value) -> crate::R
     let requested_auto_space = p.get("autoSpace").map(|value| value.as_bool().ok_or_else(|| bad(CMD, "autoSpace must be a boolean."))).transpose()?;
     let doc = &session.doc()?.doc;
     let saved = doc.unknown.get(KEY);
-    let settings = saved.map(|saved| serde_json::from_value::<Settings>(saved.clone()).map_err(|error| bad(CMD, error.to_string()))).transpose()?;
+    let settings = saved.map(|saved| read_saved_settings::<Settings>(saved).map_err(|error| bad(CMD, error))).transpose()?;
     let sequence = settings.as_ref().map_or("", |settings| settings.sequence.as_str());
     let converting = !sequence.is_empty();
     if converting && !use_names {
@@ -306,7 +309,7 @@ pub struct Coverage {
     pub unsupported: Vec<char>,
 }
 
-fn supported_glyph(ch: char) -> bool {
+pub(crate) fn supported_glyph(ch: char) -> bool {
     !ch.is_whitespace() && !ch.is_control() && !matches!(ch, '\u{fffe}' | '\u{ffff}')
 }
 
@@ -527,7 +530,7 @@ fn plan_glyph_artboards(doc: &Document, characters: &str, auto_space: bool) -> c
     Ok(planned)
 }
 
-fn new_glyph_artboard(id: u32, ch: char, rect: Rect) -> vectorcraft_doc::Artboard {
+pub(crate) fn new_glyph_artboard(id: u32, ch: char, rect: Rect) -> vectorcraft_doc::Artboard {
     vectorcraft_doc::Artboard {
         id,
         name: format!("U+{:04X}", u32::from(ch)),
@@ -589,7 +592,7 @@ fn plan_glyph_artboard(doc: &Document, ch: char, auto_space: bool) -> crate::Res
 }
 
 /// The artboard a new glyph copies its size from: the first mapped character in Unicode order, or the first artboard.
-fn glyph_source(doc: &Document, mapped: &[(char, usize)]) -> Rect {
+pub(crate) fn glyph_source(doc: &Document, mapped: &[(char, usize)]) -> Rect {
     let index = mapped.first().map_or(0, |&(_, index)| index);
     doc.artboards.get(index).map_or(Rect::new(0., 0., 612., 792.), |board| board.rect)
 }
@@ -636,38 +639,51 @@ fn glyph_copy_width(doc: &Document, source: Rect, rect: Rect, artwork_bounds: &[
     width
 }
 
-fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
+pub(crate) fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
     let mut obstacles = Vec::new();
     let mut container_bounds = Vec::new();
     let limit = doc.coord_limit();
     let canvas = Rect::new(-limit, -limit, limit, limit);
     let symbols = doc.symbol_boxes();
+    let mut last_paint = None;
     let sources = outline_sources(
         doc,
         &symbols,
         |node| {
             if has_visible_outline_effects(node) {
-                container_bounds.extend(vectorcraft_render::painted_bounds_with(&symbols, node).filter(Rect::is_finite));
+                container_bounds.extend(vectorcraft_render::painted_extent_with(&symbols, node).filter(Rect::is_finite));
             }
         },
         |source, strokes| {
+            if !source.bounds.is_finite() {
+                return None;
+            }
+            // The parts of a node arrive together with the same enclosing strokes.
+            if let Some((id, paint)) = last_paint
+                && id == source.node.id
+            {
+                return Some((source.bounds, paint, false));
+            }
             let mut paint = source.node.visual_bounds_with(&symbols);
             for appearance in strokes {
                 paint = craft_geom::union_opt(paint, source.node.painted_by_container(appearance, Some(&symbols)));
             }
-            (source.bounds, paint)
+            let paint = paint.filter(Rect::is_finite);
+            last_paint = Some((source.node.id, paint));
+            Some((source.bounds, paint, true))
         },
     );
-    for (bounds, paint) in sources {
-        if !bounds.is_finite() {
-            continue;
-        }
+    for (bounds, paint, first) in sources.flatten() {
         let center = bounds.center();
         // A line can have a zero-area geometric box and still supply artwork to the glyph.
         let bounds = if bounds.is_zero_area() { bounds.inflate(0.01, 0.01) } else { bounds };
-        obstacles.push(paint.filter(Rect::is_finite).map_or(bounds, |paint| bounds.union(paint)));
+        if first {
+            obstacles.push(paint.map_or(bounds, |paint| bounds.union(paint)));
+        } else if paint.is_none_or(|paint| paint.union(bounds) != paint) {
+            obstacles.push(bounds);
+        }
         // Export uses half-open bounds and a center can round to the right or bottom edge.
-        if !bounds.contains(center) && canvas.contains(center) {
+        if !bounds.contains(center) && canvas.contains(center) && !paint.is_some_and(|paint| paint.contains(center)) {
             obstacles.push(Rect::new(center.x, center.y, center.x.next_up(), center.y.next_up()));
         }
     }
@@ -675,7 +691,9 @@ fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
     obstacles
 }
 
-fn glyph_artboard_room(doc: &Document, source: Rect, artwork_bounds: &[Rect]) -> crate::Result<Rect> {
+/// Room for an artboard of the size of `source`, clear of the artboards and `artwork_bounds`: right of the last
+/// artboard at the height of `source`, else next to another artboard, else the nearest free place.
+pub(crate) fn glyph_artboard_room(doc: &Document, source: Rect, artwork_bounds: &[Rect]) -> crate::Result<Rect> {
     let (width, height) = (source.width(), source.height());
     if !side_in_range(width) || !side_in_range(height) {
         return Err(side_error("artboard.new", doc.units));
@@ -948,6 +966,9 @@ pub(crate) fn proof_instance(
     if features.slant_axis {
         set_variation(b"slnt", f32::from(features.preview_slant))?;
     }
+    if let Some(range) = letters.plan.optical {
+        set_variation(b"opsz", range.coordinate_value(features.preview_optical_size.unwrap_or(range.default)))?;
+    }
     // Use the outline parser's normalized coordinates in axis order for shaping, too.
     let coords = face.variation_coordinates().iter().map(|coord| harfrust::NormalizedCoord::from_bits(coord.get()));
     Ok(harfrust::ShaperInstance::from_coords(hb, coords))
@@ -996,7 +1017,7 @@ pub(crate) fn shape_line(
     letters: &Letters,
     features: &Features,
 ) -> Result<(Vec<Placed>, f32), String> {
-    let (glyphs, advance) = shape_glyphs(face, shaper, data, bidi, line, letters, features)?;
+    let (glyphs, advance, _) = shape_glyphs(face, shaper, data, bidi, line, letters, features)?;
     let black = || vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
     Ok((glyphs.into_iter().map(|(glyph, x, y, paint)| (glyph, x, y, paint.unwrap_or_else(black))).collect(), advance))
 }
@@ -1004,7 +1025,8 @@ pub(crate) fn shape_line(
 /// The glyphs in `line` shaped by `shaper`, in visual order, with each
 /// color glyph replaced by its layers in the preview palette, and the line's advance in font units.
 /// `bidi` holds the paragraph analysis of the text that contains the line.
-/// An error names the part of the text the font has no glyph for.
+/// An error names the part of the text the font has no glyph for. In a preview those parts take the font's box and are
+/// the last value.
 pub(crate) fn shape_glyphs(
     face: &ttf_parser::Face<'_>,
     shaper: &harfrust::Shaper<'_>,
@@ -1013,22 +1035,118 @@ pub(crate) fn shape_glyphs(
     line: std::ops::Range<usize>,
     letters: &Letters,
     features: &Features,
-) -> Result<(Vec<Shaped>, f32), String> {
-    let mut positions = Vec::new();
-    let x = shape_runs(face, shaper, bidi, line, features, |placement| {
+) -> Result<(Vec<Shaped>, f32, String), String> {
+    let mut placed = PlacedGlyphs::default();
+    let x = shape_runs(face, shaper, bidi, line, features, |placement| placed.add(face, data, letters, features, &placement))?;
+    Ok((placed.positions, x as f32, placed.missing))
+}
+
+/// The glyphs of `line` set from top to bottom by `shaper`, as [`shape_glyphs`] gives them, and the length of the line in
+/// font units. The line starts at height zero and runs down, and the middle of each glyph's advance is at zero.
+pub(crate) fn shape_vertical_glyphs(
+    face: &ttf_parser::Face<'_>,
+    shaper: &harfrust::Shaper<'_>,
+    data: &ShapeData<'_>,
+    line: &str,
+    letters: &Letters,
+    features: &Features,
+) -> Result<(Vec<Shaped>, f32, String), String> {
+    let mut placed = PlacedGlyphs::default();
+    let mut y = 0;
+    for range in crate::font_opentype::script_runs(line, 0..line.len(), false) {
+        let run = &line[range];
+        let mut buffer = harfrust::UnicodeBuffer::new();
+        buffer.push_str(run);
+        buffer.set_direction(harfrust::Direction::TopToBottom);
+        buffer.guess_segment_properties();
+        let options = preview_shaping(features);
+        let mut metrics = VerticalOrigins(face);
+        let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new().features(&options).font_funcs(Some(&mut metrics)));
+        for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+            let placement = Placement {
+                glyph: ttf_parser::GlyphId(info.glyph_id as u16),
+                cluster: cluster_text(run, &shaped, info.cluster),
+                x: pos.x_offset,
+                y: y + pos.y_offset,
+                advance: pos.y_advance,
+                nominal_advance: 0,
+                gap_before: 0,
+            };
+            placed.add(face, data, letters, features, &placement)?;
+            y += pos.y_advance;
+        }
+    }
+    Ok((placed.positions, -y as f32, placed.missing))
+}
+
+/// The glyphs of a line as [`shape_glyphs`] collects them.
+#[derive(Default)]
+struct PlacedGlyphs {
+    positions: Vec<Shaped>,
+    /// The text of the line without a glyph, in a preview.
+    missing: String,
+}
+
+impl PlacedGlyphs {
+    /// Adds a glyph, or its color layers in the preview palette. Outside a preview a missing glyph is an error.
+    fn add(
+        &mut self,
+        face: &ttf_parser::Face<'_>,
+        data: &ShapeData<'_>,
+        letters: &Letters,
+        features: &Features,
+        placement: &Placement<'_>,
+    ) -> Result<(), String> {
+        if letters.stand_ins.is_none() {
+            placement.check()?;
+        } else if placement.glyph.0 == 0 {
+            self.missing.push_str(placement.cluster);
+        }
         let origin = placement.x as f32;
         let offset = placement.y as f32;
         if let Some((base, colors)) = data.layers.get(&placement.glyph.0) {
             for (index, &(layer, color)) in colors.iter().enumerate() {
                 let paint = crate::font_gradients::proof_paint(letters, features.preview_palette, *base, index, layer, color);
-                positions.push((face.glyph_index(layer).ok_or("A color layer is missing.")?, origin, offset, Some(paint)));
+                self.positions.push((face.glyph_index(layer).ok_or("A color layer is missing.")?, origin, offset, Some(paint)));
             }
         } else {
-            positions.push((placement.glyph, origin, offset, None));
+            self.positions.push((placement.glyph, origin, offset, None));
         }
         Ok(())
-    })?;
-    Ok((positions, x as f32))
+    }
+}
+
+/// The part of `run` that the glyphs of the cluster at `start` stand for.
+fn cluster_text<'t>(run: &'t str, shaped: &harfrust::GlyphBuffer, start: u32) -> &'t str {
+    let end = shaped.glyph_infos().iter().map(|glyph| glyph.cluster).filter(|&offset| offset > start).min();
+    run.get(start as usize..end.map_or(run.len(), |end| end as usize)).unwrap_or(run)
+}
+
+/// The OpenType features that the previews of `features` turn on.
+fn preview_shaping(features: &Features) -> Vec<harfrust::Feature> {
+    let mut options = vec![harfrust::Feature::new(harfrust::Tag::new(b"salt"), u32::from(features.preview_alternate), ..)];
+    options.extend(features.preview_features.iter().filter_map(|tag| {
+        let bytes: &[u8; 4] = tag.as_bytes().try_into().ok()?;
+        Some(harfrust::Feature::new(harfrust::Tag::new(bytes), 1, ..))
+    }));
+    options
+}
+
+/// The vertical origins of a font whose glyphs keep one origin on every variation axis. The shaper measures the outline at
+/// the chosen place on the axes, which would move the origin of a TrueType glyph with its top.
+struct VerticalOrigins<'a>(&'a ttf_parser::Face<'a>);
+
+impl harfrust::font::FontFuncs for VerticalOrigins<'_> {
+    fn vertical_origin(&mut self, builtin: &harfrust::font::BuiltinFontFuncs<'_>, glyph: harfrust::GlyphId) -> (i32, i32) {
+        let (x, y) = builtin.vertical_origin(glyph);
+        let tables = self.0.tables();
+        let own = || {
+            let id = ttf_parser::GlyphId(u16::try_from(glyph.to_u32()).ok()?);
+            let top = tables.glyf?.bbox(id)?.y_max;
+            Some(i32::from(top) + i32::from(tables.vmtx?.side_bearing(id)?))
+        };
+        (x, own().unwrap_or(y))
+    }
 }
 
 struct Placement<'a> {
@@ -1039,6 +1157,16 @@ struct Placement<'a> {
     advance: i32,
     nominal_advance: u16,
     gap_before: i16,
+}
+
+impl Placement<'_> {
+    /// An error names the part of the text the font has no glyph for.
+    fn check(&self) -> Result<(), String> {
+        if self.glyph.0 == 0 {
+            return Err(format!("The font cannot display this part of the sample.\n{}", self.cluster));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -1062,18 +1190,39 @@ fn shape_proof(
     sample: &str,
     face: &ttf_parser::Face<'_>,
     features: &Features,
-    visit: impl FnMut(Placement<'_>) -> Result<(), String>,
+    mut visit: impl FnMut(Placement<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     let data = harfrust::ShaperData::new(hb);
     let shaper = data.shaper(hb).instance(Some(instance)).build();
     let text: String = sample.chars().take(80).collect();
     let bidi = unicode_bidi::BidiInfo::new(&text, None);
+    let visit = |placement: Placement<'_>| {
+        placement.check()?;
+        visit(placement)
+    };
     shape_runs(face, &shaper, &bidi, 0..text.len(), features, visit).map(|_| ())
 }
 
+/// The kerning of two glyphs in the `GPOS` table of a font that this module compiled. As in a shaper, the first subtable
+/// that has the pair decides, so an individual pair comes before the classes of its glyphs, also when it is zero.
+fn pair_kerning(face: &ttf_parser::Face<'_>, left: ttf_parser::GlyphId, right: ttf_parser::GlyphId) -> i16 {
+    use ttf_parser::gpos::{PairAdjustment, PositioningSubtable};
+    let lookups = face.tables().gpos.into_iter().flat_map(|gpos| gpos.lookups);
+    let mut subtables = lookups.flat_map(|lookup| lookup.subtables.into_iter::<PositioningSubtable<'_>>());
+    let adjustment = |subtable: PositioningSubtable<'_>| {
+        let PositioningSubtable::Pair(pair) = subtable else { return None };
+        let index = pair.coverage().get(left)?;
+        let (first, _) = match pair {
+            PairAdjustment::Format1 { sets, .. } => sets.get(index)?.get(right)?,
+            PairAdjustment::Format2 { classes, matrix, .. } => matrix.get((classes.0.get(left), classes.1.get(right)))?,
+        };
+        Some(first.x_advance)
+    };
+    subtables.find_map(adjustment).unwrap_or(0)
+}
+
 /// Shape `line` of the text `bidi` analyzes with `shaper`, passing each glyph to `visit` in visual
-/// order → the line's advance in font units. An error names the part of the text the font has no
-/// glyph for.
+/// order → the line's advance in font units. Glyph 0 is a part of the text the font has no glyph for.
 fn shape_runs<'t>(
     face: &ttf_parser::Face<'_>,
     shaper: &harfrust::Shaper<'_>,
@@ -1104,11 +1253,7 @@ fn shape_runs<'t>(
             buffer.push_str(run);
             buffer.set_direction(if levels[range.start].is_rtl() { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight });
             buffer.guess_segment_properties();
-            let mut options = vec![harfrust::Feature::new(harfrust::Tag::new(b"salt"), u32::from(features.preview_alternate), ..)];
-            options.extend(features.preview_features.iter().filter_map(|tag| {
-                let bytes: &[u8; 4] = tag.as_bytes().try_into().ok()?;
-                Some(harfrust::Feature::new(harfrust::Tag::new(bytes), 1, ..))
-            }));
+            let options = preview_shaping(features);
             let mut metrics = ProofMetrics::default();
             let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new().features(&options).font_funcs(Some(&mut metrics)));
             // Kerning between runs pairs spacing glyphs and skips positioned marks.
@@ -1117,23 +1262,15 @@ fn shape_runs<'t>(
                     != Some(ttf_parser::gdef::GlyphClass::Mark)
             };
             let first_spacing = shaped.glyph_infos().iter().position(|glyph| kerning_glyph(&glyph)).unwrap_or(0);
-            let gap_before = if let (Some(left_id), Some(first)) = (previous, shaped.glyph_infos().get(first_spacing))
-                && let Some(kern) = face.tables().kern.and_then(|k| k.subtables.into_iter().next())
-                && let Some(amount) = kern.glyphs_kerning(left_id, ttf_parser::GlyphId(first.glyph_id as u16))
-            {
-                amount
-            } else {
-                0
+            let gap_before = match (previous, shaped.glyph_infos().get(first_spacing)) {
+                (Some(left), Some(first)) => pair_kerning(face, left, ttf_parser::GlyphId(first.glyph_id as u16)),
+                _ => 0,
             };
             x += i32::from(gap_before);
             previous = shaped.glyph_infos().iter().rfind(kerning_glyph).map(|g| ttf_parser::GlyphId(g.glyph_id as u16));
             for (index, (info, pos)) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()).enumerate() {
                 let id = ttf_parser::GlyphId(info.glyph_id as u16);
-                let end = shaped.glyph_infos().iter().map(|g| g.cluster).filter(|&offset| offset > info.cluster).min();
-                let cluster = run.get(info.cluster as usize..end.map_or(run.len(), |n| n as usize)).unwrap_or(run);
-                if id.0 == 0 {
-                    return Err(format!("The font cannot display this part of the sample.\n{cluster}"));
-                }
+                let cluster = cluster_text(run, &shaped, info.cluster);
                 let nominal_advance = metrics
                     .0
                     .get(&info.glyph_id)
@@ -1252,8 +1389,9 @@ pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &F
     let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
     let instance = proof_instance(&mut face, &hb, letters, features)?;
     let layers = proof_layers(letters, &face);
-    let default_face =
-        if face.is_variable() && face.tables().hvar.is_none() { Some(ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?) } else { None };
+    let default_face = if face.is_variable() { Some(ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?) } else { None };
+    // A font whose bearing changes are not stored varies them with its outlines.
+    let stores_bearing = |glyph| face.tables().hvar.is_some_and(|hvar| hvar.left_side_bearing_offset(glyph, face.variation_coordinates()).is_some());
     let lines = proof_lines(sample, false)?;
     let mut rows = Vec::new();
     let mut layer_bounds = std::collections::BTreeMap::new();
@@ -1263,7 +1401,8 @@ pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &F
             let advance = placement.nominal_advance;
             let mut left = i32::from(face.glyph_hor_side_bearing(glyph).ok_or("The glyph has no left side bearing.")?);
             let bounds = face.glyph_bounding_box(glyph);
-            if let (Some(bounds), Some(default)) = (bounds, default_face.as_ref().and_then(|face| face.glyph_bounding_box(glyph))) {
+            let default_face = default_face.as_ref().filter(|_| !stores_bearing(glyph));
+            if let (Some(bounds), Some(default)) = (bounds, default_face.and_then(|face| face.glyph_bounding_box(glyph))) {
                 left += i32::from(bounds.x_min) - i32::from(default.x_min);
             }
             let mut width = bounds.map_or(0, |b| i32::from(b.x_max) - i32::from(b.x_min));
@@ -1376,7 +1515,11 @@ fn web_sample_lines(sample: &str) -> Result<Vec<&str>, String> {
     Ok(lines)
 }
 
+/// The proof of `sample`: rows of 840 by 180 pixels, or one square of 840 pixels while `features` preview vertical writing.
 pub fn proof_sample(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
+    if features.vertical_writing.previews() {
+        return crate::font_sample::vertical_proof(bytes, sample, letters, features);
+    }
     let lines = proof_lines(sample, true)?;
     if lines.len() == 1 {
         return proof(bytes, lines[0], letters, features);
@@ -1502,20 +1645,24 @@ fn url_path(name: &str) -> String {
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Settings {
-    family: String,
+pub(crate) struct Settings {
+    pub(crate) family: String,
     #[serde(default)]
-    features: Features,
+    pub(crate) features: Features,
     #[serde(default, rename = "autoSpace")]
-    auto_space: bool,
+    pub(crate) auto_space: bool,
     #[serde(default = "default_margin")]
-    margin: u16,
+    pub(crate) margin: u16,
     #[serde(default)]
-    sequence: String,
+    pub(crate) sequence: String,
     #[serde(default = "default_baseline")]
-    baseline: u16,
+    pub(crate) baseline: u16,
     #[serde(default)]
-    pairs: String,
+    pub(crate) pairs: String,
+    /// The record of Auto Space and Kern, in the form of `pairs`. A pair that is not here with the same value was set by
+    /// hand, and one that only the record has was deleted.
+    #[serde(default, rename = "autoKerning", skip_serializing_if = "String::is_empty")]
+    pub(crate) auto_kerning: String,
     #[serde(default)]
     sample: String,
     #[serde(default, rename = "characterSets", skip_serializing_if = "BTreeMap::is_empty")]
@@ -1531,36 +1678,42 @@ pub(crate) fn default_baseline() -> u16 {
 }
 
 pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
-    const CMD: &str = "document.setFontSettings";
+    Ok(json!({"changed": save(session, p, "document.setFontSettings", "Save Font Settings")?}))
+}
+
+/// Checks the font settings `p` for `cmd` and saves them as the undo step `step`. → whether they changed.
+pub(crate) fn save(session: &mut crate::Session, p: &Value, cmd: &str, step: &str) -> crate::Result<bool> {
     if !p.is_object() || p.get("features").is_some_and(|v| !v.is_object()) {
-        return Err(bad(CMD, "Use objects for font settings and features."));
+        return Err(bad(cmd, "Use objects for font settings and features."));
     }
-    let settings: Settings = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let settings: Settings = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     if settings.baseline > 1000 {
-        return Err(bad(CMD, "Use an integer baseline from 0 to 1,000."));
+        return Err(bad(cmd, "Use an integer baseline from 0 to 1,000."));
     }
     if settings.margin > 500 {
-        return Err(bad(CMD, "Use an integer margin from 0 to 500."));
+        return Err(bad(cmd, "Use an integer margin from 0 to 500."));
     }
     if settings.character_sets.len() > MAX_CUSTOM_CHARACTER_SETS {
-        return Err(bad(CMD, "Save at most 32 custom character sets."));
+        return Err(bad(cmd, "Save at most 32 custom character sets."));
     }
     for (name, characters) in &settings.character_sets {
-        validate_character_set(name, characters).map_err(|e| bad(CMD, e))?;
+        validate_character_set(name, characters).map_err(|e| bad(cmd, e))?;
     }
+    crate::font_auto_kern::parse_record(&settings.auto_kerning).map_err(|e| bad(cmd, format!("autoKerning: {e}")))?;
     let st = session.doc()?;
     let letters =
-        validated_draft_letters(&st.doc, &settings.sequence, settings.baseline, settings.auto_space, &settings.features).map_err(|e| bad(CMD, e))?;
-    crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
-    if st.doc.unknown.get(KEY).and_then(|saved| serde_json::from_value::<Settings>(saved.clone()).ok()).as_ref() == Some(&settings) {
-        return Ok(json!({"changed":false}));
+        validated_draft_letters(&st.doc, &settings.sequence, settings.baseline, settings.auto_space, &settings.features).map_err(|e| bad(cmd, e))?;
+    crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(cmd, e))?;
+    // Saved settings that cannot be read are always replaced.
+    if st.doc.unknown.get(KEY).and_then(|saved| read_saved_settings::<Settings>(saved).ok()).as_ref() == Some(&settings) {
+        return Ok(false);
     }
-    let value = serde_json::to_value(&settings).map_err(|e| bad(CMD, e.to_string()))?;
-    session.edit("Save Font Settings", move |doc, _| {
+    let value = serde_json::to_value(&settings).map_err(|e| bad(cmd, e.to_string()))?;
+    session.edit(step, move |doc, _| {
         doc.unknown.insert(KEY.into(), value);
         Ok(())
     })?;
-    Ok(json!({"changed":true}))
+    Ok(true)
 }
 
 /// Checks ligature carets of drafted `letters` against `fixed_advance` of each glyph that is not fitted.
@@ -1579,7 +1732,14 @@ fn validate_draft_carets(letters: &Letters, features: &Features, auto_space: boo
     crate::font_opentype::validate_ligature_caret_bounds(letters, advance)
 }
 
-fn validated_draft_letters(doc: &Document, sequence: &str, baseline: u16, auto_space: bool, features: &Features) -> Result<Letters, String> {
+/// The mapped and named glyphs of `doc` without their outlines, checked as Save Settings checks them.
+pub(crate) fn validated_draft_letters(
+    doc: &Document,
+    sequence: &str,
+    baseline: u16,
+    auto_space: bool,
+    features: &Features,
+) -> Result<Letters, String> {
     let ArtboardMapping { mut letters, .. } =
         map_artboards(&doc.without_edit_modes(), sequence, baseline, auto_space, OutlineUse::Output("ttf"), features)?;
     features.validate_draft(&mut letters, auto_space)?;
@@ -1626,12 +1786,12 @@ pub(crate) fn update_linked_metrics(session: &mut crate::Session, p: &Value) -> 
         for &ch in features.glyph_metric_links.keys() {
             if !features.glyph_metrics.contains_key(&ch) {
                 let glyphs = collect_for_metric_defaults(doc, sequence, baseline, auto_space, margin, &features, ch)?;
-                let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
+                let (outline, _) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
                 if outline.is_empty() {
                     return Err("Draw the glyph before linking its metrics.".into());
                 }
-                let left_bearing = features.default_bearing(&glyphs, ch)?;
-                features.glyph_metrics.insert(ch, GlyphMetrics { advance: *advance, left_bearing });
+                let metrics = features.default_metrics(&glyphs, ch)?;
+                features.glyph_metrics.insert(ch, metrics);
             }
         }
         let format = if features.true_type_bearings == Some(false) { "otf" } else { "ttf" };
@@ -1692,7 +1852,7 @@ pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Res
     crate::font_formats::export(letters, family, pairs, format)
 }
 
-pub use crate::font_formats::export_with_warnings;
+pub use crate::font_formats::{export_with_warnings, proof_font};
 
 pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
     let result = output(session, p, "document.exportFont", false)?;
@@ -1808,6 +1968,7 @@ pub(crate) fn parse_font_options<'a>(
     ignore_saved_null: bool,
     use_sample: bool,
 ) -> crate::Result<FontOptions<'a>> {
+    check_saved_option_shape(saved, cmd)?;
     let option = |key: &str| p.get(key).or_else(|| saved.and_then(|s| s.get(key)).filter(|v| !ignore_saved_null || !v.is_null()));
     let text = |key: &str| -> crate::Result<Option<&str>> {
         option(key).map(|v| v.as_str().ok_or_else(|| bad(cmd, format!("{key} must be text.")))).transpose()
@@ -1861,17 +2022,20 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     let FontOptions { family, sequence, pairs, sample, baseline, auto_space, margin, mut features } =
         parse_font_options(p, saved, cmd, false, suggest || matches!(format, "png" | "csv" | "web"))?;
     if suggest && p.get("features").is_none() {
-        // Saved metrics for characters a sequence override leaves unmapped do not
+        // Saved metrics and kerning classes for characters a sequence override leaves unmapped do not
         // affect the outlines; suggestions list those characters as unmapped.
         let mapped: BTreeSet<char> = glyph_artboards(&st.doc, sequence).map_err(|e| bad(cmd, e))?.into_iter().map(|(ch, _)| ch).collect();
         features.glyph_metrics.retain(|ch, _| mapped.contains(ch));
+        features.kerning_classes.retain_mapped(|ch| mapped.contains(&ch));
+        // Horizontal kerning does not depend on the metrics of vertical lines.
+        features.vertical_writing.enabled = false;
     }
     if suggest {
         // Suggestions check the font metrics as Save Settings and export check them.
         features.font_metrics.validate(baseline as i16).map_err(|e| bad(cmd, e))?;
     }
-    let requested = suggest.then_some(sample);
-    let use_for = requested.map_or(OutlineUse::Output(format), OutlineUse::Kerning);
+    let requested: Option<String> = suggest.then(|| sample.chars().take(80).collect());
+    let use_for = requested.as_deref().map_or(OutlineUse::Output(format), OutlineUse::Kerning);
     let mut letters = collect_outlines(&st.doc, sequence, baseline, auto_space, margin, use_for, &features).map_err(|e| bad(cmd, e))?;
     if suggest {
         let gap = p
@@ -1894,7 +2058,8 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             sample.clone()
         };
         validate(&letters, "Proof", pairs).map_err(|e| bad(cmd, e))?;
-        let pairs = crate::font_spacing::suggest_pairs(&letters, &spacing_sample, pairs, gap as u16).map_err(|e| bad(cmd, e))?;
+        let classes = &letters.plan.kerning_classes;
+        let pairs = crate::font_spacing::suggest_pairs(&letters, &spacing_sample, pairs, classes, gap as u16).map_err(|e| bad(cmd, e))?;
         validate(&letters, "Proof", &pairs).map_err(|e| bad(cmd, e))?;
         // Exported fonts give the nonbreaking space the space glyph, so neither counts as unmapped.
         let unmapped: String =
@@ -1913,7 +2078,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             let zip = fileio::zip::store(&files).map_err(|e| bad(cmd, e))?;
             return fileio::write_or_return(path, &zip, json!({"format":format,"glyphs":letters.len()+letters.named_glyphs.len(),"files":names}));
         }
-        let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
+        let ttf = proof_font(&letters, family, pairs).map_err(|e| bad(cmd, e))?;
         let bytes = if format == "csv" {
             spacing_csv(&spacing_proof(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?)
         } else {
@@ -1931,19 +2096,60 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     fileio::write_or_return(path, &bytes, result)
 }
 
-/// The saved family name and style of a drawing, or `None` when it has no saved font settings.
-pub fn saved_family_style(doc: &Document) -> Option<(String, Style)> {
-    let settings: Settings = serde_json::from_value(doc.unknown.get(KEY)?.clone()).ok()?;
-    Some((settings.family.trim().to_owned(), settings.features.style))
+/// Why the font settings saved in a drawing cannot be used.
+pub const UNREADABLE_SETTINGS: &str = "The font settings saved in the drawing cannot be read.";
+
+/// Checks that the saved font settings `saved` and their features are objects. A list would be read by position.
+pub(crate) fn check_saved_objects(saved: &Value) -> Result<(), &'static str> {
+    let object = saved.as_object().ok_or("Specify a font settings object.")?;
+    if object.get("features").is_some_and(|features| !features.is_object()) {
+        return Err("Specify a font features object.");
+    }
+    Ok(())
+}
+
+fn unreadable_settings(cause: impl std::fmt::Display) -> String {
+    format!("{UNREADABLE_SETTINGS}\n{cause}")
+}
+
+/// Checks the shape of any saved options before a command uses or overrides them.
+pub(crate) fn check_saved_option_shape(saved: Option<&Value>, cmd: &str) -> crate::Result<()> {
+    if let Some(saved) = saved {
+        check_saved_objects(saved).map_err(|cause| bad(cmd, unreadable_settings(cause)))?;
+    }
+    Ok(())
+}
+
+/// Reads the font settings `saved` in a drawing. An error is [`UNREADABLE_SETTINGS`] with the cause on a second line.
+pub fn read_saved_settings<T: serde::de::DeserializeOwned>(saved: &Value) -> Result<T, String> {
+    check_saved_objects(saved).map_err(unreadable_settings)?;
+    T::deserialize(saved).map_err(unreadable_settings)
+}
+
+/// Checks that `saved` has the font settings a collection needs. [`save_settings`] always writes such settings.
+pub fn check_saved_settings(saved: &Value) -> Result<(), String> {
+    read_saved_settings::<Settings>(saved).map(drop)
+}
+
+/// The font settings that a drawing needs for a collection, or why it has none.
+fn collection_settings(doc: &Document) -> Result<Settings, String> {
+    read_saved_settings(doc.unknown.get(KEY).ok_or("Save font settings in each drawing of the collection.")?)
+}
+
+/// The saved family name of a drawing, also when its other font settings cannot be read.
+pub(crate) fn saved_family(doc: &Document) -> Option<&str> {
+    doc.unknown.get(KEY)?.get("family")?.as_str().map(str::trim)
+}
+
+/// The saved family name and style of a drawing. An error when it has no saved font settings or they cannot be read.
+pub fn saved_family_style(doc: &Document) -> Result<(String, Style), String> {
+    let settings = collection_settings(doc)?;
+    Ok((settings.family.trim().to_owned(), settings.features.style))
 }
 
 /// Exports a drawing with its saved font settings, as `document.exportFont` does without overrides.
 pub(crate) fn export_saved(doc: &Document, format: &str) -> Result<Vec<u8>, String> {
-    let settings: Settings = doc
-        .unknown
-        .get(KEY)
-        .and_then(|saved| serde_json::from_value(saved.clone()).ok())
-        .ok_or("Save font settings in each drawing of the collection.")?;
+    let settings = collection_settings(doc)?;
     let mut letters = collect_outlines(
         doc,
         &settings.sequence,
@@ -2019,11 +2225,43 @@ pub fn collect_for_metric_defaults(
     collect_outlines(doc, sequence, baseline, auto_space, margin, OutlineUse::MetricDefaults(character), features)
 }
 
+/// Whether a component recipe names this glyph, even while other recipes are being edited.
+pub fn has_component_recipe(components: &str, character: char) -> bool {
+    match crate::font_components::targets(components) {
+        Ok(targets) => targets.contains(&character),
+        Err(_) => components
+            .split(',')
+            .any(|rule| rule.split_once('=').and_then(|(target, _)| crate::font_components::glyph_character(target)) == Some(character)),
+    }
+}
+
+/// Collects outlines for a preview: a mapped glyph that is not drawn yet gets a box in place of its drawing
+/// ([`Letters::drawn`]). Artwork that an export cannot use is an error here too.
+pub fn collect_for_preview(
+    doc: &Document,
+    sequence: &str,
+    baseline: u16,
+    auto_space: bool,
+    margin: u16,
+    features: &Features,
+) -> Result<Letters, String> {
+    collect_outlines(doc, sequence, baseline, auto_space, margin, OutlineUse::Preview, features)
+}
+
 #[derive(Clone, Copy)]
-enum OutlineUse<'a> {
+pub(crate) enum OutlineUse<'a> {
     Output(&'a str),
+    /// A TrueType font that glyphs may still be missing from.
+    Preview,
     Kerning(&'a str),
     MetricDefaults(char),
+}
+
+impl OutlineUse<'_> {
+    /// Whether every mapped glyph goes into the font, and not only those of a sample or a single one.
+    fn whole_font(self) -> bool {
+        matches!(self, Self::Output(_) | Self::Preview)
+    }
 }
 
 type GlyphBoard<K = char> = (K, craft_geom::Rect, Affine);
@@ -2124,6 +2362,7 @@ fn map_artboards(
         named_glyphs: Default::default(),
         plan: Default::default(),
         fitted_offsets: Default::default(),
+        stand_ins: matches!(use_for, OutlineUse::Preview).then(Default::default),
     };
     let mut boards = Vec::new();
     let mut mapped = glyph_artboards(doc, sequence)?;
@@ -2146,7 +2385,7 @@ fn map_artboards(
         boards.push((ch, r, artboard_to_font(r, baseline, scale)));
     }
     let mut named_boards = Vec::new();
-    if matches!(use_for, OutlineUse::Output(_)) {
+    if use_for.whole_font() {
         let named = named_glyph_artboards(doc)?;
         if letters.len() + named.len() > MAX_MAPPED_GLYPHS {
             return Err(GLYPH_LIMIT_ERROR.into());
@@ -2172,7 +2411,7 @@ fn map_artboards(
     }
     let sampled = sample
         .map(|text| {
-            let text: String = if text.is_empty() { letters.keys().take(80).collect() } else { text.chars().take(80).collect() };
+            let text: String = if text.is_empty() { letters.keys().take(80).collect() } else { text.to_owned() };
             let masters = if features.kerning_uses_true_type_outlines(&letters) { features.metric_masters()? } else { BTreeMap::new() };
             let (_, required) = features.kerning_outline_sources(&text, &masters)?;
             Ok::<_, String>(required.into_iter().collect::<String>())
@@ -2234,8 +2473,8 @@ pub(crate) fn outline_path(node: &Node) -> Option<BezPath> {
     node.stroke_path()
 }
 
-fn has_outline_fill(node: &Node) -> bool {
-    node.appearance.items.iter().any(|item| {
+fn has_outline_fill(appearance: &Appearance) -> bool {
+    appearance.items.iter().any(|item| {
         let vectorcraft_doc::AppearanceItem::Fill(fill) = item else { return false };
         if !fill.visible || fill.opacity <= 0. || fill.paint.is_none() {
             return false;
@@ -2251,6 +2490,16 @@ fn has_outline_fill(node: &Node) -> bool {
     })
 }
 
+/// Returns whether the appearance has a visible outline fill and whether it draws a fill or stroke.
+fn outline_paint(appearance: &Appearance) -> (bool, bool) {
+    let filled = has_outline_fill(appearance);
+    (filled, filled || appearance.has_drawn_stroke())
+}
+
+fn run_has_paint(style: &vectorcraft_doc::CharStyle) -> bool {
+    outline_paint(&style.appearance()).1
+}
+
 fn has_unsupported_outline_appearance(node: &Node) -> bool {
     node.clips()
         || node.is_compound_shape()
@@ -2264,32 +2513,144 @@ fn has_visible_outline_effects(node: &Node) -> bool {
         || node.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|effect| effect.visible))
 }
 
-/// Artwork export can assign to a glyph, including objects that would produce an export error.
+/// Measures the outlines of painted letters, ruby letters, and decoration bars, plus the boxes of images, color glyphs,
+/// and inline graphics. Applies the type's transform and perspective. Bitmap glyphs use their projected image corners
+/// and keep their flat bounds if any corner cannot be projected. The type's own paint adds one box around all letter,
+/// ruby, and bar paths. The boxes measure geometry before stroke expansion. With `all`, letters without paint count too.
+fn letter_boxes(node: &Node, text: &TextObject, all: bool) -> Vec<Rect> {
+    let fonts = vectorcraft_text::FontDb::global();
+    let layout = vectorcraft_text::layout(fonts, text);
+    let run_paint: Vec<_> = text.runs.iter().map(|run| all || run_has_paint(&run.style)).collect();
+    let painted = |run: usize| run_paint.get(run).or_else(|| run_paint.first()).copied().unwrap_or_else(|| all || run_has_paint(&text.first_style()));
+    let outline = |path: &BezPath| PathData::from_bezpath(path).transformed(text.xf);
+    let mut paths: Vec<_> = layout.glyphs.iter().chain(&layout.ruby).map(|glyph| (outline(&glyph.outline), painted(glyph.run))).collect();
+    paths.extend(vectorcraft_text::decorations(&layout, fonts, text).iter().map(|(run, bar)| (outline(bar), painted(*run))));
+    let mut boxes: Vec<Rect> = layout.inlines.iter().map(|inline| text.xf.transform_rect_bbox(inline.bounds)).collect();
+    let projection = node.projection();
+    let mut images = Vec::new();
+    for glyph in &layout.glyphs {
+        if let Some(image) = glyph.placed_image_node(text.xf)
+            && let Some(flat) = image.geometric_bounds()
+        {
+            let projected = match projection.and_then(|h| image.image_corners().map(|corners| corners.map(|p| h.apply(p)))) {
+                Some([Some(a), Some(b), Some(c), Some(d)]) => Rect::from_points(a, b).union(Rect::from_points(c, d)),
+                _ => flat,
+            };
+            images.push((flat, projected));
+        }
+        boxes.extend(glyph.placed_colour(text.xf).and_then(|art| art.geometric_bounds()));
+    }
+    if let Some(projection) = projection {
+        // The pieces that Create Outlines cuts the curves into before it projects them.
+        let flat = paths.iter().filter_map(|(path, _)| path.bounds()).chain(boxes.iter().copied()).chain(images.iter().map(|&(flat, _)| flat));
+        let flat = flat.reduce(|a, b| a.union(b));
+        let piece = flat.map_or(1., |flat| (flat.width().max(flat.height()) / 64.).max(0.25));
+        for (path, _) in &mut paths {
+            *path = vectorcraft_doc::live::map_nonlinear(path, piece, |point| projection.apply(point).unwrap_or(point));
+        }
+        for flat in &mut boxes {
+            *flat = projection.map_rect_bbox(*flat).unwrap_or(*flat);
+        }
+    }
+    boxes.extend(images.into_iter().map(|(_, projected)| projected));
+    let own_paint = outline_paint(&node.appearance).1;
+    let mut whole = None;
+    for (path, painted) in paths {
+        if let Some(bounds) = path.bounds() {
+            if painted {
+                boxes.push(bounds);
+            }
+            if own_paint {
+                whole = craft_geom::union_opt(whole, Some(bounds));
+            }
+        }
+    }
+    boxes.extend(whole);
+    boxes
+}
+
+/// The box of the letters of `text` in one step from its measured ink, or `None` when only some of its art counts or it is
+/// in perspective, where [`letter_boxes`] measures it. Blank type gives `Some(None)`. With `all`, letters without paint
+/// count too.
+fn whole_ink(node: &Node, text: &TextObject, all: bool) -> Option<Option<Rect>> {
+    let whole = node.projection().is_none() && (all || text.runs.iter().all(|run| run_has_paint(&run.style)));
+    whole.then(|| vectorcraft_render::effects::preview::text_ink_in(text, Affine::IDENTITY))
+}
+
+/// The box of the frame or path of the type `node` when it has a visible fill or stroke, as font artwork needs.
+fn painted_frame_bounds(node: &Node) -> Option<Rect> {
+    node.type_path_shape().filter(|frame| outline_paint(&frame.appearance).1).and_then(|frame| frame.geometric_bounds())
+}
+
+/// Whether a group or layer with `appearance` paints the letters of the type in it, those without paint included.
+pub(crate) fn paints_letters_inside(appearance: &Appearance) -> bool {
+    appearance.has_drawn_stroke() || has_outline_fill(appearance)
+}
+
+/// Measures type before stroke expansion for placement on the baseline. Unpainted letters still give type a box
+/// when it has no painted letters, and count as well when a group or layer around the type paints them (`group_paint`).
+/// Blank type without a painted frame has no box.
+pub(crate) fn drawn_type_bounds(node: &Node, text: &TextObject, group_paint: bool) -> Option<Rect> {
+    let letters = whole_ink(node, text, group_paint).unwrap_or_else(|| {
+        letter_boxes(node, text, group_paint).into_iter().reduce(|a, b| a.union(b)).or_else(|| {
+            let projection = node.projection().map(|projection| (projection, Affine::IDENTITY));
+            vectorcraft_text::envelope_ink(text, text.xf, projection)
+        })
+    });
+    craft_geom::union_opt(letters, painted_frame_bounds(node))
+}
+
+/// Places painted letters and the painted frame on glyph artboards. Uses one box for flat letters when every run
+/// has paint and no artboard edge crosses their bounds. Type that draws nothing uses the center of its layout box.
+/// Letters without paint count as well when a group or layer around the type paints them (`group_paint`).
+fn type_boxes(doc: &Document, node: &Node, text: &TextObject, layout: Rect, group_paint: bool) -> Vec<Rect> {
+    let crossed = |letters: Rect| {
+        doc.artboards.iter().any(|board| {
+            let shared = board.rect.intersect(letters);
+            shared != letters && shared.width() > 0. && shared.height() > 0.
+        })
+    };
+    let mut boxes = match whole_ink(node, text, group_paint) {
+        Some(letters) if !letters.is_some_and(crossed) => letters.into_iter().collect(),
+        _ => letter_boxes(node, text, group_paint),
+    };
+    boxes.extend(painted_frame_bounds(node));
+    if boxes.is_empty() {
+        boxes.push(Rect::from_points(layout.center(), layout.center()));
+    }
+    boxes
+}
+
+/// Artwork export can assign to a glyph, including objects that would produce an export error. Type can come several
+/// times, for the parts of it that can belong to different glyphs ([`type_boxes`]).
 pub(crate) fn outline_sources<'a, T>(
     doc: &'a Document,
     symbols: &'a SymbolBoxes<'_>,
     mut visit_container: impl FnMut(&'a Node) + 'a,
     mut map: impl FnMut(OutlineSource<'a>, &[&Appearance]) -> T + 'a,
 ) -> impl Iterator<Item = T> + 'a {
-    let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false, 0)).collect();
+    let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false, false, 0)).collect();
     let mut strokes: Vec<&Appearance> = Vec::new();
+    // The other parts of the type that came last.
+    let mut parts: Vec<OutlineSource<'a>> = Vec::new();
     std::iter::from_fn(move || {
-        while let Some((node, clipped, stroke_depth)) = stack.pop() {
+        if let Some(source) = parts.pop() {
+            return Some(map(source, &strokes));
+        }
+        while let Some((node, clipped, group_paint, stroke_depth)) = stack.pop() {
             // Restore the enclosing strokes when the traversal moves to a sibling.
             strokes.truncate(stroke_depth);
             if !node.visible || node.opacity <= 0. || node.is_guide() || node.is_template() {
                 continue;
             }
             let clipped = clipped || has_unsupported_outline_appearance(node);
-            let filled = has_outline_fill(node);
             if matches!(&node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
                 visit_container(node);
-                let stroked = node.appearance.has_drawn_stroke();
-                if stroked {
+                if node.appearance.has_drawn_stroke() {
                     strokes.push(&node.appearance);
                 }
-                let unsupported = clipped || filled || stroked;
-                stack.extend(node.drawn_children().map(|child| (child, unsupported, strokes.len())));
+                let paints = group_paint || paints_letters_inside(&node.appearance);
+                stack.extend(node.drawn_children().map(|child| (child, clipped || paints, paints, strokes.len())));
                 continue;
             }
             let Some(bounds) = node.geometric_bounds_with(symbols) else { continue };
@@ -2297,10 +2658,16 @@ pub(crate) fn outline_sources<'a, T>(
                 NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => Some(*rule),
                 _ => None,
             };
-            if !clipped && rule.is_some() && !filled && !node.appearance.has_drawn_stroke() {
+            let (filled, painted) = outline_paint(&node.appearance);
+            if !clipped && rule.is_some() && !painted {
                 continue;
             }
-            return Some(map(OutlineSource { bounds, rule, node, clipped, filled }, &strokes));
+            let source = |bounds| OutlineSource { bounds, rule, node, clipped, filled };
+            let NodeKind::Text(text) = &node.kind else { return Some(map(source(bounds), &strokes)) };
+            parts.extend(type_boxes(doc, node, text, bounds, group_paint).into_iter().map(source));
+            if let Some(part) = parts.pop() {
+                return Some(map(part, &strokes));
+            }
         }
         None
     })
@@ -2767,22 +3134,17 @@ fn collect_named_and_nominal_shapes(
     letters: &mut Letters,
     boards: &[GlyphBoard],
     named: &[GlyphBoard<String>],
-    required: impl Fn(char) -> bool,
     auto_space: bool,
     margin: u16,
 ) -> Result<GlyphShapes, String> {
     if named.is_empty() {
-        return collect_glyph_shapes(doc, boards, required, false);
+        return collect_glyph_shapes(doc, boards, |_| true, false);
     }
     let mut all_boards: Vec<_> = boards.iter().map(|&(character, rect, matrix)| (GlyphIdentity::Nominal(character), rect, matrix)).collect();
     all_boards.extend(named.iter().map(|(name, rect, matrix)| (GlyphIdentity::Named(name.as_str()), *rect, *matrix)));
-    let mut remaining: BTreeSet<_> = named.iter().map(|(name, _, _)| name.as_str()).collect();
-    let required_identity = |identity| match identity {
-        GlyphIdentity::Nominal(character) => required(character),
-        GlyphIdentity::Named(_) => true,
-    };
-    let shapes = collect_glyph_shapes(doc, &all_boards, required_identity, false)?;
+    let shapes = collect_glyph_shapes(doc, &all_boards, |_| true, false)?;
     let mut nominal = GlyphShapes::new();
+    let mut drawn = BTreeMap::new();
     for (identity, paths) in shapes {
         match identity {
             GlyphIdentity::Nominal(character) => {
@@ -2790,26 +3152,81 @@ fn collect_named_and_nominal_shapes(
             }
             GlyphIdentity::Named(name) => {
                 let outline = resolved_fill(name, &paths)?;
-                if outline.is_empty() || !crate::font_design::has_fill(&outline).map_err(|error| format!("{error}\n{name}"))? {
-                    return Err(format!("Draw a closed path with a nonzero fill area on each mapped artboard.\n{name}"));
+                if !outline.is_empty() && crate::font_design::has_fill(&outline).map_err(|error| format!("{error}\n{name}"))? {
+                    drawn.insert(name, outline);
                 }
-                let target = letters.named_glyphs.get_mut(name).ok_or_else(|| format!("Missing glyph artboard.\n{name}"))?;
-                remaining.remove(name);
-                let glyph = if auto_space {
-                    crate::font_spacing::spacing_from_visible(&outline, &outline, margin).map_err(|error| format!("{error}\n{name}"))?
-                } else {
-                    (outline, target.1)
-                };
-                *target = glyph;
             }
         }
     }
-    if let Some(name) = remaining.first() {
-        return Err(format!("Draw a closed path with a nonzero fill area on each mapped artboard.\n{name}"));
+    for (name, rect, _) in named {
+        let outline = match (drawn.remove(name.as_str()), &mut letters.stand_ins) {
+            (Some(outline), _) => outline,
+            (None, Some(stand_ins)) => {
+                stand_ins.named.insert(name.clone());
+                stand_in(*rect, letters.baseline)
+            }
+            (None, None) => return Err(empty_glyph(name)),
+        };
+        let target = letters.named_glyphs.get_mut(name).ok_or_else(|| format!("Missing glyph artboard.\n{name}"))?;
+        *target = if auto_space {
+            crate::font_spacing::spacing_from_visible(&outline, &outline, margin).map_err(|error| format!("{error}\n{name}"))?
+        } else {
+            (outline, target.1)
+        };
     }
     Ok(nominal)
 }
-fn collect_outlines(
+
+/// Reports a `glyph:` artboard whose outline is too wide for `margin` on each side. One that is empty or not ready for
+/// export, such as one with an open path or a too tall outline, passes, since it can be finished later.
+pub(crate) fn check_named_margins(doc: &Document, baseline: u16, margin: u16) -> Result<(), String> {
+    if named_glyph_artboards(doc)?.is_empty() {
+        return Ok(());
+    }
+    let doc = &*doc.without_edit_modes();
+    let ArtboardMapping { named_boards, .. } = map_artboards(doc, "", baseline, true, OutlineUse::Preview, &Features::default())?;
+    let boards: Vec<_> = named_boards.iter().map(|(name, rect, matrix)| (name.as_str(), *rect, *matrix)).collect();
+    for (name, paths) in collect_glyph_shapes(doc, &boards, |_| false, false)? {
+        let Ok(outline) = resolved_fill(name, &paths) else { continue };
+        if !outline.is_empty() && crate::font_design::has_fill(&outline).unwrap_or(false) {
+            crate::font_spacing::fitted_advance(&outline, margin).map_err(|error| format!("{error}\n{name}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// The box that takes the place of a glyph that is not drawn yet on the artboard `rect`, in font units: about as high as
+/// a capital letter, in the middle of the glyph's advance.
+fn stand_in(rect: craft_geom::Rect, baseline: i16) -> BezPath {
+    let advance = rounded_advance(rect.width(), rect.height());
+    let half = (advance * 0.4).clamp(10., 500.);
+    let top = f64::from(baseline.max(100)) * 0.875;
+    Rect::new(advance / 2. - half, 0., advance / 2. + half, top).to_path(0.1)
+}
+
+/// Whether `paths` fill any area. Paths that cannot be combined count, so that the font reports them.
+fn fills_area(paths: &[(PathData, FillRule)]) -> bool {
+    paths.iter().any(|(path, rule)| *rule == FillRule::NonZero && path.to_bezpath().area().abs() > 0.001)
+        || resolved_fill("", paths).map_or(true, |fill| !fill.is_empty() && crate::font_design::has_fill(&fill).unwrap_or(true))
+}
+
+/// Gives each glyph of a preview that is neither drawn nor built from others an outline in place of its drawing, and
+/// notes every glyph that is missing for lack of a drawing.
+fn fill_in_undrawn(letters: &mut Letters, shapes: &mut GlyphShapes, boards: &[GlyphBoard], features: &Features) -> Result<(), String> {
+    let Some(stand_ins) = &mut letters.stand_ins else { return Ok(()) };
+    let composed = crate::font_components::targets(&features.components)?;
+    shapes.retain(|_, paths| fills_area(paths));
+    let drawn: BTreeSet<char> = shapes.keys().copied().collect();
+    for (ch, rect, _) in boards.iter().filter(|(ch, _, _)| !drawn.contains(ch) && !composed.contains(ch)) {
+        shapes.insert(*ch, vec![(PathData::from_bezpath(&stand_in(*rect, letters.baseline)), FillRule::NonZero)]);
+    }
+    let mapped: Vec<_> = letters.glyphs.keys().map(|ch| (*ch, 0)).collect();
+    let built = crate::font_components::built(&features.components, &mapped, drawn)?;
+    stand_ins.characters = letters.glyphs.keys().copied().filter(|ch| !built.contains(ch)).collect();
+    Ok(())
+}
+
+pub(crate) fn collect_outlines(
     doc: &Document,
     sequence: &str,
     baseline: u16,
@@ -2824,19 +3241,26 @@ fn collect_outlines(
     let only = if let OutlineUse::MetricDefaults(character) = use_for { Some(character) } else { None };
     features.check_composed_metrics(only)?;
     let doc = &*doc.without_edit_modes();
-    let ArtboardMapping { mut letters, boards, named_boards, sampled, families, master_boards } =
+    let ArtboardMapping { mut letters, boards, named_boards, sampled, mut families, master_boards } =
         map_artboards(doc, sequence, baseline, auto_space, use_for, features)?;
     let sample = sampled.as_deref();
     let required_helpers = required_shared_glyphs(&families, sample, auto_space, features);
     let required = |ch| sample.is_none_or(|sample| sample.contains(ch)) || required_helpers.contains(&ch);
-    let shapes = if matches!(use_for, OutlineUse::Output(_)) {
-        collect_named_and_nominal_shapes(doc, &mut letters, &boards, &named_boards, required, auto_space, margin)?
+    let mut shapes = if use_for.whole_font() {
+        collect_named_and_nominal_shapes(doc, &mut letters, &boards, &named_boards, auto_space, margin)?
     } else {
         collect_glyph_shapes(doc, &boards, required, false)?
     };
-    if matches!(use_for, OutlineUse::Output(_)) {
+    fill_in_undrawn(&mut letters, &mut shapes, &boards, features)?;
+    if use_for.whole_font() {
         let wanted = crate::font_gradients::sources(&features.layers)?;
         letters.plan.gradient_sources = crate::font_gradients::collect(doc, &boards, &wanted)?;
+    }
+    if let Some(stand_ins) = &letters.stand_ins {
+        // A color layer without a drawing has no gradient either. The sample shows a box in its place.
+        for ch in &stand_ins.characters {
+            letters.plan.gradient_sources.entry(*ch).or_insert_with(crate::font_gradients::stand_in);
+        }
     }
     let preserve_metric_contours = if features.glyph_metrics.is_empty() || only.is_some() {
         BTreeSet::new()
@@ -2845,7 +3269,11 @@ fn collect_outlines(
         features.metric_contour_glyphs(allow_incomplete)?
     };
     // Weight masters export one contour structure for the whole family, whatever the metrics and spacing.
-    let weight_families = features.weight_master_families();
+    let mut weight_families = features.weight_master_families();
+    // The stand-ins of a preview match no drawn contours.
+    let complete = |family: &Vec<char>| !family.iter().any(|&ch| letters.stands_in(ch));
+    weight_families.retain(complete);
+    families.retain(complete);
     // Drawings that the sample does not need cannot stop the suggestion, so their errors only skip the family.
     let master_shapes = if master_boards.is_empty() { None } else { Some(collect_glyph_shapes(doc, &master_boards, |_| false, false)?) };
     let build =
@@ -3104,45 +3532,6 @@ mod tests {
     use vectorcraft_doc::MAX_COORD;
 
     #[test]
-    fn assignment_checks_new_mapping_even_when_name_is_unchanged() -> crate::Result<()> {
-        let mut doc = Document::new(200., 10.);
-        doc.artboards[0].name = "B".into();
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-        session.execute("document.setFontSettings", &json!({"family": "Assignment", "sequence": "A", "autoSpace": true}))?;
-        let command = "document.assignFontGlyphs";
-        let mut args = json!({"indices": [0], "characters": "B", "useArtboardNames": true, "autoSpace": false});
-        assert!(session.execute(command, &args).is_err());
-        assert_eq!(session.doc()?.doc.unknown[KEY]["sequence"], "A");
-        args["autoSpace"] = true.into();
-        let result = session.execute(command, &args)?;
-        assert_eq!(result["changed"], true);
-        assert_eq!(result["renamed"], json!([]));
-        Ok(())
-    }
-
-    #[test]
-    fn assignment_saves_fitted_spacing_with_the_repaired_mapping() -> crate::Result<()> {
-        let mut session = crate::Session::new();
-        session.add_document(Document::new(200., 100.), None);
-        session.execute("document.setFontSettings", &json!({"family": "Assignment", "sequence": "A"}))?;
-        session.edit("Resize glyph artboard", |doc, _| {
-            doc.artboards[0].rect.y1 = doc.artboards[0].rect.y0 + 10.;
-            Ok(())
-        })?;
-        let args = json!({"indices": [0], "characters": "B", "useArtboardNames": true, "autoSpace": true});
-        let result = session.execute("document.assignFontGlyphs", &args)?;
-        assert_eq!(result["changed"], true);
-        assert_eq!(result["uncheckedGlyphs"], "B");
-        assert_eq!(session.doc()?.doc.unknown[KEY]["autoSpace"], true);
-        assert_eq!(session.doc()?.doc.artboards[0].name, "U+0042");
-        session.execute("edit.undo", &json!({}))?;
-        assert_eq!(session.doc()?.doc.unknown[KEY]["autoSpace"], false);
-        assert_eq!(session.doc()?.doc.unknown[KEY]["sequence"], "A");
-        Ok(())
-    }
-
-    #[test]
     fn assignment_checks_fitted_advances_when_fixed_glyphs_are_ready() -> crate::Result<()> {
         let mut doc = Document::new(16_000., 1000.);
         doc.artboards[0].name = "A".into();
@@ -3250,40 +3639,6 @@ mod tests {
     }
 
     #[test]
-    fn assignment_saves_fixed_spacing_after_checking_every_advance() -> crate::Result<()> {
-        let mut doc = Document::new(600., 1000.);
-        doc.artboards[0].name = "A".into();
-        let mut wide = doc.artboards[0].clone();
-        wide.id = 2;
-        wide.name = "W".into();
-        wide.rect = Rect::new(640., 0., 20_640., 1000.);
-        doc.artboards.push(wide);
-        let mut spare = doc.artboards[0].clone();
-        spare.id = 3;
-        spare.name = "Spare".into();
-        spare.rect = Rect::new(20_680., 0., 21_280., 1000.);
-        doc.artboards.push(spare);
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-        session.execute("document.setFontSettings", &json!({"family": "Assignment", "autoSpace": true}))?;
-        let command = "document.assignFontGlyphs";
-        let fixed = json!({"indices": [2], "characters": "B", "autoSpace": false});
-        let error = session.execute(command, &fixed).unwrap_err().to_string();
-        assert!(error.contains("out-of-range advance"), "{error}");
-        assert_eq!(session.doc()?.doc.unknown[KEY]["autoSpace"], true);
-        session.edit("Narrow glyph artboard", |doc, _| {
-            doc.artboards[1].rect.x1 = 1240.;
-            Ok(())
-        })?;
-        assert_eq!(session.execute(command, &fixed)?["changed"], true);
-        assert_eq!(session.doc()?.doc.unknown[KEY]["autoSpace"], false);
-        session.execute("edit.undo", &json!({}))?;
-        assert_eq!(session.doc()?.doc.unknown[KEY]["autoSpace"], true);
-        assert_eq!(session.doc()?.doc.artboards[2].name, "Spare");
-        Ok(())
-    }
-
-    #[test]
     fn assignment_checks_weight_anchors_under_the_spacing_mode_it_saves() -> crate::Result<()> {
         let outline = Some(Rect::new(0., 0., 200., 600.));
         let mut session = crate::Session::new();
@@ -3310,22 +3665,6 @@ mod tests {
     }
 
     #[test]
-    fn assignment_skips_fixed_advance_checks_for_custom_metrics() -> crate::Result<()> {
-        let mut doc = Document::new(20_000., 1000.);
-        doc.artboards[0].name = "A".into();
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-        let metrics = json!({"glyphMetrics": {"B": {"advance": 600, "leftBearing": 0}}});
-        let args = json!({"indices": [0], "characters": "B"});
-        assert!(session.execute("document.assignFontGlyphs", &args).is_err());
-        session.execute("document.setFontSettings", &json!({"family": "Assignment", "sequence": "B", "features": metrics}))?;
-        let args = json!({"indices": [0], "characters": "B", "useArtboardNames": true});
-        assert_eq!(session.execute("document.assignFontGlyphs", &args)?["changed"], true);
-        assert_eq!(session.doc()?.doc.artboards[0].name, "U+0042");
-        Ok(())
-    }
-
-    #[test]
     fn assignment_keeps_the_mapped_glyph_limit() -> crate::Result<()> {
         let mut doc = Document::new(600., 1000.);
         let template = doc.artboards[0].clone();
@@ -3342,57 +3681,6 @@ mod tests {
         let error = session.execute("document.assignFontGlyphs", &args).unwrap_err().to_string();
         assert!(error.contains(GLYPH_LIMIT_ERROR), "{error}");
         assert_eq!(session.doc()?.doc.artboards[MAX_MAPPED_GLYPHS].name, "Spare");
-        Ok(())
-    }
-
-    #[test]
-    fn assign_font_glyphs_checks_collisions_and_renames_in_one_step() -> crate::Result<()> {
-        let mut doc = Document::new(600., 1000.);
-        doc.artboards[0].name = "First".into();
-        for (id, name) in [(2, "A"), (3, "Third")] {
-            let mut board = doc.artboards[0].clone();
-            board.id = id;
-            board.name = name.into();
-            doc.artboards.push(board);
-        }
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-        let cmd = "document.assignFontGlyphs";
-        for invalid in [
-            json!({"indices": [0], "characters": "A"}),
-            json!({"indices": [0, 2], "characters": "ZZ"}),
-            json!({"indices": [0, 0], "characters": "BC"}),
-            json!({"indices": [], "characters": ""}),
-            json!({"indices": [3], "characters": "B"}),
-            json!({"indices": [0], "characters": " "}),
-            json!({"indices": [0], "characters": "B", "autoSpace": "yes"}),
-            json!({"indices": [0], "characters": "B", "extra": true}),
-        ] {
-            assert!(session.execute(cmd, &invalid).is_err(), "{invalid}");
-        }
-        let args = json!({"indices": [2, 0], "characters": "B🖋"});
-        assert_eq!(session.execute(cmd, &args)?["renamed"], json!([0, 2]));
-        assert_eq!(session.doc()?.doc.artboards[0].name, "U+0042");
-        assert_eq!(session.doc()?.doc.artboards[2].name, "U+1F58B");
-        let unchanged = session.execute(cmd, &args)?;
-        assert_eq!(unchanged["renamed"], json!([]));
-        assert_eq!(unchanged["changed"], false);
-        session.execute("edit.undo", &json!({}))?;
-        assert_eq!(session.doc()?.doc.artboards[0].name, "First");
-        assert_eq!(session.doc()?.doc.artboards[1].name, "A");
-        assert_eq!(session.doc()?.doc.artboards[2].name, "Third");
-        let settings = json!({"family": "Assignment", "sequence": "ABC", "pairs": "AB -30"});
-        session.execute("document.setFontSettings", &settings)?;
-        let result = session.execute(cmd, &json!({"indices": [0], "characters": "D", "useArtboardNames": true}));
-        assert!(result.is_err());
-        assert_eq!(session.doc()?.doc.artboards[0].name, "First");
-        assert_eq!(session.doc()?.doc.unknown[KEY]["sequence"], "ABC");
-        let result = session.execute(cmd, &json!({"indices": [2], "characters": "D", "useArtboardNames": true}))?;
-        assert_eq!(result["renamed"], json!([0, 1, 2]));
-        assert_eq!(session.doc()?.doc.unknown[KEY]["sequence"], "");
-        session.execute("edit.undo", &json!({}))?;
-        assert_eq!(session.doc()?.doc.artboards[2].name, "Third");
-        assert_eq!(session.doc()?.doc.unknown[KEY]["sequence"], "ABC");
         Ok(())
     }
 
@@ -3698,6 +3986,25 @@ mod tests {
     }
 
     #[test]
+    fn a_link_of_one_bearing_of_a_positioned_mark_exports() -> crate::Result<()> {
+        let doc = component_artboards(&[('A', Some(Rect::new(0., 0., 200., 600.))), ('\u{301}', Some(Rect::new(0., 0., 60., 80.)))])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        for side in ["left", "right"] {
+            let features = json!({
+                "baseAnchors": "A=top:220:700",
+                "markAnchors": "\u{301}=top:30:0",
+                "glyphMetricLinks": {"\u{301}": {side: {"glyph": "A", "metric": side, "offset": 10}}},
+            });
+            let result = session.execute("document.updateLinkedFontMetrics", &json!({"features": features}))?;
+            let updated = &result["features"];
+            assert_eq!(updated["glyphMetrics"]["\u{301}"]["advance"], 0, "{side}: {updated}");
+            session.execute("document.exportFont", &json!({"format": "ttf", "family": "Marks", "features": updated}))?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fitted_margins_move_composed_glyphs_and_their_anchors() -> crate::Result<()> {
         let command = "document.exportFont";
         let base = Some(Rect::new(0., 0., 200., 600.));
@@ -3816,6 +4123,37 @@ mod tests {
         session.add_document(metric_artboards([('A', tall)])?, None);
         let result = session.execute(command, &json!({"format":"ufoz","family":"Tall"}))?;
         assert_eq!(result["warnings"], json!(["UFOZ omits Windows ascent above 65,535 font units."]));
+        Ok(())
+    }
+
+    #[test]
+    fn saved_vertical_writing_reaches_the_export_and_is_one_undo_step() -> crate::Result<()> {
+        let (save, command) = ("document.setFontSettings", "document.exportFont");
+        let block = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', block.clone()), ('V', block.clone()), ('B', block)])?, None);
+        let wrong = json!({"family":"Down","features":{"verticalWriting":{"advance":0}}});
+        assert!(session.execute(save, &wrong).is_err(), "a value out of range is rejected while the metrics are off too");
+        let settings = |vertical| json!({"family":"Down","features":{"verticalWriting":vertical}});
+        let vertical = json!({"enabled":true,"advance":1200,"lineGap":-40,"glyphMetrics":{"B":{"advance":900,"topBearing":-10}}});
+        assert_eq!(session.execute(save, &settings(vertical.clone()))?, json!({"changed":true}));
+        // Saving the same settings again adds no step, so one undo removes them.
+        assert_eq!(session.execute(save, &settings(vertical))?, json!({"changed":false}));
+
+        let advances = |session: &mut crate::Session| -> crate::Result<_> {
+            let result = session.execute(command, &json!({"format":"ttf","family":"Down"}))?;
+            let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing font."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            Ok(['A', 'B'].map(|ch| face.glyph_index(ch).and_then(|id| face.glyph_ver_advance(id))))
+        };
+        assert_eq!(advances(&mut session)?, [Some(1200), Some(900)]);
+        // Kerning does not need the vertical metrics of a character that another sequence leaves out.
+        session.execute("document.suggestKerning", &json!({"sample":"AV","sequence":"AVC"}))?;
+        assert!(session.execute(command, &json!({"format":"ttf","sequence":"AVC"})).is_err(), "an export checks every character");
+        session.execute("edit.undo", &json!({}))?;
+        assert_eq!(advances(&mut session)?, [None, None]);
+        session.execute("edit.redo", &json!({}))?;
+        assert_eq!(advances(&mut session)?, [Some(1200), Some(900)]);
         Ok(())
     }
 
@@ -5949,146 +6287,6 @@ mod tests {
         assert_eq!(OUTLINE_PATH_BUILDS.get(), 1, "export only needs the assigned outline");
     }
 
-    #[test]
-    fn add_glyph_artboard_preserves_saved_sequence_mapping() {
-        let mut session = crate::Session::new();
-        session.add_document(Document::new(275., 275.), None);
-        session.execute("document.setFontSettings", &json!({"family": "Draft", "sequence": "β"})).unwrap();
-        let add = json!({"character": "B"});
-        let coverage = json!({"characters": "βB"});
-        let before = session.execute("document.fontCoverage", &coverage).unwrap();
-        let undo_steps = session.journal.len();
-
-        let error = session.execute("document.addGlyphArtboard", &add).unwrap_err().to_string();
-        assert!(error.contains("Rename each glyph artboard"), "{error}");
-        assert_eq!(session.journal.len(), undo_steps);
-        assert_eq!(session.execute("document.fontCoverage", &coverage).unwrap(), before);
-
-        let by_name = json!({"family": "Draft", "sequence": ""});
-        assert!(session.execute("document.setFontSettings", &by_name).is_err());
-        session.execute("artboard.rename", &json!({"index": 0, "name": "U+03B2"})).unwrap();
-        session.execute("document.setFontSettings", &by_name).unwrap();
-        assert_eq!(session.execute("document.fontCoverage", &coverage).unwrap(), before);
-        assert!(session.execute("document.addGlyphArtboard", &add).is_ok());
-    }
-
-    #[test]
-    fn add_glyph_artboards_adds_every_missing_character_in_one_undo_step() {
-        let mut doc = Document::new(300., 500.);
-        doc.artboards[0].name = "A".into();
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-        let result = session.execute("document.addGlyphArtboards", &json!({"characters": "AB C\u{7}B "})).unwrap();
-        assert_eq!(result, json!({"indices": [1, 2], "unsupported": [" ", "\u{7}"]}));
-        let revision = session.doc().unwrap().revision;
-        let boards = &session.doc().unwrap().doc.artboards;
-        assert_eq!(boards.iter().map(|board| board.name.as_str()).collect::<Vec<_>>(), ["A", "U+0042", "U+0043"]);
-        for board in &boards[1..] {
-            assert_eq!(board.rect.size(), boards[0].rect.size());
-        }
-        for (index, board) in boards.iter().enumerate() {
-            assert!(boards[index + 1..].iter().all(|other| board.rect.intersect(other.rect).size().min_side() <= 0.));
-        }
-        assert_eq!(boards.iter().map(|board| board.id).collect::<BTreeSet<_>>().len(), 3);
-        let coverage = session.execute("document.fontCoverage", &json!({"characters": "ABC"})).unwrap();
-        assert_eq!(coverage["missing"], json!([]));
-
-        let journaled = session.journal.len();
-        let unchanged = session.execute("document.addGlyphArtboards", &json!({"characters": "CAB"})).unwrap();
-        assert_eq!(unchanged["indices"], json!([]));
-        assert_eq!(session.doc().unwrap().revision, revision);
-        assert_eq!(session.journal.len(), journaled, "a call that adds nothing is not recorded");
-
-        session.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(session.doc().unwrap().doc.artboards.len(), 1);
-    }
-
-    #[test]
-    fn add_glyph_artboards_places_each_artboard_like_the_single_command() {
-        // Each new artboard copies the first mapped character's artboard, which changes as earlier ones arrive.
-        let mut doc = Document::new(300., 500.);
-        doc.artboards[0].name = "Z".into();
-        let blocker =
-            Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(310., 0., 900., 500.)), vectorcraft_doc::Appearance::default_art());
-        doc.insert(Some(doc.layers[0].id), 0, blocker).unwrap();
-        let mut single = crate::Session::new();
-        single.add_document(doc.clone(), None);
-        for ch in ["D", "C", "B"] {
-            single.execute("document.addGlyphArtboard", &json!({"character": ch})).unwrap();
-        }
-        let mut batch = crate::Session::new();
-        batch.add_document(doc, None);
-        batch.execute("document.addGlyphArtboards", &json!({"characters": "DCB"})).unwrap();
-        let rects = |session: &crate::Session| session.doc().unwrap().doc.artboards.iter().map(|board| board.rect).collect::<Vec<_>>();
-        assert_eq!(rects(&batch), rects(&single));
-    }
-
-    #[test]
-    fn add_glyph_artboards_uses_named_and_saved_character_sets() {
-        let mut doc = Document::new(300., 500.);
-        doc.artboards[0].name = "0".into();
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-        let result = session.execute("document.addGlyphArtboards", &json!({"characterSet": "Digits"})).unwrap();
-        assert_eq!(result["indices"].as_array().map(Vec::len), Some(9));
-        let saved = json!({"family": "Draft", "characterSets": {"Punctuation": ".,;,"}});
-        session.execute("document.setFontSettings", &saved).unwrap();
-        let coverage = session.execute("document.fontCoverage", &json!({"characterSet": "Punctuation"})).unwrap();
-        assert_eq!(coverage["missing"], json!([".", ",", ";"]));
-        let result = session.execute("document.addGlyphArtboards", &json!({"characterSet": "Punctuation"})).unwrap();
-        assert_eq!(result["indices"], json!([10, 11, 12]));
-        let report = session.execute("document.fontCharacterSetCoverage", &json!({})).unwrap();
-        let rows = report["sets"].as_array().unwrap();
-        assert_eq!(rows.len(), CHARACTER_SETS.len() + 1);
-        assert_eq!(rows[5], json!({"name": "Digits", "custom": false, "total": 10, "mapped": 10, "missing": 0}));
-        assert_eq!(rows[6], json!({"name": "Punctuation", "custom": true, "total": 3, "mapped": 3, "missing": 0}));
-        assert_eq!(rows[0], json!({"name": "Basic Latin", "custom": false, "total": 52, "mapped": 0, "missing": 52}));
-    }
-
-    #[test]
-    fn character_set_commands_reject_bad_parameters_without_changes() {
-        let mut doc = Document::new(300., 500.);
-        doc.artboards[0].name = "A".into();
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-        let undo_steps = session.journal.len();
-        for (command, params, message) in [
-            ("document.addGlyphArtboards", json!({"characterSet": "Klingon"}), "Unknown character set: Klingon"),
-            ("document.addGlyphArtboards", json!({"characters": "B", "characterSet": "Digits"}), "not both"),
-            ("document.addGlyphArtboards", json!({}), "Enter characters to check."),
-            ("document.addGlyphArtboards", json!({"characters": 5}), "Enter characters to check."),
-            ("document.addGlyphArtboards", json!({"characters": "B", "autoSpace": "yes"}), "Auto Space must be a boolean."),
-            ("document.addGlyphArtboards", json!({"characters": "B", "extra": 1}), "unknown parameter `extra`"),
-            ("document.fontCoverage", json!({"characterSet": 3}), "The character set must be a name."),
-            ("document.fontCharacterSetCoverage", json!({"characters": "A"}), "unknown parameter `characters`"),
-        ] {
-            let error = session.execute(command, &params).unwrap_err().to_string();
-            assert!(error.contains(message), "{command} {params}: {error}");
-        }
-        let too_many: String = ('\u{4E00}'..).take(MAX_ADDED_GLYPH_ARTBOARDS + 1).collect();
-        let error = session.execute("document.addGlyphArtboards", &json!({"characters": too_many})).unwrap_err().to_string();
-        assert!(error.contains("at most 1,000"), "{error}");
-        for sets in [
-            json!({"Greek": "αβ"}),
-            json!({" Mine": "αβ"}),
-            json!({"": "αβ"}),
-            json!({"Mine": ""}),
-            json!({"Mine": "a b"}),
-            json!({"Mine": "a\n"}),
-            json!({"Mine": "a".repeat(4097)}),
-            json!((0..=MAX_CUSTOM_CHARACTER_SETS).map(|n| (format!("Set {n}"), "a".to_owned())).collect::<BTreeMap<_, _>>()),
-        ] {
-            assert!(session.execute("document.setFontSettings", &json!({"family": "Draft", "characterSets": sets})).is_err(), "{sets}");
-        }
-        session.execute("document.setFontSettings", &json!({"family": "Draft", "sequence": "A"})).unwrap();
-        let saved_steps = session.journal.len();
-        let error = session.execute("document.addGlyphArtboards", &json!({"characters": "B"})).unwrap_err().to_string();
-        assert!(error.contains("Rename each glyph artboard"), "{error}");
-        assert_eq!(session.journal.len(), saved_steps);
-        assert_eq!(saved_steps, undo_steps + 1);
-        assert_eq!(session.doc().unwrap().doc.artboards.len(), 1);
-    }
-
     /// Glyph artboards stay clear of the typing in progress, also where its edit is not in the document yet.
     #[test]
     fn glyph_artboards_avoid_typing_in_progress() {
@@ -6191,18 +6389,6 @@ mod tests {
     }
 
     #[test]
-    fn built_in_character_sets_hold_only_letters_or_digits() {
-        for (name, _) in CHARACTER_SETS {
-            let characters = builtin_character_set(name).unwrap();
-            assert!(characters.chars().all(|ch| ch.is_alphanumeric()), "{name}");
-            assert!(characters.chars().is_sorted(), "{name}");
-        }
-        assert_eq!(builtin_character_set("Greek").unwrap().chars().count(), 69);
-        assert_eq!(builtin_character_set("Cyrillic").unwrap().chars().count(), 96);
-        assert_eq!(builtin_character_set("Western European").unwrap().chars().count(), 62);
-    }
-
-    #[test]
     fn glyph_artboard_skips_slots_that_round_to_zero() {
         let mut doc = Document::new(1e-12, 1e-12);
         doc.artboards[0].name = "A".into();
@@ -6292,24 +6478,6 @@ mod tests {
     }
 
     #[test]
-    fn glyph_artboard_reports_invalid_source_dimensions() {
-        let mut doc = Document::new(100., 100.);
-        doc.artboards[0].name = "A".into();
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-
-        // There is room under the source, but its width exceeds the artboard creation limit.
-        let width = 3_999_900.;
-        session.execute("artboard.setProps", &json!({"index": 0, "width": width})).unwrap();
-        assert_eq!(session.doc().unwrap().doc.artboards[0].rect.width(), width);
-        let undo_steps = session.journal.len();
-        let error = session.execute("document.addGlyphArtboard", &json!({"character": "B"})).unwrap_err().to_string();
-        assert!(error.contains("width and height must be more than 0 and at most"), "{error}");
-        assert_eq!(session.doc().unwrap().doc.artboards.len(), 1);
-        assert_eq!(session.journal.len(), undo_steps);
-    }
-
-    #[test]
     fn glyph_artboard_fallback_stays_near_the_source() {
         use craft_geom::shapes;
         use vectorcraft_doc::Appearance;
@@ -6370,92 +6538,6 @@ mod tests {
         }
         let canvas = Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD);
         assert!(first_free_artboard_rect(&obstacles, canvas, 128., 1.).is_none());
-    }
-
-    #[test]
-    fn font_advance_keeps_the_upper_limit_after_adding_a_glyph() -> Result<(), String> {
-        let right = 100_000. - ARTBOARD_GAP;
-        check_added_glyph_advance(1600.0499999999997, Rect::new(right - 100., 0., right, 100.), Point::new(100_000., 0.), 16_000)
-    }
-
-    #[test]
-    fn font_advance_keeps_the_lower_limit_after_adding_a_glyph() -> Result<(), String> {
-        let right = 131_072. - ARTBOARD_GAP;
-        check_added_glyph_advance(0.05, Rect::new(right - 100., 0., right, 100.), Point::new(131_072., 0.), 1)
-    }
-
-    #[test]
-    fn font_advance_keeps_the_lower_limit_in_a_neighbor_slot() -> Result<(), String> {
-        check_added_glyph_advance(0.05, Rect::new(131_072., 0., MAX_COORD, 100.), Point::new(131_072., -100. - ARTBOARD_GAP), 1)
-    }
-
-    #[test]
-    fn add_glyph_artboard_uses_nearby_space_on_an_infinite_canvas() {
-        let mut doc = Document::new(100., 100.);
-        doc.canvas = vectorcraft_doc::CanvasKind::Infinite;
-        let source = Rect::new(8_000_000., 0., 8_000_100., 100.);
-        doc.artboards[0].rect = source;
-        doc.artboards[0].name = "A".into();
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-
-        let result = session.execute("document.addGlyphArtboard", &json!({"character": "B"})).unwrap();
-        let index = result["index"].as_u64().unwrap() as usize;
-        let placed = session.doc().unwrap().doc.artboards[index].rect;
-        assert!(placed.x0 > source.x1 && placed.x0 < source.x1 + source.width(), "{placed:?} is beside {source:?}");
-        assert!(placed.y0 < source.y1 && placed.y1 > source.y0, "{placed:?} shares a row with {source:?}");
-    }
-
-    #[test]
-    fn add_glyph_artboard_avoids_artwork_reaching_into_the_preferred_slot() {
-        use craft_geom::shapes;
-        use vectorcraft_doc::Appearance;
-
-        let mut doc = Document::new(100., 100.);
-        doc.artboards[0].name = "A".into();
-        let preferred_x = doc.artboards[0].rect.x1 + ARTBOARD_GAP;
-        let preferred = Rect::new(preferred_x, 0., preferred_x + 100., 100.);
-        let artwork = Rect::new(preferred.x1 - 10., 20., preferred.x1 + 30., 80.);
-        assert!(preferred.intersect(artwork).area() > 0.);
-        assert!(!preferred.contains(artwork.center()));
-        let node = Node::path(doc.alloc_id(), shapes::rectangle(artwork), Appearance::default_art());
-        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-
-        let result = session.execute("document.addGlyphArtboard", &json!({"character": "B"})).unwrap();
-        let index = result["index"].as_u64().unwrap() as usize;
-        let placed = session.doc().unwrap().doc.artboards[index].rect;
-        assert!(placed.intersect(artwork).area() <= 0., "{placed:?} overlaps {artwork:?}");
-    }
-
-    #[test]
-    fn add_glyph_artboard_avoids_a_shadow_on_a_group() {
-        use std::sync::Arc;
-        use vectorcraft_doc::Effect;
-
-        let mut doc = Document::new(100., 100.);
-        doc.artboards[0].name = "A".into();
-        let preferred_x = doc.artboards[0].rect.x1 + ARTBOARD_GAP;
-        let preferred = Rect::new(preferred_x, 0., preferred_x + 100., 100.);
-        let geometry = Rect::new(preferred.x1 + 10., 20., preferred.x1 + 20., 80.);
-        let shadow = geometry + craft_geom::Vec2::new(-30., 0.);
-        assert!(preferred.intersect(geometry).area() <= 0.);
-        assert!(preferred.intersect(shadow).area() > 0.);
-
-        let path = Node::path(doc.alloc_id(), shapes::rectangle(geometry), Appearance::default_art());
-        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(path)]);
-        let mut appearance = Appearance::default();
-        appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": -30, "y": 0, "blur": 0}), visible: true });
-        group.appearance = appearance.into();
-        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-
-        let result = session.execute("document.addGlyphArtboard", &json!({"character": "B"})).unwrap();
-        let index = result["index"].as_u64().unwrap() as usize;
-        let placed = session.doc().unwrap().doc.artboards[index].rect;
-        assert!(placed.intersect(shadow).area() <= 0., "{placed:?} overlaps {shadow:?}");
     }
 
     #[test]
@@ -6555,145 +6637,6 @@ mod tests {
         assert!(collect(doc, "", 0).unwrap().glyphs[&'B'].0.is_empty());
     }
 
-    fn check_added_glyph_advance(width: f64, reference_rect: Rect, copy_origin: Point, expected: u16) -> Result<(), String> {
-        use craft_geom::shapes;
-        use vectorcraft_doc::Appearance;
-
-        let mut doc = Document::new(width, 100.);
-        doc.artboards[0].name = "A".into();
-        let mut reference = doc.artboards[0].clone();
-        reference.id = doc.next_artboard_id();
-        reference.name = "Reference".into();
-        reference.rect = reference_rect;
-        doc.artboards.insert(0, reference);
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-
-        let mut settings = json!({"family": "Draft", "autoSpace": false});
-        session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
-        session.execute("document.addGlyphArtboard", &json!({"character": "B"})).map_err(|e| e.to_string())?;
-        let doc = &session.doc().map_err(|e| e.to_string())?.doc;
-        assert_eq!(doc.artboards[2].rect.origin(), copy_origin);
-        let centers = [doc.artboards[1].rect.center(), doc.artboards[2].rect.center()];
-
-        settings["sample"] = json!("AB");
-        let saved = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
-        assert_eq!(saved["changed"], true);
-        session
-            .edit("Draw glyphs", |doc, _| {
-                let layer = doc.layers[0].id;
-                for Point { x, y } in centers {
-                    // Assign by center so the outline can overhang a one-unit advance.
-                    let shape = shapes::rectangle(Rect::new(x - 1., y - 30., x + 1., y + 30.));
-                    let node = Node::path(doc.alloc_id(), shape, Appearance::default_art());
-                    doc.insert(Some(layer), 0, node)?;
-                }
-                Ok(())
-            })
-            .map_err(|e| e.to_string())?;
-        let exported = session.execute("document.exportFont", &json!({"format": "ttf"})).map_err(|e| e.to_string())?;
-        let bytes = vectorcraft_format::base64_decode(exported["dataBase64"].as_str().ok_or("Missing font data")?).ok_or("Invalid font data")?;
-        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
-        for ch in ['A', 'B'] {
-            assert_eq!(face.glyph_index(ch).and_then(|id| face.glyph_hor_advance(id)), Some(expected), "{ch}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn font_advance_rejects_artboard_widths_beyond_the_limits() {
-        for width in [1600.1, 1600.05, 0.049, 0.05_f64.next_down()] {
-            let mut doc = Document::new(width, 100.);
-            doc.artboards[0].name = "A".into();
-            let mut session = crate::Session::new();
-            session.add_document(doc, None);
-            let error = session.execute("document.setFontSettings", &json!({"family": "Draft", "autoSpace": false})).unwrap_err();
-            assert!(error.to_string().contains("The glyph artboard has an invalid size.\nA"), "{error}");
-        }
-    }
-
-    #[test]
-    fn add_glyph_artboard_rejects_out_of_range_manual_advance() {
-        let mut session = wide_glyph_with_saved_advance(false);
-        let before = session.doc().unwrap().doc.artboards.clone();
-
-        let error = session.execute("document.addGlyphArtboard", &json!({"character": "B"})).unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "invalid parameters for `document.addGlyphArtboard`: Resize the source glyph artboard or turn on Fit margins to visible outlines."
-        );
-        assert_eq!(session.doc().unwrap().doc.artboards, before);
-    }
-
-    #[test]
-    fn add_glyph_artboard_accepts_out_of_range_advance_with_auto_space() {
-        for (saved_auto_space, params) in [(false, json!({"character": "B", "autoSpace": true})), (true, json!({"character": "B"}))] {
-            let mut session = wide_glyph_with_saved_advance(saved_auto_space);
-            let result = session.execute("document.addGlyphArtboard", &params).unwrap();
-
-            let boards = &session.doc().unwrap().doc.artboards;
-            assert_eq!(boards.len(), 2);
-            let added = &boards[result["index"].as_u64().unwrap() as usize];
-            assert_eq!(added.rect.size(), boards[0].rect.size());
-        }
-    }
-
-    #[test]
-    fn add_glyph_artboard_rejects_non_boolean_auto_space() {
-        let mut session = crate::Session::new();
-        session.add_document(Document::new(100., 100.), None);
-
-        for auto_space in [json!("true"), Value::Null] {
-            let error = session.execute("document.addGlyphArtboard", &json!({"character": "B", "autoSpace": auto_space})).unwrap_err();
-            assert_eq!(error.to_string(), "invalid parameters for `document.addGlyphArtboard`: Auto Space must be a boolean.");
-        }
-        assert_eq!(session.doc().unwrap().doc.artboards.len(), 1);
-    }
-
-    fn wide_glyph_with_saved_advance(auto_space: bool) -> crate::Session {
-        let mut doc = Document::new(1700., 100.);
-        doc.artboards[0].name = "A".into();
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-        let settings = json!({
-            "family": "Draft",
-            "autoSpace": auto_space,
-            "features": {"glyphMetrics": {"A": {"advance": 600, "leftBearing": 30}}}
-        });
-        session.execute("document.setFontSettings", &settings).unwrap();
-        session
-    }
-
-    #[test]
-    fn add_glyph_artboard_uses_open_space_through_the_registry() {
-        use craft_geom::shapes;
-        use vectorcraft_doc::Appearance;
-
-        let mut doc = Document::new(275., 275.);
-        doc.artboards[0].name = "A".into();
-        let source = doc.artboards[0].rect;
-        let artwork = shapes::rectangle(Rect::new(source.x1 + ARTBOARD_GAP, 40., source.x1 + ARTBOARD_GAP + 80., 80.));
-        let node = Node::path(doc.alloc_id(), artwork, Appearance::default_art());
-        let center = node.geometric_bounds().unwrap().center();
-        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-
-        let result = session.execute("document.addGlyphArtboard", &json!({"character": "β"})).unwrap();
-        let doc = &session.doc().unwrap().doc;
-        let index = result["index"].as_u64().unwrap() as usize;
-        assert_eq!(glyph_artboards(doc, "").unwrap(), [('A', 0), ('β', index)]);
-        assert_eq!(doc.artboards[index].rect.size(), source.size());
-        assert!(!doc.artboards[index].rect.contains(center));
-        for character in ["β", " ", "AB"] {
-            assert!(session.execute("document.addGlyphArtboard", &json!({"character": character})).is_err());
-        }
-        assert_eq!(session.doc().unwrap().doc.artboards.len(), 2);
-        session.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(session.doc().unwrap().doc.artboards.len(), 1);
-    }
-
     #[test]
     fn spacing_proof_matches_the_compiled_kerning() -> Result<(), String> {
         let glyph = craft_geom::Rect::new(30., 0., 380., 600.).to_path(0.1);
@@ -6717,12 +6660,45 @@ mod tests {
         let mut letters = Letters::from([('A', (regular, 500)), ('B', (heavy, 650))]);
         let features = Features { weight_masters: "A=B".into(), preview_weight: 900, ..Default::default() };
         features.apply(&mut letters)?;
-        let bytes = export(&letters, "Proof", "", "ttf")?;
-        let rows = spacing_proof(&bytes, "A", &letters, &features)?;
-        assert_eq!((rows[0].advance, rows[0].left_bearing, rows[0].right_bearing), (650, 90, 100));
-        for preview_weight in [401, 501, 751, 899] {
-            let rows = spacing_proof(&bytes, "A", &letters, &Features { preview_weight, ..features.clone() })?;
-            assert_eq!(i32::from(rows[0].advance), rows[0].shaped_advance);
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "", format)?;
+            let rows = spacing_proof(&bytes, "A", &letters, &features)?;
+            assert_eq!((rows[0].advance, rows[0].left_bearing, rows[0].right_bearing), (650, 90, 100), "{format}");
+            for preview_weight in [401, 501, 751, 899] {
+                let rows = spacing_proof(&bytes, "A", &letters, &Features { preview_weight, ..features.clone() })?;
+                assert_eq!(i32::from(rows[0].advance), rows[0].shaped_advance);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spacing_proof_follows_the_previewed_optical_size() -> Result<(), String> {
+        let rect = |left, right| craft_geom::Rect::new(left, 0., right, 600.).to_path(0.1);
+        let mut letters = Letters::from([('A', (rect(30., 380.), 500)), ('B', (rect(90., 550.), 650)), ('C', (rect(10., 300.), 400))]);
+        let at = |weight, optical_size, rules: &str| LocationMaster { weight, optical_size, rules: rules.into() };
+        let features = Features {
+            weight_masters: "A=B".into(),
+            optical_size: 11,
+            location_masters: vec![at(400, 72, "A=C"), at(400, 8, "A=B")],
+            ..Default::default()
+        };
+        features.apply(&mut letters)?;
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "", format)?;
+            let measured = |preview_optical_size| -> Result<_, String> {
+                let rows = spacing_proof(&bytes, "A", &letters, &Features { preview_optical_size, ..features.clone() })?;
+                assert_eq!(i32::from(rows[0].advance), rows[0].shaped_advance, "{format} at {preview_optical_size:?}");
+                Ok((rows[0].advance, rows[0].left_bearing, rows[0].right_bearing))
+            };
+            assert_eq!(measured(None)?, (500, 30, 120), "{format}: a proof starts at the size of the regular drawings");
+            assert_eq!(measured(Some(11))?, (500, 30, 120), "{format}");
+            assert_eq!(measured(Some(72))?, (400, 10, 100), "{format}");
+            assert_eq!(measured(Some(300))?, (400, 10, 100), "{format}: a size past the axis shows its end");
+            assert_eq!(measured(Some(8))?, (650, 90, 100), "{format}");
+            for size in [9, 10, 12, 31, 71] {
+                measured(Some(size))?;
+            }
         }
         Ok(())
     }
@@ -6777,56 +6753,6 @@ mod tests {
         let pairs = session.execute("document.groupKerning", &json!({"left":"AV","right":"V","adjustment":-30}))?;
         assert_eq!(pairs, json!({"pairs":"AV -30, VV -30"}));
         assert_eq!(session.doc()?.doc.unknown[KEY], settings);
-        Ok(())
-    }
-
-    #[test]
-    fn glyph_coverage_uses_character_mappings_and_preserves_missing_order() -> Result<(), String> {
-        let mut doc = Document::new(600., 1000.);
-        doc.artboards[0].name = "U+00C1".into();
-        let mut board = doc.artboards[0].clone();
-        board.name = "A".into();
-        doc.artboards.push(board);
-        let mapped = glyph_artboards(&doc, "")?;
-        assert_eq!(mapped, vec![('A', 1), ('Á', 0)]);
-        let coverage = glyph_coverage(&mapped, " AΩÁΩβ\u{2003}");
-        assert_eq!(coverage.missing, vec!['Ω', 'β']);
-        assert_eq!(coverage.unsupported, vec!['\u{2003}']);
-        assert_eq!(group_kerning(&mapped, "AA -12", "AÁ", "Á", -22)?, "AA -12, AÁ -22, ÁÁ -22");
-        assert!(group_kerning(&mapped, "", "AA", "Á", -22).is_err());
-        assert!(group_kerning(&mapped, "", "A", "Z", -22).is_err());
-        assert_eq!(glyph_artboards(&doc, "XY")?, vec![('X', 0), ('Y', 1)]);
-        assert!(glyph_artboards(&doc, "XX").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn spacing_csv_export_uses_the_saved_sample_and_keeps_explicit_blank_samples() -> Result<(), String> {
-        let mut doc = Document::new(600., 1000.);
-        doc.artboards[0].name = "A".into();
-        let layer = doc.layers[0].id;
-        let outline = shapes::rectangle(Rect::new(20., 50., 280., 600.));
-        let node = Node::path(doc.alloc_id(), outline, Appearance::default_art());
-        doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-        session.execute("document.setFontSettings", &json!({"family":"Proof","sample":"A\r\nAA"})).map_err(|e| e.to_string())?;
-        let mut export_csv = |sample: Option<&str>| -> Result<String, String> {
-            let mut params = json!({"format":"csv"});
-            if let Some(sample) = sample {
-                params["sample"] = sample.into();
-            }
-            let data = session.execute("document.exportFont", &params).map_err(|e| e.to_string())?;
-            let csv = vectorcraft_format::base64_decode(data["dataBase64"].as_str().ok_or("Missing CSV data")?).ok_or("Invalid CSV data")?;
-            String::from_utf8(csv).map_err(|e| e.to_string())
-        };
-        let saved = export_csv(None)?;
-        assert_eq!(saved.lines().filter(|row| row.starts_with("2,A,")).count(), 2);
-        assert_eq!(export_csv(Some(""))?.lines().count(), 1);
-        assert_eq!(export_csv(Some(&"A".repeat(80)))?.lines().count(), 81);
-        assert!(export_csv(Some(&"A".repeat(81))).is_err());
-        assert!(export_csv(Some(&"A\n".repeat(20))).is_err());
-        assert!(export_csv(Some("B")).is_err());
         Ok(())
     }
 
@@ -6982,44 +6908,6 @@ mod tests {
     }
 
     #[test]
-    fn coverage_and_group_kerning_queries_use_the_saved_mapping() -> Result<(), String> {
-        let mut doc = Document::new(600., 1000.);
-        doc.artboards[0].name = "A".into();
-        let mut board = doc.artboards[0].clone();
-        board.id = doc.next_artboard_id();
-        board.name = "B".into();
-        doc.artboards.push(board);
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-        session.execute("document.setFontSettings", &json!({"family":"Proof","sequence":"XY","pairs":"XY -20"})).map_err(|e| e.to_string())?;
-        let revision = session.active().ok_or("Missing document")?.revision;
-        let result = session.execute("document.fontCoverage", &json!({"characters":"YA"})).map_err(|e| e.to_string())?;
-        assert_eq!(result["glyphs"][1], json!({"character":"Y","index":1}));
-        assert_eq!(result["missing"], json!(["A"]));
-        let result = session.execute("document.groupKerning", &json!({"left":"Y","right":"X","adjustment":-10})).map_err(|e| e.to_string())?;
-        assert_eq!(result["pairs"], "XY -20, YX -10");
-        let params = json!({"left":"B","right":"A","adjustment":-10,"sequence":"","pairs":""});
-        let result = session.execute("document.groupKerning", &params).map_err(|e| e.to_string())?;
-        assert_eq!(result["pairs"], "BA -10");
-        assert!(session.execute("document.fontCoverage", &json!({"characters":"A","sequence":false})).is_err());
-        assert!(session.execute("document.groupKerning", &json!({"left":"Y","right":"X","adjustment":-32769})).is_err());
-        assert_eq!(session.active().ok_or("Missing document")?.revision, revision);
-        Ok(())
-    }
-
-    #[test]
-    fn group_kerning_preserves_the_pair_list_when_the_adjustments_match() -> Result<(), String> {
-        let mapped: Vec<_> = ('A'..='B').enumerate().map(|(index, ch)| (ch, index)).collect();
-        let input = "BA -20, AA -10";
-        assert_eq!(group_kerning(&mapped, input, "B", "A", -20)?, input);
-        assert_eq!(group_kerning(&mapped, input, "B", "A", -19)?, "AA -10, BA -19");
-        assert!(group_kerning(&mapped, "BA -20, BA -10", "B", "A", -19).is_err());
-        assert!(group_kerning(&mapped, "BC -20", "B", "A", -19).is_err());
-        assert!(group_kerning(&mapped, input, "", "A", -19).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn proof_selects_the_same_colors_as_the_exported_palette() -> Result<(), String> {
         let rect = Rect::new(20., 0., 420., 700.).to_path(0.1);
         let mut letters = Letters::from([('A', (rect, 500))]);
@@ -7107,172 +6995,49 @@ mod tests {
     }
     use craft_geom::{Point, Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Node};
+
     #[test]
-    fn sample_ignores_unused_advances_and_invisible_gradients() -> Result<(), String> {
-        use vectorcraft_color::{Gradient, GradientPaint, Paint};
-        let mut doc = Document::new(600., 1000.);
-        doc.artboards[0].name = "A".into();
-        let layer = doc.layers[0].id;
-        let mut gradient = Gradient::default();
-        for stop in &mut gradient.stops {
-            stop.opacity = 0.;
-        }
-        let invisible = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None, 0.);
-        for (i, art) in [Appearance::default_art(), invisible].into_iter().enumerate() {
-            let x = 20. + i as f64 * 300.;
-            let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 100., x + 150., 500.)), art);
-            doc.insert(Some(layer), i, node).map_err(|e| e.to_string())?;
-        }
-        let mut b = doc.artboards[0].clone();
-        b.id += 1;
-        b.name = "B".into();
-        b.rect = Rect::new(650., 0., 20650., 1000.);
-        doc.artboards.push(b);
+    fn font_exports_refuse_saved_lists_with_an_explicit_family() -> crate::Result<()> {
+        let mut doc = component_artboards(&[('A', Some(Rect::new(0., 0., 400., 600.)))])?;
+        doc.unknown.insert(KEY.into(), json!(["Draft"]));
         let mut session = crate::Session::new();
         session.add_document(doc, None);
-        for fit in [false, true] {
-            let params = json!({"sample":"AA","autoSpace":fit,"gap":50});
-            let result = session.execute("document.suggestKerning", &params).map_err(|e| e.to_string())?;
-            assert_eq!(result["pairs"], if fit { "AA -50" } else { "AA -400" });
+        let expected = format!("{UNREADABLE_SETTINGS}\nSpecify a font settings object.");
+        for (command, params) in
+            [("document.exportFont", json!({"family": "Draft", "format": "ttf"})), ("document.exportFontSpecimen", json!({"family": "Draft"}))]
+        {
+            let result = session.execute(command, &params);
+            assert!(matches!(&result, Err(crate::EngineError::BadParams { cmd, msg }) if cmd == command && msg == &expected), "{result:?}");
         }
         Ok(())
     }
 
     #[test]
-    fn fitted_width_can_replace_an_oversized_advance() -> Result<(), String> {
-        let mut doc = Document::new(1000., 50.);
-        doc.artboards[0].name = "A".into();
-        let layer = doc.layers[0].id;
-        let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(900., 5., 920., 40.)), Appearance::default_art());
-        doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+    fn glyph_assignment_refuses_saved_lists() -> crate::Result<()> {
+        let mut doc = component_artboards(&[('A', Some(Rect::new(0., 0., 400., 600.)))])?;
+        let list = json!(["Draft", {}, false, 70, "", 800, "", "", "", {}]);
+        doc.unknown.insert(KEY.into(), list.clone());
         let mut session = crate::Session::new();
         session.add_document(doc, None);
-        let mut params = json!({"family":"Proof", "format":"ttf"});
-        assert!(session.execute("document.exportFont", &params).is_err());
-        params["autoSpace"] = json!(true);
-        session.execute("document.exportFont", &params).map_err(|e| e.to_string())?;
-        Ok(())
-    }
-    #[test]
-    fn draft_settings_accept_an_open_path() -> Result<(), String> {
-        let mut doc = Document::new(600., 1000.);
-        doc.artboards[0].name = "A".into();
-        let layer = doc.layers[0].id;
-        let mut path = BezPath::new();
-        path.move_to((10., 10.));
-        path.line_to((240., 60.));
-        path.line_to((150., 420.));
-        let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&path), Appearance::default_art());
-        doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-        let settings = json!({"family":"Draft"});
-        session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
-        let before = session.journal.len();
-        let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
-        assert_eq!(result["changed"], false);
-        assert_eq!(session.journal.len(), before);
-        assert!(session.execute("document.exportFont", &json!({"format":"ttf"})).is_err());
+        let result = session.execute("document.assignFontGlyphs", &json!({"indices": [0], "characters": "B"}));
+        let expected = format!("{UNREADABLE_SETTINGS}\nSpecify a font settings object.");
+        assert!(matches!(&result, Err(crate::EngineError::BadParams { msg, .. }) if msg == &expected), "{result:?}");
+        assert_eq!(session.doc()?.doc.unknown.get(KEY), Some(&list));
         Ok(())
     }
 
-    fn ligature_caret_draft() -> crate::Session {
-        let mut doc = Document::new(600., 1000.);
-        doc.artboards[0].name = "ﬁ".into();
-        for (offset, name) in [(1, "f"), (2, "i")] {
-            let mut board = doc.artboards[0].clone();
-            board.id += offset;
-            board.name = name.into();
-            let x = f64::from(offset) * 650.;
-            board.rect = Rect::new(x, 0., x + 600., 1000.);
-            doc.artboards.push(board);
-        }
+    /// A list holds the settings by position. It is not read as settings, so saving the same values replaces it.
+    #[test]
+    fn saving_the_values_of_an_unreadable_list_replaces_it() -> crate::Result<()> {
         let mut session = crate::Session::new();
-        session.add_document(doc, None);
-        session
-    }
-
-    #[test]
-    fn draft_ligature_caret_bounds_are_checked_for_fixed_width_settings() -> Result<(), String> {
-        let mut session = ligature_caret_draft();
-        let mut settings = json!({"family":"Draft","autoSpace":false,"features":{"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=600"}});
-        let error = session.execute("document.setFontSettings", &settings).err().ok_or("A caret at the fixed advance was accepted")?.to_string();
-        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
-
-        settings["autoSpace"] = json!(true);
-        let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
-        assert_eq!(result["changed"], true);
-        Ok(())
-    }
-
-    #[test]
-    fn assignment_checks_carets_against_fixed_advances_before_saving_fixed_spacing() -> crate::Result<()> {
-        let mut session = ligature_caret_draft();
-        session.edit("Add spare artboard", |doc, _| {
-            let mut spare = doc.artboards[0].clone();
-            spare.id = 4;
-            spare.name = "Spare".into();
-            spare.rect = Rect::new(1950., 0., 2550., 1000.);
-            doc.artboards.push(spare);
-            Ok(())
-        })?;
-        let settings = json!({"family":"Draft","autoSpace":true,"features":{"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=600"}});
+        session.add_document(component_artboards(&[('A', Some(Rect::new(0., 0., 400., 600.)))])?, None);
+        let settings = json!({"family": "Draft", "margin": 70});
         session.execute("document.setFontSettings", &settings)?;
-        let command = "document.assignFontGlyphs";
-        let error = session.execute(command, &json!({"indices": [3], "characters": "B", "autoSpace": false})).unwrap_err().to_string();
-        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
-        assert_eq!(session.doc()?.doc.unknown[KEY]["autoSpace"], true);
-        assert_eq!(session.doc()?.doc.artboards[3].name, "Spare");
-        assert_eq!(session.execute(command, &json!({"indices": [3], "characters": "B", "autoSpace": true}))?["changed"], true);
-        Ok(())
-    }
-
-    #[test]
-    fn assignment_caret_check_keeps_width_checks_on_changed_glyphs() -> crate::Result<()> {
-        let mut session = ligature_caret_draft();
-        session.edit("Add spare artboard", |doc, _| {
-            let mut spare = doc.artboards[0].clone();
-            spare.id = 4;
-            spare.name = "Spare".into();
-            spare.rect = Rect::new(1950., 0., 2550., 1000.);
-            doc.artboards.push(spare);
-            Ok(())
-        })?;
-        session.execute("document.setFontSettings", &json!({"family":"Draft","features":{"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=300"}}))?;
-        session.edit("Widen unrelated glyph artboard", |doc, _| {
-            doc.artboards[1].rect.x1 = doc.artboards[1].rect.x0 + 20_000.;
-            Ok(())
-        })?;
-        // The unchanged f artboard is out of range; only the renamed artboard's advance is checked.
-        let result = session.execute("document.assignFontGlyphs", &json!({"indices": [3], "characters": "B"}))?;
-        assert_eq!(result["renamed"], json!([3]));
-        Ok(())
-    }
-
-    #[test]
-    fn auto_spaced_draft_rejects_carets_at_the_advance_limit() -> Result<(), String> {
-        let mut session = ligature_caret_draft();
-        let mut settings = json!({"family":"Draft","autoSpace":true,"features":{"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=16000"}});
-        let error = session.execute("document.setFontSettings", &settings).err().ok_or("A caret at the auto-spacing limit was accepted")?.to_string();
-        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
-
-        settings["features"]["ligatureCarets"] = json!("ﬁ=15999");
-        let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
-        assert_eq!(result["changed"], true);
-        Ok(())
-    }
-
-    #[test]
-    fn auto_spaced_draft_checks_carets_against_custom_advances() -> Result<(), String> {
-        let mut session = ligature_caret_draft();
-        let features = json!({"ligatures":"fi=ﬁ","ligatureCarets":"ﬁ=150","glyphMetrics":{"ﬁ":{"advance":100,"leftBearing":0}}});
-        let mut settings = json!({"family":"Draft","autoSpace":true,"features":features});
-        let error = session.execute("document.setFontSettings", &settings).err().ok_or("A caret past a custom advance was accepted")?.to_string();
-        assert!(error.ends_with("Place each ligature caret inside the glyph advance.\nﬁ"), "{error}");
-
-        settings["features"]["ligatureCarets"] = json!("ﬁ=99");
-        let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
-        assert_eq!(result["changed"], true);
+        let list = json!(["Draft", session.doc()?.doc.unknown[KEY]["features"], false, 70, "", 800, "", "", "", {}]);
+        assert!(serde_json::from_value::<Settings>(list.clone()).is_ok_and(|read| read.margin == 70));
+        std::sync::Arc::make_mut(&mut session.doc_mut()?.doc).unknown.insert(KEY.into(), list);
+        assert_eq!(session.execute("document.setFontSettings", &settings)?, json!({"changed": true}));
+        assert_eq!(session.doc()?.doc.unknown[KEY]["margin"], 70);
         Ok(())
     }
 
@@ -7332,19 +7097,6 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_settings_recheck_the_current_character_map() {
-        let mut doc = Document::new(600., 1000.);
-        doc.artboards[0].name = "A".into();
-        let settings = json!({"family":"Proof","features":{"alternates":"A=B"}});
-        doc.unknown.insert(KEY.into(), settings.clone());
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-        let before = session.journal.len();
-        assert!(session.execute("document.setFontSettings", &settings).is_err());
-        assert_eq!(session.journal.len(), before);
-    }
-
-    #[test]
     fn proof_rejects_a_missing_axis_in_a_variable_font() -> Result<(), String> {
         let block = |w| (Rect::new(20., 0., w, 600.).to_path(0.1), 500);
         let mut letters = Letters::from([('A', block(300.)), ('B', block(400.))]);
@@ -7377,6 +7129,87 @@ mod tests {
         Ok(())
     }
 
+    /// A, V and Ω with 500-unit advances. V and Ω are one right class, -80 after A.
+    fn classed_letters() -> Result<Letters, String> {
+        let block = (Rect::new(20., 0., 320., 600.).to_path(0.1), 500);
+        let mut letters = Letters::from([('A', block.clone()), ('V', block.clone()), ('Ω', block)]);
+        let mut features = Features::default();
+        features.kerning_classes.add_class(true, "A", "A")?;
+        features.kerning_classes.add_class(false, "V", "VΩ")?;
+        features.kerning_classes.pairs.push(PairAdjustment { left: "A".into(), right: "V".into(), amount: -80 });
+        features.apply(&mut letters)?;
+        Ok(letters)
+    }
+
+    #[test]
+    fn spacing_proof_reads_kerning_classes_and_their_exceptions() -> Result<(), String> {
+        let letters = classed_letters()?;
+        // V follows A in one run of text. Ω starts a run of another script, which the shaper does not kern with A.
+        for (pairs, sample, second) in
+            [("", "AV", 420), ("", "AΩ", 420), ("AV 0", "AV", 500), ("AΩ 0", "AΩ", 500), ("AV 0", "AΩ", 420), ("", "VA", 500)]
+        {
+            let bytes = export(&letters, "Proof", pairs, "ttf")?;
+            let rows = spacing_proof(&bytes, sample, &letters, &Features::default())?;
+            assert_eq!(rows[1].origin, second, "{sample} with the pairs {pairs:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn suggestions_leave_out_saved_class_members_that_another_sequence_does_not_map() -> crate::Result<()> {
+        let block = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', block.clone()), ('V', block)])?, None);
+        let features = json!({"kerningClasses": {
+            "left": [{"name": "A", "glyphs": ["A"]}],
+            "right": [{"name": "V", "glyphs": ["V"]}],
+            "pairs": [{"left": "A", "right": "V", "amount": -30}],
+        }});
+        session.execute("document.setFontSettings", &json!({"family": "Proof", "features": features}))?;
+        // W takes the place of V on the second artboard.
+        let result = session.execute("document.suggestKerning", &json!({"sequence": "AW", "sample": "AWV"}))?;
+        assert_eq!(result["unmapped"], "V");
+        // Classes that the request itself gives must fit its mapping.
+        assert!(session.execute("document.suggestKerning", &json!({"sequence": "AW", "sample": "AW", "features": features})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn font_settings_keep_kerning_classes_and_refuse_unusable_ones() {
+        let mut doc = Document::new(100., 100.);
+        doc.artboards[0].name = "A".into();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let settings = |classes: Value| json!({"family": "Proof", "features": {"kerningClasses": classes}});
+        let saved = |session: &crate::Session| session.doc().unwrap().doc.unknown.get(KEY).cloned();
+
+        let classes = json!({
+            "left": [{"name": "Diagonal", "glyphs": ["A"]}],
+            "right": [{"name": "Diagonal", "glyphs": ["A"]}],
+            "pairs": [{"left": "Diagonal", "right": "Diagonal", "amount": -30}],
+        });
+        assert_eq!(session.execute("document.setFontSettings", &settings(classes.clone())).unwrap()["changed"], true);
+        assert_eq!(saved(&session).unwrap()["features"]["kerningClasses"], classes);
+        assert_eq!(session.execute("document.setFontSettings", &settings(classes.clone())).unwrap()["changed"], false);
+
+        let before = saved(&session);
+        for (unusable, message) in [
+            (json!(null), "object"),
+            (json!({"groups": []}), "groups"),
+            (json!({"left": [{"name": "B", "glyphs": ["B"]}]}), "\nB"),
+            (json!({"left": [{"name": "A", "glyphs": ["A"]}, {"name": "Also A", "glyphs": ["A"]}]}), "\nA"),
+            (json!({"pairs": [{"left": "None", "right": "None", "amount": -30}]}), "\nNone"),
+        ] {
+            let error = session.execute("document.setFontSettings", &settings(unusable)).unwrap_err().to_string();
+            assert!(error.contains(message), "{message:?} in {error}");
+        }
+        assert_eq!(saved(&session), before);
+
+        // Settings without the field clear the classes and are saved without it.
+        session.execute("document.setFontSettings", &json!({"family": "Proof"})).unwrap();
+        assert!(saved(&session).unwrap()["features"].get("kerningClasses").is_none());
+    }
+
     #[test]
     fn proof_shapes_each_script_and_fits_positioned_marks() -> Result<(), String> {
         let block = |w| (Rect::new(20., 0., w, 800.).to_path(0.1), 500);
@@ -7403,147 +7236,6 @@ mod tests {
         let draw = |text| proof(&bytes, text, &letters, &Features::default());
         assert!(draw("אAB")? == draw("ABא")?);
         assert!(draw("A\u{301}").is_err_and(|e| e.contains("A\u{301}")));
-        Ok(())
-    }
-
-    #[test]
-    fn weight_drafts_and_composed_proofs() -> Result<(), String> {
-        let mut doc = Document::new(600., 1000.);
-        let layer = doc.layers[0].id;
-        for i in 1..4 {
-            let mut b = doc.artboards[0].clone();
-            b.id += i;
-            let x = f64::from(i) * 650.;
-            b.rect = Rect::new(x, 0., x + 600., 1000.);
-            doc.artboards.push(b);
-        }
-        let mut draft = crate::Session::new();
-        draft.add_document(doc.clone(), None);
-        let settings = json!({"family":"Draft","sequence":"ABCD","features":{"weightMasters":"A=B"}});
-        draft.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
-        assert!(draft.execute("document.exportFont", &json!({"format":"ttf"})).is_err());
-        for i in 0..4 {
-            let x = i as f64 * 650.;
-            let path = shapes::rectangle(Rect::new(x + 20., 100., x + 100. + 80. * i as f64, 600.));
-            let node = Node::path(doc.alloc_id(), path, Appearance::default_art());
-            doc.insert(Some(layer), i, node).map_err(|e| e.to_string())?;
-        }
-        let mut session = crate::Session::new();
-        session.add_document(doc, None);
-        let mut request = json!({"format":"png","family":"Demo","sequence":"e\u{301}éZ","features":{"ligatures":"ee=Z"}});
-        request["sample"] = json!("e\u{301}");
-        let composed = session.execute("document.exportFont", &request).map_err(|e| e.to_string())?;
-        request["sample"] = json!("é");
-        let expected = session.execute("document.exportFont", &request).map_err(|e| e.to_string())?;
-        assert!(composed["dataBase64"] == expected["dataBase64"]);
-        Ok(())
-    }
-
-    #[test]
-    fn draft_spacing_does_not_require_finished_glyphs() -> Result<(), String> {
-        let mut session = crate::Session::new();
-        session.add_document(Document::new(300., 500.), None);
-        let draft = json!({"family":"Proof", "sequence":"A", "autoSpace":true});
-        session.execute("document.setFontSettings", &draft).map_err(|e| e.to_string())?;
-        assert!(session.execute("document.exportFont", &json!({"format":"ttf"})).is_err());
-        Ok(())
-    }
-    #[test]
-    fn suggestions_report_missing_artwork() {
-        let mut session = crate::Session::new();
-        session.add_document(Document::new(300., 500.), None);
-        assert!(session.execute("document.suggestKerning", &json!({"sequence":"A","sample":"AA"})).is_err());
-    }
-    #[test]
-    fn font_command_unites_opposite_windings_and_rejects_clips() -> Result<(), String> {
-        let mut doc = Document::new(600., 1000.);
-        doc.artboards[0].name = "A".into();
-        let layer = doc.layers[0].id;
-        for (i, x) in [20., 120.].into_iter().enumerate() {
-            let mut path = shapes::rectangle(Rect::new(x, 100., x + 200., 400.));
-            if i == 1 {
-                path = PathData::from_bezpath(&path.to_bezpath().reverse_subpaths());
-            }
-            let node = Node::path(doc.alloc_id(), path, Appearance::default_art());
-            doc.insert(Some(layer), i, node).map_err(|e| e.to_string())?;
-        }
-        let mut session = crate::Session::new();
-        session.add_document(doc.clone(), None);
-        let settings = json!({"family":"Example"});
-        session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
-        let steps = session.journal.len();
-        session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
-        assert_eq!(session.journal.len(), steps);
-        assert!(session.execute("document.setFontSettings", &json!({"family":"Example","features":[]})).is_err());
-        assert!(session.execute("document.exportFont", &json!({"format":"ttf","features":[]})).is_err());
-        let color = json!({"family":"Example","features":{"layers":"A=A#ff0000"}});
-        session.execute("document.setFontSettings", &color).map_err(|e| e.to_string())?;
-        session.execute("document.setFontSettings", &color).map_err(|e| e.to_string())?;
-        assert_eq!(session.journal.len(), steps + 1);
-        for (extra, red) in [(json!({}), true), (json!({"features":{}}), false)] {
-            let mut request = extra;
-            request["format"] = json!("png");
-            request["sample"] = json!("A");
-            let data = session.execute("document.exportFont", &request).map_err(|e| e.to_string())?;
-            let bytes = vectorcraft_format::base64_decode(data["dataBase64"].as_str().ok_or("Missing proof")?).ok_or("Invalid proof data")?;
-            let proof = tiny_skia::Pixmap::decode_png(&bytes).map_err(|e| e.to_string())?;
-            assert_eq!(proof.data().as_chunks::<4>().0.contains(&[255, 0, 0, 255]), red);
-        }
-        let result = session.execute("document.exportFont", &json!({"format":"otf","family":"Example"})).map_err(|e| e.to_string())?;
-        assert!(result["dataBase64"].as_str().is_some_and(|s| s.starts_with("T1RU")));
-        let opts = json!({"family":"Example","autoSpace":true,"margin":45});
-        session.execute("document.setFontSettings", &opts).map_err(|e| e.to_string())?;
-        let before = session.journal.len();
-        let suggested = session.execute("document.suggestKerning", &json!({"sample":"AA","gap":60})).map_err(|e| e.to_string())?;
-        assert_eq!(suggested["pairs"], "AA -30");
-        assert_eq!(session.journal.len(), before);
-        for invalid in [json!({"gap":501}), json!({"gap":null}), json!({"gap":-1}), json!({"path":"file.ttf"})] {
-            assert!(session.execute("document.suggestKerning", &invalid).is_err());
-        }
-        for invalid in [json!({"margin":501}), json!({"margin":-1}), json!({"autoSpace":null}), json!({"autoSpace":"true"})] {
-            let mut params = invalid;
-            params["format"] = json!("otf");
-            assert!(session.execute("document.exportFont", &params).is_err());
-        }
-        for (params, expected) in [(json!({"format":"otf"}), 390), (json!({"format":"ttf","autoSpace":false}), 600)] {
-            let data = session.execute("document.exportFont", &params).map_err(|e| e.to_string())?;
-            let bytes = vectorcraft_format::base64_decode(data["dataBase64"].as_str().ok_or("Missing bytes")?).ok_or("Invalid font data")?;
-            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
-            assert_eq!(face.glyph_index('A').and_then(|id| face.glyph_hor_advance(id)), Some(expected));
-        }
-        assert!(session.execute("document.exportFont", &json!({"format":"ttf","family":"Example","baseline":1001})).is_err());
-        let letters = collect(&doc, "", 800)?;
-        assert!(letters[&'A'].0.contains(craft_geom::Point::new(150., 550.)));
-        let mut overlap = doc.clone();
-        let mut reference = overlap.artboards[0].clone();
-        reference.name = "Reference artwork".into();
-        overlap.artboards.push(reference);
-        assert!(collect(&overlap, "", 800).is_err());
-        let mut painted = doc.clone();
-        std::sync::Arc::make_mut(&mut painted.layers[0]).appearance = Appearance::default_art().into();
-        assert!(collect(&painted, "", 800).is_err());
-        std::sync::Arc::make_mut(&mut doc.layers[0]).set_clips(true);
-        assert!(collect(&doc, "", 800).is_err());
-        Ok(())
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn font_export_preserves_the_open_drawing() -> Result<(), String> {
-        let mut doc = Document::new(600., 1000.);
-        doc.artboards[0].name = "A".into();
-        let layer = doc.layers[0].id;
-        let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10., 20., 100., 200.)), Appearance::default_art());
-        doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
-        let path = std::env::temp_dir().join(format!("vc-font-source-{}.vectorcraft", std::process::id()));
-        std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
-        let mut session = crate::Session::new();
-        session.add_document(doc, Some(path.to_string_lossy().into_owned()));
-        let result = session.execute("document.exportFont", &json!({"format":"otf","family":"Example","path":path,"acknowledgeLoss":true}));
-        let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
-        std::fs::remove_file(path).map_err(|e| e.to_string())?;
-        assert!(result.is_err());
-        assert_eq!(size, 0);
         Ok(())
     }
 }

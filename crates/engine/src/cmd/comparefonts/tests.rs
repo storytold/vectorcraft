@@ -1,35 +1,6 @@
 use super::*;
 
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
-    s
-}
-
-fn new_id(v: &Value) -> u64 {
-    v["id"].as_u64().unwrap()
-}
-
-/// Selected point type in Source Sans 3 Regular.
-fn point_type(s: &mut Session, text: &str) -> u64 {
-    let id = new_id(&s.execute("text.create", &json!({"x": 20, "y": 60, "text": text, "font": "Source Sans 3", "size": 24})).unwrap());
-    s.execute("select.set", &json!({"ids": [id]})).unwrap();
-    id
-}
-
-/// Area type threaded into a second frame, with both selected.
-fn threaded(s: &mut Session) -> [u64; 2] {
-    threaded_with_text(s, "Several words that do not fit the first frame and so continue in the second one.")
-}
-
-fn threaded_with_text(s: &mut Session, text: &str) -> [u64; 2] {
-    let area = json!({"x": 10, "y": 10, "text": text, "font": "Source Sans 3", "area": {"width": 120, "height": 40}});
-    let first = new_id(&s.execute("text.create", &area).unwrap());
-    let second = new_id(&s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 200, "height": 200})).unwrap());
-    s.execute("select.set", &json!({"ids": [first, second]})).unwrap();
-    s.execute("text.thread.create", &json!({})).unwrap();
-    [first, second]
-}
+include!("../../tests/support/cmd/comparefonts/tests.rs");
 
 /// Type on a path.
 fn path_type(s: &mut Session) -> u64 {
@@ -44,10 +15,6 @@ fn text(s: &Session, id: u64) -> TextObject {
     text_of(&s.doc().unwrap().doc, NodeId(id)).unwrap().clone()
 }
 
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 /// The font and style of each run of text `id`.
 fn faces(s: &Session, id: u64) -> Vec<(String, String)> {
     text(s, id).runs.iter().map(|r| (r.style.font_family.clone(), r.style.font_style.clone())).collect()
@@ -55,10 +22,6 @@ fn faces(s: &Session, id: u64) -> Vec<(String, String)> {
 
 fn face(family: &str, style: &str) -> (String, String) {
     (family.into(), style.into())
-}
-
-fn compare_error(s: &mut Session, p: Value) -> String {
-    s.execute("text.compareFonts", &p).unwrap_err().to_string()
 }
 
 /// Adds a font named `family` with a glyph for each of `chars` only.
@@ -69,141 +32,61 @@ fn add_font(family: &str, chars: &[char]) {
     FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
 }
 
-/// Two and six fonts are compared, each with its own box, and the document and its undo history
-/// stay as they were.
 #[test]
-fn two_to_six_fonts_are_compared_without_changing_the_document() {
-    let mut s = session();
-    let id = point_type(&mut s, "Compare");
-    let six = json!([
-        {"font": "Inter"},
-        {"font": "JetBrains Mono"},
-        {"font": "Source Serif 4"},
-        {"font": "Inter", "style": "Medium"},
-        {"font": "Source Sans 3", "style": "Bold"},
-        {"font": "Source Sans 3"},
-    ]);
-    let two = json!([{"font": "Inter"}, {"font": "JetBrains Mono"}]);
-    let (doc, undo) = (s.doc().unwrap().doc.clone(), steps(&s));
-    for fonts in [two, six] {
-        let r = s.execute("text.compareFonts", &json!({"fonts": fonts})).unwrap();
-        assert_eq!(r["id"], id);
-        let compared = r["fonts"].as_array().unwrap();
-        assert_eq!(compared.len(), fonts.as_array().unwrap().len());
-        for (given, got) in fonts.as_array().unwrap().iter().zip(compared) {
-            assert_eq!((&got["font"], got.get("style")), (&given["font"], given.get("style")));
-            assert!(got["bounds"]["width"].as_f64().unwrap() > 0.0, "{got}");
+fn partial_font_changes_warn_only_for_readings_whose_font_changes() {
+    const OLD: &str = "Source Sans 3";
+    const BASE: &str = "Partial Ruby Base";
+    const MIX: &str = "Partial Ruby Mix";
+    const CHANGED: &str = "Missing Changed Ruby Part";
+    const UNCHANGED: &str = "Missing Unchanged Ruby Part";
+    add_font(BASE, &['A', 'B']);
+    for cmd in ["text.keepFont", "text.setStyle", "text.setRangeStyle", "text.replaceFont"] {
+        let mut s = session();
+        let composite = json!({
+            "name": MIX,
+            "parts": {"kanji": {"font": BASE}, "roman": {"font": BASE}},
+            "custom": [
+                {"name": "Changed", "characters": "\u{0378}", "font": CHANGED},
+                {"name": "Unchanged", "characters": "\u{0379}", "font": UNCHANGED}
+            ]
+        });
+        s.execute("type.compositeFonts.set", &json!({"fonts": [composite]})).unwrap();
+        let id = new_id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "ABx", "font": OLD})).unwrap());
+        s.prefs.missing_glyph_protection = false;
+        s.execute("text.setRangeStyle", &json!({"id": id, "start": 1, "end": 2, "font": MIX})).unwrap();
+        for (start, reading) in [(0, "\u{0378}"), (1, "\u{0379}")] {
+            s.execute("type.ruby", &json!({"ids": [id], "start": start, "end": start + 1, "text": reading})).unwrap();
         }
-        assert_ne!(compared[0]["bounds"], compared[1]["bounds"], "a wider font sets wider text");
-    }
-    assert!(Arc::ptr_eq(&doc, &s.doc().unwrap().doc), "the document is the same one");
-    assert_eq!(steps(&s), undo);
-}
-
-#[test]
-fn unpainted_text_has_null_bounds() {
-    use vectorcraft_doc::{AppearanceItem, Effect, FillLayer};
-
-    let mut s = session();
-    let id = NodeId(point_type(&mut s, "Compare"));
-    let params = json!({"id": id.0, "fonts": [{"font": "Inter"}, {"font": "JetBrains Mono"}]});
-    let compared = s.execute("text.compareFonts", &params).unwrap();
-    assert!(compared["fonts"][0]["bounds"].is_object());
-
-    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    let node = doc.node_mut(id).unwrap();
-    let NodeKind::Text(t) = &mut node.kind else { panic!("not text") };
-    let mut fill = FillLayer::new(t.runs[0].style.fill.clone());
-    for run in &mut t.runs {
-        run.style.fill = Paint::None;
-        run.style.stroke = Paint::None;
-        run.style.underline = true;
-    }
-    node.appearance.items.clear();
-    for opacity in [None, Some(0.0), Some(1.0)] {
-        if let Some(opacity) = opacity {
-            fill.opacity = opacity;
-            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-            doc.node_mut(id).unwrap().appearance.items = vec![AppearanceItem::Fill(fill.clone())];
-        }
-        let compared = s.execute("text.compareFonts", &params).unwrap();
-        for font in compared["fonts"].as_array().unwrap() {
-            let bounds = font.get("bounds").unwrap();
-            if opacity == Some(1.0) {
-                assert!(bounds.is_object());
-            } else {
-                assert!(bounds.is_null());
-            }
+        s.prefs.missing_glyph_protection = cmd == "text.keepFont";
+        let params = match cmd {
+            "text.keepFont" => json!({"id": id, "font": MIX}),
+            "text.replaceFont" => json!({"from": {"family": OLD}, "to": {"family": MIX}}),
+            _ => json!({"id": id, "start": 0, "end": 1, "font": MIX}),
+        };
+        let reply = s.execute(cmd, &params).unwrap();
+        let warning = reply["warning"].as_str().expect("font warning");
+        assert!(warning.contains(CHANGED) && !warning.contains(UNCHANGED), "{cmd}: {reply}");
+        if cmd == "text.keepFont" {
+            assert_eq!(text(&s, id).runs.last().map(|r| (r.text.as_str(), r.style.font_family.as_str())), Some(("x", OLD)));
         }
     }
-    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    let node = doc.node_mut(id).unwrap();
-    node.appearance.items.clear();
-    node.appearance.effects.push(Effect { id: "cropMarks".into(), params: json!({}), visible: true });
-    let compared = s.execute("text.compareFonts", &params).unwrap();
-    assert!(compared["fonts"][0]["bounds"].is_object());
 }
 
 #[test]
 fn comparison_bounds_include_brushed_object_stroke() {
     let mut s = session();
     let id = NodeId(point_type(&mut s, "Compare"));
-    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    let paint = Paint::solid(vectorcraft_color::Color::BLACK);
-    crate::cmd::brushsym::apply_brush(doc, &[id], "Charcoal", &paint);
-
     let font = FontChoice { font: "JetBrains Mono".into(), style: None };
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let letters = text_in_font(doc, id, &font, false).unwrap().bounds.unwrap();
+    let paint = Paint::solid(vectorcraft_color::Color::BLACK);
+    let stroke = crate::cmd::newart::NewArt::plain(Appearance::basic(Paint::None, paint, 1.0));
+    crate::cmd::brushsym::apply_brush(doc, &[id], "Charcoal", &stroke);
+
     let shown = text_in_font(doc, id, &font, false).unwrap();
-    let painted = vectorcraft_render::painted_bounds(doc, &shown.node).unwrap();
-    assert_eq!(shown.bounds, Some(painted));
-}
-
-/// A list of one or seven fonts, one that repeats a font and one that is no list are refused.
-#[test]
-fn wrong_font_lists_are_refused() {
-    let mut s = session();
-    point_type(&mut s, "Compare");
-    let styles = ["Inter", "JetBrains Mono", "Source Serif 4", "Source Sans 3"].map(|f| json!({"font": f}));
-    let more = ["Regular", "Bold", "Semibold"].map(|style| json!({"font": "Source Sans 3", "style": style}));
-    let seven: Vec<Value> = styles.into_iter().chain(more).collect();
-    for (fonts, message) in [
-        (json!(&seven[..1]), "must name 2 to 6 fonts, not 1"),
-        (json!(seven), "must name 2 to 6 fonts, not 7"),
-        (json!([{"font": "Inter"}, {"font": "inter"}]), "names `Inter` twice"),
-        (json!([{"font": "Inter", "style": "medium"}, {"font": "Inter", "style": "Medium"}]), "names `Inter Medium` twice"),
-        (json!(["Inter", "JetBrains Mono"]), "must be a list of {font, style?}"),
-        (json!("Inter"), "must be a list of {font, style?}"),
-        (json!([{"font": "Inter"}, {"style": "Bold"}]), "`font` is required"),
-        (json!([{"font": "Inter"}, {"font": 3}]), "`font` must be a string"),
-        (json!([{"font": "Inter"}, {"font": "No Such Family 21433"}]), "font family `No Such Family 21433` is not available"),
-        (json!([{"font": "Inter"}, {"font": "JetBrains Mono", "style": "Wavy"}]), "style `Wavy` of `JetBrains Mono` is not available"),
-    ] {
-        let error = compare_error(&mut s, json!({"fonts": fonts}));
-        assert!(error.contains(message), "{fonts}: {error}");
-    }
-    assert!(compare_error(&mut s, json!({})).contains("must be a list of {font, style?}"));
-}
-
-/// Without `id` the one selected text is compared; anything else is refused, and so is empty text.
-#[test]
-fn only_one_text_object_with_text_is_compared() {
-    let mut s = session();
-    let fonts = json!([{"font": "Inter"}, {"font": "JetBrains Mono"}]);
-    let id = point_type(&mut s, "Compare");
-    let other = new_id(&s.execute("text.create", &json!({"x": 20, "y": 120, "text": "Other"})).unwrap());
-    let shape = new_id(&s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 50, "height": 50})).unwrap());
-    for ids in [json!([]), json!([id, other]), json!([shape])] {
-        s.execute("select.set", &json!({"ids": ids})).unwrap();
-        assert_eq!(selected_text(&s), None, "{ids}");
-        assert!(compare_error(&mut s, json!({"fonts": fonts})).contains("select one text object"), "{ids}");
-    }
-    assert_eq!(s.execute("text.compareFonts", &json!({"id": id, "fonts": fonts})).unwrap()["id"], id, "an `id` needs no selection");
-    assert!(compare_error(&mut s, json!({"id": shape, "fonts": fonts})).contains("is not a text object"));
-    assert!(s.execute("text.compareFonts", &json!({"id": 999_999, "fonts": fonts})).is_err());
-    s.execute("text.setText", &json!({"id": id, "text": ""})).unwrap();
-    assert!(compare_error(&mut s, json!({"id": id, "fonts": fonts})).contains("is empty"));
-    let error = s.execute("text.keepFont", &json!({"id": id, "font": "Inter"})).unwrap_err().to_string();
-    assert!(error.contains("is empty"), "{error}");
+    let bounds = shown.bounds.unwrap();
+    assert_eq!(Some(bounds), vectorcraft_render::painted_extent(doc, &shown.node));
+    assert!(bounds.contains_rect(letters) && bounds.width() > letters.width(), "{bounds:?} with the brush, {letters:?} without");
 }
 
 /// Keeping a font is one undo step that changes the families and styles only; keeping it again is
@@ -262,6 +145,24 @@ fn keeping_the_current_face_preserves_its_settings_without_undo() {
     assert_eq!(kept.runs[0].style.font_family, different.font);
     assert!(kept.runs[0].style.font_axes.is_empty());
     assert_eq!(steps(&s), undo + 1);
+}
+
+/// Auto Size fits the compared copy past a standard canvas's limit too, as keeping the font does.
+#[test]
+fn a_comparison_far_out_on_an_infinite_canvas_fits_auto_size() {
+    let mut s = session();
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    let area = json!({"x": 0, "y": 0, "text": "Some words on a few lines of type.", "font": "Source Sans 3", "area": {"width": 60, "height": 40}});
+    let id = NodeId(new_id(&s.execute("text.create", &area).unwrap()));
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "fit": "autoHeight"})).unwrap();
+    s.execute("object.move", &json!({"ids": [id.0], "dx": 0, "dy": 5e6})).unwrap();
+    let font = FontChoice { font: "JetBrains Mono".into(), style: None };
+    let shown = text_in_font(&s.doc().unwrap().doc, id, &font, false).unwrap();
+    let NodeKind::Text(shown) = &shown.node.kind else { panic!("not text") };
+    let before = text(&s, id.0);
+    s.execute("text.keepFont", &font.keep_params(id)).unwrap();
+    assert_ne!(before.area_frame(), text(&s, id.0).area_frame());
+    assert_eq!(shown.area_frame(), text(&s, id.0).area_frame());
 }
 
 #[test]
@@ -556,6 +457,94 @@ fn missing_characters_are_listed_with_protection_on_or_off() {
     assert!(shown.bounds.is_none());
 }
 
+/// A font with é and no combining accent draws a decomposed é, so protection leaves the accent in it
+/// and the comparison does not list the accent as missing.
+#[test]
+fn a_decomposed_accent_is_not_missing_from_a_font_with_the_composed_letter() {
+    const MARKS: &str = "Compare Fonts Marks 28577";
+    const COMPOSED: &str = "Compare Fonts Composed 28577";
+    const PLAIN: &str = "Compare Fonts Plain 28577";
+    add_font(MARKS, &['e', '\u{301}']);
+    add_font(COMPOSED, &['e', 'é']);
+    add_font(PLAIN, &['e']);
+    let style = |family: &str| CharStyle { font_family: family.into(), ..Default::default() };
+    let set = |family: &str| TextObject::point(Point::ZERO, "e\u{301}", style(family));
+    // Each font the text was in, the font it changes to, and the bytes that keep the old font.
+    for (old, new, expected) in [(MARKS, COMPOSED, vec![]), (MARKS, PLAIN, vec![(0, 3)]), (COMPOSED, PLAIN, vec![(0, 3)]), (PLAIN, COMPOSED, vec![])]
+    {
+        let (before, mut after) = (set(old), set(new));
+        assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), expected, "{old} to {new}");
+    }
+    let mark_in = |t: &mut TextObject, family: &str| vectorcraft_text::edit::style_range(&mut t.runs, 1, 3, |st| st.font_family = family.into());
+    // A letter and an accent in two fonts join in the new one.
+    let (mut before, mut after) = (set(PLAIN), set(COMPOSED));
+    mark_in(&mut before, MARKS);
+    assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), []);
+    // An accent changed on its own to a font without it joins its letter again.
+    let (before, mut after) = (set(COMPOSED), set(COMPOSED));
+    mark_in(&mut after, PLAIN);
+    assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), [(1, 3)]);
+    assert_eq!(after.runs, before.runs);
+    let db = FontDb::global();
+    for (family, expected) in [(COMPOSED, vec![]), (PLAIN, vec!['\u{301}'])] {
+        let mut missing = vec![];
+        add_missing_in_text(db, &set(family), &mut missing, &mut HashSet::new());
+        assert_eq!(missing, expected, "{family}");
+    }
+}
+
+/// The first of two marks changed on its own keeps the old font when that font draws the letter with
+/// both of them, though it lacks the letter with the first mark alone.
+#[test]
+fn a_mark_changed_before_another_joins_the_letter_that_has_both() {
+    const BOTH: &str = "Compare Fonts Two Marks Both";
+    const FIRST: &str = "Compare Fonts Two Marks First";
+    const PLAIN: &str = "Compare Fonts Two Marks Plain";
+    // The mark below comes first: ẹ, then ệ.
+    add_font(BOTH, &['e', 'ẹ', 'ệ']);
+    add_font(FIRST, &['e', 'ê']);
+    add_font(PLAIN, &['e']);
+    for (old, expected) in [(BOTH, vec![(1, 3)]), (FIRST, vec![])] {
+        let style = CharStyle { font_family: old.into(), ..Default::default() };
+        let before = TextObject::point(Point::ZERO, "e\u{302}\u{323}", style);
+        let mut after = before.clone();
+        vectorcraft_text::edit::style_range(&mut after.runs, 1, 3, |st| st.font_family = PLAIN.into());
+        let changed = after.runs.clone();
+        assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), expected, "{old}");
+        assert_eq!(after.runs, if expected.is_empty() { changed } else { before.runs }, "{old}");
+    }
+}
+
+#[test]
+fn keeping_a_font_that_draws_a_composed_letter_reports_a_change() {
+    const OLD: &str = "Keep Font Accent Old";
+    const NEW: &str = "Keep Font Accent New";
+    add_font(OLD, &['e', '\u{301}', 'x']);
+    add_font(NEW, &['é']);
+    let mut s = session();
+    let id = new_id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "e\u{301}x", "font": OLD})).unwrap());
+    s.prefs.missing_glyph_protection = true;
+    let r = s.execute("text.keepFont", &json!({"id": id, "font": NEW})).unwrap();
+    assert_eq!(r["fontChanged"], true);
+    assert_eq!(faces(&s, id), [face(NEW, "Regular"), face(OLD, "Regular")]);
+}
+
+/// A letter and its accent in two fonts become one run in the font kept, which draws them composed.
+#[test]
+fn keeping_a_font_joins_a_letter_and_an_accent_from_two_fonts() {
+    const MARKS: &str = "Join Accent Marks";
+    const COMPOSED: &str = "Join Accent Composed";
+    add_font(MARKS, &['e', '\u{301}']);
+    add_font(COMPOSED, &['e', 'é']);
+    let mut s = session();
+    let id = new_id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "e\u{301}", "font": COMPOSED})).unwrap());
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 1, "end": 3, "font": MARKS})).unwrap();
+    assert_eq!(faces(&s, id), [face(COMPOSED, "Regular"), face(MARKS, "Regular")]);
+    s.prefs.missing_glyph_protection = true;
+    s.execute("text.keepFont", &json!({"id": id, "font": COMPOSED})).unwrap();
+    assert_eq!(faces(&s, id), [face(COMPOSED, "Regular")]);
+}
+
 #[test]
 fn missing_glyph_protection_checks_a_change_of_version_alone() {
     use vectorcraft_text::test_fonts::{TWIN_FAMILY, TWIN_VERSIONS, steady_fonts, twin_font};
@@ -567,14 +556,20 @@ fn missing_glyph_protection_checks_a_change_of_version_alone() {
     let _steady = steady_fonts(db);
     let [old, new] = TWIN_VERSIONS.map(|version| db.face_version(TWIN_FAMILY, "Regular", Some(version)).unwrap());
     assert_eq!([old.version.as_str(), new.version.as_str()], TWIN_VERSIONS);
-    let ch = old.mapped_chars().iter().map(|&(ch, _)| ch).find(|&ch| !ch.is_whitespace() && !ch.is_control() && !new.covers(ch)).unwrap();
-    let style = CharStyle { font_family: TWIN_FAMILY.into(), font_version: Some(TWIN_VERSIONS[0].into()), ..Default::default() };
-    let before = TextObject::point(craft_geom::Point::ZERO, &ch.to_string(), style);
-    let mut after = before.clone();
-    after.runs[0].style.font_version = Some(TWIN_VERSIONS[1].into());
+    let letter = old.mapped_chars().iter().map(|&(ch, _)| ch).find(|&ch| ch.is_alphabetic() && !new.covers(ch)).unwrap();
+    // The new version lacks the soft hyphen too, but a character that shows nothing needs no glyph.
+    let hidden = '\u{AD}';
+    assert_eq!([old.covers(hidden), new.covers(hidden)], [true, false]);
+    for (ch, kept) in [(letter, vec![(0, letter.len_utf8())]), (hidden, vec![])] {
+        let style = CharStyle { font_family: TWIN_FAMILY.into(), font_version: Some(TWIN_VERSIONS[0].into()), ..Default::default() };
+        let before = TextObject::point(craft_geom::Point::ZERO, &ch.to_string(), style);
+        let mut after = before.clone();
+        after.runs[0].style.font_version = Some(TWIN_VERSIONS[1].into());
+        let changed = after.runs.clone();
 
-    assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), [(0, ch.len_utf8())]);
-    assert_eq!(after.runs, before.runs);
+        assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), kept, "{ch:?}");
+        assert_eq!(after.runs, if kept.is_empty() { changed } else { before.runs }, "{ch:?}");
+    }
 }
 
 /// The copy the canvas shows is what keeping its font makes: point type, area type through its
@@ -634,40 +629,6 @@ fn an_empty_frame_of_a_nonempty_thread_can_compare_and_keep_fonts() {
     let kept = faces(&s, first);
     assert!(!kept.is_empty());
     assert!(kept.iter().all(|(family, _)| family == "JetBrains Mono"));
-}
-
-/// Locked or hidden text is refused by both commands, also when the lock is on its layer or on
-/// another frame of its thread.
-#[test]
-fn locked_and_hidden_text_is_refused() {
-    let mut s = session();
-    let [first, second] = threaded(&mut s);
-    let layer = s.doc().unwrap().doc.layers[0].id.0;
-    for (id, prop, word) in [(first, "locked", "locked"), (first, "visible", "hidden"), (layer, "locked", "locked"), (layer, "visible", "hidden")] {
-        let on = prop == "locked";
-        s.execute("layer.setProps", &json!({"id": id, prop: on})).unwrap();
-        let undo = steps(&s);
-        let compare = compare_error(&mut s, json!({"id": second, "fonts": [{"font": "Inter"}, {"font": "JetBrains Mono"}]}));
-        let keep = s.execute("text.keepFont", &json!({"id": second, "font": "Inter"})).unwrap_err().to_string();
-        for error in [compare, keep] {
-            assert!(error.contains(&format!("the text is {word}")), "{prop} on {id}: {error}");
-        }
-        assert_eq!(steps(&s), undo);
-        s.execute("layer.setProps", &json!({"id": id, prop: !on})).unwrap();
-    }
-    s.execute("text.keepFont", &json!({"id": second, "font": "Inter"})).unwrap();
-}
-
-#[test]
-fn text_on_a_locked_artboard_is_refused() {
-    let mut s = session();
-    let id = point_type(&mut s, "Compare");
-    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
-    let compare = compare_error(&mut s, json!({"id": id, "fonts": [{"font": "Inter"}, {"font": "JetBrains Mono"}]}));
-    let keep = s.execute("text.keepFont", &json!({"id": id, "font": "Inter"})).unwrap_err().to_string();
-    for error in [compare, keep] {
-        assert!(error.contains("the text is on a locked artboard"), "{error}");
-    }
 }
 
 /// A composite font of the document is compared by its name and takes no style.

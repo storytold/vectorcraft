@@ -9,18 +9,20 @@ use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{
-    AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, ParaStyle, Quotes, TabAlign, TabStop, TextKind, TextObject,
-    TextRun,
+    AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, ParaStyle, QuoteContext, Quotes, TabAlign, TabStop, TextKind,
+    TextObject, TextRun,
 };
 use vectorcraft_text::LineInfo;
 
+use super::edit::check_named_editable;
 use super::object::choice;
 use super::textedit::CharChange;
+use super::textstyles::PlainType;
 use super::threads::ThreadIndex;
 use super::typecmd::{area_text, block_gaps, needed_room, refresh_bounds};
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, find_command, has_clipboard, has_doc, has_selection, index_opt, named_id,
-    named_ids, number_or, object_param, switch_or, targets, text_param,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, find_command, has_clipboard, has_doc, has_selection, in_range, index_opt,
+    named_id, named_ids, number_in, object_param, switch_or, targets, text_param,
 };
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -31,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Type", "Change Case"],
             None,
             "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end? (byte offsets between characters; an offset inside a character is refused), selectedText?: {id, start, end}|{ids} (the journal records the Type tool's selection here, for a replay)} change the case of the named type. Without ids, id, start and end: of the characters the Type tool has selected, which stay selected, or of every frame of the story after Select All in threaded text, and with no characters selected of the selected type objects → {ids, end? (with a range: where the changed characters end)}",
-            has_selection,
+            has_selected_text,
             change_case
         ),
         cmd!(
@@ -39,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Punctuation…",
             ["Type"],
             None,
-            "{fiLigatures?: false (ff, fi, ffi → the ligatures U+FB00, U+FB01, U+FB03), flLigatures?: false (ff, fl, ffl → U+FB00, U+FB02, U+FB04), quotes?: true (straight quotes become the Document Setup quotes), spaces?: false (two or more spaces after a period → one), dashes?: true (-- → en dash, --- → em dash), ellipsis?: true (... → …), fractions?: false (1/2, 1/4, 3/4 and the other fractions Unicode encodes as one character, with no digit, slash or decimal point next to them, → ½, ¼, ¾ …), scope?: \"selection\"|\"document\"} the selected type, or every text object with scope document or nothing selected; a ligature or a fraction is written only where the run's font has a glyph for it. Nothing to replace records no undo step → {changed: text objects changed, replaced: {fiLigatures, flLigatures, quotes, spaces, dashes, ellipses, fractions}: how many of each were replaced}",
+            "{fiLigatures?: false (ff, fi, ffi → the ligatures U+FB00, U+FB01, U+FB03), flLigatures?: false (ff, fl, ffl → U+FB00, U+FB02, U+FB04), quotes?: true (straight quotes become the Document Setup quotes, and ' between two Latin, Greek, Cyrillic or Armenian letters, or after a Greek word that loses its last vowel, such as απ' and κι', ’), spaces?: false (two or more spaces after a period → one), dashes?: true (-- → en dash, --- → em dash), ellipsis?: true (... → …), fractions?: false (1/2, 1/4, 3/4 and the other fractions Unicode encodes as one character, with no digit, slash or decimal point next to them, → ½, ¼, ¾ …), scope?: \"selection\"|\"document\"} the selected type, or every text object with scope document or nothing selected; a ligature or a fraction is written only where the run's font has a glyph for it. Nothing to replace records no undo step → {changed: text objects changed, replaced: {fiLigatures, flLigatures, quotes, spaces, dashes, ellipses, fractions}: how many of each were replaced}",
             has_doc,
             smart_punctuation
         ),
@@ -48,8 +50,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Area Type",
             ["Type"],
             None,
-            "{ids?|id?} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, which change where paragraphs are aligned to different sides, a line its alignment justifies stretches to the room between its indents, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
-            |s| has_selected_text_kind(s, |kind| matches!(kind, TextKind::Point), "select point type"),
+            "{ids?|id? (point type that is hidden, locked or on a locked artboard is refused)} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, which change where paragraphs are aligned to different sides, a line its alignment justifies stretches to the room between its indents, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
+            |s| has_selected_text_kind(s, |kinds| kinds.point, "select point type"),
             to_area
         ),
         cmd!(
@@ -57,8 +59,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Point Type",
             ["Type"],
             None,
-            "{ids?|id?} area type → point type; soft line wraps become line breaks, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
-            |s| has_selected_text_kind(s, |kind| matches!(kind, TextKind::Area { .. }), "select area type"),
+            "{ids?|id? (area type that is hidden, locked or on a locked artboard is refused)} area type → point type; soft line wraps become line breaks, also the one before text that does not fit, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
+            |s| has_selected_text_kind(s, |kinds| kinds.area, "select area type"),
             to_point
         ),
         cmd!(
@@ -66,8 +68,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Type on a Path Options…",
             ["Type", "Type on a Path"],
             None,
-            "{ids?|id?, start?: -1000000..1 (below 0 only on an open path), end?: 0..1|null, flip?: bool, effect?: rainbow|skew|3dRibbon|stairStep|gravity, alignToPath?: ascender|descender|center|baseline, spacing?: pt} set the selected type on a path's options: start and end place its start and end brackets as fractions of the path's length (end null: the end of the path, or once round a closed path); on an open path a start below 0 starts the text that far before the path's start, and the characters whose middle falls before it are not drawn (on a closed path it is the path's start), and flip then turns the type to the other side of its path (the path runs the other way, the brackets swap ends); alignToPath runs each character's em box top (ascender), font bounding box bottom (descender), half the height of its H's top above the baseline (center) or baseline along the path, by the character's own font, size and vertical scale (vertical type: half an em either way, or none for center); none given: query → the first object's {start, end, flip: false, effect, alignToPath, spacing}",
-            has_selection,
+            "{ids?|id?, start?: -1000000..1 (below 0 only on an open path), end?: 0..1|null, flip?: bool, effect?: rainbow|skew|3dRibbon|stairStep|gravity, alignToPath?: ascender|descender|center|baseline, spacing?: pt -1000..1000} set the selected type on a path's options: start and end place its start and end brackets as fractions of the path's length (end null: the end of the path, or once round a closed path); on an open path a start below 0 starts the text that far before the path's start, and the characters whose middle falls before it are not drawn (on a closed path it is the path's start), and flip then turns the type to the other side of its path (the path runs the other way, the brackets swap ends); alignToPath runs each character's em box top (ascender), font bounding box bottom (descender), half the height of its H's top above the baseline (center) or baseline along the path, by the character's own font, size and vertical scale (vertical type: half an em either way, or none for center); none given: query → the first object's {start, end, flip: false, effect, alignToPath, spacing}",
+            |s| has_selected_text_kind(s, |kinds| kinds.on_path, "select type on a path"),
             path_options
         ),
         cmd!(
@@ -112,7 +114,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Type"],
             None,
             "{ids?|id?} replace selected text with placeholder text (area type is filled to its frame) → {ids}",
-            has_selection,
+            has_selected_text,
             fill_placeholder
         ),
         cmd!(
@@ -120,8 +122,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Character",
             ["Type"],
             None,
-            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), font?: font family of the inserted text (default: the font of the text it goes into; without `style`, its closest style to that text's), style?: font style of the inserted text, ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. The inserted text takes the size, color and other formatting of the text it goes into, whatever `font` is. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph → {ids, warning?: text (the font or style isn't available: the inserted text is drawn in the fallback font or the family's closest style)}",
-            has_selection,
+            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), font?: font family of the inserted text (default: the font of the text it goes into; without `style`, its closest style to that text's), style?: font style of the inserted text, ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. The inserted text takes the size, color and other formatting of the text it goes into, whatever `font` is. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph → {ids, warning?: text (the font or style isn't available: the inserted text is drawn in the fallback font or the family's closest style), warningDetails?: [each warning by itself]}",
+            has_text_to_insert_in,
             insert_char
         ),
         cmd!(
@@ -156,23 +158,103 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste without Formatting",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{center?, dx?, dy?, swatchConflict?, profileMismatch?} paste as edit.paste; pasted text takes the default character style (one run) and leaves its character and paragraph styles behind, as do the labels of pasted graphs, which take a new graph's label character style and paragraph attributes (keeping their alignment); a pasted graph no longer keeps its labels' character and paragraph formats, so a later redraw sets them the same way → {ids, added, merged, renamed}",
+            "{center?, artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?} paste as edit.paste; pasted text takes the attributes of the document's [Normal Character Style] and [Normal Paragraph Style] (one run), in the document's language, and leaves its character and paragraph styles behind, as do the labels of pasted graphs, which take a new graph's label character style and paragraph attributes (keeping their alignment); a pasted graph no longer keeps its labels' character and paragraph formats, so a later redraw sets them the same way → {ids, added, merged, renamed}",
             has_clipboard,
             paste_plain
         ),
     ]
 }
 
-/// A selected object or one of its descendants has the source kind a conversion needs.
-fn has_selected_text_kind(s: &Session, matches_kind: fn(&TextKind) -> bool, reason: &str) -> std::result::Result<(), String> {
-    let st = s.active().ok_or("no document open")?;
-    let found = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).any(|node| {
-        node.try_walk(&mut |child| {
-            if matches!(&child.kind, NodeKind::Text(text) if matches_kind(&text.kind)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
-        })
-        .is_break()
-    });
-    found.then_some(()).ok_or_else(|| reason.into())
+/// The kinds of type among the selected objects and their descendants.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct TextKinds {
+    pub(super) point: bool,
+    pub(super) area: bool,
+    pub(super) on_path: bool,
+}
+
+/// The selected objects and [`TextKinds`] of the last [`selected_text_kinds`], with the document
+/// version they belong to. It is held weakly, so its address is not reused while it is kept, and an
+/// edit in place moves it.
+type KeptTextKinds = Option<(std::sync::Weak<Document>, Vec<NodeId>, TextKinds)>;
+
+thread_local! {
+    static TEXT_KINDS: std::cell::RefCell<KeptTextKinds> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`selected_text_kinds`] walked the selected objects on this thread.
+    static TEXT_KINDS_FOUND: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The kinds of type the selection holds, found once for each document version and set of selected
+/// objects and kept on this thread: the enabled checks of the type commands all read it.
+fn selected_text_kinds(st: &crate::DocState) -> TextKinds {
+    let at = std::sync::Arc::as_ptr(&st.doc);
+    TEXT_KINDS.with_borrow_mut(|kept| {
+        if let Some((doc, objects, kinds)) = kept.as_ref()
+            && doc.as_ptr() == at
+            && *objects == st.selection.objects
+        {
+            return *kinds;
+        }
+        #[cfg(test)]
+        TEXT_KINDS_FOUND.set(TEXT_KINDS_FOUND.get() + 1);
+        let mut kinds = TextKinds::default();
+        let mut note = |child: &vectorcraft_doc::Node| {
+            if let NodeKind::Text(text) = &child.kind {
+                match text.kind {
+                    TextKind::Point => kinds.point = true,
+                    TextKind::Area { .. } => kinds.area = true,
+                    TextKind::OnPath { .. } => kinds.on_path = true,
+                }
+            }
+            if kinds.point && kinds.area && kinds.on_path { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        };
+        for id in &st.selection.objects {
+            if st.doc.node(*id).is_some_and(|node| node.try_walk(&mut note).is_break()) {
+                break;
+            }
+        }
+        *kept = Some((std::sync::Arc::downgrade(&st.doc), st.selection.objects.clone(), kinds));
+        kinds
+    })
+}
+
+/// The selection holds type of a kind the command works on, itself or inside the selected objects.
+/// `reason` is why the command is off for a selection whose type is all of other kinds.
+pub(super) fn has_selected_text_kind(s: &Session, takes: fn(TextKinds) -> bool, reason: &str) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    let kinds = selected_text_kinds(s.active().ok_or("no document open")?);
+    if takes(kinds) {
+        Ok(())
+    } else if kinds == TextKinds::default() {
+        Err(NO_TEXT_SELECTED.into())
+    } else {
+        Err(reason.into())
+    }
+}
+
+/// Why a type command is off, or refused, for objects without type.
+const NO_TEXT_SELECTED: &str = "no text objects selected";
+
+/// A selected object or one of its descendants is type of any kind.
+pub(crate) fn has_selected_text(s: &Session) -> std::result::Result<(), String> {
+    has_selected_text_kind(s, |kinds| kinds != TextKinds::default(), NO_TEXT_SELECTED)
+}
+
+/// `type.insert` is enabled for [`has_selected_text`], and with other objects selected while the
+/// Type tool edits type, as it inserts at the tool's caret.
+fn has_text_to_insert_in(s: &Session) -> std::result::Result<(), String> {
+    has_selected_text(s).or_else(|why| {
+        if has_selection(s).is_err() || !s.tool_has_text_selection() {
+            return Err(why);
+        }
+        let edited = s.tool_options().get("editing").and_then(Value::as_u64).map(NodeId);
+        let edits_type = edited.and_then(|id| s.active()?.doc.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
+        if edits_type { Ok(()) } else { Err(why) }
+    })
 }
 
 /// Text objects among `ids` and their descendants.
@@ -201,21 +283,54 @@ fn texts(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
     Ok(t)
 }
 
+/// Is there type among `ids` ([`texts`]) of the kind `cmd` converts, which `takes` tells? Type of that
+/// kind that the params `p` name, itself or by an object holding it, and that can't be edited is an
+/// error ([`check_named_editable`]).
+fn converts(s: &Session, p: &Value, ids: &[NodeId], takes: fn(&TextKind) -> bool, cmd: &str) -> Result<bool> {
+    let d = &s.doc()?.doc;
+    let taken = |id: &NodeId| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if takes(&t.kind));
+    let found: Vec<NodeId> = ids.iter().copied().filter(taken).collect();
+    check_named_editable(s, p, &found, cmd)?;
+    Ok(!found.is_empty())
+}
+
 fn ids_json(ids: &[NodeId]) -> Value {
     json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })
 }
 
+/// Moves the ends of `t`'s ruby spans to where the text before them is now. `moved` holds places in
+/// the text, each as its byte offset before and after the text was rewritten, in order. An end
+/// between two of them keeps its distance from the first.
+fn move_ruby(t: &mut TextObject, moved: &[(usize, usize)]) {
+    let to_new = |v: usize| {
+        let k = moved.partition_point(|&(old, _)| old <= v).saturating_sub(1);
+        moved.get(k).map_or(v, |&(old, new)| new + (v - old.min(v)))
+    };
+    for span in &mut t.ruby {
+        (span.start, span.end) = (to_new(span.start), to_new(span.end));
+    }
+    t.normalize_ruby();
+}
+
 /// Rewrite every run of the given text objects with `f(run text, its byte offset in the text
-/// object, state)`. The state starts afresh for each object, except that a frame given right after
+/// object, state, resized)`. `f` adds to `resized` the end of each character whose length in bytes
+/// it changes, as its offset in the run before and after, so that ruby stays over its characters.
+/// The state starts afresh for each object, except that a frame given right after
 /// the frame before it in a threaded story goes on with that frame's state, so the frames of a story
 /// in thread order read as one text (#8521). `before`, the text read ahead of the first object, sets
 /// the state it starts with and is not rewritten. When no run changes, the document and its undo
 /// history stay as they are.
-fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], before: &str, f: impl Fn(&str, usize, &mut S) -> String) -> Result<usize> {
+fn edit_runs<S: Default>(
+    s: &mut Session,
+    label: &str,
+    ids: &[NodeId],
+    before: &str,
+    f: impl Fn(&str, usize, &mut S, &mut Vec<(usize, usize)>) -> String,
+) -> Result<usize> {
     super::overprint::edit_counted(s, label, |d| {
         let mut changed = 0;
         let mut st = S::default();
-        f(before, 0, &mut st);
+        f(before, 0, &mut st, &mut vec![]);
         // Rewriting runs leaves the threads and the kinds of type as they are. The first object
         // follows none, so only the stories of the others are looked up.
         let links = match ids {
@@ -231,15 +346,20 @@ fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], before: &
             }
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
             let mut any = false;
-            let mut at = 0;
+            let (mut at, mut new_at) = (0, 0);
+            let mut moved = vec![(0, 0)];
             for r in t.runs.iter_mut() {
-                let start = at;
+                let (start, new_start) = (at, new_at);
                 at += r.text.len();
                 // Inline graphics are art, not characters to rewrite.
                 if r.inline.is_some() {
+                    new_at += r.text.len();
                     continue;
                 }
-                let n = f(&r.text, start, &mut st);
+                let mut resized = vec![];
+                let n = f(&r.text, start, &mut st, &mut resized);
+                moved.extend(resized.into_iter().map(|(old, new)| (start + old, new_start + new)));
+                new_at += n.len();
                 if n != r.text {
                     r.text = n;
                     any = true;
@@ -247,6 +367,9 @@ fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], before: &
             }
             if any {
                 changed += 1;
+                if moved.len() > 1 {
+                    move_ruby(t, &moved);
+                }
                 refresh_bounds(t);
             }
         }
@@ -310,7 +433,7 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
     // The first call reads `before`, which only sets the state.
     let seeding = std::cell::Cell::new(true);
     let grown = std::cell::Cell::new(0isize);
-    edit_runs::<CaseState>(s, "Change Case", &ids, &before, |text, start, st| {
+    edit_runs::<CaseState>(s, "Change Case", &ids, &before, |text, start, st, resized| {
         let seed = seeding.replace(false);
         if !st.started {
             st.started = true;
@@ -319,11 +442,10 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
         let mut out = String::with_capacity(text.len());
         for (i, c) in text.char_indices() {
             let changes = !seed && range.is_none_or(|(a, b)| (a..b).contains(&(start + i)));
+            let was = out.len();
             let mut put = |cased: &mut dyn Iterator<Item = char>| {
                 if changes {
-                    let was = out.len();
                     out.extend(cased);
-                    grown.set(grown.get() + (out.len() - was) as isize - c.len_utf8() as isize);
                 } else {
                     out.push(c);
                 }
@@ -353,6 +475,11 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
                         st.sentence = true;
                     }
                 }
+            }
+            let (length, new_length) = (c.len_utf8(), out.len() - was);
+            if new_length != length {
+                grown.set(grown.get() + new_length as isize - length as isize);
+                resized.push((i + length, out.len()));
             }
             st.prev = Some(c);
         }
@@ -459,12 +586,11 @@ struct PunctCounts {
 /// The text before the run being rewritten, across the runs of one text object.
 #[derive(Default)]
 struct PunctState {
-    /// The character before the run.
-    prev: Option<char>,
+    /// The characters before the run, back to an inline graphic. Without Smart Quotes, only the last
+    /// ones are kept, and whether a quote opens is not read.
+    before: QuoteContext,
     /// The number of spaces since the last period, while only spaces follow it.
     after_period: Option<usize>,
-    /// An inline graphic comes right before the run.
-    after_graphic: bool,
 }
 
 /// The fractions Expert Fractions writes as one character: every fraction Unicode encodes as a
@@ -632,21 +758,19 @@ fn smarten(text: &str, style: &CharStyle, next: [Option<char>; 2], o: &Punct, st
         .is_some_and(|f| f.covers(c))
     };
     if o.fractions && s.contains('/') {
-        let before = if st.after_graphic { None } else { st.prev };
-        s = expert_fractions(&s, before, next, &mut covers, &mut n.fractions);
+        s = expert_fractions(&s, st.before.last(), next, &mut covers, &mut n.fractions);
     }
-    st.after_graphic = false;
     if (o.fi_ligatures || o.fl_ligatures) && s.contains('f') {
         s = ligatures(&s, o, &mut covers, n);
     }
     match &o.quotes {
         Some(q) => {
-            let out = q.apply(&s, &mut st.prev);
+            let out = q.apply(&s, &mut st.before, next[0]);
             n.quotes += s.chars().zip(out.chars()).filter(|(a, b)| a != b).count();
             out
         }
         None => {
-            st.prev = s.chars().last().or(st.prev);
+            s.chars().for_each(|c| st.before.push(c));
             s
         }
     }
@@ -700,10 +824,11 @@ fn smart_punctuation(s: &mut Session, p: &Value) -> Result<Value> {
                 let len = t.runs[i].text.len();
                 moved.push((old_at, new_at));
                 if t.runs[i].inline.is_some() {
-                    // A graphic separates the characters on either side of it for Smart Spaces and
-                    // Expert Fractions; quotes still read the character before it.
+                    // A graphic separates the characters on either side of it for Smart Spaces, Expert
+                    // Fractions and apostrophes; a quote after it still opens or closes by the
+                    // character before it.
                     st.after_period = None;
-                    st.after_graphic = true;
+                    st.before.chars = [None; _];
                     (old_at, new_at) = (old_at + len, new_at + len);
                     continue;
                 }
@@ -741,14 +866,7 @@ fn smart_punctuation(s: &mut Session, p: &Value) -> Result<Value> {
                 changed += 1;
                 // Each ruby end moves with the text before it; an end inside a character keeps its
                 // distance from the last place recorded before it.
-                let to_new = |v: usize| {
-                    let k = moved.partition_point(|&(old, _)| old <= v).saturating_sub(1);
-                    moved.get(k).map_or(v, |&(old, new)| new + (v - old.min(v)))
-                };
-                for span in &mut t.ruby {
-                    (span.start, span.end) = (to_new(span.start), to_new(span.end));
-                }
-                t.normalize_ruby();
+                move_ruby(t, &moved);
                 refresh_bounds(t);
             }
         }
@@ -771,10 +889,10 @@ fn smart_punctuation(s: &mut Session, p: &Value) -> Result<Value> {
 // ---------- Area / Point conversion ----------
 
 fn to_area(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = texts(s, p, "type.convertToAreaType")?;
+    const C: &str = "type.convertToAreaType";
+    let ids = texts(s, p, C)?;
     // With no point type among the objects, the document and its undo history stay as they are.
-    let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, TextKind::Point))) {
+    if !converts(s, p, &ids, |kind| matches!(kind, TextKind::Point), C)? {
         return Ok(ids_json(&ids));
     }
     s.edit("Convert To Area Type", |d, _| {
@@ -834,18 +952,18 @@ pub(super) fn point_to_area(t: &mut TextObject) {
     }
     let framed = |top: f64| {
         let frame = lay.line_xf.transform_rect_bbox(Rect::new(b.x0, top, b.x1, b.y1.max(top + 1.0)));
-        TextKind::Area { frame: shapes::rectangle(frame) }
+        shapes::rectangle(frame)
     };
     let first = lay.lines.first();
     let top = first.map_or(b.y0, |l| l.baseline - l.first_baseline);
-    t.kind = framed(top);
+    t.set_new_frame(framed(top));
     // Area type moves its first line on to make room for its ruby, which point type does not: the
     // frame's top moves back by as much.
     if let Some(first) = first.filter(|_| !t.ruby.is_empty()) {
         let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &TextObject { wrap: vec![], ..t.clone() });
         let moved = laid.lines.first().map(|l| (lay.line_xf.inverse() * laid.line_xf * craft_geom::Point::new(l.x0, l.baseline)).y - first.baseline);
         if let Some(moved) = moved.filter(|m| m.is_finite()) {
-            t.kind = framed(top - moved);
+            t.set_new_frame(framed(top - moved));
         }
     }
     refresh_bounds(t);
@@ -1168,7 +1286,7 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     let placed = |sl: f64, depth: f64| lay.line_xf.transform_rect_bbox(Rect::new(lo - sl, top, lo - sl + room, top + depth.max(1.0)));
     let block = |frame: Rect| {
         let mut out = t.clone();
-        out.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+        out.set_new_frame(shapes::rectangle(frame));
         out.dynamic_text = true;
         refresh_bounds(&mut out);
         out
@@ -1242,11 +1360,23 @@ fn locate(runs: &[TextRun], byte: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// Where the text `plain` that does not fit its frame starts when `lay` wraps the line before it: past
+/// the spaces that end that line. `None` when all the text fits, no line does, or a paragraph return or a
+/// forced line break ends the last line.
+fn overflow_wrap(lay: &vectorcraft_text::TextLayout, plain: &str) -> Option<usize> {
+    let last = lay.lines.last().filter(|l| lay.overflow && l.end > 0)?;
+    let (held, left) = plain.split_at_checked(last.end)?;
+    let hard = ['\n', '\u{2028}'];
+    // The spaces after a break indent the next line.
+    let left = if held.ends_with(hard) { "" } else { left.trim_start_matches(' ') };
+    (!left.is_empty() && !left.starts_with(hard)).then(|| plain.len() - left.len())
+}
+
 fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = texts(s, p, "type.convertToPointType")?;
+    const C: &str = "type.convertToPointType";
+    let ids = texts(s, p, C)?;
     // With no area type among the objects, the document and its undo history stay as they are.
-    let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, TextKind::Area { .. }))) {
+    if !converts(s, p, &ids, |kind| matches!(kind, TextKind::Area { .. }), C)? {
         return Ok(ids_json(&ids));
     }
     s.edit("Convert To Point Type", |d, _| {
@@ -1265,6 +1395,8 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             // A line after a paragraph return or a forced line break (U+2028) already starts there.
             let hard = |b: usize| plain.get(..b).is_some_and(|s| s.ends_with(['\n', '\u{2028}']));
             let mut breaks: Vec<usize> = lay.lines.iter().skip(1).map(|l| l.start).filter(|&b| b > 0 && !hard(b)).collect();
+            // The first line that the frame has no room for is not among the lines.
+            breaks.extend(overflow_wrap(&lay, &plain));
             breaks.sort_unstable();
             breaks.dedup();
             for b in breaks.into_iter().rev() {
@@ -1276,18 +1408,27 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 } else if let Some((ri, bi)) = locate(&t.runs, b) {
                     t.splice_paras(b, b, "\n");
-                    // Never inside an inline graphic's run: at the end of the run before it, or a
-                    // run of its own.
-                    match t.runs.get(ri) {
-                        Some(r) if r.inline.is_some() => match ri.checked_sub(1).and_then(|p| t.runs.get_mut(p)) {
-                            Some(prev) if prev.inline.is_none() => prev.text.push('\n'),
-                            _ => {
-                                let style = t.runs.get(ri).map(|r| r.style.clone()).unwrap_or_default();
-                                t.runs.insert(ri, TextRun::new("\n", style));
-                            }
-                        },
+                    // Before a run's first character the break ends the run before, so that character
+                    // stays first and keeps its glyph choice. Never inside an inline graphic's run:
+                    // at the end of the run before it, or a run of its own (also after a graphic).
+                    let inline = t.runs.get(ri).is_some_and(|r| r.inline.is_some());
+                    match ri.checked_sub(1).and_then(|p| t.runs.get_mut(p)) {
+                        Some(prev) if bi == 0 && prev.inline.is_none() => prev.text.push('\n'),
+                        _ if inline || bi == 0 => {
+                            let mut style = t.runs.get(ri).map(|r| r.style.clone()).unwrap_or_default();
+                            style.glyph_alternate = None;
+                            t.runs.insert(ri, TextRun::new("\n", style));
+                        }
                         _ => t.runs[ri].text.insert(bi, '\n'),
                     }
+                    // The break is added here, not put in place of a space: ruby after it moves with the text.
+                    t.ruby_after_replace(b, b, 1);
+                }
+                // A word hyphenated there keeps its hyphen, before the break, as text.
+                if lay.hyphenated_at(b) {
+                    vectorcraft_text::edit::replace_range(&mut t.runs, b, b, "-");
+                    vectorcraft_text::edit::clear_hyphen_spacing(&mut t.runs, b);
+                    t.ruby_after_replace(b, b, 1);
                 }
             }
             // Where the lines' room starts and ends in the frame.
@@ -1559,19 +1700,17 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
     let fraction = |k: &str| -> Result<Option<f64>> {
         match p.get(k) {
             None | Some(Value::Null) => Ok(None),
-            Some(v) => v.as_f64().filter(|x| x.is_finite()).map(|x| Some(x.clamp(0.0, 1.0))).ok_or_else(|| bad(C, format!("`{k}` is a number 0..1"))),
+            Some(v) => in_range(v.as_f64().ok_or_else(|| bad(C, format!("`{k}` is a number 0..1")))?, k, (0.0, 1.0), C).map(Some),
         }
     };
     // On an open path the text may start before the path's start (below 0, see
     // `TextKind::path_text_start`); on a closed path a start below 0 is the path's start.
     let start = match crate::cmd::given(p, "start") {
         None => None,
-        Some(v) => Some(
-            v.as_f64()
-                .filter(|x| x.is_finite())
-                .map(|x| x.clamp(-vectorcraft_doc::PATH_LEAD_MAX, 1.0))
-                .ok_or_else(|| bad(C, "`start` is a number up to 1 (below 0: before an open path's start)"))?,
-        ),
+        Some(v) => {
+            let start = v.as_f64().ok_or_else(|| bad(C, "`start` is a number up to 1 (below 0: before an open path's start)"))?;
+            Some(in_range(start, "start", (-vectorcraft_doc::PATH_LEAD_MAX, 1.0), C)?)
+        }
     };
     let start_on = |path: &craft_geom::PathData, v: f64| if path.is_closed() { v.max(0.0) } else { v };
     // `end: null` puts the end bracket back at the end of the path.
@@ -1587,7 +1726,7 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let spacing = match crate::cmd::given(p, "spacing") {
         None => None,
-        Some(_) => Some(number_or(p, "spacing", 0.0, C)?.clamp(-1000.0, 1000.0)),
+        Some(_) => Some(number_in(p, "spacing", 0.0, (-1000.0, 1000.0), C)?),
     };
     // Without a flip, when every object already has every value given, the document and its undo
     // history stay as they are.
@@ -1745,27 +1884,31 @@ fn dynamic_text(s: &mut Session, p: &Value) -> Result<Value> {
         (ids, on, planned, converted)
     };
     if !planned.is_empty() {
-        s.edit("Dynamic Text", |d, _| {
+        let settled = s.edit("Dynamic Text", |d, _| {
             for (id, after) in &planned {
                 if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
                     **t = after.clone();
                 }
             }
             if converted.is_empty() {
-                return Ok(());
+                return Ok(true);
             }
             // The new area type takes the Text Wrap shapes above it; one that has any is fitted
             // again around them, with the depth that holds every line.
-            for id in vectorcraft_doc::text::resolve_wrap(None, d) {
-                let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { continue };
+            let changed = vectorcraft_doc::text::resolve_wrap(None, d);
+            let mut work = super::textwrap::MAX_WRAP_WORK;
+            let settled = super::textwrap::lay_out_wrapped(d, changed, &mut work, |id, t| {
                 let block = converted.iter().find(|(c, _)| *c == id).and_then(|(_, src)| point_to_block(src, &t.wrap));
                 match block {
-                    Some(block) => **t = block,
+                    Some(block) => *t = block,
                     None => refresh_bounds(t),
                 }
-            }
-            Ok(())
+            });
+            Ok(settled)
         })?;
+        if !settled {
+            s.note_settled_warning(super::textwrap::NOT_WRAPPED_AGAIN);
+        }
     }
     let d = &s.doc()?.doc;
     let fit =
@@ -1873,6 +2016,8 @@ fn with_preset(t: &TextObject, preset: &str, align: vectorcraft_doc::PathAlign, 
         });
     let mut out = t.clone();
     out.kind = TextKind::OnPath { path, start, end: None };
+    // The shape's path replaces the one the text followed.
+    out.fitted = None;
     out.path_align = align;
     out.dynamic_text = true;
     if flip {
@@ -2180,13 +2325,11 @@ fn in_font(change: &CharChange, st: CharStyle) -> CharStyle {
     vectorcraft_text::edit::with_insert_font(st, fitted.font_family, fitted.font_style)
 }
 
-/// What `type.insert` returns: the objects it changed, and a warning when a font of `fonts`, which
+/// What `type.insert` returns: the objects it changed, and the warnings when a font of `fonts`, which
 /// it set the text in, isn't available.
 fn inserted(ids: &[NodeId], fonts: BTreeSet<super::fonts::UsedFont>) -> Value {
     let mut out = ids_json(ids);
-    if let Some(w) = super::fonts::set_font_warning(fonts) {
-        out["warning"] = json!(w);
-    }
+    super::fonts::warn_set_fonts(&mut out, fonts);
     out
 }
 
@@ -2415,9 +2558,16 @@ fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
             if hits.is_empty() {
                 continue;
             }
-            // Last match first, so the offsets of earlier ones stay valid.
-            for (a, b) in hits.into_iter().rev() {
-                replace_match(t, a, b, &rep, &styles);
+            if q.find.contains('\n') && !rep.contains('\n') {
+                // The matches join paragraphs, whose characters go straight to the style of the first.
+                let edits: Vec<_> = hits.into_iter().map(|(a, b)| (a, b, rep.as_str())).collect();
+                vectorcraft_text::edit::replace_plain_each(t, &edits, &styles);
+            } else {
+                // Last match first, so the offsets of earlier ones stay valid, and a paragraph after
+                // a break put in takes the style that the one before it had, not the first one's.
+                for (a, b) in hits.into_iter().rev() {
+                    replace_match(t, a, b, &rep, &styles);
+                }
             }
             changed += 1;
             refresh_bounds(t);
@@ -2537,28 +2687,31 @@ fn replace_one(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- Paste without Formatting ----------
 
-fn strip_formatting(n: &mut vectorcraft_doc::Node) {
+/// Set the type in `n` in the attributes `plain`, in one run, but for its paints ([`PlainType::unpainted`]).
+fn strip_formatting(n: &mut vectorcraft_doc::Node, plain: &PlainType) {
     if let NodeKind::Text(t) = &mut n.kind {
         let text = t.plain_text();
-        t.runs = vec![TextRun { text, style: CharStyle::default(), inline: None }];
-        t.set_all_paras(Default::default());
+        t.runs = vec![TextRun { text, style: plain.unpainted(), inline: None }];
+        t.set_all_paras(plain.para.clone());
         refresh_bounds(t);
     }
     // A graph keeps its labels' character and paragraph formats for each redraw: they go with the
     // labels' own formatting, and the labels are set in a new graph's label formats. The graph's generated
     // bounds follow its changed labels, so the next redraw does not read them as a move.
     if n.extras().graph.is_some() {
-        super::graph::edit_graph_art(n, |n| super::graph::plain_labels(n, &strip_formatting));
+        super::graph::edit_graph_art(n, |n| super::graph::plain_labels(n, &|n| strip_formatting(n, plain)));
         return;
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
-            strip_formatting(std::sync::Arc::make_mut(c));
+            strip_formatting(std::sync::Arc::make_mut(c), plain);
         }
     }
 }
 
 fn paste_plain(s: &mut Session, p: &Value) -> Result<Value> {
+    // Showing merged colors copies each object's mask.
+    s.clipboard.check_mask_copies(1)?;
     let saved = s.clipboard.nodes.clone();
     // Pasted colors linked to a swatch merged with the document's show its color, so a pasted pie's legend labels take
     // the contrast of the wedges as pasted. A `swatchConflict` the paste refuses is left to its error.
@@ -2567,13 +2720,19 @@ fn paste_plain(s: &mut Session, p: &Value) -> Result<Value> {
         let d = std::sync::Arc::clone(&st.doc);
         s.clipboard.show_merged_colors(&d, &choices, same_doc);
     }
-    for n in &mut s.clipboard.nodes {
-        strip_formatting(n);
-    }
     let paste = find_command("edit.paste").map(|c| c.run).ok_or_else(|| EngineError::Other("paste unavailable".into()))?;
-    s.clipboard.unformatted = true;
+    let d = std::sync::Arc::clone(&s.doc()?.doc);
+    let plain = PlainType::of(&d);
+    {
+        // Measured in the fonts of the document, for the place it is pasted at.
+        let _fonts = (!d.composite_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
+        s.clipboard.nodes.iter_mut().for_each(|n| strip_formatting(n, &plain));
+    }
+    // The paste edits the document without a copy.
+    drop(d);
+    s.clipboard.unformatted = Some(std::sync::Arc::new(plain));
     let r = paste(s, p);
-    s.clipboard.unformatted = false;
+    s.clipboard.unformatted = None;
     s.clipboard.nodes = saved;
     if r.is_ok()
         && let Some(e) = s.active_mut().and_then(|d| d.history.undo.last_mut())
@@ -2585,7 +2744,37 @@ fn paste_plain(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::unicode_char;
+    use serde_json::json;
+
+    use super::{TEXT_KINDS_FOUND, find_command, unicode_char};
+
+    /// The type commands' enabled checks walk the selection once between them, and again after the
+    /// selection changes and after an edit that keeps the selection.
+    #[test]
+    fn the_kinds_of_selected_type_are_found_once_for_each_document_and_selection() {
+        let mut s = crate::Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let rect = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+        let point = s.execute("text.create", &json!({"x": 10, "y": 200, "text": "Point"})).unwrap()["id"].clone();
+        let on = |s: &crate::Session| {
+            ["text.areaOptions", "type.pathOptions", "type.convertToAreaType", "type.convertToPointType", "type.changeCase"]
+                .map(|id| (find_command(id).unwrap().enabled)(s).is_ok())
+        };
+        let found = || TEXT_KINDS_FOUND.replace(0);
+        s.execute("select.set", &json!({"ids": [rect]})).unwrap();
+        found();
+        assert_eq!(on(&s), [false; 5]);
+        assert_eq!(found(), 1, "five checks of one selection");
+        s.execute("select.set", &json!({"ids": [point]})).unwrap();
+        found();
+        assert_eq!(on(&s), [false, false, true, false, true]);
+        assert_eq!(found(), 1, "another selection");
+        s.execute("type.convertToAreaType", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [point]})).unwrap();
+        found();
+        assert_eq!(on(&s), [true, false, false, true, true], "the same object is area type after the edit");
+        assert_eq!(found(), 1, "an edited document");
+    }
 
     #[test]
     fn unicode_char_rejects_sign_in_hex_digits() {

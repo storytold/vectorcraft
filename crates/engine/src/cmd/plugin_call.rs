@@ -31,7 +31,8 @@ use super::CommandSpec;
 use crate::{EngineError, Result, Session};
 
 /// Command ids a plug-in may never call, by their start: plug-ins, scripts and actions, files,
-/// documents and links, the clipboard, preferences, the view and the app, and the undo history.
+/// documents and links, the clipboard, preferences, the view and the app, the undo history and
+/// the Action Studio list.
 const DENIED_PREFIXES: &[&str] = &[
     "plugin.",
     "script.",
@@ -60,6 +61,7 @@ const DENIED_PREFIXES: &[&str] = &[
     "edit.redo",
     "edit.clearHistory",
     "history.",
+    "actionStudio.",
     "edit.copy",
     "edit.cut",
     "edit.paste",
@@ -67,6 +69,7 @@ const DENIED_PREFIXES: &[&str] = &[
     "edit.colorSettings",
     "edit.dropSelection",
     "symbol.placeFromDocument",
+    "pattern.addFromDocument",
     "artboard.copy",
     "artboard.cut",
     "text.rescanFonts",
@@ -74,6 +77,7 @@ const DENIED_PREFIXES: &[&str] = &[
     "text.useDocumentFonts",
     "text.documentFonts",
     "text.fontList",
+    "text.paste",
     "text.spelling.",
     // Language packs: downloads into, and removals from, the font store the Craft apps share.
     "proof.",
@@ -303,6 +307,7 @@ pub(crate) const NOT_FILES: &[(&str, &str)] = &[
     ("symbol.instance.selectPart", "path"),
     ("symbol.replace", "path"),
     ("object.objectsOnPath.attach", "path"),
+    ("type.fitTextToPath", "path"),
 ];
 
 /// Commands and the keys from the top of their params down to a key in [`FILE_KEYS`] that, there,
@@ -337,7 +342,7 @@ const FILES_OR_LINKS: &[(&str, &str)] = &[("svgInteractivity.addFile", "file"), 
 /// of the commands its `…` entries name does ([`super::params::accepted_keys`]), or its schema has
 /// it? When the description doesn't say which keys it takes, any `key:` in its text counts
 /// ([`names_key`]). A word in its prose, in a nested object or in its result isn't a param.
-fn takes_param(spec: &CommandSpec, key: &str) -> bool {
+pub(crate) fn takes_param(spec: &CommandSpec, key: &str) -> bool {
     spec.schema.is_some_and(|s| s.params.iter().any(|p| p.name == key)) || described_param(spec.params, key)
 }
 
@@ -752,8 +757,7 @@ pub(crate) struct Saved {
     copies: u64,
     untitled_counter: u32,
     explicit_undo_group: Option<Option<String>>,
-    prefs: crate::Prefs,
-    deleted_export_presets: std::collections::BTreeSet<String>,
+    prefs: super::prefscmds::SavedPrefs,
     menu: super::menucmds::MenuState,
     gradient_stop: Option<(usize, super::gradient::StopOwner)>,
     gradient_mid: Option<(usize, super::gradient::StopOwner)>,
@@ -784,8 +788,7 @@ impl Saved {
             copies: s.copies,
             untitled_counter: s.untitled_counter,
             explicit_undo_group: s.explicit_undo_group.clone(),
-            prefs: s.prefs.clone(),
-            deleted_export_presets: s.deleted_export_presets.clone(),
+            prefs: super::prefscmds::SavedPrefs::of(s),
             menu: s.menu.clone(),
             gradient_stop: s.gradient_stop,
             gradient_mid: s.gradient_mid,
@@ -815,11 +818,8 @@ impl Saved {
         s.copies = self.copies;
         s.untitled_counter = self.untitled_counter;
         s.explicit_undo_group = self.explicit_undo_group;
-        if self.prefs.trim_inner_stroke_lobes != s.prefs.trim_inner_stroke_lobes {
-            vectorcraft_render::effects::stroke::set_trim_inner_lobes(self.prefs.trim_inner_stroke_lobes);
-        }
-        s.prefs = self.prefs;
-        s.deleted_export_presets = self.deleted_export_presets;
+        let replaced_prefs = self.prefs.restore(s);
+        s.put_back_tool_settings(&replaced_prefs);
         s.menu = self.menu;
         s.gradient_stop = self.gradient_stop;
         s.gradient_mid = self.gradient_mid;
@@ -866,6 +866,7 @@ mod tests {
             "edit.redo",
             "edit.copy",
             "edit.paste",
+            "text.paste",
             "object.repeater.tool",
             "prefs.set",
             "select.clearSizeReference",
@@ -1152,67 +1153,6 @@ mod tests {
         assert_eq!(key_location("linksFolder"), None);
         assert_eq!(key_location("sourceFolder"), Some(Location::Folder));
         assert_eq!(key_location("pathData"), None);
-    }
-
-    /// A key keeps the meaning its command gives it at every depth: a call (`{command, params}`) and a
-    /// recorded step (`[command id, params]`) carry their command's exceptions down, and a custom
-    /// arrowhead's outline is part of the document only at its own place in `stroke.set`.
-    #[test]
-    fn a_params_place_follows_its_command() {
-        use serde_json::json;
-        let at = |place: ParamsPlace, keys: &[&str]| {
-            let mut place = place;
-            let mut location = None;
-            for k in keys {
-                (place, location) = place.member(k, None);
-            }
-            location
-        };
-        assert_eq!(at(ParamsPlace::of("text.createInPath"), &["path"]), None);
-        assert_eq!(at(ParamsPlace::of("text.createInPath"), &["options", "path"]), Some(Location::File));
-        assert_eq!(at(ParamsPlace::of("stroke.set"), &["endArrow", "Custom", "path"]), None);
-        assert_eq!(at(ParamsPlace::of("stroke.set"), &["endArrow", "Custom", "file"]), Some(Location::File));
-        assert_eq!(at(ParamsPlace::of("no.such.command"), &["path"]), Some(Location::File));
-        assert_eq!(at(ParamsPlace::top(None), &["destinationFolder"]), Some(Location::Folder));
-        let call = json!({"command": "text.createInPath", "params": {"path": [[0, 0]]}});
-        let carried = call.as_object().and_then(ParamsPlace::carried);
-        let (inner, location) = ParamsPlace::of("command.batch").member("params", carried);
-        assert_eq!(location, None);
-        assert_eq!(inner.member("path", None).1, None);
-        assert_eq!(ParamsPlace::carried(&serde_json::Map::new()).map(|_| ()), None);
-        let unknown = json!({"command": "no.such.command", "params": {}});
-        assert!(unknown.as_object().and_then(ParamsPlace::carried).is_none());
-        let step = [json!("text.createInPath"), json!({"path": [[0, 0]]})];
-        let place = ParamsPlace::top(None).item(1, ParamsPlace::step(&step));
-        assert_eq!(place.member("path", None).1, None);
-        assert_eq!(ParamsPlace::top(None).item(0, ParamsPlace::step(&step)).member("path", None).1, Some(Location::File));
-        assert!(ParamsPlace::step(&[json!("text.createInPath")]).is_none());
-    }
-
-    /// The members of `xrefPaths` name files whatever the references are called, also a reference named
-    /// as a folder key or `params`, and the keys next to `xrefPaths` keep their own meaning.
-    #[test]
-    fn members_of_xref_paths_name_files() {
-        use serde_json::json;
-        let (dxf, location) = ParamsPlace::of("document.open").member("dxf", None);
-        assert_eq!(location, None);
-        assert_eq!(dxf.member("Plan", None).1, None);
-        let (files, location) = dxf.member("xrefPaths", None);
-        assert_eq!(location, Some(Location::File));
-        assert!(files.holds_named_files() && !dxf.holds_named_files());
-        assert!(files.holds_names() && !dxf.holds_names());
-        assert!(ParamsPlace::of("dataset.set").member("values", None).0.holds_names());
-        assert_eq!(files.member("Plan", None).1, Some(Location::File));
-        assert_eq!(files.member("folder", None).1, Some(Location::File));
-        let call = json!({"command": "text.createInPath", "params": "plan.dxf"});
-        let carried = call.as_object().and_then(ParamsPlace::carried);
-        assert!(carried.is_some());
-        assert_eq!(files.member("params", carried).1, Some(Location::File));
-        let step = [json!("text.createInPath"), json!({"path": "plan.dxf"})];
-        assert_eq!(files.item(1, ParamsPlace::step(&step)).member("path", None).1, Some(Location::File));
-        // A data set's values are names and text, also under this key.
-        let (values, _) = ParamsPlace::of("dataset.set").member("values", None);
-        assert_eq!(values.member("xrefPaths", None).0.member("Plan", None).1, None);
     }
 
     /// A file key counts as a command's param only where its description takes it: not a word in

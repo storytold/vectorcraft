@@ -167,7 +167,7 @@ mod tests {
     fn every_tool_takes_the_options_it_reports() {
         const TYPE: &[&str] = &["type", "areaType", "typeOnPath", "verticalType", "verticalAreaType", "verticalTypeOnPath"];
         const READ_ONLY: &[(&[&str], &[&str])] = &[
-            (&["directSelection", "groupSelection", "lasso", "polygonalLasso", "mesh", "magicWand"], &["meshPoints"]),
+            (&["directSelection", "groupSelection", "sharedPoints", "lasso", "polygonalLasso", "mesh", "magicWand"], &["meshPoints"]),
             (TYPE, &["editing"]),
             (&["puppetWarp"], &["pins", "selected"]),
             // With nothing queued, `current` (0) is no file's index either.
@@ -175,7 +175,7 @@ mod tests {
         ];
         let read_only = |id: &str, k: &str| READ_ONLY.iter().any(|(ids, keys)| ids.contains(&id) && keys.contains(&k));
         // Tools that `create` makes and the catalog doesn't list.
-        let extra = ["place", "dimension", crate::cropimage::ID, "intertwine", crate::repeater::ID];
+        let extra = ["place", crate::fit_text::ID, "dimension", crate::cropimage::ID, "intertwine", crate::repeater::ID];
         let mut refused = Vec::new();
         let mut check = |id: &str, tool: &dyn Tool, after: &str| {
             let Some(mut options) = tool.options().as_object().cloned() else { return };

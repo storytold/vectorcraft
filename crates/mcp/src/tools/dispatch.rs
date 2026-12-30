@@ -1,10 +1,11 @@
 use super::definitions::{INSPECT_KEYS, SAVE_FILE_OPTIONS, tool_definitions};
 use super::handlers::{
-    Args, absolute_path, add_text, answer_dialog, apply_paint, draw_path, draw_shape, exec, image_result, max_side, need_ui, req_str, screenshot,
-    select_ids, transform,
+    Args, absolute_path, add_text, answer_dialog, apply_paint, draw_path, draw_shape, exec, image_result, max_side, need_ui, opt_path, req_str,
+    screenshot, select_ids, transform,
 };
 use super::{ARTBOARD_PARAMS, Backend, Map, ToolResult, Value, json, writable_format};
 use vectorcraft_doc::resample::{Resample, fitted};
+use vectorcraft_engine::cmd::fileio::check_acknowledge_loss;
 use vectorcraft_engine::cmd::filter_command_catalog;
 
 /// The `menu` argument of the command listings.
@@ -86,7 +87,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
                 Some(v @ Value::Object(_)) => v.clone(),
                 Some(_) => return Err("`params` must be an object".into()),
             };
-            let method = if name == "invoke_menu" && b.has_ui() { "ui.menu.invoke" } else { "engine.execute" };
+            let method = if name == "invoke_menu" && b.ui()? { "ui.menu.invoke" } else { "engine.execute" };
             j(b.call(method, json!({"command": cmd, "params": params}))?)
         }
         "doc_inspect" | "inspect_document" => {
@@ -191,40 +192,22 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             j(b.call("app.open", p)?)
         }
         "save_file" => {
-            let mut p = json!({"path": a.get("path").and_then(Value::as_str).map(|p| absolute_path(b, p)).transpose()?});
+            let mut p = json!({"path": opt_path(b, a)?});
             for k in SAVE_FILE_OPTIONS {
                 if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
                     p[k] = v.clone();
                 }
             }
+            // The app that answers can be an older one, which reads a wrong value as false.
+            check_acknowledge_loss(&p, "save_file", true).map_err(|e| e.to_string())?;
             // The app writes the file before it replies, even with Background Save on, so a failed
             // save is this call's error.
-            if b.has_ui() {
+            if b.ui()? {
                 p["wait"] = json!(true);
             }
             j(b.call("app.save", p)?)
         }
-        "export" => {
-            // One params object for every backend; the named arguments win over `options` (a named
-            // artboard or range replaces every artboard choice in `options`).
-            let mut params = a.get("options").and_then(Value::as_object).cloned().unwrap_or_default();
-            if ["artboard", "range"].iter().any(|k| a.get(*k).is_some_and(|v| !v.is_null())) {
-                for k in ARTBOARD_PARAMS {
-                    params.remove(k);
-                }
-            }
-            for k in named_export_params(a) {
-                if let Some(v) = a.get(*k).filter(|v| !v.is_null()) {
-                    params.insert((*k).into(), v.clone());
-                }
-            }
-            if let Some(path) = params.get("path").and_then(Value::as_str) {
-                let path = absolute_path(b, path)?;
-                params.insert("path".into(), json!(path));
-            }
-            let cmd = if a.get("selection").and_then(Value::as_bool) == Some(true) { "document.exportSelection" } else { "document.export" };
-            j(exec(b, cmd, Value::Object(params))?)
-        }
+        "export" => j(export(b, a)?),
         "add_text" => j(add_text(b, a)?),
         "apply_effect" => {
             let Some(effect) = a.get("effect").and_then(Value::as_str) else {
@@ -271,15 +254,44 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
     }
 }
 
+/// Runs the export command for either backend. Named non-null arguments override `options`.
+/// A named artboard or range replaces every artboard choice in `options`.
+fn export(b: &mut dyn Backend, a: &Args) -> Result<Value, String> {
+    let mut params = match a.get("options") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(options)) => options.clone(),
+        Some(_) => return Err("`options` must be an object".into()),
+    };
+    if ["artboard", "range"].iter().any(|k| a.get(*k).is_some_and(|v| !v.is_null())) {
+        for k in ARTBOARD_PARAMS {
+            params.remove(k);
+        }
+    }
+    for k in named_export_params(a) {
+        if let Some(v) = a.get(*k).filter(|v| !v.is_null()) {
+            params.insert((*k).into(), v.clone());
+        }
+    }
+    if let Some(path) = params.get("path").and_then(Value::as_str) {
+        let path = absolute_path(b, path)?;
+        params.insert("path".into(), json!(path));
+    }
+    let cmd = if a.get("selection").and_then(Value::as_bool) == Some(true) { "document.exportSelection" } else { "document.export" };
+    let params = Value::Object(params);
+    // The app that answers can be an older one, which reads a wrong value as false.
+    check_acknowledge_loss(&params, cmd, false).map_err(|e| e.to_string())?;
+    exec(b, cmd, params)
+}
+
 /// The named `export` arguments passed on to `document.export`. `scale` is raster pixels per
 /// point, so only a raster format gets it: DXF's own (drawing units per unit, given in `options`)
 /// would resize the drawing and leave its units unset.
 fn named_export_params(a: &Args) -> &'static [&'static str] {
     let format = writable_format(a.get("format").and_then(Value::as_str), a.get("path").and_then(Value::as_str));
     if format.is_ok_and(|f| f.raster) {
-        &["path", "format", "scale", "artboard", "range", "outlineText"]
+        &["path", "format", "scale", "artboard", "range", "outlineText", "acknowledgeLoss"]
     } else {
-        &["path", "format", "artboard", "range", "outlineText"]
+        &["path", "format", "artboard", "range", "outlineText", "acknowledgeLoss"]
     }
 }
 

@@ -19,6 +19,7 @@ mod links;
 mod liquify;
 mod livepaint;
 mod move_offsets;
+mod olderapp;
 mod pen;
 mod persp;
 mod place;
@@ -362,9 +363,11 @@ fn headless_command_list_includes_ui_commands() {
     let r = call(&mut s, 40, "command_run", json!({"id": "view.fitArtboard", "params": {}}));
     assert_eq!(r["isError"], true, "{r}");
     assert!(text_of(&r).contains("needs the open VectorCraft window"), "{r}");
-    let r = call(&mut s, 41, "command_run", json!({"id": "type.addSessionFonts", "params": {}}));
-    assert_eq!(r["isError"], true, "{r}");
-    assert!(text_of(&r).contains("available only in the VectorCraft web app"), "{r}");
+    for (n, id) in [(41, "type.addSessionFonts"), (42, "type.addedFonts")] {
+        let r = call(&mut s, n, "command_run", json!({"id": id, "params": {}}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(text_of(&r).contains("available only in the VectorCraft web app"), "{r}");
+    }
 }
 
 /// Desktop commands that the app refuses for every automated request are not offered through
@@ -374,7 +377,8 @@ fn headless_does_not_send_keyboard_only_commands_to_connect() {
     let mut s = server();
     rpc(&mut s, 1, "initialize", json!({"protocolVersion": PROTOCOL_VERSION}));
     s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
-    for (n, id) in ["attributes.openUrl", "file.export.svg.browser", "file.saveForWeb.browser", "file.showPackage"].iter().enumerate() {
+    let ids = ["attributes.openUrl", "file.export.svg.browser", "file.reveal", "file.saveForWeb.browser", "file.showPackage", "links.reveal"];
+    for (n, id) in ids.iter().enumerate() {
         assert!(crate::ui_catalog::UI_COMMANDS.iter().any(|(cid, ..)| cid == id), "{id} is not a desktop UI command");
         let r = call(&mut s, 10 + n as u64, "command_run", json!({"id": id, "params": {}}));
         assert_eq!(r["isError"], true, "{id}: {r}");
@@ -751,6 +755,73 @@ fn inspect_document_reports_the_paint_of_type() {
     assert_eq!((t["fill"].as_str(), t["stroke"].as_str(), t["strokeWidth"].as_f64()), (Some("#0000ff"), Some("#00ff00"), Some(3.0)), "{t}");
 }
 
+/// A paint object that names a `pattern` goes to paint.setFill as it is, and is not read as a color.
+#[test]
+fn set_paint_takes_a_pattern() {
+    let mut s = server();
+    let r = call(&mut s, 2, "run_command", json!({"command": "pattern.new", "params": {"name": "Dots"}}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 3, "draw_shape", json!({"shape": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10}));
+    let id = serde_json::from_str::<Value>(&text_of(&r)).unwrap()["id"].clone();
+    let r = call(&mut s, 4, "set_paint", json!({"fill": {"pattern": "Dots"}, "ids": [id]}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 5, "set_paint", json!({"fill": {"pattern": "Missing"}, "ids": [id]}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text_of(&r).contains("no pattern `Missing`"), "{r}");
+}
+
+/// set_paint keeps all of its paints or none: a stroke the engine refuses takes the fill back, on the
+/// object and for new art. The paints it keeps are one undo step.
+#[test]
+fn set_paint_keeps_all_of_its_paints_or_none() {
+    let mut h = Headless::with_document();
+    let run = |h: &mut Headless, tool: &str, args: Value| crate::call_tool(h, tool, &args);
+    let r = run(&mut h, "run_command", json!({"command": "pattern.new", "params": {"name": "Dots"}}));
+    assert!(!r.is_error, "{r:?}");
+    let r = run(&mut h, "draw_shape", json!({"shape": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10, "fill": "#00ff00"}));
+    assert!(!r.is_error, "{r:?}");
+    let state = |h: &Headless| {
+        let st = h.session.doc().unwrap();
+        (st.doc.clone(), st.history.undo.len(), h.session.paint.clone(), h.session.fill_active, h.session.recent_colors.clone())
+    };
+    let before = state(&h);
+    for (args, why) in [
+        (json!({"fill": {"pattern": "Dots"}, "stroke": {"pattern": "Missing"}}), "no pattern `Missing`"),
+        (json!({"fill": {"gray": 35, "patternMatrix": [1, 0, 0, 1, 5, 7]}}), "`patternMatrix` goes with a `pattern`"),
+        (json!({"fill": "#ff0000", "stroke": {"swatch": "Missing"}, "strokeWidth": 3}), "Missing"),
+    ] {
+        let r = run(&mut h, "set_paint", args.clone());
+        assert!(r.is_error, "{args}: {r:?}");
+        let text: String = r.content.iter().filter_map(|c| c["text"].as_str()).collect();
+        assert!(text.contains(why) && !text.contains("batch step"), "{args}: {text}");
+        assert!(state(&h) == before, "{args}: no paint is kept");
+    }
+    let r = run(&mut h, "set_paint", json!({"fill": {"pattern": "Dots"}, "stroke": "#0000ff", "strokeWidth": 3}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(state(&h).1, before.1 + 1, "one undo step");
+    let r = run(&mut h, "set_paint", json!({"fill": "#ff0000", "stroke": "#00ffff"}));
+    assert!(!r.is_error, "{r:?}");
+    let recent: Vec<String> = h.session.recent_colors.iter().take(2).map(|c| c.to_hex()).collect();
+    assert_eq!(recent, ["#00ffff", "#ff0000"], "both colors are recent colors, the newest first");
+}
+
+/// add_text takes one color, which is what its schema names: a pattern goes to set_paint.
+#[test]
+fn add_text_names_only_the_colors_it_takes() {
+    let tools = tool_definitions();
+    let color = &tools.iter().find(|t| t["name"] == "add_text").unwrap()["inputSchema"]["properties"]["color"];
+    assert!(!color["description"].as_str().unwrap().contains("\"pattern\""), "{color}");
+    let mut s = server();
+    let r = call(&mut s, 2, "run_command", json!({"command": "pattern.new", "params": {"name": "Dots"}}));
+    assert_eq!(r["isError"], false, "{r}");
+    for color in [json!("#ff0000"), json!([1, 0, 0]), json!({"c": 0, "m": 100, "y": 100, "k": 0}), json!({"gray": 50})] {
+        let r = call(&mut s, 3, "add_text", json!({"text": "HI", "x": 50, "y": 60, "color": color}));
+        assert_eq!(r["isError"], false, "{color}: {r}");
+    }
+    let r = call(&mut s, 4, "add_text", json!({"text": "HI", "x": 50, "y": 60, "color": {"pattern": "Dots"}}));
+    assert_eq!(r["isError"], true, "{r}");
+}
+
 /// set_paint says how many objects it painted, and says so when it only set the paint for new art.
 #[test]
 fn set_paint_reports_how_many_objects_it_painted() {
@@ -980,11 +1051,11 @@ fn fake_app_with(refusal: Option<&'static str>, set_answer: SetAnswer) -> (Strin
     let addr = listener.local_addr().unwrap().to_string();
     let h = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        let mut out = stream.try_clone().unwrap();
+        let mut out = &stream;
         let mut seen = vec![];
         // A dialog is open until `ui.dialog.cancel` closes it; then `ui.dialog.set` is refused, as in the app.
         let mut dialog_open = true;
-        for line in BufReader::new(stream).lines() {
+        for line in BufReader::new(&stream).lines() {
             let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
             let reply = match msg["method"].as_str().unwrap() {
                 "auth" if msg["params"]["token"] == TOKEN => json!({"ok": true}),
@@ -1212,9 +1283,9 @@ fn remote_does_not_replay_when_edit_reply_is_lost() {
             stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(timeout)).unwrap();
             stream.set_write_timeout(Some(timeout)).unwrap();
-            let mut out = stream.try_clone().unwrap();
-            let mut reader = BufReader::new(stream);
-            accept_sign_in(&mut reader, &out);
+            let mut out = &stream;
+            let mut reader = BufReader::new(&stream);
+            accept_sign_in(&mut reader, out);
             for _ in 0..2 {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
@@ -1339,6 +1410,11 @@ fn headless_file_tools_send_paths_as_given() {
     call(&mut s, 3, "export", json!({"path": "rel/out.png"}));
     call(&mut s, 4, "export", json!({"format": "svg", "options": {"path": "rel/opt.svg"}}));
     call(&mut s, 5, "screenshot", json!({"path": "rel/shot.png"}));
+    // A path that is not a string is refused before anything is sent.
+    for tool in ["save_file", "screenshot"] {
+        let r = call(&mut s, 6, tool, json!({"path": ["rel/a.svg"]}));
+        assert_eq!(r["isError"], true, "{tool}: {r}");
+    }
     let seen = seen.borrow();
     assert_eq!(seen.len(), 5, "{seen:?}");
     assert_eq!(seen[0]["path"], "rel/in.svg");
@@ -1381,9 +1457,9 @@ fn remote_rejects_uncorrelated_replies_without_replaying() {
                 stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(timeout)).unwrap();
                 stream.set_write_timeout(Some(timeout)).unwrap();
-                let mut out = stream.try_clone().unwrap();
-                let mut reader = BufReader::new(stream);
-                accept_sign_in(&mut reader, &out);
+                let mut out = &stream;
+                let mut reader = BufReader::new(&stream);
+                accept_sign_in(&mut reader, out);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 let msg: Value = serde_json::from_str(&line).unwrap();
@@ -1431,9 +1507,9 @@ fn remote_rejects_a_reply_with_a_mismatched_id_and_reconnects() {
         let mut seen = vec![];
         for stream in listener.incoming().flatten().take(2) {
             stream.set_read_timeout(Some(WAIT)).unwrap();
-            let mut out = stream.try_clone().unwrap();
-            let mut reader = BufReader::new(stream);
-            accept_sign_in(&mut reader, &out);
+            let mut out = &stream;
+            let mut reader = BufReader::new(&stream);
+            accept_sign_in(&mut reader, out);
             let mut line = String::new();
             if reader.read_line(&mut line).unwrap_or(0) == 0 {
                 continue;
@@ -1467,14 +1543,14 @@ fn remote_reports_the_reason_of_a_refusal_without_an_id() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let h = std::thread::spawn(move || {
-        let (mut refused, _) = listener.accept().unwrap();
+        let (refused, _) = listener.accept().unwrap();
         // The request is read first, so the refusal answers it and the close is orderly.
         refused.set_read_timeout(Some(WAIT)).unwrap();
-        let mut reader = BufReader::new(refused.try_clone().unwrap());
+        let mut reader = BufReader::new(&refused);
         accept_sign_in(&mut reader, &refused);
         let _ = reader.read_line(&mut String::new());
-        writeln!(refused, "{}", json!({"id": null, "ok": false, "error": "request exceeds 16 bytes"})).unwrap();
-        drop((reader, refused));
+        writeln!(&refused, "{}", json!({"id": null, "ok": false, "error": "request exceeds 16 bytes"})).unwrap();
+        drop(refused);
         let (mut over, _) = listener.accept().unwrap();
         over.set_read_timeout(Some(WAIT)).unwrap();
         writeln!(over, "{}", json!({"id": null, "ok": false, "error": "connection limit reached"})).unwrap();
@@ -1483,10 +1559,10 @@ fn remote_reports_the_reason_of_a_refusal_without_an_id() {
         drop(over);
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
-        let mut out = stream.try_clone().unwrap();
+        let mut out = &stream;
         let mut line = String::new();
-        let mut reader = BufReader::new(stream);
-        accept_sign_in(&mut reader, &out);
+        let mut reader = BufReader::new(&stream);
+        accept_sign_in(&mut reader, out);
         reader.read_line(&mut line).unwrap();
         let msg: Value = serde_json::from_str(&line).unwrap();
         writeln!(out, "{}", json!({"ok": true, "result": 7, "id": msg["id"]})).unwrap();
@@ -1576,7 +1652,7 @@ fn signed_in_with(listener: &std::net::TcpListener, connect: crate::backend::Con
         let app = scope.spawn(|| {
             let (stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(WAIT)).unwrap();
-            accept_sign_in(&mut BufReader::new(stream.try_clone().unwrap()), &stream);
+            accept_sign_in(&mut BufReader::new(&stream), &stream);
             stream
         });
         let remote = Remote::connect_with(&addr, TOKEN, connect).unwrap();
@@ -1620,15 +1696,14 @@ fn remote_edit_succeeds_once_when_app_restarts() {
         let timeout = WAIT;
         old_connection.set_read_timeout(Some(timeout)).unwrap();
         old_connection.set_write_timeout(Some(timeout)).unwrap();
-        let mut reader = BufReader::new(old_connection.try_clone().unwrap());
-        let mut writer = old_connection;
+        let mut reader = BufReader::new(&old_connection);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         let message: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(message["method"], "document.inspect");
         let result = Headless::with_document().call("document.inspect", message["params"].clone()).unwrap();
-        writeln!(writer, "{}", json!({"id": message["id"], "ok": true, "result": result})).unwrap();
-        writer
+        writeln!(&old_connection, "{}", json!({"id": message["id"], "ok": true, "result": result})).unwrap();
+        old_connection
     });
     let inspected = remote.call("document.inspect", json!({})).unwrap();
     assert!(inspected["objects"].as_u64().unwrap() > 0);
@@ -1656,12 +1731,12 @@ fn remote_edit_succeeds_once_when_app_restarts() {
         stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(timeout)).unwrap();
         stream.set_write_timeout(Some(timeout)).unwrap();
-        let mut writer = stream.try_clone().unwrap();
+        let mut writer = &stream;
         let mut backend = Headless::with_document();
         let base = backend.call("document.inspect", json!({})).unwrap()["objects"].as_u64().unwrap();
         let mut requests = 0;
-        let mut reader = BufReader::new(stream);
-        accept_sign_in(&mut reader, &writer);
+        let mut reader = BufReader::new(&stream);
+        accept_sign_in(&mut reader, writer);
         for line in reader.lines() {
             let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
             let result = backend.call(message["method"].as_str().unwrap(), message["params"].clone()).unwrap();
@@ -1692,10 +1767,10 @@ fn remote_does_not_send_on_a_connection_with_a_stray_line() {
     let h = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
-        let mut out = stream.try_clone().unwrap();
+        let mut out = &stream;
         let mut line = String::new();
-        let mut reader = BufReader::new(stream);
-        accept_sign_in(&mut reader, &out);
+        let mut reader = BufReader::new(&stream);
+        accept_sign_in(&mut reader, out);
         reader.read_line(&mut line).unwrap();
         let msg: Value = serde_json::from_str(&line).unwrap();
         writeln!(out, "{}", json!({"ok": true, "result": 7, "id": msg["id"]})).unwrap();
@@ -1729,6 +1804,93 @@ fn remote_call_reports_nothing_sent_when_reconnect_is_refused() {
     assert!(error.contains("nothing was sent"), "{error}");
     assert!(!error.contains("operation may have completed"), "{error}");
     drop(held);
+}
+
+/// The app takes the new connection and answers nothing (it is suspended): a canceled call stops
+/// waiting for the sign-in, and one that isn't canceled stops when its time is up. Its request is
+/// not sent, also when the app answers the sign-in later: the next call goes out on that connection,
+/// or on a new one when the app closes it instead.
+#[test]
+fn a_remote_call_stops_waiting_for_a_sign_in_the_app_does_not_answer() {
+    use vectorcraft_engine::cancel::{self, CancelToken};
+    for (canceled, app_closes) in [(true, false), (false, false), (true, true)] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut remote, old_connection) = signed_in(&listener);
+        drop(old_connection);
+        wait_until_unusable(&remote);
+        if !canceled {
+            remote.set_sign_in_timeout(std::time::Duration::ZERO);
+        }
+        let token = CancelToken::new();
+        let raise = token.clone();
+        let (returned, call_ended) = std::sync::mpsc::channel::<()>();
+        let app = std::thread::spawn(move || {
+            let accept = || {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                stream
+            };
+            let mut stream = accept();
+            let mut reader = BufReader::new(&stream);
+            reader.fill_buf().unwrap();
+            if canceled {
+                raise.cancel();
+            }
+            let ended = call_ended.recv_timeout(WAIT);
+            if app_closes {
+                drop(stream);
+                stream = accept();
+                reader = BufReader::new(&stream);
+            }
+            accept_sign_in(&mut reader, &stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            writeln!(&stream, "{}", json!({"id": request["id"], "ok": true, "result": 7})).unwrap();
+            (ended, request["method"].clone())
+        });
+        let call = json!({"command": "shape.rectangle", "params": {}});
+        let error = cancel::scope(&token, None, || remote.call("engine.execute", call)).unwrap_err();
+        returned.send(()).ok();
+        let why = if canceled { "canceled" } else { "did not answer the sign-in in time" };
+        let case = format!("canceled: {canceled}, the app closes: {app_closes}");
+        assert!(error.contains(why) && error.contains("nothing was sent"), "{case}: {error}");
+        remote.set_sign_in_timeout(WAIT);
+        let next = cancel::scope(&CancelToken::new(), None, || remote.call("document.inspect", json!({})));
+        assert_eq!(next, Ok(json!(7)), "{case}");
+        assert_eq!(app.join().unwrap(), (Ok(()), json!("document.inspect")), "{case}");
+    }
+}
+
+/// A canceled call opens no new connection, except the one that closes an atomic batch's undo group.
+#[test]
+fn a_canceled_remote_call_reconnects_only_to_close_an_undo_group() {
+    use vectorcraft_engine::cancel::{self, CancelToken};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (mut remote, old_connection) = signed_in(&listener);
+    drop(old_connection);
+    wait_until_unusable(&remote);
+    let token = CancelToken::new();
+    token.cancel();
+    let error = cancel::scope(&token, None, || remote.call("engine.execute", json!({"command": "shape.rectangle"}))).unwrap_err();
+    assert!(error.contains("canceled") && error.contains("nothing was sent"), "{error}");
+    // Nor in place of an earlier sign-in that failed while the call waited for it.
+    let started = cancel::scope(&token, None, || remote.start_sign_in());
+    assert_eq!(started.err().as_deref(), Some(crate::agents::SIGN_IN_CANCELED));
+
+    let app = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut reader = BufReader::new(&stream);
+        accept_sign_in(&mut reader, &stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["params"]["command"].clone()
+    });
+    // This one also has longer to sign in than other calls. Canceled, it doesn't wait for the reply.
+    remote.set_sign_in_timeout(std::time::Duration::ZERO);
+    let _ = cancel::scope(&token, None, || remote.call("engine.execute", json!({"command": "edit.undoGroup.end", "params": {}})));
+    assert_eq!(app.join().unwrap(), "edit.undoGroup.end");
 }
 
 #[test]
@@ -2019,6 +2181,73 @@ fn headless_render_draws_linked_files_and_warns_of_type_as_a_png_export_does() {
     assert!(warnings[3].contains("1 linked image output as its preview"), "{warnings:?}");
 }
 
+#[test]
+fn headless_render_warns_when_a_trace_view_draws_a_linked_source_preview() {
+    let dir = vectorcraft_testkit::TempDir::new("render-trace-link");
+    let pic = dir.join("source.png");
+    let saved = dir.join("trace.vectorcraft");
+    std::fs::write(&pic, one_color_png(600, 300, [20, 20, 230])).unwrap();
+    let mut h = Headless::new();
+    h.session.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let placed = h.session.execute("file.place", &json!({"path": pic, "link": true})).unwrap();
+    assert_eq!(placed["linked"], true, "{placed}");
+    let trace = h.session.execute("imageTrace.make", &json!({"id": placed["ids"][0]})).unwrap();
+    h.session.execute("document.save", &json!({"path": saved})).unwrap();
+    std::fs::remove_file(&pic).unwrap();
+    h.session.execute("document.open", &json!({"path": saved})).unwrap();
+
+    for (view, split, shows_preview) in [
+        ("sourceImage", 0.5, true),
+        ("outlinesWithSourceImage", 0.5, true),
+        ("split", 0.5, true),
+        ("split", 0.0, false),
+        ("outlines", 0.5, false),
+        ("tracingResultWithOutlines", 0.5, false),
+        ("tracingResult", 0.5, false),
+    ] {
+        h.session.execute("imageTrace.setView", &json!({"id": trace["id"], "view": view, "split": split})).unwrap();
+        for trace_views in [true, false] {
+            let r = h.call("ui.render", json!({"traceViews": trace_views})).unwrap();
+            let warns = r["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|w| w.as_str().is_some_and(|w| w.contains("1 linked image output as its preview")));
+            assert_eq!(warns, trace_views && shows_preview, "{view} at {split}, traceViews {trace_views}: {}", r["warnings"]);
+        }
+    }
+}
+
+/// A Split trace view draws the source image left of the divider only, so an artboard over the traced
+/// side alone gives no note about the linked file's preview.
+#[test]
+fn headless_render_notes_a_split_trace_source_only_over_its_side() {
+    let dir = vectorcraft_testkit::TempDir::new("render-trace-split-link");
+    let pic = dir.join("source.png");
+    let saved = dir.join("trace.vectorcraft");
+    std::fs::write(&pic, one_color_png(600, 300, [20, 20, 230])).unwrap();
+    let mut h = Headless::new();
+    h.session.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let placed = h.session.execute("file.place", &json!({"path": pic, "link": true})).unwrap();
+    let trace = h.session.execute("imageTrace.make", &json!({"id": placed["ids"][0]})).unwrap();
+    h.session.execute("document.save", &json!({"path": saved})).unwrap();
+    std::fs::remove_file(&pic).unwrap();
+    h.session.execute("document.open", &json!({"path": saved})).unwrap();
+    for x in [100, 400] {
+        h.session.execute("artboard.new", &json!({"x": x, "y": 100, "width": 100, "height": 100})).unwrap();
+    }
+
+    for (view, left, right) in [("split", 1, 0), ("sourceImage", 1, 1)] {
+        h.session.execute("imageTrace.setView", &json!({"id": trace["id"], "view": view, "split": 0.5})).unwrap();
+        for (artboard, notes) in [(1, left), (2, right)] {
+            let r = h.call("ui.render", json!({"traceViews": true, "artboard": artboard})).unwrap();
+            let warnings: Vec<&str> = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let found = warnings.iter().filter(|w| w.contains("1 linked image output as its preview")).count();
+            assert_eq!(found, notes, "{view}, artboard {artboard}: {warnings:?}");
+        }
+    }
+}
+
 // ---------- workflow tools ----------
 
 fn id_of(result: &Value) -> u64 {
@@ -2103,6 +2332,40 @@ fn transform_rejects_a_mistyped_reflect_copy_or_origin_before_editing() {
     for key in ["dx", "dy", "rotate", "scale", "scaleX", "scaleY", "shear", "reflect", "copy", "origin"] {
         assert!(props[key]["anyOf"].as_array().is_some_and(|a| a.contains(&json!({"type": "null"}))), "{key}: {}", props[key]);
     }
+}
+
+/// `transform` names the page's axes and center in the scale and the reflection it sends, so a
+/// connected app whose own default `basis` is another one acts along and about them too.
+#[test]
+fn transform_names_the_page_axes_and_center_for_a_scale_and_a_reflection() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Recording(Rc<RefCell<Vec<Value>>>);
+    impl Backend for Recording {
+        fn call(&mut self, _: &str, params: Value) -> Result<Value, String> {
+            self.0.borrow_mut().push(params);
+            Ok(Value::Null)
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "test".into()
+        }
+    }
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut s = Server::new(Box::new(Recording(seen.clone())));
+    let applied = call(&mut s, 1, "transform", json!({"scaleX": 200, "reflect": "vertical"}));
+    assert_eq!(applied["isError"], false, "{applied}");
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            json!({"command": "object.scale", "params": {"sx": 200.0, "sy": 100.0, "basis": "page", "pivot": "page", "copy": false}}),
+            json!({"command": "object.reflect", "params": {"axis": "vertical", "basis": "page", "pivot": "page", "copy": false}}),
+        ]
+    );
 }
 
 #[test]
@@ -2516,6 +2779,68 @@ fn shifted_grid_letters_during_a_drag_go_to_the_grid_tool() {
         let handled = serde_json::from_str::<Value>(&text_of(&r)).ok().is_some_and(|v| v["handledBy"] == "tool");
         assert_eq!(handled, tool, "{key} {mods}: {r}");
     }
+}
+
+/// Headless `press_key` gives the Paintbrush a plain `]`, which steps the stroke weight, and runs Bring Forward for
+/// Cmd+].
+#[test]
+fn brackets_step_the_paintbrush_weight_and_with_cmd_arrange() {
+    let mut s = server();
+    let square = json!({"shape": "rectangle", "x": 100, "y": 100, "width": 50, "height": 50});
+    let r = call(&mut s, 1, "draw_shape", square);
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 2, "select_tool", json!({"tool": "paintbrush"}));
+    assert_eq!(r["isError"], false, "{r}");
+    let weight = |s: &mut Server, id: u64| {
+        let r = call(s, id, "run_command", json!({"command": "appearance.newArt", "params": {}}));
+        let v: Value = serde_json::from_str(&text_of(&r)).unwrap();
+        let items = v["appearance"]["items"].as_array().unwrap().clone();
+        items.iter().find(|item| item["kind"] == "stroke").and_then(|item| item["width"].as_f64()).unwrap_or_else(|| panic!("{v}"))
+    };
+    let before = weight(&mut s, 3);
+    let r = call(&mut s, 4, "press_key", json!({"key": "]"}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+    let stepped = weight(&mut s, 5);
+    assert!(stepped > before, "{before} to {stepped}");
+    let r = call(&mut s, 6, "press_key", json!({"key": "]", "mods": {"cmd": true}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.arrange.bringForward", "{r}");
+    // No shortcut is bound to Ctrl+] alone, and the idle tool does not take it either.
+    let r = call(&mut s, 7, "press_key", json!({"key": "]", "mods": {"ctrl": true}}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(weight(&mut s, 8), stepped);
+}
+
+/// A number key with the Paintbrush and a Bristle brush sets the brush's paint opacity, and with Cmd
+/// it still runs the command bound to it (Cmd+3 hides the selection).
+#[test]
+fn number_keys_set_a_bristle_brushs_paint_opacity() {
+    let mut s = server();
+    let r = call(&mut s, 1, "draw_shape", json!({"shape": "rectangle", "x": 100, "y": 100, "width": 50, "height": 50}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 2, "run_command", json!({"command": "brush.setCurrent", "params": {"name": "Bristle Round"}}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 3, "select_tool", json!({"tool": "paintbrush"}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 4, "press_key", json!({"key": "0"}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+    let r = call(&mut s, 5, "press_key", json!({"key": "3", "mods": {"cmd": true}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.hide", "{r}");
+    let r = call(&mut s, 6, "run_command", json!({"command": "brush.get", "params": {"name": "Bristle Round"}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["opacity"].as_f64(), Some(100.0), "{r}");
+}
+
+/// While the perspective grid shows, 3 picks a plane and Cmd+3 still hides the selection.
+#[test]
+fn modified_plane_keys_keep_their_commands() {
+    let mut s = server();
+    let r = call(&mut s, 1, "draw_shape", json!({"shape": "rectangle", "x": 100, "y": 100, "width": 50, "height": 50}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 2, "run_command", json!({"command": "perspective.grid.show", "params": {"visible": true}}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 3, "press_key", json!({"key": "3"}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+    let r = call(&mut s, 4, "press_key", json!({"key": "3", "mods": {"cmd": true}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.hide", "{r}");
 }
 
 /// A click on one of two selected objects makes it the key object: `pointer_gesture` replies

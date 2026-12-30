@@ -975,6 +975,17 @@ fn params_json_roundtrip_and_partial() {
     assert_eq!(partial.mode, Mode::BlackAndWhite);
 }
 
+/// Saved settings can hold a key that is no setting, such as `enlarge`, which some test builds wrote.
+#[test]
+fn a_key_that_is_no_setting_is_left_out_of_saved_params() {
+    let p = preset("6 Colors").unwrap();
+    let mut saved = serde_json::to_value(&p).unwrap();
+    saved["enlarge"] = true.into();
+    let read: TraceParams = serde_json::from_value(saved).unwrap();
+    assert_eq!(read, p);
+    assert!(serde_json::to_value(&read).unwrap().get("enlarge").is_none());
+}
+
 #[test]
 fn decode_png() {
     let img = disc(32, 16.0, 16.0, 10.0);
@@ -2840,6 +2851,22 @@ fn abutting_regions_share_one_curve_along_their_edge() {
         }
     }
     assert!(shared >= 12, "{shared} shared curves");
+}
+
+/// Threads that the system does not start leave no item out: the ones that start take them all, and the calling thread
+/// does when none starts.
+#[cfg(all(target_pointer_width = "64", not(target_arch = "wasm32")))]
+#[test]
+fn items_of_threads_that_do_not_start_are_still_mapped() {
+    use std::thread::{Builder, current};
+    let caller = current().id();
+    let items: Vec<usize> = (0..40).collect();
+    for started in [0, 2] {
+        // (No system has room for a stack this large.)
+        let worker = |k: usize| if k < started { Builder::new() } else { Builder::new().stack_size(1 << 62) };
+        let mapped = crate::layers::map_on_workers(4, worker, &items, |i| (i * i, current().id() == caller));
+        assert_eq!(mapped, items.iter().map(|i| (i * i, started == 0)).collect::<Vec<_>>(), "{started} of 4 threads start");
+    }
 }
 
 #[test]

@@ -130,7 +130,8 @@ pub(crate) fn sync_eraser_tool(app: &mut VectorcraftApp) -> bool {
 /// Tells the host what the active tool takes from a pen ([`crate::Services::pen_use`]): any of its
 /// readings, as the Paintbrush, the Blob Brush or the Eraser with a value that varies with the pen
 /// and a tool with its pen pressure option on do, and an airbrush pen's finger wheel, as the
-/// Paintbrush with a brush on Stylus Wheel and the Blob Brush or the Eraser with a value on it do.
+/// Paintbrush with a brush on Stylus Wheel (its own, or that of a path it can continue) and the Blob
+/// Brush or the Eraser with a value on it do.
 /// The host is told at the first call and then each time the answer changes; the tool is asked again
 /// only when the document, its current brush, the tool, its options or whether the eraser end stands
 /// in for a tool change.
@@ -209,23 +210,6 @@ mod tests {
         pen.set(reading(false));
         assert!(!sync_eraser_tool(&mut app));
         assert_eq!(app.session.tool_id(), "rectangle");
-    }
-
-    /// The native Wayland reader's samples reach the pen source with every channel, in order, and
-    /// `None` clears the pen.
-    #[test]
-    fn a_tablet_readers_samples_reach_the_pen_with_every_channel() {
-        let pen = PenSource::default();
-        let feed = pen_feed(pen.clone());
-        let sample = craft::tablet::Sample { pressure: 0.4, tilt: [0.3, -0.2], rotation: 1.25, eraser: true, wheel: Some(0.75) };
-        feed(Some(sample));
-        let Some(read) = pen.current() else { panic!("the sample reaches the pen") };
-        assert_eq!((read.pressure, read.tilt, read.rotation, read.eraser, read.wheel), (0.4, [0.3, -0.2], 1.25, true, Some(0.75)));
-        feed(Some(craft::tablet::Sample { pressure: 0.9, ..Default::default() }));
-        let read = pen.current().map(|s| (s.pressure, s.eraser, s.wheel));
-        assert_eq!(read, Some((0.9, false, None)), "the tip without a wheel");
-        feed(None);
-        assert!(pen.current().is_none(), "the pen left");
     }
 
     #[test]

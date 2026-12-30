@@ -18,11 +18,15 @@
 //! a spot swatch, and every swatch and pattern a paint names in the document ([`check_references`]).
 //! One fault refuses the whole result, naming the field.
 
+use std::collections::HashMap;
+
 use craft_geom::{FillRule, PathData};
 use serde_json::{Map, Value};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::gradient::MAX_REPEATS;
+use vectorcraft_color::{BlendMode, Color, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, LineCap, LineJoin};
 
+use crate::gradients::GivenGradients;
 use crate::objects::{MAX_COORD, MAX_ITEMS, MAX_OBJECTS, MAX_STROKE_WIDTH, MITER_LIMIT, OutStroke, check_point, out_err};
 use crate::{Error, Result};
 
@@ -87,15 +91,15 @@ impl Look {
     /// Gives fill or stroke `item` this opacity and blending mode where given, and these effects
     /// after its own.
     fn dress(&self, item: &mut AppearanceItem) {
-        let (opacity, blend, effects) = match item {
-            AppearanceItem::Fill(f) => (&mut f.opacity, &mut f.blend, &mut f.effects),
-            AppearanceItem::Stroke(s) => (&mut s.opacity, &mut s.blend, &mut s.effects),
+        let (opacity, blend, darkened, effects) = match item {
+            AppearanceItem::Fill(f) => (&mut f.opacity, &mut f.blend, &mut f.darkened, &mut f.effects),
+            AppearanceItem::Stroke(s) => (&mut s.opacity, &mut s.blend, &mut s.darkened, &mut s.effects),
         };
         if let Some(o) = self.opacity {
             *opacity = o;
         }
         if let Some(b) = self.blend {
-            *blend = b;
+            (*blend, *darkened) = (b, false);
         }
         effects.extend(self.effects.iter().cloned());
     }
@@ -131,13 +135,13 @@ pub enum Scope {
 /// is ignored. Any other top-level key, an unknown key in a piece, stroke or paint, a list or count past its limit, a number out of
 /// range or a paint of the wrong form refuses the whole result, naming the field.
 pub fn decode(bytes: &[u8], scope: Scope, rule: FillRule) -> Result<Vec<Piece>> {
-    decode_with(bytes, scope, rule, None)
+    decode_with(bytes, scope, rule, None, &GivenGradients::default())
 }
 
-/// [`decode`] for an effect that declares `appearanceOutput` when `looks` is `Some`: its pieces,
-/// fills and strokes may then carry opacity, a blending mode and effects, each effect record
-/// checked by it.
-pub fn decode_with(bytes: &[u8], scope: Scope, rule: FillRule, looks: Option<CheckEffect>) -> Result<Vec<Piece>> {
+/// [`decode`] for an effect whose given gradients hold `given`, which it may return as they are.
+/// When it declares `appearanceOutput`, `looks` is `Some`: its pieces, fills and strokes may then
+/// carry opacity, a blending mode and effects, each effect record checked by it.
+pub(crate) fn decode_with(bytes: &[u8], scope: Scope, rule: FillRule, looks: Option<CheckEffect>, given: &GivenGradients) -> Result<Vec<Piece>> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| out_err("output", format!("not JSON: {e}")))?;
     if let Some(e) = crate::objects::declined(&v) {
         return Err(e);
@@ -150,22 +154,24 @@ pub fn decode_with(bytes: &[u8], scope: Scope, rule: FillRule, looks: Option<Che
     if objects.len() > MAX_OBJECTS {
         return Err(out_err("objects", format!("{} objects (limit {MAX_OBJECTS})", objects.len())));
     }
-    let mut counts = Counts { anchors: 0, effects: 0, looks, row_effects: scope == Scope::Object };
+    let mut counts = Counts { anchors: 0, effects: 0, looks, row_effects: scope == Scope::Object, given };
     objects.iter().enumerate().map(|(i, o)| piece(o, &format!("objects[{i}]"), scope, rule, &mut counts)).collect()
 }
 
 /// What a result holds so far, which its limits count: anchors and effect records, and how its
 /// effect records are checked (`None`: the result carries no look), and whether its fills and
 /// strokes may carry `effects` (only those of an object's effect: one on a fill or a stroke sits
-/// among that fill's or stroke's own effects).
-struct Counts {
+/// among that fill's or stroke's own effects). `given` holds the settings of the gradients
+/// the effect was given.
+struct Counts<'a> {
     anchors: usize,
     effects: usize,
     looks: Option<CheckEffect>,
     row_effects: bool,
+    given: &'a GivenGradients,
 }
 
-impl Counts {
+impl Counts<'_> {
     /// The look keys a fill or stroke may have.
     fn row_look_keys(&self) -> &'static [&'static str] {
         if self.row_effects { &LOOK_KEYS } else { &ROW_LOOK_KEYS }
@@ -251,9 +257,9 @@ fn fill_row(v: &Value, at: &str, counts: &mut Counts) -> Result<(Paint, Look)> {
             let keys: Vec<&str> = std::iter::once("paint").chain(counts.row_look_keys().iter().copied()).collect();
             only_keys(v, at, &keys)?;
             let look = look(o, at, true, counts)?;
-            Ok((paint(o.get("paint").unwrap_or(&Value::Null), &format!("{at}.paint"))?, look))
+            Ok((paint(o.get("paint").unwrap_or(&Value::Null), &format!("{at}.paint"), counts.given)?, look))
         }
-        _ => Ok((paint(v, at)?, Look::default())),
+        _ => Ok((paint(v, at, counts.given)?, Look::default())),
     }
 }
 
@@ -342,7 +348,7 @@ fn stroke(v: &Value, at: &str, counts: &mut Counts) -> Result<(OutStroke, Look)>
         Some(Some("square")) => Some(LineCap::Square),
         Some(_) => return Err(out_err(&format!("{at}.cap"), "`cap` must be \"butt\", \"round\" or \"square\"")),
     };
-    let paint = paint(s.get("paint").unwrap_or(&Value::Null), &format!("{at}.paint"))?;
+    let paint = paint(s.get("paint").unwrap_or(&Value::Null), &format!("{at}.paint"), counts.given)?;
     let out = OutStroke { paint, width: number("width", 0.0..=MAX_STROKE_WIDTH)?, join, cap, miter_limit: number("miterLimit", MITER_LIMIT)? };
     Ok((out, look(s, at, true, counts)?))
 }
@@ -403,9 +409,47 @@ fn each(v: Option<&Value>, at: &str, f: impl Fn(&Value, &str) -> Result<()>) -> 
     v.and_then(Value::as_array).into_iter().flatten().enumerate().try_for_each(|(i, e)| f(e, &format!("{at}[{i}]")))
 }
 
+/// Refuses a `spread` of gradient `g` that is not a spread's name and a `repeats` that is not a
+/// whole number from 1 to [`MAX_REPEATS`]. Deserializing a gradient reads an unknown spread as Pad
+/// and rounds and clamps a repeat count, as it does for a file.
+fn spread_values(g: &Value, at: &str) -> Result<()> {
+    if g.get("spread").is_some_and(|s| s.as_str().and_then(GradientSpread::parse).is_none()) {
+        return Err(out_err(&format!("{at}.spread"), "`spread` must be \"Pad\", \"Repeat\" or \"Reflect\""));
+    }
+    let whole = |n: &f64| n.fract() == 0.0 && within(*n, 1.0, f64::from(MAX_REPEATS));
+    if g.get("repeats").is_some_and(|n| n.as_f64().filter(whole).is_none()) {
+        return Err(out_err(&format!("{at}.repeats"), format!("`repeats` must be a whole number from 1 to {MAX_REPEATS}")));
+    }
+    Ok(())
+}
+
+/// Refuses the value of `key` in `v` that is there but not a number, naming it after `at`.
+fn number_value(v: &Value, key: &str, at: &str) -> Result<()> {
+    if v.get(key).is_some_and(|n| !n.is_number()) {
+        return Err(out_err(&format!("{at}.{key}"), format!("`{key}` must be a number")));
+    }
+    Ok(())
+}
+
+/// Refuses an unknown key of a gradient's `contour`, a `distance` that is not a number, and a
+/// `direction` or `corners` that is not one of its names.
+fn contour_values(contour: &Value, at: &str) -> Result<()> {
+    only_keys(contour, at, &["distance", "direction", "corners"])?;
+    number_value(contour, "distance", at)?;
+    if contour.get("direction").is_some_and(|d| !matches!(d.as_str(), Some("inward" | "outward"))) {
+        return Err(out_err(&format!("{at}.direction"), "`direction` must be \"inward\" or \"outward\""));
+    }
+    if contour.get("corners").is_some_and(|c| !matches!(c.as_str(), Some("round" | "sharp"))) {
+        return Err(out_err(&format!("{at}.corners"), "`corners` must be \"round\" or \"sharp\""));
+    }
+    Ok(())
+}
+
 /// Refuses an unknown key at any level of paint `v`: the paint itself, its colors, a gradient's
-/// stops, placement and freeform points. Deserializing a paint drops unknown keys, so a key such
-/// as `opacity` on a solid paint would otherwise be accepted and do nothing.
+/// stops, placement, freeform points and contour. Deserializing a paint drops unknown keys, so a
+/// key such as `opacity` on a solid paint would otherwise be accepted and do nothing. A gradient's
+/// spread and repeat count ([`spread_values`]), and the types of its aspect and contour settings,
+/// are checked here too, so that the error names the field.
 fn paint_keys(v: &Value, at: &str) -> Result<()> {
     match v.get("type").and_then(Value::as_str) {
         Some("none") => only_keys(v, at, &["type"]),
@@ -415,19 +459,28 @@ fn paint_keys(v: &Value, at: &str) -> Result<()> {
         }
         Some("pattern") => only_keys(v, at, &["type", "pattern", "xf"]),
         Some("gradient") => {
-            only_keys(v, at, &["type", "gradient", "geom", "angle", "swatch", "freeform"])?;
+            only_keys(v, at, &["type", "gradient", "geom", "angle", "swatch", "freeform", "contour", "shape"])?;
             if let Some(g) = v.get("gradient") {
                 let at = format!("{at}.gradient");
-                only_keys(g, &at, &["kind", "stops", "dither", "method"])?;
+                only_keys(g, &at, &["kind", "stops", "dither", "method", "spread", "repeats", "midpoints"])?;
+                spread_values(g, &at)?;
+                // A document reads a curve it doesn't have as Straight; a plug-in's is an error.
+                if g.get("midpoints").is_some_and(|m| m.as_str().and_then(vectorcraft_color::MidpointCurve::parse).is_none()) {
+                    return Err(out_err(&at, "`midpoints` must be \"Straight\" or \"Smooth\""));
+                }
                 each(g.get("stops"), &format!("{at}.stops"), |s, at| {
                     only_keys(s, at, &["offset", "color", "opacity", "midpoint", "swatch", "tint", "plates"])?;
                     s.get("color").map_or(Ok(()), |c| color_keys(c, &format!("{at}.color")))
                 })?;
             }
-            if let Some(geom) = v.get("geom") {
-                let at = format!("{at}.geom");
+            ["geom", "shape"].into_iter().filter_map(|key| Some((key, v.get(key)?))).try_for_each(|(key, geom)| {
+                let at = format!("{at}.{key}");
                 only_keys(geom, &at, &["start", "end", "aspect", "focal"])?;
-                ["start", "end", "focal"].into_iter().try_for_each(|k| point_keys(geom.get(k), &format!("{at}.{k}")))?;
+                number_value(geom, "aspect", &at)?;
+                ["start", "end", "focal"].into_iter().try_for_each(|k| point_keys(geom.get(k), &format!("{at}.{k}")))
+            })?;
+            if let Some(contour) = v.get("contour") {
+                contour_values(contour, &format!("{at}.contour"))?;
             }
             if let Some(ff) = v.get("freeform") {
                 let at = format!("{at}.freeform");
@@ -445,14 +498,19 @@ fn paint_keys(v: &Value, at: &str) -> Result<()> {
 }
 
 /// A paint as the filter form has it (`null`: none), checked rather than clamped: colors, tints,
-/// stops, opacities, midpoints and placements in range, and a gradient stop's `plates` only on a
-/// stop linked to a swatch ([`check_references`] checks that the swatch is a spot swatch).
-fn paint(v: &Value, at: &str) -> Result<Paint> {
+/// stops, opacities, midpoints, spreads, repeat counts, placements and contour distances in range,
+/// and a gradient stop's `plates` only on a stop linked to a swatch ([`check_references`] checks
+/// that the swatch is a spot swatch). An aspect or contour distance out of range is taken where a
+/// gradient the effect was given has it (`given`).
+fn paint(v: &Value, at: &str, given: &GivenGradients) -> Result<Paint> {
     if v.is_null() {
         return Ok(Paint::None);
     }
     paint_keys(v, at)?;
-    let p: Paint = serde_json::from_value(v.clone()).map_err(|e| out_err(at, e))?;
+    let mut p: Paint = serde_json::from_value(v.clone()).map_err(|e| out_err(at, e))?;
+    if let Paint::Gradient(g) = &mut p {
+        given.check(g, at)?;
+    }
     let unit = |x: f32, at: &str, what: &str| in_range(x, 0.0, 1.0, at, what);
     match &p {
         Paint::None => {}
@@ -487,15 +545,9 @@ fn paint(v: &Value, at: &str) -> Result<Paint> {
             if !g.angle.is_finite() {
                 return Err(out_err(&format!("{at}.angle"), "`angle` must be a number"));
             }
-            if let Some(geom) = &g.geom {
-                check_point(geom.start, &format!("{at}.geom.start"))?;
-                check_point(geom.end, &format!("{at}.geom.end"))?;
-                if let Some(f) = geom.focal {
-                    check_point(f, &format!("{at}.geom.focal"))?;
-                }
-                if !within(geom.aspect, 0.01, 100.0) {
-                    return Err(out_err(&format!("{at}.geom.aspect"), "`aspect` must be from 0.01 to 100"));
-                }
+            for (key, geom) in [("geom", &g.geom), ("shape", &g.shape)] {
+                let points = geom.iter().flat_map(|g| [("start", Some(g.start)), ("end", Some(g.end)), ("focal", g.focal)]);
+                points.filter_map(|(name, p)| Some((name, p?))).try_for_each(|(name, p)| check_point(p, &format!("{at}.{key}.{name}")))?;
             }
             if let Some(ff) = &g.freeform {
                 if ff.points.len() > MAX_ITEMS || ff.lines.len() > MAX_ITEMS || ff.lines.iter().any(|l| l.len() > MAX_ITEMS) {
@@ -568,21 +620,68 @@ pub fn check_references(pieces: &[Piece], doc: Option<&Document>) -> Result<()> 
 /// The current color of a paint or stop linked to global swatch `name` at `tint`, when it differs
 /// from `color`.
 fn newer_color(color: Color, name: Option<&str>, tint: f32, doc: &Document) -> Option<Color> {
-    doc.global_color(name?).map(|c| c.tinted(tint)).filter(|c| *c != color)
+    doc.ink_color(name?).map(|ink| ink.tinted(tint)).filter(|c| *c != color)
 }
 
-/// Does `p` hold a color older than the global swatch it is linked to?
-fn behind_swatches(p: &Paint, doc: &Document) -> bool {
+/// The colors of the gradient stops an effect was given that print a spot ink with process plates, by [`mix_key`]; `None`
+/// where stops of the same inks have different colors.
+type GivenMixes<'a> = HashMap<(&'a str, [u32; 5]), Option<Color>>;
+
+/// The ink that stop `s` prints with process plates, with its tint and the plates in steps of 1/10,000, since a plug-in's
+/// JSON reader may keep fewer digits; `None` for a stop without plates or a link.
+fn mix_key(s: &GradientStop) -> Option<(&str, [u32; 5])> {
+    let (name, [c, m, y, k]) = (s.swatch.as_deref()?, s.plates?);
+    Some((name, [s.tint, c, m, y, k].map(|v| (v * 10_000.0).round() as u32)))
+}
+
+/// The [`GivenMixes`] of an effect on an object with `appearance`.
+fn given_mixes(appearance: Option<&Appearance>) -> GivenMixes<'_> {
+    let mut mixes = GivenMixes::new();
+    for p in appearance.into_iter().flat_map(|a| a.items.iter()).map(AppearanceItem::paint) {
+        let Paint::Gradient(g) = p else { continue };
+        for s in &g.gradient.stops {
+            if let Some(key) = mix_key(s) {
+                let color = mixes.entry(key).or_insert(Some(s.color));
+                if *color != Some(s.color) {
+                    *color = None;
+                }
+            }
+        }
+    }
+    mixes
+}
+
+/// [`newer_color`] of gradient stop `s`. The color of a stop that prints a spot ink with process plates is how they look
+/// together: the one of a stop of the same inks in `given`, or else the color of its mix
+/// ([`vectorcraft_doc::inks::mixed_stop_color`]).
+fn newer_stop_color(s: &GradientStop, doc: &Document, given: &GivenMixes) -> Option<Color> {
+    let Some(plates) = s.plates else { return newer_color(s.color, s.swatch.as_deref(), s.tint, doc) };
+    let color = match given.get(&mix_key(s)?) {
+        Some(color) => *color,
+        None => {
+            let cms = vectorcraft_color::cms::active();
+            vectorcraft_doc::inks::mixed_stop_color(doc, &cms, s.swatch.as_deref()?, s.tint, plates, cms.settings().intent)
+        }
+    };
+    color.filter(|c| *c != s.color)
+}
+
+/// Does `p` hold a color older than the global swatch it is linked to, or a gradient stop without the
+/// source of its swatch's tints ([`Document::stop_source`])?
+fn behind_swatches(p: &Paint, doc: &Document, given: &GivenMixes) -> bool {
     match p {
         Paint::Solid { color, swatch, tint } => newer_color(*color, swatch.as_deref(), *tint, doc).is_some(),
-        Paint::Gradient(g) => g.gradient.stops.iter().any(|s| newer_color(s.color, s.swatch.as_deref(), s.tint, doc).is_some()),
+        Paint::Gradient(g) => {
+            let behind = |s: &GradientStop| newer_stop_color(s, doc, given).is_some() || s.tints != doc.stop_source(s);
+            g.gradient.stops.iter().any(behind)
+        }
         Paint::None | Paint::Pattern { .. } => false,
     }
 }
 
 /// Gives a solid paint or gradient stop of `p` linked to a global swatch that swatch's current
-/// color at its own tint.
-fn take_swatch_colors(p: &mut Paint, doc: &Document) {
+/// color at its own tint ([`newer_stop_color`] for a stop), and a stop the source of the swatch's tints.
+fn take_swatch_colors(p: &mut Paint, doc: &Document, given: &GivenMixes) {
     match p {
         Paint::Solid { color, swatch, tint } => {
             if let Some(c) = newer_color(*color, swatch.as_deref(), *tint, doc) {
@@ -591,10 +690,11 @@ fn take_swatch_colors(p: &mut Paint, doc: &Document) {
         }
         Paint::Gradient(g) => {
             for s in &mut g.gradient.stops {
-                if let Some(c) = newer_color(s.color, s.swatch.as_deref(), s.tint, doc) {
+                if let Some(c) = newer_stop_color(s, doc, given) {
                     s.color = c;
                 }
             }
+            doc.source_stops(&mut g.gradient);
         }
         Paint::None | Paint::Pattern { .. } => {}
     }
@@ -602,14 +702,22 @@ fn take_swatch_colors(p: &mut Paint, doc: &Document) {
 
 /// `pieces` with every paint linked to a global swatch of `doc` in that swatch's current color, as
 /// a global swatch edit changes linked art. A paint linked to a swatch that isn't global keeps the
-/// color the plug-in gave.
-pub(crate) fn with_swatch_colors(mut pieces: std::sync::Arc<Vec<Piece>>, doc: &Document) -> std::sync::Arc<Vec<Piece>> {
-    let behind =
-        |p: &Piece| p.fills.iter().flatten().any(|f| behind_swatches(f, doc)) || p.strokes.iter().flatten().any(|s| behind_swatches(&s.paint, doc));
+/// color the plug-in gave. A gradient stop with process plates has the color of its mix, or that of a stop of
+/// `appearance`, the look the effect was given, with the same inks.
+pub(crate) fn with_swatch_colors(
+    mut pieces: std::sync::Arc<Vec<Piece>>,
+    doc: &Document,
+    appearance: Option<&Appearance>,
+) -> std::sync::Arc<Vec<Piece>> {
+    let given = given_mixes(appearance);
+    let behind = |p: &Piece| {
+        p.fills.iter().flatten().any(|f| behind_swatches(f, doc, &given))
+            || p.strokes.iter().flatten().any(|s| behind_swatches(&s.paint, doc, &given))
+    };
     if pieces.iter().any(behind) {
         for p in std::sync::Arc::make_mut(&mut pieces) {
-            p.fills.iter_mut().flatten().for_each(|f| take_swatch_colors(f, doc));
-            p.strokes.iter_mut().flatten().for_each(|s| take_swatch_colors(&mut s.paint, doc));
+            p.fills.iter_mut().flatten().for_each(|f| take_swatch_colors(f, doc, &given));
+            p.strokes.iter_mut().flatten().for_each(|s| take_swatch_colors(&mut s.paint, doc, &given));
         }
     }
     pieces

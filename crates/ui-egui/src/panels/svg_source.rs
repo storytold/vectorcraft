@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, Show as _};
+use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
 use craft::ui::display::Text;
 use craft::ui::text::TextField;
 use serde_json::json;
@@ -127,7 +127,7 @@ pub(crate) fn prepare_for_save(
         return Ok(None);
     }
     validate(&app.session)?;
-    let preview_identity = (preview && pending).then(|| st.svg_source_draft_identity());
+    let preview_identity = if preview && pending { st.svg_source_draft_identity() } else { None };
     app.session.discard_dialog_preview()?;
     if !pending {
         return Ok(None);
@@ -137,8 +137,10 @@ pub(crate) fn prepare_for_save(
     app.ui.svg_source_editor.show_document(uid, app.session.documents());
     let mut editor = std::mem::take(&mut app.ui.svg_source_editor.current);
     // Allow this rollback alone. The draft still has to match the confirmed SVG exactly.
-    if preview_identity.as_deref() == Some(editor.identity.as_str()) {
-        editor.identity = st.svg_source_draft_identity();
+    if preview_identity.as_deref() == Some(editor.identity.as_str())
+        && let Some(identity) = st.svg_source_draft_identity()
+    {
+        editor.identity = identity;
     }
     apply_pending(app, &mut editor, key);
     let omitted = editor.dirty();
@@ -179,6 +181,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         .lines(lines)
         .max_lines(lines)
         .mono()
+        .sizing(Sizing::FillWidth)
         .limit(vectorcraft_svg::source::MAX_BYTES)
         .enabled(!editor.source.is_empty())
         .show(ui);

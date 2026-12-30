@@ -85,6 +85,54 @@ fn a_character_takes_what_its_paragraph_style_gives_under_its_own_style() {
     assert_eq!(TypeChanges::new(none.clone(), none).follow(None, Some("Body"), &base), None);
 }
 
+/// What new type was given by neither a style nor a person is saved only when there is such a value.
+/// A character saved without it reads as one that has none, and an unknown language as no value.
+#[test]
+fn the_values_new_type_was_made_with_are_saved_only_when_set() {
+    use serde_json::json;
+    let plain = CharStyle { language: Some("de".into()), char_align: CharAlign::EmBoxCenter, ..CharStyle::default() };
+    let mut saved = serde_json::to_value(&plain).unwrap();
+    assert_eq!(saved.get("newType"), None);
+    assert_eq!(serde_json::from_value::<CharStyle>(saved.clone()).unwrap().new_type, NewTypeDefaults::default());
+    let made = NewTypeDefaults { language: Some("de"), char_align: Some(CharAlign::EmBoxCenter) };
+    assert_eq!(
+        serde_json::to_value(CharStyle { new_type: made, ..plain.clone() }).unwrap()["newType"],
+        json!({"language": "de", "charAlign": "emBoxCenter"})
+    );
+    for (file, read) in [
+        (json!({"language": "de", "charAlign": "emBoxCenter"}), made),
+        (json!({"language": "de"}), NewTypeDefaults { language: Some("de"), char_align: None }),
+        (json!({"language": "no such language"}), NewTypeDefaults::default()),
+    ] {
+        saved["newType"] = file;
+        assert_eq!(serde_json::from_value::<CharStyle>(saved.clone()).unwrap(), CharStyle { new_type: read, ..plain.clone() });
+    }
+}
+
+/// Type that still has the language and the Character Alignment it was made with takes a paragraph
+/// style's, and gets its own back from a style that sets none. Without a record of them, or once a
+/// person set the same values, both are overrides.
+#[test]
+fn values_nobody_set_follow_the_paragraph_style() {
+    use serde_json::json;
+    let mut d = crate::Document::new(100.0, 100.0);
+    let chars = attrs(json!({"language": "fr", "charAlign": "icfTop"}));
+    d.para_styles.push(TextStyleDef { char_attrs: chars, ..TextStyleDef::new("Body", Default::default()) });
+    let styles = TypeStyles::of(&d);
+    let mut changes = TypeChanges::new(styles.clone(), styles);
+    let made = NewTypeDefaults { language: Some("de"), char_align: Some(CharAlign::EmBoxCenter) };
+    let new = CharStyle { language: Some("de".into()), char_align: CharAlign::EmBoxCenter, new_type: made, ..CharStyle::default() };
+    let body = changes.follow(None, Some("Body"), &new).unwrap();
+    assert_eq!((body.language.as_deref(), body.char_align, body.new_type), (Some("fr"), CharAlign::IcfTop, made));
+    assert_eq!(changes.follow(Some("Body"), None, &body), Some(new.clone()));
+    assert_eq!(changes.clear(Some("Body"), None, &CharStyle { language: Some("tr".into()), ..body }), Some(new.clone()));
+    let mut set = new.clone();
+    set.choose_language(Some("de".into()));
+    set.choose_char_align(CharAlign::EmBoxCenter);
+    assert_eq!(set, CharStyle { new_type: NewTypeDefaults::default(), ..new });
+    assert_eq!(changes.follow(None, Some("Body"), &set), None);
+}
+
 /// New type is in the document's language where no style sets one: it takes a paragraph style's
 /// language, as type in the default language does, and goes back to the document's. A language set on
 /// the character, or given by the Normal character style, is another matter.
@@ -236,6 +284,42 @@ fn dynamic_text_is_saved_only_when_on() {
     let saved = serde_json::to_value(&on).unwrap();
     assert_eq!(saved["dynamicText"], true);
     assert!(serde_json::from_value::<TextObject>(saved).unwrap().dynamic_text);
+}
+
+/// Area type made in a new frame has its lines measured by their cap height, and saves that; type
+/// saved without it reads as off and stays so when its frame changes.
+#[test]
+fn cap_height_lines_are_on_in_a_new_frame_and_off_in_older_type() {
+    let frame = |w: f64| craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, w, 50.0));
+    let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+    assert!(serde_json::to_value(&t).unwrap().get("capHeightLines").is_none());
+    t.set_new_frame(frame(100.0));
+    let mut saved = serde_json::to_value(&t).unwrap();
+    assert_eq!(saved["capHeightLines"], true);
+    assert!(serde_json::from_value::<TextObject>(saved.clone()).unwrap().cap_height_lines);
+    saved.as_object_mut().unwrap().remove("capHeightLines");
+    let mut old = serde_json::from_value::<TextObject>(saved).unwrap();
+    assert!(old.reframe(frame(80.0)).is_some());
+    assert!(!old.cap_height_lines);
+}
+
+/// A frame is an upright box when its outline runs along the box's sides, drawn with lines or with
+/// straight curves. A curve or a closing line across the box makes it a shaped frame, even with all
+/// its points at the box's corners.
+#[test]
+fn a_curve_between_a_boxs_corners_makes_a_shaped_frame() {
+    let frames = [
+        ("M0,0 L100,0 L100,100 L0,100 Z", false),
+        ("M0,0 C0,0 100,0 100,0 C100,0 100,100 100,100 L0,100 Z", false),
+        ("M0,0 C0,0 100,0 100,100 L0,100 Z", true),
+        ("M0,0 Q100,0 100,100 L0,100 Z", true),
+        ("M0,0 L100,0 L100,100 L0,100 L100,100 Z", true),
+    ];
+    for (outline, shaped) in frames {
+        let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+        t.set_new_frame(craft_geom::PathData::from_bezpath(&kurbo::BezPath::from_svg(outline).unwrap()));
+        assert_eq!(t.in_shaped_frame(), shaped, "{outline}");
+    }
 }
 
 /// Character Direction is saved only when set, and styles written before it existed read as
@@ -507,18 +591,23 @@ fn character_stroke_numbers_are_kept_in_range() {
     assert_eq!(CharStyle::check_whole_numbers(saved.as_object().unwrap()), Ok(()));
 }
 
-/// A character style saved with a null miter limit holds the largest one once its file opens, as
-/// its type does, so the style commands take it. A style's other nulls and limits stay.
+/// A style saved with a null miter limit, a paragraph style's character attributes included, holds
+/// the largest one once its file opens, as its type does, so the style commands take it. A style's
+/// other nulls and limits stay.
 #[test]
 fn a_character_styles_null_miter_limit_becomes_the_largest() {
     use serde_json::{Value, json};
     let mut d = crate::Document::new(100.0, 100.0);
     for attrs in [json!({"stroke_miter_limit": null, "leading": null}), json!({"stroke_miter_limit": 4.0}), json!({"size": 12.0})] {
-        d.char_styles.push(TextStyleDef::new("Inked", attrs.as_object().cloned().unwrap()));
+        let attrs = attrs.as_object().cloned().unwrap();
+        d.para_styles.push(TextStyleDef { char_attrs: attrs.clone(), ..TextStyleDef::new("Inked", Default::default()) });
+        d.char_styles.push(TextStyleDef::new("Inked", attrs));
     }
     d.keep_values_in_range();
-    let limits: Vec<Option<f64>> = d.char_styles.iter().map(|s| s.attrs.get("stroke_miter_limit").and_then(Value::as_f64)).collect();
+    let limit = |attrs: &serde_json::Map<String, Value>| attrs.get("stroke_miter_limit").and_then(Value::as_f64);
+    let limits: Vec<Option<f64>> = d.char_styles.iter().map(|s| limit(&s.attrs)).collect();
     assert_eq!(limits, [Some(500.0), Some(4.0), None]);
+    assert_eq!(d.para_styles.iter().map(|s| limit(&s.char_attrs)).collect::<Vec<_>>(), limits);
     assert_eq!(d.char_styles[0].attrs.get("leading"), Some(&Value::Null));
     assert_eq!(CharStyle::check_whole_numbers(&d.char_styles[0].attrs), Ok(()));
 }
@@ -784,6 +873,20 @@ fn list_levels_count_their_own_numbers_and_save_only_past_the_first() {
     saved["listLevelCounts"] = serde_json::json!((1..=20).collect::<Vec<u32>>());
     let opened = serde_json::from_value::<TextObject>(saved).unwrap();
     assert_eq!(opened.list_level_counts, (1..=8).collect::<Vec<u32>>(), "a file keeps only the counts of levels 2 to 9");
+}
+
+/// A frame saves which of its end paragraphs are in polytonic Greek only when one of them is, so the
+/// frames of a symbol's art, which are in no thread, keep their line breaks when a file opens.
+#[test]
+fn a_frame_saves_its_polytonic_ends_only_when_set() {
+    let mut t = TextObject::point(Point::ZERO, "λέγοντες", CharStyle::default());
+    assert!(serde_json::to_value(&t).unwrap().get("polytonicEnds").is_none());
+    for (first, last, saved_as) in [(true, false, r#"{"first":true}"#), (false, true, r#"{"last":true}"#)] {
+        t.polytonic_ends = PolytonicEnds { first, last };
+        let saved = serde_json::to_value(&t).unwrap();
+        assert_eq!(saved["polytonicEnds"].to_string(), saved_as);
+        assert_eq!(serde_json::from_value::<TextObject>(saved).unwrap().polytonic_ends, t.polytonic_ends);
+    }
 }
 
 /// A numbered paragraph given a number shows it, and the numbered paragraphs after it at its level
@@ -1185,6 +1288,39 @@ fn a_clipping_path_with_its_own_options_wraps_by_the_overlap() {
     }
 }
 
+/// A clipping path that clips to where its members overlap is one for as long as its group clips, on its
+/// own and as part of its clip group.
+#[test]
+fn a_clipping_path_counts_as_an_overlap_while_its_group_clips() {
+    let members = vec![clip_member(101, Rect::new(60.0, 40.0, 80.0, 60.0)), clip_member(102, Rect::new(70.0, 45.0, 90.0, 65.0))];
+    let mask = overlapping_mask(members);
+    let id = mask.id;
+    let (mut d, _, holder) = mask_with_options(mask, false, 0);
+    let counted = |d: &crate::Document| [id, holder, crate::NodeId(101)].map(|id| overlap_masks_in(d, d.node(id).unwrap()));
+    assert_eq!(counted(&d), [1, 1, 0]);
+    d.node_mut(holder).unwrap().set_clips(false);
+    assert_eq!(counted(&d), [0; 3]);
+}
+
+/// A clipping path with a group in it that clips to where its members overlap counts as one too, and only
+/// while it clips. A clip group in it that has such a clipping path counts by itself, before and after.
+#[test]
+fn a_clipping_path_counts_as_an_overlap_for_a_group_in_it() {
+    use std::sync::Arc;
+
+    let members = || vec![clip_member(101, Rect::new(60.0, 40.0, 80.0, 60.0)), clip_member(102, Rect::new(70.0, 45.0, 90.0, 65.0))];
+    let cases = [("group", overlapping_mask(members()), [1, 1, 0], [0; 3]), ("clip group", clipped_by_overlap(110, members()), [1, 2, 0], [1, 1, 0])];
+    for (case, inner, clipping, released) in cases {
+        let mask = crate::Node::group(crate::NodeId(120), vec![Arc::new(inner)]);
+        let id = mask.id;
+        let (mut d, _, holder) = mask_with_options(mask, false, 0);
+        let counted = |d: &crate::Document| [id, holder, crate::NodeId(101)].map(|id| overlap_masks_in(d, d.node(id).unwrap()));
+        assert_eq!(counted(&d), clipping, "{case}");
+        d.node_mut(holder).unwrap().set_clips(false);
+        assert_eq!(counted(&d), released, "{case}: released");
+    }
+}
+
 /// A clipping path whose members share no area hides the art of its clip group, and its own Text
 /// Wrap options keep no text away.
 #[test]
@@ -1294,6 +1430,29 @@ fn the_overlap_text_wraps_around_follows_the_shapes_of_each_member() {
     let clip = clipped_by_overlap(110, vec![compound(craft_geom::FillRule::NonZero)]);
     assert_wraps_by(&clip, Rect::new(0.0, 0.0, 40.0, 40.0), "no hole");
     assert_eq!(wrap_outline(&clip).subpaths.len(), 1);
+}
+
+/// A member that holds an overlap beside another shape counts by that overlap and the shape, not by all
+/// of the shapes. An overlap in it whose members lie apart adds nothing, and without another shape text
+/// wraps around nothing.
+#[test]
+fn an_overlap_beside_a_shape_in_a_member_counts_by_itself() {
+    use crate::{Node, NodeId};
+    use std::sync::Arc;
+
+    let square = |id: u64, x: f64| clip_member(id, Rect::new(x, 0.0, x + 20.0, 20.0));
+    let wide = || clip_member(120, Rect::new(0.0, 0.0, 200.0, 10.0));
+    let holder = |members: Vec<Node>| Node::group(NodeId(100), members.into_iter().map(Arc::new).collect());
+    let (over, apart) = (|| vec![square(101, 0.0), square(102, 10.0)], || vec![square(101, 0.0), square(102, 30.0)]);
+    for clip_group in [false, true] {
+        let inner = |members: Vec<Node>| if clip_group { clipped_by_overlap(140, members) } else { overlapping_mask(members) };
+        let clip = |members: Vec<Node>| clipped_by_overlap(130, vec![holder(members), wide()]);
+        let case = |what: &str| format!("{what}, in a clip group: {clip_group}");
+        let beside = clip(vec![inner(over()), square(103, 50.0)]);
+        assert_wraps_by_part(&beside, Rect::new(10.0, 0.0, 70.0, 10.0), 300.0, &case("beside a square"));
+        assert_wraps_by(&clip(vec![inner(apart()), square(103, 50.0)]), Rect::new(50.0, 0.0, 70.0, 10.0), &case("apart beside a square"));
+        assert_eq!(wrap_outline(&clip(vec![inner(apart())])).subpaths.len(), 0, "{}", case("apart"));
+    }
 }
 
 /// `count` rectangles as one path: `r` and copies of it, each two units further along `axis`.
@@ -1591,6 +1750,35 @@ fn an_unchanged_overlap_is_measured_once() {
     assert_eq!(measured() - start, 2);
 }
 
+/// The wrap work estimate counts the marked clipping path, not the clip's bottom member.
+#[test]
+fn marked_clip_wrap_estimate_matches_the_selected_outline() {
+    use std::sync::Arc;
+
+    use crate::{Appearance, Document, Node, NodeKind};
+    use craft_geom::shapes;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let layer = doc.default_layer();
+    let id = doc.alloc_id();
+    doc.insert(layer, usize::MAX, Node::new(id, NodeKind::Text(Box::new(area_type())))).unwrap();
+    let mut artwork = shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0));
+    artwork.subpaths.extend(shapes::ellipse(Rect::new(10.0, 10.0, 80.0, 80.0)).subpaths);
+    let art = Node::path(doc.alloc_id(), artwork, Appearance::default_art());
+    let mut mask = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), Appearance::default_art());
+    mask.set_clipping_path(true);
+    let selected = wrap_outline(&mask);
+    let mut clip = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(art), Arc::new(mask)], clip: true });
+    clip.extras_mut().wrap = Some(TextWrap::default());
+    assert_eq!(wrap_outline(&clip), selected);
+    doc.insert(layer, usize::MAX, clip).unwrap();
+    let anchors: usize = selected.subpaths.iter().map(|sp| sp.anchors.len()).sum();
+    // The clip is a group, so each subpath may also end a member.
+    let member_ends = selected.subpaths.len();
+    assert_eq!(wrap_work(&doc), anchors + member_ends + 1);
+    assert_eq!(wrap_copy_units(&doc), anchors + selected.subpaths.len() + member_ends + 1);
+}
+
 #[test]
 fn repainting_a_wrap_path_keeps_cached_shapes_at_the_work_limit() {
     use crate::{Appearance, Document, Node, NodeKind};
@@ -1677,6 +1865,169 @@ fn a_bounded_wrap_refresh_reflows_type_when_its_wrap_object_moves_or_goes() {
     d.remove(id).unwrap();
     assert_eq!(resolve_wrap_bounded(&before, &mut d, &mut work), Some(vec![frame]));
     assert!(wrap_of(&d).is_empty());
+}
+
+/// The overlap of a clipping path in a group with wrap options is charged once, for the area type of the
+/// group and for the type below the group together, so both flow around the shape itself.
+#[test]
+fn an_overlap_in_a_wrap_group_is_charged_once() {
+    use crate::{Document, Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let text = |id: u64| Node::new(NodeId(id), NodeKind::Text(Box::new(area_type())));
+    let mut clipped = clipped_row(110, 775);
+    clipped.extras_mut().wrap = Some(TextWrap::default());
+    let mut group = Node::group(NodeId(20), vec![Arc::new(text(22)), Arc::new(clipped)]);
+    group.extras_mut().wrap = Some(TextWrap::default());
+    let mut d = Document::new(300.0, 300.0);
+    let layer = d.default_layer();
+    for n in [text(10), group] {
+        d.insert(layer, usize::MAX, n).unwrap();
+    }
+    // The four anchors of the rectangle count too. The limit has room for one such overlap.
+    let once = wrap::overlap_work(4 * 775 + 4);
+    assert!((wrap::MAX_OVERLAP_WORK / 2 + 1..wrap::MAX_OVERLAP_WORK).contains(&once), "{once}");
+    assert!((once + 1..2 * once).contains(&wrap_work(&d)), "{} for overlaps of {once}", wrap_work(&d));
+    resolve_wrap(None, &mut d);
+    let contours = |id: u64| wrap_shapes(&d, NodeId(id)).iter().map(|s| s.path.subpaths.len()).collect::<Vec<_>>();
+    // Five squares, and for the lower type the frame of the type in the group too.
+    assert_eq!((contours(22), contours(10)), (vec![5], vec![6]));
+}
+
+/// Area type 10 below a group with wrap options, 20, and a wrap object, 30. In the group, bottom
+/// first: a wrap object, 21, area type, 22, a group with wrap options that holds area type, 24, below
+/// a wrap object, 25, and a wrap object, 26. The shapes are resolved.
+fn wrap_group_with_type() -> crate::Document {
+    use crate::{Document, Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let text = |id: u64| Node::new(NodeId(id), NodeKind::Text(Box::new(area_type())));
+    let wrap = |mut n: Node| {
+        n.extras_mut().wrap = Some(TextWrap::default());
+        n
+    };
+    let square = |id: u64| wrap(clip_member(id, Rect::new(id as f64, 40.0, id as f64 + 10.0, 60.0)));
+    let group = |id: u64, members: Vec<Node>| wrap(Node::group(NodeId(id), members.into_iter().map(Arc::new).collect()));
+    let inner = group(23, vec![text(24), square(25)]);
+    let outer = group(20, vec![square(21), text(22), inner, square(26)]);
+    let mut d = Document::new(300.0, 300.0);
+    let layer = d.default_layer();
+    for n in [text(10), outer, square(30)] {
+        d.insert(layer, usize::MAX, n).unwrap();
+    }
+    resolve_wrap(None, &mut d);
+    d
+}
+
+/// Area type in a group with wrap options flows around the wrap objects above it in the group and
+/// above the group, not around the group. The type below the group flows around the group as one
+/// object, and not once more around the wrap objects in it.
+#[test]
+fn area_type_in_a_wrap_group_flows_around_the_objects_above_it() {
+    let d = wrap_group_with_type();
+    let mut found = vec![];
+    wrap_sources(&d, |n, sources, shapes| found.push((n.id.0, sources.iter().map(|s| s.id.0).collect::<Vec<_>>(), shapes.len())));
+    assert_eq!(found, [(24, vec![25, 26, 30], 3), (22, vec![23, 26, 30], 3), (10, vec![20, 30], 2)]);
+    assert_eq!([10, 22, 24].map(|id| wrap_shapes(&d, crate::NodeId(id)).len()), [2, 3, 3]);
+    // A square counts 5: four anchors and the shape. The inner group holds two boxes and counts 11
+    // with a boundary for each, and the outer one holds five and counts 26.
+    assert_eq!(wrap_work(&d), (5 + 5 + 5) + (11 + 5 + 5) + (26 + 5));
+}
+
+/// Area type flows around the bounds of the drawn steps of a blend that waits to become live, also in a
+/// group with wrap options, and around each member of any other group.
+#[test]
+fn area_type_flows_around_the_bounds_of_a_blend_to_be() {
+    use crate::{Document, Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    // The spine of the blend reaches past its steps.
+    let bounds = Rect::new(0.0, 20.0, 100.0, 60.0);
+    for (blend_to_be, in_group) in [(false, false), (false, true), (true, false), (true, true)] {
+        let squares = [(21, 0.0), (22, 90.0)].map(|(id, x)| Arc::new(clip_member(id, Rect::new(x, 40.0, x + 10.0, 60.0))));
+        let mut art = Node::group(NodeId(20), squares.to_vec());
+        art.extras_mut().blend_box = blend_to_be.then_some(bounds);
+        if in_group {
+            art = Node::group(NodeId(30), vec![Arc::new(art)]);
+        }
+        art.extras_mut().wrap = Some(TextWrap::default());
+        let mut d = Document::new(300.0, 300.0);
+        let layer = d.default_layer();
+        for n in [Node::new(NodeId(10), NodeKind::Text(Box::new(area_type()))), art.clone()] {
+            d.insert(layer, usize::MAX, n).unwrap();
+        }
+        resolve_wrap(None, &mut d);
+        let what = format!("a blend to be {blend_to_be}, in a group {in_group}");
+        let shapes = wrap_shapes(&d, NodeId(10));
+        let [shape] = shapes.as_slice() else { panic!("{what}: {shapes:?}") };
+        // One box, or two squares with a boundary between them.
+        let (boxes, boundaries) = if blend_to_be { (1, vec![]) } else { (2, vec![1]) };
+        assert_eq!((shape.path.subpaths.len(), &shape.member_ends), (boxes, &boundaries), "{what}");
+        let around = if blend_to_be { bounds } else { Rect::new(0.0, 40.0, 100.0, 60.0) };
+        assert_eq!(wrap_outline(&art).bounds(), Some(around), "{what}");
+        // Four anchors for each box, one for the shape, and one for each box of a group's members.
+        assert_eq!(wrap_work(&d), 4 * boxes + 1 + if blend_to_be && !in_group { 0 } else { boxes }, "{what}");
+    }
+}
+
+/// A wrap object has type below it only where that type flows around it: one in a group with wrap
+/// options has none when all the type of the group is above it.
+#[test]
+fn a_wrap_object_in_a_wrap_group_has_the_type_of_the_group_below_it() {
+    let d = wrap_group_with_type();
+    let below = [20, 21, 23, 25, 26, 30].map(|id| has_area_type_below(&d, &[crate::NodeId(id)]));
+    assert_eq!(below, [true, false, true, true, true, true]);
+}
+
+/// Only the area type below a wrap object with an outline in its layer gets wrap shapes: not that above
+/// it or in another layer, nor that below an open line of two points, which has no outline to wrap around.
+#[test]
+fn only_area_type_below_a_wrap_outline_is_wrapped() {
+    use crate::{Document, Node, NodeId, NodeKind};
+
+    let text = |id: u64| Node::new(NodeId(id), NodeKind::Text(Box::new(area_type())));
+    let line = Node::path(NodeId(23), craft_geom::shapes::line(Point::new(0.0, 0.0), Point::new(50.0, 50.0)), Appearance::default());
+    let [square, line] = [clip_member(20, Rect::new(0.0, 40.0, 10.0, 60.0)), line].map(|mut n| {
+        n.extras_mut().wrap = Some(TextWrap::default());
+        n
+    });
+    let mut d = Document::new(300.0, 300.0);
+    let (layer, other) = (d.layers[0].id, d.add_layer(None));
+    for (layer, n) in [(layer, text(10)), (layer, square), (layer, text(11)), (other, text(12)), (other, line)] {
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let mut found: Vec<u64> = wrapped_area_type(&d).into_iter().map(|id| id.0).collect();
+    found.sort_unstable();
+    assert_eq!(found, [10]);
+}
+
+/// An edit of a layer with type in a group with wrap options gives the shapes that resolving the
+/// whole document gives: with the options of the group released, with a wrap object above it or in it
+/// gone, and with one in it moved.
+#[test]
+fn a_bounded_wrap_refresh_follows_edits_around_type_in_a_wrap_group() {
+    use crate::{Document, NodeId};
+
+    type Edit = fn(&mut Document);
+    let edits: [(&str, Edit, [usize; 3]); 4] = [
+        ("release the group", |d| d.node_mut(NodeId(20)).unwrap().extras_mut().wrap = None, [4, 3, 3]),
+        ("remove the object above the group", |d| drop(d.remove(NodeId(30)).unwrap()), [1, 2, 2]),
+        ("remove an object in the group", |d| drop(d.remove(NodeId(26)).unwrap()), [2, 2, 2]),
+        ("move an object in the group", |d| d.node_mut(NodeId(25)).unwrap().transform(Affine::translate((5.0, 0.0)), false), [2, 3, 3]),
+    ];
+    let shapes = |d: &Document| [10, 22, 24].map(|id| wrap_shapes(d, NodeId(id)));
+    for (case, edit, counts) in edits {
+        let before = wrap_group_with_type();
+        let mut d = before.clone();
+        edit(&mut d);
+        let mut full = d.clone();
+        resolve_wrap(None, &mut full);
+        let mut work = MAX_WRAP_WORK;
+        assert!(resolve_wrap_bounded(&before, &mut d, &mut work).is_some(), "{case}");
+        let resolved = shapes(&d);
+        assert_eq!(resolved.each_ref().map(Vec::len), counts, "{case}");
+        assert_eq!(resolved, shapes(&full), "{case}");
+    }
 }
 
 #[test]
@@ -1987,7 +2338,7 @@ fn fragment_scaling_keeps_character_paints_and_strokes_as_drawn() {
     let mut points = gradient(GradientKind::Freeform);
     points.freeform = Some(Freeform { points: vec![FreeformPoint::new(at, Color::BLACK)], ..Default::default() });
     let mut contour = gradient(GradientKind::Contour);
-    contour.contour = Some(ContourGradient { distance: 5.0, direction: ContourDirection::Outward });
+    contour.contour = Some(ContourGradient { distance: 5.0, direction: ContourDirection::Outward, ..Default::default() });
     let fitted = Paint::Gradient(Box::new(gradient(GradientKind::Radial)));
     let [placed, points, contour, unset_contour] = [placed, points, contour, gradient(GradientKind::Contour)].map(|g| Paint::Gradient(Box::new(g)));
     let pattern = Paint::Pattern { pattern: "Dots".into(), xf: tile };
@@ -2361,6 +2712,94 @@ fn baking_non_uniform_text_scale_keeps_clear_character_contour_paint() {
     }
 }
 
+/// Taking an even scale out of the matrix of type leaves the turn of the matrix and where the type is,
+/// gives the lengths without the noise of the multiplication, and scales what was measured of it. A
+/// paragraph keeps the standard grid of tab stops where no tab of its story goes to one.
+#[test]
+fn taking_an_even_scale_keeps_the_turn_and_the_measured_box() {
+    use crate::color::{Color, Paint};
+
+    let style = CharStyle { size: 0.7, leading: Some(1.1), stroke: Paint::solid(Color::BLACK), stroke_width: 0.3, ..Default::default() };
+    assert!(TextObject::point(Point::ZERO, "A\ttab", style.clone()).uses_tab_stops());
+    assert!(!TextObject::point(Point::ZERO, "Type", style.clone()).uses_tab_stops());
+    let wider = Some(3.0 * DEFAULT_TAB_INTERVAL);
+    for (words, tabbed, interval) in [("Type", false, None), ("Type", true, wider), ("A\ttab", true, wider)] {
+        let mut text = TextObject::point(Point::ZERO, words, style.clone());
+        text.para.left_indent = 1.1;
+        text.xf = Affine::translate((40.0, 60.0)) * Affine::rotate(0.3) * Affine::scale(3.0);
+        text.cached_bounds = Some(Rect::new(0.0, -1.0, 5.0, 2.0));
+        let corner = text.xf * Point::new(5.0, 2.0);
+        assert!(text.take_scale(3.0, tabbed));
+        let now = &text.runs[0].style;
+        assert_eq!((now.size, now.leading, now.stroke_width, text.para.left_indent), (2.1, Some(3.3), 0.9, 3.3), "{words}");
+        assert_eq!(text.para.default_tab_interval, interval, "{words}");
+        assert_eq!(text.cached_bounds, Some(Rect::new(0.0, -3.0, 15.0, 6.0)), "{words}");
+        assert!((text.xf * Point::new(15.0, 6.0)).distance(corner) < 1e-9, "{words}: {:?}", text.xf);
+        let turn = text.style_scale().unwrap();
+        assert!((turn.points - 1.0).abs() < 1e-9 && (turn.horizontal - 1.0).abs() < 1e-9, "{words}: {turn:?}");
+    }
+}
+
+/// Area type that takes a scale keeps the lines its file laid it out in, with and without tab stops
+/// in its story, and type edited since it was read doesn't get them back.
+#[test]
+fn area_type_that_takes_a_scale_keeps_the_lines_of_its_file() {
+    let frame = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0));
+    let mut text = TextObject::point(Point::ZERO, "Some words", CharStyle { size: 1.2, ..Default::default() });
+    text.kind = TextKind::Area { frame };
+    text.para.space_after = 0.5;
+    text.xf = Affine::scale(10.0);
+    text.keep_source_lines(vec![5, 10], vec![]);
+    for (tabbed, interval) in [(false, None), (true, Some(10.0 * DEFAULT_TAB_INTERVAL))] {
+        let mut large = text.clone();
+        assert!(large.take_scale(10.0, tabbed));
+        assert_eq!((large.para.space_after, large.para.default_tab_interval), (5.0, interval));
+        assert_eq!(large.source_lines_in_use().map(|lines| lines.ends.as_slice()), Some([5, 10].as_slice()), "tabbed: {tabbed}");
+    }
+    text.runs[0].text.push('s');
+    assert!(text.take_scale(10.0, false));
+    assert_eq!(text.source_lines_in_use(), None);
+}
+
+/// Area type of one cell that takes a scale takes it into the gutters it doesn't use, as type with
+/// columns does. The gutter of new area type stays as it is in type of one cell.
+#[test]
+fn area_type_that_takes_a_scale_scales_its_unused_gutters() {
+    for (columns, gutter, row_gutter, want) in [
+        (1, 1.8, None, (18.0, None)),
+        (1, 1.8, Some(2.5), (18.0, Some(25.0))),
+        (1, 18.0, None, (18.0, None)),
+        (2, 1.8, Some(2.5), (18.0, Some(25.0))),
+        (2, 18.0, None, (180.0, None)),
+    ] {
+        let mut text = TextObject::point(Point::ZERO, "Some words", CharStyle::default());
+        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 600.0, 400.0)) };
+        (text.area.columns, text.area.gutter, text.area.row_gutter) = (columns, gutter, row_gutter);
+        text.xf = Affine::scale(10.0);
+        assert!(text.take_scale(10.0, false));
+        assert_eq!((text.area.gutter, text.area.row_gutter), want, "{columns} columns, {gutter}");
+    }
+}
+
+/// Type whose size, stroke weight or tab stop would be past the range of a document keeps its scale in
+/// the matrix.
+#[test]
+fn type_that_cannot_take_a_scale_stays_as_it_is() {
+    let mut large = TextObject::point(Point::ZERO, "Type", CharStyle { size: crate::MAX_COORD / 2.0, ..Default::default() });
+    large.xf = Affine::scale(3.0);
+    let mut stroked = TextObject::point(Point::ZERO, "Type", CharStyle { stroke_width: crate::MAX_COORD / 2.0, ..Default::default() });
+    stroked.xf = Affine::scale(3.0);
+    let mut tabbed = TextObject::point(Point::ZERO, "A\ttab", CharStyle::default());
+    tabbed.para.tabs = vec![TabStop { position: 40_000.0, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+    tabbed.xf = Affine::scale(3.0);
+    for mut text in [large, stroked, tabbed] {
+        let before = text.clone();
+        assert!(!text.take_scale(3.0, true), "{:?}", text.xf);
+        assert!(!text.take_scale(0.0, true), "{:?}", text.xf);
+        assert_eq!(text, before);
+    }
+}
+
 /// A radial gradient far thinner across than along keeps its extent across when type is copied
 /// from or pasted into scaled type, and when Scale Text Attributes bakes the scale.
 #[test]
@@ -2692,7 +3131,7 @@ fn live_art_outset_includes_character_fill_contours() {
     assert_eq!(plain.visual_bounds(), plain.geometric_bounds());
     let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
     style.fill = Paint::Gradient(Box::new(GradientPaint {
-        contour: Some(ContourGradient { distance: 8.0, direction: ContourDirection::Outward }),
+        contour: Some(ContourGradient { distance: 8.0, direction: ContourDirection::Outward, ..Default::default() }),
         ..GradientPaint::new(gradient)
     }));
     let contour = repeat(TextObject::point(Point::ZERO, "Type", style));

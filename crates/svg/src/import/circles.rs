@@ -22,9 +22,9 @@
 //! converted, so an SVG with one is read.
 //!
 //! usvg also goes along the `href`s of a pattern, gradient or filter for what it doesn't give itself.
-//! It stops at one that links to itself or back to the first. A circle further along has no end, so an
-//! SVG that draws a resource leading to one is refused too, also when that resource gives all usvg
-//! looks for.
+//! It stops at one that links to itself or back to the first. A circle further along has no end.
+//! An SVG that draws a resource leading to one is measured as endless, also when that resource gives all
+//! usvg looks for; `links` opens the circle then, and what it leaves is measured again.
 //!
 //! An id names the last element that has it, except for a `<use>`, which shows the first
 //! (`budget`). Values follow usvg's own cascade: presentation attributes, then the style sheets'
@@ -79,14 +79,16 @@ use std::rc::Rc;
 
 use usvg::roxmltree;
 
-use super::budget::{Cost, ELEMENT_BYTES, MAX_WALKED, Measure, Shows, XLINK_NS, is_part, link_of, rule_matches, shown_id, svg_name};
+use super::budget::{Cost, ELEMENT_BYTES, MAX_WALKED, Measure, Shows, XLINK_NS, is_part, link_of, rule_matches, shown_id, svg_name, tref_id};
+use super::scan::Names;
 use super::{MAX_NODES, SVG_NS, XNode};
-use crate::MAX_ELEMENT_DEPTH;
+use crate::{MAX_ELEMENT_DEPTH, chunks};
 use curves::Curves;
 use searches::Held;
 use values::Reads;
 
 mod curves;
+pub(super) mod outside;
 mod searches;
 mod values;
 
@@ -185,16 +187,20 @@ struct Own<'a> {
     /// Its last value other than `inherit`.
     value: Option<&'a str>,
     important: bool,
-    /// `inherit` was given: the value may be the one around it instead of, or besides, `value`.
+    /// At least one declaration gives `inherit`.
     inherits: bool,
+    /// The winning declaration gives `inherit`.
+    takes_inherited: bool,
 }
 
 impl<'a> Own<'a> {
     fn give(&mut self, value: &'a str, important: bool) {
-        self.inherits |= value == "inherit";
+        let inherits = value == "inherit";
+        self.inherits |= inherits;
         // An `!important` value is replaced by no later one.
         if !self.important {
-            (self.value, self.important) = if value == "inherit" { (None, false) } else { (Some(value), important) };
+            (self.value, self.important) = if inherits { (None, false) } else { (Some(value), important) };
+            self.takes_inherited = inherits;
         }
     }
 }
@@ -317,6 +323,8 @@ pub(super) struct Reuse {
     /// What usvg does with an image inside them, by its `href`, besides what it does with it each
     /// time it asks for it.
     images: HashMap<String, Usage>,
+    /// The `<use>`s it reads that show nothing because they link to art outside the SVG.
+    pub(super) outside: usize,
 }
 
 impl Reuse {
@@ -572,11 +580,12 @@ struct Reader<'a, 'i, 'm> {
     given: HashSet<(roxmltree::NodeId, roxmltree::NodeId, usize)>,
 }
 
-/// How often usvg converts the resources of `xml`: `None` when it would convert them without end.
+/// How often usvg converts the resources of `xml`. An error when it would convert them without end: the
+/// patterns, gradients and filters among them whose `href`s lead into a circle they aren't in, if any.
 /// Without recursion; each element is read once for each part that holds it, and a few times more
 /// when the properties given around it differ. `xml` has passed `budget::check`, which bounds the
 /// copies `<use>`s make.
-pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
+pub(super) fn measure(xml: &roxmltree::Document) -> Result<Reuse, Vec<roxmltree::NodeId>> {
     let elements = elements(xml.root_element());
     let measure = Measure::new(xml);
     // Without a resource, usvg makes each element once, but may copy its long values, make many
@@ -600,7 +609,7 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
     let given = measure.rules().iter().any(|rule| rule.declarations.iter().any(declared) || values::is_long_rule(rule));
     // The `<svg>` itself only counts for its filter and its long values.
     if !given && !has_filter(xml.root_element()) && !elements.iter().any(|n| has_long(*n)) && !elements.iter().skip(1).any(counts) {
-        return Some(Reuse::default());
+        return Ok(Reuse::default());
     }
     let held = Held::new(&measure, xml.root_element());
     let base = curves::base(&measure, &held);
@@ -693,7 +702,10 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
     // Past the limit the SVG wasn't all read, so this alone has to refuse it.
     let looked = if reader.may_look() { reader.looked.get() / searches::LOOKS } else { u64::MAX };
     reuse.searched = reuse.searched.saturating_add(looked).saturating_add(searches::count(&mut reader, &held));
-    Some(reuse)
+    if reader.may_look() {
+        reuse.outside = outside::count(&mut reader, xml.root_element());
+    }
+    Ok(reuse)
 }
 
 /// The longest of `a` and `b` of each kind.
@@ -829,6 +841,11 @@ fn is_in_text(n: XNode) -> bool {
     n.ancestors().map_while(svg_name).take_while(|name| is_text(name)).any(|name| name == "text")
 }
 
+/// Is `n` a span in a text?
+pub(super) fn is_span(n: XNode) -> bool {
+    svg_name(n) != Some("text") && is_in_text(n)
+}
+
 /// The runs of text directly in `n`: a comment or an element ends one.
 fn runs<'a>(n: XNode<'a, '_>) -> impl Iterator<Item = &'a str> {
     n.children().filter(|c| c.is_text()).filter_map(|c| c.text()).filter(|text| !text.is_empty())
@@ -843,12 +860,6 @@ fn places(n: XNode) -> u64 {
 /// How many kinds of line `value` of `text-decoration` asks for.
 fn lines(value: &str) -> u64 {
     ["underline", "overline", "line-through"].into_iter().filter(|line| value.split(' ').any(|v| v == *line)).count() as u64
-}
-
-/// The id of the element whose text `<tref>` `n` shows.
-fn tref_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
-    let link = n.attribute((XLINK_NS, "href")).or_else(|| n.attribute("href"))?;
-    svgtypes::IRI::from_str(link).ok().map(|iri| iri.0)
 }
 
 /// The characters of all the text inside `n`.
@@ -1026,15 +1037,21 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     }
 
     /// Notes the elements the `feImage`s of `elements` show whose `filter` names the filter the
-    /// `feImage` is in: usvg drops that `filter`. Each `filter` is read once.
+    /// `feImage` is in: usvg drops that `filter`. Each `filter`, and the id of each filter, is read once.
     fn drop_filters(&mut self, elements: &[XNode<'a, 'i>]) {
-        let mut named: HashMap<roxmltree::NodeId, HashSet<&str>> = HashMap::new();
+        let mut names = Names::default();
+        // The id of each element that holds a `feImage`, and the ids in the `filter` of each one shown.
+        let mut holders: HashMap<roxmltree::NodeId, Option<usize>> = HashMap::new();
+        let mut named: HashMap<roxmltree::NodeId, HashSet<usize>> = HashMap::new();
         for image in elements.iter().filter(|n| svg_name(**n) == Some("feImage")) {
-            let Some(filter) = image.parent_element().and_then(id_of) else { continue };
+            let Some(holder) = image.parent_element() else { continue };
+            let id = || id_of(holder).map(|id| names.number(id.as_bytes()));
+            let Some(filter) = *holders.entry(holder.id()).or_insert_with(id) else { continue };
             let Some(shown) = self.shown_by(*image) else { continue };
             let own = self.own(shown)[FILTER];
-            let read = || own.value.filter(|_| !own.inherits).map(|v| urls(FILTER, v)).into_iter().flatten().collect();
-            if named.entry(shown.id()).or_insert_with(read).contains(filter) {
+            let ids = || own.value.filter(|_| !own.inherits).map(|v| urls(FILTER, v)).into_iter().flatten();
+            let read = || ids().map(|id| names.number(id.as_bytes())).collect();
+            if named.entry(shown.id()).or_insert_with(read).contains(&filter) {
                 self.unfiltered.insert(shown.id());
             }
         }
@@ -1178,7 +1195,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
 
     /// Has the way along the `href`s so far few enough elements to go on?
     fn may_look(&self) -> bool {
-        self.looked.get() <= MAX_WALKED
+        self.looked.get() <= chunks::most(MAX_WALKED)
     }
 
     /// Notes one more element looked at along an `href`.
@@ -1714,9 +1731,8 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
 
     /// Links filter `node` to the elements its `feImage`s show. usvg makes nothing of a span one names.
     fn link_images(&mut self, at: usize, node: XNode<'a, 'i>) {
-        let is_span = |n: &XNode| svg_name(*n) != Some("text") && is_in_text(*n);
         for image in node.children().filter(|c| svg_name(*c) == Some("feImage")) {
-            if let Some(target) = self.shown_by(image).filter(|n| !is_span(n)) {
+            if let Some(target) = self.shown_by(image).filter(|n| !is_span(*n)) {
                 let to = self.part(target, true);
                 self.add_link(Link { from: at, to, own: None, kind: Kind::Other }, Times::used(1, 1));
             }
@@ -1820,9 +1836,10 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         to.node.id().get() < from.node.id().get() && back && !(prop <= STROKE && (twice(from) || twice(to)))
     }
 
-    /// How often usvg converts the parts the root leads to: `None` when a circle among them, or along
-    /// the `href`s of one, doesn't end, or nests too deep before it does.
-    fn reuse(&self) -> Option<Reuse> {
+    /// How often usvg converts the parts the root leads to. An error when a circle among them, or along
+    /// the `href`s of one, doesn't end, or nests too deep before it does: the elements of the parts with
+    /// such `href`s, if any.
+    fn reuse(&self) -> Result<Reuse, Vec<roxmltree::NodeId>> {
         // The parts each part leads to, and those leading to it.
         let (mut to, mut back) = (vec![vec![]; self.parts.len()], vec![vec![]; self.parts.len()]);
         // What each part leads to by each link, and how many times.
@@ -1847,25 +1864,27 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         // to a part. What is around the first circle is left to `depth`.
         let mut around: Vec<Option<usize>> = vec![None; self.parts.len()];
         let groups = circles(&to, &back);
-        if groups.iter().flatten().any(|at| self.lost.contains(at)) {
-            return None;
+        let lost = groups.iter().flatten().filter(|at| self.lost.contains(*at));
+        let lost: Vec<_> = lost.filter_map(|at| self.parts.get(*at)).map(|part| part.node.id()).collect();
+        if !lost.is_empty() {
+            return Err(lost);
         }
         for circle in &groups {
             // How deep what is around each part nests: `None` before the first circle.
             let nested = if let [only] = circle[..] {
                 // A marker isn't drawn in itself.
                 if !is_marker(only) && to.get(only).is_some_and(|to| to.contains(&only)) {
-                    return None;
+                    return Err(vec![]);
                 }
                 vec![(only, around.get(only).copied().flatten().filter(|before| *before > 0))]
             } else if circle.iter().all(|at| is_marker(*at)) {
                 self.marker_depths(circle, &to, &levels, &around).into_iter().map(|(at, before)| (at, Some(before))).collect()
             } else {
-                return None;
+                return Err(vec![]);
             };
             for (at, before) in nested {
                 if before.is_some_and(|before| before + self.height(at) > MAX_ELEMENT_DEPTH) {
-                    return None;
+                    return Err(vec![]);
                 }
                 for next in to.get(at).into_iter().flatten() {
                     let nested = before.map_or(0, |before| before + level(&levels, at, *next));
@@ -1875,7 +1894,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
                 }
             }
         }
-        Some(self.count(&groups, &uses))
+        Ok(self.count(&groups, &uses))
     }
 
     /// How deep the elements in the part at index `at` are, with the part itself.
@@ -1941,7 +1960,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         }
         // The links followed in the circles of markers: usvg converts a marker for about each of them,
         // so an SVG with more is past the limit on conversions.
-        let mut left = MAX_NODES;
+        let mut left = chunks::count(MAX_NODES);
         // How many shapes take the fill, and the stroke, of what they are shown for.
         let mut borrowed = [0u64; PAINTS];
         // How many times usvg copies both of those besides.
@@ -2217,7 +2236,7 @@ impl Listed {
     /// pointers half as many times.
     const COMPARED: u128 = 4096;
 
-    /// More than any SVG has.
+    /// An unlimited count. Comparisons count toward the drawing's traversal limit.
     pub(super) const MOST: Listed = Listed([(u64::MAX, u64::MAX); Listed::KINDS.len()]);
 
     fn add(&mut self, kind: &str, read: u64, made: u64) {
@@ -2411,7 +2430,7 @@ mod tests {
 
     /// What [`measure`] counts in `body`.
     fn measured(body: &str) -> Option<Reuse> {
-        measure(&roxmltree::Document::parse(&svg(body)).unwrap())
+        measure(&roxmltree::Document::parse(&svg(body)).unwrap()).ok()
     }
 
     /// `body` isn't endless, and usvg reads it to the end.
@@ -2551,6 +2570,18 @@ mod tests {
         let copy = "<filter id='f'><feImage href='#x'/></filter><use id='x' href='#y' filter='url(#f)'/>";
         assert!(is_endless(&format!("{copy}<defs><rect id='y' width='5' height='5' filter='inherit'/></defs>")));
         assert_read(&format!("{copy}<defs><rect id='y' width='5' height='5'/></defs>"));
+    }
+
+    /// The id of a filter is looked up once, however many images are in it, and so are the ids in the
+    /// `filter` of what they show.
+    #[test]
+    fn a_filter_id_is_looked_up_once_for_all_its_images() {
+        let id = "f".repeat(1000);
+        let images = "<feImage href='#x'/>".repeat(100);
+        let shown = "<g id='x' filter='url(#g)'><rect width='5' height='5'/></g>";
+        let read = crate::import::scan::bytes_read(|| assert_read(&format!("<filter id='{id}'>{images}</filter>{shown}<filter id='g'/>")));
+        assert!(read >= id.len(), "the lookup of the id is counted: {read}");
+        assert!(read <= 2 * id.len(), "{read} bytes of names read, for an id of {}", id.len());
     }
 
     #[test]
@@ -4004,7 +4035,7 @@ mod tests {
         let mut listed = Listed::default();
         listed.add("mask", 60_000, 50_000);
         let images = [("a.svg".into(), Usage { copies: 2, reads: 3 })].into();
-        let reuse = Reuse { converted: 10, walked: 15, reread: 0, searched: 5, listed, images };
+        let reuse = Reuse { converted: 10, walked: 15, reread: 0, searched: 5, listed, images, outside: 0 };
         let shown = Usage { copies: 4, reads: 5 };
         let cost = reuse.cost(100, shown);
         assert_eq!((cost.elements, cost.converted, cost.walked, cost.searched), (0, 4 * 10 + 3 * 100, 5 * 15 + 4 * 100, 5));

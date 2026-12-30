@@ -208,6 +208,7 @@ make more than 8,000,000 anchor points (2,000,000 on the web) is refused to prot
 raise Noise, lower Paths or Colors, or pick a lower-fidelity preset. A trace keeps
 about 90 bytes an anchor; a 4000 × 3000 photo at Limited 64 colors, Paths 90, Corners 25 and Noise 4
 makes about 1.9 million.
+
 **Tracing in the background.** On the desktop a trace runs on a thread of its own, so the window
 keeps answering while a photo or a large image is traced (#3098). Make, Make and Expand, the task
 bar's Image Trace and the panel's Trace and presets start it. The status bar says "Tracing the

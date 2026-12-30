@@ -61,8 +61,8 @@
 //!   in view-number order, and none without one. View objects keep their window's identity when
 //!   windows are renumbered. The screen mode is the app's:
 //!   setting it on one view sets it on every view. Its `zoom` is 1 at the window's displayed 100%;
-//!   the physical camera scale ranges from 0.0313 to 640 on a standard canvas and from 0.000001
-//!   to 100,000 on an infinite canvas. The allowed zoom ratios account for the window's display
+//!   the physical camera scale ranges from 0.0313 to 640 on a standard canvas, from 0.00313 to 640
+//!   on a Large Canvas and from 0.000001 to 100,000 on an infinite canvas. The allowed zoom ratios account for the window's display
 //!   density with Display Print Size at 100% Zoom enabled. `screenMode` reads
 //!   Presentation Mode as `ScreenMode.FULLSCREEN`. Changing a view runs no command, is not
 //!   undoable and stays when the run fails.
@@ -98,22 +98,25 @@ use std::sync::Arc;
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_js::{
-    ArgInfo, Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref, host_ref_parts,
-};
+use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref, host_ref_parts};
+
+pub use vectorcraft_script::dom::MAX_TEXT_BYTES;
+use vectorcraft_script::dom::{Answer, arg, boolean, class, colors, coordinate, float, given, named, num, number, pair, point, text, whole};
+pub(super) use vectorcraft_script::dom::{Described, returns, typed};
 
 use super::{HISTORY_LOST, Host, Link, Savepoint, command, command_kept, command_value, current, data_size};
 use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 
 mod clipboard;
-mod colors;
 mod defaults;
 mod gradients;
 mod images;
 mod item_settings;
 pub(super) mod layers;
+mod links;
 mod matrix;
 mod paths;
+mod patterns;
 mod perspective;
 pub mod preferences;
 mod print;
@@ -129,7 +132,6 @@ mod transform;
 mod variables;
 mod workspaces;
 
-pub(super) use colors::of_color as color_data;
 #[cfg(test)]
 pub(crate) use paths::index_builds;
 #[cfg(test)]
@@ -139,7 +141,10 @@ pub(crate) use print::postscript_name;
 #[cfg(test)]
 pub(crate) use save_open::with_extension;
 
+pub(super) use text::selection::ToolText;
+
 pub(super) use resources::{Gone as ResourceGone, gone as resources_gone, held as holds_resources};
+pub(super) use text::selection::selects_objects;
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 
 /// Resources a command's steps removed or renamed and gradients whose stops they changed (a
@@ -190,8 +195,6 @@ const NAME_TOO_LONG: &str = "the name is too long";
 pub const STALE_VIEW: &str = "Stale view";
 /// The most objects one read of a selection gives, and the most a selection assignment takes.
 pub const MAX_LISTED: usize = 10_000;
-/// The longest name an object or a path query may have, in bytes.
-pub const MAX_TEXT_BYTES: usize = 4096;
 /// The most artboards `Documents.add` makes.
 pub const MAX_ARTBOARDS: f64 = 100.0;
 /// The largest width or height `Documents.add` takes, in points, as `file.new` takes them.
@@ -239,7 +242,7 @@ thread_local! {
 /// answers of which objects are on a locked artboard for the last [`ITEM_LISTS`] documents read,
 /// each kept while its document is unchanged, the lists of paths, the point changes of a path not
 /// written yet, how many times each path's points went stale and each path as the run last saw its
-/// points, the swatches, symbols, styles and brushes the run's objects name, whether a call's own
+/// points, the swatches, patterns, symbols, styles and brushes the run's objects name, whether a call's own
 /// savepoint ([`atomically`]) is open, the settings of each
 /// `DocumentPreset` the run made, with the size of the values they hold now and the most they may
 /// hold (the run's heap), the `Variable` and `Dataset` objects it gave out, the lists of art and
@@ -260,6 +263,8 @@ pub(super) struct State {
     /// The index of the first point of each subpath of the path whose points the run read last,
     /// and what they were counted from ([`paths`]).
     point_starts: RefCell<Option<(paths::Counted, Rc<Vec<usize>>)>>,
+    /// The paths of the type whose `TextPath`s the run read last ([`paths::text_path`]).
+    text_outlines: RefCell<Vec<paths::text_path::Outline>>,
     /// How many times the points the run read of each path went stale, by document uid and path id
     /// ([`paths`]).
     point_cuts: RefCell<std::collections::HashMap<(u64, u64), u64>>,
@@ -276,7 +281,7 @@ pub(super) struct State {
     /// resource object or [`forget_removed`] marks stale, and how many names the last command's
     /// steps compared, which [`charge_scanned`] charges when the command ends.
     resources_gone: RefCell<GoneResources>,
-    /// The swatches, symbols, styles and brushes the run's objects name ([`resources`]).
+    /// The swatches, patterns, symbols, styles and brushes the run's objects name ([`resources`]).
     resources: RefCell<resources::Table>,
     saving: Cell<bool>,
     /// The last [`layers::ART_LISTS`] lists of art [`layers`]' collections gave, least recently
@@ -340,6 +345,54 @@ impl State {
     pub(super) fn chosen_tool(&self) -> Option<&'static str> {
         self.tool.get()
     }
+
+    /// Gives the run the text the person has selected, for [`start_text_selection`]: the
+    /// document's uid and the tool's `textSelection` option.
+    pub(super) fn start_text(&self, uid: u64, selection: Value) {
+        *self.text.users.borrow_mut() = Some((uid, selection));
+    }
+
+    /// The text that was selected when the script ended ([`end_text_selection`]).
+    pub(super) fn tool_selection(&self) -> Option<ToolText> {
+        self.text.tool_selection.borrow().clone()
+    }
+
+    /// Whether the script chose the selected objects of the document `uid`.
+    pub(super) fn objects_chosen(&self, uid: u64) -> bool {
+        self.text.objects_chosen.borrow().contains(&uid)
+    }
+}
+
+/// Selects the text [`State::start_text`] gave, in the first slice of the run.
+pub(super) fn start_text_selection(h: &Host) -> std::result::Result<(), HostError> {
+    text::selection::start(h)
+}
+
+/// Forgets the text the script selected when the command `id`, which ran with `params` and gave
+/// `reply`, changed what it rests on ([`text::selection::after`]). A call that runs several
+/// commands looks once, after the last.
+pub(super) fn follow_text_selection(h: &Host, id: &str, params: &Value, reply: &Value) -> std::result::Result<(), HostError> {
+    if h.dom.saving() { Ok(()) } else { text::selection::after(h, id, params, reply) }
+}
+
+/// Selects the text frame the text the script selected is in now, before a call that may read the
+/// selected objects or act on them ([`text::selection::settle`]).
+pub(super) fn settle_text_selection(h: &Host) -> std::result::Result<(), HostError> {
+    text::selection::settle(h)
+}
+
+/// The uid of the document the script has text selected in, with that document's selection and its
+/// selections while the text was in other frames ([`text::selection::rests_on`]). `None` with no
+/// text selected, and inside an object-model call, which sets the selected text itself.
+pub(super) fn held_text_selection(h: &Host) -> Option<(u64, crate::Selection, Vec<crate::Selection>)> {
+    if h.dom.saving() { None } else { text::selection::rests_on(h) }
+}
+
+/// Keeps the text that is selected when the script ends for the Type tool.
+pub(super) fn end_text_selection(h: &Host) -> std::result::Result<(), HostError> {
+    let selection = text::selection::for_tool(h)?;
+    *h.dom.text.tool_selection.borrow_mut() = selection;
+    Ok(())
 }
 
 /// Runs `f`, whose commands are kept together or put back together: when `f` fails, every
@@ -361,12 +414,13 @@ fn atomically<T>(h: &Host, f: impl FnOnce(&Host) -> std::result::Result<T, HostE
     h.dom.saving.set(true);
     let r = f(h);
     h.dom.saving.set(false);
+    if r.is_ok() {
+        save.keep(&mut h.session.borrow_mut());
+        text::selection::follow(h)?;
+        return r;
+    }
     {
         let mut s = h.session.borrow_mut();
-        if r.is_ok() {
-            save.keep(&mut s);
-            return r;
-        }
         h.put_growth_back(mark);
         if !save.restore(&mut s) {
             return Err(HostError::Abort(HISTORY_LOST.to_string()));
@@ -440,8 +494,6 @@ fn on_locked_artboard(h: &Host, st: &DocState, id: NodeId) -> bool {
     }
 }
 
-type Answer = std::result::Result<Data, HostError>;
-
 /// A member function: the run's host and the call's arguments, `this` first.
 type Member = fn(&Host, &[Data]) -> Answer;
 
@@ -464,6 +516,7 @@ fn call(link: &Link, f: Member, flushing: bool) -> HostFunction {
         if flushing {
             flush(&h)?;
         }
+        settle_text_selection(&h)?;
         f(&h, &a)
     })
 }
@@ -504,22 +557,9 @@ fn point_method(link: &Link, f: Member) -> HostMember {
     HostMember::Method(point_function(link, f))
 }
 
-/// A member of a class with what `reflect` tells of it.
-pub(super) type Described = (String, HostMember, MemberInfo);
-
-/// A property's or a method's result's type for `reflect`.
-pub(super) fn typed(data_type: &str) -> MemberInfo {
-    MemberInfo { data_type: data_type.into(), ..MemberInfo::default() }
-}
-
-/// A method's result's type and its arguments' names and types, for `reflect`.
-pub(super) fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo {
-    let arguments = arguments.iter().map(|(n, t)| ArgInfo { name: (*n).into(), data_type: (*t).into(), ..ArgInfo::default() }).collect();
-    MemberInfo { arguments, ..typed(data_type) }
-}
-
 /// A member the help pages list that is not available yet: reading or assigning it throws, after
-/// the check that a document, layer, page item, path point or text range `this` is still there.
+/// the check that a document, layer, page item, path point, text path, text range or `GroupItems` collection
+/// `this` is still there.
 /// `hasOwnProperty` is false for it, so a script that checks for the member first skips it, and
 /// `reflect` leaves it out.
 pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
@@ -541,6 +581,7 @@ pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Des
             "PathPoint" => {
                 paths::this_point(&h, &a)?;
             }
+            "TextPath" => paths::text_path::check(&h, &a)?,
             "TextRange" => {
                 text::check_range(&h, arg(&a, 0))?;
             }
@@ -549,33 +590,6 @@ pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Des
         Err(HostError::Error(message.clone()))
     });
     (name.to_string(), HostMember::Unavailable(f), MemberInfo { unavailable: true, ..MemberInfo::default() })
-}
-
-fn text(s: impl Into<String>) -> Data {
-    Data::String(s.into())
-}
-
-fn num(n: f64) -> Data {
-    Data::Number(n)
-}
-
-fn pair(p: [f64; 2]) -> Data {
-    Data::Array(vec![num(p[0]), num(p[1])])
-}
-
-fn arg(a: &[Data], i: usize) -> &Data {
-    a.get(i).unwrap_or(&Data::Undefined)
-}
-
-/// A whole number from a handle or an argument, within 0 and 2^53.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn whole(n: f64) -> Option<u64> {
-    (n.is_finite() && n.fract() == 0.0 && (0.0..=9_007_199_254_740_992.0).contains(&n)).then_some(n as u64)
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn float(n: u64) -> f64 {
-    n as f64
 }
 
 /// A node id in a handle: its high and low 32 bits, each exact as a number.
@@ -587,39 +601,6 @@ fn id_parts(id: NodeId) -> [f64; 2] {
 fn id_of(high: f64, low: f64) -> Option<NodeId> {
     let (high, low) = (whole(high)?, whole(low)?);
     (high <= 0xffff_ffff && low <= 0xffff_ffff).then_some(NodeId((high << 32) | low))
-}
-
-/// A finite number argument, or a `TypeError` naming `what`.
-fn number(d: &Data, what: &str) -> std::result::Result<f64, HostError> {
-    match d {
-        Data::Number(n) if n.is_finite() => Ok(*n),
-        _ => Err(HostError::Type(format!("{what} must be a finite number"))),
-    }
-}
-
-/// A coordinate argument: a finite number within the largest canvas, an infinite one (twice its
-/// limit, for a distance across it). The edit it leads to checks the document's own limit.
-fn coordinate(d: &Data, what: &str) -> std::result::Result<f64, HostError> {
-    let n = number(d, what)?;
-    if n.abs() > vectorcraft_doc::MAX_COORD_INFINITE * 2.0 {
-        return Err(HostError::Range(format!("{what} is outside the canvas")));
-    }
-    Ok(n)
-}
-
-/// A point argument `[x, y]`.
-fn point(d: &Data, what: &str) -> std::result::Result<[f64; 2], HostError> {
-    match d {
-        Data::Array(a) if a.len() == 2 => Ok([coordinate(&a[0], what)?, coordinate(&a[1], what)?]),
-        _ => Err(HostError::Type(format!("{what} must be an array of two numbers"))),
-    }
-}
-
-fn boolean(d: &Data, what: &str) -> std::result::Result<bool, HostError> {
-    match d {
-        Data::Bool(b) => Ok(*b),
-        _ => Err(HostError::Type(format!("{what} must be true or false"))),
-    }
 }
 
 /// The handle of `d` when it is an object of `class` (or of a page item class, for `"PageItem"`).
@@ -876,9 +857,9 @@ fn coords_of(d: &Data) -> std::result::Result<Coords, HostError> {
 
 /// Selects `before` again in the active document `doc` with the selection commands, so that the
 /// journal holds the change: a Layers panel target, a dynamic symbol instance's object or an Objects
-/// on Path group's object with its own command, else the objects in their order with their
-/// direct-selected anchors, then the segments, the ruler guides and the key object, guide or anchor.
-/// Objects that are now deleted, hidden or locked are left out.
+/// on Path group's object with its own command, else type paths as type paths or the objects in
+/// their order with their direct-selected anchors, then the segments, the ruler guides and the key
+/// object, guide or anchor. Objects that are now deleted, hidden or locked are left out.
 fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -> std::result::Result<(), HostError> {
     // Slices selected with the Slice Selection tool are the whole selection when there are any.
     let slices: Vec<u64> = before.slices.iter().filter(|i| doc.is_slice(**i)).map(|i| i.0).collect();
@@ -913,10 +894,13 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
     let anchor_left = |id: &NodeId, p: usize, k: usize| left(id, p, &|sp| k < sp.anchors.len());
     let segment_left = |id: &NodeId, p: usize, k: usize| left(id, p, &|sp| sp.has_segment(k, true));
     let kept: Vec<NodeId> = before.objects.iter().copied().filter(keep).collect();
+    let ids = || json!({"ids": kept.iter().map(|i| i.0).collect::<Vec<_>>()});
     if kept.is_empty() {
         command(h, "select.none", &json!({}))?;
+    } else if before.is_type_paths() && done_unless_refused(command(h, "select.typePath", &ids()))? {
+        // Refused when one of them has no type path now; they are then selected as objects below.
     } else if !kept.iter().any(partial) {
-        command(h, "select.set", &json!({"ids": kept.iter().map(|i| i.0).collect::<Vec<_>>()}))?;
+        command(h, "select.set", &ids())?;
     } else {
         // One `select.anchorsMany` selects every object in its order: a partly selected path with
         // its anchors, a whole path with all of them and any other object with none. A path with
@@ -934,7 +918,15 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
                 json!({"id": i.0, "anchors": anchors})
             })
             .collect();
-        command(h, "select.anchorsMany", &json!({"items": items, "mode": "set"}))?;
+        let mut picks = json!({"items": items, "mode": "set"});
+        // The handles that Direction Handles showed stay in view while the same anchors are selected.
+        let same_picks = kept == before.objects
+            && before.segments.is_empty()
+            && kept.iter().all(|i| before.anchors.get(i).is_some_and(|a| a.iter().all(|(p, k)| anchor_left(i, *p, *k))));
+        if before.direction_handles && same_picks {
+            picks["directionHandles"] = json!(true);
+        }
+        command(h, "select.anchorsMany", &picks)?;
     }
     for (i, segments) in before.segments.iter().filter(|(i, _)| keep(i)) {
         let segments: Vec<[usize; 2]> = segments.iter().filter(|(p, k)| segment_left(i, *p, *k)).map(|(p, k)| [*p, *k]).collect();
@@ -1104,21 +1096,36 @@ fn first_error<T>(
 /// Whether `e` ends the run, so that a script cannot catch it.
 fn ends_run(e: &HostError) -> bool {
     match e {
-        HostError::Abort(_) => true,
-        HostError::Marked { error, .. } => ends_run(error),
+        HostError::Abort(_) | HostError::Limit(_) => true,
+        HostError::Marked { error, .. } | HostError::Authored(error) => ends_run(error),
         _ => false,
     }
 }
 
 /// Marks stale the style objects whose styles a command the run ran removed or renamed, and notes
 /// the swatches, symbols, styles and brushes it removed or renamed with the ones earlier commands
-/// removed.
+/// removed. No text is selected any more after a batch with a step that ended the text selection, or
+/// one that selected objects of its document.
 pub(super) fn after_kept_command(h: &Host) {
-    let (taken, scanned) = {
+    let (taken, scanned, ends_text_selection, objects_chosen) = {
         let mut s = h.session.borrow_mut();
         let trail = &mut s.script_style_trail;
-        (std::mem::take(&mut trail.resources_gone), std::mem::take(&mut trail.resources_scanned))
+        (
+            std::mem::take(&mut trail.resources_gone),
+            std::mem::take(&mut trail.resources_scanned),
+            trail.ends_text_selection,
+            std::mem::take(&mut trail.objects_chosen),
+        )
     };
+    if ends_text_selection {
+        text::selection::end_for_objects(h);
+    }
+    // An object-model call that runs a batch sets the selected text itself.
+    if !h.dom.saving() {
+        for uid in objects_chosen {
+            text::selection::end_in(h, uid);
+        }
+    }
     {
         let mut gone = h.dom.resources_gone.borrow_mut();
         gone.0.extend(taken);
@@ -1217,8 +1224,7 @@ fn app_set_selection(h: &Host, a: &[Data]) -> Answer {
         let active = s.active_index().and_then(|index| s.documents().get(index).map(|st| Doc { index, uid: st.uid }));
         active.ok_or_else(|| HostError::Error(NO_ACTIVE_DOCUMENT.into()))?
     };
-    let ids = selection_ids(h, doc, arg(a, 1))?;
-    set_selection(h, doc, ids)
+    assign_selection(h, doc, arg(a, 1))
 }
 
 fn app_coords(h: &Host, _: &[Data]) -> Answer {
@@ -1313,23 +1319,29 @@ const TOOL_NAMES: &[(&str, &str)] = &[
     ("Page Tool", "printTiling"),
 ];
 
-/// The id of the tool `name` names: a tool's id (`pen`), its label (`Pen Tool`), or a name of the
-/// list [`TOOL_NAME_PREFIX`] cites.
+/// The id of the tool `name` names: a tool's id (`pen`), its label (`Pen Tool`), a name of the list
+/// [`TOOL_NAME_PREFIX`] cites, or a plug-in's name with or without "(Plug-in)" after it. A plug-in's
+/// name never hides an id or a name of a built-in tool.
 fn tool_named(name: &str) -> Option<&'static str> {
-    let tools = || vectorcraft_tools::catalog::tools();
-    if let Some(t) = tools().find(|t| t.id == name || t.label == name) {
-        return Some(t.id);
-    }
-    let rest = name.strip_prefix(TOOL_NAME_PREFIX)?;
-    if let Some((_, id)) = TOOL_NAMES.iter().find(|(n, _)| *n == rest) {
-        return vectorcraft_tools::tool_info(id).map(|t| t.id);
-    }
-    tools().find(|t| t.label == rest).map(|t| t.id)
+    use vectorcraft_tools::catalog::{all_tools, plugin_tools};
+    use vectorcraft_tools::plugin_tool::named_with_suffix;
+    let built_in = |label: &str| all_tools().find(|t| t.label == label);
+    let plug_in = |label: &str| named_with_suffix(label).or_else(|| plugin_tools().into_iter().find(|t| t.label == label));
+    let rest = name.strip_prefix(TOOL_NAME_PREFIX);
+    let cited = rest.and_then(|rest| TOOL_NAMES.iter().find(|(n, _)| *n == rest)).map(|(_, id)| *id);
+    vectorcraft_tools::tool_info(name)
+        .or_else(|| built_in(name))
+        .or_else(|| vectorcraft_tools::tool_info(cited?))
+        .or_else(|| built_in(rest?))
+        .or_else(|| plug_in(name))
+        .or_else(|| plug_in(rest?))
+        .map(|t| t.id)
 }
 
 /// `app.selectTool(name)`: chooses the tool `name` names ([`tool_named`]) and gives `true`. The
 /// tool becomes the current tool when the run ends without an error, as a choice on the toolbar
-/// does; the tool chosen last in a run is the one that counts. A name no tool has throws.
+/// does; the tool chosen last in a run is the one that counts. A name no tool has throws. A tool
+/// that cannot hold a text selection leaves no text selected.
 fn app_select_tool(h: &Host, a: &[Data]) -> Answer {
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("selectTool needs a tool name, as a string".into())) };
     if name.len() > MAX_TEXT_BYTES {
@@ -1337,6 +1349,9 @@ fn app_select_tool(h: &Host, a: &[Data]) -> Answer {
     }
     let id = tool_named(name).ok_or_else(|| HostError::Error(format!("No tool is named \"{name}\"")))?;
     h.dom.tool.set(Some(id));
+    if !crate::tooling::holds_text_selection(id) {
+        text::selection::end(h);
+    }
     Ok(Data::Bool(true))
 }
 
@@ -1487,11 +1502,6 @@ struct NewDoc<'a> {
     title: Option<&'a Data>,
     preview: Option<&'a Data>,
     resolution: Option<&'a Data>,
-}
-
-/// `d`, unless it is `undefined`.
-fn given(d: &Data) -> Option<&Data> {
-    (!matches!(d, Data::Undefined)).then_some(d)
 }
 
 impl NewDoc<'_> {
@@ -1809,6 +1819,7 @@ fn hold_preset_bytes(h: &Host, replaced: u64, added: u64) -> std::result::Result
 fn held_bytes(d: &Data) -> u64 {
     let owned = match d {
         Data::String(s) => s.len() as u64,
+        Data::Units(units) => 2 * units.len() as u64,
         Data::Array(a) => a.iter().map(held_bytes).sum(),
         Data::Object(o) => o.iter().map(|(k, v)| (size_of::<String>() + k.len()) as u64 + held_bytes(v)).sum(),
         Data::Undefined | Data::Null | Data::Bool(_) | Data::Number(_) => 0,
@@ -2185,11 +2196,13 @@ fn view_zoom(h: &Host, a: &[Data]) -> Answer {
     Ok(num(v.zoom))
 }
 
+/// Sets the view's zoom factor within the document's own zoom range (wider in Large Canvas mode
+/// and on infinite canvases).
 fn view_set_zoom(h: &Host, a: &[Data]) -> Answer {
     let (doc, id, v) = this_view(h, a)?;
     let z = number(arg(a, 1), "zoom")?;
-    let canvas = with_doc(h, doc, |_, st| st.doc.canvas);
-    let (min, max) = WindowView { canvas, ..v }.zoom_range();
+    let (canvas, large) = with_doc(h, doc, |_, st| (st.doc.canvas, !st.doc.canvas.is_infinite() && st.doc.is_large_canvas()));
+    let (min, max) = WindowView { canvas, ..v }.zoom_range_for(large);
     if !(min..=max).contains(&z) {
         return Err(HostError::Range(format!("zoom must be from {min} to {max}")));
     }
@@ -2229,9 +2242,13 @@ fn view_set_screen_mode(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Undefined)
 }
 
-/// The selection of the document `uid`: a new list of the selected objects, topmost first as
-/// `pageItems` lists them, empty when nothing is selected.
+/// The selection of the document `uid`: the text range the script selected in it, or else a new
+/// list of the selected objects, topmost first as `pageItems` lists them, empty when nothing is
+/// selected.
 fn selection_of(h: &Host, uid: u64) -> Answer {
+    if let Some(range) = text::selection::selected_range(h, uid)? {
+        return Ok(range);
+    }
     let s = h.session.borrow();
     let st = s.documents().iter().find(|d| d.uid == uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?;
     let picked: HashSet<NodeId> = st.selection.objects.iter().copied().filter(|i| st.doc.node(*i).and_then(typename).is_some()).collect();
@@ -2301,13 +2318,25 @@ fn selection_ids(h: &Host, doc: Doc, v: &Data) -> std::result::Result<Vec<NodeId
 
 fn doc_set_selection(h: &Host, a: &[Data]) -> Answer {
     let doc = this_doc(h, a)?;
-    let ids = selection_ids(h, doc, arg(a, 1))?;
-    set_selection(h, doc, ids)
+    assign_selection(h, doc, arg(a, 1))
+}
+
+/// `selection = v` of `doc`: a text range is selected as its `select()` does, and page items
+/// ([`selection_ids`]) are selected as objects, with no text selected.
+fn assign_selection(h: &Host, doc: Doc, v: &Data) -> Answer {
+    if let Some(r) = text::selection::assign(h, doc, v) {
+        return r;
+    }
+    let ids = selection_ids(h, doc, v)?;
+    set_selection(h, doc, ids)?;
+    text::selection::end_in(h, doc.uid);
+    Ok(Data::Undefined)
 }
 
 /// Makes `ids` the selection of `doc`, with no command when it already is: the same objects, each
 /// selected as a whole (no dynamic symbol instance's object or Objects on Path group's object
-/// chosen in it), and no ruler guide, slice, key or Layers panel target.
+/// chosen in it, and no type by its type path alone), and no ruler guide, slice, key or Layers
+/// panel target.
 fn set_selection(h: &Host, doc: Doc, ids: Vec<NodeId>) -> Answer {
     let same = with_doc(h, doc, |_, st| {
         let sel = &st.selection;
@@ -2322,6 +2351,7 @@ fn set_selection(h: &Host, doc: Doc, ids: Vec<NodeId>) -> Answer {
             && sel.key.is_none()
             && sel.key_guide.is_none()
             && sel.key_anchor.is_none()
+            && sel.type_paths.is_empty()
     });
     if same {
         return Ok(Data::Undefined);
@@ -2778,23 +2808,54 @@ fn item_selected(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Bool(with_doc(h, item.doc, |_, st| st.selection.objects.contains(&item.id))))
 }
 
+/// `selected = true` selects the object whole, as an assignment to the document's `selection` does,
+/// next to what is selected already; `false` deselects it with its direct-selected anchors and
+/// segments. A value that would change nothing runs no command.
 fn item_set_selected(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let on = boolean(arg(a, 1), "selected")?;
-    if with_doc(h, item.doc, |_, st| st.selection.objects.contains(&item.id)) == on {
+    // A selected object may be selected only in part: a path by its anchors or segments, a group by
+    // a path in it that is, type by its type path. `true` selects type itself, and with it any
+    // other type selected by its type path: a selection holds type paths only when every selected
+    // object is one.
+    let same = with_doc(h, item.doc, |_, st| {
+        let sel = &st.selection;
+        if sel.objects.contains(&item.id) != on || (on && sel.is_part_selected(item.id)) {
+            return Ok::<_, HostError>(false);
+        }
+        let picked = sel.anchors.len().max(sel.segments.len());
+        if !on || picked == 0 || !st.doc.node(item.id).is_some_and(|n| n.is_container()) {
+            return Ok(true);
+        }
+        // Looking for picked paths inside the object is charged by the number of picked paths.
+        h.charge_call(picked as u64)?;
+        Ok(!sel.with_picked_paths(&st.doc).contains(&item.id))
+    })?;
+    if same {
+        if on {
+            text::selection::end_in(h, item.doc.uid);
+        }
         return Ok(Data::Undefined);
     }
     // Adding or removing the one object keeps how the others are selected (their direct-selected
     // anchors and segments, and the key object).
     let ids = if on { selection_ids(h, item.doc, arg(a, 0))? } else { vec![item.id] };
-    let id = if on { "select.add" } else { "select.toggle" };
-    on_doc(h, item.doc.uid, false, |h| command(h, id, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+    let (id, params) = selected_command(&ids, on);
+    on_doc(h, item.doc.uid, false, |h| command(h, id, &params))?;
+    text::selection::end_in(h, item.doc.uid);
     Ok(Data::Undefined)
 }
 
-/// Whether the object or layer `n` is an object slice.
+/// The command and its params that add the objects `ids` to the selection, each selected whole
+/// (`on`), or deselect them, which are all selected.
+fn selected_command(ids: &[NodeId], on: bool) -> (&'static str, Value) {
+    let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    if on { ("select.add", json!({"ids": ids, "whole": true})) } else { ("select.toggle", json!({"ids": ids})) }
+}
+
+/// Whether the object or layer `n` is an object slice, or a group of one and its crop marks.
 fn is_sliced(n: &crate::doc::Node) -> bool {
-    n.extras().slice.is_some()
+    n.sliced().is_some()
 }
 
 /// The command and its params that make the object or layer `id` an object slice (`on`) or release
@@ -2809,16 +2870,22 @@ fn item_sliced(h: &Host, a: &[Data]) -> Answer {
 
 /// `sliced = true` makes the object an object slice, and `false` releases it. A change to an object
 /// that is hidden or locked, itself or by a layer or group it is in, or is on a locked artboard is
-/// refused.
+/// refused. Releasing a slice through its crop marks group checks the sliced object.
 fn item_set_sliced(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let on = boolean(arg(a, 1), "sliced")?;
-    let (same, class) = with_doc(h, item.doc, |_, st| {
+    let (same, target, class) = with_doc(h, item.doc, |_, st| {
         let n = st.doc.node(item.id);
-        (n.is_some_and(|n| is_sliced(n) == on), n.and_then(typename).unwrap_or("page item"))
+        let sliced = n.and_then(crate::doc::Node::sliced);
+        let target = if on { n } else { sliced.or(n) };
+        (
+            n.is_some() && sliced.is_some() == on,
+            Item { id: target.map_or(item.id, |n| n.id), ..item },
+            target.and_then(typename).unwrap_or("page item"),
+        )
     });
     if !same {
-        text::refuse_protected(h, item, class)?;
+        text::refuse_protected(h, target, class)?;
         let (id, params) = slice_command(item.id, on);
         edit_item(h, item, id, &params)?;
     }
@@ -2859,7 +2926,7 @@ fn item_control(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     // An object with nothing in it reads zeros, as its other bounds do.
     let (Some(r), f) = item_rect(h, item, true)? else { return Ok(Data::Array(vec![num(0.0), num(0.0), num(0.0), num(0.0)])) };
-    // Each object and anchor the walk visits is charged, so reading a large group's bounds again
+    // Each object, anchor and sibling checked for a clipping mark is charged, so reading a group's bounds again
     // and again counts against the run.
     let mut steps = 0u64;
     let r = with_doc(h, item.doc, |_, st| st.doc.node(item.id).map_or(r, |n| take_in_handles(n, r, &mut steps, false)));
@@ -2881,10 +2948,22 @@ fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64, drawn: bo
         *steps += 1;
         r = r.union_pt(a.p).union_pt(a.h_in).union_pt(a.h_out);
     }
-    let children = n.editing_children();
-    let children = if n.clips() { &children[..children.len().min(1)] } else { children };
+    if n.clips()
+        && let Some(children) = n.children()
+    {
+        let mask = children
+            .iter()
+            .find(|c| {
+                *steps += 1;
+                c.is_clipping_path()
+            })
+            .or_else(|| children.first());
+        if let Some(mask) = mask {
+            return take_in_handles(mask, r, steps, false);
+        }
+    }
     let compound = matches!(n.kind, NodeKind::Compound { .. });
-    for c in children {
+    for c in n.editing_children() {
         r = take_in_handles(c, r, steps, compound);
     }
     r
@@ -3083,11 +3162,11 @@ fn item_remove(h: &Host, a: &[Data]) -> Answer {
 /// The clip groups and clipping layers whose clipping path is one of `ids`. Deleting a clipping
 /// path releases its mask, so the object above it does not become the clipping path.
 pub(super) fn masks_cleared_by(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
     ids.iter()
         .filter_map(|i| {
             let p = d.parent_of(*i)?;
-            let n = d.node(p)?;
-            (n.clips() && n.children()?.first().is_some_and(|c| c.id == *i)).then_some(p)
+            (clips.get(d, p) == Some(*i)).then_some(p)
         })
         .collect()
 }
@@ -3136,7 +3215,7 @@ fn delete_items(h: &Host, doc: Doc, ids: &[NodeId]) -> Answer {
 }
 
 /// The error of `remove()` and `removeAll()` for an object on a locked artboard.
-pub(super) const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
+pub(super) use crate::cmd::layer::ON_LOCKED_ARTBOARD;
 
 /// The error of `move` and `duplicate` given an object of another document.
 pub const CROSS_DOCUMENT: &str = "Cross-document placement is not available";
@@ -3178,8 +3257,7 @@ struct Destination {
 
 /// The object a relative object of `move` or `duplicate` names: a page item or a layer of the
 /// same document as `item`. An object may go directly above or below itself: a copy goes there, as
-/// `layer.move` puts copies, and a move there leaves the object where it is. A copy (`copy`) of a
-/// clipping path cannot go below it.
+/// `layer.move` puts copies, and a move there leaves the object where it is.
 fn destination(h: &Host, item: Item, target: &Data, how: &Data, copy: bool) -> std::result::Result<Destination, HostError> {
     let how = placement_of(how)?;
     let beside = matches!(how, Placement::Above | Placement::Below);
@@ -3223,15 +3301,6 @@ fn destination(h: &Host, item: Item, target: &Data, how: &Data, copy: bool) -> s
                 (parent, Some(target))
             }
         };
-        // The clipping path stays at the bottom of its clip group or clipping layer. Moving the
-        // clipping path below itself leaves it where it is.
-        if how == Placement::Below
-            && (target != item.id || copy)
-            && d.node(parent).is_some_and(crate::doc::Node::clips)
-            && d.position(target).is_some_and(|(_, i, _)| i == 0)
-        {
-            return Err(HostError::Error("an object cannot go below a clipping mask".into()));
-        }
         if !editable(d, parent) {
             return Err(HostError::Error("the layer or group is hidden or locked".into()));
         }
@@ -3302,17 +3371,14 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
         let d = &st.doc;
         let from = d.position(id);
         let count = d.children(Some(to.parent)).map_or(0, Vec::len) - usize::from(from.is_some_and(|(p, ..)| p == Some(to.parent)));
-        // A clip group's first child is its clipping path, and an Image Trace object's its source
-        // image: both stay first, and the source image moved within its own tracing stays where it is.
+        // An Image Trace object's source image stays first.
         if crate::cmd::is_trace_source(d, id) {
             if d.parent_of(id) == Some(to.parent) {
                 return Ok(0);
             }
             return Err(HostError::Error(SOURCE_STAYS.into()));
         }
-        let clips = d.node(to.parent).is_some_and(|n| n.clips() || crate::cmd::is_trace_group(n)) && count > 0;
-        // The clipping path itself, put back where it is, stays the clipping path.
-        let mask_stays = from.is_some_and(|(p, j, _)| p == Some(to.parent) && j == 0);
+        let tracing = d.node(to.parent).is_some_and(crate::cmd::is_trace_group) && count > 0;
         let at = match (to.how, to.beside) {
             (Placement::Top, _) => count,
             (Placement::Bottom, _) => 0,
@@ -3325,18 +3391,14 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
                     i -= 1;
                 }
                 let at = if how == Placement::Above { i + 1 } else { i };
-                // A place behind a clipping path is refused; an object put into the clip group
-                // itself goes directly above the clipping path.
-                if clips && at == 0 && !mask_stays {
-                    return Err(HostError::Error("an object cannot go below a clipping mask".into()));
+                if tracing && at == 0 {
+                    return Err(HostError::Error(SOURCE_STAYS.into()));
                 }
                 at
             }
             (_, None) => count,
         };
-        // Any other place for the clipping path is left to `node.move`, which refuses it.
-        let stays = mask_stays && at == 0;
-        let at = if clips && !stays { at.max(1) } else { at };
+        let at = if tracing { at.max(1) } else { at };
         // The index `node.move` puts the object at: art stays below the ruler guides.
         // This is `Node::insert_index` on the parent's children without the object, read in place
         // so that no list of them is copied.
@@ -3348,7 +3410,11 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
         // An image left or put first in an ordinary group named as a tracing would make that group
         // one, in the group it leaves as in the group it goes into.
         let left = from.and_then(|(p, ..)| p).filter(|p| *p != to.parent);
-        if makes_tracing(d, to.parent, id, Some(at)) || left.is_some_and(|p| makes_tracing(d, p, id, None)) {
+        let released = if left.is_some() { masks_cleared_by(d, &[id]) } else { vec![] };
+        if makes_tracing(d, to.parent, id, Some(at))
+            || left.is_some_and(|p| makes_tracing(d, p, id, None))
+            || release_makes_tracing(d, &released, &[id])
+        {
             return Err(HostError::Error(NOT_A_TRACING.into()));
         }
         Ok::<_, HostError>(at)
@@ -3444,17 +3510,15 @@ fn item_z_order(h: &Host, a: &[Data]) -> Answer {
     }
     refuse_protected_edit(h, item)?;
     selection_ids(h, item.doc, arg(a, 0))?;
-    // The Arrange commands keep a clipping path at the bottom of its parent and the art below the
-    // parent's ruler guides, so the item's place is counted among the art above the clipping path.
-    // The source image an Image Trace object keeps first stays first, and the other objects in it
-    // stay above it.
+    // Arrange keeps art below the ruler guides and keeps Shaper and Image Trace source objects
+    // first in their containers.
     let (before, floor, art, parent, source, in_trace) = with_doc(h, item.doc, |_, st| {
         let d = &st.doc;
         let at = d.position(item.id);
         let parent = at.and_then(|(p, ..)| p);
         let in_trace = parent.and_then(|p| d.node(p)).is_some_and(crate::cmd::is_trace_group);
-        let clips = parent.and_then(|p| d.node(p)).is_some_and(crate::doc::Node::clips);
-        let floor = usize::from(clips || in_trace);
+        let shaper = parent.and_then(|p| d.node(p)).is_some_and(|n| n.extras().shaper.is_some());
+        let floor = usize::from(shaper || in_trace);
         let art = at.and_then(|(p, ..)| d.children(p)).map_or(0, |c| crate::doc::Node::guide_run_start(c));
         (at.map(|(_, i, _)| i), floor, art, parent, crate::cmd::is_trace_source(d, item.id), in_trace)
     });
@@ -3517,16 +3581,6 @@ pub(super) fn class_text(name: &'static str) -> HostMember {
 
 fn typename_of(name: &'static str) -> HostMember {
     HostMember::Get(Rc::new(move |_| Ok(text(name))))
-}
-
-fn class(name: &str, parent: Option<&str>, members: Vec<Described>, index: Option<HostFunction>) -> HostClass {
-    let info = members.iter().map(|(n, _, i)| (n.clone(), i.clone())).collect();
-    let members = members.into_iter().map(|(n, m, _)| (n, m)).collect();
-    HostClass { name: name.into(), parent: parent.map(Into::into), members, info, index, construct: None }
-}
-
-fn named(items: Vec<(&str, HostMember, MemberInfo)>) -> Vec<Described> {
-    items.into_iter().map(|(n, m, i)| (n.to_string(), m, i)).collect()
 }
 
 /// The type of a `DocumentPreset` field's value.
@@ -3887,7 +3941,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         class(c, Some("PageItem"), members, None)
     }));
     classes.extend(paths::classes(l));
-    classes.extend(colors::classes(l));
+    classes.extend(colors::classes(&l.run));
     classes.extend(resources::classes(l));
     classes.extend(text::classes(l));
     classes.extend(variables::classes(l));

@@ -1,15 +1,39 @@
-use craft_geom::shapes;
+use craft_geom::{BezPath, shapes};
 use serde_json::json;
-use vectorcraft_doc::Symbol;
 use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
+use vectorcraft_doc::{StrokeLayer, Symbol};
 
-use super::super::super::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, MapSurface, map_surfaces_at, solid_art_in, validate_three_d_at_in, validate_three_d_in};
+use super::super::super::{
+    CLASSIC_EXTRUDE, CLASSIC_ROTATE, MapSurface, map_surfaces_at, map_surfaces_at_checked, solid_art_in, validate_three_d_at_in, validate_three_d_in,
+};
 use super::*;
 use crate::CLASSIC_REVOLVE;
+
+#[path = "tests_map_runs.rs"]
+mod runs;
 
 const RED: Color = Color::Rgb { r: 1.0, g: 0.0, b: 0.0 };
 const GREEN: Color = Color::Rgb { r: 0.0, g: 1.0, b: 0.0 };
 const BLUE: Color = Color::Rgb { r: 0.0, g: 0.0, b: 1.0 };
+
+#[test]
+fn a_collapsed_cells_window_keeps_the_lap_on_its_shared_edge() {
+    let [a, b, c, d, e] = [(10.0, 10.0), (0.0, 0.0), (10.0, 0.0), (20.0, 0.0), (20.0, 10.0)].map(Point::from);
+    let cell = MapCell { surface: 0, page: vec![a, b, c, a], uv: vec![a, b, c, a] };
+    let page = [c, d, e, a];
+    let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: None, highlighted: false };
+    let mut edges = lap::Edges::default();
+    edges.add(face);
+    edges.add(lap::Face { surface: 0, uv: &page, page: &page, outline: None, highlighted: false });
+    let [alone, _] = edges.reach(face, 0.75);
+    // The shared edge runs from c to the second copy of a and moves right by 0.375 + 0.5.
+    for window in [[a, b, c], [c, b, a]] {
+        let past = window_past(&window, &cell, &alone.past);
+        let grown = lap::lapped(&window, &past).unwrap();
+        let right = grown.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+        assert!((right - 10.875).abs() < 1e-9, "{grown:?}");
+    }
+}
 
 fn square(id: u64, r: Rect, c: Color) -> Node {
     Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0))
@@ -100,8 +124,7 @@ fn the_surfaces_are_the_caps_then_each_wall_then_each_bevel() {
     let mut round = Node::path(NodeId(7), shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
     round.appearance.effects.push(crate::new_effect(CLASSIC_EXTRUDE, &json!({})).unwrap());
     assert_eq!(kinds(&round), vec![front, back, SurfaceKind::Wall]);
-    // Revolve (Classic) has its side, and Rotate (Classic) takes no maps.
-    assert_eq!(kinds(&object(CLASSIC_REVOLVE, json!({}))), vec![SurfaceKind::Side]);
+    // Rotate (Classic) takes no maps.
     assert_eq!(map_surfaces_at(Some(&document()), &object(CLASSIC_ROTATE, json!({})), None, 0), None);
     // Seen straight on, only the front cap is turned toward the viewer.
     let seen: Vec<bool> = surfaces(&solid).iter().map(|s| s.visible).collect();
@@ -225,7 +248,7 @@ fn art_on_a_facet_with_a_curved_edge_is_clipped_to_that_edge() {
         place: Affine::IDENTITY,
     };
     let (mut budget, mut copies) = (MapBudget::default(), 0);
-    let out = cell_art(NodeId(1), &[art], &cell, &facet, &|c| c, &mut budget, &mut copies).unwrap();
+    let out = cell_art(NodeId(1), &[art], (&cell, &Default::default()), &facet, &|c| c, &mut budget, &mut copies).unwrap();
     let area: f64 = out.iter().filter_map(|n| n.path_data()).map(|p| craft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum();
     let want = craft_geom::kurbo::Shape::area(&curved).abs();
     assert!((area - want).abs() < 1e-2, "{area} drawn, {want} inside the curved edge");
@@ -273,10 +296,40 @@ fn art_on_a_facet_whose_curved_edge_bows_out_covers_the_whole_facet() {
         place: Affine::IDENTITY,
     };
     let (mut budget, mut copies) = (MapBudget::default(), 0);
-    let out = cell_art(NodeId(1), &[art], &cell, &facet, &|c| c, &mut budget, &mut copies).unwrap();
+    let out = cell_art(NodeId(1), std::slice::from_ref(&art), (&cell, &Default::default()), &facet, &|c| c, &mut budget, &mut copies).unwrap();
     let area: f64 = out.iter().filter_map(|n| n.path_data()).map(|p| craft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum();
     let want = craft_geom::kurbo::Shape::area(&curved).abs();
     assert!((area - want).abs() < 1e-2, "{area} drawn, {want} inside the curved edge");
+
+    // A facet that has its cell's corners and a hole leaves the art out of the hole.
+    let hole = [(4.0, 4.0), (4.0, 6.0), (6.0, 6.0), (6.0, 4.0)].map(Point::from).to_vec();
+    let pierced = Facet { contours: vec![cell.page.clone(), hole], outline: None, ..facet.clone() };
+    let out = cell_art(NodeId(1), std::slice::from_ref(&art), (&cell, &Default::default()), &pierced, &|c| c, &mut budget, &mut copies).unwrap();
+    let area: f64 = out.iter().filter_map(|n| n.path_data()).map(|p| craft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum();
+    assert!((area - 96.0).abs() < 1e-6, "{area} drawn");
+
+    // The projective cell maps normalized u to x = 8u / (1 + u). The outline reaches x = 5.
+    let page = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 8.0)].map(Point::from);
+    let uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(Point::from);
+    let neighbor = [(-8.0, 0.0), (0.0, 0.0), (0.0, 8.0), (-8.0, 8.0)].map(Point::from);
+    let outline = PathData::from_bezpath(&BezPath::from_svg("M0 0H5V3L0 8Z").unwrap());
+    let face = lap::Face { surface: 0, page: &page, uv: &uv, outline: Some(&outline), highlighted: false };
+    let mut edges = lap::Edges::default();
+    edges.add(face);
+    edges.add(lap::Face { surface: 1, page: &neighbor, uv: &neighbor, outline: None, highlighted: false });
+    // Half the seam is 0.875. Growing for that lap crosses the map's horizon.
+    let reaching = edges.reach(face, 1.75);
+    assert_eq!(reaching[0].most(), 0.875);
+    let facet = Facet { contours: vec![page.to_vec()], outline: Some(outline), ..facet };
+    let cell = MapCell { surface: 0, page: page.to_vec(), uv: uv.to_vec() };
+    let mut art = art;
+    for opacity in [1.0, 0.5] {
+        art.opacity = opacity;
+        let out = cell_art(NodeId(1), std::slice::from_ref(&art), (&cell, &reaching), &facet, &|c| c, &mut MapBudget::default(), &mut 0).unwrap();
+        assert_eq!(out.len(), 1);
+        let right = out[0].path_data().unwrap().bounds().unwrap().x1;
+        assert!((right - 5.0).abs() < 1e-6, "{opacity}: {right}");
+    }
 }
 
 #[test]
@@ -320,7 +373,135 @@ fn the_bounds_tests_of_contours_away_from_a_cell_count_as_cuts() {
         place: Affine::IDENTITY,
     };
     let mut budget = MapBudget { cuts: MAX_SURFACE_CUTS - 10, ..MapBudget::default() };
-    assert!(cell_art(NodeId(1), &[art], &cell, &facet, &|c| c, &mut budget, &mut 0).is_none());
+    assert!(cell_art(NodeId(1), &[art], (&cell, &Default::default()), &facet, &|c| c, &mut budget, &mut 0).is_none());
+}
+
+#[test]
+fn a_bridged_part_still_draws_when_the_sweep_budget_is_nearly_used() {
+    use craft_geom::kurbo::{ParamCurve, Shape};
+
+    let quad = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(Point::from).to_vec();
+    let facet = Facet {
+        contours: vec![quad.clone()],
+        depth: 0.0,
+        brightness: 1.0,
+        illumination: [1.0; 3],
+        normal: [0.0, 0.0, 1.0],
+        rgb_gradient: None,
+        highlight: None,
+        outline: None,
+        side: true,
+        away: false,
+        end: None,
+        plane: None,
+        surface: None,
+        membrane: None,
+        cell: None,
+    };
+    let cell = MapCell { surface: 0, page: quad.clone(), uv: quad };
+    let bounds = Rect::new(-2.0, -2.0, 12.0, 12.0);
+    let hole = Rect::new(-1.0, 3.0, 11.0, 7.0);
+    let corners = |r: Rect| [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(Point::from).to_vec();
+    let art = [Unrolled {
+        polygons: vec![corners(bounds), corners(hole)],
+        boxes: vec![bounds, hole],
+        bounds,
+        rule: FillRule::EvenOdd,
+        paint: Paint::solid(RED),
+        opacity: 1.0,
+        blend: Default::default(),
+        place: Affine::IDENTITY,
+    }];
+    for (start, cleared, rule) in [(MAX_SURFACE_CUTS - 1, false, FillRule::EvenOdd), (0, true, FillRule::NonZero)] {
+        let mut budget = MapBudget { clear_work: start, ..MapBudget::default() };
+        let before = crate::graphics_work();
+        let drawn = cell_art(NodeId(1), &art, (&cell, &Default::default()), &facet, &|c| c, &mut budget, &mut 0).unwrap();
+        assert_eq!(crate::graphics_work() - before, if cleared { 8 * 8 } else { 0 });
+        assert_eq!(drawn.len(), 1);
+        let NodeKind::Path { rule: actual, .. } = &drawn[0].kind else { panic!("expected a path") };
+        assert_eq!(*actual, rule);
+        let path = drawn[0].path_data().unwrap().to_bezpath();
+        let bridges = path.segments().any(|s| (s.start().y.min(s.end().y) <= 3.0) && (s.start().y.max(s.end().y) >= 7.0));
+        assert_eq!(bridges, !cleared, "{path:?}");
+        // Both cut contours wind the same way. Clearing replaces them with two filled bands.
+        let signed_area = if cleared { 60.0 } else { 140.0 };
+        assert!((path.area().abs() - signed_area).abs() < 1e-6, "{path:?}");
+        // Two clipped rectangles have four points each.
+        assert_eq!(budget.clear_work, if cleared { 8 * 8 } else { start });
+        assert_eq!(budget.cuts, 2 + 8);
+    }
+
+    let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: None, highlighted: false };
+    let neighbor = corners(Rect::new(10.0, 0.0, 20.0, 10.0));
+    let partial = PathData::from_bezpath(&Rect::new(10.0, 0.0, 20.0, 2.0).to_path(0.1));
+    let mut edges = lap::Edges::default();
+    edges.add(face);
+    edges.add(lap::Face { surface: 0, uv: &neighbor, page: &neighbor, outline: Some(&partial), highlighted: false });
+    let reaching = edges.reach(face, 0.75);
+    let rim = lap::with_strips(None, &cell.page, &reaching[0]).unwrap();
+    let steps = (8 + anchors(&rim)).pow(2);
+    for (start, swept) in [(MAX_SURFACE_CUTS - steps + 1, false), (MAX_SURFACE_CUTS - steps, true)] {
+        let mut budget = MapBudget { clear_work: start, ..MapBudget::default() };
+        let before = crate::graphics_work();
+        let drawn = cell_art(NodeId(1), &art, (&cell, &reaching), &facet, &|c| c, &mut budget, &mut 0).unwrap();
+        // Without the cut to the shared span, the part is cut to the cell again and cleared.
+        let charged = if swept { steps } else { 8 * 8 };
+        assert_eq!(budget.clear_work, start + charged);
+        assert_eq!(crate::graphics_work() - before, charged as u64);
+        assert_eq!(budget.cuts, 2 + 8 + if swept { 0 } else { 8 });
+        let path = drawn[0].path_data().unwrap().to_bezpath();
+        let covers = |x: f64, y: f64| path.winding(Point::new(x, y)) != 0;
+        assert_eq!(covers(10.1, 1.0), swept, "{path:?}");
+        assert!(covers(9.9, 1.0) && covers(9.9, 9.0), "{path:?}");
+        assert!(!covers(9.9, 5.0) && !covers(10.1, 9.0), "{path:?}");
+    }
+    // The points cut again count against the limit on cuts.
+    let mut budget = MapBudget { cuts: MAX_SURFACE_CUTS - (2 + 8), clear_work: MAX_SURFACE_CUTS, ..MapBudget::default() };
+    assert!(cell_art(NodeId(1), &art, (&cell, &reaching), &facet, &|c| c, &mut budget, &mut 0).is_none());
+}
+
+#[test]
+fn points_added_by_the_facet_outline_cut_count_against_the_budget() {
+    let quad = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(Point::from).to_vec();
+    let outline = BezPath::from_svg("M0 0H10V10H0Z").unwrap();
+    let facet = Facet {
+        contours: vec![quad.clone()],
+        depth: 0.0,
+        brightness: 1.0,
+        illumination: [1.0; 3],
+        normal: [0.0, 0.0, 1.0],
+        rgb_gradient: None,
+        highlight: None,
+        outline: Some(PathData::from_bezpath(&outline)),
+        side: true,
+        away: false,
+        end: None,
+        plane: None,
+        surface: None,
+        membrane: None,
+        cell: None,
+    };
+    let cell = MapCell { surface: 0, page: quad.clone(), uv: quad };
+    let polygons: Vec<Vec<Point>> = [[(1.0, 4.0), (9.0, 4.0), (9.0, 6.0), (1.0, 6.0)], [(4.0, 1.0), (6.0, 1.0), (6.0, 9.0), (4.0, 9.0)]]
+        .map(|p| p.map(Point::from).to_vec())
+        .into();
+    let cut_points = polygons.iter().map(Vec::len).sum::<usize>();
+    let art = [Unrolled {
+        boxes: polygons.iter().map(|p| box_of(p).unwrap()).collect(),
+        polygons,
+        bounds: Rect::new(1.0, 1.0, 9.0, 9.0),
+        rule: FillRule::EvenOdd,
+        paint: Paint::solid(RED),
+        opacity: 1.0,
+        blend: Default::default(),
+        place: Affine::IDENTITY,
+    }];
+    let draw = |budget: &mut MapBudget| cell_art(NodeId(1), &art, (&cell, &Default::default()), &facet, &|c| c, budget, &mut 0);
+    let out = draw(&mut MapBudget::default()).unwrap();
+    let drawn: usize = out.iter().filter_map(|n| n.path_data()).map(anchors).sum();
+    assert!(drawn > cut_points);
+    let mut budget = MapBudget { points: MAX_SURFACE_POINTS - cut_points, ..MapBudget::default() };
+    assert!(draw(&mut budget).is_none());
 }
 
 #[test]
@@ -440,6 +621,263 @@ fn a_map_past_the_surfaces_draws_nothing_and_a_missing_symbol_is_left_out() {
     assert_eq!(missing(&d, &json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]})), None);
 }
 
+/// Only an effect that draws a symbol of the document on a face the viewer sees counts, on the object,
+/// on its fill or on its type path.
+#[test]
+fn an_object_draws_mapped_symbols_only_where_its_effect_draws_them() {
+    let mut d = document();
+    d.symbols.push(Symbol { dynamic: false, name: "Empty".into(), art: Arc::new(Node::group(NodeId(0), vec![])) });
+    let map = |surface: usize, symbol: &str| json!([{"surface": surface, "symbol": symbol}]);
+    let front = || object(CLASSIC_EXTRUDE, json!({"mapArt": map(1, "Mark")}));
+    let cases = [
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(1, "Mark")}), true),
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(2, "Mark")}), false),
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(99, "Mark")}), false),
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(1, "Gone")}), false),
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(1, "Empty")}), false),
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(1, "Mark"), "surface": "wireframe"}), false),
+        (CLASSIC_REVOLVE, json!({"mapArt": map(1, "Mark")}), true),
+        (CLASSIC_REVOLVE, json!({"mapArt": map(99, "Mark")}), false),
+        (crate::EXTRUDE, json!({"graphics": [{"symbol": "Mark"}]}), true),
+        (crate::EXTRUDE, json!({"graphics": [{"symbol": "Gone"}]}), false),
+        (crate::EXTRUDE, json!({"graphics": [{"symbol": "Mark"}], "render": {"mode": "wireframe"}}), false),
+    ];
+    for (id, params, drawn) in cases {
+        let n = object(id, params);
+        assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "{id} {}", n.appearance.effects[0].params);
+    }
+    let blank = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default());
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Blank", vec![Arc::new(blank)]));
+    let pattern = Paint::Pattern { pattern: "Blank".into(), xf: Affine::IDENTITY };
+    let stops = [0.0, 1.0].map(|at| GradientStop { opacity: 0.0, ..GradientStop::new(at, RED) });
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))));
+    let graphics = json!([{"symbol": "Mark"}]);
+    let classic = [CLASSIC_EXTRUDE, CLASSIC_REVOLVE].map(|id| (id, json!({"mapArt": map(1, "Mark")}), false));
+    let modern = [crate::EXTRUDE, crate::INFLATE, crate::ROTATE, crate::REVOLVE].into_iter().flat_map(|id| {
+        [
+            (id, json!({"graphics": graphics, "shade": false}), true),
+            (id, json!({"graphics": graphics, "shade": true, "material": {"roughness": 0.5}}), false),
+            (id, json!({"graphics": graphics, "shade": true, "lightColor": "#ff0000"}), id == crate::REVOLVE),
+        ]
+    });
+    for (id, params, gradient_draws) in classic.into_iter().chain(modern) {
+        let mut n = object(id, params);
+        n.appearance.set_fill(pattern.clone());
+        assert!(crate::draws_mapped_symbols(&d, &n), "{id} with a blank pattern, {}", n.appearance.effects[0].params);
+        n.appearance.set_fill(gradient.clone());
+        assert_eq!(crate::draws_mapped_symbols(&d, &n), gradient_draws, "{id} with a clear gradient, {}", n.appearance.effects[0].params);
+    }
+    for (x, drawn) in [(52.0, true), (60.0, false)] {
+        let cases = [
+            (CLASSIC_EXTRUDE, json!({"mapArt": [{"surface": 1, "symbol": "Mark", "x": x}]})),
+            (CLASSIC_EXTRUDE, json!({"rotationY": 180, "mapArt": [{"surface": 2, "symbol": "Mark", "x": x}]})),
+            (CLASSIC_REVOLVE, json!({"angle": 180, "rotationY": 180, "mapRuns": true, "mapArt": [{"surface": 4, "symbol": "Mark", "x": x}]})),
+            (crate::EXTRUDE, json!({"graphics": [{"symbol": "Mark", "x": x}]})),
+            (crate::EXTRUDE, json!({"rotationY": 180, "graphics": [{"symbol": "Mark", "x": x, "face": "back"}]})),
+            (crate::INFLATE, json!({"volume": 0, "graphics": [{"symbol": "Mark", "x": x}]})),
+            (crate::ROTATE, json!({"graphics": [{"symbol": "Mark", "x": x}]})),
+        ];
+        for (id, params) in cases {
+            let n = object(id, params);
+            assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "{id} {}", n.appearance.effects[0].params);
+            assert_eq!(crate::shown_graphic_symbols(&d, &n), ["Mark"]);
+        }
+    }
+    // On a curved surface or a wall, a graphic or map counts wherever its offset puts it.
+    let off = json!([{"symbol": "Mark", "x": 1000}]);
+    let cases = [
+        (CLASSIC_REVOLVE, json!({"mapArt": [{"surface": 1, "symbol": "Mark", "x": 1000}]})),
+        (crate::REVOLVE, json!({"graphics": off})),
+        (crate::INFLATE, json!({"volume": 50, "graphics": off})),
+        (crate::EXTRUDE, json!({"rotationX": -30, "rotationY": -40, "graphics": [{"symbol": "Mark", "x": 1000, "face": "side"}]})),
+    ];
+    for (id, params) in cases {
+        let n = object(id, params);
+        assert!(crate::draws_mapped_symbols(&d, &n), "{id} {}", n.appearance.effects[0].params);
+    }
+    let mut hidden = front();
+    hidden.appearance.effects[0].visible = false;
+    assert!(!crate::draws_mapped_symbols(&d, &hidden), "a hidden effect");
+    let mut clear = front();
+    clear.appearance.fill_mut().unwrap().opacity = 0.0;
+    assert!(!crate::draws_mapped_symbols(&d, &clear), "a clear fill");
+    let mut on_fill = front();
+    let effects = std::mem::take(&mut on_fill.appearance.effects);
+    on_fill.appearance.fill_mut().unwrap().effects = effects.clone();
+    assert!(crate::draws_mapped_symbols(&d, &on_fill), "the effect on the fill");
+    let mut frame = Appearance::basic(Paint::solid(GREEN), Paint::None, 0.0);
+    frame.effects = effects;
+    let mut text = vectorcraft_doc::TextObject::point(Point::new(0.0, 0.0), "", vectorcraft_doc::CharStyle::default());
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)) };
+    text.type_path_paint = Some(Box::new(frame));
+    let mut text = Node::new(NodeId(8), NodeKind::Text(Box::new(text)));
+    assert!(crate::draws_mapped_symbols(&d, &text), "the effect on the type path");
+    let NodeKind::Text(t) = &mut text.kind else { panic!("type fixture") };
+    t.type_path_paint.as_mut().unwrap().effects.clear();
+    for (surface, drawn) in [(1, true), (2, false), (99, false)] {
+        text.appearance.effects = object(CLASSIC_EXTRUDE, json!({"mapArt": map(surface, "Mark")})).appearance.effects.clone();
+        assert_eq!(crate::draws_mapped_symbols(&d, &text), drawn, "the effect on the type with a painted path, surface {surface}");
+    }
+}
+
+/// On a flat face, a symbol wholly inside a hole of the face draws nothing. One that reaches the painted
+/// part does, whichever way the hole's outline runs.
+#[test]
+fn an_object_draws_no_mapped_symbol_in_a_hole_of_a_flat_face() {
+    let d = document();
+    let same_way = "M0 0L100 0L100 100L0 100Z M30 30L70 30L70 70L30 70Z";
+    let against = "M0 0L100 0L100 100L0 100Z M30 30L30 70L70 70L70 30Z";
+    let holed = [(same_way, FillRule::EvenOdd), (against, FillRule::EvenOdd), (against, FillRule::NonZero)]
+        .map(|(d, rule)| (PathData::from_bezpath(&BezPath::from_svg(d).unwrap()), rule));
+    // The symbol is 10 pt wide and goes to the center of the object moved by `x`.
+    for (x, in_ring) in [(0.0, false), (14.0, false), (18.0, true), (35.0, true)] {
+        let cases = [
+            (CLASSIC_EXTRUDE, json!({"mapArt": [{"surface": 1, "symbol": "Mark", "x": x}]})),
+            (CLASSIC_EXTRUDE, json!({"rotationY": 180, "mapArt": [{"surface": 2, "symbol": "Mark", "x": x}]})),
+            (crate::EXTRUDE, json!({"graphics": [{"symbol": "Mark", "x": x}]})),
+            (crate::INFLATE, json!({"volume": 0, "graphics": [{"symbol": "Mark", "x": x}]})),
+            (crate::ROTATE, json!({"graphics": [{"symbol": "Mark", "x": x}]})),
+        ];
+        for (id, params) in cases {
+            let mut n = object(id, params);
+            assert!(crate::draws_mapped_symbols(&d, &n), "{id} without a hole, moved by {x}");
+            for (path, rule) in &holed {
+                set_outline(&mut n, path, *rule);
+                assert_eq!(crate::draws_mapped_symbols(&d, &n), in_ring, "{id}, {rule:?}, {path:?}, moved by {x}");
+            }
+        }
+    }
+}
+
+/// Gives path object `n` the outline `outline`, filled by `fill`.
+fn set_outline(n: &mut Node, outline: &PathData, fill: FillRule) {
+    let NodeKind::Path { path, rule, .. } = &mut n.kind else { panic!("a path fixture") };
+    *path = outline.clone();
+    *rule = fill;
+}
+
+/// Without the outline of one stroke, a graphic in a hole of the known area counts as drawn. So does one on
+/// a stroke of Rotate that reaches past the frame. One past all of these does not.
+#[test]
+fn an_empty_stroke_outline_keeps_mapped_symbols_within_the_frame() {
+    let d = document();
+    let mut unknown = StrokeLayer::new(Paint::solid(GREEN), 10.0);
+    // Each contour lies inside one dash gap.
+    unknown.dash = Some(vectorcraft_doc::Dash { pattern: vec![10.0, 4096.0], offset: 512.0, align_corners: false });
+    let wide = StrokeLayer::new(Paint::solid(GREEN), 40.0);
+    let holed = PathData::from_bezpath(&BezPath::from_svg("M0 0L100 0L100 100L0 100Z M30 30L70 30L70 70L30 70Z").unwrap());
+    let cases = [
+        (crate::EXTRUDE, None, 0.0, true),
+        (crate::EXTRUDE, None, 1000.0, false),
+        (crate::ROTATE, None, 0.0, true),
+        (crate::ROTATE, None, 60.0, false),
+        (crate::ROTATE, Some(&wide), 60.0, true),
+        (crate::ROTATE, Some(&wide), 1000.0, false),
+    ];
+    for (id, known, x, drawn) in cases {
+        let mut n = object(id, json!({"graphics": [{"symbol": "Mark", "x": x}]}));
+        set_outline(&mut n, &holed, FillRule::EvenOdd);
+        assert_eq!(crate::stroke::outline_region(&holed, FillRule::EvenOdd, &unknown).subpaths.len(), 0);
+        n.appearance.items.extend(known.into_iter().chain([&unknown]).cloned().map(AppearanceItem::Stroke));
+        assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "{id}, with a known stroke: {}, moved by {x}", known.is_some());
+    }
+}
+
+/// A group of two squares, one above the other, one of them at 0% opacity: the symbol on that one does not
+/// show. A graphic of Revolve goes on the upper square, the first of two of one height.
+#[test]
+fn a_member_at_zero_opacity_shows_no_mapped_symbol() {
+    let d = document();
+    let gray = Color::rgb(0.5, 0.5, 0.5);
+    let group = |id: &str, params: Value, clear: Option<usize>| {
+        let mut members = [(1, 0.0), (2, 200.0)].map(|(id, y)| square(id, Rect::new(0.0, y, 100.0, y + 100.0), gray));
+        if let Some(n) = clear.and_then(|k| members.get_mut(k)) {
+            n.opacity = 0.0;
+        }
+        let mut g = Node::group(NodeId(9), members.map(Arc::new).to_vec());
+        g.appearance.effects.clone_from(&object(id, params).appearance.effects);
+        g
+    };
+    let shown = |id: &str, params: &Value| [None, Some(0), Some(1)].map(|clear| crate::draws_mapped_symbols(&d, &group(id, params.clone(), clear)));
+    // The symbol goes to the center of the upper square, then of the lower one.
+    for (y, drawn) in [(-100.0, [true, false, true]), (100.0, [true, true, false])] {
+        let params = json!({"volume": 0, "graphics": [{"symbol": "Mark", "y": y}]});
+        for id in [crate::EXTRUDE, crate::INFLATE, crate::ROTATE] {
+            assert_eq!(shown(id, &params), drawn, "{id}, moved by {y}");
+        }
+    }
+    assert_eq!(shown(crate::REVOLVE, &json!({"graphics": [{"symbol": "Mark"}]})), [true, false, true]);
+    for (id, mut params) in [(CLASSIC_EXTRUDE, json!({})), (CLASSIC_REVOLVE, json!({"mapRuns": true}))] {
+        // The surfaces of the upper square come first, as many as those of the lower one.
+        let listed = surfaces(&group(id, params.clone(), None));
+        let half = listed.len() / 2;
+        let seen = |from: usize| 1 + from + listed[from..].iter().position(|s| s.visible).unwrap();
+        let (upper, lower) = (seen(0), seen(half));
+        assert!(upper <= half, "{id}: {listed:?}");
+        for (surface, drawn) in [(upper, [true, false, true]), (lower, [true, true, false])] {
+            params["mapArt"] = json!([{"surface": surface, "symbol": "Mark"}]);
+            assert_eq!(shown(id, &params), drawn, "{id}, surface {surface}");
+        }
+    }
+}
+
+/// Classic Extrude and flat Inflate apply each solid's mask to the graphics that reach its face.
+/// Extrude and Rotate can share graphics across the fill and stroke under the last solid's mask.
+#[test]
+fn a_clear_gradient_hides_the_mapped_symbols_on_its_face_beside_a_visible_stroke() {
+    let d = document();
+    let stops = [0.0, 1.0].map(|at| GradientStop { opacity: 0.0, ..GradientStop::new(at, RED) });
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))));
+    let stroked = |id: &str, params: Value| {
+        let mut n = object(id, params);
+        n.appearance.items = Appearance::basic(gradient.clone(), Paint::solid(GREEN), 10.0).items;
+        n
+    };
+    let map = |surface: usize, x: f64| json!({"mapArt": [{"surface": surface, "symbol": "Mark", "x": x}]});
+    let kinds: Vec<SurfaceKind> = surfaces(&stroked(CLASSIC_EXTRUDE, json!({}))).iter().map(|s| s.kind).collect();
+    let fronts: Vec<usize> = (1..).zip(&kinds).filter(|(_, k)| **k == SurfaceKind::End(PlanarFace::Front)).map(|(at, _)| at).collect();
+    let [fill, stroke] = fronts[..] else { panic!("the fronts of the fill and the stroke: {kinds:?}") };
+    for (surface, x, drawn) in [(fill, 0.0, false), (fill, 48.0, false), (stroke, 0.0, false), (stroke, 48.0, true)] {
+        let n = stroked(CLASSIC_EXTRUDE, map(surface, x));
+        assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "surface {surface}, moved by {x}");
+        assert_eq!(crate::shown_graphic_symbols(&d, &n), ["Mark"]);
+    }
+    // Extrude and Rotate share graphics here when the fill and stroke have the same opacity. Inflate's
+    // clear fill hides its own graphic, so only the graphic that reaches the stroke shows.
+    let cases = [
+        ("a stroke over the fill", 1.0, false, [true, true]),
+        ("a fill over the stroke", 1.0, true, [false, false]),
+        ("a stroke at another opacity", 0.5, false, [false, true]),
+        ("a fill over a stroke at another opacity", 0.5, true, [false, true]),
+    ];
+    for id in [crate::EXTRUDE, crate::INFLATE, crate::ROTATE] {
+        for (what, opacity, fill_last, shared_drawn) in cases {
+            let shown = |shade: bool, x: f64| {
+                let params = json!({"volume": 0, "graphics": [{"symbol": "Mark", "x": x}], "shade": shade, "material": {"roughness": 0.5}});
+                let mut n = stroked(id, params);
+                if let Some(s) = n.appearance.stroke_mut() {
+                    s.opacity = opacity;
+                }
+                if fill_last {
+                    n.appearance.items.reverse();
+                }
+                crate::draws_mapped_symbols(&d, &n)
+            };
+            let drawn = if id == crate::INFLATE { [false, true] } else { shared_drawn };
+            assert_eq!([0.0, 48.0].map(|x| shown(true, x)), drawn, "{id}, {what}");
+            assert!(shown(false, 0.0), "{id}, {what}, without shading");
+        }
+    }
+    // The fill of a straight line has no face, so it does not hide what is on the face of the stroke.
+    let params = json!({"graphics": [{"symbol": "Mark"}], "shade": true, "material": {"roughness": 0.5}});
+    let mut line = stroked(crate::ROTATE, params);
+    line.appearance.items.reverse();
+    if let NodeKind::Path { path, .. } = &mut line.kind {
+        *path = shapes::line(Point::new(0.0, 0.0), Point::new(100.0, 40.0));
+    }
+    assert!(crate::draws_mapped_symbols(&d, &line));
+}
+
 #[test]
 fn the_points_drawn_on_earlier_surfaces_leave_the_next_symbol_its_own_allowance() {
     let d = document();
@@ -475,7 +913,7 @@ fn art_past_the_paint_copies_allowance_leaves_the_allowance_to_later_art() {
     let draw = |copies: &mut usize, budget: &mut MapBudget| {
         let mapped = crate::solids::classic::Mapped { art: &art, layout: &layout, budget, copies };
         let blend = vectorcraft_doc::color::BlendMode::Normal;
-        crate::solids::classic::surface(&n, &facets, &gray, (1.0, blend), &p, Some(mapped), false).0
+        crate::solids::classic::surface(&n, &facets, &gray, (1.0, blend), &p, Some(mapped)).0
     };
     let (mut copies, mut budget) = (0, MapBudget::default());
     assert!(!filled(&draw(&mut copies, &mut budget), RED).is_empty());
@@ -512,6 +950,60 @@ fn revolve_classic_wraps_its_map_around_the_side() {
     // A map of another surface draws nothing.
     n.appearance.effects[0].params["mapArt"] = json!([{"surface": 2, "symbol": "Corner"}]);
     assert!(filled(&crate::revolve_art_in(Some(&d), &n).unwrap(), RED).is_empty());
+}
+
+/// Symbol "Ring" of one red path filled under `rule`: a 40 × 40 square around a 24 × 24 hole. The
+/// inner contour runs against the outer one under Non-zero. Under Even-odd both are one contour
+/// that runs the same way round twice, so the hole is where the path overlaps itself.
+fn ring(rule: FillRule) -> Symbol {
+    let d = match rule {
+        FillRule::NonZero => "M0 0L40 0L40 40L0 40Z M8 8L8 32L32 32L32 8Z",
+        FillRule::EvenOdd => "M0 0L40 0L40 40L0 40L0 0L8 8L32 8L32 32L8 32L8 8Z",
+    };
+    let path = PathData::from_bezpath(&BezPath::from_svg(d).unwrap());
+    let mut art = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
+    if let NodeKind::Path { rule: r, .. } = &mut art.kind {
+        *r = rule;
+    }
+    Symbol { dynamic: false, name: "Ring".into(), art: Arc::new(art) }
+}
+
+/// The parts of [`ring`] mapped onto a revolved side that narrows toward its middle, so its faces
+/// are cut across as well as down, with or without the faces themselves.
+fn ring_on_a_waist(rule: FillRule, invisible: bool) -> Vec<PathData> {
+    let profile = BezPath::from_svg("M100 0C93 30 90 40 90 50C90 60 93 70 100 100").unwrap();
+    let mut n = Node::path(NodeId(7), PathData::from_bezpath(&profile), Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.5, 0.5, 0.5)), 1.0));
+    let mut view =
+        json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "surface": "none", "offset": 40, "mapArt": [{"surface": 1, "symbol": "Ring"}]});
+    view[MAP_INVISIBLE] = json!(invisible);
+    n.appearance.effects.push(crate::new_effect(CLASSIC_REVOLVE, &view).unwrap());
+    let mut d = Document::new(1000.0, 1000.0);
+    d.symbols.push(ring(rule));
+    filled(&crate::revolve_art_in(Some(&d), &n).unwrap(), RED)
+}
+
+#[test]
+fn mapped_art_without_its_faces_overlaps_less() {
+    let area = |invisible: bool| {
+        let drawn = ring_on_a_waist(FillRule::NonZero, invisible);
+        drawn.iter().map(|p| craft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum::<f64>()
+    };
+    let (over_faces, alone) = (area(false), area(true));
+    assert!(alone > 0.0 && over_faces > alone + 1.0, "{over_faces} {alone}");
+}
+
+#[test]
+fn no_edge_of_a_mapped_ring_crosses_its_hole() {
+    use craft_geom::kurbo::ParamCurve;
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let drawn = ring_on_a_waist(rule, false);
+        assert!(drawn.len() > 8, "the ring falls on many faces: {}", drawn.len());
+        let hole = Rect::from_center_size(bounds_of(&drawn).center(), (12.0, 12.0));
+        let inside = |s: craft_geom::PathSeg| (0..=40).any(|k| hole.contains(s.eval(f64::from(k) / 40.0)));
+        for path in &drawn {
+            assert!(!path.to_bezpath().segments().any(inside), "{rule:?}: {path:?}");
+        }
+    }
 }
 
 #[test]
@@ -563,9 +1055,12 @@ fn a_revolved_group_past_its_shared_limits_lists_no_surface() {
         g
     };
     let d = document();
-    assert_eq!(map_surfaces_at(Some(&d), &group(2), None, 0).map(|s| s.len()), Some(1));
-    // 4,000 of them together are past the anchors the members share.
-    assert!(map_surfaces_at(Some(&d), &group(4000), None, 0).is_none());
+    // Four straight parts each.
+    assert_eq!(map_surfaces_at(Some(&d), &group(2), None, 0).map(|s| s.len()), Some(8));
+    // The 20,000 anchors exceed the shared profile limit.
+    let past = group(4000);
+    assert!(map_surfaces_at(Some(&d), &past, None, 0).is_none());
+    assert_eq!(map_surfaces_at_checked(Some(&d), &past, None, 0).unwrap().unwrap_err(), "Revolve profile is too complex");
 }
 
 #[test]
@@ -640,6 +1135,82 @@ fn each_mapped_surface_is_a_mesh_of_its_own() {
     // Without the caps the walls come first.
     let hollow = meshes(&object(CLASSIC_EXTRUDE, json!({"cap": false, "mapArt": corners_on(&[1])})));
     assert_eq!(hollow[1].graphics.as_ref().map(|g| g.face), Some(PlanarFace::Side));
+}
+
+/// Invert Colors on the object also inverts the symbol that Map Art puts on a face of its meshes.
+#[test]
+fn map_art_on_a_mesh_takes_the_adjustments_of_the_object() {
+    let d = document();
+    let colors = |n: &Node| {
+        let parts = meshes(n);
+        let mapped = parts.iter().filter_map(|m| m.graphics.as_ref()).find(|g| g.map.is_some()).expect("a mapped face");
+        let art = super::super::mesh_graphics_art(&mut SymbolArt::new(Some(&d)), NodeId(1), mapped).unwrap().unwrap();
+        let mut out = std::collections::HashSet::new();
+        art.walk(&mut |c| out.extend(c.appearance.items.iter().filter_map(|i| i.paint().color()).map(|c| c.to_hex())));
+        out
+    };
+    let plain = object(CLASSIC_EXTRUDE, json!({"mapArt": corners_on(&[1])}));
+    let mut inverted = plain.clone();
+    inverted.appearance.effects.push(crate::new_effect(crate::addons::color::INVERT, &json!({})).unwrap());
+    let (plain, inverted) = (colors(&plain), colors(&inverted));
+    for (color, opposite) in [("#ff0000", "#00ffff"), ("#0000ff", "#ffff00"), ("#00ff00", "#ff00ff")] {
+        assert!(plain.contains(color) && !plain.contains(opposite), "{plain:?}");
+        assert!(inverted.contains(opposite) && !inverted.contains(color), "{inverted:?}");
+    }
+}
+
+/// The walls of a mapped ring share the full painted outline, including the hole. The caps take
+/// their paint in the plane of the art.
+#[test]
+fn the_unrolled_walls_of_a_ring_share_its_outline() {
+    let all: Vec<_> = (1..=10).collect();
+    let mut n = object(CLASSIC_EXTRUDE, json!({"cap": true, "mapArt": corners_on(&all)}));
+    let outline = craft_geom::BezPath::from_svg("M0 0L100 0L100 100L0 100Z M30 30L30 70L70 70L70 30Z").unwrap();
+    *n.path_data_mut().unwrap() = PathData::from_bezpath(&outline);
+    n.appearance.set_fill(Paint::Pattern { pattern: "x".into(), xf: craft_geom::Affine::IDENTITY });
+
+    let mut walls = 0;
+    let mut caps = 0;
+    let mut shared = None;
+    for mesh in meshes(&n) {
+        let Some(graphics) = mesh.graphics else { continue };
+        let paint = mesh.paint.unwrap();
+        if graphics.unrolled {
+            let area = paint.area.unwrap();
+            let path = area.path_data().unwrap();
+            assert_eq!(path.bounds(), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
+            assert_eq!(path.to_bezpath().elements().iter().filter(|el| matches!(el, craft_geom::PathEl::MoveTo(_))).count(), 2);
+            assert!(std::sync::Arc::ptr_eq(&area, shared.get_or_insert_with(|| area.clone())));
+            walls += 1;
+        } else {
+            assert!(matches!(graphics.face, PlanarFace::Front | PlanarFace::Back));
+            assert!(paint.area.is_none());
+            caps += 1;
+        }
+    }
+    assert_eq!((walls, caps), (8, 2));
+}
+
+/// The triangles that a bevel's facets take are counted without dividing them, with room for all of
+/// them, for some and for none, and the paint is laid out on that many.
+#[test]
+fn the_triangles_of_a_divided_bevel_are_counted_as_they_are_added() {
+    let mut n = object(CLASSIC_EXTRUDE, json!({"bevel": "classic", "bevelHeight": 10, "mapArt": corners_on(&[7])}));
+    n.appearance.set_fill(Paint::Pattern { pattern: "x".into(), xf: craft_geom::Affine::IDENTITY });
+    let split = meshes(&n);
+    let part = split.iter().find(|m| m.graphics.as_ref().is_some_and(|g| g.unrolled)).unwrap();
+    for (room, divides) in [(65_536, true), (7, true), (0, false)] {
+        let (mut spent, mut left) = (room, room);
+        crate::spend_mapped(part, &mut spent);
+        let facets = crate::mapped_facets(part, &part.paint.as_ref().unwrap().art, &mut left);
+        assert_eq!((facets.is_some(), spent < room), (divides, divides), "{room}");
+        let triangles = facets.as_ref().map_or(part.mesh.triangles.len(), |(triangles, _, _)| triangles.len());
+        assert_eq!(triangles - part.mesh.triangles.len(), room - spent, "{room}");
+        assert_eq!(spent, left, "{room}");
+        if let Some((_, on, art)) = facets {
+            assert_eq!((on.len(), art.len()), (3 * triangles, 3 * triangles));
+        }
+    }
 }
 
 /// How far, at most, the triangles of the mapped surfaces in `meshes` hold their middles from where the

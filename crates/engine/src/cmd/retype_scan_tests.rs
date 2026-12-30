@@ -51,6 +51,74 @@ fn firsts(r: &Value) -> Vec<(String, u64, u64)> {
 }
 
 #[test]
+fn united_letters_count_one_each_in_the_font_list_and_the_scan() {
+    let mut s = session();
+    let ink = super::super::touching::tests::touching("do", 36.0);
+    // A new path has a stroke, which leaves the letters it is compared by as they are.
+    let id = s.execute("path.create", &json!({"d": ink.to_svg()})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let r = s.execute("type.retypeFonts", &json!({"installed": false})).unwrap();
+    assert_eq!((&r["shapes"], &r["truncated"]), (&json!(2), &json!(false)), "d and o: {r}");
+    assert!(r["fonts"].as_array().unwrap().contains(&json!({"family": "Source Sans 3", "style": "Regular", "matched": 2})), "{r}");
+    let r = scan(&mut s, &[id], json!({"installed": false}));
+    assert_eq!(r["groups"].as_array().unwrap().len(), 1, "one word: {r}");
+    assert_eq!((&r["groups"][0]["shapes"], &r["groups"][0]["members"]), (&json!(2), &json!([0])), "{r}");
+    assert_eq!(firsts(&r), vec![("Source Sans 3".to_string(), 2, 2)], "{r}");
+    assert!(s.doc().unwrap().doc == before, "nothing changes");
+}
+
+/// The shapes that the search for similar fonts takes of `area`, without the numbers of a scan.
+fn similar_shapes(s: &Session, area: Rect) -> Vec<kurbo::BezPath> {
+    let search = super::super::similar::SimilarSearch::prepare_in(s, Some(area), &[]).unwrap();
+    search.pieces(bundled()).unwrap().0.into_iter().map(|pc| pc.path).collect()
+}
+
+/// The middle of the outline that the d and the o make lies outside an area over the o.
+#[test]
+fn an_area_over_one_of_two_united_letters_finds_it() {
+    let mut s = session();
+    let ink = super::super::touching::tests::touching("do", 36.0);
+    let id = s.execute("path.create", &json!({"d": ink.to_svg()})).unwrap()["id"].as_u64().unwrap();
+    let b = ink.bounding_box();
+    let area = Rect::new(b.x0 + 0.55 * b.width(), b.y0 - 1.0, b.x1 + 1.0, b.y1 + 1.0);
+    assert!(!area.contains(b.center()));
+    let r = scan(&mut s, &[id], json!({"installed": false, "count": 96, "area": [area.x0, area.y0, area.x1, area.y1]}));
+    assert_eq!((&r["shapes"], &r["groups"][0]["members"], &r["truncated"]), (&json!(1), &json!([0]), &json!(false)), "{r}");
+    assert_eq!(sans_matched(&r), 1, "{r}");
+    // The search for similar fonts compares the outline whole.
+    assert_eq!(similar_shapes(&s, area).len(), 1);
+    // The d and the o each have their middle beside an area between them.
+    let between = [b.x0 + 0.45 * b.width(), b.y0 - 1.0, b.x0 + 0.55 * b.width(), b.y1 + 1.0];
+    let r = scan(&mut s, &[id], json!({"installed": false, "area": between}));
+    assert_eq!(r["shapes"], json!(0), "{r}");
+}
+
+/// The letters beside the n reach into the area. Each is a letter by itself, with its middle outside.
+#[test]
+fn whole_letters_that_reach_into_an_area_are_not_listed() {
+    let mut s = session();
+    let id = outlined(&mut s, 40.0, 100.0, "Hand", SANS);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let roots = super::super::selected_roots(&s).unwrap();
+    let read = |s: &Session, area| -> Vec<kurbo::BezPath> {
+        let (pieces, ..) = super::super::retype_pieces_in(&s.doc().unwrap().doc, &roots, Some(128), area).unwrap();
+        pieces.into_iter().map(|pc| pc.path).collect()
+    };
+    let mut letters = read(&s, None);
+    letters.sort_by(|a, b| a.bounding_box().x0.total_cmp(&b.bounding_box().x0));
+    assert_eq!(letters.len(), 4);
+    let n = letters.remove(2);
+    let area = n.bounding_box().inflate(6.0, 6.0);
+    let taken = read(&s, Some(area));
+    assert_eq!((taken.len(), &taken[0]), (3, &n), "the a and the d come along, after the n");
+    let r = scan(&mut s, &[id], json!({"installed": false, "count": 96, "area": [area.x0, area.y0, area.x1, area.y1]}));
+    assert_eq!((&r["shapes"], &r["groups"][0]["members"], &r["truncated"]), (&json!(1), &json!([0]), &json!(false)), "{r}");
+    assert_eq!(sans_matched(&r), 1, "{r}");
+    assert_eq!(similar_shapes(&s, area), [n]);
+}
+
+#[test]
 fn words_in_two_fonts_are_two_groups_the_largest_first() {
     let mut s = session();
     let small = outlined(&mut s, 40.0, 200.0, "Wxy", SERIF);
@@ -200,7 +268,7 @@ fn the_members_of_a_group_are_its_own_shapes_where_borders_overlap() {
     s.execute("select.set", &json!({"ids": [sans]})).unwrap();
     // Down to the right, so the upper right corner of its border is empty.
     s.execute("object.rotate", &json!({"angle": -45})).unwrap();
-    let own: Vec<NodeId> = SimilarSearch::prepare(&s).unwrap().pieces().unwrap().0.iter().map(|pc| pc.id).collect();
+    let own: Vec<NodeId> = SimilarSearch::prepare(&s).unwrap().pieces(FontDb::global()).unwrap().0.iter().map(|pc| pc.id).collect();
     let slanted = rects(&scan(&mut s, &[sans], json!({}))["groups"][0])[0];
     let serif = outlined(&mut s, slanted.x1 - 50.0, slanted.y0 + 30.0, "Wxy", SERIF);
     let r = scan(&mut s, &[sans, serif], json!({}));
@@ -210,7 +278,7 @@ fn the_members_of_a_group_are_its_own_shapes_where_borders_overlap() {
     let (first, second) = (members(0), members(1));
     assert_eq!((first.len(), second.len()), (14, 3), "{r}");
     assert!(first.iter().all(|i| !second.contains(i)), "{r}");
-    let (compared, _) = SimilarSearch::prepare_in(&s, None, &first).unwrap().pieces().unwrap();
+    let (compared, _) = SimilarSearch::prepare_in(&s, None, &first).unwrap().pieces(FontDb::global()).unwrap();
     assert_eq!(compared.iter().map(|pc| pc.id).collect::<Vec<_>>(), own, "the serif word is none of the shapes compared");
 }
 
@@ -382,8 +450,76 @@ fn an_area_of_an_image_reads_lettering_on_a_plate_and_letters_alone_on_a_transpa
     }
 }
 
-/// How many shapes `area`, in pixels, of an opaque gray image shows.
-fn shapes_in(w: u32, h: u32, gray: impl Fn(u32, u32) -> u8, area: [f64; 4]) -> Value {
+/// A row of dark L shapes in light surroundings over a row of light ones in dark surroundings, on a
+/// transparent ground. Surroundings two pixels wide are the outline of each shape, and ten pixels wide they
+/// join into a plate for each row.
+#[test]
+fn letters_with_outlines_of_both_tones_are_one_ink_and_two_plates_keep_their_tones() {
+    use super::super::image::{Ink, ink_apart};
+    let shape = |x: u32, y: u32| {
+        let (left, row) = (x.checked_sub(20).filter(|x| *x < 120)? % 40, usize::from(y >= 80));
+        let down = y.checked_sub([20, 100][row]).filter(|y| *y < 40)?;
+        (left < 8 || (left < 24 && down >= 32)).then_some(row)
+    };
+    let tones = [20, 230];
+    for (around, plates) in [(2, false), (10, true)] {
+        let page = vectorcraft_trace::Raster::from_fn(160, 160, |x, y| {
+            let mut near = (x.saturating_sub(around)..=x + around).flat_map(|x| (y.saturating_sub(around)..=y + around).map(move |y| (x, y)));
+            let own = shape(x, y).map(|row| tones[row]);
+            let tone = own.or_else(|| near.find_map(|(x, y)| shape(x, y)).map(|row| tones[1 - row]));
+            tone.map_or([0; 4], |v| [v, v, v, 255])
+        });
+        let mut read = page.clone();
+        let mut limited = false;
+        let area_ink = ink_apart(&mut read, Rect::new(0.0, 0.0, 160.0, 160.0), &mut limited).unwrap().unwrap();
+        let ink = area_ink.ink;
+        assert!(!limited);
+        assert_eq!(area_ink.silhouettes, !plates);
+        assert_eq!(area_ink.plates.is_some(), plates);
+        assert_eq!(read.rgba == page.rgba, plates, "{around} pixels around each shape");
+        assert_eq!(ink == Ink::dark(128), !plates, "{around} pixels around each shape: {ink:?}");
+        assert_eq!(read.pixel(100, 100)[0] < ink.threshold, !plates, "a light shape is ink only without plates");
+    }
+}
+
+/// A row of L shapes on a plate over a row of free-standing ones in the same tone, on a transparent ground.
+/// The shapes are the ink of both rows. When the free-standing ones hold both tones side by side, all of
+/// the image is one ink. A speck of both tones does not make it one.
+#[test]
+fn letters_beside_a_lettered_plate_of_the_other_tone_are_read_with_those_on_it() {
+    use super::super::image::ink_apart;
+    let shape = |x: u32, y: u32| {
+        let left = x.checked_sub(20).filter(|x| *x < 120)? % 40;
+        let down = y.checked_sub(if y < 80 { 20 } else { 100 }).filter(|y| *y < 40)?;
+        (left < 8 || (left < 24 && down >= 32)).then_some(left)
+    };
+    for (letter, plate) in [(230, 20), (20, 230)] {
+        for (two_tones, speck) in [(false, false), (true, false), (false, true)] {
+            let page = vectorcraft_trace::Raster::from_fn(160, 160, |x, y| {
+                let on_plate = (10..150).contains(&x) && (10..70).contains(&y);
+                let tone = match shape(x, y) {
+                    _ if speck && (4..6).contains(&x) && (4..6).contains(&y) => Some(if x == 4 { plate } else { letter }),
+                    Some(left) if two_tones && !on_plate && left < 4 => Some(plate),
+                    Some(_) => Some(letter),
+                    None => on_plate.then_some(plate),
+                };
+                tone.map_or([0; 4], |v| [v, v, v, 255])
+            });
+            let mut read = page.clone();
+            let mut limited = false;
+            let area_ink = ink_apart(&mut read, Rect::new(0.0, 0.0, 160.0, 160.0), &mut limited).unwrap().unwrap();
+            let what = format!("letters of {letter}, two tones: {two_tones}, speck: {speck}");
+            assert!(!limited, "{what}");
+            assert_eq!((area_ink.silhouettes, area_ink.plates.is_none()), (two_tones, two_tones), "{what}");
+            let is_ink = |x, y| read.pixel(x, y)[0] < area_ink.ink.threshold;
+            // A shape on the plate, a free-standing one, and the plate.
+            assert_eq!([is_ink(24, 30), is_ink(26, 110), is_ink(50, 30)], [true, true, two_tones], "{what}");
+        }
+    }
+}
+
+/// An opaque gray image placed in a new document, its id, and `area`, in pixels, in document space.
+fn gray_page(w: u32, h: u32, gray: impl Fn(u32, u32) -> u8, area: [f64; 4]) -> (Session, NodeId, Rect) {
     let mut s = session();
     let of = |x, y| {
         let v = gray(x, y);
@@ -395,7 +531,13 @@ fn shapes_in(w: u32, h: u32, gray: impl Fn(u32, u32) -> u8, area: [f64; 4]) -> V
     let b = image_bounds(&s, id);
     let at = |x: f64, y: f64| (b.x0 + x * b.width() / f64::from(w), b.y0 + y * b.height() / f64::from(h));
     let [x0, y0, x1, y1] = area;
-    scan_area(&mut s, id, Rect::from_points(at(x0, y0), at(x1, y1)))["shapes"].clone()
+    (s, id, Rect::from_points(at(x0, y0), at(x1, y1)))
+}
+
+/// How many shapes `area`, in pixels, of an opaque gray image shows.
+fn shapes_in(w: u32, h: u32, gray: impl Fn(u32, u32) -> u8, area: [f64; 4]) -> Value {
+    let (mut s, id, area) = gray_page(w, h, gray, area);
+    scan_area(&mut s, id, area)["shapes"].clone()
 }
 
 /// Ten bars 14 pixels wide and 6 apart cover most of the edge of a strip through their middle.
@@ -423,6 +565,9 @@ fn a_crowded_image_around_an_area_does_not_hide_its_letters() {
         if dot || bar || rule { 0 } else { 255 }
     };
     assert_eq!(shapes_in(900, 600, page, [100.0, 510.0, 300.0, 580.0]), json!(4));
+    // The rule is no part of the bar nearest to it, also without the dots.
+    let ruled = |x: u32, y: u32| if y < 500 { 255 } else { page(x, y) };
+    assert_eq!(shapes_in(900, 600, ruled, [100.0, 510.0, 300.0, 580.0]), json!(4));
 }
 
 /// The first margin, as wide as the area, holds more dots than are traced: the area is traced alone.
@@ -441,6 +586,39 @@ fn a_crowded_image_beside_a_large_area_does_not_hide_its_letters() {
         if dot || arm { 0 } else { 255 }
     };
     assert_eq!(shapes_in(900, 600, cross, [300.0, 300.0, 600.0, 595.0]), json!(0));
+}
+
+/// Two bars joined by a crossbar, with an area over the right one, whose first margin holds the whole shape or
+/// cuts it off. The margin that holds the shape has more dots than are traced, and for the last area so does
+/// the one that cuts it off. Dots above the shape leave it whole. Dots beside it are in its row, which is too
+/// long to read.
+#[test]
+fn a_shape_that_reaches_into_an_area_is_read_whole_from_a_crowded_margin_or_reported() {
+    const W: u32 = 1200;
+    const H: u32 = 1000;
+    let joined = |x: u32, y: u32| {
+        let bar = (500..800).contains(&y) && ((300..380).contains(&x) || (620..700).contains(&x));
+        bar || ((600..640).contains(&y) && (380..620).contains(&x))
+    };
+    let read = |dot: fn(u32, u32) -> bool, area: [f64; 4]| -> (Vec<Rect>, bool) {
+        let (s, id, area) = gray_page(W, H, |x, y| if joined(x, y) || dot(x, y) { 0 } else { 255 }, area);
+        let b = image_bounds(&s, id);
+        let (pieces, truncated, _) = super::super::retype_pieces_in(&s.doc().unwrap().doc, &[id], Some(128), Some(area)).unwrap();
+        let (kx, ky) = (f64::from(W) / b.width(), f64::from(H) / b.height());
+        let pixels = |p: Rect| Rect::new((p.x0 - b.x0) * kx, (p.y0 - b.y0) * ky, (p.x1 - b.x0) * kx, (p.y1 - b.y0) * ky);
+        (pieces.iter().map(|pc| pixels(pc.path.bounding_box())).collect(), truncated)
+    };
+    let above: fn(u32, u32) -> bool = |x, y| y < 330 && x % 5 < 3 && y % 5 < 3;
+    let beside: fn(u32, u32) -> bool = |x, y| x >= 870 && (500..800).contains(&y) && x % 4 < 3 && y % 4 < 3;
+    for area in [[540.0, 480.0, 860.0, 820.0], [620.0, 480.0, 760.0, 820.0], [590.0, 480.0, 870.0, 820.0]] {
+        let (boxes, truncated) = read(above, area);
+        assert_eq!((boxes.len(), truncated), (1, false), "{area:?}: {boxes:?}");
+        let b = boxes[0];
+        let off = [b.x0 - 300.0, b.y0 - 500.0, b.x1 - 700.0, b.y1 - 800.0].map(f64::abs).into_iter().fold(0.0, f64::max);
+        assert!(off < 3.0, "{area:?}: {b:?}");
+        let (boxes, truncated) = read(beside, area);
+        assert!(truncated, "{area:?}: {boxes:?}");
+    }
 }
 
 /// Black lettering on a white label on black: the black around the label is no letter.
@@ -496,7 +674,7 @@ fn two_bars(clear: u32) -> vectorcraft_trace::Raster {
 
 #[test]
 fn an_area_past_the_pixel_limit_is_analyzed_smaller_and_its_letters_stay_in_place() {
-    use super::super::image::{letters_around, part_of};
+    use super::super::image::{LeftOut, letters_around, part_of};
     let source = two_bars(0);
     let all = Rect::new(0.0, 0.0, 400.0, 300.0);
     let max = 120_000 / 9;
@@ -504,8 +682,7 @@ fn an_area_past_the_pixel_limit_is_analyzed_smaller_and_its_letters_stay_in_plac
     assert!(u64::from(small.width) * u64::from(small.height) <= max, "{} by {}", small.width, small.height);
     let same = part_of(&source, Rect::new(90.0, 40.0, 150.0, 100.0), max).unwrap();
     assert_eq!((same.width, same.height, same.pixel(9, 10), same.pixel(10, 10)), (60, 60, [255; 4], [0, 0, 0, 255]), "a small part is copied");
-    let mut truncated = false;
-    let (letters, _) = letters_around(&source, all, all, max, &mut truncated).unwrap();
+    let (letters, ..) = letters_around(&source, all, all, max, true, &mut LeftOut::default()).unwrap();
     assert_eq!(letters.len(), 2);
     for (letter, bar) in letters.iter().zip([Rect::new(100.0, 50.0, 140.0, 250.0), Rect::new(240.0, 50.0, 280.0, 250.0)]) {
         let b = letter.bounding_box();
@@ -523,7 +700,7 @@ fn a_canceled_search_stops_in_each_pass_over_the_pixels() {
     token.cancel();
     vectorcraft_doc::cancel::scope(&token, None, || {
         assert!(matches!(part_of(&two_bars(0), all, 1000), Err(EngineError::Cancelled)));
-        assert!(matches!(ink_apart(&mut two_bars(0), all), Err(EngineError::Cancelled)));
+        assert!(matches!(ink_apart(&mut two_bars(0), all, &mut false), Err(EngineError::Cancelled)));
         assert!(matches!(clear_rim(&mut two_bars(20), [0, 0, 400, 300], 128, false), Err(EngineError::Cancelled)));
     });
 }
@@ -536,6 +713,7 @@ fn image_bounds(s: &Session, id: NodeId) -> Rect {
 /// Shapes traced for one area are not taken for another, or for the whole image.
 #[test]
 fn a_hand_off_is_for_its_area() {
+    use super::super::installed::{Ask, Matches};
     let mut s = session();
     let p = json!({"x": 40, "y": 100, "text": "R", "size": 36, "font": "Source Sans 3", "style": "Regular"});
     let text = s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
@@ -547,11 +725,13 @@ fn a_hand_off_is_for_its_area() {
     let params = json!({"installed": false, "area": area});
     let run = crate::cmd::RetypeRun::prepare(&s, "type.retypeScan", &params).unwrap().unwrap();
     let area = super::area_param(&params).unwrap();
-    run.search().run().unwrap().hand_in(&mut s);
-    assert!(super::super::installed::traced_in(&mut s, &[id], 128, None).is_none(), "the whole image is traced again");
-    run.search().run().unwrap().hand_in(&mut s);
-    let (pieces, ..) = super::super::installed::traced_in(&mut s, &[id], 128, area).unwrap();
-    assert_eq!(pieces.len(), 1);
+    let mut read = |area| {
+        run.search().run().unwrap().hand_in(&mut s);
+        super::super::installed::read(&mut s, FontDb::global(), &[id], None, &Ask::Fonts { area }, false)
+    };
+    assert!(read(None).is_none(), "the whole image is traced again");
+    let Some(Matches::Fonts(ranked)) = read(area) else { panic!("the shapes in the area are taken") };
+    assert_eq!(ranked.pieces.len(), 1);
 }
 
 #[test]

@@ -838,7 +838,36 @@ proptest! {
     }
 
     #[test]
-    fn freehand_path_text_renders_and_exports(text in "\\PC{0,12}", version in 9u8..=11) {
+    fn freehand_mutated_shapes_in_text_render_and_export(
+        edits in prop::collection::vec((0usize..4000, any::<u8>()), 0..16),
+        on_path in any::<bool>(),
+    ) {
+        // Version 8 stores its records uncompressed, so an edit changes a record.
+        let mut bytes = vectorcraft_freehand::synth::shapes_in_text(8, on_path, vectorcraft_freehand::synth::ShapeDamage::None);
+        let n = bytes.len().max(1);
+        for (at, b) in edits {
+            if let Some(slot) = bytes.get_mut(at % n) {
+                *slot = b;
+            }
+        }
+        prop_assert_ne!(freehand_artboards("FreeHand mutated shapes in text", &bytes)?, Some(0));
+    }
+
+    #[test]
+    fn freehand_mutated_perspective_renders_and_exports(edits in prop::collection::vec((0usize..4000, any::<u8>()), 0..16)) {
+        // Version 8 stores its records uncompressed, so an edit changes a record.
+        let mut bytes = vectorcraft_freehand::synth::perspective_envelope(8);
+        let n = bytes.len().max(1);
+        for (at, b) in edits {
+            if let Some(slot) = bytes.get_mut(at % n) {
+                *slot = b;
+            }
+        }
+        prop_assert_ne!(freehand_artboards("FreeHand mutated perspective", &bytes)?, Some(0));
+    }
+
+    #[test]
+    fn freehand_path_text_renders_and_exports(text in "\\PC{0,12}", version in 8u8..=11) {
         let bytes = vectorcraft_freehand::synth::text_on_path(&text, version);
         prop_assert_eq!(freehand_artboards("FreeHand text on a path", &bytes)?, Some(1));
         // The text itself opens as one line of type on a path, or as nothing when it is empty.
@@ -856,6 +885,20 @@ proptest! {
         prop_assert_eq!(lines, if text.is_empty() { vec![] } else { vec![text] });
     }
 
+    // Arrowhead art of any kind and size, some of it past the limits of an arrowhead.
+    #[test]
+    fn freehand_arrowheads_render_and_export(
+        kind in 0u16..8,
+        art in prop::collection::vec([-300.0f64..300.0, -300.0f64..300.0], 0..8),
+        shrink in any::<bool>(),
+        version in 8u8..=11,
+    ) {
+        let scale = if shrink { 0.005 } else { 1.0 };
+        let art: Vec<[f64; 2]> = art.iter().map(|p| p.map(|v| v * scale)).collect();
+        let bytes = vectorcraft_freehand::synth::arrow_lines(kind, &art, version);
+        prop_assert_eq!(freehand_artboards("FreeHand arrowheads", &bytes)?, Some(1));
+    }
+
     // Whatever the placed file holds, the drawing around it opens.
     #[test]
     fn freehand_placed_files_render_and_export(file in prop::collection::vec(any::<u8>(), 0..256), bmp in any::<bool>(), version in 8u8..=11) {
@@ -866,6 +909,46 @@ proptest! {
         let bytes = vectorcraft_freehand::synth::placed_image(&file, version);
         prop_assert_eq!(freehand_artboards("FreeHand placed file", &bytes)?, Some(1));
     }
+
+    // Whatever name and path a linked file has, the drawing around it opens.
+    #[test]
+    fn freehand_linked_files_render_and_export(name in any::<String>(), path in prop::collection::vec(any::<u8>(), 0..64), version in 8u8..=11) {
+        let bytes = vectorcraft_freehand::synth::linked_image(&name, &path, version);
+        prop_assert_eq!(freehand_artboards("FreeHand linked file", &bytes)?, Some(1));
+    }
+
+    // Tiles of any size and place, from ones too small to draw to ones larger than the page.
+    #[test]
+    fn freehand_tile_fills_render_and_export(
+        matrix in [freehand_number(), freehand_number(), freehand_number(), freehand_number()],
+        scale in [freehand_number(), freehand_number()],
+        offset in [freehand_number(), freehand_number()],
+        turn in freehand_number(),
+        version in 8u8..=11,
+    ) {
+        let tiling = vectorcraft_freehand::synth::Tiling { matrix, scale, offset, turn, ..Default::default() };
+        let bytes = vectorcraft_freehand::synth::tile_fill(tiling, version);
+        prop_assert_eq!(freehand_artboards("FreeHand tile fill", &bytes)?, Some(1));
+    }
+}
+
+/// Tiles stretched to the ends of the range one way and squeezed to the smallest steps the other
+/// way, and turned: a pixel of the page crosses thousands of them.
+#[test]
+fn freehand_tile_fills_squeezed_one_way_render_and_export() {
+    const SMALL: f64 = 1.0 / 65_536.0;
+    for (matrix, scale, turn) in
+        [([SMALL, 32_767.0, 0.0, 0.0], [32_767.0, SMALL], 2.32086617752952), ([32_767.0, SMALL, 0.0, 0.0], [32_767.0, SMALL], -2.701959104106116)]
+    {
+        let tiling = vectorcraft_freehand::synth::Tiling { matrix, scale, turn, ..Default::default() };
+        let bytes = vectorcraft_freehand::synth::tile_fill(tiling, 8);
+        assert_eq!(freehand_artboards("FreeHand tile fill", &bytes).unwrap(), Some(1), "{tiling:?}");
+    }
+}
+
+/// A number a FreeHand record can store: ordinary, the smallest steps, or the ends of the range.
+fn freehand_number() -> impl Strategy<Value = f64> {
+    prop_oneof![-3.0..3.0, -400.0..400.0, Just(0.0), Just(1.0 / 65_536.0), Just(-1.0 / 65_536.0), Just(32_767.0), Just(-32_768.0)]
 }
 
 /// Run the same import, render and export checks for every input. Damaged files
@@ -1061,6 +1144,7 @@ fn arb_svg_attr() -> impl Strategy<Value = String> {
         "writing-mode",
         "font-weight",
         "font-variation-settings",
+        "font-feature-settings",
         "text-anchor",
         "side",
         "path",
@@ -1082,12 +1166,14 @@ fn arb_svg_attr() -> impl Strategy<Value = String> {
         "preserveAspectRatio",
         "overflow",
         "data-vc-blend",
+        "data-vc-glow-gain",
+        "data-vc-from-outline",
         "data-vc-face",
         // SVG Interactivity: event attributes, kept as text.
         "onclick",
         "onload",
     ]);
-    let axes = prop::sample::select(vec!["wght", "wdth", "opsz", "wd", "slnt!", ""]);
+    let tags = prop::sample::select(vec!["wght", "wdth", "opsz", "liga", "case", "salt", "fwid", "wd", "slnt!", ""]);
     let value = prop_oneof![
         arb_num(),
         prop::collection::vec(arb_num(), 0..7).prop_map(|v| v.join(" ")),
@@ -1096,8 +1182,8 @@ fn arb_svg_attr() -> impl Strategy<Value = String> {
         prop::collection::vec((prop::sample::select(vec!["M", "L", "C", "Q", "A", "Z", "H", "V", "S", "T", "m", "a"]), arb_num()), 0..12)
             .prop_map(|v| v.iter().map(|(c, n)| format!("{c}{n} {n}")).collect::<Vec<_>>().join(" ")),
         prop::collection::vec(arb_num(), 0..2).prop_map(|v| format!("{}%", v.join(""))),
-        // Variable font axis settings, well formed or not.
-        prop::collection::vec((axes, arb_num()), 0..5).prop_map(|v| v.iter().map(|(t, n)| format!("'{t}' {n}")).collect::<Vec<_>>().join(", ")),
+        // Variable font axis settings and font features, well formed or not.
+        prop::collection::vec((tags, arb_num()), 0..5).prop_map(|v| v.iter().map(|(t, n)| format!("'{t}' {n}")).collect::<Vec<_>>().join(", ")),
         prop::sample::select(vec!["normal", "initial", "unset"]).prop_map(str::to_string),
         // Colours (Lab too), mask options and links.
         prop::collection::vec(arb_num(), 0..4).prop_map(|v| format!("lab({})", v.join(" "))),
@@ -1314,6 +1400,11 @@ fn handmade_pdf_with(content: &str, resources: &str, media: &str, more: &[Vec<u8
 
 /// The PDF of the objects `objs` (numbered from 1, the catalog first).
 fn pdf_of(objs: &[Vec<u8>]) -> Vec<u8> {
+    pdf_of_with_xref(objs, false)
+}
+
+/// Writes the given objects with a classic cross-reference table or a cross-reference stream.
+fn pdf_of_with_xref(objs: &[Vec<u8>], stream: bool) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = vec![];
     for (i, o) in objs.iter().enumerate() {
@@ -1323,12 +1414,80 @@ fn pdf_of(objs: &[Vec<u8>]) -> Vec<u8> {
         out.extend_from_slice(b"\nendobj\n");
     }
     let xref = out.len();
+    if stream {
+        let own = offsets.len() + 1;
+        let size = own + 1;
+        out.extend_from_slice(
+            format!("{own} 0 obj\n<< /Type /XRef /Size {size} /Root 1 0 R /W [1 4 2] /Length {} >>\nstream\n", size * 7).as_bytes(),
+        );
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 255, 255]);
+        for offset in offsets.into_iter().chain([xref]) {
+            out.push(1);
+            out.extend_from_slice(&u32::try_from(offset).unwrap().to_be_bytes());
+            out.extend_from_slice(&[0, 0]);
+        }
+        out.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        return out;
+    }
     out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
     for off in offsets {
         out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
     out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
     out
+}
+
+/// A two-page PDF with an uncompressed image of more than 1 MiB drawn only on the second page.
+fn pdf_for_picked_page(stream: bool) -> Vec<u8> {
+    let body = |dict: &str, data: &[u8]| [format!("<< {dict} /Length {} >>\nstream\n", data.len()).as_bytes(), data, b"\nendstream"].concat();
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".to_vec(),
+        body("", b"0 0 5 5 re f"),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 6 0 R /Resources << /XObject << /Im 7 0 R >> >> >>".to_vec(),
+        body("", b"q 50 0 0 50 0 0 cm /Im Do Q"),
+        body("/Type /XObject /Subtype /Image /Width 1100 /Height 1000 /ColorSpace /DeviceGray /BitsPerComponent 8", &vec![b'a'; 1_100_000]),
+    ];
+    pdf_of_with_xref(&objects, stream)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: config().cases.min(32), ..config() })]
+
+    /// Mutates the structure and image bytes of both types of on-disk PDF.
+    #[test]
+    fn pdf_mutated_picked_page_never_panics(
+        cut in prop::sample::select(vec![0usize, 0, 0, 1, 12, 64, 128]),
+        flips in prop::collection::vec((0usize..1536, any::<u8>()), 0..10),
+    ) {
+        use vectorcraft_engine::cmd::fileio::{OpenFile, ReadFrom, open_read, read_input_for_open};
+
+        let dir = vectorcraft_testkit::TempDir::new("pdf-picked-page-fuzz");
+        let path = dir.join("picked.pdf");
+        for stream in [false, true] {
+            let mut bytes = pdf_for_picked_page(stream);
+            let len = bytes.len();
+            for &(i, c) in &flips {
+                let at = match i {
+                    0..512 => i,
+                    512..1024 => len - 1024 + i,
+                    _ => len / 2 + i,
+                };
+                bytes[at] = c;
+            }
+            bytes.truncate(len - cut);
+            std::fs::write(&path, &bytes).unwrap();
+            let file = OpenFile::open(&path).unwrap();
+            let from = ReadFrom { path: Some(path.to_string_lossy().into_owned()), stamp: None };
+            survive(if stream { "mutated xref stream" } else { "mutated xref table" }, || {
+                let read = read_input_for_open("picked.pdf", file.into(), from, &json!({"page": 1}), false, false, false).ok()?;
+                let mut session = vectorcraft_engine::Session::new();
+                open_read(&mut session, read).ok()?;
+                Some((*session.doc().ok()?.doc).clone())
+            })?;
+        }
+    }
 }
 
 /// A file filling thousands of paths with function-based shadings, each a long PostScript
@@ -1928,7 +2087,8 @@ fn text_styles(what: &str, data: &str) -> Result<(), TestCaseError> {
 /// Libraries panel library file `data` imported, then each kind's first item used on the rich
 /// document, moved into its first group and next to its kind's last item, two color themes added
 /// to the swatches, a colour and the selection added into that group next to the first ones, the
-/// group moved and deleted and the library exported (#926).
+/// group moved and deleted, the library exported (#926), and all its items copied and moved to
+/// other libraries.
 fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
     survive_library(what, "library.import", data, |s, r| {
         let lib = r["id"].clone();
@@ -1947,11 +2107,19 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
             if let Some(item) = got[list].get(0) {
                 let _ = no_panic(s.execute("library.use", &json!({"library": lib, "kind": kind, "item": item[key]})));
                 // Opened for editing, changed and saved back into the library, then closed.
-                if kind == "graphic" && no_panic(s.execute("library.editGraphic", &json!({"library": lib, "item": item[key]}))).is_ok() {
-                    let _ = no_panic(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})));
+                let edit = match kind {
+                    "graphic" => Some(("library.editGraphic", "shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5}))),
+                    "text" => Some(("library.editText", "text.setText", json!({"text": "Edited"}))),
+                    _ => None,
+                };
+                if let Some((open, change, params)) = edit
+                    && no_panic(s.execute(open, &json!({"library": lib, "item": item[key]}))).is_ok()
+                {
+                    let _ = no_panic(s.execute("select.all", &json!({})));
+                    let _ = no_panic(s.execute(change, &params));
                     let _ = no_panic(s.execute("document.save", &json!({})));
                     let closed = no_panic(s.execute("file.close", &json!({})));
-                    assert!(closed.is_ok(), "the graphic's document closes: {closed:?}");
+                    assert!(closed.is_ok(), "the {kind}'s document closes: {closed:?}");
                 }
                 let to = json!({"library": lib, "kind": kind, "item": item[key], "group": got["groups"][0]["name"]});
                 let _ = no_panic(s.execute("library.moveItem", &to));
@@ -1977,6 +2145,28 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
             let _ = no_panic(s.execute("library.deleteGroup", &json!({"library": lib, "group": g["name"]})));
         }
         let _ = no_panic(s.execute("library.export", &json!({"library": lib})));
+        // Every item copied to another library, twice, then moved to a third one and deleted there.
+        let items = [
+            ("graphics", "graphic", "id"),
+            ("colors", "color", "name"),
+            ("colorThemes", "colorTheme", "name"),
+            ("gradients", "gradient", "name"),
+            ("patterns", "pattern", "name"),
+            ("charStyles", "charStyle", "name"),
+            ("paraStyles", "paraStyle", "name"),
+        ];
+        let items: Vec<Value> = items
+            .into_iter()
+            .flat_map(|(list, kind, key)| got[list].as_array().into_iter().flatten().map(move |v| json!({"kind": kind, "item": v[key]})))
+            .collect();
+        let mut made = [Value::Null, Value::Null];
+        for made in &mut made {
+            *made = s.execute("library.create", &json!({"name": "To"})).map(|r| r["id"].clone()).unwrap_or_default();
+        }
+        for (command, to) in [("library.copyItems", 0), ("library.copyItems", 0), ("library.moveItems", 1)] {
+            let _ = no_panic(s.execute(command, &json!({"library": lib, "items": items, "to": made[to]})));
+        }
+        let _ = no_panic(s.execute("library.removeItem", &json!({"library": made[1], "items": items})));
     })
 }
 
@@ -4192,10 +4382,16 @@ fn arb_dxf_entity() -> impl Strategy<Value = Vec<(i32, String)>> {
         "DIMENSION",
         "VIEWPORT",
         "REGION",
+        "POINT",
+        "LEADER",
+        "MULTILEADER",
+        "MLINE",
+        "HELIX",
+        "ATTDEF",
     ]);
     let code = prop::sample::select(vec![
         1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 20, 21, 22, 23, 40, 41, 42, 43, 44, 45, 48, 50, 51, 60, 62, 66, 67, 70, 71, 72, 73, 74, 75, 76, 90, 91, 92,
-        93, 94, 95, 96, 97, 210, 220, 230, 370, 420, 440, 450,
+        93, 94, 95, 96, 97, 170, 171, 172, 210, 211, 220, 221, 230, 300, 301, 302, 303, 304, 305, 330, 341, 342, 344, 345, 370, 420, 440, 450,
     ]);
     let value = prop_oneof![
         arb_num(),
@@ -4204,6 +4400,7 @@ fn arb_dxf_entity() -> impl Strategy<Value = Vec<(i32, String)>> {
         Just(r"{\fA;x}\P%%c^".to_string()),
         Just("700 0 1 0".to_string()),
         Just("body $-1 -1 $-1 $0 $-1 $-1 #".to_string()),
+        prop::sample::select(vec!["CONTEXT_DATA{", "LEADER{", "LEADER_LINE{", "}"]).prop_map(str::to_string),
     ];
     (kind, prop::collection::vec((code, value), 0..24)).prop_map(|(k, g)| std::iter::once((0, k.to_string())).chain(g).collect())
 }
@@ -4562,7 +4759,20 @@ fn pict_of(ops: &[(u16, Vec<u8>)]) -> Vec<u8> {
     b
 }
 
-/// A picture with shapes, a region, text, a pattern and a packed pixel map.
+/// The data of a picture's `CompressedQuickTime` opcode: a 4 × 4 image at 1:1, in the QuickTime
+/// format `codec`, that holds `data`.
+fn quicktime(codec: &[u8; 4], depth: i16, data: &[u8]) -> Vec<u8> {
+    let matrix = be16(&[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x4000, 0]);
+    // The matte and its rectangle, the transfer mode, the source rectangle, accuracy and mask.
+    let place = be16(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 0, 0]);
+    let start = [be16(&[0, 86]), codec.to_vec(), vec![0; 24], be16(&[4, 4]), vec![0; 8], (data.len() as u32).to_be_bytes().to_vec()].concat();
+    let description = [start, vec![0; 34], be16(&[depth, -1])].concat();
+    let image = [vec![0; 2], matrix, place, description, data.to_vec()].concat();
+    [(image.len() as u32).to_be_bytes().to_vec(), image].concat()
+}
+
+/// A picture with shapes, one of them inverted and one in a mode that adds its color, a region,
+/// text, a pattern, a packed pixel map and QuickTime images.
 fn pict_sample() -> Vec<u8> {
     let region = [be16(&[36, 0, 0, 20, 20]), be16(&[0, 0, 20, 0x7FFF, 10, 10, 20, 0x7FFF, 20, 0, 10, 0x7FFF, 0x7FFF])].concat();
     let table = be16(&[0, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, -1]);
@@ -4594,10 +4804,18 @@ fn pict_sample() -> Vec<u8> {
         (0x0D, be16(&[12])),
         (0x28, [be16(&[80, 10]), vec![3], b"abc".to_vec()].concat()),
         (0x98, pixmap),
+        (0x33, be16(&[0, 0, 10, 10])),
+        (0x1F, be16(&[0x4000, 0x4000, 0x4000])),
+        (0x08, be16(&[41])),
+        (0x31, be16(&[0, 0, 10, 10])),
+        // One color; four units of two bytes a line; one color.
+        (0x8200, quicktime(b"rpza", 16, &[0xE1, 0, 0, 7, 0xA0, 0x7C, 0])),
+        (0x8200, quicktime(b"rle ", 16, &[&[0; 6][..], &[1, 0xFC, 0x7C, 0, 0xFF].repeat(4)].concat())),
+        (0x8200, quicktime(b"smc ", 8, &[0xE1, 0, 0, 6, 0x60, 255])),
     ])
 }
 
-/// The sample the mutations start from opens with art and an image.
+/// The sample the mutations start from opens with art and its images.
 #[test]
 fn the_pict_sample_opens() {
     let l = vectorcraft_engine::cmd::fileio::load("x.pct", &pict_sample()).unwrap();
@@ -4609,13 +4827,14 @@ fn the_pict_sample_opens() {
         vectorcraft_doc::NodeKind::Text(_) => texts += 1,
         _ => {}
     });
-    assert!(paths > 8 && images == 1 && texts == 1, "{paths} paths, {images} images, {texts} texts, warnings {:?}", l.warnings);
+    assert!(paths > 8 && images == 4 && texts == 1, "{paths} paths, {images} images, {texts} texts, warnings {:?}", l.warnings);
 }
 
 /// PICT opcodes VectorCraft reads, and reserved ones it skips.
-const PICT_OPS: [u16; 40] = [
-    0x01, 0x03, 0x04, 0x07, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x12, 0x13, 0x14, 0x1A, 0x1B, 0x20, 0x21, 0x22, 0x23, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x30,
-    0x31, 0x38, 0x41, 0x51, 0x61, 0x71, 0x81, 0x90, 0x91, 0x98, 0x99, 0x9A, 0x9B, 0xA1, 0x8200, 0x0024,
+const PICT_OPS: [u16; 50] = [
+    0x01, 0x03, 0x04, 0x05, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x12, 0x13, 0x14, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23,
+    0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x30, 0x31, 0x33, 0x38, 0x41, 0x51, 0x61, 0x71, 0x73, 0x81, 0x83, 0x90, 0x91, 0x98, 0x99, 0x9A, 0x9B, 0xA1, 0x8200,
+    0x8201, 0x0024,
 ];
 
 proptest! {
@@ -5957,8 +6176,8 @@ proptest! {
     }
 
     /// A `.ai` whose legacy type is set in a CJK composite font (a predefined CMap the reader
-    /// carries, one it reads through another, one it decodes byte by byte, a Unicode CMap, or a
-    /// name that only looks like one), with any bytes in its strings.
+    /// carries, one it reads through another, one it can't read, a Unicode CMap, or a name that
+    /// only looks like one), with any bytes in its strings.
     #[test]
     fn ai_legacy_type_in_cjk_fonts_never_panics(
         cmap in prop::sample::select(vec![
@@ -6798,7 +7017,8 @@ fn the_written_brushes_fuzz_data_opens_live() {
     assert_eq!(brushes, [Some("Nib"), Some("Ribbon")]);
 }
 
-/// Editing data with symbols (S2's art holds an instance of S1, F's holds non-native art), the
+/// Editing data with symbols (S2's art holds an instance of S1, F's holds non-native art, S1 is a
+/// Graphic symbol with 9-slice guides), the
 /// symbol list and a layer of instances, as the format writes them.
 fn symbols_text() -> String {
     use vectorcraft_testkit::ai;
@@ -6811,8 +7031,10 @@ fn symbols_text() -> String {
     // Non-native art keeps ASCII85 data in comment lines, some of them `%_` lines holding a `(`.
     let foreign = "/ForeignObject :\n1 /Version ,\n2 0 0 2 10 20  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n\
                    %,u@!!/MSk8%41#ocdN=10d&\n%_O%*mGn(RduU.]4`[u[.f\n%_;(]<[%\n%1H@<P2`V<S,pbuU7L]\\~>\n;\n";
+    let options = "%_1 /Int (AI13PatternExportType) ,\n%_1 /Bool (AI13PatternEnableGuides) ,\n\
+                   %_1 3 3 1 0 0 /RealMatrix\n%_ (AI13Pattern9SliceScalingGridKey) ,\n%_;\n";
     let defs = def("F", &format!("{foreign}-2 -2 m\n2 -2 L\n2 2 L\nf\n"), 5)
-        + &def("S1", "0 1 1 0 1 0 0 Xa\n-2 -2 m\n2 -2 L\n2 2 L\n-2 2 L\nf\n", 5)
+        + &def("S1", "0 1 1 0 1 0 0 Xa\n-2 -2 m\n2 -2 L\n2 2 L\n-2 2 L\nf\n", 5).replacen("%_;\n", options, 1)
         + &def("S2", &inst("S1", "1 0 0 -1 -8081 8237"), 1);
     let list = "%AI24_BeginSymbolList\n(S2)\n(S1)\n%AI24_EndSymbolList\n";
     let page = ai::layer(
@@ -6840,6 +7062,8 @@ fn the_symbols_fuzz_data_opens_live() {
     assert!(layered, "{warnings:?}");
     let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).filter(|n| *n != "F").collect();
     assert_eq!(names, ["S2", "S1"]);
+    assert_eq!(doc.symbol_nine_slice("S1"), Some(vectorcraft_doc::SymbolNineSlice::default()));
+    assert_eq!(doc.symbol_export_type("S1"), vectorcraft_doc::SymbolExportType::Graphic);
     let mut instances = 0;
     doc.walk(|n| instances += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::SymbolInstance { .. })));
     assert_eq!(instances, 3);
@@ -7302,14 +7526,159 @@ fn linked_areas_used_as_a_mask_open_as_one_clipping_path() {
     assert!(!first.is_empty() && !second.is_empty(), "the story flows on into the second frame: {texts:?}");
 }
 
+/// One line of large type in each of two linked areas, in rendering mode `mode` with a red fill and a green stroke. `framed`:
+/// the areas are filled yellow.
+fn painted_linked_areas(mode: u8, framed: bool) -> String {
+    let paint = if framed { "f" } else { "n" };
+    let area = |x: u8, y: u8| {
+        let (right, top) = (x + 90, y + 45);
+        format!(
+            "1 0 0 1 {x} {top} 0 Tp\n1 1 0 Xa\n{x} {y} m\n{x} {top} L\n{right} {top} L\n{right} {y} L\n{x} {y} L\n{paint}\nTP\n{mode} Tr\n1 0 0 Xa\n/_Helvetica 30 Tf\n"
+        )
+    };
+    format!("[]0 d\n0.9 w\n0 1 0 XA\n1 To\n{}(HEM ) Tx\n{}(WIN) Tx\nTO\n", area(10, 50), area(100, 5))
+}
+
+/// Painted type in linked areas used as a mask (rendering modes 4 to 6, §5.7 and §15.3.2) clips the square to its letters and
+/// paints: its frames and its fill show under the square, and its stroke over it. The picture is checked against pictures of
+/// the same type that isn't a mask, of the frames and of the square, on the canvas and in the SVG and PDF files of the
+/// document. The type stays linked type.
+#[test]
+fn painted_linked_areas_used_as_a_mask_clip_and_paint_in_every_output() {
+    use vectorcraft_doc::{ColorMode, NodeKind};
+
+    const RED: [u8; 3] = [255, 0, 0];
+    const GREEN: [u8; 3] = [0, 255, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+    const YELLOW: [u8; 3] = [255, 255, 0];
+    const WHITE: [u8; 3] = [255; 3];
+    let square = "0 0 1 Xa\n30 0 m\n30 100 L\n150 100 L\n150 0 L\n30 0 L\nf\n";
+    // The art after `art` is stroked black in every file.
+    let open = |art: &str| {
+        let mut l = vectorcraft_engine::cmd::fileio::load("x.ai", linked_areas_ai(&format!("{art}0.8 w\n0 G\n")).as_bytes()).unwrap();
+        l.doc.color_mode = ColorMode::Rgb;
+        l
+    };
+    // Rows of `doc` on white, three pixels to a point, from the place of (0, 100) in the file, which is
+    // (18, 680) on the page.
+    let picture = |doc: &Document| -> Vec<[u8; 3]> {
+        let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
+        let view = craft_geom::Affine::scale(3.0) * craft_geom::Affine::translate((-18.0, -680.0));
+        let r = vectorcraft_render::Renderer::new().render(doc, 600, 300, view, &opts);
+        (0..300).flat_map(|y| (0..600).map(move |x| (x, y))).map(|(x, y)| r.pixel(x, y)).map(|p| [p[0], p[1], p[2]]).collect()
+    };
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 48);
+    let (letters, strokes) = (picture(&open(&painted_linked_areas(0, false)).doc), picture(&open(&painted_linked_areas(1, false)).doc));
+    // Spaces have no letters, so only the frames show.
+    let blank = painted_linked_areas(0, true).replace("(HEM )", "(   )").replace("(WIN)", "(  )");
+    let (frames, art) = (picture(&open(&blank).doc), picture(&open(square).doc));
+    for (mode, framed) in [(4, false), (5, false), (6, false), (7, false), (6, true)] {
+        let l = open(&format!("q\n{}{square}Q\n", painted_linked_areas(mode, framed)));
+        let what = format!("mode {mode}, framed {framed}");
+        assert!(!l.warnings.iter().any(|w| w.contains("used as a mask")), "{what}: {:?}", l.warnings);
+        let [thread] = &l.doc.text_threads[..] else { panic!("{what}: one thread: {:?}", l.doc.text_threads) };
+        let kids = l.doc.layers[0].children().unwrap();
+        let Some(group) = kids.iter().find(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })) else { panic!("{what}: {kids:?}") };
+        let clip = &group.children().unwrap()[0];
+        let texts: Vec<_> = clip.children().unwrap().iter().rev().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id).collect();
+        assert_eq!(texts, *thread, "{what}");
+
+        let svg = vectorcraft_svg::import(&vectorcraft_svg::export(&l.doc, &Default::default())).unwrap();
+        let pdf = vectorcraft_engine::export_pdf(&l.doc, &vectorcraft_pdf::PdfOptions::default()).unwrap();
+        let mut pdf = vectorcraft_pdf::import(&pdf).unwrap();
+        // The file has black in process colors, and a document of process colors shows another blue.
+        pdf.color_mode = ColorMode::Rgb;
+        for (output, doc) in [("canvas", &l.doc), ("SVG", &svg), ("PDF", &pdf)] {
+            // How many pixels show the stroke, the square in a letter, the fill or nothing in a letter, and what is around.
+            let (mut seen, mut wrong) = ([0_usize; 4], [0_usize; 4]);
+            for (i, shown) in picture(doc).into_iter().enumerate() {
+                let behind = if framed && near(frames[i], YELLOW) { YELLOW } else { WHITE };
+                let (stroked, bare) = (near(strokes[i], GREEN), near(strokes[i], WHITE));
+                let (inside, outside) = (near(letters[i], RED), near(letters[i], WHITE));
+                let (kind, want) = if stroked && matches!(mode, 5 | 6) {
+                    (0, GREEN)
+                } else if bare && inside && near(art[i], BLUE) {
+                    (1, BLUE)
+                } else if bare && inside && near(art[i], WHITE) {
+                    (2, if matches!(mode, 4 | 6) { RED } else { behind })
+                } else if bare && outside && (near(frames[i], WHITE) || near(frames[i], YELLOW)) {
+                    (3, behind)
+                } else {
+                    // An edge.
+                    continue;
+                };
+                seen[kind] += 1;
+                wrong[kind] += usize::from(!near(shown, want));
+            }
+            assert_eq!(seen.map(|n| n > 200), [matches!(mode, 5 | 6), true, true, true], "{what}, {output}: {seen:?}");
+            // The letters of a file read again can be a part of a pixel away.
+            let share = if output == "canvas" { 50 } else { 5 };
+            for (wrong, seen) in wrong.into_iter().zip(seen) {
+                assert!(wrong * share <= seen, "{what}, {output}: {wrong} of {seen} pixels");
+            }
+        }
+    }
+}
+
+/// The linked areas as a mask in a compound path (§5.3.5), with a rectangle over a part of both areas.
+fn linked_compound_mask() -> String {
+    let rect = "140 20 m\n140 80 L\n160 80 L\n160 20 L\n140 20 L\nh\nW\nn\n";
+    linked_mask().replacen("q\n", "q\n*u\n", 1).replacen("TO\n", &format!("TO\n{rect}*U\n"), 1)
+}
+
+/// The linked areas used as a mask in a compound path open as one clipping path with its rectangle: the letters that the
+/// story puts in each frame clip outside the rectangle and are cut out of it, as in one compound path of their outlines.
+#[test]
+fn linked_areas_used_as_a_mask_in_a_compound_path_clip_in_every_frame() {
+    use craft_geom::FillRule;
+    use kurbo::Shape;
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_render::effects::clip_outline;
+
+    let l = vectorcraft_engine::cmd::fileio::load("x.ai", linked_areas_ai(&linked_compound_mask()).as_bytes()).unwrap();
+    let [thread] = &l.doc.text_threads[..] else { panic!("one thread: {:?} {:?}", l.doc.text_threads, l.warnings) };
+    let kids = l.doc.layers[0].children().unwrap();
+    let Some(group) = kids.iter().find(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })) else { panic!("a clipping group: {kids:?}") };
+    let [clip, _square] = group.children().unwrap().as_slice() else { panic!("the clipping path and the square: {group:?}") };
+    let [frames, rect] = clip.children().unwrap().as_slice() else { panic!("the type and the rectangle: {clip:?}") };
+    let ids: Vec<_> = frames.children().unwrap().iter().rev().map(|n| n.id).collect();
+    assert_eq!(ids, *thread);
+    let covers = |outline: &Option<(kurbo::BezPath, FillRule)>, p: kurbo::Point| {
+        outline.as_ref().is_some_and(|(path, rule)| {
+            let winding = path.winding(p);
+            if matches!(rule, FillRule::EvenOdd) { winding % 2 != 0 } else { winding != 0 }
+        })
+    };
+    let (area, rect) = (clip_outline(clip), clip_outline(rect));
+    for (i, frame) in frames.children().unwrap().iter().enumerate() {
+        let letters = clip_outline(frame);
+        let Some(bounds) = letters.as_ref().map(|(path, _)| path.bounding_box()) else { panic!("frame {i} has no letters: {frame:?}") };
+        // How many points of the letters clip, outside the rectangle, and how many are cut, in it.
+        let mut counts = [0; 2];
+        let steps = |from: f64, to: f64| (0..100).map(move |i| from + (to - from) * (f64::from(i) + 0.5) / 100.0);
+        for p in steps(bounds.x0, bounds.x1).flat_map(|x| steps(bounds.y0, bounds.y1).map(move |y| kurbo::Point::new(x, y))) {
+            let inside = |outline| [(0.05, 0.0), (-0.05, 0.0), (0.0, 0.05), (0.0, -0.05)].map(|d| covers(outline, p + d));
+            let (lettered, over) = (inside(&letters), inside(&rect));
+            // Points beside an edge of a letter or of the rectangle are left out.
+            if lettered != [true; 4] || over != [over[0]; 4] {
+                continue;
+            }
+            assert_eq!(covers(&area, p), !over[0], "frame {i}, {p:?}");
+            counts[usize::from(over[0])] += 1;
+        }
+        assert!(counts[0] > 0 && counts[1] > 0, "frame {i}: {counts:?}");
+    }
+}
+
 proptest! {
     #![proptest_config(config())]
 
-    /// That `.ai` with its mask of linked areas damaged (its groups, text paths, rendering mode and characters): read, with
-    /// the frames of every thread in the document, or refused.
+    /// That `.ai` with its mask of linked areas damaged (its groups, text paths, rendering mode and characters), alone or in
+    /// a compound path: read, with the frames of every thread in the document, or refused.
     #[test]
-    fn ps_form_ai_linked_areas_used_as_a_mask_never_panic(cut in 0usize..500, edits in prop::collection::vec((0usize..500, prop::sample::select(vec!['0', '1', '7', '-', '.', ' ', '\n', '(', ')', '\\', 'T', 'p', 'P', 'O', 'o', 'r', 'x', 'q', 'Q', 'u', 'U', 'W', 'm', 'L', 'n'])), 0..12)) {
-        let text = linked_areas_ai(&mutate_text(&linked_mask(), cut, &edits));
+    fn ps_form_ai_linked_areas_used_as_a_mask_never_panic(compound in any::<bool>(), cut in 0usize..500, edits in prop::collection::vec((0usize..500, prop::sample::select(vec!['0', '1', '7', '-', '.', ' ', '\n', '(', ')', '\\', 'T', 'p', 'P', 'O', 'o', 'r', 'x', 'q', 'Q', 'u', 'U', 'W', 'm', 'L', 'n'])), 0..12)) {
+        let mask = if compound { linked_compound_mask() } else { linked_mask() };
+        let text = linked_areas_ai(&mutate_text(&mask, cut, &edits));
         let mut threads = vec![];
         survive("PostScript-form .ai with a damaged mask of linked areas", || {
             let doc = vectorcraft_engine::cmd::fileio::load("x.ai", text.as_bytes()).ok()?.doc;
@@ -7961,14 +8330,22 @@ proptest! {
     /// A group with an Effect › Pathfinder style whose dictionary is hostile: any `Command`, keys of
     /// any type and value (missing, repeated, unknown, not finite), shown or hidden, the style cut
     /// short anywhere; in editing data, an EPS and a `.ai`. The dictionary may also start with every
-    /// option at the value read and any `Mix`. A `Command` other than 0 to 11 never becomes a live
-    /// effect, and a live Soft Mix's Mixing Rate is a number from 1 to 100.
+    /// Trap setting at the value read, and any `Mix` and Pathfinder Options. A `Command` other than 0
+    /// to 11 never becomes a live effect, a live Soft Mix's Mixing Rate is a number from 1 to 100, and
+    /// a live effect's precision is from 0.001 to 10.
     #[test]
     fn ai_pathfinder_styles_never_panic(
         command in prop_oneof![(-3i64..16).prop_map(|c| c.to_string()), Just("11".to_string()), arb_num()],
         defaults in any::<bool>(),
         bare in any::<bool>(),
         mix in prop_oneof![arb_num(), prop::sample::select(vec!["0.5", "0.3", "0.01", "0.0099", "1", "1.0001", "NaN", "1e999"]).prop_map(str::to_string)],
+        // Remove Redundant Points and Divide and Outline Will Remove Unpainted Artwork.
+        switches in (0u8..3, 0u8..3),
+        precision in prop_oneof![
+            arb_num(),
+            (0.0f64..4_000.0).prop_map(|v| v.to_string()),
+            prop::sample::select(vec!["10", "0.35", "0.3528", "3527.7778", "3528", "-1", "NaN", "1e999"]).prop_map(str::to_string),
+        ],
         keys in prop::collection::vec(
             (
                 prop::sample::select(vec!["Mix", "Precision", "RemovePoints", "ExtractUnpainted", "ConvertCustom", "TrapTint", "TrapThickness", "Command", "Extra"]),
@@ -7981,9 +8358,11 @@ proptest! {
         cut in 0usize..4_000,
     ) {
         use vectorcraft_testkit::ai;
+        let (points, unpainted) = switches;
         let options = if defaults {
             format!(
-                "1 /Bool (ConvertCustom) ,\n1 /Bool (ExtractUnpainted) ,\n{mix} /Real (Mix) ,\n10 /Real (Precision) ,\n0 /Bool (RemovePoints) ,\n\
+                "1 /Bool (ConvertCustom) ,\n{unpainted} /Bool (ExtractUnpainted) ,\n{mix} /Real (Mix) ,\n\
+                 {precision} /Real (Precision) ,\n{points} /Bool (RemovePoints) ,\n\
                  1 /Real (TrapAspect) ,\n0 /Bool (TrapConvertCustom) ,\n1 /Real (TrapMaxTint) ,\n0 /Bool (TrapReverse) ,\n0.25 /Real (TrapThickness) ,\n\
                  0.4 /Real (TrapTint) ,\n0.05 /Real (TrapTintTolerance) ,\n"
             )
@@ -8014,6 +8393,9 @@ proptest! {
                     for e in effects.iter().filter(|e| e.id == "pathfinder.softMix") {
                         let rate = e.params.get("mixingRate").and_then(Value::as_f64);
                         assert!(rate.is_some_and(|r| (1.0..=100.0).contains(&r)), "Mix {mix}: {effects:?}");
+                    }
+                    for p in effects.iter().filter(|e| e.id.starts_with("pathfinder.")).filter_map(|e| e.params.get("precision")) {
+                        assert!(p.as_f64().is_some_and(|p| (0.001..=10.0).contains(&p)), "Precision {precision}: {effects:?}");
                     }
                 });
             }
@@ -8424,9 +8806,9 @@ proptest! {
 /// files, a dialog, menu commands, E4X, an operator and a message to another app.
 const SCRIPT_SAMPLE: &str = concat!(
     "#target acme_2-12-en_US\n",
+    "#targetengine session\n",
     "//@include \"lib/util.jsxinc\"\n",
     "#includepath \"lib;shared\"\n",
-    "#targetengine session\n",
     "var doc = app.activeDocument;\n",
     "var w = new Window(\"dialog { text: 'Tidy' }\");\n",
     "var f = File.saveDialog('Save'); f.open('w'); f.write(doc.acmeName); f.close();\n",
@@ -9023,7 +9405,8 @@ fn pdf_a_huge_form_drawn_over_and_over_is_refused_in_bounded_time() {
     let one_form = (64 << 20) + square.len();
     assert!(walked > 0, "the page's scan reads the form");
     assert!(walked <= vectorcraft_pdf::form_content_limit() + one_form, "{walked} bytes of form content walked");
-    assert!(e.as_deref().is_some_and(|e| e.contains("no document was imported")), "{e:?}");
+    let limit = format!("the forms a page draws have more than {} bytes of content", vectorcraft_pdf::form_content_limit());
+    assert!(e.as_deref().is_some_and(|e| e.contains(&limit) && e.contains("no document was imported")), "{e:?}");
 }
 
 // A large file the reader would fail on says which stream (#4366): an image with its size in
@@ -9174,6 +9557,45 @@ deep_files! {
     eps_arrays_in_arrays: "arrays.eps", deep_eps(&format!("{}{} pop 0 0 5 5 rectfill", "[".repeat(100_000), "]".repeat(100_000)));
     eps_a_procedure_calling_itself: "runaway.eps", deep_eps("/f { 0 0 5 5 rectfill f } def f");
     eps_dictionaries_never_ended: "dicts.eps", deep_eps(&format!("{} 0 0 5 5 rectfill", "1 dict begin ".repeat(100_000)));
+}
+
+/// A see-through form in a knockout group holds two objects, one of them in clips deeper than a document
+/// can nest. That one counts as see-through, so the import says that the green below the form may show.
+#[test]
+fn pdf_clips_in_clips_of_a_see_through_form_in_a_knockout_group() {
+    on_a_small_stack(|| {
+        let clips = "-20 0 m 120 0 l 50 140 l h W n ".repeat(20_000);
+        let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency";
+        let forms = [
+            packed(
+                &format!("{form} /K true >> /Resources << /XObject << /X1 6 0 R >> /ExtGState << /H << /ca 0.5 >> >> >>"),
+                "0 0.5 0 rg 0 0 100 100 re f /H gs /X1 Do",
+            ),
+            packed(&format!("{form} >>"), &format!("0 g 0 0 5 5 re f {clips} 40 40 5 5 re f")),
+        ];
+        let bytes = handmade_pdf_with("/X0 Do", "<< /XObject << /X0 5 0 R >> >>", "[0 0 100 100]", &forms);
+        let (_, warnings) = open_deep("form.pdf", &bytes).expect("opens");
+        assert!(warnings.iter().any(|w| w.contains("the art below the group, which it should hide")), "{warnings:?}");
+    });
+}
+
+/// Procedures that run one another through operators that take much stack for each: the file gives
+/// an error that says why, opened or placed.
+#[test]
+fn eps_procedures_nested_through_operators_are_refused() {
+    on_a_small_stack(|| {
+        let mut s = vectorcraft_engine::Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        for body in ["/f { 1 1 8 [1 0 0 1 0 0] { f (a) } image } def f", "/f { 0 0 moveto { pop pop f } { } { } { } pathforall } def f"] {
+            let bytes = deep_eps(body);
+            let opened = vectorcraft_engine::cmd::fileio::load("nested.eps", &bytes).err().expect("refused").to_string();
+            let p = json!({"name": "nested.eps", "dataBase64": vectorcraft_format::base64_encode(&bytes)});
+            let placed = no_panic(s.execute("file.place", &p)).expect_err("refused").to_string();
+            for e in [opened, placed] {
+                assert!(e.contains("nest too deeply"), "{body}: {e}");
+            }
+        }
+    });
 }
 
 #[test]
@@ -9609,14 +10031,15 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
         group.knockout = Knockout::On;
         group
     };
-    // Patterns painted with one another.
+    // As many patterns in one another's tiles as are drawn, each one's art 29 groups around a square.
     let mut patterns = nested_document(1);
-    for i in 0..MAX_DRAWN_DEPTH - 2 {
-        let fill = if i + 3 < MAX_DRAWN_DEPTH { pattern(format!("p{}", i + 1)) } else { green() };
-        let tile = square(&mut patterns, fill);
+    for i in 1..=vectorcraft_doc::pattern::MAX_TILE_DEPTH {
+        let fill = if i < vectorcraft_doc::pattern::MAX_TILE_DEPTH { pattern(format!("p{}", i + 1)) } else { green() };
+        let inner = square(&mut patterns, fill);
+        let tile = (0..29).fold(inner, |inner, _| plain(&mut patterns, inner));
         patterns.patterns.push(PatternDef::new(&format!("p{i}"), vec![std::sync::Arc::new(tile)]));
     }
-    let painted = square(&mut patterns, pattern("p0".into()));
+    let painted = square(&mut patterns, pattern("p1".into()));
     let layer = patterns.layers[0].id;
     patterns.insert(Some(layer), usize::MAX, painted).unwrap();
     for (what, doc) in [
@@ -9851,6 +10274,22 @@ fn live_graph_text(rows: &str, cols: &str) -> String {
     )
 }
 
+/// [`live_graph_text`] as a pie graph with its legend in its wedge, a whole circle.
+fn live_pie_text() -> String {
+    live_graph_text("2", "2").replace("%_5 0 0 14", "%_8 0 0 15").replace(
+        "20 10 m\n20 50 L\n40 50 L\n40 10 L\n",
+        "60 50 m\n60 80 L\n76.57 80 90 66.57 90 50 C\n90 33.43 76.57 20 60 20 C\n43.43 20 30 33.43 30 50 C\n30 66.57 43.43 80 60 80 C\n60 50 L\n",
+    )
+}
+
+/// [`live_graph_text`] as a scatter graph of one point: a y column and an x column.
+fn live_scatter_text() -> String {
+    live_graph_text("2", "3")
+        .replace("%_5 0 0 14", "%_9 0 0 14")
+        .replace("%_0 13", "%_0 14")
+        .replace("(East) Gc (Q1) Gc 5", "(East) Gc () Gc (Q1) Gc 5 4")
+}
+
 proptest! {
     #![proptest_config(config())]
 
@@ -9866,6 +10305,300 @@ proptest! {
         let mut paths = 0;
         doc.walk(|n| paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })));
         prop_assert_eq!(paths, 2, "{:?}", notes);
+    }
+
+    /// A `.ai` pie or scatter graph that reads whole, then cut or damaged, with any numbers for its
+    /// wedge's center, its table's size and its series' column, never panics and opens as one graph at most.
+    #[test]
+    fn ai_live_pie_and_scatter_graphs_never_panic(cut in 0usize..800, edits in prop::collection::vec((0usize..800, prop::sample::select(vec!['0', '9', '-', '.', ' ', '\n', '(', ')', '%', '_', 'G', 'C', 'L', 'm', 'o', 's', 'S', 'u', 'U'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
+        let [x, y, cols, column] = &numbers;
+        let (pie, scatter) = (live_pie_text(), live_scatter_text());
+        let hostile = [
+            pie.replace("60 50 m", &format!("{x} {y} m")).replace("60 50 L", &format!("{x} {y} L")),
+            pie.replace("Gc 5 Gc", &format!("Gc {x} Gc")),
+            scatter.replace("%_2 3 1 1 Gz", &format!("%_2 {cols} 1 1 Gz")),
+            scatter.replace("%_2 1 0 0 Go", &format!("%_2 {column} 0 0 Go")),
+        ];
+        for text in [mutate_text(&pie, cut, &edits), mutate_text(&scatter, cut, &edits)].into_iter().chain(hostile) {
+            let mut live = 0;
+            survive("pie or scatter .ai graph", || {
+                let doc = vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap().0;
+                doc.walk(|n| live += usize::from(n.extras().graph.is_some()));
+                Some(doc)
+            })?;
+            prop_assert!(live <= 1, "{live} live graphs from a file of one");
+        }
+    }
+}
+
+/// The setup's definition of the design `(Bar)` that [`designed_graph_text`] draws, on the tile
+/// `0 0 20 20`.
+const GRAPH_DESIGN: &str = "%AI3_BeginPattern: (Bar)\n(Bar) 0 0 20 20 [\n(0 O 0 R 0 0 0 1 k) @\n(2 2 m 2 18 L 18 18 L 18 2 L f) &\n\
+    (0 O 0 R 0 0 0 1 K) @\n(1 w 10 18 m 10 30 L S) &\n] E\n%AI3_EndPattern\n";
+
+/// [`live_graph_text`] with its series drawn as a copy of the design [`GRAPH_DESIGN`], repeated.
+fn designed_graph_text() -> String {
+    live_graph_text("2", "2")
+        .replace("Gc 5 Gc GC\n", "Gc 5 Gc GC\n%_2 Gt\n%_0 Gl\n%_(Bar) 8 16 0 GD\n%_2 Ge\n%_2 2 Gx\n%_GX\n%_GT\n")
+        .replace("u\n0 0 0 1 k\n20 10 m\n20 50 L\n40 50 L\n40 10 L\nf\nU\n", "u\nu\n0 0 0 1 k\n20 10 m\n20 50 L\n40 50 L\n40 10 L\nf\nU\nU\n")
+}
+
+/// [`ai_private`] with `setup` in the setup of its editing data.
+fn ai_private_with(setup: &str, layer_art: &str) -> Vec<u8> {
+    use vectorcraft_testkit::ai;
+    let data = ai::editing_data(4000.0, 200.0, &format!("{setup}{}", ai::layer("L", layer_art)));
+    [b"%AI24_ZStandard_Data".as_slice(), &zstd(&data)].concat()
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A `.ai` graph drawn with a graph design, then its definition or its records cut or damaged, with
+    /// any numbers for the tile, the value a copy stands for, the design's type and the customization's
+    /// column and target, never panics and opens as one graph with one design at most.
+    #[test]
+    fn ai_graph_designs_never_panic(cut in 0usize..900, edits in prop::collection::vec((0usize..900, prop::sample::select(vec!['0', '9', '-', '.', ' ', '\n', '(', ')', '[', ']', '@', '&', '%', '_', 'G', 'D', 'X', 'E', 'e', 't', 'T', 'u', 'U'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
+        let [a, b, c, d] = &numbers;
+        let graph = designed_graph_text();
+        for (setup, text) in [
+            (mutate_text(GRAPH_DESIGN, cut, &edits), graph.clone()),
+            (GRAPH_DESIGN.to_string(), mutate_text(&graph, cut, &edits)),
+            (GRAPH_DESIGN.replace("(Bar) 0 0 20 20 [", &format!("(Bar) {a} {b} {c} {d} [")), graph.clone()),
+            (GRAPH_DESIGN.to_string(), graph.replace("%_2 Ge", &format!("%_{a} Ge")).replace("Gc 5 Gc", &format!("Gc {b} Gc"))),
+            (GRAPH_DESIGN.to_string(), graph.replace("%_0 Gl", &format!("%_{a} Gl")).replace("8 16 0 GD", &format!("{b} {c} 0 GD")).replace("%_2 2 Gx", &format!("%_{d} 2 Gx"))),
+        ] {
+            let (mut live, mut designs) = (0, 0);
+            survive(".ai graph design", || {
+                let doc = vectorcraft_eps::layered_ai(&ai_private_with(&setup, &text), Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap().0;
+                doc.walk(|n| live += usize::from(n.extras().graph.is_some()));
+                designs = doc.graph_designs.len();
+                Some(doc)
+            })?;
+            prop_assert!(live <= 1 && designs <= live, "{live} live graphs and {designs} designs from a file of one");
+        }
+    }
+}
+
+/// The graph the fuzz test above starts from reads whole, with its design.
+#[test]
+fn the_fuzzed_graph_with_a_design_is_live() {
+    let data = ai_private_with(GRAPH_DESIGN, &designed_graph_text());
+    let (doc, notes, read) = vectorcraft_eps::layered_ai(&data, Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    let mut used = vec![];
+    doc.walk(|n| used.extend(n.extras().graph.iter().flat_map(|g| g.series_columns.iter().flatten().map(|c| (c.design.clone(), c.each)))));
+    assert_eq!(used, [("Bar".to_string(), 2.0)], "{notes:?}");
+    assert_eq!(doc.graph_designs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Bar"]);
+}
+
+/// [`live_graph_text`] with a second series, a line on the right axis, painted axis lines, and a paint for the first
+/// series.
+fn customized_graph_text() -> String {
+    live_graph_text("2", "3")
+        .replace(
+            "(East) Gc (Q1) Gc 5 Gc GC\n",
+            "(East) Gc (West) Gc (Q1) Gc 5 3 Gc GC\n%_2 Gt\n%_1 Gl\n%_7 0 0 14 0 1 0 0 6 45 Gy\n%_2 1 Gx\n%_GX\n\
+             %_0 0 0 1 K\n%_1 w\n%_0 1 0 1 0 Gf\n%_1 Gp\n%_2 Gi\n%_17 0 Gx\n%_GX\n\
+             %_0 Gl\n%_0 1 1 0 k\n%_[4 2] 1 d\n%_1 1 1 1 0 Gf\n%_2 0 Gx\n%_GX\n%_GT\n",
+        )
+        .replace("%_2 1 0 0 Go\n", "%_2 1 0 0 Go\nu\n0 0 0 1 K\n50 10 m\n70 50 L\nS\nU\n%_2 2 0 4 Go\n")
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A `.ai` graph with a series of another type and axis and painted axis lines, then its records cut or
+    /// damaged, with any numbers for the customizations' column, axis, targets and parts and for the series'
+    /// style, never panics, opens as one graph at most and keeps its three drawn paths.
+    #[test]
+    fn ai_customized_graphs_never_panic(cut in 0usize..1200, edits in prop::collection::vec((0usize..1200, prop::sample::select(vec!['0', '9', '-', '.', ' ', '\n', '(', ')', '%', '_', 'G', 'K', 'X', 'x', 'y', 'l', 'p', 't', 'T', 'u', 'U'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
+        let [a, b, c, d] = &numbers;
+        let graph = customized_graph_text();
+        let damaged = mutate_text(&graph, cut, &edits);
+        let hostile = [
+            graph.replace("%_1 Gl", &format!("%_{a} Gl")).replace("%_2 1 Gx", &format!("%_{b} 1 Gx")),
+            graph.replace("%_7 0 0 14 0 1 0 0 6 45 Gy", &format!("%_{a} 0 0 14 0 {b} 1 0 {c} {d} Gy")),
+            graph.replace("%_1 Gp", &format!("%_{a} Gp")).replace("%_2 Gi", &format!("%_{b} Gi")).replace("%_17 0 Gx", &format!("%_{c} {d} Gx")),
+            graph.replace("%_1 w", &format!("%_{a} w")).replace("%_2 2 0 4 Go", &format!("%_2 {b} {c} {d} Go")),
+        ];
+        for (whole, text) in std::iter::once((false, damaged)).chain(hostile.into_iter().map(|t| (true, t))) {
+            let (mut live, mut paths) = (0, 0);
+            survive("customized .ai graph", || {
+                let doc = vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap().0;
+                doc.walk(|n| {
+                    live += usize::from(n.extras().graph.is_some());
+                    paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }));
+                });
+                Some(doc)
+            })?;
+            prop_assert!(live <= 1, "{live} live graphs from a file of one");
+            prop_assert!(!whole || paths == 3, "{paths} paths: {text}");
+        }
+    }
+}
+
+/// The graph the fuzz test above starts from reads whole, with its series' types and axes and the paint of
+/// its axis lines.
+#[test]
+fn the_fuzzed_graph_with_customizations_is_live() {
+    let data = ai_private(&customized_graph_text());
+    let (doc, notes, read) = vectorcraft_eps::layered_ai(&data, Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    let mut graphs = vec![];
+    doc.walk(|n| graphs.extend(n.extras().graph.as_deref().cloned()));
+    assert_eq!(graphs.len(), 1, "{notes:?}");
+    let g = &graphs[0];
+    assert_eq!([g.series_kind(0).id(), g.series_kind(1).id()], ["column", "line"]);
+    assert_eq!((g.right_series.as_slice(), g.label_styles.axis_rows.is_some()), (&[1][..], true));
+    let slot = &g.series_paints[0];
+    assert_eq!(slot.fill, Some(vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 1.0, 1.0, 0.0))));
+    let dashes = slot.stroke_style.as_ref().and_then(|s| s.dash.as_ref()).map(|d| d.pattern.clone());
+    assert_eq!((slot.stroke_width, dashes), (Some(1.0), Some(vec![4.0, 2.0])));
+}
+
+/// [`live_graph_text`] with every series on the right axis, `useBothAxis` 1, set values on both value axes, and
+/// both of them drawn.
+fn right_axis_graph_text() -> String {
+    live_graph_text("2", "2")
+        .replace("0 6 44 Gy", "0 6 45 Gy")
+        .replace("%_10 2 0 0 90 80 0 Gd", "%_10 2 0 1 90 80 0 Gd")
+        .replace("%_2 () Ga\n%_0 14 0 0 0", "%_2 () Ga\n%_1 14 0 10 5")
+        .replace("%_4 () Ga\n%_0 14 0 0 0", "%_4 () Ga\n%_1 14 0 8 2")
+        .replace("%_2 1 0 0 Go", "%_2 1 0 4 Go")
+        .replace("110 10 L\nS\n", "110 10 L\n110 90 L\nS\n")
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A `.ai` graph with its value axis on the right or on both sides, cut or damaged, or with any numbers for
+    /// `whichAxis`, `useBothAxis`, the axes' values and the tag's axis, never panics, opens as one graph at
+    /// most, whose set values are finite with 100 divisions at most, and keeps its two drawn paths.
+    #[test]
+    fn ai_right_axis_graphs_never_panic(cut in 0usize..800, edits in prop::collection::vec((0usize..800, prop::sample::select(vec!['0', '1', '4', '5', '9', '-', '.', ' ', '\n', '(', ')', '%', '_', 'G', 'a', 'A', 'd', 'y', 'o', 'u', 'U'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
+        let [a, b, c, d] = &numbers;
+        let graph = right_axis_graph_text();
+        let hostile = [
+            graph.replace("0 6 45 Gy", &format!("0 6 {a} Gy")).replace("%_10 2 0 1 ", &format!("%_10 2 0 {b} ")),
+            graph.replace("%_1 14 0 8 2", &format!("%_1 14 {a} {b} {c}")).replace("%_2 1 0 4 Go", &format!("%_2 1 0 {d} Go")),
+            graph.replace("%_10 2 0 1 ", "%_10 2 0 0 ").replace("%_1 14 0 10 5", &format!("%_1 14 {a} {b} {c}")),
+        ];
+        for (whole, text) in std::iter::once((false, mutate_text(&graph, cut, &edits))).chain(hostile.into_iter().map(|t| (true, t))) {
+            let (mut graphs, mut paths) = (vec![], 0);
+            survive("right axis .ai graph", || {
+                let doc = vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap().0;
+                doc.walk(|n| {
+                    graphs.extend(n.extras().graph.as_deref().cloned());
+                    paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }));
+                });
+                Some(doc)
+            })?;
+            prop_assert!(graphs.len() <= 1, "{} live graphs from a file of one", graphs.len());
+            for g in &graphs {
+                prop_assert!(g.ticks <= 100 && g.right_ticks <= 100, "{} and {} divisions: {text}", g.ticks, g.right_ticks);
+                for v in [g.axis_min, g.axis_max, g.right_axis_min, g.right_axis_max].into_iter().flatten() {
+                    prop_assert!(v.is_finite(), "{v}: {text}");
+                }
+            }
+            prop_assert!(!whole || paths == 2, "{paths} paths: {text}");
+        }
+    }
+}
+
+/// The graph the fuzz test above starts from reads whole, with the right axis' values on both sides.
+#[test]
+fn the_fuzzed_graph_on_the_right_axis_is_live() {
+    let data = ai_private(&right_axis_graph_text());
+    let (doc, notes, read) = vectorcraft_eps::layered_ai(&data, Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    let mut graphs = vec![];
+    doc.walk(|n| graphs.extend(n.extras().graph.as_deref().cloned()));
+    assert_eq!(graphs.len(), 1, "{notes:?}");
+    let g = &graphs[0];
+    assert_eq!((g.value_axis, g.separate_scales, g.right_series.as_slice()), (vectorcraft_doc::ValueAxisSide::Both, true, &[0][..]));
+    assert_eq!([(g.ticks, g.axis_max), (g.right_ticks, g.right_axis_max)], [(2, Some(10.0)), (4, Some(8.0))]);
+}
+
+/// [`live_graph_text`] with two value labels, a category's name and a series' name, and the customizations that
+/// give each kind of label a paint style and a character style.
+fn styled_labels_graph_text() -> String {
+    let label =
+        |x: f64, y: f64, text: &str, size: f64| format!("0 To\n1 0 0 1 {x} {y} 0 Tp\nTP\n0 Tr\n0 1 0 0 k\n/_Helvetica {size} Tf\n({text}) Tx\nTO\n");
+    let labels = [label(2.0, 10.0, "0", 7.0), label(2.0, 50.0, "5", 7.0), label(30.0, 2.0, "Q1", 8.0), label(120.0, 80.0, "East", 9.0)].concat();
+    live_graph_text("2", "2")
+        .replace(
+            " Gc GC\n",
+            " Gc GC\n%_2 Gt\n%_0 1 0 0 k\n%_1 0 1 0 0 Gf\n%_/_Helvetica 7 5 2 Tf\n%_0 0 Tl\n\
+             %_1 Gp\n%_2 Gi\n%_13 0 Gx\n%_GX\n%_10 Gp\n%_14 0 Gx\n%_GX\n%_5 Gv\n%_20 0 Gx\n%_GX\n%_15 0 Gx\n%_GX\n%_GT\n",
+        )
+        .replace("110 10 L\nS\n", &format!("110 10 L\nS\n{labels}"))
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A `.ai` graph with customized labels, cut or damaged, or with any values for the customizations' part,
+    /// axis, target and value and for a label's size, place and color, never panics and opens as one graph at
+    /// most, whose label styles have sizes from 0.1 to 1,296 points. Values on its `%_` lines leave it its two
+    /// drawn paths. One in its drawn art can be an operator the reader doesn't know, which leaves the graph out.
+    #[test]
+    fn ai_graphs_with_label_styles_never_panic(cut in 0usize..1500, edits in prop::collection::vec((0usize..1500, prop::sample::select(vec!['0', '1', '5', '9', '-', '.', ' ', '\n', '(', ')', '%', '_', 'G', 'T', 'X', 'f', 'i', 'k', 'o', 'p', 'v', 'x'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
+        let [a, b, c, d] = &numbers;
+        let graph = styled_labels_graph_text();
+        // Whether the drawn art is as written, and the text.
+        let hostile = [
+            (false, mutate_text(&graph, cut, &edits)),
+            (true, graph.replace("%_10 Gp", &format!("%_{a} Gp")).replace("%_2 Gi", &format!("%_{b} Gi")).replace("%_5 Gv", &format!("%_{c} Gv"))),
+            (true, graph.replace("%_14 0 Gx", &format!("%_{a} {b} Gx")).replace("%_15 0 Gx", &format!("%_{c} {d} Gx"))),
+            (false, graph.replace("Helvetica 8 Tf", &format!("Helvetica {a} Tf")).replace(" 30 2 0 Tp", &format!(" {b} {c} 0 Tp"))),
+            (false, graph.replace("0 1 0 0 k", &format!("{a} {b} {c} {d} k"))),
+        ];
+        for (whole, text) in hostile {
+            let (mut graphs, mut paths) = (vec![], 0);
+            survive(".ai graph with label styles", || {
+                let doc = vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap().0;
+                doc.walk(|n| {
+                    graphs.extend(n.extras().graph.as_deref().cloned());
+                    paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }));
+                });
+                Some(doc)
+            })?;
+            prop_assert!(graphs.len() <= 1, "{} live graphs from a file of one", graphs.len());
+            for g in &graphs {
+                let styles = &g.label_styles;
+                for st in [&styles.values, &styles.categories, &styles.legend].into_iter().flatten() {
+                    prop_assert!((0.1..=1296.0).contains(&st.size), "{}: {text}", st.size);
+                }
+            }
+            prop_assert!(!whole || paths == 2, "{paths} paths: {text}");
+        }
+    }
+}
+
+/// The graph the fuzz test above starts from reads whole, with a style for each kind of label.
+#[test]
+fn the_fuzzed_graph_with_label_styles_is_live() {
+    let data = ai_private(&styled_labels_graph_text());
+    let (doc, notes, read) = vectorcraft_eps::layered_ai(&data, Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    let mut graphs = vec![];
+    doc.walk(|n| graphs.extend(n.extras().graph.as_deref().cloned()));
+    assert_eq!(graphs.len(), 1, "{notes:?}");
+    let styles = &graphs[0].label_styles;
+    assert_eq!([&styles.values, &styles.categories, &styles.legend].map(|st| st.as_ref().map(|st| st.size)), [Some(7.0), Some(8.0), Some(9.0)]);
+}
+
+/// The pie and scatter graphs the fuzz test above starts from read whole.
+#[test]
+fn the_fuzzed_pie_and_scatter_graphs_are_live() {
+    let pie = live_pie_text();
+    let scatter = live_scatter_text();
+    for (what, text) in [("pie", pie), ("scatter", scatter)] {
+        let (doc, notes, read) = vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
+        assert!(read, "{what}: {notes:?}");
+        let mut kinds = vec![];
+        doc.walk(|n| kinds.extend(n.extras().graph.as_deref().map(|g| g.kind.id())));
+        assert_eq!(kinds, [what], "{notes:?}");
     }
 }
 

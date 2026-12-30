@@ -7,6 +7,8 @@
 //! is an `<image>` where it is drawn. One drawn more often is an `<image>` in the `<defs>`, and each
 //! drawing is a `<use>` of it.
 
+use vectorcraft_effects::dataurl::is_data_url;
+
 use super::{Arc, BTreeMap, HashMap, Writer, xml_escape};
 
 /// The attribute that marks an `<image>` in the `<defs>` as one the writer put there, so import
@@ -63,6 +65,9 @@ pub(super) struct ImageLog {
     numbers: HashMap<Arc<Picture>, usize>,
     /// The tags of the image objects written, so that one drawn again isn't encoded again.
     placed: HashMap<PlacedKey, ImageTag>,
+    /// The bytes of the different images the writer made ([`Writer::image_tag`]), in the file or in
+    /// files next to it.
+    pub(super) made: usize,
 }
 
 /// What a slot holds the place of.
@@ -179,13 +184,16 @@ impl Writer<'_> {
     /// element.
     fn tag(&mut self, href: String, width: &str, height: &str, linked: bool) -> ImageTag {
         let picture = Picture { href, width: width.into(), height: height.into() };
-        if self.opts.editor_markers || !(linked || picture.href.starts_with("data:")) {
+        if self.opts.editor_markers || !(linked || is_data_url(&picture.href)) {
             return ImageTag { name: "image".into(), size: picture.size(), aspect: ASPECT.into(), href: xml_escape(&picture.href) };
         }
         let picture = Arc::new(picture);
         let number = match self.images.numbers.get(&picture) {
             Some(number) => *number,
             None => {
+                if !linked {
+                    self.images.made += picture.href.len();
+                }
                 let number = self.images.pictures.len();
                 self.images.pictures.push(picture.clone());
                 self.images.numbers.insert(picture, number);

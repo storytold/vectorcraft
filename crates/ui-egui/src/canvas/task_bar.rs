@@ -74,8 +74,7 @@ fn only_type_selected(app: &VectorcraftApp) -> bool {
 
 /// Whether a selection tool is in use with something selected.
 fn selection_tool_with_selection(app: &VectorcraftApp) -> bool {
-    matches!(app.session.tool_id(), "selection" | "directSelection" | "groupSelection")
-        && app.session.active().is_some_and(|st| !st.selection.is_empty())
+    vectorcraft_tools::catalog::is_selection_tool(app.session.tool_id()) && app.session.active().is_some_and(|st| !st.selection.is_empty())
 }
 
 /// The basic shape tools whose Contextual Task Bar shows Edit Path, Fill, Stroke and the selected
@@ -187,7 +186,7 @@ fn blank_canvas(app: &VectorcraftApp) -> bool {
     fn no_art(nodes: &[std::sync::Arc<vectorcraft_doc::Node>]) -> bool {
         nodes.iter().all(|n| n.is_guide() || (n.is_layer() && n.children().is_none_or(|c| no_art(c))))
     }
-    matches!(app.session.tool_id(), "selection" | "directSelection" | "groupSelection")
+    vectorcraft_tools::catalog::is_selection_tool(app.session.tool_id())
         && app.session.active().is_some_and(|st| st.selection.is_empty() && no_art(&st.doc.layers))
 }
 
@@ -343,9 +342,10 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         // With the Direct Selection tool, a path selected whole offers its anchor points' actions
         // too, as the reference app's bar does for any path that tool selects (same page), and Edit
         // Path, which only switches to that tool, is left out (#4469).
-        let direct = app.session.tool_id() == "directSelection";
+        // The Shared Points tool, which edits anchors as Direct Selection does, offers the same.
+        let direct = matches!(app.session.tool_id(), "directSelection" | vectorcraft_tools::shared::ID);
         if anchors {
-            items.push((tl!("Remove Anchor Points"), "pen-tool-delete", "path.removeAnchors", none()));
+            items.push((tl!("Remove Anchor Points"), "dc-pen-delete", "path.removeAnchors", none()));
             items.push((tl!("Connect"), "dc-join", "path.join", none()));
             items.push((tl!("Cut Path"), "scissors", "path.cutAtAnchors", none()));
             items.push((tl!("Convert Selected Anchor Points to Corner"), "dc-anchor", TASK_BAR_TO_CORNER, none()));
@@ -355,29 +355,29 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         // masks their Release, images selected with vector art Make Clipping Mask, type converts
         // between point and area type, and type on a path offers its options (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/contextual-task-bar-overview.html>).
         if n > 1 {
-            items.push((tl!("Group"), "group", "object.group", none()));
+            items.push((tl!("Group"), "dc-group", "object.group", none()));
             if mixed {
                 items.push((tl!("Make Clipping Mask"), "dc-pf-crop", "object.clippingMask.make", none()));
             } else {
-                items.push((tl!("Unite"), "squares-unite", TASK_BAR_UNITE, none()));
+                items.push((tl!("Unite"), "dc-pf-unite", TASK_BAR_UNITE, none()));
             }
         } else if is_trace {
-            items.push((tl!("Expand"), "maximize-2", "imageTrace.expand", none()));
+            items.push((tl!("Expand"), "dc-image-trace-expand", "imageTrace.expand", none()));
             items.push((tl!("Concept to Vector"), "sparkles", crate::panels::concept_vector::OPEN, none()));
         } else if is_clip_group {
             items.push((tl!("Edit Clipping Path"), "dc-direct", "object.clippingMask.editMask", none()));
-            items.push((tl!("Release Clipping Mask"), "ungroup", "object.clippingMask.release", none()));
+            items.push((tl!("Release Clipping Mask"), "dc-clipping-mask-release", "object.clippingMask.release", none()));
         } else if is_group {
-            items.push((tl!("Ungroup"), "ungroup", "object.ungroup", none()));
+            items.push((tl!("Ungroup"), "dc-ungroup", "object.ungroup", none()));
             // Isolate is left out while Enter Isolation Mode is off, as it is while an opacity mask is edited.
             if crate::menus::enabled(app, "object.isolate") {
-                items.push((tl!("Isolate"), "square-dashed", "object.isolate", none()));
+                items.push((tl!("Isolate"), "dc-isolate", "object.isolate", none()));
             }
         } else if is_compound {
             if !direct {
                 items.push(edit_path());
             }
-            items.push((tl!("Release Compound Path"), "ungroup", "object.compoundPath.release", none()));
+            items.push((tl!("Release Compound Path"), "dc-compound-path-release", "object.compoundPath.release", none()));
         } else if let Some(kind) = text {
             items.push((tl!("Create Outlines"), "type", "type.createOutlines", none()));
             // Point type converts to area type and back. The overview above gives type on a path an item to add
@@ -394,7 +394,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
             // type with Block on, as the Type menu's item does; left out for type in a thread
             // (<https://helpx.adobe.com/photoshop/desktop/text-typography/work-with-dynamic-text/adjust-formatting-and-resize-text-with-dynamic-text.html>).
             if crate::menus::enabled(app, "type.dynamicText") {
-                items.push((tl!("Dynamic Text"), "maximize-2", "type.dynamicText", none()));
+                items.push((tl!("Dynamic Text"), "dc-dynamic-text", "type.dynamicText", none()));
             }
         } else if is_image {
             // Offset Path and Simplify don't apply to an image.
@@ -419,7 +419,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
                 items.push((tl!("Join"), "dc-join", "path.join", none()));
             }
             items.push(edit_path());
-            items.push((tl!("Offset Path"), "square-dashed", "object.path.offsetPath", none()));
+            items.push((tl!("Offset Path"), "dc-offset-path", "object.path.offsetPath", none()));
             items.push((tl!("Simplify"), "spline", "object.path.simplify", none()));
         }
         items.push((tl!("Duplicate"), "copy", "edit.duplicate", none()));
@@ -649,7 +649,7 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, ap
         && app.ui.open_panel.as_deref() != Some("swatches")
         && let Err(e) = app.run("window.panel.activate", json!({ "panel": "swatches" }))
     {
-        app.ui.status = e;
+        app.status(e);
     }
     match run {
         // Embed embeds the selected linked image or placed document, as Properties' Embed does.
@@ -829,7 +829,7 @@ fn artboard_items(items: &mut Vec<Action>) {
     items.push((tl!("Resize"), "move-diagonal-2", TASK_BAR_ARTBOARD_OPTIONS, json!({})));
     items.push((tl!("Duplicate"), "copy", TASK_BAR_DUPLICATE_ARTBOARDS, json!({})));
     items.push((tl!("Rearrange"), "dc-rearrange", TASK_BAR_REARRANGE_ARTBOARDS, json!({})));
-    items.push((tl!("Export"), "share-2", "file.exportForScreens", json!({})));
+    items.push((tl!("Export"), "dc-export-for-screens", "file.exportForScreens", json!({})));
 }
 
 /// The Contextual Task Bar's link actions for the one selected image or placed document `id`. A `linked` one offers

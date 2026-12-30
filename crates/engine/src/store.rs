@@ -46,6 +46,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
 
 use serde_json::Value;
+use vectorcraft_doc::process_setting::Setter;
+pub(crate) use vectorcraft_engine_base::LockedFile;
 use vectorcraft_pdf::{APP, PdfPreset, builtin_preset};
 use vectorcraft_plugins::loader::{Job, Loads};
 use vectorcraft_plugins::permissions::GrantToken;
@@ -59,7 +61,7 @@ pub mod grant_keys;
 
 /// Files read from one store folder, at most (the rest are ignored).
 pub const MAX_STORE_FILES: usize = 1000;
-/// The largest PDF presets file read (a preset is a few kilobytes).
+/// The largest PDF presets file read or written by the store (a preset is a few kilobytes).
 pub const MAX_PRESET_FILE: u64 = 1 << 20;
 /// The largest ICC profile file read or loaded (CMYK profiles with large tables are a few MB).
 pub const MAX_PROFILE_FILE: u64 = 32 << 20;
@@ -80,6 +82,10 @@ pub const DISABLED_LOCK: &str = "disabled.lock";
 const GRANTS_FILE: &str = "grants.json";
 /// The error of a `plugin.remove` that can't remove the plug-in's grant from [`GRANTS_FILE`].
 pub(crate) const GRANT_NOT_REMOVED: &str = "the plug-in's grant can't be removed from the plug-in store";
+/// What a `plugin.remove` that failed because the key store can't be used ([`GrantNotStored::KeyStore`])
+/// tells the user to do.
+pub(crate) const START_KEY_STORE: &str =
+    "Start or unlock the system key store and remove the plug-in again, or turn it off for the next launch with plugin.setEnabled";
 /// The error of a change to the plug-in store that can't take its turn ([`StoreTurn`]).
 pub(crate) const STORE_NOT_LOCKED: &str = "the plug-in store can't be locked";
 /// The largest grants file read.
@@ -653,22 +659,47 @@ pub(crate) fn holds(old: impl Read, bytes: &[u8]) -> bool {
 
 /// Write `bytes` to `dir/file`, making the folder; nothing is written when the file has them
 /// already. Only a regular file is read to compare. A failure is logged: remembering is best effort
-/// and never fails the command.
+/// and never fails the command. Returns true if the file matched or the write was flushed.
 fn put(dir: &Path, file: &str, bytes: &[u8]) -> bool {
+    put_file(dir, file, bytes) == Some(true)
+}
+
+/// [`put`] for a preset's file, which counts as written once it has the bytes, also when flushing its
+/// folder fails: a rollback has that write to take back.
+fn put_preset(dir: &Path, file: &str, bytes: &[u8]) -> bool {
+    put_file(dir, file, bytes).is_some()
+}
+
+/// Returns `Some(true)` if the file matched or the write was flushed, `Some(false)` if the bytes
+/// were installed but the folder flush failed, or `None` if the bytes were not installed.
+fn put_file(dir: &Path, file: &str, bytes: &[u8]) -> Option<bool> {
     let path = dir.join(file);
     if open_regular_for_read(&path).is_ok_and(|old| holds(old, bytes)) {
-        return true;
+        return Some(true);
     }
     #[cfg(test)]
     if file == GRANTS_FILE && GRANTS_WRITE_FAILS.get() {
         log::warn!("can't save {}: the test fails it", path.display());
-        return false;
+        return None;
     }
     let written = std::fs::create_dir_all(dir).and_then(|()| write_atomic(&path, bytes));
-    if let Err(e) = &written {
-        log::warn!("can't save {}: {e}", path.display());
+    #[cfg(not(target_arch = "wasm32"))]
+    let in_place = written.as_ref().is_err_and(vectorcraft_format::put_in_place);
+    #[cfg(target_arch = "wasm32")]
+    let in_place = false;
+    #[cfg(test)]
+    let (written, in_place) = if written.is_ok() && PRESET_FLUSH_FAILS.get() {
+        (Err(std::io::Error::other("the test fails the folder flush")), true)
+    } else {
+        (written, in_place)
+    };
+    match written {
+        Ok(()) => Some(true),
+        Err(e) => {
+            log::warn!("can't save {}: {e}", path.display());
+            in_place.then_some(false)
+        }
     }
-    written.is_ok()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -676,35 +707,52 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     vectorcraft_format::write_atomic(path, bytes)
 }
 
+/// Writes `bytes` to a new file in `dir`, named after `file` with `.new` at the end, leaving any file
+/// there alone → its name. A failure is logged.
+#[cfg(not(target_arch = "wasm32"))]
+fn put_beside(dir: &Path, file: &str, bytes: &[u8]) -> Option<String> {
+    let mut names = std::iter::once(format!("{file}.new")).chain((2..100).map(|n| format!("{file}.{n}.new")));
+    names.find_map(|name| match put_new(&dir.join(&name), bytes) {
+        Some(true) => Some(Some(name)),
+        Some(false) => None,
+        None => Some(None),
+    })?
+}
+
+/// Creates a file without replacing an entry. Returns `Some(false)` if the name is taken, or
+/// `None` if the write failed before the bytes were installed.
+#[cfg(not(target_arch = "wasm32"))]
+fn put_new(path: &Path, bytes: &[u8]) -> Option<bool> {
+    match vectorcraft_format::write_new_with(path, |f| std::io::Write::write_all(f, bytes)) {
+        Ok(()) => Some(true),
+        Err(e) if vectorcraft_format::put_in_place(&e) => {
+            log::warn!("{e}");
+            Some(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Some(false),
+        Err(e) => {
+            log::warn!("can't save {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// See [`write_atomic`] on the web.
+#[cfg(target_arch = "wasm32")]
+fn put_new(_: &Path, _: &[u8]) -> Option<bool> {
+    None
+}
+
+/// See [`write_atomic`] on the web.
+#[cfg(target_arch = "wasm32")]
+fn put_beside(_: &Path, _: &str, _: &[u8]) -> Option<String> {
+    None
+}
+
 /// The browser has no folders to keep anything in (the apps there never attach a store).
 #[cfg(target_arch = "wasm32")]
 fn write_atomic(_: &Path, _: &[u8]) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no file system"))
-}
-
-/// A lock file this process locked, unlocked when it is dropped. A child process that any thread
-/// starts holds a copy of the file's handle until it runs its program, and the lock is only freed
-/// by closing every copy or by unlocking.
-pub(crate) struct LockedFile(std::fs::File);
-
-impl LockedFile {
-    /// `file`, which the caller has locked.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn new(file: std::fs::File) -> Self {
-        LockedFile(file)
-    }
-
-    /// The locked file.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn file(&self) -> &std::fs::File {
-        &self.0
-    }
-}
-
-impl Drop for LockedFile {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
 }
 
 /// [`DISABLED_LOCK`] in the plug-in store `dir`, locked until it is dropped, waiting while
@@ -795,6 +843,8 @@ thread_local! {
     /// Tests: writing [`GRANTS_FILE`] fails on this thread and leaves the file as it was, as on a
     /// full volume.
     pub(crate) static GRANTS_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: a preset write installs its bytes, then reports a folder flush failure.
+    pub(crate) static PRESET_FLUSH_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: [`Session::put_back_plugin`] writes the old module back on this thread and then
     /// reports a failure, as when the last flush of a copy fails.
     pub(crate) static PUT_BACK_FAILS_AFTER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -804,6 +854,9 @@ thread_local! {
     /// Tests: writing the `.delete` file beside a folder about to be deleted ([`delete_aside`])
     /// fails on this thread, as on a full volume.
     pub(crate) static MARKER_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: runs once on this thread when a rollback has checked a PDF preset's file and before it
+    /// changes the file.
+    pub(crate) static BEFORE_PRESET_RESTORE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Tests: runs once on this thread when locking the plug-in store ([`lock_store`]) finds it
     /// locked and waits.
     pub(crate) static WHILE_STORE_LOCKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -813,6 +866,19 @@ thread_local! {
     /// Tests: runs once on this thread when a change of a plug-in's settings has read them and
     /// before it writes them.
     pub(crate) static AFTER_SETTINGS_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The name and the bytes of the file the store holds `preset` in, without its passwords. A preset
+/// whose file would be larger than [`MAX_PRESET_FILE`] is an error: the store would not read it back.
+pub(crate) fn preset_file(preset: &PdfPreset) -> Result<(String, Vec<u8>), String> {
+    let mut clean = preset.clone();
+    clean.settings.clear_passwords();
+    let file = format!("{}.{PRESET_FORMAT}", file_stem(&clean.name));
+    let bytes = serde_json::to_vec_pretty(&PresetFile::new(vec![clean])).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_PRESET_FILE {
+        return Err(too_large(MAX_PRESET_FILE));
+    }
+    Ok((file, bytes))
 }
 
 /// Remove `dir/file` → whether it is gone; a file that isn't there is what was wanted.
@@ -832,6 +898,460 @@ fn take(dir: &Path, file: &str) -> bool {
             false
         }
         _ => true,
+    }
+}
+
+/// Held by this process's sessions while one of them changes a PDF preset's file, or checks the file
+/// and puts it back.
+pub(crate) static PDF_PRESET_FILES: Mutex<PdfPresetJournal> = Mutex::new(PdfPresetJournal { changes: Vec::new(), last: 0, open: Vec::new() });
+
+/// The changes of PDF preset files that a session can take back with a [`SavedPdfPresets`], and the
+/// ones made to the same files after them.
+pub(crate) struct PdfPresetJournal {
+    /// Each change with its number and who can take it back (`None`: nobody), the oldest first.
+    changes: Vec<(u64, Option<Setter>, PdfPresetChange)>,
+    /// The number of the last change.
+    last: u64,
+    /// Whose each [`SavedPdfPresets`] kept is.
+    open: Vec<Setter>,
+}
+
+/// A time that a session can take its changes of the PDF preset store's files back to.
+pub(crate) struct SavedPdfPresets {
+    setter: Setter,
+    /// The number of the last change recorded by then.
+    last: u64,
+}
+
+/// One change of a file in the PDF preset store.
+struct PdfPresetChange {
+    /// The store's folder, spelled one way for every path to it ([`plugin_store_key`]).
+    dir: PathBuf,
+    /// The preset's name before making it safe for the file system.
+    name: String,
+    file: String,
+    /// The file's bytes before the change; `None`: there was no file.
+    before: Option<Vec<u8>>,
+    /// The bytes the change left; `None`: it removed the file.
+    after: Option<Vec<u8>>,
+    /// The rename that gave the file its name, when one that only changed the case did.
+    moved_from: Option<CaseRename>,
+}
+
+/// A rename of a preset's file that only changed the case of its name.
+struct CaseRename {
+    /// The name it took the file from.
+    from: String,
+    /// The bytes of the file that had the new name beside it, on a volume that tells the two names
+    /// apart.
+    replaced: Option<Vec<u8>>,
+    /// The number of the change that freed `from`.
+    number: u64,
+    /// The number of the change that displaced `replaced`.
+    replaced_at: u64,
+}
+
+/// A preset's file that is back once a change is taken back, though a later change moved the file that
+/// took its place, or its name.
+struct FreedPreset {
+    file: String,
+    bytes: Vec<u8>,
+    /// The number of the change that took its place or its name.
+    number: u64,
+}
+
+impl PdfPresetJournal {
+    /// Tests: how many changes of files in `dir` it holds.
+    #[cfg(test)]
+    pub(crate) fn changes_in(&self, dir: &Path) -> usize {
+        let store = plugin_store_key(dir);
+        self.changes.iter().filter(|(_, _, change)| change.dir == store).count()
+    }
+
+    /// Adds the change `setter` made. One that left the file as it was counts only after a change that
+    /// somebody else can take back or nobody can: it keeps that one from being taken back.
+    fn record(&mut self, setter: Setter, mut change: PdfPresetChange) {
+        let by = self.open.contains(&setter).then_some(setter);
+        if change.before == change.after && change.moved_from.is_none() {
+            let last = self.changes.iter().rev().find(|(_, _, last)| last.is_of(&change.dir, &change.file));
+            if last.is_none_or(|(_, whose, last)| *whose == by && last.file == change.file) {
+                return;
+            }
+        }
+        self.last += 1;
+        if let Some(rename) = &mut change.moved_from {
+            rename.number = self.last;
+            rename.replaced_at = self.last;
+        }
+        self.changes.push((self.last, by, change));
+        if by.is_none() {
+            self.prune();
+        }
+    }
+
+    /// Drops the changes that nobody can take back and that no earlier one needs: the first change of a
+    /// file, and one that follows another such change of the file.
+    fn prune(&mut self) {
+        let mut kept: Vec<(u64, Option<Setter>, PdfPresetChange)> = vec![];
+        for (number, by, change) in std::mem::take(&mut self.changes) {
+            let needed = by.is_some()
+                || match kept.iter().rev().find(|(_, _, earlier)| earlier.is_of(&change.dir, &change.file)) {
+                    None => false,
+                    Some((_, None, earlier)) => earlier.file != change.file || change.moved_from.is_some(),
+                    Some(_) => true,
+                };
+            if needed {
+                kept.push((number, by, change));
+            }
+        }
+        self.changes = kept;
+    }
+
+    /// The first change of `dir/file` after the change with the number `number`, by the name's own
+    /// spelling.
+    fn next_of(&mut self, number: u64, dir: &Path, file: &str) -> Option<&mut PdfPresetChange> {
+        let after = self.changes.iter_mut().filter(|(n, _, _)| *n > number);
+        after.map(|(_, _, change)| change).find(|change| change.dir == dir && change.file == file)
+    }
+}
+
+impl SavedPdfPresets {
+    /// Records changes while this snapshot is kept.
+    pub(crate) fn save(setter: Setter) -> Self {
+        let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        journal.open.push(setter);
+        Self { setter, last: journal.last }
+    }
+
+    /// Takes back this session's changes since the snapshot, the last one first. The file of one that
+    /// another change followed stays as it is, and the change that followed now starts from what came
+    /// before the one taken back. A file that another program or process changed since stays too; one
+    /// that it changes while this runs can be replaced, as by any save. A deleted link comes back as a
+    /// file with its content, and the file a link leads to stays as the batch saved it.
+    pub(crate) fn restore(self) {
+        // The batch can have failed because it was canceled, which would stop these writes too.
+        vectorcraft_doc::cancel::scope(&vectorcraft_doc::cancel::CancelToken::new(), None, || self.restore_files());
+    }
+
+    fn restore_files(self) {
+        let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let first = journal.changes.partition_point(|(number, _, _)| *number <= self.last);
+        for i in (first..journal.changes.len()).rev() {
+            if journal.changes[i].1 != Some(self.setter) {
+                continue;
+            }
+            let (number, _, change) = journal.changes.remove(i);
+            let dir = change.dir.clone();
+            if let Some((next_number, _, next)) = journal.changes[i..].iter_mut().find(|(_, _, next)| next.follows(number, &change)) {
+                for FreedPreset { file, bytes, number } in next.start_before(*next_number, number, change) {
+                    if let Some(next) = journal.next_of(number, &dir, &file) {
+                        next.start_from(bytes);
+                    } else if dir.is_dir() && std::fs::symlink_metadata(dir.join(&file)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                        #[cfg(test)]
+                        if let Some(check) = BEFORE_PRESET_RESTORE.take() {
+                            check();
+                        }
+                        put_new(&dir.join(&file), &bytes);
+                    }
+                }
+                continue;
+            }
+            // A file made under the name a rename freed, after the rename, starts from the file that had
+            // it. One deleted under that name since stays deleted.
+            let freed = change.moved_from.as_ref().map(|rename| (rename.from.clone(), rename.number, change.before.clone()));
+            let old_changed = freed.as_ref().is_some_and(|(old, number, _)| journal.next_of(*number, &dir, old).is_some());
+            if change.restore(old_changed)
+                && let Some((old, number, Some(before))) = freed
+                && let Some(next) = journal.next_of(number, &dir, &old)
+            {
+                next.start_from(before);
+            }
+        }
+    }
+}
+
+impl Drop for SavedPdfPresets {
+    /// The changes of a session that keeps no other one stay.
+    fn drop(&mut self) {
+        let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = journal.open.iter().position(|setter| *setter == self.setter) {
+            journal.open.swap_remove(i);
+        }
+        if journal.open.contains(&self.setter) {
+            return;
+        }
+        for (_, by, _) in &mut journal.changes {
+            if *by == Some(self.setter) {
+                *by = None;
+            }
+        }
+        journal.prune();
+    }
+}
+
+/// The bytes of `dir/file`, `None` when it isn't there. A link is read as [`load_presets`] reads it.
+/// An error (not a regular file, or larger than [`MAX_PRESET_FILE`]) is logged.
+fn preset_before(dir: &Path, file: &str) -> Result<Option<Vec<u8>>, String> {
+    let path = dir.join(file);
+    let read = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+        Ok(_) => open_regular_for_read(&path).map_err(|e| e.to_string()).and_then(|file| read_opened_capped(file, MAX_PRESET_FILE)).map(Some),
+    };
+    read.inspect_err(|e| log::warn!("can't read {}: {e}", path.display()))
+}
+
+/// The names in `dir` of the preset that `file` is named for: the ones with its hash ([`file_stem`]),
+/// however the case or the volume spells the rest. A folder that can't be listed is logged and has none.
+fn preset_spellings(dir: &Path, file: &str) -> Vec<String> {
+    let ending = |name: &str| name.rsplit_once('-').map(|(_, ending)| ending.to_string());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            log::warn!("can't list {}: {e}", dir.display());
+            return vec![];
+        }
+    };
+    let names = entries.flatten().filter_map(|entry| entry.file_name().into_string().ok());
+    names.filter(|name| ending(name) == ending(file)).collect()
+}
+
+/// Whether `file` resolves to a preset entry the folder lists under another spelling.
+fn preset_path_is_alias(dir: &Path, file: &str) -> bool {
+    if std::fs::symlink_metadata(dir.join(file)).is_err() {
+        return false;
+    }
+    let names = preset_spellings(dir, file);
+    !names.is_empty() && !names.iter().any(|name| name == file)
+}
+
+/// Renames `dir/from` to `to` → whether it did. A failure is logged.
+fn rename_preset(dir: &Path, from: &str, to: &str) -> bool {
+    if let Err(e) = std::fs::rename(dir.join(from), dir.join(to)) {
+        log::warn!("can't rename {} to {to}: {e}", dir.join(from).display());
+        return false;
+    }
+    true
+}
+
+impl PdfPresetChange {
+    /// Whether it changed `dir/file`, in any case.
+    fn is_of(&self, dir: &Path, file: &str) -> bool {
+        self.dir == dir && self.file.to_lowercase() == file.to_lowercase()
+    }
+
+    /// The name the file had before the change.
+    fn old_name(&self) -> &str {
+        self.moved_from.as_ref().map_or(&self.file, |rename| &rename.from)
+    }
+
+    /// Whether this change was made to the file that `earlier`, the change with the number `number`,
+    /// left. Names that differ only in case can be one file. Where they are two, each holds its own
+    /// name, so their bytes differ. With no bytes to compare, check the preset name and the folder.
+    /// A rename before `earlier` frees the old name for a different file.
+    fn follows(&self, number: u64, earlier: &Self) -> bool {
+        if !self.is_of(&earlier.dir, &earlier.file) {
+            return false;
+        }
+        if self.file == earlier.file {
+            return true;
+        }
+        let renamed_before = self.moved_from.as_ref().is_some_and(|rename| rename.number < number);
+        !renamed_before
+            && (self.old_name() == earlier.file
+                || (self.before == earlier.after
+                    && (self.before.is_some() || self.name.eq_ignore_ascii_case(&earlier.name) || preset_path_is_alias(&earlier.dir, &earlier.file))))
+    }
+
+    /// There was a file with this change's name before it, which held `bytes`, unless one is known.
+    fn start_from(&mut self, bytes: Vec<u8>) {
+        self.moved_from.as_mut().map_or(&mut self.before, |rename| &mut rename.replaced).get_or_insert(bytes);
+    }
+
+    /// `earlier`, the change with the number `number` that this one follows, is taken back: this one
+    /// starts from what came before `earlier`, unless another program changed the file in between.
+    /// Returns the files that can have their names back.
+    fn start_before(&mut self, own_number: u64, number: u64, earlier: Self) -> Vec<FreedPreset> {
+        if self.old_name() != earlier.file && self.file == earlier.file {
+            // This one moved another file over the one `earlier` left.
+            let Some(own) = self.moved_from.as_mut().filter(|own| own.replaced == earlier.after) else { return vec![] };
+            let Some(rename) = earlier.moved_from else {
+                own.replaced = earlier.before;
+                return vec![];
+            };
+            own.replaced = rename.replaced;
+            let freed = earlier.before.map(|bytes| FreedPreset { file: rename.from, bytes, number: rename.number });
+            return freed.into_iter().collect();
+        }
+        if self.before != earlier.after {
+            return vec![];
+        }
+        let deleted = earlier.after.is_none() && earlier.before.is_some();
+        self.before = earlier.before;
+        let mut freed = Vec::new();
+        if let Some(mut rename) = earlier.moved_from {
+            if self.file != earlier.file {
+                // The file that `earlier` moved left its name again with this change.
+                if let Some(bytes) = rename.replaced.take() {
+                    freed.push(FreedPreset { file: earlier.file, bytes, number: rename.replaced_at });
+                }
+                if let Some(own) = self.moved_from.take() {
+                    rename.replaced = own.replaced;
+                    rename.replaced_at = own.replaced_at;
+                } else {
+                    rename.replaced_at = own_number;
+                }
+            }
+            if rename.from == self.file {
+                // A change under the old name gets the original file, or this change gets it.
+                if let Some(bytes) = self.before.take() {
+                    freed.push(FreedPreset { file: rename.from, bytes, number: rename.number });
+                }
+                self.before = rename.replaced;
+            } else {
+                self.moved_from = Some(rename);
+            }
+        } else if deleted && self.file != earlier.file {
+            // A file made in another case after `earlier` deleted the preset goes back to the first name.
+            let (replaced, replaced_at) = self.moved_from.take().map_or((None, own_number), |own| (own.replaced, own.replaced_at));
+            self.moved_from = Some(CaseRename { from: earlier.file, replaced, number, replaced_at });
+        }
+        freed
+    }
+
+    /// Takes the change back when the file still holds what it left → whether it did and every
+    /// step worked. With `old_changed`, the name a rename took the file from was changed since, so
+    /// the file does not go back to it.
+    fn restore(self, old_changed: bool) -> bool {
+        let Self { dir, file, before, after, moved_from, .. } = self;
+        let path = dir.join(&file);
+        let current = match &after {
+            Some(bytes) => match std::fs::symlink_metadata(&path) {
+                Ok(_) => match open_plain(&path) {
+                    Ok(old) => holds(old, bytes),
+                    Err(e) => {
+                        log::warn!("can't put back {}: {e}", path.display());
+                        false
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    log::warn!("can't put back {}: {e}", path.display());
+                    false
+                }
+            },
+            // A folder that was removed since stays removed.
+            None => dir.is_dir() && std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        };
+        if !current {
+            return false;
+        }
+        #[cfg(test)]
+        if let Some(check) = BEFORE_PRESET_RESTORE.take() {
+            check();
+        }
+        if let Some(CaseRename { from: old, replaced, .. }) = moved_from {
+            let names = preset_spellings(&dir, &file);
+            // A single name is the file itself, however the volume spells it. Another file that has the
+            // old name was saved since and stays.
+            let old_free = !old_changed && (!names.contains(&old) || (after.is_some() && names.len() == 1));
+            let freed = match before {
+                Some(bytes) if old_free && after.is_some() => {
+                    if !rename_preset(&dir, &file, &old) {
+                        return false;
+                    }
+                    if !put_preset(&dir, &old, &bytes) {
+                        rename_preset(&dir, &old, &file);
+                        return false;
+                    }
+                    true
+                }
+                Some(bytes) if old_free => put_preset(&dir, &old, &bytes),
+                _ if after.is_some() && replaced.is_none() => take(&dir, &file),
+                _ => true,
+            };
+            replaced.is_none_or(|bytes| put_preset(&dir, &file, &bytes)) && freed
+        } else if let Some(bytes) = before {
+            put_preset(&dir, &file, &bytes)
+        } else {
+            take(&dir, &file)
+        }
+    }
+}
+
+/// Writes `after` to `dir/file`, or removes the file when `after` is `None`. Returns true if the file
+/// matched, the write was flushed, or the removal succeeded. Installed bytes go to the journal
+/// even if the flush fails. A file that can't be read counts as none in the journal.
+fn change_preset_file(dir: &Path, name: &str, file: String, after: Option<Vec<u8>>, journal: &mut PdfPresetJournal, setter: Setter) -> bool {
+    let before = (!journal.open.is_empty()).then(|| preset_before(dir, &file).unwrap_or_default());
+    let saved = match &after {
+        Some(bytes) => put_file(dir, &file, bytes),
+        None => take(dir, &file).then_some(true),
+    };
+    // A missing folder has no file to delete, and none of its paths can be told to be the same.
+    if saved.is_some()
+        && let Some(before) = before
+        && dir.is_dir()
+    {
+        // The first save made the folder, so its one spelling is known only now.
+        journal.record(setter, PdfPresetChange { dir: plugin_store_key(dir), name: name.to_string(), file, before, after, moved_from: None });
+    }
+    saved == Some(true)
+}
+
+/// Saves `bytes` under `file`, a name that differs from `old` only in case. When the rename fails,
+/// the old file gets its content back or keeps its link.
+///
+/// Names equal in any case get file names that differ only in case. A file system that ignores case
+/// holds them as one file, which removing the old name would delete.
+fn change_preset_case(dir: &Path, name: &str, old: &str, file: String, bytes: Vec<u8>, journal: &mut PdfPresetJournal, setter: Setter) {
+    let Ok(Some(before)) = preset_before(dir, old) else {
+        change_preset_file(dir, name, file, Some(bytes), journal, setter);
+        return;
+    };
+    let store = plugin_store_key(dir);
+    let recorded = !journal.open.is_empty();
+    let mut moved_from = None;
+    if recorded {
+        let names = preset_spellings(dir, &file);
+        // The name the file has in the folder: a file system that ignores case can have it in another
+        // one than `old`.
+        let original = if let [name] = names.as_slice() { name.clone() } else { old.to_string() };
+        if original != file {
+            let replaced = if names.contains(&file) { preset_before(dir, &file).unwrap_or_default() } else { None };
+            // The journal gives the rename its numbers.
+            moved_from = Some(CaseRename { from: original, replaced, number: 0, replaced_at: 0 });
+        }
+    }
+    // A rename that can be taken back leaves the file that a link leads to alone: the renamed one is a
+    // file of its own.
+    if recorded && std::fs::symlink_metadata(dir.join(old)).is_ok_and(|m| is_link_entry(&m)) {
+        let Some(new) = put_beside(dir, &file, &bytes) else { return };
+        if !rename_preset(dir, old, &file) {
+            take(dir, &new);
+            return;
+        }
+        if !rename_preset(dir, &new, &file) {
+            if let Some(rename) = &moved_from
+                && rename_preset(dir, &file, &rename.from)
+                && let Some(replaced) = &rename.replaced
+            {
+                put_preset(dir, &file, replaced);
+            }
+            take(dir, &new);
+            return;
+        }
+    } else {
+        if !put_preset(dir, old, &bytes) {
+            return;
+        }
+        if !rename_preset(dir, old, &file) {
+            put_preset(dir, old, &before);
+            return;
+        }
+    }
+    if recorded {
+        journal.record(setter, PdfPresetChange { dir: store, name: name.to_string(), file, before: Some(before), after: Some(bytes), moved_from });
     }
 }
 
@@ -855,53 +1375,34 @@ impl Session {
     }
 
     /// Write the saved preset `preset` to the store, which held it as `old_name` when that is set
-    /// (a rename). A rename writes the new file first and removes the old one only when that write
-    /// succeeded: after a failed write the store still holds the preset under its old name. When
-    /// the two names differ only in case, the old file is written and then renamed to the new name;
-    /// when that rename fails, the old file gets its content back. Without a store, nothing happens.
+    /// (a rename). When the rename changes more than case, it removes the old file only if the new
+    /// file already matches or the write was flushed. Case-only renames use [`change_preset_case`].
+    /// Without a store, nothing happens.
     pub(crate) fn store_pdf_preset(&self, old_name: Option<&str>, preset: &PdfPreset) {
         let Some(dir) = &self.pdf_preset_dir else { return };
-        let mut clean = preset.clone();
-        clean.settings.clear_passwords();
-        let file = format!("{}.{PRESET_FORMAT}", file_stem(&clean.name));
-        let bytes = match serde_json::to_vec_pretty(&PresetFile::new(vec![clean])) {
-            Ok(bytes) => bytes,
+        let (file, bytes) = match preset_file(preset) {
+            Ok(file) => file,
             Err(e) => {
                 log::warn!("can't save the PDF preset `{}`: {e}", preset.name);
                 return;
             }
         };
-        match old_name.map(|o| format!("{}.{PRESET_FORMAT}", file_stem(o))).filter(|old| *old != file) {
-            // Names equal in any case get file names that differ only in case. A file system that
-            // ignores case holds them as one file, which removing the old name would delete.
-            Some(old) if old.to_lowercase() == file.to_lowercase() => match read_capped(&dir.join(&old), MAX_PRESET_FILE) {
-                Ok(before) => {
-                    if put(dir, &old, &bytes)
-                        && let Err(e) = std::fs::rename(dir.join(&old), dir.join(&file))
-                    {
-                        log::warn!("can't rename {} to {file}: {e}", dir.join(&old).display());
-                        put(dir, &old, &before);
-                    }
-                }
-                Err(_) => {
-                    put(dir, &file, &bytes);
-                }
-            },
-            Some(old) => {
-                if put(dir, &file, &bytes) {
-                    take(dir, &old);
-                }
-            }
-            None => {
-                put(dir, &file, &bytes);
-            }
+        let old = old_name.map(|name| (name, format!("{}.{PRESET_FORMAT}", file_stem(name)))).filter(|(_, old)| *old != file);
+        let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, old)) = old.as_ref().filter(|(_, old)| old.to_lowercase() == file.to_lowercase()) {
+            change_preset_case(dir, &preset.name, old, file, bytes, &mut journal, self.setter);
+        } else if change_preset_file(dir, &preset.name, file, Some(bytes), &mut journal, self.setter)
+            && let Some((name, old)) = old
+        {
+            change_preset_file(dir, name, old, None, &mut journal, self.setter);
         }
     }
 
     /// Remove the preset `name` from the store.
     pub(crate) fn unstore_pdf_preset(&self, name: &str) {
         if let Some(dir) = &self.pdf_preset_dir {
-            take(dir, &format!("{}.{PRESET_FORMAT}", file_stem(name)));
+            let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
+            change_preset_file(dir, name, format!("{}.{PRESET_FORMAT}", file_stem(name)), None, &mut journal, self.setter);
         }
     }
 
@@ -1150,7 +1651,7 @@ impl Session {
                             // it can't be written back, the module isn't installed: the store doesn't
                             // grant it, so it wouldn't load at the next launch either.
                             if back.is_some() {
-                                if !self.store_grant_in(turn, &m.id, Some(g.clone())) {
+                                if self.store_grant_in(turn, &m.id, Some(g.clone())).is_err() {
                                     skip_stored(path, "couldn't put back its grant");
                                     continue;
                                 }
@@ -1188,7 +1689,7 @@ impl Session {
                             // A grant put back for a module that didn't install is removed again, so the
                             // store doesn't grant those bytes at the next launch.
                             if back.is_some() && !installed {
-                                if self.store_grant_in(turn, &id, None) {
+                                if self.store_grant_in(turn, &id, None).is_ok() {
                                     written.insert(id.clone(), false);
                                     grants.remove(&id);
                                     load.retired.insert(id, g);
@@ -1234,7 +1735,7 @@ impl Session {
                     }
                     if named(&written, &id) {
                         let writes = self.grant_writes();
-                        if self.store_grant_in(turn, &id, None) {
+                        if self.store_grant_in(turn, &id, None).is_ok() {
                             written.insert(id.clone(), false);
                         } else if self.holds_plugin_grant(&id) {
                             self.ignore_stored_grant(&id, writes);
@@ -1260,37 +1761,21 @@ impl Session {
     /// Lays every document out again when the installed Language packs changed since the last
     /// call (an install in the background ended, or a pack was removed), since spelling and
     /// hyphenation in their languages change → whether an install or index fetch is still running,
-    /// so the app looks again. The app calls it as its frames go by.
+    /// so the app looks again. The type is measured as after a change of the fonts
+    /// ([`Session::poll_fonts`]), so a document with an interaction open waits until it ends. The
+    /// app calls it as its frames go by.
     pub fn poll_language_packs(&mut self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // Busy first: an install moves the generation on before it ends, so when none is
-            // running any more its change is read below.
+            // Busy first: an install counts its change before it ends, so when none is running any
+            // more its change is measured below.
             let busy = crate::packs::busy();
-            let now = crate::packs::generation();
-            if now != self.packs_seen {
-                self.packs_seen = now;
-                for index in 0..self.docs.len() {
-                    // A document in the back is measured in its own composite fonts, lent for the
-                    // measuring, as `measure_back_document` does: the front document's are the
-                    // ones registered, and one of the same name may differ.
-                    let back_fonts = (self.active != Some(index)).then(|| self.docs.get(index).map(|st| st.doc.composite_fonts.clone())).flatten();
-                    let lent = back_fonts.as_ref().map(|fonts| vectorcraft_text::FontDb::global().lend_document_composite_fonts(fonts));
-                    // Type in a language of its own may break its lines elsewhere now: it is
-                    // measured again (not an edit), so its selection box and hits follow.
-                    self.refresh_document_text_bounds(index, |t| t.runs.iter().any(|r| r.style.language.is_some()));
-                    drop(lent);
-                    if let Some(st) = self.docs.get_mut(index) {
-                        st.revision += 1;
-                    }
-                }
-            }
+            self.poll_fonts();
             busy
         }
         // The web build has no packs.
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = self.packs_seen;
             false
         }
     }
@@ -1337,29 +1822,34 @@ impl Session {
     /// then ends as one that finished does for what it installed; a folder's end saves the disabled
     /// list only when the store's turn can be taken without waiting.
     pub fn cancel_plugin_loads(&mut self) {
-        while let Some(mut load) = self.plugin_loads.pop_front() {
-            load.cancel();
-            // A stored load's grants were settled as each module installed: its end writes nothing.
-            if !load.creates_store() {
-                self.end_plugin_load(load, &StoreTurn::unheld());
-                continue;
-            }
-            // Another session changing the plug-ins isn't waited for either: the folder's load then
-            // ends without the store's turn, so the grants of what it installed are still forgotten
-            // and the store isn't written.
-            let Some(held) = crate::cmd::plugin::try_hold_plugin_changes() else {
-                self.end_plugin_load(load, &StoreTurn::unheld());
-                continue;
-            };
-            // A store another window or process is using isn't waited for: the turn then isn't
-            // held, and the folder's end writes nothing to the store.
-            let turn = match self.plugin_dir.as_deref().map(try_lock_store) {
-                Some(Ok(Some(file))) => StoreTurn { lock: Some(file) },
-                _ => StoreTurn::unheld(),
-            };
-            self.end_plugin_load(load, &turn);
-            drop((turn, held));
+        while let Some(load) = self.plugin_loads.pop_front() {
+            self.cancel_plugin_load(load);
         }
+    }
+
+    /// Ends a load without installing more modules or waiting for the plug-in store.
+    pub(crate) fn cancel_plugin_load(&mut self, mut load: PluginLoad) {
+        load.cancel();
+        // A stored load's grants were settled as each module installed: its end writes nothing.
+        if !load.creates_store() {
+            self.end_plugin_load(load, &StoreTurn::unheld());
+            return;
+        }
+        // Another session changing the plug-ins isn't waited for either: the folder's load then
+        // ends without the store's turn, so the grants of what it installed are still forgotten
+        // and the store isn't written.
+        let Some(held) = crate::cmd::plugin::try_hold_plugin_changes() else {
+            self.end_plugin_load(load, &StoreTurn::unheld());
+            return;
+        };
+        // A store another window or process is using isn't waited for: the turn then isn't
+        // held, and the folder's end writes nothing to the store.
+        let turn = match self.plugin_dir.as_deref().map(try_lock_store) {
+            Some(Ok(Some(file))) => StoreTurn { lock: Some(file) },
+            _ => StoreTurn::unheld(),
+        };
+        self.end_plugin_load(load, &turn);
+        drop((turn, held));
     }
 
     /// Waits for `load`'s modules and installs them as they load, in turns on the store, then
@@ -1487,9 +1977,15 @@ impl Session {
 
     /// [`Session::store_disabled_plugins`] in `turn`; `false` when it isn't held.
     pub(crate) fn store_disabled_plugins_in(&self, turn: &StoreTurn) -> bool {
-        let Some(dir) = self.plugin_dir.as_deref() else { return false };
+        self.write_disabled_plugins_in(turn).is_some_and(|merged| merged.complete())
+    }
+
+    /// Save the disabled plug-ins in `turn` → the list written, also when it had no room for some
+    /// changes ([`safe_mode::Merged::complete`]); `None` when the file wasn't written.
+    pub(crate) fn write_disabled_plugins_in(&self, turn: &StoreTurn) -> Option<safe_mode::Merged> {
+        let dir = self.plugin_dir.as_deref()?;
         if !turn.held() {
-            return false;
+            return None;
         }
         let path = dir.join(DISABLED_FILE);
         let theirs = match read_capped(&path, safe_mode::MAX_DISABLED_FILE_BYTES) {
@@ -1497,21 +1993,21 @@ impl Session {
                 Some(items) => items,
                 None => {
                     log::warn!("can't save {}: it holds another format or version of the list", path.display());
-                    return false;
+                    return None;
                 }
             },
             Err(_) if !path.exists() => Vec::new(),
             Err(e) => {
                 log::warn!("can't save {}: {e}", path.display());
-                return false;
+                return None;
             }
         };
         let merged = safe_mode::merge_saved(Some(theirs));
-        let written = put(dir, DISABLED_FILE, &merged.bytes);
-        if written {
-            safe_mode::saved_written(&merged);
+        if !put(dir, DISABLED_FILE, &merged.bytes) {
+            return None;
         }
-        written && merged.complete()
+        safe_mode::saved_written(&merged);
+        Some(merged)
     }
 
     /// Whether `plugin` installs without asking the user: it lists no permissions, or this very
@@ -1639,7 +2135,7 @@ impl Session {
     /// `false` when it can't be taken.
     #[cfg(test)]
     pub(crate) fn store_grant(&self, id: &str, grant: Option<vectorcraft_plugins::permissions::Grant>) -> bool {
-        self.plugin_store_turn().is_ok_and(|turn| self.store_grant_in(&turn, id, grant))
+        self.plugin_store_turn().is_ok_and(|turn| self.store_grant_in(&turn, id, grant).is_ok())
     }
 
     /// Record in the store what the user granted plug-in `id` (`None`: nothing), leaving the store's
@@ -1658,17 +2154,26 @@ impl Session {
     /// doesn't grant it again. The generation is never read from the file; when it can't be raised,
     /// nothing is recorded. When the key store can't be reached ([`Trust::Unknown`], or
     /// a key can't be made or kept), the file is left as it is and nothing is recorded, and an entry
-    /// for `id` stays; a removal then reports a failure, also when the file doesn't name `id`. A
-    /// grants file that is too large, can't be read or doesn't hold a list is left as it is, with a
+    /// for `id` stays; a removal then reports a failure, also when the file doesn't name `id`. When
+    /// the key store fails only once the file is written, the new file stays and grants nothing
+    /// ([`put_grants`]). A grants file that is too large, can't be read or doesn't hold a list is left as it is, with a
     /// log record, and nothing is recorded; so is one whose new content would be larger than
     /// `MAX_GRANTS_FILE`. A removal still holds for a file that is too large or doesn't hold a list
     /// once the generation is raised ([`retire_signed_copies`]). The file is read and
-    /// written in `turn`. → whether the store now holds what was asked (`false` without a folder,
-    /// and when `turn` isn't held). When it does, the grant kept for `id` counts again, for every
-    /// session in the process attached to the store ([`Session::ignore_stored_grant`]).
-    pub(crate) fn store_grant_in(&self, turn: &StoreTurn, id: &str, grant: Option<vectorcraft_plugins::permissions::Grant>) -> bool {
-        let done = turn.held() && self.write_grant(id, grant);
-        if done && let Some(key) = self.plugin_dir.as_deref().map(plugin_store_key) {
+    /// written in `turn`. → `Ok` when the store now holds what was asked, else why it doesn't
+    /// ([`GrantNotStored::Store`] without a folder, and when `turn` isn't held). When it does, the
+    /// grant kept for `id` counts again, for every session in the process attached to the store
+    /// ([`Session::ignore_stored_grant`]).
+    pub(crate) fn store_grant_in(
+        &self,
+        turn: &StoreTurn,
+        id: &str,
+        grant: Option<vectorcraft_plugins::permissions::Grant>,
+    ) -> Result<(), GrantNotStored> {
+        let done = if turn.held() { self.write_grant(id, grant) } else { Err(GrantNotStored::Store) };
+        if done.is_ok()
+            && let Some(key) = self.plugin_dir.as_deref().map(plugin_store_key)
+        {
             let mut shared = IGNORED_PLUGIN_GRANTS.lock().unwrap_or_else(|e| e.into_inner());
             let entry = (key, id.to_string());
             shared.ignored.remove(&entry);
@@ -1714,8 +2219,9 @@ impl Session {
         }
     }
 
-    fn write_grant(&self, id: &str, grant: Option<vectorcraft_plugins::permissions::Grant>) -> bool {
-        let Some(dir) = &self.plugin_dir else { return false };
+    /// [`Session::store_grant_in`] without the turn and the grants that stopped counting.
+    fn write_grant(&self, id: &str, grant: Option<vectorcraft_plugins::permissions::Grant>) -> Result<(), GrantNotStored> {
+        let Some(dir) = &self.plugin_dir else { return Err(GrantNotStored::Store) };
         let mut file = match read_grants(dir) {
             Ok(file) => file,
             Err(e) => {
@@ -1723,19 +2229,19 @@ impl Session {
                 // A file that is too large or doesn't hold a list grants nothing and is left as it
                 // is, but a signed copy made before it must not grant `id` again once it is put back:
                 // the removal holds once no such copy can.
-                return grant.is_none() && !e.unread && retire_signed_copies(dir);
+                return if grant.is_none() && !e.unread { retire_signed_copies(dir) } else { Err(GrantNotStored::Store) };
             }
         };
         #[cfg(test)]
         if let Some(between) = AFTER_GRANTS_READ.take() {
             between();
         }
-        match (file.trust, &grant) {
+        match (&file.trust, &grant) {
             // Nothing in the file can be checked, so nothing in it is rewritten: a grant holds for
             // the session only, and one the file may still hold for `id` can't be removed. A file
             // that doesn't name `id` may not be the one the kept generation was signed for, so the
             // removal isn't known to hold either.
-            (Trust::Unknown, _) => return false,
+            (Trust::Unknown(e), _) => return Err(GrantNotStored::KeyStore(e.clone())),
             // The file grants nothing. A new grant replaces it with a signed file that holds that
             // grant alone; removing one takes its entry out and leaves the rest unsigned.
             (Trust::Unsigned, Some(_)) => {
@@ -1760,7 +2266,7 @@ impl Session {
             // is the latest, so every copy that does is at an earlier generation already. The new
             // generation is past every one a file was signed at, so the file left in place grants
             // nothing either.
-            return !removing || (file.present && file.trust == Trust::Signed) || retire_signed_copies(dir);
+            return if !removing || (file.present && file.trust == Trust::Signed) { Ok(()) } else { retire_signed_copies(dir) };
         }
         let mut entries: Vec<serde_json::Value> = file.grants.into_values().filter_map(|g| serde_json::to_value(g).ok()).collect();
         entries.extend(file.other);
@@ -1769,10 +2275,8 @@ impl Session {
         }
         // An unsigned file loses an entry: the generation is raised first, so that no signed copy
         // made before brings the entry back, nor the file itself when it can't be rewritten.
-        if raise_generation(dir).is_none() {
-            return false;
-        }
-        if entries.is_empty() { take(dir, GRANTS_FILE) } else { put_grants(dir, entries, false) }
+        raise_generation(dir)?;
+        if entries.is_empty() { GrantNotStored::unless(take(dir, GRANTS_FILE)) } else { put_grants(dir, entries, false) }
     }
 
     /// Whether the store holds, or may hold, an entry for the plug-in `id`, including one this
@@ -2470,7 +2974,7 @@ impl GrantsFile {
 }
 
 /// Whether a grants file was written by VectorCraft for its folder ([`grant_keys`]).
-#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Default, Clone, PartialEq, Eq, Debug)]
 enum Trust {
     /// There is no file, or it is at the generation kept for its folder and carries the MAC of that
     /// generation, its grants and its folder made with the user's key.
@@ -2481,9 +2985,32 @@ enum Trust {
     /// (its generation is not the one the key store keeps), or the key store holds no key. It grants
     /// nothing.
     Unsigned,
-    /// The key store can't be reached, so it is not known which. It grants nothing, and is left as
-    /// it is.
-    Unknown,
+    /// The key store can't be reached (the error says why), so it is not known which. It grants
+    /// nothing, and is left as it is.
+    Unknown(grant_keys::KeyStoreError),
+}
+
+/// Why a plug-in store didn't record a grant or its removal ([`Session::store_grant_in`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum GrantNotStored {
+    /// The key store that signs the grants file couldn't be reached, read or written.
+    KeyStore(grant_keys::KeyStoreError),
+    /// The store has no folder, its turn isn't held, or its grants file can't be read, written or
+    /// removed, or would be too large.
+    Store,
+}
+
+impl GrantNotStored {
+    /// `Ok` when the store's folder took the change (`done`), else [`GrantNotStored::Store`].
+    fn unless(done: bool) -> Result<(), Self> {
+        if done { Ok(()) } else { Err(Self::Store) }
+    }
+}
+
+impl From<grant_keys::KeyStoreError> for GrantNotStored {
+    fn from(e: grant_keys::KeyStoreError) -> Self {
+        Self::KeyStore(e)
+    }
 }
 
 /// The version of the grants file this version writes ([`SignedGrants::version`]).
@@ -2543,13 +3070,13 @@ fn trust_of(dir: &Path, signed: &SignedGrants) -> Trust {
         Ok(_) => Trust::Unsigned,
         Err(e) => {
             log::warn!("can't check the stored plug-in grants {}: {e}", dir.join(GRANTS_FILE).display());
-            Trust::Unknown
+            Trust::Unknown(e)
         }
     }
 }
 
 /// Write `entries` as the grants file of the plug-in store `dir`, pretty-printed, or compact when
-/// that is larger than [`MAX_GRANTS_FILE`] → whether it went there; the file is not written when the
+/// that is larger than [`MAX_GRANTS_FILE`] → `Ok` when it went there; the file is not written when the
 /// key or the generation can't be had or it is too large either way. When `signed`, the generation
 /// is raised first ([`raise_generation`]), the file is written at the generation after the raised one
 /// with its MAC, and the key store keeps that generation once the file is written. Every signed write
@@ -2560,48 +3087,43 @@ fn trust_of(dir: &Path, signed: &SignedGrants) -> Trust {
 /// grants nothing and its plug-ins ask again. When the file's generation can't be kept, the file is
 /// at a generation the key store doesn't hold, so it grants nothing either. Both report a failure.
 /// Call it in the store's turn ([`StoreTurn`]).
-fn put_grants(dir: &Path, entries: Vec<serde_json::Value>, signed: bool) -> bool {
+fn put_grants(dir: &Path, entries: Vec<serde_json::Value>, signed: bool) -> Result<(), GrantNotStored> {
     let path = dir.join(GRANTS_FILE);
     let folder = plugin_store_key(dir);
     if !signed {
         return match grants_bytes(serde_json::to_value(entries).ok()) {
-            Some(bytes) => put(dir, GRANTS_FILE, &bytes),
+            Some(bytes) => GrantNotStored::unless(put(dir, GRANTS_FILE, &bytes)),
             None => {
                 log::warn!("not updating the stored plug-in grants {}: {}", path.display(), too_large(MAX_GRANTS_FILE));
-                false
+                Err(GrantNotStored::Store)
             }
         };
     }
-    let key = match grant_keys::signing_key() {
-        Ok(key) => key,
-        Err(e) => {
-            log::warn!("not updating the stored plug-in grants {}: {e}", path.display());
-            return false;
-        }
-    };
+    let not_updating = |e: &grant_keys::KeyStoreError| log::warn!("not updating the stored plug-in grants {}: {e}", path.display());
+    let key = grant_keys::signing_key().inspect_err(not_updating)?;
     // A file too large to keep is found before the raise, at the generation it would be written at
     // (three past the kept one, [`raise_generation`]) and a MAC of its length, so the file in place
-    // keeps its grants when nothing can be written. When the kept generation can't be read, the raise
-    // fails too.
-    let expected = grant_keys::current_generation(&folder).ok().and_then(|kept| kept.checked_add(3)).unwrap_or(u64::MAX);
+    // keeps its grants when nothing can be written.
+    let kept = grant_keys::current_generation(&folder).inspect_err(not_updating)?;
+    let expected = kept.saturating_add(3);
     let mut file =
         SignedGrants { version: GRANTS_VERSION, generation: Some(expected), grants: entries, mac: Some("0".repeat(2 * grant_keys::KEY_LEN)) };
     if grants_bytes(serde_json::to_value(&file).ok()).is_none() {
         log::warn!("not updating the stored plug-in grants {}: {}", path.display(), too_large(MAX_GRANTS_FILE));
-        return false;
+        return Err(GrantNotStored::Store);
     }
-    let Some(raised) = raise_generation(dir) else { return false };
-    let Some(next) = raised.checked_add(1) else {
+    let Some(next) = raise_generation(dir)?.checked_add(1) else {
         log::warn!("not updating the stored plug-in grants {}: the generation can't be raised", path.display());
-        return false;
+        return Err(GrantNotStored::Store);
     };
     file.generation = Some(next);
     file.mac = serde_json::to_vec(&file.grants).ok().and_then(|grants| grant_keys::sign(&key, &folder, next, &grants));
     let Some(bytes) = file.mac.as_ref().and_then(|_| grants_bytes(serde_json::to_value(&file).ok())) else {
         log::warn!("not updating the stored plug-in grants {}: {}", path.display(), too_large(MAX_GRANTS_FILE));
-        return false;
+        return Err(GrantNotStored::Store);
     };
-    put(dir, GRANTS_FILE, &bytes) && keep_generation(dir, &folder, next)
+    GrantNotStored::unless(put(dir, GRANTS_FILE, &bytes))?;
+    keep_generation(dir, &folder, next)
 }
 
 /// `file` written as the bytes of a grants file: pretty-printed, or compact when that is larger than
@@ -2612,62 +3134,55 @@ fn grants_bytes(file: Option<serde_json::Value>) -> Option<Vec<u8>> {
 }
 
 /// Keep `generation` for the grants file of the plug-in store `dir` (whose folder is `folder`) →
-/// whether the key store kept it; a failure is logged.
-fn keep_generation(dir: &Path, folder: &Path, generation: u64) -> bool {
-    match grant_keys::set_current_generation(folder, generation) {
-        Ok(()) => true,
-        Err(e) => {
-            log::warn!("the stored plug-in grants {} grant nothing: their generation wasn't kept ({e})", dir.join(GRANTS_FILE).display());
-            false
-        }
-    }
+/// `Ok` when the key store kept it; a failure is logged.
+fn keep_generation(dir: &Path, folder: &Path, generation: u64) -> Result<(), GrantNotStored> {
+    grant_keys::set_current_generation(folder, generation).inspect_err(|e| {
+        log::warn!("the stored plug-in grants {} grant nothing: their generation wasn't kept ({e})", dir.join(GRANTS_FILE).display());
+    })?;
+    Ok(())
 }
 
-/// Remove the signed grants file of the plug-in store `dir` → whether it is gone. Its generation is
+/// Remove the signed grants file of the plug-in store `dir` → `Ok` when it is gone. Its generation is
 /// raised first, so that no copy of the file grants anything once it is gone. The generation stays
 /// raised when the file can't be removed: the file left in place then grants nothing, and its
 /// plug-ins ask again. The file holds no grant but the one being removed. Nothing is removed when
 /// the generation can't be raised. Call it in the store's turn ([`StoreTurn`]).
-fn take_signed_grants(dir: &Path) -> bool {
-    raise_generation(dir).is_some() && take(dir, GRANTS_FILE)
+fn take_signed_grants(dir: &Path) -> Result<(), GrantNotStored> {
+    raise_generation(dir)?;
+    GrantNotStored::unless(take(dir, GRANTS_FILE))
 }
 
 /// Keep a generation two past the one kept for the grants file of the plug-in store `dir`, so that
-/// no signed copy of the file made before grants anything → the generation kept now; `None`, with a
-/// log record, when the key store can't read or keep it or the generation is within two of the
-/// largest 64-bit value. A signed write whose generation wasn't kept is at the generation after the
+/// no signed copy of the file made before grants anything → the generation kept now; an error, with
+/// a log record, when the key store can't read or keep it ([`GrantNotStored::KeyStore`]) or the
+/// generation is within two of the largest 64-bit value ([`GrantNotStored::Store`]). A signed write whose generation wasn't kept is at the generation after the
 /// kept one ([`put_grants`]), so the new generation is past it too. The generation comes from the
 /// key store alone, never from a file, which anyone can edit, and it is never lowered again.
-fn raise_generation(dir: &Path) -> Option<u64> {
+fn raise_generation(dir: &Path) -> Result<u64, GrantNotStored> {
     let folder = plugin_store_key(dir);
-    let raised = grant_keys::current_generation(&folder).and_then(|generation| {
-        // A signed write goes one past the raised generation, so that one must fit too.
-        let next = generation.checked_add(3).and(generation.checked_add(2));
-        let next = next.ok_or_else(|| grant_keys::KeyStoreError("the generation can't be raised".into()))?;
-        grant_keys::set_current_generation(&folder, next).map(|()| next)
-    });
-    match raised {
-        Ok(generation) => Some(generation),
-        Err(e) => {
-            log::warn!("not changing the stored plug-in grants {}: {e}", dir.join(GRANTS_FILE).display());
-            None
-        }
-    }
+    let not_changing = |why: &dyn std::fmt::Display| log::warn!("not changing the stored plug-in grants {}: {why}", dir.join(GRANTS_FILE).display());
+    let generation = grant_keys::current_generation(&folder).inspect_err(|e| not_changing(e))?;
+    // A signed write goes one past the raised generation, so that one must fit too.
+    let Some(next) = generation.checked_add(3).and(generation.checked_add(2)) else {
+        not_changing(&"the generation can't be raised");
+        return Err(GrantNotStored::Store);
+    };
+    grant_keys::set_current_generation(&folder, next).inspect_err(|e| not_changing(e))?;
+    Ok(next)
 }
 
 /// Make sure no signed copy of an earlier grants file of the plug-in store `dir` grants anything →
-/// whether none can: the generation is raised ([`raise_generation`]) when the key store holds a key,
-/// and left as it is when it holds none, since no file is then signed. `false`, with a log record,
-/// when the key store can't read or keep it. Call it in the store's turn ([`StoreTurn`]).
-fn retire_signed_copies(dir: &Path) -> bool {
-    match grant_keys::current_key() {
-        Ok(None) => true,
-        Ok(Some(_)) => raise_generation(dir).is_some(),
-        Err(e) => {
-            log::warn!("not changing the stored plug-in grants {}: {e}", dir.join(GRANTS_FILE).display());
-            false
-        }
+/// `Ok` when none can: the generation is raised ([`raise_generation`]) when the key store holds a
+/// key, and left as it is when it holds none, since no file is then signed. An error, with a log
+/// record, when the key store can't read or keep it or it can't be raised. Call it in the store's
+/// turn ([`StoreTurn`]).
+fn retire_signed_copies(dir: &Path) -> Result<(), GrantNotStored> {
+    let key =
+        grant_keys::current_key().inspect_err(|e| log::warn!("not changing the stored plug-in grants {}: {e}", dir.join(GRANTS_FILE).display()))?;
+    if key.is_some() {
+        raise_generation(dir)?;
     }
+    Ok(())
 }
 
 /// Why the grants file of a plug-in store gave no grants.

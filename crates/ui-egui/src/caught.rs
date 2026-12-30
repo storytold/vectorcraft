@@ -126,7 +126,7 @@ impl VectorcraftApp {
                 return;
             }
         }
-        let ends = behind.is_some() && (canvas::busy_tool(self) || self.session.pointer_held());
+        let ends = behind.is_some() && (canvas::busy_tool(self) || self.session.tool_holds_loaded_text() || self.session.pointer_held());
         self.caught.behind = behind;
         if ends {
             self.end_canvas_work();
@@ -163,8 +163,10 @@ impl VectorcraftApp {
         if self.caught.logged.insert(BuildHasherDefault::<DefaultHasher>::default().hash_one(msg)) {
             guard::log_caught(msg);
         }
-        #[cfg(test)]
-        crate::testing::note_caught_panic(msg);
+        #[cfg(any(test, feature = "testing"))]
+        if crate::under_test() {
+            crate::testing::note_caught_panic(msg);
+        }
     }
 
     /// After a pass that panicked with `msg`: nothing it left open or held reaches the next pass, which draws the whole
@@ -249,7 +251,7 @@ impl VectorcraftApp {
             if self.canvas.grab.is_some() || (ends && self.session.pointer_held()) {
                 canvas::drop_press(self);
             }
-            if ends && canvas::busy_tool(self) {
+            if ends && (canvas::busy_tool(self) || self.session.tool_holds_loaded_text()) {
                 canvas::end_picks(self);
             }
         });

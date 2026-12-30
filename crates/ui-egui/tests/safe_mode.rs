@@ -347,6 +347,20 @@ fn a_dialog_that_replaces_the_choice_leaves_it_waiting() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The Safe Mode notice goes before a notice the start already shows, such as one about the saved preferences.
+#[test]
+fn the_safe_mode_notice_keeps_an_earlier_start_notice() {
+    let _f = fresh();
+    let temp = tempfile::tempdir().unwrap();
+    let launch_dir = temp.path().join("Launch");
+    let stopped = ui::begin_launch(Some(&launch_dir), true);
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.status("an earlier notice");
+    ui::after_start(&mut app, stopped);
+    assert_eq!(app.ui.status, format!("{}; an earlier notice", vectorcraft_plugins::Error::SafeMode));
+    done(&launch_dir);
+}
+
 #[test]
 fn the_safe_mode_flag_asks_nothing_and_loads_nothing() {
     let _f = fresh();

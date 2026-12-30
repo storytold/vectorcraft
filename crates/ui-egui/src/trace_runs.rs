@@ -183,20 +183,31 @@ pub fn wait_until_done(app: &mut VectorcraftApp, limit: std::time::Duration) -> 
 /// [`poll`] does once it is done.
 #[cfg(test)]
 pub(crate) fn finish_all(app: &mut VectorcraftApp) {
-    while let Some(r) = app.trace_runs.running.first() {
-        let done = r.done.recv().ok();
-        land(app, 0, done);
-    }
+    while finish_first(app) {}
+}
+
+/// Waits for the trace that started first and applies it → whether there was one.
+#[cfg(test)]
+pub(crate) fn finish_first(app: &mut VectorcraftApp) -> bool {
+    let Some(r) = app.trace_runs.running.first() else { return false };
+    let done = r.done.recv().ok();
+    land(app, 0, done);
+    true
 }
 
 /// Takes trace `i`, which has ended with `done`, off the list and applies it.
 fn land(app: &mut VectorcraftApp, i: usize, done: Option<Done>) {
     let r = app.trace_runs.running.remove(i);
-    // The status bar no longer says it is tracing.
-    if app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
+    // The status bar no longer says it is tracing, unless the trace that took its place still runs.
+    let is_replaced = r.superseded && app.trace_runs.running.iter().any(|other| !other.token.is_cancelled());
+    if !is_replaced && app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
         app.ui.status.clear();
     }
     finish(app, r, done);
+    // The hover notes of a message that this one replaced; a script's failed print keeps its own.
+    if app.ui.script_print_failure_notes.is_empty() && app.ui.status_notes.as_ref().is_some_and(|(shown, _)| *shown != app.ui.status) {
+        app.ui.status_notes = None;
+    }
 }
 
 /// Applies trace `r`'s result in its document, which becomes the active one again, as its command

@@ -3,15 +3,18 @@
 //! object linked to the same files, and Missing Links from This Folder the selected ones and then
 //! every other missing link whose file name is in the new file's folder. Each Link Separately asks
 //! for a file for each link in turn, one OK each, and relinks them all at the last one. Every
-//! choice is one `links.relink` call: one undo step.
+//! choice is one `links.relink` call: one undo step. Rows with the same name show the folders of their linked files and
+//! the places of their embedded images.
 //!
-//! Fields: `ids` (the images and placed documents), `links` (`[{name, ids}]`, one row per linked
-//! file, as `links.check` lists them, then one per embedded image), `scope` (each|selected|all|missingInFolder; default
+//! Fields: `ids` (the images and placed documents), `links` (`[{name, ids}]`, one row per stored path
+//! and found file, then one per embedded image), `scope` (each|selected|all|missingInFolder; default
 //! selected), `path` (the file; picked when empty) and `paths` (with each: the files chosen so
 //! far, one per row of `links` in order; the next OK takes `path` or picks one for the next row).
 
 // PLAN: assumed craft_ui paths for CloseReason, HoldsOk, List, ListRow, SelectMode, ResetFooter, ResetPick, Field and craft_behavior's DisplayOrder/ItemSource.
 use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 
 use craft::behavior::{DisplayOrder, ItemSource};
 use craft::host::{Host, PickId, PickRequest};
@@ -25,15 +28,21 @@ use craft::ui::pickers::Select;
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::overlay::CloseReason;
 use serde_json::{Value, json};
+use vectorcraft_doc::hit::drawn_document;
+use vectorcraft_doc::links::path_separators;
+use vectorcraft_doc::{Document, LinkInfo, Node, NodeId, NodeKind};
+use vectorcraft_engine::cmd::links::with_brush_art;
 
 use crate::VectorcraftApp;
 
-const KEY: &str = "relink";
+pub(crate) const KEY: &str = "relink";
 const CMD: &str = "links.relink";
 /// The Replace choices, in the order the select lists them.
 const SCOPES: [&str; 4] = ["each", "selected", "all", "missingInFolder"];
 /// The rows the link list shows before it scrolls.
 const LIST_ROWS: u16 = 6;
+/// The most lines the text under a link row's name can take.
+const DETAIL_LINES: u8 = 3;
 
 fn scope_label(scope: &str) -> Label {
     match scope {
@@ -65,30 +74,25 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         return Err("select the images to relink, or pass ids".into());
     }
     let check = app.session.execute("links.check", &json!({ "ids": ids })).map_err(|e| e.to_string())?;
-    // One row per file: objects showing different content of one file (pages of a PDF) share it.
-    let mut by_path: Vec<(Value, Value, Vec<Value>)> = vec![];
-    for l in check["links"].as_array().into_iter().flatten() {
-        let ids = l["ids"].as_array().cloned().unwrap_or_default();
-        match by_path.iter_mut().find(|(path, _, _)| *path == l["path"]) {
-            Some((_, _, all)) => all.extend(ids),
-            None => by_path.push((l["path"].clone(), l["name"].clone(), ids)),
-        }
-    }
-    let mut links: Vec<Value> = by_path.into_iter().map(|(_, name, ids)| json!({ "name": name, "ids": ids })).collect();
+    let st = app.session.active().ok_or("no document open")?;
+    let mut links = linked_rows(&check, &st.doc);
     // Embedded images have no link: each gets a row of its own, named as the Links panel lists it.
-    let linked: Vec<&Value> = links.iter().flat_map(|l| l["ids"].as_array().into_iter().flatten()).collect();
-    let mut embedded: Vec<Value> = vec![];
-    for id in ids.iter().filter(|id| !linked.contains(id)) {
-        if !embedded.contains(id) {
-            embedded.push(id.clone());
-        }
-    }
+    let mut listed: HashSet<&Value> = links.iter().flat_map(|l| &l.ids).collect();
+    let embedded: Vec<Value> = ids.iter().filter(|id| listed.insert(*id)).cloned().collect();
     if !embedded.is_empty() {
         let list = app.session.execute("links.list", &json!({})).map_err(|e| e.to_string())?;
-        let rows = list["links"].as_array().cloned().unwrap_or_default();
+        let mut rows = HashMap::new();
+        for row in list["links"].as_array().into_iter().flatten() {
+            rows.entry(&row["id"]).or_insert(row);
+        }
+        let first = links.len();
         for id in embedded {
-            let name = rows.iter().find(|r| r["id"] == id).map_or(Value::Null, |r| r["name"].clone());
-            links.push(json!({ "name": name, "ids": [id] }));
+            let name = rows.get(&id).and_then(|r| r["name"].as_str()).ok_or_else(|| format!("no image or placed document with id {id}"))?.to_owned();
+            links.push(LinkRow { name, ids: vec![id], ..LinkRow::default() });
+        }
+        let st = app.session.active().ok_or("no document open")?;
+        for (at, place) in image_places(app, &st.doc, &links, first, &rows) {
+            links[at].place = Some(place);
         }
     }
     let dialog = RelinkDialog::new(document, ids, links);
@@ -96,8 +100,303 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
+/// One row of the list: a linked file, or an embedded image.
+#[derive(Default)]
+struct LinkRow {
+    name: String,
+    /// The path the link stores. An embedded image has none, and `links.check` leaves out a path outside the read roots.
+    path: Option<String>,
+    /// The file the link finds away from `path`.
+    found: Option<String>,
+    /// Where an embedded image that shares its name with another row is in the document.
+    place: Option<ImagePlace>,
+    ids: Vec<Value>,
+}
+
+/// Where an embedded image is in the document.
+struct ImagePlace {
+    /// Its layer and artboard, or its definition, plus its opacity mask when present.
+    holder: String,
+    /// Its position as the Transform panel shows it. An image in a definition has none.
+    position: Option<String>,
+    /// Its place in the order the document stores its objects, the backmost first.
+    order: usize,
+}
+
+/// A stored object at its drawn position.
+struct Stored<'a> {
+    node: &'a Node,
+    /// [`ImagePlace::order`].
+    order: usize,
+}
+
+/// The place of each embedded image of `links` (the rows from `first` on) that shares its name with another row, by the
+/// row's index. `doc` is the active document, and `listed` holds the rows of `links.list` by id.
+fn image_places(app: &VectorcraftApp, doc: &Document, links: &[LinkRow], first: usize, listed: &HashMap<&Value, &Value>) -> Vec<(usize, ImagePlace)> {
+    let mut named: HashMap<&str, usize> = HashMap::new();
+    for link in links {
+        *named.entry(&link.name).or_default() += 1;
+    }
+    let shared: Vec<_> = links
+        .iter()
+        .enumerate()
+        .skip(first)
+        .filter(|(_, link)| named[link.name.as_str()] > 1)
+        .filter_map(|(at, link)| {
+            let id = link.ids.first()?;
+            Some((at, NodeId(id.as_u64()?), &listed.get(id)?["owner"]))
+        })
+        .collect();
+    if shared.is_empty() {
+        return vec![];
+    }
+    let doc = with_brush_art(doc);
+    let mut masked = HashMap::new();
+    doc.visit_stored(|node, place| {
+        if let Some(object) = place.mask_of {
+            masked.entry(node.id).or_insert(object);
+        }
+    });
+    // A mask can be on an object that is in a mask itself. The art of a definition is not on the canvas.
+    let on_canvas = |mut id: NodeId, owner: &Value| {
+        while let Some(&object) = masked.get(&id) {
+            id = object;
+        }
+        (owner.is_null() || owner["kind"] == "layers").then_some(id)
+    };
+    // A blend can turn or move its keys, with their linked masks: they are measured where the canvas shows them.
+    let drawn = drawn_document(&doc, shared.iter().filter_map(|&(_, id, owner)| on_canvas(id, owner)));
+    let mut stored = HashMap::new();
+    let mut order = 0;
+    let mut last_root = None;
+    let mut variant = false;
+    drawn.visit_stored(|node, place| {
+        order += 1;
+        if last_root != Some(place.root) {
+            last_root = Some(place.root);
+            variant = drawn.is_variant_art(place.root);
+        }
+        if !variant {
+            stored.entry(node.id).or_insert(Stored { node, order });
+        }
+    });
+    let place = |id, owner| image_place(app, &drawn, &stored, id, on_canvas(id, owner), owner);
+    shared.into_iter().filter_map(|(at, id, owner)| Some((at, place(id, owner)?))).collect()
+}
+
+/// Where image `id` is drawn in `doc`. `stored` holds the objects of `doc` by id, `on_canvas` is the image or the
+/// object of the layer tree whose opacity mask holds it, and `owner` comes from `links.list`.
+fn image_place(
+    app: &VectorcraftApp,
+    doc: &Document,
+    stored: &HashMap<NodeId, Stored<'_>>,
+    id: NodeId,
+    on_canvas: Option<NodeId>,
+    owner: &Value,
+) -> Option<ImagePlace> {
+    let lang = crate::i18n::current();
+    let named = |node: &Node| crate::panels::layers::shown_name(app, node, lang);
+    let image = stored.get(&id)?;
+    let masked = owner["maskOf"].as_u64().and_then(|m| stored.get(&NodeId(m)));
+    let mut parts = crate::panels::links::owner_lines(owner, masked.map(|object| named(object.node)));
+    let layer = on_canvas.and_then(|n| doc.layer_containing(n)).and_then(|n| doc.node(n));
+    parts.extend(layer.map(named));
+    let geometry = layer.and_then(|_| image.node.geometric_bounds());
+    parts.extend(geometry.and_then(|b| doc.artboard_for_bounds(b)).and_then(|i| doc.artboards.get(i)).map(|a| a.name.clone()));
+    // Measured as the Transform panel does. An object in a mask has only its geometry.
+    let measured = on_canvas
+        .filter(|&n| n == id)
+        .and_then(|_| vectorcraft_effects::preview::box_bounds_with(doc, &[id], app.session.bounds_measure(), true))
+        .map(|b| b.rect);
+    let position = measured.or(geometry).map(|b| {
+        let at = craft_geom::reference_point(b, app.ui.transform_panel.reference_point) - app.ruler_origin();
+        let unit = app.session.general_unit();
+        format!("{} {}, {} {}", tl!("X:"), unit.format(at.x), tl!("Y:"), unit.format(at.y))
+    });
+    Some(ImagePlace { holder: parts.join(", "), position, order: image.order })
+}
+
+impl LinkRow {
+    /// The file the row stands for: the one its link finds, else the one its link stores.
+    fn file(&self) -> Option<&str> {
+        self.found.as_deref().or(self.path.as_deref())
+    }
+}
+
+/// Recover stored paths that `links.check` leaves out.
+fn hidden_paths(links: &[Value], doc: &Document) -> HashMap<u64, String> {
+    let mut hidden: HashSet<_> =
+        links.iter().filter(|l| l["path"].is_null()).flat_map(|l| l["ids"].as_array().into_iter().flatten()).filter_map(Value::as_u64).collect();
+    let mut paths = HashMap::new();
+    if !hidden.is_empty() {
+        let doc = with_brush_art(doc);
+        doc.visit_stored(|node, place| {
+            if !hidden.contains(&node.id.0) || doc.is_variant_art(place.root) {
+                return;
+            }
+            let link = match &node.kind {
+                NodeKind::Image(image) => image.link.as_ref(),
+                NodeKind::PlacedDocument(placed) => Some(&placed.link),
+                _ => None,
+            };
+            if let Some(link) = link {
+                hidden.remove(&node.id.0);
+                paths.insert(node.id.0, link.path.clone());
+            }
+        });
+    }
+    paths
+}
+
+/// Group links by stored path and found file. A link whose stored path is unknown keeps its own row.
+fn linked_rows(check: &Value, doc: &Document) -> Vec<LinkRow> {
+    let links = check["links"].as_array().map_or(&[][..], Vec::as_slice);
+    let hidden = hidden_paths(links, doc);
+    let mut by_file = HashMap::new();
+    let mut rows: Vec<LinkRow> = vec![];
+    for l in links {
+        let (path, found) = (l["path"].as_str(), l["found"].as_str());
+        let ids = l["ids"].as_array().cloned().unwrap_or_default();
+        // Use recovered paths for grouping only. The row keeps the paths from the reply.
+        let stored = path.or_else(|| ids.iter().find_map(|id| hidden.get(&id.as_u64()?).map(String::as_str)));
+        let key = stored.map(|stored| (stored, found));
+        let at = rows.len();
+        let row = key.map_or(at, |key| *by_file.entry(key).or_insert(at));
+        if row == at {
+            rows.push(LinkRow {
+                name: l["name"].as_str().unwrap_or_default().to_owned(),
+                path: path.map(str::to_owned),
+                found: found.map(str::to_owned),
+                place: None,
+                ids,
+            });
+        } else {
+            rows[row].ids.extend(ids);
+        }
+    }
+    rows
+}
+
+/// The text under the name of a row that shares its name with another row. For a linked file it is the folder, or the
+/// path of the row's file when that file has another name (a link can find a renamed file). A row whose file another row
+/// finds too also shows the folder its link stores: `stored → found`. For an embedded image it is its [`ImagePlace`].
+#[derive(Clone)]
+struct RowDetail {
+    /// The end of the path, as many parts as it takes to differ from the other rows of the name.
+    shown: String,
+    whole: String,
+}
+
+/// The text under each row's name: the folders of the linked files ([`row_folders`]) and the places of the embedded
+/// images. An image also shows its position when another image of its name has the same holder, and images that still
+/// read the same are numbered from the front: `1/2`, `2/2`. A place reads `Embedded: …` when a linked file has the name.
+fn row_details(rows: &[LinkRow]) -> Vec<Option<RowDetail>> {
+    let mut details = row_folders(rows);
+    let linked: HashSet<&str> = rows.iter().filter(|row| row.place.is_none()).map(|row| row.name.as_str()).collect();
+    let places = || rows.iter().enumerate().filter_map(|(at, row)| Some((at, row.name.as_str(), row.place.as_ref()?)));
+    let mut held: HashMap<(&str, &str), usize> = HashMap::new();
+    for (_, name, place) in places() {
+        *held.entry((name, &place.holder)).or_default() += 1;
+    }
+    let mut same: HashMap<(&str, String), Vec<(usize, usize)>> = HashMap::new();
+    for (at, name, place) in places() {
+        let position = place.position.as_ref().filter(|_| held[&(name, place.holder.as_str())] > 1);
+        let shown = position.map_or_else(|| place.holder.clone(), |position| format!("{}, {position}", place.holder));
+        same.entry((name, shown)).or_default().push((place.order, at));
+    }
+    for ((name, shown), mut images) in same {
+        let shown = if linked.contains(name) { format!("{} {shown}", crate::i18n::colon(tl!("Embedded"))) } else { shown };
+        images.sort_unstable_by_key(|&(order, _)| Reverse(order));
+        for (i, &(_, at)) in images.iter().enumerate() {
+            let shown = if images.len() > 1 { format!("{shown}, {}/{}", i + 1, images.len()) } else { shown.clone() };
+            details[at] = Some(RowDetail { whole: shown.clone(), shown });
+        }
+    }
+    details
+}
+
+/// The folder each row shows: `None` for a row whose name no other row has, and for one without a known folder.
+fn row_folders(rows: &[LinkRow]) -> Vec<Option<RowDetail>> {
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (at, row) in rows.iter().enumerate() {
+        by_name.entry(&row.name).or_default().push(at);
+    }
+    let mut folders = vec![None; rows.len()];
+    for places in by_name.into_values().filter(|places| places.len() > 1) {
+        let mut finds: HashMap<&str, usize> = HashMap::new();
+        for file in places.iter().filter_map(|&at| rows[at].file()) {
+            *finds.entry(file).or_default() += 1;
+        }
+        let place = |at: usize, path: &str| {
+            let link = LinkInfo::new(path);
+            let whole = if link.name() == rows[at].name { link.folder() } else { path };
+            Place { at, whole: whole.to_owned(), separators: path_separators(path) }
+        };
+        let files: Vec<Place> = places.iter().filter_map(|&at| Some(place(at, rows[at].file()?))).collect();
+        for (at, folder) in places_apart(&files) {
+            folders[at] = Some(folder);
+        }
+        // Rows that find one file differ by the paths their links store.
+        let stored = places.iter().filter_map(|&at| {
+            let (path, found) = (rows[at].path.as_deref()?, rows[at].found.as_deref()?);
+            (finds[found] > 1).then(|| place(at, path))
+        });
+        for (at, from) in places_apart(&stored.collect::<Vec<_>>()) {
+            folders[at] = Some(match folders[at].take() {
+                Some(to) => RowDetail { shown: format!("{} → {}", from.shown, to.shown), whole: format!("{} → {}", from.whole, to.whole) },
+                None => from,
+            });
+        }
+    }
+    folders
+}
+
+/// Where the file of row `at` is: its folder, or its path ([`RowDetail`]).
+struct Place {
+    at: usize,
+    whole: String,
+    separators: &'static [char],
+}
+
+impl Place {
+    /// The last `parts` parts of the path; the whole path when it has no more than that.
+    fn end(&self, parts: usize) -> &str {
+        let start = self.whole.rmatch_indices(self.separators).nth(parts - 1).map_or(0, |(at, separator)| at + separator.len());
+        self.whole.get(start..).unwrap_or(&self.whole)
+    }
+}
+
+/// Each of `places` with its row and an end of its path that no other path among them is shown by. An end grows by one
+/// part while another path is shown by the same one. A file whose path names no folder is left out.
+fn places_apart(places: &[Place]) -> Vec<(usize, RowDetail)> {
+    let mut shown: Vec<(&Place, usize)> = places.iter().filter(|place| !place.whole.is_empty()).map(|place| (place, 1)).collect();
+    loop {
+        // Each end shown, with a path that has it and whether every path with that end is that one.
+        let mut ends: HashMap<&str, (&str, bool)> = HashMap::new();
+        for &(place, parts) in &shown {
+            let whole = place.whole.as_str();
+            ends.entry(place.end(parts)).and_modify(|(first, only)| *only &= *first == whole).or_insert((whole, true));
+        }
+        // An end that is the whole path stays, so the loop stops.
+        let mut grew = false;
+        for (place, parts) in &mut shown {
+            let end = place.end(*parts);
+            if !ends[end].1 && end != place.whole {
+                *parts += 1;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    shown.into_iter().map(|(place, parts)| (place.at, RowDetail { shown: place.end(parts).to_owned(), whole: place.whole.clone() })).collect()
+}
+
 /// The relink rule: one `links.relink` call with the answer's parameters, and the status it earns. OK is refused in
-/// another document, and in the opening document after File > Revert has replaced its content.
+/// another document, and in the opening document after File > Revert has replaced its content. The files are read off
+/// the UI thread where Place reads them there ([`crate::placing::relink`]): the dialog then closes, and the status bar
+/// says when one can't be read.
 fn relink(app: &mut VectorcraftApp, ((document, reverts), params): &((u64, u64), Value)) -> Result<(), String> {
     let refusal = match app.session.active() {
         Some(st) if st.uid == *document && st.reverts == *reverts => None,
@@ -108,10 +407,13 @@ fn relink(app: &mut VectorcraftApp, ((document, reverts), params): &((u64, u64),
         app.status(reason);
         return Err(reason.to_owned());
     }
-    let r = app.run(CMD, params.clone())?;
-    let missed: Vec<&str> = r["notFound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    app.status(crate::panels::links::relinked_status_missed(r["relinked"].as_array().map_or(0, Vec::len), &missed));
-    Ok(())
+    crate::placing::relink_one(app, params.clone(), |app, p| {
+        let r = app.run(CMD, p)?;
+        let missed: Vec<&str> = r["notFound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let status = crate::panels::links::relinked_status_missed(r["relinked"].as_array().map_or(0, Vec::len), &missed);
+        app.status(crate::panels::links::with_warnings(status, &r));
+        Ok(())
+    })
 }
 
 /// The link names as the list's rows; a row's key is its place.
@@ -140,7 +442,9 @@ pub(crate) struct RelinkDialog {
     /// The document that owns the link IDs: its uid and revert count.
     document: (u64, u64),
     ids: Vec<Value>,
-    links: Vec<Value>,
+    links: Vec<LinkRow>,
+    /// The text each of `links` shows under its name ([`row_details`]).
+    details: Vec<Option<RowDetail>>,
     scope: String,
     path: String,
     paths: Vec<String>,
@@ -150,11 +454,12 @@ pub(crate) struct RelinkDialog {
 }
 
 impl RelinkDialog {
-    fn new(document: (u64, u64), ids: Vec<Value>, links: Vec<Value>) -> Self {
+    fn new(document: (u64, u64), ids: Vec<Value>, links: Vec<LinkRow>) -> Self {
         RelinkDialog {
             id: dialog_id(KEY),
             document,
             ids,
+            details: row_details(&links),
             links,
             scope: "selected".into(),
             path: String::new(),
@@ -165,7 +470,7 @@ impl RelinkDialog {
     }
 
     fn names(&self) -> Vec<String> {
-        self.links.iter().map(|l| l["name"].as_str().unwrap_or_default().to_owned()).collect()
+        self.links.iter().map(|l| l.name.clone()).collect()
     }
 
     /// OK: the file in `path` (set by automation), else a file picked from the user. Does nothing while an answer is
@@ -194,7 +499,7 @@ impl RelinkDialog {
             if self.paths.len() < self.links.len() {
                 return;
             }
-            let entries: Vec<Value> = self.links.iter().zip(&self.paths).map(|(l, p)| json!({ "ids": l["ids"], "path": p })).collect();
+            let entries: Vec<Value> = self.links.iter().zip(&self.paths).map(|(l, p)| json!({ "ids": l.ids, "path": p })).collect();
             self.held.file(json!({ "scope": "each", "paths": entries }));
         } else {
             self.held.file(json!({ "ids": self.ids, "path": path, "scope": self.scope }));
@@ -245,7 +550,7 @@ impl StackDialog for RelinkDialog {
         let names = self.names();
         let (each, done) = (self.scope == "each", self.paths.len());
         let entries: Vec<Entry<String>> = SCOPES.iter().map(|s| Entry::new((*s).to_owned(), scope_label(s))).collect();
-        let paths = &self.paths;
+        let (paths, details) = (&self.paths, &self.details);
         let mut taken = None;
         let footer = ResetFooter::new(ui, None, true);
         let shown = FormDialog::new(tl!("Relink"), Bind::bound(&mut self.scope))
@@ -262,6 +567,10 @@ impl StackDialog for RelinkDialog {
                 let source = Names(&names);
                 List::new(tl!("Links")).id_salt("links").select(SelectMode::None).max_rows(LIST_ROWS).show_items(ui, &source, &mut |&i, _| {
                     let row = ListRow::new(names[i].clone()).strong(each && i == done);
+                    let row = match &details[i] {
+                        Some(detail) => row.lines(detail.shown.clone()).line_limit(DETAIL_LINES).room_tip(detail.whole.clone()),
+                        None => row,
+                    };
                     match paths.get(i).filter(|_| each) {
                         Some(path) => {
                             let name = std::path::Path::new(path).file_name().map_or(path.clone(), |n| n.to_string_lossy().into_owned());
@@ -312,7 +621,9 @@ impl StackDialog for RelinkDialog {
     }
 
     fn json_fields(&self) -> Option<Value> {
-        Some(json!({ "ids": self.ids, "links": self.links, "scope": self.scope, "path": self.path, "paths": self.paths }))
+        // A caller with read roots can read a dialog opened without them, so a link's paths are left out.
+        let links: Vec<Value> = self.links.iter().map(|l| json!({ "name": l.name, "ids": l.ids })).collect();
+        Some(json!({ "ids": self.ids, "links": links, "scope": self.scope, "path": self.path, "paths": self.paths }))
     }
 
     fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
@@ -341,417 +652,119 @@ impl StackDialog for RelinkDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::picks::{answer_dialog, open_dialogs, scripted};
     use vectorcraft_engine::Session;
 
-    fn png(rgb: [u8; 3]) -> Vec<u8> {
-        let [r, g, b] = rgb;
-        let img = craft_image_codecs::Image::from_raw(
-            40,
-            30,
-            craft_image_codecs::ChannelLayout::Rgba,
-            craft_image_codecs::SampleType::U8,
-            [r, g, b, 255].repeat(40 * 30),
-        )
-        .unwrap();
-        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
-    }
+    include!("../tests/support/dialogs/relink/tests.rs");
 
-    /// A fresh folder with the PNG files `names` → (app with a document, folder).
-    fn setup(name: &str, names: &[&str]) -> (VectorcraftApp, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("vectorcraft-relink-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("new")).unwrap();
-        for n in names {
-            std::fs::write(dir.join(n), png([200, 0, 0])).unwrap();
-        }
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-        app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
-        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-        (app, dir)
-    }
-
-    fn place(app: &mut VectorcraftApp, path: &std::path::Path) -> u64 {
-        app.run("file.place", json!({"path": path.to_string_lossy()})).unwrap()["ids"][0].as_u64().unwrap()
-    }
-
-    fn link_path(app: &VectorcraftApp, id: u64) -> String {
-        let st = app.session.active().unwrap();
-        match st.doc.node(vectorcraft_doc::NodeId(id)).map(|n| &n.kind) {
-            Some(vectorcraft_doc::NodeKind::Image(im)) => im.link.as_ref().map(|l| l.path.clone()).unwrap_or_default(),
-            _ => String::new(),
-        }
-    }
-
-    fn new_file(dir: &std::path::Path, name: &str) -> String {
-        let p = dir.join("new").join(name);
-        std::fs::write(&p, png([0, 0, 200])).unwrap();
-        p.to_string_lossy().into_owned()
-    }
-
-    fn ctx(app: &VectorcraftApp) -> egui::Context {
-        app.ui_ctx.clone().expect("a window")
-    }
-
-    /// One frame of the dialogs, the held-OK pump, and the frame that closes an accepted dialog.
-    fn pass(app: &mut VectorcraftApp) {
-        let ctx = ctx(app);
-        let dialogs = app.dialogs().expect("a window");
-        for _ in 0..2 {
-            // With the app's frame input, as the hosts give it: the dialog takes its pick's answer from the host there.
-            crate::testing::part_frame(app, &ctx, egui::RawInput::default(), |_, ui| dialogs.with(|host| host.run(ui)));
-            crate::dialogs::host::pump(app, &ctx);
-        }
-    }
-
-    fn relink_dialog(app: &VectorcraftApp) -> craft::ui::dialog::OpenDialog {
-        open_dialogs(app).into_iter().find(|d| d.key.as_deref() == Some(KEY)).expect("the relink dialog")
-    }
-
-    fn fields(app: &VectorcraftApp) -> Value {
-        relink_dialog(app).fields.expect("fields")
-    }
-
-    /// Sets `set` and presses OK of the open Relink dialog.
-    fn ok(app: &mut VectorcraftApp, set: &[(&str, Value)]) {
-        let id = relink_dialog(app).id;
-        answer_dialog(app, id, set, true);
-        pass(app);
-    }
-
-    fn check_relink_stays_in_opening_drawing(native_picker: bool) {
-        let (mut app, dir) = setup(if native_picker { "opening-picker" } else { "opening-path" }, &["source.png", "destination.png"]);
-        let picker = scripted(&mut app);
-        let original = dir.join("source.png");
-        let destination = dir.join("destination.png");
-        let source_id = place(&mut app, &original);
-        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-        let destination_id = place(&mut app, &destination);
-        assert_eq!(source_id, destination_id, "linked objects may have the same local ID");
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        app.run("ui.relinkDialog", json!({"ids": [source_id]})).unwrap();
-        if native_picker {
-            ok(&mut app, &[]);
-        }
-
-        let selected = new_file(&dir, "replacement.png");
-        app.run("document.activate", json!({"index": 1})).unwrap();
-        let undo = app.session.active().unwrap().history.undo.len();
-        if native_picker {
-            picker.answer(&[&selected]);
-            pass(&mut app);
-        } else {
-            ok(&mut app, &[("path", json!(selected))]);
-        }
-        assert_eq!(link_path(&app, destination_id), destination.to_string_lossy());
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-        assert_eq!(app.ui.status, "Relink can only change links in the document where it was opened.");
-        let dialog = relink_dialog(&app).id;
-        assert!(matches!(app.dialogs().unwrap().with(|h| h.held_state(dialog)), Some(HeldOk::Refused(_))));
-
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        ok(&mut app, &[("path", json!(selected))]);
-        assert!(open_dialogs(&app).is_empty());
-        assert_eq!(link_path(&app, source_id), selected);
-        let _ = std::fs::remove_dir_all(dir);
+    /// The folder shown by the row of each `(name, path, found)`; an empty path or found is one the row has not.
+    fn shown_folders(rows: &[(&str, &str, &str)]) -> Vec<Option<String>> {
+        let given = |path: &str| (!path.is_empty()).then(|| path.to_owned());
+        let rows: Vec<LinkRow> = rows
+            .iter()
+            .map(|(name, path, found)| LinkRow { name: (*name).to_owned(), path: given(path), found: given(found), ..LinkRow::default() })
+            .collect();
+        row_folders(&rows).into_iter().map(|folder| folder.map(|f| f.shown)).collect()
     }
 
     #[test]
-    fn relink_opening_drawing_is_required_for_a_path_confirmation() {
-        check_relink_stays_in_opening_drawing(false);
-    }
-
-    #[test]
-    fn relink_opening_drawing_is_required_when_the_file_picker_answers() {
-        check_relink_stays_in_opening_drawing(true);
-    }
-
-    /// Opens Relink on a saved document's linked image and chooses a replacement (in `path`, or from the file picker
-    /// with `native_picker`) around File > Revert, then presses OK: the restored image keeps its link, no undo step is
-    /// recorded and the status line reports the revert. Reopened on the restored document, Relink relinks again.
-    fn check_relink_refused_after_file_revert(native_picker: bool) {
-        use crate::tests::panel_harness::Panel;
-
-        let (mut app, dir) = setup(if native_picker { "revert-picker" } else { "revert-path" }, &["photo.png"]);
-        let picker = scripted(&mut app);
-        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-        let original = dir.join("photo.png").to_string_lossy().into_owned();
-        let id = place(&mut app, &dir.join("photo.png"));
-        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
-        let chosen = new_file(&dir, "replacement.png");
-        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-        panel.room(egui::vec2(900.0, 700.0));
-        panel.app().run("ui.relinkDialog", json!({"ids": [id]})).unwrap();
-        panel.frame();
-        if native_picker {
-            panel.click("Relink…");
-            assert_eq!(picker.requests().len(), 1);
-        } else {
-            let dialog = relink_dialog(&panel.app()).id;
-            answer_dialog(&mut panel.app(), dialog, &[("path", json!(chosen))], false);
-        }
-        panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-
-        panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
-        assert_eq!(link_path(&panel.app(), id), original, "the same id names the restored image");
-        let undo = panel.app().session.active().unwrap().history.undo.len();
-        if native_picker {
-            picker.answer(&[&chosen]);
-            panel.frame();
-            panel.frame();
-        } else {
-            panel.click("Relink…");
-            panel.frame();
-        }
-        {
-            let app = panel.app();
-            assert_eq!(link_path(&app, id), original, "OK leaves the restored image's link unchanged");
-            assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-            assert_eq!(app.ui.status, "The document was reverted. Reopen this dialog to continue.");
-            let dialog = relink_dialog(&app).id;
-            assert!(matches!(app.dialogs().unwrap().with(|h| h.held_state(dialog)), Some(HeldOk::Refused(_))));
-        }
-
-        let ctx = ctx(&panel.app());
-        let dialogs = panel.app().dialogs().expect("a window");
-        let dialog = relink_dialog(&panel.app()).id;
-        dialogs.with(|host| host.cancel_by_id(&ctx, dialog));
-        panel.frame();
-        assert!(open_dialogs(&panel.app()).is_empty());
-        panel.app().run("ui.relinkDialog", json!({"ids": [id]})).unwrap();
-        panel.frame();
-        let dialog = relink_dialog(&panel.app()).id;
-        answer_dialog(&mut panel.app(), dialog, &[("path", json!(chosen))], false);
-        panel.click("Relink…");
-        panel.frame();
-        let app = panel.app();
-        assert!(open_dialogs(&app).is_empty());
-        assert_eq!(link_path(&app, id), chosen, "reopened, Relink relinks the restored image");
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
-        drop(app);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn relink_is_refused_after_file_revert_for_a_path_confirmation() {
-        check_relink_refused_after_file_revert(false);
-    }
-
-    #[test]
-    fn relink_is_refused_after_file_revert_when_the_file_picker_answers() {
-        check_relink_refused_after_file_revert(true);
-    }
-
-    #[test]
-    fn replace_popup_cancel_preserves_selected_instances_and_enter_relinks_all() {
-        use crate::tests::panel_harness::Panel;
-        use craft::ui::contract::Role;
-        use egui::{Key, Modifiers};
-
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        for commit in [false, true] {
-            let (mut app, dir) = setup(if commit { "popup-commit" } else { "popup-cancel" }, &["photo.png", "other.png"]);
-            let _scratch = Scratch(dir.clone());
-            let a = place(&mut app, &dir.join("photo.png"));
-            let b = place(&mut app, &dir.join("photo.png"));
-            let c = place(&mut app, &dir.join("other.png"));
-            let picker = scripted(&mut app);
-            let chosen = new_file(&dir, "replacement.png");
-            let original_path = dir.join("photo.png").to_string_lossy().into_owned();
-            let other_path = link_path(&app, c);
-            let original = app.session.active().unwrap().doc.clone();
-            let revision = app.session.active().unwrap().revision;
-            let undo = app.session.active().unwrap().history.undo.len();
-            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-            panel.room(egui::vec2(900.0, 700.0));
-            panel.app().run("ui.relinkDialog", json!({"ids": [a]})).unwrap();
-            panel.frame();
-            let before = fields(&panel.app());
-            panel.click_role("Replace:", Role::COMBO_BOX);
-            panel.key(Key::ArrowDown, Modifiers::NONE);
-            assert_eq!(fields(&panel.app())["scope"], "all", "the open popup previews All Instances");
-            panel.key(if commit { Key::Enter } else { Key::Escape }, Modifiers::NONE);
-            assert_eq!(fields(&panel.app())["scope"], if commit { "all" } else { "selected" });
-            if !commit {
-                assert_eq!(fields(&panel.app()), before, "Escape preserves all pending Relink fields");
-            }
-            assert_eq!(panel.app().session.active().unwrap().doc, original);
-            assert_eq!(panel.app().session.active().unwrap().revision, revision);
-            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
-            panel.click("Relink…");
-            assert_eq!(picker.requests().len(), 1);
-            picker.answer(&[&chosen]);
-            panel.frame();
-            panel.frame();
-            assert!(open_dialogs(&panel.app()).is_empty());
-            {
-                let app = panel.app();
-                assert_eq!(link_path(&app, a), chosen);
-                assert_eq!(link_path(&app, b), if commit { chosen.clone() } else { original_path.clone() });
-                assert_eq!(link_path(&app, c), other_path);
-                assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
-            }
-            panel.app().run("edit.undo", json!({})).unwrap();
-            assert_eq!(panel.app().session.active().unwrap().doc, original);
-        }
-    }
-
-    #[test]
-    fn relink_opens_with_the_replace_choice_and_all_instances_relinks_every_copy() {
-        let (mut app, dir) = setup("all", &["photo.png", "other.png"]);
-        let (a, b, c) = (place(&mut app, &dir.join("photo.png")), place(&mut app, &dir.join("photo.png")), place(&mut app, &dir.join("other.png")));
-        app.run("select.set", json!({"ids": [a]})).unwrap();
-        assert!(!crate::menus::enabled(&app, "ui.relinkDialog"), "Relink… is dimmed without a picker");
-        crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
-        assert!(crate::menus::enabled(&app, "ui.relinkDialog"));
-        app.run("ui.relinkDialog", json!({})).unwrap();
-        let f = fields(&app);
-        assert_eq!((f["scope"].as_str(), f["links"].as_array().map(Vec::len)), (Some("selected"), Some(1)));
-        let picked = new_file(&dir, "blue.png");
-        ok(&mut app, &[("scope", json!("all")), ("path", json!(picked))]);
-        assert!(open_dialogs(&app).is_empty());
-        assert_eq!((link_path(&app, a), link_path(&app, b)), (picked.clone(), picked.clone()));
-        assert_eq!(link_path(&app, c), dir.join("other.png").to_string_lossy());
-        app.run("edit.undo", json!({})).unwrap();
-        assert_eq!(link_path(&app, b), dir.join("photo.png").to_string_lossy(), "one undo step");
-        // Nothing selected and no ids: nothing to relink.
-        app.run("select.set", json!({"ids": []})).unwrap();
-        assert!(!crate::menus::enabled(&app, "ui.relinkDialog"));
-        assert!(app.run("ui.relinkDialog", json!({})).is_err());
-        assert!(app.run("ui.relinkDialog", json!({"ids": 3})).is_err(), "ids is a list");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// The web build's picks give no path to relink to: Relink… is dimmed there and refuses to open, with a file
-    /// service and a selected image, while the desktop with the same service offers it.
-    #[test]
-    fn relink_is_dimmed_and_refused_in_the_web_build() {
-        let (mut app, dir) = setup("web", &["photo.png"]);
-        let a = place(&mut app, &dir.join("photo.png"));
-        app.run("select.set", json!({"ids": [a]})).unwrap();
-        crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
-        assert!(crate::menus::enabled(&app, "ui.relinkDialog"), "the desktop offers Relink…");
-        app.services.download = Some(Box::new(|_, _| Ok(())));
-        assert!(!crate::menus::enabled(&app, "ui.relinkDialog"), "Relink… is dimmed in the web build");
-        assert!(app.run("ui.relinkDialog", json!({"ids": [a]})).is_err(), "Relink… refuses to open in the web build");
-        assert!(open_dialogs(&app).is_empty());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn each_link_separately_asks_for_a_file_for_each_link_then_relinks_them_all() {
-        let (mut app, dir) = setup("each", &["one.png", "two.png"]);
-        let picker = scripted(&mut app);
-        let (a, b) = (place(&mut app, &dir.join("one.png")), place(&mut app, &dir.join("two.png")));
-        let (x, y) = (new_file(&dir, "x.png"), new_file(&dir, "y.png"));
-        app.run("ui.relinkDialog", json!({"ids": [a, b]})).unwrap();
-        ok(&mut app, &[("scope", json!("each"))]);
-        picker.answer(&[&x]);
-        pass(&mut app);
-        assert_eq!(fields(&app)["paths"], json!([x]), "asks for the next link's file");
-        assert_eq!(link_path(&app, a), dir.join("one.png").to_string_lossy(), "nothing relinked yet");
-        ok(&mut app, &[]);
-        picker.answer(&[&y]);
-        pass(&mut app);
-        assert!(open_dialogs(&app).is_empty());
-        assert_eq!((link_path(&app, a), link_path(&app, b)), (x.clone(), y.clone()));
-        app.run("edit.undo", json!({})).unwrap();
+    fn rows_of_one_name_show_as_many_folders_as_tell_them_apart() {
+        let shown = |folders: &[&str]| folders.iter().map(|f| (!f.is_empty()).then(|| (*f).to_owned())).collect::<Vec<_>>();
+        // A name of its own shows no folder; the last folder alone does not tell the first two apart.
         assert_eq!(
-            (link_path(&app, a), link_path(&app, b)),
-            (dir.join("one.png").to_string_lossy().into_owned(), dir.join("two.png").to_string_lossy().into_owned()),
-            "one undo step"
+            shown_folders(&[
+                ("x.png", "/art/2024/img/x.png", ""),
+                ("x.png", "/art/2025/img/x.png", ""),
+                ("x.png", "/art/x.png", ""),
+                ("y.png", "/art/y.png", "")
+            ]),
+            shown(&["2024/img", "2025/img", "art", ""])
         );
-        let _ = std::fs::remove_dir_all(dir);
+        // One folder's path is the end of the other's.
+        assert_eq!(shown_folders(&[("x.png", "/img/x.png", ""), ("x.png", "/art/img/x.png", "")]), shown(&["/img", "art/img"]));
+        assert_eq!(shown_folders(&[("x.png", r"C:\x.png", ""), ("x.png", r"C:\art\x.png", "")]), shown(&["C:", "art"]));
+        // The file found counts, not the stored path; rows that find one file also show where their links point.
+        let moved = [("x.png", "/old/x.png", "/a/x.png"), ("x.png", "/old/x.png", "/b/x.png")];
+        assert_eq!(shown_folders(&moved), shown(&["a", "b"]));
+        assert_eq!(
+            shown_folders(&[("x.png", "/one/x.png", "/doc/x.png"), ("x.png", "/two/x.png", "/doc/x.png")]),
+            shown(&["one → doc", "two → doc"])
+        );
+        assert_eq!(
+            shown_folders(&[moved[0], moved[1], ("x.png", "/a/x.png", ""), ("x.png", "/b/x.png", "")]),
+            shown(&["old → a", "old → b", "a", "b"])
+        );
+        // Links that find renamed files in one folder show the files' names.
+        assert_eq!(
+            shown_folders(&[("x.png", "/one/x.png", "/doc/first.png"), ("x.png", "/two/x.png", "/doc/second.png")]),
+            shown(&["first.png", "second.png"])
+        );
+        // Paths written for different systems split at different separators, and the ends shown still differ.
+        assert_eq!(
+            shown_folders(&[("x.png", "/img/x.png", ""), ("x.png", "Disk:img:x.png", ""), ("x.png", "/Disk:img/x.png", "")]),
+            shown(&["/img", "Disk:img", "/Disk:img"])
+        );
+        // Embedded images and paths outside the read roots have no folder, and neither has a file at the root.
+        assert_eq!(shown_folders(&[("x.png", "", ""), ("x.png", "/a/x.png", ""), ("x.png", "/x.png", "")]), shown(&["", "a", ""]));
     }
 
     #[test]
-    fn each_link_separately_lets_the_user_choose_new_paths_after_a_refusal() {
-        let (mut app, dir) = setup("each-after-refusal", &["one.png", "two.png"]);
-        let picker = scripted(&mut app);
-        let ids = [place(&mut app, &dir.join("one.png")), place(&mut app, &dir.join("two.png"))];
-        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        app.run("ui.relinkDialog", json!({"ids": ids})).unwrap();
-        ok(&mut app, &[("scope", json!("each"))]);
-        picker.answer(&[&new_file(&dir, "old-one.png")]);
-        pass(&mut app);
-        ok(&mut app, &[]);
-        app.run("document.activate", json!({"index": 1})).unwrap();
-        picker.answer(&[&new_file(&dir, "old-two.png")]);
-        pass(&mut app);
-        let dialog = relink_dialog(&app).id;
-        assert!(matches!(app.dialogs().unwrap().with(|h| h.held_state(dialog)), Some(HeldOk::Refused(_))));
+    fn embedded_images_that_read_the_same_are_numbered_from_the_front() {
+        let image = |holder: &str, position: &str, order: usize| LinkRow {
+            name: "x.png".into(),
+            place: Some(ImagePlace { holder: holder.into(), position: (!position.is_empty()).then(|| position.into()), order }),
+            ..LinkRow::default()
+        };
+        let linked = LinkRow { name: "x.png".into(), path: Some("/art/x.png".into()), ..LinkRow::default() };
+        let rows = [
+            image("Front", "X: 1 pt", 4),
+            linked,
+            image("Front", "X: 1 pt", 2),
+            image("Front", "X: 5 pt", 3),
+            image("Mark", "", 6),
+            image("Mark", "", 7),
+        ];
+        let shown: Vec<_> = row_details(&rows).into_iter().map(|detail| detail.unwrap().shown).collect();
+        let expected = [
+            "Embedded: Front, X: 1 pt, 1/2",
+            "art",
+            "Embedded: Front, X: 1 pt, 2/2",
+            "Embedded: Front, X: 5 pt",
+            "Embedded: Mark, 2/2",
+            "Embedded: Mark, 1/2",
+        ];
+        assert_eq!(shown, expected);
+    }
 
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        let paths = [new_file(&dir, "new-one.png"), new_file(&dir, "new-two.png")];
-        for (i, path) in paths.iter().enumerate() {
-            ok(&mut app, &[]);
-            picker.answer(&[path]);
-            pass(&mut app);
-            if i == 0 {
-                assert_eq!(fields(&app)["paths"], json!([path]), "the second link still needs its new file");
-            }
+    /// A CMYK image file whose embedded profile can't convert: the status bar says so after Relink's count, and when a
+    /// data set chooses the file.
+    #[test]
+    fn an_unusable_cmyk_profile_is_named_in_the_status_bar() {
+        use vectorcraft_color::cms::{Cms, ColorSettings, with_active};
+
+        const SHOWN: &str = "so its inks show through the document's CMYK profile";
+        let (mut app, dir) = setup("cmyk-profile", &["photo.png"]);
+        // A CMYK profile header with nothing a transform can be read from.
+        let mut icc = vec![0u8; 400];
+        for (at, bytes) in [(0, &400u32.to_be_bytes()), (12, b"prtr"), (16, b"CMYK"), (20, b"Lab "), (36, b"acsp")] {
+            icc[at..at + 4].copy_from_slice(bytes);
         }
-        assert!(open_dialogs(&app).is_empty());
-        assert_eq!(ids.map(|id| link_path(&app, id)), paths);
-        let _ = std::fs::remove_dir_all(dir);
-    }
+        let inks = vectorcraft_doc::cmyk::Inks { width: 4, height: 4, data: [0, 255, 0, 0].repeat(16) };
+        let tiff = vectorcraft_doc::ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap();
+        let path = dir.join("new").join("inks.tif");
+        std::fs::write(&path, tiff.bytes.as_slice()).unwrap();
+        // The default settings preserve embedded profiles.
+        with_active(std::sync::Arc::new(Cms::new(&ColorSettings::default()).unwrap()), || {
+            let id = place(&mut app, &dir.join("photo.png"));
+            let opened = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+            relink(&mut app, &(opened, json!({"ids": [id], "path": path}))).unwrap();
+            assert!(app.ui.status.starts_with("Relinked 1 image. inks.tif: ") && app.ui.status.ends_with(SHOWN), "{}", app.ui.status);
 
-    /// An embedded image in the selection gets a row of its own, so Each Link Separately asks for
-    /// its file too.
-    #[test]
-    fn embedded_images_get_their_own_rows() {
-        let (mut app, dir) = setup("embedded", &["one.png"]);
-        let (a, b) = (place(&mut app, &dir.join("one.png")), place(&mut app, &dir.join("one.png")));
-        app.run("links.embed", json!({"ids": [b]})).unwrap();
-        app.run("ui.relinkDialog", json!({"ids": [a, b, b]})).unwrap();
-        let f = fields(&app);
-        let rows = f["links"].as_array().unwrap();
-        assert_eq!((rows.len(), &rows[0]["ids"], &rows[1]["ids"]), (2, &json!([a]), &json!([b])));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Objects showing different content of one file share its row, so Each Link Separately asks
-    /// for that file once.
-    #[test]
-    fn one_file_with_two_contents_is_one_row() {
-        let (mut app, dir) = setup("one-file", &["photo.png"]);
-        let a = place(&mut app, &dir.join("photo.png"));
-        std::fs::write(dir.join("photo.png"), png([0, 200, 0])).unwrap();
-        let b = place(&mut app, &dir.join("photo.png"));
-        app.run("ui.relinkDialog", json!({"ids": [a, b]})).unwrap();
-        assert_eq!(fields(&app)["links"], json!([{"name": "photo.png", "ids": [a, b]}]));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn missing_links_from_this_folder_relinks_the_others_found_there() {
-        let (mut app, dir) = setup("missing", &["a.png", "b.png"]);
-        let (a, b) = (place(&mut app, &dir.join("a.png")), place(&mut app, &dir.join("b.png")));
-        let doc = dir.join("doc.vectorcraft").to_string_lossy().into_owned();
-        app.run("document.save", json!({"path": doc})).unwrap();
-        for n in ["a.png", "b.png"] {
-            std::fs::remove_file(dir.join(n)).unwrap();
-        }
-        app.run("file.close", json!({})).unwrap();
-        crate::io::open_path(&mut app, &doc).unwrap();
-        // The Linked File Not Found question is left for the Links panel.
-        let (ctx, dialogs) = (ctx(&app), app.dialogs().expect("a window"));
-        for open in open_dialogs(&app) {
-            dialogs.with(|host| host.cancel_by_id(&ctx, open.id));
-        }
-        let chosen = new_file(&dir, "renamed.png");
-        let found = new_file(&dir, "b.png");
-        app.run("ui.relinkDialog", json!({"ids": [a]})).unwrap();
-        ok(&mut app, &[("scope", json!("missingInFolder")), ("path", json!(chosen))]);
-        assert!(open_dialogs(&app).is_empty());
-        assert_eq!((link_path(&app, a), link_path(&app, b)), (chosen, found));
+            app.run("variable.define", json!({"name": "Photo", "kind": "image"})).unwrap();
+            app.run("variable.bind", json!({"variable": "Photo", "ids": [id]})).unwrap();
+            app.run("dataset.new", json!({"name": "Row", "values": {"Photo": path}})).unwrap();
+            app.run("dataset.select", json!({"name": "Row"})).unwrap();
+            assert!(app.ui.status.starts_with("inks.tif: ") && app.ui.status.ends_with(SHOWN), "{}", app.ui.status);
+        });
         let _ = std::fs::remove_dir_all(dir);
     }
 }

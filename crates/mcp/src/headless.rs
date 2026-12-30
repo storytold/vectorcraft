@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use craft::platform::open::same_file;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::fileio::{SaveMode, saves_library_graphic};
-use vectorcraft_engine::cmd::rasterfx::{png_export_render_options, with_png_export_warnings};
+use vectorcraft_engine::cmd::fileio::{SaveMode, gives_import_options, saves_library_graphic};
+use vectorcraft_engine::cmd::links::LinkBase;
+use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_render::Renderer;
@@ -33,7 +34,8 @@ impl Default for Headless {
 
 /// Desktop UI commands that the app refuses for every control and MCP request, because each one
 /// opens another app (`refuse_automation` in `vectorcraft-ui-egui`). `--connect` does not run them.
-const KEYBOARD_ONLY: &[&str] = &["attributes.openUrl", "file.export.svg.browser", "file.saveForWeb.browser", "file.showPackage"];
+const KEYBOARD_ONLY: &[&str] =
+    &["attributes.openUrl", "file.export.svg.browser", "file.reveal", "file.saveForWeb.browser", "file.showPackage", "links.reveal"];
 
 /// Commands the desktop app adds on top of the engine; the headless backend implements them too so
 /// `run_command` behaves the same in both modes.
@@ -41,7 +43,7 @@ const HOST_COMMANDS: &[(&str, &str, &str)] = &[
     (
         "file.open",
         "Open…",
-        "{path} open any readable file (see document.formats) as a new document; when an open document was opened from or saved to this file, it comes to the front with its unsaved edits instead (`activated: true`) and the file is not read again (document.open reads it again); a file Save does not write back to (a PNG or DXF, a .ai without its VectorCraft document) always opens as a new document; templates open untitled",
+        "{path} open any readable file (see document.formats) as a new document; when an open document was opened from or saved to this file, it comes to the front with its unsaved edits instead (`activated: true`) and the file is not read again (document.open reads it again); a document converted from a file Save does not write back to (a PNG or DXF, a .ai without its VectorCraft document) counts until it is saved under a name, and the file opens as a new document when it changed on disk since, or when the document was opened with import options (pages, layers, a DXF layout); templates open untitled",
     ),
     (
         "file.save",
@@ -52,17 +54,17 @@ const HOST_COMMANDS: &[(&str, &str, &str)] = &[
     (
         "file.exportForScreens",
         "Export for Screens…",
-        "{folder?, zip?, artboards? | range? | fullDocument? | assets?, includeBleed?, includeArtboardFill?, subfolders?, preset?, formats?, settings?, prefix?} = document.exportForScreens (no folder → the files, or one zip, as dataBase64)",
+        "{folder?, zip?, artboards? | range? | fullDocument? | assets? | layers?, includeBleed?, includeArtboardFill?, artboardSize?, subfolders?, preset?, formats?, settings?, prefix?} = document.exportForScreens (no folder → the files, or one zip, as dataBase64)",
     ),
     (
         "tool.select",
         "Select Tool",
-        "{tool} e.g. selection, directSelection, pen, rectangle, ellipse, polygon, star, lineSegment, or an installed tool plug-in's `tool` in plugin.list",
+        "{tool} e.g. selection, directSelection, sharedPoints, pen, rectangle, ellipse, polygon, star, lineSegment, or an installed tool plug-in's `tool` in plugin.list",
     ),
     (
         "tool.selectLastSelection",
         "Select Last Selection Tool",
-        "{} choose the selection tool chosen last (Selection, Direct Selection or Group Selection; none yet: the Selection tool) → {tool}",
+        "{} choose the selection tool chosen last (Selection, Direct Selection, Group Selection or Shared Points; none yet: the Selection tool) → {tool}",
     ),
     (
         "tool.setOption",
@@ -86,6 +88,10 @@ fn opt<T>(p: &Value, k: &str, read: impl Fn(&Value) -> Option<T>, what: &str) ->
 
 fn opt_bool(p: &Value, k: &str) -> Result<Option<bool>, String> {
     opt(p, k, Value::as_bool, "true or false")
+}
+
+fn opt_text(p: &Value, k: &str) -> Result<Option<String>, String> {
+    opt(p, k, |v| v.as_str().map(str::to_owned), "a string")
 }
 
 /// A pointer packet's `mods`: none when omitted or null, else an object of booleans.
@@ -167,7 +173,9 @@ impl Headless {
     fn exec(&mut self, id: &str, params: &Value) -> Result<Value, String> {
         // A key the command's description doesn't name is an error, not a default (#1442).
         match HOST_COMMANDS.iter().find(|c| c.0 == id) {
-            Some((_, _, doc)) => vectorcraft_engine::check_keys(id, doc, params).map_err(|e| e.to_string())?,
+            Some(&(_, _, doc)) => vectorcraft_engine::check_keys(id, doc, params)
+                .and_then(|()| vectorcraft_engine::cmd::params::check_file_values(id, doc, params))
+                .map_err(|e| e.to_string())?,
             None if vectorcraft_engine::find_command(id).is_some() => {
                 self.session.check_params(id, params).map_err(|e| e.to_string())?;
             }
@@ -177,8 +185,8 @@ impl Headless {
                 ));
             }
             None if crate::ui_catalog::UI_COMMANDS.iter().any(|(cid, ..)| *cid == id) => {
-                if id == "type.addSessionFonts" {
-                    return Err("`type.addSessionFonts` is available only in the VectorCraft web app".into());
+                if matches!(id, "type.addSessionFonts" | "type.addedFonts") {
+                    return Err(format!("`{id}` is available only in the VectorCraft web app"));
                 }
                 return Err(format!("`{id}` is a desktop UI command (`ui: true`): it {}", crate::agents::NEEDS_WINDOW));
             }
@@ -252,6 +260,7 @@ impl Headless {
                 UiRequest::Dialog(k, p) => out.push(json!({"dialog": k, "params": p})),
                 UiRequest::Panel(panel) => out.push(json!({"panel": panel})),
                 UiRequest::Status(msg) => out.push(json!({"status": msg})),
+                UiRequest::Warnings(warnings) => out.push(json!({"status": warnings.join("; "), "warningDetails": warnings})),
                 // Headless has no status bar to clear.
                 UiRequest::ClearStatus(_) => {}
                 // The place cursor's file, placed at once.
@@ -358,10 +367,13 @@ impl Headless {
             tk = None;
         }
         // An active text edit keeps Backspace and Delete after the pointer has been released.
-        // A busy tool and a tool that claims a specific key also take it before commands.
+        // A busy tool and a tool that claims a specific key with these modifiers also take it before commands. A tool
+        // claims `[` and `]` without Cmd, Ctrl or Alt; with one held they are shortcuts (Cmd+] is Bring Forward), as in
+        // the desktop app.
+        let bracket_chord = matches!(tk, Some(ToolKey::BracketLeft | ToolKey::BracketRight)) && (mods.cmd || mods.ctrl || mods.alt);
         if let Some(k) = tk
             && (self.session.tool_busy()
-                || self.session.tool_claims_key(k, self.view)
+                || !bracket_chord && self.session.tool_claims_key_with(k, mods, self.view)
                 || matches!(k, ToolKey::Backspace | ToolKey::Delete) && self.session.tool_wants_text())
         {
             let mut out = vec![];
@@ -382,7 +394,7 @@ impl Headless {
             let r = self.exec("edit.clear", &json!({}))?;
             return Ok(json!({"handledBy": "command", "command": "edit.clear", "result": r}));
         }
-        if let Some(k) = tk {
+        if let Some(k) = tk.filter(|_| !bracket_chord) {
             let mut out = vec![];
             let reqs = self.session.tool_key(k, mods, self.view).map_err(|e| e.to_string())?;
             self.apply_ui_requests(reqs, &mut out)?;
@@ -396,6 +408,7 @@ impl Headless {
         let scale = opt(p, "scale", Value::as_f64, "a number")?.unwrap_or(1.0).clamp(0.01, 16.0);
         let trace_views = opt_bool(p, "traceViews")? == Some(true);
         let data = opt_bool(p, "data")? == Some(true);
+        let path = opt_text(p, "path")?;
         let st = self.session.active().ok_or("no document")?;
         let doc = st.doc.clone();
         let r = doc.artboards.get(idx).map(|a| a.rect).ok_or("no such artboard")?;
@@ -406,8 +419,12 @@ impl Headless {
         opts.trace_views = trace_views;
         // Linked images and placed documents are drawn from their files, the artboard's background
         // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
+        let base = LinkBase::of(st);
         let renderer = &mut self.renderer;
-        let (img, warnings) = with_png_export_warnings(&doc, idx, |full| renderer.render_region_with(full, r, scale, &opts));
+        let edges = self.session.prefs.warn_type_over_artboard_edge;
+        let (img, warnings) = checking_type_edges(edges, || {
+            with_png_export_warnings(&doc, base, idx, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts))
+        });
         // A cancelled render stops drawing: the picture is not whole and is not written.
         vectorcraft_engine::cancel::check().map_err(|e| e.to_string())?;
         let png = img.to_png()?;
@@ -416,7 +433,7 @@ impl Headless {
         if !warnings.is_empty() {
             out["warnings"] = json!(warnings);
         }
-        match s(p, "path") {
+        match path.as_deref() {
             Some(path) => {
                 file_access::check_write(path)?;
                 vectorcraft_format::write_atomic(std::path::Path::new(path), &png).map_err(|e| format!("write {path}: {e}"))?;
@@ -433,13 +450,15 @@ impl Headless {
 
     /// `app.open {path, importer?, params?}`: any readable file as a new active document
     /// (`document.open`, with the importer plug-in `importer` names and its parameters `params`).
-    /// An open document whose own file this is comes to the front with its unsaved edits instead,
-    /// as in the app; `importer` (File › Open With) always reads the file again.
+    /// An open document whose own file this is, or that was converted from it, comes to the front
+    /// with its unsaved edits instead, as in the app; `importer` (File › Open With) always reads
+    /// the file again.
     pub fn open(&mut self, p: &Value) -> Result<Value, String> {
-        let path = s(p, "path").ok_or("missing `path`")?;
+        let path = opt_text(p, "path")?.ok_or("missing `path`")?;
+        let path = path.as_str();
         let roots = self.roots.clone();
         if p.get("importer").is_none_or(Value::is_null)
-            && let Some(r) = file_access::confine(roots.as_ref(), || self.activate_open(path))?
+            && let Some(r) = file_access::confine(roots.as_ref(), || self.activate_open(path, p))?
         {
             return Ok(r);
         }
@@ -452,14 +471,15 @@ impl Headless {
         file_access::confine(roots.as_ref(), || self.session.execute("document.open", &params)).map_err(|e| e.to_string())
     }
 
-    /// The open document whose own file is `path`, made active →
-    /// [`Session::activated_reply`], or `None` when there is none. A document that Save does not write
-    /// back to the file it was read from has no file of its own.
-    fn activate_open(&mut self, path: &str) -> Result<Option<Value>, String> {
+    /// The open document whose own file is `path`, or that was converted from it when `p` gives no
+    /// import options ([`gives_import_options`]), made active → [`Session::activated_reply`], or
+    /// `None` when there is none.
+    fn activate_open(&mut self, path: &str, p: &Value) -> Result<Option<Value>, String> {
         // A folder the agent may not read stays out of reach, open or not.
         file_access::check_read(path)?;
         let canonical = std::fs::canonicalize(path).ok();
-        let Some(index) = self.session.index_of_file(|open| same_file(Path::new(open), Path::new(path), canonical.as_deref())) else {
+        let is_file = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
+        let Some(index) = self.session.index_of_file(is_file, !gives_import_options(p)) else {
             return Ok(None);
         };
         let Some(r) = self.session.activated_reply(index) else {
@@ -471,10 +491,11 @@ impl Headless {
 
     /// `app.save {path?, format?, options?}`: `document.save` (by default the document's own path and
     /// format); remembers the path and clears the dirty flag. A document opened from a library graphic
-    /// is saved to the library without a path.
+    /// or text item is saved to the library without a path.
     pub fn save(&mut self, p: &Value) -> Result<Value, String> {
+        let path = opt_text(p, "path")?;
         let st = self.session.active().ok_or("no document")?;
-        let needs_path = s(p, "path").is_none() && st.path.is_none();
+        let needs_path = path.is_none() && st.path.is_none();
         if needs_path && !saves_library_graphic(&self.session, SaveMode::Save, p) {
             return Err("missing `path` (document was never saved)".into());
         }
@@ -536,4 +557,14 @@ impl Headless {
             other => Err(format!("unknown method `{other}`")),
         }
     }
+}
+
+/// A gesture's several warnings are one status entry that also lists each warning by itself.
+#[cfg(test)]
+#[test]
+fn several_warnings_are_one_status_entry_that_lists_them() {
+    let mut out = Vec::new();
+    let requests = vec![UiRequest::Status("One".into()), UiRequest::Warnings(vec!["First".into(), "Second".into()])];
+    Headless::new().apply_ui_requests(requests, &mut out).unwrap();
+    assert_eq!(out, [json!({"status": "One"}), json!({"status": "First; Second", "warningDetails": ["First", "Second"]})]);
 }

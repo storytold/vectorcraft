@@ -182,6 +182,7 @@ impl FontComparison {
                 || self.doc.canvas != doc.canvas
                 || self.doc.swatches != doc.swatches
                 || self.doc.swatch_groups != doc.swatch_groups
+                || self.doc.tint_sources != doc.tint_sources
                 || self.doc.spot_use_lab != doc.spot_use_lab
                 || self.doc.patterns != doc.patterns
                 || self.doc.symbols != doc.symbols
@@ -283,6 +284,14 @@ fn tell(app: &mut VectorcraftApp, message: String) {
     app.status(message);
 }
 
+/// Shows `warnings` in the status bar and announces them, each translated by itself.
+fn tell_warnings(app: &mut VectorcraftApp, warnings: &[String]) {
+    if let Some(ctx) = &app.ui_ctx {
+        announce(ctx, crate::i18n::msg_list(warnings), Politeness::Polite);
+    }
+    app.show_warnings(warnings);
+}
+
 /// Ends a comparison when its canvas is covered or its inputs change.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(comparison) = &app.canvas.font_comparison else { return };
@@ -310,7 +319,7 @@ struct PictureKey {
 fn pictures(ctx: &egui::Context) -> Thumbnails<PictureKey> {
     let options = ThumbnailOptions::new().max_side(MAX_PICTURE);
     // Without lanes the pictures are drawn between frames, so a test's frames do not race worker threads.
-    let options = if cfg!(test) { options.lanes(0) } else { options };
+    let options = if crate::under_test() { options.lanes(0) } else { options };
     Thumbnails::in_context(ctx, "vc-font-comparison", options)
 }
 
@@ -366,12 +375,12 @@ impl<'a> Pictures<'a> {
 }
 
 impl ThumbSource<PictureKey> for Pictures<'_> {
-    /// A copy never changes: its picture does with the view, the color settings, the monitor's profile,
-    /// stroke trimming and the text layout inputs.
+    /// A copy never changes: its picture does with the view, the color settings, the installed plug-ins, the monitor's
+    /// profile, stroke trimming and the text layout inputs.
     fn revision(&self, _: &PictureKey, _: &ThumbRequest) -> Revision {
         let view = self.linear.as_coeffs().map(f64::to_bits);
-        let color = (vectorcraft_render::color_settings_key(&self.cms), self.display_key);
-        Revision::of(&(view, color, self.trim, vectorcraft_text::layout_inputs()))
+        let drawn = (crate::panels::picture_key_of(&self.cms), self.display_key);
+        Revision::of(&(view, drawn, self.trim, vectorcraft_text::layout_inputs()))
     }
 
     fn render(&self, key: &PictureKey, request: &ThumbRequest) -> ThumbRender {
@@ -406,7 +415,7 @@ impl ThumbSource<PictureKey> for Pictures<'_> {
 /// longest side `side` pixels.
 fn draw_copy(doc: &Document, node: &Arc<Node>, shown: DocRect, linear: Affine, side: u32) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
     thread_local! {
-        static RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+        static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
     }
     let scale = f64::from(side) / shown.width().max(shown.height());
     // Rounded up, so that no ink at the far edge is cut off; the longest side can come out a hair over `side`.
@@ -694,8 +703,9 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     end(app);
     match app.run("text.keepFont", font.keep_params(id)) {
         Ok(kept) => {
-            if let Some(warning) = kept["warning"].as_str() {
-                tell(app, warning.to_owned());
+            let warnings: Vec<String> = crate::panels::primary_warnings(&kept).into_iter().map(str::to_owned).collect();
+            if !warnings.is_empty() {
+                tell_warnings(app, &warnings);
             }
         }
         Err(e) => tell(app, e),
@@ -704,7 +714,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
 
 /// The compared text's box on the screen.
 fn original_box(comparison: &FontComparison, space: &CanvasSpace) -> Rect {
-    let bounds = comparison.doc.node(comparison.comparison.id).and_then(|n| vectorcraft_render::painted_bounds(&comparison.doc, n));
+    let bounds = comparison.doc.node(comparison.comparison.id).and_then(|n| vectorcraft_render::painted_extent(&comparison.doc, n));
     bounds.map_or_else(|| Rect::from_center_size(space.view.rect.center(), Vec2::ZERO), |b| Rect::from_points(&space.view.quad(b)))
 }
 

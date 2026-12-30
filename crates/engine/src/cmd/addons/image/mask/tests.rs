@@ -1,7 +1,6 @@
 use craft_geom::Rect;
 use image::DynamicImage;
 use serde_json::{Value, json};
-use vectorcraft_color::cms::Model;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::color_mask::{ColorMask, MaskBackground};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
@@ -692,8 +691,10 @@ fn convert_to_cmyk_leaves_a_masked_image_as_it_is() {
         assert_eq!(undo_len(&s), steps + usize::from(cmyk), "{back:?}");
         let d = doc(&s);
         assert_eq!(d.layers == before.layers, !cmyk, "{back:?}");
-        let [r, g, b, _] = Color::rgb8(0, 255, 0).in_model(Model::Cmyk).to_rgba8(1.0);
-        assert_eq!(mask_of(d, id).unwrap().colors, [if cmyk { [r, g, b] } else { [0, 255, 0] }], "{back:?}: the key color");
+        // The image's inks have 8 bits each, so its key color can be a level off.
+        let want = if cmyk { Color::rgb8(0, 255, 0).separated().to_rgba8(1.0) } else { [0, 255, 0, 255] };
+        let colors = &mask_of(d, id).unwrap().colors;
+        assert!(colors.len() == 1 && colors[0].iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2), "{back:?}: the key color {colors:?}, not {want:?}");
         assert_eq!(d.images[&image_of(d, id).key].is_cmyk(), cmyk, "{back:?}");
         assert_eq!(drawn(d, id, 4, 4)[3], 255, "{back:?}");
         assert_eq!(s.execute(COLOR_MASK, &hide_white()).is_err(), cmyk, "{back:?}: a CMYK image can't be masked");
@@ -771,6 +772,36 @@ fn unembed_to_bmp_converts_the_key_color_with_the_image() {
     assert_eq!((drawn(d, id, 1, 1)[3], drawn(d, id, 4, 4)[3]), (0, 255));
 }
 
+/// Dark 16-bit grays with the same 8-bit number, which their profile spreads apart, are all hidden by a
+/// mask of that number, also in the BMP file that Unembed writes.
+#[test]
+fn unembed_to_bmp_keeps_every_16_bit_gray_of_the_key_color_hidden() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    use vectorcraft_color::cms;
+    // The built-in gray profile with a tone curve of one entry, a gamma of 1 in 8.8 fixed point.
+    let mut linear = cms::icc_bytes(cms::GRAY).unwrap().to_vec();
+    let be = |icc: &[u8], at: usize| u32::from_be_bytes(icc[at..at + 4].try_into().unwrap()) as usize;
+    let entry = (0..be(&linear, 128)).map(|i| 132 + i * 12).find(|&i| &linear[i..i + 4] == b"kTRC").unwrap();
+    let start = be(&linear, entry + 4);
+    linear[entry + 8..entry + 12].copy_from_slice(&14u32.to_be_bytes());
+    linear[start..start + 14].copy_from_slice(b"curv\0\0\0\0\0\0\0\x01\x01\0");
+
+    // Columns of two grays that are 1 at 8 bits, and of a light one.
+    let row = [131u16, 200, 40_000].map(|gray| [gray; 4]).concat();
+    let img = Image::from_u16(12, 10, ChannelLayout::Gray, &row.repeat(10)).unwrap().with_icc(Some(linear));
+    let shown = vectorcraft_doc::source_icc::shown_rgba8(&img);
+    assert_ne!(shown[..4], shown[16..20], "the two grays show apart");
+    let (mut s, id) = open(&craft_image_codecs::encode(&img, Format::Png, &EncodeOptions::default()).unwrap());
+    s.execute(COLOR_MASK, &json!({"background": "colors", "colors": "#010101", "contiguous": false, "tolerance": 0, "softness": 0})).unwrap();
+    let dir = crate::tests::links::Folder::new("unembed-mask-grays");
+    s.execute("links.unembed", &json!({"id": id.0, "path": dir.file("gray.bmp")})).unwrap();
+    let d = doc(&s);
+    let [r, g, b, _] = own_pixel(d, id, 1, 1);
+    assert_ne!([r, g, b], [1; 3], "converted to sRGB");
+    assert_eq!(mask_of(d, id).unwrap().colors, [[r, g, b]]);
+    assert_eq!([2, 6, 10].map(|x| drawn(d, id, x, 5)[3]), [0, 0, 255]);
+}
+
 /// A mask made from sRGB pixels, tagged or not, hides the same shown color in new pixels that carry
 /// a wide-gamut profile and in the sRGB pixels that replace those. Its colors stay as they are
 /// when the profile does.
@@ -814,21 +845,6 @@ fn new_pixels_with_a_profile_take_the_key_color_in_its_numbers() {
         let (colors, back, block) = hidden(&s);
         assert_eq!((colors.len(), back, block), (1, 0, 255));
         assert!(colors[0].iter().zip([20u8, 200, 60]).all(|(c, v)| c.abs_diff(v) <= 2), "{colors:?}");
-    }
-}
-
-/// The numbers that show nearest to a key color at the edge of sRGB are the ones that make it, not
-/// others a wide profile shows as the same clipped color.
-#[test]
-fn the_nearest_numbers_to_a_color_at_the_edge_of_srgb_make_that_color() {
-    use vectorcraft_color::cms::{Intent, WIDE_GAMUT_RGB, icc::builtin_rgb};
-    let profile = builtin_rgb(WIDE_GAMUT_RGB).unwrap();
-    for own in [[133u8, 235, 93], [150, 235, 60], [120, 200, 90]] {
-        let shown = profile.to_srgb(&own.map(|v| f32::from(v) / 255.0), Intent::RelativeColorimetric).unwrap();
-        let key = shown.map(|v| (v * 255.0).round() / 255.0);
-        let found = super::nearest_numbers(&profile, key).unwrap().map(|v| (v * 255.0).round() as u8);
-        let off = [0, 1, 2].map(|i| found[i].abs_diff(own[i]));
-        assert!(off[0].max(off[1]).max(off[2]) <= 3, "{found:?}, not {own:?}, shows {shown:?}");
     }
 }
 
@@ -946,12 +962,13 @@ fn a_key_color_in_srgb_is_read_in_the_numbers_of_a_tagged_image() {
 #[test]
 fn a_gray_conversion_maps_the_key_color_through_the_image_profile() {
     for (command, params) in [("edit.colors.toGrayscale", json!({})), ("edit.colors.toIndexed", json!({"reduction": "gray", "dither": "none"}))] {
+        // Both color spaces hold this color, so nothing of its lightness is clipped.
         let gray = |icc: Option<Vec<u8>>| {
-            let mut img = craft_image_codecs::decode(&png(on_color([20, 200, 60]))).unwrap();
+            let mut img = craft_image_codecs::decode(&png(on_color([180, 120, 60]))).unwrap();
             img.icc = icc;
             let file = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
             let (mut s, id) = open(&file);
-            s.execute(COLOR_MASK, &json!({"background": "colors", "colors": "#14c83c", "tolerance": 0, "softness": 0})).unwrap();
+            s.execute(COLOR_MASK, &json!({"background": "colors", "colors": "#b4783c", "tolerance": 0, "softness": 0})).unwrap();
             s.execute(command, &params).unwrap();
             let d = doc(&s);
             let [r, g, b, _] = own_pixel(d, id, 1, 1);

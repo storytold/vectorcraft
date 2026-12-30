@@ -21,6 +21,7 @@
 //! Fields agents set with `ui.dialog.set`: the framework picker's (`color`, `mode`, `webColors`,
 //! `swatches`, `library`). `stroke`, `artboard` and `color` come from the opener.
 
+use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::sync::{Arc, OnceLock};
 
@@ -31,16 +32,16 @@ use craft::theme::{ModelValues, Srgba};
 use craft::ui::dialog::{DialogId, DialogResult, DrawnColors, StackDialog, dialog_id};
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::requests::ColorRequest;
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::recolor::ColorKey;
-use vectorcraft_color::{Color, GradientStop, Paint};
+use vectorcraft_color::{Color, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::{ColorMode, ColorProfiles, Document, NodeId};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::swatchlib;
 use vectorcraft_engine::script::DialogAnswer;
 use vectorcraft_engine::swatch_state::SwatchEdit;
-use vectorcraft_tools::params::stops_json;
 
 use super::color_context::{OwnerProfiles, OwnerRgb};
 use super::preview::LivePreview;
@@ -50,6 +51,14 @@ use crate::panels::three_d::{ColorRow, answer_color};
 use crate::panels::{color_json, color_key, srgba, swatch_paint_params};
 use crate::{VectorcraftApp, screen_color};
 
+/// The characters a proxy shows the paint of ([`vectorcraft_engine::Session::proxy_text_selection`]).
+type Characters = Option<(NodeId, usize, usize, bool)>;
+
+type RunSnapshots<T> = BTreeMap<(NodeId, usize), Vec<T>>;
+type StopPaint = (Color, f32, Option<String>, f32, Option<[f32; 4]>);
+type StopLook = (f32, StopPaint);
+const OBJECT_RUN: (NodeId, usize) = (NodeId(0), 0);
+
 /// What a picker's OK writes.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Target {
@@ -57,11 +66,36 @@ pub(crate) enum Target {
     Fill { document: Option<u64>, reverts: u64 },
     /// The stroke proxy of the document it opened in (`None` with no document open).
     Stroke { document: Option<u64>, reverts: u64 },
-    /// The active stop of the gradient in the fill or stroke proxy; `defaults_only`: the gradient is
-    /// the default for new art, and no object changes.
-    GradientStop { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, defaults_only: bool, index: usize },
-    /// The active point of the freeform gradient in the fill or stroke proxy.
-    FreeformPoint { document: Option<u64>, reverts: u64, stroke: bool, owner: Option<(NodeId, Option<usize>)>, index: usize },
+    /// The active stop of the gradient in the fill or stroke proxy.
+    GradientStop {
+        document: Option<u64>,
+        reverts: u64,
+        stroke: bool,
+        owner: Option<(NodeId, Option<usize>)>,
+        /// Type frames selected when the picker opened.
+        type_paths: Vec<NodeId>,
+        /// The Type tool's selected characters, edited without an owner.
+        characters: Characters,
+        /// The gradient is the default for new art.
+        defaults_only: bool,
+        index: usize,
+        /// The stops when the picker opened, per run. Empty for runs without stops.
+        stops: RunSnapshots<StopLook>,
+    },
+    /// The active point of the freeform gradient in the fill or stroke proxy (`characters`: as for a stop).
+    FreeformPoint {
+        document: Option<u64>,
+        reverts: u64,
+        stroke: bool,
+        owner: Option<(NodeId, Option<usize>)>,
+        /// Type frames selected when the picker opened.
+        type_paths: Vec<NodeId>,
+        characters: Characters,
+        index: usize,
+        /// The document positions per run when the picker opened, used to detect points shifting indices.
+        points: RunSnapshots<Point>,
+        added: Option<(u64, Vec<NodeId>)>,
+    },
     /// The background color of the artboard with this id, whose number can change while the picker is open.
     Artboard { document: u64, reverts: u64, artboard: u32 },
     /// A colour row `key` of the open dialog `parent`.
@@ -72,9 +106,22 @@ pub(crate) enum Target {
     /// the run's active document is in CMYK; `profiles`: the RGB and CMYK profiles that document is
     /// assigned, which the pick converts through.
     Script { color: Color, cmyk: bool, profiles: (Option<String>, Option<String>) },
+    /// An Action Studio paint entry updated in place via `actionStudio.setParams` (no canvas preview).
+    ActionStudio { document: u64, reverts: u64, entry: u64 },
+    /// A Find & Replace Art panel color field (`is_replace = false` for Find, `true` for Replace).
+    FindReplaceArt { document: u64, reverts: u64, row_id: u64, is_replace: bool },
 }
 
 impl Target {
+    /// The color the target stores for `c`: an Action Studio entry and a Find & Replace Art field keep it as picked, and
+    /// the art takes it as the active document does ([`in_document_model`]).
+    fn takes(&self, app: &VectorcraftApp, c: Color) -> Color {
+        match self {
+            Self::ActionStudio { .. } | Self::FindReplaceArt { .. } => c,
+            _ => in_document_model(app, c),
+        }
+    }
+
     fn in_active_document(&self, app: &VectorcraftApp) -> bool {
         self.document_problem(app).is_none()
     }
@@ -85,7 +132,10 @@ impl Target {
             | Self::Stroke { document, reverts }
             | Self::GradientStop { document, reverts, .. }
             | Self::FreeformPoint { document, reverts, .. } => (*document, *reverts),
-            Self::Artboard { document, reverts, .. } | Self::Panel { document, reverts, .. } => (Some(*document), *reverts),
+            Self::Artboard { document, reverts, .. }
+            | Self::Panel { document, reverts, .. }
+            | Self::ActionStudio { document, reverts, .. }
+            | Self::FindReplaceArt { document, reverts, .. } => (Some(*document), *reverts),
             // A script's picker answers the run whichever document is active.
             Self::Answer { .. } | Self::Script { .. } => return None,
         };
@@ -101,21 +151,45 @@ impl Target {
     /// and row it opened on (the selection changed, or a row was removed or reordered so another
     /// row sits at its index), its preview and OK would land on an unrelated gradient. The same goes
     /// for one opened on the default for new art when art comes behind the proxy, or when a text
-    /// range supplies a solid color or None while the object and row stay the same. An artboard's
-    /// picker has nothing to color once its artboard is gone.
+    /// range supplies a solid color or None while the object and row stay the same, or for one opened on
+    /// selected characters when others are selected. It also goes for a stop or freeform point
+    /// when another one took its index ([`stop_replaced`], [`point_replaced`]).
+    /// An artboard's picker has nothing to color once its artboard is gone.
     fn paint_row_problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
-        let (stroke, owner, defaults_only) = match self {
+        let (stroke, owner, type_paths, characters, defaults_only) = match self {
             Self::Artboard { artboard, .. } => return artboard_index(app, *artboard).is_none().then(|| tl!("This artboard was removed.")),
-            Self::GradientStop { stroke, owner, defaults_only, .. } => (*stroke, *owner, *defaults_only),
-            Self::FreeformPoint { stroke, owner, .. } => (*stroke, *owner, false),
+            Self::GradientStop { stroke, owner, type_paths, characters, defaults_only, .. } => {
+                (*stroke, *owner, type_paths, *characters, *defaults_only)
+            }
+            Self::FreeformPoint { stroke, owner, type_paths, characters, .. } => (*stroke, *owner, type_paths, *characters, false),
             _ => return None,
         };
-        let current_owner = app.session.proxy_source_id(stroke);
-        let character_color = app.session.proxy_text_selection().is_some() && {
+        let selected = proxy_characters(app, stroke);
+        let character_color = characters.is_none() && selected.is_some() && {
             let (fill, line) = crate::panels::current_paints(app);
             !matches!(if stroke { line } else { fill }, Paint::Gradient(_))
         };
-        (character_color || current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner))
+        let on_characters = characters.is_some();
+        let replaced = match self {
+            Self::GradientStop { index, stops, .. } => {
+                runs_replaced(stops, &stops_at(app, stroke, owner, !type_paths.is_empty(), on_characters), *index, stop_replaced)
+            }
+            Self::FreeformPoint { index, points, .. } => runs_replaced(points, &points_at(app, stroke, owner, on_characters), *index, point_replaced),
+            _ => false,
+        };
+        let lost_added_point = match self {
+            Self::FreeformPoint { added: Some((tag, ids)), index, .. } => {
+                app.session.added_freeform_point_tag(*index) != Some(*tag) || app.session.active().is_none_or(|doc| doc.selection.subjects() != ids)
+            }
+            _ => false,
+        };
+        let moved = if characters.is_some() {
+            selected != characters || app.session.tool_paints(stroke)
+        } else {
+            let current_owner = app.session.proxy_source_id(stroke);
+            current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner)
+        };
+        (character_color || moved || replaced || lost_added_point || type_paths.as_slice() != selected_type_paths(app))
             .then(|| tl!("The gradient changed while the Color Picker was open. Reopen this dialog to continue."))
     }
 }
@@ -137,7 +211,11 @@ pub(crate) struct Open {
     /// The live preview of its colour on the target.
     pub preview: LivePreview,
     /// What its Color Swatches view listed when it opened.
+    /// The swatches of its drawing follow later renames ([`Open::follow_listed_swatches`]).
     pub view: ViewSwatches,
+    /// The places, among the drawing's swatches in `view`, of those that are gone, each with the removal that only its
+    /// exact history inverse takes back; `None` when that is not known.
+    detached: HashMap<usize, Option<u64>>,
     /// The Recolor Artwork row it opened for, as its `from` colors and its `to` color; `None`
     /// otherwise. OK answers nothing when the row at its key no longer matches.
     pub row: Option<Value>,
@@ -151,6 +229,35 @@ pub(crate) struct Open {
     profiles: OwnerProfiles,
     /// How it shows that drawing's inks and swatches; `None` with no drawing.
     through: Option<ShownThrough>,
+}
+
+impl Open {
+    /// Gives the listed swatches of the drawing the names they have after `edit`, and notes the ones that it removes or
+    /// brings back: a new swatch can have the name of one that is gone.
+    fn follow_listed_swatches(&mut self, edit: &SwatchEdit) {
+        let Some((.., swatches)) = self.view.iter_mut().find(|(key, ..)| key == swatchlib::DOCUMENT_SWATCHES) else { return };
+        for (at, swatch) in swatches.iter_mut().enumerate() {
+            let removal = self.detached.get(&at).copied();
+            match edit {
+                SwatchEdit::Rename { from, to } if removal.is_none() && swatch.name == *from => swatch.name.clone_from(to),
+                SwatchEdit::Presence { name, token, present: false } if removal.is_none() && swatch.name == *name => {
+                    self.detached.insert(at, Some(*token));
+                }
+                SwatchEdit::Presence { name, token, present: true } if removal == Some(Some(*token)) => {
+                    swatch.name.clone_from(name);
+                    self.detached.remove(&at);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Takes every listed swatch of the drawing as gone, after more swatch edits than the session keeps notices of.
+    fn forget_listed_swatches(&mut self) {
+        if let Some((.., swatches)) = self.view.iter().find(|(key, ..)| key == swatchlib::DOCUMENT_SWATCHES) {
+            self.detached = (0..swatches.len()).map(|at| (at, None)).collect();
+        }
+    }
 }
 
 /// What a picker shows of its drawing through profiles it took as it was built ([`follow_new_profiles`]).
@@ -209,9 +316,13 @@ impl Unchanged {
 
 impl Open {
     /// Whether OK on `picked` keeps what the target held when the picker opened. CMYK, gray and Lab
-    /// values that differ from the target's own are a change, also when they show the same color.
-    fn keeps(&self, picked: &PickedColor) -> bool {
+    /// values that differ from the target's own are a change, also when they show the same color. So
+    /// is the color `swatch` of the swatch it was picked from, unless the target takes that color as its own.
+    fn keeps(&self, app: &VectorcraftApp, picked: &PickedColor, swatch: Option<Color>) -> bool {
         self.unchanged.color().is_some_and(|opened| {
+            if let Some(swatch) = swatch {
+                return swatch == opened || self.target.takes(app, swatch) == opened;
+            }
             let typed = picked.model.as_ref().filter(|v| matches!(v.model, "cmyk" | "gray" | "lab"));
             picked.color == self.start && typed.is_none_or(|v| *v == model_values(&opened))
         })
@@ -239,7 +350,46 @@ impl Open {
                     _ => matches!(target, Target::Stroke { .. }),
                 };
                 let (now, _, unchanged) = proxy_target(app, stroke, None);
-                now == *target && unchanged == Unchanged::Keep(*color)
+                if unchanged != Unchanged::Keep(*color) {
+                    return false;
+                }
+                match (target, &now) {
+                    (
+                        Target::GradientStop { document, reverts, stroke, owner, type_paths, characters, defaults_only, index, stops },
+                        Target::GradientStop {
+                            document: doc,
+                            reverts: rev,
+                            stroke: line,
+                            owner: row,
+                            type_paths: paths,
+                            characters: text,
+                            defaults_only: defaults,
+                            index: current,
+                            stops: current_stops,
+                        },
+                    ) => {
+                        (document, reverts, stroke, owner, type_paths, characters, defaults_only, index)
+                            == (doc, rev, line, row, paths, text, defaults, current)
+                            && !runs_replaced(stops, current_stops, *index, |before, after, i| {
+                                let color = |stops: &[StopLook]| stops.get(i).map(|(_, look)| look.0);
+                                stop_replaced(before, after, i) || color(before) != color(after)
+                            })
+                    }
+                    (
+                        Target::FreeformPoint { document, reverts, stroke, owner, type_paths, characters, index, .. },
+                        Target::FreeformPoint {
+                            document: doc,
+                            reverts: rev,
+                            stroke: line,
+                            owner: row,
+                            type_paths: paths,
+                            characters: text,
+                            index: current,
+                            ..
+                        },
+                    ) => (document, reverts, stroke, owner, type_paths, characters, index) == (doc, rev, line, row, paths, text, current),
+                    _ => now == *target,
+                }
             }
         }
     }
@@ -247,11 +397,12 @@ impl Open {
 
 /// Forward committed swatch changes before either dialog consumes a picker answer. Only the
 /// link changes: the captured color still decides whether the user changed the opening color. The
-/// Swatches panel's selection follows the renames and deletions too.
+/// swatches a picker lists and the Swatches panel's selection follow the renames and deletions too.
 pub(crate) fn follow_swatch_renames(app: &mut VectorcraftApp) {
     let (changes, lost) = app.session.take_swatch_notifications();
     if lost {
         for open in &mut app.color_dialogs.pickers {
+            open.forget_listed_swatches();
             if let Unchanged::Paint(paint) = &mut open.unchanged
                 && let Some(color) = paint.color()
             {
@@ -261,11 +412,16 @@ pub(crate) fn follow_swatch_renames(app: &mut VectorcraftApp) {
         }
         super::gradient_stop::forget_swatch_pick(app);
         crate::panels::swatches::forget_selected_swatches(app);
+        crate::panels::find_replace_art::forget_swatch_picks(app);
     }
     for change in changes {
         let uid = change.document;
         crate::panels::swatches::follow_swatch_edit(app, uid, &change.edit);
+        crate::panels::find_replace_art::follow_swatch_edit(app, uid, &change.edit);
         for open in &mut app.color_dialogs.pickers {
+            if open.drawing == Some(uid) {
+                open.follow_listed_swatches(&change.edit);
+            }
             if matches!(&open.target, Target::Fill { document: Some(document), .. } | Target::Stroke { document: Some(document), .. } if *document == uid)
                 && let Unchanged::Paint(Paint::Solid { swatch: Some(name), .. }) = &mut open.unchanged
             {
@@ -353,6 +509,14 @@ fn gradient_defaults_only(app: &VectorcraftApp, stroke: bool, owner: Option<(Nod
     owner.is_none() && !app.session.active().is_some_and(|st| st.selection.symbol_part.is_some())
 }
 
+fn selected_type_paths(app: &VectorcraftApp) -> &[NodeId] {
+    app.session.active().filter(|st| st.selection.is_type_paths()).map_or(&[], |st| st.selection.objects.as_slice())
+}
+
+fn proxy_characters(app: &VectorcraftApp, stroke: bool) -> Characters {
+    app.session.proxy_text_selection().filter(|_| !app.session.proxy_character_paints(stroke).is_empty())
+}
+
 /// What the fill or stroke proxy opens on, its starting color, and what OK does with that color
 /// unchanged: when the proxy holds a gradient, the active stop (or freeform point) so picking a
 /// color edits that stop instead of replacing the gradient with a solid color. `paint` stands for
@@ -368,15 +532,32 @@ fn proxy_target(app: &VectorcraftApp, stroke: bool, paint: Option<Paint>) -> (Ta
     // The selected stop or point is one of the active proxy's gradient.
     let in_front = stroke != app.session.fill_active;
     let owner = app.session.proxy_source_id(stroke);
+    let type_paths = selected_type_paths(app).to_vec();
     let defaults_only = gradient_defaults_only(app, stroke, owner);
+    // Selected characters are edited through the selection, not through the type object that holds them.
+    let characters = if defaults_only { None } else { proxy_characters(app, stroke) };
+    let owner = owner.filter(|_| characters.is_none());
     match paint {
         Paint::Solid { color, .. } => (fallback, color, Unchanged::Paint(paint)),
         Paint::Gradient(g) if !defaults_only && crate::panels::gradient::proxy_edits_points(app, &g, stroke) => {
-            let f = crate::panels::gradient::shown_points(&g);
+            let f = match app.session.proxy_freeform(stroke) {
+                Some((f, _)) => std::borrow::Cow::Owned(f),
+                None => crate::panels::gradient::shown_points(&g),
+            };
             if !f.points.is_empty() {
                 let index = app.session.selected_freeform_point().filter(|i| in_front && *i < f.points.len()).unwrap_or(0);
                 let color = f.points[index].color;
-                return (Target::FreeformPoint { document, reverts, stroke, owner, index }, color, Unchanged::Keep(color));
+                let points = points_at(app, stroke, owner, characters.is_some());
+                let added = app
+                    .session
+                    .added_freeform_point_tag(index)
+                    .filter(|_| in_front)
+                    .zip(app.session.active().map(|doc| doc.selection.subjects().to_vec()));
+                return (
+                    Target::FreeformPoint { document, reverts, stroke, owner, type_paths, characters, index, points, added },
+                    color,
+                    Unchanged::Keep(color),
+                );
             }
             let color = app.session.last_solid;
             (fallback, color, Unchanged::Keep(color))
@@ -384,7 +565,12 @@ fn proxy_target(app: &VectorcraftApp, stroke: bool, paint: Option<Paint>) -> (Ta
         Paint::Gradient(g) if !g.gradient.stops.is_empty() => {
             let index = app.session.selected_stop().filter(|_| in_front).unwrap_or(0).min(g.gradient.stops.len() - 1);
             let color = g.gradient.stops[index].color;
-            (Target::GradientStop { document, reverts, stroke, owner, defaults_only, index }, color, Unchanged::Keep(color))
+            let stops = stops_at(app, stroke, owner, !type_paths.is_empty(), characters.is_some());
+            (
+                Target::GradientStop { document, reverts, stroke, owner, type_paths, characters, defaults_only, index, stops },
+                color,
+                Unchanged::Keep(color),
+            )
         }
         Paint::Gradient(_) => {
             let color = app.session.last_solid;
@@ -455,11 +641,27 @@ fn swatch_cells(listed: &ViewSwatches, profiles: Option<&cms::Cms>) -> PickerSwa
 /// How a picker's Color Swatches view draws its swatches over a CMYK document ([`drawn_in_print`]).
 #[derive(Clone)]
 pub(super) enum SwatchPreview {
+    /// A picker whose OK takes the RGB color a swatch shows.
     Picker,
+    /// A picker whose OK takes a swatch in its own values.
+    Native,
+    /// Recolor takes Lab and untinted global or spot swatches in their own values. Other swatches use the RGB color shown.
     Recolor,
+    /// Previews the displayed color as CMYK export writes it, converting 8-bit sRGB to 8-bit CMYK with the export profile and intent.
     Raster,
     /// A dimension's paint: `None` for Dimension Tool Options, whose rows and picker follow the active document.
     Dimension(Option<super::dimension::PickedInk>),
+}
+
+impl SwatchPreview {
+    /// Whether `swatch`, of the color `color`, draws as its own values print rather than as the RGB color it shows prints.
+    fn prints_native(&self, swatch: &vectorcraft_color::Swatch, color: &Color) -> bool {
+        match self {
+            Self::Native => true,
+            Self::Recolor => matches!(color, Color::Lab { .. }) || recolor_keeps_swatch(swatch),
+            Self::Picker | Self::Raster | Self::Dimension(_) => false,
+        }
+    }
 }
 
 /// `dialog` with the Color Swatches view of [`swatch_view`], drawn as [`drawn_in_print`] says.
@@ -480,7 +682,8 @@ pub(super) fn with_swatch_view(
 /// from its color in `cells`, which lists the swatches of `view` one for one. Inks and grays keep
 /// their display colors. For screen or web colors, `cmyk` is false and all swatches draw raw. `inks`
 /// supplies the owning document's profiles, or the active document's without an owner. The mapping changes only
-/// how the swatches draw: a pick takes the swatch's color in `cells`.
+/// how the swatches draw: the dialog holds a picked swatch's color in `cells`. A swatch that `preview` takes in its
+/// own values is mapped from them.
 fn drawn_in_print(
     dialog: ColorPickerDialog,
     cells: &PickerSwatches,
@@ -492,7 +695,7 @@ fn drawn_in_print(
     if !cmyk {
         return dialog;
     }
-    // Each swatch is mapped from its color in `cells`, which a pick takes. `None`: an ink or a gray, which prints as it is.
+    // The swatches with their colors in `cells`. `None`: an ink or a gray, which prints as it is.
     let colors: Vec<Vec<_>> = cells
         .libraries
         .iter()
@@ -505,7 +708,7 @@ fn drawn_in_print(
                 .map(|((_, shown), swatch)| {
                     let color = swatch.paint.color()?;
                     (matches!(preview, SwatchPreview::Raster | SwatchPreview::Dimension(_)) || matches!(color, Color::Rgb { .. } | Color::Lab { .. }))
-                        .then(|| (color, *shown, recolor_keeps_swatch(swatch), OnceLock::<Srgba>::new()))
+                        .then(|| (color, *shown, preview.prints_native(swatch, &color), OnceLock::<Srgba>::new()))
                 })
                 .collect()
         })
@@ -513,17 +716,17 @@ fn drawn_in_print(
     let profiles = inks.cloned().unwrap_or_else(cms::active);
     let gamut = gamut_of(profiles.clone());
     dialog.swatches_drawn(move |at| {
-        let (color, shown, keeps_native, mapped) = colors.get(at.library)?.get(at.index)?.as_ref()?;
+        let (color, shown, native, mapped) = colors.get(at.library)?.get(at.index)?.as_ref()?;
         Some(match &preview {
             SwatchPreview::Dimension(Some(ink)) => ink.printed(*shown),
             SwatchPreview::Dimension(None) => super::dimension::printed_picker_color(*shown, None),
-            SwatchPreview::Recolor if *keeps_native => {
+            SwatchPreview::Native | SwatchPreview::Recolor if *native => {
                 *mapped.get_or_init(|| crate::panels::color::printable_native_display(&profiles, color, *shown))
             }
             SwatchPreview::Raster => *mapped.get_or_init(|| raster_background_preview(&profiles, *shown)),
-            SwatchPreview::Picker | SwatchPreview::Recolor => *mapped.get_or_init(|| {
+            SwatchPreview::Picker | SwatchPreview::Native | SwatchPreview::Recolor => *mapped.get_or_init(|| {
                 #[cfg(test)]
-                crate::panels::color::GAMUT_MAPS.set(crate::panels::color::GAMUT_MAPS.get() + 1);
+                vectorcraft_ui_dialogs::panels::color::GAMUT_MAPS.set(vectorcraft_ui_dialogs::panels::color::GAMUT_MAPS.get() + 1);
                 gamut.nearest(*shown).unwrap_or(*shown)
             }),
         })
@@ -580,6 +783,24 @@ fn picked_row_swatch(app: &mut VectorcraftApp, view: &ViewSwatches, picked: Pick
         return Some(None);
     }
     Some(keeps.then(|| (json!({"name": s.name, "library": key}), color)))
+}
+
+/// The color of the swatch at `picked` in `view`, in its own model. `None` when `view` has no such swatch.
+fn swatch_color(view: &ViewSwatches, picked: PickedSwatch) -> Option<Color> {
+    view.get(picked.library)?.2.get(picked.index)?.paint.color()
+}
+
+/// The swatch at `picked` in the view of the picker `open`, as the view listed it: linked to the swatch of the active
+/// document, or, for a swatch of a library and one that is gone, its color in its own model. `None` when the view has no
+/// such swatch.
+fn swatch_pick(app: &VectorcraftApp, open: &Open, picked: PickedSwatch) -> Option<crate::color_fields::ColorPick> {
+    use crate::color_fields::ColorPick;
+
+    let (key, _, swatches) = open.view.get(picked.library)?;
+    let swatch = swatches.get(picked.index)?;
+    let linked = key == swatchlib::DOCUMENT_SWATCHES && !open.detached.contains_key(&picked.index);
+    let of_document = app.session.active().filter(|_| linked);
+    of_document.and_then(|st| ColorPick::swatch(st.uid, &st.doc, &swatch.name, None)).or_else(|| swatch.paint.color().map(ColorPick::color))
 }
 
 /// Where the first swatch `name` of library `key` with colour `c` (compared as colour keys, as
@@ -675,7 +896,8 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
     let profiles = OwnerProfiles::of_active(app);
     let drawing = app.session.active().map(|st| st.uid);
     let own_fields = cmyk || matches!(color, Color::Cmyk { .. });
-    let (dialog, view, through) = with_followed_swatches(app, picker(app, key, &color, cmyk, None), &profiles, cmyk, own_fields);
+    let (dialog, view, through) =
+        with_followed_swatches(app, picker(app, key, &color, cmyk, None), &profiles, cmyk, own_fields, SwatchPreview::Native);
     let mut dialog = dialog.gamut(profiles.gamut()).working_rgb(OwnerRgb(profiles.clone()));
     let start = opened_on(&dialog, &color);
     // The host replaces a picker only for the same document and artboard.
@@ -702,6 +924,104 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
         start,
         unchanged,
         swatch_deleted: None,
+        detached: HashMap::new(),
+        start_model: None,
+        preview: LivePreview::default(),
+        view,
+        row: None,
+        lights: None,
+        canvas,
+        drawing,
+        profiles,
+        through,
+    });
+    Ok(Value::Null)
+}
+
+/// Opens the Color Picker to set a Find or Replace color in the Advanced Find & Replace Art panel. It opens on `color`, or
+/// on black for a field that has none, where OK writes the color also when it is still black.
+pub(crate) fn open_for_find_replace_art(app: &mut VectorcraftApp, row_id: u64, is_replace: bool, color: Option<Color>) -> Result<Value, String> {
+    let (document, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).ok_or("no document open")?;
+    // Queued session edits predate this picker and belong only to dialogs already open.
+    follow_swatch_renames(app);
+    let target = Target::FindReplaceArt { document, reverts, row_id, is_replace };
+    let unchanged = color.map_or(Unchanged::Write, Unchanged::Keep);
+    let color = color.unwrap_or(Color::BLACK);
+    let cmyk = app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk);
+    let dialogs = app.dialogs().ok_or("no window")?;
+    let profiles = OwnerProfiles::of_active(app);
+    let drawing = app.session.active().map(|st| st.uid);
+    let own_fields = cmyk || matches!(color, Color::Cmyk { .. });
+    let (dialog, view, through) =
+        with_followed_swatches(app, picker(app, "findReplaceArt", &color, cmyk, None), &profiles, cmyk, own_fields, SwatchPreview::Native);
+    let mut dialog = dialog.gamut(profiles.gamut()).working_rgb(OwnerRgb(profiles.clone()));
+    let start = opened_on(&dialog, &color);
+    dialog = dialog.instance((document, row_id, is_replace));
+    let canvas = CanvasSample::opening(app);
+    if let Some(canvas) = &canvas {
+        dialog = dialog.canvas(canvas.id);
+    }
+    let id = dialogs.with(|h| h.open(dialog));
+    if let Some(at) = app.color_dialogs.pickers.iter().position(|open| open.id == id) {
+        let retired = app.color_dialogs.pickers.remove(at);
+        if retired.target.in_active_document(app) {
+            let _ = app.session.cancel_interaction();
+        }
+    }
+    app.color_dialogs.pickers.push(Open {
+        id,
+        target,
+        start,
+        unchanged,
+        swatch_deleted: None,
+        detached: HashMap::new(),
+        start_model: None,
+        preview: LivePreview::default(),
+        view,
+        row: None,
+        lights: None,
+        canvas,
+        drawing,
+        profiles,
+        through,
+    });
+    Ok(Value::Null)
+}
+
+/// Opens the Color Picker (matching the Swatches and Fill/Stroke pickers) to update an Action
+/// Studio paint entry's recorded color in place.
+pub(crate) fn open_for_action_studio(app: &mut VectorcraftApp, entry: u64, color: Color) -> Result<Value, String> {
+    let (document, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).ok_or("no document open")?;
+    let target = Target::ActionStudio { document, reverts, entry };
+    let unchanged = Unchanged::Keep(color);
+    let cmyk = app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk);
+    let dialogs = app.dialogs().ok_or("no window")?;
+    let profiles = OwnerProfiles::of_active(app);
+    let drawing = app.session.active().map(|st| st.uid);
+    let own_fields = cmyk || matches!(color, Color::Cmyk { .. });
+    let (dialog, view, through) =
+        with_followed_swatches(app, picker(app, "actionStudio", &color, cmyk, None), &profiles, cmyk, own_fields, SwatchPreview::Native);
+    let mut dialog = dialog.gamut(profiles.gamut()).working_rgb(OwnerRgb(profiles.clone()));
+    let start = opened_on(&dialog, &color);
+    dialog = dialog.instance((document, entry));
+    let canvas = CanvasSample::opening(app);
+    if let Some(canvas) = &canvas {
+        dialog = dialog.canvas(canvas.id);
+    }
+    let id = dialogs.with(|h| h.open(dialog));
+    if let Some(at) = app.color_dialogs.pickers.iter().position(|open| open.id == id) {
+        let retired = app.color_dialogs.pickers.remove(at);
+        if retired.target.in_active_document(app) {
+            let _ = app.session.cancel_interaction();
+        }
+    }
+    app.color_dialogs.pickers.push(Open {
+        id,
+        target,
+        start,
+        unchanged,
+        swatch_deleted: None,
+        detached: HashMap::new(),
         start_model: None,
         preview: LivePreview::default(),
         view,
@@ -781,18 +1101,20 @@ fn picker_cmyk(cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> Option<Arc<cms::Cms>
 
 /// `dialog`, a picker of the active document, with the Color Swatches view of that document, whose profiles are
 /// `profiles`; with what the view lists, and what [`follow_new_profiles`] updates once the profiles change. `cmyk`: a CMYK
-/// document; `own_fields`: the CMYK fields convert through the document's CMYK profile.
+/// document; `own_fields`: the CMYK fields convert through the document's CMYK profile; `preview`: how the view draws the
+/// swatches over a CMYK document.
 fn with_followed_swatches(
     app: &VectorcraftApp,
     dialog: ColorPickerDialog,
     profiles: &OwnerProfiles,
     cmyk: bool,
     own_fields: bool,
+    preview: SwatchPreview,
 ) -> (ColorPickerDialog, ViewSwatches, Option<ShownThrough>) {
     let inks = profiles.last_known();
     let (swatches, view) = swatch_view_of(app, app.session.active().map(|st| st.doc.as_ref()), None, true);
-    let dialog = drawn_in_print(dialog, &swatches, &view, cmyk, inks.as_ref(), SwatchPreview::Picker).swatch_view(swatches);
-    let through = inks.as_deref().map(|inks| ShownThrough::new(inks, own_fields, cmyk, SwatchPreview::Picker));
+    let dialog = drawn_in_print(dialog, &swatches, &view, cmyk, inks.as_ref(), preview.clone()).swatch_view(swatches);
+    let through = inks.as_deref().map(|inks| ShownThrough::new(inks, own_fields, cmyk, preview));
     (dialog, view, through)
 }
 
@@ -812,7 +1134,7 @@ pub(crate) fn open_for_panel(app: &mut VectorcraftApp, request: ColorRequest, ro
     if let Some(converter) = picker_cmyk(cmyk, None).and_then(|cms| working_cmyk(&cms)) {
         dialog = dialog.cmyk(&converter);
     }
-    let (mut dialog, view, through) = with_followed_swatches(app, dialog, &profiles, cmyk, cmyk);
+    let (mut dialog, view, through) = with_followed_swatches(app, dialog, &profiles, cmyk, cmyk, SwatchPreview::Picker);
     let start = dialog.opening().map_or(Srgba::rgb(1.0, 1.0, 1.0), |picked| picked.color);
     let canvas = CanvasSample::opening(app);
     if let Some(canvas) = &canvas {
@@ -826,6 +1148,7 @@ pub(crate) fn open_for_panel(app: &mut VectorcraftApp, request: ColorRequest, ro
         start,
         unchanged: Unchanged::Write,
         swatch_deleted: None,
+        detached: HashMap::new(),
         start_model: None,
         preview: LivePreview::default(),
         view,
@@ -855,7 +1178,7 @@ pub(crate) fn open_for_script(
     let inks = script_inks(&profiles);
     let (swatches, view) = swatch_view_of(app, doc, Some(inks.as_ref()), true);
     let dialog = picker(app, SCRIPT_KEY, &color, cmyk, Some(&inks)).kept(model_values(&color)).web_colors_remembered(false);
-    let dialog = drawn_in_print(dialog, &swatches, &view, cmyk, Some(&inks), SwatchPreview::Picker).swatch_view(swatches);
+    let dialog = drawn_in_print(dialog, &swatches, &view, cmyk, Some(&inks), SwatchPreview::Native).swatch_view(swatches);
     let start = opened_on(&dialog, &color);
     let Some(id) = super::script_run::open_over_window(app, dialog) else { return };
     app.color_dialogs.pickers.retain(|o| o.id != id);
@@ -866,6 +1189,7 @@ pub(crate) fn open_for_script(
         start,
         unchanged: Unchanged::Write,
         swatch_deleted: None,
+        detached: HashMap::new(),
         start_model: None,
         preview: LivePreview::default(),
         view,
@@ -1019,10 +1343,12 @@ fn screen_dialog(kind: Option<&str>) -> bool {
         kind,
         Some(
             super::save_for_web::KIND
+                | super::save_for_web::output_settings::KIND
                 | "pngOptions"
                 | "gifOptions"
                 | "png8Options"
                 | "webpOptions"
+                | "jxlOptions"
                 | super::slices::OPTIONS
                 | super::navigator_panel_options::KEY
                 | super::layer_options::KEY
@@ -1101,7 +1427,7 @@ fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Wind
             app.color_dialogs.bound.push(Bound { id, owner, profiles, opening: Some(opening.serial) });
         }
     }
-    let color_key = color_key();
+    let active_color_key = color_key();
     let working_color_key = vectorcraft_render::color_settings_key(&cms::working());
     let active = app.session.active();
     let find_owner = |uid| app.session.documents().iter().find(|st| st.uid == uid);
@@ -1118,7 +1444,16 @@ fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Wind
                 let cmyk = deciding.is_some_and(|st| st.doc.color_mode == ColorMode::Cmyk);
                 let assigned_profiles = deciding.map(|st| st.doc.color_profiles.clone());
                 let export_cmyk = export_cmyk(h, opening.id);
-                DrawnRowsKey { serial: opening.serial, owner, owner_is_active, cmyk, export_cmyk, assigned_profiles, color_key, working_color_key }
+                DrawnRowsKey {
+                    serial: opening.serial,
+                    owner,
+                    owner_is_active,
+                    cmyk,
+                    export_cmyk,
+                    assigned_profiles,
+                    color_key: active_color_key,
+                    working_color_key,
+                }
             })
             .collect();
         if app.color_dialogs.drawn_rows == keys {
@@ -1297,6 +1632,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             start,
             unchanged: Unchanged::Write,
             swatch_deleted: None,
+            detached: HashMap::new(),
             start_model: own.as_ref().map(|(color, _)| model_values(color)),
             preview: LivePreview::default(),
             view,
@@ -1333,10 +1669,10 @@ fn settle(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &craft::ui::sh
             {
                 open.start = opening.color;
             }
-            (d.current(), d.take_screen_pick())
+            (d.current(), d.picked_swatch(), d.take_screen_pick())
         })
     });
-    let Some((current, gesture)) = live else {
+    let Some((current, swatch, gesture)) = live else {
         screen_color::cancel_for(app, ctx, owner(open.id));
         let result = dialogs.with(|h| h.take_by_id::<ColorPickerDialog>(open.id));
         finish(app, ctx, dialogs, open, result);
@@ -1348,12 +1684,12 @@ fn settle(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &craft::ui::sh
         Some(color) => {
             let picked = PickedColor::rgb(color);
             dialogs.with(|h| h.get_mut_by_id::<ColorPickerDialog>(open.id).map(|d| d.set_color(picked)));
-            Some(picked)
+            Some((picked, None))
         }
-        None => current,
+        None => current.map(|picked| (picked, swatch.and_then(|at| swatch_color(&open.view, at)))),
     };
-    if let Some(picked) = shown {
-        preview(app, open, &picked);
+    if let Some((picked, swatch)) = shown {
+        preview(app, open, &picked, swatch);
     }
     true
 }
@@ -1443,9 +1779,12 @@ fn finish(
             }
             // The pump applies the answer later; it drops it when the row changed in between.
             super::recolor::answer_row(dialogs, *parent, open.row.clone());
-            // CMYK inks or Lab values in the fields reach the row as they stand, not converted through sRGB.
-            if r.picked.model.as_ref().is_some_and(|v| matches!(v.model, "cmyk" | "lab")) {
-                super::recolor::answer_model(dialogs, *parent, key, picked_color(&r.picked));
+            // CMYK inks or Lab values in the fields, and the CMYK, gray or Lab values of a picked swatch, reach the row as
+            // they stand, not converted through sRGB.
+            let typed = || r.picked.model.as_ref().filter(|v| matches!(v.model, "cmyk" | "lab")).map(|_| picked_color(&r.picked));
+            let own = r.swatch.and_then(|at| swatch_color(&open.view, at)).map_or_else(typed, |c| (!matches!(c, Color::Rgb { .. })).then_some(c));
+            if let Some(own) = own {
+                super::recolor::answer_model(dialogs, *parent, key, own);
             }
             if !super::save_for_web::take_palette_pick(app, *parent, key, open.start, r.picked.color) {
                 dialogs.with(|h| h.answer_color(*parent, key, r.picked.color));
@@ -1456,8 +1795,7 @@ fn finish(
         // through the profiles of the script's document instead.
         (Some(DialogResult::Ok(r)), Target::Script { color: given, cmyk, profiles }) => {
             let untouched = r.picked.color == open.start && r.picked.model == Some(model_values(given));
-            let swatch = r.swatch.and_then(|picked| open.view.get(picked.library)?.2.get(picked.index)?.paint.color());
-            let picked = match swatch {
+            let picked = match r.swatch.and_then(|at| swatch_color(&open.view, at)) {
                 Some(color @ Color::Rgb { .. }) if *cmyk => {
                     let own = cms::for_document(profiles.0.as_deref(), profiles.1.as_deref());
                     cms::with_active(own, || in_model(true, color))
@@ -1477,7 +1815,15 @@ fn finish(
             }
         }
         (Some(DialogResult::Ok(r)), _) => {
-            if let Err(e) = commit(app, open, preview, &r.picked) {
+            // A field of Find & Replace Art keeps the link to a swatch of the document and the values of a library's.
+            if let Target::FindReplaceArt { row_id, is_replace, .. } = open.target
+                && let Some(pick) = r.swatch.and_then(|picked| swatch_pick(app, open, picked))
+            {
+                crate::panels::find_replace_art::set_color(app, row_id, is_replace, pick);
+                return;
+            }
+            let swatch = r.swatch.and_then(|at| swatch_color(&open.view, at));
+            if let Err(e) = commit(app, open, preview, &r.picked, swatch) {
                 app.status(e);
             }
         }
@@ -1486,9 +1832,12 @@ fn finish(
 }
 
 /// Scope a gradient command to the proxy's owning node and appearance row when present.
-fn set_owner(params: &mut Value, owner: Option<(NodeId, Option<usize>)>) {
+fn set_owner(params: &mut Value, owner: Option<(NodeId, Option<usize>)>, type_paths: bool) {
     if let Some((id, item)) = owner {
-        params["ids"] = json!([id.0]);
+        // Frame edits use the selection.
+        if !type_paths {
+            params["ids"] = json!([id.0]);
+        }
         if let Some(item) = item {
             params["item"] = json!(item);
         }
@@ -1497,15 +1846,104 @@ fn set_owner(params: &mut Value, owner: Option<(NodeId, Option<usize>)>) {
 
 /// Current stops of the gradient targeted by the picker, so edits to other stops while the picker
 /// is open are preserved on preview and OK.
-fn current_gradient_stops(app: &VectorcraftApp, stroke: bool, owner: Option<(NodeId, Option<usize>)>) -> Option<Vec<GradientStop>> {
-    let paint = owner.and_then(|(id, item)| app.session.active()?.doc.node(id)?.appearance.paint_at(item, !stroke).cloned()).unwrap_or_else(|| {
-        let (f, s) = crate::panels::current_paints(app);
-        if stroke { s } else { f }
-    });
+fn current_gradient_stops(app: &VectorcraftApp, stroke: bool, owner: Option<(NodeId, Option<usize>)>, type_paths: bool) -> Option<Vec<GradientStop>> {
+    let paint = owner
+        .filter(|_| !type_paths)
+        .and_then(|(id, item)| app.session.active()?.doc.node(id)?.proxy_paint_only(stroke, item).cloned())
+        .unwrap_or_else(|| {
+            let (f, s) = crate::panels::current_paints(app);
+            if stroke { s } else { f }
+        });
     match paint {
-        Paint::Gradient(g) if !g.gradient.stops.is_empty() => Some(g.gradient.stops),
+        Paint::Gradient(g) if !g.gradient.stops.is_empty() && (owner.is_none() || g.gradient.kind != GradientKind::Freeform) => {
+            Some(g.gradient.stops)
+        }
         _ => None,
     }
+}
+
+/// The targeted gradients' current stops, excluding midpoints.
+fn stops_at(
+    app: &VectorcraftApp,
+    stroke: bool,
+    owner: Option<(NodeId, Option<usize>)>,
+    type_paths: bool,
+    characters: bool,
+) -> RunSnapshots<StopLook> {
+    let looks = |stops: &[GradientStop]| {
+        stops.iter().map(|stop| (stop.offset, (stop.color, stop.opacity, stop.swatch.clone(), stop.tint, stop.plates))).collect()
+    };
+    let paint_looks = |paint: &Paint| match paint {
+        Paint::Gradient(g) if g.gradient.kind != GradientKind::Freeform => looks(&g.gradient.stops),
+        _ => vec![],
+    };
+    if characters {
+        return app.session.proxy_character_paints(stroke).into_iter().map(|(id, byte, paint)| ((id, byte), paint_looks(paint))).collect();
+    }
+    if type_paths && owner.is_some() {
+        return app.session.proxy_type_path_paints(stroke).into_iter().map(|(id, paint)| ((id, 0), paint_looks(&paint))).collect();
+    }
+    BTreeMap::from([(OBJECT_RUN, looks(&current_gradient_stops(app, stroke, owner, type_paths).unwrap_or_default()))])
+}
+
+/// Match both sets of starts so a run can split or merge during a preview.
+fn runs_replaced<T>(then: &RunSnapshots<T>, now: &RunSnapshots<T>, index: usize, replaced: impl Fn(&[T], &[T], usize) -> bool) -> bool {
+    fn at<T>(runs: &RunSnapshots<T>, (id, byte): (NodeId, usize)) -> &[T] {
+        runs.range((id, 0)..=(id, byte)).next_back().map(|(_, values)| values.as_slice()).unwrap_or_default()
+    }
+    then.iter().any(|(&start, before)| replaced(before, at(now, start), index))
+        || now.iter().any(|(&start, after)| replaced(at(then, start), after, index))
+}
+
+/// Detect an offset change, a change in the number of stops at that offset, or another stop's look taking this index.
+fn stop_replaced(then: &[StopLook], now: &[StopLook], index: usize) -> bool {
+    let (before, after) = (then.get(index), now.get(index));
+    let (Some((old_offset, old_look)), Some((offset, look))) = (before, after) else { return before.is_some() != after.is_some() };
+    let count_at_offset = |stops: &[StopLook]| stops.iter().filter(|(at, _)| at == offset).count();
+    old_offset != offset
+        || count_at_offset(now) != count_at_offset(then)
+        || (old_look != look
+            && then.iter().enumerate().any(|(j, (_, previous_look))| {
+                j != index && previous_look == look && now.get(j).is_none_or(|(_, current_look)| current_look != look)
+            }))
+}
+
+/// Where the points of the freeform gradient behind the fill or stroke proxy are in the document. Empty without one,
+/// and for an object of a symbol instance, whose points are in the symbol's coordinates.
+fn points_at(app: &VectorcraftApp, stroke: bool, owner: Option<(NodeId, Option<usize>)>, characters: bool) -> RunSnapshots<Point> {
+    let positions =
+        |freeform: Option<vectorcraft_color::Freeform>| freeform.map(|f| f.points.iter().map(|point| point.at).collect()).unwrap_or_default();
+    if characters {
+        return app.session.proxy_character_freeforms(stroke).into_iter().map(|(id, byte, f)| ((id, byte), positions(f))).collect();
+    }
+    if !selected_type_paths(app).is_empty() {
+        return app.session.proxy_type_path_freeforms(stroke).into_iter().map(|(id, f)| ((id, 0), positions(f))).collect();
+    }
+    let freeform = match owner.zip(app.session.active()) {
+        Some(((id, item), st)) if !st.selection.is_type_paths() => st.doc.node(id).and_then(|node| node.proxy_freeform(stroke, item)),
+        _ => app.session.proxy_freeform(stroke),
+    };
+    BTreeMap::from([(OBJECT_RUN, positions(freeform.map(|(f, _)| f)))])
+}
+
+/// Whether another freeform point may have taken this index: points were removed, or the points are placed as if
+/// one had been removed and another one added at the end. The last point moved on its own looks the same and counts
+/// as replaced. Other moved points, and transformed art, keep theirs.
+fn point_replaced(then: &[Point], now: &[Point], index: usize) -> bool {
+    if then.len() != now.len() {
+        return now.get(index) != then.get(index)
+            || now.get(index).is_some_and(|point| now.iter().filter(|p| *p == point).count() < then.iter().filter(|p| *p == point).count());
+    }
+    if index >= then.len() {
+        return false;
+    }
+    let delta = now[0] - then[0];
+    let alike = then.iter().zip(now).all(|(a, b)| (*b - *a - delta).hypot() < 1e-6);
+    if alike {
+        return false;
+    }
+    let d = then.iter().zip(now).take(index).take_while(|(a, b)| a == b).count();
+    then[d + 1..] == now[d..now.len() - 1]
 }
 
 /// Where the artboard with this id is in the active document now.
@@ -1519,24 +1957,28 @@ fn paint_command(app: &VectorcraftApp, target: &Target, c: Color) -> (&'static s
     match target {
         Target::Artboard { artboard, .. } => ("artboard.setProps", json!({ "index": artboard_index(app, *artboard), "color": color_json(&c) })),
         Target::Stroke { .. } => ("paint.setStroke", json!({ "color": color_json(&c) })),
-        Target::Fill { .. } | Target::Answer { .. } | Target::Panel { .. } | Target::Script { .. } => {
-            ("paint.setFill", json!({ "color": color_json(&c) }))
-        }
-        Target::GradientStop { stroke, owner, defaults_only, index, .. } => {
-            let mut updated = current_gradient_stops(app, *stroke, *owner).unwrap_or_default();
-            if let Some(s) = updated.get_mut(*index) {
-                s.set_color(c, None);
-            }
-            let mut params = json!({ "stroke": stroke, "stops": stops_json(&updated), "keepModel": true });
-            set_owner(&mut params, *owner);
+        Target::Fill { .. }
+        | Target::Answer { .. }
+        | Target::Panel { .. }
+        | Target::Script { .. }
+        | Target::ActionStudio { .. }
+        | Target::FindReplaceArt { .. } => ("paint.setFill", json!({ "color": color_json(&c) })),
+        // Every targeted gradient keeps its own ramp, including the runs of a whole type object.
+        Target::GradientStop { stroke, owner, type_paths, defaults_only, index, .. } => {
+            let stop = json!({ "index": index, "color": color_json(&c), "skipFreeform": true });
+            let mut params = json!({ "stroke": stroke, "stop": stop, "keepModel": true });
+            set_owner(&mut params, *owner, !type_paths.is_empty());
             if *defaults_only {
                 params["defaultsOnly"] = json!(true);
             }
             ("paint.editGradient", params)
         }
-        Target::FreeformPoint { stroke, owner, index, .. } => {
-            let mut params = json!({ "index": index, "color": color_json(&c), "stroke": stroke, "keepModel": true });
-            set_owner(&mut params, *owner);
+        Target::FreeformPoint { stroke, owner, type_paths, index, added, .. } => {
+            let mut params = json!({ "color": color_json(&c), "stroke": stroke, "keepModel": true });
+            if added.is_none() {
+                params["index"] = json!(index);
+                set_owner(&mut params, *owner, !type_paths.is_empty());
+            }
             ("paint.freeform.setPoint", params)
         }
     }
@@ -1560,17 +2002,27 @@ fn in_model(cmyk: bool, c: Color) -> Color {
 /// Show the picked colour on the target while the picker is open: each new colour replaces the last
 /// preview. Nothing previews until the colour first changes, nor without a selection (the colour
 /// then only becomes the default paint, on OK). An artboard shows it with or without a selection.
-fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor) {
-    // A picker over a command dialog only fills a row; the dialog previews it. A panel row takes the
-    // color on OK. A script's picker only answers the script.
-    if matches!(open.target, Target::Answer { .. } | Target::Panel { .. } | Target::Script { .. } | Target::GradientStop { defaults_only: true, .. })
-        || !open.target.in_active_document(app)
+/// `swatch`: the color of the swatch it was picked from, which previews in its own values.
+fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor, swatch: Option<Color>) {
+    // A picker over a command dialog only fills a row; the dialog previews it. A panel row or
+    // Action Studio entry takes the color on OK. A script's picker only answers the script.
+    if matches!(
+        open.target,
+        Target::Answer { .. }
+            | Target::Panel { .. }
+            | Target::Script { .. }
+            | Target::ActionStudio { .. }
+            | Target::FindReplaceArt { .. }
+            | Target::GradientStop { defaults_only: true, .. }
+    ) || !open.target.in_active_document(app)
         || open.target.paint_row_problem(app).is_some()
     {
         return;
     }
-    let (cmd, params) = paint_command(app, &open.target, in_document_model(app, picked_color(picked)));
-    let untouched = !app.session.in_interaction() && picked.color == open.start;
+    let color = swatch.unwrap_or_else(|| picked_color(picked));
+    let (cmd, params) = paint_command(app, &open.target, in_document_model(app, color));
+    // A swatch that looks like the opening color still previews when its own values differ.
+    let untouched = !app.session.in_interaction() && picked.color == open.start && (swatch.is_none() || open.keeps(app, picked, swatch));
     let artboard = matches!(open.target, Target::Artboard { .. });
     let selected = artboard || app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
     if untouched || !selected {
@@ -1602,9 +2054,14 @@ fn current_paint(app: &VectorcraftApp, paint: &Paint, deleted: bool) -> Paint {
 }
 
 /// OK: apply the color to the target, keeping the live preview as one undo step. With the color
-/// it opened with, see [`Unchanged`]: a shown preview is rolled back as by Cancel.
-fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &PickedColor) -> Result<(), String> {
-    if open.keeps(picked) {
+/// it opened with, see [`Unchanged`]: a shown preview is rolled back as by Cancel. `swatch`: the color of the
+/// swatch it was picked from, which the target takes in its own values, without a link to the swatch.
+fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &PickedColor, swatch: Option<Color>) -> Result<(), String> {
+    let keeps_opened = open.keeps(app, picked, swatch);
+    if keeps_opened && matches!(open.target, Target::ActionStudio { .. } | Target::FindReplaceArt { .. }) {
+        return Ok(());
+    }
+    if keeps_opened {
         if matches!(open.unchanged, Unchanged::Keep(_)) && !app.session.in_interaction() {
             return Ok(());
         }
@@ -1626,7 +2083,27 @@ fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &
             return Ok(());
         }
     }
-    let c = in_document_model(app, picked_color(picked));
+    let c = open.target.takes(app, swatch.unwrap_or_else(|| picked_color(picked)));
+    if let Target::FindReplaceArt { row_id, is_replace, .. } = open.target {
+        // `art.replace` stores an RGB color in the document's model.
+        let pick = crate::color_fields::ColorPick::color(c);
+        crate::panels::find_replace_art::set_color(app, row_id, is_replace, pick);
+        return Ok(());
+    }
+    if let Target::ActionStudio { entry, .. } = open.target {
+        let mut params = app
+            .session
+            .active()
+            .and_then(|st| st.action_studio.find_entry(entry))
+            .and_then(|e| e.params.as_object().cloned())
+            .ok_or_else(|| tl!("The Action Studio entry is no longer available").to_string())?;
+        params.remove("swatch");
+        params.remove("tint");
+        params.remove("none");
+        params.insert("color".to_string(), color_json(&c));
+        app.run("actionStudio.setParams", json!({ "id": entry, "params": Value::Object(params) }))?;
+        return Ok(());
+    }
     let (cmd, params) = paint_command(app, &open.target, c);
     preview.commit(app, cmd, params)?;
     // A color picked for the fill or stroke also becomes the Color Guide's base color.

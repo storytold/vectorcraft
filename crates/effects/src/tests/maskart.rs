@@ -5,7 +5,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Document, Knockout, Node, NodeId, NodeKind, OpacityMask, Symbol};
+use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Document, Effect, Knockout, Node, NodeId, NodeKind, OpacityMask, RepeatSpec, Symbol};
 
 use super::fx;
 use crate::draw_mask_art;
@@ -83,8 +83,9 @@ fn objects_that_geometry_effects_make_in_masks_come_from_the_budget() {
     draw_masks(&d, &mut n, &mut left);
     let shows = mask_count(&n);
     assert_eq!(shows, 3, "a group of the fill and the stroke, each an object of its own");
-    let made = shows + 2 * 3;
-    assert_eq!(left, 1000 - made, "the objects the effects make in the mask, and the three copies in each");
+    // Each becomes a compound path of the original and its three copies. The object of the mask was there before.
+    let made = shows - 1 + 2 * 4;
+    assert_eq!(left, 1000 - made, "the objects the effects make in the mask, and the members of each compound path");
 
     let mut shown = masked(1, Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Copied".into(), xf: Affine::IDENTITY }));
     let mut left = 1000;
@@ -242,6 +243,61 @@ fn objects_a_pathfinder_group_loses_do_not_hide_those_an_effect_makes() {
         // The group of the fill and the stroke, the three copies in each, and the group of the rounded path.
         let made = 3 + 2 * 3 + 1;
         assert!(left <= 1000 - made, "{name}: {left} of 1000 left after the other effects made {made} objects");
+    }
+}
+
+/// The art of a mask that shows a repeat keeps its 3D effect on a group whose members do not knock
+/// each other out, whatever the Knockout Group of the repeat, with the effect visible or hidden.
+#[test]
+fn the_copies_of_a_repeat_in_a_mask_never_knock_each_other_out() {
+    let d = Document::new(100.0, 100.0);
+    for visible in [true, false] {
+        let mut repeat = Node::new(NodeId(3), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(copied(2))], 5.0, 5.0)));
+        repeat.appearance.effects.push(Effect { visible, ..fx(crate::EXTRUDE, json!({})) });
+        repeat.knockout = Knockout::On;
+        let mut n = masked(1, repeat);
+        let mut left = 10_000;
+        assert!(draw_masks(&d, &mut n, &mut left));
+        let art = &n.extras().mask.as_ref().unwrap().art;
+        assert!(matches!(art.kind, NodeKind::Group { .. }), "{:?}", art.kind);
+        assert_eq!(art.appearance.effects[0].id, crate::EXTRUDE);
+        assert_eq!(art.knockout, Knockout::Off, "3D effect visible: {visible}");
+    }
+}
+
+/// The art of a mask that shows a blend with a 3D effect and Knockout Group On keeps the setting where
+/// the effect builds nothing, as a key holds an image: the canvas draws the flat steps with it. The
+/// solids that the effect builds never knock each other out.
+#[test]
+fn a_blend_in_a_mask_keeps_its_knockout_group_where_its_3d_effect_builds_nothing() {
+    let d = Document::new(100.0, 100.0);
+    for (with_picture, want) in [(true, Knockout::On), (false, Knockout::Off)] {
+        let mut members = vec![Arc::new(copied(4))];
+        if with_picture {
+            let picture = vectorcraft_doc::ImageObject {
+                key: "k".into(),
+                width: 10,
+                height: 10,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            members.push(Arc::new(Node::new(NodeId(5), NodeKind::Image(Box::new(picture)))));
+        }
+        let keys = [Node::group(NodeId(2), vec![Arc::new(copied(6))]), Node::group(NodeId(3), members)];
+        let children = keys.into_iter().map(|key| Arc::new(Node { opacity: 0.5, ..key })).collect();
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let mut blend = Node::new(NodeId(7), NodeKind::Blend { children, spec: Box::new(spec) });
+        blend.appearance.effects.push(fx(crate::EXTRUDE, json!({})));
+        blend.knockout = Knockout::On;
+        let mut n = masked(1, blend);
+        let mut left = 10_000;
+        assert!(draw_masks(&d, &mut n, &mut left));
+        let art = &n.extras().mask.as_ref().unwrap().art;
+        assert!(matches!(art.kind, NodeKind::Group { .. }), "{:?}", art.kind);
+        assert_eq!(art.appearance.effects[0].id, crate::EXTRUDE);
+        assert_eq!(art.knockout, want, "with an image: {with_picture}");
     }
 }
 

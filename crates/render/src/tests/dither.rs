@@ -58,6 +58,17 @@ fn a_dithered_shallow_gradient_has_no_bands_where_the_plain_one_does() {
     }
 }
 
+/// On the ink planes, dither's noise adds no cyan or yellow to a magenta gradient.
+#[test]
+fn a_dithered_gradient_has_only_its_own_inks_on_the_ink_planes() {
+    let b = Rect::new(0.0, 0.0, 64.0, 4.0);
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 0.5, 0.0, 0.0))];
+    let g = GradientPaint::new(Gradient { dither: true, ..Gradient::new(GradientKind::Linear, stops) });
+    let [noisy, plain] = [true, false].map(|fill| dither::rasterize(&g, b, b, 64, 4, [0..64, 0..4], crate::ink::Ink::Cmy, fill));
+    assert!(noisy.data() != plain.data(), "the magenta has noise");
+    assert_eq!(noisy.data().iter().filter(|p| [p.r, p.b] != [255; 2]).count(), 0, "cyan and yellow stay without ink");
+}
+
 #[test]
 fn dithered_renders_are_the_same_every_time() {
     let d = doc(shallow(GradientKind::Radial, true), Paint::None);
@@ -225,6 +236,19 @@ fn blue_yellow(method: vectorcraft_color::GradientMethod, dither: bool) -> Paint
     );
     (g.method, g.dither) = (method, dither);
     Paint::Gradient(Box::new(GradientPaint::new(g)))
+}
+
+/// Gradients drawn as a grid that differ only in the curve of their midpoints don't share it.
+#[test]
+fn a_dithered_gradient_follows_its_own_midpoint_curve() {
+    use vectorcraft_color::MidpointCurve::{Smooth, Straight};
+    for curve in [Straight, Smooth] {
+        let Paint::Gradient(mut g) = blue_yellow(vectorcraft_color::GradientMethod::Classic, true) else { panic!("a gradient") };
+        (g.gradient.stops[0].midpoint, g.gradient.midpoints) = (0.8, curve);
+        let want = g.gradient.sample((W / 2) as f32 / W as f32).0.to_rgb()[0] * 255.0;
+        let got = render(&doc(Paint::Gradient(g), Paint::None), Affine::IDENTITY).pixel(W / 2, 20)[0];
+        assert!((f32::from(got) - want).abs() < 6.0, "{curve:?}: {got} is not {want}");
+    }
 }
 
 #[test]

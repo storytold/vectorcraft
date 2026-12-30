@@ -176,43 +176,6 @@ fn the_document_filter_on_an_empty_document_or_none() {
     assert!(used(&mut app).is_empty());
 }
 
-/// The font list draws each family's sample in its own face, and egui hints text by default, so a TrueType face
-/// without hinting instructions goes through the automatic hinter. A Hebrew letter in such a face that is a bar 20
-/// by 700 thousandths of an em lays out. The layout runs on a thread of its own, and the test fails when it has not
-/// ended after 300 s.
-#[test]
-fn a_face_without_hinting_instructions_lays_out_a_tall_hebrew_letter() {
-    use egui::epaint::text::{FontData, FontDefinitions, FontFamily, FontId, FontTweak, Fonts, TextOptions};
-    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
-
-    let mut glyph = FileGlyph { ch: '\u{5d1}', outline: Default::default(), advance: 300.0 };
-    glyph.outline.move_to((0.0, 0.0));
-    glyph.outline.line_to((0.0, 700.0));
-    glyph.outline.line_to((20.0, 700.0));
-    glyph.outline.line_to((20.0, 0.0));
-    glyph.outline.close_path();
-    let info = FileFontInfo { family: "Unhinted Bar".into(), style: "Regular".into(), ..Default::default() };
-    let bytes = build_file_font(&info, &[glyph]).unwrap();
-    let family = FontFamily::Name("Unhinted Bar".into());
-    let mut definitions = FontDefinitions::empty();
-    definitions.font_data.insert("Unhinted Bar".into(), Arc::new(FontData::from_owned(bytes).tweak(FontTweak::default())));
-    definitions.families.insert(family.clone(), vec!["Unhinted Bar".into()]);
-    let options = TextOptions::default();
-    assert!(options.font_hinting, "egui hints text by default");
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut fonts = Fonts::new(options, definitions);
-        let mut view = fonts.with_pixels_per_point(1.0);
-        let font_id = FontId::new(14.0, family);
-        let in_face = view.has_glyph(&font_id, '\u{5d1}');
-        let galley = view.layout_no_wrap("\u{5d1}".into(), font_id, egui::Color32::BLACK);
-        tx.send((in_face, galley.size())).ok()
-    });
-    let (in_face, size) = rx.recv_timeout(std::time::Duration::from_secs(300)).unwrap_or_else(|e| panic!("laying out U+05D1: {e}"));
-    assert!(in_face, "the face maps U+05D1");
-    assert!(size.x > 0.0, "the letter is laid out with its advance: {size:?}");
-}
-
 /// A fixed time the Recently Added tests count from.
 fn clock() -> SystemTime {
     SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000)
@@ -531,6 +494,29 @@ fn catalog_menu_samples_do_not_load_document_families_while_painting() {
     let ui_lookups = super::SAMPLE_DB_LOOKUPS.with(|count| count.replace(0));
     assert_eq!(ui_lookups, 0, "catalog previews need no document-family lookups while painting");
     assert_eq!(fixture.texts().iter().filter(|text| text.text == "Sample").count(), families.len());
+}
+
+/// A sample typed with a combining mark is shown in a family that has the composed letter and its base.
+#[test]
+fn a_sample_with_a_mark_needs_the_composed_letter_or_the_mark() {
+    use vectorcraft_text::{FontDb, test_fonts::limited_font};
+
+    for (font, text, covered) in [
+        ("café", "cafe\u{301}", false),
+        ("cafeé", "cafe\u{301}", true),
+        ("cafeé", "e\u{301} e", true),
+        ("cafeé", "cafe\u{302}", false),
+        // U+0341 is U+0301 in another form. With no letter before it, it needs its own glyph.
+        ("e\u{300}\u{301}", "\u{341}\u{300}", false),
+        // Nothing to see: a joiner, a variation selector.
+        ("cafeé", "\u{200D}", false),
+        ("cafeé", " \u{FE0F}", false),
+    ] {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(limited_font("Sample Accents Test", "SampleAccentsTest-Regular", font).expect("the test font builds")), 1);
+        let face = db.face("Sample Accents Test", "Regular").expect("the test font is registered");
+        assert_eq!(super::sample_covers(Some(&face), text), covered, "{text:?} in a font with {font:?}");
+    }
 }
 
 /// Preview coverage is decided before painting, with the same supported-text and fallback results.

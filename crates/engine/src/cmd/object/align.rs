@@ -9,7 +9,8 @@ use super::{optical_center, transform::transform_patterns};
 use crate::cmd::edit::outermost;
 use crate::cmd::oncanvas::{holding, stored_move};
 use vectorcraft_doc::hit::{drawn_document, drawn_key_transforms, drawn_transform};
-use vectorcraft_doc::{NodeKind, TextKind};
+use vectorcraft_doc::{NodeKind, TextKind, TransformedMasks};
+use vectorcraft_render::effects::preview::BrushBoxes;
 
 impl Session {
     /// The bounds of `ids` square to the page, as the Transform panel measures them: with Use Preview
@@ -25,12 +26,22 @@ impl Session {
         effects::preview::oriented_bounds_with(&self.doc().ok()?.doc, ids, self.bounds_measure())
     }
     /// [`Session::transform_box`] of `ids` where the canvas shows them: a key that a blend turns or
-    /// moves is measured there. The box around the selection and its handles.
+    /// moves is measured there. The box around the selection and its handles, square to the page
+    /// with General › Keep Bounding Box Square to the Page on.
     pub fn shown_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
+        self.drawn_box(ids, self.prefs.bounding_box_stays_square)
+    }
+    /// [`Session::shown_box`] at the angle the objects keep, whatever that preference says: the box
+    /// that `basis: "box"` names.
+    pub fn kept_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
+        self.drawn_box(ids, false)
+    }
+    /// The box of `ids` where the canvas shows them, with `square` square to the page.
+    fn drawn_box(&self, ids: &[NodeId], square: bool) -> Option<OrientedBox> {
         let doc = &self.doc().ok()?.doc;
         let ids = outermost(doc, ids.to_vec());
         let shown = drawn_document(doc, ids.iter().copied());
-        effects::preview::oriented_bounds_with(&shown, &ids, self.bounds_measure())
+        effects::preview::box_bounds_with(&shown, &ids, self.bounds_measure(), square)
     }
     /// The selection's page-aligned bounds used by Transform, Properties, the Control bar and Info,
     /// with a key that a blend turns or moves measured where the canvas shows it. With Direct
@@ -44,19 +55,11 @@ impl Session {
     pub fn selection_page_readout(&self) -> Option<effects::preview::PageBoundsReadout> {
         let st = self.active()?;
         let measure = self.bounds_measure();
-        let readout = |ids| {
-            let ids = outermost(&st.doc, ids);
+        effects::preview::drawn_anchor_page_readout_with(&st.selection, &st.doc, measure).or_else(|| {
+            let ids = outermost(&st.doc, st.selection.objects.clone());
             let shown = drawn_document(&st.doc, ids.iter().copied());
             effects::preview::page_bounds_readout_with(&shown, &ids, measure)
-        };
-        if st.selection.anchors.is_empty() {
-            return readout(st.selection.objects.clone());
-        }
-        let objects = readout(st.selection.whole());
-        let anchors = st.selection.drawn_anchors_box(&st.doc);
-        craft_geom::union_opt(objects.map(|r| r.rect), anchors)
-            .map(|rect| effects::preview::PageBoundsReadout { rect, approximate: objects.is_some_and(|r| r.approximate) })
-            .or_else(|| readout(st.selection.objects.clone()))
+        })
     }
     /// How the bounding box, the Transform panel and `object.setBounds` measure objects: Use
     /// Preview Bounds, and point type by its glyphs with Measure Type by Glyph Bounds
@@ -79,23 +82,25 @@ struct Measure {
 }
 
 impl Measure {
-    /// The bounds of `ids`, none inside another, together.
+    /// The bounds of `ids`, none inside another, together. In preview mode they are those of the
+    /// objects measured one at a time, as they are aligned.
     fn bounds(self, d: &Document, ids: &[NodeId]) -> Option<Rect> {
         let d = &*with_placed(d, ids);
-        if !(self.point || self.area) {
-            return effects::preview::bounds_of(d, ids, self.preview);
+        if !(self.point || self.area || self.preview) {
+            return effects::preview::bounds_of(d, ids, false);
         }
-        ids.iter().filter_map(|id| self.of_placed(d, *id)).reduce(|a, b| a.union(b))
+        let brushes = BrushBoxes::default();
+        ids.iter().filter_map(|id| self.of_placed(d, &brushes, *id)).reduce(|a, b| a.union(b))
     }
     /// The bounds of `id`.
     fn of(self, d: &Document, id: NodeId) -> Option<Rect> {
-        self.of_placed(&with_placed(d, &[id]), id)
+        self.of_placed(&with_placed(d, &[id]), &BrushBoxes::default(), id)
     }
     /// The bounds of `id`, which `d` holds where it is drawn. Align to Glyph Bounds takes precedence
     /// for point or area type with ink when enabled for its kind. It measures the original glyph
     /// ink, including the outset of the characters' strokes and of those in inline graphics in
-    /// preview mode. Otherwise use preview or geometric bounds.
-    fn of_placed(self, d: &Document, id: NodeId) -> Option<Rect> {
+    /// preview mode. Otherwise use preview or geometric bounds. `brushes` reads the brushes of `d`.
+    fn of_placed(self, d: &Document, brushes: &BrushBoxes, id: NodeId) -> Option<Rect> {
         if let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind)
             && match t.kind {
                 TextKind::Point => self.point,
@@ -105,10 +110,13 @@ impl Measure {
             && let Some(ink) = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).ink_bounds()
         {
             let r = t.xf.transform_rect_bbox(ink);
-            let o = if self.preview { t.char_paint_outset().max(d.symbol_boxes().inline_outset(t)) } else { 0.0 };
-            return Some(r.inflate(o, o));
+            if !self.preview {
+                return Some(r);
+            }
+            let (chars, o) = (t.char_stroke_outsets(), t.char_fill_paint_outset().max(d.symbol_boxes().inline_outset(t)));
+            return Some(r.inflate(o.max(chars.x), o.max(chars.y)));
         }
-        effects::preview::bounds_of(d, &[id], self.preview)
+        effects::preview::shown_bounds_of(d, brushes, &[id], self.preview)
     }
 }
 
@@ -116,9 +124,10 @@ impl Measure {
 /// ([`drawn_transform`]): one copy for all of them, and `d` itself when no blend moves any.
 fn with_placed<'a>(d: &'a Document, ids: &[NodeId]) -> Cow<'a, Document> {
     let mut placed = Cow::Borrowed(d);
+    let mut masks = TransformedMasks::default();
     for (id, m) in placements(d, ids) {
         if let Some(n) = placed.to_mut().node_mut(id) {
-            n.transform(m, false);
+            n.transform_with(m, false, &mut masks);
         }
     }
     placed
@@ -260,7 +269,8 @@ fn spacing(p: &Value, cmd: &str) -> Result<Option<f64>> {
 /// `ids`, none inside another, with their bounds, measured by `m`.
 fn items_bounds(d: &Document, ids: &[NodeId], m: Measure) -> Vec<(NodeId, Rect)> {
     let d = &*with_placed(d, ids);
-    ids.iter().filter_map(|id| Some((*id, m.of_placed(d, *id)?))).collect()
+    let brushes = BrushBoxes::default();
+    ids.iter().filter_map(|id| Some((*id, m.of_placed(d, &brushes, *id)?))).collect()
 }
 
 /// Move each object of `moves` by its offset on the canvas and each ruler guide of `guides` (id,
@@ -283,10 +293,12 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
     let holders: std::collections::HashSet<NodeId> = moved.iter().map(|id| placed_by(d, *id)).collect();
     holding(s, holders, |s| {
         s.edit_with_mesh_transforms(label, |d, _, record| {
+            let on_area_before = super::on_drawing_area(d, &moved);
             // This includes a selected key object, whose position is already fixed.
             for &id in ids {
                 record(id, Affine::IDENTITY, sc);
             }
+            let mut masks = TransformedMasks::default();
             for (id, dv) in moves {
                 let m = placed.get(id).copied().unwrap_or(Affine::IDENTITY);
                 let by = stored_move(m, *dv);
@@ -295,15 +307,16 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
                 // the canvas, then the pixel grid's snap of the stored art as the canvas shows it.
                 let canvas_tiles = sc.patterns && by != *dv;
                 if let Some(n) = d.node_mut(*id) {
-                    n.transform(xf, if canvas_tiles { Scaling { patterns: false, ..sc } } else { sc });
+                    n.transform_with(xf, if canvas_tiles { Scaling { patterns: false, ..sc } } else { sc }, &mut masks);
                     if canvas_tiles {
-                        vectorcraft_doc::pattern::transform_patterns_only(n, Affine::translate(*dv));
+                        vectorcraft_doc::pattern::transform_patterns_only_with(n, Affine::translate(*dv), &mut masks);
                     }
                     record(*id, xf, sc);
-                    super::pixelgrid::keep_pixel_aligned_drawn(n, sc, m);
+                    super::pixelgrid::keep_pixel_aligned_drawn(n, sc, m, &mut masks);
                 }
-                super::pixelgrid::keep_compound_aligned_drawn(d, *id, sc, m);
+                super::pixelgrid::keep_compound_aligned_drawn(d, *id, sc, m, &mut masks);
             }
+            super::ensure_stayed_on_drawing_area(d, &on_area_before)?;
             for &(i, pos) in &guides {
                 d.edit_ruler_guide(i, |g| g.pos = pos);
             }
@@ -419,13 +432,20 @@ fn key_root(s: &Session, ids: &[NodeId]) -> Option<NodeId> {
     ids.iter().copied().find(|id| ancestry.contains(id))
 }
 
+/// Refuses an `artboard` that is not a whole number of 0 or more. A saved step with a fraction or a negative number uses
+/// the artboard that [`reference_rect`] finds without one, as when it was recorded.
+fn check_artboard(p: &Value, cmd: &str) -> Result<()> {
+    check_numbers(p, &["artboard"], cmd)?;
+    crate::cmd::recorded_index(p, "artboard", cmd).map(|_| ())
+}
+
 pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
     let m = measure(s, p, "object.align")?;
     let (h, v) = align_direction(p, "object.align")?;
     let to = choice(p, "object.align", "to", &["selection", "artboard", "key", "auto"])?;
     check_switches(p, &["patterns"], "object.align")?;
-    check_numbers(p, &["artboard"], "object.align")?;
+    check_artboard(p, "object.align")?;
     if h.is_none() && v.is_none() {
         return Err(bad("object.align", "give horizontal or vertical"));
     }
@@ -627,6 +647,7 @@ fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], m: Measure, (h, v):
     }
     holding(s, paths.iter().map(|path| path.id), |s| {
         s.edit("Align", |d, _| {
+            let mut masks = TransformedMasks::default();
             for PlacedAnchors { id, m, points } in &paths {
                 let moves: Vec<((usize, usize), Vec2)> =
                     points.iter().map(|&(r, q)| (r, stored_move(*m, target(q) - q))).filter(|(_, dv)| *dv != Vec2::ZERO).collect();
@@ -639,7 +660,7 @@ fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], m: Measure, (h, v):
                         a.translate(dv);
                     }
                 }
-                snap_anchor_path(d, *id);
+                snap_anchor_path(d, *id, &mut masks);
             }
             Ok(())
         })
@@ -817,8 +838,9 @@ fn distribute_anchors(s: &mut Session, label: &str, horiz: bool, gap: Option<f64
                     a.translate(dv);
                 }
             }
+            let mut masks = TransformedMasks::default();
             for (id, _) in &targets {
-                snap_anchor_path(d, *id);
+                snap_anchor_path(d, *id, &mut masks);
             }
             Ok(())
         })
@@ -827,17 +849,17 @@ fn distribute_anchors(s: &mut Session, label: &str, horiz: bool, gap: Option<f64
 }
 
 /// After anchors of path `id` moved: snap the path, or the compound path that holds it, to the
-/// pixel grid again when it is pixel-aligned.
-fn snap_anchor_path(d: &mut Document, id: NodeId) {
+/// pixel grid again when it is pixel-aligned. `masks` is for all the paths of the edit.
+fn snap_anchor_path(d: &mut Document, id: NodeId, masks: &mut TransformedMasks) {
     let top = crate::cmd::path::compound_or_self(d, id);
     if let Some(n) = d.node_mut(top) {
-        super::pixelgrid::snap_if_aligned(n);
+        super::pixelgrid::snap_if_aligned_with(n, masks);
     }
 }
 
 pub(super) fn distribute(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &["patterns"], "object.distribute")?;
-    check_numbers(p, &["artboard"], "object.distribute")?;
+    check_artboard(p, "object.distribute")?;
     let ids = selected_roots(s)?;
     let m = measure(s, p, "object.distribute")?;
     let board = distribute_to(s, p, &ids, m, "object.distribute")?;
@@ -932,7 +954,7 @@ pub(super) fn distribute(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &["patterns"], "object.distributeSpacing")?;
-    check_numbers(p, &["artboard"], "object.distributeSpacing")?;
+    check_artboard(p, "object.distributeSpacing")?;
     let ids = selected_roots(s)?;
     let horiz = choice(p, "object.distributeSpacing", "axis", &["horizontal", "vertical"])? != Some("vertical");
     let m = measure(s, p, "object.distributeSpacing")?;

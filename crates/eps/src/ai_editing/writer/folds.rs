@@ -47,6 +47,10 @@ pub(super) enum TileForm {
     Period,
 }
 
+/// What a pattern's definition holds and how deep its tiles nest ([`super::paints::tile_levels`]);
+/// `None` when it can't be defined.
+pub(super) type NestedForm = Option<(TileForm, u32)>;
+
 /// One period of a pattern's tiling.
 pub(super) struct Fold {
     /// The period from the tile's origin, in the art's coordinates.
@@ -156,9 +160,9 @@ fn measured(n: &Node) -> bool {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => ap.painted_strokes().all(|s| s.brush.is_none()),
         NodeKind::Image(_) => ap.items.is_empty(),
         // The clipping path keeps the other members within it.
-        NodeKind::Group { children, clip: true } => {
+        NodeKind::Group { clip: true, .. } => {
             ap.items.is_empty()
-                && children.first().is_some_and(|c| matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && measured(c))
+                && n.clipping_path().is_some_and(|c| matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && measured(c))
         }
         NodeKind::Group { children, clip: false } => ap.items.is_empty() && children.iter().all(|c| measured(c)),
         _ => false,
@@ -205,7 +209,7 @@ fn depth(n: &Node) -> usize {
 fn same_moved(a: &Node, b: &Node, d: Vec2, slack: f64) -> bool {
     let near = |p: Point, q: Point| (q - p - d).hypot() <= slack;
     let all = |a: &[Arc<Node>], b: &[Arc<Node>]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_moved(a, b, d, slack));
-    if a.appearance != b.appearance || a.extras() != b.extras() {
+    if a.appearance != b.appearance || !same_extras(a.extras(), b.extras()) {
         return false;
     }
     match (&a.kind, &b.kind) {
@@ -227,6 +231,15 @@ fn same_moved(a: &Node, b: &Node, d: Vec2, slack: f64) -> bool {
         (NodeKind::Group { children: a, clip: r }, NodeKind::Group { children: b, clip: s }) => r == s && all(a, b),
         _ => false,
     }
+}
+
+/// Whether the extras match apart from the axes of connector ports, which draw nothing.
+fn same_extras(a: &NodeExtras, b: &NodeExtras) -> bool {
+    if a.port_frame.is_none() && a.port_segment_delta.is_none() && b.port_frame.is_none() && b.port_segment_delta.is_none() {
+        return a == b;
+    }
+    let without_ports = |e: &NodeExtras| NodeExtras { port_frame: None, port_segment_delta: None, ..e.clone() };
+    without_ports(a) == without_ports(b)
 }
 
 impl Writer<'_> {
@@ -254,7 +267,8 @@ impl Writer<'_> {
             }
             // Patterns in the art move with it, as the canvas draws them.
             let scaling = Scaling { patterns: true, ..Scaling::default() };
-            art.push(Arc::new(vectorcraft_doc::pattern::placed_copy(a, Affine::translate(o), scaling)));
+            let named = self.art_to_copy(a);
+            art.push(Arc::new(vectorcraft_doc::pattern::placed_copy(&named, Affine::translate(o), scaling)));
         }
         art.reverse();
         if art_within(&art, fold.cell, self.doc) {
@@ -275,14 +289,23 @@ impl Writer<'_> {
             || n.opacity < 1.0
             || n.blend != BlendMode::Normal
             || !ap.effects.is_empty()
-            || *e != (NodeExtras { embedded_profile: e.embedded_profile, pixelated: e.pixelated, ..NodeExtras::default() })
+            || *e
+                != (NodeExtras {
+                    embedded_profile: e.embedded_profile,
+                    pixelated: e.pixelated,
+                    port_frame: e.port_frame,
+                    port_segment_delta: e.port_segment_delta,
+                    ..NodeExtras::default()
+                })
         {
             return false;
         }
         match &n.kind {
             NodeKind::Image(im) => {
                 let doc = self.doc;
-                ap.items.is_empty() && doc.image_blob(im).and_then(|b| self.samples(b)).is_some_and(|read| read.0.opaque())
+                let Some(blob) = doc.image_blob(im).filter(|_| ap.items.is_empty()) else { return false };
+                let in_profile = self.image_in_profile(n, blob, self.image_placed(im));
+                self.samples(blob, in_profile).is_some_and(|read| read.0.opaque())
             }
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => ap.items.iter().all(covers),
             NodeKind::Group { children, .. } => ap.items.is_empty() && children.iter().all(|c| self.opaque(c)),
@@ -300,4 +323,21 @@ fn covers(i: &AppearanceItem) -> bool {
         && i.blend() == BlendMode::Normal
         && !i.overprint()
         && i.effects().is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Affine, NodeExtras, Vec2, same_extras};
+
+    #[test]
+    fn same_extras_ignores_port_axes() {
+        let base = NodeExtras::default();
+        let frame = NodeExtras { port_frame: Some(Affine::IDENTITY), ..NodeExtras::default() };
+        let segment = NodeExtras { port_segment_delta: Some(Vec2::new(2.0, 3.0)), ..NodeExtras::default() };
+        let pixelated = NodeExtras { pixelated: true, ..segment.clone() };
+
+        assert!(same_extras(&base, &frame));
+        assert!(same_extras(&base, &segment));
+        assert!(!same_extras(&base, &pixelated));
+    }
 }

@@ -150,7 +150,7 @@ impl Member {
     /// Whether both are named instances of one variable font that `axes` set to the same design.
     fn same_design(&self, other: &Member, axes: &BTreeMap<String, f64>) -> bool {
         let file = |m: &Member| match m {
-            Member::Loaded(f) => (f.path.clone(), if f.path.is_some() { 0 } else { f.data().as_ptr() as usize }, f.index),
+            Member::Loaded(f) => (f.path.clone(), if f.path.is_some() { 0 } else { f.bytes.metadata().as_ptr() as usize }, f.index),
             Member::Cataloged(f, _) => (f.path.clone(), 0, f.index),
         };
         !axes.is_empty()
@@ -163,7 +163,7 @@ impl Member {
     /// whose file has only the default face's.
     fn legacy_family(&self) -> Option<String> {
         let (family, legacy) = match self {
-            Member::Loaded(f) if f.variations.is_empty() => (&f.family, f.skrifa().and_then(|font| name(&font, &[StringId::FAMILY_NAME]))),
+            Member::Loaded(f) if f.variations.is_empty() => (&f.family, f.metadata().and_then(|font| name(&font, &[StringId::FAMILY_NAME]))),
             Member::Cataloged(f, _) if f.variations.is_empty() => (&f.family, f.legacy_family.clone()),
             _ => return None,
         };
@@ -242,7 +242,7 @@ impl FontDb {
                 members.push(member);
             }
         }
-        for f in self.catalog().styles(family) {
+        for f in self.lookup_catalog().styles(family) {
             if !f.family.eq_ignore_ascii_case(family) {
                 continue;
             }
@@ -485,7 +485,7 @@ impl FontDb {
         match found {
             Some(member) => {
                 let loaded_family = |m: &Member| matches!(m, Member::Loaded(f) if f.keys.families.contains(&key));
-                if self.catalog().family(name).is_some_and(|f| f.eq_ignore_ascii_case(&family)) || members.iter().any(loaded_family) {
+                if self.lookup_catalog().family(name).is_some_and(|f| f.eq_ignore_ascii_case(&family)) || members.iter().any(loaded_family) {
                     let style = css_style_name(weight, italic);
                     let wanted = norm(&style);
                     if let Some(member) = members.iter().find(|m| norm(m.style()) == wanted) {
@@ -514,7 +514,7 @@ impl FontDb {
             .find(|f| Member::Loaded((*f).clone()).postscript().is_some_and(|p| p.eq_ignore_ascii_case(name)))
             .map(|f| (f.family.clone(), f.style.clone()));
         loaded.or_else(|| {
-            let catalog = self.catalog();
+            let catalog = self.lookup_catalog();
             // The catalog finds one face of all whose names differ only in spaces and hyphens.
             catalog.by_postscript_name(name)?;
             let faces = catalog.faces();

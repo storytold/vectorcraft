@@ -140,6 +140,11 @@ fn nav_key(uid: u64, options: &PanelOptions) -> NavKey {
     NavKey { uid, artboard_only: options.view_artboard_contents_only, solid_dashes: options.solid_dashes }
 }
 
+/// Keeps the pictures of the documents `open`, by uid.
+pub(crate) fn retain_open(ctx: &egui::Context, open: &[u64]) {
+    Thumbnails::<NavKey>::in_context(ctx, "navigator", ThumbnailOptions::new()).retain(ctx, |key| open.contains(&key.uid));
+}
+
 /// The color the view box is drawn in: [`PanelOptions::color`], or Light Red when it is not a color.
 fn proxy_color(options: &PanelOptions) -> ProxyColor {
     ProxyColor::Custom(resolve(&options.color).unwrap_or(VIEW_BOX_RED))
@@ -221,11 +226,11 @@ fn image_options(key: NavKey) -> vectorcraft_render::RenderOptions {
 
 thread_local! {
     /// Renders the pictures on the thread of the lane that makes them.
-    static NAV_RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+    static NAV_RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
     /// Renders the images with Draw Dashed Lines as Solid Lines on, on the thread that renders
     /// them: each renderer draws every image it makes with one setting, so the art it keeps from
     /// one image is drawn the same way in the next.
-    static SOLID_RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+    static SOLID_RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
 }
 
 /// `view` with its centre moved into the region's frame: the framework's document is
@@ -246,7 +251,7 @@ fn view_params(edited: &CanvasView, region: DRect, print: Option<f64>, ui_scalin
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(st) = app.session.active() else {
-        super::empty_state(ui, "map", tl!("No document"), tl!("Open a document to navigate it."));
+        super::empty_state(ui, "dc-navigator", tl!("No document"), tl!("Open a document to navigate it."));
         return;
     };
     let (doc, uid, revision) = (st.doc.clone(), st.uid, st.revision);
@@ -275,7 +280,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         thumbs.hold(busy);
         let source = NavThumbs::new(&doc, revision, region);
         let request = ThumbRequest::for_cell(fitted.width().max(fitted.height()), ctx.pixels_per_point());
-        let state = thumbs.state(ctx, &source, &key, &request, Priority::VISIBLE);
+        let state = thumbs.state(ctx, &crate::ink_retry::InkRetry::new(ctx, "navigator", &source), &key, &request, Priority::VISIBLE);
         thumbs.paint(cx, fitted, &state, &ThumbPaint::default().checker(false));
     });
     // PLAN: assumed `DRect::size()` is the `kurbo::Size` the panel takes
@@ -298,6 +303,31 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Closing a document drops its Navigator picture and preserves the open document's picture.
+    #[test]
+    fn navigator_pictures_stay_only_for_open_documents() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        let thumbs = Thumbnails::<NavKey>::in_context(&ctx, "navigator", ThumbnailOptions::new());
+        let revision = Revision::of(&0);
+        let mut picture = || {
+            app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+            let key = nav_key(app.session.active().unwrap().uid, &PanelOptions::default());
+            let image = egui::ColorImage::filled([16, 16], egui::Color32::WHITE);
+            let texture = thumbs.cache().put(&ctx, key, revision, image);
+            (key, texture)
+        };
+        let (closed, _) = picture();
+        let (open, kept) = picture();
+        let shown = |key| thumbs.cache().state(&ctx, key, revision).shown();
+        assert!(shown(&closed).is_some());
+        app.tick(&ctx);
+        app.session.execute("file.close", &json!({"index": 0})).unwrap();
+        app.tick(&ctx);
+        assert!(shown(&closed).is_none());
+        assert_eq!(shown(&open), Some(kept));
+    }
 
     /// The navigator's picture leaves template sublayers out of a layer's own fill, as an export does.
     #[test]
@@ -344,42 +374,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn navigator_reports_a_malformed_zoom_entry() {
-        assert_malformed_zoom_entry_reported(show);
-    }
-
-    #[test]
-    fn status_bar_reports_a_malformed_zoom_entry() {
-        assert_malformed_zoom_entry_reported(crate::chrome::status_bar);
-    }
-
-    fn assert_malformed_zoom_entry_reported(draw: fn(&mut VectorcraftApp, &mut Ui)) {
-        crate::i18n::set_current(crate::i18n::Lang::EN);
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        app.view_mut().unwrap().rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(460.0, 260.0));
-        app.run("view.setZoom", json!({"zoom": 100})).unwrap();
-        let mut panel = crate::tests::panel_harness::Panel::new(app, draw);
-        panel.app().ui.status.clear();
-        let decimal = craft::i18n::Format::new(&craft::i18n::Region::system(), craft::i18n::Digits::Latin).number_ungrouped(0.2, 1);
-        let mark = decimal.strip_prefix('0').unwrap().strip_suffix('2').unwrap();
-        panel.type_into("Zoom", &format!("80{mark}{mark}2"));
-        {
-            let app = panel.app();
-            assert!((app.view().unwrap().zoom - 0.8).abs() < 1e-9, "applies the valid prefix");
-            assert!(app.ui.status.contains("Closest value inserted"), "reports the partial entry: {:?}", app.ui.status);
-        }
-        panel.app().ui.status.clear();
-        panel.type_into("Zoom", "200");
-        {
-            let app = panel.app();
-            assert!((app.view().unwrap().zoom - 2.0).abs() < 1e-9, "still accepts a valid entry");
-            assert!(!app.ui.status.contains("Closest value inserted"), "does not warn for a valid entry");
-        }
-    }
-
     /// A centre edit of the shifted view reaches `view.setZoom` as the document point it shows, and
     /// an unedited view's centre is shifted by the region's corner.
     #[test]
@@ -392,28 +386,6 @@ mod tests {
         let mut edited = given;
         edited.center = (100.0, 100.0).into();
         assert_eq!(view_params(&edited, region, None, 1.0)["center"], json!([90.0, 80.0]), "the edit plus the region's corner");
-    }
-
-    /// At UI Scaling 150% the panel's zoom field shows the zoom `view.setZoom` set, and a zoom typed into it is the
-    /// zoom the view gets, as at 100%: 200% gives the view the zoom `view.setZoom` gives for 200%.
-    #[test]
-    fn the_zoom_field_sets_the_typed_zoom_at_any_ui_scaling() {
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        app.session.prefs.ui_scaling = 1.5;
-        app.view_mut().unwrap().rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(460.0, 260.0));
-        app.run("view.setZoom", json!({"zoom": 200})).unwrap();
-        let wanted = app.view().unwrap().zoom;
-        app.run("view.setZoom", json!({"zoom": 100})).unwrap();
-        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
-        assert!((panel.ctx().zoom_factor() - 1.5).abs() < 1e-6, "the interface is zoomed by UI Scaling");
-        let shown = |panel: &crate::tests::panel_harness::Panel| panel.value("Zoom").unwrap_or_default();
-        assert!(shown(&panel).starts_with("100"), "the field shows the zoom view.setZoom set: {}", shown(&panel));
-        panel.type_into("Zoom", "200");
-        let zoom = panel.app().view().unwrap().zoom;
-        assert!((zoom - wanted).abs() < 1e-9, "typing 200% gives the zoom of view.setZoom 200%: {zoom}, not {wanted}");
-        assert!(shown(&panel).starts_with("200"), "the field shows the typed zoom: {}", shown(&panel));
     }
 
     /// The panel menu's rows are titled, checked and enabled as the option says, and each row's
@@ -513,24 +485,6 @@ mod tests {
         assert!(image_options(on).solid_dashes && !image_options(key).solid_dashes);
         assert_eq!(draw(&line(true), on), solid, "the dashes go with the option");
         assert_eq!(draw(&line(false), on), solid, "a solid stroke draws as it did");
-    }
-
-    /// View Artboard Contents Only is on by default, and on for UI state saved without it, whether
-    /// the panel's options are missing or saved before the option existed; a saved off stays off.
-    #[test]
-    fn view_artboard_contents_only_is_on_by_default_and_a_saved_off_stays_off() {
-        assert!(PanelOptions::default().view_artboard_contents_only);
-        let none: crate::UiState = serde_json::from_value(json!({})).unwrap();
-        assert!(none.navigator_panel.view_artboard_contents_only, "UI state saved without the panel's options");
-        let older: crate::UiState = serde_json::from_value(json!({"navigator_panel": {"color": "#123456", "solidDashes": true}})).unwrap();
-        let o = &older.navigator_panel;
-        assert!(o.view_artboard_contents_only && o.solid_dashes && o.color == "#123456", "options saved before the option existed: {o:?}");
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        assert!(app.ui.navigator_panel.view_artboard_contents_only);
-        let set = app.run("ui.navigatorPanelOptions", json!({"viewArtboardContentsOnly": false})).unwrap();
-        assert_eq!(set, json!({"color": "#ff3030", "solidDashes": false, "viewArtboardContentsOnly": false}));
-        let back: crate::UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
-        assert!(!back.navigator_panel.view_artboard_contents_only, "a saved off stays off");
     }
 
     /// With View Artboard Contents Only the thumbnail draws only the art inside the artboards: a

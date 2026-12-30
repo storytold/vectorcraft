@@ -24,7 +24,9 @@
 //!   (`layer.showAll`); Alt-click a lock does the same with `layer.lockOthers` and
 //!   `layer.unlockAll`. Ctrl/Cmd+Alt-click an eye switches the other layers to Outline and the
 //!   row's layer to Preview (`layer.outlineOthers`), or switches every layer to Preview when the
-//!   others are in Outline (`layer.previewAll`).
+//!   others are in Outline (`layer.previewAll`). The eye cell of a hidden row is blank and still takes
+//!   clicks. While the rows have the keys, Ctrl/Cmd+Shift+2 (`LOCK_KEY`) locks or unlocks the
+//!   highlighted rows in one undo step.
 //! - A ruler guide's row selects the guide (`guide.select`) and leaves no row highlighted, so
 //!   Delete then deletes the guide; dragged onto another layer's row the guide goes there
 //!   (`guide.setLayer`), and onto the trash it is deleted (`guide.remove`).
@@ -48,6 +50,8 @@
 //!   its name holds the text typed, it is one of the object kinds ticked under By Object and it is
 //!   in one of the states ticked under By Layer (a section with nothing ticked takes every row), or
 //!   when a row inside it stays. Neither changes the document, its open rows or the selection.
+//! - Show Opacity in the ≡ menu (`ui.layers.showOpacity`, off by default) adds an Opacity slider and field under
+//!   Search All, for the highlighted rows ([`opacity`]).
 //!
 //! While an opacity mask is edited the panel lists only its art, under an `<Opacity Mask>` entry.
 //!
@@ -57,33 +61,32 @@
 //! objects costs no more per frame than a small one.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use vectorcraft_ui_dialogs::panels::layers::unrevealed;
+pub use vectorcraft_ui_dialogs::panels::layers::{OTHER_SIZE, PanelOptions, RowSize};
 
+use craft::keymap::{Chord, Key, Mods};
 use craft::layers::ui::filter::{FilterBy, LayerFilter};
-use craft::layers::ui::options::LayersSettings;
 use craft::layers::ui::panel::{Groups, LayerRowLook, LayersFooter, LayersPanel};
-use craft::layers::ui::thumbs::ThumbContents;
 use craft::layers::ui::tree::LayerRowKey;
-use craft::ui::contract::{Bind, PlainData, Tracked};
-use craft::ui::list::{ThumbPoints, ThumbSize};
-use egui::{Color32, Ui};
-use serde::{Deserialize, Serialize};
+use craft::ui::contract::{Bind, Tracked};
+use egui::{Context, Ui};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, LiveShape, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_engine::LayersReveal;
 
 use crate::VectorcraftApp;
 
-mod cells;
-mod controls;
+use vectorcraft_ui_dialogs::panels::layers::cells;
+use vectorcraft_ui_dialogs::panels::layers::controls;
+use vectorcraft_ui_dialogs::panels::layers::model;
 mod hand_over;
-mod model;
+mod opacity;
+pub(crate) use opacity::opacity_points;
 mod rows;
-mod thumbs;
+use vectorcraft_ui_dialogs::panels::layers::thumbs;
 
 pub use controls::{delete, expand, set_filter};
-// PLAN: the sheet's `pub use` of these cannot work: document-panels-w8 declares them `pub(crate)`, which `pub use` cannot re-export.
-pub(crate) use controls::{menu_rows, menu_states, new_layer_unlisted, run};
+pub(crate) use controls::{menu_rows, menu_states, run};
 use hand_over::Handed;
 pub(crate) use hand_over::{end_on_press, keys};
 use model::{DocLayers, LayerRows, RowId, isolated_root};
@@ -91,118 +94,16 @@ pub(crate) use model::{by_xml_id, rows_differ, shown_name};
 pub(crate) use rows::end_removed_sweep;
 #[cfg(test)]
 pub(crate) use thumbs::layer_thumbnails;
-pub(crate) use thumbs::{NodeThumb, NodeThumbs, forget, link_thumbnails, node_arc, retain_open, thumb_options};
+pub(crate) use thumbs::{LINK_THUMBS, NodeThumb, NodeThumbs, forget, link_thumbnails, node_arc, retain_open, thumb_options};
 
-/// Layers panel options (≡ › Panel Options…), kept with the UI state.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, PlainData)]
-#[serde(default, rename_all = "camelCase")]
-pub struct PanelOptions {
-    /// Show Layers Only: no rows for groups and objects.
-    pub layers_only: bool,
-    /// Locate Selected Objects (off by default): when the last selected object changes outside the
-    /// panel, on the canvas or by a command, the panel opens the rows around it and scrolls to its
-    /// row, as after Locate Object, without highlighting the row. When Show Layers Only, a search or
-    /// the filter leaves the object without a row, the panel opens no rows for it.
-    pub locate_selected: bool,
-    /// Row Size: the thumbnail size, which sets the rows' requested height.
-    #[serde(deserialize_with = "saved_row_size")]
-    pub row_size: RowSize,
-    /// The requested row height in points for [`RowSize::Other`], 12 to 100 ([`ThumbPoints`]).
-    /// Rows stay at least as tall as the theme's label line.
-    #[serde(deserialize_with = "saved_other_size")]
-    pub other_size: u16,
-    /// Thumbnails on layer, group and object rows.
-    pub thumb_layers: bool,
-    pub thumb_groups: bool,
-    pub thumb_objects: bool,
-}
+/// The key that locks and unlocks rows while the rows have the keys, VectorCraft's own choice: every highlighted row the
+/// panel lists takes the new state of the row with the focus ring, and a row outside the highlighted ones changes alone.
+/// No default shortcut uses it, and a command the user gives it to has it instead ([`lock_key`]).
+pub(crate) const LOCK_KEY: Chord = Chord::new(Mods { cmd: true, ctrl: false, alt: false, shift: true }, Key::Num2);
 
-impl Default for PanelOptions {
-    fn default() -> Self {
-        Self {
-            layers_only: false,
-            locate_selected: false,
-            row_size: RowSize::Medium,
-            other_size: OTHER_SIZE,
-            thumb_layers: true,
-            thumb_groups: true,
-            thumb_objects: true,
-        }
-    }
-}
-
-/// The default requested Other row height, in points.
-pub const OTHER_SIZE: u16 = 26;
-
-/// Panel Options › Row Size.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, PlainData)]
-#[serde(rename_all = "camelCase")]
-pub enum RowSize {
-    /// Small rows.
-    Small,
-    /// Medium rows.
-    #[default]
-    Medium,
-    /// Large rows.
-    Large,
-    /// Rows [`PanelOptions::other_size`] points high, at least the theme's label height.
-    Other,
-}
-
-/// A saved Row Size: its name, or the row height in points that options saved before Row Size had
-/// names hold (up to 23 Small, up to 33 Medium, above Large). Anything else loads as Medium, so the
-/// rest of the saved options still load.
-fn saved_row_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RowSize, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Saved {
-        Name(RowSize),
-        Points(f64),
-        Other(serde::de::IgnoredAny),
-    }
-    Ok(match Saved::deserialize(d)? {
-        Saved::Name(size) => size,
-        Saved::Points(points) if points.is_finite() && points <= 23.0 => RowSize::Small,
-        Saved::Points(points) if points.is_finite() && points > 33.0 => RowSize::Large,
-        Saved::Points(_) | Saved::Other(_) => RowSize::Medium,
-    })
-}
-
-/// A saved Other row height: a number, brought to the nearest whole height in the range. Anything else
-/// loads as the default, so the rest of the saved options still load.
-fn saved_other_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
-    let points = Value::deserialize(d)?.as_f64().unwrap_or(f64::from(OTHER_SIZE));
-    Ok(points.round().clamp(f64::from(ThumbPoints::MIN), f64::from(ThumbPoints::MAX)) as u16)
-}
-
-impl PanelOptions {
-    /// The rows' thumbnail size, which sets their requested height.
-    pub fn thumb_size(&self) -> ThumbSize {
-        match self.row_size {
-            RowSize::Small => ThumbSize::Small,
-            RowSize::Medium => ThumbSize::Medium,
-            RowSize::Large => ThumbSize::Large,
-            RowSize::Other => ThumbSize::Custom(ThumbPoints::new(self.other_size)),
-        }
-    }
-
-    /// Whether `n`'s row shows a thumbnail.
-    fn thumb(&self, n: &Node) -> bool {
-        match n.kind {
-            NodeKind::Layer { .. } => self.thumb_layers,
-            NodeKind::Group { .. } => self.thumb_groups,
-            _ => self.thumb_objects,
-        }
-    }
-
-    /// The settings the panel shows its rows with: the thumbnails frame each row's own art.
-    fn settings(&self) -> LayersSettings {
-        let mut settings = LayersSettings::default();
-        settings.options.thumbnail_size = self.thumb_size();
-        settings.options.thumbnail_contents = ThumbContents::LayerBounds;
-        settings.show_filters = true;
-        settings
-    }
+/// [`LOCK_KEY`], unless a command has it in the shortcut set in use: the rows would take the press from the command.
+fn lock_key(ctx: &Context) -> Option<Chord> {
+    (!crate::shortcuts::is_shortcut(ctx, LOCK_KEY)).then_some(LOCK_KEY)
 }
 
 /// What the app keeps of the Layers panel beside its document: the filter, a rename asked for by
@@ -226,6 +127,8 @@ pub struct LayersUi {
     /// The active document's rows with the [`LayerRows::key`] they were listed at and the document's `uid` and
     /// `reverts`.
     rows: Option<(u64, (u64, u64), Tracked<LayerRows>)>,
+    /// What the Opacity control showed last, while Show Opacity is on.
+    opacity: Option<opacity::Shown>,
 }
 
 impl Default for LayersUi {
@@ -233,7 +136,17 @@ impl Default for LayersUi {
     fn default() -> Self {
         let mut filter = LayerFilter::default();
         filter.by = FilterBy::Objects;
-        Self { filter, rename: None, focused: false, target_anchor: None, art_anchors: HashMap::new(), handed: None, sweep: None, rows: None }
+        Self {
+            filter,
+            rename: None,
+            focused: false,
+            target_anchor: None,
+            art_anchors: HashMap::new(),
+            handed: None,
+            sweep: None,
+            rows: None,
+            opacity: None,
+        }
     }
 }
 
@@ -275,19 +188,26 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     thumbnails.hold(app.session.active().is_some_and(|st| st.interaction.is_some()) || app.session.tool_busy());
     let settings = app.ui.layers_panel.settings();
     refresh_rows(app);
+    let opacity = opacity::shown(app);
+    let header = opacity.as_ref().map(|shown| opacity::header(ui, &mut filter, shown, &shown.edit_target(app)));
     let (Some(st), Some((_, _, kept))) = (app.session.active(), &app.ui.layers_ui.rows) else { return };
     let tree = DocLayers::of(st, kept);
     let names_too = app.session.prefs.arrow_keys_nudge_after_layers_click;
     // The last click in the rows left the keys with the canvas.
     let canvas_keys = app.ui.layers_ui.handed.is_some();
-    let source = thumbs::LayerThumbs::new(ui.ctx(), &st.doc, thumbs::layer_paper(st));
+    let source = thumbs::LayerThumbs::new(ui.ctx(), &st.doc, thumbs::layer_paper(st, app.session.prefs.transparency_grid_by_default));
+    let source = crate::ink_retry::InkRetry::new(ui.ctx(), thumbs::layer_store(uid), &source);
     let mut panel = LayersPanel::new(kept)
         .settings(&settings)
         .thumbnails(&thumbnails, &source)
         .filter(Bind::bound(&mut filter))
         .filter_types([FilterBy::Objects])
+        // With the Opacity control the header holds the filter bar, so that the control is under it.
+        .filter_bar(header.is_none())
+        .external_filter_search_focused(header.as_ref().is_some_and(|header| header.search_focused))
         .row_look(LayerRowLook::ColorBar)
         .lock_column(true)
+        .hidden_eye_box(false)
         // No row lists its object's effects: the Appearance panel lists and edits them.
         .effects_parts(false)
         .blend_rows(false)
@@ -307,6 +227,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .footer(LayersFooter::Host(Box::new(|ui| controls::footer(&tree, ui, &mut footer))))
         // Revert keeps the UID but replaces the drawing that the row edits belonged to.
         .document((uid, st.reverts));
+    // The lock cells are no focus stops: this key locks and unlocks rows from the keyboard.
+    if let Some(key) = lock_key(ui.ctx()) {
+        panel = panel.lock_key(key);
+    }
     if let Some(id) = reveal {
         panel = panel.reveal(RowId::Node(id), Groups::Open);
     }
@@ -341,7 +265,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         anchors.insert(uid, *id);
     }
     app.ui.layers_ui.focused = output.focused;
-    let rect = output.response.rect;
+    let rect = header.as_ref().map_or(output.response.rect, |header| header.rect.union(output.response.rect));
     hand_over::shown(app, ctx, rect);
     // A click on a circle or a square counts once its command has run: one refused (a locked row) selects nothing.
     let (row_click, cell_click) = if target.is_some() || art.is_some() { (None, click) } else { (click, None) };
@@ -354,6 +278,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         if let Some(st) = app.session.active_mut() {
             st.layers_reveal = pending;
         }
+    }
+    // Before the rows' events: a press on a row that ends the typing of a value picks other rows.
+    if let (Some(shown), Some(edits)) = (&opacity, header.and_then(|header| header.edits)) {
+        opacity::apply(app, shown, &edits);
     }
     rows::apply(app, output.events);
     let cell_row = art_click.or(target_click).map(|(id, _)| id);
@@ -378,20 +306,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     {
         st.layers_reveal = pending;
     }
-}
-
-/// Runs `f`, a change the Layers panel makes itself, which reveals nothing: the rows it changes are
-/// in view, and Locate Selected Objects follows selections made on the canvas or by a command. The
-/// request `f` raised is dropped; one pending before stands.
-fn unrevealed<T>(app: &mut VectorcraftApp, f: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
-    let before = app.session.active().map(|st| (st.uid, st.layers_reveal));
-    let r = f(app);
-    if let Some(st) = app.session.active_mut()
-        && let Some((_, request)) = before.filter(|(uid, _)| *uid == st.uid)
-    {
-        st.layers_reveal = request;
-    }
-    r
 }
 
 /// Lists the active document's rows again when what they are listed from changed. The new rows go into the kept
@@ -530,6 +444,6 @@ fn listed_when_opened(tree: &DocLayers<'_>, filter: &LayerFilter, id: NodeId) ->
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_drop;
+mod tests_columns;
 #[cfg(test)]
 mod tests_reveal;

@@ -326,6 +326,23 @@ impl LiveShape {
         *xf = Affine::translate((e, f)) * Affine::rotate(b.atan2(a)) * flip;
         *radius = r;
     }
+    /// Whether the shape has a corner radius that cuts its outline.
+    pub fn cuts_corners(&self) -> bool {
+        let radii: &[f64] = match self {
+            LiveShape::Rectangle { radii, .. } => radii,
+            LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } | LiveShape::Path { radii, .. } => radii,
+            LiveShape::Ellipse { .. } | LiveShape::Line { .. } => &[],
+        };
+        radii.iter().any(|r| *r > 0.0)
+    }
+    /// Whether the path of this shape, stretched by `a` as a whole, has corners that the shape cannot
+    /// have, which are not circular: `a` scales unevenly or shears, or the shape is a rectangle whose
+    /// `xf` still has an uneven scale ([`LiveShape::fold_scale`]). A move leaves the shape and its path
+    /// alike.
+    pub fn stretches_corners(&self, a: Affine) -> bool {
+        let uneven = |xf: Affine| keeps_right_angles(xf) && !crate::text::is_similarity(xf);
+        self.cuts_corners() && !moves_only(a) && (!crate::text::is_similarity(a) || matches!(self, LiveShape::Rectangle { xf, .. } if uneven(*xf)))
+    }
     /// Apply `a` to the shape. True when the shape is no longer `a` applied to the old path, so
     /// the caller must regenerate the path with [`LiveShape::to_path`].
     ///
@@ -604,6 +621,36 @@ fn scale_radii(radii: &mut [f64], a: Affine, relative: bool) -> bool {
     true
 }
 
+/// Which Repeaters a stretch ([`crate::pattern::is_stretch`]: a scale along two perpendicular axes,
+/// the page's or a turned bounding box's, by positive factors, without a turn, skew or reflection)
+/// resizes by changing their number of copies. Only a Repeater with Grid geometry and no template
+/// can: the stretch then resizes only its boundary ([`crate::RepeatSpec::transform`]). Its cells keep
+/// their size and spacing, so more or fewer copies fit. The shapes it repeats and its own strokes and
+/// effects keep their size, and Fixed Tile Count fits the steps to the new boundary. A Repeater in the
+/// source of another Repeat, or in a graph's art and masks, scales whole.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepeaterExtent {
+    /// None: every Repeater scales whole.
+    #[default]
+    Whole,
+    /// Every one that can, whatever its own choice.
+    All,
+    /// Each as its own choice says ([`crate::repeater::RepeaterGrid::resize_changes_count`]). One without a choice
+    /// follows the value given here, and scales whole when there is none.
+    Own(Option<bool>),
+}
+
+impl RepeaterExtent {
+    /// Whether a stretch changes the number of copies of a Repeater whose own choice is `choice`.
+    pub fn changes_count(self, choice: Option<bool>) -> bool {
+        match self {
+            Self::Whole => false,
+            Self::All => true,
+            Self::Own(unset) => choice.or(unset).unwrap_or(false),
+        }
+    }
+}
+
 /// What a transform scales besides geometry, by its mean scale (the square root of its
 /// determinant). `Scaling::default()` (and `false`) scales nothing else; `true` scales stroke
 /// weights and dashes only. Transforms the user asks for take theirs from Scale Strokes & Effects
@@ -621,6 +668,10 @@ pub struct Scaling {
     pub symbol_art_strokes: bool,
     /// Live corner radii keep their size.
     pub keep_corners: bool,
+    /// The cut corners of a live shape stretch with its outline, as in art that is drawn under a
+    /// placement: where they are no longer circular, the path stays without the live shape
+    /// ([`LiveShape::stretches_corners`]). Otherwise the shape cuts them again.
+    pub stretch_corners: bool,
     /// Pattern fills and strokes move with the art (Transform Patterns; General › Transform
     /// Pattern Tiles is its default): their tiles transform too, instead of staying put.
     pub patterns: bool,
@@ -630,15 +681,12 @@ pub struct Scaling {
     /// a point (no area left), as a Transform effect leaves them, instead of being fixed to their
     /// fit and flattened to one color with the object.
     pub keep_fit_when_flat: bool,
-    /// A stretch ([`crate::pattern::is_stretch`]: a scale along two perpendicular axes, the page's
-    /// or a turned bounding box's, by positive factors, without a turn, skew or reflection) of a
-    /// Repeater with Grid geometry and no template resizes only its boundary
-    /// ([`crate::RepeatSpec::transform`]; General › Repeat › Resize Repeater Grids by Changing the
-    /// Copy Count). Its cells keep their size and spacing, so more or fewer copies fit. The shapes it
-    /// repeats and its own strokes and effects keep their size, and Fixed Tile Count fits the steps
-    /// to the new boundary. A Repeater in the source of another Repeat, or in a graph's art and
-    /// masks, scales whole.
-    pub repeater_extent: bool,
+    /// The Repeaters a stretch resizes by changing their number of copies.
+    pub repeater_extent: RepeaterExtent,
+    /// What a stretch that resizes ([`crate::pattern::is_resizing_stretch`]) leaves with each Repeater it could
+    /// resize by the number of copies that has no choice of its own, as that Repeater's choice
+    /// ([`crate::repeater::RepeaterGrid::resize_changes_count`]). `None` leaves them without one.
+    pub repeater_choice: Option<bool>,
     /// With `strokes`: what strokes, dashes and effects scale by, instead of the transform's mean
     /// scale. An inline graphic's art is sized by the type alone, not by the stretch that takes the
     /// art from symbol space to its natural size ([`crate::InlinePlacement`]).
@@ -647,9 +695,60 @@ pub struct Scaling {
     /// so no single angle describes them. Set for shear operations; every other transform tracks
     /// where it takes the object's x axis, as before.
     pub keep_box_angle: bool,
+    /// The content of an envelope made with a top object that has no corner axes so far, one saved
+    /// before top objects had them ([`crate::live::CornerAxes`]), turns with it from here on. Set for
+    /// edits ([`Self::for_edit`]): art placed to be drawn, as a symbol's, keeps the look it had.
+    pub start_corner_axes: bool,
+    /// The brushed strokes of placed files keep their [`crate::StrokeLayer::brush_space`]: a Transform
+    /// effect reshapes the paths, and the brush art is made along them afterwards.
+    pub keep_brush_spaces: bool,
 }
 
 impl Scaling {
+    /// The same for an edit of the art, or a trial of one, with [`Self::start_corner_axes`] on.
+    pub fn for_edit(self) -> Self {
+        Self { start_corner_axes: true, ..self }
+    }
+
+    /// The same, with every Repeater scaled whole and none given a choice.
+    pub fn with_repeaters_whole(self) -> Self {
+        Self { repeater_extent: RepeaterExtent::Whole, repeater_choice: None, ..self }
+    }
+
+    /// Whether `other` scales the same as this, whatever the pattern frame and the stroke scale of
+    /// each. Effects are compared by the address of the function that scales them.
+    pub(super) fn same_choices(&self, other: &Self) -> bool {
+        let parts = |s: &Self| {
+            let Self {
+                strokes,
+                effects,
+                keep_type_strokes,
+                symbol_art_strokes,
+                keep_corners,
+                stretch_corners,
+                patterns,
+                pattern_frame: _,
+                keep_fit_when_flat,
+                repeater_extent,
+                repeater_choice,
+                stroke_scale: _,
+                keep_box_angle,
+                start_corner_axes,
+                keep_brush_spaces,
+            } = *s;
+            let sizes = [strokes, keep_type_strokes, symbol_art_strokes, keep_corners, stretch_corners];
+            let places = [patterns, keep_fit_when_flat, keep_box_angle, start_corner_axes, keep_brush_spaces];
+            (effects, (sizes, places, repeater_extent, repeater_choice))
+        };
+        let ((effects, rest), (other_effects, other_rest)) = (parts(self), parts(other));
+        let same_effects = match (effects, other_effects) {
+            (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        same_effects && rest == other_rest
+    }
+
     /// Map a stored geometry transform to the canvas for its pattern tiles.
     pub(crate) fn pattern_motion(&self, a: Affine) -> Affine {
         self.pattern_frame.map_or(a, |frame| frame * a * frame.inverse())

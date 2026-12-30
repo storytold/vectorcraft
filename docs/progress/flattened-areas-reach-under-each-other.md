@@ -11,4 +11,4 @@ Where nothing is extended, such a viewer can still show a light line along a sha
 
 Under other areas, the extended outline is made of straight lines. The part of an outline that stays visible keeps its curves. Gaps up to 0.04 pt wide between two areas count as closed, so an area that reaches under both also fills the part of the gap next to it. Two gaps less than 1/8 pt apart can count as one wider gap, and the edge beside them then stays where it is. A region up to 0.025 pt wide between two others is no wider than their outlines can be off, so the ones beside it can cover it.
 
-Tests: `flattened_areas_that_meet_inside_a_pixel_show_no_paper` and the tests of `reach.rs` and `underlap.rs` in `crates/engine/src/cmd/flatten`.
+Tests: `flattened_areas_that_meet_inside_a_pixel_show_no_paper` and the tests of `reach.rs` and `underlap.rs` in `crates/flatten/src`.

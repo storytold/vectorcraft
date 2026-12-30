@@ -9,12 +9,12 @@ use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::segment_length::segment_length;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, LineJoin, Node, NodeId, RasterColorModel, StrokeLayer};
-use vectorcraft_three_d::{Facet, plane_lines};
+use vectorcraft_three_d::{Facet, plane_lines, spend_boolean_work};
 
 use super::{
-    CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, INFLATE, MAX_SEAM, Part, Profile, ROTATE, built_solids, facets, geometry, has_solid, is_container,
-    is_plane, is_three_d, label_of, members, object_face_limit, object_profile, region, reshape_members, resolve, resolve_for, solid,
-    solid_paint_sources, solid_parts, union_bounds, view_options,
+    CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, INFLATE, MAX_SEAM, Part, Profile, ROTATE, builds_revolve, built_label, built_solids, facets, has_solid,
+    is_container, is_plane, label_of, object_face_limit, object_profile, own_shape, region, resolve, resolve_for, solid, solid_members,
+    solid_paint_sources, solid_parts, solid_shapes, union_bounds, view_options,
 };
 use crate::{GeomContext, is_geometry};
 
@@ -214,7 +214,6 @@ pub fn three_d_wireframe_with(doc: Option<&Document>, n: &Node, strokes: WireStr
     if !crate::has_revolve(n) && !has_solid(n) {
         return Err(NO_EFFECT.into());
     }
-    let label = n.appearance.effects.iter().find(|e| e.visible && is_three_d(&e.id)).map_or("This effect", |e| label_of(&e.id));
     // The faces come from the effect whose art the canvas draws (Revolve first, as the canvas tries
     // it first). When neither draws, past their limits, the canvas shows the source art and there
     // is no surface to expand.
@@ -222,8 +221,10 @@ pub fn three_d_wireframe_with(doc: Option<&Document>, n: &Node, strokes: WireStr
     if !revolve && !(has_solid(n) && super::solid_art_in(doc, n).is_some()) {
         // The builders' own error says why, when there is one. Revolve's art is cut for Revolve,
         // as the canvas cuts it.
-        if crate::has_revolve(n) {
-            crate::revolve::revolve_face_paths(doc, &*resolve_for(doc, n, label, false)?)?;
+        let revolves = builds_revolve(n);
+        let label = built_label(n, revolves);
+        if revolves {
+            crate::revolve::revolve_face_paths(doc, &*resolve_for(doc, n, label, None)?)?;
         } else {
             solid_face_paths(doc, &*resolve(doc, n, label)?, WireStrokes::Outlined)?;
         }
@@ -231,7 +232,8 @@ pub fn three_d_wireframe_with(doc: Option<&Document>, n: &Node, strokes: WireStr
     }
     // Revolve's art is cut for Revolve whatever other 3D effect the object carries, as the canvas
     // cuts it ([`crate::revolve_art_in`]).
-    let n = &*if revolve { resolve_for(doc, n, label, false)? } else { resolve(doc, n, label)? };
+    let label = built_label(n, revolve);
+    let n = &*if revolve { resolve_for(doc, n, label, None)? } else { resolve(doc, n, label)? };
     let ((faces, shadow), outlined) =
         if revolve { (crate::revolve::revolve_face_paths(doc, n)?, vec![]) } else { solid_face_paths(doc, n, strokes)? };
     let faces: Vec<PathData> = after_geometry(doc, n, faces, shadow, outlined, revolve).into_iter().map(|f| f.path).collect();
@@ -303,11 +305,11 @@ fn reshaped_beside(faces: Vec<WireFace>, shadow: Vec<Arc<Node>>, outlined: Vec<W
     let behind = |shadow: Vec<Arc<Node>>, faces: Vec<WireFace>| Node::group(id, shadow.into_iter().chain(faces.into_iter().map(face)).collect());
     let art = if outlined.is_empty() {
         let mut art = behind(shadow, faces);
-        crate::reshape::reshape_leaves(&mut art, &after, later, ctx.doc);
+        crate::reshape::reshape_leaves(&mut art, &after, later, crate::reshape::ArtOf::Object, ctx.doc);
         art
     } else {
         let mut art = behind(vec![], faces);
-        crate::reshape::reshape_leaves_as(&mut art, behind(shadow, outlined), &after, later, ctx.doc);
+        crate::reshape::reshape_leaves_as(&mut art, behind(shadow, outlined), &after, later, crate::reshape::ArtOf::Object, ctx.doc);
         art
     };
     let mut out = vec![];
@@ -359,31 +361,30 @@ fn solid_face_paths(doc: Option<&Document>, n: &Node, strokes: WireStrokes) -> R
     };
     if is_container(n) {
         let (index, fx) = solid(&n.appearance.effects).ok_or("a 3D effect on a group's fill or stroke draws nothing")?;
-        let mut shapes = members(n, label_of(&fx.id))?;
-        reshape_members(n, n.appearance.effects.get(..index).unwrap_or_default(), &mut shapes);
+        let before = n.appearance.effects.get(..index).unwrap_or_default();
+        let shapes = solid_members(n, label_of(&fx.id), before, (&fx.id, &fx.params))?;
         return with_shadow(index, fx, &shapes);
     }
-    let label = n.appearance.effects.iter().find(|e| e.visible && is_three_d(&e.id)).map_or("This effect", |e| label_of(&e.id));
-    let (path, rule) = object_profile(n, label)?;
-    let ctx = GeomContext::of(n);
-    let (sources, mut paints) = solid_paint_sources(n);
+    let (path, rule) = object_profile(n, built_label(n, false))?;
+    let (sources, paints) = solid_paint_sources(n);
     if let Some((index, fx)) = solid(&n.appearance.effects) {
-        let path = geometry(&path, n.appearance.effects.get(..index).unwrap_or_default(), &ctx);
-        return with_shadow(index, fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }]);
+        let before = n.appearance.effects.get(..index).unwrap_or_default();
+        return with_shadow(index, fx, &solid_shapes(n, (path, rule), paints, before, (&fx.id, &fx.params)));
     }
-    let (path, ctx, ran) = super::own_geometry(&path, &n.appearance.effects, ctx);
-    // The items' raster effects follow the object's Transform effects, as on the canvas.
-    crate::raster::follow_paints(&mut paints, &ran, n.id.0);
     let mut out = vec![];
+    let Some(own_art) = own_shape(n, path, rule, paints) else { return Ok(((out, vec![]), vec![])) };
+    let mut paints = own_art.shape.items.clone();
+    // The items' raster effects follow the object's Transform effects, as on the canvas.
+    crate::raster::follow_paints(&mut paints, &own_art.ran, n.id.0);
     for (source, item) in sources.into_iter().zip(&paints) {
         if let Some((index, fx)) = solid(item.effects()) {
             // Its effects as the object's Transform effects have not changed them yet.
             let own = source.unwrap_or(item);
-            let p = geometry(&path, own.effects().get(..index).unwrap_or_default(), &ctx.item(own));
-            let shapes = [Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }];
+            let Some(shape) = own_art.item(item, own, own.effects().get(..index).unwrap_or_default()) else { continue };
+            let shapes = [shape];
             let later = item.effects().get(index + 1..).unwrap_or_default();
             let outlined = drawn_faces(fx, &shapes, strokes, later)?;
-            out.extend(reshaped_beside(facet_paths(fx, &shapes, strokes)?, vec![], outlined, later, &GeomContext { doc, ..ctx }));
+            out.extend(reshaped_beside(facet_paths(fx, &shapes, strokes)?, vec![], outlined, later, &GeomContext { doc, ..own_art.ctx }));
         }
     }
     Ok(((out, vec![]), vec![]))
@@ -480,7 +481,8 @@ fn trace_strokes(shapes: &[Profile], parts: &mut Vec<Part<'_>>) {
 /// Does the area inside `path` under the even-odd rule have all of `path` as its edge? Parts of it
 /// that run along each other cancel there: two shapes that share a side, or one drawn twice. The
 /// area is worked out as the solids work it out for a path whose parts meet, and one the boolean
-/// refuses is built from the path as it is.
+/// refuses is built from the path as it is, as is one that takes more steps than are left for 3D
+/// geometry ([`spend_boolean_work`]).
 ///
 /// The boolean drops slivers thinner than 1e-6 pt, whose edges can be some hundredths of a point
 /// long (two circles that all but touch). So the area's edge may be shorter than the path by 0.05 pt
@@ -493,6 +495,9 @@ fn keeps_edges(path: &PathData) -> bool {
             .map(|c| segment_length(&PathSeg::Cubic(c), ((c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3)) * 1e-7).max(1e-12)))
             .sum()
     };
+    if !spend_boolean_work([path]) {
+        return true;
+    }
     match craft_pathops::try_unite_all_with(&[(path, FillRule::EvenOdd)], 1e-6) {
         Ok(area) => {
             let whole = length(path);

@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell, RefMut};
 
 use craft::behavior::{CancelReason, CanvasView, Cursor, PointerKind as Device, PressPhase};
 use craft::color_ui::ui::DropperTool;
+use craft::host::target::Caps;
 use craft::keymap::{Chord, Key};
 use craft::ui::canvas::ToolPath;
 use craft::ui::canvas::{
@@ -12,6 +13,7 @@ use craft::ui::canvas::{
     ToolPass, ToolPointer, pan,
 };
 use craft::ui::primitives::PaintSlot;
+use craft::ui::runtime::drag;
 use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_engine::ViewInfo;
@@ -20,6 +22,7 @@ use vectorcraft_tools::{Mods, PenPose, PointerEvent, PointerKind, ToolKey as Eng
 
 use super::{Ui, VectorcraftApp};
 use crate::caches::ToolHover;
+use crate::color_fields;
 use crate::cursors::tool_cursor;
 use crate::dialogs::color_picker;
 
@@ -54,6 +57,49 @@ const BRACKETS_C: &[Chord] = &[Chord::plain(Key::OpenBracket), Chord::plain(Key:
 const CLOSE_BRACKET: &[Chord] = &[Chord::plain(Key::CloseBracket)];
 const PLANES: &[Chord] =
     &[Chord::plain(Key::Num1), Chord::plain(Key::Num2), Chord::plain(Key::Num3), Chord::plain(Key::Num4), Chord::plain(Key::Num5)];
+const DIGITS: &[Chord] = &[
+    Chord::plain(Key::Num0),
+    Chord::plain(Key::Num1),
+    Chord::plain(Key::Num2),
+    Chord::plain(Key::Num3),
+    Chord::plain(Key::Num4),
+    Chord::plain(Key::Num5),
+    Chord::plain(Key::Num6),
+    Chord::plain(Key::Num7),
+    Chord::plain(Key::Num8),
+    Chord::plain(Key::Num9),
+];
+const BRACKETS_CURLY_PLANES: &[Chord] = &[
+    Chord::plain(Key::OpenBracket),
+    Chord::plain(Key::CloseBracket),
+    Chord::plain(Key::OpenCurlyBracket),
+    Chord::plain(Key::CloseCurlyBracket),
+    Chord::new(craft::keymap::Mods::SHIFT, Key::OpenBracket),
+    Chord::new(craft::keymap::Mods::SHIFT, Key::CloseBracket),
+    Chord::plain(Key::Num1),
+    Chord::plain(Key::Num2),
+    Chord::plain(Key::Num3),
+    Chord::plain(Key::Num4),
+    Chord::plain(Key::Num5),
+];
+const BRACKETS_CURLY_DIGITS: &[Chord] = &[
+    Chord::plain(Key::OpenBracket),
+    Chord::plain(Key::CloseBracket),
+    Chord::plain(Key::OpenCurlyBracket),
+    Chord::plain(Key::CloseCurlyBracket),
+    Chord::new(craft::keymap::Mods::SHIFT, Key::OpenBracket),
+    Chord::new(craft::keymap::Mods::SHIFT, Key::CloseBracket),
+    Chord::plain(Key::Num0),
+    Chord::plain(Key::Num1),
+    Chord::plain(Key::Num2),
+    Chord::plain(Key::Num3),
+    Chord::plain(Key::Num4),
+    Chord::plain(Key::Num5),
+    Chord::plain(Key::Num6),
+    Chord::plain(Key::Num7),
+    Chord::plain(Key::Num8),
+    Chord::plain(Key::Num9),
+];
 const TAB: &[Chord] = &[Chord::plain(Key::Tab)];
 const HOME_END: &[Chord] = &[Chord::plain(Key::Home), Chord::plain(Key::End)];
 const LETTER_E: &[Chord] = &[Chord::plain(Key::E)];
@@ -271,6 +317,34 @@ impl<'a> SessionTool<'a> {
         ev
     }
 
+    /// Notes whether the gesture moves only the patterns of the art now ([`crate::caches::CanvasCache::moves_patterns`]):
+    /// of the tools whose moves carry art, only Selection reads Backquote.
+    fn note_pattern_move(&self, cx: &ToolContext<'_>) {
+        let mut app = self.app();
+        app.canvas.moves_patterns = cx.held(Key::Backtick) && app.session.tool_id() == "selection";
+    }
+
+    /// Whether the release `up` leaves the art to a drop target, or to nothing off the canvas, instead of ending its
+    /// move. A move of patterns alone ends in its document wherever the pointer is, and no target gets the art.
+    fn gives_up_move(&self, up: &mut PointerEvent, pointer: &ToolPointer, cx: &ToolContext<'_>, covered: bool) -> bool {
+        let moved_patterns = self.app().canvas.moves_patterns;
+        self.note_pattern_move(cx);
+        // Carried art released off the canvas goes to the target the drag session resolves in this pass, a pane drawn
+        // later in the pass included: the session delivers the drop in the next pass.
+        let carried = super::drops::carried(&self.app(), cx, pointer, covered).is_some();
+        if carried && moved_patterns && drag::active::<super::drops::CarriedArt>(&self.ctx).is_none() {
+            // Backquote came up in the pass of the release, too late to carry the art: the move ends as it was shown.
+            self.app().canvas.moves_patterns = true;
+            up.backquote = true;
+        }
+        if self.app().canvas.moves_patterns {
+            // The art may have been carried before Backquote went down.
+            drag::end_detached(&self.ctx, self.canvas, drag::started(&self.ctx));
+            return false;
+        }
+        cx.over_drop_target() || carried
+    }
+
     /// Whether another window covers the canvas at `pointer`, so art moved there leaves the canvas: a floating
     /// document's or a floating panel's OS window.
     fn covered(&self, pointer: &ToolPointer) -> bool {
@@ -295,8 +369,8 @@ impl<'a> SessionTool<'a> {
         tool_enter(&mut self.app(), mods, self.view)
     }
 
-    /// Enter places Rearrange waiting for its click: at the pointer over the canvas, else at the first selected
-    /// artboard's top-left → whether one was waiting. The Enter that confirmed its dialog is not taken.
+    /// Enter places Rearrange waiting for its click: at the pointer over the canvas, else with the first selected
+    /// artboard staying where it is → whether one was waiting. The Enter that confirmed its dialog is not taken.
     fn place_rearrange(&self) -> bool {
         use crate::dialogs::rearrange_artboards as rearrange;
         let mut app = self.app();
@@ -386,9 +460,10 @@ impl ScreenPress {
 }
 
 /// Whether the active tool's gesture runs (a press, an open pick or loop), outside text editing: production gave the
-/// keys to the tool then and ran no shortcut. A press that waits for its release ([`ScreenPress`]) counts.
+/// keys to the tool then and ran no shortcut. A press that waits for its release ([`ScreenPress`]) counts. A pointer
+/// loaded with text from a port does not until a press places the text: the shortcuts run meanwhile.
 pub(crate) fn busy_tool(app: &VectorcraftApp) -> bool {
-    app.session.tool_busy() && !app.session.tool_wants_text() || press_waits(app)
+    app.session.tool_busy() && !app.session.tool_wants_text() && !app.session.tool_holds_loaded_text() || press_waits(app)
 }
 
 /// Whether a press waits for its release before the tool gets it ([`ScreenPress`]). The Home screen shows no canvas to
@@ -459,6 +534,7 @@ impl CanvasTool for SessionTool<'_> {
         // tool gets no press, drag or release.
         if crate::dialogs::rearrange_artboards::refresh_placement(&mut app) && !app.any_dialog_open() {
             let at = pointer_event(PointerKind::Down, pointer, cx).pos;
+            app.session.tool_press_elsewhere();
             crate::dialogs::rearrange_artboards::place(&mut app, Some(at));
             return ToolAction::Done;
         }
@@ -474,17 +550,16 @@ impl CanvasTool for SessionTool<'_> {
                     if let Some(index) = shown_stop
                         && let Err(e) = app.run("gradient.selectStop", json!({"index": index}))
                     {
-                        app.ui.status = e.to_string();
+                        app.status(e.to_string());
                     }
                 }
-                Err(e) => app.ui.status = e.to_string(),
+                Err(e) => app.status(e.to_string()),
             }
             app.sync_views();
             // An owned Tabs gesture ignores its late events through its settled record.
             app.canvas.committed_preview = tabs_gesture.is_none();
         }
-        // A tool option being typed in the Properties panel applies to the stroke this press begins.
-        crate::panels::properties::commit_tool_draft(&mut app);
+        crate::panels::properties::commit_tool_draft_on_press(&mut app, self.ui);
         // A length being typed in the Path Length panel goes to the paths it was typed for. The canvas has not shown them at
         // that length yet, so the press still picks from the art it was aimed at.
         let shown = crate::panels::path_length::commit_draft(&mut app);
@@ -502,7 +577,9 @@ impl CanvasTool for SessionTool<'_> {
             // Where the art was grabbed, should a move carry it off the canvas.
             app.canvas.grab = Some(ev.pos);
             app.canvas.kept_copy = false;
+            app.canvas.moves_patterns = false;
             app.canvas.last_drag = None;
+            app.canvas.drag_out.press(&self.ctx);
         }
         app.canvas.screen_press = if intercepted { None } else { ScreenPress::of(&mut app, pointer, ev, self.view) };
         if app.canvas.screen_press.as_ref().is_some_and(|press| press.held.is_some()) {
@@ -541,6 +618,7 @@ impl CanvasTool for SessionTool<'_> {
             self.app().canvas.last_drag = Some((pointer.pos, pointer_event(PointerKind::Drag, pointer, cx)));
             return;
         }
+        self.note_pattern_move(cx);
         // Art carried off the canvas waits where it last moved; back on the canvas the move goes on.
         let covered = self.covered(pointer);
         if !self.samples.borrow().is_empty()
@@ -572,16 +650,13 @@ impl CanvasTool for SessionTool<'_> {
         }
         drop(app);
         // The press ends where it went up, with the keys held at its release.
-        let up = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx)));
+        let mut up = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx)));
         let covered = self.covered(pointer);
         let screen_press = self.app().canvas.screen_press.take();
         if let Some(press) = screen_press {
             press.let_go(&mut self.app(), &self.ctx, pointer.pos);
         }
-        // Carried art released off the canvas goes to the target the drag session resolves in this pass, a pane drawn
-        // later in the pass included: the session delivers the drop in the next pass.
-        let carried = super::drops::carried(&self.app(), cx, pointer, covered).is_some();
-        let given_up = cx.over_drop_target() || carried;
+        let given_up = self.gives_up_move(&mut up, pointer, cx, covered);
         if given_up {
             // The art goes to the drop target, or nowhere off the canvas: the move is given up where it started.
             self.send_samples();
@@ -640,10 +715,25 @@ impl CanvasTool for SessionTool<'_> {
     }
 
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
-        let mut app = self.app();
-        app.canvas.tool_hover = ToolHover::picked(self.view, app.session.prefs.anchor_path_labels, tool_mods(pointer.mods, cx.held(Key::Space)));
-        drop(app);
         self.send_samples();
+        let mut app = self.app();
+        // Presentation Mode shows no guides of a plug-in's tool ([`run`]).
+        if app.ui.screen_mode == 3 && plugin_tool(&app) {
+            return;
+        }
+        if hover_withheld(&app, &self.ctx) {
+            app.canvas.tool_hover = ToolHover::Pending;
+            // No code of the plug-in runs while a button is held.
+            if self.ctx.input(|i| i.pointer.any_down()) {
+                app.session.tool_press_elsewhere();
+            } else {
+                app.session.tool_hover_ended(self.view);
+            }
+            self.ctx.request_repaint();
+            return;
+        }
+        app.canvas.tool_hover = ToolHover::picked(self.view, &app.session, tool_mods(pointer.mods, cx.held(Key::Space)));
+        drop(app);
         self.send(PointerKind::Move, pointer, cx);
     }
 
@@ -684,10 +774,19 @@ impl CanvasTool for SessionTool<'_> {
         // shortcut: the sets are the combinations the tools have; a tool with another mix needs its own slice.
         let keys = match (left, right, curly, c) {
             (true, true, true, true) => BRACKETS_CURLY_C,
+            // Presentation Mode only shows the document: its number keys edit nothing, nor do the Paintbrush's brackets,
+            // which step the stroke weight.
+            (true, true, true, false) if app.ui.screen_mode == 3 && app.session.tool_id() == "paintbrush" => &[],
+            (true, true, true, false) if app.ui.screen_mode == 3 => BRACKETS_CURLY,
+            // The Paintbrush's number keys set a Bristle brush's paint opacity; no plane has the 0.
+            (true, true, true, false) if claim(&mut app, EngineKey::Digit(0)) => BRACKETS_CURLY_DIGITS,
+            (true, true, true, false) if claim(&mut app, EngineKey::Digit(1)) => BRACKETS_CURLY_PLANES,
             (true, true, true, false) => BRACKETS_CURLY,
             (true, true, false, true) => BRACKETS_C,
             (true, true, false, false) => BRACKETS,
             (false, true, ..) => CLOSE_BRACKET,
+            _ if app.ui.screen_mode == 3 && claim(&mut app, EngineKey::Digit(1)) => &[],
+            _ if claim(&mut app, EngineKey::Digit(0)) => DIGITS,
             _ if claim(&mut app, EngineKey::Digit(1)) => PLANES,
             _ if claim(&mut app, EngineKey::Tab) => TAB,
             _ if claim(&mut app, EngineKey::Home) => HOME_END,
@@ -703,7 +802,7 @@ impl CanvasTool for SessionTool<'_> {
         if claim(&mut app, EngineKey::Delete) {
             claims = claims.deletes();
         }
-        if claim(&mut app, EngineKey::Left) {
+        if claim(&mut app, EngineKey::Left) || claim(&mut app, EngineKey::Up) || claim(&mut app, EngineKey::Down) {
             claims = claims.nudges();
         }
         // A lone Alt while the canvas has the keys is the tools' modifier let go without a click: the canvas takes it,
@@ -781,7 +880,13 @@ impl CanvasTool for SessionTool<'_> {
                 {
                     return true;
                 }
-                engine_key(*chord).is_some_and(|(k, shift)| self.send_key(k, Mods { shift, ..held }) || self.busy_key(k)) || self.again(*chord)
+                engine_key(*chord).is_some_and(|(k, shift)| {
+                    // The canvas keeps a number key only plain, or for a gesture. With no gesture to constrain, or none
+                    // left, it goes plain: Cmd pressed later in the frame does not take it from the tool.
+                    let plain = matches!(k, EngineKey::Digit(_)) && !busy_tool(&self.app());
+                    let mods = if plain { Mods::default() } else { Mods { shift, ..held } };
+                    self.send_key(k, mods) || self.busy_key(k)
+                }) || self.again(*chord)
             }
             ToolKey::AltTap => self.send_key(EngineKey::AltTap, held),
             _ => false,
@@ -823,6 +928,13 @@ impl CanvasTool for SessionTool<'_> {
         // Once the view has been still long enough, the next pass asks the tool again.
         if let Some(secs) = wait {
             self.ctx.request_repaint_after_secs(secs as f32);
+        }
+        // A tool with a brush tip shows the tip round the pointer, one cursor with its center marked.
+        if crate::cursors::takes_tip(c, cx.precise())
+            && pointer_shows_tip(&app, &self.ctx)
+            && let Some(ring) = app.session.tool_pointer_ring(self.view)
+        {
+            return crate::cursors::tip_cursor(c, ring, cx, &space.view);
         }
         // PLAN: assumed the engine's own precise step is dropped (canvas-w25); the canvas's Caps Lock/preference state arrives as `cx.precise()`.
         tool_cursor(if cx.precise() { c.precise() } else { c })
@@ -885,7 +997,8 @@ pub(crate) fn window_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods
 
 /// An arrow key of the canvas: the tool takes it when it claims it or while its gesture runs, else it is
 /// [`canvas_arrow`]'s. With Quick Pen, an application command bound to Up or Down runs before the tool sees the key, and
-/// Backtick (`patterns_only`) keeps the key from the tool. `space`: Space is held.
+/// Backtick (`patterns_only`) keeps the key from the tool. With no gesture running, Direct Selection and Shared Points
+/// take no arrow with Backtick held, and no tool takes one in Presentation Mode. `space`: Space is held.
 fn run_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::keymap::Mods, patterns_only: bool, space: bool, view: ViewInfo) {
     let (key, arrow) = arrow_key(direction);
     let quick_pen_vertical = matches!(key, EngineKey::Up | EngineKey::Down) && app.session.tool_id() == vectorcraft_tools::quickpen::ID;
@@ -898,7 +1011,9 @@ fn run_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::keyma
         }
         return;
     }
-    if !take_key(app, key, tool_mods(mods, space), view) && !take_busy_key(app, key, view) {
+    let nudges_patterns = patterns_only && matches!(app.session.tool_id(), "directSelection" | vectorcraft_tools::shared::ID);
+    let passes_idle_tool = (nudges_patterns || app.ui.screen_mode == 3) && !busy_tool(app);
+    if passes_idle_tool || !take_key(app, key, tool_mods(mods, space), view) && !take_busy_key(app, key, view) {
         canvas_arrow(app, direction, mods, arrow, patterns_only);
     }
 }
@@ -1064,9 +1179,69 @@ fn sample_for_picker(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, id: cra
     response
 }
 
+/// Runs the eyedropper of the active color field: it samples while the button is held, and turns off at the release or
+/// when the gesture is canceled.
+fn sample_for_field(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) -> ToolHostResponse {
+    let mut at = None;
+    let (response, canceled) = {
+        let mut dropper = DropperTool::new(|[x, y]| {
+            at = Some(Point::new(x, y));
+            None
+        });
+        let response = host_run(app, ui, pass, &mut dropper);
+        (response, dropper.cancelled())
+    };
+    let released = ui.input(|i| {
+        i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+            _ => None,
+        })
+    });
+    let outside = released.is_some_and(|pos| crate::screen_color::outside_window(ui.ctx(), pos));
+    if let (Some(at), Some(view), false) = (at, pass.space.map(|s| s.view), outside)
+        && let Some(color) = super::raster::sample_color(app, ui, &view, at)
+    {
+        color_fields::sampled_on_canvas(app, at, color);
+    }
+    if canceled {
+        color_fields::stop_sampling(app);
+    } else if at.is_some()
+        && let Some(pos) = released
+    {
+        color_fields::sample_released(app, ui.ctx(), pos);
+    }
+    response
+}
+
+/// Runs the eyedropper of the open Color Picker or of the active color field; `None` when neither samples this canvas.
+fn sample_color(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) -> Option<ToolHostResponse> {
+    if let Some(id) = color_picker::canvas_picker(app, pass.id) {
+        return Some(sample_for_picker(app, ui, pass, id));
+    }
+    color_fields::sampling(app).then(|| sample_for_field(app, ui, pass))
+}
+
+/// Gives the active color field the input of this canvas's window, and the canvas as a place to sample.
+fn follow_color_field(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
+    color_fields::follow_window(app, ui.ctx());
+    if let Some(space) = pass.space.filter(|_| color_fields::sampling(app)) {
+        color_fields::note_area(app, ui, color_fields::AreaOf::Canvas(pass.id), space.view.rect.intersect(ui.clip_rect()));
+    }
+}
+
+/// Tells the tool that the pointer left the canvas. No code of a plug-in runs while a button is held.
+fn end_tool_hover(app: &mut VectorcraftApp, view: ViewInfo, button_down: bool) {
+    if button_down && plugin_tool(app) {
+        app.session.tool_press_elsewhere();
+    } else {
+        app.session.tool_hover_ended(view);
+    }
+}
+
 /// Takes the pointer and keys through the host, updates the view and finds the document point under the pointer.
 /// The returned view info is for painting overlays after the canvas has settled its transform.
 pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (ToolHostResponse, Option<ViewInfo>) {
+    app.canvas.rotate_view_ran = false;
     if crate::dialogs::three_d::gizmo_shown(app) {
         // The 3D dialog's gizmo owns the pointer.
         app.canvas.tool_hover = ToolHover::None;
@@ -1078,6 +1253,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     {
         return (ToolHostResponse::default(), None);
     }
+    follow_color_field(app, ui, pass);
     // Once a frame, before its press, which then uses the new tool; a held press (its grab) waits for the frame after
     // the release, and a pointer over another window for the pointer to come in.
     if ui.ctx().current_pass_index() == 0
@@ -1128,8 +1304,8 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     let view_info = app.view_info();
     let mut picked = ToolHostResponse::default();
     let mut rehover = None;
-    let mut response = if let Some(id) = color_picker::canvas_picker(app, pass.id) {
-        sample_for_picker(app, ui, pass, id)
+    let mut response = if let Some(sampled) = sample_color(app, ui, pass) {
+        sampled
     } else if crate::dialogs::recolor::edit_tab::with_theme_pick(app, |app, tool| picked = host_run(app, ui, pass, tool))
         || crate::panels::retype::scan::run_on_canvas(app, |app, tool| picked = host_run(app, ui, pass, tool))
     {
@@ -1147,6 +1323,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
                 response
             }
             "rotateView" => {
+                app.canvas.rotate_view_ran = true;
                 app.canvas.hand = None;
                 app.canvas.zoom_tool = None;
                 let mut rotate = app.canvas.rotate_view_tool.take().unwrap_or_default();
@@ -1234,16 +1411,23 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         (PressPhase::Idle, _) | (_, None) => None,
         (_, Some(view)) => pointer.map(|p| view.to_doc(p)),
     };
+    // Clear plug-in guides before a pointer leave can send hoverEnd.
+    if app.ui.screen_mode == 3 && plugin_tool(app) {
+        app.session.tool_press_elsewhere();
+        if app.canvas.tool_hover != ToolHover::None {
+            app.canvas.tool_hover = ToolHover::Pending;
+        }
+    }
     let free = app.canvas.grab.is_none() && !ToolHost::in_gesture(ui.ctx(), pass.id);
     if app.hover_doc.is_none() || !pointer.zip(view).is_some_and(|(at, view)| view.rect.contains(at)) {
         app.canvas.tool_hover = ToolHover::None;
         if was_over && app.hover_doc.is_none() && free {
-            app.session.tool_hover_ended(view_info);
+            end_tool_hover(app, view_info, ui.input(|i| i.pointer.any_down()));
             ui.ctx().request_repaint();
         }
     } else if let Some(view) = view {
         let settled = app.view_info();
-        let picked = ToolHover::picked(settled, app.session.prefs.anchor_path_labels, super::held_mods(ui.ctx()));
+        let picked = ToolHover::picked(settled, &app.session, super::held_mods(ui.ctx()));
         if app.canvas.tool_hover != picked {
             app.canvas.tool_hover = ToolHover::Pending;
         }
@@ -1252,6 +1436,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
             && !app.session.pointer_held()
             && !ui.input(|i| i.pointer.any_down())
             && app.ui.screen_mode != 3
+            && !hover_withheld(app, ui.ctx())
         {
             // Wait for a still view before hit-testing again (#2452). If this pass moved the view, the host's
             // sample needs the next pass's tool context.
@@ -1274,7 +1459,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
 }
 
 /// The most time one pass counts as held, in seconds: a frame that stalls adds no more than this.
-const MAX_HELD_SECS: f64 = 0.25;
+pub(crate) const MAX_HELD_SECS: f64 = 0.25;
 
 /// How far from where it came to rest the pointer still rests, in screen points: the Liquify tools take a longer move as
 /// a new point of the stroke.
@@ -1325,6 +1510,17 @@ fn work_held_brush(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, view: Vie
     dispatch(app, &PointerEvent { kind: PointerKind::Drag, ..pointer }, view);
     let r = app.session.tool_tick(due * HOLD_EVERY, view);
     apply_requests(app, r);
+}
+
+/// Whether the tool in use isn't told that the pointer hovers over the canvas: a plug-in's tool, whose code each hover
+/// runs, while a button is held or while a menu, list or other popup is open in the canvas's window.
+fn hover_withheld(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    plugin_tool(app) && (ctx.input(|i| i.pointer.any_down()) || !craft::ui::runtime::overlay::open_popups(ctx).is_empty())
+}
+
+/// Whether the tool in use is a plug-in's.
+fn plugin_tool(app: &VectorcraftApp) -> bool {
+    vectorcraft_tools::plugin_tool::plugin_id(app.session.tool_id()).is_some()
 }
 
 /// Drops the press the canvas gave the tool ([`crate::caches::CanvasCache::grab`]) when neither its release nor a
@@ -1470,6 +1666,20 @@ pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super
             extra.extend(super::marks::curvature_comb_overlays(app, space.view.zoom));
         }
     }
+    if !revolve {
+        extra.extend(crate::addons::pathtools::parallel_offset::preview_overlays(app, ui.ctx().cumulative_pass_nr()));
+    }
+    // A press that began on the canvas keeps `hover_doc` while it is dragged off it, so the pointer must also be over the
+    // canvas.
+    if !revolve
+        && app.hover_doc.is_some()
+        && !view_tool_held(app)
+        && !pointer_shows_tip(app, ui.ctx())
+        && let Some(at) = ui.input(|i| i.pointer.hover_pos())
+        && space.view.rect.contains(at)
+    {
+        extra.extend(tip_on_canvas(app, view_info, space.view.to_doc(at)));
+    }
     super::value_box::announce(app, ui.ctx(), &craft::ui::runtime::env::Env::of(ui).units(), &list);
     super::overlays::show(app, ui, space, &list, &extra, text_inversion);
     // The loaded place cursor shows its current file and the files left beside the pointer, while the canvas has the
@@ -1484,6 +1694,25 @@ pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super
     {
         crate::place::cursor_overlay(app, ui, at, space.view.rect, super::overlays::BADGE_OFFSET);
     }
+}
+
+/// Whether the pointer shows the tool's brush tip. Where it does not, [`tip_on_canvas`] does and the tool's cursor leaves
+/// the tip out: a finger on the screen, and a shell with no painted cursors (Wayland with no cursor theme), which keeps
+/// the system's.
+fn pointer_shows_tip(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    let pen = app.services.pen.as_ref().is_some_and(|pen| pen.current().is_some());
+    craft::ui::runtime::env::Env::of_root(ctx).view().shell().caps.contains(Caps::SYSTEM_CURSOR)
+        && !crate::touch::without_cursor(ctx.input(|i| i.any_touches()), pen)
+}
+
+/// The tool's brush tip as canvas feedback about the pointer `at`, for a pointer that does not show it
+/// ([`pointer_shows_tip`]).
+fn tip_on_canvas(app: &mut VectorcraftApp, view: ViewInfo, at: Point) -> Vec<vectorcraft_tools::Overlay> {
+    let precise = app.precise_cursors();
+    if !app.canvas.hover_cursor.is_some_and(|(.., c)| crate::cursors::takes_tip(c, precise)) {
+        return vec![];
+    }
+    app.session.tool_pointer_ring(view).map_or_else(Vec::new, |ring| ring.overlays(at))
 }
 
 /// Whether the canvas has a tool gesture in progress. Only the current window's body is live: panes and the other
@@ -1607,6 +1836,7 @@ pub fn apply_requests(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Ve
                         }
                     }
                     vectorcraft_engine::UiRequest::Status(msg) => app.status(msg),
+                    vectorcraft_engine::UiRequest::Warnings(warnings) => app.show_warnings(&warnings),
                     vectorcraft_engine::UiRequest::ClearStatus(msg) => {
                         if app.ui.status == msg {
                             app.status("");
@@ -1622,7 +1852,13 @@ pub fn apply_requests(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Ve
             }
             crate::panels::actions::after_journaled_edit(app);
         }
-        Err(e) => app.status(e.to_string()),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR) {
+                crate::dialogs::confirm::tell(app, &msg, "");
+            }
+            app.status(msg);
+        }
     }
     crate::panels::color::forget_passed_view(app);
 }

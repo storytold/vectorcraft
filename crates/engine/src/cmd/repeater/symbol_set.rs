@@ -57,27 +57,30 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         let mut symbols = SymbolNames::new(d);
         let mut sets = vec![];
         let mut boundaries: Vec<(NodeId, Vec<Node>)> = vec![];
-        let mut converted = Beside::replacing(d, &ids);
-        for id in &ids {
-            let (set, mut node, boundary) = symbol_set(d, *id, &mut work, &mut symbols)?;
-            // A Repeater in a clipping path is refused above.
-            settle_object_pieces(d, &mut node, false);
-            sets.push(set);
-            converted.put(d, *id, vec![node])?;
-            let Some(boundary) = boundary else { continue };
-            // The art of a symbol, a pattern or an opacity mask is everything on its editing layer, and
-            // a hidden object there would still count in its bounds. So no boundary is kept.
-            if editing_layer(d).is_some_and(|layer| d.ancestry(*id).is_some_and(|ancestry| ancestry.contains(&layer))) {
-                continue;
+        d.keep_envelope_sources(&ids, |d| -> Result<()> {
+            let mut converted = Beside::replacing(d, &ids);
+            for id in &ids {
+                let (set, mut node, boundary) = symbol_set(d, *id, &mut work, &mut symbols)?;
+                // A Repeater in a clipping path is refused above.
+                settle_object_pieces(d, &mut node, false);
+                sets.push(set);
+                converted.put(d, *id, vec![node])?;
+                let Some(boundary) = boundary else { continue };
+                // The art of a symbol, a pattern or an opacity mask is everything on its editing layer, and
+                // a hidden object there would still count in its bounds. So no boundary is kept.
+                if editing_layer(d).is_some_and(|layer| d.ancestry(*id).is_some_and(|ancestry| ancestry.contains(&layer))) {
+                    continue;
+                }
+                let object = outermost(d, *id);
+                match boundaries.iter_mut().find(|(behind, _)| *behind == object) {
+                    Some((_, kept)) => kept.push(boundary),
+                    None => boundaries.push((object, vec![boundary])),
+                }
             }
-            let object = outermost(d, *id);
-            match boundaries.iter_mut().find(|(behind, _)| *behind == object) {
-                Some((_, kept)) => kept.push(boundary),
-                None => boundaries.push((object, vec![boundary])),
-            }
-        }
-        converted.finish(d)?;
-        d.insert_below(boundaries)?;
+            converted.finish(d)?;
+            d.insert_below(boundaries)?;
+            Ok(())
+        })?;
         threads::leave_threads(d, &threaded);
         record_set_density(d, &sets, DEFAULT_SPRAY_DENSITY);
         sel.set(sets.iter().copied());
@@ -92,7 +95,9 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
 /// are added to `symbols`.
 fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols: &mut SymbolNames) -> Result<(NodeId, Node, Option<Node>)> {
     let spec = read(d, id, CONVERT)?;
-    let repeater = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    let mut repeater = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    repeater.knockout = vectorcraft_doc::live::group_knockout(&repeater, crate::cmd::live::in_knockout_group(d, id));
+    let _marks = super::super::intertwine::marks_around(d, id);
     // The copies of an inner Repeater keep the colors it samples, but an instance colors all its art.
     if spec.samples_colors() && spec.drawn_art(Some(d)).iter().any(|source| holds_sampling(source)) {
         return Err(EngineError::Other(format!(
@@ -113,11 +118,12 @@ fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols:
         }
         drawn.push(instance);
     }
-    // Expand's copies: a group of the instances for each copy, after the clipping path when the
+    // Expand's copies: a group of the instances for each copy, with the clipping path when the
     // Repeater is clipped.
     let mut group = work.copies_drawing(d, &repeater, drawn, LABEL)?;
+    let clip_at = group.clipping_path_index();
     let mut copies = group.children_mut().map(std::mem::take).unwrap_or_default();
-    let clip = (group.clips() && !copies.is_empty()).then(|| copies.remove(0));
+    let clip = clip_at.map(|at| copies.remove(at));
     let mut instances: Vec<Arc<Node>> = copies.iter().filter_map(|copy| copy.children()).flatten().filter(|n| is_instance(n)).cloned().collect();
     if instances.is_empty() {
         return Err(EngineError::Other(format!("{LABEL}: the Repeater draws no copies")));
@@ -146,7 +152,8 @@ fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols:
         set.name = Some(SYMBOL_SET.into());
         let set_id = set.id;
         if let Some(children) = group.children_mut() {
-            *children = vec![clip, Arc::new(set)];
+            let set = Arc::new(set);
+            *children = if clip_at == Some(0) { vec![clip, set] } else { vec![set, clip] };
         }
         return Ok((set_id, group, None));
     }
@@ -187,7 +194,10 @@ fn symbol_source(d: &mut Document, source: &Arc<Node>, work: &mut RepeatExpansio
     }
     let mut art = (**source).clone();
     threads::keep_shown_text(d, &mut art);
+    let had = d.symbols.len();
     work.expand_nested(d, &mut art, LABEL)?;
+    // An envelope brings in the symbols that its placed documents show.
+    symbols.taken.extend(d.symbols.iter().skip(had).map(|s| s.name.clone()));
     if art.geometric_bounds().is_none() {
         return Ok(Arc::new(Node::group(NodeId(0), vec![])));
     }
@@ -321,8 +331,8 @@ fn stain_sampled(d: &Document, instances: &mut [Arc<Node>]) {
     }
 }
 
-/// Whether a stain in full gives every paint of `art` the color of the stain: art of paths, type and
-/// groups of them, painted with solid colors and without brushes.
+/// Whether a stain in full gives every paint of `art` the color of the stain: art of paths, type,
+/// gradient meshes and groups of them, painted with solid colors and without brushes.
 fn stains_in_full(art: &Node) -> bool {
     let solid = |paint: &Paint| matches!(paint, Paint::Solid { .. } | Paint::None);
     let items = |items: &[AppearanceItem]| {
@@ -333,11 +343,11 @@ fn stains_in_full(art: &Node) -> bool {
     };
     items(&art.appearance.items)
         && match &art.kind {
-            NodeKind::Path { .. } => true,
+            NodeKind::Path { .. } | NodeKind::Mesh(_) => true,
             NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => children.iter().all(|child| stains_in_full(child)),
             NodeKind::Text(text) => {
                 let runs = || text.runs.iter().all(|run| run.inline.is_none() && solid(&run.style.fill) && solid(&run.style.stroke));
-                text.type_path_paint.is_none() && runs()
+                text.type_path_paint.as_deref().is_none_or(|path| items(&path.items)) && runs()
             }
             _ => false,
         }

@@ -4,28 +4,7 @@ use craft_geom::{Anchor, CubicBez, ParamCurve, PathData, Point, Rect, SubPath, V
 use serde_json::Value;
 use vectorcraft_doc::segment_length::{full_size, near_copy, working_scale};
 
-/// Number param (also accepts numeric strings such as `"10 pt"`); non-finite → default.
-pub fn num(p: &Value, key: &str, default: f64) -> f64 {
-    match p.get(key) {
-        Some(Value::Number(n)) => n.as_f64(),
-        Some(Value::String(s)) => {
-            let t: String = s.trim().chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')).collect();
-            t.parse().ok()
-        }
-        Some(Value::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
-        _ => None,
-    }
-    .filter(|v| v.is_finite())
-    .unwrap_or(default)
-}
-
-pub fn flag(p: &Value, key: &str, default: bool) -> bool {
-    match p.get(key) {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
-        _ => default,
-    }
-}
+pub use vectorcraft_doc::random_transform::{flag, noise, num};
 
 pub fn text<'a>(p: &'a Value, key: &str, default: &'a str) -> &'a str {
     p.get(key).and_then(Value::as_str).unwrap_or(default)
@@ -44,17 +23,6 @@ pub fn smooth_points(p: &Value) -> bool {
     !text(p, "points", "smooth").eq_ignore_ascii_case("corner")
 }
 
-/// Deterministic hash noise in [-1, 1] for (seed, a, b, c).
-pub fn noise(seed: u64, a: u64, b: u64, c: u64) -> f64 {
-    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ a.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ b.wrapping_mul(0x94D0_49BB_1331_11EB) ^ c;
-    // splitmix64 finaliser
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^= x >> 31;
-    (x >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
-}
-
 pub fn seed(p: &Value) -> u64 {
     num(p, "seed", 0.0).abs() as u64
 }
@@ -67,7 +35,7 @@ pub fn mean_size(b: Rect) -> f64 {
 
 /// Non-linear path mapping (shared with live envelopes in `vectorcraft-doc`), and the split of
 /// segments into pieces within an anchor budget.
-pub use vectorcraft_doc::live::{fit_piece, map_handles_within, map_nonlinear_within, pieces};
+pub use vectorcraft_doc::live::{fit_piece, map_handles_within, map_nonlinear_within, nonlinear_anchors, pieces};
 
 /// About how many lines the renderer flattens `path` into at 1 px/pt: one for a straight
 /// segment, and for a curve the count Wang's formula gives at vello's tolerance of 0.25 px,

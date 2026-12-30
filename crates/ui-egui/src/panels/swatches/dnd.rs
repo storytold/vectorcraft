@@ -1,19 +1,27 @@
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+pub(crate) use vectorcraft_ui_dialogs::panels::swatches::dnd::HeldRows;
+use vectorcraft_ui_dialogs::panels::swatches::dnd::{HeldRow, steps};
 
-use super::{Document, IndexCache, Paint, PanelDrag, REGISTRATION, Swatch, SwatchIndex, Value, VectorcraftApp, json, name_of, swatch_params};
-use crate::panel_drag::SwatchRows;
+use super::{Color, Document, IndexCache, Paint, PanelDrag, REGISTRATION, Swatch, SwatchIndex, Value, VectorcraftApp, json, name_of, params_of};
+use crate::panel_drag::{DraggedPattern, SwatchRows, run_with_pattern};
 use craft::color_ui::ui::SwatchKey;
 use craft::keymap::Mods;
 use craft::ui::contract::{DropAt, ReorderMove};
-use vectorcraft_color::SwatchGroup;
 use vectorcraft_engine::{DocState, History, HistoryEntry};
 
-/// Swatches take paints, and take swatch rows or canvas art from the current document's current contents.
+/// Swatches take paints other than None and another document's pattern swatch, and take swatch rows or canvas art from
+/// the current document's current contents.
 pub(super) fn accepts(drag: &PanelDrag, document: u64, reverts: u64) -> bool {
     match drag {
-        PanelDrag::Paint { rows: Some(rows), .. } => (rows.document, rows.reverts) == (document, reverts),
+        PanelDrag::Paint { rows: Some(rows), .. } => {
+            (rows.document, rows.reverts) == (document, reverts) || drag.pattern_to_bring(Some(document)).is_some()
+        }
+        // None from a Fill/Stroke proxy or the Color Guide: no swatch can be made of it.
+        PanelDrag::Paint { paint: Paint::None, .. } => false,
+        // A pattern paint names a pattern of the contents it was dragged from.
+        PanelDrag::Paint { paint: Paint::Pattern { .. }, source: Some((uid, from)), .. } => *uid != document || *from == reverts,
         PanelDrag::Paint { .. } => true,
         _ => drag.artwork_for(document, reverts).is_some(),
     }
@@ -32,6 +40,9 @@ pub(super) enum Drop {
     /// nor a tint swatch. With Cmd/Ctrl held (`spot`), a solid color other than Registration
     /// becomes a spot color swatch.
     New { paint: Paint, target: Option<String>, replace: bool, spot: bool },
+    /// Another document's pattern, dragged from a Fill/Stroke proxy or as a pattern swatch, is added with its swatch,
+    /// or the same pattern the document has is used; with Alt held (`replace`) pattern swatch `target` also takes it.
+    Bring { pattern: DraggedPattern, target: Option<String>, replace: bool },
     /// Art dragged off the canvas becomes a pattern swatch made of a copy of it (the art stays);
     /// with Alt held (`replace`) over pattern swatch `target`, a copy of it becomes that pattern's
     /// tile art instead.
@@ -42,9 +53,12 @@ impl Drop {
     /// What releasing `d` on the panel of document `document` (its uid) before or `after` row `target`
     /// (`None`: at the end) with `mods` held does: move the rows it carries (Alt: a swatch grabbed may
     /// replace `target`), make a swatch of a paint dragged from elsewhere (Cmd/Ctrl: a spot color; from
-    /// another document, the colors it shows without links to that document's swatches), or a pattern
-    /// swatch of art dragged off the canvas (appearances: nothing).
+    /// another document, the colors it shows without links to that document's swatches, or its pattern),
+    /// or a pattern swatch of art dragged off the canvas (appearances: nothing).
     fn of(d: &PanelDrag, document: u64, target: Option<String>, after: bool, mods: Mods) -> Option<Self> {
+        if let Some(pattern) = d.pattern_to_bring(Some(document)).filter(|p| p.document != document) {
+            return Some(Drop::Bring { pattern, target, replace: mods.alt });
+        }
         match d {
             PanelDrag::Paint { rows: Some(r), .. } => {
                 let with = (mods.alt && !r.groups).then(|| r.grabbed.clone());
@@ -63,47 +77,33 @@ pub(super) fn drag_of(start: &DragStart, key: &SwatchKey, names: Vec<String>) ->
     let d = &start.doc;
     let name = name_of(key);
     let (paint, params, unlinked_process_color) = match key {
-        SwatchKey::Swatch(_) if name == REGISTRATION => (Paint::registration(), swatch_params(d, name), false),
-        SwatchKey::Swatch(_) => match d.swatch(name) {
+        SwatchKey::Swatch(_) if name == REGISTRATION => (Paint::registration(), params_of(name, &Paint::registration()), false),
+        SwatchKey::Swatch(_) => match start.index.swatch(d, name) {
             Some(w) => {
                 let process = !w.global && !w.spot && matches!(w.paint, Paint::Solid { swatch: None, .. });
-                (w.paint.clone(), swatch_params(d, name), process)
+                (w.paint.clone(), params_of(name, &w.paint), process)
             }
             None => (Paint::None, Value::Null, false),
         },
         _ => (Paint::None, Value::Null, false),
     };
-    let held = Arc::new(start.rows(&names));
+    let shown = match key {
+        SwatchKey::Swatch(_) => start.index.swatch(d, name).and_then(|w| shown_color(d, &start.index, w)),
+        _ => None,
+    };
+    let held = Arc::new(HeldRows { shown, ..start.rows(&names) });
     let groups = matches!(key, SwatchKey::Group(_));
     let rows = SwatchRows { document: start.uid, reverts: start.reverts, grabbed: name.to_string(), names, groups, unlinked_process_color, held };
     PanelDrag::Paint { paint, params, rows: Some(rows), library: None, source: None }
 }
 
-/// A row dragged from the list as it was when the drag started: its swatch or its colour group.
-#[derive(Clone, PartialEq)]
-enum HeldRow {
-    Swatch(Swatch),
-    Group(SwatchGroup),
-}
-
-impl HeldRow {
-    /// Row `name` of `d`: its swatch, else the color group of that name. With no index, looks directly in `d`.
-    fn of(d: &Document, index: Option<&SwatchIndex>, name: &str) -> Option<Self> {
-        match index.map_or_else(|| d.swatch(name), |index| index.swatch(d, name)) {
-            Some(w) => Some(HeldRow::Swatch(w.clone())),
-            None => index
-                .map_or_else(|| d.swatch_groups.iter().find(|g| g.name == name), |index| index.groups(d, name).next())
-                .cloned()
-                .map(HeldRow::Group),
-        }
-    }
-    /// Whether `d` holds this row unchanged. With no index, looks directly in `d`.
-    fn unchanged_in(&self, d: &Document, index: Option<&SwatchIndex>) -> bool {
-        match self {
-            HeldRow::Swatch(w) => index.map_or_else(|| d.swatch(&w.name), |index| index.swatch(d, &w.name)) == Some(w),
-            HeldRow::Group(g) => index.map_or_else(|| d.swatch_groups.iter().any(|x| x == g), |index| index.groups(d, &g.name).any(|x| x == g)),
-        }
-    }
+/// The solid color that swatch `w` of `d` gives art ([`HeldRows::shown`]); `index` holds the names of `d`.
+fn shown_color(d: &Document, index: &SwatchIndex, w: &Swatch) -> Option<Color> {
+    let resolved = match w.tint_of() {
+        Some((base, tint)) => index.swatch(d, base).and_then(|base| d.own_ink(base)).map(|ink| ink.tinted(tint)),
+        None => d.own_color(w),
+    };
+    resolved.or_else(|| w.paint.color())
 }
 
 /// The index that checks `rows` held rows against `d`: `index` when it holds the names of `d`, else an index of `d`
@@ -118,39 +118,45 @@ fn checking_index(d: &Document, index: &Arc<SwatchIndex>, cache: &IndexCache, ro
     }
 }
 
-/// The newest undo step of `st` and the one under it, and the next redo step and the one under it
-/// ([`HistoryEntry::serial`]), 0 for none.
-fn steps(st: &DocState) -> [u64; 4] {
-    let serial = |list: &[HistoryEntry], back: usize| list.len().checked_sub(back).and_then(|i| list.get(i)).map_or(0, HistoryEntry::serial);
-    let h = &st.history;
-    [serial(&h.undo, 1), serial(&h.undo, 2), serial(&h.redo, 1), serial(&h.redo, 2)]
-}
-
 /// A document as a drag from the list finds it: its `uid` and its count of File › Revert
 /// ([`DocState::reverts`]), its state, its newest steps ([`steps`]) and the state undoing the newest
 /// undo step gives back (that step's document), with the names of the document's swatches and color groups.
 #[derive(Clone)]
-pub(super) struct DragStart {
+pub(crate) struct DragStart {
     uid: u64,
     reverts: u64,
     doc: Arc<Document>,
     index: Arc<SwatchIndex>,
     steps: [u64; 4],
     back: Option<Arc<Document>>,
+    /// The names of `back`, for a start that makes many drags ([`Self::for_many`]).
+    back_index: Option<Arc<SwatchIndex>>,
 }
 
 impl DragStart {
     /// The start of a drag in `st`; `index` holds the names of `st`'s document, and a new one is built when it does not.
-    pub(super) fn of(st: &DocState, index: Arc<SwatchIndex>) -> Self {
+    pub(crate) fn of(st: &DocState, index: Arc<SwatchIndex>) -> Self {
         let index = if index.of(&st.doc) { index } else { Arc::new(SwatchIndex::new(&st.doc)) };
         let back = st.history.undo.last().map(|e| Arc::clone(&e.doc));
-        DragStart { uid: st.uid, reverts: st.reverts, doc: Arc::clone(&st.doc), index, steps: steps(st), back }
+        DragStart { uid: st.uid, reverts: st.reverts, doc: Arc::clone(&st.doc), index, steps: steps(st), back, back_index: None }
+    }
+
+    /// This start with an index of the state that undoing the newest step gives back, so that [`Self::swatch`] for each
+    /// swatch of the document takes time in proportion to their count.
+    pub(crate) fn for_many(mut self) -> Self {
+        self.back_index = self.back.as_deref().map(|d| if self.index.of(d) { Arc::clone(&self.index) } else { Arc::new(SwatchIndex::new(d)) });
+        self
+    }
+
+    /// The drag that the row of swatch `name` alone starts.
+    pub(crate) fn swatch(&self, name: &str) -> PanelDrag {
+        drag_of(self, &SwatchKey::Swatch(name.to_owned()), vec![name.to_owned()])
     }
 
     /// A version of this start in the document's `revision` ([`DocState::revision`]): it changes with
     /// the document, its count of File › Revert and its newest undo and redo steps, which are what the
     /// panel's row menu, drop rules and drag payload read.
-    pub(super) fn version(&self, revision: u64) -> u64 {
+    pub(crate) fn version(&self, revision: u64) -> u64 {
         let mut h = DefaultHasher::new();
         (self.uid, self.reverts, revision, self.steps).hash(&mut h);
         h.finish()
@@ -161,46 +167,11 @@ impl DragStart {
         let rows: Vec<_> = names.iter().map(|n| (n.clone(), HeldRow::of(&self.doc, Some(&self.index), n))).collect();
         let count = rows.iter().filter(|(_, row)| row.is_some()).count();
         let indexes = IndexCache::default();
-        let back = self.back.as_deref().map(|d| (d, checking_index(d, &self.index, &indexes, count)));
+        let back_index = |d: &Document| self.back_index.clone().or_else(|| checking_index(d, &self.index, &indexes, count));
+        let back = self.back.as_deref().map(|d| (d, back_index(d)));
         let back =
             rows.iter().map(|(_, r)| r.as_ref().zip(back.as_ref()).is_some_and(|(r, (d, index))| r.unchanged_in(d, index.as_deref()))).collect();
-        HeldRows { uid: self.uid, reverts: self.reverts, doc: Arc::downgrade(&self.doc), steps: self.steps, rows, back }
-    }
-}
-
-/// The rows a drag from the list carries, in the order of its names, and the document (`uid`, and
-/// its count of File › Revert) and the state and undo history they were last checked against. A
-/// row is `None` once a state of the document since the drag started did not hold it unchanged:
-/// deleted, edited, or deleted and made again under its name, also with the same paint.
-#[derive(Clone, Default)]
-pub(crate) struct HeldRows {
-    uid: u64,
-    reverts: u64,
-    doc: Weak<Document>,
-    /// The newest undo step of the document and the one under it, and the next redo step and the
-    /// one under it ([`steps`]).
-    steps: [u64; 4],
-    rows: Vec<(String, Option<HeldRow>)>,
-    /// For each row, whether the document undoing the newest step gives back (that step's
-    /// document) holds it unchanged.
-    back: Vec<bool>,
-}
-
-impl PartialEq for HeldRows {
-    fn eq(&self, other: &Self) -> bool {
-        self.uid == other.uid
-            && self.reverts == other.reverts
-            && self.doc.ptr_eq(&other.doc)
-            && self.steps == other.steps
-            && self.rows == other.rows
-            && self.back == other.back
-    }
-}
-
-impl std::fmt::Debug for HeldRows {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let held: Vec<(&str, bool)> = self.rows.iter().map(|(n, r)| (n.as_str(), r.is_some())).collect();
-        f.debug_struct("HeldRows").field("uid", &self.uid).field("steps", &self.steps).field("held", &held).finish_non_exhaustive()
+        HeldRows { uid: self.uid, reverts: self.reverts, doc: Arc::downgrade(&self.doc), steps: self.steps, rows, back, shown: None }
     }
 }
 
@@ -270,14 +241,14 @@ fn checked(held: HeldRows, st: &DocState, index: &Arc<SwatchIndex>) -> HeldRows 
     let count = rows.iter().filter(|(_, row)| row.is_some()).count();
     let last = undo.last().filter(|_| count > 0).map(|e| (&*e.doc, checking_index(&e.doc, index, &indexes, count)));
     let back = rows.iter().map(|(_, r)| r.as_ref().zip(last.as_ref()).is_some_and(|(r, (d, at))| r.unchanged_in(d, at.as_deref()))).collect();
-    HeldRows { uid: held.uid, reverts: held.reverts, doc: Arc::downgrade(&st.doc), steps: now, rows, back }
+    HeldRows { uid: held.uid, reverts: held.reverts, doc: Arc::downgrade(&st.doc), steps: now, rows, back, shown: held.shown }
 }
 
 /// The names of drag `r` that the active document has held unchanged since the drag started
 /// ([`checked`]), in the drag's order. Empty when the drag started in another document, or before
 /// File › Revert replaced the document. The panel keeps what it found for the drag, so the next
 /// check starts from there.
-pub(super) fn follow(app: &mut VectorcraftApp, r: &SwatchRows) -> Vec<String> {
+pub(crate) fn follow(app: &mut VectorcraftApp, r: &SwatchRows) -> Vec<String> {
     let Some(st) = app.session.active() else { return vec![] };
     if st.uid != r.held.uid || st.reverts != r.held.reverts {
         return vec![];
@@ -499,7 +470,7 @@ fn swatch_pattern(d: &Document, name: &str) -> Option<String> {
 fn shown_color_params(paint: &Paint) -> Value {
     match paint.color() {
         Some(c) if !paint.is_registration() => crate::panels::swatch_paint_params(&Paint::solid(c)),
-        _ => crate::panels::swatch_paint_params(paint),
+        _ => crate::panels::stored_paint_params(paint),
     }
 }
 
@@ -524,12 +495,12 @@ pub(super) fn apply_drop(app: &mut VectorcraftApp, drop: Drop) {
         Drop::New { paint, target: Some(t), replace: true, spot }
             if d.swatch(&t).is_some_and(|w| !w.is_reserved() && w.tint_of().is_none() && same_kind(&w.paint, &paint)) =>
         {
-            let p = if spot { shown_color_params(&paint) } else { crate::panels::swatch_paint_params(&paint) };
+            let p = if spot { shown_color_params(&paint) } else { crate::panels::stored_paint_params(&paint) };
             ("swatch.edit", json!({"name": t, "paint": p}))
         }
         Drop::New { paint, target, spot, .. } => {
             // Only a spot color needs a color of its own; other drops keep a tint's link to its base.
-            let mut p = if spot { shown_color_params(&paint) } else { crate::panels::swatch_paint_params(&paint) };
+            let mut p = if spot { shown_color_params(&paint) } else { crate::panels::stored_paint_params(&paint) };
             if paint.color().is_some() {
                 if let Some(g) = target.and_then(|t| group_of(d, &t)) {
                     p["group"] = json!(g);
@@ -539,6 +510,18 @@ pub(super) fn apply_drop(app: &mut VectorcraftApp, drop: Drop) {
                 }
             }
             ("swatch.new", p)
+        }
+        // Alt: over a pattern swatch, that swatch takes the pattern and keeps its name and place.
+        Drop::Bring { pattern, target, replace } => {
+            let target = target.filter(|t| replace && swatch_pattern(d, t).is_some());
+            let edit = |app: &mut VectorcraftApp, name: &str, _: &str| match target {
+                Some(t) => app.run("swatch.edit", json!({"name": t, "paint": {"pattern": name}})).map(|_| ()),
+                None => Ok(()),
+            };
+            if let Err(e) = run_with_pattern(app, &pattern, edit) {
+                app.status(e);
+            }
+            return;
         }
         // Alt: over a pattern swatch, the art becomes that pattern's tile art.
         Drop::Pattern { ids, target, replace } => match target.filter(|_| replace).and_then(|t| swatch_pattern(d, &t)) {

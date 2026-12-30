@@ -14,30 +14,7 @@ use super::{PrintKey, Settings, Shown, View, inside_color, show, status};
 use crate::VectorcraftApp;
 use crate::thumb_worker::SETTLE_SECS;
 
-/// An app with a tray blank (a 100 pt base at x 140 to 240, y 140 to 240, and a 40 pt wall on each
-/// side) and a red square printed on the base, nothing selected → (app, the red square's id).
-fn app() -> (VectorcraftApp, u64) {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-    let path = |app: &mut VectorcraftApp, d: &str| app.run("path.create", json!({ "d": d })).unwrap()["id"].as_u64().unwrap();
-    let outline = path(&mut app, "M140 100 L240 100 L240 140 L280 140 L280 240 L240 240 L240 280 L140 280 L140 240 L100 240 L100 140 L140 140 Z");
-    let creases = [
-        path(&mut app, "M140 140 L240 140"),
-        path(&mut app, "M240 140 L240 240"),
-        path(&mut app, "M240 240 L140 240"),
-        path(&mut app, "M140 240 L140 140"),
-    ];
-    app.run("addon.packaging.setRole", json!({ "role": "cut", "ids": [outline] })).unwrap();
-    app.run("addon.packaging.setRole", json!({ "role": "crease", "ids": creases })).unwrap();
-    let red = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 180, "height": 180})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({ "ids": [red] })).unwrap();
-    app.run("paint.setFill", json!({ "color": "#ff0000" })).unwrap();
-    app.run("paint.setStroke", json!({ "none": true })).unwrap();
-    app.run("object.arrange.sendToBack", json!({})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    app.now_override = Some(0.0);
-    (app, red)
-}
+include!("../../../tests/support/addons/packaging/preview/tests.rs");
 
 fn color_at(img: &Image, x: u32, y: u32) -> [u8; 4] {
     let i = (y * img.width + x) as usize * 4;
@@ -155,6 +132,7 @@ fn ui_fold_preview_sets_the_window_and_refuses_bad_values() {
         json!({"perspective": 170}),
         json!({"inside": "no such swatch"}),
         json!({"inside": 7}),
+        json!({"inside": "#ff000080"}),
         json!({"showFoldLines": "yes"}),
         json!({"base": [1, "2"]}),
         json!({"base": [5, 5]}),
@@ -176,11 +154,18 @@ fn ui_fold_preview_sets_the_window_and_refuses_bad_values() {
     assert_eq!(inside_color(doc, "#brand"), Some([0, 0, 255, 255]));
     assert_eq!(inside_color(doc, "#00ff00"), Some([0, 0, 255, 255]));
     assert_eq!(inside_color(doc, "#ff0000"), Some([255, 0, 0, 255]));
+    // A saved color with an alpha part keeps its color.
+    assert_eq!(inside_color(doc, "#ff000080"), Some([255, 0, 0, 255]));
     // White, the default, stays white beside a swatch named #ffffff.
     app.run("swatch.new", json!({"name": "#ffffff", "color": "#0000ff"})).unwrap();
     let doc = &app.session.active().expect("a document").doc;
     assert_eq!(inside_color(doc, &Settings::default().inside), Some([255; 4]));
     assert_eq!(inside_color(doc, "#ffffff"), Some([0, 0, 255, 255]));
+    app.run("swatch.new", json!({"name": "#ff000080", "color": "#0000ff"})).unwrap();
+    app.run("ui.foldPreview", json!({"inside": "#ff000080"})).unwrap();
+    assert_eq!(app.ui.fold_preview.inside, "#ff000080");
+    let doc = &app.session.active().expect("a document").doc;
+    assert_eq!(inside_color(doc, "#ff000080"), Some([0, 0, 255, 255]));
     app.run("ui.foldPreview", json!({"inside": ""})).unwrap();
     assert_eq!(app.ui.fold_preview.inside, "");
 }
@@ -332,16 +317,6 @@ fn the_print_leaves_out_the_fold_lines_unless_they_are_shown() {
     let lined = middle(&window.settle(&mut app).image);
     assert_ne!(plain, lined, "the crease shows only with Show Fold Lines on");
     assert!(plain[0] > 200 && plain[1] > 200 && plain[2] > 200, "the board is white where the print has no art: {plain:?}");
-}
-
-#[test]
-fn the_settings_are_kept_with_the_ui_state() {
-    let (mut app, _) = app();
-    app.run("ui.foldPreview", json!({"amount": 0.25, "view": "left"})).unwrap();
-    let saved: Value = serde_json::to_value(&app.ui).unwrap();
-    assert_eq!(saved["fold_preview"]["amount"], 0.25, "{}", saved["fold_preview"]);
-    let back: crate::state::UiState = serde_json::from_value(saved).unwrap();
-    assert_eq!(back.fold_preview, app.ui.fold_preview);
 }
 
 #[test]
@@ -601,38 +576,4 @@ fn the_status_line_reports_open_joints_crossing_panels_and_other_blanks() {
     assert_eq!(status(1, Some((&Blank::default(), &f)), false).len(), 1);
     // With no fold there is the one line that says why.
     assert_eq!(status(0, None, false).len(), 1);
-}
-
-/// View and Inside: an entry highlighted with the arrow keys changes no setting, Escape leaves the settings as they
-/// were, and Enter applies the entry.
-#[test]
-fn a_highlighted_view_or_inside_applies_only_once_it_is_chosen() {
-    use craft::ui::contract::Role;
-
-    use crate::tests::panel_harness::Panel;
-
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let (mut app, _) = app();
-    app.run("ui.foldPreview", json!({"view": "front", "inside": ""})).unwrap();
-    let mut panel = Panel::new(app, show);
-    panel.room(vec2(520.0, 440.0));
-    let settings = |panel: &Panel| panel.app().ui.fold_preview.clone();
-    for name in ["View", "Inside"] {
-        let before = settings(&panel);
-        panel.click_role(name, Role::COMBO_BOX);
-        panel.key(Key::ArrowDown, Modifiers::NONE);
-        panel.frame();
-        assert_eq!(settings(&panel), before, "a highlighted {name} entry changes no setting");
-        panel.key(Key::Escape, Modifiers::NONE);
-        panel.frame();
-        assert_eq!(settings(&panel), before, "Escape leaves the {name} setting as it was");
-        panel.click_role(name, Role::COMBO_BOX);
-        panel.key(Key::ArrowDown, Modifiers::NONE);
-        panel.key(Key::Enter, Modifiers::NONE);
-        panel.frame();
-        assert_ne!(settings(&panel), before, "Enter applies the {name} entry");
-    }
-    let set = settings(&panel);
-    assert_eq!((set.rotate_x, set.rotate_y), (0.0, 180.0), "the entry after Front is Back");
-    assert!(!set.inside.is_empty(), "the entry after White is a swatch");
 }

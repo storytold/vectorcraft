@@ -37,6 +37,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use craft::i18n::{CatalogSource, Han, I18n, fmt_plain};
+use vectorcraft_engine::cmd::library::TEXT_ITEM_LOSSES;
+use vectorcraft_eps::{UNKNOWN_OPERATORS, UNKNOWN_PART, UNREAD_KINDS};
 
 pub use craft::i18n::Lang;
 
@@ -402,7 +404,7 @@ static SYSTEM: OnceLock<Lang> = OnceLock::new();
 /// The system language (cached). English when it can't be determined.
 pub fn system_lang() -> Lang {
     // Tests drive the UI by its English labels whatever the developer's locale is.
-    if cfg!(test) {
+    if crate::under_test() {
         return Lang::EN;
     }
     *SYSTEM.get_or_init(|| {
@@ -425,25 +427,22 @@ pub fn set_system_locales<S: AsRef<str>>(tags: &[S]) {
 }
 
 /// Position in [`offered`] of the language the UI is drawn in this frame. The app keeps one
-/// index for the whole process. Unit tests keep one per thread, as `ui_mirror!` keeps the
-/// shortcut and workspace mirrors, so a language one test sets does not change the language of
-/// the tests running beside it on other threads.
+/// index for the whole process. Tests keep one per thread, so a language one test sets does not
+/// change the language of the tests running beside it on other threads.
 fn current_index() -> &'static AtomicUsize {
-    #[cfg(not(test))]
-    {
-        static CURRENT: AtomicUsize = AtomicUsize::new(0);
-        &CURRENT
+    #[cfg(any(test, feature = "testing"))]
+    if crate::under_test() {
+        thread_local!(static OF_THREAD: &'static AtomicUsize = Box::leak(Box::default()));
+        return OF_THREAD.with(|c| *c);
     }
-    #[cfg(test)]
-    {
-        thread_local!(static CURRENT: &'static AtomicUsize = Box::leak(Box::default()));
-        CURRENT.with(|c| *c)
-    }
+    static CURRENT: AtomicUsize = AtomicUsize::new(0);
+    &CURRENT
 }
 
 /// Set the UI language for drawing (the shell calls this once per frame from the preference), so
 /// widgets can translate without every call site carrying a language around.
 pub fn set_current(lang: Lang) {
+    crate::dialogs::install_catalogs();
     let i = offered().iter().position(|l| *l == lang).unwrap_or(0);
     current_index().store(i, Ordering::Relaxed);
 }
@@ -480,6 +479,37 @@ pub fn has(lang: Lang, s: &str) -> bool {
 /// Translate an English UI string into the current language ([`tr`] with [`current`]).
 pub fn t(s: &str) -> &str {
     tr(current(), s)
+}
+
+/// The name of a tool in the UI. A plug-in's name is verbatim, with a localized marker when
+/// its catalog label has one or when it matches a localized built-in label.
+pub fn tool_name(lang: Lang, t: &vectorcraft_tools::ToolInfo) -> Cow<'static, str> {
+    tool_name_in(i18n(), lang, t)
+}
+
+fn tool_name_in<'a>(catalog: &'a I18n, lang: Lang, t: &vectorcraft_tools::ToolInfo) -> Cow<'a, str> {
+    use vectorcraft_tools::plugin_tool::{SUFFIX, plugin_id};
+    if plugin_id(t.id).is_none() {
+        return Cow::Borrowed(catalog.t(lang, t.label));
+    }
+    if t.label == t.id {
+        return Cow::Borrowed(t.id);
+    }
+    let marked = |name| Cow::Owned(fmt(catalog.t(lang, tl_later!("{name} (Plug-in)")), &[("name", name)]));
+    if let Some(name) = t.label.strip_suffix(SUFFIX) {
+        return marked(name);
+    }
+    let name = t.label.to_lowercase();
+    let taken = vectorcraft_tools::catalog::all_tools().any(|b| catalog.t(lang, b.label).to_lowercase() == name);
+    if taken { marked(t.label) } else { Cow::Borrowed(t.label) }
+}
+
+/// The status bar shortens English built-in tool names.
+pub(crate) fn status_tool_name(lang: Lang, t: &vectorcraft_tools::ToolInfo) -> Cow<'static, str> {
+    if lang == Lang::EN && vectorcraft_tools::plugin_tool::plugin_id(t.id).is_none() {
+        return Cow::Borrowed(t.label.trim_end_matches(" Tool"));
+    }
+    tool_name(lang, t)
 }
 
 /// The words of the native Replace question that a Save panel asks over an existing file, in the
@@ -626,7 +656,9 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
     }
     // The hook sees only values that are not between quotes; a quoted value stays as written.
     catalog.message_with(lang, s, &|m, key, value| match key {
+        key if key != "n" && lists_unread_kinds(m.english) => unread_kinds(catalog, lang, value, m.captures.iter().any(|(name, _)| *name == "n")),
         "kinds" => left_out_kinds(lang, s, m.captures),
+        "lost" if TEXT_ITEM_LOSS_WARNINGS.contains(&m.english) => text_item_losses(catalog, lang, value),
         "first" if crate::sysclip::PASTED_WITH_LOSSES.contains(&m.english) => Some(note_in(catalog, lang, value)),
         "_1" if matches!(
             m.english,
@@ -669,6 +701,16 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
         "to" => Some(i18n().message_exact(lang, value).unwrap_or_else(|| value.to_string())),
         _ => None,
     })
+}
+
+/// The text a queued message shows in `lang`: VectorCraft's own is a [`message`], and the text of `app.toast` shows
+/// as it was given.
+pub(crate) fn toast_text(lang: Lang, toast: vectorcraft_engine::cmd::toast::Toast) -> String {
+    toast_text_in(i18n(), lang, toast)
+}
+
+fn toast_text_in(catalog: &I18n, lang: Lang, toast: vectorcraft_engine::cmd::toast::Toast) -> String {
+    if toast.translated { message_in(catalog, lang, &toast.message) } else { toast.message }
 }
 
 /// A note the status bar lists: a [`message`], or a UI label on its own, such as a feature a paste
@@ -753,6 +795,13 @@ fn script_file_message(lang: Lang, text: &str) -> Option<String> {
 /// `variable-kind` row.
 const LEFT_OUT_KINDS: [&str; 4] = ["Visibility", "Linked File", "Graph Data", "Unknown"];
 
+/// The catalog context of [`LEFT_OUT_KINDS`].
+const VARIABLE_KIND_CONTEXT: &str = "variable-kind";
+
+/// The catalog contexts of the patterns that join the entries of [`localized_list`]: two entries, the
+/// middle ones of a longer list, and its last one.
+const VARIABLE_LIST_CONTEXTS: [&str; 3] = ["variable-list-two", "variable-list-middle", "variable-list-end"];
+
 /// The list of kinds in `lang` when `s` is the warning about an SVG's variables that aren't text
 /// and `caps` are its captures. Each entry is a kind of [`LEFT_OUT_KINDS`] or a `trait` the file
 /// names, in backticks with each backtick in it doubled, followed by its count in parentheses; the
@@ -784,7 +833,7 @@ fn left_out_kinds(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<String> 
             rest.split_at(close + 2)
         } else {
             let kind = *LEFT_OUT_KINDS.iter().find(|k| rest.starts_with(**k))?;
-            (catalog.get(lang, "variable-kind", kind).unwrap_or(kind), &rest[kind.len()..])
+            (catalog.get(lang, VARIABLE_KIND_CONTEXT, kind).unwrap_or(kind), &rest[kind.len()..])
         };
         let (count, after) = after.strip_prefix(" (")?.split_once(')')?;
         if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
@@ -796,17 +845,129 @@ fn left_out_kinds(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<String> 
         }
         rest = after.strip_prefix(", ")?;
     }
-    let join = |context: &str, a: &str, b: &str| {
-        let pattern = "{0}, {1}";
-        fmt_plain(catalog.get(lang, context, pattern).unwrap_or(pattern), &[("0", a), ("1", b)])
+    localized_list(catalog, lang, &entries, "{0}, {1}")
+}
+
+/// The warnings that list settings a library text item does not keep, built in
+/// `crates/engine/src/cmd/library/text.rs`.
+const TEXT_ITEM_LOSS_WARNINGS: [&str; 5] = [
+    "The text item does not keep its object's {lost}. Add it as a graphic to keep its look and settings.",
+    "The text item does not keep its object's {lost}. Add all frames of the text as a graphic to keep its look and settings.",
+    "The text item does not keep its object's {lost}. Add it together with the wrap objects as a graphic to keep its look and settings.",
+    "The text item does not keep its object's {lost}. Add all frames of the text together with the wrap objects as a graphic to keep its look and settings.",
+    "the text item does not keep the {lost} of its object, groups and layers",
+];
+
+/// The catalog context of [`TEXT_ITEM_LOSSES`].
+const TEXT_ITEM_LOSS_CONTEXT: &str = "text-item-loss";
+
+/// Translates a list of text item settings with the engine's commas and final "and".
+fn text_item_losses(catalog: &I18n, lang: Lang, value: &str) -> Option<String> {
+    let translate =
+        |name: &str| TEXT_ITEM_LOSSES.contains(&name).then(|| catalog.get(lang, TEXT_ITEM_LOSS_CONTEXT, name).unwrap_or(name).to_string());
+    let Some((head, last)) = value.rsplit_once(" and ") else { return translate(value) };
+    let entries: Option<Vec<_>> = head.split(", ").chain(std::iter::once(last)).map(translate).collect();
+    localized_list(catalog, lang, &entries?, "{0} and {1}")
+}
+
+/// The catalog context of [`UNREAD_KINDS`], [`UNKNOWN_OPERATORS`] and [`UNKNOWN_PART`].
+const UNREAD_KIND_CONTEXT: &str = "unread-kind";
+
+/// Whether the message template `english` lists kinds of art that the reader of `.ai` and EPS files leaves out or stops
+/// at: its error (`unread_error` in `crates/eps-read/src/import/ai.rs`), or a note on left-out art
+/// (`crates/eps-read/src/import/native/slots.rs`).
+fn lists_unread_kinds(english: &str) -> bool {
+    (english.starts_with("it has {") && english.ends_with("}, which VectorCraft doesn't read from it yet"))
+        || english.starts_with("hidden layers have art this can't read ({")
+        || english.starts_with("art VectorCraft can't read from the file yet is left out ({")
+}
+
+/// Translates a list of [`UNREAD_KINDS`] and operators in backticks, whose entries are separated by `, ` and, before the
+/// last one, ` and `. A kind is shown by its `unread-kind` row, operators and the names of unknown parts stay as written; the entries are joined with
+/// the `variable-list-*` rows. `shortened` says that a count of further kinds follows the list, so all its entries join as
+/// those in the middle of a list do. `None` for a list with any other entry.
+fn unread_kinds(catalog: &I18n, lang: Lang, list: &str, shortened: bool) -> Option<String> {
+    let mut entries = Vec::new();
+    let mut end = "{0}, {1}";
+    let mut rest = list;
+    loop {
+        let (entry, after) = unread_kind(catalog, lang, rest)?;
+        entries.push(entry);
+        rest = if after.is_empty() {
+            break;
+        } else if let Some(last) = after.strip_prefix(" and ") {
+            end = "{0} and {1}";
+            last
+        } else {
+            after.strip_prefix(", ")?
+        };
+    }
+    if shortened {
+        let row = catalog.get(lang, "variable-list-middle", "{0}, {1}").unwrap_or("{0}, {1}");
+        return entries.into_iter().reduce(|list, entry| fmt_plain(row, &[("0", &list), ("1", &entry)]));
+    }
+    localized_list(catalog, lang, &entries, end)
+}
+
+/// The entry at the start of `list` in `lang`, and the text after it ([`unread_kinds`]).
+fn unread_kind<'a>(catalog: &I18n, lang: Lang, list: &'a str) -> Option<(String, &'a str)> {
+    let row = |name: &'static str| catalog.get(lang, UNREAD_KIND_CONTEXT, name).unwrap_or(name);
+    if let Some(operator) = list.strip_prefix('`') {
+        let (entry, after) = list.split_at(unread_kind_end(operator, "`")? + 1);
+        return Some((entry.to_string(), after));
+    }
+    for (entry, name) in [(UNKNOWN_OPERATORS, "ops"), (UNKNOWN_PART, "type")] {
+        let (before, close) = entry.split_once(&format!("{{{name}}}"))?;
+        if let Some(value) = list.strip_prefix(before) {
+            let end = unread_kind_end(value, "`)")?;
+            return Some((fmt_plain(row(entry), &[(name, &value[..end - close.len()])]), &value[end..]));
+        }
+    }
+    UNREAD_KINDS.iter().find_map(|kind| {
+        let after = list.strip_prefix(kind)?;
+        unread_kind_boundary(after).then(|| (row(kind).to_string(), after))
+    })
+}
+
+/// Where the entry that `value` starts with ends: after the first `close` at an [`unread_kind_boundary`]. The name of an
+/// operator can hold a backtick.
+fn unread_kind_end(value: &str, close: &str) -> Option<usize> {
+    value.match_indices(close).map(|(start, mark)| start + mark.len()).find(|&end| unread_kind_boundary(&value[end..]))
+}
+
+/// Whether an entry of [`unread_kinds`]'s list can end before `after`.
+fn unread_kind_boundary(after: &str) -> bool {
+    after.is_empty() || after.starts_with(", ") || after.starts_with(" and ")
+}
+
+/// The catalog context of the page box names in a Crop To menu. The plain rows of "Crop", "Trim" and
+/// "Art" name the Pathfinder operations and artwork.
+const PAGE_BOX_CONTEXT: &str = "page-box";
+
+/// The name of a PDF page box in the current language: its `page-box` row, or English without one.
+pub(crate) fn page_box_name(page_box: vectorcraft_pdf::CropTo) -> &'static str {
+    page_box_name_in(i18n(), current(), page_box)
+}
+
+fn page_box_name_in(catalog: &I18n, lang: Lang, page_box: vectorcraft_pdf::CropTo) -> &str {
+    let name = page_box.label();
+    catalog.get(lang, PAGE_BOX_CONTEXT, name).unwrap_or(name)
+}
+
+/// `entries`, already in `lang`, joined with the catalog's list rows. A missing row joins with a comma, and
+/// before the last entry with `end`.
+fn localized_list(catalog: &I18n, lang: Lang, entries: &[String], end: &str) -> Option<String> {
+    let join = |context: &str, fallback: &str, a: &str, b: &str| {
+        fmt_plain(catalog.get(lang, context, "{0}, {1}").unwrap_or(fallback), &[("0", a), ("1", b)])
     };
-    match entries.as_slice() {
+    let [two_context, middle_context, end_context] = VARIABLE_LIST_CONTEXTS;
+    match entries {
         [] => None,
         [one] => Some(one.clone()),
-        [a, b] => Some(join("variable-list-two", a, b)),
+        [a, b] => Some(join(two_context, end, a, b)),
         [first, middle @ .., last] => {
-            let head = middle.iter().fold(first.clone(), |acc, w| join("variable-list-middle", &acc, w));
-            Some(join("variable-list-end", &head, last))
+            let head = middle.iter().fold(first.clone(), |acc, w| join(middle_context, "{0}, {1}", &acc, w));
+            Some(join(end_context, end, &head, last))
         }
     }
 }
@@ -818,6 +979,15 @@ const LIQUIFY_TOOLS: [&str; 7] = ["Warp", "Twirl", "Pucker", "Bloat", "Scallop",
 /// The kinds of object that warning lists (the engine's `not_liquified` in
 /// `crates/engine/src/cmd/distortcmds.rs`), each translated by its `liquify-kind` row.
 const LIQUIFY_KINDS: [&str; 9] = ["graphs", "type", "symbols", "images", "meshes", "envelopes", "repeats", "placed documents", "blends"];
+
+/// The catalog context of [`LIQUIFY_KINDS`].
+const LIQUIFY_KIND_CONTEXT: &str = "liquify-kind";
+
+/// The catalog context of [`LIQUIFY_TOOLS`].
+const LIQUIFY_TOOL_CONTEXT: &str = "liquify-tool";
+
+/// The catalog contexts for joining the list of object kinds.
+const LIQUIFY_LIST_CONTEXTS: [&str; 3] = ["liquify-list-two", "liquify-list-middle", "liquify-list-end"];
 
 /// The tool and the list of kinds in `lang` when `s` is Liquify's warning about the objects under
 /// the brush that it left as they were and `caps` are its captures. The kinds keep their order and
@@ -838,22 +1008,23 @@ fn liquify_skip_values(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<(St
     let catalog = i18n();
     let words = kinds
         .split(", ")
-        .map(|k| LIQUIFY_KINDS.contains(&k).then(|| catalog.get(lang, "liquify-kind", k).unwrap_or(k)))
+        .map(|k| LIQUIFY_KINDS.contains(&k).then(|| catalog.get(lang, LIQUIFY_KIND_CONTEXT, k).unwrap_or(k)))
         .collect::<Option<Vec<&str>>>()?;
     let join = |context: &str, a: &str, b: &str| {
         let pattern = "{0}, {1}";
         fmt_plain(catalog.get(lang, context, pattern).unwrap_or(pattern), &[("0", a), ("1", b)])
     };
+    let [two_context, middle_context, end_context] = LIQUIFY_LIST_CONTEXTS;
     let list = match words.as_slice() {
         [] => return None,
         [one] => (*one).to_string(),
-        [a, b] => join("liquify-list-two", a, b),
+        [a, b] => join(two_context, a, b),
         [first, middle @ .., last] => {
-            let head = middle.iter().fold((*first).to_string(), |acc, w| join("liquify-list-middle", &acc, w));
-            join("liquify-list-end", &head, last)
+            let head = middle.iter().fold((*first).to_string(), |acc, w| join(middle_context, &acc, w));
+            join(end_context, &head, last)
         }
     };
-    Some((catalog.get(lang, "liquify-tool", tool).unwrap_or(tool).to_string(), list))
+    Some((catalog.get(lang, LIQUIFY_TOOL_CONTEXT, tool).unwrap_or(tool).to_string(), list))
 }
 
 type LastMessage = Mutex<Option<(Lang, Vec<String>, String)>>;
@@ -905,6 +1076,12 @@ pub(crate) fn msg_print_parts(parts: &[String]) -> String {
 /// Translate an export status and its file-manager error with one status-bar cache entry.
 pub(crate) fn msg_with_reveal_error(status: &str, error: &str) -> String {
     remembered(&[status, error], |lang| format!("{} ({})", message(lang, status), message(lang, error)))
+}
+
+/// Translate a Create Font error for the status bar as the window does, on one line.
+pub(crate) fn msg_font_error(error: &str) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, &[error], |lang| crate::font_studio::error_text(lang, error).replace('\n', " "))
 }
 
 /// The message `before`, `kept` and `after` make, with `before` and `after` translated as
@@ -993,21 +1170,4 @@ pub fn name_sort_key(name: &str) -> String {
             c => c,
         })
         .collect()
-}
-
-#[cfg(test)]
-mod picker_order_tests {
-    use super::*;
-
-    #[test]
-    fn picker_lists_english_first_then_names_alphabetically() {
-        let order = Lang::for_picker();
-        assert_eq!(order.first().map(|l| l.code()), Some(Lang::EN.code()));
-        assert_eq!(order.len(), Lang::all().count());
-        let keys: Vec<String> = order[1..].iter().map(|l| name_sort_key(l.name())).collect();
-        assert!(keys.windows(2).all(|w| w[0] <= w[1]), "{keys:?}");
-        assert_eq!(name_sort_key("Čeština"), "cestina");
-        assert_eq!(name_sort_key("Türkçe"), "turkce");
-        assert_eq!(name_sort_key("Łącza"), "lacza");
-    }
 }

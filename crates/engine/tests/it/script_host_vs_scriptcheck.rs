@@ -109,7 +109,7 @@ const INSIDE: &[(&str, &str)] = &[
          DocumentPreviewMode DocumentRasterResolution DocumentTransparencyGrid documents Documents ElementPlacement \
          Gradient Gradients GradientStop GradientStops GradientType \
          GraphicStyle GraphicStyles GroupItem GroupItems KnockoutState Layer Layers PageItem PageItems PathItem PathItems PathPoint \
-         PathPointSelection PathPoints PerspectiveGridPlaneType PerspectiveGridType PlacedItem PlacedItems PluginItem PointType \
+         PathPointSelection PathPoints Pattern Patterns PerspectiveGridPlaneType PerspectiveGridType PlacedItem PlacedItems PluginItem PointType \
          PolarityValues Preferences RasterItem RasterItems RulerUnits ScreenMode selection selection= Spot SpotColorKind Spots \
          StrokeCap StrokeJoin Swatch SwatchGroup SwatchGroups Swatches Symbol SymbolItem SymbolItems SymbolRegistrationPoint \
          Symbols Tag Tags TracingObject TracingOptions Transformation View Views ZOrderMethod",
@@ -148,7 +148,7 @@ const INSIDE: &[(&str, &str)] = &[
          defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
          defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace \
          fullName getPageItemFromUuid getPerspectiveActivePlane gradients graphicStyles groupItems height hidePerspectiveGrid \
-         layers name pageItems paragraphStyles parent path pathItems patterns patterns= placedItems rasterItems \
+         layers name pageItems paragraphStyles parent path pathItems patterns placedItems rasterItems \
          rulerOrigin rulerOrigin= rulerUnits saved saved= scaleFactor selectPerspectivePreset selection selection= \
          setActivePlane showPerspectiveGrid spots stories swatchGroups swatches symbolItems symbols tags textFrames \
          toString typename views width",
@@ -265,6 +265,10 @@ const INSIDE: &[(&str, &str)] = &[
     ("Spots.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("Spot.", "prototype"),
     ("Spot.prototype.", "color color= colorType colorType= constructor getInternalColor name name= parent remove spotKind typename"),
+    ("Patterns.", "prototype"),
+    ("Patterns.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("Pattern.", "prototype"),
+    ("Pattern.prototype.", "constructor name name= parent remove typename"),
     ("Gradients.", "prototype"),
     ("Gradients.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("Gradient.", "prototype"),
@@ -507,9 +511,9 @@ const INSIDE: &[(&str, &str)] = &[
     // The text classes and their enumerations.
     (
         "",
-        "CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
-         ParagraphAttributes ParagraphStyle ParagraphStyleAttributes ParagraphStyles Paragraphs TextFont TextFonts TextFrame \
-         TextFrames TextOrientation TextRange TextType Words",
+        "CaseChangeType CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
+         ParagraphAttributes ParagraphStyle ParagraphStyleAttributes ParagraphStyles Paragraphs TextAntialias TextFont TextFonts \
+         TextFrame TextFrames TextOrientation TextPath TextRange TextType Words",
     ),
     ("TextFrames.", "prototype"),
     ("TextFrames.prototype.", "add areaText constructor getByName index length parent pathText pointText removeAll typename"),
@@ -518,25 +522,35 @@ const INSIDE: &[(&str, &str)] = &[
         "TextFrame.prototype.",
         "anchor anchor= antialias antialias= characters columnCount columnCount= columnGutter columnGutter= constructor \
          contents contents= convertAreaObjectToPointObject convertPointObjectToAreaObject createOutline endTValue endTValue= \
-         insertionPoints kind lines matrix matrix= nextFrame nextFrame= opticalAlignment \
+         flowLinksHorizontally flowLinksHorizontally= \
+         insertionPoints kind lines matrix nextFrame nextFrame= opticalAlignment \
          opticalAlignment= orientation orientation= paragraphs previousFrame previousFrame= rowCount rowCount= rowGutter \
-         rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textSelection \
-         textSelection= words",
+         rowGutter= spacing spacing= startTValue startTValue= story textPath textRange textRanges textSelection words",
+    ),
+    ("TextPath.", "prototype"),
+    (
+        "TextPath.prototype.",
+        "area blendingMode blendingMode= clipping clipping= closed closed= constructor editable evenodd evenodd= fillColor \
+         fillColor= fillOverprint fillOverprint= filled filled= guides guides= height height= left left= note note= opacity \
+         opacity= parent pathPoints polarity polarity= position position= resolution resolution= selectedPathPoints \
+         setEntirePath strokeCap strokeCap= strokeColor strokeColor= strokeDashOffset strokeDashOffset= \
+         strokeDashes strokeDashes= strokeJoin strokeJoin= strokeMiterLimit strokeMiterLimit= strokeOverprint strokeOverprint= \
+         strokeWidth strokeWidth= stroked stroked= toString top top= typename width width=",
     ),
     ("TextRange.", "prototype"),
     (
         "TextRange.prototype.",
-        "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes characterOffset \
-         characterOffset= characterStyles characters constructor contents contents= deSelect deSelect= \
-         duplicate duplicate= end end= fillColor fillColor= firstLineIndent firstLineIndent= getLocalCharOverridesJSON \
+        "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo characterAttributes characterOffset \
+         characterOffset= characterStyles characters constructor contents contents= deSelect \
+         duplicate end end= fillColor fillColor= firstLineIndent firstLineIndent= getLocalCharOverridesJSON \
          getLocalCharOverridesJSON= \
          getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength horizontalScale \
          horizontalScale= insertionPoints justification justification= kerning kerning= leading leading= \
-         leftIndent leftIndent= length length= lines move move= paragraphAttributes paragraphStyles \
-         paragraphs parent remove rightIndent rightIndent= rotation rotation= select select= size size= spaceAfter spaceAfter= \
+         leftIndent leftIndent= length length= lines move paragraphAttributes paragraphStyles \
+         paragraphs parent remove rightIndent rightIndent= rotation rotation= select size size= spaceAfter spaceAfter= \
          spaceBefore spaceBefore= start start= story strikeThrough strikeThrough= strokeColor strokeColor= \
          strokeWeight strokeWeight= textFont textFont= textRanges \
-         textSelection textSelection= tracking tracking= typename underline underline= verticalScale \
+         textSelection tracking tracking= typename underline underline= verticalScale \
          verticalScale= words",
     ),
     ("Characters.", "prototype"),
@@ -592,7 +606,9 @@ const INSIDE: &[(&str, &str)] = &[
     ("TextFonts.prototype.", "constructor getByName index length parent typename"),
     ("TextFont.", "prototype"),
     ("TextFont.prototype.", "constructor family name parent style typename"),
+    ("CaseChangeType.", "LOWERCASE SENTENCECASE TITLECASE UPPERCASE"),
     ("Justification.", "CENTER FULLJUSTIFY FULLJUSTIFYLASTLINECENTER FULLJUSTIFYLASTLINELEFT FULLJUSTIFYLASTLINERIGHT LEFT RIGHT"),
+    ("TextAntialias.", "CRISP NONE SHARP STRONG"),
     ("TextOrientation.", "HORIZONTAL VERTICAL"),
     ("TextType.", "AREATEXT PATHTEXT POINTTEXT"),
     ("", "Stories Story StoryCharacters StoryParagraphs StoryRange StoryWords"),
@@ -602,19 +618,19 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "Story.prototype.",
         "characters constructor insertionPoints length lines paragraphs parent textFrames textRange \
-         textRanges textSelection textSelection= typename words",
+         textRanges textSelection typename words",
     ),
     ("StoryRange.", "prototype"),
     (
         "StoryRange.prototype.",
-        "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes \
+        "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo characterAttributes \
          characterAttributes= characterOffset characterOffset= characterStyles characterStyles= characters constructor \
-         contents contents= deSelect deSelect= duplicate duplicate= end end= fillColor fillColor= getLocalCharOverridesJSON \
+         contents contents= deSelect duplicate end end= fillColor fillColor= getLocalCharOverridesJSON \
          getLocalCharOverridesJSON= getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength \
          getTextRunLength= horizontalScale horizontalScale= insertionPoints kerning kerning= leading leading= \
-         length length= lines move move= paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
-         paragraphs parent remove rotation rotation= select select= size size= start start= story strikeThrough \
-         strikeThrough= strokeColor strokeColor= strokeWeight strokeWeight= textFont textFont= textRanges textSelection textSelection= tracking tracking= typename \
+         length length= lines move paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
+         paragraphs parent remove rotation rotation= select size size= start start= story strikeThrough \
+         strikeThrough= strokeColor strokeColor= strokeWeight strokeWeight= textFont textFont= textRanges textSelection tracking tracking= typename \
          underline underline= verticalScale verticalScale= words",
     ),
     ("StoryCharacters.", "prototype"),
@@ -756,5 +772,107 @@ fn the_checker_lists_every_directive_the_host_reads() {
         let r = check("probe.jsx", format!("{line}\nvar a = 1;\n").as_bytes(), None, &Limits::default());
         let listed: Vec<_> = r.directives.iter().map(|d| d.name.to_string()).collect();
         assert_eq!(listed, [d.as_str()], "{line}");
+    }
+}
+
+/// Values for a directive's line on both sides of the host's rules: names, quotes, what follows a
+/// name, and the length limits.
+fn directive_values() -> Vec<String> {
+    let mut values: Vec<String> = [
+        "",
+        "a",
+        "_a1",
+        "9a",
+        "$a",
+        "a b",
+        "a;",
+        "a // b",
+        "a;// b",
+        "a /* b */",
+        "a//b",
+        "a; b",
+        ";",
+        "// b",
+        "on; // b",
+        "größe",
+        "a\u{BD}",
+        "\\u0061",
+        "on",
+        "OFF",
+        "'on'",
+        "\"\"",
+        "\"a\"",
+        "'a'",
+        "\"a",
+        "\"",
+        "\"a\" \"b\"",
+        "\"a\";",
+        "\"a\" ; // b \"c\"",
+        "'a'/* b */",
+        "'a' /* b */; // c",
+        "'a' /* b */ c",
+        "'a' /* b",
+        "a /* b */ c",
+        "a /* b */; /* c */ // d",
+        "a /* b *//* c */// d",
+        "on /* b",
+        "\"a\"b",
+        "\"on\"; b",
+        "\"a b\"",
+        "\"9a\"",
+        "\"größe\"",
+        "\"a\u{1}b\"",
+        "'a\"b'",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    values.push(format!("on // {}", "a".repeat(4097)));
+    for n in [64, 65, 4096, 4097] {
+        values.push("a".repeat(n));
+        values.push(format!("\"{}\"", "a".repeat(n - 2)));
+        values.push(format!("\"{}\"", "a".repeat(n)));
+    }
+    // The limits are in bytes, and `é` is two of them.
+    for n in [32, 33, 2048, 2049] {
+        values.push("é".repeat(n));
+        values.push(format!("\"{}\"", "é".repeat(n)));
+    }
+    values
+}
+
+/// Whether the host reads the preprocessor lines of `source`, which has no other fault. The engines
+/// the run made are dropped, since a session keeps only a few.
+fn host_takes(s: &mut Session, source: &str) -> bool {
+    let taken = s.execute("script.run", &json!({"source": source, "name": "probe.js"})).is_ok();
+    let kept = s.execute("script.engines", &json!({})).unwrap();
+    for engine in kept["engines"].as_array().unwrap() {
+        s.execute("script.engine.drop", &json!({"name": engine["name"]})).unwrap();
+    }
+    taken
+}
+
+#[test]
+fn the_checker_reports_the_directive_lines_the_host_refuses() {
+    let mut s = Session::new();
+    // An `#include` line's file is not read for a script given as text, so its run always fails.
+    for d in DirectiveName::ALL.into_iter().filter(|d| *d != DirectiveName::Include) {
+        for value in directive_values() {
+            let source = format!("#{} {value}\nvar a = 1;\n", d.as_str());
+            let r = check("probe.jsx", source.as_bytes(), None, &Limits::default());
+            let found: Vec<_> = r.problems.iter().map(|p| p.code).collect();
+            let want: &[&str] = if host_takes(&mut s, &source) { &[] } else { &["refusedDirective"] };
+            assert_eq!(found, want, "{source:?}");
+        }
+    }
+    for (source, want) in [
+        ("// c\n#target a\n#engine a\nvar x;\n", None),
+        ("var x;\n#engine a\n", Some("misplacedEngine")),
+        ("/* c */;\n#targetengine a\n", Some("misplacedEngine")),
+        ("#engine a\n#engine a\n", Some("repeatedEngine")),
+        ("#engine a\n#targetengine a\n", Some("repeatedEngine")),
+    ] {
+        let r = check("probe.jsx", source.as_bytes(), None, &Limits::default());
+        assert_eq!(r.problems.iter().map(|p| p.code).collect::<Vec<_>>(), Vec::from_iter(want), "{source:?}");
+        assert_eq!(host_takes(&mut s, source), want.is_none(), "{source:?}");
     }
 }

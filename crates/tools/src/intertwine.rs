@@ -30,8 +30,8 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 /// outlines; type by its outlines; groups by their visible members and their own fills and strokes
 /// (clip groups inside the region they clip to, with what the clipping path paints); other objects
 /// by the bounds they are drawn in. Geometry effects and the perspective that type is drawn in are
-/// applied. The 3D effects of paths, type and groups, and every raster effect, are left out.
-/// `symbols` measures the symbol instances of `n`'s document. Hidden objects contribute no area,
+/// applied. The 3D effects of paths, type and groups, every raster effect and Crop Marks are left
+/// out. `symbols` measures the symbol instances of `n`'s document. Hidden objects contribute no area,
 /// nor do objects, fills, or strokes at 0% opacity. Opacity masks and inline graphics in type do
 /// not change the areas. `None` when `n` paints nothing.
 pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
@@ -56,11 +56,15 @@ pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
             }
         }
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
-            return members_area(symbols, effects::evaluate_container(doc, n).as_ref().unwrap_or(n));
+            return members_area(symbols, &effects::without_carried_marks(effects::evaluate_container_unprojected(doc, n).as_ref().unwrap_or(n)));
         }
-        NodeKind::Intertwine { .. } => return members_area(symbols, effects::reshape(doc, n, None).as_ref().unwrap_or(n)),
+        // Without the crop marks that its copies and its members' copies carry.
+        NodeKind::Intertwine { .. } => return members_area(symbols, effects::preview::drawn_own_art(symbols, n).as_ref().unwrap_or(n)),
         // `reshape` gives none for type without geometry effects outside perspective.
-        NodeKind::Text(_) => return members_area(symbols, &effects::reshape(doc, n, None).or_else(|| effects::outline_text(n))?),
+        NodeKind::Text(_) => {
+            let art = effects::reshape(doc, n, None).or_else(|| effects::outline_text(n))?;
+            return members_area(symbols, &effects::without_carried_marks(&art));
+        }
         _ => return effects::preview::visual_bounds(symbols, n).map(shapes::rectangle),
     };
     let mut parts: Vec<PathData> = vec![];
@@ -74,23 +78,27 @@ pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
 }
 
 /// The area the members of `art`, plain art or a group without an appearance of its own, paint
-/// ([`painted_area`]), inside the region it clips to when it is a clip group.
+/// ([`painted_area`]), inside the region it clips to when it is a clip group. Art that crosses the
+/// region's outline too often to be cut is left out: what of it shows is not known.
 fn members_area(symbols: &SymbolBoxes, art: &Node) -> Option<PathData> {
     let children = art.children()?;
     if !art.clips() {
         return unite(children.iter().filter_map(|c| painted_area(symbols, c)).collect());
     }
-    let (first, rest) = children.split_first()?;
+    let (clip_path, rest) = vectorcraft_doc::split_clipping_path(children)?;
     // As the renderer draws it: a type background always, unclipped; with a region to clip by, the
     // clipping path's fill inside it with the clipped art, and its stroke over it, unclipped.
-    let paint = first.clip_paint();
+    let paint = clip_path.clip_paint();
     let own = |part: Option<Node>| part.and_then(|p| painted_area(symbols, &unclipped(p)));
     let background = own(paint.background);
-    let Some((clip, rule)) = effects::clip_outline(first) else {
+    let Some((clip, rule)) = effects::clip_outline(clip_path) else {
         return background;
     };
-    let clipped = unite(rest.iter().filter_map(|c| painted_area(symbols, c)).chain(own(paint.fill)).collect())
-        .and_then(|inside| nonempty(po::boolean(&inside, FillRule::NonZero, &PathData::from_bezpath(&clip), rule, po::BoolOp::Intersect)));
+    let clip = PathData::from_bezpath(&clip);
+    let shown = |inside: PathData| {
+        po::try_boolean(&inside, FillRule::NonZero, &clip, rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION).ok().and_then(nonempty)
+    };
+    let clipped = unite(rest.filter_map(|c| painted_area(symbols, c)).chain(own(paint.fill)).collect()).and_then(shown);
     unite(clipped.into_iter().chain(own(paint.stroke)).chain(background).collect())
 }
 
@@ -102,6 +110,8 @@ fn unclipped(mut n: Node) -> Node {
     n
 }
 
+/// The area `parts` cover together. A part that crosses itself too often to resolve is left out, and
+/// there is no area when the parts cross each other too often.
 fn unite(parts: Vec<PathData>) -> Option<PathData> {
     let parts: Vec<PathData> = parts.into_iter().filter(|p| !p.is_empty()).collect();
     match parts.len() {
@@ -114,9 +124,13 @@ fn unite(parts: Vec<PathData>) -> Option<PathData> {
 /// Areas smaller than this (pt²) are what a boolean leaves of an area taken from itself.
 pub const SLIVER: f64 = 1e-3;
 
-/// `p`, unless it is empty or a sliver.
+/// `p`, unless it is empty or a sliver. A path too complex to measure is neither.
 pub fn nonempty(p: PathData) -> Option<PathData> {
-    (!p.is_empty() && po::area(&p, FillRule::NonZero).abs() > SLIVER).then_some(p)
+    let shows = || match po::try_area(&p, FillRule::NonZero) {
+        Ok(area) => area.abs() > SLIVER,
+        Err(e) => e == po::PathOpsError::TooComplex,
+    };
+    (!p.is_empty() && shows()).then_some(p)
 }
 
 /// Does area `a` (filled non-zero) contain `p`?
@@ -551,6 +565,30 @@ mod tests {
         woven.appearance.effects.push(moved_by(30.0));
         assert!(close(painted_bounds(&d, &woven), Rect::new(30.0, 0.0, 50.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
 
+        // The 3D effect of a member in a group with an effect is left out of both.
+        let mut solid = bar(1, 0.0, 10.0);
+        let depth = json!({ "depth": 60, "position": "isometricTop" });
+        solid.appearance.effects.push(vectorcraft_doc::Effect { id: "threeD.extrude".into(), params: depth, visible: true });
+        let mut held = Node::group(NodeId(5), vec![Arc::new(solid)]);
+        held.appearance.effects.push(moved_by(10.0));
+        let mut woven = Node::new(NodeId(4), NodeKind::Intertwine { children: vec![Arc::new(held), Arc::new(bar(2, 45.0, 60.0))] });
+        assert!(close(painted_bounds(&d, &woven), Rect::new(10.0, 0.0, 60.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
+        woven.appearance.effects.push(moved_by(30.0));
+        assert!(close(painted_bounds(&d, &woven), Rect::new(40.0, 0.0, 90.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
+
+        // As on the canvas, an Intertwine group's effects run before the 3D effects of its own members, about
+        // the center of the members' flat paths.
+        let mut solid = bar(1, 0.0, 10.0);
+        let depth = json!({ "depth": 60, "position": "isometricTop" });
+        solid.appearance.effects.push(vectorcraft_doc::Effect { id: "threeD.extrude".into(), params: depth, visible: true });
+        let mut woven = Node::new(NodeId(4), NodeKind::Intertwine { children: vec![Arc::new(solid), Arc::new(bar(2, 45.0, 60.0))] });
+        woven.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: json!({ "scaleH": 50, "scaleV": 100 }),
+            visible: true,
+        });
+        assert!(close(painted_bounds(&d, &woven), Rect::new(15.0, 0.0, 45.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
+
         // A path without paint of its own, painted by its group's fill.
         let mut bare = bar(1, 0.0, 10.0);
         let fill = bare.appearance.items.remove(0);
@@ -578,6 +616,23 @@ mod tests {
         let area = clipped(Node::new(NodeId(1), NodeKind::Compound { children: parts, rule: FillRule::NonZero }));
         assert!(contains(&area, Point::new(5.0, 5.0)) && contains(&area, Point::new(35.0, 5.0)));
         assert!(!contains(&area, Point::new(20.0, 5.0)));
+    }
+
+    /// Art that a clipping path is too complex to cut has no area, since a part of it that the path hides
+    /// must not count as an overlap. An area too complex to measure stays one.
+    #[test]
+    fn art_that_cannot_be_cut_to_its_clip_group_has_no_area() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bars = (0..1100)
+            .map(|i| f64::from(i) * 0.5)
+            .flat_map(|at| [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)])
+            .flat_map(|r| shapes::rectangle(r).subpaths)
+            .collect();
+        let bars = PathData::new(bars);
+        let clip = Node::path(NodeId(1), bars.clone(), Appearance::default());
+        let group = Node::new(NodeId(9), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(bar(2, 0.0, 60.0))], clip: true });
+        assert!(painted_area(&Document::new(100.0, 100.0).symbol_boxes(), &group).is_none());
+        assert!(nonempty(bars.clone()) == Some(bars));
     }
 
     #[test]
@@ -740,18 +795,25 @@ mod tests {
             if let NodeKind::Path { clipping, .. } = &mut clip.kind {
                 *clipping = true;
             }
-            Arc::new(Node::new(NodeId(9), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(bar(2, 0.0, 2.0))], clip: true }))
+            // The clipping path below the art it clips, and above it.
+            let children = vec![Arc::new(clip), Arc::new(bar(2, 0.0, 2.0))];
+            let above = children.iter().rev().cloned().collect();
+            [children, above].map(|children| Arc::new(Node::new(NodeId(9), NodeKind::Group { children, clip: true })))
         };
         // The fill paints inside the region it clips to.
-        let f = faces(&d, &[clip_group(bar(1, 0.0, 10.0)), Arc::new(bar(3, 5.0, 15.0))]);
-        assert_eq!(face_at(&f, Point::new(7.0, 5.0)).map(|f| f.members), Some(vec![0, 1]));
-        assert!(face_at(&f, Point::new(12.0, 5.0)).is_none(), "nothing paints outside the region");
+        for group in clip_group(bar(1, 0.0, 10.0)) {
+            let f = faces(&d, &[group, Arc::new(bar(3, 5.0, 15.0))]);
+            assert_eq!(face_at(&f, Point::new(7.0, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+            assert!(face_at(&f, Point::new(12.0, 5.0)).is_none(), "nothing paints outside the region");
+        }
         // The stroke paints over it, unclipped.
         let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
         let outline = Appearance::basic(vectorcraft_color::Paint::None, black, 4.0);
         let stroked = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), outline);
-        let f = faces(&d, &[clip_group(stroked), Arc::new(bar(3, 11.0, 20.0))]);
-        assert_eq!(face_at(&f, Point::new(11.5, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+        for group in clip_group(stroked) {
+            let f = faces(&d, &[group, Arc::new(bar(3, 11.0, 20.0))]);
+            assert_eq!(face_at(&f, Point::new(11.5, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+        }
     }
 
     #[test]

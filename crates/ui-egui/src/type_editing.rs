@@ -18,7 +18,9 @@ use craft::ui::contract::{
     Remember as _, Role, Show as _,
 };
 use craft::ui::primitives::{EditorPurpose, EditorState};
+use craft::ui::runtime::commands::{FirePhase, Fired, take_leading_key_fired};
 use craft::ui::runtime::focus::{self, FocusTarget, KeyUse};
+use craft::ui::runtime::keys;
 use craft::ui::runtime::overlay;
 use craft::ui::runtime::pending::Pending;
 use craft::ui::runtime::windows::WindowHost;
@@ -31,6 +33,7 @@ use vectorcraft_tools::{Mods, SurroundingUnit, ToolKey};
 use crate::VectorcraftApp;
 // PLAN: assumed `toggle_face(app, Face) -> Result<Value, String>` and `Face` from `panels::character` (ty.S10).
 use crate::panels::character::{Face, copy_or_cut_text, text_copy, text_key, text_paste, toggle_face};
+use crate::shortcuts::{FirstText, RightAlt};
 
 /// The part key of the editor part.
 const EDITOR: PartKey = PartKey::new("editor");
@@ -542,7 +545,8 @@ impl<'a> TypeEditor<'a> {
 
     /// Applies a frame's inputs and commands in the order they came. After a refused surrounding deletion, or a refused
     /// preedit that ended a composition, the text queued with the next IME commit is dropped, unless a later preedit in
-    /// the frame started a composition that the commit ends.
+    /// the frame started a composition that the commit ends. After a Paste that opens a question, nothing more of the
+    /// frame is applied: the question has the keys.
     fn apply_steps(&mut self, steps: Vec<EditorStep<TypeEditorCommand>>, view: ViewInfo, pasted: Option<String>, mut interrupt_ime: impl FnMut()) {
         // Inputs and commands in the order they came: once a command (Cmd+Enter) ended the edit, the frame's later
         // typing is not the edit's, as production read the frame's keys in order.
@@ -560,7 +564,11 @@ impl<'a> TypeEditor<'a> {
                     {
                         let _ = steps.next();
                     }
+                    let paste = matches!(input, EditorInput::Edit(EditCommand::Paste));
                     drop_commit_text |= self.apply(input, view, pasted.clone(), &mut interrupt_ime);
+                    if paste && self.app.modal_pending() {
+                        break;
+                    }
                 }
                 EditorStep::Command(command, mut fired) => match command.app_command() {
                     Some(id) => {
@@ -756,7 +764,8 @@ impl Component for TypeEditor<'_> {
         let view = self.app.view_info();
         self.apply_steps(steps, view, pasted, || cx.ime_interrupt());
         for command in fired {
-            if self.app.session.tool_wants_text() {
+            // A question that a Paste of the frame opened has the keys.
+            if self.app.session.tool_wants_text() && !self.app.modal_pending() {
                 self.run(command, view);
             }
         }
@@ -776,7 +785,10 @@ impl Component for TypeEditor<'_> {
 /// Shows the editor part over the Type tool's caret while the tool edits text, before the tool host; returns the part's
 /// id. A new edit target is a new IME owner, so a reloaded document interrupts its composition. The part is shown at
 /// the caret's rect and takes no room in the canvas's flow, as the canvas's other overlays are.
-pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> Option<egui::Id> {
+///
+/// The keys of a pass go to what had the focus as it began. An edit that a script's run left starts without a press, so
+/// the text typed in its first pass is typed here when the canvas `canvas` had the keys ([`type_first_text`]).
+pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, canvas: Option<egui::Id>) -> Option<egui::Id> {
     if !app.session.tool_wants_text() || app.viewport_hidden(ui.ctx()) {
         return None;
     }
@@ -789,9 +801,186 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> Option<egui::
     let out = TypeEditor::new(app, caret, ui.ctx().clone()).id_salt(target).show_at(ui, caret);
     // Typing goes to the edit that starts, as a click on the part would take the keys.
     if out.unfocused_start {
-        focus::request(ui.ctx(), FocusTarget::Id(out.response.id));
+        let left = app.session.script_left_text() && !app.dialog_has_keys() && canvas.is_some_and(|id| crate::canvas::canvas_has_keys(app, id));
+        if focus::request(ui.ctx(), FocusTarget::Id(out.response.id)) && left {
+            type_first_text(app, ui.ctx());
+        }
     }
     Some(out.response.id)
+}
+
+/// Types the text of the pass's events in the edited text, deletes there with Backspace and Delete, and runs the commands
+/// the pass's keys fired, in the order they came. The keys that type or delete run no command
+/// ([`crate::caches::CanvasCache::typed_first_text`]). Skips later text and deletions if the edit ends or a modal window
+/// ([`crate::panel_docking::modal_window_up`]), the Command Palette, or the Home screen opens. Without text to type, the
+/// commands wait until the end of the pass.
+fn type_first_text(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let events = ctx.input(|i| i.events.clone());
+    if !events.iter().any(|event| matches!(event, egui::Event::Text(_)) || deletion(event).is_some()) {
+        return;
+    }
+    let fired = take_leading_key_fired(ctx);
+    let placed = keys::pass_events(ctx);
+    let silent: Vec<usize> = fired.iter().filter_map(|fired| silent_place(fired, &placed)).collect();
+    let FirstInputs { inputs, idle } = FirstInputs::of(&events, &placed, &silent);
+    app.canvas.typed_first_text = Some(FirstText { right_alt: RightAlt::in_pass(ctx), idle });
+    let mut fired = fired.into_iter().peekable();
+    for (at, input) in inputs {
+        while let Some(command) = fired.next_if(|command| command.place.is_some_and(|place| place < at)) {
+            app.run_keys_fired(ctx, [command]);
+        }
+        if !accepts_first_text(app) {
+            continue;
+        }
+        match input {
+            FirstInput::Text(text) => {
+                let r = app.session.tool_typed_text(&text, app.view_info());
+                crate::canvas::apply_requests(app, r);
+            }
+            FirstInput::Key(key) => text_key(app, key, Mods::default()),
+        }
+    }
+    app.run_keys_fired(ctx, fired);
+}
+
+fn accepts_first_text(app: &VectorcraftApp) -> bool {
+    app.session.tool_wants_text() && !crate::panel_docking::modal_window_up(app) && !app.ui.palette_open && app.ui.home.is_none()
+}
+
+/// Text or a deletion in the pass that starts an edit.
+#[derive(Clone, Debug, PartialEq)]
+enum FirstInput {
+    Text(String),
+    /// Backspace or Delete.
+    Key(ToolKey),
+}
+
+/// What the keys of the pass that starts an edit do in its text.
+#[derive(Debug, PartialEq)]
+struct FirstInputs {
+    /// Each text and deletion with its place among the pass's events.
+    inputs: Vec<(usize, FirstInput)>,
+    /// The places of the presses that typed and deleted nothing, of those keys' releases and of the clipboard events.
+    idle: Vec<usize>,
+}
+
+impl FirstInputs {
+    /// Reads the pass's `events`, of which `placed` holds the key and pointer events with their places. The text a press
+    /// types comes right after it, or in a browser right before it. Text of no key (an input method's) is typed too: its
+    /// place is counted from the event before it, past the places in `silent` ([`silent_place`]) and those of keys, whose
+    /// events are not all among `events`.
+    fn of(events: &[egui::Event], placed: &[(usize, egui::Event)], silent: &[usize]) -> FirstInputs {
+        use egui::Event;
+        let passed = |place: &usize| silent.contains(place) || is_key_at(placed, *place);
+        let (mut inputs, mut typed) = (vec![], vec![]);
+        let (mut rest, mut next) = (placed, 0);
+        // The last press of a key that types and has typed nothing yet, and whether the event before is text that no press
+        // before it typed.
+        let (mut waiting, mut lone) = (None, false);
+        for event in events {
+            let had_text = std::mem::take(&mut lone);
+            let Event::Key { key, pressed: down, modifiers, .. } = event else {
+                next = (next..).find(|place| !passed(place)).unwrap_or(next);
+                if let Event::Text(text) = event {
+                    let pressed = waiting.take().filter(|place| !silent.contains(&(place + 1)));
+                    let at = pressed.map_or(next, |place| place + 1);
+                    inputs.push((at, FirstInput::Text(text.clone())));
+                    lone = pressed.is_none();
+                    typed.extend(pressed);
+                }
+                next += 1;
+                continue;
+            };
+            waiting = None;
+            let mut later = rest.iter();
+            let Some(place) = later.find(|(_, other)| same_key_event(event, other)).map(|(place, _)| *place) else { continue };
+            rest = later.as_slice();
+            next = place + 1;
+            if let Some(key) = deletion(event) {
+                inputs.push((place, FirstInput::Key(key)));
+                typed.push(place);
+            } else if !*down || silent.contains(&place) || !types_text(*key, *modifiers) {
+                continue;
+            } else if had_text {
+                if let Some((at, _)) = inputs.last_mut() {
+                    *at = place.saturating_sub(1);
+                }
+                typed.push(place);
+            } else {
+                waiting = Some(place);
+            }
+        }
+        let mut idle = idle_keys(placed, &typed);
+        let known: HashSet<usize> = idle.iter().copied().collect();
+        idle.extend(silent.iter().copied().filter(|place| !known.contains(place)));
+        FirstInputs { inputs, idle }
+    }
+}
+
+/// Whether the event at `place` among the pass's events is a key's.
+fn is_key_at(placed: &[(usize, egui::Event)], place: usize) -> bool {
+    placed.iter().any(|(at, event)| *at == place && matches!(event, egui::Event::Key { .. }))
+}
+
+/// The place of a platform clipboard event or a key whose command with Alt but without Cmd or Ctrl withholds its text.
+/// Platforms also send clipboard events for Shift+Insert and Shift+Delete.
+fn silent_place(fired: &Fired, placed: &[(usize, egui::Event)]) -> Option<usize> {
+    fired.place.filter(|place| {
+        let mods = fired.mods;
+        if is_key_at(placed, *place) {
+            return fired.phase != FirePhase::Release && mods.alt && !mods.cmd && !mods.ctrl;
+        }
+        let clip = ["edit.cut", "edit.copy", "edit.paste"].iter().any(|clip| fired.command.id.starts_with(clip));
+        mods.cmd || mods.ctrl || mods.shift && clip
+    })
+}
+
+/// The places of the key events in `placed` other than the presses at `typed` and those keys' releases: the command of a
+/// key that waits for its release has the release's place.
+fn idle_keys(placed: &[(usize, egui::Event)], typed: &[usize]) -> Vec<usize> {
+    let (mut held, mut idle) = (vec![], vec![]);
+    for (place, event) in placed {
+        let egui::Event::Key { key, physical_key, pressed, .. } = event else { continue };
+        let key = physical_key.unwrap_or(*key);
+        let was_held = held.contains(&key);
+        held.retain(|held| *held != key);
+        if typed.contains(place) {
+            held.push(key);
+        } else if *pressed || !was_held {
+            idle.push(*place);
+        }
+    }
+    idle
+}
+
+/// What a press of Backspace or Delete alone deletes in type.
+fn deletion(event: &egui::Event) -> Option<ToolKey> {
+    match event {
+        egui::Event::Key { key: egui::Key::Backspace, pressed: true, modifiers, .. } if modifiers.is_none() => Some(ToolKey::Backspace),
+        egui::Event::Key { key: egui::Key::Delete, pressed: true, modifiers, .. } if modifiers.is_none() => Some(ToolKey::Delete),
+        _ => None,
+    }
+}
+
+/// Whether `a` and `b` are the same key event. egui marks repeats after the key stage has recorded its events.
+fn same_key_event(a: &egui::Event, b: &egui::Event) -> bool {
+    use egui::Event;
+    let (
+        Event::Key { key, physical_key, pressed, modifiers, .. },
+        Event::Key { key: other, physical_key: other_physical, pressed: other_pressed, modifiers: other_modifiers, .. },
+    ) = (a, b)
+    else {
+        return false;
+    };
+    (key, physical_key, pressed, modifiers) == (other, other_physical, other_pressed, other_modifiers)
+}
+
+/// Whether a press of `key` with `modifiers` can type text: a letter, digit, symbol or Space key without Cmd and Ctrl, or
+/// with Ctrl and Alt (AltGr in a browser on Windows).
+fn types_text(key: egui::Key, modifiers: egui::Modifiers) -> bool {
+    let character = craft::keymap::Key::from_egui(key)
+        .is_some_and(|key| key.is_letter() || key.is_digit() || key.is_symbol() || key == craft::keymap::Key::Space);
+    character && (!(modifiers.command || modifiers.ctrl) || modifiers.ctrl && modifiers.alt)
 }
 
 /// What [`keep_keys`] keeps between passes of the keys' way out of the edit.
@@ -867,10 +1056,89 @@ pub(crate) fn keep_keys(app: &mut VectorcraftApp, ctx: &egui::Context, canvas: e
     }
 }
 
+/// Applies `inputs`, which came in one frame, to the type being edited.
+#[cfg(test)]
+pub(crate) fn apply_inputs(app: &mut VectorcraftApp, inputs: impl IntoIterator<Item = EditorInput>) {
+    let view = app.view_info();
+    let mut editor = TypeEditor::new(app, Rect::NOTHING, egui::Context::default());
+    editor.apply_steps(inputs.into_iter().map(EditorStep::Input).collect(), view, None, || {});
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use vectorcraft_engine::Session;
+
+    fn key_event(key: egui::Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }
+    }
+
+    /// The text of a press comes right after it in a desktop window and right before it in a browser. A key that neither
+    /// typed nor deleted is idle, as is its release.
+    #[test]
+    fn the_first_text_is_told_from_the_keys_beside_it() {
+        use craft::ui::runtime::commands::FireSource;
+        use egui::Key::{A, Backspace, F7, K};
+        let press = |key| key_event(key, true, egui::Modifiers::NONE);
+        let release = |key| key_event(key, false, egui::Modifiers::NONE);
+        let text = |text: &str| egui::Event::Text(text.into());
+        let command = key_event(K, true, egui::Modifiers::COMMAND);
+        let typed = |text: &str| FirstInput::Text(text.into());
+        for (events, inputs, idle) in [
+            (vec![press(A), text("a"), release(A)], vec![(1, typed("a"))], vec![]),
+            (vec![text("a"), press(A), release(A)], vec![(0, typed("a"))], vec![]),
+            (vec![press(F7), release(F7), press(A), text("a"), release(A)], vec![(3, typed("a"))], vec![0, 1]),
+            (vec![press(F7), text("a"), press(A)], vec![(1, typed("a"))], vec![0]),
+            (vec![press(A), text("a"), press(F7), release(F7)], vec![(1, typed("a"))], vec![2, 3]),
+            (vec![text("a"), press(Backspace), text("b")], vec![(0, typed("a")), (1, FirstInput::Key(ToolKey::Backspace)), (2, typed("b"))], vec![]),
+            (vec![command, text("a")], vec![(1, typed("a"))], vec![0]),
+            (vec![press(F7), release(F7)], vec![], vec![0, 1]),
+        ] {
+            let placed: Vec<_> = events.iter().cloned().enumerate().filter(|(_, event)| matches!(event, egui::Event::Key { .. })).collect();
+            assert_eq!(FirstInputs::of(&events, &placed, &[]), FirstInputs { inputs, idle }, "{events:?}");
+        }
+        // The key stage took the first press out of the input, and egui marked the second one as a repeat after it.
+        let placed = [(0, press(F7)), (1, press(A))];
+        let repeated = egui::Event::Key { key: A, physical_key: Some(A), pressed: true, repeat: true, modifiers: egui::Modifiers::NONE };
+        let found = FirstInputs::of(&[repeated, text("a")], &placed, &[]);
+        assert_eq!(found, FirstInputs { inputs: vec![(2, typed("a"))], idle: vec![0] });
+        // A Cut the platform sent as a clipboard event came first, with no key event and nothing left in the input.
+        let placed = [(2, press(A))];
+        let found = FirstInputs::of(&[text("a"), press(A)], &placed, &[0]);
+        assert_eq!(found, FirstInputs { inputs: vec![(1, typed("a"))], idle: vec![0] });
+        assert_eq!(FirstInputs::of(&[text("a"), text("b")], &[], &[1]).inputs, [(0, typed("a")), (2, typed("b"))]);
+
+        // A bound Alt+K leaves lone text on either side and stays idle.
+        let alt_k = key_event(K, true, egui::Modifiers::ALT);
+        let mut alt_command = Fired::new(CommandRef::new("view.pixelPreview"), FireSource::Key, FirePhase::Press, 0.0);
+        alt_command.mods.alt = true;
+        let placed = [(1, alt_k.clone())];
+        alt_command.place = Some(1);
+        assert_eq!(silent_place(&alt_command, &placed), Some(1));
+        let found = FirstInputs::of(&[text("a"), alt_k.clone()], &placed, &[1]);
+        assert_eq!(found, FirstInputs { inputs: vec![(0, typed("a"))], idle: vec![1] });
+
+        // Copy has no key event and leaves the following text at its own place, even after a key that can type.
+        let placed = [(0, alt_k.clone())];
+        alt_command.place = Some(0);
+        assert_eq!(silent_place(&alt_command, &placed), Some(0));
+        let found = FirstInputs::of(&[alt_k, text("a")], &placed, &[0, 1]);
+        assert_eq!(found, FirstInputs { inputs: vec![(2, typed("a"))], idle: vec![0, 1] });
+        let placed = [(0, press(A))];
+        let found = FirstInputs::of(&[press(A), text("b")], &placed, &[1]);
+        assert_eq!(found, FirstInputs { inputs: vec![(2, typed("b"))], idle: vec![0, 1] });
+
+        // Shift+Insert and Shift+Delete come as clipboard events with Shift held. A command at the place of no key event
+        // that is no clipboard command, or without Shift, came from text.
+        for (id, shift, place) in
+            [("edit.paste", true, Some(1)), ("edit.cut", true, Some(1)), ("edit.paste", false, None), ("view.pixelPreview", true, None)]
+        {
+            let mut fired = Fired::new(CommandRef::new(id), FireSource::Key, FirePhase::Press, 0.0);
+            fired.mods.shift = shift;
+            fired.place = Some(1);
+            assert_eq!(silent_place(&fired, &placed), place, "{id} {shift}");
+        }
+    }
 
     #[test]
     fn refused_ime_surrounding_deletion_clears_the_mark() {

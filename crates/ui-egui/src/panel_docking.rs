@@ -25,19 +25,20 @@ use craft::color_ui::ui::ColorPanel;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Bind, BodyCx, Pad, PlainData, Props as _, Show as _, SizeLimits, Tracked};
 use craft::ui::docking::{
-    ColumnCards, DockCommands, DockConfig, DockEvent, DockGrid, DockHeights, DockPanels, DockScene, DockSizes, DockTo, DragUnit, FloatSpace, GroupAt,
-    GroupDrag, HeaderPlace, HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
+    DockCommands, DockConfig, DockEvent, DockGrid, DockHeights, DockPanels, DockScene, DockSizes, DockTo, DragUnit, FloatSpace, GroupAt, GroupDrag,
+    HeaderPlace, HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
 };
 use craft::ui::menu::PanelRow;
 use craft::ui::patterns::dock::DockArea;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::drag;
-use craft::ui::runtime::env::{Env, PaneEdge, RevealEdge, ShellCx, with_values};
+use craft::ui::runtime::env::{BodyMode, Env, PaneEdge, RevealEdge, ShellCx, with_values};
 use craft::ui::runtime::focus;
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::shell::chrome_state;
+use craft::ui::style::StyleCx;
 use craft::ui::tabs::PanelTabLook;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -55,7 +56,7 @@ pub(crate) const PANEL_MIN_WIDTH: f32 = 220.0;
 /// Appearance needs room for the row label beside its swatch and stroke weight, including the spaces between them.
 pub(crate) const APPEARANCE_MIN_WIDTH: f32 = 232.0;
 /// The panels that show rows of a list above a footer of buttons.
-pub(crate) const LIST_PANELS: &[&str] = &["swatches", "appearance", "artboards", "history", "variables"];
+pub(crate) const LIST_PANELS: &[&str] = &["swatches", "appearance", "artboards", "history", "actionStudio", "variables"];
 /// The least body height of a [`LIST_PANELS`] panel, docked or floating: room for its footer and a few rows. This is
 /// VectorCraft's own value. A dock column whose groups need more height than it has scrolls them.
 pub(crate) const LIST_PANEL_MIN_HEIGHT: f32 = 160.0;
@@ -64,6 +65,8 @@ pub(crate) const LIST_PANEL_MIN_HEIGHT: f32 = 160.0;
 const GLYPHS_MIN_HEIGHT: f32 = 260.0;
 /// The initial Glyphs or Fonts group and icon flyout height, before the user resizes it.
 const GLYPHS_DEFAULT_HEIGHT: f32 = 360.0;
+/// The panels whose body is a framework `Panel`, which has the panel padding itself. The library panels are too.
+const FRAMED_PANELS: [&str; 5] = ["colorGuide", "graphicStyles", "libraries", "symbols", crate::panels::links::ID];
 
 // PLAN: the sheet deletes HEADLESS_AREA, but a command run before the dock first drew (headless, or before the first frame) still needs an area to float into.
 /// The area a command floats into before the dock area ever drew.
@@ -97,6 +100,8 @@ pub(crate) struct Runtime {
     shell: Option<ShellCx>,
     /// A queued chrome toggle must reach the shell before a capture reads its visibility.
     visibility_pending: bool,
+    /// The queued chrome toggles hold a Tab, which may hide the bars in the next pass ([`note_tab`]).
+    tab_pending: bool,
     /// What the dock reads of the panels, kept up to date by [`refresh_specs`].
     specs: Tracked<Specs>,
     /// The tool rails of the layout, which Shift+Tab keeps shown, kept up to date by [`refresh_specs`].
@@ -107,6 +112,9 @@ pub(crate) struct Runtime {
     pub(crate) rail_models: HashMap<String, crate::toolbar::RailModel>,
     /// Automatic tool strip closures requested during the dock pass.
     pub(crate) pending_strip_closures: Vec<String>,
+    /// The layout was switched while plug-ins loaded, so its torn-off groups are checked once they have
+    /// ([`check_switched_strips`]).
+    strips_unchecked: bool,
     /// A panel just floated out of a tool rail, whose window takes over the held press on the next
     /// pass, with the pointer at this point inside it ([`continue_move`]).
     hand_over: Option<(String, egui::Vec2)>,
@@ -117,6 +125,84 @@ pub(crate) struct Runtime {
     panel_layers: Vec<egui::Id>,
     /// The layers panel bodies show in during this pass, which become `panel_layers` once the dock area is drawn.
     drawing_layers: Vec<egui::Id>,
+    /// A [`MEASURED_FLOATS`] panel a command floated at its default height, until its window has been drawn and has grown
+    /// where its content needs more.
+    float_growth: Option<FloatGrowth>,
+}
+
+/// The panels whose new floating window grows once from its [`floating_size`] to the room their content asks for
+/// ([`ask_float_room`]): how much they show above the part to scroll to depends on the language and the settings.
+const MEASURED_FLOATS: &[&str] = &["imageTrace"];
+
+/// A floating panel whose window grows once to the room its content asks for.
+struct FloatGrowth {
+    panel: String,
+    /// The default height its window opened at, in the float area of that moment.
+    height: f32,
+    /// The command gave the window's top, which stays where it is.
+    keeps_top: bool,
+    /// How much taller the content asked the window to be when it was last drawn (0 or less: it fits). `None` until the
+    /// panel has been drawn.
+    more: Option<f32>,
+}
+
+/// Asks that the new floating window of `panel` show its content down to `bottom`, a y in `ui`, which is in the panel's
+/// scrolling part. The window grows after the pass ([`grow_new_float`]). A window that is not new keeps its height, and a
+/// panel drawn where it was before the pass floats it alone asks for nothing yet.
+pub(crate) fn ask_float_room(app: &mut VectorcraftApp, ui: &egui::Ui, panel: &str, bottom: f32) {
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
+    if floating_window(layout_of(&app.ui), panel).is_none_or(|window| window.panels().count() > 1) {
+        return;
+    }
+    if let Some(growth) = app.dock_rt.float_growth.as_mut().filter(|growth| growth.panel == panel) {
+        growth.more = Some(bottom - ui.clip_rect().bottom());
+    }
+}
+
+/// Ends a [`FloatGrowth`] when another workspace layout replaces the one its window opened in: a window of the new layout
+/// keeps the height it was saved with.
+pub(crate) fn end_float_growth(app: &mut VectorcraftApp) {
+    app.dock_rt.float_growth = None;
+}
+
+/// Makes the window of a [`MEASURED_FLOATS`] panel that was just floated as much taller as its content asked for, inside
+/// the float area: at most as tall as the area, and moved up where it would pass the bottom, unless the command gave its
+/// top. A window outside the area, or one that was given another height since, stays as it is.
+fn grow_new_float(app: &mut VectorcraftApp) {
+    /// Less than this is rounding.
+    const SETTLED: f32 = 0.5;
+    let Some(growth) = &app.dock_rt.float_growth else { return };
+    let panel = growth.panel.clone();
+    let Some(window) = floating_window(layout_of(&app.ui), &panel).filter(|window| window.panels().count() == 1) else {
+        // It was closed first, or it docked or joined a window, which ends the growth in `settle`.
+        return;
+    };
+    let Some(more) = growth.more else { return };
+    // An OS window takes a new size once its place is recorded, which is after its first pass.
+    if more > SETTLED && float_host(app) && window.native.is_none() {
+        return;
+    }
+    let ctx = app.ui_ctx.clone();
+    let rect = shown_rect(ctx.as_ref(), window);
+    let area = float_area(app);
+    let new = (window.rect.height() - growth.height).abs() <= SETTLED && area.expand(SETTLED).contains_rect(rect);
+    let room = if growth.keeps_top { area.bottom() - rect.top() } else { area.height() };
+    let height = (rect.height() + more).min(room);
+    let actions = (new && more > SETTLED && height > rect.height() + SETTLED).then(|| {
+        let top = rect.top().min(area.bottom() - height);
+        let to = egui::Rect::from_min_size(egui::pos2(rect.left(), top), egui::vec2(rect.width(), height));
+        std::iter::once(Action::move_floating(panel, to)).chain(native_moved(ctx.as_ref(), window, to)).collect()
+    });
+    app.dock_rt.float_growth = None;
+    let Some(actions) = actions else { return };
+    if let Err(error) = apply(app, None, actions) {
+        app.status(error);
+    }
+    if let Some(ctx) = ctx {
+        ctx.request_repaint();
+    }
 }
 
 /// The overlay layers that panel bodies showed in during the last pass (an icon column's flyout).
@@ -136,7 +222,7 @@ pub(crate) fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     let windows: Vec<Value> = app.dock_rt.windows.iter().map(|(panel, viewport)| json!({"panel": panel, "viewport": viewport.0.value()})).collect();
     json!({
         "layout": layout,
-        "hidden": workspace.hidden().iter().map(|(panel, _)| panel).collect::<Vec<_>>(),
+        "hidden": workspace.hidden().iter().map(|(panel, _)| panel).filter(|panel| registered(panel) && !rail_gone(app, panel)).collect::<Vec<_>>(),
         "flyout": app.ui.open_panel,
         "focused": app.dock_rt.focused.as_ref().filter(|p| layout.contains(p)),
         "autoCollapse": app.session.prefs.auto_collapse_icon_panels,
@@ -205,6 +291,11 @@ fn rail_owner_among(toolbars: impl Iterator<Item = u32>, id: &str) -> Option<Own
         .find(|owner| owner.panel() == id)
 }
 
+/// Is `panel` a tool rail with nothing to draw: its toolbar is gone, or its toolbar does not have the group torn off?
+fn rail_gone(app: &VectorcraftApp, panel: &str) -> bool {
+    is_rail(panel) && !rail_owner(&app.ui, panel).is_some_and(|owner| crate::toolbar::has_rail(app, &owner))
+}
+
 /// The workspace a fresh window starts with: the Tools rail one column wide at the start edge, the
 /// canvas, and at the end edge the Properties · Layers · Libraries column and the icon column.
 /// Each of `fronts` comes to the front of the group that holds it.
@@ -234,10 +325,60 @@ pub(crate) fn builtin_workspace(fronts: &[&str], tools_steps: u16) -> Workspace<
     Workspace::new(Layout::new(Some(root), Vec::new()))
 }
 
-/// Fits a loaded or switched-to workspace to the panels the app knows now ([`registered`]):
-/// unknown panels go back to hidden, missing default panels come back, the canvas always shows.
-pub(crate) fn reconcile(ws: &mut Arc<Workspace<String>>) {
-    Arc::make_mut(ws).reconcile(|p: &String| registered(p), |p: &String| permissions(p), &default_workspace(&[]));
+/// Fits the loaded layout of `ui` to the panels the app knows now ([`registered`]) and to the toolbars `ui` holds: a
+/// toolbar that is gone, and the groups torn off it, go back to hidden with the unknown panels ([`fit_layout`]). The
+/// other torn-off groups stay, since the plug-ins whose tools they may hold have not loaded yet.
+pub(crate) fn reconcile(ui: &mut UiState) {
+    let bars: Vec<u32> = ui.custom_toolbars.iter().map(|bar| bar.id).collect();
+    fit_layout(&mut ui.dock_workspace, |panel| registered(panel) && (!is_rail(panel) || rail_owner_among(bars.iter().copied(), panel).is_some()));
+}
+
+/// [`reconcile`] for the layout of a workspace switched to or reset: a torn-off group that its toolbar does not have now
+/// goes back to hidden too ([`rail_gone`]). Returns how many open strips this call hid: 0 while plug-ins load, when
+/// [`check_switched_strips`] hides them later.
+pub(crate) fn reconcile_switched(app: &mut VectorcraftApp) -> usize {
+    let loading = app.session.plugins_loading();
+    reconcile_switched_with(app, loading)
+}
+
+/// [`reconcile_switched`], with `loading` whether plug-ins still load in the background: a group is then known in full
+/// only once their tools have loaded, so the layout is fitted as a loaded one is until [`check_switched_strips`] runs.
+fn reconcile_switched_with(app: &mut VectorcraftApp, loading: bool) -> usize {
+    app.dock_rt.strips_unchecked = loading;
+    if loading {
+        reconcile(&mut app.ui);
+        return 0;
+    }
+    let ws = &app.ui.dock_workspace;
+    let mut gone: Vec<String> = ws.layout().panels().into_iter().filter(|panel| rail_gone(app, panel)).cloned().collect();
+    let closed_strips = gone.iter().filter(|panel| panel.starts_with("strip:")).count();
+    gone.extend(ws.hidden().iter().map(|(panel, _)| panel).filter(|panel| rail_gone(app, panel)).cloned());
+    fit_layout(&mut app.ui.dock_workspace, |panel| registered(panel) && !gone.iter().any(|p| p == panel));
+    closed_strips
+}
+
+/// Per frame, before the panels are drawn: once the plug-ins that loaded during a workspace switch are in, hides the
+/// torn-off groups that their toolbars do not have.
+pub(crate) fn check_switched_strips(app: &mut VectorcraftApp) {
+    if app.dock_rt.strips_unchecked && !app.session.plugins_loading() {
+        let count = reconcile_switched(app);
+        crate::toolbar::announce_closed_strips(app, count);
+    }
+}
+
+/// Fits `ws` to the panels `known` accepts: the others go back to hidden, missing default panels come back, the canvas
+/// always shows. A tab closed together with a panel that is not known reopens without it, in the place it had.
+fn fit_layout(ws: &mut Arc<Workspace<String>>, known: impl Fn(&str) -> bool) {
+    let ws = Arc::make_mut(ws);
+    ws.reconcile(|p: &String| known(p), |p: &String| permissions(p), &default_workspace(&[]));
+    if ws.hidden().iter().any(|(_, place)| place.closed_with.iter().any(|p| !known(p))) {
+        // The unknown panel's own record stays: the place of a tab beside it can refer to it.
+        let mut hidden = ws.hidden().to_vec();
+        for (_, place) in &mut hidden {
+            place.closed_with.retain(|p| known(p));
+        }
+        ws.replace(Workspace::from_parts(ws.layout().clone(), hidden, ws.floated().to_vec()));
+    }
 }
 
 /// Changes the workspace by `actions`, all or none. While a dock pass runs on `ctx` (a panel body
@@ -251,14 +392,58 @@ pub(crate) fn apply(app: &mut VectorcraftApp, ctx: Option<&egui::Context>, actio
         },
         None => actions,
     };
-    let closed = Arc::make_mut(&mut app.ui.dock_workspace).apply_all(actions, false, |p: &String| permissions(p)).map_err(|e| e.to_string())?;
+    let moved: BTreeSet<String> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Move { panel, .. }
+            | Action::Float { panel, .. }
+            | Action::MoveGroup { panel, .. }
+            | Action::StepGroup { panel, .. }
+            | Action::MoveColumn { panel, .. }
+            | Action::MoveWindow { panel, .. }
+            | Action::MovePanel { panel, .. }
+            | Action::Restore { panel, .. }
+                if is_rail(panel) =>
+            {
+                Some(panel.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let rights = |p: &String| permissions(p);
+    let closed = if moved.is_empty() {
+        Arc::make_mut(&mut app.ui.dock_workspace).apply_all(actions, false, rights).map_err(|e| e.to_string())?
+    } else {
+        // Commands outside a dock pass must do the same sizing as moves handled by the DockArea.
+        let before = layout_of(&app.ui);
+        let mut next = (*app.ui.dock_workspace).clone();
+        let closed = next.apply_all(actions, false, rights).map_err(|e| e.to_string())?;
+        let sizes = ctx.map_or_else(|| DockSizes::of(&egui::Context::default()), DockSizes::of);
+        let after = next.layout();
+        let spec = |panel: &String| match rail_owner(&app.ui, panel) {
+            Some(owner) => PanelSpec::new(panel.clone()).grid(crate::toolbar::dock_grid(app, &owner)),
+            None => PanelSpec::new(panel.clone()),
+        };
+        let shown = |panel: &String| after.panel_state(panel) == PanelState::Front;
+        let steps: Vec<_> = moved.iter().filter_map(|panel| sizes.missing_steps(before, after, panel, &spec, &shown)).collect();
+        next.apply_all(steps, false, rights).map_err(|e| e.to_string())?;
+        app.ui.dock_workspace = Arc::new(next);
+        closed
+    };
     settle(app);
     Ok(closed)
 }
 
+/// Whether the dock is drawing on the app's window, so that [`apply`] puts off a change of the panels
+/// until its pass ends.
+pub(crate) fn puts_off_changes(app: &VectorcraftApp) -> bool {
+    app.ui_ctx.as_ref().is_some_and(|ctx| request_actions::<String>(ctx, Vec::new()).is_ok())
+}
+
 /// Drops what no longer fits the layout after a change: F-key group memory of panels shown again,
 /// a flyout of a panel no longer in a column collapsed to icons, a raise of a panel now closed and
-/// the models of closed rails. Records where each floating panel is ([`remember_float_rects`]).
+/// the models of closed rails. A [`FloatGrowth`] ends when its panel docks or shares a window, and waits while the panel
+/// is closed. Records where each floating panel is ([`remember_float_rects`]).
 fn settle(app: &mut VectorcraftApp) {
     let ui = &mut app.ui;
     let ws = &ui.dock_workspace;
@@ -274,6 +459,11 @@ fn settle(app: &mut VectorcraftApp) {
         app.dock_rt.raise = None;
     }
     app.dock_rt.rail_models.retain(|panel, _| layout.contains(panel));
+    if app.dock_rt.float_growth.as_ref().is_some_and(|growth| {
+        layout.contains(&growth.panel) && floating_window(layout, &growth.panel).is_none_or(|window| window.panels().count() > 1)
+    }) {
+        app.dock_rt.float_growth = None;
+    }
     remember_float_rects(app);
     crate::panels::properties::cancel_inactive_focus(app);
 }
@@ -304,9 +494,48 @@ pub(crate) fn show_panels(app: &mut VectorcraftApp) {
     }
 }
 
+/// Shows the main window's Control bar and toolbars, and the panels with them, where Tab or Full Screen Mode hides the
+/// bars; nothing while the bars show. A Tab still queued may hide them, so then it always asks.
+pub(crate) fn show_bars(app: &mut VectorcraftApp) {
+    let pending = app.dock_rt.tab_pending;
+    let toggles: &[ChromeToggle] = if app.ui.screen_mode().body_only() {
+        if !pending && app.dock_rt.shell.as_ref().is_some_and(tab_reveals) {
+            return;
+        }
+        // One Tab would hide the bars if a queued one shows them. After the first two toggles the panels differ from
+        // the bars, and there Tab always shows both.
+        &[ChromeToggle::ShowPanels, ChromeToggle::PanelsKeepTools, ChromeToggle::Panels]
+    } else {
+        if !pending && !tab_hidden(app) {
+            return;
+        }
+        &[ChromeToggle::ShowPanels]
+    };
+    let Some(ctx) = &app.ui_ctx else { return };
+    for toggle in toggles {
+        request_chrome_toggle(ctx, egui::ViewportId::ROOT, *toggle);
+    }
+    invalidate_visibility(app);
+}
+
+/// Whether Tab shows the bars of `shell`, which shows the body only. Shift+Tab flips the docks against that reveal.
+fn tab_reveals(shell: &ShellCx) -> bool {
+    shell.body_mode() == BodyMode::Only && shell.dock_visible(PaneEdge::Top) != shell.dock_flipped()
+}
+
+/// A Tab that the next shell pass applies was queued: until then [`show_bars`] does not trust the last pass.
+pub(crate) fn note_tab(app: &mut VectorcraftApp) {
+    app.dock_rt.tab_pending = true;
+}
+
 /// A command queued a visibility change that the next shell pass will apply.
 pub(crate) fn invalidate_visibility(app: &mut VectorcraftApp) {
     app.dock_rt.visibility_pending = true;
+}
+
+/// Whether a command queued a visibility change that the next shell pass has still to apply.
+pub(crate) fn visibility_pending(app: &VectorcraftApp) -> bool {
+    app.dock_rt.visibility_pending
 }
 
 /// The layout in use.
@@ -781,6 +1010,28 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Opt
     })
 }
 
+/// Resolves the move zone, using tab placement for a center move with `before`.
+fn move_zone(params: &Value) -> Result<&str, String> {
+    let zone = match params.get("zone") {
+        None | Some(Value::Null) => "center",
+        Some(zone) => zone.as_str().ok_or_else(|| format!("zone must be a string, not `{zone}`"))?,
+    };
+    if zone.eq_ignore_ascii_case("tab") || (zone.eq_ignore_ascii_case("center") && params.get("before").is_some_and(|value| !value.is_null())) {
+        return Ok("tab");
+    }
+    Ok(zone)
+}
+
+/// Reads a floating rect and checks that its components are finite as `f32`.
+fn float_rect_param(params: &Value) -> Result<[f32; 4], String> {
+    let rect: [f32; 4] =
+        serde_json::from_value(params.get("rect").cloned().unwrap_or_default()).map_err(|e| format!("rect must be [x, y, width, height]: {e}"))?;
+    if !rect.iter().all(|value| value.is_finite()) {
+        return Err("rect holds a number that is too large".into());
+    }
+    Ok(rect)
+}
+
 /// `ui.dock`, the other shape of the docking commands: `{action}` is `window.panel.layout`, and
 /// `{operation, …}` runs the `window.panel` command the operation names. `move` puts the panel in
 /// `target`'s `zone` (center when none), as a tab before `before` when one is given; `float` and
@@ -795,18 +1046,12 @@ fn ui_dock(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
         "open" | "activate" => shared_command(app, "window.panel.activate", &json!({"panel": panel})),
         "close" => shared_command(app, "window.panel.close", &json!({"panel": panel})),
         "move" => {
-            let before = params.get("before");
-            let zone = params.get("zone").and_then(Value::as_str);
-            let zone = match (zone, before) {
-                (None | Some("center" | "Center" | "tab"), Some(_)) => "tab",
-                (zone, _) => zone.unwrap_or("center"),
-            };
-            let move_params = json!({"panel": panel, "anchor": params.get("target"), "zone": zone, "before": before});
+            let zone = move_zone(params)?;
+            let move_params = json!({"panel": panel, "anchor": params.get("target"), "zone": zone, "before": params.get("before")});
             shared_command(app, "window.panel.move", &move_params)
         }
         "float" | "moveFloating" => {
-            let [x, y, width, height]: [f32; 4] = serde_json::from_value(params.get("rect").cloned().unwrap_or_default())
-                .map_err(|e| format!("rect must be [x, y, width, height]: {e}"))?;
+            let [x, y, width, height] = float_rect_param(params)?;
             float_or_dock(app, "window.panel.float", &json!({"panel": panel, "x": x, "y": y, "width": width, "height": height}))
         }
         "setStackOpen" => {
@@ -815,6 +1060,27 @@ fn ui_dock(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
         }
         "resizeStack" | "resizeSplit" => Err(format!("ui.dock `{operation}` is not available in VectorCraft")),
         other => Err(format!("unknown ui.dock operation `{other}`")),
+    }
+}
+
+/// Refuses to open panel `panel` when it would show no content: the app does not know the id ([`registered`]), its
+/// toolbar or tool group is gone, or its panel plug-in is not installed. A panel the layout holds already is not opened,
+/// so it passes, and so does a library panel: [`crate::panels::library_panel::tidy`] closes one whose library is gone.
+fn check_opens(app: &VectorcraftApp, panel: &str) -> Result<(), String> {
+    if layout_of(&app.ui).contains(&panel.to_owned()) {
+        return Ok(());
+    }
+    if !registered(panel) || rail_gone(app, panel) {
+        return Err(format!("unknown panel `{panel}`"));
+    }
+    crate::panels::plugin_panel::parse(panel).map_or(Ok(()), crate::panels::plugin_panel::check_panel_plugin)
+}
+
+/// The panel `action` puts in the layout when the layout does not hold it; every other action refuses such a panel.
+fn opened_by(action: &Action<String>) -> Option<&str> {
+    match action {
+        Action::Open { panel, .. } | Action::OpenAt { panel, .. } | Action::Float { panel, .. } => Some(panel),
+        _ => None,
     }
 }
 
@@ -938,8 +1204,11 @@ fn restore_hidden_group(app: &mut VectorcraftApp, panel: &str) -> Result<Value, 
     let members =
         app.ui.docking_hidden_groups.iter().find(|group| group.iter().any(|id| id == panel)).cloned().unwrap_or_else(|| vec![panel.to_owned()]);
     let ws = &app.ui.dock_workspace;
-    let mut actions: Vec<Action<String>> =
-        members.into_iter().filter(|member| ws.hidden().iter().any(|(id, _)| id == member)).flat_map(|member| dock_actions(ws, &member)).collect();
+    let mut actions: Vec<Action<String>> = members
+        .into_iter()
+        .filter(|member| registered(member) && !rail_gone(app, member) && ws.hidden().iter().any(|(id, _)| id == member))
+        .flat_map(|member| dock_actions(ws, &member))
+        .collect();
     actions.push(Action::activate(panel.to_owned()));
     let os_windows = float_host(app);
     let remembered = remembered_float_rect(&app.ui, panel, float_area(app), os_windows);
@@ -999,11 +1268,17 @@ pub(crate) fn reveal_tool_panel(app: &mut VectorcraftApp, panel: &str) -> Result
     } else {
         reveal_panel(app, panel)?
     };
+    expand_group(app, panel)?;
+    Ok(shown)
+}
+
+/// Expand the group holding `panel` if it is minimized.
+pub(crate) fn expand_group(app: &mut VectorcraftApp, panel: &str) -> Result<(), String> {
     if group_minimized(layout_of(&app.ui), panel) {
         let ctx = app.ui_ctx.clone();
         apply(app, ctx.as_ref(), vec![Action::set_minimized(panel.to_owned(), false)])?;
     }
-    Ok(shown)
+    Ok(())
 }
 
 /// `window.collapseDock {collapsed?}`: collapse every dock column of panels to icons, or expand the
@@ -1311,28 +1586,53 @@ fn shared_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<
     shared_command_with(app, id, params, Extra::default())
 }
 
+/// `window.panel.layout`: runs the layout `action` and shows the panel it opens or activates. An action that opens a
+/// panel with no content to show is refused ([`check_opens`]).
+fn layout_command(app: &mut VectorcraftApp, action: Action<String>) -> Result<Value, String> {
+    if let Some(panel) = opened_by(&action) {
+        check_opens(app, panel)?;
+    }
+    let reveal = match &action {
+        Action::Activate { panel, .. } | Action::Open { panel, .. } => {
+            check_panel_reveal(app, panel)?;
+            Some(panel.clone())
+        }
+        Action::OpenAt { panel, .. } => Some(panel.clone()),
+        _ => None,
+    };
+    // A whole rect is a height and a place of the window's own, and so is the placement of an OS window.
+    let placed = match &action {
+        Action::Float { panel, .. }
+        | Action::MoveFloating { panel, .. }
+        | Action::MovePanel { panel, to: Target::Float { .. }, .. }
+        | Action::MoveGroup { panel, to: Target::Float { .. }, .. }
+        | Action::MoveColumn { panel, to: Target::Float { .. }, .. }
+        | Action::MoveWindow { panel, to: Target::Float { .. }, .. } => Some(panel.clone()),
+        Action::SetNative { panel, placement: Some(_), .. } if float_host(app) => Some(panel.clone()),
+        Action::Restore { panel, location, .. } if location.floating.is_some() => Some(panel.clone()),
+        _ => None,
+    };
+    let value = run(app, vec![action], reveal)?;
+    if placed.is_some() && app.dock_rt.float_growth.as_ref().map(|growth| &growth.panel) == placed.as_ref() {
+        app.dock_rt.float_growth = None;
+    }
+    Ok(value)
+}
+
 /// [`shared_command`], with the panel put where `extra.legacy` says instead of where the command
 /// puts it, and its group then minimized or restored (`extra.minimized`). Places a newly reopened float
 /// before the command uses its geometry.
 fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra: Extra) -> Result<Value, String> {
     let p: Params = serde_json::from_value(resolve_panels(params)?).map_err(|e| e.to_string())?;
     if id == "window.panel.layout" {
-        let action = p.action.ok_or("action is required")?;
-        let reveal = match &action {
-            Action::Activate { panel, .. } | Action::Open { panel, .. } => {
-                check_panel_reveal(app, panel)?;
-                Some(panel.clone())
-            }
-            Action::OpenAt { panel, .. } => Some(panel.clone()),
-            _ => None,
-        };
-        return run(app, vec![action], reveal);
+        return layout_command(app, p.action.ok_or("action is required")?);
     }
     let panel = p.panel.clone().ok_or("panel is required")?;
     if id == "window.panel.activate" {
         check_panel_reveal(app, &panel)?;
     }
     if !matches!(id, "window.panel.close" | "window.panel.minimize") {
+        check_opens(app, &panel)?;
         show_alone(app, &panel);
     }
     let os_windows = float_host(app);
@@ -1383,6 +1683,24 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
         _ if p.group => DragUnit::Group(panel.clone()),
         _ => DragUnit::Panel(panel.clone()),
     };
+    // Whether this floats the panel alone in a new window at its default height: no height is given or remembered. A
+    // panel that was closed comes back at the height it had. A tab split off a floating window opens at the default
+    // height whatever is remembered for it, which is the rect of the window it shared.
+    let joins = extra.legacy.is_some();
+    let one_panel = matches!(unit, DragUnit::Panel(_));
+    let shown_with = floating_window(layout, &panel).map_or(0, |window| window.panels().count());
+    let reopens = id == "window.panel.activate" && ws.hidden().iter().any(|(hidden, _)| hidden == &panel);
+    let floats_new = remembered.is_none() && !reopens && floating_window(ws.layout(), &panel).is_none();
+    // Only this command gives a window a height or a top.
+    let sizes = id == "window.panel.float";
+    let (height_given, top_given) = (sizes && p.height.is_some(), sizes && p.y.is_some());
+    let grows = MEASURED_FLOATS.contains(&panel.as_str())
+        && !height_given
+        && match id {
+            "window.panel.activate" => floats_new && shown_with == 1,
+            "window.panel.float" => !joins && ((one_panel && shown_with > 1) || (floats_new && (one_panel || shown_with == 1))),
+            _ => false,
+        };
     let dock_error = |e: craft::behavior::dock::DockError| e.to_string();
     let mut more = match (id, &extra.legacy) {
         ("window.panel.float" | "window.panel.dock", Some(legacy)) => legacy.actions(layout, &panel, p.group)?,
@@ -1428,8 +1746,20 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
         more.push(Action::set_minimized(panel.clone(), minimized));
     }
     actions.extend(more);
+    let height = floating_size(&panel).y.min(space.area.height());
+    let growth = grows.then(|| FloatGrowth { panel: panel.clone(), height, keeps_top: top_given, more: None });
+    let growing = app.dock_rt.float_growth.as_ref().is_some_and(|growth| growth.panel == panel);
     let reveal = (!matches!(id, "window.panel.close" | "window.panel.minimize")).then_some(panel);
-    run(app, actions, reveal)
+    let value = run(app, actions, reveal)?;
+    if grows || (growing && height_given) {
+        app.dock_rt.float_growth = growth;
+    } else if growing
+        && top_given
+        && let Some(growth) = &mut app.dock_rt.float_growth
+    {
+        growth.keeps_top = true;
+    }
+    Ok(value)
 }
 
 /// The actions that show `panel`, which is not in the layout: back where it was when it is hidden,
@@ -1578,7 +1908,7 @@ fn native_rect_in_app(ctx: Option<&egui::Context>, native: &Placement) -> Option
 
 /// Applies `actions` ([`apply`]) and brings `reveal`, the panel the command showed, into view ([`reveal_now`]). A closed
 /// panel that the actions open in a dock pass is in the layout only after the pass, and comes into view then.
-fn run(app: &mut VectorcraftApp, actions: Vec<Action<String>>, reveal: Option<String>) -> Result<Value, String> {
+pub(crate) fn run(app: &mut VectorcraftApp, actions: Vec<Action<String>>, reveal: Option<String>) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone();
     let changes = !actions.is_empty();
     let closed = apply(app, ctx.as_ref(), actions)?;
@@ -1663,10 +1993,15 @@ pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
         // Tall enough to show its Corners and Shared Edges sections, last in it, which the Corner
         // Tool's and Shared Edge Merge Tool's menu items open.
         crate::addons::pathtools::ID => egui::vec2(260.0, 660.0),
-        // Tall enough to show every control above its Advanced section, and that section's heading.
+        // Tall enough to show every control above its Advanced section, and that section's heading, in English. Its window
+        // grows where they need more ([`MEASURED_FLOATS`]).
         "imageTrace" => egui::vec2(260.0, 460.0),
         // Tall enough to show the CMYK sliders and the room of a full list of Recent Colors.
         "color" => egui::vec2(260.0, 440.0),
+        // Wide enough for two fields beside each other, and for the size buttons of Glyphs beside its slider.
+        "character" | "transform" | "glyphs" => egui::vec2(300.0, 360.0),
+        // Wide enough for its three buttons on one line in English.
+        "colorEffects" => egui::vec2(280.0, 360.0),
         crate::addons::packaging::preview::ID => egui::vec2(520.0, 440.0),
         // Tall enough to show its asset list and, in the lower half it gives them, the export settings of a 3D asset
         // above the Export button. A shorter dock area caps the window at its height.
@@ -1740,6 +2075,14 @@ pub(crate) struct Specs {
     grids: Vec<(String, DockGrid)>,
     /// How much taller than its rows the Color panel's flyout may be made under the theme: what its spectrum grows by.
     color_growth: f32,
+    /// The Swatch Strip's least `[width, height]` under the theme ([`crate::panels::swatch_strip::least_size`]).
+    strip_least: [f32; 2],
+    /// The widest minimum of the panels that share the Swatch Strip's floating window, 0 where there are none and while
+    /// the window is collapsed to icons: a flyout shows one group.
+    strip_beside: f32,
+    /// The panels of the Swatch Strip's group, the strip included, while its column is collapsed to icons: their flyout
+    /// may have kept the width of a slim strip.
+    strip_flyout: Vec<String>,
     /// Each panel that does not float now and has a [`remembered_float_rect`]: its id and the `[width, height]` it
     /// floats at when undocked. During a drag, each panel with a usable saved rect: the dock caps the size of a drop to
     /// its area.
@@ -1775,12 +2118,22 @@ impl Specs {
                 Some((panel.clone(), [rect.width(), rect.height()]))
             })
             .collect();
+        let strip = crate::panels::swatch_strip::ID;
+        let strip_beside = floating_window(layout, strip)
+            .filter(|window| !window.column.iconic)
+            .map_or(0.0, |window| window.panels().filter(|panel| *panel != strip).fold(0.0, |widest: f32, panel| widest.max(least_width(panel))));
+        let strip_id = strip.to_owned();
+        let strip_group = layout.place(&strip_id).filter(|_| layout.opens_in_flyout(&strip_id)).and_then(|place| layout.group(&place));
+        let strip_flyout = strip_group.map(|group| group.panels.clone()).unwrap_or_default();
         Specs {
             lang: crate::i18n::current().code(),
             toolbars: app.ui.custom_toolbars.iter().map(|bar| (bar.id, bar.name.clone())).collect(),
             libraries,
             grids,
             color_growth: 0.0,
+            strip_least: [0.0; 2],
+            strip_beside,
+            strip_flyout,
             float_sizes,
         }
     }
@@ -1805,6 +2158,11 @@ impl Specs {
     }
 }
 
+/// The minimum width of a panel other than the Swatch Strip.
+fn least_width(panel: &str) -> f32 {
+    if panel == "appearance" { APPEARANCE_MIN_WIDTH } else { PANEL_MIN_WIDTH }
+}
+
 impl PanelSpecs<String> for Specs {
     fn spec(&self, panel: &String) -> PanelSpec {
         let spec = PanelSpec::new(self.label(panel));
@@ -1818,19 +2176,27 @@ impl PanelSpecs<String> for Specs {
             GLYPHS_MIN_HEIGHT
         } else if LIST_PANELS.contains(&panel.as_str()) {
             LIST_PANEL_MIN_HEIGHT
+        } else if panel == crate::panels::swatch_strip::ID {
+            self.strip_least[1]
         } else {
             0.0
         };
-        let width = if panel == "appearance" { APPEARANCE_MIN_WIDTH } else { PANEL_MIN_WIDTH };
+        // A dock column takes the widest minimum of its panels, a floating window that of its first panel.
+        let width = if panel == crate::panels::swatch_strip::ID { self.strip_least[0].max(self.strip_beside) } else { least_width(panel) };
         let spec = match self.grids.iter().find(|(rail, _)| rail == panel) {
             Some((_, grid)) => spec.grid(*grid),
             None => spec.limits(SizeLimits::at_least(egui::vec2(width, height))),
         };
         let spec =
             if browser { spec.heights(DockHeights::new(GLYPHS_DEFAULT_HEIGHT).compact(GLYPHS_MIN_HEIGHT).fill(GLYPHS_DEFAULT_HEIGHT)) } else { spec };
-        // The Fonts panel pads its own parts and draws its rules to the group's edges.
-        let spec = if panel == crate::panels::FONTS_ID { spec.body_pad(Pad::None) } else { spec };
+        // The Fonts panel pads its own parts and draws its rules to the group's edges. A framed panel's frame pads its
+        // body and its footer.
+        let pads_itself =
+            panel == crate::panels::FONTS_ID || FRAMED_PANELS.contains(&panel.as_str()) || crate::panels::library_panel::parse(panel).is_some();
+        let spec = if pads_itself { spec.body_pad(Pad::None) } else { spec };
         let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
+        // A flyout holds the shown panel's minimum width only when that panel asks for a flyout width.
+        let spec = if self.strip_flyout.contains(panel) { spec.flyout_width(width) } else { spec };
         let spec = match self.float_sizes.iter().find(|(floated, _)| floated == panel) {
             Some((_, [width, height])) => spec.float_size(egui::vec2(*width, *height)),
             None => spec,
@@ -1859,8 +2225,10 @@ fn dock_drag(ctx: &egui::Context) -> bool {
 /// Brings the dock's spec model and rail set up to date: each edited, which moves its revision,
 /// only when it changed. `dragging` is as for [`Specs::of`].
 fn refresh_specs(app: &mut VectorcraftApp, ui: &egui::Ui, dragging: bool) {
-    let color_growth = ColorPanel::growth(Env::of(ui).tokens.tokens());
-    let now = Specs { color_growth, ..Specs::of(app, dragging) };
+    let env = Env::of(ui);
+    let color_growth = ColorPanel::growth(env.tokens.tokens());
+    let strip_least = crate::panels::swatch_strip::least_size(&StyleCx::of_env(ui.ctx(), &env)).into();
+    let now = Specs { color_growth, strip_least, ..Specs::of(app, dragging) };
     if *app.dock_rt.specs != now {
         app.dock_rt.specs.edit(|specs| *specs = now);
     }
@@ -2023,6 +2391,8 @@ impl DockPanels<String> for Panels<'_> {
         {
             self.app.dock_rt.drawing_layers.push(layer);
         }
+        // Before the body, which can take the press or the Escape.
+        crate::color_fields::follow_window(self.app, ui.ctx());
         crate::caught::dock_part(self.app, ui, panel, |app, ui| crate::dock::panel_body(app, ui, panel));
         // A floating panel's OS window runs a pass of its own, whose leftover keys the main window's pass never sees.
         if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
@@ -2155,6 +2525,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     app.dock_rt.shell = shell.cloned();
     app.dock_rt.floating_visible = Some((app.ui.screen_mode, shell.is_none_or(|shell| shell.panels_hidden() || shell.floating_visible())));
     app.dock_rt.visibility_pending = false;
+    app.dock_rt.tab_pending = false;
     let ctx = ui.ctx().clone();
     if std::mem::take(&mut app.dock_rt.release_keys) {
         focus::release_keyboard(&ctx);
@@ -2220,7 +2591,6 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
         .panel_menu_icon(IconId::new("menu"))
         .floating_rounded_body(true)
         .tab_look(PanelTabLook::Block)
-        .column_cards(ColumnCards::Stepped)
         .flush_docks(true)
         // A select or list that took the focus would read the letters of the tool shortcuts.
         .flyout_pointer_keeps_focus(true);
@@ -2344,6 +2714,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     }
     app.dock_rt.columns = output.columns;
     app.dock_rt.windows = output.windows;
+    grow_new_float(app);
     settle(app);
 }
 

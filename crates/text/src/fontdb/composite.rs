@@ -16,7 +16,7 @@ use vectorcraft_doc::text::CompositeClasses;
 use vectorcraft_doc::{CharClass, CharStyle, CompositeClass, CompositeFont, CompositePart, Digits, TextObject, TextRun};
 
 use super::face::FALLBACK_FAMILY;
-use super::{Arc, FontDb, FontFace, FontMatch};
+use super::{Arc, FontDb, FontFace, FontMatch, FontWait};
 
 /// A face [`FontDb::resolve`] found and how it matched.
 type Resolved = Option<(Arc<FontFace>, FontMatch)>;
@@ -60,10 +60,12 @@ static NEXT_LOAN: AtomicU64 = AtomicU64::new(1);
 
 /// Run `f` on a thread with a deep stack ([`vectorcraft_doc::depth::with_deep_stack`]), with the
 /// composite fonts the guards of this thread lend lent there too: a file read under a guard is
-/// measured in the same fonts on that thread.
+/// measured in the same fonts on that thread. This thread's [`FontWait`] is in effect there.
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
     let loans = LENT.try_with(|l| l.borrow().clone()).unwrap_or_default();
+    let wait = FontWait::current();
     vectorcraft_doc::depth::with_deep_stack(|| {
+        let _wait = wait.clone().enter();
         let _lent: Vec<LentCompositeFonts> = loans.iter().map(LentCompositeFonts::again).collect();
         f()
     })
@@ -275,15 +277,16 @@ impl FontDb {
 
     /// The fonts (family, style) composite font `name` sets `text` in: those of the parts its
     /// grapheme clusters fall in (each by its first character, as layout splits them), each once,
-    /// in the order first used; the Kanji part's for text without characters. `None` when `name` is
-    /// no composite font.
+    /// in the order first used; the Kanji part's for text without characters. Control characters, such
+    /// as line breaks, draw no glyph and don't count. `None` when `name` is no composite font.
     pub fn composite_fonts_for(&self, name: &str, text: &str) -> Option<Vec<(String, String)>> {
         let f = self.composite_font(name)?;
         let lookup = self.custom_lookup(&f);
         let mut classes: Vec<CompositeClass> = Vec::new();
-        for g in text.graphemes(true) {
+        let mut seen = std::collections::HashSet::new();
+        for g in text.graphemes(true).filter(|g| !g.chars().all(char::is_control)) {
             let c = g.chars().next().map_or(KANJI, |c| lookup.of(c));
-            if !classes.contains(&c) {
+            if seen.insert(c) {
                 classes.push(c);
             }
         }
@@ -347,6 +350,7 @@ impl FontDb {
         if graphemes.is_empty() {
             graphemes.push("");
         }
+        let as_typed = CharStyle::default();
         for g in graphemes {
             let class = g.chars().next().map_or(KANJI, |c| lookup.of(c));
             let found = face_of(class);
@@ -354,10 +358,10 @@ impl FontDb {
             if worst.as_ref().is_none_or(|(w, _)| rank(m) > rank(*w)) {
                 worst = Some((m, found.as_ref().map(|(face, _)| face.clone())));
             }
-            let missing = |c: &char| !found.as_ref().is_some_and(|(face, _)| face.covers(*c));
+            let face = found.as_ref().map(|(face, _)| &**face);
             match style {
-                Some(st) => lacking.extend(crate::cased_chars(g, st).filter(missing)),
-                None => lacking.extend(g.chars().filter(|c| !c.is_whitespace() && !c.is_control()).filter(missing)),
+                Some(st) => lacking.extend(crate::undrawn_chars(face, g, st)),
+                None => lacking.extend(crate::undrawn_chars(face, g, &as_typed).into_iter().filter(|c| !c.is_whitespace())),
             }
         }
         lacking.sort_unstable();

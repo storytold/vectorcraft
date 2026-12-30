@@ -312,11 +312,36 @@ fn immediate_pack_errors_reach_the_status_bar() {
     assert!(a.ui.status.contains("Couldn't remove") && a.ui.status.contains(remove_error), "{}", a.ui.status);
 }
 
+/// The warning that the selected characters must be selected again stays in the status bar beside the message
+/// about the pack, whether the command's reply has it or the window showed it before the install was announced.
+#[test]
+fn a_packs_message_keeps_the_warning_to_select_again() {
+    let mut a = app();
+    let both = |a: &VectorcraftApp| a.ui.status.contains("is installed") && a.ui.status.contains("Select them again.");
+    announce_end(&mut a, "kok", None, Some(FONT_REFLOW_SELECTION_WARNING));
+    assert!(both(&a), "from the reply: {}", a.ui.status);
+    a.status(FONT_REFLOW_SELECTION_WARNING);
+    announce_end(&mut a, "kok", None, None);
+    assert!(both(&a), "shown before: {}", a.ui.status);
+    announce_end(&mut a, "sv", None, None);
+    assert!(both(&a) && a.ui.status.contains("Swedish"), "a second install ended: {}", a.ui.status);
+    // The list that the bar asked for has no pack for the language.
+    a.language_packs.wanted = Some("kok".into());
+    tick(&mut a, &egui::Context::default());
+    let kept = a.ui.status.contains("There is no Language pack for Konkani yet.") && a.ui.status.ends_with("Select them again.");
+    assert!(kept, "the list arrived: {}", a.ui.status);
+    a.status("Saved");
+    announce_end(&mut a, "kok", None, None);
+    assert!(a.ui.status.ends_with("is installed."), "no warning: {}", a.ui.status);
+}
+
 #[test]
 fn a_deferred_install_schedules_its_completion_frame() {
     if !crate::testing::in_own_process("language_packs::desktop::tests::a_deferred_install_schedules_its_completion_frame") {
         return;
     }
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let _none = NoBackend;
     let fake = Fake::new("deferred-repaint", false);
     fake.enable_downloads().unwrap();
@@ -332,10 +357,9 @@ fn a_deferred_install_schedules_its_completion_frame() {
         out.textures_delta.clear();
         out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
     };
-    for _ in 0..3 {
-        tick(&mut a);
-    }
-    assert_eq!(tick(&mut a), Duration::MAX, "the idle host does not request a frame");
+    // A new context asks for a few frames of its own first.
+    let idles = (0..10).any(|_| tick(&mut a) == Duration::MAX);
+    assert!(idles, "the idle host does not request a frame: {:?}", ctx.repaint_causes());
 
     // The bar's request is pending when the fetch finishes and the host next ticks.
     assert!(refresh(&mut a, "kok"));
@@ -396,9 +420,13 @@ fn the_bar_names_hyphenation_only_where_it_needs_the_pack() {
 #[test]
 fn a_pack_row_names_hyphenation_only_where_type_gets_it() {
     let pack = |locale: &str, hyphenation| Pack { locale: locale.into(), hyphenation, ..konkani() };
-    assert_eq!(provides(&pack("de", true)), "Spelling and hyphenation");
-    assert_eq!(provides(&pack("de", false)), "Spelling");
-    assert_eq!(provides(&pack("hi", true)), "Spelling");
+    for locale in ["de", "sv", "tr"] {
+        assert_eq!(provides(&pack(locale, true)), "Spelling and hyphenation", "{locale}");
+        assert_eq!(provides(&pack(locale, false)), "Spelling", "{locale}");
+    }
+    for locale in ["hi", "nl"] {
+        assert_eq!(provides(&pack(locale, true)), "Spelling", "{locale}");
+    }
 }
 
 #[test]
@@ -418,6 +446,31 @@ fn closing_the_bar_hides_it_for_that_document() {
     konkani_document(&mut a);
     assert!(has(&settled(&mut a), "needs a Language pack"), "another document in the language offers it again");
     assert!(installed().is_empty(), "nothing installed without a click");
+}
+
+/// A regional pack is named by its own entry of the documents' languages, and by its language where it has none.
+#[test]
+fn a_regional_pack_is_named_by_its_own_language() {
+    assert_eq!(language_name("pt-br", Some("Português (Brasil)")), "Portuguese: Brazilian (Português (Brasil))");
+    assert_eq!(language_name("pt-pt", Some("Português")), "Portuguese (Português)");
+    assert_eq!(language_name("nn", None), "Norwegian: Nynorsk");
+}
+
+/// A pack is named by the script its tag names, with or without a region. Kashmiri without a script is
+/// written in Arabic letters.
+#[test]
+fn a_pack_is_named_by_its_script() {
+    for (tag, name) in [
+        ("ks", "Kashmiri: Arabic"),
+        ("ks-in", "Kashmiri: Arabic"),
+        ("ks-deva-in", "Kashmiri: Devanagari"),
+        ("sr-latn-rs", "Serbian: Latin"),
+        ("sr", "Serbian: Cyrillic"),
+        ("de-at", "German"),
+        ("en-au", "English: USA"),
+    ] {
+        assert_eq!(language_name(tag, None), name, "{tag}");
+    }
 }
 
 /// Text from the index isn't ours to trust: control, bidi and tag characters are taken out and it is cut short.

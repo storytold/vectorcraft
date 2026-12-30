@@ -810,6 +810,12 @@ font-technology	Variable	Variables
 	Edit Path	Modifier le tracé
 	Mask	Masque
 	Crop Marks	Traits de coupe
+page-box	Art	Illustration
+page-box	Bleed	Fond perdu
+page-box	Bounding Box	Boîte englobante
+page-box	Crop	Recadrage
+page-box	Media	Support
+page-box	Trim	Rognage
 	Crop To	Recadrer selon
 	Crystallize Tool	Outil Cristallisation
 	CSS Properties	Propriétés CSS
@@ -9870,7 +9876,7 @@ breakText	Glyphs	Glyphes
 @msg	give a pattern name or select an object painted with a pattern	indiquez un nom de motif ou sélectionnez un objet peint avec un motif
 @msg	give at least one of clip, invert, disabled, linked	indiquez au moins l’un des paramètres clip, invert, disabled, linked
 @msg	give color, none, swatch or gradient	indiquez color, none, swatch ou gradient
-@msg	give color, none, swatch, gradient or opacity	indiquez color, none, swatch, gradient ou opacity
+@msg	give color, none, swatch, gradient, pattern or opacity	indiquez color, none, swatch, gradient, pattern ou opacity
 @msg	give dataBase64	indiquez dataBase64
 @msg	give either at (a click) or area (a path drawn around the overlaps)	indiquez soit at (un clic), soit area (un tracé dessiné autour des chevauchements)
 @msg	give exactly one of `path`, `data` and `dataBase64`	indiquez exactement un paramètre parmi `path`, `data` et `dataBase64`

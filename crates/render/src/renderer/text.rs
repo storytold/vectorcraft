@@ -4,23 +4,40 @@ use super::{
     holds_type, image_mip, ink, kurbo, lru, peniko, place, proof, stain_bits, text_geom, text_geom_snapped, vello_cpu,
 };
 use super::{AntiAlias, Pixmap, single_threaded_context};
+use crate::frame::StainPaints;
 use crate::paint;
-use crate::text_geom::RunItems;
+use crate::text_geom::{GlyphPlacement, RunItems};
+use crate::thin::Outline;
 use crate::{MAX_RASTER_SIDE, TypeAntiAlias, TypeEdgeEntry};
+use std::borrow::Cow;
+use vectorcraft_color::Paint;
 use vectorcraft_doc::overprint::{DiscardWhite, is_white};
+use vectorcraft_doc::symbol_overrides::shared_art_in_images;
+
+impl PlacedEntry {
+    /// Whether the placement still has the same source art, font inputs and stain paints.
+    fn matches_placement(&self, art: &Arc<Node>, stains: &StainPaints<&Paint>) -> bool {
+        std::ptr::eq(self.art.as_ptr(), Arc::as_ptr(art))
+            && self.fonts.is_none_or(|g| g == vectorcraft_text::layout_inputs())
+            && self.stains.as_ref() == *stains
+    }
+}
 
 impl Renderer {
     /// The type path of type `n` with its own fills and strokes ([`Node::type_path_shape`]), which
-    /// paint behind the characters.
+    /// paint behind the characters. One with effects that apply through its art, such as Crop Marks,
+    /// draws that art, as any path does ([`Self::draw_object_fx`]).
     pub(super) fn draw_type_path(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
-        if let Some(shape) = n.type_path_shape()
-            && let NodeKind::Path { path, rule, .. } = &shape.kind
-        {
+        let Some(shape) = n.type_path_shape() else { return };
+        if fx::has_object_fx(&shape) {
+            return self.draw_object_fx(ctx, f, &Arc::new(shape), false);
+        }
+        if let NodeKind::Path { path, rule, .. } = &shape.kind {
             self.draw_shape(ctx, f, &shape, &path.to_bezpath(), *rule);
         }
     }
 
-    pub(super) fn draw_text(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject) {
+    pub(crate) fn draw_text(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject) {
         self.draw_type_path(ctx, f, n);
         let t = &*f.doc.inline_resolved(t);
         // Type drawn as `fx_owner` (the node `draw_arc` is drawing, or type art that `fx_arts`
@@ -34,10 +51,23 @@ impl Renderer {
         self.draw_text_geom(ctx, f, n, t, &g, kept);
     }
 
+    /// The highlights of `a` ([`draw_highlights`]), type drawn by its outlines where its glyphs are,
+    /// for the raster effects on its own fills and strokes.
+    pub(crate) fn draw_outlined_type_highlights(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
+        let NodeKind::Text(t) = &a.kind else { return };
+        let t = &*f.doc.inline_resolved(t);
+        let g = match f.text_snap(t) {
+            Some(xf) => Arc::new(text_geom_snapped(t, Some(xf))),
+            None => self.text_geom_of(a, t).0,
+        };
+        draw_highlights(ctx, f, t, &g);
+    }
+
     /// Draw the inline graphics of type `t` (laid out in `g`): each symbol's art through the
     /// normal node path, placed by the layout (inside the text's own transparency group, so its
-    /// opacity and blend mode apply). A missing symbol draws nothing.
-    fn draw_inlines(&mut self, ctx: &mut RenderContext, f: &Frame, t: &TextObject, g: &TextGeom) {
+    /// opacity and blend mode apply). The images that the art places count those around the type `n`
+    /// ([`shared_art_in_images`]). A missing symbol draws nothing.
+    fn draw_inlines(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, t: &TextObject, g: &TextGeom) {
         if g.inlines.is_empty() && !t.runs.iter().any(|r| r.inline.is_some()) {
             return;
         }
@@ -54,7 +84,11 @@ impl Renderer {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
             let Some(sym) = f.symbols.symbol(&art.symbol) else { continue };
             let placement = f.doc.inline_placement(&art.symbol, t.xf * ig.xf);
-            let (node, kept) = self.placed_art(&sym.art, placement.xf, Some(placement.stroke_scale), None);
+            let (node, kept) = match shared_art_in_images(&sym.art, n) {
+                // The key of kept art does not tell the images around the type apart.
+                Some(counted) => (place(&counted, placement.xf, Some(placement.stroke_scale), None), false),
+                None => self.placed_art(&sym.art, placement.xf, Some(placement.stroke_scale), None),
+            };
             let source = f.source_symbol(&art.symbol).map(|sym| crate::frame::SourceArt::inline(&sym.art, f.unseparated_art));
             let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
             self.draw_placed_art(ctx, &frame, &node, kept);
@@ -73,19 +107,22 @@ impl Renderer {
     /// placed again when the fonts or the hyphenation exceptions change.
     pub(super) fn placed_art(&mut self, art: &Arc<Node>, xf: Affine, stroke_scale: Option<f64>, inst: Option<&Node>) -> (Arc<Node>, bool) {
         let kept_kind = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || vectorcraft_doc::live::is_live(art);
-        // An instance with appearance changes of its own, or that scales the strokes in its art,
-        // isn't kept: the key doesn't tell them apart.
+        // An instance with appearance changes of its own, that scales the strokes in its art, or whose
+        // art counts the images around it, isn't kept: the key doesn't tell them apart.
         let overridden = inst.is_some_and(|i| {
-            !i.extras().symbol_overrides.is_empty() || i.extras().repeater_color.is_some() || vectorcraft_doc::symbol_overrides::scales_art_strokes(i)
+            !i.extras().symbol_overrides.is_empty()
+                || i.extras().repeater_color.is_some()
+                || vectorcraft_doc::symbol_overrides::scales_art_strokes(i)
+                || vectorcraft_doc::symbol_overrides::counts_images(art, i)
         });
         if !kept_kind || overridden || fx::has_object_fx(art) {
             return (place(art, xf, stroke_scale, inst), false);
         }
         let stain = stain_bits(inst.and_then(vectorcraft_brush::stain));
+        let stains = StainPaints::of(inst);
         let key = (Arc::as_ptr(art) as usize, xf.as_coeffs().map(f64::to_bits), stroke_scale.map(f64::to_bits), stain);
         if let Some(e) = self.placed_arts.get(&key, self.stamp)
-            && std::ptr::eq(e.art.as_ptr(), Arc::as_ptr(art))
-            && e.fonts.is_none_or(|g| g == vectorcraft_text::layout_inputs())
+            && e.matches_placement(art, &stains)
             && e.slice.is_none()
         {
             return match &e.placed {
@@ -94,7 +131,7 @@ impl Renderer {
             };
         }
         let placed = place(art, xf, stroke_scale, inst);
-        let inserted = self.keep_placed(key, art, &placed, None);
+        let inserted = self.keep_placed(key, art, &placed, None, &stains);
         (placed, inserted)
     }
 
@@ -119,16 +156,17 @@ impl Renderer {
     ) -> Option<(Arc<Node>, bool)> {
         let kept_kind = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || vectorcraft_doc::live::is_live(art);
         let stain = stain_bits(vectorcraft_brush::stain(inst));
+        let stains = StainPaints::of(Some(inst));
         let key = (Arc::as_ptr(art) as usize, xf.as_coeffs().map(f64::to_bits), None, stain);
         // As in `placed_art`, an instance with appearance changes of its own isn't kept.
         let overridden = !inst.extras().symbol_overrides.is_empty()
             || inst.extras().repeater_color.is_some()
-            || vectorcraft_doc::symbol_overrides::scales_art_strokes(inst);
+            || vectorcraft_doc::symbol_overrides::scales_art_strokes(inst)
+            || vectorcraft_doc::symbol_overrides::counts_images(art, inst);
         let mut keeps = kept_kind && !overridden && !fx::has_object_fx(art);
         if keeps
             && let Some(e) = self.placed_arts.get(&key, self.stamp)
-            && std::ptr::eq(e.art.as_ptr(), Arc::as_ptr(art))
-            && e.fonts.is_none_or(|g| g == vectorcraft_text::layout_inputs())
+            && e.matches_placement(art, &stains)
             && let (Some(PlacedSlice { map: was, most, patterns }), placed) = (e.slice.clone(), e.placed.clone())
             && was == *map
             && patterns.is_none_or(|p| p.same_patterns(&self.doc_inputs(doc)))
@@ -155,7 +193,7 @@ impl Renderer {
         self.note_symbols_admitted(most);
         let kept = keeps && {
             let patterns = fx::Reads::of(art).shows_definitions().then(|| self.doc_inputs(doc));
-            self.keep_placed(key, art, &placed, Some(PlacedSlice { map: *map, most, patterns }))
+            self.keep_placed(key, art, &placed, Some(PlacedSlice { map: *map, most, patterns }), &stains)
         };
         Some((placed, kept))
     }
@@ -163,15 +201,16 @@ impl Renderer {
     /// Keep `placed`, symbol art `art` as placed under `key` (through 9-slice guides when `slice`
     /// is given, see [`PlacedEntry::slice`]), unless `art` depends on the document
     /// ([`depends_on_document`]): then the entry records that it is placed again in every frame.
-    /// Whether `placed` is kept.
-    fn keep_placed(&mut self, key: PlacedKey, art: &Arc<Node>, placed: &Arc<Node>, slice: Option<PlacedSlice>) -> bool {
+    /// `stains` is [`PlacedEntry::stains`]. Whether `placed` is kept.
+    fn keep_placed(&mut self, key: PlacedKey, art: &Arc<Node>, placed: &Arc<Node>, slice: Option<PlacedSlice>, stains: &StainPaints<&Paint>) -> bool {
         let kept = (!depends_on_document(art)).then(|| placed.clone());
         let keeps = kept.is_some();
         let fonts = (keeps && holds_type(art)).then(vectorcraft_text::layout_inputs);
         // The bytes count the key and the entry, the art's allocation that the weak reference
         // keeps, and the kept art.
         let bytes = size_of::<(PlacedKey, PlacedEntry, Node)>() + kept.as_deref().map_or(0, lru::node_bytes);
-        let inserted = self.placed_arts.insert(key, PlacedEntry { art: Arc::downgrade(art), placed: kept, fonts, slice }, bytes, self.stamp);
+        let entry = PlacedEntry { art: Arc::downgrade(art), placed: kept, fonts, slice, stains: stains.cloned() };
+        let inserted = self.placed_arts.insert(key, entry, bytes, self.stamp);
         keeps && inserted
     }
 
@@ -278,7 +317,7 @@ impl Renderer {
             for art in g.colours.iter() {
                 self.draw_colour_glyph(ctx, f, art, t.xf);
             }
-            self.draw_inlines(ctx, f, t, g);
+            self.draw_inlines(ctx, f, n, t, g);
             return;
         }
         let tb = t.xf.transform_rect_bbox(g.bounds);
@@ -319,28 +358,14 @@ impl Renderer {
         if let Some(all) = &all {
             self.draw_text_items(ctx, f, n, below, (all, stroke_all.as_ref().unwrap_or(all)), tb);
         }
-        if f.opts.highlight_substitutions {
-            for (on, path) in [
-                (f.opts.highlight_substituted_fonts, Some(&g.substituted_fonts)),
-                (f.doc.setup.highlight_substituted_glyphs, Some(&g.substituted_glyphs)),
-                // Measured only when shown: it lays the text out again.
-                (f.opts.highlight_alternate_glyphs, f.opts.highlight_alternate_glyphs.then(|| g.alternate_glyphs(t))),
-            ] {
-                let Some(path) = path else { continue };
-                if on && !path.elements().is_empty() {
-                    ctx.set_transform(xf);
-                    ctx.set_fill_rule(peniko::Fill::NonZero);
-                    ctx.set_paint(f.editor_paint(SUBSTITUTED));
-                    ctx.fill_path(path);
-                }
-            }
-        }
-        let original_colours = separation_glyph_colours(f, n, t, g);
-        let colours = original_colours.as_ref().unwrap_or(&g.colours);
+        draw_highlights(ctx, f, t, g);
+        let original = separation_glyph_colours(f, n, t, g);
+        let colours = original.as_ref().map_or(&g.colours, |glyphs| &glyphs.colours);
+        let images = original.as_ref().and_then(|glyphs| glyphs.images.as_ref()).unwrap_or(&g.images);
         for (i, run) in t.runs.iter().enumerate() {
             let (overprint_fill, overprint_stroke) = overprints_for_run((i, run));
             // Colour bitmap glyphs paint themselves: the run's fill and stroke don't.
-            for (image, to_text) in g.images.of(i) {
+            for (image, to_text) in images.of(i) {
                 overprint(ctx, false);
                 self.draw_glyph_image(ctx, f, image, t.xf * *to_text);
             }
@@ -365,17 +390,16 @@ impl Renderer {
                 && gradient.contour().is_some()
             {
                 overprint(ctx, run.style.overprint_fill);
-                self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, true);
+                self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, (true, false));
             } else {
                 let blend = darken(overprint_fill);
                 let probed = f.probes_paint(fill, blend);
                 overprint(ctx, overprint_fill && !probed);
                 let mut draw = |r: &mut Self, ctx: &mut RenderContext, f: &Frame| {
                     ctx.set_transform(f.view * t.xf);
-                    ctx.set_fill_rule(peniko::Fill::NonZero);
                     if paint::set_fill_paint(ctx, fill, g.bounds, f, r) {
                         r.fold_alpha(ctx, f.ink, fill);
-                        ctx.fill_path(path);
+                        r.fill_shown(ctx, f, Cow::Borrowed(path), Outline::Fill(FillRule::NonZero));
                     }
                 };
                 if probed {
@@ -409,7 +433,7 @@ impl Renderer {
             }
         }
         overprint(ctx, false);
-        self.draw_inlines(ctx, f, t, g);
+        self.draw_inlines(ctx, f, n, t, g);
         if let Some(all) = &all {
             self.draw_text_items(ctx, f, n, above, (all, stroke_all.as_ref().unwrap_or(all)), tb);
         }
@@ -513,7 +537,8 @@ impl Renderer {
         let linear = fx::linear_key(output);
         let shift = output.translation();
         let settings = (t.anti_alias, threshold, f.opts.anti_alias, f.opts.precise, self.alpha.to_bits());
-        let inputs = own.then(|| self.raster_inputs(f, n, fx::Reads::of(n)));
+        // The pixels count as made art where they are drawn in it.
+        let inputs = own.then(|| self.on_own_pixels(|r| r.raster_inputs(f, n, fx::Reads::of(n))).with(self.in_made_art));
         let whole = |v: f64| (v - v.round()).abs() < 1e-6;
         let kept = inputs.as_ref().and_then(|inputs| {
             let e = self.type_edges.get(&key, self.stamp)?;
@@ -526,28 +551,36 @@ impl Renderer {
                 if e.lobe_fallback {
                     crate::effects::stroke::note_lobe_fallback();
                 }
-                fx::add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
-                (e.image.clone(), ox, oy, e.contour_fallbacks, e.band_pixels.clone())
+                e.nesting.note();
+                e.warnings.replay();
+                (e.image.clone(), ox, oy, (e.contours, e.made), e.band_pixels.clone())
             })
         });
         let (image, ox, oy) = match kept {
-            Some((image, x, y, fallbacks, band_pixels)) => {
-                self.stats.contour_fallbacks += fallbacks;
+            Some((image, x, y, (contours, made), band_pixels)) => {
+                self.stats.add_contours(contours);
+                self.made_drawn = self.made_drawn.saturating_add(made);
                 self.replay_band_pixels(&band_pixels);
                 (image, x, y)
             }
             None => {
-                let before = self.stats.contour_fallbacks;
-                let (band_fallbacks, work_fallbacks) = (fx::rasterize_band_fallbacks(), fx::band_work_fallbacks());
-                let ((pm, lobe_fallback), band_pixels) = self.record_band_pixels(|r| {
-                    crate::effects::stroke::with_lobe_fallback(|| r.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold))
+                let (before, made_before) = (self.stats.contours(), self.made_drawn);
+                let sized = (self.stats.drafted, self.stats.view_sized);
+                let (warnings, work_fallbacks) = (crate::paint::DrawMark::now(), fx::band_work_fallbacks());
+                let (((pm, lobe_fallback), nesting), band_pixels) = self.record_band_pixels(|r| {
+                    crate::pattern::with_nesting(|| {
+                        crate::effects::stroke::with_lobe_fallback(|| r.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold))
+                    })
                 });
                 self.stats.type_edges += 1;
                 let image = Arc::new(pm);
-                // Type whose pattern tiles depend on the frame's remaining band work is not kept.
-                if let Some(inputs) = inputs.filter(|_| fx::band_work_fallbacks() == work_fallbacks) {
+                // Type whose pattern tiles depend on the frame's remaining band work is not kept, nor is
+                // type drawn with a draft of its contour gradient or with cells that depend on the
+                // frame's size.
+                let same_size = (self.stats.drafted, self.stats.view_sized) == sized;
+                if let Some(inputs) = inputs.filter(|_| fx::band_work_fallbacks() == work_fallbacks && same_size) {
                     let bytes = usize::from(w) * usize::from(h) * 4 + lru::node_bytes(n);
-                    let contour_fallbacks = self.stats.contour_fallbacks - before;
+                    let contours = self.stats.contours_since(before);
                     let e = TypeEdgeEntry {
                         node: n.clone(),
                         linear,
@@ -556,9 +589,11 @@ impl Renderer {
                         shift,
                         origin: (x0, y0),
                         lobe_fallback,
+                        nesting,
                         image: image.clone(),
-                        contour_fallbacks,
-                        rasterize_band_fallbacks: fx::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
+                        made: self.made_drawn.saturating_sub(made_before),
+                        contours,
+                        warnings: warnings.warnings(),
                         band_pixels,
                     };
                     self.type_edges.insert(key, e, bytes, self.stamp);
@@ -566,13 +601,15 @@ impl Renderer {
                 (image, x0, y0)
             }
         };
-        ctx.set_transform(grid.inverse() * Affine::translate((ox, oy)));
+        let place = grid.inverse() * Affine::translate((ox, oy));
+        ctx.set_transform(place);
         // The pixmap maps onto the rect pixel for pixel, each one on a pixel of the output.
         ctx.reset_paint_transform();
         let sampler = peniko::ImageSampler { quality: peniko::ImageQuality::Low, ..Default::default() };
-        let (iw, ih) = (f64::from(image.width()), f64::from(image.height()));
+        let rect = Rect::new(0.0, 0.0, f64::from(image.width()), f64::from(image.height()));
         ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(image), sampler });
-        ctx.fill_rect(&Rect::new(0.0, 0.0, iw, ih));
+        ctx.fill_rect(&rect);
+        self.count_image(ctx, place, &rect);
         ctx.set_transform(Affine::IDENTITY);
         true
     }
@@ -602,11 +639,8 @@ impl Renderer {
         let draw = |r: &mut Self, frame: &Frame, n: &Node, t: &TextObject| {
             let mut off = single_threaded_context(w, h);
             off.set_aliasing_threshold(threshold);
-            r.inside_layer(|r| r.draw_text_geom(&mut off, frame, n, t, g, kept));
-            off.flush();
-            let mut pm = Pixmap::new(w, h);
-            off.render_with(&mut pm, &mut r.resources, r.raster);
-            pm
+            let settings = r.raster;
+            r.on_own_pixels(|r| r.render_apart(&mut off, settings, |r, off| r.draw_text_geom(off, frame, n, t, g, kept)))
         };
         let mut sharp = TextObject { anti_alias: TypeAntiAlias::Sharp, ..t.clone() };
         // The edge method runs only for knockout paint. Coverage uses black as a proxy for it.
@@ -645,15 +679,16 @@ impl Renderer {
                 black(item.paint_mut());
                 match item {
                     AppearanceItem::Fill(fl) => fl.opacity = 1.0,
-                    AppearanceItem::Stroke(st) => st.opacity = 1.0,
+                    // A brush would take its color from the kept paint.
+                    AppearanceItem::Stroke(st) => (st.opacity, st.plate_source) = (1.0, None),
                 }
             }
             // The coverage leaves out the opacity folded in from the object the type is drawn in
             // (a translucent brushed path), which the pixels already take.
             let folded = std::mem::replace(&mut r.alpha, 1.0);
-            let fallbacks = r.stats.contour_fallbacks;
+            let contours = r.stats.contours();
             let covered = draw(r, frame, &inked, &ink);
-            r.stats.contour_fallbacks = fallbacks;
+            r.stats.restore_contours(contours);
             r.alpha = folded;
             for (p, c) in pm.data_mut().iter_mut().zip(covered.data()) {
                 *p = edge_pixel(*p, c.a, t.anti_alias);
@@ -714,10 +749,9 @@ impl Renderer {
                         if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
                             && g.contour().is_some()
                         {
-                            r.draw_contour(ctx, f, g, all, FillRule::NonZero, true);
+                            r.draw_contour(ctx, f, g, all, FillRule::NonZero, (true, false));
                         } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, r) {
-                            ctx.set_fill_rule(peniko::Fill::NonZero);
-                            ctx.fill_path(all);
+                            r.fill_shown(ctx, f, Cow::Borrowed(all), Outline::Fill(FillRule::NonZero));
                         }
                     });
                 }
@@ -751,14 +785,15 @@ impl Renderer {
         // Shrunk before it is inked, as images are (`draw_image_in`).
         let unit = f.view * xf * Affine::scale_non_uniform(image.width as f64, image.height as f64);
         let (key, pm) = image_mip(key, pm, unit);
-        let (key, pm) = ink::ink_image(&key, &pm, f.ink, Some(&image.blob), true);
-        let pm = match f.plates {
-            Some(lut) => proof::plate_image(lut, &key, &pm, Some(&image.blob), true).1,
+        let Some((key, pm)) = ink::ink_image(&key, &pm, f.ink, Some(&image.blob), true) else { return };
+        let pm = match f.plates.map(|lut| proof::plate_image(lut, &key, &pm, Some(&image.blob), true)) {
+            Some(Some((_, pm))) => pm,
+            Some(None) => return,
             None => pm,
         };
         let sx = image.width as f64 / pm.width().max(1) as f64;
         let sy = image.height as f64 / pm.height().max(1) as f64;
-        let quality = if f.opts.smooth_images { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
+        let quality = if f.opts.smooths_image(f.view * xf) { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
         ctx.set_paint(vello_cpu::Image {
             image: vello_cpu::ImageSource::Pixmap(pm),
             sampler: peniko::ImageSampler { quality, ..Default::default() },
@@ -766,7 +801,30 @@ impl Renderer {
         ctx.set_transform(f.view * xf);
         ctx.set_paint_transform(Affine::scale_non_uniform(sx, sy));
         ctx.fill_rect(&image.rect());
+        self.count_image(ctx, f.view * xf, &image.rect());
         ctx.reset_paint_transform();
+    }
+}
+
+/// Fill the glyphs of type `t` (laid out in `g`) that the frame highlights: those drawn in a
+/// substitute for a missing font or glyph, and alternate glyphs.
+fn draw_highlights(ctx: &mut RenderContext, f: &Frame, t: &TextObject, g: &TextGeom) {
+    if !f.opts.highlight_substitutions {
+        return;
+    }
+    for (on, path) in [
+        (f.opts.highlight_substituted_fonts, Some(&g.substituted_fonts)),
+        (f.doc.setup.highlight_substituted_glyphs, Some(&g.substituted_glyphs)),
+        // Measured only when shown: it lays the text out again.
+        (f.opts.highlight_alternate_glyphs, f.opts.highlight_alternate_glyphs.then(|| g.alternate_glyphs(t))),
+    ] {
+        let Some(path) = path else { continue };
+        if on && !path.elements().is_empty() {
+            ctx.set_transform(f.view * t.xf);
+            ctx.set_fill_rule(peniko::Fill::NonZero);
+            ctx.set_paint(f.editor_paint(SUBSTITUTED));
+            ctx.fill_path(path);
+        }
     }
 }
 
@@ -946,25 +1004,118 @@ fn edge_pixel(p: vello_cpu::color::PremulRgba8, c: u8, m: TypeAntiAlias) -> vell
     vello_cpu::color::PremulRgba8 { r: scale(p.r).min(a), g: scale(p.g).min(a), b: scale(p.b).min(a), a }
 }
 
-/// The foreground of a COLR glyph comes from the original run. Its ink is
-/// separated once along with the glyph's font palette.
-fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom) -> Option<RunItems<Arc<Node>>> {
-    if g.colours.is_empty() {
-        return None;
-    }
-    let NodeKind::Text(original) = &f.unseparated_node(node.id)?.kind else { return None };
-    if original.runs.len() != t.runs.len() {
+struct SeparationGlyphs {
+    colours: RunItems<Arc<Node>>,
+    images: Option<RunItems<GlyphPlacement>>,
+}
+
+/// The foreground of a COLR glyph comes from the original run, including when the layers are
+/// rasterized into a bitmap from retained run paints. Its ink is
+/// separated once along with the glyph's font palette. Type in art made while drawing is not in the
+/// document, so its runs keep the paints they had ([`proof::separate_generated`]).
+fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom) -> Option<SeparationGlyphs> {
+    if (g.colours.is_empty() && g.images.is_empty()) || f.unseparated.is_none() {
         return None;
     }
     let mut source = t.clone();
-    for (run, raw) in source.runs.iter_mut().zip(&original.runs) {
-        run.style.fill.clone_from(&raw.style.fill);
-        run.style.stroke.clone_from(&raw.style.stroke);
+    let mut kept = false;
+    for style in source.runs.iter_mut().map(|r| &mut r.style) {
+        for (paint, own) in [(&mut style.fill, style.fill_plate_source.take()), (&mut style.stroke, style.stroke_plate_source.take())] {
+            if let Some(own) = own {
+                *paint = *own;
+                kept = true;
+            }
+        }
+    }
+    if !kept {
+        if g.colours.is_empty() {
+            return None;
+        }
+        let NodeKind::Text(original) = &f.unseparated_node(node.id)?.kind else { return None };
+        restore_run_paints(&mut source, original)?;
     }
     let mut layout = vectorcraft_text::layout_for_proof(vectorcraft_text::FontDb::global(), &source);
     if let Some(xf) = f.text_snap(t) {
         layout.snap_to_pixels(xf);
     }
     let colours = layout.glyphs.iter().filter(|g| !g.off_path).filter_map(|g| Some((g.run, Arc::new(g.placed_colour(Affine::IDENTITY)?)))).collect();
-    Some(RunItems::new(colours))
+    let images = kept.then(|| {
+        let items = layout.glyphs.iter().filter(|g| !g.off_path).filter_map(|g| {
+            let (image, xf) = g.placed_image()?;
+            Some((g.run, (Arc::clone(image), xf)))
+        });
+        RunItems::new(items.collect())
+    });
+    Some(SeparationGlyphs { colours: RunItems::new(colours), images })
+}
+
+fn restore_run_paints(placed: &mut TextObject, source: &TextObject) -> Option<()> {
+    if placed.runs.len() != source.runs.len() {
+        return None;
+    }
+    for (run, raw) in placed.runs.iter_mut().zip(&source.runs) {
+        run.style.fill.clone_from(&raw.style.fill);
+        run.style.stroke.clone_from(&raw.style.stroke);
+    }
+    Some(())
+}
+
+/// Restore the source inks on the type as it is placed, keeping its layout and row settings.
+pub(crate) fn type_with_source_paints(placed: &Node, source: &Node) -> Option<Node> {
+    let mut n = placed.clone();
+    let (NodeKind::Text(t), NodeKind::Text(raw)) = (&mut n.kind, &source.kind) else { return None };
+    restore_run_paints(t, raw)?;
+    let mut source = source.clone();
+    let relative = t.xf * raw.xf.inverse();
+    if raw.xf != t.xf && relative.is_finite() {
+        source.transform(relative, false);
+    }
+    restore_row_paints(&mut n.appearance.items, &source.appearance.items);
+    if let NodeKind::Text(raw) = &source.kind
+        && let (Some(frame), Some(raw_frame)) = (t.type_path_paint.as_deref_mut(), raw.type_path_paint.as_deref())
+    {
+        restore_row_paints(&mut frame.items, &raw_frame.items);
+    }
+    Some(n)
+}
+
+fn restore_row_paints(placed: &mut [AppearanceItem], source: &[AppearanceItem]) {
+    if placed.len() == source.len() && placed.iter().zip(source).all(|(a, b)| a.is_fill() == b.is_fill()) {
+        for (row, raw) in placed.iter_mut().zip(source) {
+            row.paint_mut().clone_from(raw.paint());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+
+    use crate::Renderer;
+
+    /// Placed symbol art is used again for the same stain, and not for a stain of the same color in
+    /// another swatch.
+    #[test]
+    fn placed_symbol_art_is_kept_for_each_swatch_of_a_stain() {
+        let mut r = Renderer::new();
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), black);
+        let art = Arc::new(Node::group(NodeId(2), vec![Arc::new(square)]));
+        let [first, again, other] = ["Ink", "Ink", "Varnish"].map(|swatch| {
+            let stain = Paint::Solid { color: Color::rgb(0.0, 0.0, 1.0), swatch: Some(swatch.into()), tint: 1.0 };
+            let mut instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+            instance.appearance = Appearance::basic(stain, Paint::None, 0.0).into();
+            r.placed_art(&art, Affine::IDENTITY, None, Some(&instance)).0
+        });
+        assert!(Arc::ptr_eq(&first, &again), "the same stain");
+        let shown = [&first, &other].map(|art| match art.children().unwrap()[0].appearance.fill_paint() {
+            Paint::Solid { swatch, .. } => swatch,
+            paint => panic!("{paint:?}"),
+        });
+        assert_eq!(shown, [Some("Ink".to_owned()), Some("Varnish".to_owned())]);
+    }
 }

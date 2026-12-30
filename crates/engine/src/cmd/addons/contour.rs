@@ -4,15 +4,12 @@
 //! original stays where it is. Running the command on an object that already carries an Offset
 //! Path effect (a Contour made earlier) changes that effect instead of nesting another one.
 
-#[cfg(test)]
-mod tests;
-
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_render::effects;
 
 use super::super::edit::{copy_above, selected_roots};
-use super::super::pathops::{length_given, number_given};
+use super::super::pathops::{MITER_LIMITS, length_given, number_given_in};
 use super::super::{CommandSpec, EngineError, NodeId, Result, Session, bad, cmd, has_selection, text_param};
 
 const C: &str = "addon.contour.set";
@@ -49,7 +46,7 @@ fn contour(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "offset out of range"));
     }
     let joins = joins_for(text_param(p, "corners", C)?)?;
-    let miter = number_given(p, "miterLimit", C)?.unwrap_or(4.0).clamp(1.0, 500.0);
+    let miter = number_given_in(p, "miterLimit", 4.0, MITER_LIMITS, C)?;
     let effect = effects::new_effect(EFFECT, &json!({"offset": offset, "joins": joins, "miterLimit": miter}))
         .ok_or_else(|| EngineError::Other("Contour: the Offset Path effect is not available".into()))?;
     let roots = selected_roots(s)?;

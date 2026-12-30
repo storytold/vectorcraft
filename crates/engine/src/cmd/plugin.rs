@@ -15,8 +15,11 @@
 //! ([`crate::script::refused_to_scripts`]).
 //!
 //! A filter may ask for a heavy budget (`Budget::Heavy`: minutes rather than a minute, for routing,
-//! packing or simulation). It installs only once a person agrees, which loading a folder doesn't
-//! ask, so folders skip it; the app runs it in the background with Cancel ([`FilterRun`]).
+//! packing or simulation), and so may an exporter (more instructions per export, for a machine file
+//! that takes far more work than drawing the document). Either installs only once a person agrees,
+//! which loading a folder doesn't ask, so folders skip it; the app runs a heavy filter in the
+//! background with Cancel ([`FilterRun`]), and a heavy exporter gets its budget wherever the export
+//! runs ([`vectorcraft_plugins::export::HEAVY_FUEL`]).
 //!
 //! A plug-in whose manifest lists permissions installs once a person grants them (recorded with
 //! the module's hash and kept in the plug-in store), and a filter does only what they allow:
@@ -62,11 +65,14 @@
 //! takes its `.vcplugin` manifest and reads the `.js` file the manifest names beside it, and the
 //! plug-in store keeps the two as one module.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::process_setting::{ProcessSetting, SavedSetting};
 use vectorcraft_doc::{Document, Effect, Node, NodeKind};
+use vectorcraft_plugins::gradients::GivenGradients;
 use vectorcraft_plugins::{Budget, Command, InputScope, Kind, PanelEvent, Plugin, effect, export, objects, panel, registry, safe_mode};
 
 use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, cmd, has_doc, ids_param, str_param, switch_or};
@@ -76,7 +82,13 @@ use vectorcraft_plugins::permissions::{self, Grant, GrantToken, Permission};
 use vectorcraft_plugins::picked::PickedFiles;
 
 mod context;
+mod mapped_art;
+mod reshaped;
 pub use context::{CONTEXT_FUEL_PER_ITEM, MAX_CONTEXT_BYTES, MAX_CONTEXT_ITEMS};
+#[cfg(test)]
+pub(crate) use mapped_art::GeometryLimit;
+use mapped_art::GivenSymbols;
+pub(crate) use mapped_art::MappedArt;
 
 /// What a plug-in error looks like to the user. A run the caller cancelled changed nothing.
 fn err(e: vectorcraft_plugins::Error) -> EngineError {
@@ -118,12 +130,16 @@ pub fn describe(p: &Plugin) -> Value {
             if m.place {
                 v["place"] = json!(true);
             }
+            if m.reads_parts {
+                v["readsParts"] = json!(true);
+            }
         }
         Kind::Tool => {
             let shown = vectorcraft_tools::plugin_tool::info(p);
             v["tool"] = json!(shown.map(|t| t.id));
             v["toolGroup"] = json!(m.tool_group);
             v["icon"] = json!(shown.map(|t| t.icon));
+            v["ownIcon"] = json!(m.icon_svg.is_some());
             v["cursor"] = json!(m.cursor.as_deref().or_else(|| vectorcraft_plugins::tool::CURSORS.first().copied()));
         }
         Kind::Filter | Kind::Generator | Kind::Panel => {}
@@ -238,6 +254,12 @@ pub struct FilterRun {
     params: Vec<u8>,
     /// The objects the plug-in is given, and the container new objects go in.
     inputs: Vec<NodeId>,
+    /// The symbols that the 3D effects of those objects name as the plug-in is given them: a command
+    /// it calls may rename one before its output is applied.
+    given_symbols: GivenSymbols,
+    /// The settings of the gradients of those objects as the plug-in is given them: a command it
+    /// calls may replace a gradient before its output, which may return it, is applied.
+    given_gradients: GivenGradients,
     /// Objects whose editability depends on retaining newly drawn art on locked artboards.
     locked_new_art: Vec<NodeId>,
     /// The type, images and symbol instances among them (a filter that asks for them): its output
@@ -475,12 +497,16 @@ impl FilterRun {
             crate::PluginBudget::Large => plugin.large_limits(),
         };
         limits.fuel_base = limits.fuel_base.saturating_sub(charged);
+        let given_symbols = GivenSymbols::of(&st.doc, inputs.iter().filter_map(|id| st.doc.node(*id)));
+        let given_gradients = GivenGradients::of_objects(inputs.iter().filter_map(|id| st.doc.node(*id)));
         Ok(FilterRun {
             plugin,
             command,
             input,
             params,
             inputs,
+            given_symbols,
+            given_gradients,
             locked_new_art,
             read_only,
             parent,
@@ -574,7 +600,7 @@ impl FilterRun {
         let may = r.plugin.manifest().permissions();
         let calls = super::plugin_call::Calls::of(s, may.contains(&Permission::DocRead), may.contains(&Permission::DocWrite));
         let job = r.job();
-        s.plugin_calling = Some(Calling { cmd: c.to_string(), params: p.clone(), run: r, calls, tx });
+        s.plugin_calling = Some(Box::new(Calling { cmd: c.to_string(), params: p.clone(), run: r, calls, tx }));
         Ok(job)
     }
 
@@ -601,17 +627,18 @@ impl FilterRun {
     }
 
     /// Runs the plug-in in `s`, making the command calls it asks for on the active document
-    /// ([`super::plugin_call::call`]) → its output.
-    fn run_calling(&self, s: &mut Session) -> Result<Vec<u8>> {
+    /// ([`GivenSymbols::call`]) → its output.
+    fn run_calling(&mut self, s: &mut Session) -> Result<Vec<u8>> {
         let may = self.plugin.manifest().permissions();
         let calls = super::plugin_call::Calls::of(s, may.contains(&Permission::DocRead), may.contains(&Permission::DocWrite));
-        let mut bridge = |id: &str, args: &Value| super::plugin_call::call(s, &calls, id, args);
+        let given = &mut self.given_symbols;
+        let mut bridge = |id: &str, args: &Value| given.call(s, &calls, id, args);
         self.plugin.run_picked(&self.input, &self.params, &self.limits, self.files.as_ref(), Some(&mut bridge)).0.map_err(err)
     }
 
     /// Runs a plug-in that calls commands and applies its output: the calls and the output are one
     /// undo step, and a run that fails changes nothing ([`super::plugin_call::transaction`]).
-    fn run_with_calls(self, s: &mut Session) -> Result<Value> {
+    fn run_with_calls(mut self, s: &mut Session) -> Result<Value> {
         let label = self.label();
         super::plugin_call::transaction(s, &label, |s| {
             let output = self.run_calling(s)?;
@@ -674,23 +701,20 @@ impl FilterRun {
         }
         let data = out.document_data;
         // The output applied to `now`, with the checks that refuse it.
-        let build = |now: &Document, objects: Vec<objects::OutObject>| -> Result<(Document, Vec<NodeId>)> {
+        let build = |now: &Document, mut objects: Vec<objects::OutObject>| -> Result<(Document, Vec<NodeId>)> {
+            self.given_symbols.follow_renames(now, &mut objects);
             let mut d = now.clone();
             let before = (!may_write).then(|| d.layers.clone());
-            let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit_effects).map_err(err)?;
+            let art = self.given_symbols.mapped_art();
+            let admit = |d: &Document, fx: &[Effect], n: &Node| admit_effects("plugin.run", &art, d, fx, n);
+            let ids = objects::apply_output_given(&mut d, &inputs, &self.given_gradients, objects, parent, &admit).map_err(err)?;
             if before.is_some_and(|b| b != d.layers) {
                 return Err(not_granted(&m.name, Permission::DocWrite));
             }
             // Type whose text the output changed is laid out again.
-            let retyped: Vec<NodeId> = ids
-                .iter()
-                .copied()
-                .filter(|&id| match (d.node(id).map(|n| &n.kind), now.node(id).map(|n| &n.kind)) {
-                    (Some(NodeKind::Text(new)), Some(NodeKind::Text(old))) => new.runs != old.runs || new.paras != old.paras || new.para != old.para,
-                    _ => false,
-                })
-                .collect();
+            let retyped = retyped(now, &d, &ids);
             super::typecmd::refresh_bounds_of(&mut d, &retyped);
+            art.check_reshaped(Some((now, inputs.as_slice())), &d, &ids)?;
             if let Some(data) = data.clone() {
                 d.set_plugin_data(&m.id, data);
             }
@@ -756,6 +780,15 @@ impl FilterRun {
     }
 }
 
+/// The type of `ids` whose text or paragraph settings are others in `new` than in `old`.
+fn retyped(old: &Document, new: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let changed = |id: &NodeId| match (new.node(*id).map(|n| &n.kind), old.node(*id).map(|n| &n.kind)) {
+        (Some(NodeKind::Text(new)), Some(NodeKind::Text(old))) => new.runs != old.runs || new.paras != old.paras || new.para != old.para,
+        _ => false,
+    };
+    ids.iter().copied().filter(changed).collect()
+}
+
 /// Whether layer lists `a` and `b` hold the same art: a layer that is shared is not compared again.
 pub(super) fn same_art(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y) || x == y)
@@ -805,7 +838,7 @@ fn run_filter(s: &mut Session, p: &Value) -> Result<Value> {
         return r;
     }
     let mut resolved_params;
-    let p = if (handed.is_some() || super::SAVED_STEP.get())
+    let p = if (handed.is_some() || super::is_reading_saved_step())
         && p.get("ids").is_none()
         && p.get("params").is_some()
         && p.get("useSelection").and_then(Value::as_bool) == Some(true)
@@ -987,7 +1020,7 @@ fn end_held(s: &mut Session, c: &str, p: &Value, handed: &mut Option<HandedIn>) 
         s.plugin_calling = Some(held);
         return Some(Err(EngineError::PluginBusy));
     };
-    let Calling { cmd, run, calls, tx, .. } = held;
+    let Calling { cmd, run, calls, tx, .. } = *held;
     // A panic applying the output still ends the run, so what its calls did is undone.
     let r = if calls.kept(s) {
         crate::guard::catch_panic(|| run.finish(s, &h.output)).unwrap_or_else(|msg| Err(EngineError::Internal { cmd, msg }))
@@ -1197,13 +1230,15 @@ fn find_place(p: &Plugin, c: &Command) -> Option<&'static [&'static str]> {
 }
 
 /// Additional labels reserved by the browser's built-in menus.
-pub const WEB_MENU_ITEMS: &[(&[&str], &str)] = &[(&["Type"], "Add Font Files…")];
+pub const WEB_MENU_ITEMS: &[(&[&str], &str)] = &[(&["Type"], "Add Font Files…"), (&["Type"], "Added Fonts…")];
 
 /// The labels of the desktop app's own items (not engine commands) in the menus of
 /// [`vectorcraft_plugins::manifest::MENU_PLACES`], with both labels of an item that switches
 /// between two. [`placed_menu`] reads them, so its result is the same with and without the desktop
 /// app.
 pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
+    (&["Edit"], "Replay Recorded Operation"),
+    (&["Edit"], "Recorded Operations"),
     (&["Edit"], "Spelling"),
     (&["Edit"], "Edit Custom Dictionary…"),
     (&["Edit"], "Edit Colors"),
@@ -1239,6 +1274,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Object"], "Live Paint"),
     (&["Object"], "Image Trace"),
     (&["Object"], "Concept to Vector…"),
+    (&["Object"], "Mockup"),
     (&["Object"], "Text Wrap"),
     (&["Object"], "Clipping Mask"),
     (&["Object"], "Compound Path"),
@@ -1259,6 +1295,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Type"], "Dynamic Text Presets"),
     (&["Type"], "Threaded Text"),
     (&["Type"], "Create Font…"),
+    (&["Type"], "Add Selection as Characters…"),
     (&["Type"], "Find Font…"),
     (&["Type"], "Compare Fonts…"),
     (&["Type"], "Change Case"),
@@ -1320,6 +1357,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["View"], "Rulers"),
     (&["View"], "Hide Bounding Box"),
     (&["View"], "Show Bounding Box"),
+    (&["View"], "Keep Bounding Box Square to the Page"),
     (&["View"], "Hide Text Threads"),
     (&["View"], "Show Text Threads"),
     (&["View"], "Hide Gradient Annotator"),
@@ -1330,6 +1368,8 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["View"], "Hide Live Paint Gaps"),
     (&["View"], "Show Curvature Comb"),
     (&["View"], "Hide Curvature Comb"),
+    (&["View"], "Show Font Metric Guides"),
+    (&["View"], "Hide Font Metric Guides"),
     (&["View"], "Guides"),
     (&["View"], "Smart Guides"),
     (&["View"], "Perspective Grid"),
@@ -1467,17 +1507,18 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 /// Admits the effect records a filter returned for object `n` (written, its effects still its own)
 /// as `effect.apply` would apply them: each new record a known effect (one of ours, or an installed
 /// live-effect plug-in) with parameters it takes, filled in to their defaults. A record the object
-/// already had stays as it was. An object takes one 3D effect (its fills' and strokes' own
-/// counted), which must fit it, and the `textureImage` of an effect with Load Texture (Glass,
+/// already had stays as it was, and [`MappedArt::check_reshaped`] counts the 3D effects among those
+/// that build from another shape now. An object takes one 3D effect (its fills' and strokes' own
+/// counted), which must fit it and, with those of the whole output, the limit on building them
+/// ([`MappedArt::within_geometry`]), and the `textureImage` of an effect with Load Texture (Glass,
 /// Texturizer, Rough Pastels) comes as the effect stores it, never as a file to read: a plug-in
 /// can't have the host read one.
-fn admit_effects(fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
-    admit_effects_for("plugin.run", fx, n)
-}
-
-/// [`admit_effects`] for command `cmd`, which bad parameters name: `plugin.run`, or `document.open`
-/// for the objects an importer plug-in returns.
-pub(crate) fn admit_effects_for(cmd: &str, fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
+///
+/// The symbols a 3D effect's graphics and Map Art name are those of `doc`, the document the object
+/// goes into: each has to be there, unless the art `art` was made from already names it
+/// ([`MappedArt::missing`]), and the art of a visible effect's symbols has to fit the limits, those
+/// of `art` over the whole output included. Bad parameters name command `cmd`.
+pub(crate) fn admit_effects(cmd: &str, art: &MappedArt, doc: &Document, fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
     use vectorcraft_render::effects;
     let mut out = Vec::with_capacity(fx.len());
     for (j, e) in fx.iter().enumerate() {
@@ -1501,7 +1542,19 @@ pub(crate) fn admit_effects_for(cmd: &str, fx: &[Effect], n: &Node) -> std::resu
         }
         let mut admitted = effects::new_effect(&e.id, &params).ok_or_else(|| refuse("no such effect".into()))?;
         if effects::is_three_d(&e.id) {
-            effects::validate_three_d(n, &e.id, &admitted.params).map_err(refuse)?;
+            // A hidden effect draws nothing: its symbols' art is not read, only looked up.
+            let named = mapped_art::names(&admitted.params);
+            let reads = e.visible && !named.is_empty();
+            let before = effects::graphics_work();
+            // The solids are built from the shape after the geometry effects before this one.
+            let mut shape = n.clone();
+            shape.appearance.effects.clone_from(&out);
+            art.within_geometry(|| effects::validate_three_d_in(reads.then_some(doc), &shape, &e.id, &admitted.params)).map_err(refuse)?;
+            art.charge(effects::graphics_work().saturating_sub(before)).map_err(refuse)?;
+            if let Some(name) = art.missing(doc, &named) {
+                return Err(refuse(format!("no symbol named `{name}`")));
+            }
+            art.admitted.borrow_mut().insert(n.id);
         }
         admitted.visible = e.visible;
         out.push(admitted);
@@ -1561,6 +1614,7 @@ fn load_given(s: &Session, c: &str, p: &Value) -> Result<(Plugin, Vec<u8>)> {
     let archive_hash = archive_param(c, p, "archiveHash", "`archiveHash` must be the SHA-256 of the .zip archive `path` gives")?;
     let path = str_param(p, "path").filter(|s| !s.is_empty());
     let data = str_param(p, "dataBase64");
+    let name = super::recorded_text(p, "name", c)?;
     if (entry.is_some() || archive_hash.is_some()) && (data.is_some() || !path.is_some_and(is_archive)) {
         return Err(bad(c, "`entry` and `archiveHash` name a plug-in in the .zip archive `path` gives, and need one"));
     }
@@ -1584,7 +1638,7 @@ fn load_given(s: &Session, c: &str, p: &Value) -> Result<(Plugin, Vec<u8>)> {
                 None => Plugin::load(&bytes, limits),
             }
             .map_err(err)?;
-            let plugin = match str_param(p, "name") {
+            let plugin = match name {
                 Some(name) => plugin.with_source(name),
                 None => plugin,
             };
@@ -1680,7 +1734,7 @@ impl Session {
     /// for, as a call of that run on the page makes it → its result, or why it didn't run. With no
     /// such run, nothing runs.
     pub fn plugin_call(&mut self, id: &str, args: &Value) -> std::result::Result<Value, vectorcraft_plugins::host::CallFailure> {
-        let Some(c) = self.plugin_calling.take() else {
+        let Some(mut c) = self.plugin_calling.take() else {
             return Err(vectorcraft_plugins::host::CallFailure {
                 code: vectorcraft_plugins::host::CALL_NO_CONTEXT,
                 why: EngineError::Cancelled.to_string(),
@@ -1689,7 +1743,7 @@ impl Session {
         // As a step of `plugin.run`: not journaled on its own, and a panic fails the call.
         let depth = self.depth;
         self.depth += 1;
-        let r = crate::guard::catch_panic(|| super::plugin_call::call(self, &c.calls, id, args));
+        let r = crate::guard::catch_panic(|| c.run.given_symbols.call(self, &c.calls, id, args));
         self.depth = depth;
         self.plugin_calling = Some(c);
         r.unwrap_or_else(|msg| {
@@ -1765,6 +1819,9 @@ thread_local! {
     /// Tests: runs once in the next `plugin.reload` on this thread after its load started and before
     /// it installs, as another session loading a folder in between would.
     pub(crate) static BEFORE_RELOAD_INSTALLS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Tests: runs once on this thread when a `plugin.retry` has loaded a folder file again and
+    /// before it updates the folder's report.
+    pub(crate) static AFTER_FILE_RETRIED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Held by `plugin.install` from its first read of the grant until the store holds what it
@@ -1887,8 +1944,16 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     let unknown: Vec<String> = unknown.into_iter().map(str::to_string).collect();
     // A heavy plug-in is installed once a person agrees.
     if plugin.manifest().budget == Budget::Heavy && !allow_heavy {
-        let (minutes, times) = vectorcraft_plugins::heavy_terms();
+        let (minutes, times) = vectorcraft_plugins::heavy_terms(plugin.manifest().kind);
         let name = permissions::display_text(&plugin.manifest().name, permissions::MAX_SHOWN_NAME);
+        if plugin.manifest().kind == Kind::Exporter {
+            return Err(bad(
+                C,
+                format!(
+                    "“{name}” asks for a heavy budget (each export up to {minutes} minutes and up to {times} times an export's usual instructions): a person has to approve it in the desktop app, or pass `allowHeavy: true` in a session started with --allow-plugin-grants"
+                ),
+            ));
+        }
         return Err(bad(
             C,
             format!(
@@ -1997,7 +2062,7 @@ pub(crate) fn keep_installed(s: &Session, turn: &StoreTurn, id: &str, bytes: &[u
     let holds_new = |s: &Session| s.stored_plugin_bytes(id).is_ok_and(|held| held.as_deref() == Some(bytes));
     match grant {
         Some(g) => {
-            if stored && !s.store_grant_in(turn, id, Some(g)) {
+            if stored && s.store_grant_in(turn, id, Some(g)).is_err() {
                 stored = !s.put_back_plugin(turn, id, previous.ok().flatten().as_deref()) && holds_new(s);
             }
         }
@@ -2010,7 +2075,7 @@ pub(crate) fn keep_installed(s: &Session, turn: &StoreTurn, id: &str, bytes: &[u
             // doesn't hold a list approves nothing, and the new module stays; one that can't be
             // opened or read may approve the old bytes once it reads again.
             let writes = s.grant_writes();
-            if stored && !s.store_grant_in(turn, id, None) && s.holds_plugin_grant(id) {
+            if stored && s.store_grant_in(turn, id, None).is_err() && s.holds_plugin_grant(id) {
                 let back = previous.as_ref().is_ok_and(|held| s.put_back_plugin(turn, id, held.as_deref()));
                 stored = !back && holds_new(s);
                 if !back || matches!(previous, Ok(None)) {
@@ -2166,6 +2231,14 @@ pub fn archive_plugins(path: &str) -> std::result::Result<(Vec<String>, String),
     Ok((plugin_entries(&archive_entries(&bytes)?)?, permissions::sha256_hex(&bytes)))
 }
 
+/// The names of the first eight of an archive's `plugins` for an error, and how many more there are.
+#[cfg(not(target_arch = "wasm32"))]
+fn shown_plugins(plugins: &[String]) -> (String, usize) {
+    const MAX_NAMES: usize = 8;
+    let names: Vec<_> = plugins.iter().take(MAX_NAMES).map(|name| permissions::display_text(name, permissions::MAX_SHOWN_FIELD)).collect();
+    (names.join(", "), plugins.len().saturating_sub(MAX_NAMES))
+}
+
 /// The plug-in in the `.zip` archive `path` that `entry` names, for command `c`, and its module:
 /// a `.wasm` entry's bytes, or a `.vcplugin` entry's manifest with the text of the `.js` entry
 /// beside it that its `script` names ([`registry::js_package_bundle`]). The folder is taken from
@@ -2193,13 +2266,11 @@ fn load_archive(c: &str, path: &str, entry: Option<&str>, archive_hash: Option<&
         (None, [only]) => only.clone(),
         (None, []) => return Err(fail("the archive holds no .wasm or .vcplugin plug-in".into())),
         (None, many) => {
-            const MAX_NAMES: usize = 8;
-            let names: Vec<_> = many.iter().take(MAX_NAMES).map(|name| permissions::display_text(name, permissions::MAX_SHOWN_FIELD)).collect();
-            let mut message = format!("the archive holds several plug-ins: give `entry` ({} total): {}", many.len(), names.join(", "));
-            if many.len() > MAX_NAMES {
-                message.push_str(&format!(" and {} more", many.len() - MAX_NAMES));
-            }
-            return Err(fail(message));
+            let total = many.len();
+            return Err(match shown_plugins(many) {
+                (names, 0) => fail(format!("the archive holds several plug-ins: give `entry` ({total} total): {names}")),
+                (names, n) => fail(format!("the archive holds several plug-ins: give `entry` ({total} total): {names} and {n} more")),
+            });
         }
     };
     let limits = vectorcraft_plugins::Limits::default();
@@ -2238,14 +2309,99 @@ fn load_archive(c: &str, _: &str, _: Option<&str>, _: Option<&str>) -> Result<(P
 /// happened, the load whose report it is ([`FOLDER_LOADS`]), and whether a file failed because no
 /// loader thread was left to load it ([`vectorcraft_plugins::loader::NO_THREAD`]), so that the next
 /// [`sync_prefs`] loads the folder again.
-type FolderRecord = (String, Option<std::path::PathBuf>, Value, u64, bool);
+type FolderRecord = (String, Option<std::path::PathBuf>, Arc<Mutex<FolderReport>>, u64, bool);
 
-/// The [`FolderRecord`] of the plug-in folder last loaded.
-static FOLDER: Mutex<Option<FolderRecord>> = Mutex::new(None);
+/// A folder load's shared report, including updates to records covered by later loads.
+/// Locked after [`FOLDER`] when both locks are held.
+struct FolderReport {
+    value: Value,
+    /// Files cleared while the load is pending, with an id for successful retries.
+    retries: BTreeMap<PathBuf, Option<Value>>,
+}
+
+impl FolderReport {
+    /// Shares a folder report with no pending updates.
+    fn shared(value: Value) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self { value, retries: BTreeMap::new() }))
+    }
+
+    /// Updates a finished report or saves a retry or clear for when the load ends.
+    fn retried(&mut self, file: &Path, loaded: &[Value], failed: &[Value]) {
+        if self.value["loading"] == true {
+            if let Some(id) = loaded.first() {
+                self.retries.insert(file.to_path_buf(), Some(id.clone()));
+            } else if failed.is_empty() {
+                self.retries.entry(file.to_path_buf()).or_insert(None);
+            }
+            return;
+        }
+        if let Some(rows) = self.value.get_mut("failed").and_then(Value::as_array_mut) {
+            rows.retain(|row| row.get("file").and_then(Value::as_str).map(Path::new) != Some(file));
+            let added = rows.len();
+            rows.extend(failed.iter().cloned());
+            sanitize_folder_failures(&mut rows[added..]);
+        }
+        if let Some(ids) = self.value.get_mut("loaded").and_then(Value::as_array_mut) {
+            for id in loaded {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
+        }
+    }
+}
+
+/// `report`, locked.
+fn locked(report: &Arc<Mutex<FolderReport>>) -> std::sync::MutexGuard<'_, FolderReport> {
+    report.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The number of the last load recorded here ([`FOLDER_LOADS`]) and its folder report, if the
+/// record has one. Forgetting the folder or canceling its load clears the report.
+type LastFolder = (u64, Option<FolderRecord>);
+
+/// The [`LastFolder`] of the process.
+static FOLDER: Mutex<ProcessSetting<LastFolder>> = Mutex::new(ProcessSetting::new((0, None)));
+
+/// [`FOLDER`], locked.
+fn last_folder() -> std::sync::MutexGuard<'static, ProcessSetting<LastFolder>> {
+    FOLDER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The records `last` keeps, the one in force last.
+fn folder_records(last: &mut ProcessSetting<LastFolder>) -> impl Iterator<Item = &mut FolderRecord> {
+    last.values_mut().filter_map(|(_, record)| record.as_mut())
+}
+
+/// Forgets the plug-in folder for `s` so applying the preference loads it again. Keeps the
+/// number of the record it clears so later recorded loads still take precedence over older reloads.
+fn forget_last_folder(last: &mut ProcessSetting<LastFolder>, s: &Session) {
+    last.set((last.get().0, None), Some(s.setter));
+}
+
+/// Publishes the report with pending retries and clears, or removes the records of `token`.
+fn folder_load_ended(last: &mut ProcessSetting<LastFolder>, token: u64, report: Option<(&Value, bool)>) {
+    for (_, kept) in last.values_mut() {
+        let Some((_, _, listing, t, retry_load)) = kept else { continue };
+        if *t != token {
+            continue;
+        }
+        let Some((value, retry)) = report else {
+            *kept = None;
+            continue;
+        };
+        let mut listing = locked(listing);
+        listing.value = value.clone();
+        for (file, id) in std::mem::take(&mut listing.retries) {
+            listing.retried(&file, id.as_slice(), &[]);
+        }
+        *retry_load = retry;
+    }
+}
 
 /// The number of the last folder load [`sync_prefs`] or `plugin.reload` started. [`sync_prefs`]
 /// keeps it in [`FOLDER`] while its load runs, so only that load replaces or clears the record, and
-/// a `plugin.reload` keeps its report only when no load started after it.
+/// a `plugin.reload` keeps its report unless a load started after it and was not taken back.
 static FOLDER_LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Loads the Additional Plug-ins Folder preference (`*.wasm`) when it is set and it, or the
@@ -2269,27 +2425,62 @@ pub(crate) fn sync_prefs(s: &mut Session) {
         return;
     }
     let token = {
-        let mut last = FOLDER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = last_folder();
         // A folder another session is still loading is loaded here too: that load may end with its
         // session, and this one returns once its own plug-ins are installed.
         // A load in which a file found no thread to load it is tried again.
-        if last.as_ref().is_some_and(|(f, store, r, _, retry)| *f == folder && *store == s.plugin_dir && r["loading"] != true && !retry) {
+        if last
+            .get()
+            .1
+            .as_ref()
+            .is_some_and(|(f, store, r, _, retry)| *f == folder && *store == s.plugin_dir && locked(r).value["loading"] != true && !retry)
+        {
             return;
         }
         let token = FOLDER_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        *last = Some((folder.clone(), s.plugin_dir.clone(), json!({"folder": folder, "loading": true}), token, false));
+        let report = FolderReport::shared(json!({"folder": folder, "loading": true}));
+        let record = (folder.clone(), s.plugin_dir.clone(), report, token, false);
+        last.set((token, Some(record)), Some(s.setter));
         token
     };
     let load = start_folder(s, &folder, Some(token));
     s.queue_plugin_load(PluginLoad::Folder(load));
 }
 
-/// The Additional Plug-ins Folder preference was cleared from `old`: when `old` is the folder last
-/// loaded, it is forgotten, so setting the preference to it again loads it again.
-pub(crate) fn forget_prefs_folder(old: &str) {
-    let mut last = FOLDER.lock().unwrap_or_else(|e| e.into_inner());
-    if last.as_ref().is_some_and(|(f, _, _, _, _)| f == old.trim()) {
-        *last = None;
+/// The Additional Plug-ins Folder preference of `s` is about to be cleared: when it is the folder last
+/// loaded, that is forgotten, so setting the preference to it again loads it again.
+pub(crate) fn forget_prefs_folder(s: &mut Session) {
+    let mut last = last_folder();
+    if last.get().1.as_ref().is_some_and(|(f, _, _, _, _)| f == s.prefs.plugins_folder.trim()) {
+        forget_last_folder(&mut last, s);
+    }
+}
+
+/// A time that the plug-in folder last loaded ([`FOLDER`]) can be taken back to.
+pub(crate) struct SavedFolder {
+    last: SavedSetting,
+    /// The number of the last load started by then ([`FOLDER_LOADS`]).
+    loads: u64,
+}
+
+impl SavedFolder {
+    pub(crate) fn now(s: &Session) -> Self {
+        let mut last = last_folder();
+        Self { last: last.save(s.setter, |saved| last_folder().close(saved)), loads: FOLDER_LOADS.load(std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    /// The Additional Plug-ins Folder preference of `s` is back as it was: so is the folder last loaded, without
+    /// loading it again, which would install plug-ins removed since it loaded. The loads `s` started since end without
+    /// installing more. A folder that another session or a `plugin.reload` loaded since stays the one last loaded when
+    /// it was after those of `s`. One whose load ended since has its report ([`folder_load_ended`]).
+    pub(crate) fn put_back(self, s: &mut Session) {
+        let started_since = |l: &PluginLoad| matches!(l, PluginLoad::Folder(f) if f.record.is_some_and(|token| token > self.loads));
+        let (since, before) = std::mem::take(&mut s.plugin_loads).into_iter().partition::<Vec<_>, _>(started_since);
+        s.plugin_loads = before.into();
+        for load in since {
+            s.cancel_plugin_load(load);
+        }
+        last_folder().take_back(&self.last);
     }
 }
 
@@ -2304,7 +2495,7 @@ pub fn start_in_safe_mode() {
 /// turns Safe Mode off first.
 pub fn load_prefs_folder(s: &mut Session) {
     s.load_stored_plugins();
-    *FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    forget_last_folder(&mut last_folder(), s);
     sync_prefs(s);
 }
 
@@ -2323,8 +2514,8 @@ pub(crate) struct FolderPending {
     /// The load's number in [`FOLDER`] when [`end_folder`] keeps its report as the folder last
     /// loaded ([`sync_prefs`]).
     record: Option<u64>,
-    /// A `plugin.reload`'s load: [`end_folder`] keeps its report as the folder last loaded unless a
-    /// load started after it.
+    /// A `plugin.reload`'s load: [`end_folder`] keeps its report as the folder last loaded unless
+    /// that is the one of a load started after it.
     reload: bool,
     /// The modules loading, or the report of a folder that can't be loaded; `None` once ended.
     load: Option<std::result::Result<FolderModules, Value>>,
@@ -2415,10 +2606,7 @@ impl Drop for FolderPending {
     /// the next session that applies the preference loads it.
     fn drop(&mut self) {
         if let Some(token) = self.record.filter(|_| self.load.is_some()) {
-            let mut last = FOLDER.lock().unwrap_or_else(|e| e.into_inner());
-            if last.as_ref().is_some_and(|(_, _, _, t, _)| *t == token) {
-                *last = None;
-            }
+            folder_load_ended(&mut last_folder(), token, None);
         }
     }
 }
@@ -2487,27 +2675,12 @@ fn start_folder_files_here(s: &Session, folder: &str, only: Option<&std::path::P
 
 /// The check, in `scope`, of a plug-in file opened for reading, given the real path the system
 /// gives the open file ([`registry::OpenedCheck`]): a link put in place of a file after its path was
-/// checked is checked where it leads. A file the system fails to name is refused wherever reads
-/// are checked ([`crate::file_access::check_read_unnamed`]). A refusal names the real path by its
-/// file name ([`super::fileio::naming_refused`]).
+/// checked is checked where it leads ([`crate::file_access::check_read_opened`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn opened_check(
     scope: crate::file_access::ScopeHandle,
 ) -> impl Fn(Option<&std::path::Path>) -> std::result::Result<(), String> + Send + Sync + 'static {
-    move |real: Option<&std::path::Path>| {
-        #[cfg(any(unix, windows))]
-        return scope.clone().run(|| match real {
-            Some(real) => {
-                crate::file_access::check_read_real(real).map_err(|e| super::fileio::naming_refused(EngineError::Other(e), real).to_string())
-            }
-            None => crate::file_access::check_read_unnamed(),
-        });
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = (&scope, real);
-            Ok(())
-        }
-    }
+    move |real: Option<&std::path::Path>| scope.clone().run(|| crate::file_access::check_read_opened(real))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -2552,7 +2725,7 @@ pub(crate) fn install_folder(s: &mut Session, load: &mut FolderPending, turn: &S
 pub(crate) fn end_folder(s: &mut Session, mut load: FolderPending, turn: &StoreTurn) -> Value {
     // Only native builds load modules, so only they save the disabled list.
     #[cfg(target_arch = "wasm32")]
-    let _ = (s, turn);
+    let _ = (&s, turn);
     let (mut report, retry) = match load.load.take() {
         #[cfg(not(target_arch = "wasm32"))]
         Some(Ok(modules)) => {
@@ -2569,27 +2742,25 @@ pub(crate) fn end_folder(s: &mut Session, mut load: FolderPending, turn: &StoreT
         None => (Value::Null, false),
     };
     if let Some(token) = load.record {
-        let mut last = FOLDER.lock().unwrap_or_else(|e| e.into_inner());
-        // A later load, or a `plugin.reload`, replaced it meanwhile. A canceled load leaves no
-        // folder reported, so the next session that applies the preference loads it. A
-        // `plugin.reload`'s report replaces the record unless a load started after it, or the
-        // folder couldn't be loaded.
-        let current = if load.reload {
-            FOLDER_LOADS.load(std::sync::atomic::Ordering::Relaxed) == token && report.get("error").is_none()
-        } else {
-            last.as_ref().is_some_and(|(_, _, _, t, _)| *t == token)
-        };
-        if current {
-            *last = if load.canceled {
-                None
-            } else {
-                let mut recorded = report.clone();
-                sanitize_folder_failure(&mut recorded);
-                if let Some(rows) = recorded.get_mut("failed").and_then(Value::as_array_mut) {
-                    sanitize_folder_failures(rows);
-                }
-                Some((load.folder.clone(), load.store.clone(), recorded, token, retry))
-            };
+        // A canceled load leaves no folder reported, so the next session that applies the preference
+        // loads it.
+        let recorded = (!load.canceled).then(|| {
+            let mut recorded = report.clone();
+            sanitize_folder_failure(&mut recorded);
+            if let Some(rows) = recorded.get_mut("failed").and_then(Value::as_array_mut) {
+                sanitize_folder_failures(rows);
+            }
+            recorded
+        });
+        let mut last = last_folder();
+        if !load.reload {
+            folder_load_ended(&mut last, token, recorded.as_ref().map(|value| (value, retry)));
+        } else if report.get("error").is_none() {
+            // A `plugin.reload`'s report replaces the record unless the folder couldn't be loaded. What was set after a
+            // load started later stays, and once a batch takes that back, this report is listed. Its plug-ins stay
+            // when a batch is taken back, and so does its report: no setter can take it back.
+            let record = recorded.map(|value| (load.folder.clone(), load.store.clone(), FolderReport::shared(value), token, retry));
+            last.set_under((token, record), |(loads, _)| *loads > token);
         }
     }
     // A file retry sanitizes its rows before updating the shared report.
@@ -2630,7 +2801,7 @@ fn unmark_folder_failure(row: &mut Value) {
 }
 
 /// Loads the plug-ins in `folder` and installs them, waiting for every module → the report, which is
-/// kept as the folder last loaded unless a load started after this one.
+/// kept as the folder last loaded unless that is the one of a load started after this one.
 fn load_folder_now(s: &mut Session, folder: &str) -> Value {
     let token = FOLDER_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let mut load = start_folder(s, folder, Some(token));
@@ -2646,9 +2817,7 @@ fn load_folder_now(s: &mut Session, folder: &str) -> Value {
 /// loader thread to load it.
 #[cfg(test)]
 pub(crate) fn folder_found_no_thread() {
-    if let Some(record) = FOLDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        record.4 = true;
-    }
+    folder_records(&mut last_folder()).for_each(|record| record.4 = true);
 }
 
 fn reload(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2714,7 +2883,7 @@ fn shown_report(mut report: Value) -> Value {
 }
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
-    let folder = FOLDER.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, _, r, _, _)| shown_report(r.clone()));
+    let folder = last_folder().get().1.as_ref().map(|(_, _, r, _, _)| shown_report(locked(r).value.clone()));
     let disabled: Vec<Value> = safe_mode::disabled().iter().map(shown_item).collect();
     let failed: Vec<Value> = failed_loads(s).iter().map(shown_failure).collect();
     Ok(json!({
@@ -2760,17 +2929,15 @@ fn failed_loads(s: &Session) -> Vec<FailedLoad> {
         .into_iter()
         .map(|(path, why)| (path.display().to_string(), why, LoadedFrom::Store))
         .collect();
-    if let Some((_, _, report, _, _)) = FOLDER.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-        && let Some(rows) = report.get("failed").and_then(Value::as_array)
-    {
-        for row in rows {
-            let (Some(file), Some(why)) = (row.get("file").and_then(Value::as_str), row.get("error").and_then(Value::as_str)) else { continue };
-            // A `plugin.reload` of the plug-in store's own folder lists its stored files once, as
-            // stored files.
-            let stored = failed.iter().any(|(f, _, from)| *from == LoadedFrom::Store && std::path::Path::new(f) == std::path::Path::new(file));
-            if why != registry::DISABLED && why != registry::SUPERSEDED && !stored {
-                failed.push((file.to_string(), why.to_string(), LoadedFrom::Folder));
-            }
+    let last = last_folder().get().1.clone();
+    let rows = last.and_then(|(_, _, report, _, _)| locked(&report).value.get("failed").and_then(Value::as_array).cloned());
+    for row in rows.iter().flatten() {
+        let (Some(file), Some(why)) = (row.get("file").and_then(Value::as_str), row.get("error").and_then(Value::as_str)) else { continue };
+        // A `plugin.reload` of the plug-in store's own folder lists its stored files once, as
+        // stored files.
+        let stored = failed.iter().any(|(f, _, from)| *from == LoadedFrom::Store && std::path::Path::new(f) == std::path::Path::new(file));
+        if why != registry::DISABLED && why != registry::SUPERSEDED && !stored {
+            failed.push((file.to_string(), why.to_string(), LoadedFrom::Folder));
         }
     }
     // A file turned off since it failed (`plugin.setEnabled`, listed in `disabled`) or skipped in this
@@ -2898,12 +3065,14 @@ fn stored_file_check() -> crate::store::StoredFileCheck {
 }
 
 /// Takes `path` out of the folder report's failed files: a stored module may also have failed in
-/// a `plugin.reload` of the store's own folder.
-pub(crate) fn clear_folder_failure(path: &std::path::Path) {
-    if let Some((_, _, report, _, _)) = FOLDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        && let Some(rows) = report.get_mut("failed").and_then(Value::as_array_mut)
-    {
-        rows.retain(|row| row.get("file").and_then(Value::as_str).is_none_or(|f| std::path::Path::new(f) != path));
+/// a `plugin.reload` of the store's own folder. A report that a later one covers ([`SavedFolder`]) loses
+/// it too.
+pub(crate) fn clear_folder_failure(path: &Path) {
+    let parent = path.parent();
+    for (folder, _, report, _, _) in folder_records(&mut last_folder()) {
+        if parent == Some(Path::new(folder)) {
+            locked(report).retried(path, &[], &[]);
+        }
     }
 }
 
@@ -2911,30 +3080,29 @@ pub(crate) fn clear_folder_failure(path: &std::path::Path) {
 /// updates that folder's report: the file is listed as loaded or, with the new error, as failed →
 /// the id it installed with, or why it didn't.
 fn retry_folder_file(s: &mut Session, file: &str) -> std::result::Result<String, String> {
-    let path = std::path::Path::new(file);
+    let path = Path::new(file);
     let folder = path.parent().map(|f| f.display().to_string()).unwrap_or_default();
+    let of_folder = |last: &str| Path::new(last) == Path::new(&folder);
+    let before = last_folder().get().1.clone().filter(|(last, ..)| of_folder(last));
     let load = start_folder_files(s, &folder, Some(path), None);
     let report = s.finish_plugin_load(PluginLoad::Folder(load));
+    #[cfg(test)]
+    if let Some(between) = AFTER_FILE_RETRIED.take() {
+        between();
+    }
     let loaded: Vec<Value> = report.get("loaded").and_then(Value::as_array).cloned().unwrap_or_default();
     let failed: Vec<Value> = report.get("failed").and_then(Value::as_array).cloned().unwrap_or_default();
     // A retry that couldn't load the file (its folder can't be read) reports only an error and
     // leaves its row as it is.
-    if report.get("failed").is_some()
-        && let Some((last, _, r, _, _)) = FOLDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        && std::path::Path::new(last.as_str()) == std::path::Path::new(&folder)
-    {
-        if let Some(rows) = r.get_mut("failed").and_then(Value::as_array_mut) {
-            rows.retain(|row| row.get("file").and_then(Value::as_str) != Some(file));
-            let added = rows.len();
-            rows.extend(failed.iter().cloned());
-            sanitize_folder_failures(&mut rows[added..]);
-        }
-        if let Some(ids) = r.get_mut("loaded").and_then(Value::as_array_mut) {
-            for id in &loaded {
-                if !ids.contains(id) {
-                    ids.push(id.clone());
-                }
-            }
+    if report.get("failed").is_some() {
+        // The folder's report can be another one by now, and earlier ones can be in force again
+        // ([`SavedFolder`]). One of another load keeps the failure that load found, unless the file is
+        // installed now.
+        let same_load = |token: &u64| before.as_ref().is_some_and(|(_, _, _, t, _)| t == token);
+        let listed = |(last, _, _, t, _): &&mut FolderRecord| of_folder(last) && (!loaded.is_empty() || same_load(t));
+        let mut last = last_folder();
+        for (_, _, listing, _, _) in folder_records(&mut last).filter(listed).map(|record| &*record).chain(before.iter()) {
+            locked(listing).retried(path, &loaded, &failed);
         }
     }
     if let Some(id) = loaded.first().and_then(Value::as_str) {
@@ -3013,12 +3181,19 @@ fn set_enabled(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "that plug-in isn't disabled (see plugin.safeMode)"));
     }
     let mut changed = false;
-    for item in items {
+    for item in &items {
         changed |= safe_mode::set_enabled(item, enabled);
     }
     // Without a plug-in folder (a session confined to automation roots), or when the list there
     // can't take the change, the change stays in this process and goes with the next change that saves.
-    let saved = !changed || turn.as_ref().is_some_and(|turn| s.store_disabled_plugins_in(turn));
+    // A list that already had the choice is saved again too, since an earlier save may have failed.
+    // The saved list includes other windows' changes. A request is saved when the write succeeds
+    // and the written list has no matching entries for an enable or matches every item for a disable.
+    let saved = turn.as_ref().and_then(|turn| s.write_disabled_plugins_in(turn)).is_some_and(|merged| {
+        let disabled = safe_mode::parse_disabled_file(&merged.bytes);
+        let listed = |item: &&safe_mode::Item| disabled.iter().any(|i| i.same(item));
+        if enabled { !items.iter().any(listed) } else { items.iter().all(listed) }
+    });
     Ok(json!({"changed": changed, "saved": saved, "disabled": safe_mode::disabled().iter().map(shown_item).collect::<Vec<_>>()}))
 }
 
@@ -3061,17 +3236,23 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let cant_delete = || format!("plugin.remove: can't delete {}", s.stored_plugin_file(id).unwrap_or_default());
     // Installed again, it asks again. A grant that can't be removed may still approve the module, and
     // so may a grants file that can't be opened or read, or a signed copy of the file put back when
-    // the generation couldn't be raised (the key store can't be reached). Without a plug-in folder
-    // nothing keeps a grant. The stored module is deleted next, while its settings and cache can
-    // still be moved back.
+    // the generation couldn't be raised (the key store can't be reached, and the error then says
+    // so). Without a plug-in folder nothing keeps a grant. The stored module is deleted next, while
+    // its settings and cache can still be moved back.
+    let key_store = std::cell::RefCell::new(None);
     let forget = || {
-        if !s.store_grant_in(&turn, id, None) && s.plugin_dir.is_some() {
+        if s.plugin_dir.is_some()
+            && let Err(e) = s.store_grant_in(&turn, id, None)
+        {
+            if let crate::store::GrantNotStored::KeyStore(why) = e {
+                key_store.replace(Some(why));
+            }
             return false;
         }
         let deleted = !unstore || s.unstore_plugin(&turn, id);
         if !deleted
             && let Some(grant) = kept_grant.clone()
-            && !s.store_grant_in(&turn, id, Some(grant))
+            && s.store_grant_in(&turn, id, Some(grant)).is_err()
         {
             log::warn!("plugin.remove: can't keep the grant of {id}, whose module stays: it asks again at the next launch");
         }
@@ -3090,6 +3271,10 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let failed = failed.map(|e| if module_left.get() && e == crate::store::GRANT_NOT_REMOVED { cant_delete() } else { e });
+    let failed = failed.map(|e| match key_store.take() {
+        Some(why) => format!("{e}: {why}. {}", crate::store::START_KEY_STORE),
+        None => e,
+    });
     if let Some(e) = failed {
         if installed {
             s.attach_plugin_storage(&turn, id);
@@ -3149,7 +3334,6 @@ fn capabilities(_: &mut Session, params: &Value) -> Result<Value> {
         return Err(bad(C, "expected no parameters"));
     }
     use vectorcraft_plugins::{ABI_VERSION, Event, host, permissions};
-    let kinds = [Kind::Filter, Kind::Effect, Kind::Exporter, Kind::Importer, Kind::Generator, Kind::Panel].map(Kind::name);
     let imports: Vec<_> = host::IMPORTS
         .iter()
         .map(|entry| json!({"name": entry.name, "signature": entry.signature, "permission": entry.permission.name(), "minApi": entry.api}))
@@ -3157,7 +3341,7 @@ fn capabilities(_: &mut Session, params: &Value) -> Result<Value> {
     Ok(json!({
         "apiLevels": {"min": 1, "max": permissions::API_LEVEL},
         "wasmAbiVersion": ABI_VERSION,
-        "kinds": kinds,
+        "kinds": Kind::ALL.map(Kind::name),
         "permissions": permissions::ALL.map(permissions::Permission::name),
         "events": {"minApi": vectorcraft_plugins::events::EVENTS_API, "names": Event::ALL.map(Event::name)},
         "wasmHostImports": {"minApi": permissions::PROGRESS_API, "module": host::MODULE, "functions": imports},
@@ -3182,7 +3366,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plug-ins",
             [],
             None,
-            "{} → {plugins: [{id, name, version, kind: \"filter\"|\"effect\"|\"exporter\"|\"importer\"|\"generator\"|\"panel\"|\"tool\" (a generator draws art from its parameters, see plugin.generate; a panel has a panel of its own, see plugin.panelEvent; a tool adds a tool for the canvas), author, description, params (doc), paramsSchema, effect? (the effect id of a live effect: plugin.<id>), format? and extensions? (an exporter's or importer's format id, plugin.<id>, for document.export or document.open's importer, and its file extensions), place?: true (an importer whose files file.place also reads, see file.place's importer), outputKinds?: [\"type\"|\"image\"|\"layer\"|\"artboard\"] (what an importer at API level 4 returns besides paths, see docs/plugins.md), tool?, toolGroup?, icon? and cursor? (a tool's id, plugin.<id>, for tool.select and tool.setOption, the first tool of the toolbar group it joins, its toolbar icon and its pointer over the canvas), budget?: \"heavy\" (a filter that may compute for longer, see plugin.install's allowHeavy), inputs?: [\"type\"|\"image\"|\"symbolInstance\"] (the objects besides paths a filter reads, see plugin.run), writes?: [\"type\"|\"image\"|\"symbolInstance\"] (the kinds among inputs a filter may change, see plugin.run), deleteInputs?: [\"type\"|\"image\"|\"symbolInstance\"] (typed input kinds a filter may explicitly delete), context?: [\"settings\"|\"artboards\"|\"layers\"|\"swatches\"] (the parts of the active document a filter's runs and its or a live effect's commands are given in _context.document, with or without a selection, see docs/plugins.md), size, source, permissions: [name] (what it may do: the ones its manifest lists, else the ones its kind implies; progress: it may report its progress, see Cancel and write log lines; settings: it may keep settings of its own; cache: it may keep a cache of its own; commands: a filter may run the commands its commandAllowlist names, see docs/plugins.md; events: it reacts to the events it names, see events; files.read: a run a person starts in its dialog may read the files they chose there), commandAllowlist?: [command id] (the commands a filter with the commands permission may run while it runs, with vc_call), hash (the module's SHA-256), api (the plug-in API level it was built for, 1 to 9), runtime?: \"js\" and script?: its .js file name (a JavaScript filter, see docs/plugins.md), paintOutput?: true (a live effect whose pieces have paints of their own, see docs/plugins.md), appearanceOutput?: true (a live effect whose pieces, fills and strokes may also have opacity, a blending mode and effects), events?: [\"selection.changed\"|\"document.opened\"|\"document.saved\"|\"layer.changed\"|\"document.changed\"|\"document.activated\"|\"document.closed\"] (the events its vc_event handler is given after each change of that kind, see docs/plugins.md), cacheBytes (the bytes its cache holds; see plugin.clearCache), commands?: [{id, command (its command id, plugin.<id>.<command id>, which runs it), label, params (doc), paramsSchema, menu?: {path?: [menu label], after?: item label (escaped), placed?: false (it stays in its plug-in's submenu: its label reads like a built-in item or submenu of that menu or another plug-in command placed there), context?: [{menu: \"canvas\"|\"layers\", when?: \"selection\"|\"oneObject\"|\"typeObject\"|\"layerRow\"}] (the context menus that also list it)} (the menu its manifest places it in, see docs/plugins.md)}] (the menu commands a filter or live effect adds)}], folder: the Additional Plug-ins Folder load report {folder, loaded, failed: [{file, error}], leftOut} | null (under automation read roots, a folder outside them is null, and a failed file and a plug-in's source outside them are named by their file name), failed: [{file, error, from: \"store\"|\"folder\"}] (the plug-in files that didn't load in this process and that plugin.retry loads again: those of the plug-in store that didn't install, until they install or the store is loaded again, then those of the folder report's failed, without the disabled ones and ones skipped because another install or removal of their id came first), safeMode: bool (no plug-in loads or runs, see plugin.safeMode), disabled: [{id, file, name, label}] (turned off for the next launch, see plugin.setEnabled)}",
+            "{} → {plugins: [{id, name, version, kind: \"filter\"|\"effect\"|\"exporter\"|\"importer\"|\"generator\"|\"panel\"|\"tool\" (a generator draws art from its parameters, see plugin.generate; a panel has a panel of its own, see plugin.panelEvent; a tool adds a tool for the canvas), author, description, params (doc), paramsSchema, effect? (the effect id of a live effect: plugin.<id>), format? and extensions? (an exporter's or importer's format id, plugin.<id>, for document.export or document.open's importer, and its file extensions), place?: true (an importer whose files file.place also reads, see file.place's importer), readsParts?: true (an importer at API level 10 that reads ranges of its file instead of being handed all of it, see docs/plugins.md), outputKinds?: [\"type\"|\"image\"|\"layer\"|\"artboard\"] (what an importer at API level 4 returns besides paths, see docs/plugins.md), tool?, toolGroup?, icon?, ownIcon? and cursor? (a tool's id, plugin.<id>, for tool.select and tool.setOption, the first tool of the toolbar group it joins, its toolbar icon, whether the plug-in draws that icon itself, icon then being the tool's id, and its pointer over the canvas), budget?: \"heavy\" (a filter or an exporter that may compute for longer, see plugin.install's allowHeavy), inputs?: [\"type\"|\"image\"|\"symbolInstance\"] (the objects besides paths a filter reads, see plugin.run), writes?: [\"type\"|\"image\"|\"symbolInstance\"] (the kinds among inputs a filter may change, see plugin.run), deleteInputs?: [\"type\"|\"image\"|\"symbolInstance\"] (typed input kinds a filter may explicitly delete), context?: [\"settings\"|\"artboards\"|\"layers\"|\"swatches\"] (the parts of the active document a filter's runs and its or a live effect's commands are given in _context.document, with or without a selection, see docs/plugins.md), size, source, permissions: [name] (what it may do: the ones its manifest lists, else the ones its kind implies; progress: it may report its progress, see Cancel and write log lines; settings: it may keep settings of its own; cache: it may keep a cache of its own; commands: a filter may run the commands its commandAllowlist names, see docs/plugins.md; events: it reacts to the events it names, see events; files.read: a run a person starts in its dialog may read the files they chose there), commandAllowlist?: [command id] (the commands a filter with the commands permission may run while it runs, with vc_call), hash (the module's SHA-256), api (the plug-in API level it was built for, 1 to 10), runtime?: \"js\" and script?: its .js file name (a JavaScript filter, see docs/plugins.md), paintOutput?: true (a live effect whose pieces have paints of their own, see docs/plugins.md), appearanceOutput?: true (a live effect whose pieces, fills and strokes may also have opacity, a blending mode and effects), events?: [\"selection.changed\"|\"document.opened\"|\"document.saved\"|\"layer.changed\"|\"document.changed\"|\"document.activated\"|\"document.closed\"] (the events its vc_event handler is given after each change of that kind, see docs/plugins.md), cacheBytes (the bytes its cache holds; see plugin.clearCache), commands?: [{id, command (its command id, plugin.<id>.<command id>, which runs it), label, params (doc), paramsSchema, menu?: {path?: [menu label], after?: item label (escaped), placed?: false (it stays in its plug-in's submenu: its label reads like a built-in item or submenu of that menu or another plug-in command placed there), context?: [{menu: \"canvas\"|\"layers\", when?: \"selection\"|\"oneObject\"|\"typeObject\"|\"layerRow\"}] (the context menus that also list it)} (the menu its manifest places it in, see docs/plugins.md)}] (the menu commands a filter or live effect adds)}], folder: the Additional Plug-ins Folder load report {folder, loaded, failed: [{file, error}], leftOut} | null (under automation read roots, a folder outside them is null, and a failed file and a plug-in's source outside them are named by their file name), failed: [{file, error, from: \"store\"|\"folder\"}] (the plug-in files that didn't load in this process and that plugin.retry loads again: those of the plug-in store that didn't install, until they install or the store is loaded again, then those of the folder report's failed, without the disabled ones and ones skipped because another install or removal of their id came first), safeMode: bool (no plug-in loads or runs, see plugin.safeMode), disabled: [{id, file, name, label}] (turned off for the next launch, see plugin.setEnabled)}",
             always,
             list
         ),
@@ -3218,7 +3402,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Install Plug-in",
             [],
             None,
-            "{path: a .wasm file or a JavaScript plug-in's .vcplugin manifest (read with the .js file its script names) or a .zip archive holding one (desktop with pluginZipArchives enabled, at most 64 MiB and 4096 entries. The entry and archiveHash options require a .zip path and are refused with dataBase64) | dataBase64: the module or a JavaScript plug-in as one JSON object (its manifest, with the script's text in source), entry?: the .wasm or .vcplugin entry name in the .zip archive (required when it contains several plug-ins. A .vcplugin entry's script is read from the same folder in the archive), archiveHash?: the lowercase hexadecimal SHA-256 of the .zip archive path names (an archive with other bytes is refused), replace?: bool (true once the user agreed: a module with other bytes than the plug-in installed with its id, or with none installed, one whose id has settings or a cache in the plug-in store, installs only with it, takes that plug-in's place and gets its settings and cache; false: one whose id is installed is refused; left out, the same module installs again), name?: file name (with dataBase64), allowHeavy?: bool (a filter whose manifest asks for a heavy budget, budget \"heavy\" in plugin.inspect, installs only with it), grant?: [permission] (a plug-in whose manifest lists permissions, needsApproval in plugin.inspect, installs only when grant holds every one of them; the grant is recorded with the module's hash and covers only that module, so a module with other bytes needs a new grant even when it lists the same permissions; installing a module that lists no permissions forgets the grant held for its id; a refused install keeps the grant, a failed write of the module to the plug-in store leaves the grant in the store, and a stored module that is disabled or not read in Safe Mode keeps the grant for its id; with a plug-in store attached, only the grants kept there count, and a grants.json without VectorCraft's MAC for that folder grants nothing; when the system key store can't be reached, the grant lasts for this session only; a request's allowHeavy and grant are refused unless the session was started with vectorcraft-cli --allow-plugin-grants: in the desktop app a person approves the install, see ui.installPlugin, and a module whose hash is already recorded, by a person's approval or by a grant accepted under that flag, needs no grant), hash?: string (the module's SHA-256 as plugin.inspect gave it: a module with other bytes is refused)} validate and install a plug-in for this session (with a plug-in store, the install waits while another window or process changes the store and writes the module and its grant before that window or process changes it again; when the store's disabled.lock can't be locked, nothing is installed) (a module whose commandAllowlist names a command no plug-in may call, such as one that reads or writes files, is refused) → its plugin.list entry, plus unknownCommands?: [id] (commandAllowlist ids no command has; a call of one fails)",
+            "{path: a .wasm file or a JavaScript plug-in's .vcplugin manifest (read with the .js file its script names) or a .zip archive holding one (desktop with pluginZipArchives enabled, at most 64 MiB and 4096 entries. The entry and archiveHash options require a .zip path and are refused with dataBase64) | dataBase64: the module or a JavaScript plug-in as one JSON object (its manifest, with the script's text in source), entry?: the .wasm or .vcplugin entry name in the .zip archive (required when it contains several plug-ins. A .vcplugin entry's script is read from the same folder in the archive), archiveHash?: the lowercase hexadecimal SHA-256 of the .zip archive path names (an archive with other bytes is refused), replace?: bool (true once the user agreed: a module with other bytes than the plug-in installed with its id, or with none installed, one whose id has settings or a cache in the plug-in store, installs only with it, takes that plug-in's place and gets its settings and cache; false: one whose id is installed is refused; left out, the same module installs again), name?: file name (with dataBase64), allowHeavy?: bool (a filter or an exporter whose manifest asks for a heavy budget, budget \"heavy\" in plugin.inspect, installs only with it), grant?: [permission] (a plug-in whose manifest lists permissions, needsApproval in plugin.inspect, installs only when grant holds every one of them; the grant is recorded with the module's hash and covers only that module, so a module with other bytes needs a new grant even when it lists the same permissions; installing a module that lists no permissions forgets the grant held for its id; a refused install keeps the grant, a failed write of the module to the plug-in store leaves the grant in the store, and a stored module that is disabled or not read in Safe Mode keeps the grant for its id; with a plug-in store attached, only the grants kept there count, and a grants.json without VectorCraft's MAC for that folder grants nothing; when the system key store can't be reached, the grant lasts for this session only; a request's allowHeavy and grant are refused unless the session was started with vectorcraft-cli --allow-plugin-grants: in the desktop app a person approves the install, see ui.installPlugin, and a module whose hash is already recorded, by a person's approval or by a grant accepted under that flag, needs no grant), hash?: string (the module's SHA-256 as plugin.inspect gave it: a module with other bytes is refused)} validate and install a plug-in for this session (with a plug-in store, the install waits while another window or process changes the store and writes the module and its grant before that window or process changes it again; when the store's disabled.lock can't be locked, nothing is installed) (a module whose commandAllowlist names a command no plug-in may call, such as one that reads or writes files, is refused) → its plugin.list entry, plus unknownCommands?: [id] (commandAllowlist ids no command has; a call of one fails)",
             always,
             install
         ),
@@ -3236,7 +3420,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Plug-in",
             [],
             None,
-            "{id} uninstall a plug-in (its live effects then leave the geometry as it is) and delete the settings and cache it kept (when their folder can't be moved aside, or its grant can't be removed from the plug-in store, or its stored module can't be deleted, the command fails and the plug-in stays installed, as it does when the system key store can't be reached to make sure no earlier copy of grants.json grants it again; when the settings can't be moved back either, the error names the folder they stay in, and the next load, install or removal of the plug-in moves them back); for an id that isn't installed, deletes the settings and cache the plug-in store still keeps for it and the module stored for it that didn't load, and reports it removed; it waits while another window or process changes the plug-in store, and when the store's disabled.lock can't be locked, the command fails and nothing is removed → {removed}",
+            "{id} uninstall a plug-in (its live effects then leave the geometry as it is) and delete the settings and cache it kept (when their folder can't be moved aside, or its grant can't be removed from the plug-in store, or its stored module can't be deleted, the command fails and the plug-in stays installed, as it does when the system key store can't be reached to make sure no earlier copy of grants.json grants it again (the error then says why the key store can't be used and what to do); when the settings can't be moved back either, the error names the folder they stay in, and the next load, install or removal of the plug-in moves them back); for an id that isn't installed, deletes the settings and cache the plug-in store still keeps for it and the module stored for it that didn't load, and reports it removed, or fails for the same reasons; it waits while another window or process changes the plug-in store, and when the store's disabled.lock can't be locked, the command fails and nothing is removed → {removed}",
             always,
             remove
         ),
@@ -3254,7 +3438,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reload Plug-ins",
             ["Object", "Plug-ins"],
             None,
-            "{path?: a folder (default: the Additional Plug-ins Folder preference)} install every *.wasm and *.vcplugin in it, the first 1,000 by file name (desktop; a bad module, one that isn't a regular file, and one disabled with plugin.setEnabled, is reported and skipped, and so are a heavy filter and a plug-in that lists permissions the user hasn't granted this very module, its bytes included; an error in Safe Mode) → {folder, loaded: [id], failed: [{file, error}], leftOut: the count of *.wasm and *.vcplugin files past the first 1,000, not tried}",
+            "{path?: a folder (default: the Additional Plug-ins Folder preference)} install every *.wasm and *.vcplugin in it, the first 1,000 by file name (desktop; a bad module, one that isn't a regular file, and one disabled with plugin.setEnabled, is reported and skipped, and so are a heavy filter or exporter and a plug-in that lists permissions the user hasn't granted this very module, its bytes included; an error in Safe Mode) → {folder, loaded: [id], failed: [{file, error}], leftOut: the count of *.wasm and *.vcplugin files past the first 1,000, not tried}",
             always,
             reload
         ),

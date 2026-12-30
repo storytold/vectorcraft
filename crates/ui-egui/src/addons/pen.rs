@@ -16,6 +16,7 @@ use vectorcraft_tools::addons::smart_pen;
 
 use crate::VectorcraftApp;
 use crate::addons::options_focus;
+use crate::field_grid::controls_line;
 use crate::menus::cp;
 use crate::panels::empty_state;
 
@@ -44,7 +45,7 @@ fn edits() -> [(&'static str, &'static str, Value); 5] {
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(st) = app.session.active() else {
-        empty_state(ui, "spline-pointer", tl!("No document"), tl!("Open a document to draw with the Smart Pen."));
+        empty_state(ui, "dc-smart-pen", tl!("No document"), tl!("Open a document to draw with the Smart Pen."));
         return;
     };
     let selected = !st.selection.is_empty();
@@ -66,11 +67,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !selected {
         Text::new(tl!("Direct-select anchor points to edit them.")).shade(Shade::Muted).show(ui);
     }
-    for (label, id, p) in edits() {
-        if Button::new(label).enabled(selected).show(ui).clicks > 0 {
-            action = Some((id, p));
+    controls_line(ui, "smart-pen-edits", |ui| {
+        for (label, id, p) in edits() {
+            if Button::new(label).enabled(selected).show(ui).clicks > 0 {
+                action = Some((id, p));
+            }
         }
-    }
+    });
     if let Some((id, p)) = action
         && let Err(e) = app.run(id, p)
     {

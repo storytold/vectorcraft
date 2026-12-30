@@ -3,14 +3,15 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::hit::{HeldKeys, drawn_transforms, placed_within};
-use vectorcraft_doc::{AnchorRef, SymbolBoxes};
+use vectorcraft_doc::{AnchorRef, RepeaterExtent, SymbolBoxes, TransformedMasks};
 
 use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
 use super::spans::Spans;
 use super::transform::{
-    TRANSFORM_SWITCHES, about, apply_bounds_transform, can_resize_repeater_extent, check_origin, extent_repeaters_in, rebuild_extent_outlines,
-    repeater_extent, resize_type_area, scaling, scaling_options, transform_node, transforms_objects, transforms_ruler_guides, trial_scaling,
+    ExtentUse, TRANSFORM_SWITCHES, about, apply_bounds_transform, can_resize_repeater_extent, check_origin, extent_repeaters_in,
+    rebuild_extent_outlines, repeater_extent, resize_type_area, scaling, scaling_options, transform_node, transforms_objects,
+    transforms_ruler_guides, trial_scaling,
 };
 use super::{
     Affine, Document, EngineError, Node, NodeId, NodeKind, OrientedBox, PathData, Point, Rect, Result, Scaling, Session, Value, Vec2, bad, bool_or,
@@ -25,9 +26,8 @@ pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
     if fit.sizing.is_some() {
         scaling(s, p);
         // Replay keeps the copy count choice even when this size needs no scale.
-        if repeater_extent(s, p) {
-            s.note_journal("repeaterExtent", json!(true));
-        }
+        let doc = &s.doc()?.doc;
+        ExtentUse::of(doc, &doc.index_paths(fit.ids.iter().copied()), repeater_extent(s, p)).note(s);
     }
     let apply_params = bounds_apply_params(s, p, fit.sizing.as_ref());
     let warning = fit.sizing.as_ref().and_then(BoundsSize::flat_warning);
@@ -229,6 +229,24 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<O
     // A handle drag, which clamps its preview, changes both sides without asking for a length of either.
     let warning = fit.sizing.as_ref().filter(|_| least == 0.0).and_then(BoundsSize::flat_warning);
     Ok(Some(("object.transform".into(), Value::Object(p), warns_on_snap(params), warning)))
+}
+
+impl Session {
+    /// Checks whether the patched baseline needs a different resize matrix.
+    pub(crate) fn resize_bounds_changed(&mut self) -> bool {
+        let Some(st) = self.active_mut() else { return false };
+        let Some(it) = &st.interaction else { return false };
+        let (Some((cmd, request)), Some((_, preview))) = (&it.preview_request, &it.preview) else { return false };
+        let (cmd, request, matrix) = (cmd.clone(), request.clone(), preview["matrix"].clone());
+        let doc = std::mem::replace(&mut st.doc, it.doc.clone());
+        let selection = std::mem::replace(&mut st.selection, (*it.selection).clone());
+        let fit = bounds_rewrite(self, &cmd, &request);
+        if let Some(st) = self.active_mut() {
+            st.doc = doc;
+            st.selection = selection;
+        }
+        !matches!(fit, Ok(Some((_, params, _, _))) if params["matrix"] == matrix)
+    }
 }
 
 /// The transform that gives object `id` on its own the place and size `p` asks for, as
@@ -434,7 +452,7 @@ fn snapped_anchors(
     let st = s.doc().ok()?;
     let mut after = st.doc.clone();
     let mut selection = st.selection.clone();
-    let sc = trial_scaling(s, p, xf);
+    let sc = trial_scaling(s, p, xf, &st.doc, &st.doc.index_paths(selection.whole()));
     let interpolate = xf.as_coeffs()[..4] == [1.0, 0.0, 0.0, 1.0] && bool_or(p, "interpolate", s.prefs.interpolate_control_points && !s.replaying());
     if xf != Affine::IDENTITY {
         crate::cmd::path::transform_selected(Arc::make_mut(&mut after), &st.selection, &mut selection, &Default::default(), xf, sc, interpolate)
@@ -588,7 +606,7 @@ fn snapped_art(
     required_partners: Option<&HashSet<NodeId>>,
 ) -> Option<(Arc<Document>, Vec<NodeId>)> {
     let st = s.doc().ok()?;
-    let sc = trial_scaling(s, p, xf);
+    let sc = trial_scaling(s, p, xf, &st.doc, paths);
     let mut after = st.doc.clone();
     let mut selection = st.selection.clone();
     let copy = bool_or(p, "copy", false);
@@ -604,7 +622,10 @@ fn snapped_art(
     };
     let at = || ids.iter().filter_map(|id| paths.get(id)).map(Vec::as_slice);
     if xf != Affine::IDENTITY || copy {
-        transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, bool_or(p, "typeAreas", false));
+        let corners = after.corner_placements(ids.iter().copied());
+        // test-lint: allow ignored-type the command checked it with `check_switches` and `TRANSFORM_SWITCHES`
+        let areas = bool_or(p, "typeAreas", false);
+        transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, areas, &corners);
         if !finish_snap_candidate(st, &mut after, &mut selection, required_partners, None).ok()? {
             return None;
         }
@@ -616,16 +637,27 @@ fn snapped_art(
 }
 
 /// Transform candidate bounds art, then re-snap any aligned compound paths enclosing it.
-fn transform_and_snap<'a>(d: &mut Document, at: impl Iterator<Item = &'a [usize]> + Clone, xf: Affine, sc: Scaling, areas: bool) {
+fn transform_and_snap<'a>(
+    d: &mut Document,
+    at: impl Iterator<Item = &'a [usize]> + Clone,
+    xf: Affine,
+    sc: Scaling,
+    areas: bool,
+    corners: &HashMap<NodeId, Affine>,
+) {
+    let mut masks = TransformedMasks::default();
     for q in at.clone() {
         if let Some(n) = d.node_mut_at(q)
             && !(areas && resize_type_area(n, xf, sc.patterns.then_some(xf)))
         {
-            transform_node(n, xf, sc, true);
+            if let Some(&placement) = corners.get(&n.id) {
+                n.start_corner_axes(placement, Some((xf, sc.repeater_extent)));
+            }
+            transform_node(n, xf, sc, true, &mut masks);
         }
     }
     for q in at {
-        keep_compound_aligned_at(d, q, sc);
+        keep_compound_aligned_at(d, q, sc, &mut masks);
     }
 }
 
@@ -713,6 +745,14 @@ fn singular_registration_origin(d: &Document, ids: &[NodeId], point: Point) -> O
     (projected == Some(point)).then_some(flat)
 }
 
+/// How a resize with params `p` treats the Repeaters in the objects `ids` of `d`.
+fn extent_of(s: &Session, p: &Value, d: &Document, ids: &[NodeId]) -> RepeaterExtent {
+    match repeater_extent(s, p) {
+        RepeaterExtent::Whole => RepeaterExtent::Whole,
+        extent => ExtentUse::of(d, &d.index_paths(ids.iter().copied()), extent).extent,
+    }
+}
+
 /// Fit whole objects and, for a mixed Page selection, the selected anchor coordinates.
 /// For a whole-copy fit, keep a larger boundary if its layout fits and both it and its double
 /// draw the same oversized box. Use the original size as the limit for doubling.
@@ -766,17 +806,22 @@ fn fitted_size(
     // weight when an instance scales, so the rest of the margins stay, unless the scale scales the
     // strokes in symbol instances' art too. Type measured by its glyphs is measured as drawn after
     // each scale tried instead (below).
-    let options = Scaling { repeater_extent: !collapses_side(v, requested) && repeater_extent(s, p), ..scaling_options(s, p) };
+    let extent = if collapses_side(v, requested) { RepeaterExtent::Whole } else { extent_of(s, p, d, ids) };
+    let by_count = extent != RepeaterExtent::Whole;
+    let options = Scaling { repeater_extent: extent, ..scaling_options(s, p) };
     // An unclipped Grid Repeater that resizes only its boundary changes drawn size in whole-copy
     // steps. Both fits can keep a larger boundary that draws the same oversized box. Only a
     // stretch resizes the boundary alone, so each fit below also needs both signed scales positive.
-    let whole_copies = options.repeater_extent && roots().any(|n| holds_extent_grid(n, true));
-    let extent_grids = whole_copies || options.repeater_extent && roots().any(|n| holds_extent_grid(n, false));
-    let placements: HashMap<_, _> = if options.repeater_extent && matches!(shown, Cow::Owned(_)) {
+    let whole_copies = by_count && roots().any(|n| holds_extent_grid(n, extent, true));
+    let extent_grids = whole_copies || by_count && roots().any(|n| holds_extent_grid(n, extent, false));
+    let placements: HashMap<_, _> = if by_count && matches!(shown, Cow::Owned(_)) {
         drawn_transforms(&st.doc, ids.iter().copied()).into_iter().collect()
     } else {
         HashMap::new()
     };
+    // Older envelopes in keys measured where they are stored, which the edit turns from where they are
+    // drawn. With `drawn` the roots are measured where they are drawn.
+    let corner_placements = d.corner_placements(ids.iter().copied().filter(|_| !is_drawn(p)));
     let vs = if !s.prefs.use_preview_bounds {
         g
     } else if by_glyphs {
@@ -852,21 +897,24 @@ fn fitted_size(
         let xf = finite_bounds_transform(keep_origin(frame.conjugate(about(rp, Affine::scale_non_uniform(sx, sy))))).ok()?;
         // A scale that keeps the area resizes a Grid Repeater's boundary alone too, as the edit does.
         let sc = if Scaling::factor(xf).is_some() { options } else { Scaling::default() };
-        Some((xf, Scaling { repeater_extent: options.repeater_extent && can_resize_repeater_extent(xf), ..sc }))
+        Some((xf, Scaling { repeater_extent: if can_resize_repeater_extent(xf) { extent } else { RepeaterExtent::Whole }, ..sc }))
     };
     let transform_root = |root: &vectorcraft_doc::Node, xf, sc: Scaling| {
+        let sc = sc.for_edit();
         // Evaluate direction-dependent boundary effects in the stored frame.
         // When the resize reflows area text, measure the reflowed text because a Repeater
         // in its linked mask does not affect the measured box.
-        if sc.repeater_extent
+        let by_count = sc.repeater_extent != RepeaterExtent::Whole;
+        if by_count
             && let Some(&placement) = placements.get(&root.id)
-            && extent_repeaters_in(root).next().is_some()
+            && extent_repeaters_in(root, extent).next().is_some()
             && !(resize_areas && area_text(root).is_some())
         {
             let mut n = st.doc.node(root.id)?.clone();
             let stored = crate::cmd::oncanvas::stored_transform_in(placement, xf);
+            n.start_corner_axes(placement, Some((stored, sc.repeater_extent)));
             n.transform(stored, Scaling { pattern_frame: sc.patterns.then_some(placement), ..sc });
-            rebuild_extent_outlines(&mut n);
+            rebuild_extent_outlines(&mut n, extent);
             return Some((n, placement));
         }
         let mut n = root.clone();
@@ -874,19 +922,26 @@ fn fitted_size(
             if origin.is_some() && resize_areas && area_text(root).is_some() {
                 return None;
             }
+            if let Some(&placement) = corner_placements.get(&root.id) {
+                n.start_corner_axes(placement, Some((xf, sc.repeater_extent)));
+            }
             n.transform(xf, sc);
         }
-        if sc.repeater_extent {
-            rebuild_extent_outlines(&mut n);
+        if by_count {
+            rebuild_extent_outlines(&mut n, extent);
         }
         Some((n, Affine::IDENTITY))
     };
     // Measure trial resizes before pixel snapping, reshaping area text as the edit does.
     // Pattern-only edits still measure the proposed art transform to find the scale for the tiles.
-    let measure_trial = |symbols: &SymbolBoxes<'_>, sx, sy| {
-        if symbols.bounds_work_limit_hit() {
+    let brushes = effects::preview::BrushBoxes::default();
+    // `out_of_brushes` is set by a trial whose brush art passes the work limit: its box is an estimate. The
+    // search samples another scale only while the size it has misses the one asked for, so the fit is not finished then.
+    let measure_trial = |symbols: &SymbolBoxes<'_>, out_of_brushes: &std::cell::Cell<bool>, sx, sy| {
+        if symbols.bounds_work_limit_hit() || out_of_brushes.get() {
             return None;
         }
+        let brushes = brushes.renew();
         #[cfg(test)]
         DRAWN_SIZE_SAMPLES.set(DRAWN_SIZE_SAMPLES.get() + 1);
         let (xf, sc) = trial_transform(sx, sy)?;
@@ -896,21 +951,25 @@ fn fitted_size(
             if placement != Affine::IDENTITY {
                 n.transform(placement, false);
             }
-            bounds = craft_geom::union_opt(bounds, effects::preview::bounds_in_with(symbols, &n, to_local, how));
-            if symbols.bounds_work_limit_hit() {
+            bounds = craft_geom::union_opt(bounds, effects::preview::shown_bounds_in_with(symbols, brushes, &n, to_local, how));
+            out_of_brushes.set(brushes.spent());
+            if symbols.bounds_work_limit_hit() || out_of_brushes.get() {
                 return None;
             }
         }
         bounds
     };
-    let measure = |sx, sy| measure_trial(&symbols, sx, sy);
-    let probe_symbols = std::cell::OnceCell::new();
-    let probe = |sx, sy| measure_trial(probe_symbols.get_or_init(|| d.symbol_boxes().with_exact_geometry()), sx, sy);
+    let out_of_brushes = std::cell::Cell::new(false);
+    let measure = |sx, sy| measure_trial(&symbols, &out_of_brushes, sx, sy);
+    // A probe past the limit only ends the search for a larger scale.
+    let (probe_symbols, probe_out_of_brushes) = (std::cell::OnceCell::new(), std::cell::Cell::new(false));
+    let probe = |sx, sy| measure_trial(probe_symbols.get_or_init(|| d.symbol_boxes().with_exact_geometry()), &probe_out_of_brushes, sx, sy);
     let validate = |sx, sy| {
         let Some((xf, sc)) = trial_transform(sx, sy) else { return false };
-        !sc.repeater_extent
+        sc.repeater_extent == RepeaterExtent::Whole
             || roots().all(|root| {
-                transform_root(root, xf, sc).is_some_and(|(n, _)| extent_repeaters_in(&n).all(|(_, spec)| spec.repeater_fit_valid_with_doc(d)))
+                transform_root(root, xf, sc)
+                    .is_some_and(|(n, _)| extent_repeaters_in(&n, extent).all(|(_, spec)| spec.repeater_fit_valid_with_doc(d)))
             })
     };
     let proportional = bool_or(p, "proportional", false);
@@ -1086,7 +1145,7 @@ fn fitted_size(
             let keeps_copies = !mirrors.contains(&true) && (0..2).all(|axis| drawn_target[axis] != 0.0 || !scalable_axis(axis));
             let step_fit = whole_copies && keeps_copies;
             // An axis with nothing to scale has nothing to turn over.
-            let size = std::array::from_fn(|axis| if mirrors[axis] { drawn_target[axis] } else { drawn_target[axis].abs() });
+            let size: [f64; 2] = std::array::from_fn(|axis| if mirrors[axis] { drawn_target[axis] } else { drawn_target[axis].abs() });
             let fixed_stroke_needs_measure = || {
                 // Page sizing adds a drawn fit for fixed strokes whose margins can change.
                 page && !strokes
@@ -1105,13 +1164,20 @@ fn fitted_size(
             let stroke_only = stroke_axes.into_iter().any(|scales| scales);
             measure_art = reflows_area || preview_fit && (anchors.is_some() || stroke_only || drawn() || fixed_stroke_needs_measure()) || rebuild_fit;
             let fitted = if measure_art {
-                let free = std::array::from_fn(scalable_axis);
+                let free: [bool; 2] = std::array::from_fn(scalable_axis);
                 let oversized = if step_fit {
                     OversizedSide::ProbeLarger { measure: &probe, validate: &validate }
                 } else {
                     OversizedSide::TryMinimum { scale: least, kept: floors.map(|floor| floor.least), retry_empty: extent_grids && keeps_copies }
                 };
-                fit_drawn_size(measure, refi, size, v, free, oversized, closed)
+                // A level line has no height to scale, and the brush art of its scaled stroke changes its
+                // height with its width. When only the width is given, it is fitted alone. The same goes
+                // for the height of an upright line.
+                let follows = (0..2).find(|&axis| strokes && !free[axis] && free[1 - axis] && !given(p, SIDES[axis]));
+                let follows = follows.filter(|_| preview_fit && roots().any(|n| effects::preview::shows_brush_art(&symbols, n)));
+                let sample = |sx, sy| measure(sx, sy).map(|b| follows.map_or(b, |axis| with_side(b, axis, size[axis].abs())));
+                let fit = fit_drawn_size(sample, refi, size, v, free, oversized, closed);
+                referenced_as_drawn(fit, follows.is_some(), &measure, refi)
             } else if preview_fit {
                 spans()?.refit(rp, refi, size, closed)
             } else {
@@ -1198,7 +1264,7 @@ fn fitted_size(
         (kept, point)
     };
     let scale = about(rp, Affine::scale_non_uniform(kx, ky));
-    if symbols.bounds_work_limit_hit() {
+    if symbols.bounds_work_limit_hit() || out_of_brushes.get() {
         return Err(symbol_geometry_limit());
     }
     let xf = frame.conjugate(Affine::translate(to - new_rp) * scale);
@@ -1218,7 +1284,7 @@ fn finite_bounds_transform(xf: Affine) -> Result<Affine> {
 }
 
 /// The area text that a direct transform can reshape.
-fn area_text(node: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc::TextObject> {
+pub(super) fn area_text(node: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc::TextObject> {
     if node.extras().perspective.is_some() {
         return None;
     }
@@ -1232,17 +1298,19 @@ fn has_lone_anchors(node: &vectorcraft_doc::Node) -> bool {
         || node.children().is_some_and(|children| children.iter().any(|child| has_lone_anchors(child)))
 }
 
-/// Whether visible art in `n` contains a Grid Repeater that resizes by its boundary alone. A graph
-/// scales its art whole.
-fn holds_extent_grid(n: &vectorcraft_doc::Node, unclipped_only: bool) -> bool {
+/// Whether visible art in `n` contains a Grid Repeater that resizes by its boundary alone under `extent`. A
+/// graph scales its art whole.
+fn holds_extent_grid(n: &vectorcraft_doc::Node, extent: RepeaterExtent, unclipped_only: bool) -> bool {
     use vectorcraft_doc::{NodeKind, RepeatKind};
 
     if !n.visible || n.extras().graph.is_some() {
         return false;
     }
     match &n.kind {
-        NodeKind::Repeat(spec) => spec.is_extent_grid() && matches!(&spec.kind, RepeatKind::Repeater(grid) if !unclipped_only || !grid.clipped),
-        _ => n.children().is_some_and(|children| children.iter().any(|child| holds_extent_grid(child, unclipped_only))),
+        NodeKind::Repeat(spec) => {
+            spec.resizes_by_count(extent) && matches!(&spec.kind, RepeatKind::Repeater(grid) if !unclipped_only || !grid.clipped)
+        }
+        _ => n.children().is_some_and(|children| children.iter().any(|child| holds_extent_grid(child, extent, unclipped_only))),
     }
 }
 
@@ -1560,6 +1628,19 @@ fn refit_drawn_box(
     Some(best)
 }
 
+/// The scales and the reference point of `fit`. When one side `follows` the other, the fit measured
+/// that side with a set length, so the point is taken from the box that `measure` gives at those scales.
+fn referenced_as_drawn(fit: Option<(f64, f64, Point)>, follows: bool, measure: BoundsMeasure<'_>, refi: usize) -> Option<(f64, f64, Point)> {
+    let (sx, sy, at) = fit?;
+    let at = if follows { craft_geom::reference_point(measure(sx, sy)?, refi) } else { at };
+    Some((sx, sy, at))
+}
+
+/// `b` with the width (`axis` 0) or the height (`axis` 1) `side`.
+fn with_side(b: Rect, axis: usize, side: f64) -> Rect {
+    if axis == 0 { Rect { x1: b.x0 + side, ..b } } else { Rect { y1: b.y0 + side, ..b } }
+}
+
 /// `best`, or, while `best` misses a tolerance (`met`), a sample of `probes` that meets both
 /// tolerances or misses by less (`miss`).
 fn nearer_sample(
@@ -1595,7 +1676,7 @@ fn collapses_side(frame: Rect, [width, height]: [f64; 2]) -> bool {
 /// Use the requested size because rounding or preview clamping can make a collapse look like a stretch.
 fn bounds_apply_params<'a>(s: &Session, p: &'a Value, sizing: Option<&BoundsSize>) -> Cow<'a, Value> {
     let mut params = Cow::Borrowed(p);
-    if sizing.is_some_and(|size| collapses_side(size.frame, size.requested)) && repeater_extent(s, p) {
+    if sizing.is_some_and(|size| collapses_side(size.frame, size.requested)) && repeater_extent(s, p) != RepeaterExtent::Whole {
         params.to_mut()["repeaterExtent"] = json!(false);
     }
     params
@@ -1643,7 +1724,7 @@ fn symbol_geometry_limit() -> EngineError {
 /// The error of command `cmd` when a size it needs can only be estimated
 /// ([`effects::preview::BoundsWorkLimit`]).
 pub(crate) fn bounds_work_limit(cmd: &str) -> EngineError {
-    bad(cmd, "the exact bounds exceed the work limit for transformed art or preview effects")
+    bad(cmd, "the exact bounds exceed the work limit for transformed art, preview effects or brush art")
 }
 
 /// The one scale that gives a side whose geometry is `geo` long the visual length `size`: `scaling` is the side's
@@ -1779,7 +1860,7 @@ fn reference_index(p: &Value) -> Result<usize> {
     if !reference.is_finite() || reference < 0.0 || reference.fract() != 0.0 {
         return Err(crate::cmd::bad("object.setBounds", "`reference` must be a whole number"));
     }
-    Ok(reference.min(8.0) as usize)
+    crate::cmd::in_range(reference, "reference", (0.0, 8.0), "object.setBounds").map(|n| n as usize)
 }
 
 /// The visual box of `ids` square to `frame`, as [`Document::oriented_bounds`] measures it: the
@@ -1806,8 +1887,8 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundsMeasure, DRAWN_SIZE_SAMPLES, OversizedSide, Point, Rect, Session, drawn_size, fit_drawn_size, fit_uniform, holds_extent_grid, json,
-        larger_scale_on_plateau, nearer_sample, nearest_drawn_step, refit_drawn, refit_uniform,
+        BoundsMeasure, DRAWN_SIZE_SAMPLES, OversizedSide, Point, Rect, RepeaterExtent, Session, drawn_size, fit_drawn_size, fit_uniform,
+        holds_extent_grid, json, larger_scale_on_plateau, nearer_sample, nearest_drawn_step, refit_drawn, refit_uniform,
     };
 
     #[test]
@@ -1830,10 +1911,10 @@ mod tests {
         let rect = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 20, "height": 20})).unwrap()["id"].clone();
         s.execute("object.group", &json!({"ids": [repeater, rect]})).unwrap();
         let group = s.doc().unwrap().selection.objects[0];
-        assert!(holds_extent_grid(s.doc().unwrap().doc.node(group).unwrap(), true));
+        assert!(holds_extent_grid(s.doc().unwrap().doc.node(group).unwrap(), RepeaterExtent::All, true));
 
         s.execute("object.hide", &json!({"ids": [repeater]})).unwrap();
-        assert!(!holds_extent_grid(s.doc().unwrap().doc.node(group).unwrap(), true));
+        assert!(!holds_extent_grid(s.doc().unwrap().doc.node(group).unwrap(), RepeaterExtent::All, true));
     }
 
     #[test]

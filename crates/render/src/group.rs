@@ -5,9 +5,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::kurbo::Shape as _;
 use craft_geom::{Affine, BezPath, FillRule, Rect};
 use vectorcraft_color::{BlendMode as Blend, Paint};
-use vectorcraft_doc::{Knockout, Node, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Knockout, Node, NodeKind, Shared, SymbolBoxes};
 use vello_cpu::peniko::{self, BlendMode, Compose, Mix};
 use vello_cpu::{Pixmap, RenderContext};
 
@@ -47,9 +48,13 @@ pub(crate) enum Mask {
     Alpha { alpha: Vec<Option<u8>>, raise: bool },
 }
 
-/// Group content drawn into a context (called once, or twice for a non-isolated group with a blend
-/// mode: over the backdrop copy, then alone for its shape).
+/// Group content drawn into a context. A non-isolated blending group draws over a copy of the
+/// backdrop, then draws alone for its shape. An open layer can draw again after a partial draw.
+/// The callback must leave its captures usable for the next call.
 pub(crate) type Content<'d> = dyn FnMut(&mut Renderer, &mut RenderContext, &Frame) + 'd;
+
+/// A clip path pushed on a context: path, rule and transform.
+pub(crate) type ClipPath = (BezPath, FillRule, Affine);
 
 /// A pixel region of a context: origin and size.
 #[derive(Clone, Copy)]
@@ -136,10 +141,47 @@ impl Renderer {
         self.nested += 1;
         // The layer starts from transparency: no backdrop for the content.
         let backdrop = self.backdrop.take();
-        draw(self, ctx, f);
+        self.layer_content(ctx, f, draw);
         self.backdrop = backdrop;
         self.nested -= 1;
         ctx.pop_layer();
+    }
+
+    /// [`Self::group`] of the art that a clipping path clips. With `knockout`, the art is the
+    /// elements of a knockout group, and with `over_frame` they lie over the frame the clipping path
+    /// has painted. The clip cuts their finished drawing once, so no element shows through from under
+    /// another at the edge of the clip. Elements that blend with the frame or with the backdrop of
+    /// their group are drawn offscreen inside the bounds of the clip, over a copy of what `ctx` holds
+    /// there, so they replace each other and blend with what is below them. With neither below them,
+    /// or with a layer open around them, which can't be copied, they are drawn in a layer of their
+    /// own, which also keeps their knockout shapes from erasing the frame.
+    ///
+    /// This drawing happens regardless of the budget. Its pixels, like those of
+    /// [`Self::knockout_over`], aren't charged to the groups in the art. The clip's own group is
+    /// drawn offscreen and charged for a region that contains the clip's region, so this drawing
+    /// adds at most two pixmaps of the clip's region for each such charged group.
+    pub(crate) fn clipped_group(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        c: Composite,
+        (knockout, over_frame): (bool, bool),
+        draw: &mut Content,
+    ) {
+        if !knockout || !c.blends {
+            return self.group(ctx, f, c, draw);
+        }
+        if self.nested > 0 || !over_frame && self.backdrop.is_none() {
+            return self.group(ctx, f, Composite { blends: false, ..c }, draw);
+        }
+        let Some(r) = region(ctx, f, c.bounds) else { return };
+        let offscreen_live = self.offscreen_live;
+        self.group_offscreen(ctx, f, c, r, &mut |s, cx, fr| {
+            let charged = s.offscreen_live;
+            s.offscreen_live = offscreen_live;
+            draw(s, cx, fr);
+            s.offscreen_live = charged;
+        });
     }
 
     /// Draw a fill with paint `paint` over `area` (document space) with `draw`, and composite it
@@ -259,7 +301,7 @@ impl Renderer {
                 ctx.set_fill_rule(fill_rule(rule));
             }
             ctx.push_layer(clip.map(|(p, _)| p), Some(blend_mode(c.blend)), Some(opacity), None, None);
-            draw_pixmap(ctx, Arc::new(content), (f64::from(r.x), f64::from(r.y)));
+            self.draw_picture(ctx, Arc::new(content), (f64::from(r.x), f64::from(r.y)));
             ctx.pop_layer();
             self.offscreen_live = self.offscreen_live.saturating_sub(art_cost);
         } else {
@@ -278,7 +320,7 @@ impl Renderer {
             ctx.set_fill_rule(fill_rule(rule));
         }
         ctx.push_layer(clip.map(|(p, _)| p), Some(blend_mode(Blend::Normal)), Some(opacity), None, None);
-        draw_pixmap(ctx, Arc::new(painted), (f64::from(r.x), f64::from(r.y)));
+        self.draw_picture(ctx, Arc::new(painted), (f64::from(r.x), f64::from(r.y)));
         ctx.pop_layer();
         self.offscreen_live = self.offscreen_live.saturating_sub(coverage_cost);
     }
@@ -331,6 +373,7 @@ impl Renderer {
         let sub = frame_over(f, r);
         let backdrop = (!isolated).then(|| self.flatten(ctx, r));
         self.twice_drawn += u32::from(twice);
+        let made = self.made_art();
         let content = self.offscreen(r, &sub, backdrop.clone(), draw);
         let at = (r.x as f64, r.y as f64);
         let push = |ctx: &mut RenderContext, mode: BlendMode| {
@@ -355,26 +398,32 @@ impl Renderer {
                 if mask.is_some() {
                     let mut black = Pixmap::new(r.w, r.h);
                     black.data_mut().iter_mut().for_each(|p| p.a = 255);
-                    draw_pixmap(ctx, Arc::new(masked(black)), at);
+                    self.draw_picture(ctx, Arc::new(masked(black)), at);
                 } else {
                     ctx.set_transform(Affine::IDENTITY);
                     ctx.set_paint(peniko::Color::BLACK);
                     ctx.fill_rect(&Rect::new(at.0, at.1, at.0 + r.w as f64, at.1 + r.h as f64));
                 }
                 ctx.pop_layer();
-                push(ctx, BlendMode::new(Mix::Normal, Compose::Plus));
-                draw_pixmap(ctx, Arc::new(masked(content)), at);
+                // The clip cuts the content before it is added. A layer that has both a clip and this mode
+                // adds the whole content, which ends at full alpha, and mixes that sum with what was
+                // there by the clip's coverage: too little alpha is left at the clip's edges.
+                ctx.set_transform(Affine::IDENTITY);
+                ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::Plus)), None, None, None);
+                push(ctx, BlendMode::new(Mix::Normal, Compose::SrcOver));
+                self.draw_picture(ctx, Arc::new(masked(content)), at);
+                ctx.pop_layer();
             }
             // A blend mode applies to the group as an object of its own: take the backdrop's share
             // out of the content (it needs the content's own coverage), then blend the rest.
             Some(b) => {
-                let alone = self.offscreen(r, &sub, None, draw);
+                let alone = self.drawing_again(made, |s| s.offscreen(r, &sub, None, draw));
                 push(ctx, blend_mode(blend));
-                draw_pixmap(ctx, Arc::new(masked(remove_backdrop(content, &alone, &b))), at);
+                self.draw_picture(ctx, Arc::new(masked(remove_backdrop(content, &alone, &b))), at);
             }
             None => {
                 push(ctx, blend_mode(blend));
-                draw_pixmap(ctx, Arc::new(masked(content)), at);
+                self.draw_picture(ctx, Arc::new(masked(content)), at);
             }
         }
         ctx.pop_layer();
@@ -384,27 +433,34 @@ impl Renderer {
 
     /// Render what `ctx` holds so far, and start it again from that picture (so later drawing sees
     /// it unchanged). Returns the pixels of `r`.
-    fn flatten(&mut self, ctx: &mut RenderContext, r: Region) -> Arc<Pixmap> {
+    pub(crate) fn flatten(&mut self, ctx: &mut RenderContext, r: Region) -> Arc<Pixmap> {
         #[cfg(test)]
         BACKDROPS_COPIED.with(|n| n.set(n.get() + 1));
-        let all = self.finish(ctx, self.raster);
+        let settings = self.context_raster();
+        let all = self.finish(ctx, settings);
         ctx.reset();
+        self.queued = Default::default();
         let crop = if (r.x, r.y, r.w, r.h) == (0, 0, all.width(), all.height()) { None } else { Some(Arc::new(cropped(&all, r))) };
         let all = Arc::new(all);
         // With 8-bit compositing, rendering over the picture gives the pixels that drawing it back
         // as an image gives: the context starts again empty, and `finish` renders what it draws
         // next over the picture. With floating-point compositing the picture is drawn back.
-        if self.raster.render_mode == vello_cpu::RenderMode::OptimizeSpeed {
+        if settings.render_mode == vello_cpu::RenderMode::OptimizeSpeed {
             self.picture = Some(all.clone());
         } else {
             draw_pixmap(ctx, all.clone(), (0.0, 0.0));
         }
+        self.push_clip_paths(ctx);
+        crop.unwrap_or(all)
+    }
+
+    /// Push the clip paths of the drawing point on `ctx`, which has none.
+    pub(crate) fn push_clip_paths(&self, ctx: &mut RenderContext) {
         for (path, rule, xf) in &self.clip_paths {
             ctx.set_transform(*xf);
             ctx.set_fill_rule(fill_rule(*rule));
             ctx.push_clip_path(path);
         }
-        crop.unwrap_or(all)
     }
 
     /// Render what `ctx` holds into a pixmap of its size: over the picture [`Self::flatten`]
@@ -437,11 +493,22 @@ impl Renderer {
             std::mem::replace(&mut self.backdrop, backdrop),
             std::mem::take(&mut self.clip_paths),
             self.picture.take(),
+            std::mem::take(&mut self.queued),
+            std::mem::take(&mut self.held),
         );
         draw(self, &mut ctx, sub);
         let pm = self.finish(&mut ctx, self.raster);
-        (self.nested, self.backdrop, self.clip_paths, self.picture) = outer;
+        (self.nested, self.backdrop, self.clip_paths, self.picture, self.queued, self.held) = outer;
         pm
+    }
+
+    /// Run `draw`, which draws on pixels of its own rather than those of a supersampled frame: a hairline is
+    /// one of them wide, and thin shapes stay as they are ([`Self::widens`]).
+    pub(crate) fn on_own_pixels<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> T {
+        let hairline = std::mem::replace(&mut self.hairline, 1.0);
+        let result = draw(self);
+        self.hairline = hairline;
+        result
     }
 
     /// Run `draw` inside layers (or into another context) it opens itself: groups drawn there can't
@@ -455,43 +522,56 @@ impl Renderer {
         out
     }
 
-    /// Whether blending inside `n` reaches its backdrop ([`Node::blends_through`], cached per
-    /// container).
-    pub(crate) fn blends_through(&mut self, n: &Node) -> bool {
-        n.blends_through_with(&mut |c| self.blends_of(c))
+    /// Whether blending inside `n`, or in the art it shows by name in the document of `symbols`,
+    /// reaches its backdrop ([`Node::blends_through_in`], cached by [`Self::blends_of`]).
+    pub(crate) fn blends_through(&mut self, symbols: &SymbolBoxes, n: &Node) -> bool {
+        n.blends_through_with(&mut |c| self.blends_of(symbols, c).0) || symbols.shown_art_blends(n)
+    }
+
+    /// [`Self::blends_through`] of `a`, kept between frames when `a` shows art by name.
+    pub(crate) fn object_blends(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> bool {
+        if a.shows_named_art() { self.blends_of(symbols, a).0 } else { self.blends_through(symbols, a) }
     }
 
     /// [`Self::blends_through`] of the group `children` make up.
-    pub(crate) fn children_blend(&mut self, children: &[Arc<Node>]) -> bool {
-        Node::children_blend(children, &mut |c| self.blends_of(c))
+    pub(crate) fn children_blend(&mut self, symbols: &SymbolBoxes, children: &[Arc<Node>]) -> bool {
+        Node::children_blend(children, &mut |c| self.blends_of(symbols, c).0)
     }
 
     /// Whether an object inside knockout element `c` is a group of its own (by its opacity, blend
     /// mode, opacity mask or knockout setting) whose content blends with what is below it in `c`.
-    /// Not when `c` is isolated or has an opacity mask, which draws its content offscreen anyway, or
-    /// is a knockout group, whose elements don't blend with each other.
-    fn copies_inside(&mut self, c: &Node) -> bool {
+    /// Not when `c` is isolated or has an opacity mask, which draws its content offscreen anyway. The
+    /// elements of a knockout group don't blend with each other, so in one only the frame that a
+    /// clipping path paints behind them counts ([`Self::clipped_group`]).
+    fn copies_inside(&mut self, f: &Frame, c: &Node) -> bool {
         let masked = c.extras().mask.as_deref().is_some_and(|m| !m.disabled);
-        !masked && !c.isolate && !c.knocks_out(self.knockout) && self.member_copies(c)
+        if masked || c.isolate {
+            return false;
+        }
+        if c.knocks_out(self.knockout) { self.blends_over_frame(f, c) } else { self.member_copies(f.symbols, c) }
     }
 
-    /// [`Self::copies_inside`] for the members of `n`, at any depth.
-    fn member_copies(&mut self, n: &Node) -> bool {
-        let Some(members) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) else { return false };
+    /// [`Self::copies_inside`] for the members of `n`, at any depth. Art shown by name (a symbol's, a
+    /// placed document's or a brush's) counts as if it held such a group when anything in it blends:
+    /// `c` is then drawn offscreen, which draws the same picture without one.
+    fn member_copies(&mut self, symbols: &SymbolBoxes, n: &Node) -> bool {
+        let Some(members) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) else {
+            return symbols.shown_art_blends(n);
+        };
         members.iter().any(|m| {
             m.visible
                 && !m.isolate
-                && self.blends_of(m)
+                && self.blends_of(symbols, m).0
                 && (m.opacity < 1.0
                     || m.blend != Blend::Normal
                     || m.knockout == Knockout::On
                     || m.extras().mask.as_deref().is_some_and(|mask| !mask.disabled)
-                    || self.member_copies(m))
+                    || self.member_copies(symbols, m))
         })
     }
 
     /// Drop the answers of [`Self::blends_of`] unused for a few frames, however few they are: each
-    /// keeps its container alive. Called once a frame, never for each new answer: a frame can ask
+    /// keeps its object alive. Called once a frame, never for each new answer: a frame can ask
     /// about thousands of new containers (the copies of a Repeater that moved), and walking the
     /// kept answers for each of them takes time that grows with the square of their number.
     pub(crate) fn sweep_blends(&mut self) {
@@ -503,44 +583,87 @@ impl Renderer {
         self.blends.retain(|_, e| g - e.2 <= 3);
     }
 
-    /// [`Node::blends_through`] of `a`, kept for a container ([`Self::sweep_blends`]).
-    fn blends_of(&mut self, a: &Arc<Node>) -> bool {
-        if !a.is_container() {
-            return a.blends_through();
+    /// [`Node::blends_through_in`] of `a`, and whether the answer depends on art shown by name. Kept
+    /// for a container and for an object that shows such art ([`Self::sweep_blends`]): an answer that
+    /// depends on the art until the symbols, the brushes, the files read or the overprints that count
+    /// change.
+    fn blends_of(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> (bool, bool) {
+        let mut shows = a.shows_named_art();
+        if !shows && !a.is_container() {
+            return (a.blends_through(), false);
         }
+        let doc = symbols.document();
+        let reads = vectorcraft_doc::placed_document::reads_revision();
         let key = Arc::as_ptr(a) as usize;
-        if let Some(e) = self.blends.get_mut(&key)
-            && Arc::ptr_eq(&e.0, a)
+        let kept = self.blends.get(&key).filter(|e| Arc::ptr_eq(&e.0, a)).map(|e| (e.1, e.3.clone()));
+        if let Some((blends, inputs)) = kept
+            && inputs.as_ref().is_none_or(|(art, brushes, at, overprints)| {
+                (*at, *overprints) == (reads, symbols.darkened_overprints())
+                    && std::ptr::eq(brushes.as_ptr(), &*doc.unknown)
+                    && art.same_symbols_and_images(&self.doc_inputs(doc))
+            })
         {
-            e.2 = self.stamp;
-            return e.1;
+            if let Some(e) = self.blends.get_mut(&key) {
+                e.2 = self.stamp;
+            }
+            return (blends, inputs.is_some());
         }
-        let v = a.blends_through_with(&mut |c| self.blends_of(c));
-        self.blends.insert(key, (a.clone(), v, self.stamp));
-        v
+        let blends = a.blends_through_with(&mut |c| {
+            let (blends, c_shows) = self.blends_of(symbols, c);
+            shows |= c_shows;
+            blends
+        }) || symbols.shown_art_blends(a);
+        let inputs = shows.then(|| (self.doc_inputs(doc), Shared::downgrade(&doc.unknown), reads, symbols.darkened_overprints()));
+        self.blends.insert(key, (a.clone(), blends, self.stamp, inputs));
+        (blends, shows)
+    }
+
+    /// Return a pixel-aligned cover for a layer that draws only the art inside `path`.
+    /// Return no cover when the path is off the context or an active clip path would fade the art's edge twice.
+    /// An open filter layer uses a padded source viewport, so a cover clamped to the scene would cut its source.
+    pub(crate) fn pixels_over(&self, ctx: &RenderContext, f: &Frame, path: &BezPath) -> Option<BezPath> {
+        #[cfg(test)]
+        if WHOLE_LAYERS.get() {
+            return None;
+        }
+        if self.held.filter_layer || !self.clip_paths.is_empty() {
+            return None;
+        }
+        let r = region(ctx, f, Some(path.bounding_box()))?;
+        let (x, y) = (f64::from(r.x), f64::from(r.y));
+        Some(Rect::new(x, y, x + f64::from(r.w), y + f64::from(r.h)).to_path(0.1))
     }
 
     /// Draw knockout element `c` in a layer composited with `compose`: as its knockout shape
     /// (`DestOut` erases what the elements below drew there, `SrcOver` draws the shape), or as
     /// itself (`Plus` adds it).
     pub(crate) fn knockout_pass(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, compose: Compose) {
-        ctx.set_transform(Affine::IDENTITY);
-        ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, compose)), None, None, None);
+        // The layer of a piece that paints nothing outside its outline covers the piece alone: a
+        // warped image has thousands of them.
+        let outline = c.knockout_outline().filter(|o| crate::live::painted_straight(c) && paints_inside(o));
+        let cover = outline.and_then(|o| self.clip_of(f.doc, o)).and_then(|area| self.pixels_over(ctx, f, &area.0));
+        push_piece_layer(ctx, cover.as_ref(), compose);
         self.nested += 1;
         let shape = compose != Compose::Plus && !c.knockout_shape;
         // A piece of a mesh-warped image knocks out its whole triangle, where its neighbors
-        // overlap it, at full coverage whatever the image's own alpha there.
-        if shape && let Some(outline) = c.knockout_outline() {
-            if let Some(region) = self.clip_of(outline) {
+        // overlap it, at full coverage whatever the image's own alpha there. One whose opacity and
+        // mask define its knockout shape is erased as it is painted.
+        // The pass that adds a piece counts it as made art, or as left out; one left out erases nothing.
+        if shape && let Some(outline) = c.knocked_out_outline() {
+            if !self.leaves_out_made(f, c)
+                && let Some(region) = self.clip_of(f.doc, outline)
+            {
                 ctx.set_transform(f.view);
                 ctx.set_paint(f.ink.fixed([255, 255, 255, 255]));
                 ctx.set_fill_rule(fill_rule(region.1));
                 ctx.fill_path(&region.0);
             }
         } else {
-            self.shape_of = if shape { Arc::as_ptr(c) as usize } else { 0 };
-            self.draw_arc(ctx, f, c);
-            self.shape_of = 0;
+            self.layer_content(ctx, f, &mut |s, cx, fr| {
+                s.shape_of = if shape { Arc::as_ptr(c) as usize } else { 0 };
+                s.draw_arc(cx, fr, c);
+                s.shape_of = 0;
+            });
         }
         self.nested -= 1;
         ctx.pop_layer();
@@ -564,11 +687,12 @@ impl Renderer {
         let sub = Frame { mt: false, exact_pans: true, view, visible, ..*f };
         let whole = (r.x, r.y, r.w, r.h) == (0, 0, backdrop.width(), backdrop.height());
         let below = if whole { backdrop.clone() } else { Arc::new(cropped(backdrop, r)) };
+        let made = self.made_art();
         let over = self.offscreen(r, &sub, Some(below.clone()), &mut |s, cx, fr| s.draw_arc(cx, fr, c));
-        let shape = self.offscreen(r, &sub, None, &mut |s, cx, fr| s.knockout_pass(cx, fr, c, Compose::SrcOver));
+        let shape = self.drawing_again(made, |s| s.offscreen(r, &sub, None, &mut |s, cx, fr| s.knockout_pass(cx, fr, c, Compose::SrcOver)));
         ctx.set_transform(Affine::IDENTITY);
         ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::Plus)), None, None, None);
-        draw_pixmap(ctx, Arc::new(inside_shape(over, &shape, &below)), (r.x as f64, r.y as f64));
+        self.draw_picture(ctx, Arc::new(inside_shape(over, &shape, &below)), (r.x as f64, r.y as f64));
         ctx.pop_layer();
     }
 
@@ -586,7 +710,7 @@ impl Renderer {
         let own = self.offscreen(r, &sub, None, &mut |s, cx, fr| s.draw_apart(cx, fr, c));
         ctx.set_transform(Affine::IDENTITY);
         ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::Plus)), None, None, None);
-        draw_pixmap(ctx, Arc::new(own), (r.x as f64, r.y as f64));
+        self.draw_picture(ctx, Arc::new(own), (r.x as f64, r.y as f64));
         ctx.pop_layer();
     }
 
@@ -603,7 +727,7 @@ impl Renderer {
     pub(crate) fn knockout_add(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, backdrop: Option<&Arc<Pixmap>>) {
         match backdrop {
             Some(b) => self.knockout_over(ctx, f, c, b),
-            None if !f.opts.outline && self.copies_inside(c) => self.knockout_apart(ctx, f, c),
+            None if !f.opts.outline && self.copies_inside(f, c) => self.knockout_apart(ctx, f, c),
             None => self.knockout_pass(ctx, f, c, Compose::Plus),
         }
     }
@@ -630,7 +754,7 @@ impl Renderer {
             blend
         };
         let as_shape = c.knockout_shape || opacity >= 1.0 && mask.is_none();
-        let copies = !f.opts.outline && self.copies_inside(c);
+        let copies = !f.opts.outline && self.copies_inside(f, c);
         if as_shape && backdrop.is_none() && !copies {
             return self.knockout_pass(ctx, f, c, Compose::SrcOver);
         }
@@ -656,27 +780,27 @@ impl Renderer {
             None => (Some(shape.clone()), opacity),
             Some(m) => (self.object_mask_values(&sub, m, r.w, r.h).map(|v| Arc::new(apply_mask(Pixmap::clone(&shape), &v))), opacity),
         };
-        let layer = |ctx: &mut RenderContext, mode: BlendMode, opacity: f32, pm: Arc<Pixmap>, at: (f64, f64)| {
+        let layer = |s: &mut Self, ctx: &mut RenderContext, mode: BlendMode, opacity: f32, pm: Arc<Pixmap>, at: (f64, f64)| {
             ctx.set_transform(Affine::IDENTITY);
             ctx.push_layer(None, Some(mode), Some(opacity), None, None);
-            draw_pixmap(ctx, pm, at);
+            s.draw_picture(ctx, pm, at);
             ctx.pop_layer();
         };
         let at = (r.x as f64, r.y as f64);
-        layer(ctx, BlendMode::new(Mix::Normal, Compose::DestOut), 1.0, shape.clone(), at);
+        layer(self, ctx, BlendMode::new(Mix::Normal, Compose::DestOut), 1.0, shape.clone(), at);
         let plus = BlendMode::new(Mix::Normal, Compose::Plus);
         match (backdrop, own) {
             (Some(b), own) => {
                 let whole = (r.x, r.y, r.w, r.h) == (0, 0, b.width(), b.height());
                 let below = if whole { b.clone() } else { Arc::new(cropped(b, r)) };
-                let over = self.offscreen(r, &sub, Some(below.clone()), &mut |_, cx, _| {
+                let over = self.offscreen(r, &sub, Some(below.clone()), &mut |s, cx, _| {
                     if let Some(own) = &own {
-                        layer(cx, blend_mode(blend), opacity, own.clone(), (0.0, 0.0));
+                        layer(s, cx, blend_mode(blend), opacity, own.clone(), (0.0, 0.0));
                     }
                 });
-                layer(ctx, plus, 1.0, Arc::new(inside_shape(over, &shape, &below)), at);
+                layer(self, ctx, plus, 1.0, Arc::new(inside_shape(over, &shape, &below)), at);
             }
-            (None, Some(own)) => layer(ctx, plus, opacity, own, at),
+            (None, Some(own)) => layer(self, ctx, plus, opacity, own, at),
             (None, None) => {}
         }
         self.offscreen_live = self.offscreen_live.saturating_sub(cost);
@@ -760,6 +884,36 @@ fn region(ctx: &RenderContext, f: &Frame, bounds: Option<Rect>) -> Option<Region
     };
     let (x0, y0, x1, y1) = (r.x0.floor().max(0.0), r.y0.floor().max(0.0), r.x1.ceil().min(full.x1), r.y1.ceil().min(full.y1));
     (x1 > x0 && y1 > y0).then_some(Region { x: x0 as u16, y: y0 as u16, w: (x1 - x0) as u16, h: (y1 - y0) as u16 })
+}
+
+/// Does the outline `o` of a mesh-warped image's piece paint nothing outside its area: is it a path
+/// without a stroke and without an effect?
+fn paints_inside(o: &Node) -> bool {
+    let inside = |i: &AppearanceItem| match i {
+        AppearanceItem::Fill(fill) => fill.effects.is_empty(),
+        AppearanceItem::Stroke(stroke) => !stroke.visible || matches!(stroke.paint, Paint::None),
+    };
+    matches!(o.kind, NodeKind::Path { .. }) && o.appearance.effects.is_empty() && o.appearance.items.iter().all(inside)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pixels each layer that [`push_piece_layer`] opened on this thread covers.
+    pub(crate) static PIECE_LAYERS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(vec![]) };
+    /// Whether [`Renderer::pixels_over`] gives no cover on this thread, so every piece's layer is whole.
+    pub(crate) static WHOLE_LAYERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Open a layer composited with `compose` over the pixels in `cover` ([`Renderer::pixels_over`]), or over
+/// the whole context without it.
+pub(crate) fn push_piece_layer(ctx: &mut RenderContext, cover: Option<&BezPath>, compose: Compose) {
+    #[cfg(test)]
+    PIECE_LAYERS.with_borrow_mut(|areas| {
+        areas.push(cover.map_or(f64::from(ctx.width()) * f64::from(ctx.height()), |path| path.bounding_box().area()));
+    });
+    ctx.set_transform(Affine::IDENTITY);
+    ctx.set_fill_rule(fill_rule(FillRule::NonZero));
+    ctx.push_layer(cover, Some(BlendMode::new(Mix::Normal, compose)), None, None, None);
 }
 
 /// The pixel region of `ctx` that `bounds` covers ([`region`]), and the frame that draws into a

@@ -9,27 +9,42 @@
 //! ([`type_size`]) where it is written as type, and by the anchors of its outlines where it is written
 //! as those. A long text that a copy can't be written without (the name of a swatch it is painted
 //! with or of its graphic style, a linked file's path, the changes of a dynamic instance) counts by
-//! its bytes too ([`long_text`]). A copy of a symbol's art with a path, an image or type past the limit
+//! its bytes too ([`long_text`]), and so does each line that places a stop of a gradient past the
+//! second ([`gradient_lines`]). A copy of a symbol's art with a path, an image or type past the limit
 //! is left out whole ([`Writer::copy_whole`]). The pieces of a brush and the tiles of a pattern are left
 //! out object by object. The names of the objects in copies have a limit of their own
-//! ([`MAX_COPIED_NAMES`]), past which an object is written without its name. The copies a Transform
-//! effect, a Repeater or a blend makes of an object count as the document's own art, as does the art of
-//! a symbol instance in it where baking gives a copy an id of its own.
+//! ([`MAX_COPIED_NAMES`]), past which an object is written without its name.
+//!
+//! The copies that Transform effects, repeats and blends make count by their anchors, their type and the
+//! lines of their gradients, before any art is written when baking makes them
+//! ([`vectorcraft_effects::with_copied_anchor_limit`]) and as the object is written otherwise
+//! ([`Writer::expanded_in_room`]). They count the anchors of the paths copied: a stroke written as its
+//! outline adds none, and each piece of the outline is an object toward the object limit. Their other
+//! long texts count only in a copy of symbol, brush or pattern art. Their names count as those of the
+//! other copies do: a name written more often than objects of the document have it is a copy's
+//! ([`Writer::own_names`]). An object whose own copies don't fit is written without them, or left out
+//! with the copy of a symbol's art it is in.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use craft_geom::{PathData, PathEl, Point, Rect, Shape, SubPath};
-use vectorcraft_brush::type_size;
+use craft_geom::{Affine, FillRule, PathData, PathEl, Point, Rect, Shape, SubPath, Vec2, shapes};
+use craft_pathops::BoolOp;
+use vectorcraft_brush::{Brush, type_size};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::live::EnvelopeKind;
+use vectorcraft_doc::live::{EnvelopeKind, gradient_lines, paint_lines, with_copy_room_of, without_copies};
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Document, FillLayer, LinkInfo, Node, NodeId, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TextKind};
+use vectorcraft_doc::{Document, FillLayer, LinkInfo, Node, NodeId, NodeKind, PatternDef, RepeatKind, StrokeLayer, SymbolBoxes, TextKind};
+use vectorcraft_effects::{BakedCopies, noting_incomplete_effects_as_drawn, with_copied_anchor_limit, written_anchors};
 
 use super::images::placed_folder;
+use super::meshes::PLACES;
 use super::texts::TextMark;
-use super::{Charges, MAX_NEST, OBJECT_LIMIT, Writer, Xy};
+use super::{Charges, INCOMPLETE_EFFECTS, MAX_NEST, OBJECT_LIMIT, Writer, Xy};
 
 /// The most anchors the copies of art hold in all: 400 copies of a path of 10,000 anchors, or 40 of
 /// one of 100,000. An anchor of a curve takes 63 to 75 bytes in most drawings, so the copies take up
@@ -73,10 +88,15 @@ thread_local! {
     pub(in crate::ai_editing) static PIECES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many tiles of pattern fills written as their tiles have been made on this thread.
     pub(in crate::ai_editing) static TILES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many anchors the regions that those tiles were cut to had, in all.
+    pub(in crate::ai_editing) static TILE_CLIP_ANCHORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The bytes of long names ([`long_names`]) in the copies of symbols' art and the pieces of brushes
+    /// made on this thread to write them.
+    pub(in crate::ai_editing) static NAMES_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`Writer::max_copied_anchors`] of a new writer.
-pub(super) fn copied_anchor_limit() -> usize {
+pub(in crate::ai_editing) fn copied_anchor_limit() -> usize {
     #[cfg(test)]
     {
         COPIED_ANCHOR_LIMIT.with(std::cell::Cell::get)
@@ -135,10 +155,21 @@ pub(super) struct Shortfall {
     deep: Option<usize>,
     /// How many times its art was written.
     tries: u32,
+    /// Whether its art held too many objects the last time it was written.
+    lacked_objects: bool,
 }
 
-/// How many times the art of a definition is written, in all, for others written since it fell short.
-const MAX_TRIES: u32 = 8;
+impl Shortfall {
+    /// Whether the definition's art held more objects than there was room for the last time it was
+    /// written. One that has fit its objects since then lacks only the room for its copied anchors.
+    pub(super) fn lacked_objects(&self) -> bool {
+        self.lacked_objects
+    }
+}
+
+/// How many times the art of a definition is written, in all, for others written since it fell short,
+/// and the story of a thread for frames that fell short ([`Writer::styled_frame`]).
+pub(super) const MAX_TRIES: u32 = 8;
 
 /// The anchors of `subpaths`.
 pub(super) fn anchor_count<'a>(subpaths: impl IntoIterator<Item = &'a SubPath>) -> usize {
@@ -170,6 +201,139 @@ pub(in crate::ai_editing) fn instance_ids(doc: &Document) -> HashSet<NodeId> {
         }
     }
     ids
+}
+
+/// How many objects and layers of `doc`, whose brushes are `brushes`, have each name, in each place that
+/// one is written ([`Writer::art_place`]): on its layers and in its patterns' and brushes' art, and in its
+/// symbols' art. Those in the art of opacity masks count too. A name that one of `stand_ins` stands for
+/// counts in its place.
+pub(in crate::ai_editing) fn own_names<'a>(
+    doc: &'a Document,
+    brushes: &'a [Brush],
+    stand_ins: &'a StandIns,
+) -> HashMap<&'a str, [usize; 2 * PLACES]> {
+    let global = doc.layers.iter().chain(doc.patterns.iter().flat_map(|p| p.art.iter())).map(|n| &**n);
+    let roots = global.chain(brushes.iter().flat_map(Brush::art)).map(|n| (n, 0)).chain(doc.symbols.iter().map(|s| (&*s.art, PLACES)));
+    let mut names: HashMap<&str, [usize; 2 * PLACES]> = HashMap::new();
+    for (n, place) in roots {
+        walk_with_masks(n, &mut |n| {
+            if let Some(name) = n.name.as_deref() {
+                let name = stand_ins.long(name).map_or(name, |long| &**long);
+                names.entry(name).or_default().iter_mut().skip(place).take(PLACES).for_each(|left| *left += 1);
+            }
+        });
+    }
+    names
+}
+
+/// The bytes of the names in `n`, itself and its opacity masks' art included, that are longer than
+/// [`SHORT_TEXT`]. The others hold no more than the objects they name.
+pub(super) fn long_names(n: &Node) -> usize {
+    let mut bytes = 0_usize;
+    walk_with_masks(n, &mut |n| {
+        if let Some(name) = n.name.as_deref().filter(|name| name.len() > SHORT_TEXT) {
+            bytes = bytes.saturating_add(name.len());
+        }
+    });
+    bytes
+}
+
+/// Each name in `n` that [`long_names`] counts becomes what `short` gives for it.
+fn shorten_names(n: &mut Node, short: &mut dyn FnMut(&str) -> String) {
+    if let Some(name) = n.name.as_mut().filter(|name| name.len() > SHORT_TEXT) {
+        *name = short(name);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|x| x.mask.as_mut()) {
+        shorten_names(Arc::make_mut(&mut mask.art), short);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        shorten_names(Arc::make_mut(c), short);
+    }
+}
+
+/// Short names, each of which stands for a long one until it is written ([`Writer::name_in_room`]).
+#[derive(Clone)]
+pub(in crate::ai_editing) struct StandIns {
+    /// The long names, by the short ones.
+    names: HashMap<String, Arc<str>>,
+    /// The short names, by the long ones.
+    shorts: HashMap<Arc<str>, String>,
+    /// Drawn at random and part of each short name, so that no object of a document has one.
+    mark: u64,
+}
+
+impl Default for StandIns {
+    fn default() -> Self {
+        Self { names: HashMap::new(), shorts: HashMap::new(), mark: RandomState::new().hash_one(0) }
+    }
+}
+
+impl StandIns {
+    /// The short name that stands for `name`: always the same, so that art with the same names still
+    /// compares alike.
+    fn add(&mut self, name: &str) -> String {
+        if let Some(short) = self.shorts.get(name) {
+            return short.clone();
+        }
+        let (short, long) = (format!("\u{1}{:x}.{}", self.mark, self.names.len()), Arc::<str>::from(name));
+        self.names.insert(short.clone(), long.clone());
+        self.shorts.insert(long, short.clone());
+        short
+    }
+
+    /// The name that `short` stands for.
+    pub(in crate::ai_editing) fn long(&self, short: &str) -> Option<&Arc<str>> {
+        self.names.get(short)
+    }
+}
+
+/// `doc` with short names in place of its objects' and layers' long ones ([`long_names`]), on its layers
+/// and in the art of its symbols and patterns, and the names they stand for. Effects, repeats and blends
+/// then copy the short ones as the document is baked. The names that a repeat finds its sources by stay
+/// ([`finds_by_name`]).
+pub(in crate::ai_editing) fn without_long_names(doc: &Document) -> (Cow<'_, Document>, StandIns) {
+    let mut stand_ins = StandIns::default();
+    let mut short = Cow::Borrowed(doc);
+    for (i, n) in doc.layers.iter().enumerate() {
+        if let Some(n) = shortened(n, false, &mut stand_ins) {
+            short.to_mut().layers[i] = n;
+        }
+    }
+    for (i, s) in doc.symbols.iter().enumerate() {
+        if let Some(n) = shortened(&s.art, false, &mut stand_ins) {
+            let short = short.to_mut();
+            short.keep_inline_sizes_of(doc);
+            short.symbols[i].art = n;
+        }
+    }
+    for (i, p) in doc.patterns.iter().enumerate() {
+        for (j, n) in p.art.iter().enumerate() {
+            if let Some(n) = shortened(n, false, &mut stand_ins) {
+                short.to_mut().patterns[i].art[j] = n;
+            }
+        }
+    }
+    (short, stand_ins)
+}
+
+/// `n` with a name of `stand_ins` in place of each long one in it, its opacity masks' art included, or
+/// `None` when it has none. `n` itself keeps its name with `keep`.
+fn shortened(n: &Node, keep: bool, stand_ins: &mut StandIns) -> Option<Arc<Node>> {
+    let mask = n.extras().mask.as_ref().and_then(|m| shortened(&m.art, false, stand_ins));
+    let members = n.children().into_iter().flatten().map(|c| shortened(c, finds_by_name(n, c), stand_ins)).collect();
+    let changed = crate::ai_editing::with_parts(n, mask, members);
+    let Some(name) = n.name.as_deref().filter(|name| !keep && name.len() > SHORT_TEXT) else { return changed };
+    let mut n = changed.map_or_else(|| n.clone(), Arc::unwrap_or_clone);
+    n.name = Some(stand_ins.add(name));
+    Some(Arc::new(n))
+}
+
+/// Is the name of `c`, a member of `n`, one that finds it among the sources of a repeat: by the areas of
+/// a Repeater's template, or as that of a symbol whose copy the source shows
+/// ([`Document::read_symbols_apart`])?
+fn finds_by_name(n: &Node, c: &Node) -> bool {
+    let NodeKind::Repeat(repeat) = &n.kind else { return false };
+    matches!(c.kind, NodeKind::SymbolInstance { .. }) || matches!(&repeat.kind, RepeatKind::Repeater(grid) if grid.template.is_some())
 }
 
 /// An empty group with all that `n` has but its art, which isn't copied.
@@ -259,16 +423,151 @@ impl Region {
     }
 }
 
+/// The anchors of a shape times its pattern tiles from which on the shape is cut down to the tiles
+/// ([`TileClips`]) before each of them is cut to it.
+const MIN_TILE_CLIP_WORK: usize = 1_000_000;
+
+/// A region of at most this many anchors isn't cut down further for the tiles in it.
+const SMALL_TILE_CLIP: usize = 64;
+
+/// How many times a region is cut down to a run of tiles, each time a little farther out, before the run
+/// keeps the region around it.
+const CUT_TRIES: u32 = 3;
+
+/// The region that a shape's pattern tiles are cut to, cut down to what each tile can reach. The tiles
+/// are halved in the order they are written, and each half gets its part of the region of both, so all
+/// tiles together read each anchor of the shape about as often as the tiles can be halved, not once each.
+pub(super) struct TileClips<'o> {
+    offsets: &'o [Vec2],
+    /// The box a tile of offset 0 paints in, with some room around it.
+    reach: Rect,
+    /// The tiles from which the last region was asked for on, each run a half of the one before, and the
+    /// region in the pattern's space that they can reach.
+    runs: Vec<TileRun>,
+}
+
+/// Tiles of [`TileClips`] and the region they are cut to.
+struct TileRun {
+    tiles: Range<usize>,
+    region: Rc<PathData>,
+    /// The region couldn't be cut down to these tiles, so it is that of the run around them, and it isn't
+    /// cut down further.
+    uncut: bool,
+}
+
+impl<'o> TileClips<'o> {
+    /// For the tiles at `offsets` that paint in `reach`, relative to their offset, and are cut to
+    /// `region`, filled non-zero. `None` when a box or the region isn't finite.
+    fn new(region: &PathData, reach: Rect, offsets: &'o [Vec2]) -> Option<Self> {
+        let room = (reach.width().max(reach.height()) * 0.01).max(1e-3);
+        let reach = reach.inflate(room, room);
+        if !reach.is_finite() || !region.to_bezpath().bounding_box().is_finite() {
+            return None;
+        }
+        Some(Self { offsets, reach, runs: vec![TileRun { tiles: 0..offsets.len(), region: Rc::new(region.clone()), uncut: false }] })
+    }
+
+    /// The region that tile `i` is cut to, in the pattern's space. The tiles are asked for in their order.
+    fn at(&mut self, i: usize) -> Option<&PathData> {
+        while self.runs.len() > 1 && self.runs.last().is_some_and(|run| !run.tiles.contains(&i)) {
+            self.runs.pop();
+        }
+        while let Some(TileRun { tiles, region, uncut: false }) = self.runs.last()
+            && tiles.len() > 1
+            && anchor_count(&region.subpaths) > SMALL_TILE_CLIP
+        {
+            let mid = tiles.start + tiles.len() / 2;
+            let half = if i < mid { tiles.start..mid } else { mid..tiles.end };
+            let part = self.cut_down(region, half.clone());
+            let uncut = part.is_none();
+            let region = part.unwrap_or_else(|| region.clone());
+            self.runs.push(TileRun { tiles: half, region, uncut });
+        }
+        self.runs.last().map(|run| &*run.region)
+    }
+
+    /// The part of `region` that the tiles `run` can reach. A cut whose edge takes a piece off a detailed
+    /// outline that is too thin to keep is made again a little farther out. Returns `None` if each of
+    /// [`CUT_TRIES`] cuts fails or drops a contour.
+    fn cut_down(&self, region: &Rc<PathData>, run: Range<usize>) -> Option<Rc<PathData>> {
+        let area = self.offsets.get(run)?.iter().map(|o| self.reach + *o).reduce(|a, b| a.union(b))?;
+        if area.contains_rect(region.to_bezpath().bounding_box()) {
+            return Some(region.clone());
+        }
+        let rule = FillRule::NonZero;
+        let step = self.reach.width().max(self.reach.height()) * 0.01;
+        (0..CUT_TRIES).find_map(|k| {
+            let room = step * f64::from(k);
+            let area = shapes::rectangle(area.inflate(room, room));
+            // The tiles are cut to the part again, so it is made finer than what is written.
+            let precision = craft_pathops::DEFAULT_PRECISION * 0.01;
+            craft_pathops::try_boolean_checked(region, rule, &area, rule, BoolOp::Intersect, precision).ok().map(Rc::new)
+        })
+    }
+}
+
+/// Adds to `ink` the box of the letters of the type in `n`, art of `doc`, which can stand out of the box
+/// that the type is measured by. `false` when `n` can paint outside its measured box otherwise: it
+/// holds hidden art, a placed file, or type whose letters aren't measured or are moved by an effect, a
+/// live object or a symbol instance, or symbols nested [`MAX_NEST`] deep. `moved`: `n` is in one of these.
+/// `seen`: the symbols looked at; `nest`: how many of them `n` is in.
+fn add_letters<'d>(doc: &'d Document, n: &'d Node, (moved, nest): (bool, u32), seen: &mut HashSet<&'d str>, ink: &mut Option<Rect>) -> bool {
+    let still =
+        matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
+    let moved = moved || !still || n.appearance.effects.iter().any(|e| e.visible);
+    if !n.visible {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::PlacedDocument(_) => return false,
+        NodeKind::Text(t) => {
+            let Some(letters) = t.ink().filter(|_| !moved) else { return false };
+            let paint = t.char_paint_reach() + n.appearance.outset();
+            *ink = craft_geom::union_opt(*ink, letters.map(|r| t.xf.transform_rect_bbox(r).inflate(paint, paint)));
+        }
+        NodeKind::SymbolInstance { .. } if nest >= MAX_NEST => return false,
+        NodeKind::SymbolInstance { symbol, .. } if seen.insert(symbol) => {
+            let art = doc.symbols.iter().find(|s| s.name == *symbol).map(|s| &*s.art);
+            if !art.is_none_or(|art| add_letters(doc, art, (true, nest + 1), seen, ink)) {
+                return false;
+            }
+        }
+        _ => {}
+    }
+    n.children().into_iter().flatten().all(|c| add_letters(doc, c, (moved, nest), seen, ink))
+}
+
+/// The region that the tile of `def` at `offset`, tile `i`, is cut to, in the space of its art: the part of
+/// the shape in `clips`, or else all of it, `region`, which `inverse` takes from the art's space there.
+pub(super) fn tile_clip(
+    clips: &mut Option<TileClips<'_>>,
+    i: usize,
+    (def, offset): (&PatternDef, Vec2),
+    (region, inverse): (&PathData, Affine),
+) -> PathData {
+    let (mut clip, inverse) = match clips.as_mut().and_then(|clips| clips.at(i)) {
+        Some(part) => (part.clone(), def.instance_xf(offset).inverse()),
+        None => (region.clone(), inverse),
+    };
+    clip.transform(inverse);
+    #[cfg(test)]
+    TILE_CLIP_ANCHORS.with(|c| c.set(c.get() + anchor_count(&clip.subpaths)));
+    clip
+}
+
 /// The anchors and mesh points that art holds, which a copy of it copies: those of its paths and of
 /// the frames and paths its type is in or on, which the writer charges ([`Writer::take_art`]), those of
 /// its meshes, envelopes, blend spines and text wraps, which it doesn't, the size of its type
-/// ([`type_size`]), and all of those of its opacity masks' art. Art that is charged more than `most`
-/// ([`Self::written`]), or that holds more than `all` ([`Self::made`]), isn't counted further. The
-/// paths of the objects `unshown` are copied too, but they are cut away before they are charged.
+/// ([`type_size`]) with the lines of its gradients ([`paint_lines`]), and all of those of its opacity
+/// masks' art. Art that is charged more than `most` ([`Self::written`]), or that holds more than `all`
+/// ([`Self::made`]), isn't counted further. The paths of the objects `unshown` are copied too, but they
+/// are cut away before they are charged.
 struct Held<'a> {
     charged: usize,
     other: usize,
     typed: usize,
+    /// Whether the objects counted are members of a compound path, which paints them instead.
+    members: bool,
     /// Whether it holds an image with a long text ([`link_text`], [`swatch_name`]), which the writer
     /// counts as made with the image ([`Writer::image_text_made`]). A link has one with `links` only.
     texts: bool,
@@ -280,7 +579,7 @@ struct Held<'a> {
 
 impl Held<'_> {
     fn new(most: usize, all: usize) -> Self {
-        Self { charged: 0, other: 0, typed: 0, texts: false, links: false, most, all, unshown: None }
+        Self { charged: 0, other: 0, typed: 0, members: false, texts: false, links: false, most, all, unshown: None }
     }
 
     /// The anchors, mesh points and bytes of type counted, charged or not.
@@ -288,7 +587,7 @@ impl Held<'_> {
         self.charged.saturating_add(self.other).saturating_add(self.typed)
     }
 
-    /// What a copy written with its type as type is charged.
+    /// What a copy written with its type as type is charged, the lines of its gradients included.
     fn written(&self) -> usize {
         self.charged.saturating_add(self.typed)
     }
@@ -343,9 +642,14 @@ impl Held<'_> {
         };
         self.charged = self.charged.saturating_add(charged);
         self.other = self.other.saturating_add(other);
+        if !self.done() && !self.members {
+            self.typed = self.typed.saturating_add(paint_lines(n));
+        }
+        let members = std::mem::replace(&mut self.members, matches!(n.kind, NodeKind::Compound { .. }));
         for c in n.children().into_iter().flatten() {
             self.node(c);
         }
+        self.members = members;
     }
 }
 
@@ -368,14 +672,14 @@ fn unshown(boxes: &SymbolBoxes, n: &Node, cut: bool) -> bool {
     if !*clip {
         return !children.is_empty() && children.iter().all(|c| unshown(boxes, c, cut));
     }
-    let Some((first, rest)) = children.split_first() else { return false };
-    let paint = first.clip_paint();
-    if (!cut && super::clip_path(first).is_some()) || [&paint.background, &paint.fill, &paint.stroke].into_iter().any(Option::is_some) {
+    let Some((clip, mut rest)) = vectorcraft_doc::split_clipping_path(children) else { return false };
+    let paint = clip.clip_paint();
+    if (!cut && super::clip_path(clip).is_some()) || [&paint.background, &paint.fill, &paint.stroke].into_iter().any(Option::is_some) {
         return false;
     }
-    let Some((outline, _)) = vectorcraft_effects::clip_outline(first) else { return true };
+    let Some((outline, _)) = vectorcraft_effects::clip_outline(clip) else { return true };
     let Some(region) = Region::new(&PathData::from_bezpath(&outline)) else { return false };
-    rest.iter().all(|c| unshown(boxes, c, true) || away(boxes, c, &region))
+    rest.all(|c| unshown(boxes, c, true) || away(boxes, c, &region))
 }
 
 /// Whether `n`, cut to `region`, is cut away in every copy ([`scales_whole`]).
@@ -390,14 +694,14 @@ fn find_unshown(boxes: &SymbolBoxes, n: &Node, cut: bool, found: &mut HashSet<*c
         found.insert(n);
         return;
     }
-    let NodeKind::Group { children, clip } = &n.kind else { return };
-    if !n.appearance.effects.is_empty() {
+    if !matches!(n.kind, NodeKind::Group { .. }) || !n.appearance.effects.is_empty() {
         return;
     }
-    let cuts = *clip && (cut || children.first().is_some_and(|c| super::clip_path(c).is_none()));
-    let region = children.first().filter(|_| cuts).and_then(|c| vectorcraft_effects::clip_outline(c));
+    let clip = n.clipping_path();
+    let cuts = clip.is_some_and(|c| cut || super::clip_path(c).is_none());
+    let region = clip.filter(|_| cuts).and_then(|c| vectorcraft_effects::clip_outline(c));
     let region = region.and_then(|(outline, _)| Region::new(&PathData::from_bezpath(&outline)));
-    for c in children.iter().skip(usize::from(*clip)) {
+    for c in n.children_over_clipping_path().skip(usize::from(clip.is_some())) {
         if region.as_ref().is_some_and(|r| away(boxes, c, r)) {
             found.insert(Arc::as_ptr(c));
         } else {
@@ -454,7 +758,7 @@ impl Writer<'_> {
     }
 
     /// How many more anchors of copies may be made, whether or not they are written ([`MADE_LIMITS`]).
-    fn made_room(&self) -> usize {
+    pub(super) fn made_room(&self) -> usize {
         self.max_copied_anchors.saturating_mul(MADE_LIMITS).saturating_sub(self.made_anchors)
     }
 
@@ -491,22 +795,80 @@ impl Writer<'_> {
         true
     }
 
-    /// Whether an object or a layer named `name` is written with it. The document's own always is, and
-    /// so is one in a definition, except in one repeat of a pattern, which holds copies of its art. In a
-    /// copy of art the names count toward [`MAX_COPIED_NAMES`], those in art that is taken out again
-    /// too, because their ids are kept. An object whose name doesn't fit is written without it, with a
-    /// warning, and doesn't count as left out.
-    pub(super) fn name_in_room(&mut self, name: &str) -> bool {
-        if self.copied == 0 {
-            return true;
+    /// The name that an object or a layer named `name` is written with, which is the long one that
+    /// `name` stands for ([`Self::stand_ins`]), if any, or `None` when it is written without one. An object in a
+    /// copy of symbol, brush or pattern art counts its name toward [`MAX_COPIED_NAMES`], in art that is
+    /// taken out again too, because its id is kept. Elsewhere, a definition included, a name is written
+    /// as often as objects of the document have it ([`Self::own_names`]) and counts after that: the
+    /// copies that effects and repeats make have the names of the document's objects, and so do the
+    /// objects inside a step of a blend that copies the nearer key. (The step itself has no name, nor
+    /// has an object interpolated between two keys.) An object whose name doesn't fit is written
+    /// without it, with a warning, and doesn't count as left out. A synthetic layer's name is resolved
+    /// without using any room.
+    pub(super) fn name_in_room<'n>(&mut self, name: &'n str, synthetic: bool) -> Option<Cow<'n, str>> {
+        let long = self.stand_ins.long(name).cloned();
+        let whole = long.as_deref().unwrap_or(name);
+        if !synthetic && (self.copied > 0 || !self.take_own_name(whole)) {
+            let names = self.copied_names.saturating_add(whole.len());
+            if names > self.max_copied_names {
+                self.warn_of_limit();
+                return None;
+            }
+            self.copied_names = names;
         }
-        let names = self.copied_names.saturating_add(name.len());
-        if names > self.max_copied_names {
-            self.warn(OBJECT_LIMIT);
-            return false;
-        }
-        self.copied_names = names;
+        Some(long.map_or(Cow::Borrowed(name), |long| Cow::Owned(long.to_string())))
+    }
+
+    /// Whether one of the document's objects named `name` is still to be written, which then is.
+    fn take_own_name(&mut self, name: &str) -> bool {
+        let place = self.art_place();
+        let Some((&own, _)) = self.own_names.get_key_value(name) else { return false };
+        let Some(left) = self.own_names.get_mut(name).and_then(|l| l.get_mut(place)).filter(|left| **left > 0) else { return false };
+        *left -= 1;
+        self.name_order.push((own, place));
         true
+    }
+
+    /// The names written since `names` were ([`Self::name_order`]) are in art that is taken out again.
+    pub(super) fn names_back(&mut self, names: usize) {
+        for (name, place) in self.name_order.drain(names.min(self.name_order.len())..) {
+            if let Some(left) = self.own_names.get_mut(name).and_then(|l| l.get_mut(place)) {
+                *left += 1;
+            }
+        }
+    }
+
+    /// `art`, of a symbol or a pattern, as copies are made of it: a short name stands for each long one
+    /// ([`Self::stand_ins`]), which [`Self::name_in_room`] gives back where it is written. Each copy
+    /// holds the names of its art in memory, whether or not there is room to write them.
+    pub(super) fn art_to_copy(&mut self, art: &Arc<Node>) -> Arc<Node> {
+        let key = Arc::as_ptr(art);
+        if let Some((_, short)) = self.copied_art.get(&key) {
+            return short.clone();
+        }
+        let mut short = art.clone();
+        if long_names(art) > 0 {
+            shorten_names(Arc::make_mut(&mut short), &mut |name| self.stand_ins.add(name));
+        }
+        self.copied_art.insert(key, (art.clone(), short.clone()));
+        short
+    }
+
+    /// [`Self::art_to_copy`] for the art of `brush`: `None` when it has no long names.
+    pub(super) fn brush_to_copy(&mut self, brush: &Brush) -> Option<Rc<Brush>> {
+        if let Some(short) = self.copied_brushes.get(&brush.name) {
+            return short.clone();
+        }
+        let long = brush.art().into_iter().any(|n| long_names(n) > 0);
+        let short = long.then(|| {
+            let mut short = brush.clone();
+            for n in short.art_mut() {
+                shorten_names(n, &mut |name| self.stand_ins.add(name));
+            }
+            Rc::new(short)
+        });
+        self.copied_brushes.insert(brush.name.clone(), short.clone());
+        short
     }
 
     /// The room for the texts of a live instance ([`long_text`]): any in the document's own art, and in
@@ -552,10 +914,14 @@ impl Writer<'_> {
         if written { text } else { 0 }
     }
 
-    /// [`Self::paint_text`] of the `fill` and the `stroke` of one path.
+    /// What the `fill` and the `stroke` of one path count beside its anchors in a copy of art:
+    /// [`Self::paint_text`], and the lines that place their gradients ([`gradient_lines`]).
     pub(super) fn look_text(&self, fill: Option<&FillLayer>, stroke: Option<&StrokeLayer>) -> usize {
-        let fill = fill.map_or(0, |f| self.paint_text(&f.paint));
-        fill.saturating_add(stroke.map_or(0, |s| self.paint_text(&s.paint)))
+        if self.copied == 0 {
+            return 0;
+        }
+        let of = |paint: &Paint| self.paint_text(paint).saturating_add(gradient_lines(paint, None));
+        fill.map_or(0, |f| of(&f.paint)).saturating_add(stroke.map_or(0, |s| of(&s.paint)))
     }
 
     /// The room for anchors of copies ([`Self::copied_anchor_room`]) once a copy of more anchors is no
@@ -723,12 +1089,111 @@ impl Writer<'_> {
         Some((region, boxes?.into_iter().reduce(|a, b| a.union(b))?))
     }
 
+    /// `region`, the shape that the tiles of `def` at `offsets` are cut to, in the pattern's space, cut
+    /// down to them ([`TileClips`]). `None` where cutting each tile to all of it takes little work, and
+    /// where what a tile paints isn't known.
+    pub(super) fn tile_clips<'o>(&self, def: &PatternDef, region: &PathData, offsets: &'o [Vec2]) -> Option<TileClips<'o>> {
+        let anchors = anchor_count(&region.subpaths);
+        if anchors <= SMALL_TILE_CLIP || anchors.saturating_mul(offsets.len()) < MIN_TILE_CLIP_WORK {
+            return None;
+        }
+        let (mut reach, mut seen) = (None, HashSet::new());
+        for n in &def.art {
+            if !add_letters(self.doc, n, (false, 0), &mut seen, &mut reach) {
+                return None;
+            }
+            reach = craft_geom::union_opt(reach, vectorcraft_render::painted_bounds(self.doc, n));
+        }
+        TileClips::new(region, reach? - def.tile.origin().to_vec2(), offsets)
+    }
+
     /// Whether a copy of `art` is left out before it is made ([`Self::copy_in_room`]). Otherwise its
     /// anchors count as made.
     pub(super) fn copy_left_out<'n>(&mut self, art: impl IntoIterator<Item = &'n Node>, whole: bool) -> bool {
         let Some(anchors) = self.copy_in_room(art, whole) else { return true };
         self.made_anchors = self.made_anchors.saturating_add(anchors);
         false
+    }
+
+    /// The copies that baking made count as copies written. Those it left out are left out here too,
+    /// without taking from what may still be tried: baking has a limit of its own on that.
+    pub(in crate::ai_editing) fn take_baked_copies(&mut self, copies: BakedCopies) {
+        self.copied_anchors = self.copied_anchors.saturating_add(copies.anchors);
+        self.made_anchors = self.made_anchors.saturating_add(copies.anchors);
+        if copies.left_out {
+            self.leave_out(true);
+        }
+    }
+
+    /// Type `n`, as an instance on the layers places it, as baking leaves it; `None` when baking doesn't
+    /// change it. The copies that its Transforms make count as made. When they don't fit in the room for
+    /// copies, the type is baked without them, with a warning, and the whole room counts as made. Type
+    /// of the same id is baked without copies from then on ([`Self::uncopied_type`]). An effect that could
+    /// not be applied in full gives a warning too.
+    pub(super) fn baked_type(&mut self, n: &Node) -> Option<Node> {
+        let room = if self.uncopied_type.contains(&n.id) { 0 } else { self.copied_anchor_room().min(self.made_room()) };
+        let doc = self.scratch_doc();
+        let bake = || with_copied_anchor_limit(room, || vectorcraft_effects::bake_art(doc, n));
+        let ((baked, copies), incomplete) = noting_incomplete_effects_as_drawn(bake);
+        if incomplete {
+            self.warn(INCOMPLETE_EFFECTS);
+        }
+        let made = if copies.left_out { room.max(copies.anchors) } else { copies.anchors };
+        self.made_anchors = self.made_anchors.saturating_add(made);
+        if copies.left_out {
+            // The type itself is written, so the copy of art it is in lacks nothing.
+            self.uncopied_type.insert(n.id);
+            self.warn_of_limit();
+        }
+        baked
+    }
+
+    /// A copy of the document without its layers, in which art is baked and from which copies of objects
+    /// take ids that no object of the document has.
+    pub(super) fn scratch_doc(&mut self) -> &mut Document {
+        let doc = self.doc;
+        self.scratch.get_or_insert_with(|| {
+            let mut copy = doc.clone();
+            copy.layers.clear();
+            copy
+        })
+    }
+
+    /// What `expand` makes of a live object, of which `art` is the art, and the anchors that the copies
+    /// in it hold, the art of symbol instances aside: the difference to the art it makes without
+    /// copies. When they don't fit, the art is that without copies, and the anchors made for nothing,
+    /// at most, are the error. In a copy of art, whose paths are charged as they are written
+    /// ([`Self::take_art`]), the copies need only stay in the room for what is made.
+    pub(super) fn expanded_in_room<T>(&self, expand: impl Fn() -> T, art: impl Fn(&T) -> &Node) -> (T, Result<usize, usize>) {
+        let room = if self.copied == 0 { self.copied_anchor_room() } else { self.last_room().unwrap_or(usize::MAX) };
+        let room = room.min(self.made_room());
+        let (whole, made) = with_copy_room_of(room, self.max_copied_anchors, &expand);
+        if !made.copied && !made.cut {
+            return (whole, Ok(0));
+        }
+        let plain = without_copies(&expand);
+        // One object counts as no more than the limit, as one path does ([`Self::take_art`]).
+        let refused = Err(room.min(self.max_copied_anchors));
+        if made.cut {
+            return (plain, refused);
+        }
+        let own = written_anchors(self.doc, art(&plain), &self.instances, usize::MAX);
+        // One anchor past the room tells that they don't fit.
+        let copies = written_anchors(self.doc, art(&whole), &self.instances, own.saturating_add(room)).saturating_sub(own);
+        if copies > room { (plain, refused) } else { (whole, Ok(copies)) }
+    }
+
+    /// The copies of a live object that is written as `made` tells ([`Self::expanded_in_room`]) are
+    /// charged, unless they are in a copy of art, or are left out with a warning.
+    pub(super) fn take_made_copies(&mut self, made: Result<usize, usize>) {
+        let (Ok(anchors) | Err(anchors)) = made;
+        self.made_anchors = self.made_anchors.saturating_add(anchors);
+        if made.is_err() {
+            self.refused_anchors = self.refused_anchors.saturating_add(anchors);
+            self.leave_out(true);
+        } else if self.copied == 0 {
+            self.copied_anchors = self.copied_anchors.saturating_add(anchors);
+        }
     }
 
     /// Count `anchors` as made for copies. False, leaving the copies out, when fewer may still be made
@@ -742,27 +1207,38 @@ impl Writer<'_> {
         true
     }
 
+    /// The warning about the object limit for what is written another way or without a part at it, and
+    /// isn't counted as left out ([`Writer::left_out`]).
+    pub(super) fn warn_of_limit(&mut self) {
+        self.warn(OBJECT_LIMIT);
+        self.limits_told += 1;
+    }
+
     /// Art is left out at a limit, with a warning: that on the anchors of copies (`anchors`), or that
-    /// on objects.
+    /// on objects. One object counts as missing when the number needed is unknown.
     pub(super) fn leave_out(&mut self, anchors: bool) {
         self.warn(OBJECT_LIMIT);
         self.left_out += 1;
+        self.objects_left_out = self.objects_left_out.saturating_add(1);
         self.left_out_anchors += usize::from(anchors);
         self.missing_anchors += usize::from(anchors);
     }
 
-    /// The art written since `c` was taken out, and something else is written in its place: what was
-    /// left out of it isn't missing from the art it is in ([`Writer::replaced`]) or from the copy
-    /// ([`Writer::missing_anchors`]).
+    /// Something else is written in place of the art taken out since `c`. Art left out of the first
+    /// attempt no longer counts as missing from its parent ([`Writer::replaced`]) or from the copy
+    /// ([`Writer::missing_anchors`]). Its objects and image data no longer count as missing
+    /// ([`Writer::objects_left_out`], [`Writer::image_bytes_left_out`]).
     pub(super) fn replaced_since(&mut self, c: Charges) {
         self.replaced = c.replaced + (self.left_out - c.left_out);
         self.missing_anchors = c.missing_anchors;
+        self.objects_left_out = c.objects_left_out;
+        self.image_bytes_left_out = c.image_bytes_left_out;
     }
 
     /// The art written since `c` was taken out, and is written again another way: none of it counts as
     /// left out yet, for objects or for anchors.
     pub(super) fn forget_left_out(&mut self, c: Charges) {
-        (self.left_out, self.left_out_anchors) = (c.left_out, c.left_out_anchors);
+        (self.left_out, self.left_out_anchors, self.on_path.cut) = (c.left_out, c.left_out_anchors, c.on_path_cut);
         self.replaced_since(c);
     }
 
@@ -811,8 +1287,10 @@ impl Writer<'_> {
 
     /// Take out the stories of type written since `texts` with the art that named them, unless a
     /// definition written since, when [`Writer::typed_definitions`] was `typed`, holds type: it stays,
-    /// and may name some of them.
+    /// and may name some of them. The patterns of its threads are looked at again either way
+    /// ([`super::texts::TextDoc::look_again`]).
     pub(super) fn texts_back(&mut self, texts: TextMark, typed: usize) {
+        self.texts.look_again(texts);
         if self.typed_definitions == typed {
             self.texts.take_back(texts);
         }
@@ -825,19 +1303,21 @@ impl Writer<'_> {
 
     /// Whether a definition that fell short as `short` still can't fit: there is no more room than
     /// there was then, no other definition has been written since, and no symbol in it that was too deep
-    /// to be defined is less deep now (or its art was already written [`MAX_TRIES`] times). Its art then
-    /// counts as left out again, without being written.
+    /// to be defined is less deep now (or its art was already written [`MAX_TRIES`] times).
+    pub(super) fn stays_short(&self, short: Shortfall) -> bool {
+        let objects = short.objects.is_some_and(|room| self.object_room() <= room);
+        let anchors = short.anchors.is_some_and(|room| self.copied_anchor_room() <= room);
+        let changed = self.definition_objects != short.defined || short.deep.is_some_and(|deep| self.defining_symbols.len() < deep);
+        (objects || anchors) && (!changed || short.tries >= MAX_TRIES)
+    }
+
+    /// [`Self::stays_short`], for a definition that the art being written needs: its art then counts as
+    /// left out again, without being written.
     pub(super) fn still_short(&mut self, short: Option<Shortfall>) -> bool {
-        let Some(Shortfall { objects, anchors, defined, deep, tries }) = short else { return false };
-        let objects = objects.is_some_and(|room| self.object_room() <= room);
-        let anchors = anchors.is_some_and(|room| self.copied_anchor_room() <= room);
-        let changed = self.definition_objects != defined || deep.is_some_and(|deep| self.defining_symbols.len() < deep);
-        if (!objects && !anchors) || (changed && tries < MAX_TRIES) {
-            return false;
-        }
-        self.depth_refusals += usize::from(deep.is_some());
+        let Some(short) = short.filter(|short| self.stays_short(*short)) else { return false };
+        self.depth_refusals += usize::from(short.deep.is_some());
         let before = self.charges();
-        self.leave_out(!objects);
+        self.leave_out(short.objects.is_none_or(|room| self.object_room() > room));
         self.replaced_since(before);
         true
     }
@@ -846,6 +1326,7 @@ impl Writer<'_> {
     /// short of, with the room there is for it now. `earlier` is what it fell short of before. The art
     /// that asked for the definition is written without it ([`Self::replaced_since`]).
     pub(super) fn shortfall(&mut self, c: Charges, earlier: Option<Shortfall>) -> Shortfall {
+        self.shortfalls += 1;
         self.replaced_since(c);
         let anchors = self.left_out_anchors - c.left_out_anchors;
         let objects = self.left_out - c.left_out - anchors;
@@ -856,6 +1337,173 @@ impl Writer<'_> {
             defined: self.definition_objects,
             deep: (self.depth_refusals != c.depth_refusals).then_some(self.defining_symbols.len()),
             tries: earlier.tries + 1,
+            lacked_objects: objects > 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+
+    use super::*;
+
+    /// A shape of many points cut down to its tiles cuts each tile as the whole shape does, and the parts
+    /// of all tiles hold few of its points.
+    #[test]
+    fn a_shape_cut_down_to_its_tiles_cuts_each_tile_as_the_whole_shape_does() {
+        const POINTS: usize = 5000;
+        let at = |i: usize| Vec2::from_angle(i as f64 / POINTS as f64 * std::f64::consts::TAU);
+        // The edges are jagged, so each of their points counts.
+        let jagged = |i: usize, r: f64| (at(i) * if i.is_multiple_of(2) { r } else { r - 3.0 }).to_point();
+        let ring = |r: f64| SubPath::polyline(&(0..POINTS).map(|i| jagged(i, r)).collect::<Vec<_>>(), true);
+        let ring = PathData::new(vec![ring(100.0), ring(60.0)]);
+        let shape = craft_pathops::boolean(&ring, FillRule::EvenOdd, &ring, FillRule::EvenOdd, BoolOp::Intersect);
+        // Rows of tiles of 10 pt, each painting 2 pt past its tile, from above the shape to below it.
+        let offsets: Vec<Vec2> = (-11..=11).flat_map(|j| (-11..=11).map(move |i| Vec2::new(f64::from(i), f64::from(j)) * 10.0)).collect();
+        let reach = Rect::new(-2.0, -2.0, 12.0, 12.0);
+        let mut clips = TileClips::new(&shape, reach, &offsets).unwrap();
+        let area = |clip: &PathData, o: Vec2| {
+            let tile = shapes::rectangle(reach + o);
+            craft_pathops::boolean(&tile, FillRule::NonZero, clip, FillRule::NonZero, BoolOp::Intersect).to_bezpath().area().abs()
+        };
+        let (mut held, mut painted) = (0, 0);
+        for (i, o) in offsets.iter().enumerate() {
+            let clip = clips.at(i).unwrap().clone();
+            held += anchor_count(&clip.subpaths);
+            // The whole shape is cut to a few tiles only, as that takes long.
+            if i % 23 == 5 {
+                let (part, whole) = (area(&clip, *o), area(&shape, *o));
+                assert!((part - whole).abs() < 0.5, "tile {i}: {part}, not {whole}");
+                painted += usize::from(whole > 1.0);
+            }
+        }
+        assert!(painted > 3, "{painted} tiles compared with art");
+        assert!(held < 12 * POINTS, "{held} points for {} tiles", offsets.len());
+    }
+
+    /// Where cutting the shape down to a half of the tiles would drop a contour, that half is cut to the
+    /// whole shape, and the other half still to the parts it reaches.
+    #[test]
+    fn a_contour_too_thin_to_keep_leaves_only_the_tiles_around_it_uncut() {
+        // A comb in each of eight tiles in a row, and beside the first one a contour thinner than what a cut keeps.
+        let comb = |tile: usize| {
+            let x = tile as f64 * 10.0;
+            let mut points: Vec<Point> =
+                (0..40).map(|i| Point::new(x + 1.0 + f64::from(i) * 0.2, if i % 2 == 0 { 2.0 } else { 4.0 + f64::from(i) * 0.05 })).collect();
+            points.extend([Point::new(x + 9.0, 9.0), Point::new(x + 1.0, 9.0)]);
+            SubPath::polyline(&points, true)
+        };
+        let thin = shapes::rectangle(Rect::new(0.5, 2.0, 0.5 + 4e-5, 8.0));
+        let shape = PathData::new((0..8).map(comb).chain(thin.subpaths).collect());
+        let offsets: Vec<Vec2> = (0..8).map(|i| Vec2::new(f64::from(i) * 10.0, 0.0)).collect();
+        let mut clips = TileClips::new(&shape, Rect::new(0.0, 0.0, 10.0, 10.0), &offsets).unwrap();
+        let whole = anchor_count(&shape.subpaths);
+        let held: Vec<usize> = (0..8).map(|i| anchor_count(&clips.at(i).unwrap().subpaths)).collect();
+        assert_eq!(held[..4], [whole; 4]);
+        assert!(held[4..].iter().max().is_some_and(|most| *most <= SMALL_TILE_CLIP), "{held:?}");
+        assert!(held[4..].iter().min().is_some_and(|least| *least > 0), "{held:?}");
+    }
+
+    /// Where a tile's art can paint outside its measured box, the shape isn't cut down to the tiles: with
+    /// hidden art, a placed file, type without measured letters, and type or symbols in a symbol.
+    #[test]
+    fn only_a_tile_that_paints_in_its_measured_box_gives_the_box_of_its_letters() {
+        use vectorcraft_doc::{Effect, LinkInfo, PlacedDocument, Symbol, TextObject};
+
+        let square = || {
+            Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let within = |n: Node| Node::group(NodeId(2), vec![Arc::new(square()), Arc::new(n)]);
+        let ink = Rect::new(-1.0, -8.0, 21.0, 3.0);
+        let text = |measured: bool| {
+            let mut t = TextObject::point(Point::new(10.0, 20.0), "Ag", Default::default());
+            let bounds = Rect::new(0.0, -8.0, 20.0, 2.0);
+            t.cached_bounds = Some(bounds);
+            t.cached_ink = measured.then_some((bounds, Some(ink)));
+            Node::new(NodeId(3), NodeKind::Text(Box::new(t)))
+        };
+        let instance = |symbol: &str| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let mut hidden = square();
+        hidden.visible = false;
+        let mut moved = text(true);
+        moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 5}), visible: true });
+        let placed = PlacedDocument {
+            link: LinkInfo::new("/art/tile.vectorcraft"),
+            key: "tile".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut doc = Document::new(100.0, 100.0);
+        let mut add = |name: String, art: Node| doc.symbols.push(Symbol { name, art: Arc::new(art), dynamic: false });
+        add("Square".into(), square());
+        add("Type".into(), text(true));
+        // In an instance of `Nested 8`, the instance of `Square` is in nine symbols.
+        add("Nested 0".into(), instance("Square"));
+        for i in 1..=8 {
+            add(format!("Nested {i}"), instance(&format!("Nested {}", i - 1)));
+        }
+        let lettered = Some(ink + Vec2::new(10.0, 20.0));
+        for (what, n, known, letters) in [
+            ("a square", square(), true, None),
+            ("type", text(true), true, lettered),
+            ("a symbol", instance("Square"), true, None),
+            ("symbols in one another", instance("Nested 0"), true, None),
+            ("hidden art", hidden, false, None),
+            ("a placed file", Node::new(NodeId(5), NodeKind::PlacedDocument(Box::new(placed))), false, None),
+            ("type that isn't measured", text(false), false, None),
+            ("type an effect moves", moved, false, None),
+            ("type in a symbol", instance("Type"), false, None),
+            ("symbols too deep in one another", instance("Nested 8"), false, None),
+        ] {
+            let mut found = None;
+            assert_eq!(add_letters(&doc, &within(n), (false, 0), &mut HashSet::new(), &mut found), known, "{what}");
+            assert_eq!(found.is_some(), letters.is_some(), "{what}");
+            if let (Some(found), Some(letters)) = (found, letters) {
+                assert!(found.contains_rect(letters), "{what}: {found:?} around {letters:?}");
+            }
+        }
+    }
+
+    /// A marked clipping path above the art of its group cuts that art away as one below it does.
+    #[test]
+    fn a_marked_clipping_path_above_its_art_cuts_it_away() {
+        let doc = Document::new(200.0, 100.0);
+        let square = |id: u64, x: f64, fill: Paint| {
+            let path = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+            Node::path(NodeId(id), path, Appearance::basic(fill, Paint::None, 0.0))
+        };
+        for (x, away) in [(100.0, true), (5.0, false)] {
+            let mut clip = square(2, 0.0, Paint::None);
+            clip.set_clipping_path(true);
+            let children = vec![Arc::new(square(1, x, Paint::solid(Color::BLACK))), Arc::new(clip)];
+            let group = Node::new(NodeId(3), NodeKind::Group { children, clip: true });
+            assert_eq!(unshown(&doc.symbol_boxes(), &group, true), away, "art at {x}");
+        }
+    }
+
+    /// A definition that fell short of objects first and then only of the anchors of copies keeps the
+    /// room it lacked for objects, but no longer counts as lacking them.
+    #[test]
+    fn a_definition_lacks_what_its_last_attempt_lacked() {
+        let doc = Document::new(100.0, 100.0);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        let start = w.charges();
+        w.leave_out(false);
+        let first = w.shortfall(start, None);
+        assert!(first.lacked_objects());
+        let start = w.charges();
+        w.leave_out(true);
+        let second = w.shortfall(start, Some(first));
+        assert!(!second.lacked_objects());
+        assert_eq!((second.objects, second.anchors.is_some()), (first.objects, true));
+        let start = w.charges();
+        w.leave_out(false);
+        assert!(w.shortfall(start, Some(second)).lacked_objects());
     }
 }

@@ -19,11 +19,13 @@ use std::collections::{HashMap, HashSet};
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, Node, NodeId, NodeKind, Shared};
+use vectorcraft_doc::{Appearance, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, Node, NodeId, NodeKind, Shared, TransformedMasks};
 use vectorcraft_render::effects;
 
 use super::paint::expands;
-use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, index_opt, object_param, ok, str_param, switch_or, unique_name};
+use super::{
+    CommandSpec, Result, Session, always, bad, cmd, has_doc, index_opt, object_param, ok, recorded_switch_or, str_param, switch_or, unique_name,
+};
 use crate::EngineError;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -180,7 +182,7 @@ pub(crate) fn in_sync(n: &Node, g: &GraphicStyle) -> bool {
 /// effects aside?
 fn has_style_look(n: &Node, g: &GraphicStyle) -> bool {
     let style = g.appearance_on(n);
-    if style.approx_eq(&n.appearance) {
+    if style.is_style_of(&n.appearance) {
         return true;
     }
     if !effects::has_reference_maps(&n.appearance) {
@@ -189,7 +191,7 @@ fn has_style_look(n: &Node, g: &GraphicStyle) -> bool {
     let (mut style, mut look) = (style.into_owned(), (*n.appearance).clone());
     effects::forget_reference_maps(&mut style);
     effects::forget_reference_maps(&mut look);
-    style.approx_eq(&look)
+    style.is_style_of(&look)
 }
 
 /// The appearance that holds the maps a placement gave the Transform effects of `n`: its own, or,
@@ -246,6 +248,16 @@ fn unitized(mut ap: Appearance, from: Option<Rect>) -> Appearance {
     ap
 }
 
+/// The object supplying the fill and stroke rows that [`captured`] takes from `n`.
+pub(super) fn capture_source(n: &Node) -> &Node {
+    if !n.appearance.items.is_empty() || matches!(n.kind, NodeKind::Text(_)) {
+        return n;
+    }
+    let mut leaves = vec![];
+    painted(n, true, &mut leaves);
+    leaves.last().copied().unwrap_or(n)
+}
+
 /// The appearance a new or redefined style takes from `n`: its own. A group without fills or
 /// strokes of its own lends those of its topmost painted object, and type its characters' fill
 /// and stroke. Placed gradients come relative to the unit box (from the bounds of the object
@@ -266,9 +278,8 @@ pub(crate) fn captured(n: &Node) -> Appearance {
             }
         }
         _ => {
-            let mut leaves = vec![];
-            painted(n, true, &mut leaves);
-            if let Some(top) = leaves.last().filter(|l| l.id != n.id) {
+            let top = capture_source(n);
+            if top.id != n.id {
                 // The topmost object's own effects apply before the group's.
                 let top = captured(top);
                 ap.items = top.items;
@@ -314,12 +325,12 @@ fn style_node(n: &mut Node, g: &GraphicStyle, shared: &mut Option<Shared<Appeara
     g.apply_transparency(n);
 }
 
-/// Give `id` style `g` ([`style_node`]) and link it.
-fn apply_style(d: &mut Document, id: NodeId, g: &GraphicStyle, shared: &mut Option<Shared<Appearance>>, chars: bool) {
+/// Give `id` style `g` ([`style_node`]) and link it. `masks` is for all the objects of the edit.
+fn apply_style(d: &mut Document, id: NodeId, g: &GraphicStyle, shared: &mut Option<Shared<Appearance>>, chars: bool, masks: &mut TransformedMasks) {
     if let Some(n) = d.node_mut(id) {
         style_node(n, g, shared, chars);
         n.extras_mut().graphic_style = Some(g.id);
-        super::object::snap_if_aligned(n);
+        super::object::snap_if_aligned_with(n, masks);
     }
 }
 
@@ -439,9 +450,9 @@ fn style_apply(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             d.graphic_style_id(i);
             let g = d.graphic_styles[i].clone();
-            let mut shared = None;
+            let (mut shared, mut masks) = (None, TransformedMasks::default());
             for id in &ids {
-                apply_style(d, *id, &g, &mut shared, chars);
+                apply_style(d, *id, &g, &mut shared, chars, &mut masks);
                 // A face or edge that keeps only the rows of its kind no longer has the style's look, so it is not linked.
                 if let (Some(fill), Some(n)) = (part(id), d.node_mut(*id)) {
                     super::appearance::keep_rows_of_kind(n, fill);
@@ -459,12 +470,13 @@ fn style_apply(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn style_new(s: &mut Session, p: &Value) -> Result<Value> {
+    let given = super::trimmed_param(p, "name", "graphicStyle.new")?;
     let n = source(s, p, "graphicStyle.new")?;
     let d = &s.doc()?.doc;
     // A series group that holds nothing of its own shows the look of its paths: the style is made from the topmost.
     let n = super::appearance::look_holder(d, n);
     let src = n.id;
-    let name = match str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
+    let name = match given {
         Some(n) => unique_name(n, |x| d.graphic_style(x).is_some()),
         None => d.new_graphic_style_name(),
     };
@@ -480,10 +492,11 @@ fn style_new(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn style_delete(s: &mut Session, p: &Value) -> Result<Value> {
-    let names: Vec<String> = match (p.get("names").and_then(Value::as_array), str_param(p, "name")) {
-        (Some(a), _) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+    const C: &str = "graphicStyle.delete";
+    let names: Vec<String> = match (super::recorded_texts(p, "names", C)?, super::recorded_text(p, "name", C)?) {
+        (Some(names), _) => names.into_iter().map(str::to_string).collect(),
         (None, Some(n)) => vec![n.to_string()],
-        (None, None) => return Err(bad("graphicStyle.delete", "missing name")),
+        (None, None) => return Err(bad(C, "missing name")),
     };
     s.edit(if names.len() > 1 { "Delete Graphic Styles" } else { "Delete Graphic Style" }, |d, _| {
         for name in &names {
@@ -572,7 +585,7 @@ fn style_redefine(s: &mut Session, p: &Value) -> Result<Value> {
             let d = &s.doc()?.doc;
             // A series group that holds nothing of its own is redefined from the topmost of its paths, which a style links.
             let n = super::appearance::look_holder(d, n);
-            let i = match str_param(p, "name") {
+            let i = match super::recorded_text(p, "name", cmd)? {
                 Some(name) => style_index(d, name)?,
                 None => n
                     .extras()
@@ -631,10 +644,10 @@ pub(crate) fn redefine_in(d: &mut Document, before: &Document, i: usize, look: G
         group_looks.get(&before.parent_of(nid)?).copied()
     };
     let g = d.graphic_styles[i].clone();
-    let mut shared = None;
+    let (mut shared, mut masks) = (None, TransformedMasks::default());
     for nid in &follow_marks {
         let was = group_look(*nid).or_else(|| d.node(*nid).and_then(placed_look)).cloned();
-        apply_style(d, *nid, &g, &mut shared, chars);
+        apply_style(d, *nid, &g, &mut shared, chars, &mut masks);
         // The object is still placed as it was.
         if let Some((was, n)) = was.zip(d.node_mut(*nid)) {
             effects::keep_reference_maps(&was, &mut n.appearance);
@@ -733,13 +746,13 @@ fn style_sort(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn style_merge(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "graphicStyle.merge";
-    let names: Vec<&str> = p.get("names").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let names = super::recorded_texts(p, "names", cmd)?.unwrap_or_default();
     if names.len() < 2 {
         return Err(bad(cmd, "give two or more style `names`"));
     }
     let d = &s.doc()?.doc;
     let styles = names.iter().map(|n| style_index(d, n).map(|i| &d.graphic_styles[i])).collect::<Result<Vec<_>>>()?;
-    let name = match str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
+    let name = match super::trimmed_param(p, "name", cmd)? {
         Some(n) => unique_name(n, |x| d.graphic_style(x).is_some()),
         None => d.new_graphic_style_name(),
     };
@@ -778,8 +791,6 @@ fn style_move(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn style_set_options(s: &mut Session, p: &Value) -> Result<Value> {
-    if let Some(on) = p.get("overrideCharColor").and_then(Value::as_bool) {
-        s.prefs.override_char_color = on;
-    }
+    s.prefs.override_char_color = recorded_switch_or(p, "overrideCharColor", s.prefs.override_char_color, "graphicStyle.setOptions")?;
     Ok(json!({ "overrideCharColor": s.prefs.override_char_color }))
 }

@@ -16,6 +16,7 @@
 //! questions about one open still need after a dialog closed (the open's notes, the modified
 //! files) is kept in [`LinkAsk`] on the app: Cancel, Escape and the close box carry no answer.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 // PLAN: crates/ui-egui/Cargo.toml names craft-ui, not the `craft` facade these paths use; the manifest owner adds `craft` with the host, theme and ui features.
@@ -270,6 +271,8 @@ impl StackDialog for MissingLinksDialog {
         Some(json!({ "missing": missing, "modified": modified, "notes": notes, "applyToAll": self.edit.apply_to_all, "path": self.edit.path }))
     }
 
+    super::batch::sets_all_or_none!(edit, ignore, search_folder);
+
     fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         match field {
             "applyToAll" => self.edit.apply_to_all = flag_field(field, &value)?,
@@ -377,6 +380,11 @@ pub(super) fn show_notes_again(app: &mut VectorcraftApp, ask: &LinkAsk) {
     crate::io::show_opened(app, notice, ask.notes.clone());
 }
 
+/// What canceling the read of the files that replace those of `ask` does ([`show_notes_again`]).
+pub(super) fn notes_on_cancel(ask: LinkAsk) -> crate::placing::OnCancel {
+    Box::new(move |app| show_notes_again(app, &ask))
+}
+
 /// Ask about the missing files `rest`, one at a time, then offer the modified ones `modified` for
 /// update. After the last question the status bar shows the open's `notes` again, after the line
 /// about the modified files when there is one ([`crate::io::show_opened`]), so their hover lists
@@ -438,7 +446,8 @@ pub(crate) fn changed_on_disk_status(n: usize) -> String {
 }
 
 /// Takes the answer of the dialog that closed: Cancel shows the open's notes again; Replace relinks
-/// the first file, Ignore keeps its preview, and either asks about the next. Find in Folder… opens
+/// the first file, Ignore keeps its preview, and either asks about the next. What the relinked files
+/// warn of joins the open's notes, which the status bar shows after the last question. Find in Folder… opens
 /// Find Linked Files over the files still asked about ([`super::find_links::from_missing_links`]).
 /// A step that fails says why in the status bar and asks about the same files again.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
@@ -458,45 +467,167 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         app.status(tl!("The document was reverted. Reopen this dialog to continue."));
         return;
     }
-    let LinkAsk { document, reverts, missing, modified, notes, .. } = ask;
-    let done = match answer {
+    match answer {
         MissingLinksAnswer::FindInFolder(folder) => {
-            super::find_links::from_missing_links(app, missing.clone(), modified.clone(), notes.clone(), &folder).map(|()| None)
+            if let Err(e) = super::find_links::from_missing_links(app, ask.missing.clone(), ask.modified.clone(), ask.notes.clone(), &folder) {
+                ask_again(app, ask, e);
+            }
         }
-        answer => apply(app, &missing, answer).map(Some),
-    };
-    match done {
-        Ok(Some(rest)) => ask_next(app, rest, modified, notes),
-        Ok(None) => {}
-        Err(e) => {
-            app.status(e);
-            open_ask(app, LinkAsk { document, reverts, missing, modified, notes, back: false });
+        MissingLinksAnswer::Ignore { apply_to_all } => {
+            let rest = if apply_to_all { vec![] } else { ask.missing.into_iter().skip(1).collect() };
+            ask_next(app, rest, ask.modified, ask.notes);
         }
+        MissingLinksAnswer::Replace { path, apply_to_all } => replace(app, ask, path, apply_to_all),
     }
 }
 
-/// Replace (with `path`) or Ignore the first of `missing` → the files still to ask about. Apply to
-/// All: the others by name in the same folder; any not there are asked about.
-fn apply(app: &mut VectorcraftApp, missing: &[Value], answer: MissingLinksAnswer) -> Result<Vec<Value>, String> {
-    let Some((current, rest)) = missing.split_first() else { return Ok(vec![]) };
-    let mut rest = rest.to_vec();
-    match answer {
-        MissingLinksAnswer::Ignore { apply_to_all } => {
-            if apply_to_all {
-                rest.clear();
-            }
+/// Says why a step failed (`why`) and asks about the files of `ask` again.
+fn ask_again(app: &mut VectorcraftApp, ask: LinkAsk, why: String) {
+    app.status(why);
+    open_ask(app, LinkAsk { back: false, ..ask });
+}
+
+/// Adds the `warnings` of `links.relink`'s reply `r` to `notes`, each once. One about a file of
+/// `names`, which are in `folder`, names it by its path: a later file can have the same name.
+/// `paths` keeps the paths resolved to tell the files apart.
+pub(super) fn add_warnings(notes: &mut Vec<String>, r: &Value, folder: &std::path::Path, names: &[&str], paths: &mut RealPaths) {
+    for warning in r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let by_path = names.iter().find_map(|name| {
+            let note = warning.strip_prefix(*name)?.strip_prefix(": ")?;
+            Some(format!("{}: {note}", folder.join(name).display()))
+        });
+        add_warning(notes, by_path.unwrap_or_else(|| warning.to_string()), paths);
+    }
+}
+
+/// Adds `warning` to `notes` unless it is there, also about another spelling of the same file's path.
+pub(super) fn add_warning(notes: &mut Vec<String>, warning: String, paths: &mut RealPaths) {
+    if !notes.iter().any(|note| same_warning(note, &warning, paths)) {
+        notes.push(warning);
+    }
+}
+
+/// Whether `a` and `b` are one warning: the same text, after paths that name the same file when
+/// the text follows a path (`path: text`).
+fn same_warning(a: &str, b: &str, paths: &mut RealPaths) -> bool {
+    a == b
+        || a.match_indices(": ").any(|(at, _)| {
+            let (file, text) = a.split_at(at);
+            b.strip_suffix(text).is_some_and(|other| paths.same_file(file, other))
+        })
+}
+
+/// The real paths of the files that warnings name, each resolved once (`None`: not there).
+#[derive(Default)]
+pub(super) struct RealPaths(std::collections::BTreeMap<String, Option<std::path::PathBuf>>);
+
+impl RealPaths {
+    /// Whether `a` and `b` name the same file: equal paths, or paths with the same file name that
+    /// resolve to the same file (`..`, a linked folder), as [`crate::io::save`] compares files.
+    fn same_file(&mut self, a: &str, b: &str) -> bool {
+        let name = |path: &str| std::path::Path::new(path).file_name().map(|name| name.to_string_lossy().to_lowercase());
+        a == b || (name(a) == name(b) && self.real(a).is_some_and(|a| self.real(b) == Some(a)))
+    }
+
+    fn real(&mut self, path: &str) -> Option<std::path::PathBuf> {
+        self.0.entry(path.to_owned()).or_insert_with(|| std::fs::canonicalize(path).ok()).clone()
+    }
+}
+
+/// The folder and the name of the file at `path`.
+pub(super) fn folder_and_name(path: &str) -> (std::path::PathBuf, String) {
+    let path = std::path::Path::new(path);
+    (path.parent().unwrap_or(path).to_path_buf(), path.file_name().unwrap_or_default().to_string_lossy().into_owned())
+}
+
+/// Relinks the first missing file of `ask` to the file at `path`, then asks about the next. Apply to
+/// All: the others by name in the same folder too; any not there are asked about. The files are read
+/// off the UI thread ([`crate::placing::relink`]). Canceling the read ends the questions, as the
+/// dialog's Cancel does.
+fn replace(app: &mut VectorcraftApp, ask: LinkAsk, path: String, apply_to_all: bool) {
+    if ask.missing.is_empty() {
+        return ask_next(app, vec![], ask.modified, ask.notes);
+    }
+    let links = app.session.links_of(&[ids(&ask.missing), ask.modified.clone()].concat());
+    let params = relink_params(&ask.missing, &path, apply_to_all);
+    let slots: Vec<bool> = params.iter().map(Option::is_some).collect();
+    let calls = params.into_iter().flatten().collect();
+    let started = crate::placing::relink(app, calls, Some(links), Some(notes_on_cancel(ask.clone())), move |app, left, lost| {
+        let mut ask = ask;
+        // An image deleted or relinked meanwhile keeps the link it has, and is not asked about again.
+        forget(lost, &mut ask.missing);
+        ask.modified.retain(|id| !is_lost(lost, id));
+        let mut left = left.into_iter();
+        let calls = slots.into_iter().map(|given| if given { left.next().flatten() } else { None }).collect();
+        let done = relink_calls(app, &ask.missing, calls, &path, &mut ask.notes);
+        ask.missing.retain(is_asked);
+        match done {
+            Ok(rest) => ask_next(app, rest, ask.modified, ask.notes),
+            Err(e) => ask_again(app, ask, e),
         }
-        MissingLinksAnswer::Replace { path, apply_to_all } => {
-            app.run("links.relink", json!({ "ids": current["ids"], "path": path }))?;
-            let folder = std::path::Path::new(&path).parent().map(|p| p.to_string_lossy().into_owned());
-            if let (true, false, Some(folder)) = (apply_to_all, rest.is_empty(), folder) {
-                let r = app.run("links.relink", json!({ "ids": ids(&rest), "folder": folder }))?;
-                let done = r["relinked"].as_array().cloned().unwrap_or_default();
-                rest.retain(|row| row["ids"].as_array().is_none_or(|ids| ids.iter().any(|id| !done.contains(id))));
-            }
-        }
-        // `pump` sends Find in Folder… elsewhere.
-        MissingLinksAnswer::FindInFolder(_) => {}
+        Ok(())
+    });
+    if let Err(e) = started {
+        app.status(e);
+    }
+}
+
+/// The params of the `links.relink` calls that relink the first of `missing` to the file at `path` and,
+/// with `apply_to_all`, the others by name in its folder. `None` for a call without objects.
+fn relink_params(missing: &[Value], path: &str, apply_to_all: bool) -> Vec<Option<Value>> {
+    let Some((current, rest)) = missing.split_first() else { return vec![] };
+    let folder = std::path::Path::new(path).parent().map(|p| p.to_string_lossy().into_owned());
+    let others = folder.filter(|_| apply_to_all).map(|folder| (ids(rest), folder)).filter(|(ids, _)| !ids.is_empty());
+    vec![
+        is_asked(current).then(|| json!({ "ids": current["ids"], "path": path })),
+        others.map(|(ids, folder)| json!({ "ids": ids, "folder": folder })),
+    ]
+}
+
+/// Takes the objects `lost` ([`vectorcraft_engine::Session::links_lost`]) out of the missing files
+/// `rows`. A file that is left without objects is no longer asked about
+/// ([`is_asked`]).
+pub(super) fn forget(lost: &BTreeSet<u64>, rows: &mut [Value]) {
+    for ids in rows.iter_mut().filter_map(|row| row.get_mut("ids")?.as_array_mut()) {
+        ids.retain(|id| !is_lost(lost, id));
+    }
+}
+
+/// Is object `id` one of `lost`?
+pub(super) fn is_lost(lost: &BTreeSet<u64>, id: &Value) -> bool {
+    id.as_u64().is_some_and(|id| lost.contains(&id))
+}
+
+/// Does the missing file `row` have objects?
+pub(super) fn is_asked(row: &Value) -> bool {
+    row["ids"].as_array().is_none_or(|ids| !ids.is_empty())
+}
+
+/// Runs `links.relink` with the params `calls` ([`relink_params`]) → the files of `missing` still to ask
+/// about. `notes` gets what the relinked files warn of, each warning once, also when a later step fails.
+fn relink_calls(
+    app: &mut VectorcraftApp,
+    missing: &[Value],
+    calls: Vec<Option<Value>>,
+    path: &str,
+    notes: &mut Vec<String>,
+) -> Result<Vec<Value>, String> {
+    let mut rest: Vec<Value> = missing.iter().skip(1).filter(|row| is_asked(row)).cloned().collect();
+    let (within, name) = folder_and_name(path);
+    let mut paths = RealPaths::default();
+    let mut calls = calls.into_iter();
+    if let Some(p) = calls.next().flatten() {
+        // test-lint: allow link-on-ui placing::relink runs it
+        let r = app.run("links.relink", p)?;
+        add_warnings(notes, &r, &within, &[&name], &mut paths);
+    }
+    if let Some(p) = calls.next().flatten() {
+        // test-lint: allow link-on-ui placing::relink runs it
+        let r = app.run("links.relink", p)?;
+        let names: Vec<&str> = rest.iter().filter_map(|row| row["name"].as_str()).collect();
+        add_warnings(notes, &r, &within, &names, &mut paths);
+        let done: std::collections::HashSet<&Value> = r["relinked"].as_array().into_iter().flatten().collect();
+        rest.retain(|row| row["ids"].as_array().is_none_or(|ids| ids.iter().any(|id| !done.contains(id))));
     }
     Ok(rest)
 }
@@ -506,6 +637,23 @@ fn apply(app: &mut VectorcraftApp, missing: &[Value], answer: MissingLinksAnswer
 #[cfg(test)]
 pub(super) mod drive {
     use super::*;
+
+    /// A CMYK TIFF file whose embedded CMYK profile can't convert, which a relinked file warns of.
+    pub(crate) fn unusable_cmyk_tiff() -> Vec<u8> {
+        // A CMYK profile header with nothing a transform can be read from.
+        let mut icc = vec![0u8; 400];
+        for (at, bytes) in [(0, &400u32.to_be_bytes()), (12, b"prtr"), (16, b"CMYK"), (20, b"Lab "), (36, b"acsp")] {
+            icc[at..at + 4].copy_from_slice(bytes);
+        }
+        let inks = vectorcraft_doc::cmyk::Inks { width: 4, height: 4, data: [0, 255, 0, 0].repeat(16) };
+        vectorcraft_doc::ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap().bytes.to_vec()
+    }
+
+    /// Runs `test` with the default color settings, which preserve embedded profiles.
+    pub(crate) fn with_default_colors(test: impl FnOnce()) {
+        use vectorcraft_color::cms::{Cms, ColorSettings, with_active};
+        with_active(std::sync::Arc::new(Cms::new(&ColorSettings::default()).unwrap()), test);
+    }
 
     /// An app whose window has a dialog host.
     pub(crate) fn app() -> VectorcraftApp {
@@ -610,6 +758,117 @@ mod tests {
 
     fn row(n: u64) -> Value {
         json!({ "name": format!("{n}.png"), "path": format!("/gone/{n}.png"), "ids": [n] })
+    }
+
+    /// A refused batch leaves the Ignore answer and the folder to search as they were.
+    #[test]
+    fn a_refused_batch_sets_no_answer_and_no_search_folder() {
+        let (app, dir, _) = opened_without_links("refused-batch");
+        let batch = [("choice", json!("ignore")), ("searchFolder", json!("/elsewhere")), ("applyToAll", json!("yes"))];
+        crate::dialogs::batch::refused_in::<MissingLinksDialog>(&app, &batch);
+        let kept = app.dialogs().unwrap().with(|h| h.get::<MissingLinksDialog>().map(|d| (d.ignore, d.search_folder.clone())));
+        assert_eq!(kept, Some((false, String::new())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Replace reads the file off the UI thread, and the next missing file is asked about once the image is
+    /// relinked. With Apply to All the files of the others are read there too.
+    #[test]
+    fn replacements_are_read_off_the_ui_thread_before_the_next_question() {
+        for (all, left) in [(false, 2), (true, 1)] {
+            let (mut app, dir, _) = opened_without_link_files(&format!("read-apart-{all}"), &["a.png", "b.png", "c.png"]);
+            crate::tests_background::threaded_in_window(&mut app);
+            app.set_place_off_the_ui_thread(true);
+            let found = dir.join("found");
+            std::fs::create_dir_all(&found).unwrap();
+            for name in ["other.png", "b.png"] {
+                std::fs::write(found.join(name), png([0, 0, 200])).unwrap();
+            }
+            let path = json!(found.join("other.png").to_string_lossy());
+            drive::answer::<MissingLinksDialog>(&mut app, &[("applyToAll", json!(all)), ("path", path)], true);
+            assert_eq!(app.places_pending().len(), 1, "{}", app.ui.status);
+            assert_eq!(app.ui.status, if all { "Relinking 2 files…" } else { "Relinking other.png…" });
+            assert!(!drive::is_open::<MissingLinksDialog>(&app), "asked once the file is read");
+            assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], 3);
+            crate::placing::wait(&mut app);
+            crate::placing::poll(&mut app);
+            assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], left, "apply to all: {all}");
+            assert_eq!(asked_name(&app), if all { "c.png" } else { "b.png" });
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Canceling the read of a replacement ends the questions, as the dialog's Cancel does: the links stay
+    /// as they are, and the status bar shows the open's notes again. When the document was closed, the
+    /// notes are not shown.
+    #[test]
+    fn canceling_the_read_of_a_replacement_shows_the_open_notes_again() {
+        for closed in [false, true] {
+            let (mut app, dir, _) = opened_without_links(&format!("read-canceled-{closed}"));
+            crate::tests_background::threaded_in_window(&mut app);
+            app.set_place_off_the_ui_thread(true);
+            let other = dir.join("other.png");
+            std::fs::write(&other, png([0, 0, 200])).unwrap();
+            let notes = vec!["a note".to_string()];
+            app.link_asks.as_mut().unwrap().notes = notes.clone();
+            drive::answer::<MissingLinksDialog>(&mut app, &[("path", json!(other))], true);
+            assert_eq!(app.places_pending().len(), 1, "{}", app.ui.status);
+            if closed {
+                app.session.execute("file.close", &json!({})).unwrap();
+            }
+            assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+            crate::placing::poll(&mut app);
+            assert!(!drive::is_open::<MissingLinksDialog>(&app));
+            if closed {
+                assert_eq!(app.ui.status, "");
+            } else {
+                let opened = crate::io::opened_with_notes(1, "a note");
+                assert_eq!((&app.ui.status, &app.ui.status_notes), (&opened, &Some((opened.clone(), notes))));
+                assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], 2);
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Images deleted or relinked while the replacement of another is read are not asked about
+    /// afterwards. Apply to All leaves them as they are.
+    #[test]
+    fn images_changed_while_a_replacement_is_read_are_not_asked_about() {
+        for (all, removed) in [(false, false), (true, false), (true, true)] {
+            let (mut app, dir, _) = opened_without_link_files(&format!("changed-meanwhile-{all}-{removed}"), &["a.png", "b.png", "c.png", "d.png"]);
+            crate::tests_background::threaded_in_window(&mut app);
+            app.set_place_off_the_ui_thread(true);
+            let (found, own) = (dir.join("found"), dir.join("own.png"));
+            std::fs::create_dir_all(&found).unwrap();
+            for path in [found.join("other.png"), found.join("c.png"), own.clone()] {
+                std::fs::write(path, png([0, 0, 200])).unwrap();
+            }
+            let d = found.join("d.png");
+            if removed {
+                std::fs::write(&d, png([0, 200, 0])).unwrap();
+            }
+            let rows = drive::fields::<MissingLinksDialog>(&app)["missing"].clone();
+            assert_eq!((&rows[1]["name"], &rows[2]["name"]), (&json!("b.png"), &json!("c.png")));
+            let path = json!(found.join("other.png"));
+            drive::answer::<MissingLinksDialog>(&mut app, &[("applyToAll", json!(all)), ("path", path)], true);
+            app.run("edit.clear", json!({"ids": rows[1]["ids"]})).unwrap();
+            app.run("links.relink", json!({"ids": rows[2]["ids"], "path": own})).unwrap();
+            crate::placing::wait(&mut app);
+            if removed {
+                std::fs::remove_file(&d).unwrap();
+            }
+            crate::placing::poll(&mut app);
+            if removed {
+                let link = app.run("links.check", json!({"ids": rows[3]["ids"]})).unwrap()["links"][0]["path"].clone();
+                assert_eq!(link, json!(d));
+                assert!(!drive::is_open::<MissingLinksDialog>(&app));
+            } else {
+                assert_eq!(asked_name(&app), "d.png", "apply to all: {all}");
+            }
+            let link = app.run("links.check", json!({"ids": rows[2]["ids"]})).unwrap()["links"][0]["path"].clone();
+            assert_eq!(link, json!(own), "apply to all: {all}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     fn check_replacing_a_missing_file_stays_in_the_opening_drawing(native_picker: bool) {
@@ -1005,6 +1264,89 @@ mod tests {
         assert!(!drive::is_open::<MissingLinksDialog>(&app), "both relinked");
         assert_eq!((&app.ui.status, &app.ui.status_notes), (&opened, &Some((opened.clone(), notes.clone()))), "Apply to All");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What the replacement files warn of joins the open's notes, each file named by its path: two
+    /// files of one name in different folders, then two that Apply to All finds.
+    #[test]
+    fn replacement_warnings_join_the_open_notes() {
+        drive::with_default_colors(|| {
+            for all in [false, true] {
+                let (mut app, dir, _) = opened_without_links(if all { "warned-all" } else { "warned" });
+                let found = dir.join("found");
+                let files = if all { [found.join("a.png"), found.join("b.png")] } else { [found.join("a.png"), dir.join("other").join("a.png")] };
+                for file in &files {
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, drive::unusable_cmyk_tiff()).unwrap();
+                }
+                app.link_asks.as_mut().unwrap().notes = vec!["a note".to_string()];
+                let replace = |file: &std::path::Path| [("applyToAll", json!(all)), ("path", json!(file.to_string_lossy()))];
+                drive::answer::<MissingLinksDialog>(&mut app, &replace(&files[0]), true);
+                if !all {
+                    assert_eq!(asked_name(&app), "b.png", "asks about the next");
+                    drive::answer::<MissingLinksDialog>(&mut app, &replace(&files[1]), true);
+                }
+                assert!(!drive::is_open::<MissingLinksDialog>(&app));
+                let opened = crate::io::opened_with_notes(3, "a note");
+                let (shown, notes) = app.ui.status_notes.clone().unwrap();
+                assert_eq!((&app.ui.status, &shown), (&opened, &opened), "Apply to All {all}");
+                assert_eq!((notes.len(), notes[0].as_str()), (3, "a note"), "{notes:?}");
+                for (note, file) in notes[1..].iter().zip(&files) {
+                    assert!(
+                        note.starts_with(&format!("{}: ", file.display())) && note.ends_with("so its inks show through the document's CMYK profile"),
+                        "{note}"
+                    );
+                }
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        });
+    }
+
+    /// Two missing files replaced with one file, its path spelled in two ways: the open's notes
+    /// name what the file warns of once.
+    #[test]
+    fn a_replacement_warns_once_for_two_spellings_of_its_path() {
+        drive::with_default_colors(|| {
+            let (mut app, dir, _) = opened_without_links("warned-spellings");
+            let found = dir.join("found");
+            std::fs::create_dir_all(found.join("more")).unwrap();
+            let file = found.join("inks.tif");
+            std::fs::write(&file, drive::unusable_cmyk_tiff()).unwrap();
+            app.link_asks.as_mut().unwrap().notes = vec!["a note".to_string()];
+            for path in [&file, &found.join("more").join("..").join("inks.tif")] {
+                let fields = [("applyToAll", json!(false)), ("path", json!(path.to_string_lossy()))];
+                drive::answer::<MissingLinksDialog>(&mut app, &fields, true);
+            }
+            assert!(!drive::is_open::<MissingLinksDialog>(&app), "both relinked");
+            assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], 0);
+            let (_, notes) = app.ui.status_notes.clone().unwrap();
+            assert_eq!((notes.len(), notes[0].as_str()), (2, "a note"), "{notes:?}");
+            assert!(notes[1].starts_with(&format!("{}: ", file.display())), "{notes:?}");
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    /// Apply to All that relinks the first file and fails on another asks again and keeps what the
+    /// first file warns of, once, when it is replaced again.
+    #[test]
+    fn a_replacement_warning_stays_when_apply_to_all_fails() {
+        drive::with_default_colors(|| {
+            let (mut app, dir, _) = opened_without_links("warned-failed");
+            let found = dir.join("found");
+            std::fs::create_dir_all(&found).unwrap();
+            std::fs::write(found.join("a.png"), drive::unusable_cmyk_tiff()).unwrap();
+            std::fs::write(found.join("b.png"), b"not an image").unwrap();
+            app.link_asks.as_mut().unwrap().notes = vec!["a note".to_string()];
+            let fields = [("applyToAll", json!(true)), ("path", json!(found.join("a.png").to_string_lossy()))];
+            for _ in 0..2 {
+                drive::answer::<MissingLinksDialog>(&mut app, &fields, true);
+                assert_eq!(asked_name(&app), "a.png", "asks again");
+                let notes = drive::fields::<MissingLinksDialog>(&app)["notes"].as_array().cloned().unwrap();
+                assert_eq!((notes.len(), &notes[0]), (2, &json!("a note")), "{notes:?}");
+                assert!(notes[1].as_str().unwrap().starts_with(&format!("{}: ", found.join("a.png").display())), "{notes:?}");
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        });
     }
 
     #[test]

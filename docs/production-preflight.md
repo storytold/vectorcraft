@@ -1,6 +1,7 @@
 # Production Preflight
 
-Open **Window > Production Preflight** before delivering artwork. Choose **PDF**, **Print** or
+Open **Window > Output > Production Preflight** (**Window > Production Preflight** with Window > Show All
+Panels in One List on) before delivering artwork. Choose **PDF**, **Print** or
 **Screen**, set the minimum image resolution, and optionally check only the active artboard.
 The default minimum is 300 ppi for PDF/Print and 96 ppi for Screen. These are editable workflow
 defaults, not a guarantee of suitability for a particular printer or display. Confirming another
@@ -15,6 +16,10 @@ The panel checks:
 - **Linked Files:** missing files and files that changed since they were read.
 - **Image Resolution:** effective resolution along both pixel axes at the image's placed size.
   Print includes the job's page transform, so enlarging the print can lower effective resolution.
+
+The Fonts and Text Overflow checks include the type in placed files, also in those that a brush
+draws and in the brushes of a placed file. A placed file that cannot be read is checked as the
+preview saved in the document, which has no type.
 
 Click a finding to select and zoom to the affected artwork. Right-click a finding or press
 Shift+F10 on its focused row for **Select and Zoom** and any available repair action.

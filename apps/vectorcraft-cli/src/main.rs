@@ -51,6 +51,11 @@ macro_rules! errln {
 /// closed-app choice and the agent folders the app saved.
 #[path = "../../vectorcraft/src/agent_settings.rs"]
 mod agent_settings;
+/// The desktop app's limit on glibc's memory arenas, shared: a long MCP session keeps less
+/// memory that it has freed.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "../../vectorcraft/src/linux_malloc.rs"]
+mod linux_malloc;
 /// The desktop app's CoreText font lister, shared: exports and MCP find the same fonts.
 #[cfg(target_os = "macos")]
 #[path = "../../vectorcraft/src/mac_fonts.rs"]
@@ -252,6 +257,10 @@ fn main() -> ExitCode {
     }
     // DWG drawings open through that copy, so a damaged file can't end this process.
     vectorcraft_engine::dwg::use_own_worker();
+    vectorcraft_render::follow_installed_memory();
+    // Before any thread starts: glibc's limit on memory arenas.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    linux_malloc::install();
     // Before the first render: the cores the process may run on.
     #[cfg(windows)]
     windows_cores::install();
@@ -261,6 +270,7 @@ fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     mac_fonts::install();
     prefs_dir::install_fonts();
+    prefs_dir::install_saved_font_list("cli");
     // The Language packs installed in the shared font store; `proof.installPack` returns once
     // installed.
     prefs_dir::use_language_packs();
@@ -337,6 +347,13 @@ fn with_stores(mut h: Headless) -> Headless {
     h
 }
 
+/// The environment variables that a CLI built for the release `channel` asks the launcher to pass on to the app: the one
+/// that moves the settings folder, where the app writes its connection file. A Nightly app refuses that variable, so a
+/// Nightly CLI names none.
+fn launch_variables(channel: Option<&str>) -> &'static [&'static str] {
+    if channel == Some("nightly-v1") { &[] } else { &["VECTORCRAFT_CONFIG_DIR"] }
+}
+
 /// Plain `mcp`'s window lookup: the agent settings in `dir`, the closed-app choice (`--when-closed`
 /// overrides the saved one), the desktop app beside this CLI to start, and headless sessions with
 /// the user's stores, or confined to the agent folders without them.
@@ -344,7 +361,9 @@ fn live_config(dir: std::path::PathBuf, when_closed: Option<WhenAppClosed>) -> L
     let mut cfg = LiveConfig::new(dir, |dir| agent_settings::read_agents(dir).0);
     cfg.read_agents = Some(agent_settings::read_agents);
     cfg.when_closed = when_closed;
-    cfg.launch = std::env::current_exe().ok().and_then(|cli| craft::automation::agents::launcher(&cli, vectorcraft_mcp::agents::APP_EXE));
+    let passed = launch_variables(option_env!("VECTORCRAFT_BUILD_CHANNEL"));
+    cfg.launch =
+        std::env::current_exe().ok().and_then(|cli| craft::automation::agents::launcher_with_env(&cli, vectorcraft_mcp::agents::APP_EXE, passed));
     cfg.headless = Box::new(|roots| match roots {
         Some(roots) => Headless::with_document().with_automation_roots(Some(roots)),
         None => with_stores(Headless::with_document()),
@@ -722,12 +741,7 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
     let [input, output] = <[&str; 2]>::try_from(files).map_err(|_| "thumbnail needs IN and OUT")?;
     // A DWG worker ends by then too, so the exit below leaves no conversion running.
     vectorcraft_engine::dwg::use_own_worker_for(THUMBNAIL_TIME);
-    // The process ends when the time is up, wherever the work is: OUT is written whole or not at all.
-    std::thread::spawn(|| {
-        std::thread::sleep(THUMBNAIL_TIME);
-        errln!("vectorcraft-cli: thumbnail: took longer than {} seconds", THUMBNAIL_TIME.as_secs());
-        std::process::exit(1);
-    });
+    limit_thumbnail_time(std::thread::Builder::new())?;
     let len = std::fs::metadata(input).map_err(|e| format!("{input}: {e}"))?.len();
     if len > THUMBNAIL_MAX_FILE {
         return Err(format!("{input}: larger than {} MiB", THUMBNAIL_MAX_FILE >> 20));
@@ -740,12 +754,28 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
     let mut h = Headless::new();
     h.call("app.open", json!({"path": input})).map_err(|e| format!("{input}: {e}"))?;
     let doc = &h.session.doc().map_err(|e| e.to_string())?.doc;
+    let left_out = vectorcraft_render::made_art_left_out();
+    let img = vectorcraft_render::encode::first_artboard(doc, size);
+    if vectorcraft_render::made_art_left_out() != left_out {
+        errln!("{input}: the thumbnail leaves out some of the art that blends and effects make");
+    }
     // A picture without a visible pixel is an error, and the file manager keeps the file's icon.
-    let img = vectorcraft_render::encode::first_artboard(doc, size)
-        .filter(|img| img.pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0))
-        .ok_or_else(|| format!("{input}: the document shows nothing"))?;
+    let img =
+        img.filter(|img| img.pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0)).ok_or_else(|| format!("{input}: the document shows nothing"))?;
     let png = img.to_png().map_err(|e| format!("{input}: {e}"))?;
     write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out), &mut std::io::stderr()).map_err(|e| format!("{output}: {e}"))
+}
+
+/// Ends the process once [`THUMBNAIL_TIME`] is up, wherever the work is: OUT is written whole or not
+/// at all. The error says that the system did not start the thread, made by `timer`, that waits for
+/// the time.
+fn limit_thumbnail_time(timer: std::thread::Builder) -> Result<(), String> {
+    let started = timer.spawn(|| {
+        std::thread::sleep(THUMBNAIL_TIME);
+        errln!("vectorcraft-cli: thumbnail: took longer than {} seconds", THUMBNAIL_TIME.as_secs());
+        std::process::exit(1);
+    });
+    started.map(drop).map_err(|e| format!("thumbnail: the time limit could not start: {e}"))
 }
 
 /// The PNG `thumbnail` writes for a native document or template at `input` from the preview it
@@ -754,7 +784,7 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
 /// than `size` or without a visible pixel, or can't be read: `thumbnail` then opens the document.
 fn embedded_thumbnail(input: &str, size: u32) -> Option<Vec<u8>> {
     let ext = Path::new(input).extension().and_then(|e| e.to_str())?;
-    if !(vectorcraft_format::is_native_ext(ext) || ext.eq_ignore_ascii_case("vctemplate")) {
+    if !vectorcraft_format::is_native_or_template_ext(ext) {
         return None;
     }
     let bytes = vectorcraft_quicklook::read_file(Path::new(input), THUMBNAIL_MAX_FILE).ok()?;
@@ -1063,6 +1093,14 @@ fn bench(args: &[String]) -> Result<(), String> {
 mod live_config_tests {
     use super::*;
 
+    #[test]
+    fn the_app_gets_the_settings_folder_variable_except_a_nightly() {
+        for channel in [None, Some("stable")] {
+            assert_eq!(launch_variables(channel), ["VECTORCRAFT_CONFIG_DIR"], "{channel:?}");
+        }
+        assert_eq!(launch_variables(Some("nightly-v1")), <[&str; 0]>::default());
+    }
+
     // Without the suite's AI-MCP flag, “Let AI agents use this window” saved in agents.json lets
     // agents in: while the app is closed, plain `mcp` follows the saved closed-app choice instead of
     // running a headless session.
@@ -1108,6 +1146,19 @@ mod text_args_tests {
     fn unicode_arguments_pass_unchanged() {
         let args = text_args(["info", "画像 é.svg"].map(OsString::from)).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(args, ["info", "画像 é.svg"]);
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod thumbnail_time_tests {
+    use super::limit_thumbnail_time;
+
+    #[test]
+    fn a_time_limit_that_cannot_start_is_an_error_not_a_panic() {
+        // (No system has room for a stack this large.)
+        let refused = std::thread::Builder::new().stack_size(1 << 62);
+        let e = limit_thumbnail_time(refused).unwrap_err();
+        assert!(e.contains("time limit could not start"), "{e}");
     }
 }
 

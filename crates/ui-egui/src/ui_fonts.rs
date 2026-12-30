@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use craft::ui::fonts::{EmbeddedFace, Family, FontFetcher, I18nScripts, SEMIBOLD, ServedFace, UiFonts};
+use craft::ui::fonts::{EmbeddedFace, Family, FontFetcher, I18nScripts, PackedFace, SEMIBOLD, ServedFace, UiFonts};
 
 use crate::i18n::{Lang, LangExt};
 
@@ -14,30 +14,36 @@ use crate::i18n::{Lang, LangExt};
 pub fn ui_fonts() -> UiFonts<'static> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        embedded_fonts(&vectorcraft_text::CRAFT_FONTS).on_demand(Arc::new(craft::ui::fonts::SystemCandidates))
+        build_fonts(&vectorcraft_text::FOLDER_FONTS, vectorcraft_text::PACKED_FONTS).on_demand(Arc::new(craft::ui::fonts::SystemCandidates))
     }
     #[cfg(target_arch = "wasm32")]
     {
-        web_fonts(&vectorcraft_text::CRAFT_FONTS, vectorcraft_text::SERVED_FONTS)
+        web_fonts(&[], vectorcraft_text::PACKED_FONTS, vectorcraft_text::SERVED_FONTS)
     }
 }
 
-/// The families the interface draws in, with the faces of the build: the bundled Inter and `craft`.
-fn embedded_fonts(craft: &[EmbeddedFace]) -> UiFonts<'static> {
+/// The families the interface draws in, with the faces of the build: the bundled Inter, then `craft`
+/// and `packed`, which the stack unpacks when the interface needs their glyphs.
+fn build_fonts(craft: &[EmbeddedFace], packed: &'static [PackedFace]) -> UiFonts<'static> {
     UiFonts::new(&I18nScripts)
         .craft_faces(&vectorcraft_text::INTERFACE_FACES)
+        .packed_faces(vectorcraft_text::craft_fonts::packed_interface_faces())
         .craft_faces(craft)
+        .packed_faces(packed)
         .family(Family::monospace())
         .family(Family::named(SEMIBOLD).weight(600))
 }
 
-/// The web build's stack: the compiled-in `craft` faces and the `served` ones its server offers.
+/// The web build's stack: the compiled-in `craft` and `packed` faces and the `served` ones its server offers.
 /// The small face for the language names comes last, so that it never takes the place of a served
 /// face: it only keeps the language names from asking for one. The fetcher (`BrowserFetcher`) lives
 /// in the web app and is added by the web shell's install.
 #[cfg(any(test, target_arch = "wasm32"))]
-fn web_fonts(craft: &[EmbeddedFace], served: &[ServedFace]) -> UiFonts<'static> {
-    embedded_fonts(craft).on_demand(Arc::new(craft::ui::fonts::NoCandidates)).served_faces(served).craft_faces(vectorcraft_text::LANGUAGE_NAME_FACES)
+fn web_fonts(craft: &[EmbeddedFace], packed: &'static [PackedFace], served: &[ServedFace]) -> UiFonts<'static> {
+    build_fonts(craft, packed)
+        .on_demand(Arc::new(craft::ui::fonts::NoCandidates))
+        .served_faces(served)
+        .craft_faces(vectorcraft_text::LANGUAGE_NAME_FACES)
 }
 
 #[derive(Clone)]
@@ -115,8 +121,11 @@ pub(crate) fn stack_without_craft_fonts() -> craft::ui::fonts::Stack {
 #[cfg(test)]
 mod tests {
     use craft::ui::fonts::{FontRef, Sample, UiFonts, assert_covers, missing_glyphs};
+    use vectorcraft_text::craft_fonts::with_bytes;
 
     use super::*;
+
+    include!("tests/support/ui_fonts/tests.rs");
 
     /// A blank English interface still asks the provider for the hidden language after each
     /// retry wake, and stops asking once the face has loaded.
@@ -168,14 +177,6 @@ mod tests {
     }
 
     const HINDI: &str = "हिन्दी क्षि त्रि क्रि प्रिंट फ़ाइल लेयर RGB 123";
-    const JAPANESE: &str = "日本語の文字";
-    /// Every Hebrew-block character the Hebrew interface strings use (letters with their final
-    /// forms, maqaf, geresh and gershayim), in words, plus a word with points.
-    const HEBREW: &str = "עברית קובץ שכבות גזור הדבק ־ ט״ו צ׳ ךםןףץ אבגדהוזחטיכלמנסעפצקרשת שָׁלוֹם";
-
-    fn embeds(script: &str) -> bool {
-        vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script(script))
-    }
 
     /// The names that the bundled Source Sans 3 gives its stylistic sets, which the Glyphs and OpenType
     /// panels list as the font gives them ("Serifed I (▲ i)"), draw in every weight of the interface
@@ -215,7 +216,7 @@ mod tests {
             .filter(|f| {
                 vectorcraft_text::WEB_FONTS.iter().any(|w| w.demand && w.scripts.contains(&"Gujr") && w.family == f.family && w.style == f.style)
             })
-            .copied()
+            .map(with_bytes)
             .collect();
         assert!(!served.is_empty(), "the web serves a Gujarati face (a `demand` line of web-fonts.txt)");
         let gujarati: String = include_str!("i18n/gu.tsv").chars().filter(|c| ('\u{0A80}'..='\u{0AFF}').contains(c)).collect();
@@ -232,7 +233,7 @@ mod tests {
             eprintln!("skipped: built without craft-fonts, or one without an Arabic face");
             return;
         }
-        let arabic: Vec<_> = vectorcraft_text::CRAFT_FONTS.iter().filter(|f| f.family == "Noto Sans Arabic").copied().collect();
+        let arabic: Vec<_> = vectorcraft_text::CRAFT_FONTS.iter().filter(|f| f.family == "Noto Sans Arabic").map(with_bytes).collect();
         assert!(!arabic.is_empty(), "craft-fonts has Noto Sans Arabic");
         assert!(vectorcraft_text::WEB_FONTS.iter().any(|w| w.startup && w.family == "Noto Sans Arabic"), "the web loads it at startup");
         let persian: std::collections::BTreeSet<char> =
@@ -241,25 +242,6 @@ mod tests {
         assert!(persian.contains('پ') && persian.contains('ی') && persian.contains('ک'), "{persian}");
         assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&arabic).stack(), [Sample::new("fa", "fa.tsv", &persian)]);
         assert_covers(&ui_fonts().ui_language("fa").stack(), [Sample::new("fa", "fa.tsv", &persian)]);
-    }
-
-    /// The web serves a Lao face on demand (a `demand` line of `crates/text/web-fonts.txt`), and it
-    /// draws Lao letters, vowels and tone marks on its own.
-    #[test]
-    fn web_lao_face_draws_lao_text() {
-        if !embeds("Laoo") {
-            eprintln!("skipped: built without craft-fonts, or one without a Lao face");
-            return;
-        }
-        let served: Vec<_> = vectorcraft_text::CRAFT_FONTS
-            .iter()
-            .filter(|f| {
-                vectorcraft_text::WEB_FONTS.iter().any(|w| w.demand && w.scripts.contains(&"Laoo") && w.family == f.family && w.style == f.style)
-            })
-            .copied()
-            .collect();
-        assert!(!served.is_empty(), "the web serves a Lao face (a `demand` line of web-fonts.txt)");
-        assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("lo", "Lao", "ພາສາລາວ ເປີດ ບັນທຶກ ໄຟລ໌")]);
     }
 
     /// With the interface in Hebrew, the desktop stack draws Hebrew with the craft faces alone: no
@@ -273,26 +255,6 @@ mod tests {
         let stack = ui_fonts().ui_language("he").stack();
         assert!(stack.covers_language("he", false));
         assert_covers(&stack, [Sample::new("he", "Hebrew", HEBREW)]);
-    }
-
-    /// The web serves a Hebrew face on demand (a `demand` line of `crates/text/web-fonts.txt`), and it
-    /// draws Hebrew letters, final forms and points on its own, as on the web, which has no other
-    /// Hebrew face.
-    #[test]
-    fn web_hebrew_face_draws_hebrew_text() {
-        if !embeds("Hebr") {
-            eprintln!("skipped: built without craft-fonts, or one without a Hebrew face");
-            return;
-        }
-        let served: Vec<_> = vectorcraft_text::CRAFT_FONTS
-            .iter()
-            .filter(|f| {
-                vectorcraft_text::WEB_FONTS.iter().any(|w| w.demand && w.scripts.contains(&"Hebr") && w.family == f.family && w.style == f.style)
-            })
-            .copied()
-            .collect();
-        assert!(!served.is_empty(), "the web serves a Hebrew face (a `demand` line of web-fonts.txt)");
-        assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("he", "Hebrew", HEBREW)]);
     }
 
     /// The web's faces, BIZ UDPGothic Regular (compiled in) and the faces that
@@ -310,7 +272,7 @@ mod tests {
                 (f.family == "BIZ UDPGothic" && f.style == "Regular")
                     || vectorcraft_text::WEB_FONTS.iter().any(|w| (w.startup || w.demand) && w.family == f.family && w.style == f.style)
             })
-            .copied()
+            .map(with_bytes)
             .collect();
         for (code, catalog) in [("zh-hans", include_str!("i18n/zh-hans.tsv")), ("zh-hant", include_str!("i18n/zh-hant.tsv"))] {
             let used: std::collections::BTreeSet<char> = catalog
@@ -326,45 +288,17 @@ mod tests {
         }
     }
 
-    /// Beside the compiled-in Japanese face, a Chinese interface fetches the served Chinese face at
-    /// once. A Japanese or an English one does not, and asks for it only when its text has a
-    /// character that the Japanese face lacks.
-    #[test]
-    fn the_served_chinese_face_is_fetched_for_a_chinese_interface_only() {
-        // U+4E00 to U+9FFF: the start, then the length less one, each as unsigned LEB128.
-        const CJK_IDEOGRAPHS: &[u8] = &[0x80, 0x9C, 0x01, 0xFF, 0xA3, 0x01];
-        let japanese = EmbeddedFace::new("Test Gothic", "Regular", &["Jpan", "Latn"], &[]);
-        let served = [ServedFace {
-            family: "Test CJK SC",
-            style: "Regular",
-            scripts: &["Hans", "Latn"],
-            index: 0,
-            url: "test://chinese",
-            size: 0,
-            integrity: "",
-            coverage: CJK_IDEOGRAPHS,
-        }];
-        let at_once = |code: &str| {
-            let stack = UiFonts::new(&I18nScripts).ui_language(code).craft_faces(&[japanese]).served_faces(&served).stack();
-            stack.ui_downloads().iter().map(|f| f.url).collect::<Vec<_>>()
-        };
-        for code in ["zh-hans", "zh-hant"] {
-            assert_eq!(at_once(code), ["test://chinese"], "{code}");
-        }
-        for code in ["ja", "en"] {
-            assert!(at_once(code).is_empty(), "{code}");
-        }
-        let english = UiFonts::new(&I18nScripts).ui_language("en").craft_faces(&[japanese]).served_faces(&served).stack();
-        let for_char = |c| english.downloads_for(&FontRef::proportional(), c).len();
-        assert_eq!((for_char('简'), for_char('A')), (1, 0));
-    }
-
-    /// The faces the web compiles in, and those it serves to the interface as its build lists them.
-    fn web_build_faces() -> (Vec<EmbeddedFace>, Vec<ServedFace>) {
+    /// The stack of a web build: the face it compiles in (packed in a build that packs it, as the web's does), and those
+    /// it serves to the interface as its build lists them.
+    fn web_build(language: &str) -> craft::ui::fonts::Stack {
         let faces = &*vectorcraft_text::CRAFT_FONTS;
-        let compiled_in = faces.iter().filter(|f| f.family == "BIZ UDPGothic" && f.style == "Regular").copied().collect();
+        let packed = vectorcraft_text::PACKED_FONTS.iter().find(|f| f.family == "BIZ UDPGothic" && f.style == "Regular");
+        let packed = packed.map(std::slice::from_ref).unwrap_or_default();
+        let in_folder: Vec<EmbeddedFace> =
+            vectorcraft_text::FOLDER_FONTS.iter().filter(|f| f.family == "BIZ UDPGothic" && f.style == "Regular").copied().collect();
+        assert!(in_folder.len() + packed.len() <= 1, "the build has at most one copy of the web's face");
         let served = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).filter_map(|w| {
-            let face = faces.iter().find(|f| f.family == w.family && f.style == w.style)?;
+            let face = faces.iter().find(|f| f.family == w.family && f.style == w.style).map(with_bytes)?;
             Some(ServedFace {
                 family: face.family,
                 style: face.style,
@@ -376,7 +310,8 @@ mod tests {
                 coverage: craft_fonts_build::coverage::of_face(face.bytes, face.index)?.leak(),
             })
         });
-        (compiled_in, served.collect())
+        let served: Vec<ServedFace> = served.collect();
+        web_fonts(&in_folder, packed, &served).ui_language(language).stack()
     }
 
     /// The first served face that each character of `text` without an installed glyph asks for, with
@@ -395,8 +330,7 @@ mod tests {
             eprintln!("skipped: built without craft-fonts, or one without a Chinese or Korean face");
             return;
         }
-        let (compiled_in, served) = web_build_faces();
-        let stack = web_fonts(&compiled_in, &served).ui_language("en").stack();
+        let stack = web_build("en");
         assert!(stack.ui_downloads().is_empty(), "an English interface fetches nothing at once");
         let names: String = Lang::for_picker().into_iter().map(LangExt::name).collect();
         assert!(names.contains("简体中文") && names.contains("한국어"), "{names}");
@@ -417,11 +351,10 @@ mod tests {
             eprintln!("skipped: built without craft-fonts, or one without a Chinese or Korean face");
             return;
         }
-        let (compiled_in, served) = web_build_faces();
         let [names_face] = vectorcraft_text::LANGUAGE_NAME_FACES else { panic!("the build cuts one face for the language names") };
-        let english = web_fonts(&compiled_in, &served).ui_language("en").stack();
+        let english = web_build("en");
         for (code, face) in [("zh-hans", "Noto Sans CJK SC"), ("zh-hant", "Noto Sans CJK SC"), ("ko", "NanumGothic")] {
-            let stack = web_fonts(&compiled_in, &served).ui_language(code).stack();
+            let stack = web_build(code);
             assert!(stack.ui_downloads().iter().any(|f| f.family == face), "{code}: {:?}", stack.ui_downloads());
             for stack in [&stack, &english] {
                 let chain = stack.chain(&FontRef::proportional());
@@ -442,44 +375,5 @@ mod tests {
             return;
         }
         assert_covers(&ui_fonts().stack(), [Sample::new("ja", "japanese", JAPANESE)]);
-    }
-
-    #[test]
-    fn han_fonts_follow_the_interface_language() {
-        if !embeds("Hans") || !embeds("Jpan") {
-            eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
-            return;
-        }
-        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let ctx = crate::testing::ui_context();
-        app.session.prefs.interface_language = "zh-hans".into();
-        configure_ui_fonts(&ctx, app.ui_language(), None).install(&ctx);
-
-        for (language, preferred, alternate) in [
-            (None, "Noto Sans CJK SC", "BIZ UDPGothic"),
-            (Some("ja"), "BIZ UDPGothic", "Noto Sans CJK SC"),
-            (Some("zh-hans"), "Noto Sans CJK SC", "BIZ UDPGothic"),
-        ] {
-            if let Some(language) = language {
-                crate::menus::run_ui_command(&mut app, "app.language", &serde_json::json!({"lang": language})).unwrap().unwrap();
-            }
-            crate::testing::part_frame(&mut app, &ctx, egui::RawInput::default(), |_, ui| {
-                ui.ctx().fonts(|fonts| {
-                    let chain = &fonts.definitions().families[&egui::FontFamily::Proportional];
-                    let index = |family: &str| {
-                        chain.iter().position(|face| face.starts_with(family)).unwrap_or_else(|| panic!("missing {family} in {chain:?}"))
-                    };
-                    assert!(index(preferred) < index(alternate), "expected {preferred} before {alternate} in {chain:?}");
-                });
-            });
-        }
-    }
-
-    #[test]
-    fn the_ui_works_without_the_craft_fonts() {
-        let stack = UiFonts::new(&I18nScripts).stack();
-        let family = FontRef::proportional();
-        assert!(missing_glyphs(&stack, &family, [Sample::new("en", "latin", "Layer 1")], false).is_empty());
-        assert!(!missing_glyphs(&stack, &family, [Sample::new("ja", "japanese", JAPANESE)], false).is_empty());
     }
 }

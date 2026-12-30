@@ -9,7 +9,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, NodeId};
+use vectorcraft_plugins::gradients::GivenGradients;
 use vectorcraft_plugins::objects;
 use vectorcraft_plugins::permissions::Permission;
 use vectorcraft_tools::plugin_tool::{COMMAND, editable_paths};
@@ -19,6 +21,17 @@ use super::{CommandSpec, EngineError, Result, Session, bad, cmd, create, has_doc
 /// What an error in the objects looks like to the user.
 fn err(e: vectorcraft_plugins::Error) -> EngineError {
     EngineError::Other(e.to_string())
+}
+
+/// Gives the objects `ids` of `d` the current `look`.
+fn take_look(d: &mut Document, ids: &[NodeId], look: &super::newart::NewArt) {
+    for &id in ids {
+        let Some(mut n) = d.node(id).cloned() else { continue };
+        look.apply(d, &mut n);
+        if let Some(slot) = d.node_mut(id) {
+            *slot = n;
+        }
+    }
 }
 
 /// `plugin.toolEdit {id, objects, select?}`: adds the objects without an `id` (where new art goes in
@@ -60,15 +73,18 @@ fn tool_edit(s: &mut Session, p: &Value) -> Result<Value> {
 
     let mut d: Document = (*before).clone();
     let group = inside.map(|target| create::draw_inside_group(&mut d, target)).transpose()?;
-    let admit = |fx: &[vectorcraft_doc::Effect], n: &vectorcraft_doc::Node| super::plugin::admit_effects_for(COMMAND, fx, n);
-    let ids = objects::apply_output(&mut d, &changed, out, group.or(parent), &admit).map_err(err)?;
-    for (id, _) in ids.iter().zip(&unpainted).filter(|(_, u)| **u) {
-        let Some(mut n) = d.node(*id).cloned() else { continue };
-        look.apply(&mut d, &mut n);
-        if let Some(slot) = d.node_mut(*id) {
-            *slot = n;
-        }
-    }
+    // A tool may copy the effects and the gradients of any object it can be given.
+    let gradient = |p: &Paint| matches!(p, Paint::Gradient(_));
+    let copies = |o: &objects::OutObject| {
+        o.effects.is_some() || o.fills.iter().flatten().any(gradient) || o.strokes.iter().flatten().any(|s| gradient(&s.paint))
+    };
+    let given = if out.iter().any(copies) { editable_paths(&before, st.isolation) } else { vec![] };
+    let gradients = GivenGradients::of_objects(given.iter().filter_map(|id| before.node(*id)));
+    let art = super::plugin::MappedArt::from_art(given.iter().filter_map(|id| before.node(*id)));
+    let admit = |d: &Document, fx: &[vectorcraft_doc::Effect], n: &vectorcraft_doc::Node| super::plugin::admit_effects(COMMAND, &art, d, fx, n);
+    let ids = objects::apply_output_given(&mut d, &changed, &gradients, out, group.or(parent), &admit).map_err(err)?;
+    let looked: Vec<NodeId> = ids.iter().zip(&unpainted).filter(|(_, u)| **u).map(|(id, _)| *id).collect();
+    take_look(&mut d, &looked, &look);
     if let Some(below) = behind {
         let (container, at) = below.and_then(|b| before.position(b)).map_or((parent, 0), |(container, at, _)| (container, at));
         for (i, id) in ids.iter().enumerate() {
@@ -78,6 +94,8 @@ fn tool_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if !super::super::sanity::objects_in_range(&d, &ids) {
         return Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()));
     }
+    art.check_reshaped(Some((&*before, changed.as_slice())), &d, &ids)?;
+    art.check_looks(&d, &looked)?;
 
     let made: Vec<NodeId> = ids.iter().copied().filter(|id| d.node(*id).is_some_and(objects::selectable)).collect();
     if super::plugin::same_art(&d.layers, &before.layers) {

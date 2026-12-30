@@ -43,6 +43,7 @@ use craft::ui::patterns::form_dialogs::{
     ParamDialog, ParamKind, ParamResult,
 };
 use craft::ui::runtime::commands::{self, CommandRef};
+use craft::ui::runtime::env::with_env;
 use craft::ui::text::TextField;
 use egui::pos2;
 use serde_json::{Value, json};
@@ -128,9 +129,18 @@ fn lowest_free(taken: impl Fn(u32) -> bool) -> u32 {
     (1..).find(|id| !taken(*id)).unwrap_or(1)
 }
 
-/// The id a toolbar made now gets.
-fn next_id(bars: &[CustomToolbar]) -> u32 {
-    lowest_free(|id| bars.iter().any(|b| b.id == id))
+/// The id a toolbar made now gets: the lowest that no toolbar has and that names no panel of the current workspace's
+/// saved layout, where Reset would open the new toolbar in the place of a deleted one.
+fn next_id(ui: &UiState) -> u32 {
+    let set = &ui.workspaces.set;
+    let saved = set.saved.iter().find(|w| w.id == set.current).map(|w| &w.layout);
+    lowest_free(|id| {
+        ui.custom_toolbars.iter().any(|b| b.id == id)
+            || saved.is_some_and(|ws| {
+                let panel = panel_id(id);
+                ws.layout().contains(&panel) || ws.hidden().iter().any(|(hidden, _)| hidden == &panel)
+            })
+    })
 }
 
 /// `name` as a toolbar's name: trimmed, not empty, at most [`MAX_NAME`] characters and not the name
@@ -177,7 +187,7 @@ pub(crate) fn create(app: &mut VectorcraftApp, name: &str) -> Result<String, Str
     if app.ui.custom_toolbars.len() >= MAX {
         return Err(format!("a workspace keeps at most {MAX} toolbars"));
     }
-    let id = next_id(&app.ui.custom_toolbars);
+    let id = next_id(&app.ui);
     app.ui.custom_toolbars.push(blank(id, name.clone()));
     float_new(app, id, NEW_AT, 0, 0.0)?;
     Ok(name)
@@ -265,7 +275,7 @@ pub(crate) fn duplicate(app: &mut VectorcraftApp, name: Option<&str>) -> Result<
     let ui = &app.ui;
     copy.name = std::iter::once(base.clone()).chain((2..).map(|i| format!("{base} {i}"))).find(|n| find(ui, n).is_none()).unwrap_or_default();
     let source = panel_docking::floating_window(panel_docking::layout_of(&app.ui), &panel_id(copy.id)).map(|w| w.rect);
-    copy.id = next_id(&app.ui.custom_toolbars);
+    copy.id = next_id(&app.ui);
     let (id, name) = (copy.id, copy.name.clone());
     icons::register_for(copy.commands.iter().map(String::as_str));
     app.ui.custom_toolbars.push(copy);
@@ -860,7 +870,7 @@ pub(crate) fn shown_tool(bar: &CustomToolbar, active: &'static str, tools: &[&'s
 
 /// What a command button shows, worked out before its toolbar's footer is drawn.
 #[derive(Clone, Debug)]
-struct CommandLook {
+pub(crate) struct CommandLook {
     /// The Command Palette result or menu bar item it runs.
     id: String,
     /// Its label, name and command; none while nothing has its id (an uninstalled plug-in's
@@ -888,6 +898,11 @@ impl CommandLook {
         self.text.is_some() && self.id == crate::menus::snapping_presets::COMMAND
     }
 
+    /// Whether the button is an icon alone, as large as the rail's own buttons, so it takes one cell of the rail.
+    fn is_cell(&self) -> bool {
+        self.icon.is_some() && self.slot.is_none()
+    }
+
     /// The label the button shows: its own, else the command's, or its id while the command is gone.
     fn label(&self) -> &str {
         self.own.as_deref().unwrap_or_else(|| self.text.as_ref().map_or(self.id.as_str(), |t| t.label.as_str()))
@@ -912,23 +927,33 @@ impl CommandLook {
 }
 
 /// How each command button of the toolbar with id `id` looks now.
-fn command_looks(app: &mut VectorcraftApp, ui: &egui::Ui, id: u32) -> Vec<CommandLook> {
+pub(crate) fn command_looks(app: &mut VectorcraftApp, ui: &egui::Ui, id: u32) -> Vec<CommandLook> {
     let bar = app.ui.custom_toolbars.iter().find(|b| b.id == id);
     let commands = bar.map(|b| b.commands.clone()).unwrap_or_default();
     let labels = bar.map(|b| b.labels.clone()).unwrap_or_default();
     let texts = crate::palette::button_texts(app, ui, &commands);
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
+    let one_list = app.session.prefs.window_panels_in_one_list;
     commands
         .into_iter()
         .zip(texts)
+        .filter(|(id, _)| app.session.prefs.parametric_relations || !crate::canvas::parametric::control_key(id))
         .map(|(id, listed)| {
             let own = labels.get(&id).map(|l| shown_label(l));
-            let text = items::button_text(&id, listed);
+            let text = items::button_text(&id, listed, one_list);
             let icon = if own.is_none() && text.is_some() { items::icon(&id, tools) } else { None };
             let slot = icons::slot(&id).filter(|(family, _)| icon == Some(*family)).map(|(_, n)| n.to_owned());
             CommandLook { id, text, own, icon, slot }
         })
         .collect()
+}
+
+/// How many cells of the rail the footer of a toolbar with the command buttons `looks` takes: its icon buttons and the
+/// `+` button. The second value is whether the footer holds nothing else, so it can stand in one row with the tools; a
+/// button that shows text or a slot number takes a line of its own.
+pub(crate) fn footer_cells(looks: &[CommandLook]) -> (usize, bool) {
+    let icons = looks.iter().filter(|look| look.is_cell()).count();
+    (icons + 1, icons == looks.len())
 }
 
 /// Each command button of the toolbar named `name`: (the label it shows, the name a screen reader
@@ -1005,7 +1030,7 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
                     Some(on) => button.selected(on),
                     None => button,
                 };
-                response = Some(crate::toolbar::with_rail_size(ui, |ui| button.tooltip(tip.clone()).show(ui).response));
+                response = Some(crate::toolbar::with_cell_size(ui, |ui| button.tooltip(tip.clone()).show(ui).response));
                 return;
             }
             let button = match command {
@@ -1049,26 +1074,54 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
     });
 }
 
-/// The command buttons `looks` of the toolbar named `bar`, whose rail has `columns` columns: each in
-/// a line of its own, and the icons that follow each other side by side in a rail of two columns. A
-/// button that shows a slot number under its icon takes a line of its own.
-fn command_buttons(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, looks: &[CommandLook], columns: usize, measuring: bool) {
+/// The command buttons `looks` of the toolbar named `bar`, whose rail has `columns` columns, and the + button after
+/// them: each in a line of its own, and the icons that follow each other side by side in a rail of more columns, the +
+/// button among them. A button that shows a slot number under its icon takes a line of its own. Returns the + button's
+/// response.
+fn footer_buttons(
+    app: &VectorcraftApp,
+    ui: &mut egui::Ui,
+    bar: &str,
+    looks: &[CommandLook],
+    columns: usize,
+    measuring: bool,
+) -> Option<egui::Response> {
+    let mut plus = None;
+    // Each button's ids come from its command, so it keeps the keyboard focus when it moves to another line.
+    let footer = ui.scope_id();
+    // The + button stands at the place after the last command button.
+    let mut button = |ui: &mut egui::Ui, at: usize| {
+        let scope = footer.with(("toolbar-button", looks.get(at).map(|look| look.id.as_str())));
+        with_env(
+            ui,
+            |env| env.scope_id = Some(scope),
+            |ui| match looks.get(at) {
+                Some(look) => command_button(app, ui, bar, look, (at, looks.len()), measuring),
+                None => {
+                    let add = IconButton::new(IconId::new("plus")).label(tl!("Add Tool…")).popup(PopupKind::Menu);
+                    plus = Some(crate::toolbar::with_cell_size(ui, |ui| add.show(ui).response));
+                }
+            },
+        );
+    };
     let mut at = 0;
-    while let Some(look) = looks.get(at) {
-        let icons = looks.iter().skip(at).take_while(|l| l.icon.is_some() && l.slot.is_none()).count();
-        let line = icons.min(columns);
+    while at <= looks.len() {
+        let icons = looks.iter().skip(at).take_while(|look| look.is_cell()).count();
+        let cells = icons + usize::from(at + icons == looks.len());
+        let line = cells.min(columns);
         if line < 2 {
-            command_button(app, ui, bar, look, (at, looks.len()), measuring);
+            button(ui, at);
             at += 1;
             continue;
         }
         Row::new().gap(Gap::Tight).id_salt(("toolbar-command-icons", at)).show(ui, |ui, _| {
-            for (i, look) in looks.iter().enumerate().skip(at).take(line) {
-                command_button(app, ui, bar, look, (i, looks.len()), measuring);
+            for i in at..at + line {
+                button(ui, i);
             }
         });
         at += line;
     }
+    plus
 }
 
 /// The rows of Add Menu Item under one menu: the items of the menu bar in their submenus, where a
@@ -1078,7 +1131,7 @@ fn menu_item_rows(ui: &mut egui::Ui, rows: &[items::Row], all: &items::MenuBarIt
     for row in rows {
         match row {
             items::Row::Menu(title, inner) => {
-                Menu::submenu_row(ui, crate::i18n::tr(lang, title).to_string(), |ui, _| menu_item_rows(ui, inner, all, held, bar));
+                Menu::submenu_row(ui, all.shown_title(title, inner, lang), |ui, _| menu_item_rows(ui, inner, all, held, bar));
             }
             items::Row::Item(at, label) => {
                 let Some(item) = all.items.get(*at) else { continue };
@@ -1107,24 +1160,27 @@ pub(crate) fn command_query_id(id: u32) -> egui::Id {
 /// [`COMMAND_RESULTS`] matches a click adds at the end (dimmed: on the toolbar already), and the Add
 /// Menu Item submenu: the menu bar's items in their menus ([`menu_item_rows`]). The menu opens beside `placed`,
 /// level with the + button, after the toolbar in reading order, or before it when it does not fit after it and there is
-/// more room before, or under or over the + button's row when it fits on neither side. `columns`: the
-/// rail's columns; `measured`: the rail measures its footer, which draws the buttons alone; `placed`: where the dock
-/// shows the toolbar, none while it measures.
+/// more room before, or under or over the + button's row when it fits on neither side. `looks`: the
+/// toolbar's command buttons ([`command_looks`]); `columns`: the rail's columns; `measured`: the rail
+/// measures its footer, which draws the buttons alone; `placed`: where the dock shows the toolbar, none while it measures.
 /// With `addToolSubmenus` on, the menu shows its available removal commands first, followed by the Add Tool,
 /// Add Command, and Add Menu Item submenus.
-pub(crate) fn add_menu(app: &mut VectorcraftApp, ui: &mut egui::Ui, id: u32, columns: usize, measured: bool, placed: Option<egui::Rect>) {
+pub(crate) fn add_menu(
+    app: &mut VectorcraftApp,
+    ui: &mut egui::Ui,
+    id: u32,
+    looks: &[CommandLook],
+    columns: usize,
+    measured: bool,
+    placed: Option<egui::Rect>,
+) {
     let Some(bar) = app.ui.custom_toolbars.iter().find(|b| b.id == id) else { return };
     let held: Vec<&'static str> = bar.slots.iter().flatten().filter_map(|id| tool_info(id).map(|t| t.id)).collect();
     let name = bar.name.clone();
     let measuring = measured || craft::ui::runtime::measure::active(ui.ctx());
-    let looks = command_looks(app, ui, id);
-    command_buttons(app, ui, &name, &looks, columns, measuring);
-    let plus = IconButton::new(IconId::new("plus")).label(tl!("Add Tool…")).popup(PopupKind::Menu);
-    let plus = crate::toolbar::with_rail_size(ui, |ui| plus.show(ui).response);
+    let plus = footer_buttons(app, ui, &name, looks, columns, measuring);
     // The rail measures its footer too: the menu opens from the button the rail shows.
-    if measuring {
-        return;
-    }
+    let Some(plus) = plus.filter(|_| !measuring) else { return };
     let command = |verb: &str, tool: &str| CommandRef::with_params(verb, json!({ "tool": tool, "toolbar": name }));
     let query_id = command_query_id(id);
     let mut query: String = ui.data(|d| d.get_temp(query_id)).unwrap_or_default();
@@ -1136,11 +1192,12 @@ pub(crate) fn add_menu(app: &mut VectorcraftApp, ui: &mut egui::Ui, id: u32, col
         let beside = egui::Rect::from_x_y_ranges(bar.x_range(), plus.rect.y_range());
         menu = menu.anchor(Anchor::Rect(beside)).side(Side::End);
     }
+    let lang = crate::i18n::current();
     menu.show(ui, |ui, _| {
         if !held.is_empty() {
             MenuItem::heading(crate::i18n::colon(tl!("Remove Tool"))).show(ui);
             for tool in held.iter().filter_map(|id| tool_info(id)) {
-                MenuItem::command(command("toolbar.removeTool", tool.id)).label(tool.label).show(ui);
+                MenuItem::command(command("toolbar.removeTool", tool.id)).label(crate::i18n::tool_name(lang, tool).into_owned()).show(ui);
             }
             Divider::horizontal().show(ui);
         }
@@ -1148,14 +1205,17 @@ pub(crate) fn add_menu(app: &mut VectorcraftApp, ui: &mut egui::Ui, id: u32, col
             for (cat, tools) in crate::edit_toolbar::sections() {
                 MenuItem::heading(crate::i18n::colon(tl!(cat))).show(ui);
                 for tool in tools {
-                    MenuItem::command(command("toolbar.addTool", tool.id)).label(tool.label).enabled(!held.contains(&tool.id)).show(ui);
+                    MenuItem::command(command("toolbar.addTool", tool.id))
+                        .label(crate::i18n::tool_name(lang, tool).into_owned())
+                        .enabled(!held.contains(&tool.id))
+                        .show(ui);
                 }
             }
         };
         let remove_command_rows = |ui: &mut egui::Ui| {
             if !looks.is_empty() {
                 MenuItem::heading(crate::i18n::colon(tl!("Remove Command"))).show(ui);
-                for look in &looks {
+                for look in looks {
                     let removed = CommandRef::with_params("toolbar.removeCommand", json!({ "command": look.id, "toolbar": name }));
                     MenuItem::command(removed).label(look.name().to_string()).show(ui);
                 }
@@ -1189,7 +1249,7 @@ pub(crate) fn add_menu(app: &mut VectorcraftApp, ui: &mut egui::Ui, id: u32, col
             }
         });
         Menu::submenu_row(ui, tl!("Add Menu Item"), |ui, _| {
-            let all = items::menu_bar_items();
+            let all = items::menu_bar_items_for(app.session.prefs.window_panels_in_one_list, app.session.prefs.parametric_relations);
             let held = looks.iter().map(|l| l.id.as_str()).collect();
             menu_item_rows(ui, &all.rows, &all, &held, &name);
         });

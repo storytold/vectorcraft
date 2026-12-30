@@ -29,10 +29,11 @@ use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::appearance::SharedStack;
 use vectorcraft_doc::text::{TypeChanges, TypeStyles};
-use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, FillLayer, Node, NodeKind, ParaStyle, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, FillLayer, Node, NodeKind, ParaStyle, StrokeLayer, TransformedMasks};
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
 use super::edit::{outermost, selected_roots, selection_roots};
+use super::graph::{both_kinds, top_overprint_changed};
 use super::opacitymask::percent;
 use super::paint::paint_from;
 use super::{AppearanceAttrs, EyedropperAttrs, FillAttrs, StrokeAttrs};
@@ -86,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Appearance Item",
             [],
             None,
-            "{index: paint-order item index, ids?|id? (default: the selection), target?: \"object\"|\"contents\", opacity?: 0..100, blend?: name, visible?: bool, weight?: pt (strokes), color?|none?|swatch?|gradient? (as paint.setFill), tint?: 0..100, keepModel?: bool (both as paint.setFill), aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} edit one fill/stroke of each target object's own appearance stack (with type paths selected (select.typePath) and no ids, of each type path's own fills and strokes: index names the first listed type path's row, matched by kind and rank in paint order in each other path, skipping paths without that row; a missing first row is an error). Invalid blend mode names and non-string blends are errors before editing any target; a null blend counts as omitted. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `index` needs `aligned` and is a row of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the paint, weight, opacity and blend mode it writes to the line's topmost visible row)",
+            "{index: paint-order item index, ids?|id? (default: the selection), typePaths?: bool (requires ids or id: the fills and strokes of the type paths of that area type or type on a path, not its characters'; type that is hidden or locked is an error; index is then a row of the first type path), target?: \"object\"|\"contents\", opacity?: 0..100, blend?: name, visible?: bool, weight?: pt (strokes), color?|none?|swatch?|pattern?|gradient? (as paint.setFill), patternMatrix?: [a,b,c,d,e,f], tint?: 0..100, keepModel?: bool (all three as paint.setFill), aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} edit one fill/stroke of each target object's own appearance stack (with type paths selected (select.typePath) and no ids, of each type path's own fills and strokes: index names the first listed type path's row, matched by kind and rank in paint order in each other path, skipping paths without that row; a missing first row is an error). Invalid blend mode names and non-string blends are errors before editing any target; a null blend counts as omitted. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `index` needs `aligned` and is a row of the backmost one), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind (of a line, what the edit changes, and the paint, weight, opacity and blend mode it writes to the line's topmost visible row)",
             has_doc,
             set_item
         ),
@@ -199,6 +200,19 @@ impl DocState {
     fn appearance_subject(&self, id: NodeId) -> Option<&Node> {
         let node = self.doc.node(id)?;
         Some(if self.selection.is_type_paths() { node } else { selected_appearance_owner(self, node) })
+    }
+
+    /// Resolves the selected object `id` for Export 3D Object and Expand as Wireframes. A path first stands for its
+    /// compound path. The Layers target circle keeps that object. Otherwise, the outermost compound takes its place
+    /// when its 3D effect draws solids ([`vectorcraft_render::effects::exports_three_d`]).
+    pub fn three_d_subject(&self, id: NodeId) -> Option<&Node> {
+        let whole = |id| super::path::compound_or_self(&self.doc, id);
+        let own = self.doc.node(whole(id))?;
+        if self.selection.target.is_some_and(|target| whole(target) == own.id) {
+            return Some(own);
+        }
+        let owner = super::appearance_owner(&self.doc, own);
+        Some(if vectorcraft_render::effects::exports_three_d(owner) { owner } else { own })
     }
 
     /// The distinct stacks listed by the Appearance panel, in selection order. A selected
@@ -348,6 +362,19 @@ impl Session {
         }
     }
 
+    /// Keep the active row's original position when a preview edit that moved it is dropped.
+    pub(crate) fn remember_preview_appearance_remap(&mut self, before: Option<ActiveItem>) {
+        let after = self.active_appearance_item.clone();
+        if before.is_some()
+            && let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
+        {
+            match &mut it.active_appearance_item {
+                Some(row) if row.after == before => row.after = after,
+                row => *row = Some(crate::interaction::PreviewAppearanceItem { before, after }),
+            }
+        }
+    }
+
     /// Re-point the active item after an edit of `ids` changed its stack (`None` drops it). Edits
     /// of other objects leave it alone.
     fn remap_appearance_item(&mut self, baseline: &std::sync::Arc<Document>, ids: &[NodeId], f: impl FnOnce(usize) -> Option<usize>) {
@@ -371,16 +398,7 @@ impl Session {
                 Some(i) => a.index = i,
                 None => self.active_appearance_item = None,
             }
-            // A command run during a preview is dropped when the preview is canceled or replaced, so the row goes back.
-            let after = self.active_appearance_item.clone();
-            if before.is_some()
-                && let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
-            {
-                match &mut it.active_appearance_item {
-                    Some(row) if row.after == before => row.after = after,
-                    row => *row = Some(crate::interaction::PreviewAppearanceItem { before, after }),
-                }
-            }
+            self.remember_preview_appearance_remap(before);
         }
         if changed && let Some(st) = self.active_mut() {
             if let Some(it) = st.interaction.as_mut() {
@@ -913,7 +931,8 @@ pub(crate) fn without_design_art(d: &Document, ids: Vec<NodeId>, cmd: &str) -> R
 /// `ids` without the art of graph designs drawn in graph series, for the paint commands, which leave it out without an
 /// error.
 pub(crate) fn drop_design_art(d: &Document, mut ids: Vec<NodeId>) -> Vec<NodeId> {
-    ids.retain(|id| !super::graph::is_design_art(d, *id));
+    let mut counts = super::graph::SeriesCounts::default();
+    ids.retain(|id| !d.is_graph_design_art_with(*id, |group| counts.is_group(d, group)));
     ids
 }
 
@@ -1098,12 +1117,7 @@ pub(crate) fn edit_items(
     fill: bool,
     f: impl FnMut(&mut Node, Option<usize>) -> Result<()>,
 ) -> Result<Vec<NodeId>> {
-    edit_items_then(s, ids, item, of, cmd, label, fill, f, |before, d, edited| {
-        let series = capture_series_changes(before, d, edited);
-        // The rows `f` edited are kept by `edit_items_then`.
-        let labels = super::graph::capture_label_changes(before, d, edited, false, None);
-        Ok(series || labels)
-    })
+    edit_items_then(s, ids, item, of, cmd, label, fill, f, capture_item_changes)
 }
 
 /// [`edit_items`], then `after` on the document as it was before the edit, the edited document and
@@ -1140,11 +1154,7 @@ pub(crate) fn edit_items_writing(
     writes: super::graph::RowWrites,
     f: impl FnMut(&mut Node, Option<usize>) -> Result<()>,
 ) -> Result<Vec<NodeId>> {
-    edit_items_writing_then(s, ids, item, of, cmd, label, fill, writes, f, |before, d, edited| {
-        let series = capture_series_changes(before, d, edited);
-        let labels = super::graph::capture_label_changes(before, d, edited, false, None);
-        Ok(series || labels)
-    })
+    edit_items_writing_then(s, ids, item, of, cmd, label, fill, writes, f, capture_item_changes)
 }
 
 /// [`edit_items_then`] with the attributes `writes` says, as [`edit_items_writing`] keeps them.
@@ -1158,9 +1168,23 @@ fn edit_items_writing_then(
     label: &str,
     fill: bool,
     writes: super::graph::RowWrites,
-    mut f: impl FnMut(&mut Node, Option<usize>) -> Result<()>,
-    mut after: impl FnMut(&vectorcraft_doc::Document, &mut vectorcraft_doc::Document, &[NodeId]) -> Result<bool>,
+    f: impl FnMut(&mut Node, Option<usize>) -> Result<()>,
+    after: impl FnMut(&vectorcraft_doc::Document, &mut vectorcraft_doc::Document, &[NodeId]) -> Result<bool>,
 ) -> Result<Vec<NodeId>> {
+    let targets = item_targets(s, ids, item, of, cmd, fill)?;
+    edit_item_targets(s, &targets, cmd, label, fill, writes, f, after)
+}
+
+/// Match the item to each object, using `None` for skipped objects. Checks the listed anchor
+/// and aligned design reference. [`edit_item_targets`] checks explicit indices on each object.
+pub(crate) fn item_targets(
+    s: &Session,
+    ids: &[NodeId],
+    item: ItemTarget,
+    of: Option<NodeId>,
+    cmd: &str,
+    fill: bool,
+) -> Result<Vec<(NodeId, Option<ItemTarget>)>> {
     if let ItemTarget::Item { explicit: true, listed: true, contents, .. } = item {
         check_listed_anchor(s, ids, contents, of.is_none())?;
     }
@@ -1178,7 +1202,45 @@ fn edit_items_writing_then(
         _ if ids.is_empty() => return Ok(Vec::new()),
         _ => item.per_target(s, ids),
     };
-    let aimed: Vec<NodeId> = ids.iter().zip(&per).filter(|(_, item)| item.is_some()).map(|(id, _)| *id).collect();
+    Ok(ids.iter().copied().zip(per).collect())
+}
+
+/// [`edit_items`] on some or all of the [`item_targets`] of an edit, each on the item given with it, so an aligned item
+/// stays a row of its own stack when that object is not among them.
+pub(crate) fn edit_items_at(
+    s: &mut Session,
+    targets: &[(NodeId, Option<ItemTarget>)],
+    cmd: &str,
+    label: &str,
+    fill: bool,
+    f: impl FnMut(&mut Node, Option<usize>) -> Result<()>,
+) -> Result<Vec<NodeId>> {
+    edit_item_targets(s, targets, cmd, label, fill, super::graph::RowWrites::NONE, f, capture_item_changes)
+}
+
+/// Keep what an [`edit_items`] edit changed in the graph designs and labels among `edited`.
+fn capture_item_changes(before: &vectorcraft_doc::Document, d: &mut vectorcraft_doc::Document, edited: &[NodeId]) -> Result<bool> {
+    let series = capture_series_changes(before, d, edited);
+    // The rows the edit changed are kept by `edit_item_targets`.
+    let labels = super::graph::capture_label_changes(before, d, edited, false, None);
+    Ok(series || labels)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit_item_targets(
+    s: &mut Session,
+    targets: &[(NodeId, Option<ItemTarget>)],
+    cmd: &str,
+    label: &str,
+    fill: bool,
+    writes: super::graph::RowWrites,
+    mut f: impl FnMut(&mut Node, Option<usize>) -> Result<()>,
+    mut after: impl FnMut(&vectorcraft_doc::Document, &mut vectorcraft_doc::Document, &[NodeId]) -> Result<bool>,
+) -> Result<Vec<NodeId>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let aimed: Vec<NodeId> = targets.iter().filter(|(_, item)| item.is_some()).map(|(id, _)| *id).collect();
     let before = s.doc()?.doc.clone();
     super::overprint::edit_counted(s, label, |d| {
         let mut edited = Vec::new();
@@ -1188,7 +1250,7 @@ fn edit_items_writing_then(
         let mut wrote = HashSet::new();
         // The row of each object `f` wrote: its index, else the topmost row of the kind.
         let mut written = Vec::new();
-        for (id, item) in ids.iter().zip(&per) {
+        for (id, item) in targets {
             let Some(item) = item else { continue };
             let Some(n) = d.node_mut(*id) else { continue };
             let index = item.resolve(&n.appearance, fill, cmd)?;
@@ -1357,6 +1419,7 @@ fn add_item(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
     s.edit(if fill { "Add New Fill" } else { "Add New Stroke" }, |d, _| {
         // The objects that got a new topmost row of the kind: the series stores its paint even when the object showed it.
         let mut added = Vec::new();
+        let mut masks = TransformedMasks::default();
         for (id, row) in ids.iter().zip(&per) {
             if let Some(n) = d.node_mut(*id) {
                 if let Some(i) = n.appearance.item_of_kind(*row, true)
@@ -1403,7 +1466,7 @@ fn add_item(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
                     added.push((*id, fill));
                 }
                 if !fill {
-                    super::object::snap_if_aligned(n);
+                    super::object::snap_if_aligned_with(n, &mut masks);
                 }
             }
         }
@@ -1411,7 +1474,7 @@ fn add_item(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
         let lines: Vec<NodeId> = added.iter().map(|(id, _)| *id).collect();
         let mut rows = top_paint_changed(&before, d, &ids);
         rows.extend(painted_rows(d, added));
-        super::graph::capture_series_top_paints(d, &rows);
+        super::graph::capture_series_top_paints(&before, d, &rows);
         capture_row_edits(&before, d, &ids);
         // A graph line keeps the row it got for its kind, also when it showed that row's paint, weight and transparency.
         super::graph::capture_line_kind_rows(d, &lines, (fill, !fill), false);
@@ -1429,6 +1492,7 @@ fn clear_appearance(s: &mut Session, p: &Value) -> Result<Value> {
     // When every object is cleared already, the document and its undo history stay as they are.
     let before = s.doc()?.doc.clone();
     super::overprint::edit_counted(s, "Clear Appearance", |d| {
+        let mut masks = TransformedMasks::default();
         for id in &ids {
             if let Some(n) = d.node_mut(*id) {
                 clear(n);
@@ -1436,11 +1500,11 @@ fn clear_appearance(s: &mut Session, p: &Value) -> Result<Value> {
                 if faces.contains(id) || edges.contains(id) {
                     keep_rows_of_kind(n, faces.contains(id));
                 }
-                super::object::snap_if_aligned(n);
+                super::object::snap_if_aligned_with(n, &mut masks);
             }
         }
         let kept = capture_series_looks(&before, d, &ids);
-        let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
+        let painted = super::graph::capture_series_top_paints(&before, d, &top_paint_changed(&before, d, &ids));
         let object = super::graph::capture_series_object_opacity(d, &ids);
         let labels = super::graph::capture_label_rows(d, &ids);
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || object || labels))
@@ -1454,12 +1518,6 @@ fn clear_appearance(s: &mut Session, p: &Value) -> Result<Value> {
 fn object_opacity_changed(before: &vectorcraft_doc::Document, d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<NodeId> {
     let of = |d: &vectorcraft_doc::Document, id: NodeId| d.node(id).map(|n| (n.opacity, n.blend));
     ids.iter().copied().filter(|id| of(before, *id) != of(d, *id)).collect()
-}
-
-/// Each of `ids` with both kinds of row (fill, then stroke), for [`super::graph::capture_series_opacity`] after an
-/// edit that replaces whole stacks.
-fn both_kinds(ids: &[NodeId]) -> Vec<(NodeId, bool)> {
-    ids.iter().flat_map(|id| [(*id, true), (*id, false)]).collect()
 }
 
 /// Store on the graph the opacity, blend mode and overprint of the topmost visible fill and stroke of the series marks
@@ -1478,30 +1536,6 @@ fn capture_series_looks(before: &vectorcraft_doc::Document, d: &mut vectorcraft_
 fn capture_series_look_changes(before: &vectorcraft_doc::Document, d: &mut vectorcraft_doc::Document, ids: &[NodeId]) -> bool {
     let opacity = super::graph::capture_series_opacity(d, &top_opacity_changed(before, d, ids));
     super::graph::capture_series_overprint(d, &top_overprint_changed(before, d, ids)) || opacity
-}
-
-/// Each of `ids` with each kind of row (fill `true`, stroke `false`) whose topmost visible row overprints in only one of
-/// `before` and `d` (no row counts as knocking out) and has paint in at least one of them, for
-/// [`super::graph::capture_series_overprint`]. The overprint of a row without paint is not kept, so a mark whose row has
-/// paint only in `d` counts too when no path of its series had paint in that kind of row before.
-pub(super) fn top_overprint_changed(before: &vectorcraft_doc::Document, d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<(NodeId, bool)> {
-    // Whether the row overprints, and whether it has paint.
-    let top = |d: &vectorcraft_doc::Document, id: NodeId, fill: bool| {
-        let row = d.node(id).and_then(|n| n.appearance.items.iter().rev().find(|it| it.is_fill() == fill && it.visible()));
-        (row.is_some_and(AppearanceItem::overprint), row.is_some_and(|it| !it.paint().is_none()))
-    };
-    // Whether a series group had paint in that kind of row, looked up once per group.
-    let mut series_painted: HashMap<(NodeId, bool), bool> = HashMap::new();
-    let mut first_paint = |id: NodeId, fill: bool| {
-        let Some(group) = before.parent_of(id).and_then(|p| before.node(p)).filter(|g| g.extras().series_index.is_some()) else { return false };
-        let had = || group.children().into_iter().flatten().any(|n| top(before, n.id, fill).1);
-        !*series_painted.entry((group.id, fill)).or_insert_with(had)
-    };
-    let mut changed = |id: NodeId, fill: bool| {
-        let ((was, painted_before), (is, painted)) = (top(before, id, fill), top(d, id, fill));
-        (was != is && (painted_before || painted)) || (painted && !painted_before && first_paint(id, fill))
-    };
-    both_kinds(ids).into_iter().filter(|(id, fill)| changed(*id, *fill)).collect()
 }
 
 /// Each of `ids` with each kind of row (fill `true`, stroke `false`) whose topmost visible row has another opacity or blend
@@ -1563,7 +1597,7 @@ pub(super) fn capture_series_writes(
     let mut rows = top_paint_changed(before, d, ids);
     rows.extend(written(d, paints));
     let kept = super::graph::capture_series_opacity(d, &opacity_rows) | super::graph::capture_series_overprint(d, &overprint_rows);
-    let painted = super::graph::capture_series_top_paints(d, &rows);
+    let painted = super::graph::capture_series_top_paints(before, d, &rows);
     let objects = if object { ids.to_vec() } else { object_opacity_changed(before, d, ids) };
     let stored = super::graph::capture_series_object_opacity(d, &objects);
     kept || painted || stored
@@ -1614,7 +1648,7 @@ pub(crate) fn capture_series_paint_writes(
         rows.extend(painted_rows(d, shown.collect::<Vec<_>>()));
     }
     let overprint = super::graph::capture_series_overprint(d, &top_overprint_changed(before, d, &marks));
-    super::graph::capture_series_top_paints(d, &rows) || overprint
+    super::graph::capture_series_top_paints(before, d, &rows) || overprint
 }
 
 /// Store on the graph the opacity and blend mode of each row an edit wrote (`written`: an object with the index of the
@@ -1688,6 +1722,7 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
     super::overprint::edit_counted(s, if copy { "Copy Appearance" } else { "Move Appearance" }, |d| {
         d.node(source).ok_or(EngineError::NoNode(source))?;
         let src = d.node(read).cloned().ok_or(EngineError::NoNode(read))?;
+        let mut masks = TransformedMasks::default();
         for id in &targets {
             let to = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
             let mut ap = rebased(&src.appearance, src.geometric_bounds(), to.geometric_bounds());
@@ -1698,14 +1733,14 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
             to.appearance = ap.into();
             (to.opacity, to.blend, to.isolate, to.knockout, to.knockout_shape) =
                 (src.opacity, src.blend, src.isolate, src.knockout, src.knockout_shape);
-            super::object::snap_if_aligned(to);
+            super::object::snap_if_aligned_with(to, &mut masks);
         }
         let forgot = clear_stood_for(d, &group);
         for id in &cleared {
             if let Some(n) = d.node_mut(*id) {
                 clear(n);
                 (n.isolate, n.knockout, n.knockout_shape) = (false, Default::default(), false);
-                super::object::snap_if_aligned(n);
+                super::object::snap_if_aligned_with(n, &mut masks);
             }
         }
         let changed: Vec<NodeId> = cleared.iter().chain(&targets).copied().collect();
@@ -1713,7 +1748,7 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
         // The targets last: on marks of one series, their paint is the one the series keeps.
         let mut rows = top_paint_changed(&before, d, &changed);
         rows.extend(painted_rows(d, both_kinds(&targets)));
-        let painted = super::graph::capture_series_top_paints(d, &rows);
+        let painted = super::graph::capture_series_top_paints(&before, d, &rows);
         let object = super::graph::capture_series_object_opacity(d, &changed);
         // The targets last: on two labels of one kind, the target's rows are the ones the kind keeps. Graph lines are
         // taken in paint order, so the targets are captured again on their own, after a cleared source in front of them.
@@ -1747,6 +1782,7 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
         _ => vec![Vec::new(); ids.len()],
     };
     super::overprint::edit_counted(s, "Reduce to Basic Appearance", |d| {
+        let mut masks = TransformedMasks::default();
         for (id, at) in ids.iter().zip(&active) {
             if let Some(n) = d.node_mut(*id) {
                 // The active row stays when it is a visible fill or stroke; otherwise the topmost
@@ -1772,11 +1808,11 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
                 if faces.contains(id) || edges.contains(id) {
                     keep_rows_of_kind(n, faces.contains(id));
                 }
-                super::object::snap_if_aligned(n);
+                super::object::snap_if_aligned_with(n, &mut masks);
             }
         }
         let kept = capture_series_looks(&before, d, &ids);
-        let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
+        let painted = super::graph::capture_series_top_paints(&before, d, &top_paint_changed(&before, d, &ids));
         let labels = capture_row_edits(&before, d, &ids);
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels))
     })?;
@@ -1793,6 +1829,7 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
     super::paint::check_keep_model(p, "appearance.setItem")?;
     check_numbers(p, &["weight", "opacity"], "appearance.setItem")?;
     check_switches(p, &["visible"], "appearance.setItem")?;
+    super::paint::check_tint(p, "appearance.setItem")?;
     let paint = paint_from(s, p)?;
     let type_paths = match super::typepath::recorded_targets(s, p, "appearance.setItem")? {
         Some(ids) => ids,
@@ -1807,7 +1844,8 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
         aligned(p, "appearance.setItem")?;
         targets_contents(p)?;
         let rows = super::typepath::rows(s, &type_paths, idx, "appearance.setItem")?;
-        if super::typepath::replayable_frames(s).is_some() {
+        // A step that names its type paths by id is saved as it is.
+        if super::typepath::replayable_frames(s).is_some() && !super::typepath::names_type_paths(p)? {
             s.note_journal("recordedTypePath", Value::Bool(true));
         }
         super::typepath::edit(s, &type_paths, "Appearance", |ap, id, bounds| {
@@ -1837,6 +1875,7 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
         // The targets that have the row: an aligned row leaves out the members of a graph's Axes or Legend group that
         // lack it, and the graph keeps the rows of the labels and lines it reached only.
         let mut reached = Vec::new();
+        let mut masks = TransformedMasks::default();
         for (id, at) in ids.iter().zip(&per) {
             let Some(&idx) = at.first() else { continue };
             let Some(n) = d.node_mut(*id) else { continue };
@@ -1849,7 +1888,7 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(item) = n.appearance.items.get_mut(idx) else { continue };
             reached.push(*id);
             set_row(item, p, paint.as_ref(), blend, bounds);
-            super::object::snap_if_aligned(n);
+            super::object::snap_if_aligned_with(n, &mut masks);
             let items = &n.appearance.items;
             if let Some(fill) =
                 items.get(idx).map(AppearanceItem::is_fill).filter(|f| items.iter().rposition(|it| it.is_fill() == *f && it.visible()) == Some(idx))
@@ -1869,7 +1908,7 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
         let written = edited.iter().copied().filter(|(_, fill)| paint.is_some() || (!*fill && p.get("weight").is_some()));
         let mut rows = top_paint_changed(&before, d, &ids);
         rows.extend(painted_rows(d, written));
-        let painted = super::graph::capture_series_top_paints(d, &rows);
+        let painted = super::graph::capture_series_top_paints(&before, d, &rows);
         let wrote: HashSet<NodeId> = edited.iter().map(|(id, _)| *id).collect();
         let reached = shown_rows_edited(&before, d, reached, |id| wrote.contains(&id));
         let labels = capture_row_edits(&before, d, &reached);
@@ -1963,6 +2002,7 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
     super::overprint::edit_counted(s, "Remove Item", |d| {
         // The targets that had a row to remove, as in `set_item`.
         let mut reached = Vec::new();
+        let mut masks = TransformedMasks::default();
         for (id, idx) in ids.iter().zip(&per) {
             if let Some(n) = d.node_mut(*id) {
                 if idx.iter().any(|i| *i < n.appearance.items.len()) {
@@ -1974,11 +2014,11 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
                 for &i in idx.iter().rev() {
                     n.appearance.remove_item(i);
                 }
-                super::object::snap_if_aligned(n);
+                super::object::snap_if_aligned_with(n, &mut masks);
             }
         }
         let kept = capture_series_look_changes(&before, d, &ids);
-        let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
+        let painted = super::graph::capture_series_top_paints(&before, d, &top_paint_changed(&before, d, &ids));
         let labels = capture_row_edits(&before, d, &shown_rows_edited(&before, d, reached, |_| false));
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels))
     })?;
@@ -2079,7 +2119,7 @@ fn duplicate_item(s: &mut Session, p: &Value) -> Result<Value> {
         let mut rows = top_paint_changed(&before, d, &ids);
         let top_copies: HashSet<NodeId> = added.iter().map(|(id, _)| *id).collect();
         rows.extend(painted_rows(d, added));
-        super::graph::capture_series_top_paints(d, &rows);
+        super::graph::capture_series_top_paints(&before, d, &rows);
         capture_row_edits(&before, d, &shown_rows_edited(&before, d, reached, |id| top_copies.contains(&id)));
         Ok(())
     })?;
@@ -2102,6 +2142,7 @@ fn show_all_hidden(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = require_whole_targets(s, p, "appearance.showAllHidden")?;
     let before = s.doc()?.doc.clone();
     let ids = s.edit("Show All Hidden Attributes", |d, _| {
+        let mut masks = TransformedMasks::default();
         let shown: Vec<NodeId> = roots
             .iter()
             .copied()
@@ -2109,7 +2150,7 @@ fn show_all_hidden(s: &mut Session, p: &Value) -> Result<Value> {
                 d.node_mut(*id).is_some_and(|n| {
                     let shown = n.appearance.show_all();
                     if shown {
-                        super::object::snap_if_aligned(n);
+                        super::object::snap_if_aligned_with(n, &mut masks);
                     }
                     shown
                 })
@@ -2119,7 +2160,7 @@ fn show_all_hidden(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(EngineError::Other("Show All Hidden Attributes: nothing is hidden".into()));
         }
         capture_series_look_changes(&before, d, &shown);
-        super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &shown));
+        super::graph::capture_series_top_paints(&before, d, &top_paint_changed(&before, d, &shown));
         capture_row_edits(&before, d, &shown);
         Ok(shown)
     })?;
@@ -2175,7 +2216,7 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let kept = capture_series_look_changes(&before, d, &ids);
-        let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
+        let painted = super::graph::capture_series_top_paints(&before, d, &top_paint_changed(&before, d, &ids));
         let labels = super::graph::capture_label_changes(&before, d, &ids, true, None);
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels))
     })?;
@@ -2222,7 +2263,7 @@ fn move_items(s: &mut Session, p: &Value, ids: &[NodeId], to: usize) -> Result<V
             }
         }
         let kept = capture_series_look_changes(&before, d, ids);
-        let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, ids));
+        let painted = super::graph::capture_series_top_paints(&before, d, &top_paint_changed(&before, d, ids));
         let labels = super::graph::capture_label_changes(&before, d, ids, true, None);
         Ok(count_changed(d, &before, ids) + usize::from(kept || painted || labels))
     })?;
@@ -2280,8 +2321,9 @@ fn target_contents(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.doc()?;
         let d = &st.doc;
         if displayed && st.selection.target.is_none() {
+            let mut listed: HashSet<NodeId> = roots.iter().copied().collect();
             for &id in &st.selection.objects {
-                if !roots.contains(&id) && d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. })) {
+                if d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. })) && listed.insert(id) {
                     roots.push(id);
                 }
             }
@@ -2528,22 +2570,26 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         HashMap::new()
     };
     let label_changes = std::cell::RefCell::new(TypeChanges::new(styles.clone(), styles.clone()));
-    let mut changes = TypeChanges::new(styles.clone(), styles);
+    let mut changes = TypeChanges::new(styles.clone(), styles.clone());
+    let kept_characters = super::graph::kept_label_characters(&s.doc()?.doc, &characters);
     let kept_text = |id: NodeId, st: &mut CharStyle| {
-        if let (Some(from), Some(para)) = (label_styles.get(&id), kept_para)
-            && let Some(followed) = label_changes.borrow_mut().follow(from.as_deref(), para.style_name.as_deref(), st)
-        {
-            *st = followed;
+        if let (Some(from), Some(para)) = (label_styles.get(&id), kept_para) {
+            let placed = super::textstyles::with_style_placement(&styles, from.as_deref(), st);
+            let followed = label_changes.borrow_mut().follow(from.as_deref(), para.style_name.as_deref(), &placed);
+            if let Some(mut followed) = followed {
+                super::textstyles::without_new_placement(&mut followed, st);
+                *st = followed;
+            }
         }
-        if let Some(cs) = characters.get(&id) {
+        if let Some(cs) = kept_characters.get(&id) {
             Picked::characters(st, cs);
         }
         run_attrs(st, &source_rows, &attrs.appearance);
         if attrs.appearance.fill.color {
-            st.fill = super::gradient::unplaced(&st.fill);
+            st.fill = super::gradient::unplaced_in_shape(&st.fill);
         }
         if attrs.appearance.stroke.color {
-            st.stroke = super::gradient::unplaced(&st.stroke);
+            st.stroke = super::gradient::unplaced_in_shape(&st.stroke);
         }
     };
     // Only a pick that applies character attributes, a paragraph style or the paints, overprint and stroke options
@@ -2561,9 +2607,12 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         || k.miter
         || k.dash;
     let kept_text: Option<super::graph::LabelTextChange> = to_characters.then_some(&kept_text);
+    // The labels whose fill follows the picked paragraph style, since the pick gives them no fill itself.
+    let following = |ids: &[NodeId]| -> Vec<NodeId> { ids.iter().copied().filter(|id| !f.color && label_styles.contains_key(id)).collect() };
     if !ranges.is_empty() {
         let ids: Vec<NodeId> = ranges.iter().map(|(f, _)| *f).collect();
         let before = s.doc()?.doc.clone();
+        let labels = super::graph::graph_labels_among(&before, &ids);
         // The labels whose whole text is highlighted.
         let whole: Vec<NodeId> = ranges
             .iter()
@@ -2575,6 +2624,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|(id, _)| *id)
             .collect();
         super::overprint::edit_counted(s, "Eyedropper", |d| {
+            let legends = super::textstyles::LegendFills::before(d, &following(&whole));
             for &(id, range) in &ranges {
                 let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
                 let (start, end) = range.unwrap_or((0, vectorcraft_text::edit::runs_len(&t.runs)));
@@ -2582,7 +2632,8 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
                 let picked_para = picked.text.as_ref().filter(|_| attrs.paragraph).map(|(_, para)| para);
                 let leading_at = picked_para.and_then(|para| {
                     let paras = t.paragraphs_in(start, end);
-                    super::textstyles::follow_paragraph_style(t, &mut changes, paras, &para.style_name)
+                    let label = labels.contains(&id).then_some(&styles);
+                    super::textstyles::follow_paragraph_style(t, &mut changes, paras, &para.style_name, label)
                 });
                 picked.type_attrs(t, Some((start, end)), &attrs, characters.get(&id));
                 let placed = picked.placed(Some(t.local_bounds()));
@@ -2596,6 +2647,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             }
             check_text_bounds(d)?;
             let labels = super::graph::capture_label_text(d, &whole, kept_text, kept_para)?;
+            legends.settle(d, &styles, None);
             Ok(count_changed(d, &before, &ids) + usize::from(labels))
         })?;
         return Ok(finish(s, &ids));
@@ -2605,6 +2657,8 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     // A graph label takes the paints on its characters, which the graph keeps for its kind of label.
     let labels = super::graph::graph_labels_among(&before, &targets);
     super::overprint::edit_counted(s, "Eyedropper", |d| {
+        let legends = super::textstyles::LegendFills::before(d, &following(&targets));
+        let mut masks = TransformedMasks::default();
         for id in &targets {
             if let Some(n) = d.node_mut(*id) {
                 match part_of(id) {
@@ -2613,16 +2667,18 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
                     // own; a row's effects go with the row.
                     Some(_) => {
                         let effects = n.appearance.effects.len();
-                        picked.follow_paragraphs(n, &attrs_for(id), append, &mut changes);
+                        picked.follow_paragraphs(n, &attrs_for(id), append, &mut changes, None);
                         picked.apply(n, &attrs_for(id), append, characters.get(id), Focal::default(), false);
                         n.appearance.effects.truncate(effects);
                     }
                     None => {
                         let focal = focal.get(id).copied().unwrap_or_default();
-                        picked.follow_paragraphs(n, &attrs_for(id), append, &mut changes);
-                        picked.apply(n, &attrs_for(id), append, characters.get(id), focal, !labels.contains(id));
+                        let label = labels.contains(id).then_some(&styles);
+                        picked.follow_paragraphs(n, &attrs_for(id), append, &mut changes, label);
+                        picked.apply(n, &attrs_for(id), append, characters.get(id), focal, label.is_none());
                     }
                 }
+                super::object::snap_if_aligned_with(n, &mut masks);
             }
         }
         check_text_bounds(d)?;
@@ -2671,7 +2727,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         let mut rows = top_paint_changed(&before, d, &targets);
         rows.extend(painted_rows(d, written(paints)));
         let kept = super::graph::capture_series_opacity(d, &opacity_rows) | super::graph::capture_series_overprint(d, &overprint_rows);
-        let painted = super::graph::capture_series_top_paints(d, &rows);
+        let painted = super::graph::capture_series_top_paints(&before, d, &rows);
         // A pick of the object's transparency writes it on every target.
         let objects = if attrs.appearance.transparency { targets.clone() } else { object_opacity_changed(&before, d, &targets) };
         let object = super::graph::capture_series_object_opacity(d, &objects);
@@ -2688,6 +2744,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // `append` adds rows and leaves the characters as they were.
         let text = !append && super::graph::capture_label_text(d, &targets, kept_text, kept_para)?;
+        legends.settle(d, &styles, None);
         // A graph line is a path: a whole pick and `append` write its rows. A pick of some attributes keeps those it
         // changed, and the rest stay as its kind keeps them, which the line may not show yet. Row attributes the graph
         // does not keep for its lines (caps, joins, miter limit, dashes) leave what its kind keeps as it is.
@@ -2986,7 +3043,7 @@ impl Picked {
             s.paint.choose(false, super::gradient::unplaced(&self.appearance.stroke_paint()));
         }
         if a.stroke.weight && self.appearance.stroke().is_some() {
-            s.paint.stroke_width = self.appearance.stroke_width();
+            s.choose_new_art_weight(self.appearance.stroke_width());
         }
     }
 
@@ -3038,9 +3095,9 @@ impl Picked {
     /// from their paragraph style to the picked one. Character attributes the pick copies go over that.
     /// With Block on, a leading the picked style gives goes to the frame's line gap, which a pick of
     /// character attributes leaves as it is.
-    fn follow_paragraphs(&self, n: &mut Node, a: &EyedropperAttrs, append: bool, changes: &mut TypeChanges) {
+    fn follow_paragraphs(&self, n: &mut Node, a: &EyedropperAttrs, append: bool, changes: &mut TypeChanges, label: Option<&TypeStyles>) {
         if let (NodeKind::Text(t), Some((_, para))) = (&mut n.kind, self.text.as_ref().filter(|_| a.paragraph && !append))
-            && let Some(at) = super::textstyles::follow_paragraph_style(t, changes, 0..usize::MAX, &para.style_name)
+            && let Some(at) = super::textstyles::follow_paragraph_style(t, changes, 0..usize::MAX, &para.style_name, label)
             && !a.character
         {
             // The lines are fitted with the picked indents.
@@ -3081,7 +3138,6 @@ impl Picked {
             }
             n.appearance.items.extend(above.into_iter().map(|(_, it)| it));
             n.appearance.effects.extend(placed.effects);
-            super::object::snap_if_aligned(n);
             return;
         }
         let whole = ap.fill == FillAttrs::ALL && ap.stroke == StrokeAttrs::ALL;
@@ -3147,7 +3203,6 @@ impl Picked {
         } else {
             focal_attrs(&mut n.appearance, &placed, ap, focal);
         }
-        super::object::snap_if_aligned(n);
     }
 
     /// A whole pick ([`Self::apply`] with every fill and stroke attribute) onto a Live Paint face
@@ -3169,7 +3224,6 @@ impl Picked {
         let mut kept: Vec<AppearanceItem> = items.iter().filter(|it| it.is_fill() != fill).cloned().collect();
         kept.splice(at..at, taken);
         n.appearance.items = kept;
-        super::object::snap_if_aligned(n);
     }
 }
 

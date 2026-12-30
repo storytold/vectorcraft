@@ -144,8 +144,9 @@ pub(crate) fn refresh(s: &mut Session) {
 /// Repeater. The interaction's remembered Repeater takes precedence when available during a
 /// preview or a command run directly in the interaction. The make reads its current settings from
 /// the document as it stands during the command, or uses the stored settings if the Repeater is
-/// unavailable. When the preference supplies settings, `make` records them in the journal as `data`.
-/// Saved steps and makes called by a running filter plug-in use defaults without `data`.
+/// unavailable. It leaves out the Resize Changes Copy Count option, which starts as
+/// [`crate::Prefs::repeater_resize_changes_count`] says. When the preference supplies settings,
+/// `make` records them in the journal as `data`. Saved steps and makes called by a running filter plug-in use defaults without `data`.
 pub(super) fn start(s: &Session, p: &Value, command: &str) -> Result<Option<RepeaterGrid>> {
     if let Some(packet) = given(p, "data") {
         let mut geometry = copied(packet_geometry(packet, command)?);
@@ -159,13 +160,15 @@ pub(super) fn start(s: &Session, p: &Value, command: &str) -> Result<Option<Repe
         return Ok(Some(geometry));
     }
     let Some(last) = preferred(s) else { return Ok(None) };
-    Ok(live_node(s, last).and_then(|node| settings(node)).or_else(|| Some(last.geometry.as_ref().clone())))
+    let mut geometry = live_node(s, last).and_then(|node| settings(node)).unwrap_or_else(|| last.geometry.as_ref().clone());
+    geometry.resize_changes_count = None;
+    Ok(Some(geometry))
 }
 
 /// The Repeater whose settings the preference supplies to a make, or, with no command running, to
 /// the next one. `None` when the make starts from the defaults.
 fn preferred(s: &Session) -> Option<&LastRepeater> {
-    if !s.prefs.repeater_last_settings || s.replaying() || (s.depth > 0 && s.depth != s.note_depth) {
+    if !s.prefs.repeater_last_settings || !s.notes_preferences() {
         return None;
     }
     let tentative = if s.previewing || s.batch_stash.is_none() {
@@ -187,26 +190,31 @@ fn live_node<'a>(s: &'a Session, last: &LastRepeater) -> Option<&'a Arc<Node>> {
 }
 
 /// Which settings [`crate::Prefs::repeater_last_settings`] supplies to the next make without
-/// `data`: equal keys mean the same settings, or the defaults both times. A frontend that keeps
+/// `data`, and which object [`crate::Prefs::repeater_create_mode`] has it fill: equal keys mean the
+/// same settings, or the defaults both times, and the same mode. A frontend that keeps
 /// the result of [`crate::cmd::can_make_repeater`] checks again when the key changes.
 #[derive(Clone, Debug, Default)]
 pub struct RepeaterStartKey {
     node: Weak<Node>,
     /// The stored settings while the document no longer holds the Repeater.
     geometry: Weak<RepeaterGrid>,
+    create_mode: String,
 }
 
 impl PartialEq for RepeaterStartKey {
     fn eq(&self, other: &Self) -> bool {
-        self.node.ptr_eq(&other.node) && self.geometry.ptr_eq(&other.geometry)
+        self.node.ptr_eq(&other.node) && self.geometry.ptr_eq(&other.geometry) && self.create_mode == other.create_mode
     }
 }
 
 /// The [`RepeaterStartKey`] of the next make in `s`.
 pub fn repeater_start_key(s: &Session) -> RepeaterStartKey {
-    let Some(last) = preferred(s) else { return RepeaterStartKey::default() };
-    match live_node(s, last) {
-        Some(node) => RepeaterStartKey { node: Arc::downgrade(node), geometry: Weak::new() },
-        None => RepeaterStartKey { node: Weak::new(), geometry: Arc::downgrade(&last.geometry) },
+    let mut key = RepeaterStartKey { create_mode: s.prefs.repeater_create_mode.clone(), ..Default::default() };
+    if let Some(last) = preferred(s) {
+        match live_node(s, last) {
+            Some(node) => key.node = Arc::downgrade(node),
+            None => key.geometry = Arc::downgrade(&last.geometry),
+        }
     }
+    key
 }

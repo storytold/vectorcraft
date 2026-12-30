@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 
-use crate::swatches::walk_with_masks;
+use crate::swatches::{map_node_paints_in, walk_with_masks};
 use crate::{
-    Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, Node, NodeKind, PatternDef,
-    StrokeAlign, StrokeLayer, WidthProfile,
+    Appearance, AppearanceItem, Arrowhead, ChangedMasks, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, Node,
+    NodeKind, PatternDef, StrokeAlign, StrokeLayer, WidthProfile,
 };
 
 /// A graphic style library: its name, its styles and the patterns and brushes they paint with.
@@ -46,14 +46,16 @@ impl StyleLibrary {
     }
 
     /// The document's styles `names` (empty: all of them, in panel order) as a library named
-    /// `name`, standing alone ([`GraphicStyle::standalone`]) with the patterns they paint with. Its
-    /// `brushes` are left empty for the caller, which can read brush definitions, to fill in.
+    /// `name`, standing alone ([`GraphicStyle::standalone_with_inks`]) with the patterns they paint with,
+    /// whose art keeps the document's links until [`Self::unlink_tiles`]. Its `brushes` are left empty for
+    /// the caller, which can read brush definitions, to fill in. Call it with the document's color
+    /// settings active, which a gradient of two spot inks in a CMYK document separates with.
     pub fn from_document(d: &Document, names: &[String], name: String) -> Result<Self, String> {
         if let Some(n) = names.iter().find(|n| d.graphic_style(n).is_none()) {
             return Err(format!("no graphic style `{n}`"));
         }
-        let styles: Vec<GraphicStyle> =
-            d.graphic_styles.iter().filter(|g| names.is_empty() || names.contains(&g.name)).map(GraphicStyle::standalone).collect();
+        let picked = d.graphic_styles.iter().filter(|g| names.is_empty() || names.contains(&g.name));
+        let styles: Vec<GraphicStyle> = picked.map(|g| g.standalone_with_inks(Some(d))).collect();
         let mut patterns: Vec<PatternDef> = vec![];
         for p in styles.iter().flat_map(GraphicStyle::patterns) {
             if !patterns.iter().any(|x| x.name == p)
@@ -63,6 +65,12 @@ impl StyleLibrary {
             }
         }
         Ok(Self { name, styles, patterns, brushes: vec![] })
+    }
+
+    /// Unlink the art of the library's pattern tiles ([`unlink_art`]), as its styles are unlinked
+    /// ([`GraphicStyle::standalone`]).
+    pub fn unlink_tiles(&mut self) {
+        self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()).for_each(|art| unlink_art(Arc::make_mut(art)));
     }
 }
 
@@ -75,9 +83,15 @@ impl GraphicStyle {
 
     /// The style as a library holds it: no id, and its paints unlinked from swatches.
     pub fn standalone(&self) -> GraphicStyle {
+        self.standalone_with_inks(None)
+    }
+
+    /// [`Self::standalone`] for a style of `doc`: a gradient that shows two of its spot inks printed over each other
+    /// takes the in-between stops of that mix.
+    pub fn standalone_with_inks(&self, doc: Option<&Document>) -> GraphicStyle {
         let mut g = GraphicStyle { id: 0, ..self.clone() };
         for it in &mut g.appearance.items {
-            unlink_paint(it.paint_mut());
+            unlink_shown_paint(it.paint_mut(), doc, false);
         }
         g
     }
@@ -152,6 +166,82 @@ pub fn unlink_paint(paint: &mut Paint) {
     }
 }
 
+/// Unlink `n` and its subtree, opacity masks and Shaper looks included, from the swatches and graphic styles of its
+/// document, as a library holds art: the colors and gradients it shows stay.
+pub fn unlink_art(n: &mut Node) {
+    unlink_art_with_inks(n, None);
+}
+
+/// [`unlink_art`] for art of `doc`: a gradient that shows two of its spot inks printed over each other takes the
+/// in-between stops of that mix.
+pub fn unlink_art_with_inks(n: &mut Node, doc: Option<&Document>) {
+    unlink_tree(n, doc, false);
+}
+
+/// [`unlink_art_with_inks`] for the art of an opacity mask that is taken out of its object.
+pub fn unlink_mask_art_with_inks(n: &mut Node, doc: Option<&Document>) {
+    unlink_tree(n, doc, true);
+}
+
+/// Unlink the tree `n` of `doc`, which is the art of an opacity mask when `in_mask`.
+fn unlink_tree(n: &mut Node, doc: Option<&Document>, in_mask: bool) {
+    map_node_paints_in(n, &mut |p, in_inner_mask| {
+        let mut plain = p.clone();
+        unlink_shown_paint(&mut plain, doc, in_mask || in_inner_mask);
+        (plain != *p).then_some(plain)
+    });
+    unlink_recipe_paints(n, doc, in_mask);
+    drop_style_links(n);
+}
+
+/// Unlink `paint` ([`unlink_paint`]) as `doc` shows it, in an opacity mask when `in_mask` ([`spot_mix`]).
+fn unlink_shown_paint(paint: &mut Paint, doc: Option<&Document>, in_mask: bool) {
+    if let Some(shown) = spot_mix(paint, doc, in_mask) {
+        *paint = shown;
+    }
+    unlink_paint(paint);
+}
+
+/// `paint` as `doc` shows it when it is a gradient that mixes inks ([`crate::inks::shown_gradient_in`]); `None` when it
+/// shows as it is.
+fn spot_mix(paint: &Paint, doc: Option<&Document>, in_mask: bool) -> Option<Paint> {
+    let Paint::Gradient(g) = paint else { return None };
+    let gradient = crate::inks::shown_gradient_in(doc?, &g.gradient, in_mask)?;
+    Some(Paint::Gradient(Box::new(GradientPaint { gradient, ..g.as_ref().clone() })))
+}
+
+/// Unlink the Shaper recipe looks of `n` and its subtree, opacity masks included, from swatches.
+fn unlink_recipe_paints(n: &mut Node, doc: Option<&Document>, in_mask: bool) {
+    if let Some(e) = n.extras_if_any() {
+        if let Some(mask) = e.mask.as_deref_mut() {
+            unlink_recipe_paints(Arc::make_mut(&mut mask.art), doc, true);
+        }
+        if let Some(spec) = e.shaper.as_deref_mut() {
+            for paint in spec.looks_mut().flat_map(|look| look.items.iter_mut()).map(AppearanceItem::paint_mut) {
+                unlink_shown_paint(paint, doc, in_mask);
+            }
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        unlink_recipe_paints(Arc::make_mut(c), doc, in_mask);
+    }
+}
+
+/// Unlink `n` and its subtree, opacity masks included, from the graphic styles of its document.
+fn drop_style_links(n: &mut Node) {
+    if let Some(e) = n.extras_if_any() {
+        if let Some(mask) = e.mask.as_deref_mut() {
+            drop_style_links(Arc::make_mut(&mut mask.art));
+        }
+        if e.graphic_style.is_some() {
+            n.extras_mut().graphic_style = None;
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        drop_style_links(Arc::make_mut(c));
+    }
+}
+
 // ---------- .vcstyles files ----------
 
 /// The extension (and `format` header) of graphic style library files.
@@ -159,8 +249,9 @@ pub const STYLES_EXT: &str = "vcstyles";
 
 /// The version of the `.vcstyles` files [`write`] writes. Version 2: a positive Twist angle turns
 /// clockwise ([`crate::twist`]). Version 3: Pucker & Bloat moves an anchor its whole amount of the
-/// way to the center ([`crate::pucker_bloat`]).
-const STYLES_VERSION: u32 = 3;
+/// way to the center ([`crate::pucker_bloat`]). Version 4: a positive Scribble angle turns
+/// counterclockwise ([`crate::scribble`]).
+const STYLES_VERSION: u32 = 4;
 
 /// The file: a header around the library.
 #[derive(Serialize, Deserialize)]
@@ -173,8 +264,19 @@ struct NativeFile {
 
 /// `lib` as a `.vcstyles` file.
 pub fn write(lib: &StyleLibrary) -> String {
-    let file = NativeFile { format: STYLES_EXT.into(), version: STYLES_VERSION, library: lib.clone() };
+    let mut file = NativeFile { format: STYLES_EXT.into(), version: STYLES_VERSION, library: lib.clone() };
+    // Non-path masks keep their mark only in memory; files find them by their first position.
+    put_in_file_order(&mut file.library.patterns);
     serde_json::to_string_pretty(&file).unwrap_or_default()
+}
+
+/// Put the clipping paths in the tiles of `patterns` first, as in a file. Objects that share an opacity mask go on
+/// sharing it.
+fn put_in_file_order(patterns: &mut [PatternDef]) {
+    let mut masks = ChangedMasks::default();
+    for root in patterns.iter_mut().flat_map(|p| p.art.iter_mut()) {
+        Arc::make_mut(root).put_clipping_paths_with(crate::ClippingPathAt::First, &mut masks);
+    }
 }
 
 /// Rarity Tiers: loot-grade fills and glows for RPG/gamedev art (original, catalogue stylize effects only).
@@ -211,19 +313,34 @@ fn rarity_tiers() -> Vec<GraphicStyle> {
 
 /// Read a `.vcstyles` file; an unnamed library is called `name`. A version 1 file was written by
 /// an app that turned Twist counterclockwise: its Twist angles are negated. A file before version 3
-/// has its Pucker & Bloat amounts halved.
+/// has its Pucker & Bloat amounts halved, and one before version 4 its Scribble angles negated. The
+/// values of the pattern tiles' art are kept within their ranges ([`Node::keep_values_in_range`]). The styles and that
+/// art are unlinked from the swatches and graphic styles a file can name ([`GraphicStyle::standalone`], [`unlink_art`]).
 pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     let f: NativeFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("not a graphic style library: {e}"))?;
     if f.format != STYLES_EXT {
         return Err(format!("not a graphic style library (format `{}`)", f.format));
     }
     let mut lib = f.library;
+    for root in lib.patterns.iter_mut().flat_map(|p| p.art.iter_mut()) {
+        Arc::make_mut(root).tidy_clipping_marks();
+    }
     if f.version < crate::twist::TWIST_CLOCKWISE_SINCE {
         crate::twist::negate_library(&mut lib);
     }
-    if f.version < STYLES_VERSION {
+    if f.version < 3 {
         crate::pucker_bloat::halve_library(&mut lib);
     }
+    if f.version < 4 {
+        crate::scribble::turn_library(&mut lib);
+    }
+    // Untrusted: the values of the type and graphs in the pattern tiles, as a document's are. The
+    // walk recurses no deeper than the JSON reader's nesting limit.
+    for art in lib.patterns.iter_mut().flat_map(|p| &mut p.art) {
+        Arc::make_mut(art).keep_values_in_range();
+    }
+    lib.unlink_tiles();
+    lib.styles.iter_mut().for_each(|g| *g = g.standalone());
     if lib.name.trim().is_empty() {
         lib.name = name.into();
     }
@@ -411,8 +528,8 @@ fn hand_drawn() -> Vec<GraphicStyle> {
     };
     vec![
         style("Sketchy Line", vec![F(fill("#fefae0")), S(rough("#1d3557", 1.25, 1)), S(rough("#1d3557", 0.75, 7))], vec![]),
-        style("Scribble Fill", vec![F(scribble("#e63946", 30.0, 1.0)), S(rough("#1d3557", 1.25, 3))], vec![]),
-        style("Crosshatch", vec![F(scribble("#457b9d", 45.0, 0.8)), F(scribble("#457b9d", -45.0, 0.8)), S(rough("#1d3557", 1.0, 5))], vec![]),
+        style("Scribble Fill", vec![F(scribble("#e63946", -30.0, 1.0)), S(rough("#1d3557", 1.25, 3))], vec![]),
+        style("Crosshatch", vec![F(scribble("#457b9d", -45.0, 0.8)), F(scribble("#457b9d", 45.0, 0.8)), S(rough("#1d3557", 1.0, 5))], vec![]),
         style(
             "Wobble",
             vec![F(fill("#a8dadc")), S(round("#1d3557", 2.0))],
@@ -908,6 +1025,103 @@ mod tests {
         assert!(read("{\"format\": \"vcswatches\", \"version\": 1, \"name\": \"x\"}", "x").is_err());
     }
 
+    /// The type in a library file's pattern tiles is read with its values within their ranges, and
+    /// values within them stay exact.
+    #[test]
+    fn type_in_a_librarys_pattern_tiles_is_kept_within_its_ranges() {
+        use crate::{CharStyle, NodeId, TextObject};
+
+        let read_style = |style: CharStyle| {
+            let text = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "abc", style))));
+            let tile = Arc::new(Node::group(NodeId(2), vec![Arc::new(text)]));
+            let lib = StyleLibrary { name: "Tiles".into(), patterns: vec![PatternDef::new("Letters", vec![tile])], ..Default::default() };
+            let read = read(&write(&lib), "x").unwrap();
+            let NodeKind::Text(t) = &read.patterns[0].art[0].children().unwrap()[0].kind else { panic!("type") };
+            t.runs[0].style.clone()
+        };
+        let damaged = CharStyle { size: -4.0, h_scale: 1e9, small_caps: Some(500.0), ..Default::default() };
+        let kept = read_style(damaged);
+        assert_eq!((kept.size, kept.h_scale, kept.small_caps), (CharStyle::default().size, crate::MAX_COORD, Some(200.0)));
+        let fine = CharStyle { size: 12.345, h_scale: 87.5, small_caps: Some(71.25), ..Default::default() };
+        assert_eq!(read_style(fine.clone()), fine);
+    }
+
+    #[test]
+    fn vcstyles_round_trip_keeps_a_topmost_compound_pattern_mask() {
+        use crate::{Node, NodeId, NodeKind};
+        use craft_geom::{FillRule, Rect, shapes};
+
+        let art = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), Appearance::default_art());
+        let contour = Node::path(NodeId(2), shapes::rectangle(Rect::new(10.0, 20.0, 40.0, 60.0)), Appearance::default());
+        let mut mask = Node::new(NodeId(3), NodeKind::Compound { children: vec![Arc::new(contour)], rule: FillRule::EvenOdd });
+        mask.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 2.0).into();
+        mask.set_clipping_path(true);
+        let mut clip = Node::group(NodeId(4), vec![Arc::new(art.clone()), Arc::new(mask.clone())]);
+        clip.set_clips(true);
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef::new("Clipped", vec![Arc::new(clip)]));
+        let paint = Paint::Pattern { pattern: "Clipped".into(), xf: Default::default() };
+        d.graphic_styles.push(GraphicStyle::new("Pattern", Appearance::basic(paint, Paint::None, 0.0)));
+        let before = d.clone();
+        let lib = StyleLibrary::from_document(&d, &[], "Mine".into()).unwrap();
+        let original = lib.clone();
+        let decoded = read(&write(&lib), "Fallback").unwrap();
+        let root = decoded.patterns.first().unwrap().art.first().unwrap();
+        let decoded_mask = root.clipping_path().unwrap();
+        assert_eq!(decoded_mask.kind, mask.kind, "the original compound geometry clips, rather than the artwork");
+        assert_eq!(decoded_mask.appearance, mask.appearance, "mask paint survives");
+        assert_eq!(root.children().unwrap().last().unwrap().as_ref(), &art, "clipped artwork survives");
+        assert_eq!(decoded.styles, lib.styles, "the style still paints the pattern");
+        assert_eq!(lib, original, "writing preserves the caller's topmost mask and mark");
+        assert_eq!(d, before, "extracting and writing a library preserves the document");
+    }
+
+    /// The clipping path in an opacity mask that objects of two patterns share is put first once, and the objects
+    /// go on sharing the mask.
+    #[test]
+    fn patterns_in_file_order_share_the_opacity_masks_their_objects_share() {
+        use crate::{Node, NodeId, OpacityMask};
+        use craft_geom::{Rect, shapes};
+
+        let path = |id: u64| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut top = path(2);
+        top.set_clipping_path(true);
+        let mut clip = Node::group(NodeId(3), vec![Arc::new(path(1)), Arc::new(top)]);
+        clip.set_clips(true);
+        let mask = OpacityMask::new(clip, true);
+        let masked = |id| Arc::new(path(id).with_mask(Some(Box::new(mask.clone()))));
+        let mut patterns = [PatternDef::new("Two", vec![masked(10), masked(11)]), PatternDef::new("One", vec![masked(12)])];
+
+        put_in_file_order(&mut patterns);
+        let objects = patterns.iter().flat_map(|p| &p.art);
+        let arts: Vec<_> = objects.filter_map(|n| n.extras().mask.as_deref()).map(|m| &m.art).collect();
+        assert_eq!(arts.len(), 3);
+        assert_eq!(arts.iter().filter(|art| Arc::ptr_eq(art, arts[0])).count(), 3);
+        let ids: Vec<u64> = arts[0].children().unwrap().iter().map(|n| n.id.0).collect();
+        assert_eq!(ids, [2, 1]);
+    }
+
+    /// A file keeps each clipping path first in its clip: a mark on another member of a pattern's
+    /// clip comes off, and the first member goes on clipping.
+    #[test]
+    fn a_pattern_read_from_a_library_clips_by_its_first_member() {
+        use crate::{Node, NodeId};
+        use craft_geom::{Rect, shapes};
+
+        let path = |id: u64| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut stale = path(2);
+        stale.set_clipping_path(true);
+        let mut clip = Node::group(NodeId(3), vec![Arc::new(path(1)), Arc::new(stale)]);
+        clip.set_clips(true);
+        let library = StyleLibrary { name: "Old".into(), patterns: vec![PatternDef::new("Clipped", vec![Arc::new(clip)])], ..Default::default() };
+        // Written as it is: `write` would put the marked member first.
+        let file = NativeFile { format: STYLES_EXT.into(), version: STYLES_VERSION, library };
+        let read = read(&serde_json::to_string(&file).unwrap(), "Old").unwrap();
+        let root = &read.patterns[0].art[0];
+        assert_eq!(root.clipping_path().map(|n| n.id), Some(NodeId(1)));
+        assert!(!root.children().unwrap()[1].is_clipping_path());
+    }
+
     #[test]
     fn a_library_saved_with_sorted_keys_is_still_a_library() {
         let lib = (*builtin_style_library("gradient-finishes").unwrap()).clone();
@@ -947,6 +1161,60 @@ mod tests {
         let g = GraphicStyle::new("G", Appearance::basic(Paint::Gradient(Box::new(gp)), Paint::None, 1.0)).standalone();
         let Paint::Gradient(gp) = g.appearance.fill_paint() else { panic!("a gradient") };
         assert!(gp.swatch.is_none() && gp.gradient.stops.iter().all(|s| s.swatch.is_none() && s.tint == 1.0));
+    }
+
+    /// A style read from a file that gives it an id, a linked fill and a linked stroke gradient has no id and no links, and
+    /// keeps the colors it shows.
+    #[test]
+    fn a_style_read_from_a_file_is_unlinked_from_its_swatches() {
+        let ink = Paint::Solid { color: hex("#ff8080"), swatch: Some("Red".into()), tint: 0.5 };
+        let mut gp = GradientPaint::new(gradient(GradientKind::Linear, &[(0.0, "#ff0000", 1.0), (1.0, "#8080ff", 1.0)]));
+        let plain = Paint::Gradient(Box::new(gp.clone()));
+        gp.swatch = Some("Sunset".into());
+        gp.gradient.stops[0].set_color(hex("#ff0000"), Some(("Red".into(), 1.0)));
+        gp.gradient.stops[1].set_color(hex("#8080ff"), Some(("Blue".into(), 0.5)));
+        let mut linked = GraphicStyle::new("Linked", Appearance::basic(ink, Paint::Gradient(Box::new(gp)), 1.0));
+        linked.id = 9;
+        let lib = read(&write(&StyleLibrary { name: "Mine".into(), styles: vec![linked], ..Default::default() }), "Mine").unwrap();
+        let style = lib.style("Linked").unwrap();
+        assert_eq!((style.id, style.appearance.fill_paint()), (0, Paint::solid(hex("#ff8080"))));
+        assert_eq!(style.appearance.stroke_paint(), plain);
+    }
+
+    /// A pattern tile's art, unlinked in a library taken from a document or read from a file that has the links, names no
+    /// swatch or graphic style and keeps the colors it shows.
+    #[test]
+    fn a_library_unlinks_the_art_of_its_pattern_tiles() {
+        use crate::{Node, NodeId};
+        use craft_geom::{Rect, shapes};
+
+        let mut gp = GradientPaint::new(gradient(GradientKind::Linear, &[(0.0, "#ff0000", 1.0), (1.0, "#0000ff", 1.0)]));
+        gp.swatch = Some("Sunset".into());
+        gp.gradient.stops[0].set_color(hex("#ff0000"), Some(("Red".into(), 1.0)));
+        gp.gradient.stops[1].set_color(hex("#0000ff"), Some(("Blue".into(), 1.0)));
+        let ink = Paint::Solid { color: hex("#ff8080"), swatch: Some("Red".into()), tint: 0.5 };
+        let look = Appearance::basic(Paint::Gradient(Box::new(gp.clone())), ink, 1.0);
+        let mut tile = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        tile.extras_mut().graphic_style = Some(7);
+        let art = Arc::new(Node::group(NodeId(2), vec![Arc::new(tile)]));
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef::new("Weave", vec![art]));
+        let paint = Paint::Pattern { pattern: "Weave".into(), xf: Default::default() };
+        d.graphic_styles.push(GraphicStyle::new("Woven", Appearance::basic(paint, Paint::None, 0.0)));
+
+        let before = d.clone();
+        let linked = StyleLibrary::from_document(&d, &["Woven".into()], "Mine".into()).unwrap();
+        let mut taken = linked.clone();
+        taken.unlink_tiles();
+        assert_eq!(d, before, "the document keeps its links");
+        gp.swatch = None;
+        gp.gradient.stops.iter_mut().for_each(|s| s.set_color(s.color, None));
+        for (case, lib) in [("taken from the document", taken), ("read from a file", read(&write(&linked), "Mine").unwrap())] {
+            let shown = &lib.patterns[0].art[0].children().unwrap()[0];
+            assert_eq!(shown.appearance.fill_paint(), Paint::Gradient(Box::new(gp.clone())), "{case}");
+            assert_eq!(shown.appearance.stroke_paint(), Paint::solid(hex("#ff8080")), "{case}");
+            assert_eq!(shown.extras().graphic_style, None, "{case}");
+        }
     }
 
     #[test]
