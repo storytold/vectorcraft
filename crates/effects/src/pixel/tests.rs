@@ -2016,6 +2016,282 @@ fn an_uneven_scale_only_turns_or_reflects_a_pattern() {
     assert_eq!(directional_texture(&[grain.clone(), stretch], 64), directional_texture(&[grain], 64));
 }
 
+/// Art over `rect` drawn with anti-aliasing.
+fn soft(rect: Rect) -> Option<ArtBounds> {
+    Some(ArtBounds { rect, soft: true })
+}
+
+/// The picture ends at the bounds of the art, however many lines the empty border of the raster
+/// around them holds: a line taken out at an edge comes from the line inside, and the line past the
+/// edge stays empty.
+#[test]
+fn deinterlace_ends_at_the_bounds_of_the_art_at_every_pixel_size() {
+    let bounds = Rect::new(1.0, 1.0, 5.0, 7.0);
+    // What lines 1 to 6 (from 0 at the top of the page) hold afterwards.
+    for (eliminate, held) in [("even", [2, 2, 2, 4, 4, 6]), ("odd", [1, 1, 3, 3, 5, 5])] {
+        // A border of two pixels is two lines tall, or a quarter of one.
+        for px in [1.0, 0.125] {
+            let origin = 1.0 - 2.0 * px;
+            let (w, h) = ((bounds.width() / px) as usize + 4, (bounds.height() / px) as usize + 4);
+            let center = |x: usize, y: usize| Point::new(origin + (x as f64 + 0.5) * px, origin + (y as f64 + 0.5) * px);
+            let s = PixelSpace { to_doc: Affine::translate((origin, origin)) * Affine::scale(px), px, line: 1.0, ..space(w, h) };
+            let mut d = image(w, h, |x, y| {
+                let p = center(x, y);
+                if bounds.contains(p) { grey(40 * p.y as u8) } else { [0; 4] }
+            });
+            fx("video.deinterlace", json!({ "eliminate": eliminate })).apply_to(&mut d, (w, h), &s, soft(bounds));
+            for y in 0..h {
+                for x in 0..w {
+                    let p = center(x, y);
+                    let want = if bounds.contains(p) { grey(40 * held[p.y as usize - 1]) } else { [0; 4] };
+                    assert_eq!(at(&d, w, x, y), want, "{eliminate}, {px}: {p:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Where the art starts past the middle of a line that stays, the line taken out below it is a copy
+/// of the next one in all its rows, at every pixel size.
+#[test]
+fn deinterlace_copies_no_line_that_the_art_covers_less_than_half_of() {
+    // How far down line 0 the art starts, and the line that line 1 becomes a copy of.
+    for (top, copied) in [(0.8, 2), (0.3, 0)] {
+        let bounds = Rect::new(0.0, top, 4.0, 5.0);
+        for px in [1.0, 0.125] {
+            let (w, h) = ((4.0 / px) as usize, (5.0 / px) as usize);
+            let s = PixelSpace { to_doc: Affine::scale(px), px, line: 1.0, ..space(w, h) };
+            let line = |y: usize| ((y as f64 + 0.5) * px) as u8;
+            let mut d = image(w, h, |_, y| if (y as f64 + 0.5) * px > top { grey(40 * (line(y) + 1)) } else { [0; 4] });
+            fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &s, soft(bounds));
+            let rows: Vec<_> = (0..h).filter(|y| line(*y) == 1).map(|y| at(&d, w, w / 2, y)).collect();
+            assert_eq!(rows, vec![grey(40 * (copied + 1)); (1.0 / px) as usize], "from {top}, {px}");
+        }
+    }
+}
+
+/// Art over one whole line and part of the line above it, taken out and with nothing to copy, stays
+/// as it is at every pixel size.
+#[test]
+fn deinterlace_leaves_art_without_another_line() {
+    let bounds = Rect::new(0.0, 0.75, 4.0, 2.0);
+    for px in [0.25, 0.125] {
+        let (w, h) = ((4.0 / px) as usize, (3.0 / px) as usize);
+        let s = PixelSpace { to_doc: Affine::scale(px), px, line: 1.0, ..space(w, h) };
+        let src = image(w, h, |_, y| match (y as f64 + 0.5) * px {
+            y if y < bounds.y0 || y > bounds.y1 => [0; 4],
+            y if y < 1.0 => grey(40),
+            _ => grey(200),
+        });
+        let mut d = src.clone();
+        fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &s, soft(bounds));
+        assert_eq!(d, src, "{px}");
+    }
+}
+
+/// A line inside the art is opaque when it copies a line that the art covers in part.
+#[test]
+fn deinterlace_fills_a_whole_line_from_a_partly_covered_one() {
+    let (w, h) = (2, 5);
+    // The art covers 70 percent of line 0.
+    let bounds = Rect::new(0.0, 0.3, 2.0, 5.0);
+    let mut d = image(w, h, |_, y| if y == 0 { [84, 84, 84, 179] } else { grey(40 * y as u8) });
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), soft(bounds));
+    for x in 0..w {
+        assert_eq!([0, 1, 2, 3].map(|y| at(&d, w, x, y)), [[84, 84, 84, 179], grey(120), grey(80), grey(80)], "column {x}");
+    }
+}
+
+/// Where the first row of pixels has its middle outside the art, which covers a twentieth of it, the line
+/// taken out below it is a copy of the next one.
+#[test]
+fn deinterlace_copies_no_row_with_its_middle_outside_the_art() {
+    let (w, h) = (2, 6);
+    // The middles of the rows lie at 0, 1, 2 and so on.
+    let s = PixelSpace { to_doc: Affine::translate((0.0, -0.5)), ..space(w, h) };
+    let bounds = Rect::new(0.0, 0.45, 2.0, 5.5);
+    let src = image(w, h, |_, y| if y == 0 { [6, 6, 6, 13] } else { grey(40 * y as u8) });
+    for create in ["duplication", "interpolation"] {
+        let mut d = src.clone();
+        fx("video.deinterlace", json!({"eliminate": "even", "create": create})).apply_to(&mut d, (w, h), &s, soft(bounds));
+        for x in 0..w {
+            assert_eq!([0, 1, 2].map(|y| at(&d, w, x, y)), [[6, 6, 6, 13], grey(80), grey(80)], "{create}, column {x}");
+        }
+    }
+}
+
+/// A line whose only source is a row that the art covers a twentieth of gets four times the coverage of
+/// that row at most.
+#[test]
+fn deinterlace_raises_a_faint_row_no_more_than_four_times() {
+    let (w, h) = (2, 4);
+    // The middles of the rows lie at 0, 1, 2 and 3. The art ends before the middle of line 2.
+    let s = PixelSpace { to_doc: Affine::translate((0.0, -0.5)), ..space(w, h) };
+    let bounds = Rect::new(0.0, 0.45, 2.0, 2.4);
+    let rows = [[6, 6, 6, 13], grey(40), grey(80), [0; 4]];
+    let mut d = image(w, h, |_, y| rows[y]);
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &s, soft(bounds));
+    for x in 0..w {
+        assert_eq!([0, 1, 2, 3].map(|y| at(&d, w, x, y)), [rows[0], [24, 24, 24, 52], rows[2], rows[3]], "column {x}");
+    }
+}
+
+/// Art drawn without anti-aliasing paints a pixel in full or not at all, so a copy of a line that the
+/// edge cuts has the opacity of that line, and a line that the edge cuts takes that of the one it copies.
+#[test]
+fn deinterlace_keeps_the_opacity_of_art_with_hard_edges() {
+    let (w, h) = (2, 5);
+    let half = |tone: u8| [tone, tone, tone, 128];
+    let rows = |d: &[u8]| [0, 1, 2, 3].map(|y| at(d, w, 1, y));
+    let run = |top: f64, row: &dyn Fn(usize) -> [u8; 4]| {
+        let mut d = image(w, h, |_, y| row(y));
+        let bounds = ArtBounds { rect: Rect::new(0.0, top, 2.0, 5.0), soft: false };
+        fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), Some(bounds));
+        d
+    };
+    let first_kept = run(0.3, &|y| half(20 * (y as u8 + 1)));
+    assert_eq!(rows(&first_kept), [half(20), half(20), half(60), half(60)]);
+    let first_taken_out = run(1.3, &|y| match y {
+        0 => [0; 4],
+        1 => [10, 10, 10, 64],
+        y => half(20 * (y as u8 + 1)),
+    });
+    assert_eq!(rows(&first_taken_out), [[0; 4], half(60), half(60), half(60)]);
+}
+
+/// A soft pixel at the edge of the art with its center outside the bounds takes the color of the line
+/// inside, in its own column, and keeps its coverage.
+#[test]
+fn deinterlace_keeps_the_columns_of_soft_edges() {
+    // Two pixels wide: 40 on the left, 200 on the right. The art starts at 1.7.
+    let (w, h) = (2, 5);
+    let color = |x: usize| if x == 0 { 40 } else { 200 };
+    let mut d = image(w, h, |x, y| match y {
+        0 => [0; 4],
+        1 => [12, 12, 12, 77],
+        _ => grey(color(x)),
+    });
+    let bounds = Rect::new(0.0, 1.7, 2.0, 5.0);
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), soft(bounds));
+    assert_eq!([at(&d, w, 0, 1), at(&d, w, 1, 1)], [[12, 12, 12, 77], [60, 60, 60, 77]]);
+}
+
+/// A pixel cut by the top edge takes its new color at partial coverage even when its center is
+/// inside the art. Fully covered rows stay opaque.
+#[test]
+fn deinterlace_caps_coverage_at_an_edge_inside_the_pixel() {
+    let (w, h) = (2, 5);
+    let bounds = Rect::new(0.0, 1.4, 2.0, 5.0);
+    let mut d = image(w, h, |_, y| match y {
+        0 => [0; 4],
+        1 => [24, 24, 24, 153],
+        y => grey(40 * y as u8),
+    });
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), soft(bounds));
+    for x in 0..w {
+        assert_eq!([1, 2, 3, 4].map(|y| at(&d, w, x, y)), [[48, 48, 48, 153], grey(80), grey(80), grey(160)]);
+    }
+}
+
+/// A pixel cut by the top edge takes the neighboring line's premultiplied gray at partial
+/// coverage. Fully covered rows keep the art's opacity.
+#[test]
+fn deinterlace_keeps_translucent_art_at_a_partial_edge() {
+    let (w, h) = (2, 5);
+    let bounds = Rect::new(0.0, 1.7, 2.0, 5.0);
+    let mut d = image(w, h, |_, y| match y {
+        0 => [0; 4],
+        1 => [6, 6, 6, 38],
+        y => [32 * y as u8, 32 * y as u8, 32 * y as u8, 128],
+    });
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), soft(bounds));
+    for x in 0..w {
+        assert_eq!(at(&d, w, x, 1), [19, 19, 19, 38]);
+        for y in 2..h {
+            assert_eq!(at(&d, w, x, y)[3], 128);
+        }
+    }
+}
+
+/// A narrow strip near the right edge of a wide pixel lets each removed row copy the row above.
+#[test]
+fn deinterlace_samples_a_strip_inside_wide_pixels() {
+    let (w, h) = (2, 6);
+    let s = PixelSpace { to_doc: Affine::scale_non_uniform(4.0, 1.0), px: 2.0, ..space(w, h) };
+    let bounds = Rect::new(3.25, 0.0, 3.75, 6.0);
+    let src = image(w, h, |x, y| match (x, y % 2) {
+        (0, 0) => {
+            let gray = 4 + y as u8;
+            [gray, gray, gray, 16]
+        }
+        (0, _) => [24, 24, 24, 32],
+        _ => [0; 4],
+    });
+    let mut d = src.clone();
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &s, soft(bounds));
+    for y in (1..h).step_by(2) {
+        for x in 0..w {
+            assert_eq!(at(&d, w, x, y), at(&src, w, x, y - 1), "column {x}, row {y}");
+        }
+    }
+}
+
+/// Columns that the art covers in part, with their centers outside it, each copy their own colors.
+#[test]
+fn deinterlace_copies_each_column_of_a_subpixel_strip() {
+    let (w, h) = (2, 6);
+    let bounds = Rect::new(0.6, 0.0, 1.4, 6.0);
+    // The strip covers 40 percent of each column, with both pixel centers outside the art.
+    let src = image(w, h, |x, y| {
+        let gray = 10 + 40 * x as u8 + 8 * y as u8;
+        [gray, gray, gray, 102]
+    });
+    let mut d = src.clone();
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), soft(bounds));
+    for y in 0..h {
+        for x in 0..w {
+            assert_eq!(at(&d, w, x, y), at(&src, w, x, y - y % 2), "column {x}, row {y}");
+        }
+    }
+}
+
+/// A soft column at the left edge of the art takes nothing from the opaque column beside it.
+#[test]
+fn deinterlace_copies_the_fractional_left_edge_in_its_own_column() {
+    let (w, h) = (4, 4);
+    let bounds = Rect::new(0.7, 0.0, 4.0, 4.0);
+    // The left edge has its own gray and covers 30 percent of its column.
+    let src = image(w, h, |x, y| {
+        if x == 0 {
+            let gray = 20 + 8 * y as u8;
+            [gray, gray, gray, 77]
+        } else {
+            grey(180)
+        }
+    });
+    let mut d = src.clone();
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), soft(bounds));
+    for y in [1, 3] {
+        assert_eq!(at(&d, w, 0, y), at(&src, w, 0, y - 1), "row {y}");
+    }
+}
+
+/// A soft pixel at the edge of the art with its center outside the bounds takes the color of the line
+/// inside and keeps its coverage.
+#[test]
+fn deinterlace_keeps_the_coverage_of_soft_edges() {
+    let (w, h) = (3, 5);
+    // The art starts at 1.7, so it covers three tenths of the pixels of line 1.
+    let mut d = image(w, h, |_, y| match y {
+        0 => [0; 4],
+        1 => [12, 12, 12, 77],
+        y => grey(40 * y as u8),
+    });
+    let bounds = Rect::new(0.0, 1.7, 3.0, 5.0);
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), soft(bounds));
+    assert_eq!([0, 1, 2, 3, 4].map(|y| at(&d, w, 1, y)), [[0; 4], [24, 24, 24, 77], grey(80), grey(80), grey(160)]);
+}
+
 /// De-Interlace's lines before a quarter turn lie on the document's raster grid wherever the
 /// object's centre is, so neighbouring columns are never in the same field.
 #[test]

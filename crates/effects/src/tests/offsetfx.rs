@@ -106,7 +106,10 @@ fn a_path_whose_outline_is_too_complex_to_offset_is_offset_as_it_is() {
     let offset = |p: &PathData| craft_pathops::try_offset_path(p, 3.0, Join::Miter, 4.0);
     let outline = crate::offset::fill_outline(&star, FillRule::EvenOdd, false).unwrap();
     assert!(offset(&outline).is_err());
-    assert_eq!(offset_filled(&star, FillRule::EvenOdd, 3.0, Join::Miter, 4.0), Ok(offset(&star).unwrap()));
+    let offset_fill = || offset_filled(&star, FillRule::EvenOdd, 3.0, Join::Miter, 4.0);
+    let expected = Ok(offset(&star).unwrap());
+    assert_eq!(offset_fill(), expected);
+    assert_eq!(crate::noting_incomplete_effects(offset_fill), (expected, true));
 }
 
 /// `d` filled by the even-odd rule, with a stroke of its own alone.

@@ -17,7 +17,7 @@ use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, recolor_node, replace_links};
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind};
+use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind};
 
 use crate::addons::duotone::{Duotone, SwatchKinds};
 use crate::member_images::Spread;
@@ -414,8 +414,9 @@ fn from_hsl([h, s, l]: [f32; 3]) -> [f32; 3] {
     [hue(h + 1.0 / 3.0), hue(h), hue(h - 1.0 / 3.0)]
 }
 
-/// Gives the key of an embedded image recoloured by a map (`None`: leave it as it is).
-pub type ImageHook<'a> = dyn FnMut(&str, &ColorMap) -> Option<String> + 'a;
+/// Takes an image key, a color map, and the object's embedded profile flag.
+/// Returns the recolored image key, or `None` to keep the image as it is.
+pub type ImageHook<'a> = dyn FnMut(&str, &ColorMap, bool) -> Option<String> + 'a;
 
 /// The live visitor: every colour through `map` (paints with their swatch links, the document's
 /// swatches being `swatches`), embedded images through the hook.
@@ -442,9 +443,12 @@ impl ColorVisitor for Live<'_, '_> {
     fn color(&mut self, c: Color) -> Color {
         self.map.apply(c)
     }
+    fn type_paths(&self) -> bool {
+        true
+    }
     // No mask is left on the images it recolors: `show_color_masks` made the masked pixels their own.
-    fn image(&mut self, key: &str, _embedded_profile: bool, _masked: bool) -> Option<String> {
-        (self.images)(key, self.map)
+    fn image(&mut self, key: &str, embedded_profile: bool, _masked: bool) -> Option<String> {
+        (self.images)(key, self.map, embedded_profile)
     }
 }
 
@@ -481,6 +485,7 @@ pub fn adjust(n: &Node, outer: &[Effect], swatches: &SwatchKinds, images: &mut I
             }
         }
     }
+    adjust_type_frame(n, &mut m, swatches);
     adjust_rows(n, &mut m, swatches, false);
     let adjustments: Vec<Effect> = n.appearance.effects.iter().chain(outer).filter(|e| visible_adjustment(e)).cloned().collect();
     if let Some(map) = color_map(&adjustments) {
@@ -553,7 +558,7 @@ pub(crate) fn solid_source_recolored(doc: Option<&Document>, n: &Node, own: bool
     }
     adjust_rows(n, &mut m, &swatches, true);
     if let Some(map) = own {
-        let images = &mut |_: &str, _: &ColorMap| None;
+        let images = &mut |_: &str, _: &ColorMap, _: bool| None;
         recolor_node(m.get_or_insert_with(|| n.clone()), Reach::ALL, &mut Live { map: &map, swatches: &swatches, images });
     }
     m
@@ -562,7 +567,7 @@ pub(crate) fn solid_source_recolored(doc: Option<&Document>, n: &Node, own: bool
 /// `n`, plain art that a 3D effect builds solids from, with the color adjustments in it applied, its own
 /// included, and without them. `None` when it has none. Swatches are those of `doc`.
 pub(crate) fn member_recolored(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    adjust(n, &[], &|name| doc.and_then(|d| crate::addons::duotone::swatch_kind(d, name)), &mut |_, _| None, &|_| false)
+    adjust(n, &[], &|name| doc.and_then(|d| crate::addons::duotone::swatch_kind(d, name)), &mut |_, _, _| None, &|_| false)
 }
 
 /// `n` with the color adjustments of its fills and strokes applied, or `None` when they have none.
@@ -596,21 +601,50 @@ fn adjust_rows(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds, hide: boo
             map_paint(stain, &map, swatches);
         }
         if let Some(it) = changed.appearance.items.get_mut(i) {
-            map_paint(it.paint_mut(), &map, swatches);
-            // Generated art can use the paint the row had before separation.
-            let source = match it {
-                AppearanceItem::Fill(fill) => &mut fill.plate_source,
-                AppearanceItem::Stroke(stroke) => &mut stroke.plate_source,
-            };
-            if let Some(source) = source.as_deref_mut() {
-                map_paint(source, &map, swatches);
-            }
+            map_row(it, &map, swatches);
             if hide {
                 it.effects_mut().iter_mut().filter(|e| is_adjustment(&e.id)).for_each(|e| e.visible = false);
             } else {
                 it.effects_mut().retain(|e| !is_adjustment(&e.id));
             }
         }
+    }
+}
+
+/// The paint of a fill or stroke through `map`, with the paint that it had before separation, which
+/// generated art can use.
+fn map_row(item: &mut AppearanceItem, map: &ColorMap, swatches: &SwatchKinds) {
+    map_paint(item.paint_mut(), map, swatches);
+    let source = match item {
+        AppearanceItem::Fill(fill) => &mut fill.plate_source,
+        AppearanceItem::Stroke(stroke) => &mut stroke.plate_source,
+    };
+    if let Some(source) = source.as_deref_mut() {
+        map_paint(source, map, swatches);
+    }
+}
+
+/// Apply the adjustments of the frame or path of type `n`: those of its fills and strokes, then its own.
+fn adjust_type_frame(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds) {
+    let NodeKind::Text(text) = &n.kind else { return };
+    let Some(frame) = text.type_path_paint.as_deref() else { return };
+    let own = color_map(&frame.effects);
+    if own.is_none() && !frame.items.iter().any(|item| color_map(item.effects()).is_some()) {
+        return;
+    }
+    let NodeKind::Text(text) = &mut m.get_or_insert_with(|| n.clone()).kind else { return };
+    let Some(frame) = text.type_path_paint.as_deref_mut() else { return };
+    for item in &mut frame.items {
+        if let Some(map) = color_map(item.effects()) {
+            map_row(item, &map, swatches);
+            item.effects_mut().retain(|e| !is_adjustment(&e.id));
+        }
+        if let Some(map) = &own {
+            map_row(item, map, swatches);
+        }
+    }
+    if own.is_some() {
+        frame.effects.retain(|e| !is_adjustment(&e.id));
     }
 }
 
@@ -838,6 +872,21 @@ pub fn adjust_in_document(d: &mut Document, n: &Node, symbol_art: Option<Node>) 
     adjust_noting_images(d, n, symbol_art, &mut |_| {})
 }
 
+/// `source` with `map` applied to the color each pixel is drawn in. That of a CMYK image is the one the
+/// working CMYK profile gives its inks, or with `embedded` the profile in the image. `None` when nothing
+/// changes or the image can't be read.
+fn recolored_blob(source: &ImageBlob, map: &ColorMap, embedded: bool) -> Option<ImageBlob> {
+    if !source.is_cmyk() {
+        return source.map_rgb(|rgb| map.apply_rgb8(rgb));
+    }
+    source.map_colors(embedded, |ink| {
+        let [r, g, b, _] = ink.to_rgba8(1.0);
+        let shown = [r, g, b];
+        let out = map.apply_rgb8(shown);
+        if out == shown { ink } else { Color::from_display_rgb(out.map(|v| f32::from(v) / 255.0)) }
+    })
+}
+
 /// [`adjust_in_document`] that calls `added` with the key of each image it adds to `d`: not with that
 /// of a recolored copy that `d` had already.
 pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Option<Node>, added: &mut dyn FnMut(&str)) -> Option<Node> {
@@ -864,11 +913,14 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
     let mut masked = vec![];
     color_mask_keys(src, &mut masked);
     masked.retain(|k| d.images.contains_key(*k));
+    let color_mode = d.color_mode;
     let recolored = RECOLORED.get();
-    let mut hook = |key: &str, map: &ColorMap| -> Option<String> {
+    let mut hook = |key: &str, map: &ColorMap, embedded: bool| -> Option<String> {
         let source = d.images.get(key)?;
         let from = source.bytes.clone();
-        if let Some((_, copy)) = shared_copy(&from, map).filter(|(_, k)| k.as_ref().is_none_or(|k| d.images.contains_key(k))) {
+        // CMYK images use the embedded profile when requested in a non-CMYK document.
+        let own_profile = embedded && color_mode != ColorMode::Cmyk && source.is_cmyk();
+        if let Some((_, _, copy)) = shared_copy(&from, map, own_profile).filter(|(_, _, k)| k.as_ref().is_none_or(|k| d.images.contains_key(k))) {
             return copy;
         }
         // Only an image that is made takes from the allowance.
@@ -878,9 +930,9 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
                 return None;
             }
         }
-        let blob = source.map_rgb(|rgb| map.apply_rgb8(rgb));
+        let blob = recolored_blob(source, map, own_profile);
         let k = blob.as_ref().map(|b| b.content_key());
-        share_copy(&from, map, k.as_ref());
+        share_copy(&from, map, own_profile, k.as_ref());
         let (blob, k) = blob.zip(k)?;
         let to = &d
             .images
@@ -895,15 +947,18 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
         }
         Some(k)
     };
-    adjust(src, &[], &|name| kinds.get(name).copied(), &mut hook, &|key| masked.contains(&key))
+    // Placements with the same adjustments and profile choice can share a recolored copy.
+    sharing_recolored_images(|| adjust(src, &[], &|name| kinds.get(name).copied(), &mut hook, &|key| masked.contains(&key)))
 }
 
 /// Maximum number of recent copies cached per embedded image.
 const MAX_SHARED_COPIES_PER_IMAGE: usize = 64;
 
-/// The encoded bytes of an embedded image and its recent copies in insertion order. Each entry
-/// stores the adjustments and the copy's name, or `None` for the name if the image is unchanged.
-type SharedCopies = (Arc<Vec<u8>>, VecDeque<(ColorMap, Option<String>)>);
+/// The adjustments, whether the embedded profile is used, and the copy's name if one was made.
+type SharedCopy = (ColorMap, bool, Option<String>);
+
+/// The encoded bytes of an embedded image and its recent copies in insertion order.
+type SharedCopies = (Arc<Vec<u8>>, VecDeque<SharedCopy>);
 
 thread_local! {
     /// The cache for the outermost [`sharing_recolored_images`] call, keyed by the address of each
@@ -912,7 +967,8 @@ thread_local! {
 }
 
 /// Runs `f` with a cache of recent recolorings from [`adjust_in_document`]. Nearby steps of a blend
-/// can reuse copies with the same adjustments. An evicted copy can be recolored again.
+/// can reuse copies with the same adjustments and profile choice. Evicted copies can be recolored
+/// again.
 pub(crate) fn sharing_recolored_images<R>(f: impl FnOnce() -> R) -> R {
     struct End(bool);
     impl Drop for End {
@@ -926,9 +982,11 @@ pub(crate) fn sharing_recolored_images<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Finds the newest cached copy of `bytes` with matching adjustments and returns its entry.
-fn shared_copy(bytes: &Arc<Vec<u8>>, map: &ColorMap) -> Option<(ColorMap, Option<String>)> {
-    SHARED.with_borrow(|shared| shared.as_ref()?.get(&Arc::as_ptr(bytes))?.1.iter().rev().find(|(with, _)| with == map).cloned())
+/// Finds the newest cached entry for `bytes` with matching adjustments and profile choice.
+fn shared_copy(bytes: &Arc<Vec<u8>>, map: &ColorMap, own_profile: bool) -> Option<SharedCopy> {
+    SHARED.with_borrow(|shared| {
+        shared.as_ref()?.get(&Arc::as_ptr(bytes))?.1.iter().rev().find(|(with, profile, _)| with == map && *profile == own_profile).cloned()
+    })
 }
 
 /// Drops the cached copies of the image in `bytes`, which releases its bytes.
@@ -940,15 +998,16 @@ pub(crate) fn forget_shared_copies(bytes: &Arc<Vec<u8>>) {
     });
 }
 
-/// Caches the copy of `bytes` made with `map`, evicting the oldest entry when the cache is full for this image.
-fn share_copy(bytes: &Arc<Vec<u8>>, map: &ColorMap, copy: Option<&String>) {
+/// Caches the copy of `bytes` made with `map` and the chosen profile, evicting the oldest entry
+/// when the cache is full for this image.
+fn share_copy(bytes: &Arc<Vec<u8>>, map: &ColorMap, own_profile: bool, copy: Option<&String>) {
     SHARED.with_borrow_mut(|shared| {
         if let Some(shared) = shared {
             let (_, copies) = shared.entry(Arc::as_ptr(bytes)).or_insert_with(|| (bytes.clone(), VecDeque::new()));
             if copies.len() == MAX_SHARED_COPIES_PER_IMAGE {
                 copies.pop_front();
             }
-            copies.push_back((map.clone(), copy.cloned()));
+            copies.push_back((map.clone(), own_profile, copy.cloned()));
         }
     });
 }
@@ -962,7 +1021,8 @@ thread_local! {
 }
 
 /// Runs `f` while [`adjust_in_document`] calls `each` on this thread with the encoded bytes of
-/// every embedded image it recolors and those of the recolored copy it puts in the document.
+/// every embedded image it recolors and those of the recolored copy it puts in the document, once in each
+/// call for an image, adjustment, and profile choice.
 pub fn with_recolored_images<R>(each: RecoloredImage, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<RecoloredImage>);
     impl Drop for Restore {
@@ -977,9 +1037,9 @@ pub fn with_recolored_images<R>(each: RecoloredImage, f: impl FnOnce() -> R) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_geom::{Rect, shapes};
+    use craft_geom::{Point, Rect, shapes};
     use serde_json::json;
-    use vectorcraft_doc::{Appearance, NodeId};
+    use vectorcraft_doc::{Appearance, CharStyle, NodeId, TextKind, TextObject};
 
     fn map(id: &str, params: Value) -> ColorMap {
         color_map(&[Effect { id: id.into(), params, visible: true }]).unwrap()
@@ -995,11 +1055,13 @@ mod tests {
         let adjustment = |brightness| map("adjust.brightnessContrast", json!({"brightness": brightness}));
         sharing_recolored_images(|| {
             for brightness in 0..=MAX_SHARED_COPIES_PER_IMAGE {
-                share_copy(&bytes, &adjustment(brightness), None);
+                share_copy(&bytes, &adjustment(brightness), false, None);
             }
-            assert!(shared_copy(&bytes, &adjustment(0)).is_none());
+            assert!(shared_copy(&bytes, &adjustment(0), false).is_none());
             for brightness in 1..=MAX_SHARED_COPIES_PER_IMAGE {
-                assert!(shared_copy(&bytes, &adjustment(brightness)).is_some());
+                let map = adjustment(brightness);
+                assert!(shared_copy(&bytes, &map, false).is_some());
+                assert!(shared_copy(&bytes, &map, true).is_none());
             }
         });
     }
@@ -1097,17 +1159,17 @@ mod tests {
         let mut g = Node::group(NodeId(1), vec![leaf(2), leaf(3)]);
         g.appearance.effects.push(Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true });
         assert!(has_adjustment(&g));
-        let out = adjust(&g, &[], &|_| None, &mut |_, _| None, &|_| true).unwrap();
+        let out = adjust(&g, &[], &|_| None, &mut |_, _, _| None, &|_| true).unwrap();
         assert!(out.appearance.effects.is_empty());
         for c in out.children().unwrap() {
             assert_eq!(c.appearance.fill_paint().color().unwrap().to_hex(), "#00ff00");
         }
         // A hidden effect does nothing; a stroke's own effect recolours just that stroke.
         g.appearance.effects[0].visible = false;
-        assert!(!has_adjustment(&g) && adjust(&g, &[], &|_| None, &mut |_, _| None, &|_| true).is_none());
+        assert!(!has_adjustment(&g) && adjust(&g, &[], &|_| None, &mut |_, _, _| None, &|_| true).is_none());
         let mut p = Node::path(NodeId(5), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
         p.appearance.items[1].effects_mut().push(Effect { id: "adjust.levels".into(), params: json!({"outputBlack": 255}), visible: true });
-        let out = adjust(&p, &[], &|_| None, &mut |_, _| None, &|_| true).unwrap();
+        let out = adjust(&p, &[], &|_| None, &mut |_, _, _| None, &|_| true).unwrap();
         assert_eq!(out.appearance.items[1].paint().color().unwrap().to_hex(), "#ffffff");
         assert_eq!(out.appearance.items[0].paint(), p.appearance.items[0].paint());
         assert!(out.appearance.items[1].effects().is_empty());
@@ -1132,7 +1194,7 @@ mod tests {
             effect("stylize.dropShadow", json!({})),
         ];
 
-        let out = adjust(&group, &around, &|_| None, &mut |_, _| None, &|_| true).unwrap();
+        let out = adjust(&group, &around, &|_| None, &mut |_, _, _| None, &|_| true).unwrap();
 
         let inner = &out.children().unwrap()[0];
         assert!(inner.appearance.effects.is_empty(), "{:?}", inner.appearance.effects);
@@ -1153,7 +1215,7 @@ mod tests {
         let mut group = Node::group(NodeId(1), vec![Arc::new(instance)]);
         group.appearance.effects.push(effect("adjust.levels", json!({"outputBlack": 50})));
 
-        let out = adjust(&group, &[], &|_| None, &mut |_, _| None, &|_| true).unwrap();
+        let out = adjust(&group, &[], &|_| None, &mut |_, _, _| None, &|_| true).unwrap();
 
         let instance = &out.children().unwrap()[0].appearance;
         assert_eq!(instance.fill_paint().color().unwrap().to_hex(), "#00ff00");
@@ -1177,7 +1239,7 @@ mod tests {
         let mut group = Node::group(NodeId(1), vec![Arc::new(blend), Arc::new(square(6))]);
         group.appearance.effects.push(effect("adjust.hueSaturation", json!({"hue": 120})));
 
-        let out = adjust(&group, &[], &|_| None, &mut |_, _| None, &|_| true).unwrap();
+        let out = adjust(&group, &[], &|_| None, &mut |_, _, _| None, &|_| true).unwrap();
 
         let [blend, beside] = out.children().unwrap().as_slice() else { panic!("two members") };
         let [grouped, path] = blend.children().unwrap().as_slice() else { panic!("two keys") };
@@ -1208,7 +1270,7 @@ mod tests {
         let stroke = line.appearance.stroke_mut().unwrap();
         (stroke.paint, stroke.plate_source) = (Paint::solid(Color::WHITE), Some(Box::new(red())));
         let source = |n: &Node| n.appearance.stroke().unwrap().plate_source.as_deref().unwrap().color().unwrap().to_hex();
-        let adjusted = |n: &Node| adjust(n, &[], &|_| None, &mut |_, _| None, &|_| true).unwrap();
+        let adjusted = |n: &Node| adjust(n, &[], &|_| None, &mut |_, _, _| None, &|_| true).unwrap();
 
         let mut group = Node::group(NodeId(2), vec![Arc::new(line.clone())]);
         group.appearance.effects.push(turn());
@@ -1233,6 +1295,146 @@ mod tests {
     }
 
     #[test]
+    fn a_group_adjustment_recolors_a_live_type_frame() {
+        let mut text = TextObject::point(Point::ZERO, "Type", CharStyle::default());
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)) };
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let mut frame = Appearance::basic(red.clone(), red, 2.0);
+        let invert = Effect { id: "addon.color.invert".into(), params: json!({}), visible: true };
+        frame.items[1].effects_mut().push(invert.clone());
+        frame.effects.push(invert);
+        text.type_path_paint = Some(Box::new(frame));
+        let mut group = Node::group(NodeId(1), vec![Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(text))))]);
+        let levels = json!({"outputWhite": 128});
+        group.appearance.effects.push(Effect { id: "adjust.levels".into(), params: levels.clone(), visible: true });
+
+        let out = adjust(&group, &[], &|_| None, &mut |_, _, _| None, &|_| true).unwrap();
+        let frame = out.children().unwrap()[0].type_path_shape().unwrap();
+        let invert = map("addon.color.invert", json!({}));
+        let levels = map("adjust.levels", levels);
+        let fill = invert.apply(Color::rgb(1.0, 0.0, 0.0));
+        let stroke = invert.apply(fill);
+        assert_eq!(frame.appearance.fill_paint().color(), Some(levels.apply(fill)));
+        assert_eq!(frame.appearance.stroke_paint().color(), Some(levels.apply(stroke)));
+        assert!(frame.appearance.effects.is_empty());
+        assert!(frame.appearance.items[1].effects().is_empty());
+    }
+
+    thread_local! {
+        static COPIES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A CMYK image is recolored from the color that the working CMYK profile shows its inks in, which is not
+    /// the color the inks give without a profile. Inks whose color stays keep their amounts.
+    #[test]
+    fn a_cmyk_image_is_recolored_from_the_color_its_inks_show() {
+        use vectorcraft_doc::cmyk::Inks;
+
+        let colors = |blob: &ImageBlob| {
+            let mut seen = vec![];
+            blob.map_rgb(|rgb| {
+                seen.push(rgb);
+                rgb
+            });
+            seen
+        };
+        let source = ImageBlob::cmyk_tiff(&Inks::new(2, 2, [0, 255, 0, 0].repeat(4)).unwrap()).unwrap();
+        let [r, g, b, _] = Color::cmyk(0.0, 1.0, 0.0, 0.0).to_rgba8(1.0);
+        assert_ne!(colors(&source), [[r, g, b]], "the profile shows another color");
+        let hue = map("adjust.hueSaturation", json!({"hue": 120}));
+        let recolored = recolored_blob(&source, &hue, false).unwrap();
+        assert_eq!(colors(&recolored), [hue.apply_rgb8([r, g, b])]);
+
+        assert!(recolored_blob(&source, &map("adjust.hueSaturation", json!({"hue": 0})), false).is_none());
+    }
+
+    /// An image marked to show its inks through the CMYK profile it embeds is recolored from those colors in
+    /// an RGB document, and from the document's in a CMYK document.
+    #[test]
+    fn an_adjusted_cmyk_image_keeps_to_the_profile_it_shows_through() {
+        use vectorcraft_doc::cmyk::Inks;
+        use vectorcraft_doc::color::cms;
+
+        let inks = Inks::new(2, 2, [0, 255, 0, 0].repeat(4)).unwrap();
+        let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap();
+        let place = |id, embedded| {
+            let image = vectorcraft_doc::ImageObject {
+                key: "ink".into(),
+                width: 2,
+                height: 2,
+                xf: kurbo::Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let mut n = Node::new(NodeId(id), NodeKind::Image(Box::new(image)));
+            n.extras_mut().embedded_profile = embedded;
+            n
+        };
+        let recolored = |mode, mut n: Node| {
+            let mut d = Document::new_with_mode(100.0, 100.0, mode);
+            d.images.insert("ink".into(), blob.clone());
+            n.appearance.effects.push(Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true });
+            adjust_in_document(&mut d, &n, None).unwrap()
+        };
+        let image_key = |n: &Node| {
+            let NodeKind::Image(im) = &n.kind else { panic!("an image") };
+            im.key.clone()
+        };
+        let single_keys = |mode| [image_key(&recolored(mode, place(1, true))), image_key(&recolored(mode, place(2, false)))];
+        let in_rgb = single_keys(ColorMode::Rgb);
+        assert_ne!(in_rgb[0], in_rgb[1], "the profiles differ");
+        let group = Node::group(NodeId(3), vec![Arc::new(place(1, true)), Arc::new(place(2, false))]);
+        let out = recolored(ColorMode::Rgb, group);
+        let group_keys: Vec<_> = out.children().unwrap().iter().map(|child| image_key(child)).collect();
+        assert_eq!(group_keys, in_rgb);
+        let in_cmyk = single_keys(ColorMode::Cmyk);
+        assert_eq!(in_cmyk[0], in_cmyk[1]);
+    }
+
+    /// The places of one embedded image in a recolored group share one recolored copy, which is made once.
+    #[test]
+    fn an_image_in_several_places_is_recolored_once() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
+        use vectorcraft_doc::{ImageBlob, ImageObject};
+
+        let pixels = Image::from_raw(1, 1, ChannelLayout::Rgba, SampleType::U8, vec![255, 0, 0, 255]).unwrap();
+        let png = craft_image_codecs::encode(&pixels, Format::Png, &EncodeOptions::default()).unwrap();
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert("pic".into(), ImageBlob::new("image/png", png));
+        let place = |id| {
+            let image = ImageObject {
+                key: "pic".into(),
+                width: 1,
+                height: 1,
+                xf: kurbo::Affine::translate((id as f64, 0.0)),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            Arc::new(Node::new(NodeId(id), NodeKind::Image(Box::new(image))))
+        };
+        let mut g = Node::group(NodeId(1), vec![place(2), place(3), place(4)]);
+        g.appearance.effects.push(Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true });
+
+        COPIES_MADE.set(0);
+        let out = with_recolored_images(|_, _| COPIES_MADE.set(COPIES_MADE.get() + 1), || adjust_in_document(&mut d, &g, None)).unwrap();
+        assert_eq!(COPIES_MADE.get(), 1);
+        assert_eq!(d.images.len(), 2, "the image and its recolored copy");
+        let mut keys = vec![];
+        out.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                keys.push(im.key.clone());
+            }
+        });
+        assert_eq!(keys.len(), 3);
+        for key in &keys {
+            assert!(key != "pic" && d.images.contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
     fn adjust_recolours_the_points_of_a_freeform_gradient() {
         use vectorcraft_doc::color::{Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint};
         let mut gp = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
@@ -1241,7 +1443,7 @@ mod tests {
         let fill = Appearance::basic(Paint::Gradient(Box::new(gp)), Paint::None, 0.0);
         let mut p = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), fill);
         p.appearance.effects.push(Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true });
-        let out = adjust(&p, &[], &|_| None, &mut |_, _| None, &|_| true).unwrap();
+        let out = adjust(&p, &[], &|_| None, &mut |_, _, _| None, &|_| true).unwrap();
         let Paint::Gradient(g) = out.appearance.fill_paint() else { panic!("a gradient fill") };
         // The points are what a freeform gradient draws from, not its stops.
         let hexes: Vec<String> = g.freeform.as_ref().unwrap().points.iter().map(|p| p.color.to_hex()).collect();

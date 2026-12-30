@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 
-use vectorcraft_doc::{SymbolSwap, SymbolVariant, TextKind, VariantLookup, symbol_overrides};
+use vectorcraft_doc::{SymbolSwap, SymbolVariant, TextKind, TextWrap, VariantLookup, symbol_overrides};
 
 use super::symbols::{art_symbols, rename_everywhere, selected_instances};
 use super::{
@@ -126,7 +126,7 @@ fn variant_name(base: &str, swaps: &[SymbolSwap]) -> String {
 }
 
 /// `art` without what a layout around wrap objects gives its area type: the wrap shapes, and the
-/// measured bounds of type that is no wrap object itself.
+/// measured layout of type that is no wrap object itself.
 fn without_wrap(art: &Arc<Node>) -> Arc<Node> {
     fn strip(n: &mut Arc<Node>) {
         let n = Arc::make_mut(n);
@@ -135,7 +135,10 @@ fn without_wrap(art: &Arc<Node>) -> Arc<Node> {
             && matches!(t.kind, TextKind::Area { .. })
         {
             t.wrap.clear();
-            t.cached_bounds = t.cached_bounds.filter(|_| measured);
+            if !measured {
+                (t.cached_bounds, t.cached_ink, t.cached_fit) = (None, None, None);
+                t.cached_baselines.clear();
+            }
         }
         n.children_mut().into_iter().flatten().for_each(strip);
     }
@@ -173,7 +176,9 @@ const SETTINGS: [&str; 6] = [
 ];
 
 /// Work the variants out again after an edit of `before` that changed a symbol or a setting of one
-/// ([`derive_variants`]). A document without variants is left at once.
+/// ([`derive_variants`]). A document without variants is left at once. The variants of a symbol whose art
+/// the edit has yet to write back from its editing layer keep theirs until then
+/// ([`crate::cmd::symboledit::sync`]).
 pub(crate) fn refresh_symbol_variants(before: &Document, doc: &mut Arc<Document>, wrap: &mut WrapRefreshBudget) -> Result<()> {
     if !doc.unknown.contains_key(vectorcraft_doc::SYMBOL_VARIANTS) {
         return Ok(());
@@ -181,7 +186,12 @@ pub(crate) fn refresh_symbol_variants(before: &Document, doc: &mut Arc<Document>
     let same = before.symbols.len() == doc.symbols.len()
         && before.symbols.iter().zip(&doc.symbols).all(|(a, b)| Arc::ptr_eq(&a.art, &b.art) && a.name == b.name && a.dynamic == b.dynamic)
         && SETTINGS.iter().all(|k| before.unknown.get(*k) == doc.unknown.get(*k));
-    if same { Ok(()) } else { derive_variants(Arc::make_mut(doc), wrap) }
+    if same {
+        return Ok(());
+    }
+    let waits = crate::cmd::symboledit::waits_for_sync(before, doc);
+    let waiting = doc.symbol_variants().into_iter().filter(|(_, v)| waits.as_ref() == Some(&v.of)).map(|(name, _)| name).collect();
+    derive_variants_but(Arc::make_mut(doc), &waiting, wrap)
 }
 
 /// Give each variant its base symbol's art, with the variant's replacements in it, and its base's
@@ -191,6 +201,156 @@ pub(crate) fn refresh_symbol_variants(before: &Document, doc: &mut Arc<Document>
 /// when flowing area type around the replacements exceeds the limit of `wrap`, or when a variant would
 /// copy the opacity masks shared in the art of its base into too many objects.
 pub(crate) fn derive_variants(d: &mut Document, wrap: &mut WrapRefreshBudget) -> Result<()> {
+    derive_variants_but(d, &HashSet::new(), wrap)
+}
+
+/// [`derive_variants`], with the art of the variants `waiting` left as it is.
+fn derive_variants_but(d: &mut Document, waiting: &HashSet<String>, wrap: &mut WrapRefreshBudget) -> Result<()> {
+    derive_each(d, |name, base, own, swapped| {
+        // Type that already flows around the replacements is not laid out again.
+        if waiting.contains(name) || already_flows(base, own, &swapped) { Ok(own.clone()) } else { refresh_changed_stored_wrap(base, swapped, wrap) }
+    })
+}
+
+/// [`derive_variants`] after Delete Symbol changed the art of the symbols and of the variants `changed`. Those
+/// that are `true` there have other wrap objects or area type, and their type is not wrapped again yet. The type
+/// of the others keeps its shapes. Each variant takes the text wrap options that its base symbol has now. Where
+/// wrapping its type again is more work than `wrap` has left, the type keeps the shapes it had
+/// ([`WrapRefreshBudget::keep_shapes`]). The variants of the symbol being edited keep their art here
+/// ([`derive_edited_variants`]).
+pub(super) fn derive_changed_variants(d: &mut Document, changed: &HashMap<String, bool>, wrap: &mut WrapRefreshBudget) -> Result<()> {
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let edited = edited_variants(d);
+    derive_each(d, |name, base, own, swapped| {
+        if edited.iter().any(|variant| variant == name) {
+            return Ok(own.clone());
+        }
+        // The type in the base's opacity masks is wrapped already.
+        let wraps_again = changed.get(name).is_some_and(|wraps| *wraps) || !flows_outside_masks(base, own, &swapped);
+        Ok(wrapped_or_kept(base, own, swapped, wraps_again, wrap))
+    })
+}
+
+/// [`derive_changed_variants`] for the variants of the symbol being edited, whose own art Delete Symbol
+/// changed on the editing layer since `before`. They get the art that [`crate::cmd::symboledit::sync`] gives
+/// them after the edit, which then leaves it as it is and takes nothing from the limit of the edit.
+pub(super) fn derive_edited_variants(
+    before: &Document,
+    d: &mut Document,
+    changed: &HashMap<String, bool>,
+    wrap: &mut WrapRefreshBudget,
+) -> Result<()> {
+    let edited = edited_variants(d);
+    if edited.is_empty() {
+        return Ok(());
+    }
+    // The edit writes the layer's art back itself, and moves the places of the replacements with it.
+    let mut staged = d.clone();
+    let written = crate::cmd::symboledit::write_back(before, &mut staged, &mut WrapRefreshBudget::new())?;
+    if written.is_none() && !edited.iter().any(|name| changed.contains_key(name)) {
+        return Ok(());
+    }
+    derive_each(&mut staged, |name, base, own, swapped| {
+        if !edited.iter().any(|variant| variant == name) {
+            return Ok(own.clone());
+        }
+        let wraps_again = changed.get(name).is_some_and(|wraps| *wraps) || wrap_options(own) != wrap_options(&swapped);
+        Ok(wrapped_or_kept(base, own, swapped, wraps_again, wrap))
+    })?;
+    for name in &edited {
+        let Some(art) = staged.symbols.iter().find(|s| s.name == *name).map(|s| s.art.clone()) else { continue };
+        let Some(place) = d.symbols.iter().position(|s| s.name == *name && !Arc::ptr_eq(&s.art, &art)) else { continue };
+        d.symbols[place].art = Arc::new(d.reid_with_connectors(&art));
+    }
+    Ok(())
+}
+
+/// The names of the variants of the symbol being edited.
+fn edited_variants(d: &Document) -> Vec<String> {
+    let Some(edit) = &d.symbol_edit else { return vec![] };
+    d.symbol_variants().into_iter().filter(|(_, v)| v.of == edit.symbol).map(|(name, _)| name).collect()
+}
+
+/// `f` on `d` while `d` has no variants when a symbol is being edited, so that the work of wrapping the type of
+/// the edited symbol's variants does not count in `f` ([`derive_edited_variants`]).
+pub(super) fn without_edited_variants<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -> T {
+    let variants = if d.symbol_edit.is_some() { d.unknown.get_mut(vectorcraft_doc::SYMBOL_VARIANTS).map(std::mem::take) } else { None };
+    let out = f(d);
+    if let Some(variants) = variants {
+        d.unknown.insert(vectorcraft_doc::SYMBOL_VARIANTS.into(), variants);
+    }
+    out
+}
+
+/// The text wrap options in `art` outside its opacity masks, in the order of its objects. The type in the
+/// masks of the art that a variant takes from its base is wrapped already.
+fn wrap_options(art: &Node) -> Vec<TextWrap> {
+    let mut found = vec![];
+    art.walk(&mut |n| found.extend(n.extras().wrap));
+    found
+}
+
+/// `swapped`, the art of symbol `base` with a variant's replacements in it, with its type wrapped again when
+/// `wraps_again` and `wrap` has room for it. Otherwise the type has the shapes of the type in `own`, the
+/// variant's art.
+fn wrapped_or_kept(base: &Arc<Node>, own: &Arc<Node>, mut swapped: Arc<Node>, wraps_again: bool, wrap: &mut WrapRefreshBudget) -> Arc<Node> {
+    if wraps_again {
+        if let Ok(art) = refresh_changed_stored_wrap(base, swapped.clone(), wrap) {
+            return art;
+        }
+        wrap.keep_shapes();
+    }
+    take_type_shapes(&mut swapped, own);
+    swapped
+}
+
+/// [`already_flows`] for the type that is in no opacity mask of the art.
+fn flows_outside_masks(base: &Arc<Node>, own: &Arc<Node>, swapped: &Arc<Node>) -> bool {
+    fn drop_masks(mut art: Arc<Node>) -> Arc<Node> {
+        fn strip(n: &mut Arc<Node>) {
+            let n = Arc::make_mut(n);
+            if n.extras().mask.is_some() {
+                n.extras_mut().mask = None;
+            }
+            n.children_mut().into_iter().flatten().for_each(strip);
+        }
+        strip(&mut art);
+        art
+    }
+    !same_stored_wrap_inputs(base, swapped) && same_but_ids(&[drop_masks(without_wrap(own))], &[drop_masks(without_wrap(swapped))])
+}
+
+/// Is `own`, the art of a variant, `swapped` with its type wrapped around the replacements? `base` is the
+/// art of the base symbol.
+fn already_flows(base: &Arc<Node>, own: &Arc<Node>, swapped: &Arc<Node>) -> bool {
+    !same_stored_wrap_inputs(base, swapped) && same_but_ids(&[without_wrap(own)], &[without_wrap(swapped)])
+}
+
+/// Give the area type of `art` that wraps around other objects the shapes and measured layout of the type in
+/// the same place of `from`. Groups that hold another number of objects there keep theirs.
+fn take_type_shapes(art: &mut Arc<Node>, from: &Node) {
+    let n = Arc::make_mut(art);
+    let wraps_others = n.extras().wrap.is_none();
+    if let (NodeKind::Text(t), NodeKind::Text(old)) = (&mut n.kind, &from.kind)
+        && wraps_others
+        && matches!(t.kind, TextKind::Area { .. })
+    {
+        t.wrap.clone_from(&old.wrap);
+        (t.cached_bounds, t.cached_ink, t.cached_fit) = (old.cached_bounds, old.cached_ink, old.cached_fit);
+        t.cached_baselines.clone_from(&old.cached_baselines);
+    }
+    if let (Some(children), Some(old)) = (n.children_mut(), from.children())
+        && children.len() == old.len()
+    {
+        children.iter_mut().zip(old).for_each(|(c, old)| take_type_shapes(c, old));
+    }
+}
+
+/// [`derive_variants`] with the art that `lay_out` returns for each variant. It gets the variant's name, the
+/// base symbol's art, the art that the variant has, and the base symbol's art with the replacements in it.
+fn derive_each(d: &mut Document, mut lay_out: impl FnMut(&str, &Arc<Node>, &Arc<Node>, Arc<Node>) -> Result<Arc<Node>>) -> Result<()> {
     let mut plain = vec![];
     // The symbols keep their names and places here, so one lookup serves every variant.
     let mut variants = VariantLookup::default();
@@ -212,10 +372,8 @@ pub(crate) fn derive_variants(d: &mut Document, wrap: &mut WrapRefreshBudget) ->
         let Some(own) = d.symbols.get(place).map(|s| s.art.clone()) else { continue };
         // Comparing the art below copies its masks too.
         check_shared_masks([&*art])?;
-        // Type that already flows around the replacements is not laid out again.
         let swapped = variants.art_with_swaps(d, &art, &v.swaps);
-        let flows = !same_stored_wrap_inputs(&art, &swapped) && same_but_ids(&[without_wrap(&own)], &[without_wrap(&swapped)]);
-        let art = if flows { own.clone() } else { refresh_changed_stored_wrap(&art, swapped, wrap)? };
+        let art = lay_out(&name, &art, &own, swapped)?;
         // The art keeps its objects' ids while it draws the same.
         let same = same_but_ids(std::slice::from_ref(&own), std::slice::from_ref(&art));
         let art = if same { own } else { Arc::new(d.reid_with_connectors(&art)) };

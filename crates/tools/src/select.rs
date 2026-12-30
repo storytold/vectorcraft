@@ -54,7 +54,7 @@ use vectorcraft_doc::hit::{
 };
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox, Scaling, Selection};
-use vectorcraft_effects::preview::{Measure, bounds_in_with, bounds_of_with, box_bounds_with, placed_image_areas};
+use vectorcraft_effects::preview::{BrushBoxes, Measure, bounds_of_with, box_bounds_with, placed_image_areas, shown_bounds_in_with};
 
 use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -1346,12 +1346,13 @@ pub(crate) fn scaled_box_size(cx: &ToolContext, angle: f64, k: f64) -> Option<[f
         symbol_art_strokes: cx.scale_strokes && cx.scale_symbol_art_strokes,
         ..Scaling::default()
     };
+    let brushes = BrushBoxes::default();
     let size = measurement_ids(cx).iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| {
         let mut n = n.clone();
         n.transform(Affine::scale(k), scaling);
-        craft_geom::union_opt(acc, bounds_in_with(&symbols, &n, to_local, cx.bounds_measure()))
+        craft_geom::union_opt(acc, shown_bounds_in_with(&symbols, &brushes, &n, to_local, cx.bounds_measure()))
     })?;
-    (!symbols.bounds_work_limit_hit()).then(|| [size.width(), size.height()])
+    (!symbols.bounds_work_limit_hit() && !brushes.spent()).then(|| [size.width(), size.height()])
 }
 
 /// [`selection_box`] where the selection is stored, also for a key that a blend turns: the frame of
@@ -1362,8 +1363,9 @@ pub fn stored_selection_box(cx: &ToolContext) -> Option<OrientedBox> {
 
 /// The bounds a hit test can find the objects in that a click selects for the selected art
 /// ([`top_holder`]): their reach (a blend's spine included), their visual bounds as drawn
-/// (strokes and effects included, whatever Use Preview Bounds says) and their geometric bounds
-/// (where Outline view hits the paths), together, kept for each view mode.
+/// (strokes and effects included, whatever Use Preview Bounds says, and brushed strokes by their
+/// width, as a hit test finds them) and their geometric bounds (where Outline view hits the paths),
+/// together, kept for each view mode.
 fn painted_bounds(cx: &ToolContext) -> Option<Rect> {
     let outline = cx.selection_hit_options().outline;
     remembered(
@@ -1391,7 +1393,7 @@ fn painted_bounds(cx: &ToolContext) -> Option<Rect> {
                 tops.into_iter().map(|id| (id, drawn_transform(cx.doc, id))).partition(|(_, m)| *m == Affine::IDENTITY);
             let plain: Vec<_> = plain.into_iter().map(|(id, _)| id).collect();
             let reach = plain.iter().filter_map(|id| cx.doc.node(*id)).filter_map(|n| n.reach_bounds_with(&symbols));
-            let drawn = vectorcraft_effects::preview::bounds_of(cx.doc, &plain, true);
+            let drawn = vectorcraft_effects::preview::hit_bounds_of(cx.doc, &plain);
             let geometric = vectorcraft_effects::preview::bounds_of(cx.doc, &plain, false);
             let mapped = mapped.into_iter().filter_map(|(id, m)| {
                 let node = cx.doc.node(id)?;
@@ -2063,8 +2065,7 @@ fn raster_margin_walk(
         // The renderer's clip_of uses clip_outline (render/src/renderer/nodes.rs).
         // Clip the source before the outer stack can cast a shadow from hidden child effects.
         if n.clips() {
-            use craft_geom::kurbo::Shape;
-            let clip = n.clipping_path().and_then(|c| vectorcraft_effects::clip_outline(c)).map(|(path, _)| path.bounding_box());
+            let clip = n.clipping_path().and_then(|c| vectorcraft_effects::preview::clip_region_box(c));
             children = children.into_iter().filter_map(|b| clip.map(|clip| b.intersect(clip)).filter(|b| !b.is_zero_area())).collect();
         }
         for region in children {

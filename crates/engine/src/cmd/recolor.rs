@@ -909,6 +909,7 @@ fn measuring_without_template_layers(d: &Document, left: &mut usize) -> Option<D
         return None;
     }
     let mut measured = d.clone();
+    measured.keep_inline_sizes_of(d);
     for (symbol, art) in measured.symbols.iter_mut().zip(arts) {
         if let Some(art) = art {
             symbol.art = std::sync::Arc::new(art);

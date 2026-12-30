@@ -1355,6 +1355,12 @@ fn safe_mode_preflight_checks_live_sources_in_an_overlap_mask() {
     let mut outer = Node::new(NodeId(106), NodeKind::Group { children: vec![Arc::new(overlap(&blend)), art], clip: true });
     outer.appearance.effects.push(geometry.clone());
     assert!(holds(&outer));
+    // That effect is baked into the art which the clip group clips as well.
+    let plain = Node::path(NodeId(101), shape(), Appearance::default_art());
+    let mut outer = Node::new(NodeId(106), NodeKind::Group { children: vec![Arc::new(overlap(&plain)), Arc::new(source.clone())], clip: true });
+    assert!(!holds(&outer));
+    outer.appearance.effects.push(geometry.clone());
+    assert!(holds(&outer));
 
     // A Pathfinder effect and a compound shape bake what their visible operands draw.
     let clipped = |art: &Node| {
@@ -1744,6 +1750,37 @@ fn clipping_paint_over_budget_stays_live() {
             assert!(d.images.is_empty());
         }
     }
+}
+
+/// The image of a shadow in an envelope reaches past the object, and the envelope maps from the box it had.
+#[test]
+fn an_image_in_place_of_a_shadow_keeps_the_box_of_its_envelope() {
+    use std::sync::Arc;
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, envelope_source};
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let mut d = Document::new(100.0, 100.0);
+    let mut shaded =
+        Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 50.0, 50.0)), Appearance::default_art());
+    shaded.appearance.effects.push(effects::new_effect("stylize.dropShadow", &json!({"x": 20, "y": 20})).unwrap());
+    let kind = NodeKind::Envelope {
+        content: vec![Arc::new(shaded)],
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+        options: EnvelopeOptions::NEW,
+        fidelity: 50.0,
+        editing: false,
+    };
+    let envelope = Node::new(d.alloc_id(), kind);
+    let made = super::expand_raster_pieces(&mut d, envelope, &[], &mut Default::default(), &mut super::RasterBudget::new());
+    let mut images = 0;
+    made.walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+    assert_eq!(images, 1, "the shadow is an image");
+    let NodeKind::Envelope { options, .. } = &made.kind else { panic!("the envelope stays") };
+    assert!(options.bounds_shift.iter().any(|side| *side < 0.0), "the image reaches past the object: {:?}", options.bounds_shift);
+    let after = envelope_source(&made).unwrap().bounds;
+    let moved = [after.x0 - 20.0, after.y0 - 20.0, after.x1 - 50.0, after.y1 - 50.0];
+    assert!(moved.iter().fold(0.0, |most: f64, side| most.max(side.abs())) < 1e-6, "{after:?}");
 }
 
 /// Each clipping path of nested clip groups that can't expand is left, and counted, once.

@@ -10,7 +10,7 @@ use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::swatches::{LinkFn, PaintFn, color_name, map_node_paints, node_colors, visit_node_paints};
 use vectorcraft_doc::{Document, ImageBlob, NodeId, Selection};
 
-use super::graph::{follow_wedge_shades, recolor_with_wedge_labels, wedge_shades};
+use super::graph::{RestoredMasks, follow_wedge_shades, recolor_with_wedge_labels, wedge_shades};
 use super::library::{SwatchTarget, add_swatches};
 use super::paint::paint_from;
 use super::{
@@ -920,20 +920,19 @@ fn default_paints(pd: &mut vectorcraft_tools::PaintDefaults) -> impl Iterator<It
     [&mut pd.fill, &mut pd.stroke].into_iter().chain(template)
 }
 
-/// Apply a swatch-link rewrite to the document ([`Document::map_solid_paints`]) and to the art of
-/// the brushes in its library, which is stored again only when a brush's paint changed. A Hue Shift
+/// Apply a swatch-link rewrite ([`Paint::map_links`]) to the paints that [`map_swatch_paints`] takes.
+pub(super) fn map_swatch_links(d: &mut Document, f: &mut LinkFn) -> usize {
+    map_swatch_paints(d, &mut |p| p.map_links(f))
+}
+
+/// Apply `change` to each whole solid or gradient paint of the document ([`Document::map_paints`]) and of
+/// the art of the brushes in its library, which is stored again only when a brush's paint changed. A Hue Shift
 /// key that was the color of a recolored paint takes the paint's new color. The legend labels in a
 /// pie's wedges take the contrast a redraw gives them where a wedge turned dark or light
 /// ([`follow_wedge_shades`]). Returns the number of changed paints, those labels not counted.
 /// Stored entries are stored again as they were read, except that a brush whose paint changed is
 /// merged into its entry ([`merge_stored`]), so fields the brush definition does not read are kept
-/// at every level.
-pub(super) fn map_swatch_links(d: &mut Document, f: &mut LinkFn) -> usize {
-    map_swatch_paints(d, &mut |p| p.map_links(f))
-}
-
-/// [`map_swatch_links`] with `change` applied to each whole solid or gradient paint; `change` returns true when it
-/// changed the paint.
+/// at every level. `change` returns true when it changed the paint.
 pub(super) fn map_swatch_paints(d: &mut Document, change: &mut dyn FnMut(&mut Paint) -> bool) -> usize {
     let mut f = |p: &Paint| {
         let mut p = matches!(p, Paint::Solid { .. } | Paint::Gradient(_)).then(|| p.clone())?;
@@ -945,7 +944,8 @@ pub(super) fn map_swatch_paints(d: &mut Document, change: &mut dyn FnMut(&mut Pa
         let shades: Vec<_> = b.art().into_iter().map(wedge_shades).collect();
         let in_brush = map_brush_paints(b, &mut f);
         if in_brush > 0 {
-            b.art_mut().into_iter().zip(&shades).for_each(|(art, was)| follow_wedge_shades(art, was, mode));
+            let mut masks = RestoredMasks::default();
+            b.art_mut().into_iter().zip(&shades).for_each(|(art, was)| follow_wedge_shades(art, was, mode, &mut masks));
         }
         in_brush
     })

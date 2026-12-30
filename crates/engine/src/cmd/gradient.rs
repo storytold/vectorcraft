@@ -1621,7 +1621,7 @@ fn keep_label_gradient(d: &mut Document, id: NodeId, stroke: bool) -> bool {
     let paint = |st: &vectorcraft_doc::CharStyle| if stroke { st.stroke.clone() } else { st.fill.clone() };
     let mut styles = t.runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
     let Some(first) = styles.next() else { return false };
-    let (kept, weight) = (paint(first), first.stroke_width * crate::inspect::char_stroke_scale(t));
+    let (kept, weight) = (paint(first), super::textedit::shown_stroke_weight(d, id).unwrap_or_default());
     if !matches!(kept, Paint::Gradient(_)) || styles.any(|st| paint(st) != kept) {
         return false;
     }

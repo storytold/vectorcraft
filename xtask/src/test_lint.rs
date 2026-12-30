@@ -266,6 +266,9 @@
 //!   quarter turn a little off ([`inexact_turn`]).
 //! - `silent-cut`: a reader of files that stops at a limit and does not say so ([`silent_cut`]).
 //!
+//! `member-id` also reads code that ships: a member of evaluated art that is told from the others by its id,
+//! which is 0 for every object that a live object makes ([`member_id`]).
+//!
 //! Three rules read code that ships, for work that grows with the square of what a file holds:
 //! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
 //!   ([`name_scan`]).
@@ -277,7 +280,7 @@
 //! `joined-values` reads code that ships for a message that stays in English: its text has two values side
 //! by side, and no row of a catalog can match it ([`joined_values`]).
 //!
-//! Nine read code that ships for a wrong answer:
+//! Ten read code that ships for a wrong answer:
 //! - `default-extras`: the rarely set parts of an object compared with their default, which a path that was
 //!   scaled or turned never equals ([`default_extras`]).
 //! - `bent-closing-edge`: open subpaths that are closed for their fill by setting `closed`, so the handles
@@ -297,9 +300,17 @@
 //!   depend on its id ([`unsettled`]).
 //! - `unsettled-members`: a command that moves objects out of their containers and leaves on them what the
 //!   container gave them ([`unsettled`]).
+//! - `empty-clip-box`: the box of the outline of a clipping path that an effect can empty, which is a
+//!   point at the origin of the page ([`empty_clip_box`]).
 //!
 //! `clamped-param` also reads code that ships: a command param outside its range that is moved into it,
 //! so the command does something other than it was asked and gives no error ([`clamped_param`]).
+//!
+//! Two read code that ships for a mark or a size that art loses on the way to a symbol instance or a file:
+//! - `unmarked-clip-paint`: what a clipping path paints, taken from it without the mark that keeps the
+//!   effects of a symbol instance off it ([`unmarked_paint`]).
+//! - `lost-symbol-size`: a copy of a document whose symbols get other art, without the sizes that the type
+//!   showing them has in the document ([`symbol_size`]).
 //!
 //! Two more rules read code that ships, for memory:
 //! - `copied-file`: all the bytes of a `&[u8]` parameter or of a `bytes` field, copied into a new `Arc`, a
@@ -345,6 +356,9 @@
 //!
 //! `untargeted-field` also reads code that ships: a number field that shows a value of the selection and
 //! keeps a value typed for one object when another is selected ([`untargeted_field`]).
+//!
+//! `joined-warning` also reads code that ships: several warnings of a command that reach the interface as one
+//! text, which it cannot translate ([`joined_warning`]).
 //!
 //! `param-in-edit` also reads code that ships: a param that can refuse a command after its edit has ended
 //! the typing in progress ([`param_in_edit`]).
@@ -450,6 +464,7 @@ mod dropped_parse;
 mod dropped_range;
 mod dropped_refusal;
 mod effect_params;
+mod empty_clip_box;
 mod empty_maximum;
 mod english_label;
 mod exact_rounding;
@@ -471,6 +486,7 @@ mod idle_frame;
 mod ignored_type;
 mod inexact_turn;
 mod joined_values;
+mod joined_warning;
 mod kept_renderer;
 mod last_by_name;
 mod link_on_ui;
@@ -478,6 +494,7 @@ mod link_time;
 mod loaded;
 mod loops;
 mod lost_setting;
+mod member_id;
 mod memo;
 mod message_borrow;
 mod missing_field;
@@ -514,6 +531,7 @@ mod silent_cut;
 mod spliced_plural;
 mod split_canvas;
 mod subset;
+mod symbol_size;
 mod tag_count;
 mod test_only_fn;
 mod thread_limit;
@@ -526,6 +544,7 @@ mod uncut_outline;
 mod unheld_answer;
 mod unknown_command;
 mod unmade_folder;
+mod unmarked_paint;
 mod unpainted_bounds;
 mod unpainted_stroke;
 mod unread_params;
@@ -655,6 +674,7 @@ pub enum Rule {
     CountedRows,
     CopiedMessage,
     InexactTurn,
+    MemberId,
     SilentCut,
     SharedTest,
     PluginTime,
@@ -674,6 +694,7 @@ pub enum Rule {
     NestedMask,
     UnsettledLook,
     UnsettledMembers,
+    EmptyClipBox,
     UnseededRandom,
     CopiedFile,
     KeptRenderer,
@@ -690,6 +711,7 @@ pub enum Rule {
     ParamInEdit,
     DroppedEdit,
     DroppedNotes,
+    JoinedWarning,
     ForeignHref,
     SplicedPlural,
     EnglishLabel,
@@ -697,6 +719,8 @@ pub enum Rule {
     LinkOnUi,
     IdleFrame,
     UntargetedField,
+    UnmarkedClipPaint,
+    LostSymbolSize,
     ComplexType,
     FixedChunks,
     TestOnlyFn,
@@ -781,6 +805,7 @@ impl Rule {
         Rule::CountedRows,
         Rule::CopiedMessage,
         Rule::InexactTurn,
+        Rule::MemberId,
         Rule::SilentCut,
         Rule::SharedTest,
         Rule::PluginTime,
@@ -800,6 +825,7 @@ impl Rule {
         Rule::NestedMask,
         Rule::UnsettledLook,
         Rule::UnsettledMembers,
+        Rule::EmptyClipBox,
         Rule::UnseededRandom,
         Rule::CopiedFile,
         Rule::KeptRenderer,
@@ -816,6 +842,7 @@ impl Rule {
         Rule::ParamInEdit,
         Rule::DroppedEdit,
         Rule::DroppedNotes,
+        Rule::JoinedWarning,
         Rule::ForeignHref,
         Rule::SplicedPlural,
         Rule::EnglishLabel,
@@ -823,6 +850,8 @@ impl Rule {
         Rule::LinkOnUi,
         Rule::IdleFrame,
         Rule::UntargetedField,
+        Rule::UnmarkedClipPaint,
+        Rule::LostSymbolSize,
         Rule::ComplexType,
         Rule::FixedChunks,
         Rule::TestOnlyFn,
@@ -907,6 +936,7 @@ impl Rule {
             Rule::CountedRows => "counted-rows",
             Rule::CopiedMessage => "copied-message",
             Rule::InexactTurn => "inexact-turn",
+            Rule::MemberId => "member-id",
             Rule::SilentCut => "silent-cut",
             Rule::SharedTest => "shared-test",
             Rule::PluginTime => "plugin-time",
@@ -926,6 +956,7 @@ impl Rule {
             Rule::NestedMask => "nested-mask",
             Rule::UnsettledLook => "unsettled-look",
             Rule::UnsettledMembers => "unsettled-members",
+            Rule::EmptyClipBox => "empty-clip-box",
             Rule::UnseededRandom => "unseeded-random",
             Rule::CopiedFile => "copied-file",
             Rule::KeptRenderer => "kept-renderer",
@@ -942,6 +973,7 @@ impl Rule {
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedEdit => "dropped-edit",
             Rule::DroppedNotes => "dropped-notes",
+            Rule::JoinedWarning => "joined-warning",
             Rule::ForeignHref => "foreign-href",
             Rule::SplicedPlural => "spliced-plural",
             Rule::EnglishLabel => "english-label",
@@ -949,6 +981,8 @@ impl Rule {
             Rule::LinkOnUi => "link-on-ui",
             Rule::IdleFrame => "idle-frame",
             Rule::UntargetedField => "untargeted-field",
+            Rule::UnmarkedClipPaint => "unmarked-clip-paint",
+            Rule::LostSymbolSize => "lost-symbol-size",
             Rule::ComplexType => "complex-type",
             Rule::FixedChunks => "fixed-chunks",
             Rule::TestOnlyFn => "test-only-fn",
@@ -1132,6 +1166,9 @@ impl Rule {
             Rule::InexactTurn => {
                 "use `craft_geom::rotate_deg(degrees)`, between two `Affine::translate` for a turn about a point: it is exact at a quarter turn, and gives the same transform as before at every other angle"
             }
+            Rule::MemberId => {
+                "use `is_own_paint_art`, `painted_clip_inner` or `is_piece_of` of `crates/effects`, which also tell the art with the id 0, or handle `NodeId(0)` in the function. If the art always has an id of its own, say so in an allow comment"
+            }
             Rule::SilentCut => {
                 "add a warning, a note or an error where the rest is left out. If the function that calls this one gives it, or if nothing is lost, say so in an allow comment"
             }
@@ -1164,6 +1201,9 @@ impl Rule {
             }
             Rule::UnsettledMembers => {
                 "call `intertwine::settle_members` after the objects are in place: an object that leaves an Intertwine group, a live object or a compound path otherwise keeps its raised areas there and loses its text wrap options or its look. If the objects cannot come from such a container, say so in an allow comment"
+            }
+            Rule::EmptyClipBox => {
+                "use `clip_region_box` in crates/effects/src/preview.rs, or `craft_geom::path::drawn_curve_bounds(&outline, false)` for an outline you already have: both give `None` for a clipping path that an effect shrinks to nothing, and the clip group then shows nothing. If the outline cannot be empty, say why in an allow comment"
             }
             Rule::PairedSearch => {
                 "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
@@ -1237,6 +1277,9 @@ impl Rule {
             Rule::DroppedNotes => {
                 "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
             }
+            Rule::JoinedWarning => {
+                "set `warningDetails` to the list whose texts `warning` joins, or return the list itself: the interface translates each entry, and no catalog has the joined text. If the texts are parts of one sentence, say so in an allow comment"
+            }
             Rule::ForeignHref => {
                 "take the link from `link` or `link_of` in `crates/svg/src/import/budget.rs`, or look for an `href` whose `namespace()` is `None` first and for the XLink one after it"
             }
@@ -1255,6 +1298,12 @@ impl Rule {
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
             Rule::UntargetedField => {
                 "add `.edit_target(selection_target(app))`, or `shape_edit_target(app)` where the edit clears the selected anchors. If the value is no value of the selection, say so in an allow comment"
+            }
+            Rule::UnmarkedClipPaint => {
+                "call `mark_clip_paint` on each part before anything reads its strokes, so the effects of an instance's fill and stroke leave it as it is. If no instance is around the art here, or the art is only counted, say so in an allow comment"
+            }
+            Rule::LostSymbolSize => {
+                "call `keep_inline_sizes_of(source)` on the copy, where `source` is the document as it was, so type that shows the symbol keeps its layout. If the new art has the same box, say so in an allow comment"
             }
             Rule::ComplexType => {
                 "give a part of the type a name, with a `type` alias or a struct: Clippy fails the build on a type this complex (`type_complexity`)"
@@ -1379,12 +1428,12 @@ fn route_gate_changed(
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `bent-closing-edge`, `uncut-outline`, `clip-by-place`, `settled-copies`, `nested-mask`, `unsettled-look`,
-/// `unsettled-members`, `kept-renderer`, `random-source`, `path-slash`, `data-link`, `lost-setting`,
-/// `param-in-edit`, `dropped-edit`, `dropped-notes`, `foreign-href`, `spliced-plural`,
-/// `english-label` and `link-on-ui`, and of `cleared-cache` when the function starts to make textures, which
-/// read the code that ships too, of `hex-alpha`, whose check or caller can be on another line, and of
-/// `unchecked-row` and `dropped-range`, whose hit is on the row or the field while a later call or statement
-/// can lead to it.
+/// `unsettled-members`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `data-link`,
+/// `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `joined-warning`, `foreign-href`,
+/// `spliced-plural`, `english-label`, `link-on-ui`, `unmarked-clip-paint` and `lost-symbol-size`, and of
+/// `cleared-cache` when the function starts to make textures, which read the code that ships too, of
+/// `hex-alpha`, whose check or caller can be on another line, and of `unchecked-row` and `dropped-range`,
+/// whose hit is on the row or the field while a later call or statement can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
 /// hit if the field lost its target.
 /// An `unmade-folder` hit also counts if the test lost the line that made the folder.
@@ -1405,6 +1454,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::NestedMask
             | Rule::UnsettledLook
             | Rule::UnsettledMembers
+            | Rule::EmptyClipBox
             | Rule::CopiedFile
             | Rule::KeptRenderer
             | Rule::ThreadSpawn
@@ -1418,6 +1468,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ParamInEdit
             | Rule::DroppedEdit
             | Rule::DroppedNotes
+            | Rule::JoinedWarning
             | Rule::ForeignHref
             | Rule::SplicedPlural
             | Rule::EnglishLabel
@@ -1426,6 +1477,8 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::IdleFrame
             | Rule::UntargetedField
             | Rule::UnmadeFolder
+            | Rule::UnmarkedClipPaint
+            | Rule::LostSymbolSize
     )
 }
 
@@ -4162,6 +4215,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(counted_rows::hits(&file, inherited_cfgs));
     hits.extend(copied_message::hits(&file, inherited_cfgs, &ctx.messages));
     hits.extend(inexact_turn::hits(&file, inherited_cfgs));
+    hits.extend(member_id::hits(&file, inherited_cfgs));
     hits.extend(silent_cut::hits(&file, inherited_cfgs));
     hits.extend(shared_test::hits(&file));
     hits.extend(plugin_time::hits(&file, inherited_cfgs, &ctx.short_crates));
@@ -4180,6 +4234,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(settled_copies::hits(&file, inherited_cfgs));
     hits.extend(nested_mask::hits(&file, inherited_cfgs));
     hits.extend(unsettled::hits(&file, inherited_cfgs));
+    hits.extend(empty_clip_box::hits(&file, inherited_cfgs));
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     hits.extend(copied_file::hits(&file, inherited_cfgs));
     hits.extend(kept_renderer::hits(&file, inherited_cfgs));
@@ -4194,6 +4249,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(data_link::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
+    hits.extend(joined_warning::hits(&file, inherited_cfgs));
     hits.extend(foreign_href::hits(&file, inherited_cfgs));
     hits.extend(spliced_plural::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
@@ -4203,6 +4259,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(link_on_ui::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.extend(untargeted_field::hits(&file, inherited_cfgs));
+    hits.extend(unmarked_paint::hits(&file, inherited_cfgs));
+    hits.extend(symbol_size::hits(&file, inherited_cfgs));
     hits.extend(complex_type::hits(&file, &ctx.lints_off));
     hits.extend(fixed_chunks::hits(&file));
     hits.retain(|h| {

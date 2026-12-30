@@ -37,7 +37,7 @@ fn uses_clear_members(n: &Node, keeps_wraps: bool) -> bool {
 /// With `keeps_wraps`, objects with text wrap options stay in it, and so does all in them.
 pub(super) fn drawn_root(d: &Document, id: NodeId, keeps_wraps: bool) -> Option<Node> {
     let root = d.node(id)?;
-    let mut knockout = d.page_knockout;
+    let mut knockout = d.in_knockout_page(id);
     for n in d.ancestry(id).into_iter().flatten().filter_map(|a| d.node(a)) {
         if draws_nothing(n, knockout) {
             return Some(Node::group(id, vec![]));
@@ -57,7 +57,8 @@ pub(super) fn drawn_root(d: &Document, id: NodeId, keeps_wraps: bool) -> Option<
 /// on it. Layers at the top of the document that are hidden, templates or at 0% opacity stay as they are.
 pub fn without_clear_art(d: &Document) -> Cow<'_, Document> {
     let draws = |l: &Node| l.visible && !l.is_template() && l.opacity > 0.0;
-    let drawn = |l: &Arc<Node>| if draws(l) { without_clear_members(l, d.page_knockout, false) } else { None };
+    let knocks = d.layers_in_knockout_page();
+    let drawn = |l: &Arc<Node>| if draws(l) { without_clear_members(l, knocks(l.id), false) } else { None };
     let layers: Vec<Option<Node>> = d.layers.iter().map(drawn).collect();
     let definitions = DrawnDefinitions::of(d);
     if layers.iter().all(Option::is_none) && definitions.is_empty() {
@@ -171,8 +172,9 @@ impl<'a> SymbolShapes<'a> {
             unused: HashSet::new(),
             pending: vec![],
         };
+        let knocks = d.layers_in_knockout_page();
         for layer in &d.layers {
-            shapes.visit(layer, d.page_knockout, false);
+            shapes.visit(layer, knocks(layer.id), false);
         }
         for tile in d.patterns.iter().flat_map(|p| &p.art) {
             shapes.visit(tile, false, false);

@@ -13,7 +13,7 @@ These pieces are separated by the color they show, with a warning about the inks
 - Pieces that a flattener preset mixes with transparent art in an RGB document, and flattened pieces that mix Registration with another color.
 - The pieces of a mesh in in-RIP separations and in EPS export.
 
-The fill of a symbol instance does not color a gradient mesh in the symbol, so the pieces of that mesh keep their inks.
+The fill of a symbol instance colors a gradient mesh in the symbol as it colors solid fills, so the pieces of that mesh are separated by the stained color they show.
 
 Two spot inks of the same color need more pieces than the composite page does. Offset Path with a negative offset insets each piece, so it leaves gaps between them on the plates.
 

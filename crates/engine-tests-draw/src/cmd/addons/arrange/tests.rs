@@ -976,6 +976,30 @@ fn match_turns_art_with_a_moving_effect_about_its_measured_point() {
     assert!((after - before).hypot() < 1e-6, "{before:?} -> {after:?}");
 }
 
+/// The box of a line painted by a scatter brush grows in steps, as copies are added. The copies here are
+/// 10 points wide and are centered 15 and 45 points along the line. A box 35 points wide and high needs a
+/// line too long for one copy, and the second copy makes the box larger. The line then takes the size
+/// by its stroke.
+#[test]
+fn match_sizes_a_scatter_brushed_line_that_cannot_take_the_exact_size() {
+    let mut s = session();
+    s.prefs.use_preview_bounds = true;
+    let dot = rect(&mut s, 0.0, 300.0, 10.0, 10.0);
+    select(&mut s, &[dot]);
+    // Another name than those of the brushes of a new document.
+    let brush = s.execute("brush.new", &json!({"type": "scatter", "name": "Spaced squares", "params": {"spacing": [300, 300]}})).unwrap();
+    assert_eq!(brush["name"], "Spaced squares");
+    let source = rect(&mut s, 0.0, 0.0, 34.0, 34.0);
+    let target = NodeId(s.execute("path.create", &json!({"d": "M100 100 L250 250"})).unwrap()["id"].as_u64().unwrap());
+    select(&mut s, &[target]);
+    s.execute("brush.apply", &json!({"name": brush["name"]})).unwrap();
+    select(&mut s, &[source, target]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"size": "both", "scaleStrokes": false})).unwrap();
+    let line = s.doc().unwrap().doc.node(target).unwrap().geometric_bounds().unwrap();
+    assert!((33.0..35.5).contains(&line.width()) && (33.0..35.5).contains(&line.height()), "{line:?}");
+}
+
 #[test]
 fn match_checks_a_pixel_aligned_symbols_measured_point_after_snapping() {
     for size in ["none", "both"] {
@@ -1450,6 +1474,31 @@ fn group_rows_makes_columns_and_joins_rows_an_object_spans() {
     let groups = ids_of(&r["groups"]);
     assert_eq!(groups.len(), 1);
     assert_eq!(children(&s, groups[0]), [p, q, bridge]);
+}
+
+/// The row of a brushed line holds the art that its brush draws and the shadows in that art. A square
+/// 40 points below the line joins it when the dots of the brush have shadows that far down.
+#[test]
+fn group_rows_counts_the_shadows_in_brush_art() {
+    for (shadowed, grouped) in [(false, 0), (true, 2)] {
+        let mut s = session();
+        let dot = rect(&mut s, 0.0, 250.0, 10.0, 10.0);
+        if shadowed {
+            let params = json!({"x": 0, "y": 50, "blur": 0});
+            s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": params, "ids": [dot.0]})).unwrap();
+        }
+        select(&mut s, &[dot]);
+        // Another name than those of the brushes of a new document.
+        let brush = s.execute("brush.new", &json!({"type": "scatter", "name": "Shaded squares"})).unwrap();
+        assert_eq!(brush["name"], "Shaded squares");
+        let line = NodeId(s.execute("path.create", &json!({"d": "M100 100 L200 100"})).unwrap()["id"].as_u64().unwrap());
+        select(&mut s, &[line]);
+        s.execute("brush.apply", &json!({"name": "Shaded squares"})).unwrap();
+        let square = rect(&mut s, 250.0, 140.0, 20.0, 20.0);
+        select(&mut s, &[line, square]);
+        let r = s.execute("addon.arrange.groupRows", &json!({"direction": "row"})).unwrap();
+        assert_eq!(r["grouped"], json!(grouped), "shadowed {shadowed}");
+    }
 }
 
 #[test]

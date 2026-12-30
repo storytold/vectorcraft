@@ -16,6 +16,10 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, PatternDef, StandIn, StrokeLayer,
     Symbol, TextWrap,
 };
+/// Given when an effect could not be applied in full in art baked for the editing data, in the words that
+/// the pages of the same file give it in. Copies left out at the anchor limit give [`OBJECT_LIMIT`]
+/// instead.
+pub(super) use vectorcraft_effects::INCOMPLETE_EFFECTS;
 use vectorcraft_effects::{TileWork, TileWriter, stroke};
 use vectorcraft_eps_read::ai_editing::PATTERN_SPACE_KEY;
 
@@ -54,7 +58,7 @@ pub(super) use copies::{
     COPIED_ANCHOR_LIMIT, COPIED_NAME_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, MAX_COPIED_NAMES, NAMES_COPIED, PIECES_MADE,
     SHORT_TEXT, TILE_CLIP_ANCHORS, TILES_MADE, TYPE_FITTED, TYPE_OUTLINED,
 };
-pub(super) use copies::{copied_anchor_limit, instance_ids, own_names};
+pub(super) use copies::{copied_anchor_limit, instance_ids, own_names, without_long_names};
 pub(super) use envelopes::ENVELOPES;
 pub(super) use expanded::{ExpandedType, ShapedSymbols, outlines_instance_type, type_back};
 #[cfg(test)]
@@ -69,8 +73,8 @@ pub(super) use on_path::ON_PATH;
 pub(super) use on_path::unbaked_on_path;
 #[cfg(test)]
 pub(super) use styles::{
-    COPY_WORK, DEFINITION_STYLES, FOLDED_STYLES, OUTLINE_WORK, OUTLINES_READ, PANEL_DISTORTS, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS,
-    TYPE_DISTORTS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance,
+    APPLIED_PATHFINDERS, COPY_WORK, DEFINITION_STYLES, FOLDED_STYLES, MASK_COMPARISONS, OUTLINE_WORK, OUTLINES_READ, PANEL_DISTORTS, PANEL_EMPTY,
+    PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_DISTORTS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance,
 };
 pub(super) use styles::{
     LARGE_CANVAS_STYLES, StyledMap, UnbakedType, WARPED_PATHS, WarpedArt, applied_groups, baked_copies_lose_warp, defined_groups, style_links,
@@ -258,13 +262,17 @@ struct Charges {
     kept_links: usize,
     /// The objects written with a style ([`styles::Styles::used`]).
     styled: usize,
-    /// The reader's work comparing the colors of brushed paths ([`brushes::Brushes::compared`]), and
-    /// that for the paths in the definitions written.
-    compared: usize,
-    kept_compared: usize,
+    /// What the reader spends on brushed paths ([`brushes::Brushes::compared`]), and what it spends on
+    /// those in the definitions written.
+    compared: crate::import::BrushWork,
+    kept_compared: crate::import::BrushWork,
     /// The reader's checks left ([`Writer::checks_left`]), and those the definitions written took.
     checks_left: usize,
     kept_checks: usize,
+    /// [`Writer::page_comparisons`] and [`Writer::mask_comparisons_left`], which the art in definitions
+    /// takes none of.
+    page_comparisons: usize,
+    mask_comparisons_left: usize,
     /// The images written without their Warp for lack of a check, and those in the definitions written.
     drawn_warps: usize,
     kept_drawn_warps: usize,
@@ -565,6 +573,8 @@ pub(super) struct Writer<'a> {
     image_left_out: bool,
     /// How many times a definition fell short of a limit ([`Self::shortfall`]).
     shortfalls: usize,
+    /// How many times something was written another way at the object limit ([`Self::warn_of_limit`]).
+    limits_told: usize,
     /// How many times a symbol's art, an instance's or an inline graphic's, was left out for
     /// [`vectorcraft_doc::MAX_SYMBOL_NODES`].
     symbols_left_out: usize,
@@ -579,8 +589,8 @@ pub(super) struct Writer<'a> {
     definition_tile_work: usize,
     /// The objects in those definitions written with the graphic style they are linked to.
     definition_links: usize,
-    /// The reader's work comparing the colors of the brushed paths in those definitions.
-    definition_compared: usize,
+    /// What the reader spends on the brushed paths in those definitions.
+    definition_compared: crate::import::BrushWork,
     /// The reader's checks the art in those definitions takes ([`Self::checks_left`]).
     definition_checks: usize,
     /// How many images with a Warp or Transforms were written as their drawn look with too few checks
@@ -922,9 +932,9 @@ pub(super) struct Writer<'a> {
     pub(super) own_names: HashMap<&'a str, [usize; 2 * meshes::PLACES]>,
     /// The names taken from [`Self::own_names`], in the order written, as in [`Self::mesh_order`].
     name_order: Vec<(&'a str, usize)>,
-    /// The long names that short ones stand for in the art that copies are made of
-    /// ([`Self::art_to_copy`]), by the short one.
-    short_names: HashMap<String, Arc<str>>,
+    /// The long names that short ones stand for in the document as it is baked
+    /// ([`copies::without_long_names`]) and in the art that copies are made of ([`Self::art_to_copy`]).
+    pub(super) stand_ins: copies::StandIns,
     /// The art of symbols and patterns by its address, held here so that no other art gets that
     /// address, and as copies are made of it ([`Self::art_to_copy`]).
     copied_art: HashMap<*const Node, (Arc<Node>, Arc<Node>)>,
@@ -939,6 +949,15 @@ pub(super) struct Writer<'a> {
     /// live may take: as many as the reader makes in one file ([`crate::import::ENVELOPE_CHECKS`]), one
     /// or more for an image ([`crate::import::image_checks`]) and one for each of the others.
     checks_left: usize,
+    /// How often the reader compares the envelopes and the images with a Warp or Transforms written live
+    /// with a page they are on, of the [`crate::import::MAX_PAGE_COMPARISONS`] it makes for one file, and
+    /// those pages once one of them is written ([`Self::compared_pages`]).
+    page_comparisons: usize,
+    compared_pages: Option<Arc<[craft_geom::Rect]>>,
+    /// How many pages the reader compares each object that shows in the layers' opacity masks with, by
+    /// id ([`Self::weigh_masked`]), and how many more comparisons it makes for such objects written live.
+    mask_pages: HashMap<NodeId, usize>,
+    mask_comparisons_left: usize,
     /// The comparisons of paths (with a Warp or an effect on a fill or stroke) and type (with a Warp)
     /// with their drawn looks, once there is one ([`Self::path_reads`], [`Self::warp_reads`]).
     warped_type: Option<crate::import::WarpedTypeSave>,
@@ -947,9 +966,13 @@ pub(super) struct Writer<'a> {
     /// What geometry effects may still make to compare objects with their drawn looks
     /// ([`crate::import::save_work`]), until [`Self::warped_type`] holds it.
     effect_work: vectorcraft_effects::EffectWork,
-    /// The objects whose outline the reader compares with their drawn look's, each with whether that
-    /// fitted in what was left ([`Self::outline_fits`]).
-    outlines_fit: HashMap<NodeId, bool>,
+    /// How much of it objects that turned out not to fit may still give back.
+    work_refunds: vectorcraft_effects::EffectWork,
+    /// The objects whose outline the reader compares with their drawn look's, the images with one Warp and
+    /// the other objects in opacity masks that are compared with pages, each with what one drawing of it
+    /// takes and how many times more that was taken for the drawings after it ([`Self::outline_fits`],
+    /// [`Self::drawings_fit`]). `None`: that didn't fit in what was left.
+    outlines_fit: HashMap<NodeId, Option<(vectorcraft_effects::EffectWork, usize)>>,
     /// How many more strokes of type with an Art brush may be written live, and how much more brush
     /// art they may draw: what the reader has for one file ([`crate::import::MAX_BRUSHED_TYPE`],
     /// [`crate::import::MAX_BRUSHED_ART`]).
@@ -1213,14 +1236,19 @@ impl<'a> Writer<'a> {
             mesh_link_spare: 0,
             own_names: HashMap::new(),
             name_order: vec![],
-            short_names: HashMap::new(),
+            stand_ins: copies::StandIns::default(),
             copied_art: HashMap::new(),
             copied_brushes: HashMap::new(),
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
+            page_comparisons: 0,
+            compared_pages: None,
+            mask_pages: HashMap::new(),
+            mask_comparisons_left: crate::import::MAX_PAGE_COMPARISONS,
             warped_type: None,
             stroke_bound_pairs: crate::import::MAX_FILE_LOOK_PAIRS,
             effect_work: crate::import::save_work(),
+            work_refunds: crate::import::save_work(),
             outlines_fit: HashMap::new(),
             art_left: (crate::import::MAX_BRUSHED_TYPE, crate::import::MAX_BRUSHED_ART),
             flow_left: crate::import::MAX_FLOWED_TEXT,
@@ -1269,10 +1297,11 @@ impl<'a> Writer<'a> {
             definition_effects_left_out: 0,
             image_left_out: false,
             shortfalls: 0,
+            limits_told: 0,
             symbols_left_out: 0,
             definition_objects: 0,
             definition_links: 0,
-            definition_compared: 0,
+            definition_compared: crate::import::BrushWork::default(),
             definition_checks: 0,
             drawn_warps: 0,
             definition_drawn_warps: 0,
@@ -1433,6 +1462,8 @@ impl<'a> Writer<'a> {
             kept_compared: self.definition_compared,
             checks_left: self.checks_left,
             kept_checks: self.definition_checks,
+            page_comparisons: self.page_comparisons,
+            mask_comparisons_left: self.mask_comparisons_left,
             drawn_warps: self.drawn_warps,
             kept_drawn_warps: self.definition_drawn_warps,
             image_shapes: self.image_shapes,
@@ -1575,7 +1606,7 @@ impl<'a> Writer<'a> {
         self.definition_copied_anchors = c.kept_copied_anchors + (self.copied_anchors - c.copied_anchors);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
         self.styles.keep_uses(c.styled);
-        self.definition_compared = c.kept_compared + (self.brush_set.compared() - c.compared);
+        self.definition_compared = c.kept_compared.plus(self.brush_set.compared().less(c.compared));
         self.definition_checks = c.kept_checks + (c.checks_left - self.checks_left);
         self.definition_drawn_warps = c.kept_drawn_warps + (self.drawn_warps - c.drawn_warps);
         self.definition_image_shapes = c.kept_image_shapes.plus(self.image_shapes.less(c.image_shapes));
@@ -1622,11 +1653,12 @@ impl<'a> Writer<'a> {
     /// Art written since `c` as `lines` is not used: the objects, symbol art, pattern tiles and anchors
     /// of copies charged since, the mesh patches and piece stops its gradients used, the bytes of swatch
     /// names of its gradient meshes ([`Self::mesh_link_bytes`]), the objects counted as
-    /// written with a style, the reader's work comparing the colors of brushed paths
-    /// ([`Self::compare_back`]) and its checks ([`Self::checks_left`], [`Self::copies_left`],
-    /// [`Self::dash_checks_left`]), the room taken by images with Transforms or a Warp
-    /// ([`Self::image_shapes`]), the images they left no room for their effects
-    /// ([`Self::image_effects_short`], [`Self::image_effects_crowded`]), the shaped images with effects
+    /// written with a style, what the reader spends on brushed paths ([`Self::compare_back`]), its checks ([`Self::checks_left`], [`Self::copies_left`],
+    /// [`Self::dash_checks_left`]) and its comparisons with pages ([`Self::page_comparisons`],
+    /// [`Self::mask_comparisons_left`]), the room
+    /// taken by images with Transforms or a Warp ([`Self::image_shapes`]), the images
+    /// they left no room for their effects ([`Self::image_effects_short`],
+    /// [`Self::image_effects_crowded`]), the shaped images with effects
     /// ([`Self::shaped_effects_written`]), the objects written without their effects
     /// ([`Self::effects_left_out`]) and the document's own meshes ([`Self::own_meshes`]) are given back,
     /// except those of the definitions written since. The spare for mesh swatch names
@@ -1645,6 +1677,7 @@ impl<'a> Writer<'a> {
         self.styles.take_back_uses(c.styled);
         self.compare_back(c);
         self.checks_left = c.checks_left - (self.definition_checks - c.kept_checks);
+        (self.page_comparisons, self.mask_comparisons_left) = (c.page_comparisons, c.mask_comparisons_left);
         self.drawn_warps = c.drawn_warps + (self.definition_drawn_warps - c.kept_drawn_warps);
         self.image_shapes = c.image_shapes.plus(self.definition_image_shapes.less(c.kept_image_shapes));
         if self.drawn_warps == 0 {
@@ -1721,10 +1754,10 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Give back the reader's work comparing the colors of the brushed paths checked since `c`, except
-    /// those of the definitions written since.
+    /// Give back what the reader spends on the brushed paths checked since `c`, except those of the
+    /// definitions written since.
     fn compare_back(&mut self, c: Charges) {
-        self.brush_set.compare_back(c.compared + (self.definition_compared - c.kept_compared));
+        self.brush_set.compare_back(c.compared.plus(self.definition_compared.less(c.kept_compared)));
     }
 
     /// Take back the warnings after the first `before`, whose art is written again another way. Those
@@ -3854,10 +3887,9 @@ impl<'a> Writer<'a> {
         threads.get(*frames.get(&id)?)
     }
 
-    /// Reports the attributes the stories lose to make room for one another
-    /// ([`texts::TextDoc::options_dropped`]), once all the type is written.
+    /// Reports story options dropped for space and out-of-range weights on type without strokes.
     pub(super) fn lost_type_options(&mut self) {
-        if self.texts.options_dropped() {
+        if self.texts.options_dropped() || self.texts.lost_unpainted_weight() {
             self.warn(texts::TYPE_ATTRIBUTES);
         }
     }
@@ -4472,12 +4504,12 @@ fn object_count(subpaths: usize) -> usize {
 
 /// The objects that group `n`'s own fills and strokes
 /// ([`vectorcraft_effects::has_plain_group_paint`]) are written as, at least: for each that draws,
-/// the shapes of `n`'s members ([`object_count`]), in a group when there are several.
+/// the shapes of `n`'s members that it paints ([`object_count`]), in a group when there are several.
 fn own_paint_objects(doc: &Document, n: &Node) -> usize {
-    let shapes = vectorcraft_effects::member_shapes(Some(doc), n);
+    let shapes = vectorcraft_effects::own_paint_shapes(Some(doc), n, vectorcraft_effects::draws);
     let count = |p: &PathData| object_count(p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count());
-    let each = shapes.iter().map(|(p, _)| count(p)).fold(usize::from(shapes.len() > 1), usize::saturating_add);
-    n.appearance.items.iter().filter(|i| vectorcraft_effects::draws(i)).count().saturating_mul(each)
+    let objects = |shapes: &[(PathData, FillRule)]| shapes.iter().map(|(p, _)| count(p)).fold(usize::from(shapes.len() > 1), usize::saturating_add);
+    n.appearance.items.iter().filter(|i| vectorcraft_effects::draws(i)).map(|i| objects(shapes.of(i))).fold(0, usize::saturating_add)
 }
 
 /// [`own_paint_objects`] of `n` and of the groups in it.

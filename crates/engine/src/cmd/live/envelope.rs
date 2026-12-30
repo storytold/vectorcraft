@@ -1,9 +1,15 @@
-pub(in super::super) use vectorcraft_flatten::envelope::{ENVELOPE_EFFECT_INCOMPLETE, ENVELOPE_STROKE_TOO_COMPLEX, envelope_art};
-use vectorcraft_render::effects::take_group_effects;
+use std::collections::HashSet;
 
+pub(in super::super) use vectorcraft_flatten::envelope::{ENVELOPE_EFFECT_INCOMPLETE, ENVELOPE_STROKE_TOO_COMPLEX, envelope_art};
+use vectorcraft_flatten::own_paint::PaintScope;
+use vectorcraft_render::effects::{member_shapes, take_group_effects};
+
+use super::super::expand::{LEFT_AS_THEY_ARE, before_changing, report_left_because};
 use super::super::flatten::in_clipping_path;
+use super::super::intertwine::{fit_expanded_wraps, fit_freed_wraps};
 use super::super::object::choice;
 use super::super::pathops::with_trim_param;
+use super::super::textwrap_results::{warn_dropped, with_dropped};
 use super::common::{ids_json, in_knockout_group, is_envelope, selected_of, whole_roots_param, wrap};
 use super::mesh::{
     check_edited_mesh_bounds, contents_edited, envelope_edit_grid, handle_param, index_param, is_top_object, mesh_envelope, place_outline_point,
@@ -11,7 +17,8 @@ use super::mesh::{
 };
 use super::{
     Affine, Appearance, Arc, Beside, Color, Document, EngineError, EnvelopeKind, EnvelopeMap, EnvelopeOptions, Node, NodeId, NodeKind, Paint,
-    PathData, Point, PreserveShape, Result, Session, Value, bad, check_numbers, f64_or, f64_req, json, live, object_param, ok, switch_or, text_param,
+    PathData, Point, PreserveShape, Result, Selection, Session, Value, bad, check_numbers, f64_or, f64_req, json, live, object_param, ok, switch_or,
+    text_param,
 };
 
 // ---------- Envelope ----------
@@ -202,6 +209,9 @@ fn envelope_options_json(mut v: Value, o: &EnvelopeOptions, fidelity: f64) -> Va
     if o.bounds_margin != [0.0; 4] {
         v["boundsMargin"] = json!(o.bounds_margin);
     }
+    if o.bounds_shift != [0.0; 4] {
+        v["boundsShift"] = json!(o.bounds_shift);
+    }
     if o.keep_stroke_weight {
         v["keepStrokeWeight"] = json!(true);
     }
@@ -226,6 +236,7 @@ fn options_param(p: &Value, cmd: &str, cur: EnvelopeOptions) -> Result<EnvelopeO
         distort_linear_gradients: switch_or(p, "distortLinearGradients", cur.distort_linear_gradients, cmd)?,
         distort_pattern_fills: switch_or(p, "distortPatternFills", cur.distort_pattern_fills, cmd)?,
         bounds_margin: cur.bounds_margin,
+        bounds_shift: cur.bounds_shift,
         keep_stroke_weight: distort_appearance && switch_or(p, "keepStrokeWeight", cur.keep_stroke_weight, cmd)?,
     })
 }
@@ -320,7 +331,8 @@ pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec
 
 pub(super) fn env_release(s: &mut Session, _: &Value) -> Result<Value> {
     let envs = selected_of(s, is_envelope);
-    let ids = s.edit_keeping_template_sources("Release Envelope", &envs, |d, sel| {
+    let release = |d: &mut Document, sel: &mut Selection| {
+        let before = d.clone();
         let mut out = vec![];
         let mut released = Beside::replacing(d, &envs);
         for e in &envs {
@@ -335,10 +347,14 @@ pub(super) fn env_release(s: &mut Session, _: &Value) -> Result<Value> {
             released.put(d, *e, nodes)?;
         }
         released.finish(d)?;
+        fit_freed_wraps(&before, d, out.iter().copied())?;
         sel.set(out.iter().copied());
         Ok(out)
-    })?;
-    Ok(ids_json(&ids))
+    };
+    let (ids, wrap_dropped) = with_dropped(|| s.edit_keeping_template_sources("Release Envelope", &envs, release))?;
+    let mut reply = ids_json(&ids);
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 pub(super) fn env_options(s: &mut Session, p: &Value) -> Result<Value> {
@@ -398,46 +414,85 @@ fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
     Ok(())
 }
 
-/// Object → Expand: every envelope in `root`'s subtree (itself included) expanded
-/// ([`expand_envelope`]; envelopes inside envelopes go with them). Returns how many.
-pub(in super::super) fn expand_envelopes_under(d: &mut Document, root: NodeId) -> Result<usize> {
-    fn collect(n: &Node, out: &mut Vec<NodeId>) {
+/// Those of the envelopes `envs` whose group adds other shapes to what a fill or stroke of a group around them
+/// paints than the envelope does: the outlines of strokes that Distort Appearance bends, and the art of
+/// symbol instances.
+fn reshaped_envelopes(d: &Document, envs: &[NodeId]) -> Vec<NodeId> {
+    let mut painted: Vec<NodeId> = envs.iter().copied().filter(|id| PaintScope::of(d, *id).is_painted()).collect();
+    if painted.is_empty() {
+        return painted;
+    }
+    let shapes = |d: &Document, id: NodeId| {
+        let n = d.node(id)?.clone();
+        Some(member_shapes(Some(d), &Node::group(NodeId(0), vec![Arc::new(n)])))
+    };
+    let mut expanded = d.clone();
+    // The command fails at an envelope that can't be expanded.
+    painted.retain(|id| expand_envelope(&mut expanded, *id).is_ok() && shapes(d, *id) != shapes(&expanded, *id));
+    painted
+}
+
+/// Expand envelopes `envs` ([`expand_envelope`]), with the own fills and strokes of the groups around those that
+/// change what these paint as paths first ([`before_changing`]). Returns the ones expanded, and puts those
+/// that stay in `left`: all of them when it fails with [`LEFT_AS_THEY_ARE`].
+fn expand_keeping_paint(d: &mut Document, envs: Vec<NodeId>, left: &mut Vec<NodeId>) -> Result<Vec<NodeId>> {
+    let changed = reshaped_envelopes(d, &envs);
+    let split = before_changing(d, &envs, &changed);
+    *left = envs;
+    let (ids, stay) = split?;
+    *left = stay;
+    d.keep_envelope_sources_each(&ids, expand_envelope)?;
+    Ok(ids)
+}
+
+/// Object → Expand: each envelope in `envs` expanded ([`expand_keeping_paint`]).
+pub(in super::super) fn expand_envelopes(d: &mut Document, envs: Vec<NodeId>, left: &mut Vec<NodeId>) -> Result<()> {
+    expand_keeping_paint(d, envs, left).map(|_| ())
+}
+
+/// The envelopes in the subtrees of `roots` (themselves included) that Object → Expand expands
+/// ([`expand_envelopes`]): not those in `held`, nor those inside other envelopes, which go with them.
+pub(in super::super) fn envelopes_under(d: &Document, roots: &[NodeId], held: &HashSet<NodeId>) -> Vec<NodeId> {
+    fn collect(n: &Node, held: &HashSet<NodeId>, out: &mut Vec<NodeId>) {
         if is_envelope(n) {
-            out.push(n.id);
+            if !held.contains(&n.id) {
+                out.push(n.id);
+            }
         } else {
             for c in n.children().into_iter().flatten() {
-                collect(c, out);
+                collect(c, held, out);
             }
         }
     }
     let mut envs = vec![];
-    if let Some(n) = d.node(root) {
-        collect(n, &mut envs);
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        collect(n, held, &mut envs);
     }
-    for e in &envs {
-        expand_envelope(d, *e)?;
-    }
-    Ok(envs.len())
+    envs
+}
+
+/// Finds envelopes whose expansion changes the shapes that group paint reaches.
+pub(in super::super) fn reshaped_envelopes_under(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
+    reshaped_envelopes(d, &envelopes_under(d, roots, &HashSet::new()))
 }
 
 pub(super) fn env_expand(s: &mut Session, p: &Value) -> Result<Value> {
     with_trim_param(s, p, "object.envelope.expand", |s| {
         let envs = selected_of(s, is_envelope);
-        let ids = s.edit("Expand Envelope", |d, sel| {
-            for e in &envs {
-                expand_envelope(d, *e)?;
-            }
-            sel.set(envs.iter().copied());
-            Ok(envs.clone())
-        })?;
-        Ok(ids_json(&ids))
+        let mut left = vec![];
+        let expand = |d: &mut Document, sel: &mut Selection| {
+            let before = d.clone();
+            let ids = expand_keeping_paint(d, envs, &mut left)?;
+            fit_expanded_wraps(&before, d, &ids)?;
+            sel.set(ids.iter().copied());
+            Ok(ids)
+        };
+        let (ids, wrap_dropped) = with_dropped(|| s.edit("Expand Envelope", expand))?;
+        let mut reply = ids_json(&ids);
+        report_left_because(&mut reply, &left, LEFT_AS_THEY_ARE);
+        warn_dropped(&mut reply, wrap_dropped);
+        Ok(reply)
     })
-}
-
-/// The margins the strokes of `content` give in the axes of `frame` (none for content without
-/// width or height).
-fn stroke_margin(content: &[Arc<Node>], frame: Affine) -> [f32; 4] {
-    live::envelope_content_boxes(content, frame).and_then(|(stroked, plain)| live::envelope_stroke_margin(stroked, plain)).unwrap_or_default()
 }
 
 pub(super) fn env_edit_contents(s: &mut Session, p: &Value) -> Result<Value> {
@@ -455,7 +510,7 @@ pub(super) fn env_edit_contents(s: &mut Session, p: &Value) -> Result<Value> {
                 // Margins stay when the strokes reach as far as when Edit Contents began, whatever
                 // transforms the envelope took before that.
                 if options.bounds_margin != [0.0; 4] {
-                    let now = stroke_margin(content, **frame);
+                    let now = live::stroke_margin(content, **frame, *options);
                     if want {
                         began = start.filter(|_| *editing).or(Some(now));
                     } else if *editing && start != Some(now) {

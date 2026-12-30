@@ -368,21 +368,20 @@ fn report(app: &mut VectorcraftApp, result: &Value) {
     }
 }
 
-/// One line for each warning of a file that the batch `result` placed in the open document, or
-/// failed to: the file's path and the warning in the interface language. A warning that the line
-/// with the file's error shows is left out; an error past the first [`LISTED_FAILURES`] has no line
-/// ([`failure_lines`]). The first [`LISTED_FAILURES`] warnings are listed and a line counts the rest.
+/// One line for each warning in the batch `result`, with the file path or data set name and the
+/// warning in the interface language. A warning already shown by [`failure_lines`] is left out.
+/// The first [`LISTED_FAILURES`] warnings are listed and a line counts the rest.
 fn warning_lines(result: &Value) -> Vec<String> {
     let rows = result["processed"].as_array().into_iter().flatten();
     let mut failures = 0;
     let warnings: Vec<(&str, &str)> = rows
         .flat_map(|row| {
-            let path = row["path"].as_str().unwrap_or_default();
+            let source = row["path"].as_str().or_else(|| row["dataset"].as_str()).unwrap_or_default();
             let error = row["error"].as_str();
             failures += usize::from(error.is_some());
             let error = shortened(error.filter(|_| failures <= LISTED_FAILURES).unwrap_or_default());
             let given = row["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
-            given.filter(move |warning| !error.contains(warning)).map(move |warning| (path, warning))
+            given.filter(move |warning| !error.contains(warning)).map(move |warning| (source, warning))
         })
         .collect();
     listed(&warnings)

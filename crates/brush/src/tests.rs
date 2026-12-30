@@ -5469,6 +5469,63 @@ fn rebased_scatter_uses_the_source_path_at_a_seed_rounding_boundary() {
     }
 }
 
+/// Random values and a proportional brush's length come from the path in its placed file: a file that
+/// was moved, turned and enlarged shows the art it has in the file, transformed.
+#[test]
+fn the_art_of_a_placed_files_brush_is_made_in_the_file_and_then_placed() {
+    let doc = Document::new(100.0, 100.0);
+    let mut scatter = scatter_brush(150.0);
+    let BrushKind::Scatter(s) = &mut scatter.kind else { panic!("scatter brush") };
+    s.scatter = (-100.0, 100.0);
+    // The random values start from the coordinates in steps of 1/64 pt, and this one is between two.
+    let source = line(1.0 / 128.0, 5.0, 203.0, 5.0);
+    let placed = Affine::translate((40.0, 1.0 / 97.0)) * craft_geom::rotate_deg(90.0) * Affine::scale(2.0);
+    // The placement scales the stroke's weight with the art.
+    let moved = StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(placed)), ..stroke(2.0) };
+    for (brush, copies) in [(scatter, 14), (art_brush(rect_art(100.0, 4.0), ArtScale::Proportional), 1)] {
+        let own = stroke_pieces(&doc, &brush, &source, &stroke(1.0));
+        let shown = stroke_pieces(&doc, &brush, &(placed * &source), &moved);
+        assert!(own.len().abs_diff(copies) <= 1, "{}: {} pieces", brush.name, own.len());
+        assert_eq!(shown.len(), own.len(), "{}", brush.name);
+        for (own, shown) in own.iter().zip(&shown) {
+            let want = placed.transform_rect_bbox(own.geometric_bounds().unwrap());
+            let got = shown.geometric_bounds().unwrap();
+            assert!(near(got.x0, want.x0, 1e-6) && near(got.y0, want.y0, 1e-6), "{}: {got:?}, not {want:?}", brush.name);
+            assert!(near(got.x1, want.x1, 1e-6) && near(got.y1, want.y1, 1e-6), "{}: {got:?}, not {want:?}", brush.name);
+        }
+    }
+}
+
+/// Whether a Scatter brush places a copy, and how far random values reach, are those of the path in its
+/// placed file: a stretch along the path does not make room for a copy, and it takes the art farther.
+#[test]
+fn a_placed_files_scatter_copies_and_random_reach_are_those_of_its_file() {
+    let moved = |placed: Affine| {
+        let weight = placed.determinant().abs().sqrt();
+        StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(placed)), ..stroke(weight) }
+    };
+    let [longer, shorter] = [4.0, 0.25].map(|along| Affine::scale_non_uniform(along, 1.0));
+
+    let mut sparse = scatter_brush(10_000.0);
+    let BrushKind::Scatter(s) = &mut sparse.kind else { panic!("scatter brush") };
+    s.modes = Some([Variation::Fixed; 4]);
+    let width = scatter_art_width(s).unwrap();
+    let first_copy = 50.0 * width;
+    for (length, placed, fits) in [(0.9 * first_copy, longer, false), (1.1 * first_copy, shorter, true)] {
+        let path = line(0.0, 0.0, length, 0.0);
+        assert_eq!(scatter_places_copy(&sparse, width, &path, &stroke(1.0)), fits, "in the file");
+        assert_eq!(scatter_places_copy(&sparse, width, &(placed * &path), &moved(placed)), fits, "placed");
+    }
+
+    // Half of the largest nib, 14 pt across, four times as far.
+    let varied = Calligraphic { size: 10.0, variation: [0.0, 0.0, 4.0], ..Default::default() };
+    let varied = Brush { name: "Varied".into(), kind: BrushKind::Calligraphic(varied) };
+    let reach = |path: &BezPath, stroke: &StrokeLayer| random_reach(&varied, path, stroke, Node::visual_bounds).unwrap();
+    let path = line(0.0, 0.0, 100.0, 0.0);
+    assert!(near(reach(&path, &stroke(1.0)), 7.0, 1e-9));
+    assert!(near(reach(&(longer * &path), &moved(longer)), 28.0, 1e-6));
+}
+
 /// [`draw_count`] never counts fewer anchors than a Calligraphic brush draws, and says so before
 /// drawing: a nib that follows the pen samples each subpath many times over, and a nib far larger than
 /// the loops of a path flattens them to a few sharp corners, each with many directions fanned in.
@@ -7208,6 +7265,11 @@ fn drawn_art_is_the_tiles_that_the_path_takes() {
             let pieces = art_colors(&stroke_pieces(&doc, &brush, path, &stroke(1.0)));
             let seen: Vec<usize> = (0..5).filter(|i| pieces.iter().any(|c| c.to_hex() == colors[*i].to_hex())).collect();
             assert_eq!(drawn, seen, "{what}");
+            // The path as a placed file that is reflected shows it, where its turns go the other way.
+            let flip = Affine::scale_non_uniform(-1.0, 1.0);
+            let placed = StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(flip)), ..stroke(1.0) };
+            let shown: Vec<usize> = brush.drawn_art(&n, &placed, || Some(flip * path)).into_iter().map(|(i, _)| i).collect();
+            assert_eq!(shown, seen, "{what}, reflected with its file");
             assert_eq!(brush.drawn_art(&n, &stroke(1.0), || None), brush.numbered_art(), "{what}, without a path");
             n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.zigZag".into(), params: json!({}), visible: true });
             assert_eq!(numbers(&n).len(), brush.numbered_art().len(), "{what}, with an effect");

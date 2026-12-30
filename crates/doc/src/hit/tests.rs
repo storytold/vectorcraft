@@ -819,6 +819,109 @@ fn a_clipping_layer_with_preview_off_counts_its_plain_clipping_path() {
     assert!(marquee(&d, Rect::new(45.0, -5.0, 55.0, 5.0), None, true).contains(&art_id));
 }
 
+#[test]
+fn nested_clip_groups_keep_their_overlap_in_plain_clip_boxes_and_areas() {
+    let path = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default_art()));
+    let clip_group = |x| {
+        let mut overlap = Node::group(NodeId(3), vec![path(1, 0.0), path(2, x)]);
+        overlap.extras_mut().clip_intersect = true;
+        // This effect keeps the box on the plain geometry fallback even when another test registers a region.
+        overlap.appearance.effects.push(crate::Effect { id: "test.plain".into(), params: serde_json::json!({}), visible: true });
+        Arc::new(Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(overlap), path(4, 0.0)], clip: true }))
+    };
+    let apart = clip_group(30.0);
+    let separated = Node::group(NodeId(6), vec![apart.clone()]);
+    let overlapping = Node::group(NodeId(7), vec![clip_group(10.0)]);
+    assert_eq!(separated.clip_box(None), None);
+    assert_eq!(overlapping.clip_box(None), Some(Rect::new(10.0, 0.0, 20.0, 20.0)));
+
+    let covers = |n: &Node, x| n.clip_area(None).holds(&|shapes| shapes.iter().any(|(shape, _)| shape.contains(Point::new(x, 10.0))));
+    assert_eq!([10.0, 40.0].map(|x| covers(&separated, x)), [false, false]);
+    assert_eq!([5.0, 15.0, 25.0].map(|x| covers(&overlapping, x)), [false, true, false]);
+
+    let mut layer = Node::layer(NodeId(8), "Mask", crate::LayerColor::Preset(1));
+    let NodeKind::Layer { children, clip, .. } = &mut layer.kind else { panic!("expected a layer") };
+    *children = vec![apart, path(9, 60.0)];
+    *clip = true;
+    assert_eq!([10.0, 70.0].map(|x| covers(&layer, x)), [false, true]);
+}
+
+/// A group of `count` groups that each clip to where two squares overlap, one every 40 units: the
+/// squares lie from 0 to 20 and from 10 to 30, so the overlap lies from 10 to 20.
+fn row_of_overlaps(count: u64) -> Node {
+    let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default()));
+    let overlap = |i: u64| {
+        let x = 40.0 * i as f64;
+        let mut group = Node::group(NodeId(100 + 3 * i), vec![square(101 + 3 * i, x), square(102 + 3 * i, x + 10.0)]);
+        group.extras_mut().clip_intersect = true;
+        Arc::new(group)
+    };
+    Node::group(NodeId(99), (0..count).map(overlap).collect())
+}
+
+/// The plain area of a clipping path keeps each of its overlaps, however many groups with an overlap lie
+/// beside each other: for points, for the pieces of a line and for a marquee.
+#[test]
+fn every_overlap_in_a_clipping_path_counts_by_itself_in_outline() {
+    let d = Document::new(100.0, 100.0);
+    let mask = row_of_overlaps(12);
+    let prepared = PreparedClip::new(&mask, true);
+    for i in 0..12 {
+        let x = 40.0 * f64::from(i);
+        let at = [5.0, 15.0, 25.0, 35.0].map(|dx| Point::new(x + dx, 10.0));
+        assert_eq!(at.map(|p| prepared.contains(p)), [false, true, false, false], "overlap {i}");
+        assert_eq!(at.map(|p| prepared.contains_inclusive(p)), [false, true, false, false], "overlap {i}");
+        let touches = |from: f64, to: f64| {
+            let probe = Probe::Rect(Rect::new(x + from, 5.0, x + to, 15.0));
+            // A path across the whole mask, as the art it clips.
+            let art = shapes::rectangle(Rect::new(-10.0, 8.0, 500.0, 12.0));
+            probe_in_clip(&d.symbol_boxes(), &mask, &probe, true).is_some_and(|p| p.touches_outline_path(&art))
+        };
+        assert_eq!([touches(2.0, 8.0), touches(8.0, 12.0), touches(22.0, 28.0)], [false, true, false], "marquee over overlap {i}");
+    }
+    let across = PathSeg::Line(Line::new(Point::new(0.0, 10.0), Point::new(480.0, 10.0)));
+    let clips = AncestorClips(vec![prepared]);
+    let pieces: Vec<_> = clips.clip_segment(across).iter().map(|s| (s.start().x.round(), s.end().x.round())).collect();
+    let expected: Vec<_> = (0..12).map(|i| 40.0 * f64::from(i)).map(|x| (x + 10.0, x + 20.0)).collect();
+    assert_eq!(pieces, expected);
+    let filled: Vec<_> = clips.filled_ranges(&across).into_iter().map(|(from, to)| ((from * 480.0).round(), (to * 480.0).round())).collect();
+    assert_eq!(filled, expected);
+    assert_eq!([Rect::new(2.0, 5.0, 28.0, 15.0), Rect::new(32.0, 5.0, 38.0, 15.0)].map(|r| clips.may_show(r)), [true, false]);
+}
+
+/// A drag path keeps the pieces inside a union of overlaps in the order of the path, and a place where
+/// two members only touch is a point.
+#[test]
+fn a_drag_path_keeps_the_pieces_in_nested_overlaps() {
+    let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default()));
+    let mut touching = Node::group(NodeId(5), vec![square(1, 200.0), square(2, 220.0)]);
+    touching.extras_mut().clip_intersect = true;
+    let mask = Node::group(NodeId(6), vec![Arc::new(row_of_overlaps(2)), square(3, 100.0), Arc::new(touching)]);
+    let probe = Probe::from_path(&[Point::new(0.0, 10.0), Point::new(300.0, 10.0)]).unwrap();
+    let d = Document::new(100.0, 100.0);
+    let Some(Probe::Path { segs, .. }) = probe_in_clip(&d.symbol_boxes(), &mask, &probe, true) else { panic!("the path meets the mask") };
+    let pieces: Vec<_> = segs.iter().map(|(a, b)| (a.x.round(), b.x.round())).collect();
+    assert_eq!(pieces, [(10.0, 20.0), (50.0, 60.0), (100.0, 120.0), (220.0, 220.0)]);
+}
+
+/// Members of an overlap with a gap between them share nothing, also on a drag path so long that the gap
+/// is a tiny part of it. Members that touch share the point there.
+#[test]
+fn a_long_drag_path_shows_nothing_in_a_gap_between_members() {
+    let d = Document::new(100.0, 100.0);
+    let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default()));
+    let shows = |reach: f64, gap: f64| {
+        let mut members = Node::group(NodeId(3), vec![square(1, 0.0), square(2, 20.0 + gap)]);
+        members.extras_mut().clip_intersect = true;
+        let probe = Probe::from_path(&[Point::new(-reach, 10.0), Point::new(reach, 10.0)]).unwrap();
+        probe_in_clip(&d.symbol_boxes(), &members, &probe, true).is_some()
+    };
+    for (reach, gap) in [(1_000_000.0, 0.0005), (512.0, 5e-7), (100_000_000.0, 0.00005)] {
+        assert!(!shows(reach, gap), "a gap of {gap} on a path that reaches {reach}");
+        assert!(shows(reach, 0.0), "no gap on a path that reaches {reach}");
+    }
+}
+
 /// The kept region and box of a clipping path whose art is past the generation budget count as a
 /// refusal each time they are given, without evaluating the art again; those of a region that is
 /// empty do not.
@@ -1411,6 +1514,100 @@ fn more_objects_than_boxes_kept_are_hit_where_they_are_drawn() {
     assert_eq!(DRAWN.with_borrow(|kept| kept.boxes.len()), DRAWN_KEPT);
 }
 
+/// The objects in a symbol's art have the same ids in every instance, and those in the source of a repeat
+/// in every copy. The art that a geometry effect draws of them is kept for each place, so that moving the
+/// pointer from one to the other and back evaluates nothing again.
+#[test]
+fn drawn_art_is_kept_for_each_instance_and_each_copy() {
+    set_drawn_art(shifted_art);
+    let opt = HitOptions::default();
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let mut member = square(&mut d, 0.0, 0.0);
+    member.appearance.effects.push(effect("test.shift"));
+    group_symbol(&mut d, "Shifted", vec![Arc::new(member)]);
+    let places = [0.0, 60.0].map(|y| {
+        let id = d.alloc_id();
+        let xf = craft_geom::Affine::translate((0.0, y));
+        d.insert(Some(l), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Shifted".into(), xf })).unwrap();
+        (id, Point::new(125.0, y + 25.0))
+    });
+    let over_both = || {
+        for (id, p) in places {
+            assert_eq!(symbol_part_at(&d, d.node(id).unwrap(), p, opt), Some(vec![0]), "{p:?}");
+        }
+    };
+    assert!(evaluated_by(over_both) >= 2, "each instance's art");
+    assert_eq!(evaluated_by(over_both), 0, "both instances again");
+
+    // Two repeats, drawn from x 100 and x 300, each with two copies of a column of two squares.
+    let mut d = Document::new(400.0, 300.0);
+    let l = d.layers[0].id;
+    let repeats = [0.0, 200.0].map(|x| {
+        let source = [0.0, 60.0].map(|y| {
+            let mut n = square(&mut d, x, y);
+            n.appearance.effects.push(effect("test.shift"));
+            Arc::new(n)
+        });
+        let kind = crate::pattern::RepeatKind::Grid {
+            h_spacing: 0.0,
+            v_spacing: 10.0,
+            rows: 2,
+            cols: 1,
+            grid_type: crate::pattern::TileType::Grid,
+            flip_rows: false,
+            flip_cols: false,
+        };
+        let id = d.alloc_id();
+        let spec = crate::pattern::RepeatSpec { kind, source: source.into() };
+        d.insert(Some(l), 0, Node::new(id, NodeKind::Repeat(spec))).unwrap();
+        (id, x)
+    });
+    let over_all = || {
+        for (repeat, x) in repeats {
+            for y in [25.0, 85.0, 145.0, 205.0] {
+                assert_eq!(hit_at(&d, x + 125.0, y, opt).map(|h| h.0), Some(repeat), "the square at {x}, {y}");
+                let edge = Rect::new(x + 145.0, y - 5.0, x + 155.0, y + 5.0);
+                assert_eq!(marquee(&d, edge, None, false), [repeat], "a marquee over the square at {x}, {y}");
+            }
+        }
+    };
+    assert!(evaluated_by(over_all) >= 8, "the art of each square in each copy");
+    assert_eq!(evaluated_by(over_all), 0, "all copies again");
+}
+
+/// The objects in a copy that a live object draws have no ids. Each has a key of its own for its drawn art,
+/// by the live object, the copy and its position in the copy, and so has the art of a symbol instance there.
+#[test]
+fn objects_in_copies_have_keys_of_their_own() {
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(300.0, 300.0);
+    let mut member = square(&mut d, 0.0, 0.0);
+    member.appearance.effects.push(effect("test.shift"));
+    group_symbol(&mut d, "Shifted", vec![Arc::new(member.clone())]);
+    let sources = [0, 1].map(|_| Node::group(d.alloc_id(), vec![]));
+    member.id = NodeId(0);
+    let instance = || Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Shifted".into(), xf: Affine::IDENTITY });
+    let copy = Node::group(NodeId(0), vec![Arc::new(member.clone()), Arc::new(member), Arc::new(instance()), Arc::new(instance())]);
+    let keys = || {
+        let mut keys = Vec::new();
+        for source in &sources {
+            for i in 0..3 {
+                let _placed = Placement::copy(source, i, &copy);
+                let children = copy.children().unwrap();
+                keys.extend(children.iter().map(|c| drawn_key(c)));
+                keys.extend(children.iter().filter_map(|c| InstanceArt::of(&d, c)).map(|art| (art.placement, NodeId(0))));
+            }
+        }
+        keys
+    };
+    let first = keys();
+    // Four objects and the art of two instances, in three copies of two live objects.
+    assert_eq!(first.iter().collect::<HashSet<_>>().len(), 36);
+    assert_eq!(keys(), first, "the same keys on the next pass");
+    assert_eq!(drawn_key(&copy), (0, NodeId(0)), "outside the copies");
+}
+
 /// A group whose drawn art follows the pixels of an image in it is hit where it is drawn once the file
 /// under the image's key is another one, by clicks and by marquees.
 #[test]
@@ -1569,6 +1766,28 @@ fn live_object(d: &mut Document, kind: &str) -> Node {
     let mut n = Node::new(d.alloc_id(), made);
     n.appearance.effects.push(effect("test.shift"));
     n
+}
+
+/// The gap between a blend and the copy that its Transform effect makes of it is empty, whether the
+/// effect holds the number of copies as a number or as text. Without copies the blend is hit anywhere in
+/// its box.
+#[test]
+fn the_gap_between_a_blend_and_its_copy_misses_with_the_copies_given_as_text() {
+    for (copies, gap) in [(serde_json::json!(1), false), (serde_json::json!("1"), false), (serde_json::json!(0), true)] {
+        let mut d = Document::new(300.0, 300.0);
+        let l = d.layers[0].id;
+        let mut live = live_object(&mut d, "blend");
+        let id = live.id;
+        live.appearance.effects =
+            vec![effect("test.copy"), crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": copies}), visible: true }];
+        d.insert(Some(l), 0, live).unwrap();
+        // The blend is drawn from 0 to 50 and again from 100 to 150.
+        let at = |x: f64| hit_test(&d, Point::new(x, 25.0), HitOptions::default()).map(|h| h.top_object(None));
+        assert_eq!([at(25.0), at(125.0)], [Some(id); 2], "{copies}: on the art");
+        assert_eq!(at(75.0), gap.then_some(id), "{copies}: a click in the gap");
+        let across = marquee(&d, Rect::new(70.0, 20.0, 80.0, 30.0), None, false);
+        assert_eq!(!across.is_empty(), gap, "{copies}: a marquee in the gap");
+    }
 }
 
 /// A blend, an envelope, a repeat, a mesh and a placed document that a geometry effect of their own
@@ -4172,6 +4391,28 @@ fn art_that_shows_what_is_below_it_hides_nothing() {
     }
 }
 
+/// The art of an opacity mask that is being edited is drawn apart from a knockout page, so a translucent
+/// object of it does not erase the page's art below it. On the page it does.
+#[test]
+fn the_art_of_an_edited_mask_erases_nothing_on_a_knockout_page() {
+    let mut d = Document::new(200.0, 200.0);
+    let page = d.layers[0].id;
+    let [under, over, mask] = std::array::from_fn(|_| d.alloc_id());
+    let square = |id| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    d.insert(Some(page), 0, square(under)).unwrap();
+    d.insert(None, 1, Node::layer(mask, "Mask", crate::LayerColor::Preset(1))).unwrap();
+    d.insert(Some(mask), 0, Node { opacity: 0.5, ..square(over) }).unwrap();
+    d.page_knockout = true;
+    let p = Point::new(50.0, 50.0);
+    let hides = |d: &Document| {
+        let found = hit_test_hiding_art(d, under, p, SELECTING, &|id| id == under).map(|h| h.leaf);
+        (found, still_hides(d, over, under, p, SELECTING))
+    };
+    assert_eq!(hides(&d), (Some(over), true), "a layer of the page");
+    d.mask_edit = Some(crate::MaskEdit { object: under, layer: mask });
+    assert_eq!(hides(&d), (None, false), "the layer of the mask");
+}
+
 /// In a knockout group each element erases what the elements below it drew, so it hides them whatever
 /// its own opacity and blend mode. Its fill's opacity counts, and so does its own where its opacity and
 /// mask define its knockout shape. An object below the group still shows through a translucent element.
@@ -4214,6 +4455,8 @@ fn an_element_of_a_knockout_group_hides_the_elements_below_it() {
     d.page_knockout = true;
     assert!(hides(&d, inner) && hides(&d, under), "a knockout page");
     d.pattern_edit = Some(crate::PatternEdit { pattern: "Dots".into(), layer, original: None });
+    assert!(hides(&d, inner), "without its definition, the layer of a pattern is one of the page");
+    d.patterns.push(crate::PatternDef::new("Dots", vec![]));
     assert!(!hides(&d, inner), "a pattern being edited is drawn without the page");
     d.pattern_edit = None;
     d.mask_edit = Some(crate::MaskEdit { object: under, layer });
@@ -8147,6 +8390,28 @@ fn filled_ranges_follow_the_rectangles_fill_rule_at_its_sides() {
     let ranges = clips.filled_ranges(&across);
     let [(from, to)] = ranges[..] else { panic!("one range: {ranges:?}") };
     assert!((from - 0.25).abs() < 1e-6 && (to - 0.75).abs() < 1e-6, "{ranges:?}");
+}
+
+/// A line along the left side of a nested overlap is filled. One along its right side shows but is not
+/// filled, although it lies inside the other member of the overlap.
+#[test]
+fn filled_ranges_follow_the_fill_rule_at_the_sides_of_a_nested_overlap() {
+    let square = |id, x0, x1| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, 0.0, x1, 100.0)), Default::default()));
+    let mut overlap = Node::group(NodeId(3), vec![square(1, 0.0, 100.0), square(2, 50.0, 150.0)]);
+    overlap.extras_mut().clip_intersect = true;
+    let mask = Node::group(NodeId(5), vec![Arc::new(overlap), square(4, 200.0, 250.0)]);
+    let clips = AncestorClips(vec![PreparedClip::new(&mask, true)]);
+    let line = |a, b| PathSeg::Line(Line::new(a, b));
+    let left = line((50.0, 25.0), (50.0, 75.0));
+    let right = line((100.0, 25.0), (100.0, 75.0));
+    assert_eq!(clips.filled_ranges(&left), [WHOLE_SEGMENT]);
+    assert_eq!(clips.shown_ranges(&right), [WHOLE_SEGMENT]);
+    assert!(clips.filled_ranges(&right).is_empty());
+    let ranges = clips.filled_ranges(&line((0.0, 50.0), (400.0, 50.0)));
+    assert_eq!(ranges.len(), 2, "{ranges:?}");
+    for ((from, to), (start, end)) in ranges.into_iter().zip([(0.125, 0.25), (0.5, 0.625)]) {
+        assert!((from - start).abs() < 1e-6 && (to - end).abs() < 1e-6, "{from}..{to}");
+    }
 }
 
 /// A curve is cut where it crosses the mask, a straight or a curved edge of it, and what is left lies

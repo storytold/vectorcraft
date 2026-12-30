@@ -1,7 +1,8 @@
 //! Puppet Warp: turning the art around a pin (`object.puppetWarp {angles}`) and the tool's pins.
 
-use craft_geom::{Point, Rect};
+use craft_geom::{Point, Rect, Vec2};
 use serde_json::{Value, json};
+use vectorcraft_doc::{Appearance, Node, NodeKind};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -277,6 +278,185 @@ fn puppet_warp_works_on_groups_compound_paths_and_open_strokes() {
         drag(&mut s, (396.0, 140.0), (396.0, 200.0));
         assert!(worst(&rest, &anchors(&s, id)) < 0.05, "{kind}: back to the original");
         assert_eq!(s.doc().unwrap().doc.node(id).unwrap().children().map(Vec::len), n, "{kind}: the structure stays");
+    }
+}
+
+/// The box of a symbol's art in [`far_art_session`], where an instance made by [`far_instance`] draws it.
+const FAR_ART: Rect = Rect::new(100.0, 100.0, 300.0, 160.0);
+
+/// A session with the symbol "Far", whose art lies away from the 20 pt square that stands for an
+/// instance without art.
+fn far_art_session() -> Session {
+    let mut s = session();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = craft_geom::shapes::rectangle(FAR_ART - Vec2::new(0.0, 100.0));
+    let art = std::sync::Arc::new(Node::path(d.alloc_id(), art, Appearance::default_art()));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Far".into(), art });
+    s
+}
+
+/// An instance of "Far" that draws its art at [`FAR_ART`]. Its square is around (0, 100).
+fn far_instance(d: &mut vectorcraft_doc::Document) -> Node {
+    let xf = craft_geom::Affine::translate((0.0, 100.0));
+    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Far".into(), xf })
+}
+
+#[test]
+fn pin_reply_counts_placed_pins_outside_the_mesh_after_a_symbol_edit() {
+    let mut s = far_art_session();
+    let id = add_node(&mut s, far_instance);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let placed = json!([[150, 130], [250, 130], [280, 130]]);
+    s.execute("object.puppetWarp", &json!({"id": id.0, "rest": true, "pins": placed, "moved": placed})).unwrap();
+    let params = json!({"id": id.0});
+    assert!(s.execute("object.puppetWarp.pins", &params).unwrap().get("leftOut").is_none());
+
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let narrow = craft_geom::shapes::rectangle(Rect::new(100.0, 0.0, 200.0, 60.0));
+    d.symbols[0].art = std::sync::Arc::new(Node::path(d.alloc_id(), narrow, Appearance::default_art()));
+    let reply = s.execute("object.puppetWarp.pins", &params).unwrap();
+    assert_eq!(reply["leftOut"], json!(2));
+    assert_eq!(reply["pins"], json!([[150.0, 130.0]]));
+    assert_eq!(reply["auto"], json!(false));
+}
+
+/// Without `rest` too, a pin off the mesh is refused by its index, whether or not a pin moves, and
+/// nothing changes. A wider Expand takes the pin, and a saved step with such a pin plays as it did.
+#[test]
+fn a_direct_warp_refuses_a_pin_off_the_mesh() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 200.0, 100.0);
+    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let params = |to: f64| json!({"id": a.0, "pins": [[200, 150], [350, 150]], "moved": [[200, 150], [350, to]]});
+    for to in [150.0, 120.0] {
+        let e = s.execute("object.puppetWarp", &params(to)).unwrap_err().to_string();
+        assert!(e.contains("object.puppetWarp") && e.contains("pin 1 is off the artwork"), "{e}");
+        assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, steps));
+    }
+    let mut wide = params(120.0);
+    wide["expand"] = json!(80);
+    s.execute("object.puppetWarp", &wide).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.replay("object.puppetWarp", &params(120.0)).unwrap();
+    assert!(bounds(&s, a) != Rect::new(100.0, 100.0, 300.0, 200.0), "the saved step warps the art");
+
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let b = rect(&mut s, 300.0, 100.0, 50.0, 50.0);
+    let steps = s.doc().unwrap().history.undo.len();
+    let params = json!({"ids": [a.0, b.0], "pins": [[125, 125], [225, 125]], "moved": [[125, 125], [225, 115]]});
+    let e = s.execute("object.puppetWarp", &params).unwrap_err().to_string();
+    assert!(e.contains("object.puppetWarp") && e.contains("pin 1 is off the artwork"), "{e}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+}
+
+/// Pins given again as they are, and an empty list where there are none, add no undo step after an
+/// edit of the symbol that changes the bounds of the art.
+#[test]
+fn the_same_pins_after_a_symbol_edit_add_no_undo_step() {
+    for pins in [json!([]), json!([[150, 130]])] {
+        let mut s = far_art_session();
+        let id = add_node(&mut s, far_instance);
+        let params = json!({"id": id.0, "rest": true, "pins": pins, "moved": pins});
+        s.execute("object.puppetWarp", &params).unwrap();
+        let steps = s.doc().unwrap().history.undo.len();
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let narrow = craft_geom::shapes::rectangle(Rect::new(100.0, 0.0, 200.0, 60.0));
+        d.symbols[0].art = std::sync::Arc::new(Node::path(d.alloc_id(), narrow, Appearance::default_art()));
+        s.execute("object.puppetWarp", &params).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{pins}");
+    }
+}
+
+/// Puts the object `make` builds on top of the first layer.
+fn add_node(s: &mut Session, make: impl FnOnce(&mut vectorcraft_doc::Document) -> Node) -> NodeId {
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = d.layers[0].id;
+    let n = make(d);
+    let id = n.id;
+    d.insert(Some(layer), usize::MAX, n).unwrap();
+    id
+}
+
+fn drawn_box(s: &Session, id: NodeId) -> Rect {
+    let doc = &s.doc().unwrap().doc;
+    doc.node(id).unwrap().drawn_geometric_bounds_with(&doc.symbol_boxes()).unwrap()
+}
+
+fn far_apart(a: Rect, b: Rect) -> f64 {
+    (a.origin().distance(b.origin())).max(Point::new(a.x1, a.y1).distance(Point::new(b.x1, b.y1)))
+}
+
+/// A symbol instance, a repeat of one and an envelope of one have no points to warp. Each moves as a
+/// whole with the warp at the center of the art it draws, as a repeat of a path in the same place does.
+#[test]
+fn puppet_warp_moves_an_instance_and_what_holds_one_about_the_symbols_art() {
+    let grid = |s: &mut Session, id: NodeId| {
+        let made = s.execute("object.repeat.grid", &json!({"ids": [id.0], "rows": 1, "cols": 1, "hSpacing": 10, "vSpacing": 10}));
+        NodeId(made.unwrap()["id"].as_u64().unwrap())
+    };
+    let warp = |s: &mut Session, id: NodeId| {
+        let before = drawn_box(s, id);
+        assert!(far_apart(before, FAR_ART) < 1e-6, "{before:?}");
+        let pins = json!([[110, 130], [200, 130], [290, 130]]);
+        s.execute("object.puppetWarp", &json!({"ids": [id.0], "pins": pins, "moved": [[110, 130], [210, 120], [290, 70]]})).unwrap();
+        drawn_box(s, id)
+    };
+    let mut s = far_art_session();
+    let path = rect(&mut s, FAR_ART.x0, FAR_ART.y0, FAR_ART.width(), FAR_ART.height());
+    let plain = grid(&mut s, path);
+    let want = warp(&mut s, plain);
+    assert!(want.center().distance(Point::new(210.0, 120.0)) < 1.0, "the middle pin holds the center: {want:?}");
+    for place in ["alone", "in a repeat", "in an envelope"] {
+        let mut s = far_art_session();
+        let id = add_node(&mut s, |d| {
+            let instance = far_instance(d);
+            if place != "in an envelope" {
+                return instance;
+            }
+            // The surface is the square of the instance, so the art is drawn unchanged past it.
+            let points = [(-10.0, 90.0), (10.0, 90.0), (-10.0, 110.0), (10.0, 110.0)].map(Point::from).to_vec();
+            let kind = NodeKind::Envelope {
+                content: vec![std::sync::Arc::new(instance)],
+                kind: Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
+                fidelity: 50.0,
+                editing: false,
+                options: vectorcraft_doc::live::EnvelopeOptions::NEW,
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+            };
+            Node::new(d.alloc_id(), kind)
+        });
+        let id = if place == "in a repeat" { grid(&mut s, id) } else { id };
+        let got = warp(&mut s, id);
+        assert!(far_apart(got, want) < 1e-6, "{place}: {got:?}, not {want:?}");
+    }
+}
+
+/// The mesh of a path and an object without points beside it covers what both draw, so each takes a pin.
+#[test]
+fn the_puppet_mesh_covers_an_instance_or_a_repeat_beside_a_path() {
+    for repeat in [false, true] {
+        let mut s = far_art_session();
+        let path = rect(&mut s, 100.0, 300.0, 50.0, 50.0);
+        let id = if repeat {
+            // The second copy is 180 pt to the right of the path that the repeat is made from.
+            let source = rect(&mut s, 100.0, 100.0, 20.0, 60.0);
+            let made = s.execute("object.repeat.grid", &json!({"ids": [source.0], "rows": 1, "cols": 2, "hSpacing": 160, "vSpacing": 10}));
+            NodeId(made.unwrap()["id"].as_u64().unwrap())
+        } else {
+            add_node(&mut s, far_instance)
+        };
+        let before = drawn_box(&s, id);
+        assert!(far_apart(before, FAR_ART) < 1e-6, "{before:?}");
+        let pins = json!([[290, 130], [125, 325]]);
+        // The first pin holds the turn of the box, which moves without turning.
+        let moved = json!([[290, 110], [125, 325]]);
+        let params = json!({"ids": [path.0, id.0], "rest": true, "pins": pins, "moved": moved, "angles": [0, null]});
+        s.execute("object.puppetWarp", &params).unwrap();
+        let got = drawn_box(&s, id);
+        assert!(far_apart(got, before - Vec2::new(0.0, 20.0)) < 0.5, "repeat {repeat}: {got:?}");
+        assert!(far_apart(bounds(&s, path), Rect::new(100.0, 300.0, 150.0, 350.0)) < 0.5, "the path stays");
     }
 }
 
