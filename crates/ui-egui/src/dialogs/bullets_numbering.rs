@@ -48,6 +48,7 @@ use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection as ArtworkSelection;
 use vectorcraft_doc::text::{LIST_HANGING_INDENT, LIST_LEVELS, MAX_LIST_START, NumberStyle, ParaList};
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 
 use crate::VectorcraftApp;
 use crate::panels::paragraph::BulletGlyph;
@@ -241,7 +242,13 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     // While typing, the dialog acts on the paragraphs of the text being edited.
     let mut targets = json!({});
     if let Some((id, a, b)) = crate::panels::character::text_editing_kept(app)? {
-        targets = json!({"ids": [id.0], "start": a, "end": b});
+        targets = json!({"ids": [id.0], "start": a, "end": b, TYPE_SELECTION: true});
+    } else if let Some(active) = app.session.active()
+        && active.selection.symbol_part.is_none()
+        && !active.selection.objects.is_empty()
+    {
+        let ids: Vec<_> = active.selection.objects.iter().map(|id| id.0).collect();
+        targets = json!({"ids": ids, TYPE_SELECTION: true});
     }
     let mut values = Map::new();
     let list = shared_para(app, |p| kind(p.list));
@@ -551,7 +558,7 @@ fn params(d: &BulletsDialog) -> Map<String, Value> {
 
 /// Does `p` change anything (more than the targets)?
 fn changes(p: &Map<String, Value>) -> bool {
-    p.keys().any(|k| !matches!(k.as_str(), "ids" | "start" | "end"))
+    p.keys().any(|k| !matches!(k.as_str(), "ids" | "start" | "end" | TYPE_SELECTION))
 }
 
 impl StackDialog for BulletsDialog {
@@ -1126,7 +1133,10 @@ mod tests {
         let undo = app.session.active().unwrap().history.undo.len();
         app.run("ui.bulletsAndNumbering", json!({})).unwrap();
         set(&mut app, "listAlign", json!("right"));
-        assert!(!changes(&sent(&app)));
+        let p = sent(&app);
+        assert_eq!(p.get("ids"), Some(&json!([id])));
+        assert_eq!(p.get(TYPE_SELECTION), Some(&json!(true)));
+        assert!(!changes(&p));
         frame(&mut app);
         assert!(!app.session.in_interaction(), "no preview");
         ok(&mut app);

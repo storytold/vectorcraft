@@ -5933,6 +5933,16 @@ selects the frame the characters end up in. A `selectedText` of any other shape 
 `` `selectedText` must be {id, start, end} or {ids} ``, one naming an object that is not in the document fails as `ids`
 does, and either leaves the text as it is.
 
+`typeSelection: true` marks the `id`, `ids`, `start`, `end` and `story` of a command as the text that the Type tool, or
+the selection, has now. The Type tool's keys, the panels, the menus and the dialogs send it with `text.setRangeStyle`,
+`text.setStyle`, `text.setFormat`, `text.tabs.set`, `text.tabs.clear`, `text.convertListToText`,
+`text.setGlyphAlternate`, `type.ruby`, `type.step`, `type.changeCase`, and the `apply`, `new` and `redefine` of `charStyle` and `paraStyle`. The command changes the text it
+names, and the journal keeps the names, so a replay of the journal changes the same text. A recorded action leaves the
+names out, unless an earlier step of the action made the text, and each time it plays the command takes the characters
+the Type tool has selected, or every frame of the selected type's stories when no text is being edited. Kerning recorded
+at a caret goes to the caret's place when the action plays. A step that names its text without `typeSelection` changes
+that text each time. `text.setRangeStyle` that names no text takes the Type tool's selection without `typeSelection` too.
+
 A step can use an earlier step's result, in `run` as in the `command_batch` tool. A parameter string that is exactly
 `$N` or `$N.path` takes that value from the result of step `N` (counting from 0, in the order they ran; `run --in`'s
 open isn't a step), and `$last…` from the step before. A path goes into objects by key and arrays by index:

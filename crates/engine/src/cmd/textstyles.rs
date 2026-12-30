@@ -164,7 +164,7 @@ macro_rules! style_cmds {
                 concat!($p, ".new"),
                 concat!("New ", $what, " Style"),
                 &["Window", "Type", $menu],
-                concat!("{name? (trimmed, as rename trims `to`), attrs?: {…} (default: selected text), id?, start?: byte, end?: byte", $new, "} → {name}; a nonempty character range samples its first selected character; start alone keeps insertion affinity; paragraph styles sample start", $bounds),
+                concat!("{name? (trimmed, as rename trims `to`), attrs?: {…} (default: selected text), id?, start?: byte, end?: byte, typeSelection?: bool = false (as text.setFormat)", $new, "} → {name}; a nonempty character range samples its first selected character; start alone keeps insertion affinity; paragraph styles sample start", $bounds),
                 |s, p| new(s, p, $kind),
                 true,
             ),
@@ -172,7 +172,7 @@ macro_rules! style_cmds {
                 concat!($p, ".apply"),
                 concat!("Apply ", $what, " Style"),
                 &[],
-                concat!("{name, clearOverrides?, ids?|id?, start?, end? (id with start and end: a Type tool range; character styles style it, paragraph styles apply to the paragraphs it touches)} → {count}", $apply),
+                concat!("{name, clearOverrides?, ids?|id?, start?, end? (id with start and end: a Type tool range; character styles style it, paragraph styles apply to the paragraphs it touches), typeSelection?: bool = false (as text.setFormat)} → {count}", $apply),
                 |s, p| apply(s, p, $kind),
                 true,
             ),
@@ -180,7 +180,7 @@ macro_rules! style_cmds {
                 concat!($p, ".redefine"),
                 concat!("Redefine ", $what, " Style"),
                 &["Window", "Type", $menu],
-                concat!("{name, id?, start?: byte, end?: byte", $redefine, "} from selected text; nonempty character ranges sample their first selected character, start alone keeps insertion affinity, paragraph styles sample start, with the character attributes of the text there ([Normal Paragraph Style] takes only those that differ from what [Normal Character Style] gives new type; charAlign, for a paragraph style, as text.create takes it: the alignment new type has where no style sets one, default the interface's); users keep their overrides", $fonts),
+                concat!("{name, id?, start?: byte, end?: byte, typeSelection?: bool = false (as text.setFormat)", $redefine, "} from selected text; nonempty character ranges sample their first selected character, start alone keeps insertion affinity, paragraph styles sample start, with the character attributes of the text there ([Normal Paragraph Style] takes only those that differ from what [Normal Character Style] gives new type; charAlign, for a paragraph style, as text.create takes it: the alignment new type has where no style sets one, default the interface's); users keep their overrides", $fonts),
                 |s, p| redefine(s, p, $kind),
                 true,
             ),
@@ -1028,10 +1028,7 @@ fn selection_attrs_as(
     align: Option<vectorcraft_doc::CharAlign>,
 ) -> Result<Option<StyleAttrs>> {
     let d = &s.doc()?.doc;
-    let id = match object_param(p, "id", &kind.cmd(verb))? {
-        Some(id) => Some(id),
-        None => text_targets(s, &json!({}), "").ok().and_then(|v| v.first().copied()),
-    };
+    let id = object_param(p, "id", &kind.cmd(verb))?.or_else(|| selected_sample(s));
     let Some(NodeKind::Text(t)) = id.and_then(|i| d.node(i)).map(|n| &n.kind) else { return Ok(None) };
     let at = p.get("start").and_then(Value::as_u64).map_or(0, index);
     Ok(Some(match kind {
@@ -1065,6 +1062,11 @@ fn selection_attrs_as(
             StyleAttrs { attrs: para_attrs(&para), chars }
         }
     }))
+}
+
+/// The first selected text object that style capture samples when no `id` is given.
+pub(super) fn selected_sample(s: &Session) -> Option<NodeId> {
+    text_targets(s, &json!({}), "").ok().and_then(|ids| ids.first().copied())
 }
 
 /// The character attributes that a paragraph style made from the text of `t` at `at` gives its

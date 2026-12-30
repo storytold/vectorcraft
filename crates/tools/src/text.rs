@@ -452,7 +452,8 @@ impl TypeTool {
         let p = if story {
             json!({"attribute": attribute, "by": by})
         } else {
-            json!({"id": id.0, "start": a, "end": b, "attribute": attribute, "by": by})
+            // A recorded action steps the text selected when it plays.
+            json!({"id": id.0, "start": a, "end": b, "typeSelection": true, "attribute": attribute, "by": by})
         };
         out.push(Action::Exec("type.step".into(), p));
         Some(out)
@@ -941,7 +942,7 @@ impl TypeTool {
         if !(1..=max).contains(&level) {
             return Some(vec![]);
         }
-        Some(vec![Action::Exec("text.setFormat".into(), json!({"id": id.0, "start": a, "end": a, "listLevel": level}))])
+        Some(vec![Action::Exec("text.setFormat".into(), json!({"id": id.0, "start": a, "end": a, "typeSelection": true, "listLevel": level}))])
     }
 
     /// Tab (Shift+Tab with `shift`) in type `t` (plain text `text`) with the selection `a..b`: with

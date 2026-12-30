@@ -765,6 +765,7 @@ fn flattened_steps(s: &Session, steps: &[LiveEntry]) -> Vec<(Value, bool)> {
             let mut params = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
             let had_object_ids = command.starts_with("object.") && params.get("ids").is_some_and(|v| !v.is_null());
             crate::command_sets::strip_replay_only(&command, &mut params);
+            super::type_selection::leave_out_target(&mut params);
             // Played rotations, scales, reflections and shears act about the target's own pivot
             // rather than the recorded artboard-space origin or baked matrix translation.
             if matches!(command.as_str(), "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
@@ -956,6 +957,9 @@ pub fn play_off_reason(s: &Session, id: u64) -> Option<String> {
     let has_ids = ["ids", "id"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
     if has_ids || s.names_its_target(command, params, false) {
         return None;
+    }
+    if super::type_selection::takes_selection(params) {
+        return super::type_selection::off_reason(s, command, params);
     }
     if stripped_ids || ON_THE_SELECTION.contains(&command) {
         let selection = match command {
