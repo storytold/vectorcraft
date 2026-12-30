@@ -748,6 +748,9 @@ pub struct Session {
     /// Each open document's linked files' size and modification time when last seen (linked
     /// files changing while the document is open, [`link_watch`]).
     pub link_stamps: std::collections::HashMap<(u64, cmd::links::WatchedPlace), link_watch::Seen>,
+    /// For each document whose changed linked files were given out to be read ([`Session::read_changed_links`]),
+    /// the objects that a command updated or relinked since.
+    pub(crate) newer_link_updates: std::collections::HashMap<u64, std::collections::BTreeSet<u64>>,
     /// The stamps being taken on a worker thread ([`Session::start_link_scan`]).
     pub link_scan: Option<link_watch::LinkScan>,
     /// The documents whose changed linked files the next look reads again whatever Update Links says

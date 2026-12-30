@@ -1252,9 +1252,11 @@ Preflight reads its files off the UI thread in the same way, and so does OK of t
 `engine.execute` `links.update` reads them at once.
 The desktop app also reads linked files that changed on disk off the UI thread when Update Links (Preferences › File
 Handling) is Automatically, and when Update Changed Links is run from a menu, a shortcut or a toolbar. `ui.inspect` lists
-them in `placing` too, after the files being placed, relinked or updated, which do not wait for them. No progress window
-shows. `file.cancelPlace` cancels them only when nothing else is being read, and the links then stay modified until their
-files change again. If another document comes to the front during the read, the images are updated after theirs is in front again.
+them in `placing` too, after the files being placed, relinked or updated, which do not wait for them. It leaves out a file
+that could not be read and is only tried again. A slow file in one document does not hold up the update of another. An
+image that `links.update` or `links.relink` read again meanwhile keeps what that command read. No progress window shows.
+`file.cancelPlace` cancels them only when nothing else is being read, and the links then stay modified until their files
+change again. If another document comes to the front during the read, the images are updated after theirs is in front again.
 `engine.execute` `links.updateChanged` reads them at once.
 The Links panel (`window.panel {panel: "links"}`) shows `links.list` and the first selected image's
 `links.info`; `links.editOriginal` and `links.reveal` (Edit › Edit Original, Show in Folder) hand the linked file to

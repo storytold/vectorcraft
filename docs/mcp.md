@@ -22812,8 +22812,8 @@ The result lists `missingLinks`
 `updateLinks: "automatically"`, then they are in `updatedLinks`), each as `{name, path, ids}`, with `refused` (why the
 path isn't followed) when it isn't. The desktop app also checks the active document's links when its window
 comes back to the front, following the same preference; `links.updateChanged` looks at them at once and reads the
-changed ones again. Both look for a link's file as above. A file found for the first time, also one found away from its
-link's path, is only remembered, and a change after that counts. `links.check` reports every link's `status` (`ok`, `modified`,
+changed ones again. Both look for a link's file as above, and leave out a file whose content the image already shows, as
+after `links.update`. A file found for the first time, also one found away from its link's path, is only remembered, and a change after that counts. `links.check` reports every link's `status` (`ok`, `modified`,
 `missing`), `links.update {ids?}` reads modified files again and `links.relink {ids?, path | folder}` points images at
 another file (or each at the file of its name in a folder); images keep their bounds, one undo step each.
 `links.relink`'s `scope` picks which links take the new file (Relink's Replace choice): `selected` (the default) relinks `ids`; `all` also relinks every other stored object linked to the same file as

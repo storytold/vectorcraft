@@ -10,10 +10,10 @@
 //! ([`embed`]). Relink and Replace Image read and decode the files they point images at the same way
 //! ([`relink`]), and so does Update Link with the files it reads again ([`update`]). Files are read and placed
 //! in the order they were started. The watch of linked files reads those that changed on disk on a thread of
-//! its own ([`update_changed`]), so a slow one does not hold up what the user starts. `file.place`,
-//! `file.place.queue`, `links.embed`, `links.relink`, `links.update` and `edit.paste*` from MCP and scripts run at once, and so does all of that on wasm (no threads),
-//! with `VECTORCRAFT_SYNC_OPEN` set, and in unit tests that do not set `off_the_ui_thread`
-//! ([`available`]).
+//! its own for each document ([`update_changed`]), so a slow one does not hold up what the user starts or
+//! the other documents. `file.place`, `file.place.queue`, `links.embed`, `links.relink`, `links.update` and
+//! `edit.paste*` from MCP and scripts run at once, and so does all of that on wasm (no threads), with
+//! `VECTORCRAFT_SYNC_OPEN` set, and in unit tests that do not set `off_the_ui_thread` ([`available`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -32,7 +32,7 @@ use vectorcraft_engine::cmd::place::{PlaceJob, PlaceRead, QueueRead};
 use vectorcraft_engine::cmd::{check_paste, reading_saved_step};
 use vectorcraft_engine::file_access::{ScopeHandle, check_read_opened};
 #[cfg(not(target_arch = "wasm32"))]
-use vectorcraft_engine::link_watch::{ChangedLinks, FollowedLinks};
+use vectorcraft_engine::link_watch::{ChangedLinks, FollowLinks, FollowedLinks};
 use vectorcraft_engine::{SourceFile, SourceStamp};
 use vectorcraft_text::FontWait;
 
@@ -225,9 +225,10 @@ pub struct Pending {
     /// The linked files changed on disk that it reads again ([`update_changed`]).
     #[cfg(not(target_arch = "wasm32"))]
     changed: Option<ChangedLinks>,
-    /// The objects that an Update Link updated since its read started. What it reads for them can be older.
+    /// Whether what was read for [`Self::changed`] waited for a dialog, an interaction or a script to end. The files
+    /// that the links lead to are then found again first ([`follow_again`]).
     #[cfg(not(target_arch = "wasm32"))]
-    superseded: BTreeSet<u64>,
+    waited: bool,
     /// Whether it only tries linked files again that could not be read in the last look either. The status bar
     /// does not show it: the watch does so in every look.
     quiet: bool,
@@ -395,9 +396,9 @@ pub struct Placing {
     next_chain: u64,
     /// Reads the files of [`Self::pending`] one at a time in the order they were started.
     lane: Lane,
-    /// Reads those of [`Self::updates`] in the same way.
+    /// Reads those of [`Self::updates`] in the same way, for each document on a lane of its own.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    update_lane: Lane,
+    update_lanes: HashMap<u64, Lane>,
     /// Unit tests: how many reads run now, and the most that ran at once.
     #[cfg(test)]
     pub(crate) reading: std::sync::Arc<Reading>,
@@ -424,13 +425,10 @@ impl Placing {
         self.pending.is_empty() && self.updates.is_empty()
     }
 
-    /// Has the updates of changed linked files in document `doc` leave out the objects of `read`, which Update Link
-    /// updates now.
+    /// The lane that reads the changed linked files of document `doc`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn supersede_updates(&mut self, doc: u64, read: &UpdateRead) {
-        for older in self.updates.iter_mut().filter(|older| older.doc == doc) {
-            older.superseded.extend(read.read_objects());
-        }
+    fn update_lane(&mut self, doc: u64) -> Lane {
+        self.update_lanes.entry(doc).or_default().clone()
     }
 }
 
@@ -476,11 +474,20 @@ impl Reading {
 /// disk when no other file is read, and leaves its result for [`poll`].
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn wait(app: &mut VectorcraftApp) {
-    let Placing { pending, updates, lane, update_lane, .. } = &mut app.placing;
-    if let Some(p) = pending.first_mut() {
+    let Placing { pending, lane, .. } = &mut app.placing;
+    match pending.first_mut() {
+        Some(p) => wait_read(p, lane),
+        None => wait_update(app),
+    }
+}
+
+/// Unit tests: waits for the first update of linked files that changed on disk and leaves its result for [`poll`].
+#[cfg(any(test, feature = "testing"))]
+fn wait_update(app: &mut VectorcraftApp) {
+    let Placing { updates, update_lanes, .. } = &mut app.placing;
+    if let Some(p) = updates.first_mut() {
+        let lane = update_lanes.entry(p.doc).or_default();
         wait_read(p, lane);
-    } else if let Some(p) = updates.first_mut() {
-        wait_read(p, update_lane);
     }
 }
 
@@ -787,11 +794,11 @@ pub(crate) fn update(
 
 /// Reads the linked files of `changed` again, which changed on disk, for the active document. Where placed
 /// files are read off the UI thread ([`available`]), they are found, read and decoded first on a thread that
-/// reads nothing else, and the status bar's progress names them, without a message or a progress window: nobody
-/// asked for them just now. The progress leaves out files that could not be read in the last look either. The
-/// objects are updated once the files are read, while their document is in front ([`finish_changed`]). When
-/// `file.cancelPlace` cancels them ([`cancel_all`]), they stay modified until their files change again.
-/// The UI thread checks files only when background reads are unavailable.
+/// only reads those of this document, and the status bar's progress names them, without a message or a
+/// progress window: nobody asked for them just now. The progress leaves out files that could not be read in
+/// the last look either. The objects are updated once the files are read, while their document is in front
+/// ([`finish_changed`]). When `file.cancelPlace` cancels them ([`cancel_all`]), they stay modified until their
+/// files change again. The UI thread checks files only when background reads are unavailable.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn update_changed(app: &mut VectorcraftApp, mut changed: ChangedLinks) {
     if !available(app) {
@@ -799,17 +806,13 @@ pub(crate) fn update_changed(app: &mut VectorcraftApp, mut changed: ChangedLinks
         report_changed(app, r);
         return;
     }
-    if let Some(job) = app.session.prepare_update(&changed.params())
-        && let Some(follow) = app.session.follow_changed_links(&changed)
-    {
+    if let Some((job, follow)) = app.session.read_changed_links(&changed) {
         let name = job.name();
         let label = format!("Updating {name}");
-        let read = move || {
-            let followed = follow.find();
-            let read = job.only(|id| followed.objects().contains(&id)).read().map_err(|e| e.to_string())?;
-            Ok(Read::Changed(Box::new(read), followed))
-        };
-        match changed.within(|| new_read(app, &app.placing.update_lane, name, label, read)) {
+        let read = move || read_followed(follow, |objects| job.only(|id| objects.contains(&id)).read());
+        app.placing.update_lanes.retain(|doc, _| app.session.documents().iter().any(|st| st.uid == *doc));
+        let lane = app.session.active().map(|st| app.placing.update_lane(st.uid)).unwrap_or_default();
+        match changed.within(|| new_read(app, &lane, name, label, read)) {
             Ok(mut started) => {
                 (started.update, started.quiet) = (true, changed.tries_unread_again());
                 started.changed = Some(changed);
@@ -820,6 +823,17 @@ pub(crate) fn update_changed(app: &mut VectorcraftApp, mut changed: ChangedLinks
         return;
     }
     app.session.pass_changed_links(&mut changed);
+}
+
+/// Finds the changed files that `follow` looks for and reads them with `read`, which gets the objects whose links
+/// lead to them.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_followed(follow: FollowLinks, read: impl FnOnce(&BTreeSet<u64>) -> vectorcraft_engine::Result<UpdateRead>) -> Result<Read, String> {
+    let mut followed = follow.find();
+    let read = read(followed.objects()).map_err(|e| e.to_string())?;
+    // The own file of a link can be back by now, and was not read then.
+    followed.find_again();
+    Ok(Read::Changed(Box::new(read), followed))
 }
 
 /// Whether files of the active document that changed on disk are being read ([`update_changed`]).
@@ -841,16 +855,17 @@ fn report_changed(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Value>
 /// not in front, or was closed, is left as it is: a look at it sees the changes again. So does a look at one
 /// whose links or color settings the files were not read for, as after Save As. If Update Links no longer
 /// calls for an automatic update, the next look acts on the changes under the new setting. File → Revert
-/// drops what was read. Objects that an Update Link updated meanwhile stay as they are, and the next
-/// look sees their change again.
+/// drops what was read. Objects whose files a command read meanwhile stay as they are, whoever ran it. The
+/// next look reads their files again only if those changed since.
 #[cfg(not(target_arch = "wasm32"))]
 fn finish_changed(app: &mut VectorcraftApp, p: &Pending, mut changed: ChangedLinks, r: Result<Read, String>) {
+    let newer = app.session.take_newer_updates(&changed);
     if app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts != p.reverts) {
         app.session.pass_changed_links(&mut changed);
         return;
     }
     let front = app.session.active().filter(|st| st.uid == p.doc);
-    let outdated = |st: &vectorcraft_engine::DocState| matches!(&r, Ok(Read::Changed(read, _)) if read.again_except(st, &p.superseded).is_some());
+    let outdated = |st: &vectorcraft_engine::DocState| matches!(&r, Ok(Read::Changed(read, _)) if read.again_except(st, &newer).is_some());
     if !app.session.should_read_changed_links(&changed) || front.is_none_or(outdated) {
         app.session.look_again(&changed);
         return;
@@ -858,9 +873,9 @@ fn finish_changed(app: &mut VectorcraftApp, p: &Pending, mut changed: ChangedLin
     match r {
         Ok(Read::Changed(read, mut followed)) => {
             let lost = read.links().map_or_else(BTreeSet::new, |links| app.session.links_lost(links));
-            if !p.superseded.is_disjoint(followed.objects()) {
+            if !newer.is_disjoint(followed.objects()) {
                 app.session.look_again(&changed);
-                followed.leave_out(&p.superseded);
+                followed.leave_out(&newer);
             }
             app.session.hand_in_update(Some(*read));
             let r = app.session.update_changed_links(changed, &followed, &lost);
@@ -1031,7 +1046,7 @@ fn new_read(
         #[cfg(not(target_arch = "wasm32"))]
         changed: None,
         #[cfg(not(target_arch = "wasm32"))]
-        superseded: BTreeSet::new(),
+        waited: false,
         quiet: false,
         links: None,
         converts: false,
@@ -1156,20 +1171,48 @@ fn poll_pending(app: &mut VectorcraftApp) {
     }
 }
 
-/// Updates the objects of the changed linked files that are ready ([`finish_changed`]), in the order the reads
-/// were started, whatever the user's reads wait for. They wait for dialogs and interactions as [`poll`] says.
+/// Updates the objects of the changed linked files that are ready ([`finish_changed`]), whatever the user's
+/// reads and the files of other documents wait for. They wait for dialogs and interactions as [`poll`] says.
 #[cfg(not(target_arch = "wasm32"))]
 fn poll_updates(app: &mut VectorcraftApp) {
-    while app.placing.updates.first_mut().is_some_and(Pending::arrived) {
+    while let Some(i) = app.placing.updates.iter_mut().position(Pending::arrived) {
         if app.asking_dialog_open() || crate::canvas::edit_in_progress(app) {
+            note_waiting_updates(app);
             return;
         }
-        let mut p = app.placing.updates.remove(0);
-        let r = p.ready.take().unwrap_or_else(|| Err(STOPPED.to_string()));
+        let mut p = app.placing.updates.remove(i);
+        let r = match p.ready.take().unwrap_or_else(|| Err(STOPPED.to_string())) {
+            Ok(Read::Changed(read, followed)) if std::mem::take(&mut p.waited) => {
+                p.done = follow_again(app, &p, read, followed);
+                app.placing.updates.insert(i, p);
+                continue;
+            }
+            r => r,
+        };
         if let Some(changed) = p.changed.take() {
             p.scope.clone().run(|| finish_changed(app, &p, changed, r));
         }
     }
+}
+
+/// Notes that the changed linked files that are ready wait, for a dialog, an interaction or a script
+/// ([`Pending::waited`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn note_waiting_updates(app: &mut VectorcraftApp) {
+    for p in &mut app.placing.updates {
+        p.waited |= p.arrived();
+    }
+}
+
+/// Finds the files again that the links of `read`, what `p` read of changed linked files, lead to, on the
+/// thread that read them → where `read` arrives with them.
+#[cfg(not(target_arch = "wasm32"))]
+fn follow_again(app: &mut VectorcraftApp, p: &Pending, read: Box<UpdateRead>, mut followed: FollowedLinks) -> Receiver<Result<Read, String>> {
+    let lane = app.placing.update_lane(p.doc);
+    read_on_lane(app, &lane, false, p.scope.clone(), p.token.clone(), move || {
+        followed.find_again();
+        Ok(Read::Changed(read, followed))
+    })
 }
 
 /// Whether an embed or an update that was read as `r` still changes something in the document of `st`. Other
@@ -1430,8 +1473,6 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
         }
         Ok(Read::Update(read, run)) => {
             app.sync_views();
-            #[cfg(not(target_arch = "wasm32"))]
-            app.placing.supersede_updates(p.doc, &read);
             app.session.hand_in_update(Some(*read));
             run(app);
             app.session.hand_in_update(None);
@@ -1783,7 +1824,7 @@ fn decode_answered(app: &mut VectorcraftApp, question: Question, answer: Value) 
         #[cfg(not(target_arch = "wasm32"))]
         changed: None,
         #[cfg(not(target_arch = "wasm32"))]
-        superseded: BTreeSet::new(),
+        waited: false,
         quiet: false,
         links: None,
         converts: false,
@@ -1942,6 +1983,7 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
         clear_status(app, &p);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(mut changed) = p.changed.take() {
+            app.session.take_newer_updates(&changed);
             app.session.pass_changed_links(&mut changed);
         }
         if let Some(on_cancel) = p.on_cancel.take().filter(|_| there) {

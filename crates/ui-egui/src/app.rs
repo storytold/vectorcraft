@@ -549,6 +549,8 @@ impl VectorcraftApp {
     pub(crate) fn poll_finished_work(&mut self) -> bool {
         if self.session.script_running() {
             plugin_runs::poll(self);
+            #[cfg(not(target_arch = "wasm32"))]
+            placing::note_waiting_updates(self);
             return false;
         }
         background::poll(self);

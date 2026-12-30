@@ -229,12 +229,6 @@ impl UpdateRead {
         self.files.remove(&file.of()).map(|(_, updated)| updated)
     }
 
-    /// The objects whose files were read.
-    pub fn read_objects(&self) -> BTreeSet<u64> {
-        let read = self.files.values().filter(|(_, updated)| matches!(updated, Updated::Read(_)));
-        read.flat_map(|(file, _)| file.group.ids.iter().map(|id| id.0)).collect()
-    }
-
     /// A job for reads that no longer match the document's links, color settings, or link base.
     /// For explicit ids, it keeps only objects that still have their links. No file lookup runs here.
     pub fn again(&self, st: &crate::DocState) -> Option<UpdateJob> {
