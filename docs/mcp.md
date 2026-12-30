@@ -3919,7 +3919,9 @@ named as the layer and listed under its parent layer's: hidden layers are off (t
 show), non-printing ones have `/PrintState /OFF` and locked ones are locked. It needs PDF 1.5 or later (at 1.4 it
 warns), and the file reopens with those layers and sublayers. The `/BBox` of a layer's form is the box of the art that the
 layer shows on the page, in whole units of the page. It is all of the page or bleed area, within the clips around the layer,
-when the layer shows no art or the bounds of its art aren't certain. A `.ai` file writes them unless `createLayers` is false,
+when the layer shows no art or the bounds of its art aren't certain. A hidden sublayer of a knockout layer is knocked out
+by the objects above it when a reader shows it; `warnings` says when those have brushed strokes, or too many objects or too
+detailed patterns for that. A `.ai` file writes them unless `createLayers` is false,
 so apps that read its PDF part find the layers, hidden ones included; hidden objects aren't in the PDF part.
 `tagged: true` (off by default) writes a tagged PDF: `/MarkInfo << /Marked true >>` and a structure tree with one
 paragraph (`/P`) for each type object that draws content. Everything else is marked as an artifact, including printer's

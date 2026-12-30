@@ -235,7 +235,12 @@ struct Unshown<'a> {
     below: usize,
     node: &'a Node,
     measured: Measured,
+    /// The soft mask of the elements above it that it is drawn through ([`Exporter::mask_unshown`]).
+    mask: Option<krilla::mask::Mask>,
 }
+
+/// The [`Unshown`] of a knockout group that are still to be drawn, the lowest first.
+type UnshownLeft<'a> = std::iter::Peekable<std::vec::IntoIter<Unshown<'a>>>;
 
 /// An image whose opacity mask shares its corners.
 struct MaskedImage {
@@ -695,33 +700,31 @@ impl Exporter<'_> {
         let mut members = vec![];
         self.knockout_members(children, &mut vec![], &mut members);
         // The PDF layers that are hidden or off the page are written for their content. They paint nothing
-        // on the page, so they are no elements of the group and count toward none of its limits.
+        // on the page, so they are no elements of the group and take no room from the masks of those.
         let (mut elements, mut unshown): (Vec<(&Node, Measured)>, Vec<Unshown>) = (vec![], vec![]);
         for (node, measured) in members {
             if node.visible && on_page(&measured, page) {
                 elements.push((node, measured));
             } else if self.carries_layers(node) {
-                unshown.push(Unshown { below: elements.len(), node, measured });
+                unshown.push(Unshown { below: elements.len(), node, measured, mask: None });
             }
         }
         self.knockout_on_page(s, elements, unshown, page, isolated, fill);
     }
 
-    /// Draw those of `unshown` that are below element `i` of their knockout group, and leave the others in
-    /// it. `several`: in a PDF knockout group, where each one is one element once a reader shows it.
+    /// Draw those of `unshown` that are below element `i` of their knockout group, each through its mask if
+    /// it has one, and leave the others in it. `several`: in a PDF knockout group, where each one is one
+    /// element once a reader shows it.
     #[inline(never)]
-    fn draw_unshown(&mut self, s: &mut Surface, unshown: &mut &[Unshown], i: usize, page: Rect, several: bool) {
-        let all = *unshown;
-        let (now, rest) = all.split_at(all.partition_point(|u| u.below <= i));
-        *unshown = rest;
-        for Unshown { node, measured, .. } in now {
-            let unit = several && needs_unit(node);
-            if unit {
-                let all = constant_mask(s, page, 1.0);
-                s.push_mask(all);
+    fn draw_unshown(&mut self, s: &mut Surface, unshown: &mut UnshownLeft, i: usize, page: Rect, several: bool) {
+        while let Some(Unshown { node, measured, mask, .. }) = unshown.next_if(|u| u.below <= i) {
+            let mask = mask.or_else(|| (several && needs_unit(node)).then(|| constant_mask(s, page, 1.0)));
+            let masked = mask.is_some();
+            if let Some(mask) = mask {
+                s.push_mask(mask);
             }
-            self.in_pdf_layers(s, node, measured, &measured.layers, &mut |ex, s| ex.measured_node(s, node, page, false, Some(measured)));
-            if unit {
+            self.in_pdf_layers(s, node, &measured, &measured.layers, &mut |ex, s| ex.measured_node(s, node, page, false, Some(&measured)));
+            if masked {
                 s.pop();
             }
         }
@@ -783,7 +786,7 @@ impl Exporter<'_> {
         }
         if elements.is_empty() || pieces {
             // The pieces of an image are drawn together, so what is above any of them goes over them all.
-            let mut left = unshown.as_slice();
+            let mut left = unshown.into_iter().peekable();
             self.draw_unshown(s, &mut left, 0, page, false);
             if pieces {
                 self.image_pieces(s, elements, page, isolated, fill);
@@ -798,13 +801,16 @@ impl Exporter<'_> {
         // paints translucently), the elements below one that does not paint as its knockout shape
         // are each drawn through one soft mask of the elements above them that overlap them, while
         // those masks hold no more than [`MAX_KNOCKOUT_MASK_OBJECTS`] objects and no brushed stroke.
-        if several && self.needs_element_masks(s, &elements, fill.is_some()) {
+        // Then what a reader can show below them is drawn through such a mask too, also below a single one.
+        let through_masks =
+            if several { self.needs_element_masks(s, &elements, fill.is_some()) } else { self.needs_unshown_masks(&elements, &unshown) };
+        if through_masks {
             let warned = self.warnings.len();
-            if let Some(masks) = self.element_masks(s, &elements, &unshown, &areas, page) {
+            if let Some(masks) = self.element_masks(s, &elements, &mut unshown, &areas, page) {
                 if isolated {
                     s.push_isolated();
                 }
-                self.draw_masked(s, (elements.as_slice(), unshown.as_slice()), &areas, masks, page, fill);
+                self.draw_masked(s, (elements.as_slice(), unshown), &areas, masks, page, fill);
                 if isolated {
                     s.pop();
                 }
@@ -830,7 +836,7 @@ impl Exporter<'_> {
         if group {
             s.push_group(krilla::blend::GroupOptions { isolated, knockout: several });
         }
-        let mut left = unshown.as_slice();
+        let mut left = unshown.into_iter().peekable();
         for (i, (c, _)) in elements.iter().enumerate() {
             self.draw_unshown(s, &mut left, i, page, several);
             let unit = several && needs_unit(c);
@@ -916,6 +922,14 @@ impl Exporter<'_> {
             || (over_fill && elements.iter().any(|(c, _)| self.may_need_parts_mask(s, c)))
     }
 
+    /// Whether art of `unshown` needs a soft mask of the elements above it where these are not written as a
+    /// PDF knockout group: one of them is less opaque than its knockout shape or mixes with what is below it.
+    #[inline(never)]
+    fn needs_unshown_masks(&self, elements: &[(&Node, Measured)], unshown: &[Unshown]) -> bool {
+        let above = unshown.first().and_then(|lowest| elements.get(lowest.below..)).unwrap_or_default();
+        above.iter().any(|(c, _)| !paints_as_shape(c) || self.mixes_below(c))
+    }
+
     /// Whether the brush of `st` paints opaquely where it paints, when the paint of `st` is opaque. A
     /// stroke whose brush the export does not have is drawn plain.
     fn brush_paints_opaque(&self, st: &StrokeLayer) -> bool {
@@ -931,13 +945,14 @@ impl Exporter<'_> {
     fn draw_masked(
         &mut self,
         s: &mut Surface,
-        (elements, mut unshown): (&[(&Node, Measured)], &[Unshown]),
+        (elements, unshown): (&[(&Node, Measured)], Vec<Unshown>),
         areas: &[KnockoutArea],
         masks: ElementMasks,
         page: Rect,
         mut fill: Option<&mut ClipFill>,
     ) {
         let ElementMasks { masks, tiled } = masks;
+        let mut unshown = unshown.into_iter().peekable();
         for (i, mask) in masks.into_iter().enumerate() {
             // Each element leaves the ones still to be drawn room for the tiles that the masks
             // below them were cut to, and for those of the masks inside them.
@@ -1187,13 +1202,13 @@ impl Exporter<'_> {
 
     /// The soft mask each element of a knockout group is drawn through (`None` for one that needs
     /// none), or no masks, with a warning, when the group is written as a PDF knockout group. `unshown` is
-    /// drawn among the elements.
+    /// drawn among the elements, and gets the masks it needs too ([`Self::mask_unshown`]).
     #[inline(never)]
     fn element_masks(
         &mut self,
         s: &mut Surface,
         elements: &[(&Node, Measured)],
-        unshown: &[Unshown],
+        unshown: &mut [Unshown],
         areas: &[KnockoutArea],
         page: Rect,
     ) -> Option<ElementMasks> {
@@ -1201,7 +1216,7 @@ impl Exporter<'_> {
             let under = self.piece_image.as_ref().and_then(super::images::PieceImage::piece_alpha);
             knockout_masks(self.brush_search(), elements, under.as_ref(), self.downsampled())
         };
-        let MaskedElements { above, mixes, mut objects } = match planned {
+        let MaskedElements { above, plan, mut objects } = match planned {
             Ok(masks) => masks,
             Err(warning) => {
                 self.warn(warning);
@@ -1209,23 +1224,15 @@ impl Exporter<'_> {
             }
         };
         let mut search = self.brush_search();
-        let mut held: Vec<Option<KnockoutShape>> = vec![None; elements.len()];
-        let mut mask_art = vec![0; elements.len()];
-        let mut hides = false;
+        let mut held = HeldShapes { plan, shapes: vec![None; elements.len()], hides: false };
         for &j in above.iter().flatten() {
-            let (node, measured) = &elements[j];
-            held[j].get_or_insert_with(|| {
-                let whole = KnockoutShape { node, measured, level: 0, mask: None };
-                let shown = if mixes[j] { None } else { whole.shown(&mut search) };
-                hides |= shown.is_none() && node.opacity > 0.0 && !shape_is_coverage(node, &|_| false);
-                let shape = shown.unwrap_or(whole);
-                mask_art[j] = shape.mask.map_or(0, |m| m.art.count_with_masks());
-                shape
-            });
-            objects = objects.saturating_add(mask_art[j]);
+            objects = objects.saturating_add(held.hold(&mut search, j));
         }
         // A group inside art a mask draws is drawn again with each of its copies.
         let outer = if self.in_knockout_mask { self.mask_objects } else { 0 };
+        if let Some(room) = self.unshown_mask_room.as_mut().filter(|_| !self.in_knockout_mask) {
+            room.objects = 0;
+        }
         self.mask_objects = outer.saturating_add(objects);
         if self.mask_objects > MAX_KNOCKOUT_MASK_OBJECTS {
             // The mask this group is drawn in no longer matches what it masks.
@@ -1237,21 +1244,19 @@ impl Exporter<'_> {
         // one would leave out or change art its element covers, and the group is written as a PDF
         // knockout group instead.
         let outer = std::mem::take(&mut self.mask_art_left_out);
-        let before = *self.mask_counter();
-        let (tiles_before, nested_before) = (self.mask_tiles().left(), self.nested_mask_tiles);
+        let room = self.mask_room();
         let budget = vectorcraft_doc::live::generation_left();
-        let undrawn: Vec<MaskId> = self.shared_masks.iter().filter(|(_, mask)| mask.drawn.is_none()).map(|(id, _)| *id).collect();
         // In opacity mask art, what a mask leaves out matters where the element it is for shows.
         let mask_art = self.image_left_out.is_some();
         let mut masks = Vec::with_capacity(above.len());
         let mut tiled = vec![Tiled::default(); elements.len()];
         for (i, above) in above.into_iter().enumerate() {
-            let (at, shapes): (Vec<usize>, Vec<_>) = above.into_iter().filter_map(|j| Some((j, held[j]?))).unzip();
+            let shapes = held.shapes_of(&above);
             let area = areas[i].area.filter(|_| mask_art);
             masks.push((!shapes.is_empty()).then(|| {
                 let (mask, sizes) =
                     self.with_unseen(mask_art && areas[i].clear, |ex| ex.with_shown_in(s, area, |ex, s| ex.knockout_mask(s, &shapes, page)));
-                at.into_iter().zip(sizes).for_each(|(j, size)| tiled[j] = tiled[j].max(size));
+                above.into_iter().zip(sizes).for_each(|(j, size)| tiled[j] = tiled[j].max(size));
                 mask
             }));
             if self.mask_art_left_out {
@@ -1276,20 +1281,97 @@ impl Exporter<'_> {
         let left_out = std::mem::replace(&mut self.mask_art_left_out, outer) || art > self.tile_work.left() || inner > self.mask_tile_work.left();
         if left_out {
             self.mask_art_left_out |= self.in_knockout_mask && self.mask_objects > MAX_KNOCKOUT_MASK_OBJECTS;
-            *self.mask_counter() = before;
-            self.mask_tiles().give_back(tiles_before);
-            self.nested_mask_tiles = nested_before;
-            // A shared opacity mask first drawn for these masks may lack part of its art.
-            for (_, mask) in self.shared_masks.iter_mut().filter(|(id, _)| undrawn.contains(id)) {
-                mask.drawn = None;
-            }
+            self.give_back_masks(&room);
             self.warn(KNOCKOUT_SHAPES);
             return None;
         }
-        if hides {
+        self.mask_unshown(s, &mut held, unshown, page);
+        if held.hides {
             self.warn(KNOCKOUT_HIDES);
         }
         Some(ElementMasks { masks, tiled })
+    }
+
+    /// Make the soft mask that each of `unshown` is drawn through, so that a reader that shows it paints
+    /// it as the elements above it leave it. The page does not show it, so its mask takes nothing from what
+    /// the visible art and its masks may hold ([`UnshownMaskRoom`]), and one whose mask can't be made gets
+    /// none, with a warning.
+    #[inline(never)]
+    fn mask_unshown(&mut self, s: &mut Surface, held: &mut HeldShapes, unshown: &mut [Unshown], page: Rect) {
+        // Inside such a mask, that room is in use already.
+        let mut room = self.unshown_mask_room.take();
+        if let Some(room) = &mut room {
+            self.swap_mask_room(room);
+        }
+        let mut left_out = false;
+        for under in unshown {
+            let mut search = self.brush_search();
+            let Ok(above) = held.plan.elements_over(&mut search, under.below, under.measured.bounds) else {
+                left_out = true;
+                continue;
+            };
+            if above.is_empty() {
+                continue;
+            }
+            let objects = above.iter().fold(self.mask_objects, |sum, &j| sum.saturating_add(held.objects_of(&mut search, j)));
+            if objects <= MAX_KNOCKOUT_MASK_OBJECTS {
+                self.mask_objects = objects;
+                under.mask = self.unshown_mask(s, &held.shapes_of(&above), page);
+            }
+            left_out |= under.mask.is_none();
+        }
+        if let Some(mut room) = room {
+            self.swap_mask_room(&mut room);
+            self.unshown_mask_room = Some(room);
+        }
+        if left_out {
+            self.warn(KNOCKOUT_UNSHOWN);
+        }
+    }
+
+    /// The soft mask of elements with the knockout shapes `shapes`, for art below them that the page does
+    /// not show. `None` when it would lack some of their art, or hold pattern tiles that the page has no room
+    /// for, where it paints one color instead. No room is kept back for them: that could change the page.
+    fn unshown_mask(&mut self, s: &mut Surface, shapes: &[KnockoutShape], page: Rect) -> Option<krilla::mask::Mask> {
+        let room = self.mask_room();
+        let outer = std::mem::take(&mut self.mask_art_left_out);
+        let (mask, tiled) = self.knockout_mask(s, shapes, page);
+        let [art, _] = self.tiles_needed(&tiled);
+        let flat = !self.in_knockout_mask && art > self.tile_work.left();
+        let left_out = std::mem::replace(&mut self.mask_art_left_out, outer) || flat;
+        if left_out {
+            self.give_back_masks(&room);
+        }
+        (!left_out).then_some(mask)
+    }
+
+    /// Exchange what the art in knockout masks may still hold with `room`.
+    fn swap_mask_room(&mut self, room: &mut UnshownMaskRoom) {
+        std::mem::swap(&mut self.mask_objects, &mut room.objects);
+        std::mem::swap(self.mask_counter(), &mut room.symbol_nodes);
+        std::mem::swap(self.mask_tiles(), &mut room.tiles);
+        std::mem::swap(&mut self.nested_mask_tiles, &mut room.nested_tiles);
+    }
+
+    /// The room for art in knockout masks, for [`Self::give_back_masks`].
+    fn mask_room(&mut self) -> MaskRoom {
+        MaskRoom {
+            symbol_nodes: *self.mask_counter(),
+            tiles: self.mask_tiles().left(),
+            nested: self.nested_mask_tiles,
+            undrawn: self.shared_masks.iter().filter(|(_, mask)| mask.drawn.is_none()).map(|(id, _)| *id).collect(),
+        }
+    }
+
+    /// Set the room for art in knockout masks back to `room`: the masks made since are not used.
+    fn give_back_masks(&mut self, room: &MaskRoom) {
+        *self.mask_counter() = room.symbol_nodes;
+        self.mask_tiles().give_back(room.tiles);
+        self.nested_mask_tiles = room.nested;
+        // A shared opacity mask first drawn for these masks may lack part of its art.
+        for (_, mask) in self.shared_masks.iter_mut().filter(|(id, _)| room.undrawn.contains(id)) {
+            mask.drawn = None;
+        }
     }
 
     /// What [`Self::mounted_document`] charges for the placed documents in `n` that draw on `page`, those
@@ -3968,6 +4050,11 @@ pub(crate) const KNOCKOUT_FILL: &str = "fills of clipping paths whose knockout g
 pub(crate) const KNOCKOUT_HIDES: &str = "partly transparent elements of knockout groups that blend, overprint or have brushed strokes or too many objects in \
      their opacity masks hide too much of the elements below them";
 
+/// The warning for hidden layers in a knockout group that are written without a soft mask of the elements
+/// above them, which has too much to draw or would draw a brushed stroke ([`Exporter::mask_unshown`]).
+pub(crate) const KNOCKOUT_UNSHOWN: &str = "hidden layers in knockout groups under elements with brushed strokes, or with too many objects or too \
+     detailed patterns to mask, are not knocked out: when a reader shows them, they show through translucent elements above them";
+
 /// The warning for pieces of a mesh-warped image that are drawn without soft masks because too many
 /// others overlap them ([`PieceBoxes::above`]).
 pub(crate) const KNOCKOUT_WARP_PIECES: &str = "pieces of warped images with too many overlapping neighbors to mask can show the pieces below them";
@@ -3978,6 +4065,69 @@ struct ElementMasks {
     masks: Vec<Option<krilla::mask::Mask>>,
     /// What the pattern tiles of each element hold in a mask of one below it; nothing for one in no mask.
     tiled: Vec<Tiled>,
+}
+
+/// The room for art in knockout masks before some are made ([`Exporter::mask_room`]).
+struct MaskRoom {
+    /// [`Exporter::mask_counter`].
+    symbol_nodes: u64,
+    /// What [`Exporter::mask_tiles`] has left.
+    tiles: usize,
+    /// [`Exporter::nested_mask_tiles`].
+    nested: usize,
+    /// The shared opacity masks that are not drawn yet.
+    undrawn: Vec<MaskId>,
+}
+
+/// What the knockout masks of art that the page does not show may hold, counted apart from the masks of
+/// visible art so that these stay the same with and without them ([`Exporter::mask_unshown`]).
+#[derive(Default)]
+pub(super) struct UnshownMaskRoom {
+    /// As [`Exporter::mask_objects`].
+    objects: usize,
+    /// As [`Exporter::mask_symbol_nodes`].
+    symbol_nodes: u64,
+    /// As [`Exporter::mask_tile_work`].
+    tiles: vectorcraft_effects::TileWork,
+    /// As [`Exporter::nested_mask_tiles`].
+    nested_tiles: usize,
+}
+
+/// The knockout shapes of a knockout group's elements as its masks draw them.
+struct HeldShapes<'a> {
+    plan: MaskPlan<'a>,
+    /// The shape of each element that a mask holds, with the objects in the opacity mask it is drawn with.
+    shapes: Vec<Option<(KnockoutShape<'a>, usize)>>,
+    /// Whether a mask hides more below one of them than the element does ([`KNOCKOUT_HIDES`]).
+    hides: bool,
+}
+
+impl<'a> HeldShapes<'a> {
+    /// Hold the shape of element `j` for a mask → how many objects its opacity mask adds to that mask.
+    fn hold(&mut self, search: &mut BrushSearch, j: usize) -> usize {
+        if let Some((_, objects)) = self.shapes[j] {
+            return objects;
+        }
+        let elements = self.plan.elements;
+        let (node, measured) = &elements[j];
+        let whole = KnockoutShape { node, measured, level: 0, mask: None };
+        let shown = if self.plan.mixes(j) { None } else { whole.shown(search) };
+        self.hides |= shown.is_none() && node.opacity > 0.0 && !shape_is_coverage(node, &|_| false);
+        let shape = shown.unwrap_or(whole);
+        let objects = shape.mask.map_or(0, |m| m.art.count_with_masks());
+        self.shapes[j] = Some((shape, objects));
+        objects
+    }
+
+    /// Hold the shape of element `j` for a mask → how many objects its copy there holds in all.
+    fn objects_of(&mut self, search: &mut BrushSearch, j: usize) -> usize {
+        self.plan.counts[j].saturating_add(self.hold(search, j))
+    }
+
+    /// The shapes of the elements `above`, which are all held.
+    fn shapes_of(&self, above: &[usize]) -> Vec<KnockoutShape<'a>> {
+        above.iter().filter_map(|&j| self.shapes[j]).map(|(shape, _)| shape).collect()
+    }
 }
 
 /// What the pattern tiles of an element hold.
@@ -4005,15 +4155,59 @@ fn keep_back(work: &mut vectorcraft_effects::TileWork, count: usize) -> usize {
 }
 
 /// What the soft masks of a knockout group's elements hold ([`knockout_masks`]).
-struct MaskedElements {
+struct MaskedElements<'a> {
     /// For each element, the indices of the elements above it that its mask holds.
     above: Vec<Vec<usize>>,
-    /// Whether each element a mask holds can blend with or overprint what is below it.
-    mixes: Vec<bool>,
-    /// How many objects the copies of the elements in the masks hold. An element's own opacity mask
-    /// counts only where it defines the knockout shape: [`Exporter::element_masks`] adds the ones
-    /// that [`KnockoutShape::mask`] draws.
+    plan: MaskPlan<'a>,
+    /// How many objects the copies of the elements in the masks hold ([`MaskPlan::counts`]).
     objects: usize,
+}
+
+/// What decides which elements of a knockout group the mask of art below them holds.
+struct MaskPlan<'a> {
+    elements: &'a [(&'a Node, Measured)],
+    /// The box of each element's knockout shape ([`shape_box`]).
+    boxes: Vec<Option<Rect>>,
+    /// How many objects a copy of each element in a mask holds. An element's own opacity mask
+    /// counts only where it defines the knockout shape: [`HeldShapes::hold`] gives the ones
+    /// that [`KnockoutShape::mask`] draws.
+    counts: Vec<usize>,
+    /// Whether each element can blend with or overprint what is below it, once it was looked through for a
+    /// mask, or the warning to give because no mask can hold it.
+    looked_through: Vec<Option<Result<bool, &'static str>>>,
+}
+
+impl MaskPlan<'_> {
+    /// Whether element `j`, which a mask holds, can blend with or overprint what is below it.
+    fn mixes(&self, j: usize) -> bool {
+        self.looked_through[j] == Some(Ok(true))
+    }
+
+    /// The elements from `first` on that a mask for art in the box `below` them holds, as
+    /// [`knockout_masks`] says, opaque pieces of an image included.
+    fn elements_over(&mut self, search: &mut BrushSearch, first: usize, below: Option<Rect>) -> Result<Vec<usize>, &'static str> {
+        let mut above = vec![];
+        let Some(below) = below.map(|b| b.inflate(1.0, 1.0)) else { return Ok(above) };
+        for (j, over) in self.boxes.iter().enumerate().skip(first) {
+            if !over.is_some_and(|b| rects_overlap(below, b.inflate(1.0, 1.0))) {
+                continue;
+            }
+            let node = self.elements[j].0;
+            // The mask draws a copy of the element without its own opacity mask, unless the mask defines
+            // its knockout shape.
+            let looked_through = self.looked_through[j].get_or_insert_with(|| {
+                search.mixes = false;
+                let brushed = search.node(node, node.knockout_shape, 0);
+                if brushed { Err(if search.exhausted { KNOCKOUT_SHAPES } else { KNOCKOUT_BRUSHES }) } else { Ok(search.mixes) }
+            });
+            (*looked_through)?;
+            above.push(j);
+        }
+        while above.last().is_some_and(|&j| paints_as_shape(self.elements[j].0) && !self.mixes(j)) {
+            above.pop();
+        }
+        Ok(above)
+    }
 }
 
 /// The elements that the mask of each element of a knockout group (with its box) holds: those above
@@ -4026,12 +4220,12 @@ struct MaskedElements {
 /// would draw more than [`MAX_KNOCKOUT_MASK_OBJECTS`] objects, or ([`KNOCKOUT_BRUSHES`]) when an
 /// element that overlaps one below it draws a brushed stroke ([`BrushSearch`]), whose brush art the
 /// object count leaves out.
-fn knockout_masks(
+fn knockout_masks<'a>(
     mut search: BrushSearch,
-    elements: &[(&Node, Measured)],
+    elements: &'a [(&'a Node, Measured)],
     under: Option<&vectorcraft_effects::PieceAlpha>,
     resampled: bool,
-) -> Result<MaskedElements, &'static str> {
+) -> Result<MaskedElements<'a>, &'static str> {
     if elements.len() > MAX_MASKED_ELEMENTS {
         return Err(KNOCKOUT_SHAPES);
     }
@@ -4043,44 +4237,30 @@ fn knockout_masks(
         let left_out = c.extras().mask.as_deref().filter(|m| m.disabled || !c.knockout_shape);
         c.count_with_masks() - left_out.map_or(0, |m| m.art.count_with_masks())
     };
-    let counts: Vec<usize> = elements.iter().map(|(c, _)| count(c)).collect();
-    let shapes: Vec<Option<Rect>> = elements.iter().map(|(c, m)| shape_box(c, m)).collect();
-    let (mut searched, mut mixes) = (vec![false; elements.len()], vec![false; elements.len()]);
+    let mut plan = MaskPlan {
+        elements,
+        boxes: elements.iter().map(|(c, m)| shape_box(c, m)).collect(),
+        counts: elements.iter().map(|(c, _)| count(c)).collect(),
+        looked_through: vec![None; elements.len()],
+    };
     let mut objects = 0usize;
     let mut out = Vec::with_capacity(elements.len());
     for (i, (_, below)) in elements.iter().enumerate() {
-        let mut above = vec![];
-        for (j, ((over_node, _), over)) in elements.iter().zip(&shapes).enumerate().skip(i + 1) {
-            if let (Some(a), Some(b)) = (below.bounds, *over)
-                && rects_overlap(a.inflate(1.0, 1.0), b.inflate(1.0, 1.0))
-            {
-                // The mask draws a copy of the element without its own opacity mask, unless the
-                // mask defines its knockout shape.
-                if !std::mem::replace(&mut searched[j], true) {
-                    search.mixes = false;
-                    if search.node(over_node, over_node.knockout_shape, 0) {
-                        return Err(if search.exhausted { KNOCKOUT_SHAPES } else { KNOCKOUT_BRUSHES });
-                    }
-                    mixes[j] = search.mixes;
-                }
-                above.push(j);
-            }
-        }
-        while above.last().is_some_and(|&j| paints_as_shape(elements[j].0) && !mixes[j]) {
-            above.pop();
-        }
+        let above = plan.elements_over(&mut search, i + 1, below.bounds)?;
         // Where the mask of element `k` leaves part of both pieces, the lower one shows through `j`. A
         // third piece does that along its edge only, while a held `j` leaves a light line along its own.
         let fades = |j: usize, k: usize| {
-            clear[k] && (mixes[k] || !paints_as_shape(elements[k].0)) && shapes[j].zip(shapes[k]).is_none_or(|(a, b)| rects_overlap(a, b))
+            clear[k]
+                && (plan.mixes(k) || !paints_as_shape(elements[k].0))
+                && plan.boxes[j].zip(plan.boxes[k]).is_none_or(|(a, b)| rects_overlap(a, b))
         };
-        let above = seams.masking(i, above, |j| mixes[j], fades);
+        let above = seams.masking(i, above, |j| plan.mixes(j), fades);
         for &j in &above {
-            objects = objects.checked_add(counts[j]).filter(|&o| o <= MAX_KNOCKOUT_MASK_OBJECTS).ok_or(KNOCKOUT_SHAPES)?;
+            objects = objects.checked_add(plan.counts[j]).filter(|&o| o <= MAX_KNOCKOUT_MASK_OBJECTS).ok_or(KNOCKOUT_SHAPES)?;
         }
         out.push(above);
     }
-    Ok(MaskedElements { above: out, mixes, objects })
+    Ok(MaskedElements { above: out, plan, objects })
 }
 
 /// The art a [`BrushSearch`] looks through once: a symbol's or a pattern's, by name, or a
@@ -4989,6 +5169,66 @@ mod tests {
             assert_eq!(exporter.warnings.iter().any(|w| w == KNOCKOUT_SHAPES), knocks_out, "{visible}, {masks}: {:?}", exporter.warnings);
             assert_eq!(exporter.tile_work.left(), visible % 6, "{visible}, {masks}: the visible tile is written where it fits");
             assert_eq!(exporter.mask_tile_work.left(), if knocks_out { masks } else { 0 }, "{visible}, {masks}");
+        }
+    }
+
+    /// The mask that a hidden sublayer of a knockout layer is drawn through has its own room for tiles: it
+    /// takes none from the page or from the masks of visible art. Without enough of it, or on a page without
+    /// room for the tiles, the sublayer has no mask, with a warning. A visible fill below the one in the mask
+    /// keeps the tiles it has without it.
+    #[test]
+    fn the_mask_of_a_hidden_sublayer_takes_no_room_from_the_visible_tiles() {
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let layer = |children: Vec<Node>| {
+            let mut layer = Node::layer(NodeId(0), "Layer", vectorcraft_doc::LayerColor::Preset(0));
+            layer.children_mut().unwrap().extend(children.into_iter().map(Arc::new));
+            layer
+        };
+        let mut doc = Document::new(100.0, 100.0);
+        let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+        let art = Arc::new(square(Rect::new(30.0, 30.0, 50.0, 50.0), red.clone()));
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Large", vec![art]) });
+        let tiled = |r: Rect| square(r, Paint::Pattern { pattern: "Large".into(), xf: Affine::IDENTITY });
+        let mut above = tiled(Rect::new(20.0, 42.0, 60.0, 60.0));
+        above.opacity = 0.5;
+        let hidden = Node { visible: false, ..layer(vec![square(Rect::new(10.0, 45.0, 70.0, 70.0), red)]) };
+        let settings = crate::PdfSettings::default();
+        // One tile takes 6: one for the page and one for the mask of the hidden sublayer. The second visible
+        // fill is below the other and beside it.
+        for (visible, hidden_room, beside, left_out) in [(6, 6, false, false), (6, 5, false, true), (5, 6, false, true), (6, 6, true, false)] {
+            let case = format!("{visible}, {hidden_room}, a second fill: {beside}");
+            let mut members = vec![hidden.clone(), above.clone()];
+            if beside {
+                members.insert(1, tiled(Rect::new(20.0, 20.0, 60.0, 38.0)));
+            }
+            let mut main = layer(members);
+            main.knockout = vectorcraft_doc::Knockout::On;
+            doc.layers = vec![main.into()];
+            let mut exporter = Exporter::new(&doc, &settings);
+            exporter.layers = true;
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(visible);
+            exporter.mask_tile_work = vectorcraft_effects::TileWork::with_limit(6);
+            let tiles = vectorcraft_effects::TileWork::with_limit(hidden_room);
+            exporter.unshown_mask_room = Some(UnshownMaskRoom { tiles, ..Default::default() });
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            exporter.node(&mut surface, &doc.layers[0], page, true);
+            surface.finish();
+            written.finish();
+            assert_eq!(exporter.warnings.iter().any(|w| w == KNOCKOUT_UNSHOWN), left_out, "{case}: {:?}", exporter.warnings);
+            assert!(!exporter.warnings.iter().any(|w| w == KNOCKOUT_SHAPES), "{case}: {:?}", exporter.warnings);
+            assert_eq!(exporter.tile_work.left(), visible % 6, "{case}: the visible tile is written where it fits");
+            assert_eq!(exporter.mask_tile_work.left(), 6, "{case}: the room of the visible masks");
+            let left = exporter.unshown_mask_room.as_ref().map(|room| room.tiles.left());
+            assert_eq!(left, Some(if left_out { hidden_room } else { 0 }), "{case}");
+            if beside {
+                // Around the tile's art, a fill that has no tiles paints its one color.
+                let pixels = vectorcraft_testkit::raster::render_artboard(&crate::import(&pdf.finish().unwrap()).unwrap());
+                vectorcraft_testkit::raster::assert_rgb(&pixels, 25, 25, [255; 3], 4);
+            }
         }
     }
 

@@ -135,6 +135,7 @@ impl<'a> Exporter<'a> {
             in_knockout_mask: false,
             mask_objects: 0,
             mask_art_left_out: false,
+            unshown_mask_room: Some(Default::default()),
             overprint: false,
             tiles_overprint: false,
             overprint_blends: false,

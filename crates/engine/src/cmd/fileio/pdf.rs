@@ -112,7 +112,7 @@ pub(crate) const OPTIONS: &[FormatOption] = &[
         name: "createLayers",
         ty: "boolean",
         default: "false",
-        description: "layers and sublayers as PDF layers (optional content groups with their visibility, print state and lock, sublayers listed under their layers; PDF 1.5 or later)",
+        description: "layers and sublayers as PDF layers (optional content groups with their visibility, print state and lock, sublayers listed under their layers; PDF 1.5 or later); when a reader shows a hidden sublayer of a knockout layer, the objects above it knock it out, unless a warning says that they can't",
     },
     FormatOption {
         name: "tagged",

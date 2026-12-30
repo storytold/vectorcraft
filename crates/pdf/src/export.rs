@@ -58,8 +58,8 @@ use images::png_16_bit;
 pub(crate) use links::{TOO_MANY_LINKS, TOO_MANY_TAGGED_LINKS};
 #[cfg(test)]
 pub(crate) use nodes::{
-    GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_FILL, KNOCKOUT_HIDES, KNOCKOUT_SHAPES, KNOCKOUT_WARP_PIECES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS,
-    MEASURES, OPACITY_KNOCKS_OUT,
+    GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_FILL, KNOCKOUT_HIDES, KNOCKOUT_SHAPES, KNOCKOUT_UNSHOWN, KNOCKOUT_WARP_PIECES, MASKS_DRAWN,
+    MAX_KNOCKOUT_MASK_OBJECTS, MEASURES, OPACITY_KNOCKS_OUT,
 };
 #[cfg(test)]
 pub(crate) use paint::{CMYK_KEPT_BESIDE_SPOT, GRADIENTS_KNOCK_OUT, INK_COVERAGE, INK_SPACES, PDFA_KNOCKS_OUT};
@@ -328,6 +328,8 @@ pub(crate) struct Exporter<'a> {
     /// Whether a knockout mask left out symbol art, or drew a knockout group without its masks,
     /// because the objects its copies may hold ran out.
     mask_art_left_out: bool,
+    /// What the knockout masks of hidden layers may hold. `None` while they are being drawn.
+    unshown_mask_room: Option<nodes::UnshownMaskRoom>,
 }
 
 #[cfg(test)]
