@@ -33,7 +33,8 @@ fn warnings_naming<'a>(reply: &'a Value, name: &str) -> Vec<&'a str> {
     reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|w| w.contains(name)).collect()
 }
 
-/// Saves a document at `path` that links to an image file at each of `files`.
+/// Saves a document at `path` that links to an image file at each of `files`. It stores only a preview of an
+/// image of more than 256 pixels a side, and a smaller one whole.
 fn save_linking(path: &str, files: &[(String, Vec<u8>)]) {
     let mut s = session();
     for (file, bytes) in files {
@@ -47,7 +48,7 @@ fn save_linking(path: &str, files: &[(String, Vec<u8>)]) {
 fn a_linked_file_past_the_limit_opens_as_its_preview_and_updates_later() {
     let dir = Folder::new("link-limit-open");
     let doc = dir.file("doc.vectorcraft");
-    let files = [("red.png", RED), ("blue.png", BLUE)].map(|(name, rgb)| (dir.file(name), png(40, 40, rgb)));
+    let files = [("red.png", RED), ("blue.png", BLUE)].map(|(name, rgb)| (dir.file(name), png(300, 20, rgb)));
     save_linking(&doc, &files);
 
     let mut whole = Session::new();
@@ -78,9 +79,9 @@ fn a_linked_file_past_the_limit_opens_as_its_preview_and_updates_later() {
 fn a_changed_file_past_the_limit_is_listed_as_modified_and_not_updated() {
     let dir = Folder::new("link-limit-modified");
     let (doc, photo) = (dir.file("doc.vectorcraft"), dir.file("photo.png"));
-    save_linking(&doc, &[(photo.clone(), png(8, 8, RED))]);
+    save_linking(&doc, &[(photo.clone(), png(300, 8, RED))]);
     let changed = png(300, 200, BLUE);
-    assert_ne!(changed.len(), png(8, 8, RED).len());
+    assert_ne!(changed.len(), png(300, 8, RED).len());
     write(&photo, &changed);
 
     let mut s = Session::new();
@@ -126,7 +127,7 @@ fn the_pages_of_one_placed_file_count_one_by_one() {
 #[test]
 fn updating_a_placed_document_names_the_files_it_links_to_that_stay_unread() {
     let dir = Folder::new("link-limit-nested");
-    let (art, photo) = (dir.file("art.vectorcraft"), (dir.file("photo.png"), png(40, 40, RED)));
+    let (art, photo) = (dir.file("art.vectorcraft"), (dir.file("photo.png"), png(300, 20, RED)));
     save_linking(&art, std::slice::from_ref(&photo));
     let mut s = session();
     let placed = s.execute("file.place", &json!({"path": art, "link": true})).unwrap();
@@ -147,7 +148,7 @@ fn updating_a_placed_document_names_the_files_it_links_to_that_stay_unread() {
 fn the_status_of_a_file_that_was_never_read_does_not_read_it() {
     let dir = Folder::new("link-limit-status");
     let (doc, photo) = (dir.file("doc.vectorcraft"), dir.file("photo.png"));
-    save_linking(&doc, &[(photo.clone(), png(40, 40, RED))]);
+    save_linking(&doc, &[(photo.clone(), png(300, 20, RED))]);
     let mut s = Session::new();
     with_limit(0, || open(&mut s, &doc));
     Arc::make_mut(&mut s.doc_mut().unwrap().doc).update_links(|link| *link = LinkInfo::new(link.path.clone()));
@@ -210,7 +211,7 @@ fn a_drawing_read_again_without_room_names_only_the_images_that_no_read_had() {
 #[test]
 fn a_link_left_unread_in_placed_art_updates_in_the_document_it_was_placed_in() {
     let dir = Folder::new("link-limit-place");
-    save_linking(&dir.file("made/art.vectorcraft"), &[(dir.file("made/links/photo.png"), png(40, 40, RED))]);
+    save_linking(&dir.file("made/art.vectorcraft"), &[(dir.file("made/links/photo.png"), png(300, 20, RED))]);
     std::fs::rename(dir.file("made"), dir.file("moved")).unwrap();
 
     let mut s = session();
@@ -228,7 +229,7 @@ fn a_link_left_unread_in_placed_art_updates_in_the_document_it_was_placed_in() {
 fn a_file_that_an_earlier_read_had_is_listed_when_there_is_no_room_to_read_it_again() {
     let dir = Folder::new("link-limit-again");
     let doc = dir.file("doc.vectorcraft");
-    save_linking(&doc, &[(dir.file("photo.png"), png(40, 40, RED))]);
+    save_linking(&doc, &[(dir.file("photo.png"), png(300, 20, RED))]);
     let opened = |limit| {
         let mut s = Session::new();
         with_limit(limit, || open(&mut s, &doc));
@@ -283,7 +284,7 @@ fn listed_and_named(reply: &Value, name: &str) -> ([usize; 3], usize) {
 fn a_placed_document_that_neither_read_had_is_named() {
     let dir = Folder::new("link-limit-placed-twice");
     let (doc, art) = (dir.file("doc.vectorcraft"), dir.file("art.vectorcraft"));
-    save_linking(&art, &[(dir.file("photo.png"), png(40, 40, RED))]);
+    save_linking(&art, &[(dir.file("photo.png"), png(300, 20, RED))]);
     save_tagged_with_placed(&doc, &art, true);
 
     let r = opened_in_two_reads(&doc, false, [0, 0], || ());
@@ -326,7 +327,7 @@ fn a_file_left_unread_in_a_placed_document_that_is_kept_is_still_named() {
 fn a_changed_placed_document_stays_as_the_first_read_updated_it() {
     let dir = Folder::new("link-limit-placed-updated");
     let (doc, art) = (dir.file("doc.vectorcraft"), dir.file("art.vectorcraft"));
-    let photo = (dir.file("photo.png"), png(40, 40, RED));
+    let photo = (dir.file("photo.png"), png(300, 20, RED));
     save_linking(&art, std::slice::from_ref(&photo));
     save_tagged_with_placed(&doc, &art, false);
     let next = dir.file("next.vectorcraft");

@@ -2201,7 +2201,9 @@ mod tests {
                 .unwrap();
             let mut selected = sources.to_vec();
             if command == "object.compoundShape.expand" {
+                // The members keep their options, so the shape gets its own.
                 selected = vec![apply(&mut s, &sources, "object.compoundShape.make", &json!({"mode": "add"})).unwrap()];
+                wrap_each(&mut s, &[(selected[0], Some(WRAP))]);
                 assert_eq!(wrap_of(&s, selected[0]), Some(WRAP), "{command}: before");
             }
             run(&mut s, "select.set", json!({ "ids": selected }));

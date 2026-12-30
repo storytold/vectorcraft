@@ -1840,7 +1840,7 @@ fn exports_draw_the_copies_of_a_placed_files_repeat_as_the_canvas_does() {
             s.execute("object.rotate", &json!({"ids": [id.0], "angle": angle})).unwrap();
         }
         let canvas = size(&s.doc().unwrap().doc);
-        let out = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+        let out = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
         let file = json!({"name": "art.svg", "dataBase64": vectorcraft_format::base64_encode(out["text"].as_str().unwrap().as_bytes())});
         let mut opened = Session::new();
         opened.execute("document.open", &file).unwrap();

@@ -646,7 +646,7 @@ fn a_nested_symbol_instance_takes_the_outer_fill_effect() {
 }
 
 /// A symbol whose art holds an instance of itself draws, exports and expands without running away.
-/// The engine keeps no such document after an edit, so Expand Appearance refuses it and the
+/// The Offset Path of the fill can't take all of that art, so Expand Appearance refuses it and the
 /// instance stays as it was.
 #[test]
 fn a_fill_effect_on_an_instance_of_a_symbol_that_holds_itself_ends() {
@@ -665,7 +665,7 @@ fn a_fill_effect_on_an_instance_of_a_symbol_that_holds_itself_ends() {
     render(&s);
     assert!(expandable(&s));
     let e = s.execute("effect.expandAppearance", &json!({})).expect_err("the symbol nests without end");
-    assert!(e.to_string().contains(crate::TOO_DEEP), "{e}");
+    assert!(e.to_string().contains(crate::cmd::APPEARANCE_INCOMPLETE), "{e}");
     assert!(matches!(node(&s, id).kind, NodeKind::SymbolInstance { .. }), "the instance stays as it was");
 }
 
