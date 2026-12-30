@@ -1005,7 +1005,7 @@ fn encode_carrying_at(
     let hidden = hidden_artwork(cmd, doc, &opts)?;
     let _written = super::super::rasterfx::WrittenHidden::enter(hidden);
     // Count the type the pages draw, leaving out hidden type the file doesn't write.
-    let substituted = crate::cmd::fonts::substitution_warning(&art, &art.layers, Some(&regions), hidden);
+    let substituted = crate::cmd::fonts::export_font_warnings(&art, &art.layers, Some(&regions), hidden);
     // The flattener and the pages prepare the raster effects of more art than the pages show (the
     // other artboards): the warnings cover the art they write.
     // The pages write the objects within 1 pt of their area.
@@ -1093,7 +1093,7 @@ fn encode_carrying_at(
         super::encode::add_note(&mut notes, Note::loss(w));
     }
     notes.extend(r.setting_notes.into_iter().map(Note::setting));
-    notes.extend(substituted.map(Note::loss));
+    notes.extend(substituted.into_iter().map(Note::loss));
     Ok((r.bytes, notes))
 }
 

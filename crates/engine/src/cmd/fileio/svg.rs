@@ -396,12 +396,12 @@ fn encode_flattening(
     // contains type that the raster preparation turns into images. A chosen artboard's file shows
     // only the type of the art over it: an image that reaches the artboard with nothing but its
     // padding shows none.
-    let substitution_warning = (opts.outline_text || opts.embed_fonts)
-        .then(|| {
-            let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
-            crate::cmd::fonts::substitution_warning(doc, &over.as_ref().unwrap_or(doc).layers, None, hidden)
-        })
-        .flatten();
+    let font_warnings = if opts.outline_text || opts.embed_fonts {
+        let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
+        crate::cmd::fonts::export_font_warnings(doc, &over.as_ref().unwrap_or(doc).layers, None, hidden)
+    } else {
+        Vec::new()
+    };
     let source = doc;
     let doc = flat.as_ref().unwrap_or(source);
     // One renderer measures the art over every artboard: each 3D solid is built once.
@@ -458,9 +458,7 @@ fn encode_flattening(
     if written_blend_loss.get() {
         enc.warnings.push(BLENDS_LOST.into());
     }
-    if let Some(w) = substitution_warning {
-        enc.warnings.push(w);
-    }
+    enc.warnings.extend(font_warnings);
     for warning in text_warnings {
         if !enc.warnings.contains(&warning) {
             enc.warnings.push(warning);

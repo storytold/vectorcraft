@@ -2242,10 +2242,9 @@ fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Resul
     }
     // Formats that draw type: missing fonts come out in the fallback font. PSD, PDF and SVG
     // check their own layer options (SVG warns only when it outlines or embeds fonts).
-    if ((f.raster && f.id != "psd") || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx"))
-        && let Some(w) = crate::cmd::fonts::substitution_warning(doc, &doc.layers, enc.areas.as_deref(), super::export::HiddenArtwork::Omitted)
-    {
-        enc.warnings.push(w);
+    if (f.raster && f.id != "psd") || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx") {
+        let hidden = super::export::HiddenArtwork::Omitted;
+        enc.warnings.extend(crate::cmd::fonts::export_font_warnings(doc, &doc.layers, enc.areas.as_deref(), hidden));
     }
     Ok(enc)
 }
@@ -2547,7 +2546,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 enc.warnings.push(imagemap::LINKS_LEFT_OUT.into());
             }
             enc.warnings.extend(lost_blends_warning(&lost_blends));
-            enc.warnings.extend(crate::cmd::fonts::substitution_warning_of(psd_fonts));
+            enc.warnings.extend(crate::cmd::fonts::export_font_warnings_of(psd_fonts));
             enc.areas = Some(regions);
             return Ok(enc);
         }

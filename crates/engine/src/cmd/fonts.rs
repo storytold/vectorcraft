@@ -3124,15 +3124,15 @@ fn laid_out_runs(t: &vectorcraft_doc::TextObject, check_ruby: bool) -> DrawnRuns
 /// layer, or that shapes a clipping path, with the type of the opacity masks, patterns, brushes and
 /// symbols that art draws.
 /// `hidden` names the hidden objects the export writes anyway: hidden layers alone, or every hidden
-/// object.
-pub(super) fn substitution_warning(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, hidden: HiddenArtwork) -> Option<String> {
+/// object. Each warning is an entry of its own; none when every font draws its type.
+pub(super) fn export_font_warnings(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, hidden: HiddenArtwork) -> Vec<String> {
     let mut walk = Printed::new(d);
     walk.hidden = hidden;
     walk.children(layers, areas.map(PrintAreas::Sheet).as_ref());
-    substitution_warning_of(walk.fonts)
+    export_font_warnings_of(walk.fonts)
 }
 
-/// The fonts that [`substitution_warning`] counts for a PSD of `area`: the type of its merged image
+/// The fonts that [`export_font_warnings`] counts for a PSD of `area`: the type of its merged image
 /// and of `art`, what its layer records draw ([`vectorcraft_render::encode::psd::LayerReport::art`]),
 /// those of hidden layers and objects included.
 pub(super) fn psd_fonts(d: &Document, area: Rect, art: &[Arc<Node>]) -> BTreeSet<UsedFont> {
@@ -3152,9 +3152,9 @@ fn in_file_fonts(t: &vectorcraft_doc::TextObject) -> Vec<(&str, &str)> {
     t.runs.iter().zip(faces).filter(|(_, f)| f.is_some()).map(|(r, _)| (r.style.font_family.as_str(), r.style.font_style.as_str())).collect()
 }
 
-/// [`substitution_warning`] for type set in `fonts`.
-pub(super) fn substitution_warning_of(fonts: BTreeSet<UsedFont>) -> Option<String> {
-    joined(substitution_warnings(vectorcraft_text::FontDb::global(), fonts, ("were written", "was drawn")))
+/// [`export_font_warnings`] for type set in `fonts`.
+pub(super) fn export_font_warnings_of(fonts: BTreeSet<UsedFont>) -> Vec<String> {
+    substitution_warnings(vectorcraft_text::FontDb::global(), fonts, ("were written", "was drawn"))
 }
 
 /// The font (family, style, version) of character style `st`.
@@ -3162,21 +3162,25 @@ pub(super) fn font_of(st: &vectorcraft_doc::CharStyle) -> UsedFont {
     (st.font_family.clone(), st.font_style.clone(), st.font_version.clone())
 }
 
-/// What `text.create`, `text.setStyle`, `text.setRangeStyle` and `text.replaceFont` say when the
-/// fonts they set type in (`fonts`) don't draw it: the family isn't available (the fallback font
-/// is drawn) or doesn't have that style (its closest style is drawn). `None` when all draw it.
-pub(super) fn set_font_warning(fonts: BTreeSet<UsedFont>) -> Option<String> {
-    joined(set_font_warnings(fonts))
-}
-
-/// [`set_font_warning`] as separate warnings, for a command that lists its warnings.
+/// What a command that sets type in `fonts` (`text.create`, `text.setStyle`) says when they don't
+/// draw it: the family isn't available (the fallback font is drawn) or doesn't have that style (its
+/// closest style is drawn). Each warning is an entry of its own; none when every font draws its type.
 pub(super) fn set_font_warnings(fonts: BTreeSet<UsedFont>) -> Vec<String> {
     substitution_warnings(vectorcraft_text::FontDb::global(), fonts, ("are drawn", "is drawn"))
 }
 
-/// `warnings` as the one text of a `warning` field; `None` when there are none.
-fn joined(warnings: Vec<String>) -> Option<String> {
-    (!warnings.is_empty()).then(|| warnings.join("; "))
+/// Give the reply `out` of a command that set type in `fonts` its [`set_font_warnings`].
+pub(super) fn warn_set_fonts(out: &mut Value, fonts: BTreeSet<UsedFont>) {
+    list_warnings(out, &set_font_warnings(fonts));
+}
+
+/// Set `warnings` in the reply `out`: joined in `warning`, and one by one in `warningDetails`. No
+/// warnings leave the reply as it is.
+fn list_warnings(out: &mut Value, warnings: &[String]) {
+    if !warnings.is_empty() {
+        out["warning"] = json!(warnings.join("; "));
+        out["warningDetails"] = json!(warnings);
+    }
 }
 
 /// The warnings for type set in `fonts`, with the verbs `written` and `drawn` (an export's are
@@ -3238,9 +3242,10 @@ fn fonts(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 impl Session {
-    /// Report unavailable fonts and styles used to draw these runs, including composite font parts.
-    pub fn text_font_warning(runs: &[TextRun]) -> Option<String> {
-        set_font_warning(runs.iter().flat_map(run_fonts).collect())
+    /// Report unavailable fonts and styles used to draw these runs, including composite font parts,
+    /// each warning as an entry of its own.
+    pub fn text_font_warnings(runs: &[TextRun]) -> Vec<String> {
+        set_font_warnings(runs.iter().flat_map(run_fonts).collect())
     }
 
     /// List the fonts in the document, or in the given objects and their symbols.
@@ -3512,10 +3517,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         warnings.push(REPLACE_SKIPPED.to_string());
     }
     warnings.extend(set_font_warnings(set));
-    if !warnings.is_empty() {
-        out["warning"] = json!(warnings.join("; "));
-        out["warningDetails"] = json!(warnings);
-    }
+    list_warnings(&mut out, &warnings);
     Ok(out)
 }
 
@@ -5277,15 +5279,14 @@ mod open_tests {
             // A missing family and a missing style are two warnings.
             let both = substitution_warnings(&db, fallback.into_iter().chain(style.clone()).collect(), (written, drawn));
             assert_eq!(both, [warning.clone(), substitution_warnings(&db, style.clone(), (written, drawn)).join("; ")]);
-            let warning = joined(substitution_warnings(&db, style, (written, drawn))).unwrap();
             assert_eq!(
-                warning,
-                format!(
+                substitution_warnings(&db, style, (written, drawn)),
+                [format!(
                     "font styles that aren't available {written} in the closest style: Warning Style Control Bold {drawn} in Warning Style Control Regular (pick a style the family has)"
-                )
+                )]
             );
             let exact = BTreeSet::from([("Warning Style Control".into(), "Regular".into(), None)]);
-            assert_eq!(joined(substitution_warnings(&db, exact, (written, drawn))), None);
+            assert_eq!(substitution_warnings(&db, exact, (written, drawn)), Vec::<String>::new());
         }
     }
 }

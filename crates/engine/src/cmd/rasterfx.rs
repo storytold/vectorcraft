@@ -464,7 +464,7 @@ pub fn with_png_export_warnings<R>(
     }
     warnings.extend(notes.into_iter().map(str::to_owned));
     let hidden = super::fileio::HiddenArtwork::Omitted;
-    warnings.extend(super::fonts::substitution_warning(shown, &shown.layers, Some(&regions), hidden));
+    warnings.extend(super::fonts::export_font_warnings(shown, &shown.layers, Some(&regions), hidden));
     warnings.extend(super::fonts::drawn_preview_warnings_with_trace_views(&linked, shown, &[], Some(&regions), hidden, trace_options));
     (drawn, warnings)
 }
