@@ -111,8 +111,8 @@ pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{
     ElementSeams, PieceAlpha, WarpSeams, blends_with_its_group, clip_has_effects, clip_members, clip_outline, clip_outline_for_output,
     clip_paint_effects, clip_paints, clipped_warp_piece, expand_clipping, expanded_clip, geometric_clip_outline, intersect as intersect_regions,
-    knockout_outline_box, knockout_silhouette, outline_clip_glyphs, paints_within_knockout_outline, reshaped_clip_outline, shows_linked_stand_in,
-    unread_warp_pieces, warp_pieces_show_through, warp_pieces_translucent, without_clipped_raster,
+    knockout_outline_box, knockout_silhouette, moved_clip_region, outline_clip_glyphs, paints_within_knockout_outline, reshaped_clip_outline,
+    shows_linked_stand_in, shows_white, unread_warp_pieces, warp_pieces_show_through, warp_pieces_translucent, without_clipped_raster,
 };
 pub use distort::{
     TransformGrowth, edit_settled, forget_reference_maps, has_reference_maps, keep_reference_maps, moves_patterns, pick_reference,
@@ -162,18 +162,18 @@ pub use reshape::type_path_draws;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, MarkedFrames, MarkedFramesAround, SYMBOL_ART_MAX_NODES, TypeRowLayout, add_instance_row_effects,
     add_instance_row_effects_to_parts, art_stage_maps, canvas_art, carry_marks_without_region, clip_region_path, clipping_text_outline,
-    clipping_text_runs, clipping_type_art,
-    container_outer_effects, copies_carry_raster, cuts_to_stroke, drawn_outer_effects, expand_outlined, expand_outlined_with_type_row_raster,
-    follows_image_pixels, framed_group_art, framed_type_group, geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies,
-    has_instance_row_raster, has_item_geometry, has_painted_effects, has_painted_stroke_effect, has_painted_type_frame, has_transform_art,
-    has_transform_copies, has_transform_options, has_type_row_raster, image_paint, instance_as_art, instance_as_drawn, item_image_group,
-    keep_pieces_told, needs_outline, outer_effects, outline_art, outline_art_with_complete_inlines, outline_text, outline_text_to_paint,
-    outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines, outline_text_with_instances, outlining_clip_in,
-    paint_groups_of_shared_ids, paint_run_piece, paint_type_piece, painted_row_effects, placed_image_group, places_art_images, places_item_images,
-    project_leaves, project_leaves_reserving, remove_marked_type_frame, reshape, reshape_type_checked, reshape_type_rows_as,
-    reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, shares_ids,
-    split_type_rows, stroke_boundary, take_row_copies, try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits,
-    unmark_empty_type_clip, unmark_inlines, unpainted_clipping_text_runs, whole_type_outline, whole_type_outline_of,
+    clipping_text_runs, clipping_type_art, container_outer_effects, copies_carry_raster, cuts_to_stroke, drawn_outer_effects, expand_outlined,
+    expand_outlined_with_type_row_raster, follows_image_pixels, framed_group_art, framed_type_group, geometry_makes_copies, gives_image_shape,
+    has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_painted_stroke_effect,
+    has_painted_type_frame, has_transform_art, has_transform_copies, has_transform_options, has_type_row_raster, image_paint, instance_as_art,
+    instance_as_drawn, item_image_group, keep_pieces_told, needs_outline, outer_effects, outline_art, outline_art_with_complete_inlines,
+    outline_text, outline_text_to_paint, outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines,
+    outline_text_with_instances, outlining_clip_in, paint_groups_of_shared_ids, paint_run_piece, paint_type_piece, painted_row_effects,
+    placed_image_group, places_art_images, places_item_images, project_leaves, project_leaves_reserving, remove_marked_type_frame, reshape,
+    reshape_type_checked, reshape_type_rows_as, reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint,
+    separate_type_clip, shares_ids, split_type_rows, stroke_boundary, take_row_copies, try_separate_type_clip, try_separate_type_clip_reserving,
+    type_outline, type_row_split_fits, unmark_empty_type_clip, unmark_inlines, unpainted_clipping_text_runs, whole_type_outline,
+    whole_type_outline_of,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,

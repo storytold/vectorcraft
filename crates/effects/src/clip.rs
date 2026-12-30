@@ -79,6 +79,20 @@ pub fn reshaped_clip_outline(clip: &Node) -> Option<Option<(BezPath, FillRule)>>
     reshaped_clip_outline_reserving(clip, None)
 }
 
+/// [`clip_outline`] of a clipping path that holds a geometry effect or a Pathfinder operation, which can
+/// move the region away from the path's own shape. `None` for any other clipping path, and when it has no
+/// region.
+pub fn moved_clip_region(clip: &Node) -> Option<(BezPath, FillRule)> {
+    fn moves(n: &Node) -> bool {
+        has_clip_geometry(n)
+            || if vectorcraft_doc::live::is_live(n) { n.live_clip_has_effects(&has_clip_geometry) } else { clip_members(n).any(|(_, c)| moves(c)) }
+    }
+    if !moves(clip) {
+        return None;
+    }
+    clip_outline(clip).filter(|(path, _)| !path.elements().is_empty())
+}
+
 /// [`reshaped_clip_outline`] with the live art it generates charged to `reserve`: no region after a
 /// refusal.
 fn reshaped_clip_outline_reserving(clip: &Node, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Option<(BezPath, FillRule)>> {
@@ -1750,8 +1764,14 @@ fn shows_image_plainly(piece: &Node) -> bool {
     }
 }
 
-/// Whether the mask art is one straight-sided shape filled with opaque white: a triangle, or the wider
-/// shape that [`crate::page_warp_piece`] gives it.
+/// Is `paint` one color that shows as white in 8 bits per channel, in any color model, with or without a
+/// swatch? The color of a linked swatch is the one at its tint.
+pub fn shows_white(paint: &Paint) -> bool {
+    matches!(paint, Paint::Solid { color, .. } if *color == Color::WHITE || color.to_rgb().iter().all(|v| *v >= 254.5 / 255.0))
+}
+
+/// Whether the mask art is one straight-sided shape filled with opaque white ([`shows_white`]): a
+/// triangle, or the wider shape that [`crate::page_warp_piece`] gives it.
 fn opaque_warp_mask_art(art: &Node) -> bool {
     let NodeKind::Path { path, live: None, clipping: false, guide: false, .. } = &art.kind else { return false };
     let [shape] = path.subpaths.as_slice() else { return false };
@@ -1764,7 +1784,8 @@ fn opaque_warp_mask_art(art: &Node) -> bool {
         && art.blend == BlendMode::Normal
         && art.extras == Default::default()
         && art.appearance.effects.is_empty()
-        && *fill == FillLayer::new(Paint::solid(Color::WHITE))
+        && shows_white(&fill.paint)
+        && *fill == FillLayer::new(fill.paint.clone())
         && *stroke == StrokeLayer::new(Paint::None, 0.0)
 }
 
@@ -2328,6 +2349,40 @@ mod warp_tests {
     use vectorcraft_doc::{ImageObject, NodeId, live};
 
     use super::*;
+
+    /// The opacity mask of a piece is white in the color model of its document, with or without a swatch.
+    /// Any such mask becomes the clipping path of the piece, and a mask with gray or ink stays a mask.
+    #[test]
+    fn a_piece_is_clipped_by_a_mask_that_is_white_in_any_color_model() {
+        let paper = Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 0.0), swatch: Some("Paper".into()), tint: 0.5 };
+        let cases = [
+            ("RGB white", Paint::solid(Color::WHITE), true),
+            ("CMYK without ink", Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), true),
+            ("gray without ink", Paint::solid(Color::gray(0.0)), true),
+            ("Lab white", Paint::solid(Color::lab(100.0, 0.0, 0.0)), true),
+            ("a white swatch at half its tint", paper, true),
+            ("light gray", Paint::solid(Color::gray(0.1)), false),
+            ("CMYK yellow", Paint::solid(Color::cmyk(0.0, 0.0, 0.5, 0.0)), false),
+        ];
+        let triangle = PathData::single(SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(Point::from), true));
+        for (what, paint, clips) in cases {
+            let im = ImageObject {
+                key: "pic".into(),
+                width: 10,
+                height: 10,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let art = Node::path(NodeId(2), triangle.clone(), Appearance::basic(paint, Paint::None, 0.0));
+            let mask = Box::new(vectorcraft_doc::OpacityMask::new(art, true));
+            let mut piece = Node::new(NodeId(1), NodeKind::Image(Box::new(im))).with_mask(Some(mask));
+            piece.extras_mut().warp_piece = true;
+            let outline = clipped_warp_piece(&piece).and_then(|group| group.clipping_path()?.path_data().cloned());
+            assert_eq!(outline, clips.then(|| triangle.clone()), "{what}");
+        }
+    }
 
     /// The half-point allowance covers a small triangle's larger relative overlap, while a shrunken
     /// image leaves more than half a point of the outline uncovered.

@@ -1166,7 +1166,7 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
             // paint-generating effects still need their source geometry.
             if art.clips() {
                 let past = letters_past(symbols, n, piece);
-                let shown = art.visual_bounds_with(symbols).map(|b| b.inflate(past, past));
+                let shown = clipped_visual_bounds(symbols, art).map(|b| b.inflate(past, past));
                 let letters = if piece.is_none() { letters_box(symbols, art) } else { None };
                 craft_geom::union_opt(craft_geom::union_opt(shown, letters), clip_paint_reach(symbols, art))
             } else {
@@ -1312,7 +1312,24 @@ fn clip_paint_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     effects::clip_paint_effects(n).iter().fold(region, |acc, part| craft_geom::union_opt(acc, painted_reach(symbols, part)))
 }
 
-/// [`shape_bounds`] of `n` measured by its visual bounds ([`Node::visual_bounds_with`]) and those of
+/// The visual bounds of `n` ([`Node::visual_bounds_with`]). A clip group or clipping layer whose clipping
+/// path has geometry effects is measured by the region it clips to with them
+/// ([`effects::moved_clip_region`]) and by what that path paints outside the clip, as nothing is drawn at
+/// the path's own place. One with a Pathfinder effect, which draws the effect's result without its clip,
+/// and one that clips to nothing keep their visual bounds.
+fn clipped_visual_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let moved = || {
+        let clip = n.clipping_path().filter(|_| !effects::has_pathfinder(n))?;
+        let region = || effects::moved_clip_region(clip).map(|(path, _)| path.bounding_box());
+        let region = if clips_undrawn_art(n) { effects::measuring_effects(region) } else { region() }?;
+        let paint = if clip.visible { clip.clip_paint() } else { Default::default() };
+        let parts = [paint.background, paint.stroke];
+        Some(parts.iter().flatten().fold(region, |b, part| painted_reach(symbols, part).map_or(b, |r| b.union(r))))
+    };
+    moved().or_else(|| n.visual_bounds_with(symbols))
+}
+
+/// [`shape_bounds`] of `n` measured by its visual bounds ([`clipped_visual_bounds`]) and those of
 /// its type path with effects ([`type_path_fx`]), grown by how far the effects in a symbol
 /// instance's art and a live object's content paint past them, and to hold a blend's steps and a
 /// repeat's copies where they are placed ([`placed_drawn_bounds`]) and what a clipping path paints
@@ -1325,7 +1342,7 @@ fn plain_shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -
         return effects::measuring_effects(|| own_drawn_box(symbols, n));
     }
     let type_art = piece.unwrap_or(TypeArt::Live);
-    let b = craft_geom::union_opt(n.visual_bounds_with(symbols), type_path_fx(n).and_then(|p| painted_reach(symbols, &p)))?;
+    let b = craft_geom::union_opt(clipped_visual_bounds(symbols, n), type_path_fx(n).and_then(|p| painted_reach(symbols, &p)))?;
     let a = outlined_art_effects_reach(symbols, n, false, type_art).max(live_content_reach(symbols, n, false, type_art));
     let letters = letters_past(symbols, n, piece);
     let a = if n.clips() { a + letters } else { a.max(letters) };
@@ -1473,7 +1490,7 @@ fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u
             let evaluated = effects::has_container_appearance(art).then(|| effects::measuring_three_d_members(evaluate)).flatten();
             let g = evaluated.as_ref().unwrap_or(art);
             if g.clips() {
-                return craft_geom::union_opt(g.visual_bounds_with(symbols), clip_paint_reach(symbols, g));
+                return craft_geom::union_opt(clipped_visual_bounds(symbols, g), clip_paint_reach(symbols, g));
             }
             g.children().into_iter().flatten().fold(None, |acc, c| craft_geom::union_opt(acc, pieces_within(symbols, c, depth, budget, drawn)))
         }
@@ -1493,7 +1510,7 @@ fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u
                 None => art.visual_bounds_with(symbols),
             }
         }
-        _ => craft_geom::union_opt(art.visual_bounds_with(symbols), clip_paint_reach(symbols, art)),
+        _ => craft_geom::union_opt(clipped_visual_bounds(symbols, art), clip_paint_reach(symbols, art)),
     }
 }
 
@@ -2481,7 +2498,10 @@ fn container_cull_bounds(
     let b = if art.clips() {
         match letters_clip_bounds(symbols, art, after_reshape, painted_results, work) {
             Some(b) => b,
-            None => art.visual_bounds_with(symbols).map(|b| with_clip_region(symbols, art, b, work.drawn)),
+            None => {
+                let b = if work.drawn { clipped_visual_bounds(symbols, art) } else { art.visual_bounds_with(symbols) };
+                b.map(|b| with_clip_region(symbols, art, b, work.drawn))
+            }
         }
     } else {
         art.children()?
@@ -3080,9 +3100,10 @@ pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
 }
 
 /// [`plain_cull_bounds`], and with `drawn` without the room for miter spikes that the strokes of
-/// the type in `n` do not have ([`own_drawn_box`]).
+/// the type in `n` do not have ([`own_drawn_box`]) and without the place that geometry effects move a
+/// clipping path from ([`clipped_visual_bounds`]).
 fn plain_cull_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<Rect> {
-    let b = n.visual_bounds_with(symbols)?;
+    let b = if drawn { clipped_visual_bounds(symbols, n) } else { n.visual_bounds_with(symbols) }?;
     let b = match &n.kind {
         NodeKind::Text(_) if drawn => return effects::measuring_effects(|| own_drawn_box(symbols, n)),
         NodeKind::Text(t) => {
@@ -3105,17 +3126,21 @@ fn plain_cull_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<
 /// miter spikes they do not draw ([`unspiked_bounds`]), unless brushes or live-effect plug-ins paint
 /// them. Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Rect {
-    // An effect that can't be applied on a clipping path does not count when neither the path nor what
-    // it clips draws anything.
-    if effects::requires_whole_effects()
+    if clips_undrawn_art(n) {
+        return effects::measuring_effects(|| clip_region_bounds(symbols, n, b, drawn));
+    }
+    clip_region_bounds(symbols, n, b, drawn)
+}
+
+/// Is `n` a clip group or clipping layer in which neither the clipping path nor what it clips draws
+/// anything, while an evaluation requires whole effects? An effect that can't be applied on that clipping
+/// path does not count then.
+fn clips_undrawn_art(n: &Node) -> bool {
+    effects::requires_whole_effects()
         && n.clips()
         && !n.knocks_out(false)
         && !has_object_fx(n)
         && !crate::node_checks::members_may_draw(n, false, &|_| false)
-    {
-        return effects::measuring_effects(|| clip_region_bounds(symbols, n, b, drawn));
-    }
-    clip_region_bounds(symbols, n, b, drawn)
 }
 
 /// [`with_clip_region`], where every effect that can't be applied counts.

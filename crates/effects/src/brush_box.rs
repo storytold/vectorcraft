@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use craft_geom::{BezPath, Rect, union_opt};
 use vectorcraft_doc::symbol_overrides::dynamic_art;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer};
 
 use crate::bake::{apply_item, leaf_base_in};
 use crate::reshape::{as_art, geometry_effects};
@@ -15,23 +15,48 @@ pub type BrushBox<'a> = &'a mut dyn FnMut(&BezPath, &StrokeLayer, &mut usize) ->
 
 /// The box of the brush art that the brushed strokes of `n`, and of the objects in it and in the
 /// symbols and placed files it shows, draw: along the paths they follow once geometry effects and live
-/// objects have reshaped them. Hidden art, guides and template layers draw none, and a clip group or clipping
-/// layer only its clipping path's. A placed file that is not read draws none. `n` itself counts as visible. Raster
-/// effects are not measured, and nor are gradient meshes. `Some(None)` when `n` draws no brush art, and `None` when it can't be told: past
-/// `left` objects and anchors, in art nested too deep, for 3D and halftone effects, and where the reshaped
-/// art can't be made.
+/// objects have reshaped them. Hidden art, guides, template layers and objects at 0% opacity draw no
+/// brush art, including their contents. A clip group or clipping layer draws only its clipping path's
+/// brush art. An unread placed file draws none. `n` itself counts as visible. The measurement skips
+/// raster effects and gradient meshes. It returns `Some(None)` when `n` draws no brush art and `None`
+/// when the count exceeds `left`, art is nested too deeply, a 3D or halftone effect is present, or
+/// the reshaped art cannot be made.
 pub fn brush_art_box(doc: &Document, n: &Node, left: &mut usize, brush: BrushBox<'_>) -> Option<Option<Rect>> {
-    if n.is_guide() || n.is_template() {
-        return Some(None);
-    }
-    Measure { doc, left, brush, depth: 0 }.drawn(n)
+    brush_art_box_grown(doc, n, left, brush, &|b, _, _| b).unwrap_or_default()
 }
+
+/// The box `b` with the room of the raster effects among `effects`, which draw with `seed`.
+pub(crate) type Grow<'a> = &'a dyn Fn(Rect, &[Effect], u64) -> Rect;
+
+/// [`brush_art_box`], where `grow` gives the box of brush art the room of the raster effects on its
+/// stroke and on the objects in `n` that hold it, without those on `n` itself. An error when the box
+/// can't be told because the art is past `left` objects and anchors.
+pub(crate) fn brush_art_box_grown(
+    doc: &Document,
+    n: &Node,
+    left: &mut usize,
+    brush: BrushBox<'_>,
+    grow: Grow<'_>,
+) -> Result<Option<Option<Rect>>, PastLimit> {
+    if n.opacity <= 0.0 || n.is_guide() || n.is_template() {
+        return Ok(Some(None));
+    }
+    let mut measure = Measure { doc, left, brush, grow, depth: 0, past_limit: false };
+    let art = measure.drawn(n, false);
+    if measure.past_limit { Err(PastLimit) } else { Ok(art) }
+}
+
+/// There was more art to look at than the caller's limit.
+pub(crate) struct PastLimit;
 
 struct Measure<'a> {
     doc: &'a Document,
     left: &'a mut usize,
     brush: BrushBox<'a>,
+    grow: Grow<'a>,
     depth: usize,
+    /// Whether the art did not fit in `left`.
+    past_limit: bool,
 }
 
 fn brushed(n: &Node) -> bool {
@@ -41,12 +66,16 @@ fn brushed(n: &Node) -> bool {
 
 impl Measure<'_> {
     fn take(&mut self, count: usize) -> Option<()> {
-        *self.left = self.left.checked_sub(count)?;
+        let Some(left) = self.left.checked_sub(count) else {
+            self.past_limit = true;
+            return None;
+        };
+        *self.left = left;
         Some(())
     }
 
     fn object(&mut self, n: &Node) -> Option<Option<Rect>> {
-        if !n.visible || n.is_guide() || n.is_template() {
+        if !n.visible || n.opacity <= 0.0 || n.is_guide() || n.is_template() {
             return Some(None);
         }
         if self.depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
@@ -54,29 +83,43 @@ impl Measure<'_> {
         }
         self.take(1)?;
         self.depth += 1;
-        let b = self.drawn(n);
+        let b = self.drawn(n, true);
         self.depth -= 1;
         b
     }
 
-    fn drawn(&mut self, n: &Node) -> Option<Option<Rect>> {
+    /// The brush art of `n`, which counts as visible, and with `grow_outer` the room of the raster
+    /// effects around it.
+    fn drawn(&mut self, n: &Node, grow_outer: bool) -> Option<Option<Rect>> {
         if crate::has_revolve(n) || crate::has_solid(n) || crate::addons::halftone::has_halftone(n) {
             return None;
         }
         if let Some(art) = crate::crop_marks_art(Some(self.doc), n) {
             return self.object(&art);
         }
+        // Art with crop marks holds the object with its raster effects.
+        let grow_outer = grow_outer && !crate::has_crop_marks(n);
+        let grow = self.grow;
+        let around = |b: Rect, fx: &[Effect]| if grow_outer { grow(b, fx, n.id.0) } else { b };
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            let painted = crate::has_painted_effects(n);
+            if !brushed(n) && !painted {
+                return Some(None);
+            }
+            if crate::has_transform_art(n) || painted {
+                let art = crate::reshape(Some(self.doc), n, None)?;
+                return Some(self.members(&art)?.map(|b| around(b, &crate::drawn_outer_effects(n, &art))));
+            }
+            return self.strokes(n, grow_outer);
+        }
+        Some(self.drawn_art(n)?.map(|b| around(b, crate::outer_effects(n))))
+    }
+
+    /// [`Self::drawn`] of an object other than a path or compound path, without the raster effects
+    /// around it.
+    fn drawn_art(&mut self, n: &Node) -> Option<Option<Rect>> {
         let doc = Some(self.doc);
         match &n.kind {
-            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-                if !brushed(n) {
-                    return Some(None);
-                }
-                if crate::has_transform_art(n) || crate::has_painted_effects(n) {
-                    return self.members(&crate::reshape(doc, n, None)?);
-                }
-                self.strokes(n)
-            }
             NodeKind::Layer { .. } | NodeKind::Group { .. } => {
                 if crate::has_container_appearance(n) || crate::has_pathfinder(n) {
                     return self.members(&crate::evaluate_container(doc, n)?);
@@ -100,7 +143,10 @@ impl Measure<'_> {
             }
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
                 if geometry_effects(n).is_empty() {
-                    let (art, _) = crate::expanded_live_group_charged(doc, n, self.left)?;
+                    let Some((art, _)) = crate::expanded_live_group_charged(doc, n, self.left) else {
+                        self.past_limit = true;
+                        return None;
+                    };
                     return self.members(&art);
                 }
                 self.members(&as_art(doc, n, None)?)
@@ -121,7 +167,7 @@ impl Measure<'_> {
     fn members(&mut self, art: &Node) -> Option<Option<Rect>> {
         let Some(members) = art.children().filter(|_| !matches!(art.kind, NodeKind::Compound { .. })) else {
             return match art.kind {
-                NodeKind::Path { .. } | NodeKind::Compound { .. } => self.strokes(art),
+                NodeKind::Path { .. } | NodeKind::Compound { .. } => self.strokes(art, false),
                 _ => self.object(art),
             };
         };
@@ -137,19 +183,21 @@ impl Measure<'_> {
         shown.try_fold(None, |b, c: &Arc<Node>| Some(union_opt(b, self.object(c)?)))
     }
 
-    /// The brushed strokes of path or compound path `n`.
-    fn strokes(&mut self, n: &Node) -> Option<Option<Rect>> {
+    /// The brushed strokes of path or compound path `n`, with their raster effects as its Transform
+    /// effects scale and turn them, and with `grow_outer` those of `n`.
+    fn strokes(&mut self, n: &Node, grow_outer: bool) -> Option<Option<Rect>> {
         let Some((path, _, ctx, base)) = leaf_base_in(Some(self.doc), n) else { return Some(None) };
         let mut all = None;
         for (item, carried) in n.appearance.items.iter().zip(&base.appearance.items).filter(|(i, _)| crate::paints(i)) {
             if let (path, AppearanceItem::Stroke(st)) = apply_item(item, carried, &path, &ctx)
                 && st.brush.is_some()
             {
-                all = union_opt(all, (self.brush)(&path.to_bezpath(), &st, self.left));
+                let art = (self.brush)(&path.to_bezpath(), &st, self.left);
+                all = union_opt(all, art.map(|b| (self.grow)(b, &st.effects, n.id.0)));
                 // Pieces past the count are not made.
                 self.take(1)?;
             }
         }
-        Some(all)
+        Some(if grow_outer { all.map(|b| (self.grow)(b, &base.appearance.effects, n.id.0)) } else { all })
     }
 }
