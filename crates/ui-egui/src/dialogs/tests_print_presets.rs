@@ -37,7 +37,7 @@ fn the_manager_lists_a_letter_preset_as_changed_in_an_a4_region() {
     assert_eq!(lines("European"), Vec::<String>::new());
     let american = lines("American");
     assert_eq!(american.len(), 1, "{american:?}");
-    assert!(american[0].ends_with(" letter"), "{american:?}");
+    assert!(american[0].ends_with(" Letter"), "{american:?}");
 }
 
 #[test]
