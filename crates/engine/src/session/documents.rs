@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{ChangedMasks, Node, NodeId, TextObject, TextRun};
 use vectorcraft_render::effects::{stroke, whole_geometry_work};
 
+use crate::action_art::document_of;
+
 use super::{
     Arc, Clipboard, Color, CommandInfo, DocState, Document, DrawMode, EngineError, GradientPaint, Journal, NodeKind, PaintDefaults, Prefs, Result,
     Session, ViewInfo, cmd, command_specs, file_access,
@@ -926,7 +928,7 @@ impl Session {
         // forget pending warnings for documents that really closed.
         if self.batch_stash.is_none() {
             self.font_reflow_selection_lost.retain(|uid| self.docs.iter().any(|st| st.uid == *uid));
-            self.type_wrap_warnings.retain(|uid, _| self.docs.iter().any(|st| st.uid == *uid));
+            self.type_wrap_warnings.retain(|key, _| self.docs.iter().any(|st| document_of(st) == *key));
         }
         let (changed, waits, selection_lost) = self.poll_fonts_inner(true, remap_selection);
         self.note_font_reflow_selection_loss(selection_lost);
@@ -952,8 +954,8 @@ impl Session {
     /// type was last measured in changed fonts, for the window's status bar and the replies of commands
     /// that change the fonts.
     pub fn take_type_wrap_warning(&mut self) -> Option<&'static str> {
-        let uid = self.active()?.uid;
-        self.type_wrap_warnings.remove(&uid)
+        let key = document_of(self.active()?);
+        self.type_wrap_warnings.remove(&key)
     }
 
     /// [`Session::poll_fonts`] without telling the active tool → (whether the type of the
@@ -1014,11 +1016,12 @@ impl Session {
             match crate::guard::catch_panic(|| measure_document(st, now)) {
                 Ok((changed, warning)) => {
                     active_changed |= changed && self.active == Some(index);
-                    let uid = st.uid;
+                    let key = document_of(st);
                     if let Some(warning) = warning {
-                        self.type_wrap_warnings.insert(uid, warning);
-                    } else if changed {
-                        self.type_wrap_warnings.remove(&uid);
+                        self.type_wrap_warnings.insert(key, warning);
+                    } else if changed && self.type_wrap_warnings.contains_key(&key) && cmd::textwrap::wrapped_now(&st.doc) {
+                        // Other changed type says nothing of the shapes that the warning is about.
+                        self.type_wrap_warnings.remove(&key);
                     }
                 }
                 Err(_) => st.measuring_failed(kept, now),
@@ -1254,7 +1257,7 @@ impl Session {
         if self.batch_stash.is_none() {
             self.forget_concept_jobs(uid);
             self.font_reflow_selection_lost.remove(&uid);
-            self.type_wrap_warnings.remove(&uid);
+            self.type_wrap_warnings.retain(|key, _| key.0 != uid);
         }
         // Fonts from the document's own files that another open document is drawn in stay with that one.
         cmd::documentfonts::hand_over(&mut self.docs, index);

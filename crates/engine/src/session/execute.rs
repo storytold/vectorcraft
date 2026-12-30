@@ -8,6 +8,7 @@ use super::{
     CommandSpec, DRAWS_SHAPE, DocState, EngineError, Interaction, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session,
     TAKES_GUIDE_IDS, Value, cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
+use crate::action_art::document_of;
 use crate::cmd::actionstudio::StrokeSelectionSnapshot;
 use crate::command_sets::{find_selects, only_finds};
 use crate::interaction::MeshPickSnapshot;
@@ -302,8 +303,8 @@ impl Session {
         // results may be used as dialog parameters, so even an object reply to a read must keep
         // its exact schema.
         if self.depth == 0
-            && let Some(uid) = self.active().map(|st| st.uid)
-            && (self.font_reflow_selection_lost.contains(&uid) || self.type_wrap_warnings.contains_key(&uid))
+            && let Some((uid, key)) = self.active().map(|st| (st.uid, document_of(st)))
+            && (self.font_reflow_selection_lost.contains(&uid) || self.type_wrap_warnings.contains_key(&key))
             && (crate::refreshes_fonts(id)
                 || (font_warning_revision != self.active().map(|st| (st.uid, st.revision)) && find_command(id).is_some_and(|spec| spec.journal)))
             && let Ok(Value::Object(fields)) = &mut r
@@ -311,8 +312,8 @@ impl Session {
             if self.font_reflow_selection_lost.contains(&uid) && add_warning(fields, cmd::FONT_REFLOW_SELECTION_WARNING) {
                 self.font_reflow_selection_lost.remove(&uid);
             }
-            if self.type_wrap_warnings.get(&uid).is_some_and(|warning| add_warning(fields, warning)) {
-                self.type_wrap_warnings.remove(&uid);
+            if self.type_wrap_warnings.get(&key).is_some_and(|warning| add_warning(fields, warning)) {
+                self.type_wrap_warnings.remove(&key);
             }
         }
         r

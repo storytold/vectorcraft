@@ -1514,6 +1514,58 @@ fn layers_past_the_wrap_limit_warn_when_the_fonts_change() {
     }
 }
 
+/// A warning about kept wrap shapes waits while other type changes. It goes once the type is wrapped again,
+/// and with the art when a Revert replaces the document, unless the batch of the Revert fails.
+#[test]
+fn a_wrap_warning_waits_until_its_shapes_or_its_document_change() {
+    if !crate::tests::in_own_process("tests::library_type::a_wrap_warning_waits_until_its_shapes_or_its_document_change") {
+        return;
+    }
+    let pending = || {
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().clone_from(&art_past_the_wrap_limit());
+        d.drop_lookup_cache();
+        d.type_measured.set(0);
+        assert_eq!(s.poll_fonts_with_warning().1, None, "no selection was lost");
+        s
+    };
+    // Measures the document again with `art` on a second layer or, with `replace`, on the first.
+    let measure_with = |s: &mut Session, art: Vec<Arc<Node>>, replace: bool| {
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        if !replace {
+            d.layers.push(Arc::new(Node::layer(NodeId(5000), "Label", vectorcraft_doc::LayerColor::Preset(1))));
+        }
+        Arc::make_mut(&mut d.layers[usize::from(!replace)]).children_mut().unwrap().clone_from(&art);
+        d.drop_lookup_cache();
+        d.type_measured.set(0);
+        let before = s.doc().unwrap().doc.clone();
+        s.poll_fonts_with_warning();
+        assert!(!Arc::ptr_eq(&before.layers[usize::from(!replace)], &s.doc().unwrap().doc.layers[usize::from(!replace)]), "CONTROL: measured");
+    };
+    let kept = Some(cmd::textwrap::KEPT_SHAPES);
+    let mut s = pending();
+    measure_with(&mut s, vec![node(5001, type_object(NARROW))], false);
+    assert_eq!([s.take_type_wrap_warning(), s.take_type_wrap_warning()], [kept, None], "other type changed");
+
+    let mut s = pending();
+    measure_with(&mut s, wrapped_art(1000), true);
+    assert_eq!(s.take_type_wrap_warning(), None, "the type is wrapped again");
+
+    let folder = vectorcraft_testkit::TempDir::new("wrap-warning-revert");
+    let path = folder.join("saved.vectorcraft").to_string_lossy().into_owned();
+    run(&mut session(), "document.save", json!({"path": path}));
+    for (fails, warning) in [(false, None), (true, kept)] {
+        let mut s = pending();
+        s.doc_mut().unwrap().path = Some(path.clone());
+        let last = if fails { json!({"command": "shape.rectangle", "params": {"width": "wide"}}) } else { json!({"command": "select.none"}) };
+        let batch = s.execute("command.batch", &json!({"commands": [{"command": "file.revert"}, last]}));
+        assert_eq!(batch.is_err(), fails, "{batch:?}");
+        assert_eq!(batch.unwrap_or_default()["warning"], Value::Null, "fails: {fails}");
+        assert_eq!(s.take_type_wrap_warning(), warning, "fails: {fails}");
+    }
+}
+
 #[test]
 fn added_wrap_without_inline_art_leaves_unrelated_symbol_type_unmeasured() {
     let mut d = Document::new(200.0, 200.0);
