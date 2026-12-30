@@ -58,6 +58,7 @@ mod library_notes;
 mod library_text;
 mod library_type;
 mod link_paths;
+mod link_size_limit;
 mod linkfiles;
 pub(super) mod links;
 pub(super) mod linkspanel;

@@ -38,6 +38,7 @@ use vectorcraft_doc::color_mask::ColorMask;
 use vectorcraft_doc::links::{
     Align, DROPPED_PATH, LinkGiven, PROXY_SIZE, Preserve, ShownFile, dropped_path_key, hash_bytes, hash_reader, path_separators,
 };
+use vectorcraft_doc::placed_document::key_for;
 use vectorcraft_doc::separated::PlateFile;
 use vectorcraft_doc::source::{Source, SourceError};
 use vectorcraft_doc::source_icc::{InkSource, watch_inks_within};
@@ -56,6 +57,12 @@ use super::{
     CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, ids_param, object_param, recorded_switch_or, recorded_text, str_param, switch_or,
     text_param,
 };
+
+mod read_room;
+use read_room::ReadRoom;
+pub(super) use read_room::says_left_unread;
+#[cfg(test)]
+pub(crate) use read_room::with_limit;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -1054,9 +1061,18 @@ fn probe(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
 
 /// The panel's worker supplies its most recent content checks for the same document.
 fn probe_with_plates(g: &Group, base: LinkBase, scanned: Option<&BTreeSet<NodeId>>) -> (Status, Option<Found>) {
+    find_file(g, base).map_or((Status::Missing, None), |f| compare_file(g, f, scanned))
+}
+
+/// Where the file of group `g` (of a document looking from `base`) is.
+fn find_file(g: &Group, base: LinkBase) -> Option<Found> {
     #[cfg(test)]
     probe_gate::hold(&g.link.path);
-    let Some(mut f) = locate(&g.link, base) else { return (Status::Missing, None) };
+    locate(&g.link, base)
+}
+
+/// What [`probe_with_plates`] tells of the file `f` found for group `g`.
+fn compare_file(g: &Group, mut f: Found, scanned: Option<&BTreeSet<NodeId>>) -> (Status, Option<Found>) {
     let l = &g.link;
     if !g.plate_files.is_empty()
         && (scanned.is_some_and(|ids| g.drawn_ids().any(|id| ids.contains(&id)))
@@ -1080,6 +1096,15 @@ fn probe_with_plates(g: &Group, base: LinkBase, scanned: Option<&BTreeSet<NodeId
     };
     f.bytes = Some(bytes);
     (if same { Status::Ok } else { Status::Modified }, Some(f))
+}
+
+/// Where the file of group `g`, which has never been read, is: a modified file while it can be opened.
+/// Its link keeps nothing to compare the content with, so the file is not read.
+fn unread_status(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
+    match find_file(g, base).filter(|f| fileio::read_file_head(&f.path, 0).is_ok()) {
+        Some(f) => (Status::Modified, Some(f)),
+        None => (Status::Missing, None),
+    }
 }
 
 /// Whether [`probe`] would find group `g`'s file missing, without reading or hashing its content.
@@ -2223,6 +2248,15 @@ fn anchored_key(key: &str, link: &LinkInfo, path: &str) -> Option<String> {
     Some(format!("{preview}-{at}{copies}"))
 }
 
+/// The key for `path`, to which the link of `p` moves, of a placed document that shows the preview
+/// `blob` and whose file has never been read. `None`: the key does not come from the link's path.
+fn anchored_document_key(p: &PlacedDocument, blob: &ImageBlob, path: &str) -> Option<String> {
+    let key = |link: &LinkInfo| Some(key_for(&unread_preview_key(link, &blob.bytes)?, p.page(), p.bounding, p.page_box));
+    let made = key(&p.link)?;
+    let copies = p.key.strip_prefix(&made).filter(|_| matches_image_key(&p.key, &made))?;
+    Some(format!("{}{copies}", key(&LinkInfo { path: path.to_owned(), ..p.link.clone() })?))
+}
+
 /// The hash of the stored path in a key of [`dropped_path_key`] or an [`anchored_key`] made from one,
 /// before any copy numbers.
 fn dropped_path(key: &str) -> Option<&str> {
@@ -2504,6 +2538,14 @@ impl Read {
         match self {
             Self::Image(img) => rename_link_image(img).map(Self::Image),
             read => Ok(read),
+        }
+    }
+
+    /// The file's content, with its preview.
+    fn blob(&self) -> &ImageBlob {
+        match self {
+            Self::Image((_, img)) => &img.blob,
+            Self::Document(_, src) => &src.blob,
         }
     }
 }
@@ -3952,7 +3994,8 @@ pub struct Resolved {
     /// The color settings the inks of each file went through, by its path, when some became RGB.
     pub(crate) inks: BTreeMap<String, InkSource>,
     /// What to warn of in the files read: placed documents, and files placed in them, no preview
-    /// was made of ([`no_preview_notes`]), and the notes of the files updated.
+    /// was made of ([`no_preview_notes`]), the notes of the files read, and the files left unread past
+    /// the size limit they share ([`ReadRoom`]).
     pub warnings: Vec<String>,
 }
 
@@ -4152,21 +4195,24 @@ struct LinkReadNotes {
     colors: ProfileNotes,
 }
 
+/// The linked files read for one document that opens, or whose art is placed.
+#[derive(Default)]
+struct OpenReads {
+    notes: LinkReadNotes,
+    images: ImageReads,
+    room: ReadRoom,
+}
+
 /// Reads the modified file `f` of the objects of `g`, or one that they have only a preview of because it
 /// has never been read, and shows it.
-fn read_modified(
-    d: &mut Document,
-    f: &mut Found,
-    g: &Group,
-    out: &mut Resolved,
-    read_notes: &mut LinkReadNotes,
-    image_reads: &mut ImageReads,
-) -> Listing {
+fn read_modified(d: &mut Document, f: &mut Found, g: &Group, out: &mut Resolved, reads: &mut OpenReads) -> Listing {
     let unread = is_unread(d, &g.link, &g.key, g.document.is_some());
     let force = unread.then_some(Preserve::Bounds);
     let path = f.path.clone();
-    let read = noting_inks(&mut out.inks, &path, || read_for(d, f, g, "document.open", image_reads));
+    let OpenReads { notes: read_notes, images, room } = reads;
+    let read = noting_inks(&mut out.inks, &path, || read_for(d, f, g, "document.open", images));
     let installed = read.and_then(Read::with_plate_names).and_then(|read| {
+        room.count(g, &f.path, read.blob());
         let profile = if unread { None } else { refreshed_profile_note(d, g, &read) };
         let profile = profile.map(|(path, note)| (path.to_owned(), note));
         let mut notes = spot_swatch_notes(d, std::iter::once(&read));
@@ -4190,23 +4236,16 @@ fn read_modified(
 
 /// Reads the file `f` again for the placed documents of `g`, whose bytes the document has lost. A file
 /// that changed since it was compared with the link is a modified one, which is read when `update` is set.
-fn read_lost_document(
-    d: &mut Document,
-    f: &mut Found,
-    g: &Group,
-    update: bool,
-    out: &mut Resolved,
-    read_notes: &mut LinkReadNotes,
-    image_reads: &mut ImageReads,
-) -> Listing {
+fn read_lost_document(d: &mut Document, f: &mut Found, g: &Group, update: bool, out: &mut Resolved, reads: &mut OpenReads) -> Listing {
     // Use the same bytes that were checked against the hash.
     match f.holds_what_was_hashed() {
         Some(true) => {}
-        Some(false) if update => return read_modified(d, f, g, out, read_notes, image_reads),
+        Some(false) if update => return read_modified(d, f, g, out, reads),
         Some(false) => return Listing::Modified,
         None => return Listing::Missing,
     }
-    let Ok(read) = read_for(d, f, g, "document.open", image_reads) else { return Listing::Missing };
+    let Ok(read) = read_for(d, f, g, "document.open", &mut reads.images) else { return Listing::Missing };
+    reads.room.count(g, &f.path, read.blob());
     let notes = no_preview_notes(&read);
     match install_read(d, &g.ids, read, Some(Preserve::Bounds), Some(g)) {
         Ok(_) => {
@@ -4218,10 +4257,10 @@ fn read_lost_document(
 }
 
 /// Resolves `d`'s stored links. A substitute for a file read in `first` is reported as missing
-/// before it can change the document or add an update row or profile warning.
+/// before it can change the document or add an update row or profile warning. The files read share one size
+/// limit ([`ReadRoom`]): one past it stays unread, with a warning that names it.
 fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps: bool, first: Option<&Document>) -> Resolved {
     let mut out = Resolved::default();
-    let mut read_notes = LinkReadNotes::default();
     let first_groups = first.map(|doc| groups(doc, None).into_iter().filter(|g| !stale(doc, g)).collect::<Vec<_>>());
     let first_links: BTreeMap<_, _> = first_groups.iter().flatten().flat_map(|g| g.ids.iter().map(move |id| (*id, g))).collect();
     // The image (with its preview), hash and size of each file read for a preview here, by path and by
@@ -4230,8 +4269,9 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     let mut read_images: BTreeMap<(String, bool), (ImageBlob, String, u64)> = BTreeMap::new();
     // Each file found away from its path or read again.
     let mut moved: Vec<MovedLink> = vec![];
-    let mut image_reads = ImageReads::new();
-    let mut groups = groups_by_file(d, None, base, |_| true).into_iter();
+    let groups = groups_by_file(d, None, base, |_| true);
+    let mut reads = OpenReads { room: ReadRoom::of(d, &groups), ..OpenReads::default() };
+    let mut groups = groups.into_iter();
     loop {
         // The caller discards the result on cancellation.
         if vectorcraft_doc::cancel::is_cancelled() {
@@ -4241,7 +4281,17 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
         let row = rows(std::iter::once(&g), base.doc);
         let unread = is_unread(d, &g.link, &g.key, g.document.is_some());
         let eps_preview = keep_eps_preview(low_res_proxy_eps, &g, d);
-        let (status, mut found) = probe(&g, base);
+        // Shown by an earlier read of the document.
+        let was_read = g.ids.iter().any(|id| first_links.contains_key(id));
+        let (status, mut found) = match find_file(&g, base) {
+            // Its bytes are not read to compare them either.
+            Some(f) if (unread || (stale(d, &g) && !eps_preview)) && !reads.room.admits(&g, &f) => {
+                leave_unread(&g, &f, was_read, row, &mut out, &mut reads.room);
+                continue;
+            }
+            Some(f) => compare_file(&g, f, None),
+            None => (Status::Missing, None),
+        };
         if let Some(f) = &mut found
             && let Some(first) = g.ids.iter().find_map(|id| first_links.get(id))
             && replaced_missing_file(&first.link, &f.path, base.doc, || {
@@ -4258,14 +4308,19 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
         }
         match (status, found) {
             (Status::Missing, _) => out.missing.extend(row),
-            (Status::Modified, Some(mut f)) if update || unread => {
-                let listing = read_modified(d, &mut f, &g, &mut out, &mut read_notes, &mut image_reads);
+            (Status::Modified, Some(mut f)) if (update || unread) && reads.room.admits(&g, &f) => {
+                let listing = read_modified(d, &mut f, &g, &mut out, &mut reads);
                 out.list(listing, row);
             }
-            (Status::Modified, _) => out.modified.extend(row),
+            (Status::Modified, found) => {
+                out.modified.extend(row);
+                if let Some(f) = found.filter(|_| update || unread) {
+                    reads.room.leave(&g, &f);
+                }
+            }
             // A placed document keeps its file's bytes: only lost ones are read again.
             (Status::Ok, Some(mut f)) if g.document.is_some() && stale(d, &g) => {
-                let listing = read_lost_document(d, &mut f, &g, update, &mut out, &mut read_notes, &mut image_reads);
+                let listing = read_lost_document(d, &mut f, &g, update, &mut out, &mut reads);
                 out.list(listing, row);
             }
             (Status::Ok, Some(mut f)) if g.document.is_some() => {
@@ -4284,6 +4339,10 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 // A DCS file is read in full even with the proxy: its plates print and separate on
                 // their own inks.
                 let eps_preview = eps_preview && !is_dcs_file(&mut f);
+                if preview && !eps_preview && !reads.room.admits(&g, &f) {
+                    leave_unread(&g, &f, was_read, row, &mut out, &mut reads.room);
+                    continue;
+                }
                 let read_as = (f.path.clone(), g.own_profile);
                 if let Some((blob, hash, size)) = read_images.get(&read_as).filter(|_| preview && !eps_preview).cloned() {
                     let Ok(blob) = apply_plate_names(blob, &g.link) else {
@@ -4308,6 +4367,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                         continue;
                     };
                     add_image_note(&mut out.warnings, &g.link, &img);
+                    reads.room.count(&g, &f.path, &img.blob);
                     let blob = img.blob;
                     read_images.insert(read_as, (blob.clone(), hash_bytes(b), b.len() as u64));
                     let Ok(blob) = apply_plate_names(blob, &g.link) else {
@@ -4337,9 +4397,24 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     set_moved_links(d, moved);
     // Color masks of images whose files were read again are made for the new pixels.
     super::refresh_color_masks(None, d);
-    out.warn(read_notes.profiles.warnings());
-    out.warn(read_notes.colors.warnings());
+    out.warn(reads.notes.profiles.warnings());
+    out.warn(reads.notes.colors.warnings());
+    reads.room.finish(d, &mut out);
     out
+}
+
+/// Leaves the file `f` of the objects of `g` unread for want of room ([`ReadRoom`]). Its `row` is listed as
+/// modified when its size tells that it changed. With `was_read`, when an earlier read of the document had
+/// the file, it is listed as missing, and [`give_back`] then restores what that read showed.
+fn leave_unread(g: &Group, f: &Found, was_read: bool, row: Vec<Value>, out: &mut Resolved, room: &mut ReadRoom) {
+    if was_read {
+        out.missing.extend(row);
+        return;
+    }
+    if g.link.size.is_some_and(|size| size != f.size) {
+        out.modified.extend(row);
+    }
+    room.leave(g, f);
 }
 
 /// What the objects of a link showed, whether they are placed documents, and the link now.
@@ -4791,30 +4866,61 @@ pub(crate) fn anchor_missing_relative(d: &mut Document, base: LinkBase) {
         };
         d.visit_images(|_, im| im.link.iter().for_each(&mut look));
         d.visit_placed(|_, p| look(&p.link));
-        if !anchored.is_empty() {
-            let mut keys = BTreeMap::new();
-            d.update_images(
-                |im| im.link.as_ref().is_some_and(|l| anchored.contains_key(&key(l))),
-                |im| {
-                    let Some(link) = &mut im.link else { return };
-                    let Some(path) = anchored.get(&key(link)) else { return };
-                    if let Some(new) = anchored_key(&im.key, link, path) {
-                        keys.insert(new.clone(), std::mem::replace(&mut im.key, new));
-                    }
-                    link.path.clone_from(path);
-                },
-            );
-            for (new, old) in keys {
-                if let Some(blob) = d.images.get(&old).filter(|_| !d.images.contains_key(&new)).cloned() {
-                    d.images.insert(new, blob);
+        anchor_links(d, &anchored);
+    });
+}
+
+/// Sets the path of each link of `d` in `anchored` to the path given there. An image that has never been
+/// read gets the [`anchored_key`] for it, and a placed document the [`anchored_document_key`].
+fn anchor_links(d: &mut Document, anchored: &BTreeMap<LinkPlace, String>) {
+    if anchored.is_empty() {
+        return;
+    }
+    let mut keys = BTreeMap::new();
+    let mut documents: BTreeMap<ShownLink, String> = BTreeMap::new();
+    d.visit_placed(|_, p| {
+        let place = link_place(&p.link);
+        if let Some(path) = anchored.get(&place)
+            && let Some(blob) = d.images.get(&p.key)
+            && let Some(new) = anchored_document_key(p, blob, path)
+        {
+            keys.insert(new.clone(), p.key.clone());
+            documents.insert((place, p.key.clone()), new);
+        }
+    });
+    let new_key = |p: &PlacedDocument| documents.get(&(link_place(&p.link), p.key.clone()));
+    if !documents.is_empty() {
+        d.edit_nodes_where(
+            |n| matches!(&n.kind, NodeKind::PlacedDocument(p) if new_key(p).is_some()),
+            |n| {
+                if let NodeKind::PlacedDocument(p) = &mut n.kind
+                    && let Some(new) = new_key(p)
+                {
+                    p.key.clone_from(new);
                 }
+            },
+        );
+    }
+    d.update_images(
+        |im| im.link.as_ref().is_some_and(|l| anchored.contains_key(&link_place(l))),
+        |im| {
+            let Some(link) = &mut im.link else { return };
+            let Some(path) = anchored.get(&link_place(link)) else { return };
+            if let Some(new) = anchored_key(&im.key, link, path) {
+                keys.insert(new.clone(), std::mem::replace(&mut im.key, new));
             }
-            // The placed documents.
-            d.update_links(|l| {
-                if let Some(path) = anchored.get(&key(l)) {
-                    l.path = path.clone();
-                }
-            });
+            link.path.clone_from(path);
+        },
+    );
+    for (new, old) in keys {
+        if let Some(blob) = d.images.get(&old).filter(|_| !d.images.contains_key(&new)).cloned() {
+            d.images.insert(new, blob);
+        }
+    }
+    // The placed documents.
+    d.update_links(|l| {
+        if let Some(path) = anchored.get(&link_place(l)) {
+            l.path = path.clone();
         }
     });
 }
@@ -5029,13 +5135,13 @@ fn named_note(link: &LinkInfo, note: &str) -> String {
 
 /// The notes of a placed document, and of the files placed in it, read without making a preview of
 /// them, for want of memory ([`super::place::document::NO_PREVIEW_INKS`]), each after its file's
-/// name.
+/// name, and those that name the files it links to that were left unread ([`says_left_unread`]).
 fn no_preview_notes(read: &Read) -> Vec<String> {
     let Read::Document(link, src) = read else { return vec![] };
     let own = super::place::document::NO_PREVIEW_INKS;
     // The note of a file placed in the document has that file's name already.
     let named = |w: &String| if w == own { named_note(link, own) } else { w.clone() };
-    src.warnings.iter().filter(|w| super::place::document::says_no_preview(w)).map(named).collect()
+    src.warnings.iter().filter(|w| super::place::document::says_no_preview(w) || says_left_unread(w)).map(named).collect()
 }
 
 /// The notes of the images in `reads` that leave part of their file out ([`RasterImage::note`], a
@@ -5610,7 +5716,8 @@ pub(super) fn document_statuses(
 ) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
     let mut out = BTreeMap::new();
     for g in groups_by_file(doc, None, base, |_| true).iter().filter(|g| g.drawn_ids().next().is_some()) {
-        let (status, found) = probe_with_plates(g, base, scanned);
+        let unread = is_unread(doc, &g.link, &g.key, g.document.is_some());
+        let (status, found) = if unread { unread_status(g, base) } else { probe_with_plates(g, base, scanned) };
         let found = found.map(|f| f.path).filter(|p| *p != g.link.path);
         let preview = previewing(doc, &g.key);
         out.extend(g.drawn_ids().map(|id| (id, (status, found.clone(), preview))));
@@ -7458,7 +7565,7 @@ mod tests {
             assert_eq!(file.is_document_of(&g.link), Some(true));
             write(&path, &page(700.0));
             let mut out = Resolved::default();
-            let listing = read_lost_document(&mut d, &mut file, &g, update, &mut out, &mut LinkReadNotes::default(), &mut ImageReads::new());
+            let listing = read_lost_document(&mut d, &mut file, &g, update, &mut out, &mut OpenReads::default());
             out.list(listing, rows(std::iter::once(&g), None));
             assert_eq!([&out.missing, &out.modified, &out.updated].map(Vec::len), listed, "update {update}");
             let link = linked(d.node(g.ids[0]).unwrap()).unwrap().0;
@@ -7703,6 +7810,36 @@ mod tests {
             assert_eq!(dropped_path(&one), dropped_path(&made));
             assert_eq!(dropped_path(&two), dropped_path(&made));
         }
+    }
+
+    /// A placed document whose file has never been read has a key made of its preview and its link's path.
+    #[test]
+    fn a_never_read_placed_document_gets_the_key_for_the_path_its_link_is_moved_to() {
+        let preview = Arc::new(b"preview".to_vec());
+        let key = |link: &LinkInfo| key_for(&unread_preview_key(link, &preview).unwrap(), 3, false, PageBox::Crop);
+        let link = LinkInfo { page: Some(3), ..LinkInfo::new("art/page.pdf") };
+        let made = format!("{} 2", key(&link));
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.default_layer();
+        d.images.insert(made.clone(), ImageBlob { proxy: Some(preview.clone()), bytes: preview.clone(), ..ImageBlob::png(vec![]) });
+        let placed = PlacedDocument {
+            link: link.clone(),
+            key: made,
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: PlacementOptions::default(),
+        };
+        let id = d.alloc_id();
+        d.insert(layer, 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+
+        anchor_links(&mut d, &BTreeMap::from([(link_place(&link), "/drawings/art/page.pdf".to_string())]));
+        let NodeKind::PlacedDocument(p) = &d.node(id).unwrap().kind else { panic!("not a placed document") };
+        let moved = LinkInfo { path: "/drawings/art/page.pdf".into(), ..link };
+        assert_eq!((&p.link, &p.key), (&moved, &format!("{} 2", key(&moved))));
+        assert_eq!(d.images[&p.key].bytes, preview);
     }
 
     #[test]
