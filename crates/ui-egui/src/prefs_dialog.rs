@@ -164,7 +164,7 @@ pub(crate) fn settings_host(app: &VectorcraftApp) -> SettingsHost {
 /// Whether User Interface shows Title Bar, the one choice over `systemTitleBar` and `appTitleBar`: Linux and the BSDs,
 /// where the desktop may draw the window's frame. Windows shows the System Title Bar box; it and macOS never read
 /// `appTitleBar`.
-const TITLE_BAR_CHOICE: bool = cfg!(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")));
+pub(crate) const TITLE_BAR_CHOICE: bool = cfg!(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")));
 
 /// The open Preferences window: the framework's page state, the draft being edited and the dialogs it opened.
 pub struct PrefsWindow {
@@ -445,6 +445,7 @@ pub(crate) fn switches() -> impl Iterator<Item = (&'static PrefSpec, &'static st
         matches!(spec.kind, PrefKind::Bool)
             && !matches!(spec.control, PrefControl::Always(_))
             && model::on_this_platform(spec.key)
+            && !(TITLE_BAR_CHOICE && matches!(spec.key, "systemTitleBar" | "appTitleBar"))
             // Only a page that hosts the web version hands files over.
             && (spec.key != "hostSaveInPlace" || cfg!(target_arch = "wasm32"))
     };

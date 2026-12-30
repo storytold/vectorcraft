@@ -1171,8 +1171,25 @@ fn title_bar_is_one_choice_over_the_two_saved_preferences() {
     }
 }
 
-/// Where Title Bar shows, the two boxes it stands for do not, and a search for either one's key or name, in English or
-/// in the interface's language, finds it in the window and in the command search. Windows keeps the System Title Bar box.
+#[test]
+fn rejected_title_bar_edits_leave_both_preferences_unchanged() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    let saved = |a: &VectorcraftApp| (a.session.prefs.system_title_bar, a.session.prefs.app_title_bar);
+    let stored = (true, true);
+    a.run("prefs.set", json!({"values": {"systemTitleBar": stored.0, "appTitleBar": stored.1}})).unwrap();
+    for invalid in [PrefValue::Choice("unknown".into()), PrefValue::Text("automatic".into())] {
+        open(&mut a, Some("User Interface"));
+        set_in_window(&mut a, controls::TITLE_BAR_KEY, invalid);
+        assert_eq!((field(&a, "systemTitleBar"), field(&a, "appTitleBar")), (json!(stored.0), json!(stored.1)));
+        assert_eq!(saved(&a), stored);
+        confirm(&mut a).unwrap();
+        assert_eq!(saved(&a), stored);
+    }
+}
+
+/// Where Title Bar shows, Preferences search also finds it by either old key or label. Windows keeps the System Title
+/// Bar box.
 #[test]
 fn title_bar_takes_the_place_of_the_two_boxes() {
     use craft::i18n::Folder;
@@ -1185,7 +1202,6 @@ fn title_bar_takes_the_place_of_the_two_boxes() {
     assert_eq!(shown, [choice, cfg!(target_os = "windows"), false]);
     let de = crate::i18n::Lang::from_code("de").unwrap();
     let words = model::keywords_in(de, controls::TITLE_BAR_KEY, controls::TITLE_BAR_LABEL);
-    let names = model::row_names(&a, de, controls::TITLE_BAR_KEY);
     for key in ["systemTitleBar", "appTitleBar"] {
         let label = spec(key).expect("a preference").label;
         let german = crate::i18n::tr(de, label);
@@ -1193,7 +1209,6 @@ fn title_bar_takes_the_place_of_the_two_boxes() {
         for query in [key, label, german] {
             assert!(matches(&Matcher::new(&Folder::new("de"), query), "", words, ""), "{query}: {words}");
         }
-        assert_eq!(names.contains(&(label, german)), choice, "{label}: {names:?}");
     }
 }
 

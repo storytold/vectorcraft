@@ -363,8 +363,7 @@ pub(super) fn on_this_platform(key: &str) -> bool {
 }
 
 /// The names of the row `key` as the window shows it in `app`, each in English and in `lang`: the row's label, or the
-/// labels of its buttons. Title Bar also has the labels of the two preferences it sets. Empty for a row the window
-/// hides here and for a key that names no row.
+/// labels of its buttons. Empty for a row the window hides here and for a key that names no row.
 pub(super) fn row_names(app: &VectorcraftApp, lang: Lang, key: &'static str) -> Vec<(&'static str, &'static str)> {
     if !shown_here(app, key) {
         return Vec::new();
@@ -376,7 +375,6 @@ pub(super) fn row_names(app: &VectorcraftApp, lang: Lang, key: &'static str) -> 
         script_access::KEY => &["Script File Access"],
         "editOriginal" => &["Edit Original with:"],
         controls::AUTO_THREADS_KEY => &[controls::AUTO_THREADS_LABEL],
-        controls::TITLE_BAR_KEY => return labels_of(key).map(|label| (label, crate::i18n::tr(lang, label))).collect(),
         _ => {
             let Some(label) = label_of(key) else { return Vec::new() };
             // A label that names a modifier key names the platform's.

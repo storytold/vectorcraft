@@ -115,8 +115,8 @@ pub const TITLE_BAR_LABEL: &str = "Title Bar";
 /// The choices of [`TITLE_BAR_KEY`]: each one's id and its English label.
 pub const TITLE_BARS: [(&str, &str); 3] = [("automatic", tl_later!("Automatic")), ("system", tl_later!("System")), ("app", tl_later!("VectorCraft"))];
 
-/// The choice of [`TITLE_BARS`] that the values of `systemTitleBar` and `appTitleBar` mean. With both on, the app starts
-/// with the system's title bar.
+/// The saved choice of [`TITLE_BARS`] represented by `systemTitleBar` and `appTitleBar`. When both are on, the saved
+/// choice is System. An environment override can still choose the running window's frame.
 pub fn title_bar(system: bool, app: bool) -> &'static str {
     match (system, app) {
         (true, _) => "system",

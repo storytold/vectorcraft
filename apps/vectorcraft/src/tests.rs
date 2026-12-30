@@ -852,12 +852,56 @@ fn desktop_titlebar_at_start_respects_the_saved_opt_in() {
         let (forced_desktop, _) = choose(&json!({"appTitleBar": true}), Some("desktop"));
         assert_eq!(forced_desktop.frame, Frame::Native, "{desktop:?}");
         assert_eq!(forced_desktop.overridden, Some(false));
-        let own = |key: &str| (key == "VECTORCRAFT_TITLEBAR").then(|| "desktop".to_owned());
-        assert_eq!(window_frame::titlebar_variable(&forced_desktop, own), Some("VECTORCRAFT_TITLEBAR"));
-        assert_eq!(window_frame::titlebar_variable(&forced_desktop, |_| None), Some("CRAFT_TITLEBAR"));
-        assert_eq!(window_frame::titlebar_variable(&opted_in, own), None, "the preference chose the frame");
         let (unknown_override, _) = choose(&json!({"appTitleBar": "invalid"}), Some("unknown"));
         assert_eq!(unknown_override, default, "invalid values fall back to the saved default");
+    }
+}
+
+#[test]
+fn startup_titlebar_and_preferences_note_agree_on_override_precedence() {
+    use craft::window::policy::Frame;
+    use std::process::Command;
+
+    const CHILD: &str = "VECTORCRAFT_TITLEBAR_PRECEDENCE_CHILD";
+    if let Ok(case) = std::env::var(CHILD) {
+        let read_env = |key: &str| std::env::var(key).ok();
+        let backend = Backend::X11;
+        let (decision, _) = window_frame::startup_titlebar(
+            backend,
+            true,
+            |key| (key == "systemTitleBar").then_some(serde_json::Value::Bool(true)),
+            read_env,
+            |pref| decide_for(Prefix::new("VECTORCRAFT"), backend, pref),
+        );
+        let (forced, variable) = match case.as_str() {
+            "shared" => (Some(true), Some("CRAFT_TITLEBAR")),
+            "conflict" => (Some(false), Some("VECTORCRAFT_TITLEBAR")),
+            "invalid" => (None, None),
+            _ => panic!("unknown case {case}"),
+        };
+        assert_eq!(decision.overridden, forced);
+        assert_eq!(matches!(decision.frame, Frame::Native), forced != Some(true));
+        assert_eq!(window_frame::titlebar_variable(&decision, read_env), variable);
+        return;
+    }
+
+    for (case, own) in [("shared", None), ("conflict", Some("desktop")), ("invalid", Some("unknown"))] {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "tests::startup_titlebar_and_preferences_note_agree_on_override_precedence", "--nocapture"])
+            .env(CHILD, case)
+            .env("CRAFT_TITLEBAR", "app")
+            .env_remove("VECTORCRAFT_TITLEBAR");
+        if let Some(own) = own {
+            child.env("VECTORCRAFT_TITLEBAR", own);
+        }
+        let output = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "{case}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 
