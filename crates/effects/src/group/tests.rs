@@ -13908,13 +13908,16 @@ fn the_own_paint_of_a_group_is_told_from_its_members_copies_and_marks() {
         group.appearance.effects = effects;
         for (ids, g) in [("ids of their own", group.clone()), ("the id 0", as_step(group.clone()))] {
             let art = evaluate_container(None, &g).unwrap();
-            let mut found = vec![];
-            each_own_paint_art(&g, &art, &mut |row, paint| {
+            let red = |paint: &Node| {
                 let mut red = true;
                 paint.walk(&mut |n| red &= n.appearance.items.iter().all(|i| *i.paint() == Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
-                found.push((row, red));
-            });
+                red
+            };
+            let (mut found, mut found_in) = (vec![], vec![]);
+            each_own_paint_art(&g, &art, &mut |row, paint| found.push((row, red(paint))));
+            each_own_paint_art_in(None, &g, &art, &mut |row, paint| found_in.push((row, red(paint))));
             assert_eq!(found, vec![(0, true); copies], "{what}, {ids}");
+            assert_eq!(found_in, found, "{what}, {ids}: evaluated once more");
         }
     }
 }

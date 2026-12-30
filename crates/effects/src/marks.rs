@@ -242,13 +242,14 @@ fn marked_copy(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
 
 /// The copy and its marks when `n` is a group that [`with_marks`] made, also of an object whose marks are
 /// not told apart from its shapes: under the id that print gave it
-/// ([`vectorcraft_doc::NodeExtras::untold_marks`]), or under the id 0 with [`flagged_marks`].
+/// ([`vectorcraft_doc::NodeExtras::untold_marks`]), or under the id 0 with [`flagged_marks`]. Marks that
+/// [`carrying`] gave are told under the id 0 too.
 pub(crate) fn copy_in_marks(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
     let flagged = || {
         let [piece, marks] = n.children()?.as_slice() else { return None };
         (marks.extras().clip_apart && marks.name.as_deref() == Some(TrimMarks::GROUP_NAME)).then_some((piece, marks))
     };
-    if n.id == NodeId(0) { flagged() } else { copy_and_marks(n) }
+    if n.id == NodeId(0) && !n.extras().carries_marks { flagged() } else { copy_and_marks(n) }
 }
 
 /// `marks`, those that each copy of an object carries ([`carried_marks`]), flagged when they have
@@ -690,6 +691,7 @@ mod tests {
             };
             let what = format!("id {id}, marks of a type frame: {framed}");
             assert_eq!(is_marked_copy(&copy), told, "{what}, the ids that the pieces share");
+            assert_eq!(copy_in_marks(&copy).is_some(), told, "{what}, the copy in its marks");
             crate::keep_pieces_told(&mut copy);
             renumber(&mut copy, &mut 20);
             assert_eq!(is_marked_copy(&copy), told, "{what}, ids of their own");

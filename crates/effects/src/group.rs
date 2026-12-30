@@ -4700,12 +4700,12 @@ fn faces_bounds(doc: Option<&Document>, source: &Node, piece: &Node) -> Option<R
     measured_bounds(doc, &Node::group(source.id, members.iter().filter(|c| !is_own_paint_art(c, source.id)).cloned().collect()))
 }
 
-/// The art of the Shaper group `source` without that of its own fills and strokes, when a shape it
-/// draws has the group's id, as all the objects in a blend step have, so that [`faces_bounds`] cannot
-/// tell the two apart: `source` evaluated without its fills, strokes and original shapes.
+/// The art of the Shaper group `source` without that of its own fills and strokes, when the group and a
+/// shape it draws have the id 0, as all the objects in a blend step have, so that their ids do not tell
+/// the two apart: `source` evaluated without its fills, strokes and original shapes.
 fn unpainted_faces(doc: Option<&Document>, source: &Node) -> Option<Node> {
-    source.extras().shaper.as_ref()?;
-    if !source.children()?.iter().skip(1).any(|c| c.id == source.id) {
+    source.extras().shaper.as_ref().filter(|_| source.id == NodeId(0))?;
+    if !source.children()?.iter().skip(1).any(|c| c.id == NodeId(0)) {
         return None;
     }
     let mut bare = source.clone();
@@ -4718,20 +4718,14 @@ fn unpainted_faces(doc: Option<&Document>, source: &Node) -> Option<Node> {
 
 /// Calls `f` with the art of each own fill and stroke of `n`, a group or layer, in `art`, what
 /// [`evaluate_container`] makes of `n`, and the place of that fill or stroke among those with art.
-/// Each copy that a Transform effect makes with the raster effects before it gives its own. Members that
-/// share the id of `n` count as that art too ([`each_own_paint_art_in`] leaves them out).
+/// Each copy that a Transform effect makes with the raster effects before it gives its own.
 pub fn each_own_paint_art(n: &Node, art: &Node, f: &mut dyn FnMut(usize, &Node)) {
     if let Some((copy, _)) = crate::marks::copy_in_marks(art) {
         return each_own_paint_art(n, copy, f);
     }
     let Some(members) = art.children().filter(|_| has_own_paint(n)) else { return };
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
-        let mut before = n.clone();
-        before.appearance.effects.truncate(t);
-        if has_pathfinder(n) {
-            // The operation made one copy of the shapes that a Shaper group draws ([`combine_members`]).
-            before.extras_mut().shaper = None;
-        }
+        let before = in_each_copy(n, t);
         return members.iter().for_each(|copy| each_own_paint_art(&before, copy, f));
     }
     // Inside the clip group of clipping type that paints strokes.
@@ -4739,12 +4733,24 @@ pub fn each_own_paint_art(n: &Node, art: &Node, f: &mut dyn FnMut(usize, &Node))
     members.iter().filter(|c| is_own_paint_art(c, n.id)).enumerate().for_each(|(row, c)| f(row, c));
 }
 
-/// [`each_own_paint_art`] for `art` evaluated with `doc`, without the members that share the id of `n`.
-/// Objects that no document holds, such as the steps of a blend and what is in them, all have the id 0. The
-/// container is evaluated once more then, with the Overprint of its own fills and strokes switched, so only
-/// their art differs.
+/// `n`, a group or layer whose own effects split at `t` ([`crate::reshape::copied_container_raster_at`]), with
+/// the effects that make each of its copies.
+fn in_each_copy(n: &Node, t: usize) -> Node {
+    let mut before = n.clone();
+    before.appearance.effects.truncate(t);
+    if has_pathfinder(n) {
+        // The operation made one copy of the shapes that a Shaper group draws ([`combine_members`]).
+        before.extras_mut().shaper = None;
+    }
+    before
+}
+
+/// [`each_own_paint_art`] for `art` evaluated with `doc`, also where members share the id of `n`. Objects that
+/// no document holds, such as the steps of a blend and what is in them, all have the id 0. The container is
+/// evaluated once more then, with the Overprint of its own fills and strokes switched, so only their art
+/// differs.
 pub fn each_own_paint_art_in(doc: Option<&Document>, n: &Node, art: &Node, f: &mut dyn FnMut(usize, &Node)) {
-    let shares_id = has_own_paint(n) && n.children().is_some_and(|members| members.iter().any(|c| c.id == n.id));
+    let shares_id = n.id == NodeId(0) && has_own_paint(n) && n.children().is_some_and(|members| members.iter().any(|c| c.id == NodeId(0)));
     if shares_id {
         let mut marked = n.clone();
         for item in &mut marked.appearance.items {
@@ -4762,14 +4768,18 @@ pub fn each_own_paint_art_in(doc: Option<&Document>, n: &Node, art: &Node, f: &m
 /// The art of each own fill and stroke of `n` in `art`, with its place among them: what differs in `told`, the
 /// art of `n` with other own fills and strokes. `None` when the two are not made alike.
 fn own_paint_art<'a>(n: &Node, art: &'a Node, told: &Node) -> Option<Vec<(usize, &'a Node)>> {
+    // The crop marks beside a copy are no paint of it.
+    if let Some((copy, _)) = crate::marks::copy_in_marks(art) {
+        let (told, _) = crate::marks::copy_in_marks(told)?;
+        return own_paint_art(n, copy, told);
+    }
     let (members, others) = match (art.children(), told.children()) {
         (Some(members), Some(others)) if members.len() == others.len() => (members, others),
         (None, None) => return Some(vec![]),
         _ => return None,
     };
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
-        let mut before = n.clone();
-        before.appearance.effects.truncate(t);
+        let before = in_each_copy(n, t);
         let copies = members.iter().zip(others).map(|(copy, told)| own_paint_art(&before, copy, told));
         return copies.collect::<Option<Vec<_>>>().map(|copies| copies.into_iter().flatten().collect());
     }
