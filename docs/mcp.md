@@ -10603,8 +10603,8 @@ The status bar reports when the command closes a tool strip.
 
 Preferences › User Interface › Tool Icons (`prefs.set {key: "uiToolIcons", value}`) chooses the pictures the tools
 are shown with in the Tools panel, its flyouts, tool cards, the Control bar's shape buttons and the command palette.
-`classic`, the default, has drawings of its own for tools such as Magic Wand, Lasso, Rotate, Scale, Width and Zoom;
-the other tools, such as Pen, Rectangle and Warp, show the same icon in both sets. The Enclosing Lasso and Slice
+`classic`, the default, has drawings of its own for tools such as Lasso, Rotate, Scale, Width and Blend;
+the other tools, such as Pen, Magic Wand and Zoom, show the same icon in both sets. The Enclosing Lasso and Slice
 Selection tools have Classic icons of their own instead of sharing the Lasso's and the Slice's. Every tool shows an
 icon no other tool shows. `current` shows this version's tool icons. Preferences saved without the key use `classic`.
 The change shows at once and is saved with the preferences. Any other value is an error and changes nothing.
