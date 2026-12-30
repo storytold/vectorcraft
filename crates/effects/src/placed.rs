@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, Vec2};
+use craft_geom::{Affine, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::placed_document::FileArt;
 use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
@@ -143,11 +143,11 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
     };
     file.show_unsliced(&mut art);
     let linear = file.xf.with_translation(Vec2::ZERO);
-    if resized && around == Later::NONE && linear.inverse().is_finite() && !same_linear(linear, Affine::scale(effect_scale(linear))) {
-        let source = doc.unwrap_or(&file.read.doc);
-        if let Some(materialized) = materialize_path_effects(&art, source, linear) {
-            art = materialized;
-        }
+    if resized
+        && around == Later::NONE
+        && let Some(materialized) = drawn_before_placement(&art, doc.unwrap_or(&file.read.doc), linear)
+    {
+        art = materialized;
     }
     let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, effects: Some(scale_for_placement), ..Default::default() };
     vectorcraft_doc::pattern::place_art(&mut art, file.xf, scaling);
@@ -155,6 +155,33 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
         follow_placement(&mut art, linear, around);
     }
     Some(art)
+}
+
+/// Places `n`, art read from a file, by `xf` as objects that a document keeps, with their effects as the
+/// canvas draws those of a placed document ([`live_art`]). `place` moves the art and scales the distances
+/// of its effects by the function it gets. `doc` has the resources that the art uses. Returns whether paths
+/// became the art of their effects, whose pieces share ids.
+pub fn place_as_objects(n: &mut Node, doc: &Document, xf: Affine, place: impl FnOnce(&mut Node, fn(&mut Effect, f64))) -> bool {
+    let linear = xf.with_translation(Vec2::ZERO);
+    if linear == Affine::IDENTITY || !holds_placeable_effect(n) {
+        place(n, crate::scale_effect);
+        return false;
+    }
+    let drawn = drawn_before_placement(n, doc, linear);
+    let evaluated = drawn.is_some();
+    if let Some(art) = drawn {
+        *n = art;
+    }
+    place(n, scale_for_placement);
+    follow_placement(n, linear, Later::NONE);
+    plain_transforms(n);
+    evaluated
+}
+
+/// [`materialize_path_effects`] for a placement that turns `n` or scales it unevenly.
+fn drawn_before_placement(n: &Node, doc: &Document, linear: Affine) -> Option<Node> {
+    let even = same_linear(linear, Affine::scale(effect_scale(linear)));
+    if even || !linear.inverse().is_finite() { None } else { materialize_path_effects(n, doc, linear) }
 }
 
 /// Evaluate a simple path's own geometry before placement when moving its effect parameters
@@ -177,12 +204,11 @@ pub(crate) fn materialize_path_effects(n: &Node, doc: &Document, linear: Affine)
             return None;
         }
         if effect.id == TRANSFORM {
-            let seed = Some(n.id.0);
-            let original = crate::raster::transform_step(effect, seed)?;
+            // Each copy takes the map once more than the one before it, so one step stands for them all.
+            let step = |e: &Effect| crate::distort::transform_map(Rect::ZERO, &crate::merged_params(&e.id, &e.params), n.id.0).0;
             let mut followed = effect.clone();
             follow_transform_effect(&mut followed, linear, linear);
-            let placed = crate::raster::transform_step(&followed, seed)?;
-            if same_linear(linear * original * linear.inverse(), placed) {
+            if same_linear(linear * step(effect) * linear.inverse(), step(&followed)) {
                 return None;
             }
         } else if !matches!(effect.id.as_str(), "distort.freeDistort" | "distort.tweak") && !effect.id.starts_with("warp.") {
@@ -190,6 +216,8 @@ pub(crate) fn materialize_path_effects(n: &Node, doc: &Document, linear: Affine)
         }
         let mut art = crate::try_whole_effects(|| crate::reshape::own_effects_art(Some(doc), n)).ok()??;
         art.stand_in_for(n);
+        // The evaluated art has none of the geometry effects, hidden ones included.
+        art.appearance.effects.extend(n.appearance.effects.iter().filter(|e| !e.visible && crate::is_geometry(&e.id)).cloned());
         return Some(art);
     }
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || n.appearance.effects.iter().any(|e| e.visible) {
@@ -871,7 +899,7 @@ fn swaps_axes(a: Affine) -> bool {
 /// objects around `n` do to its effects. The art of a placed document in `n` is evaluated later, so
 /// the document keeps what the Transform effects do to it.
 pub(crate) fn follow_placement(n: &mut Node, a: Affine, up: Later) {
-    if !(holds_sized_effect(n) || up != Later::NONE && holds_placed(n)) {
+    if !(holds_placeable_effect(n) || up != Later::NONE && holds_placed(n)) {
         return;
     }
     let seed = n.id.0;
@@ -1503,7 +1531,21 @@ fn holds_geometry(n: &Node) -> bool {
 /// Whether `n` holds a visible effect whose distances take the scale of a placement: any but
 /// Pathfinder operations and color adjustments.
 fn holds_sized_effect(n: &Node) -> bool {
-    let sized = |fx: &[Effect]| fx.iter().any(|e| e.visible && !crate::is_pathfinder(&e.id) && !crate::is_adjustment(&e.id));
+    holds_effect(n, |e| e.visible && is_sized(e))
+}
+
+/// [`holds_sized_effect`] for hidden effects too, which follow a placement for when they are shown again.
+fn holds_placeable_effect(n: &Node) -> bool {
+    holds_effect(n, is_sized)
+}
+
+fn is_sized(e: &Effect) -> bool {
+    !crate::is_pathfinder(&e.id) && !crate::is_adjustment(&e.id)
+}
+
+/// Whether `pick` holds for an effect of something in `n`, itself and opacity masks included.
+fn holds_effect(n: &Node, pick: impl Fn(&Effect) -> bool) -> bool {
+    let sized = |fx: &[Effect]| fx.iter().any(&pick);
     let mut found = false;
     let appearance_sized = |ap: &Appearance| sized(&ap.effects) || ap.items.iter().any(|i| sized(i.effects()));
     walk_with_masks(n, &mut |n| {

@@ -89,25 +89,28 @@ pub fn drop_live(n: &mut Node) {
     drop_live_except(n, &HashSet::new());
 }
 
-/// [`drop_live`] without the objects in `kept` and what they hold.
-pub fn drop_live_except(n: &mut Node, kept: &HashSet<NodeId>) {
-    if kept.contains(&n.id) {
-        return;
+/// [`drop_live`] that leaves the objects in `stays`, with what they hold, as they are. Returns whether `n`
+/// changed.
+pub fn drop_live_except(n: &mut Node, stays: &HashSet<NodeId>) -> bool {
+    if stays.contains(&n.id) {
+        return false;
     }
+    let mut changed = false;
     if let NodeKind::Path { live, .. } = &mut n.kind {
-        *live = None;
+        changed = live.take().is_some();
     }
     if n.extras().flare.is_some() {
         n.extras_mut().flare = None;
+        changed = true;
     }
     if n.extras().generated.is_some() {
         n.extras_mut().generated = None;
+        changed = true;
     }
-    if let Some(ch) = n.children_mut() {
-        for c in ch.iter_mut() {
-            drop_live_except(Arc::make_mut(c), kept);
-        }
+    for c in n.children_mut().into_iter().flatten() {
+        changed |= drop_live_except(Arc::make_mut(c), stays);
     }
+    changed
 }
 
 /// Path `l`, which live-effect plug-ins paint, as the art the canvas draws

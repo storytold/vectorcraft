@@ -120,6 +120,38 @@ fn assert_looks_like(s: &Session, before: &[u8], case: &str) {
     assert!(differ < 0.005, "{case}: {differ} of the picture changed");
 }
 
+/// The Transform effects in the art of a placed document that is stretched, or turned and stretched, go
+/// along when the art becomes objects, with Expand and with Flatten Transparency.
+#[test]
+fn a_stretched_placed_document_keeps_its_transform_effects_as_objects() {
+    let _g = settings_lock();
+    let dir = Folder::new("stretched-placed-effects");
+    let effects =
+        [("turn", json!({"rotate": 45})), ("move", json!({"moveH": 60, "moveV": 10})), ("copy", json!({"moveH": 50, "rotate": 30, "copies": 1}))];
+    for (name, params) in effects {
+        let src = dir.file(&format!("{name}.vectorcraft"));
+        source(&src, &format!("stretched-placed-{name}"), |d| {
+            // Flatten Transparency makes objects of the file for its type.
+            let text = letters(d);
+            let mut bar = filled(d, Rect::new(20.0, 30.0, 140.0, 70.0), solid(BLUE));
+            bar.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+            vec![text, bar]
+        });
+        for angle in [0, 30] {
+            for (command, options) in [("object.expand", json!({"fill": false, "stroke": false})), (FLATTEN, json!({"textToOutlines": true}))] {
+                let mut s = session();
+                place(&mut s, &src);
+                s.execute("object.rotate", &json!({"angle": angle})).unwrap();
+                s.execute("object.scale", &json!({"sx": 60, "sy": 180})).unwrap();
+                let before = picture(&s);
+                s.execute(command, &options).unwrap();
+                assert_eq!(tally(doc(&s)).placed, 0, "{command}: {name}, {angle}°");
+                assert_looks_like(&s, &before, &format!("{command}: {name}, {angle}°"));
+            }
+        }
+    }
+}
+
 #[test]
 fn flattening_placed_effects_uses_the_files_composite_font() {
     let _g = settings_lock();

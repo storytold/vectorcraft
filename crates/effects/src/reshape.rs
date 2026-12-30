@@ -2206,6 +2206,12 @@ pub(crate) fn glyph_outlines_by_run(t: &vectorcraft_doc::TextObject, hidden: boo
     runs.into_iter().zip(&t.runs).map(|(paths, run)| TypeOnOnePath::shared_paths(paths, own_stroke(&run.style)).into_stroke()).collect()
 }
 
+/// Does a character stroke of `t` go around a glyph, an underline or a strikethrough? Spaces have none.
+pub fn has_stroked_letters(t: &vectorcraft_doc::TextObject) -> bool {
+    t.runs.iter().any(|r| r.style.has_stroke())
+        && glyph_outlines_by_run(t).iter().zip(&t.runs).any(|(outline, r)| r.style.has_stroke() && !outline.elements().is_empty())
+}
+
 /// Same-direction contours can overlap inside the ink. Ignore ordinary counters and separated
 /// components before running the Boolean sweep. Keep the exact original if the sweep fails or
 /// yields no boundary. Equal signed areas can still enclose different outlines. The boundary runs
@@ -2463,7 +2469,7 @@ fn try_paint_type_piece<E>(
 
 /// Does `xf` keep angles and scale every direction alike (a move, a rotation, a uniform scale or a
 /// reflection), without flattening?
-pub(crate) fn is_similarity(xf: Affine) -> bool {
+pub fn is_similarity(xf: Affine) -> bool {
     let [a, b, c, d, ..] = xf.as_coeffs();
     let (x, y) = (a.hypot(b), c.hypot(d));
     let tol = 1e-9 * x.max(y);

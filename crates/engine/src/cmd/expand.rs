@@ -54,7 +54,7 @@ use super::textwrap_results::{WRAPS_DROPPED, append_warning, note_dropped, warn_
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selection, number_or, switch_or, text_param};
 
 use own_paint::{Kept, Step};
-pub(super) use own_paint::{LEFT_AS_THEY_ARE, before_breaking, before_expanding, report_left_because};
+pub(super) use own_paint::{LEFT_AS_THEY_ARE, before_breaking, before_changing, before_expanding, report_left_because};
 pub(super) use vectorcraft_flatten::own_paint::{PaintScope, before_steps};
 use vectorcraft_flatten::own_paint::{holds_live_effect, is_clipped_repeater, paints_members};
 use vectorcraft_render::effects::PlacedImage;
@@ -704,6 +704,7 @@ fn blends_to_painted_steps(
 /// Expand Repeats in the selection and record the copies that stay live and the instances that
 /// stay linked. Looks again at what the selection holds, `e`: the art of sampled symbols in the copies
 /// can add effects, strokes and type to expand, and so can the copies' group paint in Object › Expand.
+/// The Repeats of [`own_paint::sampled_repeats_in_envelopes`] are left to their envelopes, in the copies too.
 fn expand_selected_repeats(
     s: &mut Session,
     painting: bool,
@@ -717,9 +718,18 @@ fn expand_selected_repeats(
     refuse_painted(painting && paints_effects_under(d, &roots))?;
     arrivals.push(Arrivals::instances_in_repeats(d, &roots));
     let mut kept_copies = stays.now.clone();
+    let mut enveloped = own_paint::sampled_repeats_in_envelopes(d, &roots);
+    if !enveloped.is_empty() {
+        stays.note(&enveloped);
+        e.leave(d, &roots, &kept_copies.union(&enveloped).copied().collect());
+        if !e.repeats {
+            return Ok(vec![]);
+        }
+    }
     let linked = s.edit_with_placed_backdrops("Expand", |d, _, placed| {
-        super::patterncmds::expand_repeats(d, &roots, placed, (!painting).then_some(&mut kept_copies))
+        super::patterncmds::expand_repeats(d, &roots, placed, (!painting).then_some(&mut kept_copies), &mut enveloped)
     })?;
+    kept_copies.extend(enveloped);
     stays.note(&kept_copies);
     let d = &s.doc()?.doc;
     *e = Expandable::of(d, &roots);
@@ -1093,7 +1103,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
         e.symbols = super::brushsym::expandable_instances(doc, &roots).iter().any(|id| !in_blends.contains(id));
     }
     // Then the symbol instances, those in the placed documents' art included: their art expands
-    // below, and the instances it holds stay instances.
+    // below, and the instances it holds stay instances. Those in envelopes expand with them.
     if object && e.symbols {
         stays.before(s, Step::Instances(&in_blends), &mut e)?;
         let roots = selected_roots(s)?;
@@ -1154,24 +1164,13 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
         // (#3089), a group's own as stroked paths among its members, which Stroke outlines below.
         e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
     }
-    if object && e.envelope {
-        let envelopes = super::live::envelopes_under(&s.doc()?.doc, &selected_roots(s)?, &fill_effects.objects.held);
-        let result = if envelopes.is_empty() { Ok(()) } else { s.edit("Expand", |d, _| super::live::expand_envelopes(d, &envelopes)) };
-        // Expand Appearance's error for the same reason names the step that stopped first.
-        let same_reason = match (&appearance, &result) {
-            (AppearanceExpansion::Skipped { warning, .. }, Err(EngineError::Other(message))) => {
-                (*warning == STROKES_LEFT && message == super::live::ENVELOPE_STROKE_TOO_COMPLEX)
-                    || (*warning == EFFECTS_LEFT && message == super::live::ENVELOPE_EFFECT_INCOMPLETE)
-            }
-            _ => false,
-        };
-        if same_reason {
-            return Err(appearance.no_change_error(NOTHING_TO_EXPAND));
-        }
-        result?;
+    // The envelopes, type and stroked paths that stay because the paint of a group around them does.
+    let (mut left_envelopes, mut left_type) = (vec![], vec![]);
+    if object && e.envelope && !expand_selected_envelopes(s, &appearance, &mut e, &fill_effects.objects.held, &mut left_envelopes)? {
+        return Err(appearance.no_change_error(NOTHING_TO_EXPAND));
     }
     if object && e.live {
-        drop_live_shapes(s, &fill_effects.objects.held)?;
+        drop_selected_live(s, &left_envelopes, &fill_effects.objects.held)?;
     }
     // Gradient meshes, those in the art the steps above made included. The meshes Fill's Gradient
     // Mesh choice makes below stay meshes. More pieces than `mesh_budget` allows fail Expand as a
@@ -1187,12 +1186,8 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
             })?;
         }
     }
-    if object
-        && e.text
-        && let Err(error) = super::typecmd::outline_type_except(s, &mut |d, n| fill_effects.keep_type(d, n))
-        && super::typecmd::is_incomplete_outline_refusal(&error)
-    {
-        return Err(error);
+    if object && e.text {
+        outline_selected_type(s, &mut e, &left_envelopes, &mut fill_effects, &mut left_type)?;
     }
     let mut left_stroked = vec![];
     if stroke
@@ -1222,6 +1217,8 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     }
     let nothing = fill_effects.no_change_reason();
     let mut left_live = stays.left(s)?;
+    left_live.append(&mut left_envelopes);
+    left_live.append(&mut left_type);
     left_live.append(&mut left_stroked);
     if s.doc()?.revision == rev0 {
         return Err(own_paint::no_change_error(appearance.no_change_error(nothing), &left_live));
@@ -1268,39 +1265,82 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     Ok(reply)
 }
 
+/// Expand the envelopes in the selection, except those in `held`. `e`, what the selection holds, follows, as the
+/// paint of the groups around them can become paths; `left` gets those that stay for that paint. Returns `false`
+/// when the step stops for the reason that `appearance`, the step before it, gives: that error names the first
+/// step that stopped.
+fn expand_selected_envelopes(
+    s: &mut Session,
+    appearance: &AppearanceExpansion,
+    e: &mut Expandable,
+    held: &HashSet<NodeId>,
+    left: &mut Vec<NodeId>,
+) -> Result<bool> {
+    let roots = selected_roots(s)?;
+    let envelopes = super::live::envelopes_under(&s.doc()?.doc, &roots, held);
+    if envelopes.is_empty() {
+        return Ok(true);
+    }
+    let mut stay = vec![];
+    let result = s.edit("Expand", |d, _| super::live::expand_envelopes(d, envelopes, &mut stay));
+    if let (AppearanceExpansion::Skipped { warning, .. }, Err(EngineError::Other(message))) = (appearance, &result)
+        && ((*warning == STROKES_LEFT && message == super::live::ENVELOPE_STROKE_TOO_COMPLEX)
+            || (*warning == EFFECTS_LEFT && message == super::live::ENVELOPE_EFFECT_INCOMPLETE))
+    {
+        return Ok(false);
+    }
+    // When all of them stay, the edit is undone.
+    if !matches!(&result, Err(EngineError::Other(message)) if message == LEFT_AS_THEY_ARE) {
+        result?;
+        *e = Expandable::of(&s.doc()?.doc, &roots);
+    }
+    left.append(&mut stay);
+    Ok(true)
+}
+
+/// Make the live shapes, flares and generated art in the selection plain art, except those in `envelopes` and
+/// `held`, which stay with their contents.
+fn drop_selected_live(s: &mut Session, envelopes: &[NodeId], held: &HashSet<NodeId>) -> Result<()> {
+    let roots = selected_roots(s)?;
+    let stays: HashSet<NodeId> = envelopes.iter().chain(held).copied().collect();
+    let dropped = s.edit("Expand", |d, _| {
+        let mut changed = false;
+        for r in &roots {
+            if let Some(n) = d.node_mut(*r) {
+                changed |= drop_live_except(n, &stays);
+            }
+        }
+        if changed { Ok(()) } else { Err(EngineError::Other(LEFT_AS_THEY_ARE.into())) }
+    });
+    match dropped {
+        Err(EngineError::Other(message)) if message == LEFT_AS_THEY_ARE => Ok(()),
+        dropped => dropped,
+    }
+}
+
+/// Outline the type in the selection, as Create Outlines does, except that in `envelopes`, which stay with
+/// their contents, and that which `effects` keeps ([`FillEffects::keep_type`]). `e` follows, as the paint of the
+/// groups around the type can become paths with strokes; `left` gets the type that stays for that paint.
+fn outline_selected_type(s: &mut Session, e: &mut Expandable, envelopes: &[NodeId], effects: &mut FillEffects, left: &mut Vec<NodeId>) -> Result<()> {
+    let d = &s.doc()?.doc;
+    let kept: HashSet<NodeId> = envelopes.iter().filter_map(|id| d.node(*id)).flat_map(|n| ids_in(n, |_| true)).collect();
+    match super::typecmd::outline_type_except(s, &kept, &mut |d, n| effects.keep_type(d, n), left) {
+        Err(error) if super::typecmd::is_incomplete_outline_refusal(&error) => return Err(error),
+        Ok(_) if !e.stroke => e.stroke = Expandable::of(&s.doc()?.doc, &selected_roots(s)?).stroke,
+        _ => {}
+    }
+    Ok(())
+}
+
 /// The warning for paths that kept their gradient and pattern fills because a geometry effect could
 /// not be applied in full.
 const FILLS_LEFT: &str = "Expand left some gradient and pattern fills as they were because a geometry effect could not be applied in full";
 /// Expand's error when nothing else changes and such a path kept its fills.
 const FILLS_INCOMPLETE: &str = "Expand: a geometry effect could not be applied in full";
 
-/// Is `n` a live shape, a flare or generated art, which [`drop_live_shapes`] makes plain?
+/// Is `n` a live shape, a flare or generated art, which [`drop_selected_live`] makes plain?
 fn is_live_shape(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { live: Some(_), .. }) || n.extras().flare.is_some() || n.extras().generated.is_some()
-}
-
-/// Make the live shapes in the selection plain ([`drop_live_except`]), those of the objects in `held` left out.
-fn drop_live_shapes(s: &mut Session, held: &HashSet<NodeId>) -> Result<()> {
-    let mut roots = selected_roots(s)?;
-    let d = &s.doc()?.doc;
-    roots.retain(|r| {
-        let mut any = false;
-        if let Some(n) = d.node(*r) {
-            n.walk(&mut |c| any = any || (is_live_shape(c) && !held.contains(&c.id)));
-        }
-        any
-    });
-    if roots.is_empty() {
-        return Ok(());
-    }
-    s.edit("Expand", |d, _| {
-        for r in &roots {
-            if let Some(n) = d.node_mut(*r) {
-                drop_live_except(n, held);
-            }
-        }
-        Ok(())
-    })
 }
 
 /// Drop candidate IDs that later expansion consumed or discarded.

@@ -1,15 +1,15 @@
 //! Object › Expand leaves the drawing as it was when a group has fills or strokes of its own, which paint
 //! the shapes of its members, and when a blend, Repeat or Intertwine group has some, which do not draw.
 //! So do Break Link, Delete Symbol, Blend and Repeat › Expand, Outline Stroke and Flatten Transparency for
-//! objects in such a group.
+//! objects in such a group, and Create Outlines and Envelope Distort › Expand.
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Rect, shapes};
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
-use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, RepeatSpec, Symbol, SymbolOverride};
+use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Effect, Node, NodeKind, RepeatSpec, Symbol, SymbolOverride, TextKind, TextObject};
 use vectorcraft_flatten::own_paint::PAINTED_OVER;
 
 use crate::*;
@@ -1138,4 +1138,367 @@ fn a_painted_group_keeps_its_hidden_effects() {
     let made = node(&s, NodeId(100));
     assert!(made.appearance.items.is_empty(), "the group's stroke is a path");
     assert_eq!(made.appearance.effects.as_slice(), effects);
+}
+
+/// `command` changes at most the edges of what is drawn, and the groups in `converted` have their paint
+/// as paths then.
+fn command_keeps_shapes(s: &mut Session, command: &str, params: Value, converted: &[NodeId], what: &str) -> Value {
+    let before = render(s);
+    let reply = run(s, command, params);
+    let changed = differing(&before, &render(s), 64);
+    assert!(changed < 100, "{what}: {command} changed {changed} pixels");
+    for id in converted {
+        assert!(node(s, *id).appearance.items.is_empty(), "{what}: {command} makes paths of the group's stroke");
+    }
+    assert!(reply["leftLive"].is_null(), "{what}: {reply}");
+    reply
+}
+
+/// Type whose outlines hold more than its letters, at (90, 100): a painted frame, or character strokes that
+/// an uneven scale stretches.
+fn type_with_more_than_letters(id: u64) -> [(&'static str, Node); 2] {
+    let green = Paint::solid(Color::rgb8(0, 128, 0));
+    let style = CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), size: 40.0, ..CharStyle::default() };
+    let mut framed = TextObject::point(Point::new(90.0, 100.0), "HE", style.clone());
+    framed.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 70.0)) };
+    framed.type_path_paint = Some(Box::new(Appearance::basic(green.clone(), Paint::None, 0.0)));
+    let mut stretched = TextObject::point(Point::new(90.0, 100.0), "HE", CharStyle { stroke: green, stroke_width: 8.0, ..style });
+    stretched.xf *= Affine::scale_non_uniform(1.0, 1.6);
+    [("frame", framed), ("stretched stroke", stretched)].map(|(what, t)| (what, Node::new(NodeId(id), NodeKind::Text(Box::new(t)))))
+}
+
+/// The group's stroke goes around the letters, and not around the paths that the type's frame and its
+/// stretched strokes become.
+#[test]
+fn outlining_type_in_a_painted_group_keeps_its_look() {
+    for (what, text) in type_with_more_than_letters(102) {
+        let group = || painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(text.clone())]);
+        let mut s = holding(vec![group()], &[102]);
+        command_keeps_shapes(&mut s, "type.createOutlines", json!({}), &[NodeId(100)], what);
+        assert_eq!(text_objects(&s), 0, "{what}");
+
+        // Expand outlines the group's stroke too, once it is a path.
+        let mut s = holding(vec![group()], &[100]);
+        command_keeps_shapes(&mut s, "object.expand", json!({}), &[NodeId(100)], what);
+        assert_eq!((text_objects(&s), stroke_colors(&s)), (0, vec![]), "{what}");
+
+        let mut s = holding(vec![group()], &[100]);
+        let options = json!({"textToOutlines": true});
+        command_keeps_shapes(&mut s, "object.flattenTransparency", options, &[], what);
+        assert_eq!(text_objects(&s), 0, "{what}");
+    }
+}
+
+/// The letters of plain type are the shapes that the group paints before and after, so its stroke stays.
+/// Stretched type whose only strokes are on spaces has no outlines of strokes either.
+#[test]
+fn outlining_plain_type_leaves_the_groups_stroke() {
+    let [(_, mut plain), (_, mut spaced)] = type_with_more_than_letters(102);
+    let NodeKind::Text(t) = &mut plain.kind else { panic!("type") };
+    t.type_path_paint = None;
+    let NodeKind::Text(t) = &mut spaced.kind else { panic!("type") };
+    let mut spaces = t.runs[0].clone();
+    spaces.text = "  ".into();
+    t.runs[0].style.stroke = Paint::None;
+    t.runs.push(spaces);
+    for (what, text) in [("plain type", plain), ("stroked spaces", spaced)] {
+        let mut s = holding(vec![painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(text)])], &[102]);
+        command_keeps_shapes(&mut s, "type.createOutlines", json!({}), &[], what);
+        assert_eq!(node(&s, NodeId(100)).appearance.items, red_stroke().items, "{what}");
+    }
+}
+
+/// The effect on the group moves its stroke with the members, so the stroke can't be a path and the type
+/// stays.
+#[test]
+fn outlining_type_in_a_reshaped_painted_group_leaves_it() {
+    for (what, text) in type_with_more_than_letters(102) {
+        let mut group = painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(text)]);
+        group.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+        let mut s = holding(vec![group.clone()], &[102]);
+        let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+        let error = s.execute("type.createOutlines", &json!({})).unwrap_err().to_string();
+        assert!(error.contains("fill or stroke of a group"), "{what}: {error}");
+        assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "{what}: nothing changed");
+
+        let [(_, beside), _] = type_with_more_than_letters(104);
+        let mut s = holding(vec![group, beside], &[102, 104]);
+        let reply = run(&mut s, "type.createOutlines", json!({}));
+        assert_eq!((&reply["leftLive"], reply["warning"].is_string()), (&json!([102]), true), "{what}: {reply}");
+        assert_eq!(text_objects(&s), 1, "{what}: the other type is outlined");
+    }
+}
+
+fn text_objects(s: &Session) -> usize {
+    let mut count = 0;
+    s.doc().unwrap().doc.walk(|n| count += usize::from(matches!(n.kind, NodeKind::Text(_))));
+    count
+}
+
+/// Envelopes with Distort Appearance that hold a stroked square and an instance of `Dot`.
+fn envelopes(id: u64) -> [(&'static str, Node); 2] {
+    let mut stroked = Node::clone(&square(id + 1, 90.0, 20.0));
+    stroked.appearance = Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::solid(Color::rgb8(0, 128, 0)), 12.0).into();
+    [("stroked square", stroked), ("symbol instance", Node::clone(&dot(id + 1, 90.0, 20.0)))]
+        .map(|(what, content)| (what, envelope_around(id, content)))
+}
+
+/// Envelope `id` with a mesh around `content`.
+fn envelope_around(id: u64, content: Node) -> Node {
+    let inside = content.id.0;
+    let mut s = holding(vec![content], &[inside]);
+    let made = run(&mut s, "object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1}));
+    let mut envelope = node(&s, NodeId(made["ids"][0].as_u64().or(made["id"].as_u64()).unwrap()));
+    envelope.id = NodeId(id);
+    envelope
+}
+
+#[test]
+fn expand_info_counts_group_strokes_that_type_and_envelope_expansion_make_into_paths() {
+    let [(_, framed), _] = type_with_more_than_letters(102);
+    let [_, (_, mut envelope)] = envelopes(102);
+    // A hidden effect keeps the instance out of the direct symbol expansion pass.
+    let instance = Arc::make_mut(&mut envelope.children_mut().unwrap()[0]);
+    instance.appearance.effects.push(Effect { visible: false, ..effect("path.offsetPath", json!({"offset": 4})) });
+
+    let with_member = |member| holding(vec![painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(member)])], &[100]);
+    let framed = with_member(framed);
+    let mut plain = node(&framed, NodeId(102));
+    let NodeKind::Text(t) = &mut plain.kind else { panic!("type") };
+    t.type_path_paint = None;
+
+    let cases = [("painted frame", framed, true), ("envelope", with_member(envelope), true), ("plain type", with_member(plain), false)];
+    for (what, mut s, stroke) in cases {
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!(info["stroke"], json!(stroke), "{what}: {info}");
+        if stroke {
+            assert_eq!(info["symbolArt"]["stroke"], json!(true), "{what}: the stroke requires Object");
+        }
+    }
+}
+
+/// An envelope of type with a painted frame draws the frame before and after it expands, so the type alone
+/// is no reason to count the group's stroke: the Stroke option is reported when Expand makes a path of it.
+#[test]
+fn expand_info_counts_the_group_stroke_around_type_in_an_envelope_as_expand_does() {
+    let [(_, framed), _] = type_with_more_than_letters(103);
+    let group = painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(envelope_around(102, framed))]);
+    let mut s = holding(vec![group], &[100]);
+    let info = run(&mut s, "object.expand.info", json!({}));
+    run(&mut s, "object.expand", json!({"stroke": false}));
+    assert_eq!((envelope_objects(&s), text_objects(&s)), (0, 0), "the envelope is expanded with its type");
+    let made_path = node(&s, NodeId(100)).appearance.items.is_empty();
+    assert_eq!(info["stroke"], json!(made_path), "{info}");
+}
+
+/// The group's stroke goes around the square that the envelope bends, and not around the outline of the square's
+/// stroke or the instance's art, which expanding makes.
+#[test]
+fn expanding_an_envelope_in_a_painted_group_keeps_its_look() {
+    for (what, envelope) in envelopes(102) {
+        let group = || painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(envelope.clone())]);
+        for (command, selected) in [("object.envelope.expand", 102), ("object.expand", 100)] {
+            let mut s = holding(vec![group()], &[selected]);
+            command_keeps_shapes(&mut s, command, json!({}), &[NodeId(100)], what);
+            assert_eq!(envelope_objects(&s), 0, "{what}: {command}");
+            if command == "object.expand" {
+                assert_eq!(stroke_colors(&s), Vec::<Paint>::new(), "{what}: the group's stroke is outlined");
+            }
+        }
+    }
+}
+
+/// An envelope maps an instance from the square that stands for it, in which `Dot` has another place and size, so
+/// its art is bent together with the envelope. The copies of an instance with a sampled color do so too.
+#[test]
+fn expanding_an_envelope_of_instances_keeps_its_look() {
+    let mut sampled = Node::clone(&dot(103, 90.0, 20.0));
+    sampled.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let mut s = holding(vec![sampled], &[103]);
+    run(&mut s, "object.repeat.grid", json!({"hSpacing": 20, "rows": 1, "cols": 2}));
+    let repeated = node(&s, s.doc().unwrap().selection.objects[0]);
+    assert!(matches!(repeated.kind, NodeKind::Repeat(_)));
+    for (what, content) in [("instance", Node::clone(&dot(103, 90.0, 20.0))), ("Repeat", repeated)] {
+        let envelope = envelope_around(102, content);
+        let group = painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(envelope.clone())]);
+        for (art, selected, converted) in [(envelope, 102, vec![]), (group, 100, vec![NodeId(100)])] {
+            let mut s = holding(vec![art], &[selected]);
+            assert!(differing(&render(&holding(vec![], &[])), &render(&s), 64) > 500, "{what}: the art shows");
+            command_keeps_shapes(&mut s, "object.expand", json!({}), &converted, what);
+            assert_eq!((envelope_objects(&s), live_objects(&s)), (0, (0, 0)), "{what}: expanded");
+        }
+    }
+}
+
+/// The envelopes in the copies of a Repeat map from the squares that stand for the instances in them too. Expand
+/// makes art of all of it, and Repeat Expand leaves the instances in the envelopes linked.
+#[test]
+fn expanding_a_repeat_around_an_envelope_of_instances_keeps_its_look() {
+    let mut sampled = Node::clone(&dot(103, 70.0, 20.0));
+    sampled.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let repeated = Node::new(NodeId(104), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(sampled.clone())], 90.0, 5.0)));
+    for (what, content, live) in [("instance", sampled, (2, 0)), ("Repeat", repeated, (2, 2))] {
+        let envelope = Arc::new(envelope_around(102, content));
+        let repeat = || Node::new(NodeId(110), NodeKind::Repeat(RepeatSpec::mirror(vec![envelope.clone()], 90.0, 15.0)));
+        let group = painted_group(100, vec![square(101, 20.0, 120.0), Arc::new(repeat())]);
+        for (art, selected, converted) in [(repeat(), 110, vec![]), (group, 100, vec![NodeId(100)])] {
+            let mut s = holding(vec![art], &[selected]);
+            assert!(differing(&render(&holding(vec![], &[])), &render(&s), 64) > 500, "{what}: the art shows");
+            let reply = command_keeps_shapes(&mut s, "object.expand", json!({}), &converted, what);
+            assert_eq!((envelope_objects(&s), live_objects(&s)), (0, (0, 0)), "{what}: expanded");
+            assert!(reply["linkedSampledSymbols"].is_null(), "{what}: {reply}");
+        }
+
+        let mut s = holding(vec![repeat()], &[110]);
+        let reply = command_keeps_shapes(&mut s, "object.repeat.expand", json!({}), &[], what);
+        assert_eq!((envelope_objects(&s), live_objects(&s)), (2, live), "{what}: the envelopes keep what they hold");
+        // A Repeat in a copy is left as it is, and what is in it is not reported.
+        let linked = reply["linkedSampledSymbols"].as_array().map_or(0, Vec::len);
+        assert_eq!(linked, if live.1 == 0 { 2 } else { 0 }, "{what}: {reply}");
+
+        // The stroke of a group in the copies reaches no object that changes, so it stays on the group.
+        let group = painted_group(100, vec![square(101, 20.0, 120.0), envelope.clone()]);
+        let repeat = Node::new(NodeId(110), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(group)], 90.0, 15.0)));
+        let mut s = holding(vec![repeat], &[110]);
+        command_keeps_shapes(&mut s, "object.repeat.expand", json!({}), &[], what);
+        assert_eq!(group_strokes(&s), 2, "{what}: both copies of the group keep their stroke");
+    }
+}
+
+/// The visible strokes that groups have of their own.
+fn group_strokes(s: &Session) -> usize {
+    let mut count = 0;
+    let stroked = |n: &Node| n.appearance.stroke().is_some_and(|st| st.visible && !st.paint.is_none());
+    s.doc().unwrap().doc.walk(|n| count += usize::from(matches!(n.kind, NodeKind::Group { .. }) && stroked(n)));
+    count
+}
+
+/// The copies of a Repeat in an envelope that does not expand with it stay instances, so the stroke of the group
+/// around them stays, also where an effect keeps it from becoming paths.
+#[test]
+fn expanding_a_repeat_in_an_envelope_leaves_the_stroke_of_the_group_around_it() {
+    let mut sampled = Node::clone(&dot(103, 70.0, 20.0));
+    sampled.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let repeat = Arc::new(Node::new(NodeId(104), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(sampled)], 90.0, 5.0))));
+    for (what, effects) in [("plain group", vec![]), ("offset group", vec![effect("path.offsetPath", json!({"offset": 4}))])] {
+        let mut group = painted_group(100, vec![square(101, 20.0, 120.0), repeat.clone()]);
+        group.appearance.effects.extend(effects);
+        let envelope = envelope_around(102, group);
+        for command in ["object.repeat.expand", "object.expand"] {
+            let mut s = holding(vec![envelope.clone()], &[104]);
+            let reply = command_keeps_shapes(&mut s, command, json!({}), &[], what);
+            assert_eq!((envelope_objects(&s), live_objects(&s)), (1, (2, 0)), "{what}: {command} places the copies");
+            assert_eq!(reply["linkedSampledSymbols"].as_array().map(Vec::len), Some(2), "{what}: {command}: {reply}");
+            assert_eq!(group_strokes(&s), 1, "{what}: {command} leaves the group's stroke");
+        }
+    }
+}
+
+#[test]
+fn expanding_an_envelope_in_a_reshaped_painted_group_leaves_it() {
+    for (what, envelope) in envelopes(102) {
+        let mut group = painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(envelope)]);
+        group.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+        let mut s = holding(vec![group.clone()], &[102]);
+        let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+        for command in ["object.envelope.expand", "object.expand"] {
+            let error = s.execute(command, &json!({})).unwrap_err().to_string();
+            assert!(error.contains("fill or stroke of a group"), "{what}: {command}: {error}");
+            assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "{what}: {command} changes nothing");
+        }
+
+        let [(_, beside), _] = envelopes(110);
+        let mut s = holding(vec![group, beside], &[102, 110]);
+        let reply = run(&mut s, "object.envelope.expand", json!({}));
+        assert_eq!((&reply["leftLive"], reply["warning"].is_string()), (&json!([102]), true), "{what}: {reply}");
+        assert_eq!(envelope_objects(&s), 1, "{what}: the other envelope is expanded");
+    }
+}
+
+/// The live ellipse, the type, the symbol instance and the Repeat of an instance with a sampled color in an
+/// envelope that stays are as they were, while Expand outlines the type beside it.
+#[test]
+fn expand_leaves_what_an_envelope_that_stays_holds() {
+    let mut s = holding(vec![], &[]);
+    let made = run(&mut s, "shape.ellipse", json!({"x": 90.0, "y": 20.0, "width": 40.0, "height": 30.0}));
+    let mut ellipse = node(&s, NodeId(made["id"].as_u64().unwrap()));
+    ellipse.id = NodeId(104);
+    ellipse.appearance = Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::solid(Color::rgb8(0, 128, 0)), 6.0).into();
+    let letters = |id, y| {
+        let style = CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), size: 30.0, ..CharStyle::default() };
+        Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(Point::new(90.0, y), "HE", style))))
+    };
+    let mut sampled = Node::clone(&dot(107, 90.0, 100.0));
+    sampled.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let repeat = Node::new(NodeId(108), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(sampled)], 90.0, 5.0)));
+    let content = vec![Arc::new(ellipse), Arc::new(letters(105, 90.0)), dot(106, 40.0, 100.0), Arc::new(repeat)];
+    let envelope = envelope_around(102, Node::group(NodeId(103), content));
+
+    let mut group = painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(envelope)]);
+    group.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+    let mut s = holding(vec![group, letters(110, 180.0)], &[102, 110]);
+    let before = node(&s, NodeId(102));
+    let reply = run(&mut s, "object.expand", json!({"fill": false, "stroke": false}));
+    assert_eq!(reply["leftLive"], json!([108, 102]), "{reply}");
+    assert!(node(&s, NodeId(102)) == before, "the envelope and its contents are as they were");
+    assert_eq!(text_objects(&s), 1, "the type beside the envelope is outlined");
+}
+
+fn envelope_objects(s: &Session) -> usize {
+    let mut count = 0;
+    s.doc().unwrap().doc.walk(|n| count += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
+    count
+}
+
+/// A compound shape draws its area and none of its members' strokes, so a member's stroke has no outline to
+/// draw, and one would join the area.
+#[test]
+fn outlining_strokes_leaves_those_of_a_compound_shapes_members() {
+    let stroked = |id, x, y| {
+        let mut path = Node::clone(&square(id, x, y));
+        path.appearance = Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::solid(Color::rgb8(0, 128, 0)), 10.0).into();
+        path
+    };
+    let compound = || {
+        let mut shape = Node::group(NodeId(100), vec![square(101, 20.0, 20.0), Arc::new(stroked(102, 40.0, 40.0))]);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = red_fill().into();
+        shape
+    };
+    let mut s = holding(vec![compound()], &[100]);
+    assert!(!can_outline_stroke(s.doc().unwrap()));
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!(info["stroke"], json!(false), "{info}");
+    let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+    let error = s.execute("object.path.outlineStroke", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("no stroked paths"), "{error}");
+    assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "nothing changed");
+    for (command, params) in [("object.path.outlineStroke", json!({})), ("object.flattenTransparency", json!({"strokesToOutlines": true}))] {
+        let mut s = holding(vec![compound(), stroked(104, 100.0, 120.0)], &[100, 104]);
+        command_keeps_look(&mut s, command, params, "a compound shape beside a stroked path");
+        assert_eq!(node(&s, NodeId(102)).appearance.items, stroked(102, 40.0, 40.0).appearance.items, "{command}: the member keeps its stroke");
+        assert_eq!(stroke_colors(&s).len(), 1, "{command}: the other stroke is an outline");
+    }
+}
+
+/// A line adds no area to a compound shape. Selected on its own in the shape, it is outlined, and the shape
+/// then draws the outline with its red fill.
+#[test]
+fn outlining_a_selected_line_in_a_compound_shape_adds_its_area() {
+    for command in ["object.path.outlineStroke", "object.expand"] {
+        let stroke = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 128, 0)), 10.0);
+        let line = Node::path(NodeId(102), shapes::line(Point::new(35.0, 35.0), Point::new(120.0, 35.0)), stroke);
+        let mut shape = Node::group(NodeId(100), vec![square(101, 20.0, 20.0), Arc::new(line)]);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = red_fill().into();
+        let mut s = holding(vec![shape], &[102]);
+        assert!(can_outline_stroke(s.doc().unwrap()), "{command}");
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!(info["stroke"], json!(true), "{command}: {info}");
+        assert_eq!(render(&s).pixel(100, 35), [255, 255, 255, 255], "{command}: the line adds no area");
+        run(&mut s, command, json!({}));
+        assert_eq!(render(&s).pixel(100, 35), [255, 0, 0, 255], "{command}: the outline is in the area");
+        assert_eq!(stroke_colors(&s), vec![], "{command}: no stroke is left");
+        assert!(node(&s, NodeId(100)).is_compound_shape(), "{command}: the shape stays a compound shape");
+    }
 }

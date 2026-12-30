@@ -1596,7 +1596,8 @@ impl Passes {
 /// its copies together ([`super::symbols::fit_all`]), and its resources join `d` once. The limits
 /// on fitting the symbols of a file include what the earlier calls with `passes` fitted. Before the
 /// symbols of a file are fitted and its copies are made, `charge` gets each object that shows the
-/// file and the number of objects its copy adds, and an error it returns ends the command.
+/// file and the number of objects its copy adds, and an error it returns ends the command. It gets the
+/// object again with the objects that the art of effects adds to the copy when it is placed.
 pub(crate) fn expand_all(
     d: &mut Document,
     ids: &[NodeId],
@@ -1687,7 +1688,11 @@ fn expand_copies(
         if let Some(r) = clip {
             children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));
         }
-        let mut art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), placements[at]);
+        let art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() });
+        let planned = art.count_with_masks();
+        let mut art = vectorcraft_engine_art::placed_as_objects(d, art, placements[at]);
+        // Paths whose effects can't follow the placement are the art of the effects now.
+        charge(id, art.count_with_masks().saturating_sub(planned))?;
         art.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
         if passes.discard_paint {

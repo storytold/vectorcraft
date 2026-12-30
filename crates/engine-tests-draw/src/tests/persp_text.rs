@@ -755,6 +755,43 @@ fn outlining_warped_type_in_perspective_bends_its_inline_graphic() {
     assert_eq!(instances, 1, "a hidden Warp keeps the instance");
 }
 
+/// The stroke of a group around warped type in perspective goes around the letters and not around the
+/// paths that the inline graphic becomes, so Create Outlines and Expand make paths of it first.
+#[test]
+fn outlining_warped_type_in_perspective_keeps_the_look_of_a_painted_group() {
+    use vectorcraft_color::{Color, Paint};
+
+    let picture = |s: &Session| {
+        let region = Rect::new(0.0, 0.0, 800.0, 600.0);
+        vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, true).pixels
+    };
+    for (command, params) in [("type.createOutlines", json!({})), ("object.expand", json!({"fill": false, "stroke": false}))] {
+        let (mut s, id) = type_with_graphic(&[("Box", &red_square)]);
+        s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "warp.arc", "params": {"bend": 60}})).unwrap();
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let (parent, at, _) = d.position(id).unwrap();
+        let text = d.remove(id).unwrap();
+        let mut group = vectorcraft_doc::Node::group(d.alloc_id(), vec![text]);
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        group.appearance = vectorcraft_doc::Appearance::basic(Paint::None, blue, 3.0).into();
+        let group_id = group.id;
+        d.insert(parent, at, group).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let before = picture(&s);
+
+        s.execute(command, &params).unwrap();
+
+        let group = node(&s, group_id);
+        group.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Text(_)), "{command}: the type is outlined"));
+        assert!(group.appearance.items.is_empty(), "{command}: the group's stroke is a path");
+        let after = picture(&s);
+        let changed = before.as_chunks::<4>().0.iter().zip(after.as_chunks::<4>().0);
+        let changed = changed.filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 64)).count();
+        assert!(changed < 100, "{command}: {changed} pixels changed");
+    }
+}
+
 /// Create Outlines and Expand of warped type in perspective give an inline graphic's member in
 /// Rendered mode as the image the canvas draws, beside the letters' paths, in one undo step. The
 /// document holds the pixels, saved and opened again too. Without Rendered mode, and where Offset
