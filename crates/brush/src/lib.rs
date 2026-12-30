@@ -2397,10 +2397,10 @@ fn stroke_pieces_at(
         n.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     }
     let overprints = stroke.overprint && stroke.blend == BlendMode::Normal;
-    if let Some(plate) = plate.filter(|plate| overprints && plate.has_source_symbols()) {
+    if let Some(plate) = plate.filter(|plate| (overprints || plate.replaces_ink()) && plate.has_source_symbols()) {
         vectorcraft_doc::live::with_generation_budget(vectorcraft_doc::live::MAX_GENERATED, || {
             for piece in &mut out {
-                materialize_brush_symbols(piece, doc, plate, budget, 0);
+                materialize_brush_symbols(piece, doc, plate, budget, overprints, 0);
             }
         });
     }
@@ -2449,11 +2449,20 @@ fn stroke_pieces_at(
     (out, blend)
 }
 
-fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_doc::BrushPlate, budget: &mut BrushSymbolBudget<'_>, depth: usize) {
+fn materialize_brush_symbols(
+    n: &mut Node,
+    doc: &Document,
+    plate: &vectorcraft_doc::BrushPlate,
+    budget: &mut BrushSymbolBudget<'_>,
+    all: bool,
+    depth: usize,
+) {
     if !n.visible || n.opacity <= 0.0 {
         return;
     }
     if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
+        // Pattern overrides inherit the overprint of the paint they replace.
+        && (all || vectorcraft_doc::swatches::override_paints(n).any(|p| matches!(p, Paint::Pattern { .. })))
         && let Some(source) = plate.source_symbol_art(symbol)
     {
         let map = doc.symbol_slice_map(symbol, *xf);
@@ -2484,7 +2493,7 @@ fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_d
             // Ordinary symbol drawing forces the placed definition root. The new group
             // must draw that root as a child while respecting its descendants' visibility.
             art.visible = true;
-            materialize_brush_symbols(&mut art, doc, plate, budget, depth + 1);
+            materialize_brush_symbols(&mut art, doc, plate, budget, all, depth + 1);
             n.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
             n.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
         } else {
@@ -2494,7 +2503,7 @@ fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_d
         return;
     }
     for child in n.children_mut().into_iter().flatten() {
-        materialize_brush_symbols(Arc::make_mut(child), doc, plate, budget, depth);
+        materialize_brush_symbols(Arc::make_mut(child), doc, plate, budget, all, depth);
     }
 }
 

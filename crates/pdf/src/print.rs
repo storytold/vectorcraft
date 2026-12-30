@@ -1225,7 +1225,7 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let set = &opts.settings;
     let mut job = Job::new(doc, set, opts.postscript)?;
-    let mut overprinting_tiles = BTreeSet::new();
+    let mut overprinting_tiles = tiles::OverprintingTiles::default();
     if opts.postscript
         && set.output.mode == OutputMode::Separations
         && let Some((copied, names)) = tiles::overprinting_tiles(&job.doc)
@@ -1236,7 +1236,7 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
     let title = opts.title.clone().unwrap_or_else(|| job.doc.title.clone());
     let created = opts.created.or_else(vectorcraft_doc::metadata::output_time);
     let mut sep = Separator::new(&job.doc, set, opts.postscript);
-    sep.overprinting_tiles = overprinting_tiles;
+    sep.overprinting_tiles = Arc::new(overprinting_tiles);
     let inks: Vec<_> = (0..job.plates.len()).filter_map(|p| job.ink(Some(p))).collect();
     let process_images = sep.psd_process_images(inks.iter().filter(|i| !i.spot).map(|i| i.name.as_str())).map_err(|_| PdfError::Cancelled)?;
     let plates: Vec<Document> = inks.into_iter().map(|i| sep.plate_cancellable(&i.name, &process_images)).collect::<Result<_, _>>()?;

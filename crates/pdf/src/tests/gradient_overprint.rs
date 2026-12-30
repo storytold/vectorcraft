@@ -1976,6 +1976,45 @@ fn gray_stroke_ramps_keep_only_black_when_converted_to_another_cmyk_profile() {
     }
 }
 
+/// The image of a gradient of Gray colors keeps black ink alone in another CMYK profile, as a gray fill
+/// does. Black in the CMYK model is converted.
+#[test]
+fn gradient_images_of_grays_keep_only_black_when_converted_to_another_cmyk_profile() {
+    let mut o = options();
+    o.settings = serde_json::from_value(serde_json::json!({
+        "output": {"conversion": "destination", "destination": vectorcraft_color::cms::FOGRA51_CMYK}
+    }))
+    .unwrap();
+    o.settings.compression.compress_text = false;
+    let freeform = |from: Color, to: Color| {
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..ramp(from, to) });
+        let points = vec![FreeformPoint::new(Point::new(30.0, 30.0), from), FreeformPoint::new(Point::new(70.0, 70.0), to)];
+        g.freeform = Some(Freeform { points, ..Default::default() });
+        Paint::Gradient(Box::new(g))
+    };
+    let (dark, light) = (Color::gray(0.9), Color::gray(0.25));
+    let black = |k| Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k };
+    let mut dithered_black = GradientPaint::new(Gradient { dither: true, ..ramp(black(0.9), black(0.25)) });
+    let points = vec![FreeformPoint::new(Point::new(30.0, 30.0), dark), FreeformPoint::new(Point::new(70.0, 70.0), light)];
+    dithered_black.freeform = Some(Freeform { points, ..Default::default() });
+    let cases = [
+        ("points", freeform(dark, light), true),
+        ("seeded points", paint(Gradient { kind: GradientKind::Freeform, ..ramp(dark, light) }), true),
+        ("dithered", paint(Gradient { dither: true, ..ramp(dark, light) }), true),
+        ("dithered CMYK black with leftover Gray points", Paint::Gradient(Box::new(dithered_black)), false),
+        ("black in CMYK", freeform(black(0.9), black(0.25)), false),
+        ("a gray and black in CMYK", freeform(dark, black(0.25)), false),
+    ];
+    for (case, fill, alone) in cases {
+        let mut d = magenta(ColorMode::Cmyk);
+        d.color_profiles.cmyk = Some(vectorcraft_color::cms::FOGRA52_CMYK.into());
+        add_overprinting(&mut d, fill);
+        let pdf = text(&export_with_report(&d, &o).unwrap());
+        assert!(pdf.contains("/Subtype/Image"), "{case}: {pdf}");
+        assert_eq!(pdf.contains("[/DeviceN[/Black]/DeviceCMYK"), alone, "{case}: {pdf}");
+    }
+}
+
 /// A stop at no tint of a spot swatch adds no black to a gray stroke ramp, whatever color it stores.
 #[test]
 fn a_gray_stroke_ramp_takes_no_black_from_a_spot_stop_without_tint() {
