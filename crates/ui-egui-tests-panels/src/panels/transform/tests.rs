@@ -448,6 +448,29 @@ fn a_selection_change_during_a_guide_rotate_edit_drops_the_value() {
     }
 }
 
+/// An X typed for one ruler guide and not entered is dropped when another guide with the same X is selected.
+#[test]
+fn an_unfinished_guide_position_does_not_reach_another_guide() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    for (name, draw) in [("Transform", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", crate::panels::properties::show)] {
+        let mut app = new_app();
+        app.run("guide.add", json!({"vertical": true, "pos": 100})).unwrap();
+        app.run("guide.add", json!({"vertical": true, "pos": 100})).unwrap();
+        app.run("guide.select", json!({"indexes": [0]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        p.click_role("X", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("20+");
+        p.app().run("guide.select", json!({"indexes": [1]})).unwrap();
+        p.frame();
+        p.type_text("30");
+        p.key(Key::Enter, Modifiers::NONE);
+        let second = p.app().session.active().unwrap().doc.ruler_guides()[1].pos;
+        assert!((second - 30.0).abs() < 1e-6, "{name}: the second guide takes 30, not 20+30: {second}");
+    }
+}
+
 /// #1824: with an anchor selected with Direct Selection the panel shows that anchor's position,
 /// and a new X moves it alone.
 #[test]

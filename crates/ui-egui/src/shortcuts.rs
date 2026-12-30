@@ -58,27 +58,7 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         craft::ui::runtime::commands::fire(ctx, CommandRef::new("edit.select_all"), FireSource::Menu);
         return;
     }
-    // A menu's Cut, Copy or Paste that no framework part took, while an egui text field has the keys, goes to that
-    // field as its clipboard event, as its keys would; Paste pastes the text of a Copy's formats, written first, or
-    // nothing when they could not be written and have no text ([`VectorcraftApp::field_paste_text`]). While another app
-    // holds the clipboard open, the status bar says why nothing is pasted.
-    if fired.source == FireSource::Menu
-        && let Some(field) = ctx.memory(|m| m.focused()).filter(|&id| egui::TextEdit::load_state(ctx, id).is_some())
-        && let Some(event) = match fired.command.id.as_str() {
-            "edit.copy" => Some(egui::Event::Copy),
-            "edit.cut" => Some(egui::Event::Cut),
-            "edit.paste" | "edit.pasteWithoutFormatting" => match app.field_paste_text() {
-                Ok(text) => text.map(egui::Event::Paste),
-                busy => {
-                    app.text_or_paste_error(busy);
-                    return;
-                }
-            },
-            _ => None,
-        }
-    {
-        ctx.memory_mut(|m| m.request_focus(field));
-        ctx.input_mut(|i| i.events.push(event));
+    if fired.source == FireSource::Menu && menu_clipboard_to_field(app, ctx, &fired.command.id) {
         return;
     }
     let renamed;
@@ -142,14 +122,13 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     // again, which ends the gesture. The view's own zoom keys navigate without ending the gesture, as the canvas's
     // commands did. A window stopped after an error draws no canvas to end the gesture on: its commands save and close.
     // Behind an error in place of the canvas no Escape reaches the gesture, which a client started: the key ends it.
-    let waits = |app: &VectorcraftApp| {
-        fired.source == FireSource::Key
-            && fired.phase != FirePhase::Release
-            && !app.window_stopped()
-            && (crate::canvas::busy_tool(app) || crate::panels::retype::scan::dragging(app))
-            && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
-    };
-    if waits(app) && crate::doc_windows::current_stopped(app) {
+    // Text that a client loaded there from a port holds up no key, and the key drops it.
+    let may_wait = fired.source == FireSource::Key
+        && fired.phase != FirePhase::Release
+        && !app.window_stopped()
+        && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut");
+    let waits = |app: &VectorcraftApp| may_wait && (crate::canvas::busy_tool(app) || crate::panels::retype::scan::dragging(app));
+    if may_wait && (waits(app) || app.session.tool_holds_loaded_text()) && crate::doc_windows::current_stopped(app) {
         app.end_canvas_work();
         if crate::panels::retype::scan::dragging(app) {
             crate::panels::retype::scan::escape(app);
@@ -253,6 +232,32 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         crate::palette::record_pick(app, command);
         crate::palette::say_state(app, ctx, command, status_sets);
     }
+}
+
+/// A menu's Cut, Copy or Paste that no framework part took, while an egui text field has the keys, goes to that
+/// field as its clipboard event, as its keys would; Paste pastes the text of a Copy's formats, written first, or
+/// nothing when they could not be written and have no text ([`VectorcraftApp::field_paste_text`]). While another app
+/// holds the clipboard open, the status bar says why nothing is pasted. Returns whether the command is done.
+fn menu_clipboard_to_field(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) -> bool {
+    let Some(field) = ctx.memory(|m| m.focused()).filter(|&id| egui::TextEdit::load_state(ctx, id).is_some()) else {
+        return false;
+    };
+    let event = match id {
+        "edit.copy" => Some(egui::Event::Copy),
+        "edit.cut" => Some(egui::Event::Cut),
+        "edit.paste" | "edit.pasteWithoutFormatting" => match app.field_paste_text() {
+            Ok(text) => text.map(egui::Event::Paste),
+            busy => {
+                app.text_or_paste_error(busy);
+                return true;
+            }
+        },
+        _ => None,
+    };
+    let Some(event) = event else { return false };
+    ctx.memory_mut(|m| m.request_focus(field));
+    ctx.input_mut(|i| i.events.push(event));
+    true
 }
 
 /// The right Alt key during one pass.

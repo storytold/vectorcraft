@@ -71,7 +71,8 @@ pub const MAX_DATA_URL_BYTES: u64 = 512 << 20;
 /// Most bytes for the files that an imported SVG's filters link to: the bytes read, whether or not a
 /// filter can hold the file, the data URLs written into the filters in use, once for each `<feImage>`
 /// that links to the file, and those in the objects' effects, once for each object that has the filter
-/// ([`super::filter_budget`]).
+/// ([`super::filter_budget`]). In the objects' effects, all the pictures of a filter longer than
+/// [`SvgFilter::MAX_XML`] count.
 pub(in crate::import) const MAX_FILTER_FILES: usize = 64 << 20;
 
 /// How many times the bytes of a file that a filter links to are in memory while its data URL is made: the bytes,
@@ -105,6 +106,10 @@ pub(in crate::import) const LINKED_FROM_FILTER: &str = "images linked from filte
 /// were past the import's limits when it was read.
 const SKIPPED_LINKS: &str =
     "images linked from linked SVG files were left out: the SVG files that link to them were past the import's limits when they were read";
+
+/// The warning for objects whose filters' pictures would pass [`MAX_FILTER_FILES`].
+pub(in crate::import) const TOO_MANY_PICTURES: &str =
+    "filters were left out: the pictures in the filters of all objects take too much memory together";
 
 /// What a data URL's key starts with, the URL's number following it.
 const DATA_URL_KEY: &str = "vectorcraft-data-url-";
@@ -206,7 +211,7 @@ pub(in crate::import) struct Files {
     groups: Mutex<HashMap<usize, Groups>>,
     /// The colors of SVG images that can't be read, where there is no other.
     unread_colors: Mutex<colors::Unread>,
-    /// The warnings about the colors ([`colors`]) and custom properties ([`variables`]) of SVG images.
+    /// The warnings about changes to SVG images.
     changes: Mutex<Vec<String>>,
 }
 
@@ -230,6 +235,8 @@ struct DataUrls {
     /// Each href as the filters kept as effects hold it ([`Files::data_href`]): as it was written, or
     /// the data URL of the file it links to ([`Files::hold_filter_files`]).
     hrefs: Vec<Arc<str>>,
+    /// The numbers of the data URLs that [`Files::data_href`] gave.
+    given: HashSet<usize>,
 }
 
 impl DataUrls {
@@ -284,7 +291,7 @@ impl FilterFile {
         let image = kind(bytes.clone());
         let (_, mime) = super::importer::raster(&image)?;
         let file = FilterFile { kind, bytes, mime, name, extra_channels, url: None };
-        (file.length() <= SvgFilter::MAX_XML).then_some(file)
+        (file.length() <= SvgFilter::MAX_PICTURES).then_some(file)
     }
 
     /// How long its data URL is ([`FilterFile::data_url`]).
@@ -638,6 +645,15 @@ pub(super) fn is_data(h: &str) -> bool {
     !matches!(data_url::DataUrl::process(h), Err(data_url::DataUrlError::NotADataUrl))
 }
 
+/// Adds `length` to `held` when that stays within [`MAX_FILTER_FILES`] for each chunk and there is the
+/// memory for it.
+fn add_within_limit(held: &AtomicUsize, length: usize) -> Result<(), Past> {
+    let all = held.load(Ordering::Relaxed).saturating_add(length);
+    chunks::fits(all as u64, MAX_FILTER_FILES as u64, length as u64)?;
+    held.store(all, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Does the href `h` of an `<feImage>` link to a file: not a data URL, nor an element of the SVG?
 fn links_to_file(h: &str) -> bool {
     circles::outside::is_outside(h) && !is_data(h)
@@ -766,7 +782,7 @@ impl Files {
     ///
     /// A filter gets all its files or none: with a link left in it, it isn't kept. It gets none when one
     /// isn't in the SVG's folder ([`FilterFiles::find`]), can't be read or isn't a raster image, or when
-    /// it would be longer than a filter may be ([`SvgFilter::MAX_XML`]). The files read for filters are
+    /// it would be longer than a filter may be ([`SvgFilter::fits`]). The files read for filters are
     /// at most [`MAX_FILTER_FILES`] long together.
     fn hold_filter_files(&self, svg: &str, xml: &roxmltree::Document, reading: &Reading<'_, '_>) -> HashMap<usize, usize> {
         let mut held = HashMap::new();
@@ -806,14 +822,20 @@ impl Files {
         let text = filter.range();
         // The value of a link in an entity isn't in the filter's own text, which the effect keeps.
         let inside = |link: &FilterLink| text.start < link.range.start && link.range.end < text.end;
-        if links.is_empty() || !links.iter().all(inside) || text.len() > SvgFilter::MAX_XML {
+        if links.is_empty() || !links.iter().all(inside) || text.len() > SvgFilter::MAX_WITH_PICTURES {
             return None;
         }
-        // The filter's length without the links, then with the data URLs in their place.
-        let replaced: usize = links.iter().flat_map(|l| l.unread.iter().chain([&l.range])).map(|r| r.len()).sum();
-        let unread: usize = links.iter().map(|l| l.unread.len() * NO_IMAGE.len()).sum();
-        let whole = vectorcraft_effects::svg_filter::element_xml(filter, svg)?.len();
-        let mut length = whole.saturating_sub(replaced).saturating_add(unread);
+        // The filter's length without its pictures and the links, and the pictures it has, then with the
+        // data URLs in place of the links.
+        let whole = vectorcraft_effects::svg_filter::element_xml(filter, svg)?;
+        let mut pictures = SvgFilter::pictures(&whole);
+        let mut length = whole.len() - pictures;
+        for range in links.iter().flat_map(|l| l.unread.iter().chain([&l.range])) {
+            let picture = svg.get(range.clone()).filter(|v| SvgFilter::is_data_url(v)).map_or(0, str::len);
+            pictures = pictures.saturating_sub(picture);
+            length = length.saturating_sub(range.len() - picture);
+        }
+        pictures += links.iter().map(|l| l.unread.len() * NO_IMAGE.len()).sum::<usize>();
         let mut found = Vec::with_capacity(links.len());
         for link in links {
             let path = target(link.href, reading.opts.folder).1?;
@@ -825,8 +847,8 @@ impl Files {
                     place.insert(held)
                 }
             };
-            length = length.saturating_add(held.as_ref()?.length());
-            if length > SvgFilter::MAX_XML {
+            pictures = pictures.saturating_add(held.as_ref()?.length());
+            if !SvgFilter::fits(length, pictures) {
                 return None;
             }
             found.push(file);
@@ -1522,31 +1544,39 @@ impl Files {
 
     /// The href whose key is `h`, as it was written, or the data URL of the file it links to with that
     /// file's name: a filter kept as an effect holds it for its `<feImage>`s, not their keys
-    /// ([`super::fx::sources`]). `None` for a file in a filter that nothing uses, and for one that would
-    /// take the filters past [`MAX_FILTER_FILES`], noted.
+    /// ([`super::fx::sources`]). `None` for a file in a filter that nothing uses, for one that would
+    /// take the filters past [`MAX_FILTER_FILES`], noted, and for a data URL longer than a filter may hold.
+    /// A data URL can be written more than once, also by an entity: past the first time, it counts toward
+    /// that limit too.
     pub(in crate::import) fn data_href(&self, h: &str) -> Option<(Arc<str>, Option<Arc<str>>)> {
         let n = self.data_number(h)?;
-        let data = self.data.lock().ok()?;
-        let href = data.hrefs.get(n)?;
-        match data.urls.get(n)? {
-            DataUrl::File { asked: false, .. } => None,
-            DataUrl::File { name, .. } => self.fits(&self.held_by_filters, href.len()).then(|| (href.clone(), Some(name.clone()))),
-            _ => Some((href.clone(), None)),
+        let mut data = self.data.lock().ok()?;
+        let href = data.hrefs.get(n)?.clone();
+        let name = match data.urls.get(n)? {
+            DataUrl::File { asked: false, .. } => return None,
+            DataUrl::File { name, .. } => Some(name.clone()),
+            _ => None,
+        };
+        let held = &self.held_by_filters;
+        let is_given = if name.is_some() {
+            self.fits(held, href.len())
+        } else {
+            href.len() <= SvgFilter::MAX_PICTURES && (data.given.insert(n) || add_within_limit(held, href.len()).is_ok())
+        };
+        if !is_given {
+            return None;
         }
+        Some((href, name))
     }
 
     /// Adds `length` to `held` when that stays within [`MAX_FILTER_FILES`] for each chunk; otherwise notes
     /// that files linked from filters are left out, or that there isn't the memory for them.
     fn fits(&self, held: &AtomicUsize, length: usize) -> bool {
-        let all = held.load(Ordering::Relaxed).saturating_add(length);
-        match chunks::fits(all as u64, MAX_FILTER_FILES as u64, length as u64) {
-            Ok(()) => held.store(all, Ordering::Relaxed),
-            Err(past) => {
-                self.flag(past, &self.linked_from_filter).store(true, Ordering::Relaxed);
-                return false;
-            }
+        let fitted = add_within_limit(held, length);
+        if let Err(past) = fitted {
+            self.flag(past, &self.linked_from_filter).store(true, Ordering::Relaxed);
         }
-        true
+        fitted.is_ok()
     }
 
     /// The note for images that are `past` a limit whose own note is `limit`.
@@ -1589,9 +1619,11 @@ impl Files {
 
     /// What data URL `url` decodes to, as usvg decodes it, in what is left of
     /// [`MAX_DATA_URL_BYTES`] for each chunk: decoding stops where it would go past, the image left out,
-    /// noted.
+    /// noted. Tabs and line breaks mean nothing in it, also in the percent escapes, where `data_url` doesn't
+    /// skip them.
     fn decode(&self, url: &str) -> Decoded {
-        let Ok(parsed) = data_url::DataUrl::process(url) else { return self.no_image() };
+        let url = vectorcraft_effects::dataurl::with_whole_escapes(url);
+        let Ok(parsed) = data_url::DataUrl::process(&url) else { return self.no_image() };
         let spent = self.data_bytes.load(Ordering::Relaxed);
         let room = Room::here(MAX_DATA_URL_BYTES).after(spent);
         let mut body = Vec::new();
@@ -1860,11 +1892,17 @@ impl Files {
         let mut edits = Edits::default();
         let (most, past) = self.room_for(text);
         let mut room = most;
-        let Some(mixing) = mixing_in_image(text, &xml, &mut edits, &mut room) else {
+        let mut warnings = Vec::new();
+        let Some(mixing) = mixing_in_image(text, &xml, left.saturating_sub(height), left, &mut edits, &mut room, &mut warnings) else {
             let total = self.svg_text.load(Ordering::Relaxed).saturating_add(most.saturating_sub(text.len()) as u64);
             self.svg_text.store(total, Ordering::Relaxed);
             return leave_out(self.flag(past, &self.too_much_svg_read), true);
         };
+        if !warnings.is_empty()
+            && let Ok(mut changes) = self.changes.lock()
+        {
+            changes.extend(warnings);
+        }
         self.take_data_urls(&xml, &HashMap::new(), &mut edits);
         let kept = super::outlined::reopen(text, &xml, &mut edits, self.stretches.load(Ordering::Relaxed));
         super::server_transform::write_inherited(text, &xml, &mut edits);
@@ -3075,6 +3113,25 @@ mod tests {
         assert!(files.left_out().is_empty(), "{:?}", files.left_out());
     }
 
+    /// Tabs and line breaks in a data URL are skipped, also those inside a percent escape, in the data and
+    /// in the base64 of it.
+    #[test]
+    fn breaks_inside_the_escapes_of_a_data_url_are_skipped() {
+        let png = png();
+        let escaped = |split: &str| png.iter().map(|b| format!("%{split}{b:02X}")).collect::<String>();
+        let halves = png.iter().map(|b| format!("%{:X}&#13;{:X}", b >> 4, b & 15)).collect::<String>();
+        let base64 = crate::base64_encode(&png).replacen('A', "%4&#9;1", 1);
+        for href in [
+            format!("data:image/png,{}", escaped("")),
+            format!("data:image/png,{}", escaped("&#9;")),
+            format!("data:image/png,{halves}"),
+            format!("data:image/png;base64,{base64}"),
+        ] {
+            let (_, shown) = read_keyed(&doc(&format!(r#"<image href="{href}" width="1" height="1"/>"#)), 0);
+            assert_eq!(shown.iter().map(|b| b.as_slice()).collect::<Vec<_>>(), [png.as_slice()], "{href}");
+        }
+    }
+
     /// The data URLs inside an SVG image get keys too: each is decoded once, together with the
     /// SVG image's own URL.
     #[test]
@@ -3441,12 +3498,11 @@ mod tests {
     fn a_filter_holds_all_its_files_or_none() {
         use image::codecs::png::{CompressionType, FilterType, PngEncoder};
         let mut wide = vec![];
-        // The fastest compression makes a file longer than a filter may be.
         let best = PngEncoder::new_with_quality(&mut wide, CompressionType::Best, FilterType::NoFilter);
         image::GrayImage::new(4097, 4096).write_with_encoder(best).unwrap();
         let served =
-            [("a.png", png()), ("half.png", noise(90, 50)), ("big.png", noise(130, 130)), ("wide.png", wide), ("b.svg", linking(&["a.png"]))];
-        assert!(data("image/png", &served[3].1).len() < SvgFilter::MAX_XML - 100, "only its pixels are too many");
+            [("a.png", png()), ("half.png", noise(300, 250)), ("big.png", noise(520, 520)), ("wide.png", wide), ("b.svg", linking(&["a.png"]))];
+        assert!(data("image/png", &served[3].1).len() < SvgFilter::MAX_PICTURES, "only its pixels are too many");
         let fe = |hrefs: &[&str]| -> String { hrefs.iter().map(|h| format!(r#"<feImage href="{h}"/>"#)).collect() };
         let filter = |hrefs: &[&str]| doc(&format!(r#"<filter id="f">{}</filter>"#, fe(hrefs)));
         let entity = format!(r#"<!DOCTYPE svg [<!ENTITY img "<feImage href='a.png'/>">]>{}"#, doc(r#"<filter id="f">&img;</filter>"#));
@@ -3472,14 +3528,41 @@ mod tests {
     }
 
     /// A long link that another one wins over doesn't count toward how long a filter may be: only what is
-    /// written in its place does.
+    /// written in its place does. A data URL there counts with the pictures, another link with the rest.
     #[test]
     fn a_replaced_link_does_not_make_a_filter_too_long() {
-        let served = [("a.png", noise(90, 90))];
-        let room = SvgFilter::MAX_XML - data("image/png", &served[0].1).len();
-        let svg = |other: usize| doc(&format!(r#"<filter id="f"><feImage href="a.png" xlink:href="{}"/></filter>"#, "b".repeat(other)));
-        let (_, _, text) = read_filters(&svg(room), &served);
-        assert_eq!(text, doc(&format!(r#"<filter id="f"><feImage href="{DATA_URL_KEY}0" xlink:href="{DATA_URL_KEY}1"/></filter>"#)));
+        let served = [("a.png", noise(300, 250))];
+        let room = SvgFilter::MAX_PICTURES - data("image/png", &served[0].1).len();
+        for other in ["b".repeat(SvgFilter::MAX_XML), format!("data:image/svg+xml,{}", "b".repeat(room))] {
+            let svg = doc(&format!(r#"<filter id="f"><feImage href="a.png" xlink:href="{other}"/></filter>"#));
+            let (_, _, text) = read_filters(&svg, &served);
+            assert_eq!(text, doc(&format!(r#"<filter id="f"><feImage href="{DATA_URL_KEY}0" xlink:href="{DATA_URL_KEY}1"/></filter>"#)));
+        }
+    }
+
+    /// The pictures a filter holds as data URLs count with the files it links to.
+    #[test]
+    fn a_filter_holds_a_file_beside_its_own_pictures() {
+        let served = [("a.png", noise(300, 250))];
+        let room = SvgFilter::MAX_PICTURES - data("image/png", &served[0].1).len();
+        for (length, held) in [(room, true), (room + 1, false)] {
+            let head = "data:image/png,";
+            let own = format!("{head}{}", "b".repeat(length - head.len()));
+            let svg = doc(&format!(r#"<filter id="f"><feImage href="{own}"/><feImage href="a.png"/></filter>"#));
+            let (_, _, text) = read_filters(&svg, &served);
+            assert_eq!(text.contains("a.png"), !held, "{length}");
+        }
+    }
+
+    /// A data URL that an entity writes many times counts toward the limit each time but the first, and one
+    /// longer than a filter may hold isn't given.
+    #[test]
+    fn repeated_data_urls_share_the_limit_of_the_filters() {
+        let url = data("image/png", &png());
+        let long = format!("data:image/png;base64,{}", "A".repeat(SvgFilter::MAX_PICTURES));
+        let (_, files, _) = read_filters(&doc(&format!(r#"<filter id="f"><feImage href="{url}"/><feImage href="{long}"/></filter>"#)), &[]);
+        files.held_by_filters.store(MAX_FILTER_FILES - url.len(), Ordering::Relaxed);
+        assert_eq!([0, 0, 0, 1].map(|n| held_href(&files, n)), [Some(url.clone()), Some(url), None, None]);
     }
 
     /// Every file read for a filter counts toward how much may be read for filters, one that no filter can
@@ -3897,6 +3980,49 @@ mod tests {
             assert_eq!(files.left_out().is_empty(), shown, "{room}");
             // The elements of an image left out leave room for others.
             assert_eq!(files.spent().elements > 0, shown, "{room}");
+        }
+    }
+
+    /// The style sheets of an SVG image stay where they are when moving them for art of zero size takes more
+    /// text than is left. The image is shown, with a warning about the rules that this affects.
+    #[test]
+    fn style_sheets_that_dont_fit_beside_art_of_zero_size_are_warned_about() {
+        let long = "a".repeat(1000);
+        let rects = r#"<rect width="1" height="1"/>"#.repeat(50);
+        let used = r##"<defs><svg id="n" width="1" height="1"/></defs><use href="#n" width="0"/>"##;
+        let nested = r#"<svg id="n" width="0" height="1"/>"#;
+        for (rule, art, warning) in [
+            (r##"use[href="#n"] + rect{fill:red}"##, used, "style rules may not apply beside art of zero size"),
+            ("#n{display:inline!important}", nested, "an SVG of zero size may be shown"),
+        ] {
+            let svg = doc(&format!("<style>{rule}rect{{font-family:{long}}}</style>{art}{rects}"));
+            // Room for the rules in all the rectangles, and for those in some.
+            for (room, warned) in [(1 << 20, false), (10 * long.len() as u64, true)] {
+                let files = Files::default();
+                files.svg_text.store(MAX_NESTED_SVG_TEXT - svg.len() as u64 - room, Ordering::Relaxed);
+                let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+                assert!(matches!(kind, Some(ImageKind::SVG(_))), "{rule} {room}");
+                let notes = files.left_out();
+                let found = notes.iter().filter(|note| note.starts_with(warning)).count();
+                assert_eq!((found, notes.len()), (usize::from(warned), usize::from(warned)), "{rule} {room}: {notes:?}");
+            }
+        }
+    }
+
+    /// An SVG of zero size in an SVG image goes in a group only where the group fits in the levels left for the
+    /// image: another branch may take them all. Otherwise it is left out with a warning.
+    #[test]
+    fn wrappers_of_zero_size_svgs_fit_in_the_levels_of_the_image() {
+        let nested = r#"<svg width="0" height="1" style="display:inline!important"><rect width="1" height="1"/></svg>"#;
+        let deeper = r#"<g><g><rect width="1" height="1"/></g></g>"#;
+        let flat = r#"<rect width="1" height="1"/>"#;
+        for (beside, levels, warned) in [(flat, 3, 1), (flat, 4, 0), (deeper, 4, 0)] {
+            let svg = doc(&format!("{nested}{beside}"));
+            let files = Files::default();
+            let bytes = Arc::new(svg.into_bytes());
+            let kind = (files.resolver(MAX_ELEMENT_DEPTH - levels).resolve_data)("image/svg+xml", bytes, &usvg::Options::default());
+            assert!(matches!(kind, Some(ImageKind::SVG(_))), "{beside} {levels}");
+            assert_eq!(files.left_out().len(), warned, "{beside} {levels}: {:?}", files.left_out());
         }
     }
 

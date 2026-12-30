@@ -404,7 +404,9 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(m) = d.node_mut(*id).and_then(|n| n.extras_mut().mask.take()) else { continue };
             out.push(*id);
             // Fresh ids: copies of a masked object share the ids inside their mask art.
-            let parts = d.reid_connector_parts(&mask_parts(&m.art));
+            let mut parts = d.reid_connector_parts(&mask_parts(&m.art));
+            // The mask may have been turned with its object: the connectors stay as the mask draws them.
+            parts.iter_mut().for_each(Node::keep_connector_routes);
             brought.extend(parts.iter().map(|p| p.id));
             out.extend(parts.iter().map(|p| p.id));
             released.put(d, *id, parts)?;

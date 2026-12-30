@@ -174,6 +174,10 @@ pub struct NodeExtras {
     /// ([`Node::clip_paint`]): that type, to measure how far its graphics paint past the box in a
     /// document. Copies keep it. Documents do not save it.
     pub marks_around: Option<std::sync::Arc<Node>>,
+    /// On a group of a clipping path's pieces, or one in it, that keeps only some of its fills and
+    /// strokes ([`Node::with_whole_pieces`]): that group with all of them, whose bounds the effects of
+    /// this one use in place of its own. Copies keep it. Documents do not save it.
+    pub measured_as: Option<std::sync::Arc<Node>>,
     /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
     /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
     /// Copies keep them. Documents do not save them.
@@ -238,8 +242,19 @@ pub struct NodeExtras {
     pub inline_art: bool,
     /// The group holds the art of a symbol instance that a Pathfinder operation works on: the own
     /// fills and strokes of the groups around it do not paint it, as they do not paint the
-    /// instance. Documents do not save this flag. That of [`Self::instance_art`] they do.
+    /// instance. Or the object is a piece of a clipping path that is over the clipped art only for
+    /// Crop Marks to go around it ([`Node::clip_paint`]), which those do not paint either. Documents
+    /// do not save this flag. That of [`Self::instance_art`] they do.
     pub operand_instance: bool,
+    /// The object is a piece of a clipping path that [`Self::operand_instance`] keeps the fills and
+    /// strokes of the groups around it off when they are drawn. Those Crop Marks go around count along it
+    /// ([`crate::StrokeLayer::measure_for_marks`]). Documents do not save this flag.
+    pub measured_piece: bool,
+    /// The outline of characters without a paint beside a type path whose own effects change its shape, in
+    /// art made to measure Crop Marks: the marks leave it out unless a group around the type paints it. On a
+    /// group: the art of a symbol instance that an envelope bends, whose characters the groups around the
+    /// envelope do not paint. Documents do not save this flag.
+    pub unpainted_letters: bool,
     /// A group of type converted to outlines ([`Self::type_outlines`]) that shares its id with
     /// live type, as generated art can make it: Outline view draws it hollow while the glyph
     /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
@@ -495,6 +510,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     measured_by_last: false,
     carries_marks: false,
     marks_around: None,
+    measured_as: None,
     inside_symbols: None,
     kept_shape: false,
     flat_of: None,
@@ -516,6 +532,8 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     type_rows_below: 0..0,
     inline_art: false,
     operand_instance: false,
+    measured_piece: false,
+    unpainted_letters: false,
     converted_type: false,
     outlined_text_stroke: false,
     clip_type_paint: false,
@@ -582,6 +600,15 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     gradient_box: None,
     gradient_art: None,
 };
+
+impl NodeExtras {
+    /// True when no extras are set or only the connector port axes are set. Scaling, turning, or
+    /// shearing most paths sets [`Self::port_frame`]. Flattening a straight path also sets
+    /// [`Self::port_segment_delta`]. Neither field draws anything.
+    pub fn only_ports(&self) -> bool {
+        *self == NodeExtras { port_frame: self.port_frame, port_segment_delta: self.port_segment_delta, ..NodeExtras::default() }
+    }
+}
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal
 /// none.

@@ -60,6 +60,71 @@ fn accelerated_playback_waits_for_the_dialog_and_plays_its_values() {
     assert_eq!(set_actions(&app, 0)[0].steps[1].params["dx"], json!(2), "the recorded step keeps its value");
 }
 
+/// What the open step dialog's Apply to Fills and Strokes box holds; none without the box.
+fn on_art_box(app: &VectorcraftApp) -> Option<Value> {
+    let fields = app.dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().and_then(|dialog| dialog.json_fields()));
+    fields.expect("the step's dialog is open").get("onArt").cloned()
+}
+
+/// The dialog of a recorded Convert to Shape shows the option the step plays with, off for a step saved without it,
+/// and the effect takes what the box shows at OK. For a group the dialog has no box.
+#[test]
+fn an_effect_steps_dialog_has_the_on_art_box_for_a_path() {
+    let effect = "convertToShape.ellipse";
+    for (extra, opens) in
+        [(json!({}), false), (json!({"defaultOnArt": true}), true), (json!({"defaultOnArt": true, "params": {"onArt": false}}), false)]
+    {
+        let (mut app, _) = app_with_three_moves();
+        let path = app.session.active().unwrap().selection.objects[0];
+        let mut params = json!({"effect": effect, "item": null});
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        edit_set(&mut app, 0, |actions| *actions = vec![action("Shape", &[("effect.apply", params.clone())])]);
+        step_dialog(&mut app, 0, true);
+        play_first(&mut app);
+        assert_eq!(on_art_box(&app), Some(json!(opens)), "{extra}");
+        set_dialog::<HostedParamDialog>(&mut app, "onArt", json!(!opens));
+        confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+        let applied = app.session.active().unwrap().doc.node(path).unwrap().appearance.effects[0].params.clone();
+        assert_eq!(applied["onArt"], json!(!opens), "{extra}");
+
+        if extra.get("params").is_none() {
+            app.run("object.group", json!({"ids": [path.0]})).unwrap();
+            play_first(&mut app);
+            assert_eq!(on_art_box(&app), None, "{extra} on a group");
+        }
+    }
+}
+
+/// A step saved with an `onArt` or `defaultOnArt` that is not true or false has no box.
+#[test]
+fn an_effect_steps_dialog_omits_the_box_for_an_invalid_on_art_switch() {
+    for extra in [json!({"params": {"onArt": 1}}), json!({"defaultOnArt": "true"})] {
+        let (mut app, _) = app_with_three_moves();
+        let mut params = json!({"effect": "convertToShape.ellipse", "item": null});
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        edit_set(&mut app, 0, |actions| *actions = vec![action("Shape", &[("effect.apply", params)])]);
+        step_dialog(&mut app, 0, true);
+
+        play_first(&mut app);
+        assert_eq!(on_art_box(&app), None, "{extra}");
+    }
+}
+
+/// The box follows the object that an earlier step of this playback made, in place of the recorded id.
+#[test]
+fn an_effect_steps_dialog_has_the_on_art_box_for_art_made_in_playback() {
+    let (mut app, _) = app_with_three_moves();
+    let steps = [
+        ("shape.rectangle", json!({"x": 50, "y": 10, "width": 20, "height": 20, "madeArt": ["rectangle"]})),
+        ("effect.apply", json!({"effect": "convertToShape.ellipse", "ids": [u64::MAX], "pickedArt": {"/ids/0": "rectangle:0/1"}, "item": null})),
+    ];
+    edit_set(&mut app, 0, |actions| *actions = vec![action("Shape", &steps)]);
+    step_dialog(&mut app, 1, true);
+
+    play_first(&mut app);
+    assert_eq!(on_art_box(&app), Some(json!(false)));
+}
+
 #[test]
 fn a_step_that_fails_keeps_its_dialog_open_and_can_be_tried_again() {
     let (mut app, x) = app_with_three_moves();
@@ -73,4 +138,30 @@ fn a_step_that_fails_keeps_its_dialog_open_and_can_be_tried_again() {
     app.run("select.set", json!({"ids": [selected]})).unwrap();
     confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
     assert_eq!(x(&app), 7.0);
+}
+
+#[test]
+fn transform_action_step_dialog_applies_picked_above_and_below() {
+    for order in ["above", "below"] {
+        let mut app = new_app();
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let node = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+        app.ui.actions = ActionList::new();
+        push_set(
+            &mut app,
+            "Transform",
+            vec![action("Apply", &[("effect.apply", json!({"effect": "distort.transform", "params": {"copies": 2, "moveH": 10}}))])],
+        );
+        step_dialog(&mut app, 0, true);
+        let r = play_first(&mut app);
+        assert_eq!(r["atDialog"], json!(true), "{order}: {r}");
+        assert_eq!(open_kind(&app).as_deref(), Some(KEY));
+
+        set_dialog::<HostedParamDialog>(&mut app, "stackOrder", json!(order));
+        confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+        let stored = &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(node)).unwrap().appearance.effects[0].params;
+        assert_eq!(stored.get("stackOrder"), Some(&json!(order)), "{order}: {stored}");
+        assert!(stored.get(crate::dialogs::effect_rows::STACK_ORDER_CHOSEN).is_none(), "{order}: {stored}");
+    }
 }

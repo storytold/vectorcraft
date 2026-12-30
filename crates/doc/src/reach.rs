@@ -1734,7 +1734,8 @@ fn contour_stroke_box(contour: ContourGradient, s: &StrokeLayer, painted: Rect, 
 
 impl Appearance {
     /// The visual bounds of a path with geometric bounds `bounds` painted with this appearance:
-    /// the bounds with outward contour fills and what each visible stroke paints around it
+    /// the bounds with outward contour fills and what each visible stroke, and each hidden one that Crop
+    /// Marks go around ([`StrokeLayer::measure_for_marks`]), paints around it
     /// ([`StrokeLayer::bounds_on`]). `bp` is only built when a stroke or a contour fill needs its shape.
     pub fn stroked_bounds(&self, bounds: Rect, bp: impl FnOnce() -> BezPath) -> Rect {
         let path = std::cell::LazyCell::new(bp);
@@ -1746,7 +1747,7 @@ impl Appearance {
     /// `path` gives the path itself, which contour gradients with sharp corners need.
     pub fn stroked_bounds_by(&self, bounds: Rect, path: impl Fn() -> BezPath, mut shaped: impl FnMut(&StrokeLayer) -> Rect) -> Rect {
         let filled = self.contour_fills().fold(bounds, |acc, contour| acc.union(painted_box(contour, bounds, &path)));
-        self.painted_strokes().fold(filled, |acc, s| {
+        self.measured_strokes().fold(filled, |acc, s| {
             let painted = if !s.needs_shape() {
                 let o = s.side_reach(false);
                 bounds.inflate(o, o)

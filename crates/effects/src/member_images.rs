@@ -537,6 +537,53 @@ pub(crate) fn group_around_image(n: &Node) -> Option<(Node, Arc<Node>)> {
     Some((group, image))
 }
 
+/// How many places Transform effects give an object, before the limits on copies, and how much of its area
+/// the smallest of them keeps.
+#[derive(Clone, Copy)]
+pub(crate) struct Spread {
+    places: u64,
+    smallest: f64,
+}
+
+impl Spread {
+    /// An object in its own place alone.
+    pub(crate) const ONE: Spread = Spread { places: 1, smallest: 1.0 };
+
+    /// Too many places for any image to be placed ([`MAX_IMAGES`]).
+    pub(crate) const MANY: Spread = Spread { places: u64::MAX, smallest: 1.0 };
+
+    /// The places that the visible Transform effects of group or layer `n` give what is in it, when `n` has
+    /// these places.
+    pub(crate) fn in_group(self, n: &Node) -> Spread {
+        self.moved_by(n.appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform"), n.id.0)
+    }
+
+    /// These places, each moved and copied by the Transform effects `effects` of the object with this `seed`.
+    fn moved_by<'a>(mut self, effects: impl Iterator<Item = &'a Effect>, seed: u64) -> Spread {
+        for e in effects {
+            let (map, copies) = crate::distort::transform_map(craft_geom::Rect::ZERO, &crate::merged_params(&e.id, &e.params), seed);
+            self.places = self.places.saturating_mul(copies as u64 + 1);
+            let area = map.determinant().abs();
+            // With copies, the first place is the object where it was.
+            self.smallest *= if copies == 0 { area } else { area.powf(copies as f64).min(1.0) };
+        }
+        self
+    }
+}
+
+/// Can type, placed image or symbol instance `n` stay in a [`drawn_container`], as an object that places
+/// its own images ([`own_images`]), when the groups around it, with Transform effects only, give it the
+/// places `around`? Not when it is drawn through other art, past [`MAX_IMAGES`], or when a map flattens an
+/// image. Found without a document from the effects alone.
+pub(crate) fn may_place_own_images(n: &Node, around: Spread) -> bool {
+    if !places_art_images(n) || n.extras().mask.is_some() || n.projection().is_some() {
+        return false;
+    }
+    let Some(at) = crate::rasterize_stage(n) else { return false };
+    let images = around.moved_by(at.iter().filter_map(|&i| n.appearance.effects.get(i)), n.id.0);
+    images.places <= MAX_IMAGES as u64 && images.smallest > 1e-12 && !places_no_image(&crate::staged(n, &at))
+}
+
 /// Name a place for `art`, the art of `n` with its own effects, made without places, when `n` places
 /// `images` images ([`own_images`]). The Transform effects around it move that art, and
 /// [`drawn_container`] then gives `n` itself, with Transform effects that take its images as far.

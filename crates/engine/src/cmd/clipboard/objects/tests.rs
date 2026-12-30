@@ -3438,7 +3438,7 @@ fn an_object_with_brush_art_too_large_for_a_picture_leaves_the_format_out() {
     // 518,400 pt wide, which the smallest scale brings to more than 4096 pixels.
     let (doc, stroke) = nib(1296.0, 400.0);
     let clip = Clipboard::gather(&doc, vec![clipped_by_stroked_square(stroke)]);
-    assert!(super::to_objects_with_limit(&clip, usize::MAX).is_none());
+    assert_eq!(clip.objects_bundle_or_note(usize::MAX).err().as_deref(), Some(super::NO_FALLBACK_FOR_OBJECTS));
 }
 
 /// A path whose brush draws its art far to one side copies with a picture that reaches the art, and
@@ -3589,7 +3589,27 @@ fn offer_budget_counts_identical_stored_images_once() {
     let payload = super::to_objects_with_limit(&clip, png.len()).expect("stored image fits once");
     assert_eq!(payload.assets.len(), 1);
     assert_eq!(payload.nodes.len(), 2);
-    assert!(super::to_objects_with_limit(&clip, png.len() - 1).is_none());
+    assert_eq!(super::payload_or_note(&clip, png.len() - 1).err().as_deref(), Some(super::TOO_MUCH_FOR_OBJECTS));
+    // The clipboard takes the whole bundle, which is larger than its images.
+    let bundle = clip.objects_bundle_or_note(usize::MAX).unwrap();
+    assert_eq!(clip.objects_bundle_or_note(bundle.len()).as_ref(), Ok(&bundle));
+    assert!(bundle.len() > png.len());
+    assert_eq!(clip.objects_bundle_or_note(bundle.len() - 1).err().as_deref(), Some(super::TOO_MUCH_FOR_OBJECTS));
+}
+
+/// Copy says that the art is too large only when the encoder refuses it for its size.
+#[test]
+fn a_payload_the_encoder_refuses_is_noted_with_its_reason() {
+    let square = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)))]);
+    let mut payload = to_objects(&Clipboard { nodes: vec![square], ..Clipboard::default() });
+    let mut no_nodes = Limits::DEFAULT;
+    no_nodes.nodes = 0;
+    let over = bundle::encode(&payload, &no_nodes).unwrap_err();
+    assert_eq!(super::encode_note(&over), super::TOO_MUCH_FOR_OBJECTS);
+    let twice = payload.nodes[0].clone();
+    payload.nodes.push(twice);
+    let broken = bundle::encode(&payload, &Limits::DEFAULT).unwrap_err();
+    assert_eq!(super::encode_note(&broken), super::NOT_MADE_FOR_OBJECTS);
 }
 
 /// A clipboard with an instance of symbol "S`last`". "S0" is a filled square, and each symbol after it is
@@ -3779,7 +3799,7 @@ fn a_copy_whose_images_draw_too_much_symbol_art_leaves_the_format_out() {
         if drawn_before {
             assert_eq!(w.symbols.spend(MAX_SYMBOL_NODES), Err(NoRoom));
         }
-        assert_eq!(w.payload().is_some(), offered, "{what}");
+        assert_eq!(w.payload().err(), (!offered).then_some(super::TOO_MUCH_FOR_OBJECTS), "{what}");
     }
 }
 
@@ -3833,7 +3853,7 @@ fn an_instance_that_has_no_room_and_no_image_leaves_the_format_out() {
     for (room, offered) in [(S3_OBJECTS, true), (S3_OBJECTS - 1, false)] {
         let mut w = super::write::Writer::new(&clip, usize::MAX);
         w.symbols = SymbolBudget::with_room(room);
-        assert_eq!(w.payload().is_some(), offered, "room for {room} objects");
+        assert_eq!(w.payload().is_ok(), offered, "room for {room} objects");
     }
 }
 
@@ -3873,7 +3893,7 @@ fn a_group_without_a_fallback_keeps_the_format_only_when_its_members_show_it() {
         let clip = Clipboard { nodes: vec![group.clone()], ..clip.clone() };
         let mut w = super::write::Writer::new(&clip, usize::MAX);
         w.symbols = SymbolBudget::with_room(room);
-        w.payload()
+        w.payload().ok()
     };
 
     // A fill over one square makes two objects, and the group holds no symbol art.

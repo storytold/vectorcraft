@@ -29,7 +29,7 @@ pub(super) fn add_window(realm: &mut Realm, link: &super::Link) -> Result<(), Ru
 
 /// A palette's `show()`, with its description and its id (none the first time). → its id.
 fn palette_show(host: &Host, args: &[Data]) -> Result<Data, HostError> {
-    let engine = palette_engine(host)?.to_string();
+    let engine = palette_engine(host)?;
     let dialog = described(host, args)?;
     let id = palette_id(args.get(1));
     let grants = host.disk.borrow().own().to_string();
@@ -42,7 +42,7 @@ fn palette_show(host: &Host, args: &[Data]) -> Result<Data, HostError> {
 
 /// The palette `id`'s controls as a handler, `add()` or `update()` left them.
 fn palette_update(host: &Host, args: &[Data]) -> Result<Data, HostError> {
-    let engine = palette_engine(host)?.to_string();
+    let engine = palette_engine(host)?;
     if matches!(args.get(2), Some(Data::Bool(true))) {
         host.charge_call(args.iter().map(super::data_size).sum())?;
         if let (Some(description), Some(id)) = (args.first(), palette_id(args.get(1))) {
@@ -71,10 +71,10 @@ fn report_palette_draw_errors(host: &Host, id: u64, engine: &str, errors: Vec<St
 /// which no run has handled yet, as `paletteEvent` gives it; `null` when none waits. Until the next
 /// `palettePending`, `app.doScript` plays the actions of the run that showed the event's palette.
 fn palette_take(host: &Host, _: &[Data]) -> Result<Data, HostError> {
-    let engine = palette_engine(host)?.to_string();
+    let engine = palette_engine(host)?;
     let taken = host.session.borrow_mut().script_palettes.take_for(&engine);
     let (data, actions) = match taken {
-        Some((queued, actions)) => (event_data(queued), Some(actions)),
+        Some((queued, actions)) => (event_data(queued), Some(Rc::new(actions))),
         None => (Data::Null, None),
     };
     *host.palette_actions.borrow_mut() = actions;
@@ -86,12 +86,12 @@ fn palette_take(host: &Host, _: &[Data]) -> Result<Data, HostError> {
 /// after the event's handlers end. `app.doScript` then plays the run's own actions again.
 fn palette_pending(host: &Host, _: &[Data]) -> Result<Data, HostError> {
     *host.palette_actions.borrow_mut() = None;
-    let engine = palette_engine(host)?.to_string();
+    let engine = palette_engine(host)?;
     Ok(Data::Bool(host.session.borrow().script_palettes.waits_for(&engine)))
 }
 
 fn palette_hide(host: &Host, args: &[Data]) -> Result<Data, HostError> {
-    let engine = palette_engine(host)?.to_string();
+    let engine = palette_engine(host)?;
     if let Some(id) = palette_id(args.first()) {
         host.session.borrow_mut().script_palettes.hide(id, &engine);
     }
@@ -99,7 +99,7 @@ fn palette_hide(host: &Host, args: &[Data]) -> Result<Data, HostError> {
 }
 
 fn palette_close(host: &Host, args: &[Data]) -> Result<Data, HostError> {
-    let engine = palette_engine(host)?.to_string();
+    let engine = palette_engine(host)?;
     if let Some(id) = palette_id(args.first()) {
         host.session.borrow_mut().script_palettes.close(id, &engine);
     }

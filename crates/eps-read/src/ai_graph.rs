@@ -58,7 +58,7 @@ pub use self::designs::{Designs, definition, pattern_placement};
 pub use self::inks::{EditingForm, series_patterns};
 pub(crate) use self::inks::{SeriesInks, place_as_kept};
 pub(crate) use self::labels::{CATEGORIES, LEGEND, PerKind, VALUES, drawn_styles};
-pub(crate) use self::marks::{DrawnPaint, Overprints, SeriesForm, SeriesMarks, SeriesStroke, keep_band_fill};
+pub(crate) use self::marks::{BandForm, DrawnPaint, Overprints, SeriesForm, SeriesMarks, SeriesStroke, keep_band_fill};
 pub(crate) use self::series::{MAX_CUSTOMIZATIONS, MAX_SWATCH_NAME, default_look, default_series_fill};
 use crate::ai_ops::{as_written, in_mode, paint_in_mode, plain_stroke};
 use crate::ps;
@@ -562,10 +562,7 @@ fn is_whole_box(path: &kurbo::BezPath, b: Rect) -> bool {
 /// and surely shows nowhere.
 pub(crate) fn members(n: &Node, window: Window) -> impl Iterator<Item = (&Node, Window)> {
     let children = n.children().map(Vec::as_slice).unwrap_or_default();
-    let clip = match &n.kind {
-        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => children.first(),
-        _ => None,
-    };
+    let clip_at = n.clipping_path_index();
     // The box around the region, and whether the region fills it.
     let region = |c: &Node| match vectorcraft_effects::reshaped_clip_outline(c) {
         // The path's live effects reshape the region.
@@ -579,7 +576,7 @@ pub(crate) fn members(n: &Node, window: Window) -> impl Iterator<Item = (&Node, 
             Some((b, vectorcraft_effects::geometric_clip_outline(c).is_some_and(|(path, _)| is_whole_box(&path, b))))
         }
     };
-    let inside = clip.map_or(window, |c| {
+    let inside = n.clipping_path().map_or(window, |c| {
         if !matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
             return Window { whole: Rect::ZERO, ..window };
         }
@@ -587,7 +584,7 @@ pub(crate) fn members(n: &Node, window: Window) -> impl Iterator<Item = (&Node, 
         Window { around: window.around.intersect(b), whole: if fills { window.whole.intersect(b) } else { Rect::ZERO } }
     });
     // The clipping path isn't cut by itself.
-    children.iter().enumerate().map(move |(i, c)| (&**c, if i == 0 && clip.is_some() { window } else { inside }))
+    children.iter().enumerate().map(move |(i, c)| (&**c, if clip_at == Some(i) { window } else { inside }))
 }
 
 /// Whether some of box `b` is inside `window` ([`members`]).
@@ -1196,6 +1193,7 @@ fn series_groups(
     let step = columns_per_series(g.kind);
     let mut tags = HashMap::new();
     let mut seen = vec![false; right.len()];
+    let cells = if g.filled_lines { g.cells() } else { vec![] };
     for c in children {
         let Some(s) = c.extras().series_index else { continue };
         let s = usize::try_from(s).ok()?;
@@ -1209,7 +1207,8 @@ fn series_groups(
         (as_drawn(c) && *c.appearance == Appearance::default() && !paths.is_empty()).then_some(())?;
         let design = draws_design(g, s);
         let inks = SeriesInks::of(paths.iter().map(|p| &**p), file_unit);
-        let mut marks = SeriesMarks::new(SeriesForm { line, bands: line && g.filled_lines, design }, cmyk.map(|_| 0.0));
+        let bands = BandForm::of(g, &cells, s);
+        let mut marks = SeriesMarks::new(SeriesForm { line, bands, design }, cmyk.map(|_| 0.0));
         for p in paths {
             as_drawn(p).then_some(())?;
             if design && matches!(p.kind, NodeKind::Group { .. }) {
@@ -1937,6 +1936,12 @@ pub mod sample {
         let stroked = |fill: &Paint| Appearance::basic(fill.clone(), blue.clone(), 2.0);
         let bare = |fill: &Paint| Appearance::basic(fill.clone(), Paint::None, 0.0);
         let bands = |fill: &Paint, mark: Appearance| repainted(one(), &|line| if line { band(fill) } else { mark.clone() });
+        // The two points are 60 pt apart on a level line, so the band is a square.
+        let mut level = one();
+        (level.line_width, level.categories) = (Some(60.0), vec!["Q1".into(), "Q2".into()]);
+        level.set_cells(vec![vec![Some(5.0)]; 2]);
+        let square_band = repainted(level, &|line| if line { band(&Paint::None) } else { bare(&default()) });
+        let unfilled_bands = SeriesPaint { band_fill: Some(Paint::None), ..SeriesPaint::default() };
         let blue_stroke = SeriesPaint { stroke: Some(blue.clone()), stroke_width: Some(2.0), ..SeriesPaint::default() };
         let hollow = SeriesPaint { fill: Some(Paint::None), ..blue_stroke.clone() };
         let mut cases: Vec<_> = [("columns", GraphKind::Column), ("areas", GraphKind::Area), ("wedges", GraphKind::Pie)]
@@ -1966,7 +1971,8 @@ pub mod sample {
                 bands(&red, stroked(&default())),
                 SeriesPaint { band_fill: Some(red.clone()), ..blue_stroke.clone() },
             ),
-            ("bands without a fill", bands(&Paint::None, bare(&default())), SeriesPaint { band_fill: Some(Paint::None), ..SeriesPaint::default() }),
+            ("bands without a fill", bands(&Paint::None, bare(&default())), unfilled_bands.clone()),
+            ("a square band without a fill", square_band, unfilled_bands),
             ("bands and marks without a fill", bands(&Paint::None, stroked(&Paint::None)), hollow),
             ("bands with an overprinted outline", overprinted, SeriesPaint { fill: Some(red), band_overprint: Some(true), ..blue_stroke }),
         ]);
@@ -2861,6 +2867,48 @@ mod tests {
         }
     }
 
+    /// The marked clipping path of a group or layer gives the region wherever it is among the members, and it
+    /// is not cut itself. An open document keeps it on top of the art.
+    #[test]
+    fn a_clip_group_shows_its_art_in_its_clipping_path_in_either_order() {
+        use craft_geom::shapes;
+        let mut doc = vectorcraft_doc::Document::new(400.0, 300.0);
+        let plot = Rect::new(100.0, 100.0, 300.0, 250.0);
+        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        let mut path = |p, stroke, width| Node::path(doc.alloc_id(), p, Appearance::basic(Paint::None, stroke, width));
+        let axis = path(shapes::line(Point::new(300.0, 100.0), Point::new(300.0, 250.0)), black.clone(), 1.0);
+        let [around, beside] = [Rect::new(250.0, 90.0, 320.0, 260.0), Rect::new(120.0, 120.0, 180.0, 180.0)].map(|r| {
+            let mut clip = path(shapes::rectangle(r), Paint::None, 1.0);
+            clip.set_clipping_path(true);
+            clip
+        });
+        let right = Edges { right: true, ..Edges::default() };
+        let plot = Plot { rect: plot, zero: plot.y1 };
+        for (region, clip, shown) in [("around the line", &around, true), ("beside the line", &beside, false)] {
+            for (order, members) in [("first", [clip, &axis]), ("last", [&axis, clip])] {
+                let what = format!("a region {region}, its path {order}");
+                let children = members.map(|n| std::sync::Arc::new(n.clone())).to_vec();
+                let group = Node::new(doc.alloc_id(), NodeKind::Group { children: children.clone(), clip: true });
+                let mut layer = Node::layer(doc.alloc_id(), "Axes", vectorcraft_doc::LayerColor::Preset(0));
+                layer.children_mut().unwrap().extend(children);
+                layer.set_clips(true);
+                for clipped in [group, layer] {
+                    let uncut: Vec<_> = members_uncut(&clipped);
+                    assert_eq!(uncut, [clip.id], "{what}");
+                    let art = Node::group(doc.alloc_id(), vec![std::sync::Arc::new(clipped)]);
+                    let stroke = axis_stroke(&art, (plot, right), &|_| false, &|_| true);
+                    assert_eq!(stroke, shown.then(|| (black.clone(), 1.0)), "{what}");
+                    assert_eq!(draws_any(&art, plot.rect, right, &|_| false), shown, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The members of `n` that no clip cuts.
+    fn members_uncut(n: &Node) -> Vec<NodeId> {
+        members(n, UNCLIPPED).filter(|(_, window)| *window == UNCLIPPED).map(|(c, _)| c.id).collect()
+    }
+
     /// An axis line that an opacity mask may hide, its own or that of the group it is in, doesn't count as drawn,
     /// unless the mask is disabled. The mask of the whole graph stays with the graph.
     #[test]
@@ -3200,8 +3248,9 @@ mod tests {
     #[test]
     fn what_a_series_keeps_for_its_bands_is_in_the_records_only_with_filled_lines() {
         let blue = Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
-        let overprinted = SeriesPaint { stroke: blue, stroke_width: Some(2.0), band_overprint: Some(true), ..SeriesPaint::default() };
-        let filled = SeriesPaint { band_fill: Some(Paint::solid(Color::rgb(1.0, 0.0, 0.0))), ..SeriesPaint::default() };
+        let stroked = SeriesPaint { stroke: blue, stroke_width: Some(2.0), ..SeriesPaint::default() };
+        let overprinted = SeriesPaint { band_overprint: Some(true), ..stroked.clone() };
+        let filled = SeriesPaint { band_fill: Some(Paint::solid(Color::rgb(1.0, 0.0, 0.0))), ..stroked };
         for (what, paint) in [("overprint", overprinted), ("fill", filled)] {
             let left_out = |filled_lines, first: Option<GraphKind>| {
                 let mut g = sample::spec(GraphKind::Line);

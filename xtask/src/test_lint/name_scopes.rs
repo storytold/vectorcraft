@@ -6,8 +6,8 @@
 
 use super::memo::Recent;
 use super::{
-    arm_end, block_arm_end, closure_body_start, enclosing_open, is_ident, let_body, let_pattern_end, loop_body, matching, pattern_binds,
-    pattern_places, skip_turbofish, skip_ws, split_args, statement_end, words,
+    arm_end, block_arm_end, bracket_depth, closure_body_start, conditional_let, enclosing_open, is_ident, let_body, let_pattern_end, loop_body,
+    matching, pattern_binds, pattern_places, skip_turbofish, skip_ws, split_args, statement_end, words,
 };
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -39,7 +39,8 @@ struct Bound {
 /// A match arm: its pattern runs from `start` to its guard or its `=>`, and its body to `end`.
 pub(super) struct Arm {
     pub(super) start: usize,
-    guard: usize,
+    /// The `if` of the guard, or the `=>` of an arm without one.
+    pub(super) guard: usize,
     /// The `=>`.
     pub(super) arrow: usize,
     pub(super) end: usize,
@@ -49,15 +50,18 @@ pub(super) struct Arm {
 
 /// A closure: its parameters lie between the `|` at `open` and the one at `close`, and its body
 /// runs to `end`.
-struct Closure {
-    open: usize,
-    close: usize,
-    end: Option<usize>,
+pub(super) struct Closure {
+    pub(super) open: usize,
+    pub(super) close: usize,
+    pub(super) end: Option<usize>,
 }
 
 /// The binders of one body, each kind read out of it at the first lookup that needs it.
 pub(super) struct Binders {
     body: Vec<u8>,
+    /// The place of each condition `let` in the guard of a match arm, in their order, with the arm's `=>`
+    /// and its end.
+    guards: OnceCell<Vec<(usize, (usize, usize))>>,
     lets: OnceCell<Vec<Bound>>,
     fors: OnceCell<Vec<Bound>>,
     arms: OnceCell<Vec<Arm>>,
@@ -66,22 +70,51 @@ pub(super) struct Binders {
 
 /// The binders of `body`, from an earlier lookup when one was in the same text.
 pub(super) fn binders(body: &[u8]) -> Rc<Binders> {
-    let new = || Binders { body: body.to_vec(), lets: OnceCell::new(), fors: OnceCell::new(), arms: OnceCell::new(), closures: OnceCell::new() };
+    let new = || Binders {
+        body: body.to_vec(),
+        guards: OnceCell::new(),
+        lets: OnceCell::new(),
+        fors: OnceCell::new(),
+        arms: OnceCell::new(),
+        closures: OnceCell::new(),
+    };
     RECENT.with(|recent| recent.get(|known| known.body == body, new))
 }
 
 impl Binders {
+    /// What the names of the `let` at `at`, a condition ([`conditional_let`]), are in scope strictly between:
+    /// the braces of its `if` or `while`, or the `=>` and the end of the match arm that has it in its guard.
+    pub(super) fn condition_scope(&self, at: usize) -> Option<(usize, usize)> {
+        let guards = self.guards.get_or_init(|| guards(&self.body, self.arms()));
+        match guards.binary_search_by_key(&at, |&(at, _)| at) {
+            Ok(found) => Some(guards[found].1),
+            Err(_) => let_body(&self.body, at + "let".len()).map(|(_, open, close)| (open, close)),
+        }
+    }
+
+    /// Where the names of the condition `let` at `at` are in scope: [`Self::condition_scope`], with the conditions that
+    /// follow its value in the chain, as `ready(n)` in `if let Some(n) = next() && ready(n)`.
+    pub(super) fn condition_names(&self, at: usize) -> Option<(usize, usize)> {
+        let (open, close) = self.condition_scope(at)?;
+        let value = let_pattern_end(&self.body, at + "let".len()) + 1;
+        Some((chain_and(&self.body, value, open).unwrap_or(open), close))
+    }
+
+    fn lets(&self) -> &[Bound] {
+        self.lets.get_or_init(|| lets(&self.body, &|at| self.condition_names(at)))
+    }
+
     /// The last `let` before `pos` that binds `name`, is in scope there and is `active`.
     pub(super) fn let_at(&self, name: &[u8], pos: usize, active: &dyn Fn(usize) -> bool) -> Option<usize> {
         let binds = |b: &&Bound| {
             b.at + 3 <= pos && b.scope.0 < pos && pos < b.scope.1 && pattern_binds(&self.body, name, b.pattern.0, b.pattern.1) && active(b.at)
         };
-        self.lets.get_or_init(|| lets(&self.body)).iter().rev().find(binds).map(|b| b.at)
+        self.lets().iter().rev().find(binds).map(|b| b.at)
     }
 
     /// Whether the `name` at `at` is one that the pattern of a `let` binds there.
     pub(super) fn let_declares(&self, name: &[u8], at: usize) -> bool {
-        self.lets.get_or_init(|| lets(&self.body)).iter().any(|b| {
+        self.lets().iter().any(|b| {
             let (from, to) = b.pattern;
             from <= at && at < to && pattern_places(&self.body, name, from, to).contains(&at)
         })
@@ -121,11 +154,55 @@ impl Binders {
                 // A parameter's type (`|_: helper|`) binds nothing.
                 && split_args(&self.body, c.open + 1, c.close).into_iter().any(|(f, t)| pattern_binds(&self.body, name, f, t))
         };
-        self.closures.get_or_init(|| closures(&self.body)).iter().rev().find(binds).map(|c| c.open)
+        self.closures().iter().rev().find(binds).map(|c| c.open)
+    }
+
+    /// The closures with parameters, in their order.
+    pub(super) fn closures(&self) -> &[Closure] {
+        self.closures.get_or_init(|| closures(&self.body))
     }
 }
 
-fn lets(body: &[u8]) -> Vec<Bound> {
+/// The condition `let`s of [`Binders::guards`]. One in a block or a closure of the guard is not a condition of the arm.
+fn guards(body: &[u8], arms: &[Arm]) -> Vec<(usize, (usize, usize))> {
+    let of_arm = |arm: &Arm| {
+        let (guard, scope) = (arm.guard, (arm.arrow, arm.end));
+        let own = move |at: &usize| conditional_let(body, *at) && bracket_depth(&body[guard..*at]) == 0;
+        words(body, b"let", guard, arm.arrow).into_iter().filter(own).map(move |at| (at, scope))
+    };
+    let mut found: Vec<(usize, (usize, usize))> = arms.iter().flat_map(of_arm).collect();
+    found.sort_unstable();
+    found
+}
+
+/// The `&&` that ends the value of a condition `let` in `body[from..to]`: the first one outside brackets with a value
+/// before it, so not that of a `&&x`, also after a comparison (`a > &&x`).
+fn chain_and(body: &[u8], from: usize, to: usize) -> Option<usize> {
+    let mut at = from;
+    while at < to {
+        if matches!(body[at], b'(' | b'[' | b'{') {
+            at = matching(body, at)? + 1;
+            continue;
+        }
+        if !body[at..to].starts_with(b"&&") {
+            at += 1;
+            continue;
+        }
+        let value = body[from..at].trim_ascii_end();
+        // A name can have letters outside ASCII.
+        let in_word = |c: u8| is_ident(c) || !c.is_ascii();
+        let word = value.len() - value.iter().rev().take_while(|&&c| in_word(c)).count();
+        let ends = value.last().is_some_and(|&c| in_word(c) || matches!(c, b')' | b']' | b'}' | b'?' | b'"' | b'\''));
+        if ends && !matches!(&value[word..], b"match" | b"mut") {
+            return Some(at);
+        }
+        at += 2;
+    }
+    None
+}
+
+/// The `let`s of `body`. `condition_names` is for [`Binders::condition_names`].
+fn lets(body: &[u8], condition_names: &dyn Fn(usize) -> Option<(usize, usize)>) -> Vec<Bound> {
     let found = words(body, b"let", 0, body.len());
     let closes = block_closes(body, &found);
     found
@@ -134,10 +211,7 @@ fn lets(body: &[u8]) -> Vec<Bound> {
         .filter_map(|(at, close)| {
             count_read();
             let start = at + 3;
-            let head = body[..at].trim_ascii_end();
-            let conditional =
-                [&b"if"[..], b"while"].into_iter().any(|k| head.ends_with(k) && !head[..head.len() - k.len()].last().copied().is_some_and(is_ident));
-            let scope = if conditional { let_body(body, start).map(|(_, open, close)| (open, close))? } else { (statement_end(body, at), close) };
+            let scope = if conditional_let(body, at) { condition_names(at)? } else { (statement_end(body, at), close) };
             Some(Bound { at, pattern: (start, let_pattern_end(body, start)), scope })
         })
         .collect()
@@ -268,10 +342,12 @@ fn closures(body: &[u8]) -> Vec<Closure> {
             i += 1;
             continue;
         }
-        // A closure's `|` follows an opening bracket, a separator, `=` or `move`; `a | b` and
-        // `a || b` follow an operand.
+        // A closure's `|` follows an opening bracket, a separator, `=`, `move`, `&` or `&mut`; `a | b`
+        // and `a || b` follow an operand.
         let lead = body[..i].trim_ascii_end();
-        let opens = lead.last().is_none_or(|&c| matches!(c, b'(' | b'[' | b'{' | b',' | b'=' | b';')) || lead.ends_with(b"move");
+        let opens = lead.last().is_none_or(|&c| matches!(c, b'(' | b'[' | b'{' | b',' | b'=' | b';' | b'&'))
+            || lead.ends_with(b"move")
+            || lead.strip_suffix(b"mut").is_some_and(|lead| lead.trim_ascii_end().ends_with(b"&"));
         let Some(close) = body[i + 1..].iter().position(|&c| c == b'|').map(|p| p + i + 1) else { break };
         if !opens || close == i + 1 {
             i = if opens { close + 1 } else { i + 1 };
@@ -314,7 +390,7 @@ fn expression_end(body: &[u8], from: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::super::memo::KEPT;
-    use super::super::{inner_binding, let_binding};
+    use super::super::{inner_binding, let_binding, reaching_init};
     use super::READ;
 
     /// Ten names, each bound by a `let`, a `for`, a match arm and a closure of its own function,
@@ -349,6 +425,76 @@ mod tests {
             assert_eq!(inner_binding(body.as_bytes(), "n", place("use_it(")), Some("each(".len()), "{returns}");
             assert_eq!(inner_binding(body.as_bytes(), "n", place("}, ")), None, "{returns}");
         }
+    }
+
+    #[test]
+    fn a_let_after_the_condition_of_a_chain_ends_with_its_block() {
+        let body = "let n = 1; if ready && let Some(n) = next() { use_it(n); } later(); last(n);";
+        let place = |text: &str| body.find(text).unwrap() + text.len();
+        let bound = |at: usize| let_binding(body.as_bytes(), b"n", at);
+        assert_eq!([bound(place("use_it(")), bound(place("last("))], [body.find("let Some"), Some(0)]);
+        let init = |at: usize| reaching_init(body.as_bytes(), "n", at).flatten().map(|(_, at)| at);
+        assert_eq!([init(place("use_it(")), init(place("last("))], [None, Some(0)]);
+    }
+
+    /// A `let` in a condition gives its names to the conditions after its value, and not to the value itself or to the
+    /// `else`.
+    #[test]
+    fn a_let_in_a_chain_reaches_the_conditions_after_it() {
+        for (value, before) in [
+            ("next(n)", "next("),
+            ("&&next(n)", "next("),
+            ("a > &&next(n)", "next("),
+            ("match n { _ if a && b => c }", "match "),
+            ("(a && n)", "(a && "),
+            ("n + entrée", "Some(n) = "),
+        ] {
+            for body in [
+                format!("let n = 1; if let Some(n) = {value} && ready(n) && let Some(m) = n {{ use_it(n); }} else {{ other(n); }}"),
+                format!("let n = 1; match x {{ _ if let Some(n) = {value} && ready(n) => use_it(n), _ => other(n) }}"),
+            ] {
+                let place = |text: &str| body.find(text).unwrap() + text.len();
+                let own = body.find("let Some(n)");
+                let places = [place(before), place("ready("), place("use_it("), place("other(")];
+                assert_eq!(places.map(|at| let_binding(body.as_bytes(), b"n", at)), [Some(0), own, own, Some(0)], "{body}");
+                let init = |at: usize| reaching_init(body.as_bytes(), "n", at).flatten().map(|(_, at)| at);
+                assert_eq!(places.map(init), [Some(0), None, None, Some(0)], "{body}");
+            }
+        }
+    }
+
+    /// The names of the guard's `let` hide the outer ones in the body of the arm, and not in the next arm or
+    /// after the `match`.
+    #[test]
+    fn a_let_in_a_match_guard_reaches_the_body_of_its_arm() {
+        for (arm, bound) in [
+            ("_ if let Some(n) = next() => use_it(n), Row { n: _ } => { last(n); }", "let Some(n)"),
+            ("Some(a) if ready(a) && let Some(n) = next() => { use_it(n) } Row { .. } => { last(n); }", "let Some(n)"),
+            // The arms of a `match` in the guard, and a `let` in one of its blocks.
+            ("_ if let Some(n) = match a { 0 => b, _ => c } => use_it(n), _ => { last(n); }", "let Some(n)"),
+            ("_ if { if let Some(n) = a { b(n) } else { c } } => use_it(n), _ => { last(n); }", "let n = 1"),
+        ] {
+            let body = format!("let n = 1; match x {{ {arm} }} after(n);");
+            let place = |text: &str| body.find(text).unwrap() + text.len();
+            let of_let = |at: usize| let_binding(body.as_bytes(), b"n", at);
+            assert_eq!(of_let(place("use_it(")), body.find(bound), "{arm}");
+            assert_eq!([of_let(place("last(")), of_let(place("after("))], [Some(0); 2], "{arm}");
+            let init = |at: usize| reaching_init(body.as_bytes(), "n", at).flatten().map(|(_, at)| at);
+            let own = (bound == "let n = 1").then_some(0);
+            assert_eq!([init(place("use_it(")), init(place("last(")), init(place("after("))], [own, Some(0), Some(0)], "{arm}");
+        }
+    }
+
+    #[test]
+    fn a_borrowed_closure_binds_its_parameters() {
+        for borrow in ["", "move ", "&", "&mut ", "&mut move "] {
+            let body = format!("let n = 1; art.walk({borrow}|n| use_it(n)); last(n);");
+            let place = |text: &str| body.find(text).unwrap() + text.len();
+            let closure = body.find('|');
+            assert_eq!([place("use_it("), place("last(")].map(|at| inner_binding(body.as_bytes(), "n", at)), [closure, None], "{borrow}");
+        }
+        let operands = "let n = a & b | c | d; last(n);";
+        assert_eq!(inner_binding(operands.as_bytes(), "b", operands.find("| d").unwrap() + 2), None);
     }
 
     /// A lookup in another text of the same length does not find the binders of the first one, also

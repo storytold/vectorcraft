@@ -762,6 +762,26 @@ fn a_reference_to_an_unchecked_command_is_unchecked() {
     assert!(check_keys("x", "{a, …as paint.setFill}", &json!({"zzz": 1})).is_ok());
 }
 
+/// The keys of listed gradient mesh points are checked, also for a command whose own keys are not.
+#[test]
+fn a_misspelled_key_of_a_mesh_point_is_refused() {
+    let points = |key: &str| json!({"color": "#0000ff", "meshPoints": [{"id": 1, "index": 0, key: [1]}]});
+    for (id, unchecked) in [("paint.setFill", true), ("paint.lastColor", true), ("paint.sampleColor", false), ("transparency.set", false)] {
+        assert_eq!(UNCHECKED.contains(&id), unchecked, "{id}");
+        let step = |key: &str| json!({"commands": [{"command": id, "params": {"meshPoints": points(key)["meshPoints"]}}]});
+        for (command, params) in [(id, json!({"meshPoints": points("point")["meshPoints"]})), ("command.batch", step("point"))] {
+            match check_params(command, &params) {
+                Err(EngineError::BadParams { cmd, msg }) => {
+                    let expected = "unknown parameter `meshPoints[0].point`; did you mean `meshPoints[0].points`?";
+                    assert_eq!((cmd.as_str(), msg.as_str()), (id, expected), "{command}");
+                }
+                other => panic!("{command} {id}: {other:?}"),
+            }
+        }
+        assert_eq!(check_params("command.batch", &step("points")).err().map(|e| e.to_string()), None, "{id}");
+    }
+}
+
 #[test]
 fn a_batch_checks_its_steps() {
     let step = |params| json!({"commands": [{"command": "select.all"}, {"command": "file.new", "params": params}]});

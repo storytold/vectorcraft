@@ -190,7 +190,10 @@ impl Writer<'_> {
     /// other than the em box is written at the em size it is drawn at
     /// ([`vectorcraft_text::FontDb::font_heights_resolved`]). Type in a font only the document
     /// carries is live text only with that font embedded ([`Self::carried_font_outlines`]).
-    pub(super) fn text_node(&mut self, n: &Node, t: &TextObject) {
+    /// `isolated`: the type has nothing below it ([`Writer::wrapped`]).
+    pub(super) fn text_node(&mut self, n: &Node, t: &TextObject, isolated: bool) {
+        // Only the type path can be the lowest art: the characters and inline graphics can be over other paint.
+        let lowest = std::mem::take(&mut self.lowest);
         let doc = self.doc;
         let resolved = doc.inline_resolved(t);
         let heights = vectorcraft_text::FontDb::global().font_heights_resolved(&resolved);
@@ -323,12 +326,16 @@ impl Writer<'_> {
         }
         let id = self.id_attr(n);
         let a = self.attrs(&css::transparency(n));
+        let start = self.body.len();
         self.line(&format!("<g{id}{a}>"));
+        let art = self.body.len();
         self.depth += 1;
         if let Some(frame) = framed {
             let suppressed = self.suppress_identity;
             self.suppress_identity = true;
+            (self.wrapped, self.lowest) = (isolated || n.isolate, lowest);
             self.node_body(&frame);
+            self.lowest = false;
             self.suppress_identity = suppressed;
         }
         let bars = vectorcraft_text::decorations(&lay, db, t);
@@ -336,7 +343,7 @@ impl Writer<'_> {
         let tb = Some(t.xf.transform_rect_bbox(lay.bounds));
         let (below, above) = if own.is_none() { n.appearance.split_contents() } else { (&[][..], &[][..]) };
         let glyphs = |w: &mut Self, items: &[AppearanceItem]| {
-            if items.is_empty() {
+            if items.is_empty() || all.is_empty() {
                 return;
             }
             for (path, items) in all.rows(items) {
@@ -365,7 +372,7 @@ impl Writer<'_> {
         glyphs(self, above);
         self.anonymous = anonymous;
         self.depth -= 1;
-        self.line("</g>");
+        self.end_type_group(start, art);
     }
 
     /// The warning for type `t`, laid out as `lay`, that must be written as outlines because it is
@@ -483,7 +490,9 @@ impl Writer<'_> {
         let xf = self.xf * t.xf;
         let scale = stroke_scale(xf).filter(|_| t.runs.iter().any(|r| r.style.has_stroke()));
         let matrix = scale.map(|_| super::paint::exact_matrix(xf));
+        let start = self.body.len();
         self.line(&format!("<g{id}{a}{label}>"));
+        let art = self.body.len();
         self.depth += 1;
         self.xf = xf;
         for ((bp, run), glyphs) in runs.iter().zip(&t.runs).zip(&run_glyphs) {
@@ -525,7 +534,18 @@ impl Writer<'_> {
         }
         (self.xf, self.outer_xf, self.decimals) = saved;
         self.depth -= 1;
-        self.line("</g>");
+        self.end_type_group(start, art);
+    }
+
+    /// Ends the group of a type object that starts at `start`, with its content from `art` on. One without
+    /// content, as for spaces written as outlines, is taken out again, except where SVG Source shows each
+    /// object as its own element.
+    fn end_type_group(&mut self, start: usize, art: usize) {
+        if self.body.len() == art && !self.opts.editor_markers {
+            self.body.truncate(start);
+        } else {
+            self.line("</g>");
+        }
     }
 
     /// Point and area type, every laid-out line at its own position: wraps, indents, tabs and

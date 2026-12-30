@@ -310,10 +310,11 @@ pub struct Files {
 
 /// The language a run reads: ECMAScript 2015 and async functions with `es2015`
 /// ([`es2015_script`]), and otherwise ECMAScript 5.1 with the ExtendScript extensions, `const`
-/// statements ([`Options::var_constants`]) among them. Both read E4X. The other options are the
-/// default ones.
+/// statements ([`Options::var_constants`]) among them. Both read E4X and the statements that share
+/// names between script engines ([`Options::engine_statements`]). The other options are the default
+/// ones.
 pub fn run_options(es2015: bool) -> Options {
-    Options { es2015, es2017: es2015, e4x: true, var_constants: true, ..Options::default() }
+    Options { es2015, es2017: es2015, e4x: true, var_constants: true, engine_statements: true, ..Options::default() }
 }
 
 /// A script at `path` runs with [`vectorcraft_js::Options::es2015`] and

@@ -661,6 +661,7 @@ fn a_long_clipping_path_fill_that_is_knocked_out_is_drawn_in_parts() {
         ("a gradient", fill(gradient(1.0), |_| {}), true),
         ("opacity", fill(Paint::solid(Color::BLACK), |f| f.opacity = 0.5), false),
         ("a see-through gradient", fill(gradient(0.5), |_| {}), false),
+        ("overprint", fill(Paint::solid(Color::BLACK), |f| f.overprint = true), false),
     ];
     for (name, appearance, knockout) in cases {
         let mut d = squares(300, 255, |clip, _| clip.appearance = appearance.into());
@@ -673,6 +674,21 @@ fn a_long_clipping_path_fill_that_is_knocked_out_is_drawn_in_parts() {
         assert_eq!(pdf.replace(' ', "").contains("/Ktrue"), knockout, "{name}");
         let outlines = outlines(&pdf);
         assert_eq!(outlines.too_long(), 0, "{name}: {outlines:?}");
+    }
+}
+
+/// A long opaque path that knocks out the fill of a clipping path is drawn in the PDF knockout group,
+/// unless its fill overprints or the object has a blend mode: then it is drawn through soft masks.
+#[test]
+fn a_long_path_that_overprints_or_blends_over_a_clipping_path_fill_is_drawn_through_soft_masks() {
+    for (overprint, blend, knockout) in [(false, BlendMode::Normal, true), (true, BlendMode::Normal, false), (false, BlendMode::Multiply, false)] {
+        let mut d = painted(grid(300), fill(Paint::solid(Color::BLACK), |f| f.overprint = overprint));
+        in_filled_knockout_clip(&mut d, |n| (n.opacity, n.blend) = (0.5, blend));
+        let pdf = pdf(&d);
+        assert_eq!(pdf.replace(' ', "").contains("/Ktrue"), knockout, "overprint {overprint}, {blend:?}");
+        if !knockout {
+            assert_eq!(outlines(&pdf).too_long(), 0, "overprint {overprint}, {blend:?}");
+        }
     }
 }
 

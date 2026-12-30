@@ -1,0 +1,1 @@
+File › Place and File › Open of an RTF file start each list again in every footnote and endnote, as they do for a Word `.docx` or `.doc` document, and a list of the text goes on counting after a note. The Rich Text Format Specification does not say how lists count in notes, so this is VectorCraft's own rule. Tests: `crates/text-import/src/rtf/lists.rs`.

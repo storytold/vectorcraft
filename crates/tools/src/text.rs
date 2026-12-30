@@ -210,10 +210,15 @@ struct OwnEdit {
     done: bool,
 }
 
-/// What Undo and Redo change in the tool, kept when a `command.batch` begins so that a batch that
-/// fails and is rolled back puts it back ([`TypeTool::batch_notice`]).
+/// What Undo and Redo change in the tool, and what a command that ends the edit clears, kept when a
+/// `command.batch` begins so that a batch that fails and is rolled back puts it back
+/// ([`TypeTool::batch_notice`]).
 struct HistoryState {
     editing: Option<NodeId>,
+    fresh: Option<NodeId>,
+    before_new: Option<DrawingSelection>,
+    story: Vec<NodeId>,
+    prev_tool: Option<String>,
     caret: usize,
     anchor: usize,
     goal_x: Option<f64>,
@@ -290,7 +295,8 @@ pub struct TypeTool {
     /// The canvas sets it; choosing the Type tool another way (the toolbar) leaves it unset, and
     /// Escape then goes to the Selection tool. Clicks that end editing or move it to other text
     /// keep it. Choosing another tool clears it, and so does deactivating this tool when another
-    /// document or another window of the document becomes active.
+    /// document or another window of the document becomes active. The Eyedropper holds it with the
+    /// highlighted characters and gives it back with them.
     prev_tool: Option<String>,
     /// Text object being edited.
     editing: Option<NodeId>,
@@ -1177,12 +1183,17 @@ impl TypeTool {
     }
 
     /// A `command.batch` began (`batch.begin`), ended (`batch.end`), or failed and was rolled back
-    /// (`batch.rollBack`). After a rollback, what the batch's Undo and Redo steps changed in the tool
-    /// is as it was at the batch's start, when the tool still edits the same object.
+    /// (`batch.rollBack`). After a rollback, the edit the tool had at the batch's start goes on as it
+    /// was then, also when a step ended it: type the tool made is still new, and the selection from
+    /// before it and the tool to go back to are kept.
     fn batch_notice(&mut self, what: &str) {
         match what {
             "batch.begin" => self.batches.push(HistoryState {
                 editing: self.editing,
+                fresh: self.fresh,
+                before_new: self.before_new.clone(),
+                story: self.story.clone(),
+                prev_tool: self.prev_tool.clone(),
                 caret: self.caret,
                 anchor: self.anchor,
                 goal_x: self.goal_x,
@@ -1200,11 +1211,12 @@ impl TypeTool {
                     && s.editing.is_some()
                 {
                     // A step moved the edit to another frame (Change Case selects characters that
-                    // flowed into the next frame): the rollback puts the document back, and the edit
-                    // goes back to the frame it was in.
+                    // flowed into the next frame) or ended it (Split Text replaces the type): the
+                    // rollback puts the document back, and the edit goes back to the frame it was in.
                     if let Some(id) = s.editing.filter(|id| self.editing != Some(*id)) {
                         self.start_editing(id, s.caret);
                     }
+                    (self.fresh, self.before_new, self.story, self.prev_tool) = (s.fresh, s.before_new, s.story, s.prev_tool);
                     (self.caret, self.anchor, self.goal_x) = (s.caret, s.anchor, s.goal_x);
                     (self.known, self.look, self.edits, self.stepped, self.preedit) = (s.known, s.look, s.edits, s.stepped, s.preedit);
                 }

@@ -108,6 +108,22 @@ fn extras_are_written_flat_in_order() {
     assert_eq!(n.extras(), &NodeExtras::default());
 }
 
+/// Scaling a path sets the axes of its ports, which no other part of the extras goes with.
+#[test]
+fn a_scaled_path_has_only_ports() {
+    let line = craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(4.0, 2.0)], false);
+    let mut n = Node::path(NodeId(7), PathData::single(line), Appearance::default_art());
+    assert!(n.extras().only_ports(), "a node without extras");
+    n.transform(Affine::scale(2.0), false);
+    assert_ne!(n.extras(), &NodeExtras::default());
+    assert!(n.extras().only_ports(), "scaled");
+    n.transform(Affine::scale_non_uniform(1.0, 0.0), false);
+    assert!(n.extras().port_segment_delta.is_some());
+    assert!(n.extras().only_ports(), "flattened");
+    n.extras_mut().pixel_aligned = true;
+    assert!(!n.extras().only_ports(), "a setting beside the ports");
+}
+
 /// A copy of a node has the node's own value of every field, with each switch on by itself, and
 /// shares the appearance and the children.
 #[test]
@@ -2501,7 +2517,7 @@ fn crop_marks_of_a_group_of_clipping_pieces_go_around_all_of_them() {
     assert_eq!(kept, ids[1..], "only the effects that change shapes stay beside the marks");
     let painted: Vec<bool> = marks.children().unwrap().iter().map(|c| c.strokes_as_clip()).collect();
     assert_eq!(painted, [false, false], "no stroke is drawn with the marks");
-    assert_eq!(marks.geometric_bounds(), Some(reach.union(Rect::new(30.0, 0.0, 40.0, 10.0))));
+    assert_eq!(marks.visual_bounds(), Some(reach.union(Rect::new(30.0, 0.0, 40.0, 10.0))));
 
     // An image clips by its frame, which the marks go around without its pixels.
     let xf = Affine::translate((50.0, 0.0));
@@ -2511,6 +2527,10 @@ fn crop_marks_of_a_group_of_clipping_pieces_go_around_all_of_them() {
     let stroke = framed.clip_paint().stroke.unwrap();
     assert!(matches!(stroke.children().unwrap()[2].kind, NodeKind::Path { .. }), "the image is not drawn over the art");
     assert_eq!(stroke.geometric_bounds(), Some(Rect::new(0.0, 0.0, 60.0, 20.0)));
+    // A stroke of the group paints around the pieces, and not around the frame.
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let painted: Vec<_> = stroke.children().unwrap().iter().map(|c| c.painted_by_container(&look, None)).collect();
+    assert_eq!(painted, [Some(Rect::new(-2.0, -2.0, 12.0, 12.0)), Some(Rect::new(28.0, -2.0, 42.0, 12.0)), None]);
 
     pieces.appearance.effects[3].visible = false;
     assert!(pieces.clip_crop_marks().is_none(), "hidden Crop Marks draw nothing");
@@ -2618,6 +2638,97 @@ fn crop_marks_split_nested_clipping_pieces_without_marks_of_their_own() {
     let marked = &inner.children().unwrap()[0].children().unwrap()[0];
     assert!(marked.appearance.has_crop_marks());
     assert_eq!(marked.children().unwrap().len(), 2);
+}
+
+/// A nested group with a Transform effect stays whole in the stroke pass. The fill of the group around it
+/// goes to its stroked piece, and its other piece, at any depth, is marked to take none of it.
+#[test]
+fn group_paint_leaves_out_unstroked_members_of_whole_nested_clipping_pieces() {
+    let square = |id: u64, x: f64, look| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look);
+    let stroked = square(1, 0.0, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+    let inner = Node::group(NodeId(6), vec![Arc::new(stroked), Arc::new(square(2, 30.0, Appearance::default()))]);
+    let mut nested = Node::group(NodeId(3), vec![Arc::new(inner), Arc::new(square(7, 60.0, Appearance::default()))]);
+    nested.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"rotate": 30}), visible: true });
+    let mut pieces = Node::group(NodeId(5), vec![Arc::new(nested)]);
+    pieces.extras_mut().clip_pieces = true;
+    pieces.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    pieces.appearance.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true });
+
+    let mut left_out = vec![];
+    pieces.clip_paint().stroke.unwrap().walk(&mut |n| {
+        if n.path_data().is_some() {
+            left_out.push((n.id, n.extras().operand_instance));
+        }
+    });
+    assert_eq!(left_out, [(NodeId(1), false), (NodeId(2), true), (NodeId(7), true)]);
+}
+
+/// The marks of a stroked square without its stroke have the path of the square, for its effects to
+/// change, and the visual bounds of the square with its stroke, which paints nothing, and with a contour
+/// fill that reaches past it. A square in perspective has its visual box as the path.
+#[test]
+fn crop_marks_without_strokes_keep_the_path_and_the_reach_of_the_stroke() {
+    use crate::color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+    let square = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let mut piece = Node::path(NodeId(1), shapes::rectangle(square), look);
+    piece.appearance.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true });
+    let aligned = |align| {
+        let mut n = piece.clone();
+        n.appearance.stroke_mut().unwrap().align = align;
+        n
+    };
+    let mut projected = piece.clone();
+    let mut perspective = crate::PerspectiveAttachment::new("left", 0.0);
+    perspective.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+    projected.extras_mut().perspective = Some(Box::new(perspective));
+    let mut filled = piece.clone();
+    filled.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint {
+        contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward, ..Default::default() }),
+        ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
+    })));
+    let cases = [
+        ("inside", aligned(crate::StrokeAlign::Inside), true),
+        ("centered", aligned(crate::StrokeAlign::Center), true),
+        ("outside", aligned(crate::StrokeAlign::Outside), true),
+        ("in perspective", projected, false),
+        ("contour fill", filled, true),
+    ];
+    let mut reaches = vec![];
+    for (what, piece, keeps_path) in cases {
+        let marks = piece.clip_crop_marks().unwrap();
+        assert!(!marks.strokes_as_clip() && !marks.appearance.has_drawn_stroke(), "{what}: no stroke is drawn");
+        assert_eq!(marks.path_data() == piece.path_data(), keeps_path, "{what}");
+        let reach = piece.visual_bounds().unwrap();
+        assert_eq!(marks.visual_bounds(), Some(reach), "{what}");
+        reaches.push(reach);
+    }
+    assert_eq!(reaches[..3], [square, square.inflate(2.0, 2.0), square.inflate(4.0, 4.0)]);
+}
+
+/// Without a region, a group of clipping pieces draws its Crop Marks alone over the art. A clipping path
+/// and pieces with a region draw their strokes, and pieces without strokes do not ask for the region.
+#[test]
+fn clipping_pieces_draw_strokes_over_the_art_with_a_region_only() {
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let piece = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+    let mut pieces = Node::group(NodeId(2), vec![Arc::new(piece.clone())]);
+    pieces.extras_mut().clip_pieces = true;
+    let over = |clip: &Node, region: bool| clip.strokes_over_clip(clip.clip_paint().stroke, || region);
+    assert_eq!(over(&pieces, false), None);
+    assert_eq!(over(&pieces, true), pieces.clip_paint().stroke);
+    let mut path = piece;
+    path.set_clipping_path(true);
+    let stroke = over(&path, false).unwrap();
+    assert_eq!(stroke.appearance.stroke_paint(), Paint::solid(Color::BLACK));
+    assert_eq!(pieces.strokes_over_clip(None, || panic!("no stroke needs a region")), None);
+
+    pieces.appearance.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true });
+    let marks = over(&pieces, false).unwrap();
+    assert!(marks.appearance.has_crop_marks());
+    let mut painted = 0;
+    marks.walk(&mut |n| painted += usize::from(n.strokes_as_clip()));
+    assert_eq!(painted, 0, "the marks have no stroke");
 }
 
 /// Beside a stroked piece, a nested group that is in the stroke pass for Crop Marks alone keeps no effect

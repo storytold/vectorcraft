@@ -6,6 +6,7 @@ mod stacked;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
+use super::ai::PaintRoom;
 use super::layers::closed_where_ends_meet;
 use super::slots::{
     Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, box_with_line, covered, extent, join_pieces,
@@ -120,6 +121,26 @@ impl<'a> StoryReads<'a> {
             self.read.entry(n).or_insert_with(|| self.texts?.story(n as usize).map(Arc::new)).clone()
         };
         infos.iter().map(story).collect()
+    }
+
+    /// What `f` makes from the stories, the type it makes being measured and dropped ([`Texts::measured`]).
+    pub(super) fn measured<T>(&self, f: impl FnOnce() -> T) -> T {
+        match self.texts {
+            Some(texts) => texts.measured(f),
+            None => f(),
+        }
+    }
+
+    /// The room that the file has now for the paints of its type ([`Texts::paint_room`]).
+    pub(super) fn paint_room(&self) -> Option<PaintRoom> {
+        self.texts?.paint_room()
+    }
+
+    /// Puts that room back to `room`, where the type made since is dropped ([`Texts::set_paint_room`]).
+    pub(super) fn set_paint_room(&self, room: Option<PaintRoom>) {
+        if let Some(texts) = self.texts {
+            texts.set_paint_room(room);
+        }
     }
 
     /// The own scale ([`Story::own_scale`]) of the text object made from frame `frame` of story
@@ -262,9 +283,7 @@ pub(super) fn make_slots(
         .map(|(k, info)| {
             let t = template?;
             let story = stories.get(k)?.as_ref()?;
-            let id = NodeId(0);
-            let node = if info.in_symbol { story.symbol_node(id, info.frame, t, to_doc) } else { story.node(id, info.frame, t, to_doc) };
-            let mut node = node?;
+            let mut node = story.node(NodeId(0), info.frame, t, to_doc)?;
             let bound = match &mut node.kind {
                 NodeKind::Text(text) => bind_fonts(text),
                 _ => false,
@@ -288,7 +307,7 @@ pub(super) fn make_slots(
 /// ([`Story::blank_frame_node`]). `None` for any other slot. The settings left out of its paragraphs
 /// are added to `notes`, as made type's are.
 pub(super) fn blank_frame(info: &SlotInfo, story: &Story, template: (f64, f64), to_doc: Affine, notes: &mut TypeNotes) -> Option<Made> {
-    let node = story.blank_frame_node(NodeId(0), info.frame, template, to_doc, info.in_symbol)?;
+    let node = story.blank_frame_node(NodeId(0), info.frame, template, to_doc)?;
     notes.left_out_of(story);
     let (node, region) = placed(info, story, node, template, to_doc);
     Some((Box::new(node), region))
@@ -4034,7 +4053,7 @@ mod tests {
 
     /// The shown slot of `frame` of `story`, with no look, group or path of its own.
     fn slot_info(story: Option<u32>, frame: usize) -> SlotInfo {
-        SlotInfo { id: NodeId(0), story, frame, shown: true, art_path: None, look: None, group: None, key: false, in_symbol: false }
+        SlotInfo { id: NodeId(0), story, frame, shown: true, art_path: None, look: None, group: None, key: false }
     }
 
     /// The page's hidden type goes into the hidden slot that lacks its type, never into the slots of a

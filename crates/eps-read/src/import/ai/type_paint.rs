@@ -107,6 +107,15 @@ impl NewNames {
     }
 }
 
+/// The state of a file's room for the paints of its type at one time ([`TypePaint::paint_room`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PaintRoom {
+    /// The bytes left.
+    left: usize,
+    /// A run had gone without its paint for want of room.
+    left_out: bool,
+}
+
 /// What the art styles that paint a file's type are read with, and the room left for their copies.
 #[derive(Debug)]
 pub(crate) struct FilePaints {
@@ -133,6 +142,26 @@ impl FilePaints {
     /// Gives back `size` bytes that [`Self::take`] spent.
     fn give_back(&self, size: usize) {
         self.room.fetch_add(size, Relaxed);
+    }
+
+    /// What `f` makes, with the copies of the paints it takes not counted once it returns: `f` makes type
+    /// that is measured and dropped. The copies of `f` are held to the room that is left.
+    fn measured<T>(&self, f: impl FnOnce() -> T) -> T {
+        let before = self.paint_room();
+        let out = f();
+        self.set_paint_room(before);
+        out
+    }
+
+    /// What is left of the room, and whether a run went without its paint.
+    fn paint_room(&self) -> PaintRoom {
+        PaintRoom { left: self.room.load(Relaxed), left_out: self.left_out.load(Relaxed) }
+    }
+
+    /// Puts the room back to `room`, which [`Self::paint_room`] gave before type that is dropped was made.
+    fn set_paint_room(&self, room: PaintRoom) {
+        self.room.store(room.left, Relaxed);
+        self.left_out.store(room.left_out, Relaxed);
     }
 
     /// Spends `size` bytes of the room, when that many are left. Whether they were.
@@ -174,7 +203,7 @@ impl TypePaint {
         Arc::new(Self { kind: Kind::Gradient(Box::new(instance)), file: file.clone(), size: OnceLock::new() })
     }
 
-    /// Is it a gradient? Type in a symbol doesn't take one (`ate::Story::symbol_node`).
+    /// Is it a gradient? The later frames of a thread, which hold no text, take none.
     pub(crate) fn is_gradient(&self) -> bool {
         matches!(self.kind, Kind::Gradient(_) | Kind::Read(Paint::Gradient(_)))
     }
@@ -199,6 +228,22 @@ impl TypePaint {
             Kind::Read(Paint::Pattern { xf, .. }) => pattern_places(&keep_read_flat(*xf, to_page * *xf)),
             _ => self.is_gradient() && self.size().is_some(),
         }
+    }
+
+    /// What `f` makes, its copies of the file's paints not counted once it returns
+    /// ([`FilePaints::measured`]).
+    pub(crate) fn measured<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.file.measured(f)
+    }
+
+    /// The room that the file's paints have now.
+    pub(crate) fn paint_room(&self) -> PaintRoom {
+        self.file.paint_room()
+    }
+
+    /// Puts the file's room back to `room`, where the type made since is dropped.
+    pub(crate) fn set_paint_room(&self, room: PaintRoom) {
+        self.file.set_paint_room(room);
     }
 
     /// Has a run of the file gone without its paint for want of room ([`MAX_TYPE_PAINT`])?

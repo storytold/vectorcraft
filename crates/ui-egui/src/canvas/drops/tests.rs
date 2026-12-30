@@ -1129,6 +1129,58 @@ fn a_linked_paint_drag_keeps_its_colors_in_another_document() {
     assert!(fill(&app, target).is_registration(), "Registration stays linked");
 }
 
+/// The gradient of one object dragged onto another fits that object and keeps its aspect ratio.
+#[test]
+fn a_dragged_gradient_keeps_its_aspect_ratio_on_the_art_it_lands_on() {
+    for (kind, aspect) in [("radial", 50.0), ("diamond", 25.0), ("conic", -50.0)] {
+        let (mut app, ctx) = app_with_canvas();
+        app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 100, "height": 100})).unwrap();
+        app.run("paint.setFill", json!({"gradient": {"kind": kind, "aspect": aspect}})).unwrap();
+        let dragged = crate::panels::current_paints(&app).0;
+        assert!(matches!(&dragged, Paint::Gradient(g) if g.geom.is_some()), "{kind}: the dragged gradient has a vector");
+        let source = app.session.active().map(|st| (st.uid, st.reverts));
+        let target = NodeId(app.run("shape.rectangle", json!({"x": 200, "y": 20, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap());
+        app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        let payload = Payload::Panel(PanelDrag::paint_from(dragged, source));
+        drop_at(&mut app, payload, Point::new(250.0, 70.0), DropOperation::Move).unwrap();
+        let Paint::Gradient(dropped) = app.session.active().unwrap().doc.node(target).unwrap().appearance.fill_paint() else {
+            panic!("{kind}: a gradient fill")
+        };
+        let on = dropped.resolve(craft_geom::Rect::new(200.0, 20.0, 300.0, 120.0));
+        assert!((on.aspect - aspect / 100.0).abs() < 1e-9, "{kind}: {on:?}");
+        assert!((on.start.x - 250.0).abs() < 1e-9 && (on.start.y - 70.0).abs() < 1e-9, "{kind}: centered on the target: {on:?}");
+    }
+}
+
+/// A radial gradient dragged onto an object of another size keeps its focal point at the same place
+/// in the ellipse. One that a file gives a negative aspect ratio is dropped with the ratio's size.
+#[test]
+fn a_dragged_radial_gradient_keeps_its_focal_point_on_the_art_it_lands_on() {
+    for file_aspect in [0.5, -0.5] {
+        let (mut app, ctx) = app_with_canvas();
+        app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 100, "height": 100})).unwrap();
+        let gradient = json!({"kind": "radial", "start": [70, 70], "end": [120, 70], "aspect": 50, "focal": [90, 75]});
+        app.run("paint.setFill", json!({"gradient": gradient})).unwrap();
+        let mut dragged = crate::panels::current_paints(&app).0;
+        let Paint::Gradient(g) = &mut dragged else { panic!("a gradient fill") };
+        g.geom.as_mut().unwrap().aspect = file_aspect;
+        let source = app.session.active().map(|st| (st.uid, st.reverts));
+        let target = NodeId(app.run("shape.rectangle", json!({"x": 200, "y": 20, "width": 200, "height": 200})).unwrap()["id"].as_u64().unwrap());
+        app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        let payload = Payload::Panel(PanelDrag::paint_from(dragged, source));
+        drop_at(&mut app, payload, Point::new(300.0, 120.0), DropOperation::Move).unwrap();
+        let Paint::Gradient(dropped) = app.session.active().unwrap().doc.node(target).unwrap().appearance.fill_paint() else {
+            panic!("a gradient fill")
+        };
+        let on = dropped.geom.expect("a placed gradient");
+        assert!((on.aspect - 0.5).abs() < 1e-9, "{file_aspect}: {on:?}");
+        // The object is twice as large, and so are the distances from the center.
+        assert!(on.focal.is_some_and(|f| (f - Point::new(340.0, 130.0)).hypot() < 1e-6), "{file_aspect}: {on:?}");
+    }
+}
+
 #[test]
 fn a_registration_tint_drop_keeps_its_link_in_another_document() {
     let (mut app, ctx) = app_with_canvas();

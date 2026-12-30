@@ -2301,10 +2301,12 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         // Objects pasted into each parent so far (keeps their order in front and back pastes).
         let mut placed: BTreeMap<Option<NodeId>, usize> = BTreeMap::new();
         let mut new_ids = vec![];
+        let parts: Vec<Arc<Node>> = clip.nodes.iter().cloned().map(Arc::new).collect();
         for xf in placements {
             let mut frames = HashMap::new();
-            for (k, n) in clip.nodes.iter().enumerate() {
-                let mut c = d.reid(n);
+            // A pasted connector is attached to the objects pasted with it.
+            let copies = d.reid_connector_parts(&parts);
+            for (k, (n, mut c)) in clip.nodes.iter().zip(copies).enumerate() {
                 if !clip.text_threads.is_empty() {
                     pasted_frame_ids(n, &c, &mut frames);
                 }
@@ -2348,8 +2350,6 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                             let count = children.len();
                             for (offset, child) in children.into_iter().enumerate() {
                                 let mut child_node = Arc::unwrap_or_clone(child);
-                                let child_id = d.alloc_id();
-                                child_node.id = child_id;
                                 child_node.appearance = Default::default();
                                 if let NodeKind::Path { live, .. } = &mut child_node.kind {
                                     *live = None;
@@ -2410,7 +2410,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         // The graphs already in the document that draw with a design the paste added are drawn
         // again with it; the pasted ones already draw with it.
         if !imported.added_designs.is_empty() {
-            super::graph::refresh_graphs(d, &imported.added_designs, &new_ids, &imported.added_symbols)?;
+            super::graph::refresh_graphs(d, &imported.added_designs, &new_ids, &imported.added_symbols, &imported.added_patterns)?;
         }
         sel.set(new_ids.iter().copied());
         // Copied ruler guides (#3226): on the layer new art goes to, moved as the objects are (a

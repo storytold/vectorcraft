@@ -1021,6 +1021,7 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
                 darkened: _,
                 open: _,
                 part: _,
+                measure_for_marks: _,
             } = m;
             give_fields!(a, b, n: paint, opacity, blend, visible, effects, overprint);
         }
@@ -1035,6 +1036,7 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         plate_source: _,
         brush_placement: _,
         measure_in_clip_fill: _,
+        measure_for_marks: _,
         darkened: _,
         paint,
         width,

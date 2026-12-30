@@ -20,14 +20,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect};
+use craft_geom::{Affine, FillRule, PathData, Point, Rect};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind};
 use vectorcraft_three_d::{Extrude, FaceMap, Facet, MapCell, MeshFace, PlanarFace, Revolve, SolidSurface, SurfaceKind, View};
 
 use super::{
-    MAX_ELEMENTS, MAX_SURFACE_CUTS, MAX_SURFACE_POINTS, NotMapped, SURFACE_TOLERANCE, SymbolArt, Unrolled, anchors, counterclockwise, lap, map_path,
+    MAX_ELEMENTS, MAX_SURFACE_CUTS, MAX_SURFACE_POINTS, NotMapped, SURFACE_TOLERANCE, SymbolArt, Unrolled, anchors, counterclockwise, lap, map_front,
     straight_pieces, takes_lap, triangle_map,
 };
 
@@ -437,29 +437,7 @@ impl<'a> MapArt<'a> {
             if least > room {
                 return None;
             }
-            let mut rule = piece.rule;
-            let mapped = match map_path(&placed, map, affine, room) {
-                Err(NotMapped::Behind) => {
-                    // Part of it is at or behind the eye: the part in front is drawn.
-                    let Some(part) = placed.bounds().and_then(|b| map.mapped_part(b)) else { continue };
-                    let Some(&first) = part.first() else { continue };
-                    let mut front = BezPath::new();
-                    front.move_to(first);
-                    part.iter().skip(1).for_each(|p| front.line_to(*p));
-                    front.close_path();
-                    let cut = craft_pathops::boolean(
-                        &placed,
-                        piece.rule,
-                        &PathData::from_bezpath(&front),
-                        FillRule::NonZero,
-                        craft_pathops::BoolOp::Intersect,
-                    );
-                    rule = FillRule::NonZero;
-                    map_path(&cut, map, affine, room)
-                }
-                done => done,
-            };
-            let mapped = match mapped {
+            let (mapped, rule) = match map_front(&placed, piece.rule, map, affine, room) {
                 Ok(mapped) => mapped,
                 Err(NotMapped::Full) => return None,
                 Err(NotMapped::Behind) => continue,
@@ -636,7 +614,8 @@ impl MeshMaps {
             }
         }
         let [r, g, b, alpha] = color;
-        let graphics = super::MeshGraphics { face, graphics: vec![], map: Some(map), center, unrolled, art, opacity: 1.0, object: alpha };
+        let graphics =
+            super::MeshGraphics { face, graphics: vec![], map: Some(map), center, unrolled, art, opacity: 1.0, object: alpha, recolor: None };
         Some(crate::SolidMesh { graphics: Some(graphics), ..crate::SolidMesh::plain(mesh, [r, g, b, if self.bare { 0.0 } else { alpha }]) })
     }
 }

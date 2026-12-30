@@ -16,7 +16,7 @@ use crate::{VectorcraftApp, brand, font_studio, panel_docking, panels, prefs_dia
 
 mod features;
 
-use features::{Feature, SECTIONS, Section, Shows, When};
+use features::{Feature, RELEASE, SECTIONS, Section, Shows, When};
 
 /// The command that opens the list.
 pub(crate) const COMMAND: &str = "help.whatsNew";
@@ -169,7 +169,7 @@ fn list(made: MadeFor) -> WhatsNew {
     });
     let notes = format!("{}/releases", vectorcraft_engine::cmd::help::github_url());
     WhatsNew::new(entries).and_then(|list| list.release_notes(notes)).unwrap_or_else(|e| {
-        log::error!("What's New has no entries: {e}");
+        log::error!("What's New for {RELEASE} has no entries: {e}");
         WhatsNew::default()
     })
 }

@@ -117,8 +117,8 @@ pub(super) struct ArtSource {
     pub(super) open_filled_as_closed: bool,
     /// Another thread should read it.
     pub(super) heavy: bool,
-    /// What the outlines of the clipping paths depend on outside the document ([`outside_inputs`]);
-    /// None when every clipping path is plain.
+    /// What the outlines of the clipping paths, and for the Shape Builder which art is on a locked
+    /// artboard, depend on outside the document ([`outside_inputs`]); None when neither depends on it.
     outside: Option<(u64, u64)>,
 }
 
@@ -131,8 +131,15 @@ impl ArtSource {
 
     fn of(doc: &Document, roots: Vec<NodeId>, live: bool, open_filled_as_closed: bool) -> Self {
         let weight = Weight::of(doc, &roots, live);
-        let outside = weight.live_masks.then(outside_inputs);
+        // Live Paint faces do not depend on the artboards.
+        let locks = !live && doc.artboards.iter().any(|a| a.locked);
+        let outside = (weight.live_masks || locks).then(outside_inputs);
         Self { doc: doc.clone(), roots, live, open_filled_as_closed, heavy: weight.is_heavy(), outside }
+    }
+
+    /// Does what this reads depend on the fonts, the plug-ins and the placed files too?
+    pub(super) fn reads_outside(&self) -> bool {
+        self.outside.is_some()
     }
 
     /// Reads the inputs, cut to where the clipping masks around them show them.

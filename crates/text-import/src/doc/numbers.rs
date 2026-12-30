@@ -65,7 +65,7 @@ pub(super) struct Numbers {
 }
 
 /// The style that writes the format `nfc` (MSONFC); None for a format VectorCraft doesn't have.
-fn style(nfc: u16) -> Option<NumberStyle> {
+pub(super) fn style(nfc: u16) -> Option<NumberStyle> {
     Some(match nfc {
         // decimal, decimalHalfWidth, and msonfcChnDbNum4, which is decimal too.
         0x00 | 0x0F | 0x28 => NumberStyle::Arabic,

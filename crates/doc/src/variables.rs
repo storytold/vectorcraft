@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::graph::csv_gives;
 use super::{Document, LockedArtboards, NodeId, NodeKind, TextKind};
 
 /// What a variable drives.
@@ -83,6 +84,12 @@ impl DataValue {
                 | (Self::Graph(_), VariableKind::Graph)
         )
     }
+
+    /// Whether `held`, what the art holds as [`Document::captured_values`] read it, is what applying this value gives. A
+    /// graph value is compared by the data a graph keeps of it ([`csv_gives`]).
+    fn is_held_as(&self, held: &Self) -> bool {
+        self == held || matches!((self, held), (Self::Graph(csv), Self::Graph(held)) if csv_gives(csv, held))
+    }
 }
 
 /// One named row of values, applied with `dataset.select`.
@@ -99,7 +106,7 @@ impl DataSet {
     /// or group and the variable isn't a visibility variable) isn't drift: the row keeps it, and
     /// applying it again would skip it too.
     pub fn matches(&self, current: &BTreeMap<String, DataValue>) -> bool {
-        self.values.iter().all(|(k, v)| current.get(k).is_none_or(|c| c == v))
+        self.values.iter().all(|(k, v)| current.get(k).is_none_or(|c| v.is_held_as(c)))
     }
 }
 
@@ -333,5 +340,50 @@ mod tests {
         }
         assert_eq!(indexed["Title"], [NodeId(2), NodeId(8)]);
         assert_eq!(indexed["title"], [NodeId(5)]);
+    }
+
+    #[test]
+    fn a_graph_value_matches_the_graph_that_holds_its_data() {
+        let held = BTreeMap::from([("Chart".to_string(), DataValue::Graph(",North,South\nQ1,3,2\nQ2,5,4\n".into()))]);
+        let matches = |value: DataValue| DataSet { name: "A".into(), values: BTreeMap::from([("Chart".to_string(), value)]) }.matches(&held);
+        for csv in [
+            ",North,South\nQ1,3,2\nQ2,5,4\n",
+            ",North,South\nQ1,3,2\nQ2,5,4",
+            ",North,South,,\nQ1,3,2\n,,\nQ2,5,4\n\"\"",
+            "\tNorth\tSouth\nQ1\t3.0\t2\nQ2\t5\t4",
+        ] {
+            assert!(matches(DataValue::Graph(csv.into())), "{csv:?}");
+        }
+        for csv in [
+            "",
+            ",North,South",
+            ",North,South\nQ1,3,2\nQ2,5,1",
+            ",North,South\nQ1,3,2",
+            ",North,East\nQ1,3,2\nQ2,5,4",
+            ",North,South\nQ2,5,4\nQ1,3,2",
+        ] {
+            assert!(!matches(DataValue::Graph(csv.into())), "{csv:?}");
+        }
+        assert!(!matches(DataValue::Text(",North,South\nQ1,3,2\nQ2,5,4\n".into())), "a text value");
+    }
+
+    /// A graph keeps 256 series and 10,000 rows of the data it is given, so a value matches it whatever its other cells
+    /// hold, as long as the ones that the graph keeps are the same.
+    #[test]
+    fn a_graph_value_past_the_limits_of_a_graph_matches_the_part_a_graph_keeps() {
+        let shown = |csv: &str, held: &str| DataValue::Graph(csv.into()).is_held_as(&DataValue::Graph(held.into()));
+        let names = ",S".repeat(300);
+        let ones = |n: usize| ",1".repeat(n);
+        let wide = format!("{names}\nQ1{}\nQ2,2\n", ones(256));
+        // The graph writes each row as long as the longest one that it keeps.
+        let held = format!("{names}\nQ1{}\nQ2,2{}\n", ones(256), ",".repeat(255));
+        assert!(shown(&wide, &held));
+        assert!(shown(&format!("{names}\nQ1{}\nQ2,2", ones(300)), &held));
+        assert!(!shown(&format!("{names}\nQ1{},2{}\nQ2,2", ones(255), ones(44)), &held), "another last number that the graph keeps");
+        assert!(!shown(&format!("{names}\nQ1{}\nQ2,2", ones(255)), &held), "a number less");
+        let tall = |n: usize| format!(",North\n{}", "Q,1\n".repeat(n));
+        assert!(shown(&tall(10_001), &tall(10_000)));
+        assert!(!shown(&tall(9_999), &tall(10_000)));
+        assert!(!shown(&tall(10_000), &tall(9_999)));
     }
 }

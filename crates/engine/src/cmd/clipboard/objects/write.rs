@@ -189,7 +189,8 @@ impl<'a> Writer<'a> {
         cms::for_document(rgb.filter(|_| self.profiles[0].is_some()).or(Some(cms::SRGB)), cmyk)
     }
 
-    pub(super) fn payload(mut self) -> Option<Payload> {
+    /// The clipboard's objects, or what a Copy says when it goes without this format.
+    pub(super) fn payload(mut self) -> Result<Payload, &'static str> {
         let origin = self.clip.source_artboard.map_or(Point::ZERO, |r| r.origin());
         let to_page = Affine::translate(-origin.to_vec2());
         // Document ids are only unique within a process.
@@ -212,8 +213,11 @@ impl<'a> Writer<'a> {
                 bounds = Some(bounds.map_or(b, |a| a.union(b)));
             }
             roots.extend(self.node(&n, false, Mode::Full, &mut Vec::new()));
-            if self.over_offer_limit() || !self.missing.is_empty() {
-                return None;
+            if self.over_offer_limit() {
+                return Err(super::TOO_MUCH_FOR_OBJECTS);
+            }
+            if !self.missing.is_empty() {
+                return Err(super::NO_FALLBACK_FOR_OBJECTS);
             }
         }
         self.join_text_threads(&mut roots);
@@ -222,7 +226,7 @@ impl<'a> Writer<'a> {
         for file in self.images.into_files() {
             self.payload.add_asset(file.mime, file.bytes);
         }
-        Some(self.payload)
+        Ok(self.payload)
     }
 
     /// What the writer holds now, for [`Self::drop_since`].

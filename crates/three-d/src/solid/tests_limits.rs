@@ -177,6 +177,17 @@ fn many_empty_contours_and_invalid_handles_are_refused_before_sampling() {
     assert_eq!(inflate(&bad, FillRule::NonZero, b, Inflate::default(), turned()), Err("The shape contains invalid coordinates".to_string()));
 }
 
+#[test]
+fn solid_outline_limits_ignore_unused_open_handles() {
+    let mut open = SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(Point::from), false);
+    let plain = PathData::single(open.clone());
+    open.anchors[0].h_in = Point::new(f64::INFINITY, 0.0);
+    open.anchors[2].h_out = Point::new(0.0, f64::INFINITY);
+    let handled = PathData::single(open);
+    assert_eq!(rings::check_outline(&handled, 10), Ok(()));
+    assert_eq!(rings::curve_pieces(&handled, 10.0, 1, 2), rings::curve_pieces(&plain, 10.0, 1, 2));
+}
+
 /// A comb of `teeth` teeth, 100 wide and 100 tall, on a strip along its foot: its outline
 /// crosses every cell of the grid Inflate fills.
 fn comb(teeth: usize) -> PathData {

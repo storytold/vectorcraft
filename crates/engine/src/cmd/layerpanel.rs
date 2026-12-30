@@ -516,12 +516,11 @@ fn group_members(d: &Document, n: &Node) -> (Vec<Arc<Node>>, bool) {
     (members, n.text_wrap_for_members().is_some())
 }
 
-/// Object `o` in a layer that Build makes: itself in the top layer (`keeps`), else a copy. When a layer
-/// below holds it too, with the text wrap options its group gave it (`again`), it goes without them, so
-/// type wraps around it once. Area type keeps them: without them it would wrap around the objects above
-/// it. So does hidden area type, which can be shown later.
-fn built(d: &mut Document, o: &Arc<Node>, keeps: bool, again: bool) -> Arc<Node> {
-    let mut o = if keeps { o.clone() } else { Arc::new(d.reid(o)) };
+/// Object `o` in a layer that Build makes. When a layer below holds it too, with the text wrap options its
+/// group gave it (`again`), it goes without them, so type wraps around it once. Area type keeps them:
+/// without them it would wrap around the objects above it. So does hidden area type, which can be shown
+/// later.
+fn built(mut o: Arc<Node>, again: bool) -> Arc<Node> {
     let mut holds_area_type = false;
     o.walk(&mut |c| holds_area_type |= matches!(&c.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. })));
     if again && !holds_area_type {
@@ -577,6 +576,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
             (id, layer_insert_index)
         };
         let new = d.keep_template_sources(&[id], |d| -> Result<Vec<NodeId>> {
+            // test-lint: allow unsettled-members the objects leave a layer, or a group whose text wrap `group_members` gives them
             let removed = d.remove_many(&ids)?;
             let originals = if group {
                 d.remove(id)?;
@@ -591,9 +591,9 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut layer = names.make(d, None);
                 let held: Vec<Arc<Node>> = if build {
                     // Copies of the objects below and itself; the top layer keeps the originals.
-                    let below = originals.iter().take(k).map(|o| (o, wraps));
-                    let all = below.chain(originals.get(k).map(|o| (o, false)));
-                    all.map(|(o, again)| built(d, o, k == last, again)).collect()
+                    let all = originals.get(..=k).unwrap_or_default();
+                    let all = if k == last { all.to_vec() } else { d.reid_connector_parts(all).into_iter().map(Arc::new).collect() };
+                    all.into_iter().enumerate().map(|(i, o)| built(o, wraps && i < k)).collect()
                 } else {
                     originals.get(k).cloned().into_iter().collect()
                 };

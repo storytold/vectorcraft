@@ -222,18 +222,13 @@ fn adds_no_area(d: &Document, n: &Node, hook: effects::OutlineHook) -> bool {
         if subpaths.iter().all(|sp| sp.closed) {
             return false;
         }
-        let closed = |sp: &SubPath| {
-            let mut sp = sp.clone();
-            sp.closed = true;
-            sp
-        };
         // An area that can't be measured counts as an area, so a failed measurement gives no warning.
         let no_area = |p: PathData| po::try_area(&p, rule).is_ok_and(|a| a <= 0.0);
         subpaths.iter().filter(|sp| !sp.closed).any(|sp| {
             // The signed-area test alone only holds for nonzero: evenodd can fill nothing where
             // the signed area is not zero (a contour traced twice).
-            !(rule == FillRule::NonZero && po::encloses_area(sp)) && no_area(PathData::single(closed(sp)))
-        }) || (subpaths.len() > 1 && no_area(PathData::new(subpaths.iter().map(|sp| closed(sp)).collect())))
+            !(rule == FillRule::NonZero && po::encloses_area(sp)) && no_area(PathData::single(sp.closed_for_fill()))
+        }) || (subpaths.len() > 1 && no_area(PathData::new(subpaths.iter().map(|sp| sp.closed_for_fill()).collect())))
     })
 }
 

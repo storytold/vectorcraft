@@ -5187,6 +5187,36 @@ fn a_dropped_press_keeps_the_text_loaded() {
     );
 }
 
+/// The loaded text is dropped when a command locks or hides the type it came from, also while the button that places
+/// the text is down: the release threads nothing.
+#[test]
+fn text_loaded_from_type_that_is_locked_or_hidden_is_dropped() {
+    let (d, id, _, port) = overflowing_area_type();
+    let (mut locked, mut hidden) = (d.clone(), d.clone());
+    locked.node_mut(id).unwrap().locked = true;
+    hidden.node_mut(id).unwrap().visible = false;
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let before = cx(&d, &s, &p);
+    for (case, changed) in [("locked", &locked), ("hidden", &hidden)] {
+        let after = cx(changed, &s, &p);
+        let mut t = SelectionTool::default();
+        for pressed in [false, true] {
+            t.pointer(&before, &ev(PointerKind::Down, port.x, port.y));
+            t.pointer(&before, &ev(PointerKind::Up, port.x, port.y));
+            assert!(t.holds_loaded_text(), "{case}: loaded");
+            if pressed {
+                t.pointer(&before, &ev(PointerKind::Down, 30.0, 420.0));
+                assert_eq!(t.pointer(&after, &ev(PointerKind::Up, 30.0, 420.0)), vec![], "{case}: the release threads nothing");
+            } else {
+                assert_eq!(t.after_command(&after), vec![], "{case}");
+            }
+            assert!(!t.holds_loaded_text() && !t.busy(), "{case}, pressed {pressed}: the text is dropped");
+        }
+    }
+}
+
 /// [`doc_with_area_type`], its text fitting its frame; where its in and out ports are.
 fn fitting_area_type() -> (vectorcraft_doc::Document, NodeId, Point, Point) {
     let (d, id) = doc_with_area_type();

@@ -4072,13 +4072,13 @@ fn materialized_brush_stamp_keeps_symbols_beyond_structural_depth() {
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
     budget.depth_limit = 1;
-    materialize_brush_symbols(&mut limited, &doc, &plate, &mut budget, 0);
+    materialize_brush_symbols(&mut limited, &doc, &plate, &mut budget, true, 0);
     assert!(limited.visible && !limited.children().unwrap()[0].visible);
     assert!(budget.left_out);
 
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
-    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, 0);
+    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, true, 0);
     assert!(!budget.left_out);
 
     let mut art = &stamp;
@@ -4103,7 +4103,7 @@ fn materialized_brush_symbols_leave_out_an_instances_pathfinder_effect() {
     }
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
-    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, 0);
+    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, true, 0);
     assert!(matches!(stamp.kind, NodeKind::Group { .. }));
     assert_eq!(stamp.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
 }
@@ -4879,6 +4879,31 @@ fn a_drawn_tile_has_no_instance_that_draws_with_a_brush() {
     assert!(matches!(&kept.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Plain"));
     tile.opacity = 0.0;
     assert!(drawn_tile(&doc, &tile).is_none(), "a tile at no opacity");
+}
+
+/// [`TileColors`] gives brush art the colors its pieces have: those of the stroke's own colorization, and
+/// with brightness jitter the darkest that a copy can have.
+#[test]
+fn tile_colors_follow_the_stroke_and_its_brush_settings() {
+    let brush = |colorization, brightness_jitter| {
+        let scatter = Scatter { art: rect_art(4.0, 4.0), colorization, brightness_jitter, ..Default::default() };
+        Brush { name: "s".into(), kind: BrushKind::Scatter(scatter) }
+    };
+    let white = StrokeLayer::new(Paint::solid(Color::gray(0.0)), 1.0);
+    let fill = |brush: &Brush, stroke: &StrokeLayer| {
+        TileColors::of(brush, stroke).map(|colors| {
+            let mut tile = rect_art(4.0, 4.0);
+            colors.apply(&mut tile);
+            tile.appearance.fill_paint()
+        })
+    };
+    let (keeps, tints) = (brush(Colorization::None, 0.0), brush(Colorization::Tints, 0.0));
+    assert_eq!(fill(&keeps, &white), None, "the art keeps its black");
+    assert_eq!(fill(&tints, &white), Some(Paint::solid(Color::gray(0.0))));
+    let mut own = white.clone();
+    own.brush_options = json!({"colorization": {"method": "tints"}}).as_object().unwrap().clone();
+    assert_eq!(fill(&keeps, &own), Some(Paint::solid(Color::gray(0.0))), "the stroke's own setting");
+    assert_eq!(fill(&brush(Colorization::Tints, 25.0), &white), Some(Paint::solid(Color::gray(0.25))), "the darkest copy");
 }
 
 #[test]
