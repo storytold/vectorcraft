@@ -233,10 +233,11 @@ pub fn warp_from_rest(doc: &mut Document, ids: &[NodeId], pins: Vec<PuppetPin>, 
             let symbols = doc.symbol_boxes();
             let warp = |(id, r): (&NodeId, &Arc<Node>)| {
                 let mut n = Node::clone(r);
+                // Pins at rest leave the art as it is. The mesh would move it by what rounding leaves.
                 if moved {
                     start_warp_corner_axes(&mut n, placements.get(id).copied().unwrap_or(Affine::IDENTITY), None);
+                    warp_node(&mut n, &f, None, Some(&symbols));
                 }
-                warp_node(&mut n, &f, None, Some(&symbols));
                 n
             };
             ids.iter().zip(&rest).map(warp).collect()
