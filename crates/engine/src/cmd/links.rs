@@ -86,7 +86,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Links",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the linked images whose file was modified or is showing its preview, and placed documents whose file was modified)} read their linked files again; each keeps its bounds. On the first read, black-and-white or gray pixels take the image's color and see-through white. Gray pixels with an alpha channel take a spot color, black, or white, with a warning when another color is left off. A color file keeps its own colors. Files with a palette of grays, gray PSDs, and gray TIFFs with extra channels have pixels stored in RGB. They keep their own look, with a warning when see-through white, a spot color, or a color other than black is left off. Images and placed documents inside symbols, graph designs, patterns, opacity masks and the art of stored brushes have ids of their own, as links.list gives them; those that show the same content as one read again are read again too. An image changed by Perspective Distort or Free Distort keeps its corners, with the file's pixels between them, and its Placement Options do not apply; the clipping path its file names is drawn through the corners, and a clip group of the old file's clipping path gets the new one, or becomes a plain group when the file names none. One undo step → {updated: [ids], missing: [ids], warnings?: [a DCS file's spot plate whose ink a swatch of the document already names, as file.place warns; a .pcraft file read only as its reduced preview, after the file's name; each gray file with a color or see-through white left off, by its name; each file whose embedded CMYK profile can't be used for an image shown through it, by its name]}",
+            "{ids?: [image or placed document ids] (default: the linked images whose file was modified or is showing its preview, and placed documents whose file was modified)} read their linked files again; each keeps its bounds. An unchanged placed document that the document still has the content of is read again only when ids names it, which also reads the files it links to that were left unread when it was read. On the first read, black-and-white or gray pixels take the image's color and see-through white. Gray pixels with an alpha channel take a spot color, black, or white, with a warning when another color is left off. A color file keeps its own colors. Files with a palette of grays, gray PSDs, and gray TIFFs with extra channels have pixels stored in RGB. They keep their own look, with a warning when see-through white, a spot color, or a color other than black is left off. Images and placed documents inside symbols, graph designs, patterns, opacity masks and the art of stored brushes have ids of their own, as links.list gives them; those that show the same content as one read again are read again too. An image changed by Perspective Distort or Free Distort keeps its corners, with the file's pixels between them, and its Placement Options do not apply; the clipping path its file names is drawn through the corners, and a clip group of the old file's clipping path gets the new one, or becomes a plain group when the file names none. One undo step → {updated: [ids], missing: [ids], warnings?: [a DCS file's spot plate whose ink a swatch of the document already names, as file.place warns; a .pcraft file read only as its reduced preview, after the file's name; each gray file with a color or see-through white left off, by its name; each file whose embedded CMYK profile can't be used for an image shown through it, by its name]}",
             has_doc,
             update
         ),
@@ -4006,6 +4006,8 @@ pub struct Resolved {
     pub warnings: Vec<String>,
     /// The paths of those files left unread, which the images that link to them have.
     pub(crate) left: BTreeSet<String>,
+    /// The warnings of the files left unread that a placed document read here links to, by its file's path.
+    pub(crate) nested_left: BTreeMap<String, Vec<String>>,
 }
 
 impl Resolved {
@@ -4022,6 +4024,15 @@ impl Resolved {
                 self.warnings.push(note);
             }
         }
+    }
+
+    /// Adds `notes`, those of the file read at `path`, to [`Self::warnings`] and [`Self::nested_left`].
+    pub(crate) fn warn_of_file(&mut self, path: &str, notes: Vec<String>) {
+        let left: Vec<String> = notes.iter().filter(|w| says_left_unread(w)).cloned().collect();
+        if !left.is_empty() {
+            self.nested_left.insert(absolute_path(path), left);
+        }
+        self.warn(notes);
     }
 
     /// Adds `rows`, those of one file, to the list that `listing` names.
@@ -4236,7 +4247,7 @@ fn read_modified(d: &mut Document, f: &mut Found, g: &Group, out: &mut Resolved,
     });
     match installed {
         Ok(notes) => {
-            out.warn(notes);
+            out.warn_of_file(&path, notes);
             if unread { Listing::Unlisted } else { Listing::Updated }
         }
         Err(_) => Listing::Missing,
@@ -4258,7 +4269,7 @@ fn read_lost_document(d: &mut Document, f: &mut Found, g: &Group, update: bool, 
     let notes = no_preview_notes(&read);
     match install_read(d, &g.ids, read, Some(Preserve::Bounds), Some(g)) {
         Ok(_) => {
-            out.warn(notes);
+            out.warn_of_file(&f.path, notes);
             Listing::Unlisted
         }
         Err(_) => Listing::Missing,
@@ -4290,12 +4301,15 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
         let row = rows(std::iter::once(&g), base.doc);
         let unread = is_unread(d, &g.link, &g.key, g.document.is_some());
         let eps_preview = keep_eps_preview(low_res_proxy_eps, &g, d);
-        // Shown by an earlier read of the document.
-        let was_read = g.ids.iter().any(|id| first_links.contains_key(id));
+        // Read by an earlier read of the document. A placed document can show its saved preview there unread.
+        let was_read = first.is_some_and(|doc| {
+            let mut shown = g.ids.iter().filter_map(|id| first_links.get(id));
+            shown.any(|first| !is_unread(doc, &first.link, &first.key, first.document.is_some()))
+        });
         let (status, mut found) = match find_file(&g, base) {
             // Its bytes are not read to compare them either.
             Some(f) if (unread || (stale(d, &g) && !eps_preview)) && !reads.room.admits(&g, &f) => {
-                leave_unread(&g, &f, was_read, row, &mut out, &mut reads.room);
+                leave_unread(&g, &f, was_read, false, row, &mut out, &mut reads.room);
                 continue;
             }
             Some(f) => compare_file(&g, f, None),
@@ -4321,12 +4335,11 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 let listing = read_modified(d, &mut f, &g, &mut out, &mut reads);
                 out.list(listing, row);
             }
-            (Status::Modified, found) => {
-                out.modified.extend(row);
-                if let Some(f) = found.filter(|_| update || unread) {
-                    reads.room.leave(&g, &f);
-                }
+            (Status::Modified, Some(mut f)) if update || unread => {
+                let updated = all_show_file(g.ids.iter().filter_map(|id| first_links.get(id).copied()), &mut f);
+                leave_unread(&g, &f, updated, true, row, &mut out, &mut reads.room);
             }
+            (Status::Modified, _) => out.modified.extend(row),
             // A placed document keeps its file's bytes: only lost ones are read again.
             (Status::Ok, Some(mut f)) if g.document.is_some() && stale(d, &g) => {
                 let listing = read_lost_document(d, &mut f, &g, update, &mut out, &mut reads);
@@ -4349,7 +4362,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 // their own inks.
                 let eps_preview = eps_preview && !is_dcs_file(&mut f);
                 if preview && !eps_preview && !reads.room.admits(&g, &f) {
-                    leave_unread(&g, &f, was_read, row, &mut out, &mut reads.room);
+                    leave_unread(&g, &f, was_read, false, row, &mut out, &mut reads.room);
                     continue;
                 }
                 let read_as = (f.path.clone(), g.own_profile);
@@ -4412,15 +4425,34 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     out
 }
 
+/// Whether an earlier read had `shown`, the groups of its objects one by one, and all of them show the file `f`
+/// as it is now ([`shows_file`]). Each group is compared once however many objects it has.
+fn all_show_file<'a>(shown: impl Iterator<Item = &'a Group>, f: &mut Found) -> bool {
+    let mut shown: Vec<&Group> = shown.collect();
+    shown.dedup_by(|a, b| std::ptr::eq(*a, *b));
+    !shown.is_empty() && shown.into_iter().all(|first| shows_file(first, f))
+}
+
+/// Whether the objects of `first`, those of an earlier read, show the file `f` and its plate files as they are
+/// now. That read can have left a changed file unread too, or have read it before it changed again.
+fn shows_file(first: &Group, f: &mut Found) -> bool {
+    let same = match &f.hash {
+        Some(hash) => first.link.hash.as_ref() == Some(hash),
+        None => f.has_contents_of(&first.link) == Some(true),
+    };
+    same && compare_plate_files(&first.plate_files, &f.path, true) == PlateComparison::Unchanged
+}
+
 /// Leaves the file `f` of the objects of `g` unread for want of room ([`ReadRoom`]). Its `row` is listed as
-/// modified when its size tells that it changed. With `was_read`, when an earlier read of the document had
-/// the file, it is listed as missing, and [`give_back`] then restores what that read showed.
-fn leave_unread(g: &Group, f: &Found, was_read: bool, row: Vec<Value>, out: &mut Resolved, room: &mut ReadRoom) {
+/// modified when it is known to be (`modified`) or its size tells that it changed. With `was_read`, when an
+/// earlier read of the document had the file, it is listed as missing, and [`give_back`] then restores what
+/// that read showed.
+fn leave_unread(g: &Group, f: &Found, was_read: bool, modified: bool, row: Vec<Value>, out: &mut Resolved, room: &mut ReadRoom) {
     if was_read {
         out.missing.extend(row);
         return;
     }
-    if g.link.size.is_some_and(|size| size != f.size) {
+    if modified || g.link.size.is_some_and(|size| size != f.size) {
         out.modified.extend(row);
     }
     room.leave(g, f);

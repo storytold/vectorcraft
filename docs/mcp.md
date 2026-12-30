@@ -22500,7 +22500,7 @@ path isn't followed) when it isn't. The linked files that `document.open`, or `f
 reads may take 4 GB of memory together, or 1 GB in a web browser (VectorCraft's own limit). A file past that is read only when the free memory is
 known and has room for it. For a file that is not read for that reason, the document keeps what it shows of it (a preview, a placeholder or, for a changed placed document, its earlier content), and one of the
 `warnings` names the first 10 such files and counts the rest; it is not in `missingLinks`, and it is in `modifiedLinks` when its size changed. `links.update` reads
-it. The desktop app also checks the active document's links when its window
+it. When the file is linked in a placed document, pass the id of that placed document in `ids`: without `ids`, a placed document whose own file has not changed is not read again while the document has its content. The desktop app also checks the active document's links when its window
 comes back to the front, following the same preference; `links.updateChanged` looks at them at once and reads the
 changed ones again. Both look for a link's file as above. A file found for the first time, also one found away from its
 link's path, is only remembered, and a change after that counts. `links.check` reports every link's `status` (`ok`, `modified`,
