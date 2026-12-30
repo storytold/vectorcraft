@@ -26953,7 +26953,12 @@ compound path or a Shaper Group in the Layers panel (moved, copied, merged, coll
 `object.transform` with `releaseOutside`. It also applies to the Release commands of envelopes, blends, Repeats, Intertwine groups,
 Mockups, compound paths and Live Paint groups, to `addon.cleanup.releaseAll`, to the Expand commands of envelopes, blends and Repeats,
 and to `object.expand`. When the outline of a group with a text wrap counts such an object, the group loses its options first. A
-clip group does not count what it clips. The reply then has the Text Wrap warning in `warning` and `warningDetails`, and the status bar shows it. These rules are
+clip group does not count what it clips. `livePaint.make`, `livePaint.merge`, `livePaint.fill {ids}` and `object.isolate` or
+`object.exitIsolation`, when they add drawn paths to a Live Paint group, take the options off the group in the same way when its
+faces and edges are too much work. `livePaint.gapOptions` does this when closing gaps adds faces and edges. So do
+`object.clippingMask.release` and `layer.clippingMask.toggle` for a group that then
+counts all its members, and these two, `addon.cleanup.releaseAll`, `layer.merge` and `layer.flatten` for a clipping path that
+clipped to where its members overlap. The reply then has the Text Wrap warning in `warning` and `warningDetails`, and the status bar shows it. These rules are
 VectorCraft's own.
 
 `object.ungroup`, `addon.cleanup.deepUngroup`, `addon.cleanup.releaseAll`, `layer.releaseToLayers` and `shaper.release`

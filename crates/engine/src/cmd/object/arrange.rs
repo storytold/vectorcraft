@@ -1,6 +1,6 @@
 use super::align::choice;
 use super::{Arc, Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, json, object_param, ok, selected_roots};
-use crate::cmd::textwrap_results::{warn_dropped, with_dropped};
+use crate::cmd::textwrap_results::{WRAPS_DROPPED, warn_dropped, with_dropped};
 
 pub(super) enum Arrange {
     Front,
@@ -461,7 +461,23 @@ pub(super) fn show_all(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "count": ids.len() }))
 }
 
+/// The reply of `run`, with the Text Wrap warning when a Live Paint group that took the paths drawn in it
+/// ([`add_drawn_live_paint`]) lost its text wrap options.
+fn warning_of_drawn_paths(s: &mut Session, p: &Value, run: fn(&mut Session, &Value) -> Result<Value>) -> Result<Value> {
+    let (mut reply, wrap_dropped) = with_dropped(|| run(s, p))?;
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
+}
+
 pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
+    warning_of_drawn_paths(s, p, isolate_object)
+}
+
+pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
+    warning_of_drawn_paths(s, p, leave_isolation)
+}
+
+fn isolate_object(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", "object.isolate")?
         .or_else(|| s.active().and_then(|d| d.selection.objects.first().copied()))
         .or_else(|| {
@@ -538,21 +554,29 @@ pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
 /// in each Live Paint group that is `isolated` or holds it to that group, as `livePaint.merge` does,
 /// innermost group first, one undo step per group ([`crate::cmd::buildcmds::merge_drawn_in_isolation`]).
 /// A group that `next` is or is inside is skipped, since isolation stays in it. → the outermost group
-/// that paths were added to.
+/// that paths were added to. The groups done stay as they are when a later one fails, so the error then
+/// also says that they lost text wrap options.
 fn add_drawn_live_paint(s: &mut Session, isolated: NodeId, next: Option<NodeId>) -> Result<Option<NodeId>> {
     let d = &s.doc()?.doc;
     let stays = next.and_then(|n| d.ancestry(n)).unwrap_or_default();
     let left: Vec<NodeId> = crate::cmd::buildcmds::isolated_live_paints(d, isolated).into_iter().filter(|g| !stays.contains(g)).collect();
-    let mut added = None;
+    let (mut added, mut lost) = (None, false);
     for g in left {
-        if crate::cmd::buildcmds::merge_drawn_in_isolation(s, g)? {
-            added = Some(g);
+        match with_dropped(|| crate::cmd::buildcmds::merge_drawn_in_isolation(s, g)) {
+            Ok((merged, wrap_dropped)) => {
+                lost |= wrap_dropped;
+                if merged {
+                    added = Some(g);
+                }
+            }
+            Err(e) if lost => return Err(EngineError::Other(format!("{e}. {WRAPS_DROPPED}"))),
+            Err(e) => return Err(e),
         }
     }
     Ok(added)
 }
 
-pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
+fn leave_isolation(s: &mut Session, p: &Value) -> Result<Value> {
     let key = "all";
     let all = match p.get(key) {
         None => false,

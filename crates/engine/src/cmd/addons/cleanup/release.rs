@@ -8,7 +8,7 @@ mod tests;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
-use vectorcraft_doc::{Document, NodeId, Selection};
+use vectorcraft_doc::{Document, Node, NodeId, Selection};
 
 use super::checks::Scope;
 use super::{named, retain_targets, scope_of};
@@ -53,6 +53,19 @@ pub(super) fn clip_paint_holders(d: &Document, ids: impl IntoIterator<Item = Nod
     let mut seen = HashSet::new();
     let around = ids.into_iter().filter_map(|id| d.ancestry(id)).flatten().filter(|id| seen.insert(*id));
     around.filter(|id| d.node(*id).is_some_and(|n| n.clip_paint_bounds().is_some())).collect()
+}
+
+/// Adds to `out` the clipping path of each layer among `layers`, and of each sublayer, that does not clip
+/// in `after`.
+fn released_layer_masks(layers: &[Arc<Node>], after: &Document, out: &mut Vec<NodeId>) {
+    for layer in layers.iter().filter(|n| n.is_layer()) {
+        if let Some(clip) = layer.clipping_path()
+            && !after.node(layer.id).is_some_and(Node::clips)
+        {
+            out.push(clip.id);
+        }
+        released_layer_masks(layer.children().map_or(&[], Vec::as_slice), after, out);
+    }
 }
 
 /// Takes apart the requested containers and selects the artwork they leave behind.
@@ -153,7 +166,11 @@ fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
     let release = |doc: &mut Document, selection: &mut Selection| {
         let before = std::mem::replace(doc, d);
         *selection = sel;
-        fit_freed_wraps(&before, doc, left)
+        // The clipping path of a layer stays in it when groups are not taken apart, with the outline of
+        // all its members.
+        let mut freed = left;
+        released_layer_masks(&before.layers, doc, &mut freed);
+        fit_freed_wraps(&before, doc, freed)
     };
     let ((), wrap_dropped) = with_dropped(|| s.edit("Release All Containers", release))?;
     let mut reply = json!({ "scope": name, "ids": ids, "groups": groups, "clipGroups": clips, "compoundPaths": compounds });

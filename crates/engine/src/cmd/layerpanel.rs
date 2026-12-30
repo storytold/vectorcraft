@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Merge Selected",
             ["Window", "Layers"],
             None,
-            "{ids?|id?} (default: the highlighted rows) merge two or more rows into the layer listed (highlighted) last: the other layers' contents and the other rows move into it, keeping their stacking order, and the emptied layers go; refused for the clipping path of another clip group or clipping layer, when a sublayer that is a clipping path would be merged into another layer, when art would leave a clipping path or go into one (a layer inside such a sublayer can be merged into it under these conditions: rows can merge between layers and plain groups of one clipping path when those are shown and have no effects, the clipping path has no Pathfinder effect other than Trap, and nothing up to and including the clipping path has a clipping mask of its own; a live object such as a compound shape or a Live Paint group is not a plain group), or for the sources group of a Live Paint group or a Shaper Group. Rows that leave a Live Paint group's paths or an Intertwine group change that group, and an object that leaves a live object or compound path takes its text wrap options along, and a path that leaves a compound path takes its look, as layer.move does. The clipping masks of the emptied layers are released, and so is that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one merged into a hidden or locked layer, is deselected (the key object too). One undo step → {id, warning? (objects that left a live object lost text wrap options because wrapping text around them would take too much work)}",
+            "{ids?|id?} (default: the highlighted rows) merge two or more rows into the layer listed (highlighted) last: the other layers' contents and the other rows move into it, keeping their stacking order, and the emptied layers go; refused for the clipping path of another clip group or clipping layer, when a sublayer that is a clipping path would be merged into another layer, when art would leave a clipping path or go into one (a layer inside such a sublayer can be merged into it under these conditions: rows can merge between layers and plain groups of one clipping path when those are shown and have no effects, the clipping path has no Pathfinder effect other than Trap, and nothing up to and including the clipping path has a clipping mask of its own; a live object such as a compound shape or a Live Paint group is not a plain group), or for the sources group of a Live Paint group or a Shaper Group. Rows that leave a Live Paint group's paths or an Intertwine group change that group, and an object that leaves a live object or compound path takes its text wrap options along, and a path that leaves a compound path takes its look, as layer.move does. The clipping masks of the emptied layers are released, and so is that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one merged into a hidden or locked layer, is deselected (the key object too). One undo step → {id, warning? (objects that left a live object or a released clipping path lost text wrap options because wrapping text around them would take too much work)}",
             has_doc,
             merge
         ),
@@ -34,7 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flatten Artwork",
             ["Window", "Layers"],
             None,
-            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. An object of a hidden layer, shown or hidden, on a locked artboard is an error, and nothing changes. The clipping masks of the emptied layers are released, and so is that of this layer when an object or sublayer moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). One undo step → {id, discarded}",
+            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. An object of a hidden layer, shown or hidden, on a locked artboard is an error, and nothing changes. The clipping masks of the emptied layers are released, and so is that of this layer when an object or sublayer moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). One undo step → {id, discarded, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_doc,
             flatten
         ),
@@ -335,12 +335,20 @@ fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<(Sett
     }
     let placed = super::intertwine::Placed::leaving(d, &rows, Some(into));
     let left = super::intertwine::groups_of(d, others);
-    let before = super::intertwine::Placed::needs_before(&placed, &left).then(|| d.clone());
     // The emptied layers' clipping masks go with them. The target's goes when an object or sublayer
     // comes in from outside it: the mask would clip it, or it would clip in place of the clipping path.
     let outside = |id: &NodeId| d.node(*id).is_some_and(|n| !n.is_ruler_guide()) && !d.ancestry(*id).is_some_and(|above| above.contains(&into));
     let released = moved.iter().any(outside).then_some(into);
-    for id in emptied.iter().copied().chain(released) {
+    let unclipped: Vec<NodeId> = emptied.iter().copied().chain(released).collect();
+    // A clipping path that clipped to where its members overlap has the outline of all of them after it.
+    let masks: Vec<NodeId> = unclipped
+        .iter()
+        .filter_map(|id| d.node(*id)?.clipping_path())
+        .filter(|c| c.clips_by_overlap() && c.holds_text_wrap())
+        .map(|c| c.id)
+        .collect();
+    let before = (!masks.is_empty() || super::intertwine::Placed::needs_before(&placed, &left)).then(|| d.clone());
+    for id in unclipped {
         super::object::release_clip(d, id);
     }
     // Where everything is now: the merged layer stacks its contents in this order.
@@ -354,7 +362,7 @@ fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<(Sett
     // Ruler guides (the merged layers' among them) stay above the art, each kind in that order.
     all.sort_by_key(|c| c.is_ruler_guide());
     *ch = all;
-    let wraps = super::intertwine::settle_members(d, &placed, &left)?;
+    let wraps = super::intertwine::settle_members(d, &placed, &left)?.with(masks);
     Ok((wraps, before))
 }
 
@@ -493,19 +501,23 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let others: Vec<NodeId> = d.layers.iter().filter(|l| l.id != into && l.visible && !l.is_template()).map(|l| l.id).collect();
     let hidden: Vec<NodeId> = d.layers.iter().filter(|l| l.id != into && !l.visible && !l.is_template()).map(|l| l.id).collect();
     refuse_on_locked_artboard(d, &hidden, C)?;
-    s.edit("Flatten Artwork", |d, sel| {
-        // Hidden layers are discarded with their guides.
-        d.remove_many(&hidden)?;
-        let (wraps, before) = merge_into(d, into, &others)?;
-        wraps.fit(before.as_ref(), d)?;
-        sel.prune(d);
-        sel.deselect_uneditable(d);
-        Ok(())
+    let ((), wrap_dropped) = with_dropped(|| {
+        s.edit("Flatten Artwork", |d, sel| {
+            // Hidden layers are discarded with their guides.
+            d.remove_many(&hidden)?;
+            let (wraps, before) = merge_into(d, into, &others)?;
+            wraps.fit(before.as_ref(), d)?;
+            sel.prune(d);
+            sel.deselect_uneditable(d);
+            Ok(())
+        })
     })?;
     let st = s.doc_mut()?;
     st.active_layer = Some(into);
     st.layer_rows = vec![into];
-    Ok(json!({ "id": into.0, "discarded": hidden.len() }))
+    let mut reply = json!({ "id": into.0, "discarded": hidden.len() });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// The members of group `n` as they go to the layer it is in, and whether the group gave them text wrap

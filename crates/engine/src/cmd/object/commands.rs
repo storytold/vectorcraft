@@ -231,7 +231,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Clipping Mask"],
             Some("Cmd+Alt+7"),
-            "{ids?: [id…] (selected first; default: the selection)} a selected clip group made by Make is taken apart: its members take its place and are selected along with any unrelated selected objects, the clipping path on top of the art it clipped. Other clip groups (made another way, or hidden or with transparency settings, an appearance, an opacity mask or another setting such as a text wrap of their own) become plain groups. The clipping path keeps its current paint: paths, compound paths and text have none unless painted after Make, while a group may retain its own appearance from before Make",
+            "{ids?: [id…] (selected first; default: the selection)} a selected clip group made by Make is taken apart: its members take its place and are selected along with any unrelated selected objects, the clipping path on top of the art it clipped. Other clip groups (made another way, or hidden or with transparency settings, an appearance, an opacity mask or another setting such as a text wrap of their own) become plain groups. The clipping path keeps its current paint: paths, compound paths and text have none unless painted after Make, while a group may retain its own appearance from before Make → null, or {warning, warningDetails} (objects lost text wrap options because wrapping text around them would take too much work)",
             has_selection,
             clip_release
         ),
@@ -258,7 +258,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Enter Isolation Mode",
             [],
             None,
-            "{id?} isolate a group, a layer or a single object (default: the first selected object; with nothing selected, the active layer when the isolateActiveLayerWhenNothingSelected preference is on, the document has more than one layer and no isolation mode is active); type, a ruler guide, a hidden or locked object, an object in a hidden or locked group or layer, and a guide path while Lock Guides is on are refused, and so is every object while an opacity mask is edited",
+            "{id?} isolate a group, a layer or a single object (default: the first selected object; with nothing selected, the active layer when the isolateActiveLayerWhenNothingSelected preference is on, the document has more than one layer and no isolation mode is active); type, a ruler guide, a hidden or locked object, an object in a hidden or locked group or layer, and a guide path while Lock Guides is on are refused, and so is every object while an opacity mask is edited → null, or {warning, warningDetails} (a Live Paint group that isolation mode left and that took the paths drawn in it lost its text wrap options because wrapping text around it would take too much work)",
             crate::cmd::maskedit::outside_mask_editing,
             isolate
         ),
@@ -267,7 +267,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Exit Isolation Mode",
             [],
             None,
-            "{all?: bool (default false)} leave isolation mode; from an isolated sublayer, go up one level to its parent layer instead (the next call goes up again), unless all is true or the parent layer is hidden or locked; no undo step for the move up; while a symbol is edited, a group isolated in its art goes back to the symbol's layer first, with or without all; leaving an isolated Live Paint group adds the paths, compound paths and groups of them drawn in it (shown and unlocked with everything in them) to the group as livePaint.merge does, in one undo step, and leaves type, images and other objects in it as they are; object.isolate on a level outside the group does the same. Leaving a Live Paint group drawn in another isolated Live Paint group, and that group too, does this for each, innermost first, one undo step each",
+            "{all?: bool (default false)} leave isolation mode; from an isolated sublayer, go up one level to its parent layer instead (the next call goes up again), unless all is true or the parent layer is hidden or locked; no undo step for the move up; while a symbol is edited, a group isolated in its art goes back to the symbol's layer first, with or without all; leaving an isolated Live Paint group adds the paths, compound paths and groups of them drawn in it (shown and unlocked with everything in them) to the group as livePaint.merge does, in one undo step, and leaves type, images and other objects in it as they are; object.isolate on a level outside the group does the same. Leaving a Live Paint group drawn in another isolated Live Paint group, and that group too, does this for each, innermost first, one undo step each → null, or {warning, warningDetails} (a Live Paint group that took paths lost its text wrap options because wrapping text around it would take too much work)",
             has_doc,
             exit_isolation
         ),

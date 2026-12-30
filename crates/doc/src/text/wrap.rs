@@ -661,6 +661,21 @@ pub fn wrap_outline_units(n: &Node) -> usize {
     outline_units_together([n])
 }
 
+/// How many clipping paths that clip to where their members overlap ([`overlapping`]) object `n` has
+/// where it is in `doc`: itself, when it is the clipping path of a clip group or clipped layer, and those
+/// of the clip groups in it. Type wraps around that area in place of the members, which
+/// [`wrap_outline_units`] counts for `n` itself.
+pub fn overlap_masks_in(doc: &Document, n: &Node) -> usize {
+    let clips = || doc.parent_of(n.id).and_then(|parent| doc.node(parent)?.clipping_path()).is_some_and(|clip| clip.id == n.id);
+    let mut found = usize::from(matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.extras().clip_intersect && clips());
+    n.walk(&mut |c| {
+        if let NodeKind::Group { children, clip: true } = &c.kind {
+            found += usize::from(overlapping(children).is_some());
+        }
+    });
+    found
+}
+
 /// [`wrap_outline_units`] of `objects` (bottom first) together. One budget goes to the overlaps of all
 /// their clipping paths from the top down, as for the wrap objects of a layer ([`each_text_in`]).
 pub(crate) fn outline_units_together<'a>(objects: impl IntoIterator<Item = &'a Node>) -> usize {

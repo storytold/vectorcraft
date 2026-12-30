@@ -630,7 +630,8 @@ pub(super) fn clip_release(s: &mut Session, _: &Value) -> Result<Value> {
     if !ids.iter().any(|id| releases_clipping_mask(d, *id)) {
         return ok();
     }
-    s.edit_keeping_template_sources("Release Clipping Mask", &ids, |d, sel| {
+    let release = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<()> {
+        let before = d.clone();
         let mut taken_apart = vec![];
         for id in &ids {
             if stray_clipping_path(d, *id)
@@ -651,16 +652,22 @@ pub(super) fn clip_release(s: &mut Session, _: &Value) -> Result<Value> {
             }
         }
         if taken_apart.is_empty() {
-            return Ok(());
+            return fit_freed_wraps(&before, d, ids.iter().copied());
         }
         // The members of the clip groups taken apart are selected in their place.
         let mut new_sel: Vec<NodeId> = ids.iter().copied().filter(|id| !taken_apart.iter().any(|(g, _)| g == id)).collect();
         new_sel.extend(taken_apart.iter().flat_map(|(_, members)| members.iter().map(|m| m.id)));
         d.insert_beside(taken_apart, true)?;
+        // A plain group has the outline of all its members, and so does a clipping path that clipped to
+        // where its members overlap.
+        fit_freed_wraps(&before, d, new_sel.iter().copied())?;
         sel.set(new_sel);
         Ok(())
-    })?;
-    ok()
+    };
+    let ((), wrap_dropped) = with_dropped(|| s.edit_keeping_template_sources("Release Clipping Mask", &ids, release))?;
+    let mut reply = Value::Null;
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// Does clip group `n` carry something of its own that its members would lose if Release took it
