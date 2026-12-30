@@ -1266,6 +1266,66 @@ fn script_reports_name_at_most_4096_written_files() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A call to a function another engine exports runs that engine's code, so a grant kept for a run
+/// that did not call it is withdrawn at the call.
+#[test]
+fn script_file_grants_are_withdrawn_when_the_run_calls_an_engine_they_were_not_kept_for() {
+    let base = folder("grantenginecall");
+    let granted = base.join("picked/s.txt");
+    write(&granted, b"mine");
+    let text = format!(
+        "import library.touch;\nvar f = new File({:?});\n\
+         if (f.open('r')) {{ f.close(); var before = f.open('r') && f.close(); touch(); vc.log([before, f.open('r')]); }}\n\
+         else vc.log(File.openDialog('p') ? 'asked' : null);",
+        granted.to_string_lossy()
+    );
+    let mut s = with_data(&base);
+    s.execute("script.run", &json!({"source": "#engine library\nexport touch;\nfunction touch() {}"})).unwrap();
+    start_framed(&mut s, &base, &text);
+    assert!(pump_to_picker(&mut s).is_none());
+    assert!(s.script_pick(crate::script::files::PickAnswer::Allow { paths: vec![granted.to_string_lossy().into_owned()], always: true }));
+    assert_eq!(pump_to_picker(&mut s).unwrap().unwrap()["log"], json!(["asked"]));
+    start_framed(&mut s, &base, &text);
+    assert_eq!(pump_to_picker(&mut s).unwrap().unwrap()["log"], json!([[true, false]]));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An engine keeps as its code what its own scripts and functions evaluated, not the code of the
+/// scripts that called it: a grant kept for a script of the engine stays after another script calls
+/// it, and is withdrawn after a called function evaluates more code.
+#[test]
+fn script_file_grants_of_an_engine_count_only_the_code_it_ran() {
+    let base = folder("granteecode");
+    let granted = base.join("picked/s.txt");
+    write(&granted, b"mine");
+    let text = format!(
+        "#engine library\nexport plain, evaluates;\nfunction plain() {{}}\nfunction evaluates() {{ return eval('1 + 1'); }}\n\
+         vc.log(new File({:?}).open('r') || (File.openDialog('p') ? 'asked' : null));",
+        granted.to_string_lossy()
+    );
+    let mut s = with_data(&base);
+    let run_library = |s: &mut Session| {
+        start_framed(s, &base, &text);
+        if pump_to_picker(s).is_none() {
+            assert!(s.script_pick(crate::script::files::PickAnswer::Allow { paths: vec![granted.to_string_lossy().into_owned()], always: true }));
+            let _ = pump_to_picker(s);
+        }
+        s.script_frames = false;
+        s.script_report().unwrap()["log"].clone()
+    };
+    let call = |s: &mut Session, name: &str| {
+        let source = format!("import library.{name};\neval('{name}()');");
+        s.execute("script.run", &json!({"source": source})).unwrap();
+    };
+    assert_eq!(run_library(&mut s), json!(["asked"]));
+    assert_eq!(run_library(&mut s), json!([true]));
+    call(&mut s, "plain");
+    assert_eq!(run_library(&mut s), json!([true]), "the caller's code is not the engine's");
+    call(&mut s, "evaluates");
+    assert_eq!(run_library(&mut s), json!(["asked"]));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A kept grant stays on the real path it was kept for: when a link to another folder takes the
 /// granted folder's place, the next run is not granted the folder the link leads to.
 #[cfg(unix)]

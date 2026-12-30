@@ -450,6 +450,10 @@ pub enum Stmt {
     },
     /// `default xml namespace = expression;`.
     DefaultXmlNamespace(ExprId),
+    /// `export name, …;` with [`crate::Options::engine_statements`].
+    EngineExport(Vec<Name>),
+    /// `import engine.name, …;` with [`crate::Options::engine_statements`].
+    EngineImport(Vec<EngineImport>),
     Continue(Option<Name>),
     Break(Option<Name>),
     Return(Option<ExprId>),
@@ -472,6 +476,15 @@ pub enum Stmt {
         finalizer: Option<Vec<StmtId>>,
     },
     Debugger,
+}
+
+/// One item of an `import engine.name;` statement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineImport {
+    /// The name of the engine to import from.
+    pub engine: Name,
+    /// The exported name, which the import declares as a variable; `None` for `engine.*`.
+    pub name: Option<Name>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

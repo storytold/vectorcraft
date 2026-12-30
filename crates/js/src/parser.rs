@@ -7,6 +7,7 @@
 //! stack, and prefix operators, assignment chains, `else if` chains and labels with loops, so long
 //! runs of them do not nest at all.
 
+mod engines;
 mod module;
 mod pattern;
 mod xml;
@@ -177,6 +178,8 @@ pub(crate) struct Parser<'s> {
     yields: Vec<u32>,
     /// Read async functions and `await` ([`crate::Options::es2017`]).
     es2017: bool,
+    /// Read the statements of [`crate::Options::engine_statements`].
+    engine_statements: bool,
     /// How many `await` expressions and `await` identifiers have been read.
     awaits: u32,
     /// The parenthesized expressions and calls to `async` read so far that may be arrow heads.
@@ -210,6 +213,7 @@ impl<'s> Parser<'s> {
             var_constants: options.var_constants && !es2015,
             scopes: if es2015 { vec![Scope { function: true, ..Scope::default() }] } else { Vec::new() },
             es2017: options.es2017,
+            engine_statements: options.engine_statements,
             awaits: 0,
             heads: HashMap::new(),
             async_ident: None,
@@ -748,6 +752,9 @@ impl<'s> Parser<'s> {
                 Ok(self.ast.push_stmt(Stmt::Debugger, self.span_from(start)))
             }
             Keyword::Default if self.at_default_xml_namespace() => self.parse_default_xml_namespace(start),
+            Keyword::Export | Keyword::Import if self.at_engine_statement(k == Keyword::Export) => {
+                self.parse_engine_statement(k == Keyword::Export, start)
+            }
             // A class declaration stands only in a statement list, and an expression statement
             // cannot start with `class` (ECMA-262 2015 sections 13 and 13.5).
             Keyword::Class if self.es2015 => Err(self.error_at_token(&self.tok, "a class declaration cannot stand here; put it in a block")),
