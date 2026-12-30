@@ -7,7 +7,8 @@
 //! strokes and geometry effects of groups and layers ([`evaluate_container`]). Raster effects
 //! (shadows, glows, blur) stay on the objects for the exporter to translate (e.g. SVG filters).
 //! Colour adjustments recolour the objects ([`crate::adjust_in_document`]; recoloured embedded images
-//! become images of their own). A blend with a key that baking changes is evaluated into its steps
+//! become images of their own), and those of a group or layer the art that its geometry and Pathfinder
+//! effects make ([`adjusts_evaluated_art`]). A blend with a key that baking changes is evaluated into its steps
 //! before the keys are baked, since the canvas applies the effects to each step ([`bake_blend_steps`]).
 //!
 //! Type that Transform effects on it, or on its group or layer, only move and copy stays type in
@@ -41,6 +42,7 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer};
 
+use crate::adjust::{adjusts_evaluated_art, adjusts_placed_instances, with_adjustments_of};
 use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, makes_piece, paints, paints_when_shown};
 use crate::member_images::{placing_images, without_places};
@@ -3234,7 +3236,7 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
             Err(RepeaterRefused) => blend_steps_refused = true,
         }
     }
-    if has_adjustment(n) {
+    if has_adjustment(n) && !adjusts_evaluated_art(n) {
         match bake_adjustment(d, n, place.0, (faces, own_three_d), blend_steps_refused) {
             Ok(Some(baked)) => return Some(baked),
             Err(InstanceArtRefused) => return None,
@@ -3283,27 +3285,90 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
             return Some(bake_pieces(d, m));
         }
     }
-    // Groups and layers: Pathfinder, geometry effects and their own fills and strokes (type that
-    // Transform effects only move stays type). The new pieces (results, outlines, copies, the
-    // fills' and strokes' art) get ids of their own.
+    bake_evaluated(d, n, place.0, faces, blend_steps_refused)
+}
+
+/// [`bake_object`] for the objects left once the others have their art. Groups and layers: Pathfinder,
+/// geometry effects and their own fills and strokes (type that Transform effects only move stays type). The
+/// new pieces (results, outlines, copies, the fills' and strokes' art) get ids of their own. Their color
+/// adjustments recolor those pieces where the canvas recolors them ([`adjusts_evaluated_art`]), and the
+/// members where that art is refused. The instances that the canvas keeps as instances then are baked after
+/// that ([`adjusts_placed_instances`]). `place` and `faces` are those of `n`, and `steps_refused` as in
+/// [`bake_adjustment`].
+fn bake_evaluated(d: &mut Document, n: &Node, place: Place, faces: bool, steps_refused: bool) -> Option<Node> {
+    let recolors = adjusts_evaluated_art(n);
+    let recolored_type = if recolors { with_moved_type_recolored(d, n) } else { None };
+    let source = recolored_type.as_ref().unwrap_or(n);
+    let placing = recolors && adjusts_placed_instances(n);
     let mut repeaters_refused = false;
     let evaluated = made::made(n, || {
-        evaluated_container(d, n, false).unwrap_or_else(|RepeaterRefused| {
+        evaluated_container(d, source, placing).unwrap_or_else(|RepeaterRefused| {
             repeaters_refused = true;
             None
         })
     });
     if let Some(m) = evaluated {
-        return Some(bake_pieces(d, m));
+        let m = if recolors { with_adjustments_of(n, m) } else { m };
+        let adjusted = if recolors { crate::adjust::sharing_recolored_images(|| copies::adjusted(d, &m, None)) } else { None };
+        return Some(bake_pieces(d, adjusted.unwrap_or(m)));
     }
+    if recolors && let Some(m) = copies::adjusted(d, n, None) {
+        let baked = bake_unevaluated(d, &m, place, (faces, steps_refused), repeaters_refused);
+        return Some(baked.unwrap_or(m));
+    }
+    bake_unevaluated(d, n, place, (faces, steps_refused), repeaters_refused)
+}
+
+/// Group or layer `n`, whose geometry effects are Transform effects that only move, with the color
+/// adjustments that type in it has on the object itself applied to that type. [`moved_type`] keeps type
+/// without effects as type. `None` when `n` has other effects that make art, and when no type changes.
+fn with_moved_type_recolored(d: &mut Document, n: &Node) -> Option<Node> {
+    if has_pathfinder(n) || has_own_paint(n) || transform_moves(&geometry_effects(n)).is_none() {
+        return None;
+    }
+    without_type_adjustments(n, &mut |text| copies::adjusted(d, text, None))
+}
+
+/// Group or layer `n` without the color adjustments of the type in it that has no other effects, also in
+/// the groups and layers that [`container_keeping_type`] looks into. `recolored` gives that type with them
+/// applied, or `None` to leave its colors. `None` when `n` holds no such type.
+fn without_type_adjustments(n: &Node, recolored: &mut dyn FnMut(&Node) -> Option<Node>) -> Option<Node> {
+    let mut m: Option<Node> = None;
+    for (i, c) in n.children()?.iter().enumerate() {
+        let effects = &c.appearance.effects;
+        let new = match c.kind {
+            NodeKind::Text(_) if !effects.is_empty() && effects.iter().all(|e| crate::is_adjustment(&e.id)) => {
+                let mut text = recolored(c).unwrap_or_else(|| Node::clone(c));
+                text.appearance.effects.clear();
+                Some(text)
+            }
+            NodeKind::Group { .. } | NodeKind::Layer { .. }
+                if !has_pathfinder(c) && !has_own_paint(c) && !has_geometry(effects) && !crate::exports_three_d(c) =>
+            {
+                without_type_adjustments(c, recolored)
+            }
+            _ => None,
+        };
+        if let Some(new) = new
+            && let Some(slot) = m.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+        {
+            *slot = Arc::new(new);
+        }
+    }
+    m
+}
+
+/// [`bake_evaluated`] for `n` without art of its own. `repeaters_refused`: the distorted Repeaters in it do
+/// not fit in that art.
+fn bake_unevaluated(d: &mut Document, n: &Node, place: Place, (faces, steps_refused): (bool, bool), repeaters_refused: bool) -> Option<Node> {
     if repeaters_refused {
         FACES.set(faces && crate::group::reshapes_three_d_members(n));
-        return Some(bake_around_repeaters(d, n, place.0));
+        return Some(bake_around_repeaters(d, n, place));
     }
     if made::refused() {
         return None;
     }
-    if !blend_steps_refused && let Some(m) = bake_live_object(d, n, place.0, faces) {
+    if !steps_refused && let Some(m) = bake_live_object(d, n, place, faces) {
         return Some(m);
     }
     if n.children().is_some() {
@@ -4516,6 +4581,16 @@ pub(crate) fn holds_type(n: &Node) -> bool {
     let mut text = false;
     n.walk(&mut |c| text |= matches!(c.kind, NodeKind::Text(_)));
     text
+}
+
+/// Can group or layer `n` hold type that [`container_keeping_type`] keeps as type once the color
+/// adjustments of that type are applied?
+pub(crate) fn may_keep_moved_type(n: &Node) -> bool {
+    if has_pathfinder(n) || has_own_paint(n) || !holds_type(n) {
+        return false;
+    }
+    let plain = without_type_adjustments(n, &mut |_| None);
+    transform_moves(&geometry_effects(n)).is_some_and(|moves| may_keep_type(plain.as_ref().unwrap_or(n), &moves))
 }
 
 /// Can group or layer `n` hold type that [`container_keeping_type`] keeps as type under `moves`? Not in

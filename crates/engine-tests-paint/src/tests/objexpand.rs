@@ -537,6 +537,95 @@ fn crop_marks_around_copies_expand_as_the_canvas_draws_them() {
     }
 }
 
+/// The color adjustment of a group recolors what the group's Offset Path or Pathfinder effect makes of a
+/// symbol instance without effects of its own, and Expand Appearance keeps those colors. The instance shows
+/// a red square (20..40 across) and the group has another beside it (100..120 across). A green drop shadow
+/// listed with the effects keeps its color.
+#[test]
+fn a_groups_adjustment_recolors_reshaped_instances_when_expanded() {
+    let invert = ("adjust.curves", json!({"points": "0,255 255,0"}));
+    let shadow = ("stylize.dropShadow", json!({"x": 0, "y": 60, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let copies = ("distort.transform", json!({"moveV": 100, "copies": 1}));
+    let (cyan, green) = ([0, 255, 255, 255], [0, 255, 0, 255]);
+    for effect in [("path.offsetPath", json!({"offset": 6})), ("pathfinder.trim", json!({}))] {
+        for effects in [
+            vec![invert.clone(), effect.clone()],
+            vec![effect.clone(), invert.clone(), shadow.clone()],
+            vec![effect.clone(), invert.clone(), shadow.clone(), copies.clone()],
+        ] {
+            let what = format!("{:?}", effects.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+            let mut s = session();
+            let squares = [20, 100].map(|x| {
+                let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+                run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+                run(&mut s, "paint.setStroke", json!({"none": true}));
+                id
+            });
+            let instance = run(&mut s, "symbol.new", json!({"name": "Mark", "ids": [squares[0]]}))["id"].as_u64().unwrap();
+            assert!(matches!(node(&s, NodeId(instance)).kind, NodeKind::SymbolInstance { .. }));
+            let group = run(&mut s, "object.group", json!({"ids": [instance, squares[1]]}))["id"].as_u64().unwrap();
+            for (id, params) in &effects {
+                run(&mut s, "effect.apply", json!({"effect": id, "params": params, "ids": [group], "item": null}));
+            }
+            let before = render(&s);
+            run(&mut s, "effect.expandAppearance", json!({"ids": [group]}));
+            let after = render(&s);
+            for (state, image) in [("drawn", &before), ("expanded", &after)] {
+                assert_eq!([30, 110].map(|x| image.pixel(x, 30)), [cyan; 2], "{what}, {state}: the squares");
+                if effects.len() > 2 {
+                    assert_eq!([30, 110].map(|x| image.pixel(x, 90)), [green; 2], "{what}, {state}: their shadows");
+                }
+            }
+            let diff = differing(&before, &after, 64);
+            assert_eq!(diff, 0, "{what}: {diff} pixels differ");
+            assert!(node(&s, NodeId(group)).appearance.effects.is_empty(), "{what}: no effects are left on the group");
+        }
+    }
+}
+
+/// A group with Transform and Invert Colors holds two red symbol instances. The first one (20..40 across)
+/// turns its Rasterize image: it stays an instance on the canvas and keeps the red of its symbol. The second
+/// one (100..120 across) has Offset Path and becomes cyan. Expand Appearance keeps both colors, also when the
+/// Transform effect makes copies that each have a shadow.
+#[test]
+fn a_placed_image_of_an_instance_keeps_its_colors_beside_a_recolored_one_when_expanded() {
+    let invert = ("adjust.curves", json!({"points": "0,255 255,0"}));
+    let shadow = ("stylize.dropShadow", json!({"x": 60, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let moved = ("distort.transform", json!({"moveV": 100}));
+    let copied = ("distort.transform", json!({"moveV": 100, "copies": 1}));
+    let image = [("rasterize", json!({"useDocumentResolution": false, "resolution": 72})), ("distort.transform", json!({"rotate": 90}))];
+    let offset = [("path.offsetPath", json!({"offset": 6}))];
+    let (red, cyan) = ([255, 0, 0, 255], [0, 255, 255, 255]);
+    for (what, effects, rows) in
+        [("moved", vec![moved, invert.clone()], vec![130]), ("copies with shadows", vec![shadow, copied, invert], vec![30, 130])]
+    {
+        let mut s = session();
+        let instances = [(20, "Image", &image[..]), (100, "Paths", &offset[..])].map(|(x, name, own)| {
+            let square = run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            let id = run(&mut s, "symbol.new", json!({"name": name, "ids": [square]}))["id"].as_u64().unwrap();
+            for (effect, params) in own {
+                run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [id], "item": null}));
+            }
+            id
+        });
+        let group = run(&mut s, "object.group", json!({ "ids": instances }))["id"].as_u64().unwrap();
+        for (effect, params) in &effects {
+            run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [group], "item": null}));
+        }
+        let before = render(&s);
+        run(&mut s, "effect.expandAppearance", json!({"ids": [group]}));
+        let after = render(&s);
+        for (state, image) in [("drawn", &before), ("expanded", &after)] {
+            for y in &rows {
+                assert_eq!([30, 110].map(|x| image.pixel(x, *y)), [red, cyan], "{what}, {state}, at {y}");
+            }
+        }
+        assert!(node(&s, NodeId(group)).appearance.effects.is_empty(), "{what}: no effects are left on the group");
+    }
+}
+
 /// A group's shadow falls from its member's shadow too, and Expand Appearance keeps that part: the
 /// square (20..40) has its shadow 20 pt to its right, and the group's shadow is 15 pt below both.
 #[test]

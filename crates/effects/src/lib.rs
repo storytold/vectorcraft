@@ -87,8 +87,9 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, StrokeLayer};
 
 pub use adjust::{
-    ADJUSTMENTS, CHANNELS, CURVE_POINT_LIMIT, ColorMap, ImageHook, RecoloredImage, adjust, adjust_in_document, color_map, curve_at, curve_points,
-    has_adjustment, is_adjustment, is_channel, normalized_curve_points, with_recolored_images,
+    ADJUSTMENTS, CHANNELS, CURVE_POINT_LIMIT, ColorMap, ImageHook, RecoloredImage, adjust, adjust_evaluated_art, adjust_in_document,
+    adjusts_evaluated_art, color_map, curve_at, curve_points, evaluate_to_adjust, has_adjustment, is_adjustment, is_channel, normalized_curve_points,
+    with_recolored_images,
 };
 pub use bake::bake_art_for_export_within;
 #[doc(hidden)]

@@ -2896,7 +2896,7 @@ enum CopiedArt {
 
 /// Replace `n`, a group, layer or live object whose Transform effect's copies each carry the raster
 /// effects listed before it, or those of a group's or layer's own fills and strokes
-/// ([`effects::copies_carry_raster`]), with its art ([`effects::evaluate_container`], and for a live
+/// ([`effects::copies_carry_raster`]), with its art ([`effects::evaluate_to_adjust`], and for a live
 /// object [`effects::expand_outlined`]):
 /// the copies become groups of their own with those effects, and they and what they hold get ids
 /// of their own, so they expand as its members do; the raster effects after the Transform effect
@@ -2930,7 +2930,7 @@ fn copies_carrying_raster(
         if !copies {
             effects::expand_carrying_solids(d, n)
         } else if container {
-            effects::evaluate_container(Some(&*d), n)
+            effects::evaluate_to_adjust(Some(&*d), n)
         } else {
             // The brushed strokes of a placed file name it, so that `needs_placed_resources` finds them.
             let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
@@ -2953,6 +2953,7 @@ fn copies_carrying_raster(
         }
         joined = Some(vectorcraft_brush::library(d));
     }
+    let mut m = recolored_art(d, n, m, raster)?;
     let brushes = joined.as_deref().unwrap_or(brushes);
     let mut seen = std::collections::HashSet::from([n.id]);
     let inside = !live && m.knocks_out(raster.knocked_out);
@@ -3524,6 +3525,16 @@ fn without_idle_pathfinder(n: &Node) -> Option<Node> {
     Some(n)
 }
 
+/// `art`, what the effects of group or layer `n` make of it, with the color adjustments of `n` applied when
+/// they recolor that art ([`effects::adjusts_evaluated_art`]). `Err` when the copies of its images go past
+/// the budget.
+fn recolored_art(d: &mut Document, n: &Node, art: Node, raster: &mut RasterBudget) -> std::result::Result<Node, OverBudget> {
+    if !effects::adjusts_evaluated_art(n) {
+        return Ok(art);
+    }
+    raster.with_render_allowance(|| effects::adjust_evaluated_art(d, n, art))
+}
+
 /// Expand an ordinary node after separating any expandable type-path appearance.
 fn expanded_art(
     d: &mut Document,
@@ -3538,7 +3549,8 @@ fn expanded_art(
     // What `out` held before `n`: an object left as it is lists nothing.
     let listed_before = out.len();
     // Colour adjustments: the colours inside become the adjusted ones (an embedded image a
-    // recoloured copy), then the rest of the appearance expands.
+    // recoloured copy), then the rest of the appearance expands. Those of a group or layer whose
+    // geometry or Pathfinder effects make art recolor that art instead ([`recolored_art`]).
     let mut changed = false;
     // Is `n` in `out` yet?
     let mut listed_n = false;
@@ -3573,7 +3585,7 @@ fn expanded_art(
         raster.leave_parent(left_before);
         raster.note_refused(id, refusals);
     };
-    if effects::has_adjustment(&n) {
+    if effects::has_adjustment(&n) && !effects::adjusts_evaluated_art(&n) {
         let Some(adjusted) = raster
             .try_render(|| {
                 vectorcraft_doc::live::charging_unreserved(
@@ -3731,7 +3743,7 @@ fn expanded_art(
                         Ok(None)
                     } else if container {
                         // A group's or layer's own fills and strokes become art among its members.
-                        effects::drawing_three_d_members(false, || effects::evaluate_container(Some(within.as_ref().unwrap_or(d)), &v))
+                        effects::drawing_three_d_members(false, || effects::evaluate_to_adjust(Some(within.as_ref().unwrap_or(d)), &v))
                             .map(|mut m| {
                                 if let Some(within) = &mut within {
                                     if !join_file_resources(d, within, &mut m) {
@@ -3739,6 +3751,7 @@ fn expanded_art(
                                     }
                                     joined = Some(vectorcraft_brush::library(d));
                                 }
+                                let mut m = recolored_art(d, &v, m, raster)?;
                                 let brushes = joined.as_deref().unwrap_or(brushes);
                                 let inside = m.knocks_out(raster.knocked_out);
                                 members.extend(raster.with_knockout(inside, |raster| {
