@@ -1081,9 +1081,7 @@ pub(super) fn build_weighing(
     notes.extend(ai::bindings_note(skipped + gone));
     if settle_placed(&mut doc, &placed_elsewhere, &placed_pages, &placed_eps) {
         *page_inks = true;
-        if !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
-            notes.push(ai::LINKED_PREVIEWS.to_string());
-        }
+        note_linked_eps_previews(&mut notes);
     }
     notes.extend(plain_type_note(&doc, &type_left_plain, [&filled, &symbol_filled], &mask_type, &retyped_ids));
     if small.is_some() {
@@ -1581,7 +1579,7 @@ fn assets_follow(doc: &mut Document, retyped: &std::collections::HashMap<NodeId,
 /// ([`placed_image`]) included, as placed documents of their page and box. PDF pages keep their previews,
 /// and EPS files keep their included bytes. An image bound to an image variable, and its copies, stay linked
 /// images, the object an image variable binds. Returns whether an included EPS file stays a linked image that
-/// way, showing its preview.
+/// way, showing its preview without the included bytes ([`ai::PLACED_COPIES_LEFT_OUT`]).
 pub(in crate::import) fn placed_documents(doc: &mut Document, pages: &[ai::PlacedPage], eps: &[ai::PlacedEps]) -> bool {
     if pages.is_empty() && eps.is_empty() {
         return false;
@@ -4109,6 +4107,16 @@ fn settle_placed(doc: &mut Document, placed: &[(NodeId, Affine)], pages: &[ai::P
         put_layers(doc, layers);
     }
     previews
+}
+
+/// Notes that an image variable kept an included EPS as a linked preview, without repeating notes
+/// the reader already added for other placed files.
+fn note_linked_eps_previews(notes: &mut Vec<String>) {
+    for note in [ai::LINKED_PREVIEWS, ai::PLACED_COPIES_LEFT_OUT] {
+        if !notes.iter().any(|n| n == note) {
+            notes.push(note.to_string());
+        }
+    }
 }
 
 /// `drawn`, the live envelopes with their drawn art (as [`drawn_or_trusted`] takes them), with that art at

@@ -2249,6 +2249,57 @@ fn the_notes_on_missing_links_follow_what_each_still_shows() {
     }
 }
 
+/// A `.ai` whose data includes an EPS file that an image variable binds is written over only with
+/// `acknowledgeLoss`, whether the linked file is found or not: the linked image doesn't keep the
+/// included bytes. One that no variable binds keeps them, and nothing is asked.
+#[test]
+fn an_included_eps_that_an_image_variable_binds_asks_before_the_ai_is_written_over() {
+    use vectorcraft_eps::{LINKED_PREVIEWS, PLACED_COPIES_LEFT_OUT};
+    use vectorcraft_testkit::ai::{self, XmlValue, variable_library_data, xml_element, xml_node};
+    let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 600 300\n%%EndComments\n1 0 0 setrgbcolor 0 0 600 300 rectfill\n%%EOF\n";
+    let kind = [("trait", XmlValue::Str("fileref")), ("varName", XmlValue::Unicode("Logo")), ("docRef", XmlValue::Raw("/XMLUIDREF : (logo) ;"))];
+    let declared = xml_element("variables", &[], &[xml_node(1, "variable", XmlValue::Str(""), &kind, &[])]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[xml_element("variableSet", &[("locked", "none")], &[declared])]));
+    for (bound, there) in [(true, false), (true, true), (false, false)] {
+        let dir = Folder::new("included-eps-of-a-variable");
+        // An image file is there now, which a linked image can show.
+        let linked = dir.file("logo.png");
+        if there {
+            write(&linked, &png(600, 300, RED));
+        }
+        let named = linked.replace('\\', "/");
+        let art = format!(
+            "%AI5_BeginPlace\n%%FileType: 0\n[0.1 0 0 -0.1 20 80] 0 0 600 300 4 4 0\n({named})`\n\
+             %%BeginDocument: {named}\n{eps}\n%%EndDocument\n%AI26_BeginPlacedObjectPreview\n\
+             2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n{}",
+            ai::named("logo")
+        );
+        let layer = ai::layer("Art", &art);
+        let data = ai::editing_data(200.0, 100.0, &if bound { library.clone() + &layer } else { layer });
+        // The PDF part draws the look of the preview.
+        let file = ai::ai(data.as_bytes(), "0.56 0.56 0.87 rg 20 50 60 30 re f");
+        let path = dir.file("poster.ai");
+        write(&path, &file);
+        let mut s = session();
+        let r = open(&mut s, &path);
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(doc.variables.objects_of("Logo").len(), usize::from(bound), "{r}");
+        assert_eq!(doc.images.values().any(|blob| blob.bytes.as_slice() == eps.as_bytes()), !bound, "the included bytes: {r}");
+        let noted = |note: &str| r["warnings"].as_array().is_some_and(|notes| notes.iter().any(|w| w == note));
+        assert_eq!([noted(PLACED_COPIES_LEFT_OUT), noted(LINKED_PREVIEWS)], [bound, bound && !there], "{r}");
+        if there {
+            assert_eq!(r["missingLinks"], json!([]), "{r}");
+        }
+        if bound {
+            let error = s.execute("document.export", &json!({"path": path})).unwrap_err().to_string();
+            assert!(error.contains("left things out") && error.contains(PLACED_COPIES_LEFT_OUT), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), file);
+        }
+        s.execute("document.export", &json!({"path": path, "acknowledgeLoss": bound})).unwrap();
+        assert_ne!(std::fs::read(&path).unwrap(), file, "written over");
+    }
+}
+
 /// A linked EPS file that an older `.ai` only names shows a placeholder, and the note on it, while the
 /// file is missing. The file's art takes the placeholder's place, in the same box, when it is there.
 #[test]

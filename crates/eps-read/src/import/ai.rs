@@ -98,8 +98,6 @@ pub use read::objects_read;
 pub use read::outlines_countable;
 #[cfg(test)]
 pub use read::read;
-#[cfg(test)]
-pub(crate) use read::with_image_limits;
 pub(crate) use read::{
     APPEARANCE_LEFT_OUT, GROUP_CLIPS_NOT_JOINED, GROUP_FILLS_CUT, INSTANCE_CHANGES_LEFT_OUT, NESTED_MASK_LEFT_OUT, PATH_EFFECTS_LEFT_OUT,
     PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, TYPE_STYLE_UNREAD,
@@ -111,9 +109,9 @@ pub use read::{
     read_style_list, reshapes_whole, symbol_art_member,
 };
 pub use read::{
-    BindingRef, Brushes, GraphicStyles, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage,
-    STYLES_UNREAD, Structure, Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside,
-    read_in, symbols, variables,
+    BindingRef, Brushes, GraphicStyles, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PLACED_COPIES_LEFT_OUT, PaletteSwatches,
+    PlacedEps, PlacedPage, STYLES_UNREAD, Structure, Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles,
+    palette, read_beside, read_in, symbols, variables,
 };
 pub use read::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub use read::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
@@ -121,6 +119,8 @@ pub(crate) use read::{
     MAX_PLACED_ELSEWHERE, default_black, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, program_artboard, read_eps_locks,
     read_leaving_out, read_locks, read_over_page, read_program, scale_perspective, shortened_inks, slot_frame, slot_of, take_plane,
 };
+#[cfg(test)]
+pub(crate) use read::{with_image_limits, with_placed_document_limit};
 #[cfg(any(test, feature = "work-count"))]
 pub use style::ART_STYLE_PARSES;
 pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
