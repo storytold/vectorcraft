@@ -91,12 +91,11 @@ fn web_image(b: &ImageBlob) -> Cow<'_, ImageBlob> {
 /// Whether the canvas converts the gray or RGB samples of `img` to sRGB from the ICC profile its
 /// file embeds ([`vectorcraft_doc::source_icc::source_profile`]). [`web_image`] writes such an image
 /// with its own samples and that profile, which viewers convert from, as they do for the tagged
-/// PNG and JPEG files it passes on. An sRGB profile, one the canvas can't use, one of another color
-/// space and that of floating-point gray samples, which the canvas draws as RGB numbers, are left
-/// out.
+/// PNG and JPEG files it passes on. An sRGB profile, one the canvas can't use and one of another color
+/// space are left out.
 fn in_own_profile(img: &craft_image_codecs::Image) -> bool {
     let layout = img.layout();
-    let gray = layout.is_gray() && !img.sample_type().is_float();
+    let gray = layout.is_gray();
     if !gray && !layout.is_rgb() {
         return false;
     }

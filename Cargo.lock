@@ -9692,6 +9692,7 @@ dependencies = [
 name = "vectorcraft-import"
 version = "0.25.3"
 dependencies = [
+ "blake3",
  "craft-cdr",
  "craft-codepage",
  "craft-doc",

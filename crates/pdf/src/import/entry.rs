@@ -918,6 +918,7 @@ fn read_pages(
     // The page's art can come in beside art of the editing data, in the profile that has.
     let in_profile = opts.placed || any_picked(crate::pages::has_editing_data);
     b.colors.rgb_apart = in_profile;
+    b.colors.picked = Some(picked.clone());
     let cache = InterpreterCache::new();
     let mut x = 0.0;
     // Where the next page's art may begin (a `.ai` page's art reaches past its artboard).
