@@ -4,7 +4,7 @@
 mod commands;
 
 pub(crate) use commands::data::{apply_csv, graph_csv_from_file};
-pub(crate) use commands::designs::{redraw_patterns_with_designs, redraw_symbols_with_designs, refresh_graphs};
+pub(crate) use commands::designs::{redraw_patterns_with_designs, redraw_symbols_with_designs, refresh_graphs, tile_fits_art};
 pub use commands::edit::{GraphTypeSubject, graph_type_subject, has_graph_selection};
 pub use commands::specs;
 pub(crate) use vectorcraft_doc::graph::parse_csv;

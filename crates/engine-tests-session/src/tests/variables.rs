@@ -3321,6 +3321,13 @@ fn saved_graph_values_and_file_urls_load_back_at_their_edges() {
     let xml = s.execute("variable.saveLibrary", &json!({})).unwrap()["xml"].as_str().unwrap().to_string();
     assert_eq!(xml.matches("<row>").count(), 1_001);
     assert!(xml.contains("<data numDataColumns=\"256\">"));
+    let mut other = session();
+    other.execute("variable.loadLibrary", &json!({"xml": xml})).unwrap();
+    // A hundred more rows fit in the library, and they would load as more than 262,144 bytes of graph data.
+    let more = (0..100).fold(csv.clone(), |csv, i| format!("{csv}\n{i}"));
+    s.execute("dataset.set", &json!({"name": "A", "values": {"Chart": more}})).unwrap();
+    let e = s.execute("variable.saveLibrary", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("graph value for `Chart` longer than 262144 bytes with every row as long as the longest"), "{e}");
     // Rows that make the library larger than 8 MiB are refused as each is written.
     for i in 1_000..9_000 {
         csv += &format!("\n{i}");
