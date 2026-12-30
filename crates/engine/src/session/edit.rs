@@ -510,8 +510,11 @@ pub(crate) fn settle(
     Ok(Settled { spread, snapped, wrap_warnings, inline })
 }
 
+/// The error of an edit whose result reaches past the canvas or places a pattern at coordinates that are not finite.
+pub(crate) const OUT_OF_RANGE: &str = "result would exceed the canvas (coordinates out of range)";
+
 fn out_of_range() -> EngineError {
-    EngineError::Other("result would exceed the canvas (coordinates out of range)".into())
+    EngineError::Other(OUT_OF_RANGE.into())
 }
 
 fn refresh_after_edit(
