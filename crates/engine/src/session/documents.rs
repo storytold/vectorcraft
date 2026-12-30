@@ -787,7 +787,8 @@ impl Session {
         // The document can be in the back, or no command can be under way.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
         st.change_unsaved(|doc| {
-            let before = cmd::repeater::stored_art_has_wrap(doc).then(|| doc.clone());
+            let fits_tiles = doc.patterns.iter().any(|p| p.size_tile_to_art);
+            let before = (fits_tiles || cmd::repeater::stored_art_has_wrap(doc)).then(|| doc.clone());
             let doc = Arc::make_mut(doc);
             for tree in text_trees_mut(doc) {
                 each_text_where(tree, &mut stale, &mut cmd::typecmd::refresh_bounds_for_first_frame);
@@ -798,6 +799,9 @@ impl Session {
             doc.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
             if let Some(warning) = cmd::textwrap::refresh_all_after_measurement(before.as_deref(), doc) {
                 log::warn!("{warning}");
+            }
+            if let Some(before) = before.filter(|_| fits_tiles) {
+                cmd::tile_fit::follow_measuring(&before, doc);
             }
         });
         if st.interaction.is_none() {
@@ -1431,6 +1435,7 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
     if d.mask_edit.is_some() {
         cmd::maskedit::sync(d);
     }
+    cmd::tile_fit::follow_measuring(&before, d);
     true
 }
 
@@ -1599,6 +1604,7 @@ fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
     if !d.text_threads.is_empty() {
         cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut d);
     }
+    cmd::tile_fit::follow_measuring(&before, &mut d);
     Some(Clipboard { rewrapped_designs, read_warnings, ..clip.with_type_of(d) })
 }
 

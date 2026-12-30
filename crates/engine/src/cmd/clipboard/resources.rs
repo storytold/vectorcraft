@@ -1847,7 +1847,7 @@ pub(crate) struct Imported {
 
 /// The symbols that the trees `roots` show, as instances or inline in type, opacity masks included,
 /// and those that the art of these symbols in `d` shows, at any depth.
-fn symbols_shown<'a>(d: &'a Document, roots: impl Iterator<Item = &'a Node>) -> HashSet<&'a str> {
+pub(in crate::cmd) fn symbols_shown<'a>(d: &'a Document, roots: impl Iterator<Item = &'a Node>) -> HashSet<&'a str> {
     fn shown_in<'a>(root: &'a Node, names: &mut Vec<&'a str>) {
         walk_with_masks(root, &mut |n| match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => names.push(symbol),
@@ -2426,7 +2426,12 @@ impl Clipboard {
                     let names = names_held.list(d, Res::Pattern);
                     let found = {
                         let matches = self.pattern_matcher(d, def, same_doc, &out);
-                        names.find(&def.name, same_doc, |i| !fresh && d.patterns.get(i).is_some_and(&matches))
+                        // One with the incoming rectangle comes before one that the document fitted to its art.
+                        let find = |same_tile: bool| {
+                            let same = |x: &PatternDef| (x.tile == def.tile) == same_tile && matches(x);
+                            names.find(&def.name, same_doc, |i| !fresh && d.patterns.get(i).is_some_and(same))
+                        };
+                        find(true).or_else(|| find(false))
                     };
                     let found = found.and_then(|i| d.patterns.get(i)).map(|x| Placed::found(&def.name, &x.name));
                     let p = found.unwrap_or_else(|| {
@@ -3059,8 +3064,10 @@ impl Clipboard {
     /// Compare candidates with one incoming tile, drawing each comparison form only once. A tile with the incoming art
     /// as it was copied is the same only when its graphs draw with the same designs here
     /// ([`Self::draws_alike`]). With Size Tile to Art on, a tile whose graphs are drawn again with this document's
-    /// designs is found by its art when the document has fitted it to that art. One that still has another
-    /// rectangle than the incoming tile, as a pasted tile does, isn't the same.
+    /// designs, and one that shows type or graphs, which can have another size in each document
+    /// ([`crate::cmd::tile_fit::shows_measured_art`]), is found by its art when the document has fitted it to
+    /// that art. One that still has another rectangle than the incoming tile, as a pasted tile does, isn't the
+    /// same.
     fn pattern_matcher<'a>(
         &'a self,
         d: &'a Document,
@@ -3082,7 +3089,12 @@ impl Clipboard {
             let def = ours;
             let same_tile = def.tile == theirs.tile;
             let ours = all_as_copied(d, &def.art);
-            if same_tile && same_art(&out.relink, &ours, &theirs.art) && *alike.get_or_init(|| self.draws_alike(d, &incoming, same_doc, out)) {
+            let resizes = || def.size_tile_to_art && crate::cmd::tile_fit::shows_measured_art(d, def);
+            if (same_tile || resizes())
+                && same_art(&out.relink, &ours, &theirs.art)
+                && *alike.get_or_init(|| self.draws_alike(d, &incoming, same_doc, out))
+                && (same_tile || crate::cmd::graph::tile_fits_art(d, def))
+            {
                 return true;
             }
             let ours = Arc::new(Node::group(vectorcraft_doc::NodeId(0), ours));

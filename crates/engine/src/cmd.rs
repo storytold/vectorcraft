@@ -153,6 +153,7 @@ pub mod textstyles;
 pub(crate) mod textwrap;
 mod textwrap_results;
 pub(crate) mod threads;
+pub(crate) mod tile_fit;
 pub mod toast;
 pub(crate) mod typecmd;
 pub(crate) mod typemenu;

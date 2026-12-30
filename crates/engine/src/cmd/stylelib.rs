@@ -22,6 +22,7 @@ use super::swatchlib::{
     FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, names_param, shown_id, shown_library_id, stem,
 };
 use super::textwrap::AddedWrap;
+use super::tile_fit::{fits_here, same_options};
 use super::{CommandSpec, Result, Session, always, bad, checked_ids_param, cmd, has_doc, str_param, switch_or, text_param, unique_name};
 
 mod brushes;
@@ -177,10 +178,6 @@ fn copy_tile_art(d: &mut Document, art: &[Arc<Node>]) -> Vec<Arc<Node>> {
     art.iter().map(|node| Arc::new(d.reid(node))).collect()
 }
 
-fn tile_options(pattern: &PatternDef) -> PatternDef {
-    PatternDef { name: String::new(), art: vec![], ..pattern.clone() }
-}
-
 fn tile_art_for_comparison(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
     let art = clipping_paths_on_top(&copy_tile_art(&mut Document::new(1.0, 1.0), art));
     art.iter().map(|node| Arc::new(vectorcraft_doc::comparable_art(node))).collect()
@@ -204,15 +201,21 @@ fn same_tile_art(have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool {
 /// artwork with its original IDs first, then compare normalized artwork if no exact match exists, and
 /// last the artwork with both sides wrapped in the fonts now ([`same_wrapped_now`]).
 /// A tile whose missing brush the library would restore matches only when no other tile does, as
-/// the brush comes back for every stroke that names it.
+/// the brush comes back for every stroke that names it. A tile that is another because the document
+/// fitted it to its art ([`fits_here`]) matches only when no tile with the same rectangle does.
 fn matching_pattern<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes) -> Option<&'a PatternDef> {
-    let wanted = tile_options(def);
+    let same = matching_among(d, def, brushes, &|p| same_options(p, def));
+    same.or_else(|| matching_among(d, def, brushes, &|p| fits_here(d, p, def)))
+}
+
+/// [`matching_pattern`] among the patterns of `d` whose options `same` finds to be those of `def`.
+fn matching_among<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes, same: &dyn Fn(&PatternDef) -> bool) -> Option<&'a PatternDef> {
     let wanted_key = tile_key(&def.art);
     let wanted_art = LazyCell::new(|| tile_art_for_comparison(&wanted_key));
     let (lacking, whole): (Vec<&PatternDef>, Vec<&PatternDef>) = d
         .patterns
         .iter()
-        .filter(|p| p.art.len() == def.art.len() && tile_options(p) == wanted)
+        .filter(|p| p.art.len() == def.art.len() && same(p))
         .filter(|p| brushes.match_tile_names(&p.art, &def.art))
         .partition(|p| brushes.restores_tile(&p.art));
     [whole, lacking].into_iter().find_map(|tiles| {
@@ -224,9 +227,10 @@ fn matching_pattern<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes) ->
     })
 }
 
-/// Does the document's tile `p` match library tile `def`, as [`matching_pattern`] compares them?
-fn same_tile(p: &PatternDef, def: &PatternDef, brushes: &Brushes) -> bool {
-    if p.art.len() != def.art.len() || tile_options(p) != tile_options(def) || !brushes.match_tile_names(&p.art, &def.art) {
+/// Does tile `p` of `d` match library tile `def`, as [`matching_pattern`] compares them?
+fn same_tile(d: &Document, p: &PatternDef, def: &PatternDef, brushes: &Brushes) -> bool {
+    let options = same_options(p, def) || fits_here(d, p, def);
+    if p.art.len() != def.art.len() || !options || !brushes.match_tile_names(&p.art, &def.art) {
         return false;
     }
     let (have, wanted) = (tile_key(&p.art), tile_key(&def.art));
@@ -395,7 +399,7 @@ fn matches_plain_style(d: &Document, lib: &StyleLibrary, brushes: &Brushes, have
         let Paint::Pattern { pattern, .. } = item.paint_mut() else { continue };
         let Some(def) = lib.patterns.iter().find(|tile| tile.name == *pattern) else { continue };
         let Paint::Pattern { pattern: kept, .. } = have_item.paint() else { return false };
-        if !d.pattern(kept).is_some_and(|p| same_tile(p, def, brushes)) {
+        if !d.pattern(kept).is_some_and(|p| same_tile(d, p, def, brushes)) {
             return false;
         }
         pattern.clone_from(kept);

@@ -146,6 +146,8 @@ pub(super) fn refresh_repeater_dependents(
         if !mask_changed && !symbol_changed && !stored_inline_changed && !route_changed {
             return Ok(());
         }
+        // The next pass samples art painted with the tiles that show a changed symbol.
+        cmd::tile_fit::follow_edit_in(&before_inline, doc);
         previous = Some(before_inline);
     }
     Ok(())
@@ -578,12 +580,15 @@ fn refresh_after_edit(
     synced_art?;
     // The steps above can change the art of any symbol.
     cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
+    // Before the Repeaters sample art painted with the patterns.
+    cmd::tile_fit::follow_edit(before, doc);
     let before_samples = doc.clone();
     refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
     // A connector that follows a new sample can be in a blend key.
     if !Arc::ptr_eq(&before_samples, doc) {
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
         cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
+        cmd::tile_fit::follow_edit(before, doc);
     }
     Ok((resolved, snapped, wrap.warning()))
 }

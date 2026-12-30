@@ -1352,6 +1352,92 @@ fn size_tile_to_art_fits_the_art_of_a_symbol_instance() {
     assert_eq!(tile(&s, "Cards"), Rect::new(110.0, 47.0, 150.0, 83.0), "the stored art");
 }
 
+/// Draw symbol "Card" as a rectangle `width` wide and 30 high from its origin, at opacity `opacity`.
+fn redraw_card(s: &mut Session, width: f64, opacity: f32) {
+    s.edit("Redraw", |d, _| {
+        let card = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, width, 30.0));
+        let mut art = Node::path(d.alloc_id(), card, vectorcraft_doc::Appearance::default_art());
+        art.opacity = opacity;
+        d.symbols[0].art = Arc::new(art);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A new document with symbol "Card" and pattern "Cards", whose tile shows it from (100, 50) and has Size Tile to
+/// Art on.
+fn cards_tile() -> Session {
+    let mut s = session();
+    card_instance(&mut s, 100.0, 50.0);
+    s.execute("object.pattern.make", &json!({"name": "Cards", "edit": false})).unwrap();
+    s.execute("pattern.options", &json!({"name": "Cards", "sizeTileToArt": true, "hSpacing": 4, "vSpacing": 6})).unwrap();
+    s
+}
+
+/// Widening the art of a symbol in symbol editing mode fits the tile of a pattern that shows it, and Undo brings the
+/// old tile back.
+#[test]
+fn a_tile_sized_to_its_art_fits_a_symbol_edited_in_symbol_editing_mode() {
+    let mut s = cards_tile();
+    let before = doc(&s).pattern("Cards").unwrap().tile;
+    s.execute("symbol.edit", &json!({"name": "Card"})).unwrap();
+    let layer = doc(&s).symbol_edit.as_ref().unwrap().layer;
+    let art = doc(&s).node(layer).unwrap().children().unwrap()[0].id;
+    s.execute("object.transform", &json!({"ids": [art.0], "matrix": [2, 0, 0, 1, 0, 0]})).unwrap();
+    let now = doc(&s).pattern("Cards").unwrap().tile;
+    // The art is 40 wide before and 80 wide after, with a spacing of 4.
+    assert!((before.width() - 44.0).abs() < 1e-6 && (now.width() - 84.0).abs() < 1e-6, "{before:?} {now:?}");
+    assert!((now.height() - before.height()).abs() < 1e-6, "{before:?} {now:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(doc(&s).pattern("Cards").unwrap().tile, before);
+}
+
+/// The tile of a pattern that shows a symbol inside another one fits it once it changes when Size Tile to Art is
+/// on. With the option off the tile stays.
+#[test]
+fn a_tile_sized_to_its_art_fits_a_symbol_inside_the_one_it_shows() {
+    for sized in [true, false] {
+        let mut s = session();
+        let shown = card_instance(&mut s, 100.0, 50.0);
+        let d = doc_mut(&mut s);
+        let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Frame".into(), art: Arc::new(inner), dynamic: false });
+        d.node_mut(shown).unwrap().kind = NodeKind::SymbolInstance { symbol: "Frame".into(), xf: Affine::translate((100.0, 50.0)) };
+        s.execute("object.pattern.make", &json!({"name": "Cards", "edit": false})).unwrap();
+        s.execute("pattern.options", &json!({"name": "Cards", "sizeTileToArt": sized})).unwrap();
+        assert_eq!(doc(&s).pattern("Cards").unwrap().tile, Rect::new(100.0, 50.0, 140.0, 80.0));
+        redraw_card(&mut s, 80.0, 1.0);
+        let right = if sized { 180.0 } else { 140.0 };
+        assert_eq!(doc(&s).pattern("Cards").unwrap().tile, Rect::new(100.0, 50.0, right, 80.0), "sized: {sized}");
+    }
+}
+
+/// A tile with Size Tile to Art on that has another rectangle than its art, as one from a file can, stays as it is
+/// while the symbol it shows keeps its size, and fits the symbol once that has another size.
+#[test]
+fn a_tile_stays_while_the_symbol_it_shows_keeps_its_size() {
+    let mut s = cards_tile();
+    let other = Rect::new(90.0, 40.0, 150.0, 90.0);
+    doc_mut(&mut s).pattern_mut("Cards").unwrap().tile = other;
+    redraw_card(&mut s, 40.0, 0.5);
+    assert_eq!(doc(&s).symbols[0].art.opacity, 0.5);
+    assert_eq!(doc(&s).pattern("Cards").unwrap().tile, other);
+    redraw_card(&mut s, 80.0, 0.5);
+    assert_eq!(doc(&s).pattern("Cards").unwrap().tile, Rect::new(98.0, 47.0, 182.0, 83.0));
+}
+
+/// The pattern that canceling pattern editing brings back fits a symbol that changed during the editing.
+#[test]
+fn canceling_pattern_editing_brings_back_a_tile_that_fits_a_changed_symbol() {
+    let mut s = cards_tile();
+    s.execute("object.pattern.edit", &json!({"name": "Cards"})).unwrap();
+    let editing = doc(&s).pattern("Cards").unwrap().tile;
+    redraw_card(&mut s, 80.0, 1.0);
+    assert_eq!(doc(&s).pattern("Cards").unwrap().tile, editing, "the edited tile fits when the editing ends");
+    s.execute("object.pattern.cancel", &json!({})).unwrap();
+    assert_eq!(doc(&s).pattern("Cards").unwrap().tile, Rect::new(98.0, 47.0, 182.0, 83.0));
+}
+
 /// Replace Pattern Art moves the tile to where a symbol instance draws its art, or with Size Tile
 /// to Art on fits the tile to that art.
 #[test]
