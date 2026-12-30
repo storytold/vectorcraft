@@ -1860,13 +1860,17 @@ impl Exporter<'_> {
             let whole = self.open_to_overprints(s, n, page, whole, knockout);
             transparency(s, &self.symbols, n, page, whole, knockout)
         };
-        let outer_cover = self.inkless_covers;
-        self.inkless_covers |= !matches!(isolation, Isolation::None);
+        let outer_inkless = (self.inkless_covers, self.inkless_blends);
+        let isolated = !matches!(isolation, Isolation::None);
+        self.inkless_covers |= isolated;
+        // A group that starts from the art below blends the inks there with themselves, where something in it
+        // paints.
+        self.inkless_blends |= !isolated && pushes > 1 && n.blend != BlendMode::Normal;
         if let Some(m) = mask {
             let area = measured.map_or_else(|| self.painted_box(n), |m| m.bounds).filter(|_| !self.brushed(n));
             if !self.push_soft_mask(s, m, page, area) {
                 self.knockout = enclosing;
-                self.inkless_covers = outer_cover;
+                (self.inkless_covers, self.inkless_blends) = outer_inkless;
                 for _ in 0..pushes {
                     s.pop();
                 }
@@ -1908,7 +1912,8 @@ impl Exporter<'_> {
         }
         self.linked.enter(outside);
         self.knockout = enclosing;
-        (self.inkless_covers, self.overprint_blends) = (outer_cover, outer_blends);
+        (self.inkless_covers, self.inkless_blends) = outer_inkless;
+        self.overprint_blends = outer_blends;
         for _ in 0..pushes {
             s.pop();
         }
@@ -4970,6 +4975,35 @@ mod tests {
         }
     }
 
+    /// How the art around a fill treats the inks below it changes what the cell of its pattern holds, so each
+    /// such state has a cell of its own.
+    #[test]
+    fn a_cell_is_shared_only_by_fills_that_treat_the_inks_below_alike() {
+        let (doc, _) = period_fill("Wide", Affine::IDENTITY);
+        let settings = crate::PdfSettings::default();
+        let mut exporter = Exporter::new(&doc, &settings);
+        let mut pdf = krilla::Document::new();
+        let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+        let surface = Surface::page(written.surface(), 100.0);
+        let cell = |ex: &Exporter| ex.period_cell(&surface, doc.pattern("Wide").unwrap(), Affine::IDENTITY, (1.0, BlendMode::Normal));
+        let plain = cell(&exporter);
+        assert_eq!(plain, cell(&exporter));
+        let changes: [(&str, fn(&mut Exporter)); 4] = [
+            ("a blend mode around the paint", |ex| ex.overprint_blends ^= true),
+            ("brush art", |ex| ex.brush_overprints ^= true),
+            ("art that covers without ink", |ex| ex.inkless_covers ^= true),
+            ("a blend mode on the object", |ex| ex.inkless_blends ^= true),
+        ];
+        for (case, change) in changes {
+            change(&mut exporter);
+            assert_ne!(plain, cell(&exporter), "{case}");
+            change(&mut exporter);
+            assert_eq!(plain, cell(&exporter), "{case}, taken back");
+        }
+        surface.finish();
+        written.finish();
+    }
+
     /// A pattern written as one color gives its warning only where the fill shows.
     #[test]
     fn one_color_in_place_of_the_tiles_of_unseen_art_gives_no_warning() {
@@ -5093,14 +5127,17 @@ mod tests {
         let page = Rect::new(0.0, 0.0, 100.0, 100.0);
         let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
         let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
-        let screened = |width: f64| {
+        // A mode that takes a spot ink as Normal does leaves the paint marked to overprint.
+        assert!(mode_overprints(BlendMode::Difference));
+        let differing = |width: f64| {
             let mut n = square(Rect::new(0.0, 0.0, width, 4.0), Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)));
             let fill = n.appearance.fill_mut().unwrap();
-            (fill.blend, fill.overprint) = (BlendMode::Screen, true);
+            (fill.blend, fill.overprint) = (BlendMode::Difference, true);
             n
         };
         let mut doc = Document::new(100.0, 100.0);
-        for (name, side, art) in [("Wide", 10.0, screened(500.0)), ("Near", 10.0, screened(10.0)), ("Outer", 100.0, square(page, pattern("Near")))] {
+        for (name, side, art) in [("Wide", 10.0, differing(500.0)), ("Near", 10.0, differing(10.0)), ("Outer", 100.0, square(page, pattern("Near")))]
+        {
             let tile = Rect::new(0.0, 0.0, side, side);
             doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(name, vec![Arc::new(art)]) });
         }
@@ -5118,7 +5155,7 @@ mod tests {
             assert_eq!(exporter.warnings, [TILES_TOO_DETAILED], "{name}");
             assert_eq!(exporter.overprinted, blends, "{name}");
             let bytes = pdf.finish().unwrap();
-            assert_eq!(String::from_utf8_lossy(&bytes).contains("/Screen"), blends, "{name}");
+            assert_eq!(String::from_utf8_lossy(&bytes).contains("/Difference"), blends, "{name}");
         }
     }
 

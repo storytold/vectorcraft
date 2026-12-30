@@ -69,7 +69,7 @@ pub(super) struct PeriodCell {
     /// The transforms of the pattern, of the content it paints in, and of the tiles and cells around it.
     places: [[u64; 6]; 4],
     /// How the fill and the art around it overprint, and what they show.
-    states: [bool; 6],
+    states: [bool; 10],
 }
 
 /// The cells written so far that took room from [`Exporter::tile_work`], and how much more the fills that
@@ -1220,7 +1220,12 @@ impl Exporter<'_> {
         let process_only = !registration && self.prints_spot(&points);
         let grays = !registration && !process_only && self.grays_in_rgb(&points);
         let every = MeshPlates { process: [true; 4], spots: vec![], registration, process_only, space: None, grays };
-        if registration || self.spot_stops(&points).or_else(|| self.overprinting_stops(&points)).is_none() {
+        // The pieces of grays alone stay gray also where a ramp of them is black ink ([`Self::gray_ramps_are_ink`]).
+        let gray_ink = grays && self.gray_ramps_are_ink();
+        if gray_ink && self.keeps_inks_below() {
+            self.warn_gradient_knocks_out();
+        }
+        if registration || gray_ink || self.spot_stops(&points).or_else(|| self.overprinting_stops(&points)).is_none() {
             return Some(self.with_piece_space(every));
         }
         let doc = self.doc;
@@ -1558,7 +1563,8 @@ impl Exporter<'_> {
             return None;
         }
         let shades = matches!(g.kind, GradientKind::Linear | GradientKind::Radial | GradientKind::Conic);
-        if !shades || self.grays_in_rgb(g) || g.method.is_hue() || !(g.method.is_classic() || g.fits_ink_tints()) {
+        let grays = !self.gray_ramps_are_ink() && self.grays_in_rgb(g);
+        if !shades || grays || g.method.is_hue() || !(g.method.is_classic() || g.fits_ink_tints()) {
             self.warn_gradient_knocks_out();
             return None;
         }
@@ -1572,10 +1578,10 @@ impl Exporter<'_> {
         self.device_n_stops(g, false)
     }
 
-    /// Is `g` grays alone, with RGB or Lab whites, in an RGB document where black ink would show lighter than the
-    /// grays ([`Self::gray_ramps_are_ink`])?
+    /// Is `g` grays alone, with RGB or Lab whites, in an RGB document, where black ink can show lighter than the
+    /// grays?
     fn grays_in_rgb(&mut self, g: &vectorcraft_color::Gradient) -> bool {
-        !self.gray_ramps_are_ink()
+        self.doc.color_mode != vectorcraft_doc::ColorMode::Cmyk
             && g.stops.iter().zip(g.drawn_stops()).filter(|(_, draws)| *draws).all(|(s, _)| {
                 matches!(self.page_color(&s.color), Color::Gray { .. })
                     || (matches!(s.color, Color::Rgb { .. } | Color::Lab { .. }) && vectorcraft_doc::overprint::is_white(&Paint::solid(s.color)))
@@ -2259,6 +2265,10 @@ impl Exporter<'_> {
                 self.art_knocks_out(),
                 self.shown_colors,
                 self.unseen_art,
+                self.overprint_blends,
+                self.brush_overprints,
+                self.inkless_covers,
+                self.inkless_blends,
             ],
         }
     }

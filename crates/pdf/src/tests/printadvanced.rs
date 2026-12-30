@@ -368,7 +368,8 @@ fn flattening_gets_the_answer_of_a_job_with_hidden_rows_and_nested_brush_names()
         let id = d.alloc_id();
         let frame = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
         let n = if type_path {
-            let mut text = TextObject::point(craft_geom::Point::ZERO, "A", Default::default());
+            let style = vectorcraft_doc::CharStyle { fill: black.clone(), ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "A", style);
             text.kind = TextKind::Area { frame };
             text.type_path_paint = Some(Box::new(look));
             Node::new(id, NodeKind::Text(Box::new(text)))
