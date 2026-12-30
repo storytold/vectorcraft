@@ -860,6 +860,17 @@ Two rules read the code that ships for art that loses a mark or a size when code
 
 When no instance is around the art, or the new art has the same box, write `// test-lint: allow <rule> <reason>` on the line above.
 
+### Several warnings in one reply
+
+The interface translates the entries of a reply's `warningDetails` one by one. Without that list it looks up the whole text of `warning`, and no catalog has a row for two joined warnings. A command with several warnings joins them in `warning` and lists them in `warningDetails`.
+
+`joined-warning` reads the code of `crates/engine` that ships and reports two things:
+
+- A `warning` made with `join("; ")` or `join(". ")`, also through one local, when neither the same block nor a block around it sets `warningDetails` of that reply.
+- A function that returns such a joined text as `Option<String>`. Return a `Vec<String>`, so the caller can list the warnings.
+
+The rule does not report a list inside a `format!`, which is a part of one sentence. It does not find warnings that `format!` puts together (`format!("{first}; {second}")`), a separator that is not a literal, a joined text that a function returns through a local or as another type, or a `return` that leaves the function after `warning` is set and before `warningDetails` is. When the texts are parts of one sentence, write `// test-lint: allow joined-warning <reason>` on the line above.
+
 ### Methods that code has to go through
 
 `shared-method` reports code that does by itself what a shared method does. `ROWS` in `xtask/src/test_lint/shared_method.rs` lists the methods:

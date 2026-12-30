@@ -317,6 +317,9 @@
 //! - `dropped-notes`: a command that loads a native file without the notes about what the file lost
 //!   ([`dropped_notes`]).
 //!
+//! `joined-warning` also reads code that ships: several warnings of a command that reach the interface as one
+//! text, which it cannot translate ([`joined_warning`]).
+//!
 //! `param-in-edit` also reads code that ships: a param that can refuse a command after its edit has ended
 //! the typing in progress ([`param_in_edit`]).
 //!
@@ -424,6 +427,7 @@ mod idle_frame;
 mod ignored_type;
 mod inexact_turn;
 mod kept_renderer;
+mod joined_warning;
 mod last_by_name;
 mod link_time;
 mod loaded;
@@ -620,6 +624,7 @@ pub enum Rule {
     LostSetting,
     ParamInEdit,
     DroppedNotes,
+    JoinedWarning,
     ForeignHref,
     EnglishLabel,
     ClearedCache,
@@ -729,6 +734,7 @@ impl Rule {
         Rule::LostSetting,
         Rule::ParamInEdit,
         Rule::DroppedNotes,
+        Rule::JoinedWarning,
         Rule::ForeignHref,
         Rule::EnglishLabel,
         Rule::ClearedCache,
@@ -838,6 +844,7 @@ impl Rule {
             Rule::LostSetting => "lost-setting",
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedNotes => "dropped-notes",
+            Rule::JoinedWarning => "joined-warning",
             Rule::ForeignHref => "foreign-href",
             Rule::EnglishLabel => "english-label",
             Rule::ClearedCache => "cleared-cache",
@@ -1088,6 +1095,9 @@ impl Rule {
             Rule::DroppedNotes => {
                 "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
             }
+            Rule::JoinedWarning => {
+                "set `warningDetails` to the list whose texts `warning` joins, or return the list itself: the interface translates each entry, and no catalog has the joined text. If the texts are parts of one sentence, say so in an allow comment"
+            }
             Rule::ForeignHref => {
                 "take the link from `link` or `link_of` in `crates/svg/src/import/budget.rs`, or look for an `href` whose `namespace()` is `None` first and for the XLink one after it"
             }
@@ -1221,7 +1231,7 @@ fn route_gate_changed(
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `uncut-outline`, `kept-renderer`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`,
-/// `dropped-notes`, `foreign-href`, `english-label`, `unmarked-clip-paint` and `lost-symbol-size`, and of
+/// `dropped-notes`, `joined-warning`, `foreign-href`, `english-label`, `unmarked-clip-paint` and `lost-symbol-size`, and of
 /// `cleared-cache` when the function starts to make textures, which read the code that ships too, and of
 /// `unchecked-row` and `dropped-range`, whose hit is on the row or the field while a later call or
 /// statement can lead to it.
@@ -1244,6 +1254,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::LostSetting
             | Rule::ParamInEdit
             | Rule::DroppedNotes
+            | Rule::JoinedWarning
             | Rule::ForeignHref
             | Rule::EnglishLabel
             | Rule::ClearedCache
@@ -4003,6 +4014,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(path_slash::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
+    hits.extend(joined_warning::hits(&file, inherited_cfgs));
     hits.extend(foreign_href::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(english_label::hits(&file, inherited_cfgs));
