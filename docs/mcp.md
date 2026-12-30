@@ -22850,11 +22850,15 @@ of the place it was found.
 The result lists `missingLinks`
 (their images show the preview), `modifiedLinks` (left as they were; read again only with the preference
 `updateLinks: "automatically"`, then they are in `updatedLinks`), each as `{name, path, ids}`, with `refused` (why the
-path isn't followed) when it isn't. The desktop app also checks the active document's links when its window
+path isn't followed) when it isn't. The linked files that `document.open`, or `file.place` of a file whose art has links,
+reads may take 4 GB of memory together, or 1 GB in a web browser (VectorCraft's own limit). A file past that is read only when the free memory is
+known and has room for it. For a file that is not read for that reason, the document keeps what it shows of it (a preview, a placeholder or, for a changed placed document, its earlier content), and one of the
+`warnings` names the first 10 such files and counts the rest; it is not in `missingLinks`, and it is in `modifiedLinks` when its size changed. `links.update` reads
+it. When the file is linked in a placed document, pass the id of that placed document in `ids`: without `ids`, a placed document whose own file has not changed is not read again while the document has its content. The desktop app also checks the active document's links when its window
 comes back to the front, following the same preference; `links.updateChanged` looks at them at once and reads the
 changed ones again. Both look for a link's file as above. A file found for the first time, also one found away from its
 link's path, is only remembered, and a change after that counts. `links.check` reports every link's `status` (`ok`, `modified`,
-`missing`), `links.update {ids?}` reads modified files again and `links.relink {ids?, path | folder}` points images at
+`missing`; a file that has never been read is `modified` while it can be opened), `links.update {ids?}` reads modified files again and `links.relink {ids?, path | folder}` points images at
 another file (or each at the file of its name in a folder); images keep their bounds, one undo step each.
 `links.relink`'s `scope` picks which links take the new file (Relink's Replace choice): `selected` (the default) relinks `ids`; `all` also relinks every other stored object linked to the same file as
 one of them, in the layers, opacity-mask art, symbols, graph designs, patterns and the art of the stored brushes (missing files of one name that a drawing keeps in different folders are different files, and one missing file of placed drawings in different folders is the same file; a link whose path isn't followed counts as missing unless its file is found by its relative path, or by its name or last folders from the document's folder); `missingInFolder` relinks `ids` to `path`, then every other missing link to the file of its name in

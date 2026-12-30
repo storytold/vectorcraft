@@ -695,9 +695,9 @@ fn read_source(
     let (s, unread) = read?;
     // When a file that this one links to can't be read any more, the read that shows it stays
     // remembered.
-    // A file with a placed file read without a preview isn't remembered either: the warning would
-    // come back with every later read, when there is memory again.
-    let lacks_preview = s.warnings.iter().any(|w| says_no_preview(w));
+    // A file with a placed file read without a preview, or with linked files left unread for want of room,
+    // isn't remembered either: the warning would come back with every later read, when there is memory again.
+    let lacks_preview = s.warnings.iter().any(|w| says_no_preview(w) || super::super::links::says_left_unread(w));
     if !confined && !lacks_preview && kept_unread.is_none_or(|kept| unread <= kept) {
         let mut m = lock_memo();
         vectorcraft_doc::cancel::check()?;
