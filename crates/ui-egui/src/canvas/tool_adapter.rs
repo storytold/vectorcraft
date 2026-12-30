@@ -998,9 +998,16 @@ impl CanvasTool for SessionTool<'_> {
         self.send_samples();
         let Some(space) = cx.space() else { return tool_cursor(vectorcraft_tools::Cursor::Arrow) };
         let at = cx.pointer.map_or(Point::ZERO, |p| space.view.to_doc(p.pos));
-        // Use the same adjusted held modifiers that decide which tool a press borrows, so the
-        // cursor agrees with the press when Rotate's Ctrl axis lock is active.
-        let mods = super::held_mods_for(&self.app(), &self.ctx);
+        // Start from the normalised modifiers, as on main, and keep physical Ctrl only for
+        // Rotate's axis lock when it is active, so the cursor agrees with the press
+        // ([`pointer_event`]): other tools, e.g. Selection on Windows and Linux, keep Cmd.
+        let mut mods = tool_mods(cx.mods, cx.held(Key::Space));
+        if self.rotate_ctrl() {
+            mods.ctrl = true;
+            if !craft::keymap::egui::platform(&self.ctx).is_mac() {
+                mods.cmd = false;
+            }
+        }
         let mut app = self.app();
         let wait =
             super::cursor::hover_wait(&mut app.canvas.view_moved, super::ViewKey::of(&space.view), craft::ui::runtime::frame::clock(&self.ctx));

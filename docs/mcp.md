@@ -20768,11 +20768,12 @@ params opens the dialog that asks for the step, and while `rotationAngleTicks` i
   during the drag turns the snapping off as it does for a scale.
 - `rotationCtrlAxisLock` (Ctrl Locks the Rotation Line to an Axis, off by default): with Smart Guides on and this on,
   holding Ctrl while dragging with the Rotate tool locks the line from the reference point to the pointer to the
-  nearest horizontal or vertical direction, and the selection turns with it. It takes precedence over Shift and over
-  the angle ticks of `rotationAngleTicks` and the level guides of `rotationLevelGuides`. It applies to the Rotate
-  tool alone, not to a bounding-box rotation with the Selection tool or to Free Transform. With this off, Ctrl does
-  not change the rotation and Shift keeps its steps of `rotationShiftStep`. A value other than `true` or `false` (a
-  boolean or that string) is refused.
+  nearest horizontal or vertical direction of the page, and the selection turns with it. On Windows and Linux, while
+  this option and Smart Guides are on, Ctrl with the Rotate tool locks the line and does not borrow the selection
+  tool. It takes precedence over Shift and over the angle ticks of `rotationAngleTicks` and the level guides of
+  `rotationLevelGuides`. It applies to the Rotate tool alone, not to a bounding-box rotation with the Selection tool
+  or to Free Transform. With this off, Ctrl does not change the rotation and Shift keeps its steps of
+  `rotationShiftStep`. A value other than `true` or `false` (a boolean or that string) is refused.
 - `rotationTickStep` (Angle Tick Step, 1–180°, 5 by default). This angle spaces the ticks of `rotationAngleTicks`
   in both directions from where the drag began, up to half a turn. The gap opposite the start can be uneven.
   For example, a 50° step places ticks at 0°, ±50°, ±100°, and ±150°. A turn between the last two ticks takes the

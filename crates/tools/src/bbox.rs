@@ -163,10 +163,10 @@ pub(crate) fn rotate_for_drag_ticked(
     }
 }
 
-/// The point on the horizontal or vertical line through `center` in the direction nearest to `p`
-/// from `center`, at the same distance from it: the pointer pulled onto the nearest of the four
-/// axis directions (0°, 90°, 180° and 270° on screen). `None` when `p` lies on `center` or a
-/// coordinate is not finite.
+/// The point on the page's horizontal or vertical line through `center` in the direction nearest
+/// to `p` from `center`, at the same distance from it: the pointer pulled onto the nearest of the
+/// four axis directions of the page (0°, 90°, 180° and 270° on the page; a rotated view turns the
+/// page's axes). `None` when `p` lies on `center` or a coordinate is not finite.
 pub(crate) fn axis_snap_point(center: Point, p: Point) -> Option<Point> {
     let d = p - center;
     let radius = d.hypot();

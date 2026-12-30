@@ -118,6 +118,31 @@ fn ctrl_held_rotate_cursor_uses_the_adjusted_mods_of_the_press() {
     assert_eq!(cursor, app.session.cursor(doc_at, mods, app.view_info()), "the cursor is the Rotate tool's");
 }
 
+/// Off macOS Ctrl is folded into Cmd for the tools; only Rotate with its axis lock active keeps
+/// physical Ctrl. With the Selection tool active on Windows, Ctrl alone gives the cursor Cmd, as
+/// the press does.
+#[test]
+fn selection_cursor_keeps_cmd_and_no_ctrl_on_windows() {
+    use craft::keymap::Platform;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    craft::ui::testing::windows::set_os(&ctx, Platform::Windows);
+    let raw = |events: Vec<egui::Event>| egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))),
+        events,
+        ..Default::default()
+    };
+    crate::testing::app_frame(&mut app, &ctx, raw(vec![]));
+    let at = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    crate::testing::app_frame(&mut app, &ctx, raw(vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL), egui::Event::PointerMoved(at)]));
+    let (id, mods, _) = app.canvas.hover_cursor.expect("the canvas asks the tool for a cursor");
+    assert_eq!(id, "selection");
+    assert!(mods.cmd && !mods.ctrl, "Selection keeps Cmd and no physical Ctrl for the cursor: {mods:?}");
+}
+
 #[test]
 fn the_perspective_hide_grid_button_is_a_named_button_that_keys_and_screen_readers_press() {
     let ctx = crate::testing::ui_context();
