@@ -46,8 +46,9 @@ pub struct InkLayers {
     /// opacity mask, unless it is opaque.
     pub opacity: Option<Gradient>,
     /// Whether some colors look different than in the gradient: process colors with a spot ink in the
-    /// layer above, and the tints of a Perceptual gradient and of an ink that fades on screen
-    /// in other colors, such as one defined in Lab.
+    /// layer above, the tints of a Perceptual gradient and of an ink that fades on screen in other
+    /// colors, such as one defined in Lab, and two inks that mix on screen in other colors than printed
+    /// over each other.
     pub shifted: bool,
 }
 
@@ -311,10 +312,10 @@ pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLaye
     };
     let opacity = see_through.then(|| with_stops(g, stops.iter().map(|m| GradientStop::new(m.offset, Color::gray(1.0 - m.opacity))).collect()));
     let above = |w: &[Mix]| (0..names.len()).any(|i| layer_of[i] > 0 && w.iter().any(|m| m.spots[i] > NO_INK));
-    let fades = g
-        .stops
-        .windows(2)
-        .any(|w| w[0].offset < w[1].offset && (fades_apart(d, &cms, parts, &w[0], &w[1]) || fades_apart(d, &cms, parts, &w[1], &w[0])));
+    let fades =
+        g.stops.windows(2).filter(|w| w[0].offset < w[1].offset).any(|w| {
+            fades_apart(d, &cms, parts, &w[0], &w[1]) || fades_apart(d, &cms, parts, &w[1], &w[0]) || inks_apart(d, &cms, parts, &w[0], &w[1])
+        });
     let shifted = (links_to_plate(d, g) && !g.method.is_classic())
         || fades
         || stops.windows(2).any(|w| w[0].offset < w[1].offset && w.iter().any(Mix::prints_process) && above(w));
@@ -334,15 +335,35 @@ fn fades_apart(d: &Document, cms: &Cms, parts: InkParts, a: &GradientStop, b: &G
     if end == a.tint || a.plates.is_some() || b.plates.is_some() {
         return false;
     }
-    let tint = (a.tint + end) / 2.0;
-    // The tints of an ink defined in RGB are mixes of that color, but a mesh patch mixes those of its points.
-    let made = if parts != InkParts::Steps && a.source_between(b, tint).is_some() {
-        let plain = |s: &GradientStop| GradientStop::new(s.offset, s.color);
-        Some(shown_between(d, cms, &plain(a), &plain(b)))
-    } else {
-        d.tint_paint(name, tint).and_then(|p| p.color())
-    };
+    let made = faded(d, cms, parts, name, a, b, (a.tint + end) / 2.0);
     made.is_some_and(|made| !same_color(d, &made, &shown_between(d, cms, a, b), 3.0))
+}
+
+/// The color that the expanded art has halfway from stop `a`, a tint of the ink `name`, to `b`, a tint of it or
+/// white. `tint` is the tint there.
+fn faded(d: &Document, cms: &Cms, parts: InkParts, name: &str, a: &GradientStop, b: &GradientStop, tint: f32) -> Option<Color> {
+    // The tints of an ink defined in RGB are mixes of that color, but a mesh patch mixes those of its points.
+    if parts != InkParts::Steps && a.source_between(b, tint).is_some() {
+        let plain = |s: &GradientStop| GradientStop::new(s.offset, s.color);
+        return Some(shown_between(d, cms, &plain(a), &plain(b)));
+    }
+    d.tint_paint(name, tint).and_then(|p| p.color())
+}
+
+/// Do the inks of stops `a` and `b`, two different ones, printed over each other show another color than the
+/// canvas does halfway? The canvas mixes the two in a model they share, such as Lab, and the parts multiply.
+fn inks_apart(d: &Document, cms: &Cms, parts: InkParts, a: &GradientStop, b: &GradientStop) -> bool {
+    if a.swatch == b.swatch || a.plates.is_some() || b.plates.is_some() {
+        return false;
+    }
+    // Each ink fades to white in its own part.
+    let half = |s: &GradientStop| -> Option<Color> {
+        let name = s.swatch.as_deref().filter(|name| s.tint > NO_INK && has_plate(d, name))?;
+        let color = faded(d, cms, parts, name, s, &GradientStop::new(s.offset, s.color.tinted(0.0)), s.tint / 2.0)?;
+        Some(if d.color_mode == ColorMode::Cmyk { cms.convert(&color, Model::Cmyk, cms.settings().intent) } else { color })
+    };
+    let (Some(lower), Some(upper)) = (half(a), half(b)) else { return false };
+    !same_color(d, &over(&upper, &lower), &shown_between(d, cms, a, b), 3.0)
 }
 
 /// The color the canvas shows halfway between stops `a` and `b` of a Classic gradient: mixed on screen, or

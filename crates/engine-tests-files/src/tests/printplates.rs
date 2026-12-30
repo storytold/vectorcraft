@@ -1039,8 +1039,13 @@ fn expand_says_what_it_does_to_the_inks_of_a_gradient() {
         (json!({"method": "perceptual", "stops": red_to(json!({"offset": 1, "color": "#ffffff"}))}), "objects", "look a little different"),
         // On screen, CMYK tints of an ink with black aren't straight mixes of its color and white.
         (json!({"stops": [{"offset": 0, "swatch": "Dark Ink"}, {"offset": 1, "color": "#ffffff"}]}), "objects", "look a little different"),
+        // Two Lab inks mix in Lab on screen, and their parts multiply.
+        (json!({"stops": [{"offset": 0, "swatch": "Lab Violet"}, {"offset": 1, "swatch": "Lab Pink"}]}), "objects", "look a little different"),
+        (json!({"stops": [{"offset": 0, "swatch": "Lab Violet"}, {"offset": 1, "swatch": "Lab Pink"}]}), "mesh", "look a little different"),
     ] {
         let mut s = two_inks("rgb");
+        run(&mut s, "swatch.new", json!({"name": "Lab Violet", "color": {"l": 50, "a": 50, "b": -30}, "spot": true}));
+        run(&mut s, "swatch.new", json!({"name": "Lab Pink", "color": {"l": 50, "a": 65, "b": 20}, "spot": true}));
         run(&mut s, "swatch.new", json!({"name": "Dark Ink", "color": {"c": 80, "m": 20, "y": 90, "k": 30}, "spot": true}));
         square(&mut s, 20.0, 160.0, json!({"gradient": gradient}));
         if to == "along" {
@@ -1088,6 +1093,8 @@ fn a_flattened_gradient_stroke_becomes_opaque_meshes_in_its_colors() {
         let before = drawn(&s.doc().unwrap().doc);
         let settings = json!({"compatibility": "1.3", "preserveEditing": false, "flattener": {"strokesToOutlines": true}});
         let file = run(&mut s, "document.exportPdf", settings);
+        let warnings = file["warnings"].to_string();
+        assert!(warnings.contains("became process colors") && !warnings.contains("transparen"), "{mode}: {warnings}");
         let file = vectorcraft_format::base64_decode(file["dataBase64"].as_str().unwrap()).unwrap();
         let file = crate::cmd::fileio::page_document(&file, 0, &Default::default()).unwrap().0;
         run(&mut s, "object.flattenTransparency", json!({"ids": [id], "strokesToOutlines": true}));
