@@ -444,6 +444,11 @@ const ROWS: &[Row] = &[
             Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode_with_warnings", why: "it is for a document with no file" },
             Keep { file: "crates/engine/src/cmd/fileio/pdf.rs", function: "encode", why: "it is for a document with no file" },
             Keep {
+                file: "crates/engine/src/cmd/fileio/hpgl.rs",
+                function: "with_plotted",
+                why: "its callers give the document its placed files back first, and it only measures the art",
+            },
+            Keep {
                 file: "crates/engine/src/cmd/fileio/pdfimport.rs",
                 function: "thumbnail",
                 why: "the art of an imported file holds no link to a file beside it",
@@ -454,7 +459,7 @@ const ROWS: &[Row] = &[
                 why: "it lists the files found from the document and those found without it",
             },
         ],
-        older: &[Older { file: "crates/engine/src/cmd/place/document.rs", function: "with_placed_files_of", places: 1 }],
+        older: &[],
     },
     Row {
         // The modules below import the crate as `po`, and their child modules take the name from them.

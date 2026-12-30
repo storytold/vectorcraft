@@ -4730,11 +4730,12 @@ pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) {
     for (i, found) in targets {
         s.active = Some(i);
         s.sync_front_profiles();
-        // A file that can't be read leaves what its objects show: links.check reports it.
         if found.found_elsewhere {
             let roots = caller_roots(&s.documents()[i]);
+            // test-lint: allow dropped-edit a file that can't be read leaves what its objects show, and links.check reports it
             let _ = crate::file_access::confine(roots.as_ref(), || update_where(s, Some(found.ids), None, Some(Arc::new(found.links)), None));
         } else {
+            // test-lint: allow dropped-edit a file that can't be read leaves what its objects show, and links.check reports it
             let _ = update_where(s, None, Some(&path), None, None);
         }
     }
