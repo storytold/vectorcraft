@@ -545,6 +545,15 @@ const ROWS: &[Row] = &[
         ],
         older: &[],
     },
+    Row {
+        calls: &["vectorcraft_render::encode::held_placed_keys"],
+        within: &["crates/engine/src/"],
+        tests: false,
+        instead: "`placed_links(part)` of crates/engine/src/cmd/place/document.rs",
+        reason: "equal files placed from two folders have keys with and without a copy number, and links looked up by the exact key leave out those of the other folder",
+        keeps: &[Keep { file: "crates/engine/src/cmd/place/document.rs", function: "placed_links", why: "it is the shared method" }],
+        older: &[],
+    },
 ];
 
 /// The keys that have only the color settings, because no plug-in changes what is kept under them or because the

@@ -35,7 +35,7 @@ use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
 use vectorcraft_flatten::placed::group;
 use vectorcraft_pdf::CropTo;
-use vectorcraft_render::placed_document::{note_preview_colors, preview_shows};
+use vectorcraft_render::placed_document::{copy_preview_colors, note_preview_colors, preview_shows};
 
 use super::super::clipboard::resources::used_images;
 use super::super::expand::{PaintScope, clear_own_paint, discard_own_paint};
@@ -908,18 +908,11 @@ pub(crate) fn keep_folders_apart(d: &mut Document) {
             folders.entry(p.key.as_str()).or_default().push(p);
         }
     });
-    // While a file is being read, the files placed in it are not read here.
-    let mut remaining = if READING.with_borrow(Vec::is_empty) { MAX_PLACED_READS } else { 0 };
-    let mut holds_all = |p: &PlacedDocument| {
-        let Some(left) = remaining.checked_sub(1) else { return false };
-        remaining = left;
-        let bytes = d.images.get(&p.key).and_then(|blob| full_bytes(p, blob));
-        bytes.and_then(|bytes| read(p, &bytes)).is_some_and(|read| !links_files(&read))
-    };
+    let mut checks = LinkChecks::new();
     let mut keys: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut taken: HashSet<String> = folders.keys().map(|&key| key.to_owned()).collect();
     for (key, placed) in folders {
-        if placed.len() < 2 || holds_all(placed[0]) {
+        if placed.len() < 2 || checks.links_to_none(placed[0], d.images.get(key)) {
             continue;
         }
         let mut number = 2u32;
@@ -953,9 +946,126 @@ pub(crate) fn keep_folders_apart(d: &mut Document) {
             }
         },
     );
-    if remaining > 0 {
+    if checks.remaining > 0 {
         let own: BTreeSet<&String> = keys.keys().chain(keys.values().flat_map(BTreeMap::values)).collect();
-        preview_again(d, &own, remaining);
+        preview_again(d, &own, checks.remaining);
+    }
+}
+
+/// Reads that tell whether placed files link to files: at most [`MAX_PLACED_READS`], and none while a
+/// file is being read, as the files placed in it are not read then.
+struct LinkChecks {
+    remaining: usize,
+}
+
+impl LinkChecks {
+    fn new() -> Self {
+        Self { remaining: if READING.with_borrow(Vec::is_empty) { MAX_PLACED_READS } else { 0 } }
+    }
+
+    /// Whether the file of `p`, stored as `blob`, is read and links to no file. A file that can't be read,
+    /// and one that no read is left for, may link to files.
+    fn links_to_none(&mut self, p: &PlacedDocument, blob: Option<&ImageBlob>) -> bool {
+        let Some(left) = self.remaining.checked_sub(1) else { return false };
+        self.remaining = left;
+        let bytes = blob.and_then(|blob| full_bytes(p, blob));
+        bytes.and_then(|bytes| read(p, &bytes)).is_some_and(|read| !links_files(&read))
+    }
+}
+
+/// The folders that placed documents link to, by key, in pasted art and in the document it goes into.
+/// Equal files in two folders can link to other files, so they share a key there only when they link to
+/// none, as [`own_key`] gives the keys of files placed one by one.
+pub(in crate::cmd) struct PastedFolders {
+    /// By key in the pasted art: one of the placed documents, and the folders of them all.
+    pasted: BTreeMap<String, (PlacedDocument, BTreeSet<String>)>,
+    /// By key in the document.
+    held: BTreeMap<String, BTreeSet<String>>,
+    checks: LinkChecks,
+}
+
+impl PastedFolders {
+    /// Those of the trees `art`, to paste into `d`. `d` is not looked through when `art` holds no placed
+    /// document.
+    pub(in crate::cmd) fn of<'a>(d: &Document, art: impl IntoIterator<Item = &'a Node>) -> Self {
+        let mut pasted: BTreeMap<String, (PlacedDocument, BTreeSet<String>)> = BTreeMap::new();
+        for root in art {
+            walk_with_masks(root, &mut |n| {
+                if let NodeKind::PlacedDocument(p) = &n.kind {
+                    let (_, folders) = pasted.entry(p.key.clone()).or_insert_with(|| ((**p).clone(), BTreeSet::new()));
+                    folders.insert(link_folder(&p.link.path).to_owned());
+                }
+            });
+        }
+        let mut held: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        if !pasted.is_empty() {
+            super::super::links::with_brush_art(d).visit_placed(|_, p| {
+                held.entry(p.key.clone()).or_default().insert(link_folder(&p.link.path).to_owned());
+            });
+        }
+        Self { pasted, held, checks: LinkChecks::new() }
+    }
+
+    /// The key without copy numbers of `key`, when that has some and placed documents in the pasted art
+    /// show it: another document can show the same file under any of its numbers.
+    pub(in crate::cmd) fn unnumbered<'k>(&self, key: &'k str) -> Option<&'k str> {
+        let content = super::super::links::without_copy_numbers(key);
+        (content != key && self.pasted.contains_key(key)).then_some(content)
+    }
+
+    /// Which of `keys`, keys in the document, only placed documents of the one folder that `key` has in the
+    /// pasted art show, as [`own_key`] finds the key of a folder, whatever preview is stored under it.
+    pub(in crate::cmd) fn of_folder<'k>(&self, key: &str, keys: impl Iterator<Item = &'k str>) -> BTreeSet<String> {
+        let folders = self.pasted.get(key).map(|(_, folders)| folders).filter(|folders| folders.len() == 1);
+        keys.filter(|k| folders.is_some() && self.held.get(*k) == folders).map(str::to_owned).collect()
+    }
+
+    /// `blob`, the content of `key` in the pasted art, with its preview made again from the file, when no
+    /// placed document of `d` shows `key` and `d` stores another preview under it. That one can be a newer
+    /// one of the same folder, which this one then equals, or one of another folder. `None` in other
+    /// cases, and when the file can't be read with every file it links to.
+    pub(in crate::cmd) fn made_again(&mut self, d: &Document, key: &str, blob: &ImageBlob) -> Option<ImageBlob> {
+        let (placed, folders) = self.pasted.get(key)?;
+        if folders.len() != 1 || self.held.contains_key(key) || saved_preview(d.images.get(key)?) == saved_preview(blob) {
+            return None;
+        }
+        self.checks.remaining = self.checks.remaining.checked_sub(1)?;
+        let preview = full_bytes(placed, blob).and_then(|_| current_preview(placed, blob, &cms::active()))?;
+        Some(with_preview(blob, preview))
+    }
+
+    /// Which of `keys`, keys in the document `d`, can't show `blob`, the content of `key` in the pasted
+    /// art: those of placed documents that link to another folder, and those that no placed document
+    /// shows and that store another preview, which can be of another folder's images. None when the file
+    /// links to no file, which is read only when there is such a key.
+    pub(in crate::cmd) fn apart<'k>(&mut self, d: &Document, key: &str, blob: &ImageBlob, keys: impl Iterator<Item = &'k str>) -> BTreeSet<String> {
+        let Self { pasted, held, checks } = self;
+        let Some((placed, folders)) = pasted.get(key) else { return BTreeSet::new() };
+        // The document can store the whole file under the key when the pasted art has only its preview.
+        let other_preview = |k: &str| d.images.get(k).and_then(saved_preview) != saved_preview(blob);
+        let differs = |k: &str| held.get(k).map_or_else(|| other_preview(k), |held| !folders.is_subset(held));
+        let others: BTreeSet<String> = keys.filter(|k| differs(k)).map(str::to_owned).collect();
+        if others.is_empty() || checks.links_to_none(placed, Some(blob)) { BTreeSet::new() } else { others }
+    }
+
+    /// The placed documents of `key` in the pasted art go in under the key `stored`, which has the content
+    /// `blob`. Under another key than `key`, the color settings its preview was made with stay known, and
+    /// the file is read so that its art is at hand, as [`read_own`] does.
+    pub(in crate::cmd) fn go_in(&mut self, key: &str, stored: &str, blob: &ImageBlob) {
+        let Some((placed, folders)) = self.pasted.get(key) else { return };
+        self.held.entry(stored.to_owned()).or_default().extend(folders.iter().cloned());
+        if key == stored {
+            return;
+        }
+        if let Some(preview) = saved_preview(blob) {
+            copy_preview_colors(key, stored, preview);
+        }
+        if !blob.is_proxy()
+            && let Some(left) = self.checks.remaining.checked_sub(1)
+        {
+            self.checks.remaining = left;
+            read(&PlacedDocument { key: stored.to_owned(), ..placed.clone() }, &blob.bytes);
+        }
     }
 }
 
