@@ -288,7 +288,7 @@ mod tests {
     #[test]
     fn the_gaps_in_an_icon_are_lighter_than_its_lines() {
         let arrow = icon_coverage("dc-arrow-extend");
-        let (dash, gap, head) = (arrow(14.15, 4.5), arrow(14.15, 7.0), arrow(15.0, 12.0));
+        let (dash, gap, head) = (arrow(14.64, 4.02), arrow(14.64, 6.68), arrow(15.55, 12.0));
         assert_eq!(gap, 0, "the arrow and the dashed line it reaches run together");
         assert!(dash >= STANDS_OUT && head >= STANDS_OUT, "the arrow ({head}) and the dashed line ({dash}) are drawn");
         let net = icon_coverage("dc-check-fold-lines");
