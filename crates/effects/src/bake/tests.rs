@@ -6843,8 +6843,189 @@ fn the_instances_an_object_shows_include_the_hidden_keys_of_a_blend() {
     let group = Node::group(NodeId(820), vec![Arc::new(blend), Arc::new(shows("Member")), hidden("Hidden"), clear("Clear")]);
     for (hidden_objects, shown) in [(false, &["Key", "Clear key", "Member"][..]), (true, &["Key", "Clear key", "Member", "Hidden"][..])] {
         let mut names = vec![];
-        shown_instances(&group, false, WrittenLayers { hidden_objects, ..Default::default() }, &mut |name| names.push(name.to_owned()));
+        shown_instances(&group, false, WrittenLayers { hidden_objects, ..Default::default() }, &mut |_, name| names.push(name.to_owned()));
         assert_eq!(names, shown, "hidden objects written: {hidden_objects}");
+    }
+}
+
+/// The Repeaters of an instance with an effect in perspective, or with one on its fill or stroke, take from
+/// the objects of the export too. With room for one instance, the second one stays as it is and is counted
+/// for the warning.
+#[test]
+fn the_repeaters_of_instances_in_perspective_or_with_fill_and_stroke_effects_share_the_allowance() {
+    let plain = |id| instance(id, "Copies", craft_geom::Affine::IDENTITY);
+    let painted = |id, stroke: bool| {
+        let mut n = plain(id);
+        n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0).into();
+        for item in n.appearance.items.iter_mut().filter(|item| matches!(item, AppearanceItem::Stroke(_)) == stroke) {
+            item.effects_mut().push(fx("distort.transform", json!({"moveV": 5})));
+        }
+        n
+    };
+    let projected = |id| {
+        let projection = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0];
+        let at = vectorcraft_doc::PerspectiveAttachment { projection: Some(projection), ..Default::default() };
+        let mut n = offset_instance(id, "Copies");
+        n.extras_mut().perspective = Some(Box::new(at));
+        n
+    };
+    let cases: [(&str, &dyn Fn(u64) -> Node); 3] =
+        [("an effect in perspective", &projected), ("fill", &|id| painted(id, false)), ("stroke", &|id| painted(id, true))];
+    for (what, make) in cases {
+        let mut d = doc_with(make(900));
+        d.symbols.push(symbol("Copies", distorted_repeater(701)));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 1, make(910)).unwrap();
+        // The copies in the first instance get new ids, which must not include 910.
+        d.fix_next_id();
+        let cost = repeater_cost(&d, &make(900));
+        assert!(cost > 0, "{what}");
+        for (limit, left) in [(cost, 1), (2 * cost, 0)] {
+            let lost = art_left_out();
+            let out = with_repeater_allowance(limit, || bake(&d, None)).unwrap();
+            assert_eq!(art_left_out() - lost, left, "{what}, room for {limit} of {cost}");
+            assert!(!is_instance(&out, 900), "{what}, room for {limit} of {cost}");
+            assert_eq!(out.node(NodeId(910)) == d.node(NodeId(910)), left == 1, "{what}, room for {limit} of {cost}");
+        }
+    }
+}
+
+/// An instance can show a distorted Repeater that is at 0% opacity in its symbol. A Pathfinder group
+/// around it, or around an instance of a symbol that holds it, then takes from the objects of the export.
+#[test]
+fn a_repeater_that_an_instance_shows_with_an_opacity_of_its_own_is_charged() {
+    let shown = || {
+        let mut n = shows("Clear");
+        n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { path: vec![0], opacity: Some(1.0), ..Default::default() });
+        n
+    };
+    let max = vectorcraft_doc::live::MAX_GENERATED;
+    // An instance without the override shows no Repeater, so its group needs no room.
+    let cases = [("overridden", shown(), true), ("holds an overridden one", shows("Holds"), true), ("plain", shows("Clear"), false)];
+    for (what, member, charged) in cases {
+        let mut d = doc_with(with_effects(Node::group(NodeId(700), vec![Arc::new(member)]), &[("pathfinder.add", json!({}))]));
+        let clear = Node { opacity: 0.0, ..distorted_repeater(900) };
+        d.symbols.push(symbol("Clear", Node::group(NodeId(890), vec![Arc::new(clear)])));
+        d.symbols.push(symbol("Holds", Node::group(NodeId(880), vec![Arc::new(shown())])));
+        for limit in [0, max] {
+            let out = with_repeater_allowance(limit, || bake(&d, Some((true, u64::MAX, WrittenLayers::default())))).unwrap();
+            let n = out.node(NodeId(700)).unwrap();
+            assert_eq!(!n.appearance.effects.is_empty(), charged && limit == 0, "{what}, room for {limit}: the effect stays");
+            if charged {
+                assert_eq!(holds_live(n), limit == 0, "{what}, room for {limit}");
+            }
+        }
+    }
+}
+
+/// In a bake that leaves instances as they are, a Pathfinder group takes the Repeater from the art of
+/// an instance in it too, at any depth. When it does not fit, the group keeps its effect around the
+/// instance, and since a writer finds no Repeater there, the group is counted for the warning.
+#[test]
+fn a_pathfinder_group_charges_the_repeater_of_an_instance_that_other_bakes_leave() {
+    for name in ["Copies", "Outer"] {
+        let group = Node::group(NodeId(700), vec![Arc::new(shows(name))]);
+        let mut d = doc_with(with_effects(group, &[("pathfinder.add", json!({}))]));
+        d.symbols = doc_with_copies().symbols;
+        for limit in [0, vectorcraft_doc::live::MAX_GENERATED] {
+            let before = group_effects_kept();
+            let baked = with_repeater_allowance(limit, || bake(&d, None));
+            let out = baked.as_ref().unwrap_or(&d);
+            let n = out.node(NodeId(700)).unwrap();
+            assert_eq!(
+                (n.appearance.effects.len(), is_instance(out, 850)),
+                if limit == 0 { (1, true) } else { (0, false) },
+                "{name}, room for {limit}"
+            );
+            assert!(!found(out, n), "{name}, room for {limit}");
+            assert_eq!(group_effects_kept() - before, u64::from(limit == 0), "{name}, room for {limit}");
+        }
+    }
+}
+
+/// The distorted Repeater in an opacity mask that the effect of a group or instance moves is expanded
+/// within the limit on what effects make. The first object whose mask does not fit stays as it is, and so
+/// does the second one, whose mask is not expanded. Of an instance around others, only the ones in it stay
+/// when it is the first: its own effect moves them and expands no mask.
+#[test]
+fn the_repeater_in_a_mask_that_an_effect_moves_stops_at_the_limit() {
+    const ROOM: usize = 1_000_000;
+    let moved = |n| with_effects(n, &[("distort.transform", json!({"moveV": 5}))]);
+    let masked = |id| masked_square(id, distorted_repeater_over(960, 400.0), false);
+    let group = |id| moved(Node::group(NodeId(id), vec![Arc::new(masked(id + 1))]));
+    let shown = |id| moved(instance(id, "Masked", craft_geom::Affine::IDENTITY));
+    let nested = |id| moved(instance(id, "Shows", craft_geom::Affine::IDENTITY));
+    let around_two = |id| moved(instance(id, "Shows two", craft_geom::Affine::IDENTITY));
+    // With how many instances the first object holds that stay in its place.
+    type Case<'a> = (&'a str, &'a dyn Fn(u64) -> Node, u64);
+    let cases: [Case; 4] = [
+        ("a group", &group, 0),
+        ("an instance", &shown, 0),
+        ("an instance around another", &nested, 1),
+        ("an instance around two others, one in a group", &around_two, 2),
+    ];
+    for (what, make, inside) in cases {
+        let mut d = doc_with(make(900));
+        d.symbols.push(symbol("Masked", masked(700)));
+        d.symbols.push(symbol("Shows", shown(750)));
+        d.symbols.push(symbol(
+            "Shows two",
+            Node::group(NodeId(760), vec![Arc::new(shown(761)), Arc::new(Node::group(NodeId(762), vec![Arc::new(shown(763))]))]),
+        ));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 1, make(910)).unwrap();
+        d.fix_next_id();
+        // The export with the limit lowered to `limit`, the objects it left, and the work done for it.
+        let baked = |limit| {
+            let (before, lost, mut left) = (made::LIMIT.replace(limit), art_left_out(), ROOM);
+            let out = vectorcraft_doc::live::with_placement_work(&mut left, || (bake(&d, Some((true, u64::MAX, WrittenLayers::default()))), 0));
+            made::LIMIT.set(before);
+            (out.and_then(|(out, _)| out).unwrap_or_else(|| d.clone()), art_left_out() - lost, ROOM - left)
+        };
+        let (whole, lost, work) = baked(ROOM);
+        assert_eq!(lost, 0, "{what}");
+        let (short, lost, bounded) = baked(20);
+        assert_eq!(lost, inside.max(1) + 1, "{what}");
+        for id in [900, 910].map(NodeId) {
+            assert_ne!(whole.node(id), d.node(id), "{what}: {id:?} fits");
+            if id == NodeId(900) && inside > 0 {
+                continue;
+            }
+            assert_eq!(short.node(id), d.node(id), "{what}: {id:?} stays as it is");
+        }
+        if inside > 0 {
+            assert!(!is_instance(&short, 900), "{what}: the outer instance is placed");
+            let mut left = 0;
+            short.node(NodeId(900)).unwrap().walk(&mut |n| {
+                let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return };
+                assert_eq!((symbol.as_str(), n.appearance.effects.len()), ("Masked", 1), "{what}: the inner instance keeps its effect");
+                assert_ne!(*xf, craft_geom::Affine::IDENTITY, "{what}: the outer effect moves the inner instance");
+                left += 1;
+            });
+            assert_eq!(left, inside, "{what}: the inner instances stay");
+        }
+        assert!(bounded < work / 4, "{what}: {bounded} of {work}");
+    }
+}
+
+/// The limit on masks that effects move also finds a distorted Repeater in the source of a Repeat or in a
+/// symbol that the mask's art shows, and in the mask of a boundary that clips a Repeater's copies.
+#[test]
+fn effects_reshape_masks_with_repeaters_in_repeat_sources_symbols_or_boundaries() {
+    let d = doc_with_copies();
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![], Arc::new(masked_square(960, distorted_repeater(900), false)));
+    let vectorcraft_doc::RepeatKind::Repeater(repeater) = &mut spec.kind else { panic!("a Repeater") };
+    repeater.clipped = true;
+    let cases = [
+        ("a Repeat source", masked_square(951, grid(distorted_repeater(900)), false)),
+        ("a symbol", masked_square(951, shows("Copies"), false)),
+        ("a clipping boundary", Node::new(NodeId(951), NodeKind::Repeat(spec))),
+    ];
+    for (what, member) in cases {
+        let group = Node::group(NodeId(950), vec![Arc::new(member)]);
+        assert!(!reshapes_repeater_masks(&d, &group, false), "{what} without an effect");
+        let moved = with_effects(group, &[("distort.transform", json!({"moveV": 5}))]);
+        assert!(reshapes_repeater_masks(&d, &moved, false), "{what} with an effect");
     }
 }
 
@@ -8765,7 +8946,7 @@ fn an_object_with_copies_stops_while_it_is_made() {
     let before = made::LIMIT.replace(10);
     let mut steps = 0;
     let ((art, spent), refused) = made::in_object(|| {
-        let art = made::made(&group, || {
+        let art = made::made(&Document::new(0.0, 0.0), &group, || {
             steps = (0..100).take_while(|_| vectorcraft_doc::live::reserve_copy_work(10)).count();
             Some(group.clone())
         });
@@ -8786,7 +8967,7 @@ fn an_object_with_copies_can_fit_after_two_evaluations() {
     result.children_mut().unwrap().extend((902..912).map(|id| Arc::new(Node::group(NodeId(id), vec![]))));
     let before = made::LIMIT.replace(10);
     let (art, refused) = made::in_object(|| {
-        made::made(&group, || {
+        made::made(&Document::new(0.0, 0.0), &group, || {
             for _ in 0..2 {
                 if !reserve_copy_work(10) || !reserve_placement_work(|| 10) {
                     return None;
@@ -8813,7 +8994,8 @@ fn an_object_with_copies_charges_the_callers_placement_budget() {
         let mut outcome = None;
         let outer = with_placement_work(&mut left, || {
             assert!(reserve_placement_work(|| 3));
-            let (art, refused) = made::in_object(|| made::made(&group, || (0..attempts).all(|_| reserve_copy_work(7)).then(|| group.clone())));
+            let copied = || (0..attempts).all(|_| reserve_copy_work(7)).then(|| group.clone());
+            let (art, refused) = made::in_object(|| made::made(&Document::new(0.0, 0.0), &group, copied));
             outcome = Some((art.is_some(), refused));
             ((), 0)
         });
@@ -8832,7 +9014,7 @@ fn an_object_with_copying_descendants_skips_evaluation_after_the_limit() {
     made::Counts { objects: (11, 0), ..Default::default() }.put_back();
     let mut evaluated = false;
     let (art, refused) = made::in_object(|| {
-        made::made(&group, || {
+        made::made(&Document::new(0.0, 0.0), &group, || {
             evaluated = true;
             Some(group.clone())
         })

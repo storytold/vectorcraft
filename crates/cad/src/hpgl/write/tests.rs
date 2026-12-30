@@ -2965,6 +2965,33 @@ fn a_distorted_repeater_in_a_clipping_mask_warns_only_when_copies_are_plotted() 
     }
 }
 
+/// A Pathfinder group whose effect would take in more copies of a distorted Repeater, in the art of an
+/// instance, than one export may make is plotted without its effect, with a warning.
+#[test]
+fn a_pathfinder_group_over_an_instance_whose_repeater_does_not_fit_warns() {
+    let mut d = doc_with(|d| {
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Copies".into(), xf: Affine::IDENTITY });
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+        vec![group]
+    });
+    let tile = Arc::new(filled(&mut d, rect(0.0, 0.0, 10.0, 10.0), Color::BLACK));
+    let boundary = Arc::new(filled(&mut d, rect(0.0, 0.0, 60.0, 60.0), Color::BLACK));
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![tile], boundary);
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    let effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({ "moveH": 5 }), visible: true }];
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+    let art = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(spec)));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Copies".into(), art });
+    for (limit, warned) in [(0, true), (vectorcraft_doc::live::MAX_GENERATED, false)] {
+        let out = vectorcraft_effects::with_repeater_allowance(limit, || plot(&d, &opts(&d)));
+        assert!(text(&out).contains("PD"), "room for {limit}: {}", text(&out));
+        let left_out = out.warnings.iter().any(|w| w == vectorcraft_effects::GROUP_EFFECTS_LEFT_OUT);
+        assert_eq!(left_out, warned, "room for {limit}: {:?}", out.warnings);
+    }
+}
+
 /// Area type past the plotter's range in a frame above the region asked for hangs left of that
 /// frame, so none of it is cut off: there is no warning, alone and in a group and a symbol.
 #[test]
