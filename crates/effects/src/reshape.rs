@@ -3644,6 +3644,7 @@ fn outline_text_art<E>(
             frame_count = 1;
         }
     }
+    crate::marks::mark_unpainted_letters(n, children.get_mut(frame_count..).filter(|_| drawn).unwrap_or_default());
     if let Some(object) = object {
         for c in &mut children {
             mark_source(Arc::make_mut(c), Some(object), false);
@@ -4935,6 +4936,7 @@ fn resolved_with(
             let _type_shapes = TypeOnOnePath::enter();
             nodes.for_envelope(|| art_of(doc, paint_doc, m, outline, (nodes, shown), mapped)).map(|mut art| {
                 unmark_instances(&mut art);
+                crate::marks::mark_bent_instance(m, &mut art);
                 art
             })
         }
@@ -7411,6 +7413,7 @@ fn copied_raster_art(
         // Those listed after the Transform effect combine the letters before it copies them, too.
         source.appearance.effects.extend(n.appearance.effects.iter().skip(t).filter(|e| !e.goes_on_art()).cloned());
     }
+    let letters = crate::marks::MarkedLetters::for_marks_among(&source.appearance.effects);
     // The Transform effects before `t` that were left out, by their index in `n`'s list too.
     let (mut piece, mut left) = match copied_raster_at(&source) {
         Some(at) => copied_raster_art(doc, &source, at, (apart, items), outlined, check.as_mut().map(|(b, c)| (*b, &mut **c)))?,
@@ -7467,6 +7470,7 @@ fn copied_raster_art(
     let mut ran = n.appearance.effects.clone();
     left.hide_skipped(&mut ran);
     let marks = crate::marks::carried_marks(doc, &source, &mut piece, None);
+    crate::marks::MarkedLetters::leave(letters, &mut piece);
     piece.appearance.effects.retain(|e| !crate::is_adjustment(&e.id));
     // Each copy is the piece with its marks.
     let piece = crate::marks::with_marks(piece, marks);

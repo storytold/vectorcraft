@@ -5769,6 +5769,233 @@ fn crop_marks_leave_out_unpainted_characters_under_a_painted_group_in_a_symbol()
     assert!(rects_near(&marks, &[want]), "{marks:?}, expected {want:?}");
 }
 
+/// Live objects whose objects are the type of [`moved_frame_fill`] in a frame of 200 by 150 pt, with the
+/// bounds of the moved frame fills in the art of each.
+fn live_objects_of_moved_frame_fills() -> Vec<(&'static str, Node, Rect)> {
+    let frame = Rect::new(0.0, 0.0, 200.0, 150.0);
+    let type_at = |down: f64| Arc::new(moved_frame_fill(frame + Vec2::new(0.0, down)));
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Node::new(NodeId(910), NodeKind::Blend { children: vec![type_at(0.0), type_at(400.0)], spec });
+    let kind = RepeatKind::Mirror { angle: 0.0, center: Point::new(100.0, 200.0) };
+    let mirror = Node::new(NodeId(911), NodeKind::Repeat(RepeatSpec { kind, source: vec![type_at(0.0)] }));
+    vec![("a blend", blend, Rect::new(300.0, 0.0, 500.0, 550.0)), ("a mirror", mirror, Rect::new(300.0, 0.0, 500.0, 400.0))]
+}
+
+/// Characters without a paint in the art of a blend and of a mirror do not widen the crop marks around it,
+/// when it has a Transform effect of its own and when a group with one and a linked opacity mask holds it
+/// too. The fill of a group around the live object paints them, and the marks then include them.
+#[test]
+fn crop_marks_leave_out_unpainted_characters_in_live_objects() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let d = Document::new(800.0, 800.0);
+    let moved = || transform(json!({"moveH": 40}));
+    let by = Vec2::new(40.0, 0.0);
+    for (what, n, drawn) in live_objects_of_moved_frame_fills() {
+        eprintln!("{what}");
+        assert_marks_at_each_depth_in(&d, &n, drawn);
+        let mut own = n.clone();
+        own.appearance.effects.push(moved());
+        assert_marks_at_each_depth_in(&d, &own, drawn + by);
+        let mut masked = group(912, vec![n.clone()], vec![moved()]);
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(913, vec![]), true)));
+        assert_marks_at_each_depth_in(&d, &masked, drawn + by);
+
+        let mut painted = group(914, vec![n], vec![crop_marks()]);
+        painted.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
+        let marks = marks_in(&crate::crop_marks_art(Some(&d), &painted).unwrap());
+        assert!(marks.len() == 1 && marks[0].x0 < 100.0, "{what} in a painted group: {marks:?}, expected its characters inside");
+    }
+}
+
+/// The marks on each copy of a group that holds a blend or a mirror leave out the characters without a
+/// paint, and the copies have no flag on those characters. So does the one set of marks around a blend, a
+/// mirror and a group with a linked opacity mask, whose copies have no marks of their own.
+#[test]
+fn crop_marks_on_copies_leave_out_unpainted_characters_in_live_objects() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let d = Document::new(800.0, 800.0);
+    let copied = || vec![crop_marks(), transform(json!({"moveV": 900, "copies": 1}))];
+    for (what, n, drawn) in live_objects_of_moved_frame_fills() {
+        let want = [framed(drawn + Vec2::new(0.0, 900.0), 1.0), framed(drawn, 1.0)];
+        let mut own = n.clone();
+        own.appearance.effects = copied();
+        let holder = group(912, vec![n], copied());
+        let mut masked = holder.clone();
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(913, vec![]), true)));
+        let art = crate::evaluate_container(Some(&d), &holder).unwrap();
+        let marks = marks_in(&art);
+        assert!(rects_near(&marks, &want), "copies of a group with {what}: {marks:?}, not {want:?}");
+        let mut left = 0;
+        art.walk(&mut |c| left += usize::from(c.extras().unpainted_letters));
+        assert_eq!(left, 0, "{what}: characters still marked in the drawn art");
+
+        for (place, n) in [("alone", own), ("in a masked group", masked)] {
+            let marks = marks_in(&crate::crop_marks_art(Some(&d), &n).unwrap());
+            assert!(rects_near(&marks, &want[1..]), "{what} {place}: {marks:?}, not {:?}", &want[1..]);
+        }
+    }
+}
+
+/// A symbol that shows a blend or a mirror of such type, on an instance that moves, and in a group that
+/// moves an instance without effects of its own, alone and with a linked opacity mask.
+#[test]
+fn crop_marks_leave_out_unpainted_characters_in_symbols_that_a_group_moves() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let mut d = Document::new(800.0, 800.0);
+    let frame = Rect::new(0.0, 0.0, 200.0, 150.0);
+    let mut shown = live_objects_of_moved_frame_fills();
+    shown.push(("the type", moved_frame_fill(frame), frame + Vec2::new(300.0, 0.0)));
+    let moved = || vec![transform(json!({"moveH": 40}))];
+    for (what, art, drawn) in shown {
+        eprintln!("{what}");
+        d.symbols = vec![Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) }];
+        let want = drawn + Vec2::new(90.0, 50.0);
+        assert_marks_at_each_depth_in(&d, &instance(400, moved()).0, want);
+        let mut holder = group(404, vec![instance(400, vec![]).0], moved());
+        assert_marks_at_each_depth_in(&d, &holder, want);
+        holder.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(405, vec![]), true)));
+        assert_marks_at_each_depth_in(&d, &holder, want);
+    }
+}
+
+/// Crop Marks after an Offset Path effect of a group go around the offset frame fill of the type in it,
+/// without the characters that have no paint.
+#[test]
+fn crop_marks_leave_out_unpainted_characters_that_a_group_offsets() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let frame = Rect::new(0.0, 0.0, 200.0, 150.0);
+    let offset = fx("path.offsetPath", json!({"offset": 10}));
+    let n = group(404, vec![moved_frame_fill(frame)], vec![offset]);
+    assert_marks_at_each_depth(&n, (frame + Vec2::new(300.0, 0.0)).inflate(10.0, 10.0));
+}
+
+/// The pieces that a Divide effect in a symbol makes of characters without a paint do not widen the marks
+/// around an instance that moves.
+#[test]
+fn crop_marks_leave_out_the_divided_pieces_of_unpainted_characters() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let mut d = Document::new(800.0, 800.0);
+    let frame = Rect::new(0.0, 0.0, 200.0, 150.0);
+    let divided = group(906, vec![moved_frame_fill(frame)], vec![fx("pathfinder.divide", json!({}))]);
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(divided) });
+    let (n, _) = instance(400, vec![transform(json!({"moveH": 40}))]);
+    assert_marks_at_each_depth_in(&d, &n, frame + Vec2::new(390.0, 50.0));
+}
+
+/// The fill of a group does not paint the characters in the art of a symbol instance that an envelope in the
+/// group bends, so the marks leave them out. It paints those of type that the envelope bends itself, and the
+/// fill of a group in the envelope paints those of the instance.
+#[test]
+fn crop_marks_keep_group_paint_off_the_characters_of_a_bent_instance() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let mut d = Document::new(800.0, 800.0);
+    let frame = Rect::new(0.0, 0.0, 200.0, 150.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(moved_frame_fill(frame)) });
+    let painted = |content: Node| {
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(content)],
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: EnvelopeOptions::default(),
+            fidelity: 50.0,
+            editing: false,
+        };
+        let mut n = group(404, vec![Node::new(NodeId(403), envelope)], vec![crop_marks()]);
+        n.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
+        let marks = marks_in(&crate::crop_marks_art(Some(&d), &n).unwrap());
+        assert_eq!(marks.len(), 1, "{marks:?}, expected one set of marks");
+        marks[0]
+    };
+    let bent = painted(instance(400, vec![]).0);
+    assert!(bent.x0 > 200.0, "{bent:?}, expected the characters of the instance outside");
+    let own = painted(moved_frame_fill(frame));
+    assert!(own.x0 < 100.0, "{own:?}, expected the characters of the type inside");
+    let mut filled = group(402, vec![instance(400, vec![]).0], vec![]);
+    filled.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
+    let inside = painted(filled);
+    assert!(inside.x0 < 200.0, "{inside:?}, expected the characters painted in the envelope inside");
+}
+
+/// The marks go around the characters where a moved fill of a group paints them, for type and for a mirror
+/// of it with a Transform effect of their own.
+#[test]
+fn crop_marks_include_characters_that_a_moved_group_fill_paints() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let d = Document::new(800.0, 800.0);
+    let mut members = vec![("the type", moved_frame_fill(Rect::new(0.0, 0.0, 200.0, 150.0)))];
+    members.extend(live_objects_of_moved_frame_fills().into_iter().map(|(what, n, _)| (what, n)));
+    for (what, mut member) in members {
+        member.appearance.effects.push(transform(json!({"moveH": 40})));
+        let mut n = group(404, vec![member], vec![crop_marks()]);
+        let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+        fill.effects.push(transform(json!({"moveH": -600})));
+        n.appearance.items.push(AppearanceItem::Fill(fill));
+        let marks = marks_in(&crate::crop_marks_art(Some(&d), &n).unwrap());
+        // The moved frame fill of the type starts at 340 - 600 pt, and its characters start near 40 - 600 pt.
+        assert!(marks.len() == 1 && marks[0].x0 < -500.0, "{what}: {marks:?}, expected the characters 600 pt to the left inside");
+    }
+}
+
+/// Two instances of one symbol in a third that moves: the fill of the symbol's group paints the characters
+/// in one, and an override takes that fill away in the other. The marks include only the painted characters.
+#[test]
+fn crop_marks_tell_the_characters_of_nested_instances_apart() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let mut d = Document::new(800.0, 800.0);
+    let frame = Rect::new(0.0, 0.0, 200.0, 150.0);
+    let mut filled = group(906, vec![moved_frame_fill(frame)], vec![]);
+    filled.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
+    d.symbols.push(Symbol { dynamic: true, name: "Inner".into(), art: Arc::new(filled) });
+    let inner = |id: u64, down: f64, cleared: bool| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::translate((0.0, down)) });
+        if cleared {
+            n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { fill: Some(Paint::None), ..Default::default() });
+        }
+        n
+    };
+    let mut marks_around = |members: Vec<Node>| {
+        d.symbols.retain(|s| s.name != "Square");
+        d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(group(909, members, vec![])) });
+        let (n, _) = instance(400, vec![transform(json!({"moveH": 40})), crop_marks()]);
+        let marks = marks_in(&crate::crop_marks_art(Some(&d), &n).unwrap());
+        assert_eq!(marks.len(), 1, "{marks:?}, expected one set of marks");
+        marks[0]
+    };
+    let cleared = marks_around(vec![inner(907, 0.0, true)]);
+    let want = framed(frame + Vec2::new(390.0, 50.0), 1.0);
+    assert!(rects_near(&[cleared], &[want]), "cleared: {cleared:?}, expected {want:?}");
+    let painted = marks_around(vec![inner(908, 400.0, false)]);
+    assert!(painted.x0 < 200.0, "painted: {painted:?}, expected its characters inside");
+    let both = marks_around(vec![inner(907, 0.0, true), inner(908, 400.0, false)]);
+    let want = cleared.union(painted);
+    assert!(rects_near(&[both], &[want]), "both: {both:?}, expected {want:?}");
+}
+
 /// Each copy in the second stage has marks around both painted frames of the first stage.
 #[test]
 fn a_symbols_second_crop_mark_stage_surrounds_both_painted_frames() {

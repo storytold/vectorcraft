@@ -2611,6 +2611,7 @@ fn styled(src: &Node, path: PathData, outline: bool) -> Node {
         appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
     }
     let mut n = Node::path(src.id, path, appearance);
+    crate::marks::keep_letter_mark(src, &mut n);
     // An outline has no effects of `src` to isolate.
     (n.opacity, n.blend, n.isolate) = (src.opacity, src.blend, src.isolate && (!outline || n.blends_through()));
     if n.isolate {
@@ -3653,6 +3654,7 @@ fn soft_mix_styled(path: PathData, covering: &[usize], shapes: &[po::Shape], sou
     if let Some(src) = top {
         n.opacity = src.opacity;
         n.blend = src.blend;
+        crate::marks::keep_letter_mark(src, &mut n);
     }
     n
 }
@@ -4959,6 +4961,7 @@ pub fn each_own_paint_art(n: &Node, art: &Node, f: &mut dyn FnMut(usize, &Node))
 fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool) -> (Node, crate::Carry) {
     // The effects from the Transform effect on reshape the members of the source too.
     let _instances = crate::reshape::ReshapedInstances::enter(&n.appearance.effects);
+    let letters = crate::marks::MarkedLetters::for_marks_among(n.appearance.effects.get(..t).unwrap_or_default());
     let CopiedPiece { mut m, guides, source, mut piece, mut left } = copied_piece(doc, n, t, keep);
     let measured = crate::marks::measured_art(n, |shown| copied_piece(doc, shown, t, keep).piece);
     let whole = n.extras().measured_as.as_deref().map(|whole| {
@@ -4989,6 +4992,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     let mut listed = m.clone();
     listed.appearance.effects.clone_from(&source.appearance.effects);
     let marks = crate::marks::carried_marks(doc, &listed, &mut piece, measured.as_ref());
+    crate::marks::MarkedLetters::leave(letters, &mut piece);
     // A layer's copies are groups in it.
     if let NodeKind::Layer { children, clip, .. } = &mut piece.kind {
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };
@@ -5154,13 +5158,13 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
 /// art that `type_art` gives for type in place of that type, at every depth of its visible groups, layers
 /// and Intertwine groups and of the symbol art that its instances place. The members of one that clips,
 /// which its clipping path bounds, stay as they are, and so do those of one with a Pathfinder effect of its
-/// own, or with a 3D effect that takes its art ([`crate::takes_three_d_art`]). The members of one with
-/// geometry effects of its own, which [`evaluate_container`] draws, stay too, unless those only place type
-/// that [`crate::marks::places_reshaped_type`] tells of: such a group keeps its effects, which use the
-/// bounds of its own members. `painted` tells whether an enclosing group or layer paints `n` with
-/// its own fills or strokes, and `type_art` gets the same information for each text node. Paint
-/// outside an instance does not reach its symbol art or the replacement group. An instance with geometry
-/// effects of its own is replaced by the art that `type_art` gives for it. The limits of
+/// own, or with a 3D effect that takes its art ([`crate::takes_three_d_art`]). One with geometry effects of
+/// its own that only place type that [`crate::marks::places_reshaped_type`] tells of keeps those effects,
+/// which use the bounds of its own members. One with other geometry effects, an instance with geometry
+/// effects of its own, and a blend, envelope or repeat are replaced by the art that `type_art` gives for
+/// them, with the type and the instances in that art replaced too. `painted` tells whether an enclosing group
+/// or layer paints `n` with its own fills or strokes, and `type_art` gets the same information for each
+/// object. Paint outside an instance does not reach its symbol art or the replacement group. The limits of
 /// [`members_as_drawn`] on the depth and number of members apply: what is past them stays as it is.
 /// `None` when nothing is replaced.
 pub(crate) fn with_clips_and_type_drawn(
@@ -5173,31 +5177,25 @@ pub(crate) fn with_clips_and_type_drawn(
         return type_art(n, painted);
     }
     let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
-    if !instance && !is_container(n) && !matches!(n.kind, NodeKind::Intertwine { .. }) {
+    let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_));
+    if !instance && !live && !is_container(n) && !matches!(n.kind, NodeKind::Intertwine { .. }) {
         return None;
     }
     if crate::takes_three_d_art(Some(symbols.document()), n) {
         return None;
     }
     let _frame = DrawnFrame::enter()?;
+    // The art that `type_art` gives for `n`, with the type and the instances left in it drawn too.
+    let made_art = |painted: bool| {
+        let art = type_art(n, painted)?;
+        let inner = if crate::preview::reshapes(&art) { None } else { with_clips_and_type_drawn(symbols, &art, painted, type_art) };
+        Some(inner.unwrap_or(art))
+    };
+    if live {
+        return made_art(painted);
+    }
     if instance {
-        if crate::preview::reshapes(n) {
-            return type_art(n, false);
-        }
-        let placed = placed_symbol_art(symbols, n)?;
-        let mut drawn = with_clips_and_type_drawn(symbols, &placed, false, type_art)?;
-        // The effects left in the art run before the remaining type is outlined and projected.
-        if n.projection().is_some() {
-            if let Some(flat) = crate::preview::drawn_solids_art(symbols, &drawn) {
-                drawn = flat;
-            }
-            crate::reshape::outline_nested_text(Some(symbols.document()), &mut drawn, false);
-        }
-        let mut art = Node::group(n.id, vec![Arc::new(drawn)]);
-        art.visible = n.visible;
-        art.extras_mut().operand_instance = true;
-        crate::reshape::project_onto_plane(&mut art, n, Some(symbols.document()));
-        return Some(art);
+        return if crate::preview::reshapes(n) { made_art(false) } else { instance_type_drawn(symbols, n, type_art) };
     }
     if let Some(at) = n.clipping_path_index() {
         let clip = n.clipping_path().filter(|c| crate::clip::clip_takes_geometry(c, true))?;
@@ -5208,8 +5206,11 @@ pub(crate) fn with_clips_and_type_drawn(
     }
     let painted = painted || has_own_paint(n);
     let placed = !crate::reshape::geometry_effects(n).is_empty();
-    if has_pathfinder(n) || placed && (painted || !crate::marks::places_reshaped_type(n)) {
+    if has_pathfinder(n) {
         return None;
+    }
+    if placed && (painted || !crate::marks::places_reshaped_type(symbols, n)) {
+        return made_art(painted);
     }
     let mut art: Option<Node> = None;
     for (i, c) in n.children()?.iter().enumerate().filter(|(_, c)| c.visible) {
@@ -5228,6 +5229,25 @@ pub(crate) fn with_clips_and_type_drawn(
         art.extras_mut().measured_as = Some(Arc::new(members));
     }
     art
+}
+
+/// [`with_clips_and_type_drawn`] of symbol instance `n`, without geometry effects of its own: a group of its
+/// placed symbol art, in the perspective of the instance.
+fn instance_type_drawn(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node, type_art: &dyn Fn(&Node, bool) -> Option<Node>) -> Option<Node> {
+    let placed = placed_symbol_art(symbols, n)?;
+    let mut drawn = with_clips_and_type_drawn(symbols, &placed, false, type_art)?;
+    // The effects left in the art run before the remaining type is outlined and projected.
+    if n.projection().is_some() {
+        if let Some(flat) = crate::preview::drawn_solids_art(symbols, &drawn) {
+            drawn = flat;
+        }
+        crate::reshape::outline_nested_text(Some(symbols.document()), &mut drawn, false);
+    }
+    let mut art = Node::group(n.id, vec![Arc::new(drawn)]);
+    art.visible = n.visible;
+    art.extras_mut().operand_instance = true;
+    crate::reshape::project_onto_plane(&mut art, n, Some(symbols.document()));
+    Some(art)
 }
 
 /// The art that symbol instance `n`, without geometry effects of its own, places, for

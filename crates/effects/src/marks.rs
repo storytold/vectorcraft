@@ -4,6 +4,7 @@
 //! that makes copies are part of each copy ([`carried_marks`]).
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use vectorcraft_doc::live::{PlacementCharges, RepeaterCharges, reserve_placement
 pub use vectorcraft_doc::marks::CROP_MARKS;
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, LineJoin, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, symbol_overrides,
+    Appearance, AppearanceItem, Document, Effect, LineJoin, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes, TextKind, TextObject,
 };
 
 use crate::group::PlacedTotal;
@@ -165,11 +166,8 @@ pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut N
     } else {
         // The evaluated piece supplies the bounds of earlier geometry effects and copies.
         let mut piece = without_carried_marks(measured.unwrap_or(piece));
-        if let Some(d) = doc.filter(|_| measure_piece) {
-            let ids = unpainted_type_ids(&d.symbol_boxes(), &shown());
-            if !ids.is_empty() {
-                remove_unpainted(piece.to_mut(), Some(&ids));
-            }
+        if doc.is_some() && holds_unpainted_letters(&piece) {
+            remove_unpainted_letters(piece.to_mut(), false);
         }
         symbol_art_bounds(doc, &with_measured_paint(&with_inline_boxes(doc, &piece)))
     };
@@ -225,15 +223,16 @@ fn marks_reshaped_type(d: &Document, n: &Node) -> bool {
     holds_reshaped_type_path(n) || shows_symbols() && crate::preview::holds_reshaped_type_path(&d.symbol_boxes(), n)
 }
 
-/// Is `n` a group or layer that holds such type ([`holds_reshaped_type_path`]) and that only Transform
-/// effects of its own change as a whole? Not one that clips or takes the shapes of its members.
-pub(crate) fn places_reshaped_type(n: &Node) -> bool {
+/// Is `n` a group or layer that holds such type, or shows it in a symbol
+/// ([`crate::preview::holds_reshaped_type_path`]), and that only Transform effects of its own change as a
+/// whole? Not one that clips or takes the shapes of its members.
+pub(crate) fn places_reshaped_type(symbols: &SymbolBoxes, n: &Node) -> bool {
     let x = n.extras();
     let plain = x.shaper.is_none() && !x.compound_shape && x.measured_as.is_none();
     plain
         && matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. })
         && !n.appearance.effects.iter().any(|e| e.visible && crate::is_geometry(&e.id) && !places(e))
-        && holds_reshaped_type_path(n)
+        && crate::preview::holds_reshaped_type_path(symbols, n)
 }
 
 /// Does `n`, or a visible member of it at any depth, have a 3D effect that takes its art
@@ -788,7 +787,8 @@ fn drawn_bounds(d: &Document, n: &Node, (at, from): (usize, usize)) -> Option<Op
 fn drawn_marks_art(symbols: &SymbolBoxes, n: &Node, whole: bool) -> Option<Node> {
     let solids = draws_three_d(Some(symbols.document()), n) || crate::preview::shows_reshaped_symbol(symbols, n);
     let draw = if solids { crate::preview::drawn_solids_art } else { crate::preview::drawn_art };
-    let type_art = |text: &Node, painted: bool| reshaped_type_art(symbols, text, whole || painted);
+    let _letters = MarkedLetters::enter();
+    let type_art = |object: &Node, painted: bool| reshaped_type_art(symbols, object, painted, whole);
     match crate::group::with_clips_and_type_drawn(symbols, n, false, &type_art) {
         Some(art) => Some(draw(symbols, &art).unwrap_or(art)),
         None => draw(symbols, n),
@@ -803,86 +803,168 @@ fn reshaped_type_bounds(d: &Document, n: &Node) -> Option<Rect> {
     without_carried_marks(&art).visual_bounds_with(&symbols)
 }
 
-/// Remove the paths in `art`, the outlines of type, that paint nothing: all of them, or those with an id in
-/// `of`. Inline graphics and clip groups in it stay as they are.
-fn remove_unpainted(art: &mut Node, of: Option<&HashSet<NodeId>>) {
-    if art.extras().inline_art || art.clips() {
-        return;
-    }
-    let Some(pieces) = art.children_mut() else { return };
-    pieces.retain(|c| of.is_some_and(|ids| !ids.contains(&c.id)) || !crate::is_unpainted_path(c));
-    for c in pieces.iter_mut().filter(|c| c.children().is_some()) {
-        remove_unpainted(Arc::make_mut(c), of);
-    }
+thread_local! {
+    /// Do the outlines of type mark the characters that Crop Marks leave out ([`MarkedLetters`])?
+    static MARKED_LETTERS: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The ids of type whose unpainted characters stay out of crop mark bounds.
-fn unpainted_type_ids(symbols: &SymbolBoxes, n: &Node) -> HashSet<NodeId> {
-    /// A symbol and the overrides an instance shows it with.
-    type Shown = (String, Vec<vectorcraft_doc::SymbolOverride>);
-    /// Add the ids of such type in `n` and in the art of the symbols it shows, read once for each set of
-    /// overrides. A group or layer paints its members' characters but its paint stops at symbol instances.
-    fn find(symbols: &SymbolBoxes, n: &Node, painted: bool, seen: &mut Vec<Shown>, ids: &mut HashSet<NodeId>) {
-        if !n.visible {
-            return;
+/// While it lives, the outlines that effects make of type mark the characters without a paint beside a type
+/// path whose own effects change its shape ([`vectorcraft_doc::NodeExtras::unpainted_letters`]).
+pub(crate) struct MarkedLetters {
+    outer: bool,
+}
+
+impl MarkedLetters {
+    fn enter() -> Self {
+        Self { outer: MARKED_LETTERS.replace(true) }
+    }
+
+    /// For the art of an object with `effects` that a Transform effect copies: its copies carry marks when one
+    /// of `effects` draws them ([`carried_marks`]).
+    pub(crate) fn for_marks_among(effects: &[Effect]) -> Option<Self> {
+        effects.iter().any(draws_marks).then(Self::enter)
+    }
+
+    /// End `letters`, and take the marks on characters out of `art`, unless art around it is still measured.
+    pub(crate) fn leave(letters: Option<Self>, art: &mut Node) {
+        /// Is a character in `n` marked, one in an opacity mask included?
+        fn marked(n: &Node) -> bool {
+            let x = n.extras();
+            x.unpainted_letters || x.mask.as_ref().is_some_and(|m| marked(&m.art)) || n.children().into_iter().flatten().any(|c| marked(c))
         }
-        if !painted && reshapes_type_path(n) {
-            ids.insert(n.id);
-        }
-        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
-            let overrides = &n.extras().symbol_overrides;
-            if !seen.iter().any(|(name, with)| name == symbol && with == overrides) {
-                seen.push((symbol.clone(), overrides.clone()));
-                symbols.measure_art(symbol, |art| find(symbols, &symbol_overrides::instance_art(art, n), false, seen, ids));
+        fn clear(n: &mut Node) {
+            if let Some(x) = n.extras_if_any() {
+                x.unpainted_letters = false;
+                if let Some(m) = x.mask.as_mut().filter(|m| marked(&m.art)) {
+                    clear(Arc::make_mut(&mut m.art));
+                }
+            }
+            for c in n.children_mut().into_iter().flatten().filter(|c| marked(c)) {
+                clear(Arc::make_mut(c));
             }
         }
-        let painted = painted || crate::group::has_own_paint(n);
-        for c in n.children().into_iter().flatten() {
-            find(symbols, c, painted, seen, ids);
+        if letters.is_some_and(|letters| !letters.outer) && marked(art) {
+            clear(art);
         }
     }
-    let mut ids = HashSet::new();
-    if crate::preview::holds_reshaped_type_path(symbols, n) {
-        find(symbols, n, false, &mut vec![], &mut ids);
-    }
-    ids
 }
 
-/// The art that symbol instance `n`, which has geometry effects of its own, draws, without the characters
-/// in it that paint nothing beside a type path whose own effects reshape it. `None` when its symbol shows
-/// no such type, and when the instance draws no art.
-fn placed_type_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
-    let ids = unpainted_type_ids(symbols, n);
-    if ids.is_empty() {
+impl Drop for MarkedLetters {
+    fn drop(&mut self) {
+        MARKED_LETTERS.set(self.outer);
+    }
+}
+
+/// Mark those of `letters`, the outlines of the characters of type `n`, that paint nothing, while
+/// [`MarkedLetters`] asks for it. Inline graphics and type that clips are left as they are.
+pub(crate) fn mark_unpainted_letters(n: &Node, letters: &mut [Arc<Node>]) {
+    fn mark(letters: &mut [Arc<Node>]) {
+        for c in letters.iter_mut().filter(|c| !c.extras().inline_art) {
+            if crate::is_unpainted_path(c) {
+                Arc::make_mut(c).extras_mut().unpainted_letters = true;
+            } else if matches!(c.kind, NodeKind::Group { .. }) {
+                mark(Arc::make_mut(c).children_mut().map(Vec::as_mut_slice).unwrap_or_default());
+            }
+        }
+    }
+    if MARKED_LETTERS.get() && !letters.is_empty() && !n.is_clipping_path() && reshapes_type_path(n) {
+        mark(letters);
+    }
+}
+
+/// Mark `piece`, which a Pathfinder operation made of `from`, when [`mark_unpainted_letters`] marked `from`.
+pub(crate) fn keep_letter_mark(from: &Node, piece: &mut Node) {
+    if from.extras().unpainted_letters {
+        piece.extras_mut().unpainted_letters = true;
+    }
+}
+
+/// Mark `art`, what an envelope bends in place of `n`, when `n` is a symbol instance, while
+/// [`MarkedLetters`] asks for it: the fills and strokes of the groups around the envelope do not paint the
+/// characters in it, and those of the groups in the envelope do.
+pub(crate) fn mark_bent_instance(n: &Node, art: &mut Node) {
+    if MARKED_LETTERS.get() && matches!(n.kind, NodeKind::SymbolInstance { .. }) && matches!(art.kind, NodeKind::Group { .. }) {
+        art.extras_mut().unpainted_letters = true;
+    }
+}
+
+/// Does `n` hold characters that [`mark_unpainted_letters`] marked, or art that [`mark_bent_instance`] did?
+fn holds_unpainted_letters(n: &Node) -> bool {
+    n.extras().unpainted_letters || n.children().into_iter().flatten().any(|c| holds_unpainted_letters(c))
+}
+
+/// Remove the characters in `art` that [`mark_unpainted_letters`] marked, except those that a group or layer
+/// around them in `art` paints, or one around `art` (`painted`). That paint does not reach the art of a
+/// symbol instance. Only the paint around `art` stops at an instance that an envelope bent
+/// ([`mark_bent_instance`]). Inline graphics and clip groups in `art` stay as they are.
+fn remove_unpainted_letters(art: &mut Node, painted: bool) {
+    /// `outside` and `inside`: do the fills and strokes around the whole art, and those of the groups in it
+    /// around `art`, paint `art`?
+    fn remove(art: &mut Node, outside: bool, inside: bool) {
+        let x = art.extras();
+        if x.inline_art || art.clips() {
+            return;
+        }
+        let instance = x.drawn_instance || x.operand_instance || x.symbol_art;
+        let bent = x.unpainted_letters && matches!(art.kind, NodeKind::Group { .. });
+        if bent && outside && !inside {
+            art.extras_mut().symbol_art = true;
+        }
+        let outside = outside && !instance && !bent;
+        let inside = (inside && !instance) || crate::group::has_own_paint(art);
+        let Some(pieces) = art.children_mut() else { return };
+        pieces.retain(|c| outside || inside || !(c.extras().unpainted_letters && crate::is_unpainted_path(c)));
+        for c in pieces.iter_mut().filter(|c| holds_unpainted_letters(c)) {
+            remove(Arc::make_mut(c), outside, inside);
+        }
+    }
+    remove(art, painted, false);
+}
+
+/// The art that the geometry effects of `n` make of it, for a symbol instance, a group, a layer and an
+/// Intertwine group with such effects, or that live object `n` makes of its objects, without the characters
+/// that paint nothing beside a type path whose own effects reshape it, unless a group or layer around `n`
+/// paints them (`painted`). `None` when it holds no such type, and when it draws no art.
+fn made_type_art(symbols: &SymbolBoxes, n: &Node, painted: bool) -> Option<Node> {
+    if !crate::preview::holds_reshaped_type_path(symbols, n) {
         return None;
     }
-    let art = crate::reshape::own_effects_art(Some(symbols.document()), n)?;
+    let doc = Some(symbols.document());
+    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_));
+    let art = if instance {
+        crate::reshape::own_effects_art(doc, n)
+    } else {
+        crate::preview::drawn_own_art(symbols, n).or_else(|| live.then(|| crate::expanded_live_group(doc, n)))
+    }?;
     let mut art = without_carried_marks(&art).into_owned();
-    remove_unpainted(&mut art, Some(&ids));
-    art.extras_mut().operand_instance = true;
+    remove_unpainted_letters(&mut art, painted && !instance);
+    if instance {
+        art.extras_mut().operand_instance = true;
+    }
+    art.visible = n.visible;
     Some(art)
 }
 
 /// Type `n` as a group of its painted type path, as the effects of that path's fills and strokes draw it,
 /// and the outlines of its characters that paint, or of them all where a group around it paints them
-/// (`painted`). Type with geometry effects of its own gives the art that they make of both, in which the
-/// path keeps the effects of its fills and strokes. A symbol instance with geometry effects of its own gives
-/// the art it draws without such characters ([`placed_type_art`]). `None` where no effect reshapes the path,
-/// for type with a 3D effect, and for an instance that keeps all its characters (`painted`).
-fn reshaped_type_art(symbols: &SymbolBoxes, n: &Node, painted: bool) -> Option<Node> {
+/// (`painted`) or the measurement takes the `whole` type. Type with geometry effects of its own gives the
+/// art that they make of both, in which the path keeps the effects of its fills and strokes. Another object
+/// gives the art it draws without such characters ([`made_type_art`]). `None` where no effect reshapes the
+/// path, for an object with a 3D effect, and for another object than type with `whole`.
+fn reshaped_type_art(symbols: &SymbolBoxes, n: &Node, painted: bool, whole: bool) -> Option<Node> {
     let doc = symbols.document();
     if draws_three_d(Some(doc), n) {
         return None;
     }
-    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-        return if painted { None } else { placed_type_art(symbols, n) };
+    if !matches!(n.kind, NodeKind::Text(_)) {
+        return if whole { None } else { made_type_art(symbols, n, painted) };
     }
+    let painted = painted || whole;
     if crate::preview::reshapes(n) {
         let art = reshaped_type_path_source(n).and_then(|_| crate::reshape(Some(doc), n, None))?;
         let mut art = without_carried_marks(&art).into_owned();
-        if !painted {
-            remove_unpainted(&mut art, None);
-        }
+        remove_unpainted_letters(&mut art, painted);
         return Some(art);
     }
     let path = crate::reshape::own_effects_art(Some(doc), &reshaped_type_path_source(n)?)?;

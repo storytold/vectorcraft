@@ -250,7 +250,11 @@ fn with_hooks_for<R>(doc: Option<&Document>, origin: Vec2, visible_only: bool, f
     // Is the art of a pattern's tile being evaluated? The fill that places the tile is rebased already.
     let in_tile = Cell::new(false);
     let here = || if in_tile.get() { Vec2::ZERO } else { origin };
-    let outline = |n: &Node| outline_rebased(doc, n, here());
+    let outline = |n: &Node| {
+        let mut art = outline_rebased(doc, n, here())?;
+        crate::marks::mark_bent_instance(n, &mut art);
+        Some(art)
+    };
     let tiles = |name: &str, xf: Affine, region: Rect, art: TileArt| {
         let art = |n: &Node| {
             let outer = in_tile.replace(true);
