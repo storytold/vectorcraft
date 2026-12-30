@@ -79,6 +79,16 @@ pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<Strin
     export_with_crop(app, format, path, params, fileio::selection_doc)
 }
 
+/// Refuses an `acknowledgeLoss` in the params of the app's export `cmd` that is not true or false or,
+/// for one that `lists` files, a list: the OK of the question about what replacing a file loses gives
+/// it. In a saved step that plays, any value passes ([`fileio::check_acknowledge_loss`]).
+pub(crate) fn check_loss_answer(app: &VectorcraftApp, params: &Value, cmd: &str, lists: bool) -> Result<(), String> {
+    if app.session.replaying() {
+        return Ok(());
+    }
+    fileio::check_acknowledge_loss(params, cmd, lists).map_err(|e| e.to_string())
+}
+
 /// Prepare and write an export using `crop` to measure and isolate the selection.
 fn export_with_crop(
     app: &mut VectorcraftApp,
@@ -92,6 +102,7 @@ fn export_with_crop(
     // encoder (an exporter plug-in is told the file it writes).
     let params = &if params.is_object() { params.clone() } else { json!({}) };
     let (selection, params) = take_selection(params)?;
+    check_loss_answer(app, &params, "file.exportAs", true)?;
     // An exporter plug-in, or a live effect's, that the launch is still loading is installed
     // before the format is looked up and the document drawn.
     app.session.finish_plugin_loads();
@@ -718,6 +729,8 @@ pub(crate) fn run_to_file(
     mut params: Value,
     then: impl FnOnce(&mut VectorcraftApp, String, Value) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    // Before a save panel opens for the file.
+    check_loss_answer(app, &params, id, false)?;
     let path = params.as_object_mut().and_then(|o| o.remove("path")).and_then(|p| p.as_str().map(str::to_string));
     let selection = id == "document.exportSelection";
     let given = params.get("format").and_then(Value::as_str).and_then(fileio::format).filter(|_| selection);
@@ -952,6 +965,7 @@ pub(crate) fn write_output(
 /// `file.export.pdf` again on OK.
 pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, String> {
     let retry = app.saves.export_retry.take();
+    check_loss_answer(app, &params, "file.export.pdf", true)?;
     let before = retry.unwrap_or_else(|| WriteSnapshot::capture(app));
     if let Some(path) = params.get("path").and_then(Value::as_str)
         && let Some(r) = ask_export_before_losing(app, path, "file.export.pdf", &params, before)
@@ -963,7 +977,12 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     let asked_in = app.session.active().map(|st| (st.uid, st.reverts));
     let source = app.session.active().and_then(|st| fileio::lossy_source(st, &params));
     let at = app.session.journal.len();
-    let mut v = app.session.execute("document.exportPdf", &params).map_err(|e| e.to_string())?;
+    // The command gets no path, so it needs no answer about the file, and takes no list of files.
+    let mut options = params.clone();
+    if let Some(o) = options.as_object_mut() {
+        o.remove("acknowledgeLoss");
+    }
+    let mut v = app.session.execute("document.exportPdf", &options).map_err(|e| e.to_string())?;
     // This command always writes PDF. The picked file's extension does not select a format.
     let mut recorded = take_back_step(app, at, "document.exportPdf", None);
     if let Some((id, params, _)) = recorded.as_mut() {

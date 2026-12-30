@@ -536,8 +536,11 @@ impl Dialogs {
         self.window_waiting.set(false);
         let Some(showing) = self.window.borrow_mut().take() else { return Ok(()) };
         let left = showing.steps.as_ref().map_or(0, std::collections::VecDeque::len);
-        let steps = if left == 1 { "step" } else { "steps" };
-        let unused = format!("show: the dialog's answer in `answers` has {left} {steps} the dialog did not use");
+        let unused = if left == 1 {
+            format!("show: the dialog's answer in `answers` has {left} step the dialog did not use")
+        } else {
+            format!("show: the dialog's answer in `answers` has {left} steps the dialog did not use")
+        };
         if normal && left > 0 {
             self.end_record(&showing, json!("missing"));
             return Err(HostError::Abort(unused));

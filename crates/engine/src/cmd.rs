@@ -44,6 +44,9 @@ pub(crate) mod effectcmd;
 #[doc(hidden)]
 pub use effectcmd::EFFECT_INCOMPLETE as APPEARANCE_INCOMPLETE;
 pub use effectcmd::read_texture_image;
+/// The warning for bounds measured with clipping paths open, for integration tests.
+#[doc(hidden)]
+pub use rasterfx::OPENED_CLIP_FIT;
 pub mod expand;
 pub(crate) mod fileinfo;
 pub mod fileio;
@@ -1132,8 +1135,8 @@ pub(crate) use buildcmds::TracePresetChanges;
 /// one.
 pub(crate) use buildcmds::{TRACE_NAME, is_seam_fills, is_trace_group, is_trace_source};
 
-/// The shapes a group selected alone gives the Pathfinder panel.
-pub use pathops::shape_count;
+/// How many shapes the selected objects give the Pathfinder panel.
+pub use pathops::{OperandTaker, operand_count};
 
 /// The tile counts Create Object Mosaic would use (the dialog's Use Ratio button sets them).
 pub use menucmds::mosaic_counts;

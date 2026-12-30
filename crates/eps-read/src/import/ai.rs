@@ -112,8 +112,8 @@ pub use read::{
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage,
-    STYLES_UNREAD, Structure, Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside,
-    read_in, symbols, variables,
+    STYLES_UNREAD, Structure, Symbols, TypeFills, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette,
+    read_beside, read_in, symbols, variables,
 };
 pub use read::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub use read::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
@@ -134,6 +134,7 @@ pub use type_places::{GradientLook, GradientPlaces, GradientRow, gradient_rows_t
 
 #[cfg(test)]
 pub(crate) use type_paint::MAX_TYPE_PAINT;
+pub(crate) use type_paint::PaintRoom;
 #[cfg(any(test, feature = "work-count"))]
 pub use type_paint::with_type_paint_limit;
 pub use type_paint::{TYPE_PAINTS_LEFT_OUT, TypePaint, gradient_size, type_paint_limit};

@@ -359,19 +359,33 @@ pub(crate) struct TransformOptions {
     /// Scale Strokes & Effects (default off): stroke weights and dashes, and the distances of the
     /// effects on the fills and strokes, scale by the map's mean scale (`√|det|`).
     pub strokes: bool,
+    /// Stack each copy above the previous one (`"stackOrder": "above"`, default `"below"`):
+    /// off keeps the original on top with copies below (#6316); on puts the original at the bottom
+    /// with each copy on top of the one before.
+    pub copies_above: bool,
 }
 
 impl TransformOptions {
     /// The options of a Transform effect with params `p`. Missing keys take their defaults, so
     /// effects saved before the options existed draw as they did.
     pub fn of(p: &Value) -> Self {
-        Self { objects: flag(p, "objects", true), patterns: flag(p, "patterns", false), strokes: flag(p, "strokes", false) }
+        Self {
+            objects: flag(p, "objects", true),
+            patterns: flag(p, "patterns", false),
+            strokes: flag(p, "strokes", false),
+            copies_above: matches!(p.get("stackOrder").and_then(Value::as_str), Some("above")),
+        }
     }
 
     /// Do they reach past the geometry (Transform Patterns or Scale Strokes & Effects)?
     pub fn reach_appearance(self) -> bool {
         self.patterns || self.strokes
     }
+}
+
+/// Does `p` (the unmerged parameters of a Transform effect) explicitly specify `stackOrder`?
+pub(crate) fn has_stack_order(p: &Value) -> bool {
+    matches!(p.get("stackOrder").and_then(Value::as_str), Some("below" | "above"))
 }
 
 /// The Transform effect's map and how many copies of what it is applied to it makes, for bounds

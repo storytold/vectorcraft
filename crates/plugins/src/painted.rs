@@ -459,7 +459,7 @@ fn paint_keys(v: &Value, at: &str) -> Result<()> {
         }
         Some("pattern") => only_keys(v, at, &["type", "pattern", "xf"]),
         Some("gradient") => {
-            only_keys(v, at, &["type", "gradient", "geom", "angle", "swatch", "freeform", "contour"])?;
+            only_keys(v, at, &["type", "gradient", "geom", "angle", "swatch", "freeform", "contour", "shape"])?;
             if let Some(g) = v.get("gradient") {
                 let at = format!("{at}.gradient");
                 only_keys(g, &at, &["kind", "stops", "dither", "method", "spread", "repeats", "midpoints"])?;
@@ -473,12 +473,12 @@ fn paint_keys(v: &Value, at: &str) -> Result<()> {
                     s.get("color").map_or(Ok(()), |c| color_keys(c, &format!("{at}.color")))
                 })?;
             }
-            if let Some(geom) = v.get("geom") {
-                let at = format!("{at}.geom");
+            ["geom", "shape"].into_iter().filter_map(|key| Some((key, v.get(key)?))).try_for_each(|(key, geom)| {
+                let at = format!("{at}.{key}");
                 only_keys(geom, &at, &["start", "end", "aspect", "focal"])?;
                 number_value(geom, "aspect", &at)?;
-                ["start", "end", "focal"].into_iter().try_for_each(|k| point_keys(geom.get(k), &format!("{at}.{k}")))?;
-            }
+                ["start", "end", "focal"].into_iter().try_for_each(|k| point_keys(geom.get(k), &format!("{at}.{k}")))
+            })?;
             if let Some(contour) = v.get("contour") {
                 contour_values(contour, &format!("{at}.contour"))?;
             }
@@ -545,12 +545,9 @@ fn paint(v: &Value, at: &str, given: &GivenGradients) -> Result<Paint> {
             if !g.angle.is_finite() {
                 return Err(out_err(&format!("{at}.angle"), "`angle` must be a number"));
             }
-            if let Some(geom) = &g.geom {
-                check_point(geom.start, &format!("{at}.geom.start"))?;
-                check_point(geom.end, &format!("{at}.geom.end"))?;
-                if let Some(f) = geom.focal {
-                    check_point(f, &format!("{at}.geom.focal"))?;
-                }
+            for (key, geom) in [("geom", &g.geom), ("shape", &g.shape)] {
+                let points = geom.iter().flat_map(|g| [("start", Some(g.start)), ("end", Some(g.end)), ("focal", g.focal)]);
+                points.filter_map(|(name, p)| Some((name, p?))).try_for_each(|(name, p)| check_point(p, &format!("{at}.{key}.{name}")))?;
             }
             if let Some(ff) = &g.freeform {
                 if ff.points.len() > MAX_ITEMS || ff.lines.len() > MAX_ITEMS || ff.lines.iter().any(|l| l.len() > MAX_ITEMS) {

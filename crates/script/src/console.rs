@@ -106,8 +106,7 @@ impl Entry {
             Entry::End(e) => format!("ended: {}", e.id()),
             Entry::Report { ms, host_calls, slowest } => {
                 let time = ms.map_or_else(|| "time unavailable".to_string(), |ms| format!("{ms} ms"));
-                let calls = if *host_calls == 1 { "host call" } else { "host calls" };
-                let mut s = format!("{time}, {host_calls} {calls}");
+                let mut s = if *host_calls == 1 { format!("{time}, {host_calls} host call") } else { format!("{time}, {host_calls} host calls") };
                 if !slowest.is_empty() {
                     let list: Vec<String> = slowest.iter().map(|c| format!("{} ×{} {} ms", c.id, c.calls, c.total_ms)).collect();
                     s.push_str("; slowest: ");

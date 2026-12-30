@@ -35,7 +35,7 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, RowDragSpot, RowEvent, RowInk, ThumbAspect, ThumbSize, ThumbTarget, ToggleCell, TreeLeaves};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
-use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamKind, ParamRows};
+use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamRows};
 use craft::ui::patterns::presets::{
     PresetBrowser, PresetEvent, PresetFns, PresetRow, PresetRowMenu, PresetSource, PresetState, PresetTiles, PresetView,
 };
@@ -55,8 +55,8 @@ use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, N
 use super::color::{indicator_paint, printable_paint};
 use super::stroke::{self, WeightTarget};
 // PLAN: hub-w2 declares `mod effect_params` private to `dialogs`; Appearance's inline editor (ef.C3: "built one way for the dialog, the gallery catalog and Appearance A3") needs `pub(crate) mod effect_params`.
-use crate::dialogs::effect::{params_of_rows, take_warp_style};
-use crate::dialogs::effect_params::{EffectCx, effect_params, stored_params};
+use crate::dialogs::effect::{keep_chosen_stack_order, params_of_rows, stored_stack_order, take_warp_style};
+use crate::dialogs::effect_params::{EffectCx, effect_params, on_art_row, stored_params};
 use crate::dialogs::form::fields_of;
 use crate::dialogs::raster_effects;
 use crate::panel_drag::PanelDrag;
@@ -1163,7 +1163,7 @@ fn row_values(app: &VectorcraftApp, mix: Option<&Mixed>, item: Option<usize>, k:
                 other.is_some_and(|other| on_art(other) == on_art(e))
             })
         };
-        if app.session.appearance_selection().enumerate().all(|(i, n)| n.accepts_on_art(item) && same(i, n)) {
+        if app.session.appearance_selection().enumerate().all(|(i, n)| app.session.accepts_on_art(n, item) && same(i, n)) {
             values.insert(ON_ART.into(), on_art(e).into());
         } else {
             values.remove(ON_ART);
@@ -1198,6 +1198,8 @@ fn effect_editor<'r>(
     // A plug-in effect's editor is named as its row is, by the plug-in's name in the UI language.
     let name = crate::dialogs::plugin::effect_name(&e.id).unwrap_or_else(|| effect_label(&e.id));
     let id = e.id.clone();
+    let stored_stack_order =
+        if id == "distort.transform" { stored_stack_order(app, &aligned(app, json!({"item": item, "index": k})), k) } else { None };
     move |ui| {
         if free_distort {
             // The button keeps its own name: the label says what it edits.
@@ -1217,7 +1219,7 @@ fn effect_editor<'r>(
         let out = crate::panels::color::printed_rows(ParamRows::new(name, &params, Bind::given(fields.clone())), cmyk).show(ui);
         for event in out.events.iter() {
             let (EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) = event else { continue };
-            let (changed, style) = editor_edit(&id, &params, &fields, after);
+            let (changed, style) = editor_edit(&id, &params, &fields, after, stored_stack_order.as_deref());
             if !changed.is_empty() || style.is_some() {
                 pass.borrow_mut().acts.push(Act::Params(item, k, changed, style));
             }
@@ -1247,12 +1249,12 @@ fn editor_rows(app: &VectorcraftApp, e: &Effect, values: &serde_json::Map<String
     if rows.is_empty() {
         rows = stored_params(&effect, values);
     }
-    // The effect dialogs have no row for `onArt`.
+    // `effect` has no `on_art`, so that an effect with only that row still shows its stored values.
     if vectorcraft_effects::takes_on_art(&e.id)
         && let Some(on) = values.get(ON_ART).and_then(Value::as_bool)
     {
         rows.retain(|row| row.key != ON_ART);
-        rows.push(Param::new(ON_ART, tl!("Apply to Fills and Strokes"), ParamKind::bool(on)));
+        rows.push(on_art_row(on));
     }
     rows
 }
@@ -1263,13 +1265,20 @@ fn editor_rows(app: &VectorcraftApp, e: &Effect, values: &serde_json::Map<String
 /// Rasterize's resolution preset as its resolution ([`params_of_rows`]), where a preset and the
 /// Resolution field write one resolution as different numbers, which is no change; a Warp's Style as
 /// `warpStyle` ([`take_warp_style`]).
-fn editor_edit(id: &str, rows: &[Param], before: &DialogFields, after: &DialogFields) -> (serde_json::Map<String, Value>, Option<String>) {
+fn editor_edit(
+    id: &str,
+    rows: &[Param],
+    before: &DialogFields,
+    after: &DialogFields,
+    stored_stack_order: Option<&str>,
+) -> (serde_json::Map<String, Value>, Option<String>) {
     let rasterize = id == vectorcraft_effects::RASTERIZE;
     let same = |a: &Value, b: &Value| a == b || (rasterize && a.as_f64().zip(b.as_f64()).is_some_and(|(x, y)| x == y));
     let held = params_of_rows(id, rows, before);
     let mut changed: serde_json::Map<String, Value> =
         params_of_rows(id, rows, after).into_iter().filter(|(key, v)| !held.get(key).is_some_and(|h| same(h, v))).collect();
     let style = take_warp_style(id, after, &mut changed);
+    keep_chosen_stack_order(id, after, &mut changed, stored_stack_order);
     (changed, style)
 }
 
@@ -1904,6 +1913,8 @@ fn editor_params(e: &Effect) -> serde_json::Map<String, Value> {
         crate::dialogs::halftone::canonical_choices(&mut values);
     } else if e.id == vectorcraft_effects::RASTERIZE {
         raster_effects::preset_of(&mut values);
+    } else if e.id == "distort.transform" {
+        values.entry("stackOrder").or_insert_with(|| json!("below"));
     }
     values
 }

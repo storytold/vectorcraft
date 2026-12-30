@@ -227,6 +227,7 @@ impl Painted {
         let default = slot.band_fill.is_none() && default_look(series, slot, (kind, bands), cmyk);
         if bands && !default {
             self.keep_undrawn(of, slot, inks);
+            self.unset_thin_line_width(parts, slot);
             return;
         }
         let fill = match (lines, bands, default) {
@@ -261,7 +262,7 @@ impl Painted {
             }
         }
         if bands {
-            self.keep_outline_overprint(slot);
+            self.keep_outline_overprint(parts.thin_line, slot);
             self.keep_band_fill(of, slot, inks);
         }
     }
@@ -350,15 +351,20 @@ impl Painted {
         } else if default_series_fill(series, &mark, cmyk.map(|_| 0.0)) {
             (slot.fill, slot.fill_overprint) = (None, marks.fill_overprint);
             inks.spots.extend(band_named);
-            keep_band_fill(slot, (band, false), !marks.strokes);
+            keep_band_fill(slot, (band, false), !marks.strokes && !parts.thin_line);
         }
     }
 
     /// Give the outline of the bands of `slot` the overprint of the whole-series style: the series' own, or one apart from
-    /// it when the marks have a stroke with another.
-    fn keep_outline_overprint(&self, slot: &mut SeriesPaint) {
+    /// it when the marks or a thin line (`thin_line`) have a stroke with another. An overprint that the art shows on the
+    /// outline alone stays.
+    fn keep_outline_overprint(&self, thin_line: bool, slot: &mut SeriesPaint) {
+        if slot.band_overprint.is_some() {
+            return;
+        }
         let Some(on) = self.whole.as_deref().filter(|style| style.strokes).map(|style| style.stroke_overprint) else { return };
-        if slot.stroke_width.is_some() && slot.stroke.as_ref().is_some_and(|paint| !paint.is_none()) {
+        let stroked = slot.stroke.as_ref().map_or(thin_line, |paint| !paint.is_none() && (thin_line || slot.stroke_width.is_some()));
+        if stroked {
             slot.band_overprint = (on != slot.stroke_overprint).then_some(on);
         } else {
             slot.stroke_overprint = on;
@@ -372,7 +378,7 @@ impl Painted {
         let is_default = |paint: &Paint| default_series_fill(series, paint, cmyk);
         match (parts.band, parts.mark, self.marks.as_deref(), self.whole.as_deref()) {
             (true, false, Some(marks), _) => {
-                let outline = slot.stroke_overprint;
+                let outline = slot.band_overprint.unwrap_or(slot.stroke_overprint);
                 if marks.strokes && slot.stroke.is_none() {
                     marks.keep_stroke(slot, kind, None, inks);
                     slot.band_overprint = (slot.stroke_overprint != outline).then_some(outline);
@@ -392,11 +398,11 @@ impl Painted {
                 {
                     let unit_box = std::mem::take(&mut slot.fill_unit_box);
                     slot.fill_overprint = marks.fill_overprint;
-                    keep_band_fill(slot, (band, unit_box), !marks.strokes);
+                    keep_band_fill(slot, (band, unit_box), !marks.strokes && !parts.thin_line);
                 }
             }
             (false, true, _, Some(whole)) => {
-                self.keep_outline_overprint(slot);
+                self.keep_outline_overprint(parts.thin_line, slot);
                 if (!whole.fills || whole.fill_overprint == slot.fill_overprint)
                     && slot.fill.as_ref().is_none_or(is_default)
                     && let Some((band, named)) = whole.fill_with(inks)
@@ -404,10 +410,23 @@ impl Painted {
                 {
                     slot.fill = None;
                     inks.spots.extend(named);
-                    keep_band_fill(slot, (band, false), true);
+                    keep_band_fill(slot, (band, false), !parts.thin_line);
                 }
             }
+            (false, false, _, Some(_)) if parts.thin_line => {
+                self.keep_outline_overprint(parts.thin_line, slot);
+                self.keep_recorded_band_fill(of, slot, inks);
+            }
             _ => {}
+        }
+    }
+
+    /// Leave out the default weight of a thin line that the art of a series with bands shows without marks, when the
+    /// marks' style has no stroke: marks take a stroke only from a series that keeps a weight.
+    fn unset_thin_line_width(&self, parts: Parts, slot: &mut SeriesPaint) {
+        let bare_marks = self.marks.as_ref().is_some_and(|style| !style.strokes);
+        if parts.thin_line && !parts.mark && bare_marks && slot.stroke_width == Some(SERIES_LINE_WIDTH) {
+            slot.stroke_width = None;
         }
     }
 }

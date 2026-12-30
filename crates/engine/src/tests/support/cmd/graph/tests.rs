@@ -127,6 +127,45 @@ fn save_design(s: &mut Session, name: &str) {
     s.execute("graph.design", &json!({"new": name})).unwrap();
 }
 
+/// A new document with a graph of type `ty` whose marks draw the design "Tag", a line of type. The design's type has half
+/// the width it takes in the fonts there are, as another font would give it, and the graph is drawn with it so.
+fn graph_of_narrow_tags(ty: &str) -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let text = s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Tag", "size": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [text]})).unwrap();
+    s.execute("graph.design", &json!({"new": "Tag"})).unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut std::sync::Arc::make_mut(&mut d.graph_designs[0].art).kind else { panic!("the design is a line of type") };
+    let laid = t.cached_bounds.unwrap();
+    t.cached_bounds = Some(craft_geom::Rect::new(laid.x0, laid.y0, laid.x0 + laid.width() / 2.0, laid.y1));
+    let id = graph(&mut s, ty);
+    let command = if ty == "line" { "graph.marker" } else { "graph.column" };
+    s.execute(command, &json!({"id": id.0, "design": "Tag"})).unwrap();
+    (s, id)
+}
+
+/// The copies of designs in `n`, each with its id and its box, in paint order. There is at least one.
+fn design_copies(n: &vectorcraft_doc::Node) -> Vec<(NodeId, craft_geom::Rect)> {
+    let mut copies = vec![];
+    n.walk(&mut |m| {
+        if m.extras().graph_design_art {
+            copies.push((m.id, m.geometric_bounds().unwrap()));
+        }
+    });
+    assert!(!copies.is_empty(), "the graph draws its design");
+    copies
+}
+
+/// The copies `now` ([`design_copies`]) are those of `was`, in the same boxes.
+fn assert_same_copies(was: &[(NodeId, craft_geom::Rect)], now: &[(NodeId, craft_geom::Rect)], what: &str) {
+    assert_eq!(was.iter().map(|(id, _)| *id).collect::<Vec<_>>(), now.iter().map(|(id, _)| *id).collect::<Vec<_>>(), "{what}");
+    for ((_, a), (_, b)) in was.iter().zip(now) {
+        let moved = [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1];
+        assert!(moved.iter().all(|by| by.abs() < 1e-6), "{what}: {a:?} became {b:?}");
+    }
+}
+
 /// The marks of series `index` (legend swatch last) and their bounds.
 fn series_parts(s: &Session, id: NodeId, index: u32) -> Vec<vectorcraft_doc::Node> {
     let n = s.doc().unwrap().doc.node(id).unwrap().clone();

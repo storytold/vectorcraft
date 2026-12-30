@@ -30,6 +30,7 @@ use craft::ui::sections::{FooterAction, FooterBar};
 use craft::ui::style::StyleCx;
 use egui::{Color32, Rect, Ui};
 use serde_json::{Value, json};
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_doc::{ActionStudio, Document, LiveEntry, LiveNode, Lock};
 
 use crate::VectorcraftApp;
@@ -379,6 +380,7 @@ fn color_value_of(command: &str, params: &serde_json::Value, doc: &Document) -> 
         return swatch_color(doc, name, tint);
     }
     let color = match params.get("color")? {
+        serde_json::Value::String(s) if hex_with_alpha(s) => return None,
         serde_json::Value::String(s) => vectorcraft_color::Color::from_hex(s)?,
         serde_json::Value::Array(items) if items.len() == 3 => {
             let mut channel = [0.0f32; 3];
@@ -2418,6 +2420,8 @@ mod tests {
         let st = app.session.active().unwrap();
         let params = &st.action_studio.find_entry(fill_id).unwrap().params;
         assert_eq!(color_value_of("paint.setFill", params, &st.doc), Some(ink));
+        // The command refuses a hex color with an alpha part, so the entry shows none.
+        assert_eq!(color_value_of("paint.setFill", &json!({ "color": "#ff000080" }), &st.doc), None);
     }
 
     #[test]
@@ -2504,6 +2508,30 @@ mod tests {
         assert_eq!(updated["params"]["frequency"].as_f64(), Some(27.0), "entry params updated in place: {updated}");
     }
 
+    /// Effect Settings… of a recorded Convert to Shape has no Apply to Fills and Strokes box, also with a path selected,
+    /// and OK keeps the entry's `onArt`.
+    #[test]
+    fn effect_settings_keeps_the_entrys_on_art() {
+        let effect = "convertToShape.ellipse";
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        let drawn = run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }))["id"].as_u64().unwrap();
+        run(&mut app, "effect.apply", json!({ "ids": [drawn], "effect": effect, "params": { "onArt": false } }));
+        let entry_id = entry_ids(&app, "effect.apply")[0];
+        let stored = |app: &VectorcraftApp| app.session.active().unwrap().action_studio.find_entry(entry_id).unwrap().params.clone();
+        let recorded = stored(&app);
+        crate::dialogs::effect::open_for_action_studio(&mut app, entry_id, effect, recorded).unwrap();
+        let open = app.effect_dialogs.effect.as_ref().unwrap();
+        assert_eq!(open.cx.on_art, None);
+        let (ctx, dialog_id) = (app.ui_ctx.clone().unwrap(), open.id);
+        app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog_id, "extraW", json!(27.0))).unwrap();
+        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog_id));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let updated = stored(&app);
+        assert_eq!((updated["params"]["extraW"].as_f64(), &updated["params"]["onArt"]), (Some(27.0), &json!(false)), "{updated}");
+    }
+
     #[test]
     fn vector_halftone_command_reopens_and_updates_in_place() {
         use craft::ui::patterns::form_dialogs::HostedParamDialog;
@@ -2581,6 +2609,32 @@ mod tests {
             assert_eq!(previewed["params"]["color"], "#0000ff", "the preview draws an edited color");
             let updated = confirm_with(&mut app, dialog, entry, "color", json!([0.0, 1.0, 0.0]));
             assert_eq!(updated["params"]["color"], "#00ff00", "an edited color replaces {color}");
+        }
+    }
+
+    /// The preview and OK of a recorded Transform send the stacking order that the entry gives, the default one included,
+    /// and none for an entry without one.
+    #[test]
+    fn effect_settings_previews_the_recorded_stacking_order() {
+        for order in [None, Some("below"), Some("above")] {
+            let effect = "distort.transform";
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+            run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+            run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+            run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+            let mut params = json!({ "copies": 2, "moveH": 10 });
+            if let Some(order) = order {
+                params["stackOrder"] = json!(order);
+            }
+            run(&mut app, "effect.apply", json!({ "effect": effect, "params": params }));
+            let entry = entry_ids(&app, "effect.apply")[0];
+            let recorded = app.session.active().unwrap().action_studio.find_entry(entry).unwrap().params.clone();
+            crate::dialogs::effect::open_for_action_studio(&mut app, entry, effect, recorded).unwrap();
+            let dialog = app.effect_dialogs.effect.as_ref().unwrap().id;
+            let previewed = previewed_with(&mut app, dialog, "copies", json!(3));
+            assert_eq!(previewed["params"].get("stackOrder").and_then(Value::as_str), order, "the preview");
+            let updated = confirm_with(&mut app, dialog, entry, "copies", json!(4));
+            assert_eq!(updated["params"].get("stackOrder").and_then(Value::as_str), order, "the entry");
         }
     }
 

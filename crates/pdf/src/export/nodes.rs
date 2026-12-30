@@ -6,8 +6,11 @@ use std::sync::Arc;
 use craft_geom::Vec2;
 use krilla::geom::Transform;
 use vectorcraft_doc::image_quad::max_stretch;
+use vectorcraft_doc::overprint::mode_overprints;
 use vectorcraft_doc::{MaskId, NodeId, OpacityMask};
-use vectorcraft_effects::{ElementSeams, PieceBoxes, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes, WarpSeams};
+use vectorcraft_effects::{
+    ElementSeams, PeriodCopies, PieceBoxes, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes, WarpSeams,
+};
 
 use crate::tags::{Around, Tag, Tagging};
 
@@ -87,6 +90,11 @@ pub(super) fn character_overprints(overprints: bool, paint: &Paint, plate: bool,
 }
 
 impl PaintOverprint {
+    /// The overprint `on` of a fill or stroke at `opacity`. A clear one paints nothing that could overprint.
+    pub(super) fn object(on: bool, opacity: f32) -> Self {
+        Self::Object(on && opacity > 0.0)
+    }
+
     /// Whether the fill or stroke is set to overprint.
     fn asked(self) -> bool {
         match self {
@@ -95,7 +103,10 @@ impl PaintOverprint {
     }
 
     /// Sets the overprint blend state for `draw` and restores it afterward.
-    /// Uses `mode` to decide how to handle inks and leaves pushing it to the caller.
+    /// Uses `mode`, the paint's own, to decide how to handle inks and whether the paint is marked to
+    /// overprint ([`mode_overprints`]), and leaves pushing it to the caller. An object's mode leaves the
+    /// mark and the inks: as on the canvas, the paint overprints first and the result blends (ISO 32000-1,
+    /// 11.7.4.3).
     pub(super) fn draw<'a>(
         self,
         ex: &mut Exporter<'a>,
@@ -105,15 +116,23 @@ impl PaintOverprint {
         draw: impl FnOnce(&mut Exporter<'a>, &mut Surface),
     ) {
         let on = self.asked();
+        let marked = on && mode_overprints(mode);
         let outer = ex.overprint_blends;
-        // A blend mode applies to the paints until a group or a soft mask is opened in it, which blends as
-        // a whole: the paints in that keep the inks below them there.
-        ex.overprint_blends = s.compositing().blends || mode != BlendMode::Normal || (outer && !on);
+        let outer_inkless = (ex.inkless_covers, ex.inkless_blends);
+        let blended = s.compositing().blends;
+        // The mode of a fill or stroke around this one applies to the paints until a group or a soft mask is
+        // opened in it, which blends as a whole: the paints in that keep the inks below them there.
+        ex.overprint_blends = mode != BlendMode::Normal || (outer && (!on || blended));
+        // The object's mode blends the inks below an overprinting paint with themselves, also where the paint
+        // has no ink.
+        ex.inkless_blends |= on && blended && !ex.overprint_blends;
+        ex.inkless_covers |= ex.inkless_blends;
         match self {
-            Self::Object(_) => ex.overprinting(s, on, paint, draw),
+            Self::Object(_) => ex.overprinting(s, marked, paint, draw),
             Self::Character(_) => ex.char_overprinting(s, on, paint, draw),
         }
         ex.overprint_blends = outer;
+        (ex.inkless_covers, ex.inkless_blends) = outer_inkless;
     }
 
     /// The contour writer selects overprint after it knows which paint it will emit.
@@ -512,7 +531,7 @@ impl<'a> Exporter<'a> {
             ungrouped: !self.groups_overprints(),
             plate: self.brush_plate.is_some(),
             pattern_depth: self.pattern_depth,
-            ..BrushSearch::new(&self.symbols, &self.brushes)
+            ..BrushSearch::new(&self.symbols, &self.brushes, &self.period_copies)
         }
     }
 }
@@ -549,6 +568,9 @@ impl Exporter<'_> {
         // written.
         let image_left_out = std::mem::replace(&mut self.image_left_out, (!self.unseen_art).then_some(false));
         let (brush_plate, brush_colors) = (self.brush_plate.take(), self.brush_colors.take());
+        if darken {
+            self.count_overprints(false);
+        }
         let shared_masks = std::mem::take(&mut self.shared_masks);
         // What the mask hides is the luminance of its colors as they show.
         let shown_colors = std::mem::replace(&mut self.shown_colors, true);
@@ -567,6 +589,9 @@ impl Exporter<'_> {
         self.tagging = tagging;
         self.shared_masks = shared_masks;
         (self.brush_plate, self.brush_colors) = (brush_plate, brush_colors);
+        if darken {
+            self.count_overprints(true);
+        }
         let incomplete = self.image_left_out.unwrap_or(false);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
         (self.knockout, self.overprint, self.darken_overprints) = (knockout, overprint, darken);
@@ -1832,15 +1857,20 @@ impl Exporter<'_> {
             (0, Isolation::None)
         } else {
             let whole = self.object_group(n, mask.is_some(), knockout);
+            let whole = self.open_to_overprints(s, n, page, whole, knockout);
             transparency(s, &self.symbols, n, page, whole, knockout)
         };
-        let outer_cover = self.inkless_covers;
-        self.inkless_covers |= !matches!(isolation, Isolation::None);
+        let outer_inkless = (self.inkless_covers, self.inkless_blends);
+        let isolated = !matches!(isolation, Isolation::None);
+        self.inkless_covers |= isolated;
+        // A group that starts from the art below blends the inks there with themselves, where something in it
+        // paints.
+        self.inkless_blends |= !isolated && pushes > 1 && n.blend != BlendMode::Normal;
         if let Some(m) = mask {
             let area = measured.map_or_else(|| self.painted_box(n), |m| m.bounds).filter(|_| !self.brushed(n));
             if !self.push_soft_mask(s, m, page, area) {
                 self.knockout = enclosing;
-                self.inkless_covers = outer_cover;
+                (self.inkless_covers, self.inkless_blends) = outer_inkless;
                 for _ in 0..pushes {
                     s.pop();
                 }
@@ -1848,6 +1878,10 @@ impl Exporter<'_> {
             }
             pushes += 1;
         }
+        let outer_blends = self.overprint_blends;
+        // In brush art or tiles that a paint around them marks to overprint, an object with a blend mode
+        // blends in all its inks.
+        self.overprint_blends |= self.tiles_overprint && n.blend != BlendMode::Normal && s.compositing().blends;
         let outside = self.open_link(n);
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
@@ -1878,7 +1912,8 @@ impl Exporter<'_> {
         }
         self.linked.enter(outside);
         self.knockout = enclosing;
-        self.inkless_covers = outer_cover;
+        (self.inkless_covers, self.inkless_blends) = outer_inkless;
+        self.overprint_blends = outer_blends;
         for _ in 0..pushes {
             s.pop();
         }
@@ -2261,8 +2296,8 @@ impl Exporter<'_> {
         match &n.kind {
             NodeKind::PlacedDocument(p) if self.doc.mounted_placement(p).is_some() => return self.mounted_document(s, p, page),
             NodeKind::Mesh(m) => {
-                // A mesh drawn with a blend mode blends in all its inks, also in a group with that mode.
-                self.overprint_blends |= s.compositing().blends || n.blend != BlendMode::Normal;
+                // A mesh with a blend mode blends in all its inks, also in a group with that mode.
+                self.overprint_blends |= n.blend != BlendMode::Normal;
                 if self.mesh(s, m) {
                     self.overprint_blends = outer_blends;
                     return;
@@ -2413,13 +2448,15 @@ impl Exporter<'_> {
     /// when its color does ([`Node::colorize_overprints`]) and opaque when it is
     /// ([`Node::colorize_opaque`]). A paper white color ([`Self::paper_white`])
     /// that overprints (Discard White Overprint off) puts no ink down, so it paints nothing. One
-    /// whose overprint the file can't keep ([`Self::loses_overprint`]) knocks out, with a warning.
+    /// whose overprint the file can't keep ([`Self::loses_overprint`]) knocks out, with a warning. An
+    /// image with a blend mode blends in that mode only ([`mode_overprints`]).
     fn colorized(&mut self, s: &mut Surface, n: &Node, im: &vectorcraft_doc::ImageObject, p: &Paint) {
-        let overprint = n.colorize_overprints() && self.overprint;
+        let asked = n.colorize_overprints() && self.overprint;
+        let overprint = asked && mode_overprints(n.blend);
         if overprint && !self.doc.setup.discard_white_overprint && self.paper_white(p) {
             return;
         }
-        let preserved_stencil = overprint && n.colorize_clear_on_screen();
+        let preserved_stencil = asked && n.colorize_clear_on_screen();
         let lost = overprint && self.loses_overprint(p);
         let overprint = overprint && !lost;
         match self.colorized_image(im, p, !n.extras().pixelated, overprint, n.colorize_opaque(), preserved_stencil) {
@@ -2550,7 +2587,7 @@ impl Exporter<'_> {
                         continue;
                     }
                     self.warn_raster(&fl.effects, || "fills".into());
-                    let overprint = PaintOverprint::Object(fl.overprint);
+                    let overprint = PaintOverprint::object(fl.overprint, fl.opacity);
                     overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
                         if ex.area(s, (&path, bp), rule(r), &fl.paint, (fl.opacity, fl.blend, overprint), bounds, bounds, true, page) {
                             ex.warn_mesh_ink_loss(n);
@@ -2577,7 +2614,7 @@ impl Exporter<'_> {
                         continue;
                     }
                     self.warn_raster(&st.effects, || "strokes".into());
-                    let overprint = PaintOverprint::Object(st.overprint);
+                    let overprint = PaintOverprint::object(st.overprint, st.opacity);
                     self.stroke(s, (bp, source), &path, r, st, page, bounds, overprint, None);
                 }
             }
@@ -2755,6 +2792,15 @@ impl Exporter<'_> {
     /// [`Self::area`] of gradient `g`, which has no contours, clipped by the caller.
     #[inline(never)]
     fn gradient_area(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool, page: Rect) {
+        if let Some(color) = self.inkless_blend(g)
+            && let Some(path) = to_path(s, &area.to_path(0.1))
+        {
+            s.set_stroke(None);
+            s.set_fill(Some(Fill { paint: color.into(), opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
+            s.draw_path(&path);
+            s.set_fill(None);
+            return;
+        }
         let pixels = g.draws_as_pixels(fill) && !self.perceptual_spot(g, fill);
         // A linear or radial gradient that repeats or reflects is drawn by `padded`.
         let drawn = !pixels && self.padded(s, g, bounds, area, page);
@@ -2764,9 +2810,10 @@ impl Exporter<'_> {
     }
 
     /// [`Self::area`] of pattern `name` placed by `at`; nothing, with a warning, when it is missing.
-    /// Pattern art may be painted with patterns itself, so this is part of the walk that
-    /// [`Self::measured_children`] describes. `shown`: in opacity mask art, which shows only in the
-    /// area, the parts of it that show.
+    /// Writes one paint when the pattern is nested too deep, needs too many tiles, or the tiles
+    /// hold too much art. A small period that runs out of room inside another tile uses its
+    /// stand-in without the tile art's blend mode or overprint. In opacity masks, `shown` gives
+    /// the parts of the area that show.
     #[inline(never)]
     fn pattern_area(
         &mut self,
@@ -2783,24 +2830,33 @@ impl Exporter<'_> {
             return;
         };
         if def.nests_too_deep(at, self.pattern_depth) {
-            return self.one_paint_pattern(s, clip, (def, PATTERN_NESTED), (opacity, mode), area, page);
+            return self.one_paint_pattern(s, clip, (def, PATTERN_NESTED, true), (opacity, mode), area, page);
         }
-        if self.pattern_fill(s, clip, (name, at), (opacity, mode), page, shown) {
+        if super::paint::writes_tiling(def, at) && self.period_copies.refused(def) {
+            self.mask_art_left_out |= self.in_knockout_mask;
+            return self.one_paint_pattern(s, clip, (def, PATTERN_TILES, true), (opacity, mode), area, page);
+        }
+        let period_fits = self.period_fits(s, def, at, (opacity, mode), shown.is_some());
+        if period_fits && self.pattern_fill(s, clip, (name, at), (opacity, mode), page, shown) {
             return;
         }
-        if def.exceeds_tile_limit(at, area) {
-            return self.one_paint_pattern(s, clip, (def, PATTERN_TILES), (opacity, mode), area, page);
+        if period_fits && def.exceeds_tile_limit(at, area) {
+            return self.one_paint_pattern(s, clip, (def, PATTERN_TILES, true), (opacity, mode), area, page);
         }
-        if !self.tiles_fit(def, at, area) {
+        if !period_fits || !self.tiles_fit(def, at, area) {
             // A mask with one color in place of the tiles no longer matches what it stands for.
             self.mask_art_left_out |= self.in_knockout_mask;
-            return self.one_paint_pattern(s, clip, (def, [TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE]), (opacity, mode), area, page);
+            // The groups around a pattern in other tiles were chosen for a tiling pattern when its period
+            // holds few copies.
+            let keeps_mixing = period_fits || self.may_be_one_paint(def);
+            let warnings = [TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE];
+            return self.one_paint_pattern(s, clip, (def, warnings, keeps_mixing), (opacity, mode), area, page);
         }
         let inks = self.instance_inks(def, at, (opacity, mode), area);
         let translucent = opacity < 1.0;
         let masked = self.masks_instances(inks, opacity);
         let opacity = if masked {
-            self.push_constant_mask(s, page, opacity);
+            self.push_paint_opacity(s, page, opacity, true);
             1.0
         } else {
             opacity
@@ -2828,6 +2884,44 @@ impl Exporter<'_> {
     /// ([`TileWork::reserve`](vectorcraft_effects::TileWork::reserve)).
     #[inline(never)]
     fn tiles_fit(&mut self, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect) -> bool {
+        self.copies_fit(def, at, def.offsets_covering(at.inverse().transform_rect_bbox(area)).len())
+    }
+
+    /// Whether there is room for the copies of `def`'s art, placed by `at`, that the cell of a
+    /// [tiling pattern](Self::tiling) holds, where they count
+    /// ([`PeriodCopies::counted`](vectorcraft_effects::PeriodCopies::counted)). True for a pattern that
+    /// isn't written as one. A fill that repeats a cell takes from the room for repeated ones first
+    /// ([`Self::period_cells`]). In a knockout mask it doesn't, as what each element takes there is what
+    /// the page keeps for it. Nor does it in opacity mask art (`mask_art`), whose cells can hold only what
+    /// shows of each fill.
+    #[inline(never)]
+    fn period_fits(&mut self, s: &Surface, def: &vectorcraft_doc::PatternDef, at: Affine, style: (f32, BlendMode), mask_art: bool) -> bool {
+        if !super::paint::writes_tiling(def, at) {
+            return true;
+        }
+        let Some(count) = self.period_copies.counted(def, self.pattern_depth) else { return true };
+        if self.in_knockout_mask || mask_art {
+            return self.copies_fit(def, at, count);
+        }
+        let cell = self.period_cell(s, def, at, style);
+        if self.period_cells.repeats(&cell) {
+            return true;
+        }
+        let room = self.tile_work.left();
+        let fits = self.copies_fit(def, at, count);
+        if fits {
+            self.period_cells.write(cell, room - self.tile_work.left());
+        }
+        fits
+    }
+
+    /// Whether a tiling pattern can fall back to one paint that keeps the art's blend and overprint.
+    pub(super) fn may_be_one_paint(&self, def: &vectorcraft_doc::PatternDef) -> bool {
+        may_be_one_paint(&self.period_copies, def)
+    }
+
+    /// [`Self::tiles_fit`] for `count` copies of the art.
+    fn copies_fit(&mut self, def: &vectorcraft_doc::PatternDef, at: Affine, count: usize) -> bool {
         let doc = self.doc;
         let writer = TileWriter {
             masks: true,
@@ -2848,7 +2942,6 @@ impl Exporter<'_> {
             let (brush, path) = (brushes.stroke(doc, st)?, path?);
             Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
         };
-        let count = def.offsets_covering(at.inverse().transform_rect_bbox(area)).len();
         let placed = self.tile_placement * at;
         let mut work = std::mem::take(&mut self.tile_work);
         let fits = work.reserve_typed(doc, def, count, writer, &mut art, &mut |n, t| Some(self.type_art(n, t, placed)));
@@ -2890,15 +2983,16 @@ impl Exporter<'_> {
     }
 
     /// Fill `clip` with one paint for pattern `def`, whose tiles aren't written: it is nested too deep,
-    /// or can't be written as a tiling pattern and needs more tiles than a fill places or has too much
-    /// in them. The first of the warnings is for the paint, and the second for a fill left out of a
-    /// plate.
+    /// needs more tiles than a fill places, or has too much art in its tiles. The first warning is
+    /// for the paint, and the second for a fill left out of a plate. Neither is given for
+    /// [unseen art](Self::unseen_art). With `keeps_mixing`, the paint keeps the art's overprint and takes
+    /// its blend mode for an opaque Normal fill.
     #[inline(never)]
     fn one_paint_pattern(
         &mut self,
         s: &mut Surface,
         (clip, rule): ((&BezPath, &Path), krilla::paint::FillRule),
-        (def, [written, left_out]): (&vectorcraft_doc::PatternDef, [&str; 2]),
+        (def, [written, left_out], keeps_mixing): (&vectorcraft_doc::PatternDef, [&str; 2], bool),
         (opacity, mode): (f32, BlendMode),
         area: Rect,
         page: Rect,
@@ -2910,15 +3004,30 @@ impl Exporter<'_> {
             Some(found) if found.paint.is_none() => return,
             Some(found) => found,
             // Gray on a plate is the plate's own ink, which the art may not use.
-            None if plate => return self.warn(left_out),
+            None if plate => {
+                if !self.unseen_art {
+                    self.warn(left_out);
+                }
+                return;
+            }
             None => vectorcraft_doc::StandIn::plain(Paint::solid(vectorcraft_color::Color::gray(0.5))),
         };
-        self.warn(written);
+        if !self.unseen_art {
+            self.warn(written);
+        }
+        let overprint = found.overprint && keeps_mixing;
+        // Only the modes of the two fills or strokes themselves take the overprint away
+        // ([`PaintOverprint::draw`]).
+        let marked = overprint && mode_overprints(found.row_blend) && mode_overprints(mode);
         // The tiles of an opaque Normal fill blend with what is below as their art does
         // ([`Self::clip_area`]).
-        let mode = if mode == BlendMode::Normal && opacity >= 1.0 { found.blend } else { mode };
+        let object_mode = overprint && [mode, found.row_blend] == [BlendMode::Normal; 2];
+        let mode = if keeps_mixing && mode == BlendMode::Normal && opacity >= 1.0 { found.blend } else { mode };
         let (p, opacity) = (found.paint, opacity * found.opacity);
-        self.overprinting(s, found.overprint, &p, |ex, s| {
+        let outer = self.overprint_blends;
+        let own = mode != BlendMode::Normal && !object_mode;
+        self.overprint_blends = own || (outer && (!overprint || s.compositing().blends));
+        self.overprinting(s, marked, &p, |ex, s| {
             // It stands for tiles ([`Self::tile_instances`]).
             let brush_overprints = std::mem::take(&mut ex.brush_overprints);
             let paint = ex.paint(s, &p, area);
@@ -2936,6 +3045,7 @@ impl Exporter<'_> {
                 s.pop();
             }
         });
+        self.overprint_blends = outer;
     }
 
     /// Draw the instances of `def`'s tile, placed by `at`, that reach `area`. Each is drawn in the
@@ -3089,7 +3199,7 @@ impl Exporter<'_> {
         // left to overprint: the opacity of an overprinting one is a mask around the fill.
         let masked = inks.is_some() && opacity < 1.0;
         let opacity = if masked {
-            self.push_constant_mask(s, page, opacity);
+            self.push_paint_opacity(s, page, opacity, true);
             1.0
         } else {
             opacity
@@ -3141,7 +3251,7 @@ impl Exporter<'_> {
             if let Some(transform) = transform {
                 s.push_transform(transform);
             }
-            ex.stroke_path(s, (bp, path), r, st, bounds, overprint, page);
+            ex.stroke_path(s, (bp, path), r, (st, overprint), bounds, page);
             if transform.is_some() {
                 s.pop();
             }
@@ -3321,15 +3431,13 @@ impl Exporter<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn stroke_path(
         &mut self,
         s: &mut Surface,
         (bp, path): (&BezPath, &Path),
         r: FillRule,
-        st: &StrokeLayer,
+        (st, overprint): (&StrokeLayer, PaintOverprint),
         bounds: Rect,
-        overprint: PaintOverprint,
         page: Rect,
     ) {
         let path_gradient = st.path_gradient();
@@ -3508,14 +3616,16 @@ impl Exporter<'_> {
     }
 
     /// Whether a paint in blend mode `mode`, drawn next, overprints what is below it: it is in a form or
-    /// a pattern cell marked to overprint and does not blend. Ask before opening its blend mode or clip.
+    /// a pattern cell marked to overprint and has no blend mode of its own, nor one of a fill or stroke around
+    /// it. The mode of its object blends what the overprint gives. Ask before opening its blend mode or clip.
     pub(super) fn overprints_on(&self, s: &Surface, mode: BlendMode) -> bool {
-        self.overprint && self.tiles_overprint && mode == BlendMode::Normal && !s.compositing().blends
+        let blends = s.compositing().blends && self.overprint_blends;
+        self.overprint && self.tiles_overprint && mode == BlendMode::Normal && !blends
     }
 
-    /// Whether what is drawn next is in a form or a pattern cell marked to overprint.
+    /// Whether what is drawn next is in a form or a pattern cell marked to overprint, in a file with inks to keep.
     fn in_overprint(&self) -> bool {
-        self.overprint && self.tiles_overprint
+        self.overprint && self.tiles_overprint && !self.plain_rgb
     }
 
     /// Open a group for a fill or stroke that is drawn next in several pieces, so that they take its blend
@@ -3618,8 +3728,10 @@ impl Exporter<'_> {
             let mut pushes = if several { self.push_whole(s, page, self.in_overprint()) } else { 0 };
             self.push_clip(s, (&ws.clip, &clip), krilla::paint::FillRule::NonZero, page);
             // Opaque slices overlap, in color spaces of their own, and would add their inks there.
-            if masked && several {
+            let opaque = overprints && !translucent && inks.is_none() && self.holds_groups() && opaque_paint(&st.paint);
+            if several && (masked || (opaque && self.slices_differ_in_inks(&ws.slices))) {
                 s.push_group(krilla::blend::GroupOptions { isolated: false, knockout: true });
+                self.masked = true;
                 pushes += 1;
             }
             self.gradient_slices(s, &ws.slices, (inks, translucent), page, shown);
@@ -3837,7 +3949,7 @@ fn transparency(s: &mut Surface, symbols: &SymbolBoxes, n: &Node, page: Rect, wh
     }
     let mut isolation = Isolation::None;
     if n.opacity < 1.0 || whole != Whole::No {
-        if whole == Whole::Open || (!n.isolate && n.blends_through_in(symbols)) {
+        if (whole == Whole::Open || (!n.isolate && n.blends_through_in(symbols))) && covers(s, page) {
             // Not isolated: blending inside reaches the art below the group. The writer's own group
             // with neither attribute is a plain form, whose parts each take the blend mode.
             let alpha = constant_mask(s, page, n.opacity);
@@ -3869,10 +3981,11 @@ fn unpainted_path(s: &mut Surface, path: &BezPath, r: FillRule) {
     s.pop();
 }
 
-/// The warning for an overprinting paint of several objects whose opacity is written as an isolated group.
+/// The warning for overprinting paint in a fill, stroke, object or brush art that is written as an isolated group.
 pub(crate) const OPACITY_KNOCKS_OUT: &str = concat!(
-    "some see-through overprinting fills and strokes knock out what is below them: their brush art blends or holds too many objects to check, ",
-    "their gradient along or across a stroke has translucent colors, or the file can't hold transparency or a mask over the page"
+    "some overprinting paint in see-through or blending fills, strokes, objects and groups knocks out what is below it: ",
+    "it is in brush art that blends, isolates blending or holds too many objects to check, ",
+    "its gradient along or across a stroke has translucent colors, or the file can't hold transparency or a mask over the page"
 );
 
 /// The warning for an overprinting paint in several pieces whose blend mode is on an isolated group.
@@ -4052,6 +4165,11 @@ fn stain_name(n: &Node) -> Option<String> {
     Some(if stays { format!("{color:?} {amount}") } else { "tints".into() })
 }
 
+/// Whether a tiling pattern's period is refused or has enough copies to count on its own.
+fn may_be_one_paint(periods: &PeriodCopies, def: &vectorcraft_doc::PatternDef) -> bool {
+    periods.refused(def) || periods.counted(def, 0).is_some()
+}
+
 /// A search for the brushed strokes drawing an object draws, whose brush art can hold many more
 /// objects than the stroked path.
 struct BrushSearch<'a, 'd> {
@@ -4061,11 +4179,13 @@ struct BrushSearch<'a, 'd> {
     /// The brushes the export draws strokes with ([`Exporter::brush_art`]); a stroke whose brush
     /// is not among them is drawn as a plain stroke.
     brushes: &'a vectorcraft_brush::BrushLookup,
+    /// The copies in each tiling pattern's period.
+    period_copies: &'a PeriodCopies,
     /// The answer for each symbol's and pattern's art, and each symbol's art as an instance
-    /// changes it, once found, and [`Self::mixes`] and [`Self::blends`] for that art: false while
+    /// changes it, once found, and its mixing, blending and overprinting: false while
     /// it is being looked through, so that art that uses itself ends the search. The answer for art
     /// that draws patterns is for one [`Self::pattern_depth`].
-    seen: HashMap<SharedArtKey, (bool, bool, bool)>,
+    seen: HashMap<SharedArtKey, (bool, bool, bool, bool)>,
     /// Whether the art looked through so far draws a pattern, whose writing depends on
     /// [`Self::pattern_depth`].
     by_depth: bool,
@@ -4076,6 +4196,8 @@ struct BrushSearch<'a, 'd> {
     /// but for overprinting: with [`Self::ungrouped`], an object that isolates and is not a container
     /// opens a group only then.
     blends: bool,
+    /// Whether drawn paint overprints the art below, outside opacity masks and isolated groups.
+    overprinting: bool,
     /// The pattern tiles the art looked through is drawn in, which decides whether a pattern is
     /// written as one paint ([`vectorcraft_doc::PatternDef::nests_too_deep`]).
     pattern_depth: u32,
@@ -4096,15 +4218,17 @@ struct BrushSearch<'a, 'd> {
 
 impl<'a, 'd> BrushSearch<'a, 'd> {
     /// A search through the document of `symbols`.
-    fn new(symbols: &'a vectorcraft_doc::SymbolBoxes<'d>, brushes: &'a vectorcraft_brush::BrushLookup) -> Self {
+    fn new(symbols: &'a vectorcraft_doc::SymbolBoxes<'d>, brushes: &'a vectorcraft_brush::BrushLookup, period_copies: &'a PeriodCopies) -> Self {
         Self {
             doc: symbols.document(),
             symbols,
             brushes,
+            period_copies,
             seen: HashMap::new(),
             by_depth: false,
             mixes: false,
             blends: false,
+            overprinting: false,
             pattern_depth: 0,
             overprints: false,
             ungrouped: false,
@@ -4177,20 +4301,43 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             return true;
         }
         let depth = depth + 1;
-        let (outside, outside_blends) = (self.mixes, std::mem::take(&mut self.blends));
-        self.mixes |= n.blend != BlendMode::Normal || (n.opacity >= 1.0 && self.overprints_whole(n));
-        let mixes = self.mixes;
-        self.mixes |= n.colorize_overprints() && n.extras().colorize.as_deref().is_some_and(|p| self.overprinted(p));
+        let outside = (self.mixes, std::mem::take(&mut self.blends), std::mem::take(&mut self.overprinting));
+        let whole_image = n.opacity >= 1.0 && self.overprints_whole(n);
+        let mixes = n.blend != BlendMode::Normal || whole_image;
+        self.overprinting = n.colorize_overprints() && n.extras().colorize.as_deref().is_some_and(|p| self.overprinted(p));
         if self.overprints
             && let NodeKind::Text(t) = &n.kind
         {
-            self.mixes |= t.runs.iter().map(|r| &r.style).any(|c| {
+            self.overprinting |= t.runs.iter().map(|r| &r.style).any(|c| {
                 (c.overprint_fill && self.overprinted_character(&c.fill))
                     || (c.overprint_stroke && c.has_stroke() && self.overprinted_character(&c.stroke))
             });
         }
-        // A fill is drawn when it is visible and paints, and a stroke when it also has a width (as
-        // `Exporter::shape` draws them).
+        self.mixes = mixes || self.overprinting;
+        if self.rows(n, depth) || self.mask(n, own_mask, depth) || self.members(n, depth) {
+            return true;
+        }
+        // An open group lets overprinting paint reach the art below it ([`Exporter::open_to_overprints`]).
+        let opens = self.overprinting && !n.isolate && !self.ungrouped;
+        let isolates = isolates(self.symbols, n) && !opens;
+        let grouped = n.opacity < 1.0 || draws_members(n) || self.blends || !self.overprints || !self.ungrouped;
+        if isolates && grouped {
+            self.mixes = mixes;
+            self.overprinting = whole_image;
+        }
+        self.blends = (self.blends && !isolates) || n.blend != BlendMode::Normal;
+        if n.opacity <= 0.0 {
+            (self.mixes, self.blends, self.overprinting) = outside;
+        } else {
+            self.mixes |= outside.0;
+            self.blends |= outside.1;
+            self.overprinting |= outside.2;
+        }
+        false
+    }
+
+    /// Search the node's visible fills and strokes and those of its type path.
+    fn rows(&mut self, n: &Node, depth: usize) -> bool {
         let frame = n.type_path_shape();
         // A symbol instance's fill stains its art and is not drawn. An image draws the rows that have a
         // shape of their own.
@@ -4209,47 +4356,39 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
                     &st.paint
                 }
             };
-            let others = (self.mixes, self.blends);
+            let others = (self.mixes, self.blends, self.overprinting);
+            let overprinting = item.overprint() && mode_overprints(item.blend()) && self.overprinted(paint);
+            self.overprinting |= overprinting;
             self.blends |= item.blend() != BlendMode::Normal;
-            self.mixes |= item.blend() != BlendMode::Normal || (item.overprint() && self.overprinted(paint));
-            let blends = self.blends;
+            self.mixes |= item.blend() != BlendMode::Normal || overprinting;
+            let before_tiles = (self.blends, self.overprinting);
             if self.paint(paint, item.opacity(), depth) {
                 return true;
             }
-            // Tiles written one by one keep their blending to themselves when the paint is
-            // translucent, and draw nothing under a transform without an inverse. Neither opens a
-            // group.
+            // Translucent tiles written one by one mix inside the paint's group. Tiles under a
+            // transform without an inverse draw nothing.
             if let Paint::Pattern { pattern, xf } = paint
                 && (item.opacity() < 1.0 || !xf.inverse().is_finite())
-                && self.doc.pattern(pattern).is_some_and(|def| !super::paint::writes_tiling(def, *xf))
+                && self.doc.pattern(pattern).is_some_and(|def| !def.nests_too_deep(*xf, self.pattern_depth) && !super::paint::writes_tiling(def, *xf))
             {
-                self.blends = blends;
+                (self.blends, self.overprinting) = before_tiles;
             }
             if item.opacity() <= 0.0 {
-                (self.mixes, self.blends) = others;
+                (self.mixes, self.blends, self.overprinting) = others;
             }
         }
+        false
+    }
+
+    /// Search the opacity mask for brushes. Its paint does not mix with the art below the node.
+    fn mask(&mut self, n: &Node, own_mask: bool, depth: usize) -> bool {
         if own_mask && let Some(m) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
-            let outside = (self.mixes, self.blends);
+            let outside = (self.mixes, self.blends, self.overprinting);
             if self.node(&m.art, true, depth) {
                 return true;
             }
-            (self.mixes, self.blends) = outside;
+            (self.mixes, self.blends, self.overprinting) = outside;
         }
-        if self.members(n, depth) {
-            return true;
-        }
-        // What the objects that [`transparency`] draws in an isolated group hold does not mix.
-        let isolates = isolates(self.symbols, n);
-        let grouped = n.opacity < 1.0 || draws_members(n) || self.blends || !self.overprints || !self.ungrouped;
-        if isolates && !mixes && grouped {
-            self.mixes = false;
-        }
-        self.blends = (self.blends && !isolates) || n.blend != BlendMode::Normal;
-        if n.opacity <= 0.0 {
-            (self.mixes, self.blends) = (outside, false);
-        }
-        self.blends |= outside_blends;
         false
     }
 
@@ -4316,25 +4455,17 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         self.shared(SharedArt::Symbol, name, |search| search.node(&s.art, true, depth))
     }
 
-    /// Whether `paint`, of a fill or stroke at `opacity`, is a pattern whose tile art draws a brushed
-    /// stroke. One nested too deep for its tiles is written as one paint, which draws no brush and
-    /// blends as its art does only at full opacity ([`Exporter::one_paint_pattern`]).
+    /// Whether the pattern `paint` draws a brushed stroke. Include mixing from the stand-in
+    /// when a period may be written as one paint, and search the tiles within the nesting limit.
     fn paint(&mut self, paint: &Paint, opacity: f32, depth: usize) -> bool {
         let Paint::Pattern { pattern, xf } = paint else { return false };
-        let (doc, brushes) = (self.doc, self.brushes);
-        let Some(def) = doc.pattern(pattern) else { return false };
+        let Some(def) = self.doc.pattern(pattern) else { return false };
         self.by_depth = true;
-        if def.nests_too_deep(*xf, self.pattern_depth) {
-            if !self.spend(def.stand_in_work()) {
-                return true;
-            }
-            if let Some(found) = def.stand_in_paint(self.plate, &|st| brushes.stroke(doc, st).is_some())
-                && !found.paint.is_none()
-            {
-                let blends = opacity >= 1.0 && found.blend != BlendMode::Normal;
-                self.blends |= blends;
-                self.mixes |= blends || (found.overprint && self.overprinted(&found.paint));
-            }
+        let too_deep = def.nests_too_deep(*xf, self.pattern_depth);
+        if (too_deep || (super::paint::writes_tiling(def, *xf) && may_be_one_paint(self.period_copies, def))) && !self.stand_in_mixing(def, opacity) {
+            return true;
+        }
+        if too_deep {
             return false;
         }
         self.pattern_depth += 1;
@@ -4343,30 +4474,55 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         found
     }
 
+    /// Record how the stand-in mixes with the art below it. False when the search runs out of room.
+    fn stand_in_mixing(&mut self, def: &vectorcraft_doc::PatternDef, opacity: f32) -> bool {
+        if !self.spend(def.stand_in_work()) {
+            return false;
+        }
+        let (doc, brushes) = (self.doc, self.brushes);
+        if let Some(found) = def.stand_in_paint(self.plate, &|st| brushes.stroke(doc, st).is_some())
+            && !found.paint.is_none()
+        {
+            let blends = opacity >= 1.0 && found.blend != BlendMode::Normal;
+            self.blends |= blends;
+            let overprinting = found.overprint && self.overprinted(&found.paint);
+            self.overprinting |= overprinting;
+            self.mixes |= blends || overprinting;
+        }
+        true
+    }
+
     /// The answer of `search` for the shared art `kind` named `name`, found once, or once for each
     /// [`Self::pattern_depth`] when the art draws patterns.
     fn shared(&mut self, kind: SharedArt, name: &str, search: impl FnOnce(&mut Self) -> bool) -> bool {
         let mut key = (kind, name.to_string(), None);
         for depth in [None, Some(self.pattern_depth)] {
             key.2 = depth;
-            if let Some(&(b, mixes, blends)) = self.seen.get(&key) {
+            if let Some(&(b, mixes, blends, overprinting)) = self.seen.get(&key) {
                 self.mixes |= mixes;
                 self.blends |= blends;
+                self.overprinting |= overprinting;
                 self.by_depth |= depth.is_some();
                 return b;
             }
         }
-        self.seen.insert(key.clone(), (false, false, false));
-        let outer = (std::mem::take(&mut self.mixes), std::mem::take(&mut self.blends), std::mem::take(&mut self.by_depth));
+        self.seen.insert(key.clone(), (false, false, false, false));
+        let outer = (
+            std::mem::take(&mut self.mixes),
+            std::mem::take(&mut self.blends),
+            std::mem::take(&mut self.overprinting),
+            std::mem::take(&mut self.by_depth),
+        );
         let b = search(self);
         if !self.by_depth {
             self.seen.remove(&key);
             key.2 = None;
         }
-        self.seen.insert(key, (b, self.mixes, self.blends));
+        self.seen.insert(key, (b, self.mixes, self.blends, self.overprinting));
         self.mixes |= outer.0;
         self.blends |= outer.1;
-        self.by_depth |= outer.2;
+        self.overprinting |= outer.2;
+        self.by_depth |= outer.3;
         b
     }
 }
@@ -4494,6 +4650,7 @@ mod tests {
     use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, NodeId, Symbol, SymbolOverride};
 
+    use super::super::transparency::BLENDING_STAYS_INSIDE;
     use super::*;
 
     #[test]
@@ -4727,6 +4884,282 @@ mod tests {
         }
     }
 
+    /// A tiling pattern whose art crosses many tiles holds all the copies that reach into its period. They
+    /// are written while the file has room for them, and the fill is one color, with a warning, once it has
+    /// not. Art that stays near its tile needs no room, except in the tiles of another pattern.
+    #[test]
+    fn the_period_of_a_tiling_pattern_with_too_much_in_it_is_written_as_one_color() {
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+        let mut doc = Document::new(100.0, 100.0);
+        // The stripe of "Wide" crosses 50 of its tiles.
+        for (name, tile, art) in [
+            ("Wide", 10.0, square(Rect::new(0.0, 0.0, 500.0, 4.0), red.clone())),
+            ("Near", 10.0, square(Rect::new(0.0, 0.0, 10.0, 4.0), red)),
+            ("Outer", 100.0, square(page, pattern("Near"))),
+        ] {
+            let tile = Rect::new(0.0, 0.0, tile, tile);
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(name, vec![Arc::new(art)]) });
+        }
+        let settings = crate::PdfSettings::default();
+        // One copy of a square takes 6: the tile, the object and its four points.
+        for (name, room, left, flat) in
+            [("Wide", 300, 0, false), ("Wide", 299, 299, true), ("Near", 0, 0, false), ("Outer", 6, 0, false), ("Outer", 5, 5, true)]
+        {
+            let filled = square(Rect::new(20.0, 20.0, 60.0, 60.0), pattern(name));
+            let mut exporter = Exporter::new(&doc, &settings);
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(room);
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            exporter.node(&mut surface, &filled, page, false);
+            surface.finish();
+            written.finish();
+            let case = format!("{name} with room for {room}");
+            assert_eq!(exporter.warnings, if flat { vec![TILES_TOO_DETAILED] } else { vec![] }, "{case}");
+            assert_eq!(exporter.tile_work.left(), left, "{case}");
+            let pixels = vectorcraft_testkit::raster::render_artboard(&crate::import(&pdf.finish().unwrap()).unwrap());
+            vectorcraft_testkit::raster::assert_rgb(&pixels, 40, 42, [255, 0, 0], 4);
+            // Between the stripes, only the one color paints.
+            vectorcraft_testkit::raster::assert_rgb(&pixels, 40, 47, if flat { [255, 0, 0] } else { [255; 3] }, 4);
+        }
+    }
+
+    /// A document with a stripe that crosses 50 tiles of "Wide" and a square that crosses too many of
+    /// "Refused" to look for its copies, and a square of 40 points filled with `name`, placed by `xf`.
+    fn period_fill(name: &str, xf: Affine) -> (Document, Node) {
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let mut doc = Document::new(100.0, 100.0);
+        for (name, art) in [("Wide", Rect::new(0.0, 0.0, 500.0, 4.0)), ("Refused", Rect::new(0.0, 0.0, 6_000.0, 6_000.0))] {
+            let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+            let art = Arc::new(square(art, red.clone()));
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(name, vec![art]) });
+        }
+        (doc, square(Rect::new(20.0, 20.0, 60.0, 60.0), Paint::Pattern { pattern: name.into(), xf }))
+    }
+
+    /// Fills that repeat a cell the page already has take from the room for repeated cells, and from the
+    /// other room once that is used. A fill with another placement has a cell of its own.
+    #[test]
+    fn a_repeated_cell_of_a_tiling_pattern_takes_room_once() {
+        let moved = Affine::translate((3.0, 0.0));
+        // The cell takes 300.
+        for (second, room, repeats, left, flat) in [
+            (Affine::IDENTITY, 300, 300, 0, false),
+            (Affine::IDENTITY, 300, 299, 0, true),
+            (Affine::IDENTITY, 600, 300, 300, false),
+            (Affine::IDENTITY, 600, 299, 0, false),
+            (moved, 300, 300, 0, true),
+            (moved, 600, 300, 0, false),
+        ] {
+            let (doc, first) = period_fill("Wide", Affine::IDENTITY);
+            let (_, second_fill) = period_fill("Wide", second);
+            let settings = crate::PdfSettings::default();
+            let mut exporter = Exporter::new(&doc, &settings);
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(room);
+            exporter.period_cells = crate::export::paint::PeriodCells::with_limit(repeats);
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            for fill in [&first, &second_fill] {
+                exporter.node(&mut surface, fill, Rect::new(0.0, 0.0, 100.0, 100.0), false);
+            }
+            surface.finish();
+            written.finish();
+            let case = format!("{second:?}, room for {room} and {repeats}");
+            assert_eq!(exporter.warnings, if flat { vec![TILES_TOO_DETAILED] } else { vec![] }, "{case}");
+            assert_eq!(exporter.tile_work.left(), left, "{case}");
+        }
+    }
+
+    /// How the art around a fill treats the inks below it changes what the cell of its pattern holds, so each
+    /// such state has a cell of its own.
+    #[test]
+    fn a_cell_is_shared_only_by_fills_that_treat_the_inks_below_alike() {
+        let (doc, _) = period_fill("Wide", Affine::IDENTITY);
+        let settings = crate::PdfSettings::default();
+        let mut exporter = Exporter::new(&doc, &settings);
+        let mut pdf = krilla::Document::new();
+        let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+        let surface = Surface::page(written.surface(), 100.0);
+        let cell = |ex: &Exporter| ex.period_cell(&surface, doc.pattern("Wide").unwrap(), Affine::IDENTITY, (1.0, BlendMode::Normal));
+        let plain = cell(&exporter);
+        assert_eq!(plain, cell(&exporter));
+        type Change = fn(&mut Exporter);
+        let changes: [(&str, Change); 4] = [
+            ("a blend mode around the paint", |ex| ex.overprint_blends ^= true),
+            ("brush art", |ex| ex.brush_overprints ^= true),
+            ("art that covers without ink", |ex| ex.inkless_covers ^= true),
+            ("a blend mode on the object", |ex| ex.inkless_blends ^= true),
+        ];
+        for (case, change) in changes {
+            change(&mut exporter);
+            assert_ne!(plain, cell(&exporter), "{case}");
+            change(&mut exporter);
+            assert_eq!(plain, cell(&exporter), "{case}, taken back");
+        }
+        surface.finish();
+        written.finish();
+    }
+
+    /// A pattern written as one color gives its warning only where the fill shows.
+    #[test]
+    fn one_color_in_place_of_the_tiles_of_unseen_art_gives_no_warning() {
+        for (name, warning) in [("Wide", TILES_TOO_DETAILED), ("Refused", PATTERN_TILES[0])] {
+            for unseen in [false, true] {
+                let (doc, fill) = period_fill(name, Affine::IDENTITY);
+                let settings = crate::PdfSettings::default();
+                let mut exporter = Exporter::new(&doc, &settings);
+                exporter.tile_work = vectorcraft_effects::TileWork::with_limit(299);
+                let mut pdf = krilla::Document::new();
+                let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+                let mut surface = Surface::page(written.surface(), 100.0);
+                exporter.with_unseen(unseen, |ex| ex.node(&mut surface, &fill, Rect::new(0.0, 0.0, 100.0, 100.0), false));
+                surface.finish();
+                written.finish();
+                assert_eq!(exporter.warnings, if unseen { vec![] } else { vec![warning] }, "{name}, unseen {unseen}");
+            }
+        }
+    }
+
+    /// Art that crosses so many tiles that the copies in the period aren't looked for is written in its
+    /// color, with a warning.
+    #[test]
+    fn a_tiling_pattern_whose_period_walk_is_refused_is_written_as_one_color() {
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let mut doc = Document::new(100.0, 100.0);
+        let art = square(Rect::new(0.0, 0.0, 6_000.0, 6_000.0), Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)));
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Wide", vec![Arc::new(art)]) });
+        let filled = square(Rect::new(20.0, 20.0, 60.0, 60.0), Paint::Pattern { pattern: "Wide".into(), xf: Affine::IDENTITY });
+        let settings = crate::PdfSettings::default();
+        let mut exporter = Exporter::new(&doc, &settings);
+        let mut pdf = krilla::Document::new();
+        let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+        let mut surface = Surface::page(written.surface(), 100.0);
+        exporter.node(&mut surface, &filled, page, false);
+        surface.finish();
+        written.finish();
+        assert_eq!(exporter.warnings, [PATTERN_TILES[0]]);
+        assert!(exporter.may_be_one_paint(&doc.patterns[0]));
+        let pixels = vectorcraft_testkit::raster::render_artboard(&crate::import(&pdf.finish().unwrap()).unwrap());
+        vectorcraft_testkit::raster::assert_rgb(&pixels, 40, 40, [255, 0, 0], 4);
+        vectorcraft_testkit::raster::assert_rgb(&pixels, 10, 10, [255; 3], 4);
+    }
+
+    /// A knockout group uses a PDF knockout when its mask cannot write the tiling pattern's period.
+    #[test]
+    fn a_tiling_pattern_with_an_unwritable_mask_period_uses_a_pdf_knockout_group() {
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        for (bounds, refused) in [(Rect::new(0.0, 0.0, 500.0, 4.0), false), (Rect::new(0.0, 0.0, 6_000.0, 6_000.0), true)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let art = square(bounds, red.clone());
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Wide", vec![Arc::new(art)]) });
+            let mut above = square(Rect::new(20.0, 20.0, 60.0, 60.0), Paint::Pattern { pattern: "Wide".into(), xf: Affine::IDENTITY });
+            above.opacity = 0.5;
+            let below = square(Rect::new(10.0, 10.0, 70.0, 70.0), red.clone());
+            let mut group = Node::group(NodeId(0), vec![Arc::new(below), Arc::new(above)]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            let settings = crate::PdfSettings::default();
+            let mut exporter = Exporter::new(&doc, &settings);
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(300);
+            exporter.mask_tile_work = vectorcraft_effects::TileWork::with_limit(299);
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            exporter.node(&mut surface, &group, page, true);
+            surface.finish();
+            written.finish();
+            assert!(exporter.warnings.iter().any(|w| w == KNOCKOUT_SHAPES), "{:?}", exporter.warnings);
+            assert_eq!(exporter.warnings.iter().any(|w| w == PATTERN_TILES[0]), refused, "{:?}", exporter.warnings);
+            assert_eq!((exporter.tile_work.left(), exporter.mask_tile_work.left()), (if refused { 300 } else { 0 }, 299));
+            let bytes = pdf.finish().unwrap();
+            let text = String::from_utf8_lossy(&bytes).split_ascii_whitespace().collect::<String>();
+            assert_eq!(text.matches("/Ktrue").count(), 1, "refused: {refused}");
+        }
+    }
+
+    /// A refused tiling period with only an image leaves the separation plate blank and warns.
+    #[test]
+    fn a_refused_image_pattern_leaves_the_separation_plate_blank() {
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut doc = Document::new(100.0, 100.0);
+        doc.brush_plate = Some(vectorcraft_doc::BrushPlate::new(|_| {}, None));
+        let mut png = Vec::new();
+        image::GrayImage::from_pixel(1, 1, image::Luma([0])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        doc.images.insert("image".into(), vectorcraft_doc::ImageBlob::png(png));
+        let image = vectorcraft_doc::ImageObject {
+            key: "image".into(),
+            width: 1,
+            height: 1,
+            xf: Affine::scale(6_000.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let art = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Image", vec![Arc::new(art)]) });
+        let fill = Paint::Pattern { pattern: "Image".into(), xf: Affine::IDENTITY };
+        let filled = Node::path(doc.alloc_id(), shapes::rectangle(page), Appearance::basic(fill, Paint::None, 0.0));
+        let settings = crate::PdfSettings::default();
+        let mut exporter = Exporter::new(&doc, &settings);
+        let mut pdf = krilla::Document::new();
+        let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+        let mut surface = Surface::page(written.surface(), 100.0);
+        exporter.node(&mut surface, &filled, page, false);
+        surface.finish();
+        written.finish();
+        assert_eq!(exporter.warnings, [PATTERN_TILES[1]]);
+        let pixels = vectorcraft_testkit::raster::render_artboard(&crate::import(&pdf.finish().unwrap()).unwrap());
+        assert_eq!(pixels.ink(), 0);
+    }
+
+    /// A wide period's stand-in keeps blend and overprint. A small nested period's stand-in drops both.
+    #[test]
+    fn only_a_pattern_across_many_tiles_passes_its_blend_mode_to_its_one_color() {
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+        // A mode that takes a spot ink as Normal does leaves the paint marked to overprint.
+        assert!(mode_overprints(BlendMode::Difference));
+        let differing = |width: f64| {
+            let mut n = square(Rect::new(0.0, 0.0, width, 4.0), Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)));
+            let fill = n.appearance.fill_mut().unwrap();
+            (fill.blend, fill.overprint) = (BlendMode::Difference, true);
+            n
+        };
+        let mut doc = Document::new(100.0, 100.0);
+        for (name, side, art) in [("Wide", 10.0, differing(500.0)), ("Near", 10.0, differing(10.0)), ("Outer", 100.0, square(page, pattern("Near")))]
+        {
+            let tile = Rect::new(0.0, 0.0, side, side);
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(name, vec![Arc::new(art)]) });
+        }
+        let settings = crate::PdfSettings::default();
+        for (name, blends) in [("Wide", true), ("Outer", false)] {
+            let mut exporter = Exporter::new(&doc, &settings);
+            exporter.overprint = true;
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(5);
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            exporter.node(&mut surface, &square(page, pattern(name)), page, false);
+            surface.finish();
+            written.finish();
+            assert_eq!(exporter.warnings, [TILES_TOO_DETAILED], "{name}");
+            assert_eq!(exporter.overprinted, blends, "{name}");
+            let bytes = pdf.finish().unwrap();
+            assert_eq!(String::from_utf8_lossy(&bytes).contains("/Difference"), blends, "{name}");
+        }
+    }
+
     /// Type in a pattern's tile counts by its text, with the outlines drawn beside it: those of ruby and
     /// the characters under it, of characters with a stroke or with no size text can be written at, and of
     /// a dashed stroke of the object's own.
@@ -4879,6 +5312,47 @@ mod tests {
                 written.finish();
                 let warnings = exporter.warnings.iter().filter(|w| *w == OPACITY_KNOCKS_OUT).count();
                 assert_eq!((warnings, exporter.masked), expected, "{case}: {:?}", exporter.warnings);
+            }
+        }
+
+        // A stroke and its separate arrowhead overprint before the object's blend mode applies.
+        let page = Rect::new(0.0, 0.0, 300.0, 100.0);
+        let bp = shapes::line((0.0, 0.0).into(), (200.0, 0.0).into()).to_bezpath();
+        let stroke = StrokeLayer {
+            end_arrow: Some(vectorcraft_doc::Arrowhead::Triangle),
+            ..StrokeLayer::new(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), 0.005)
+        };
+        let shape = stroke::for_writer_placed(&bp, FillRule::NonZero, &stroke, Affine::IDENTITY);
+        assert!(matches!(shape.shape, WrittenShape::Fill(outlines) if outlines.len() > 1));
+        for (overprint, plain_rgb, own_blend, effective) in [
+            (true, false, BlendMode::Normal, true),
+            (false, false, BlendMode::Normal, false),
+            (true, true, BlendMode::Normal, false),
+            (true, false, BlendMode::Multiply, false),
+        ] {
+            let stroke = StrokeLayer { blend: own_blend, ..stroke.clone() };
+            for (shear, cover) in [(1.0, true), (1e8, false)] {
+                let mut exporter = Exporter::new(&d, &settings);
+                (exporter.overprint, exporter.plain_rgb) = (overprint, plain_rgb);
+                let mut pdf = krilla::Document::new();
+                let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(300.0, 100.0).unwrap());
+                let mut surface = Surface::page(written.surface(), 100.0);
+                surface.push_transform(&xf(Affine::new([1.0, 0.0, shear, 1.0, 0.0, 0.0])));
+                surface.push_blend_mode(blend(BlendMode::Multiply));
+                let path = to_path(&surface, &bp).unwrap();
+                PaintOverprint::Object(true).draw(&mut exporter, &mut surface, &stroke.paint, stroke.blend, |ex, s| {
+                    ex.stroke_path(s, (&bp, &path), FillRule::NonZero, (&stroke, PaintOverprint::Object(true)), bp.bounding_box(), page);
+                });
+                surface.pop();
+                surface.pop();
+                surface.finish();
+                written.finish();
+                let warned = exporter.warnings.iter().any(|w| w == BLEND_KNOCKS_OUT);
+                assert_eq!(
+                    (exporter.masked, warned),
+                    (effective && cover, effective && !cover),
+                    "overprint {overprint}, RGB {plain_rgb}, {own_blend:?}, shear {shear}",
+                );
             }
         }
     }
@@ -5060,6 +5534,64 @@ mod tests {
         }
     }
 
+    /// A see-through object and a see-through pattern fill keep their groups in such a space too, and warn.
+    #[test]
+    fn a_see_through_object_and_pattern_fill_keep_their_groups_where_a_mask_cannot_cover_the_page() {
+        let square = |fill: Paint| {
+            let look = Appearance::basic(fill, Paint::None, 0.0);
+            let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), look);
+            n.appearance.fill_mut().unwrap().overprint = true;
+            n
+        };
+        let cyan = || Paint::solid(vectorcraft_color::Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let mut d = Document::new(20.0, 20.0);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(square(cyan()))]));
+        let mut object = square(cyan());
+        object.opacity = 0.5;
+        let mut tiled = square(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
+        tiled.appearance.fill_mut().unwrap().opacity = 0.5;
+        let blending = |opacity: f32| {
+            let mut n = square(cyan());
+            n.opacity = 0.5;
+            let fill = n.appearance.fill_mut().unwrap();
+            (fill.overprint, fill.blend, fill.opacity) = (false, BlendMode::Multiply, opacity);
+            n
+        };
+        let mut opaque = blending(1.0);
+        opaque.opacity = 1.0;
+        let mut knockout = Node::group(NodeId(0), vec![Arc::new(opaque.clone())]);
+        knockout.knockout = vectorcraft_doc::Knockout::On;
+        let mut stroked = blending(0.0);
+        let stroke = StrokeLayer { overprint: true, ..StrokeLayer::new(cyan(), 0.1) };
+        stroked.appearance.items.push(AppearanceItem::Stroke(stroke));
+        let settings = crate::PdfSettings::default();
+        for (case, n, warning, sheared) in [
+            ("the object", object, OPACITY_KNOCKS_OUT, 1),
+            ("the pattern fill", tiled, OPACITY_KNOCKS_OUT, 1),
+            ("a fill that blends in an object", blending(1.0), BLENDING_STAYS_INSIDE, 1),
+            ("a fill that blends in an opaque object", opaque, BLENDING_STAYS_INSIDE, 0),
+            ("a fill that blends in an opaque knockout group", knockout, BLENDING_STAYS_INSIDE, 0),
+            ("a fill that blends at 0%", blending(0.0), BLENDING_STAYS_INSIDE, 0),
+            ("a fill that blends at 0% with an overprinting stroke", stroked, BLENDING_STAYS_INSIDE, 0),
+        ] {
+            for (shear, warnings) in [(1.0, 0), (1e8, sheared)] {
+                let mut exporter = Exporter::new(&d, &settings);
+                exporter.overprint = true;
+                let mut pdf = krilla::Document::new();
+                let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(20.0, 20.0).unwrap());
+                let mut surface = Surface::page(written.surface(), 20.0);
+                surface.push_transform(&xf(Affine::new([1.0, 0.0, shear, 1.0, 0.0, 0.0])));
+                exporter.node(&mut surface, &n, Rect::new(0.0, 0.0, 20.0, 20.0), true);
+                surface.pop();
+                surface.finish();
+                written.finish();
+                let warned = exporter.warnings.iter().filter(|w| *w == warning).count();
+                assert_eq!(warned, warnings, "{case}, shear {shear}: {:?}", exporter.warnings);
+            }
+        }
+    }
+
     /// The pieces of a clipping path that knock each other out share one opacity mask. When the
     /// knockout masks run out of symbol objects while they draw it, it is drawn again, whole, for the
     /// PDF knockout group written instead.
@@ -5178,7 +5710,8 @@ mod tests {
         d.symbols.push(Symbol { dynamic: true, name: "Loop".into(), art: Arc::new(art) });
         let symbols = d.symbol_boxes();
         let brushes = vectorcraft_brush::BrushLookup::default();
-        let mut search = BrushSearch::new(&symbols, &brushes);
+        let periods = PeriodCopies::default();
+        let mut search = BrushSearch::new(&symbols, &brushes, &periods);
         assert!(!search.node(&instance(), true, 0));
         assert!(!search.exhausted);
         assert!(MAX_KNOCKOUT_MASK_OBJECTS - search.left < 10, "{} objects", MAX_KNOCKOUT_MASK_OBJECTS - search.left);
@@ -5208,12 +5741,12 @@ mod tests {
         };
         let symbols = d.symbol_boxes();
         let brushes = vectorcraft_brush::BrushLookup::default();
-        let mut search = BrushSearch::new(&symbols, &brushes);
+        let periods = PeriodCopies::default();
+        let mut search = BrushSearch::new(&symbols, &brushes, &periods);
         assert!(search.node(&group(true), true, 0));
         assert!(search.exhausted);
         assert_eq!(search.left, 0);
-        let brushes = vectorcraft_brush::BrushLookup::default();
-        let mut search = BrushSearch::new(&symbols, &brushes);
+        let mut search = BrushSearch::new(&symbols, &brushes, &periods);
         assert!(!search.node(&group(false), true, 0));
         assert!(!search.exhausted);
         // The group, the 1,000 instances, and one copy of the art counted and looked through.
@@ -5270,7 +5803,8 @@ mod tests {
         ];
         let symbols = d.symbol_boxes();
         let brushes = vectorcraft_brush::BrushLookup::default();
-        let mut search = BrushSearch { overprints: true, ..BrushSearch::new(&symbols, &brushes) };
+        let periods = PeriodCopies::default();
+        let mut search = BrushSearch { overprints: true, ..BrushSearch::new(&symbols, &brushes, &periods) };
         for (case, n, mixes) in &cases {
             search.mixes = false;
             assert!(!search.node(n, true, 0), "{case}");
@@ -5296,6 +5830,10 @@ mod tests {
         d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square(BlendMode::Multiply, false)) });
         d.symbols.push(Symbol { dynamic: false, name: "Inks".into(), art: Arc::new(square(BlendMode::Normal, true)) });
         d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(square(BlendMode::Multiply, false))]));
+        d.patterns.push(vectorcraft_doc::PatternDef::new(
+            "Inked Tile",
+            vec![Arc::new(square(BlendMode::Normal, true)), Arc::new(square(BlendMode::Multiply, false))],
+        ));
         let instance = |name: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
         // The blend mode of the fill that stains an instance is not drawn.
         let mut stained = instance("Inks");
@@ -5368,10 +5906,11 @@ mod tests {
         let settings = crate::PdfSettings::default();
         let symbols = d.symbol_boxes();
         let brushes = vectorcraft_brush::BrushLookup::default();
+        let periods = PeriodCopies::default();
         for overprints in [false, true] {
             let mut exporter = Exporter::new(&d, &settings);
             exporter.overprint = overprints;
-            let mut search = BrushSearch { overprints, ..BrushSearch::new(&symbols, &brushes) };
+            let mut search = BrushSearch { overprints, ..BrushSearch::new(&symbols, &brushes, &periods) };
             for (case, n, blends, inside) in &cases {
                 let mut n = n.clone();
                 for isolate in [false, true] {
@@ -5389,12 +5928,27 @@ mod tests {
             assert!(!search.node(&translucent, true, 0), "overprints {overprints}");
             assert!(!search.mixes, "overprints {overprints}");
         }
+        let mut search = BrushSearch { overprints: true, ..BrushSearch::new(&symbols, &brushes, &periods) };
+        let hidden_under_tiles = |pattern: &str| {
+            let mut n = square(BlendMode::Normal, true);
+            n.opacity = 0.5;
+            n.appearance.fill_mut().unwrap().visible = false;
+            let fill = vectorcraft_doc::FillLayer::new(Paint::Pattern { pattern: pattern.into(), xf: Affine::IDENTITY });
+            n.appearance.items.push(AppearanceItem::Fill(fill));
+            n
+        };
+        let (blending, inked) = (hidden_under_tiles("Tile"), hidden_under_tiles("Inked Tile"));
+        for (n, mixes) in [(&blending, false), (&inked, true), (&blending, false), (&inked, true)] {
+            search.mixes = false;
+            assert!(!search.node(n, true, 0));
+            assert_eq!(search.mixes, mixes);
+        }
         // A flattened page that keeps overprinting as a setting of the paint opens no group for it, so it
         // mixes with what is below it.
         let mut exporter = Exporter::new(&d, &settings);
         (exporter.overprint, exporter.flattened) = (true, true);
         let ungrouped = !exporter.groups_overprints();
-        let mut search = BrushSearch { overprints: true, ungrouped, ..BrushSearch::new(&symbols, &brushes) };
+        let mut search = BrushSearch { overprints: true, ungrouped, ..BrushSearch::new(&symbols, &brushes, &periods) };
         for mut n in [square(BlendMode::Normal, true), instance("Inks"), translucent] {
             n.isolate = true;
             assert!(!exporter.isolates_paints(&n));
@@ -5443,9 +5997,11 @@ mod tests {
 
         let symbols = d.symbol_boxes();
         let brushes = vectorcraft_brush::BrushLookup::default();
+        let periods = PeriodCopies::default();
         // Where overprinting opens no group for an isolating object, as with this exporter.
         assert!(!exporter.groups_overprints());
-        let mut search = BrushSearch { overprints: true, ungrouped: true, pattern_depth: MAX_TILE_DEPTH - 1, ..BrushSearch::new(&symbols, &brushes) };
+        let mut search =
+            BrushSearch { overprints: true, ungrouped: true, pattern_depth: MAX_TILE_DEPTH - 1, ..BrushSearch::new(&symbols, &brushes, &periods) };
         // Tiles placed too far away for a tiling pattern are written one by one.
         for (case, n, mixes) in [
             ("the symbol", instance, false),
@@ -5480,6 +6036,7 @@ mod tests {
         d.patterns.push(vectorcraft_doc::PatternDef::new("brushed", vec![Arc::new(brushed_art().1)]));
         let symbols = d.symbol_boxes();
         let brushes = vectorcraft_brush::BrushLookup::default();
+        let periods = PeriodCopies::default();
         for (name, opacity, mixes) in [
             ("plain", 1.0, false),
             ("overprints", 1.0, true),
@@ -5490,11 +6047,44 @@ mod tests {
         ] {
             let mut n = square(Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY });
             n.appearance.fill_mut().unwrap().opacity = opacity;
-            let search = |pattern_depth: u32| BrushSearch { overprints: true, pattern_depth, ..BrushSearch::new(&symbols, &brushes) };
+            let search = |pattern_depth: u32| BrushSearch { overprints: true, pattern_depth, ..BrushSearch::new(&symbols, &brushes, &periods) };
             let mut deep = search(MAX_TILE_DEPTH);
             assert!(!deep.node(&n, true, 0), "{name} at {opacity}");
             assert_eq!(deep.mixes, mixes, "{name} at {opacity}");
             assert_eq!(search(MAX_TILE_DEPTH - 1).node(&n, true, 0), name == "brushed", "{name} at {opacity}, within the limit");
+        }
+    }
+
+    /// The brush search counts stand-in mixing and still finds brushes in the tiles.
+    #[test]
+    fn a_tiling_patterns_stand_in_can_mix_when_its_cell_cannot() {
+        let mut doc = Document::new(100.0, 100.0);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        for (name, width, height) in [("Near", 10.0, 4.0), ("Wide", 500.0, 4.0), ("Refused", 6_000.0, 6_000.0), ("Brushed", 500.0, 4.0)] {
+            let mut art = Node::path(
+                doc.alloc_id(),
+                shapes::rectangle(Rect::new(0.0, 0.0, width, height)),
+                Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0),
+            );
+            art.isolate = true;
+            let fill = art.appearance.fill_mut().unwrap();
+            (fill.blend, fill.overprint) = (BlendMode::Screen, true);
+            let mut art = vec![Arc::new(art)];
+            if name == "Brushed" {
+                art.push(Arc::new(brushed_art().1));
+            }
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(name, art) });
+        }
+        let settings = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&doc, &settings);
+        ex.overprint = true;
+        for (name, mixes) in [("Near", false), ("Wide", true), ("Refused", true), ("Brushed", true)] {
+            let pattern = Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+            for opacity in [0.5, 1.0] {
+                let mut search = ex.brush_search();
+                assert_eq!(search.paint(&pattern, opacity, 0), name == "Brushed", "{name} at {opacity}");
+                assert_eq!((search.mixes, search.blends), (mixes, mixes && opacity == 1.0), "{name} at {opacity}");
+            }
         }
     }
 
@@ -5514,7 +6104,8 @@ mod tests {
         let group = Node::group(NodeId(0), vec![instance, tiled]);
         let symbols = d.symbol_boxes();
         let brushes = vectorcraft_brush::BrushLookup::default();
-        let mut search = BrushSearch::new(&symbols, &brushes);
+        let periods = PeriodCopies::default();
+        let mut search = BrushSearch::new(&symbols, &brushes, &periods);
         assert!(!search.node(&group, true, 0));
         // The group, the instance, the symbol's art, the square and the instance in its tiles.
         assert_eq!(MAX_KNOCKOUT_MASK_OBJECTS - search.left, 1 + 1 + 101 + 1 + 1);
@@ -5543,11 +6134,13 @@ mod tests {
         let mut group = Node::group(NodeId(0), copies);
         let symbols = d.symbol_boxes();
         let brushes = vectorcraft_brush::BrushLookup::default();
+        let periods = PeriodCopies::default();
         let below = &d.symbols[0].art.children().unwrap()[0];
         let measured = || Measured { bounds: below.geometric_bounds(), members: vec![] };
         group.opacity = 0.5;
         let masks = |group: &Node| {
-            knockout_masks(BrushSearch::new(&symbols, &brushes), &[(below.as_ref(), measured()), (group, measured())], None, false).map(|m| m.above)
+            let search = BrushSearch::new(&symbols, &brushes, &periods);
+            knockout_masks(search, &[(below.as_ref(), measured()), (group, measured())], None, false).map(|m| m.above)
         };
         assert_eq!(masks(&group), Ok(vec![vec![1], vec![]]), "the solid samples replace the brushed paint and fit the knockout budget");
 
@@ -5590,6 +6183,7 @@ mod tests {
         d.mount_placed_resources([placed.clone()]);
         let n = Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(placed)));
         let brushes = vectorcraft_brush::BrushLookup::default();
-        assert!(BrushSearch::new(&d.symbol_boxes(), &brushes).node(&n, true, 0));
+        let periods = PeriodCopies::default();
+        assert!(BrushSearch::new(&d.symbol_boxes(), &brushes, &periods).node(&n, true, 0));
     }
 }

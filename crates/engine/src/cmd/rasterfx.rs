@@ -381,6 +381,18 @@ pub(crate) fn note_left_out(before: LeftOut, warnings: &mut Vec<String>) {
     warnings.extend(left_out.into_iter().map(str::to_owned));
 }
 
+/// The warning for bounds measured with clipping paths open: for artboards fitted to art, and for the page
+/// or the crop of an export.
+pub const OPENED_CLIP_FIT: &str = "Artwork bounds were approximated with clipping paths open because their copies exceeded the object limit";
+
+/// What `measure` returns, with [`OPENED_CLIP_FIT`] when it measured art with clipping paths open
+/// ([`vectorcraft_render::encode::opened_for_size`]).
+pub(crate) fn with_opened_clip_warning<R>(measure: impl FnOnce() -> R) -> (R, Option<&'static str>) {
+    let before = vectorcraft_render::encode::opened_sizes();
+    let measured = measure();
+    (measured, (vectorcraft_render::encode::opened_sizes() != before).then_some(OPENED_CLIP_FIT))
+}
+
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
 /// Rasterize image made at the surrounding drawing's resolution, then contour gradients drawn with
@@ -886,7 +898,7 @@ fn make_raster_image(
         return Some(image);
     }
     if vectorcraft_render::casts_alone(&whole, split_at(d, &whole)) {
-        let cache = cache.filter(|_| n.extras() == &vectorcraft_doc::NodeExtras::default());
+        let cache = cache.filter(|_| n.extras().only_ports());
         return effect_image_with_cache(d, &whole, Holds::Shadows, scale, stored, cache, None);
     }
     let mut bare = whole.clone();
@@ -1034,9 +1046,6 @@ fn rasterize_effect_image(
         *placements_refused = true;
         return None;
     }
-    if !reserve_placement_work(|| added) {
-        return None;
-    }
     let p = json!({
         "ppi": r.ppi.unwrap_or(d.raster_effects_ppi),
         "colorModel": r.color_model.id(),
@@ -1069,16 +1078,27 @@ fn rasterize_effect_image(
         Some(image)
     };
     let key = maps.as_ref().and_then(|_| placed_rasters::Key::new(&whole, &p));
-    let mut image = match (report.as_deref_mut(), key) {
-        (Some(report), Some(key)) => shared_raster(d, report, key, make)?,
-        (report, _) => make(d, report.map(|r| &r.spot_plates))?,
+    let made = vectorcraft_doc::live::undoing_failed_work(|| {
+        if !reserve_placement_work(|| added) {
+            return Ok(None);
+        }
+        let image = match (report.as_deref_mut(), key) {
+            (Some(report), Some(key)) => shared_raster(d, report, key, make),
+            (report, _) => make(d, report.map(|r| &r.spot_plates)),
+        };
+        // A shared raster can cost more than the remaining allowance.
+        let past_room = image.as_ref().is_some_and(|image| placement_cost(image) > room);
+        // Without an image nothing is placed, so the placements take nothing. A refusal stays.
+        if past_room || image.is_none() && reserve_placement_work(|| 0) { Err(past_room) } else { Ok(image) }
+    });
+    let mut image = match made {
+        Ok(image) => image?,
+        Err(past_room) => {
+            *placements_refused |= past_room;
+            return None;
+        }
     };
-    // A shared raster can cost more than the remaining allowance.
     let cost = placement_cost(&image);
-    if cost > room {
-        *placements_refused = true;
-        return None;
-    }
     if !reserve_placement_work(|| cost.saturating_sub(added)) {
         return None;
     }
@@ -1679,11 +1699,11 @@ fn split_items(out: &mut Document, n: &Node) -> Option<Node> {
     if !blends && !splits_items(n) {
         return None;
     }
-    expand_split_path(out, n, &mut |d, path, rule, st| Some(stroke_piece(d, path, rule, st)), blends)
+    expand_split_path(out, n, &mut |d, path, rule, st| Some(stroke_piece(d, path, rule, st)), blends, false)
 }
 
-pub(crate) fn expand_split_path(d: &mut Document, n: &Node, stroke_art: effects::StrokeArt<'_>, blends: bool) -> Option<Node> {
-    let mut expanded = effects::expand_leaf(d, n, stroke_art)?;
+pub(crate) fn expand_split_path(d: &mut Document, n: &Node, stroke_art: effects::StrokeArt<'_>, blends: bool, rows_only: bool) -> Option<Node> {
+    let mut expanded = if rows_only { effects::expand_leaf_rows(d, n, stroke_art) } else { effects::expand_leaf(d, n, stroke_art) }?;
     // The split rows composite as one element in an enclosing knockout group.
     if blends
         && n.knockout == Knockout::Neutral
@@ -3223,6 +3243,106 @@ mod tests {
         assert_eq!((short.iter().map(|(n, _)| *n).collect::<Vec<_>>(), left), (vec![5, 1, 4], 1));
         // The one image shows all the copies, with the 2 pt around them that `effect_region` adds.
         assert_eq!((whole[1].1, short[1].1), (130.0, 134.0));
+    }
+
+    /// A square in a new document that Rasterize makes an image of and Transform copies four times.
+    fn placed_square() -> (vectorcraft_doc::Document, vectorcraft_doc::Node) {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node};
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut d = Document::new(200.0, 100.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut n = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.appearance.effects = vec![effect("rasterize", json!({})), effect("distort.transform", json!({"moveH": 20, "copies": 4}))];
+        (d, n)
+    }
+
+    /// [`placed_square`] as an ellipse in a CMYK document. Its image has see-through corners, so it gets a mask.
+    fn placed_ellipse() -> (vectorcraft_doc::Document, vectorcraft_doc::Node) {
+        use craft_geom::{Rect, shapes};
+
+        let (mut d, mut n) = placed_square();
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        n.appearance.effects[0].params = json!({"background": "transparent"});
+        let vectorcraft_doc::NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected a path") };
+        *path = shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0));
+        (d, n)
+    }
+
+    /// An image that cannot be made places no copies, so they take nothing from an expansion's limit.
+    #[test]
+    fn copies_of_an_image_that_cannot_be_made_take_nothing_from_the_limit() {
+        let left_after = |ppi: f64| {
+            let (mut d, n) = placed_square();
+            d.raster_effects_ppi = ppi;
+            let mut left = 100;
+            let made = vectorcraft_doc::live::with_placement_work(&mut left, || {
+                (super::rasterize_effect_image(&mut d, &n, false, None, &mut false).is_some(), 0)
+            });
+            (made.unwrap().0, left)
+        };
+        assert_eq!(left_after(72.0), (true, 96));
+        // Rasterize takes at most 2400 pixels per inch.
+        assert_eq!(left_after(5000.0), (false, 100));
+    }
+
+    /// The copies of an image that another object has already had made are refused like those of the first.
+    #[test]
+    fn copies_of_a_shared_image_are_refused_past_the_limit() {
+        let (mut d, n) = placed_ellipse();
+        let mut report = super::FlattenReport::new(super::Which::All, &d);
+        let mut place = |report: &mut super::FlattenReport, left: &mut usize, refused: &mut bool| {
+            let make = || (super::rasterize_effect_image(&mut d, &n, true, Some(report), refused), 0);
+            vectorcraft_doc::live::with_placement_work(left, make).and_then(|(image, _)| image)
+        };
+        let mut left = 100;
+        let first = place(&mut report, &mut left, &mut false).unwrap();
+        let images = first.children().unwrap();
+        assert_eq!(images.len(), 5);
+        assert!(images[0].count_with_masks() > 1);
+        // Four bare copies fit the report's budget, but their masks also count.
+        report.placements_left = 4;
+        let before = left;
+        let mut refused = false;
+        assert!(place(&mut report, &mut left, &mut refused).is_none());
+        assert!(refused);
+        assert_eq!(left, before, "nothing is placed");
+    }
+
+    /// Refusing the bare copies leaves the placement budget refused.
+    #[test]
+    fn copies_that_do_not_fit_without_masks_stay_refused() {
+        use vectorcraft_doc::live::{reserve_placement_work, with_placement_work};
+
+        let (mut d, n) = placed_square();
+        let mut left = 3;
+        let placed = with_placement_work(&mut left, || {
+            let mut refused = false;
+            assert!(super::rasterize_effect_image(&mut d, &n, false, None, &mut refused).is_none());
+            assert!(!reserve_placement_work(|| 0));
+            ((), 0)
+        });
+        assert_eq!(placed, None);
+        assert_eq!(left, 3);
+        assert!(d.images.is_empty());
+    }
+
+    /// The opacity masks of the images placed count toward an expansion's limit with the copies.
+    #[test]
+    fn copies_that_fit_without_their_masks_are_refused() {
+        let placed_within = |room: usize| {
+            let (mut d, n) = placed_ellipse();
+            let mut left = room;
+            let make = || (super::rasterize_effect_image(&mut d, &n, true, None, &mut false), 0);
+            vectorcraft_doc::live::with_placement_work(&mut left, make).and_then(|(image, _)| image)
+        };
+        let whole = placed_within(100).unwrap();
+        let one = whole.children().unwrap()[0].count_with_masks();
+        assert!(one > 1, "each image has a mask");
+        assert!(placed_within(4 * one).is_some());
+        assert!(placed_within(4 * one - 1).is_none());
     }
 
     #[test]

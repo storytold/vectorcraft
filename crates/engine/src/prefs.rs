@@ -234,6 +234,9 @@ pub struct Prefs {
     pub show_selection_count_in_control_bar: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
     pub trackpad_rotate_view: bool,
+    /// Show a screen-aligned red cross (+) guide centered on the viewport while rotating the view
+    /// (off by default).
+    pub rotated_view_cross_guide: bool,
     /// Space pans with pointer motion alone instead of requiring a drag, off by default.
     pub pan_with_space_without_click: bool,
     /// A single-key tool shortcut held down chooses its tool until the key is let go, and then the
@@ -758,7 +761,7 @@ pub struct Prefs {
     pub recent_new_docs: Vec<cmd::newdoc::DocSettings>,
     /// Edit → PDF Presets: the user's presets (the built-in ones aren't stored). A local library,
     /// not a Preferences dialog field: resetting the preferences keeps it; `pdf.preset.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::cmd::pdfcmds::untagged_presets")]
     pub pdf_presets: Vec<vectorcraft_pdf::PdfPreset>,
     /// File → Export for Screens: the user's batch export presets (`document.exportPresets.*`;
     /// the built-in ones aren't stored). A local library, not a Preferences dialog field.
@@ -1297,6 +1300,7 @@ impl Default for Prefs {
             whole_ink_percents: false,
             show_selection_count_in_control_bar: false,
             trackpad_rotate_view: true,
+            rotated_view_cross_guide: false,
             pan_with_space_without_click: false,
             hold_tool_keys: true,
             hold_shortcuts: false,

@@ -7,6 +7,8 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
+mod drift;
+mod edges;
 mod joined;
 
 fn view() -> ViewInfo {
@@ -439,11 +441,10 @@ fn escape_puts_every_shape_back() {
     assert_eq!((document(&s), undo_len(&s)), (before, undo));
 }
 
-/// Escape, a second finger that drops the press, or Undo after the release takes the corners that
-/// joined an edge's drag out of the selection again and leaves the current layer as it was, with
-/// Real-time Drawing on and off.
+/// Escape, a second finger that drops the press, or Undo after the release puts back the corners that an edge's drag
+/// took along and leaves the selection and the current layer as they were, with Real-time Drawing on and off.
 #[test]
-fn a_drag_taken_back_deselects_the_corners_that_joined_it() {
+fn a_drag_taken_back_puts_back_the_corners_it_took_along() {
     let take_back: [fn(&mut Session); 3] = [
         |s| {
             s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
@@ -451,7 +452,8 @@ fn a_drag_taken_back_deselects_the_corners_that_joined_it() {
         |s| s.drop_tool_press(view()).unwrap(),
         |s| {
             pointer(s, PointerKind::Up, (220.0, 150.0), Mods::default());
-            assert_eq!(s.doc().unwrap().selection.objects.len(), 3, "the corner below joined");
+            assert_eq!(anchors_at(s, (220.0, 200.0)), 3, "the corner below moved along");
+            assert_eq!(s.doc().unwrap().selection.objects.len(), 2, "without joining the selection");
             run(s, "edit.undo", json!({}));
         },
     ];
@@ -508,12 +510,12 @@ fn reversing_a_joined_shape_during_the_drag_ends_it() {
 fn reversing_a_joined_shape_while_alt_is_down_ends_the_drag() {
     let (mut s, ids, _) = map_and_square();
     let alt = Mods { alt: true, ..Mods::default() };
-    pointer(&mut s, PointerKind::Down, (530.0, 440.0), Mods::default());
-    pointer(&mut s, PointerKind::Drag, (540.0, 450.0), Mods::default());
-    pointer(&mut s, PointerKind::Drag, (550.0, 470.0), alt);
+    pointer(&mut s, PointerKind::Down, (500.0, 440.0), Mods::default());
+    pointer(&mut s, PointerKind::Drag, (510.0, 450.0), Mods::default());
+    pointer(&mut s, PointerKind::Drag, (520.0, 470.0), alt);
     run(&mut s, "path.reverse", json!({"ids": [ids[2]]}));
-    pointer(&mut s, PointerKind::Drag, (560.0, 480.0), Mods::default());
-    pointer(&mut s, PointerKind::Up, (560.0, 480.0), Mods::default());
+    pointer(&mut s, PointerKind::Drag, (530.0, 480.0), Mods::default());
+    pointer(&mut s, PointerKind::Up, (530.0, 480.0), Mods::default());
     assert_eq!(stayed(&s, &below_reversed(ids[2]), &ids), [vec![0, 1, 2, 3], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
 }
 
@@ -614,11 +616,11 @@ fn map_and_square() -> (Session, [NodeId; 3], NodeId) {
 fn alt_during_a_drag_copies_the_selected_shapes_alone() {
     let (mut s, ids, square) = map_and_square();
     let alt = Mods { alt: true, ..Mods::default() };
-    pointer(&mut s, PointerKind::Down, (530.0, 440.0), Mods::default());
-    pointer(&mut s, PointerKind::Drag, (540.0, 450.0), Mods::default());
+    pointer(&mut s, PointerKind::Down, (500.0, 440.0), Mods::default());
+    pointer(&mut s, PointerKind::Drag, (510.0, 450.0), Mods::default());
     near(anchor(&s, ids[1], 3).p, (210.0, 210.0));
-    pointer(&mut s, PointerKind::Drag, (550.0, 470.0), alt);
-    pointer(&mut s, PointerKind::Up, (550.0, 470.0), alt);
+    pointer(&mut s, PointerKind::Drag, (520.0, 470.0), alt);
+    pointer(&mut s, PointerKind::Up, (520.0, 470.0), alt);
     let copies = s.doc().unwrap().selection.objects.clone();
     let mut corners: Vec<_> = copies.iter().map(|id| anchor(&s, *id, 0).p).map(|p| (p.x.round(), p.y.round())).collect();
     corners.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -631,10 +633,10 @@ fn alt_during_a_drag_copies_the_selected_shapes_alone() {
 #[test]
 fn alt_released_during_a_drag_moves_the_shared_corner_in_every_shape() {
     let (mut s, ids, square) = map_and_square();
-    pointer(&mut s, PointerKind::Down, (530.0, 440.0), Mods::default());
-    pointer(&mut s, PointerKind::Drag, (540.0, 450.0), Mods { alt: true, ..Mods::default() });
-    pointer(&mut s, PointerKind::Drag, (550.0, 470.0), Mods::default());
-    pointer(&mut s, PointerKind::Up, (550.0, 470.0), Mods::default());
+    pointer(&mut s, PointerKind::Down, (500.0, 440.0), Mods::default());
+    pointer(&mut s, PointerKind::Drag, (510.0, 450.0), Mods { alt: true, ..Mods::default() });
+    pointer(&mut s, PointerKind::Drag, (520.0, 470.0), Mods::default());
+    pointer(&mut s, PointerKind::Up, (520.0, 470.0), Mods::default());
     for (id, i) in ids.into_iter().zip([2, 3, 1]) {
         near(anchor(&s, id, i).p, (220.0, 230.0));
     }
@@ -647,10 +649,10 @@ fn a_kept_copy_leaves_the_neighbors_when_alt_is_released_first() {
     let (mut s, ids, square) = map_and_square();
     run(&mut s, "prefs.set", json!({"key": "altDragKeepsCopy", "value": true}));
     let alt = Mods { alt: true, ..Mods::default() };
-    pointer(&mut s, PointerKind::Down, (530.0, 440.0), Mods::default());
-    pointer(&mut s, PointerKind::Drag, (540.0, 450.0), alt);
-    pointer(&mut s, PointerKind::Drag, (550.0, 470.0), Mods::default());
-    pointer(&mut s, PointerKind::Up, (550.0, 470.0), Mods::default());
+    pointer(&mut s, PointerKind::Down, (500.0, 440.0), Mods::default());
+    pointer(&mut s, PointerKind::Drag, (510.0, 450.0), alt);
+    pointer(&mut s, PointerKind::Drag, (520.0, 470.0), Mods::default());
+    pointer(&mut s, PointerKind::Up, (520.0, 470.0), Mods::default());
     assert_eq!(s.doc().unwrap().selection.objects.len(), 2, "the copies are selected");
     assert_eq!(stayed(&s, &map_and_square().0, &ids), [vec![0, 1, 2, 3], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
     near(anchor(&s, square, 0).p, (500.0, 400.0));
@@ -1811,12 +1813,12 @@ fn an_arrow_key_bends_a_curve_with_one_moving_end_in_both_shapes() {
     curve_is_shared(&s, ids);
 }
 
-/// A drag of a corner or an edge that a shape picked by its fill shares moves it in every shape.
+/// A drag of a corner or an edge that a shape selected whole shares moves it in every shape.
 #[test]
 fn a_shape_selected_whole_gives_way_to_its_shared_points() {
     let whole = || {
         let (mut s, ids) = map();
-        click(&mut s, (150.0, 150.0), Mods::default());
+        run(&mut s, "select.set", json!({"ids": [ids[0]]}));
         assert_eq!(s.doc().unwrap().selection.objects, [ids[0]]);
         assert_eq!(picked(&s, &ids[..1]), [[]], "selected whole");
         (s, ids)

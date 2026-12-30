@@ -394,12 +394,13 @@ fn past_one_part(bytes: &[u8], allowance: u64) -> bool {
     })
 }
 
-/// The ICC profile of the image TIFF `bytes` are shown as, for which the image decoder gives `decoded`.
-/// The TIFF reader reads that of the first page of a file that is not a BigTIFF. That of a BigTIFF, also
-/// in colors that reader doesn't take, or of a later page, shown when the first is a reduced copy, is
-/// the decoder's.
+/// Returns the ICC profile for the page shown from TIFF `bytes`. For the first page of a classic TIFF,
+/// the TIFF reader supplies the profile. If it cannot read an ICC profile for that page, the result
+/// is `None` even if `decoded` contains a profile. The result is `decoded` for a BigTIFF, a later page,
+/// or a file whose first directory cannot be read.
 pub(super) fn tiff_profile(bytes: &[u8], decoded: Option<Vec<u8>>) -> Option<Vec<u8>> {
-    let first_page = craft_image_codecs::tiff_info(bytes).is_ok_and(|info| !info.big_tiff && info.default_page() == Some(0));
+    let classic = bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*");
+    let first_page = classic && craft_image_codecs::tiff_default_page(bytes).is_ok_and(|page| page.index == 0);
     if first_page { vectorcraft_doc::cmyk::tiff_icc_profile(bytes) } else { decoded }
 }
 

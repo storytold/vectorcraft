@@ -49,6 +49,22 @@ fn a_dynamic_instance_paints_one_object_its_own_way_and_stays_linked() {
     assert!(svg.to_ascii_lowercase().contains("#ff0000") || svg.contains("rgb(255,0,0)"), "{svg}");
 }
 
+/// A radial gradient given without a vector to an object selected in an instance fits that object with
+/// its aspect ratio and focal point.
+#[test]
+fn a_gradient_without_a_vector_keeps_its_aspect_and_focal_point_on_a_selected_object() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    let gradient = json!({"kind": "radial", "aspect": 50, "focalOffset": [0.4, -0.2]});
+    s.execute("paint.setFill", &json!({ "gradient": gradient })).unwrap();
+    let fill = node(&s, inst).extras().symbol_overrides[0].fill.clone();
+    let Some(Paint::Gradient(g)) = fill else { panic!("a gradient fill: {fill:?}") };
+    let drawn = g.resolve(Rect::new(60.0, 10.0, 100.0, 50.0));
+    assert_eq!(drawn.aspect, 0.5);
+    assert!(drawn.focal.is_some_and(|f| f.distance(craft_geom::Point::new(88.0, 28.0)) < 1e-9), "{drawn:?}");
+}
+
 #[test]
 fn static_symbols_and_bad_targets_are_refused() {
     let mut s = session();

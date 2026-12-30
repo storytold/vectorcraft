@@ -3042,6 +3042,23 @@ fn unreadable(e: impl std::fmt::Display) -> String {
     assert!(message_literals_in(&["engine"]).contains("Data Recovery can't keep copies in {path}: {e}"));
 }
 
+/// The list for translators has both sentences of an error with a count, each one whole.
+#[test]
+fn message_scan_reads_both_sentences_of_a_counted_error() {
+    let engine = message_literals_in(&["engine"]);
+    for m in [
+        "page {page}: `{name}` has {n} page",
+        "page {page}: `{name}` has {n} pages",
+        "page {page}: `{file}` has {n} artboard",
+        "page {page}: `{file}` has {n} artboards",
+    ] {
+        assert!(engine.contains(m), "the scan skips {m:?}");
+    }
+    for part in ["writes {others} other file with it", "writes {others} other files with it"] {
+        assert!(engine.iter().any(|m| m.contains(part)), "the scan skips {part:?}");
+    }
+}
+
 /// The scan reads the values of a local that a `.status(name)` shows, from the nearest `let` of
 /// that name in the same function whose block is still open at the call: a `format!` string and
 /// each arm of a `match`, a `'"'` arm included. It reads a local whose string holds `fn `. It

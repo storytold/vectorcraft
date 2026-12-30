@@ -373,6 +373,19 @@ impl Cells {
         }
         self.covered.get(self.next).filter(|cell| cell.text.start <= at)
     }
+
+    /// Is character `at` of the text, which is not before the last one asked for, in a covered cell?
+    pub(super) fn cover(&mut self, at: usize) -> bool {
+        self.at(at).is_some()
+    }
+
+    /// Does the covered cell with character `at` of the text, which is not before the last one asked for, end
+    /// after it? None: the character is in no covered cell.
+    pub(super) fn ends_after(&self, at: usize) -> Option<bool> {
+        let left = self.covered.get(self.next..).unwrap_or_default();
+        let cell = left.get(left.partition_point(|cell| cell.text.end <= at))?;
+        (cell.text.start <= at).then_some(cell.text.end == at + 1)
+    }
 }
 
 impl Reader<'_> {

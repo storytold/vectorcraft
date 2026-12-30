@@ -382,8 +382,56 @@ fn reading_gives_letters_in_the_area_room_before_earlier_context() {
     assert_eq!(read.pieces.iter().map(|pc| &pc.path).collect::<Vec<_>>(), [&straight, &later]);
 }
 
-/// The middle of the part that the d and the o join in lies outside the area. They tell that the I is a letter
-/// and are not listed, also when the area reaches past the middle of the d.
+#[test]
+fn cutting_gives_a_centered_part_room_before_an_earlier_group_at_the_edge() {
+    let mut s = session();
+    let across = touching::tests::touching("do", 36.0);
+    let b = across.bounding_box();
+    let centered = Affine::translate((2.0 * b.width(), 0.0)) * across.clone();
+    let area = Rect::new(b.center().x + 1.0, b.y0 - 1.0, centered.bounding_box().x1 + 1.0, b.y1 + 1.0);
+    let (img, _) = placed_image(&mut s, &Raster::from_fn(16, 16, |_, _| WHITE).encode_png());
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(img)).unwrap();
+    let piece = |group, path| inks::pieces_of(n, None, group, std::iter::once(path), &Appearance::default());
+    let mut others = piece(0, across);
+    others.extend(piece(1, centered));
+    let db = FontDb::global();
+    let search = inks::Search { db, d, first: &[], read: &[], script: None, tolerance: DEFAULT_TOLERANCE, area: Some(area) };
+    let faces = || vec![db.face("Source Sans 3", "Regular").unwrap()];
+    let read = |others, room| inks::read(&search, others, inks::Near::left(&[], &[]), room, faces).unwrap();
+    let mut room = touching::Room::new(0);
+    room.parts = 1;
+    let limited = read(others.clone(), room);
+    assert_eq!((limited.limited, limited.split_letters.len(), limited.from), (true, 2, vec![1, 1]));
+    let full = read(others, touching::Room::new(0));
+    assert_eq!((full.limited, full.split_letters.len(), full.from), (false, 4, vec![0, 1, 1]));
+}
+
+#[test]
+fn unread_shapes_across_an_area_edge_do_not_outvote_nearby_lettering() {
+    let mut s = session();
+    let straight = letter_at(&mut s, "I", 36.0, (300.0, 300.0));
+    let context = letter_at(&mut s, "T", 36.0, (350.0, 300.0));
+    let area = straight.bounding_box().inflate(3.0, 3.0);
+    let zigzag = BezPath::from_svg("M0 0H9V4.5H1.5V3H0Z M0 6H9V12H6V9H0Z").unwrap();
+    let mut paths = vec![straight.clone(), context];
+    paths.extend([0.0, 5.0, 10.0].map(|dy| Affine::translate((area.x0 - 8.0, area.y0 + dy)) * zigzag.clone()));
+    let paths = inks::in_area(paths, area);
+    assert_eq!(paths.len(), 5);
+    let (img, _) = placed_image(&mut s, &Raster::from_fn(16, 16, |_, _| WHITE).encode_png());
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(img)).unwrap();
+    let others = inks::pieces_of(n, None, 0, paths.into_iter(), &Appearance::default());
+    let db = FontDb::global();
+    let search = inks::Search { db, d, first: &[], read: &[], script: None, tolerance: 0.0, area: Some(area) };
+    let faces = || vec![db.face("Source Sans 3", "Regular").unwrap()];
+    let read = inks::read(&search, others, inks::Near::left(&[], &[]), touching::Room::new(0), faces).unwrap();
+    assert_eq!(read.from, [0]);
+    assert_eq!(read.pieces[0].path, straight);
+}
+
+/// The middle of the part that the d and the o join in lies outside the area. They tell that the I is a letter,
+/// and only the d is listed, when the area reaches past its middle.
 #[test]
 fn touching_letters_outside_an_area_tell_that_a_straight_letter_in_it_is_lettering() {
     let mut s = session();
@@ -407,12 +455,21 @@ fn touching_letters_outside_an_area_tell_that_a_straight_letter_in_it_is_letteri
         inks::read(&search, pieces, inks::Near::left(&[], &[]), touching::Room::new(0), faces).unwrap()
     };
     assert_eq!(read(narrow, vec![straight.clone()]).from.len(), 0, "an I alone shows no lettering");
-    for area in [narrow, past_the_d] {
+    for (area, from) in [(narrow, vec![0]), (past_the_d, vec![0, 1])] {
         assert!(!area.contains(around.center()));
         let both = read(area, vec![straight.clone(), joined.clone()]);
-        assert_eq!(both.from, [0], "{area:?}");
+        assert_eq!(both.from, from, "{area:?}");
         assert_eq!(both.pieces[0].path, straight);
     }
+    // Shapes across the edge that are no letters leave a letter in the area listed.
+    let letter = touching::tests::touching("d", 36.0);
+    let b = letter.bounding_box();
+    let zigzag = |y: f64| Affine::translate((b.x0 - 11.0, y)) * BezPath::from_svg("M0 0H9V4.5H1.5V3H0Z M0 6H9V12H6V9H0Z").unwrap();
+    let shapes = vec![letter.clone(), zigzag(b.y0), zigzag(b.y0 + 13.0)];
+    let area = b.inflate(3.0, 3.0);
+    assert_eq!(inks::in_area(shapes.clone(), area).len(), 3, "both shapes reach into the area");
+    let one = read(area, shapes);
+    assert_eq!((one.from, &one.pieces[0].path), (vec![0], &letter));
 }
 
 /// The letters in the area come first, so that a limit drops those around them before it drops any of them.
@@ -426,8 +483,11 @@ fn a_long_row_around_a_straight_letter_brings_its_closest_letters_along() {
     assert!(read.len() > 1 && read.len() < group.len(), "{} of {}", read.len(), group.len());
     assert_eq!(read[..2], [straight, bent(59.0 * 40.0)]);
     // With a letter that is more than a solid shape in the area, only what is in the area is read.
-    let read = inks::in_area(group, Rect::new(2350.0, -10.0, 3020.0, 50.0));
+    let read = inks::in_area(group.clone(), Rect::new(2350.0, -10.0, 3020.0, 50.0));
     assert_eq!(read.len(), 2);
+    // A letter that reaches into the area comes after those in it, as it may be touching letters.
+    let read = inks::in_area(group, Rect::new(2335.0, -10.0, 3020.0, 50.0));
+    assert_eq!((read.len(), &read[2]), (3, &bent(58.0 * 40.0)));
 }
 
 #[test]
@@ -440,7 +500,8 @@ fn a_narrow_area_through_two_badges_reads_both_inks() {
     let (pieces, ..) = retype_pieces_in(&s.doc().unwrap().doc, &[NodeId(img)], Some(128), Some(strip)).unwrap();
     let in_badge = |top, bottom, other| {
         let badge = xf.transform_rect_bbox(Rect::new(60.0, top, 440.0, bottom));
-        pieces.iter().filter(|p| p.other.is_some() == other && badge.contains(p.path.bounding_box().center())).count()
+        let middle = |p: &super::super::Piece| p.path.bounding_box().center();
+        pieces.iter().filter(|p| p.other.is_some() == other && badge.contains(middle(p)) && strip.contains(middle(p))).count()
     };
     assert_eq!(in_badge(30.0, 190.0, true), 1, "the light t");
     assert_eq!(in_badge(230.0, 390.0, false), 1, "the dark T");
@@ -830,6 +891,33 @@ fn both_inks_share_the_letters_and_the_comparisons_of_one_command() {
     assert!(reused.found[1].iter().flatten().any(|m| m.ch == 'y' && !m.exact), "the admitted key works even after a key is left out");
     let full = read(0, MAX_PIECES);
     assert_eq!((full.pieces.len(), full.limited), (0, true), "the first ink has as many letters as one command may");
+}
+
+#[test]
+fn a_centered_letter_gets_the_last_near_key_before_an_earlier_ink_group() {
+    let mut s = session();
+    let edge = letter_at(&mut s, "B", 36.0, (40.0, 100.0));
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "y", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(img)).unwrap();
+    let (traced, ..) = retype_pieces(d, &[NodeId(img)], Some(128)).unwrap();
+    let letter = traced[0].path.clone();
+    let (edge_box, letter_box) = (edge.bounding_box(), letter.bounding_box());
+    let left = letter_box.x0 - edge_box.width();
+    let area = Rect::new(left, letter_box.y0, letter_box.x1, letter_box.y1);
+    // The area starts one quarter of the way from the middle of the B to its right edge.
+    let edge = Affine::translate((left - edge_box.width() / 8.0 - edge_box.center().x, letter_box.center().y - edge_box.center().y)) * edge;
+    let piece = |group, path| inks::pieces_of(n, None, group, std::iter::once(path), &Appearance::default());
+    let mut pieces = piece(0, edge);
+    pieces.extend(piece(1, letter));
+    let db = FontDb::global();
+    let search = inks::Search { db, d, first: &[], read: &[], script: None, tolerance: DEFAULT_TOLERANCE, area: Some(area) };
+    let faces = || vec![db.face("Source Sans 3", "Regular").unwrap()];
+    let near = near_with_used(MAX_NEAR_KEYS - 1, &[]);
+    let read = inks::read_for_list(&search, pieces, near, touching::Room::new(0), faces).unwrap();
+    assert_eq!(read.from, [1]);
+    assert!(read.limited);
+    assert!(read.found[0].iter().flatten().any(|m| m.ch == 'y' && !m.exact));
 }
 
 #[test]

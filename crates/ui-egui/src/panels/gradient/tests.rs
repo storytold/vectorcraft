@@ -48,6 +48,23 @@ fn a_panel_edit_refused_while_a_run_holds_the_documents_shows_its_error() {
     });
 }
 
+/// The ramp shown for a selection of different fills is the last gradient without its placement, aspect ratio included.
+#[test]
+fn the_ramp_of_mixed_fills_has_no_aspect_ratio() {
+    let mut app = app(json!({"color": "#336699"}));
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("paint.setFill", json!({"color": "#993333"})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut last = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Conic, ..Default::default() });
+    last.pin(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+    last.geom.as_mut().unwrap().aspect = -0.5;
+    last.shape = last.own_shape();
+    last.geom = None;
+    app.session.last_gradient = last;
+    let ramp = fill_draft(&app).expect("different fills").ramp(&app);
+    assert_eq!((ramp.gradient.kind, ramp.shape), (GradientKind::Conic, None));
+}
+
 #[test]
 fn text_range_fill_drafts_use_only_selected_characters() {
     for (start, end) in [(0, 2), (2, 4), (1, 3)] {

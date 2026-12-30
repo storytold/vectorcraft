@@ -1171,7 +1171,7 @@ fn node_image_bytes_match(doc: &Document, n: &Node, filter: Option<&dyn Fn(&Node
 /// `written` is the art before preparation that the files can show and `regions` the areas they
 /// show. When there is no region and that art is all of `prepared`, `check` does not run. When
 /// `shared` returns the flattener's lowest resolution (the flattener draws overlapping objects
-/// into one image, with one work allowance) and whether it leaves out the layers at 0% opacity,
+/// into one image, with one work allowance) and whether it leaves out all layers at 0% opacity,
 /// `check` is given the art over [`with_overlapping_art`]'s areas instead (the whole document if
 /// that list is empty), and its prepared images are checked over `regions`. The notes of
 /// [`contour_warnings_over`], or with a flattener [`flattened_contour_warnings_over`], follow when
@@ -1237,9 +1237,10 @@ pub(crate) fn contour_warnings_over(
 }
 
 /// [`contour_warnings_over`] for the flattener, whose lowest resolution is `ppi` and which leaves out
-/// the layers at 0% opacity with `omits_clear`. It draws the art that overlaps into one image, so art
+/// all layers at 0% opacity with `omits_clear`. It draws the art that overlaps into one image, so art
 /// beside a region can turn a gradient that reaches the region into an
-/// image, and `prepare` gets that art too ([`with_overlapping_art`]). Without a contour gradient in the
+/// image, and `prepare` gets that art too ([`with_overlapping_art`]), but not for art in the layers that
+/// draws nothing. Without a contour gradient in the
 /// art that reaches the regions there is no note. With one, a gradient beside the regions that art over
 /// them overlaps can give the note.
 pub(crate) fn flattened_contour_warnings_over(
@@ -1252,7 +1253,8 @@ pub(crate) fn flattened_contour_warnings_over(
     if !regions.is_empty() && !holds_contour(&raster_art_over_any(doc, regions), hidden) {
         return vec![];
     }
-    contour_warnings_over(doc, &with_overlapping_art(doc, regions, ppi, omits_clear), hidden, prepare)
+    let areas = with_overlapping_art(&crate::cmd::flatten::without_clear_art(doc), regions, ppi, omits_clear);
+    contour_warnings_over(doc, &areas, hidden, prepare)
 }
 
 /// Whether the art of `doc`, a symbol or pattern that it uses, or a brush can hold a contour gradient.
@@ -1268,9 +1270,9 @@ fn holds_contour(doc: &Document, hidden: HiddenArtwork) -> bool {
 /// `regions` followed by one box per region, grown until the art reaching that region and its
 /// box draws nothing outside the box. Measures whole objects and their brush art with a 1 pt antialiasing margin;
 /// groups, and layers with their own appearance or transparency, count whole. Layers at the top of
-/// the document at 0% opacity are left out with `omits_clear`. Each area reaches one flattener pixel
-/// further at `ppi`, as the flattener's images do. An empty list means the whole document when any
-/// region does not settle after 16 rounds, or when `regions` is empty.
+/// the document at 0% opacity count only if they knock out art and `omits_clear` is false.
+/// Each area reaches one flattener pixel further at `ppi`, as the flattener's images do. An empty list
+/// means the whole document when any region does not settle after 16 rounds, or when `regions` is empty.
 fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64, omits_clear: bool) -> Vec<craft_geom::Rect> {
     if regions.is_empty() {
         return vec![];
@@ -1283,7 +1285,8 @@ fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64, 
     let Some(bounds) = bounds else { return areas };
     let margin = 1.0 / crate::cmd::flatten::raster_scale(bounds, ppi);
     let boxes = vectorcraft_render::drawn_bounds_with_brush_art_each(&symbols, |measure| {
-        let mut objects: Vec<_> = doc.layers.iter().filter(|l| !omits_clear || l.opacity > 0.0).map(AsRef::as_ref).collect();
+        let knockout = !omits_clear && doc.page_knockout;
+        let mut objects: Vec<_> = doc.layers.iter().filter(|l| !vectorcraft_flatten::draws_nothing(l, knockout)).map(AsRef::as_ref).collect();
         let mut boxes = vec![];
         while let Some(node) = objects.pop() {
             if !node.visible {
@@ -1378,6 +1381,7 @@ fn flatten_warning_overlap_keeps_whole_groups_and_both_margins() {
     clear.children_mut().unwrap().push(Arc::new(bar));
     clear.opacity = 0.0;
     doc.layers.push(Arc::new(clear));
+    doc.page_knockout = true;
     for (omits_clear, right) in [(true, 44.0), (false, 62.0)] {
         let areas = with_overlapping_art(&doc, &[region], 72.0, omits_clear);
         assert_eq!(areas, vec![region, Rect::new(9.75, 0.0, right, 10.0)], "{omits_clear}");
@@ -1829,7 +1833,8 @@ pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::
 /// template sublayers once the objects are in their layers. An instance whose art an appearance reads is
 /// measured by the copy of its symbol that the file draws ([`Document::with_read_symbols_apart`]). The
 /// file holds only the objects [`alone`], so the objects that are left out decide nothing about the
-/// symbols that the exported ones show.
+/// symbols that the exported ones show. When the copies that their clipping paths make do not fit in the
+/// limit on generated objects, those paths are open ([`opened_crop`]).
 pub(super) fn crop_by(doc: &Document, ids: &[NodeId], kind: CropKind) -> Option<craft_geom::Rect> {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let alone = alone(doc, ids);
@@ -1838,10 +1843,24 @@ pub(super) fn crop_by(doc: &Document, ids: &[NodeId], kind: CropKind) -> Option<
     let filtered = apart.without_template_sublayers();
     // The file draws brush art without the fills that Don't Fill Open Paths leaves out.
     let filtered = filtered.with_open_fills_hidden();
-    let symbols = filtered.symbol_boxes();
+    let opened = opened_crop(&filtered, &drawn, &keep);
+    let (measured, drawn) = opened.as_ref().map_or((&*filtered, &drawn), |d| (d, &d.layers));
+    let symbols = measured.symbol_boxes();
     let bounds = drawn.iter().filter_map(|l| kind.bounds(&symbols, l, &keep)).reduce(|a, b| a.union(b));
     let layout = || drawn.iter().filter_map(|l| kind.layout(&symbols, l, &keep)).reduce(|a, b| a.union(b));
     bounds.or_else(layout)
+}
+
+/// `doc` with `layers`, which hold the exported objects `keep`, to measure their crop in when the copies in
+/// the clipping paths do not fit ([`vectorcraft_render::encode::opened_for_size`]). A clipping path in
+/// `keep`, or with one of those objects in it, contributes to the crop. `None` when the copies fit.
+fn opened_crop(doc: &Document, layers: &[Arc<Node>], keep: &HashSet<NodeId>) -> Option<Document> {
+    let picked = |clip: &Node| {
+        let mut found = false;
+        clip.walk(&mut |n| found |= keep.contains(&n.id));
+        found
+    };
+    vectorcraft_render::encode::opened_for_size(doc, layers, &picked)
 }
 
 /// The layers of `apart`, the objects `keep` [`alone`] with the symbols that appearances read apart
@@ -1885,11 +1904,13 @@ fn restore_picked_clips(n: &mut Arc<Node>, held: &Arc<Node>, keep: &HashSet<Node
 }
 
 /// `doc` with only objects `ids`, each in the layers and groups that hold it ([`enclosed`], made
-/// visible), to measure them. A template layer that holds one of them shows it. It has all resources
-/// of `doc`: a file of the objects is a [`cut_out`].
+/// visible), to measure them. Hidden and template layers in `ids` are editing data and are left out.
+/// A template layer that holds one of the other objects shows it. It has all resources of `doc`:
+/// a file of the objects is a [`cut_out`].
 pub(super) fn alone(doc: &Document, ids: &[NodeId]) -> Document {
     let mut d = doc.clone();
-    d.layers = enclosed(doc, &ids.iter().copied().collect(), true);
+    let keep = ids.iter().copied().filter(|id| !doc.node(*id).is_some_and(|n| n.is_layer() && (!n.visible || n.is_template()))).collect();
+    d.layers = enclosed(doc, &keep, true);
     d
 }
 
@@ -1975,6 +1996,9 @@ pub(crate) struct ObjectCrops<'a> {
     symbols: SymbolBoxes<'a>,
     /// The layers, groups and compound paths met, without the members a crop leaves out ([`holder_part`]).
     holders: RefCell<HashMap<NodeId, Node>>,
+    /// Whether the copies that all the clipping paths of the document make pass the limit. When they do
+    /// not, those of one object do not either.
+    copies_pass: OnceCell<bool>,
 }
 
 impl<'a> ObjectCrops<'a> {
@@ -1983,7 +2007,7 @@ impl<'a> ObjectCrops<'a> {
     /// ([`Document::without_template_sublayers`]) and with the open fills hidden that it does not
     /// draw ([`Document::with_open_fills_hidden`]).
     pub(crate) fn new(doc: &'a Document, drawn: &'a Document) -> Self {
-        Self { doc, symbols: drawn.symbol_boxes(), holders: RefCell::new(HashMap::new()) }
+        Self { doc, symbols: drawn.symbol_boxes(), holders: RefCell::new(HashMap::new()), copies_pass: OnceCell::new() }
     }
 
     /// The [`export_crop`] of object `id` alone, and with `art` the same bounds without brush art,
@@ -2002,12 +2026,25 @@ impl<'a> ObjectCrops<'a> {
         Document::empty_template_sublayers(std::slice::from_mut(&mut part));
         // Each crop has its own measurement limits, as in `isolated`.
         let keep = HashSet::from([id]);
-        let crop = CropKind::Art
-            .bounds(&self.symbols.unmeasured(), &part, &keep)
-            .or_else(|| CropKind::Art.layout(&self.symbols.unmeasured(), &part, &keep))?;
-        let without_brush_art = |n: &Node| vectorcraft_render::effect_bounds_without_brush_art(&self.symbols, n);
-        let plain = if art { crop_of(&part, &keep, &without_brush_art) } else { None };
+        let opened = self.opened(&part, &keep);
+        let boxes = opened.as_ref().map(Document::symbol_boxes);
+        let symbols = boxes.as_ref().unwrap_or(&self.symbols);
+        let part = opened.as_ref().and_then(|d| d.layers.first()).unwrap_or(&part);
+        let crop = CropKind::Art.bounds(&symbols.unmeasured(), part, &keep).or_else(|| CropKind::Art.layout(&symbols.unmeasured(), part, &keep))?;
+        let without_brush_art = |n: &Node| vectorcraft_render::effect_bounds_without_brush_art(symbols, n);
+        let plain = if art { crop_of(part, &keep, &without_brush_art) } else { None };
         Some((crop, plain.unwrap_or(crop)))
+    }
+
+    /// The document to measure `part` in, the layer around the exported object `keep`, when the copies in
+    /// its clipping paths do not fit ([`opened_crop`]).
+    fn opened(&self, part: &Arc<Node>, keep: &HashSet<NodeId>) -> Option<Document> {
+        let doc = self.symbols.document();
+        let pass = || vectorcraft_render::effects::clip_copies_pass_limit(doc, &self.doc.layers);
+        if !*self.copies_pass.get_or_init(pass) {
+            return None;
+        }
+        opened_crop(doc, std::slice::from_ref(part), keep)
     }
 }
 
@@ -2165,7 +2202,20 @@ impl OutputCrops {
 
     /// [`Self::isolated`] with the crop of `kind`.
     pub(super) fn isolated_as(&self, ids: &[NodeId], name: &str, kind: CropKind) -> Option<(Document, craft_geom::Rect)> {
-        let bounds = self.crop_as(ids, kind)?;
+        self.isolated_on(ids, name, kind, |_| None)
+    }
+
+    /// [`Self::isolated_as`], on the artboard that `page` gives for the crop instead of the crop itself
+    /// when it gives one.
+    pub(super) fn isolated_on(
+        &self,
+        ids: &[NodeId],
+        name: &str,
+        kind: CropKind,
+        page: impl FnOnce(craft_geom::Rect) -> Option<craft_geom::Rect>,
+    ) -> Option<(Document, craft_geom::Rect)> {
+        let crop = self.crop_as(ids, kind)?;
+        let bounds = page(crop).unwrap_or(crop);
         Some((cut_out(&self.doc, ids, bounds, name), bounds))
     }
 }
@@ -2176,7 +2226,7 @@ pub(crate) fn isolated(doc: &Document, ids: &[NodeId], name: &str, base: LinkBas
     OutputCrops::of(doc, ids, base).isolated(ids, name)
 }
 
-/// `doc`, objects alone ([`isolated`]), without the template sublayers that the crop leaves out, when
+/// `doc`, objects alone ([`isolated`]), with its template layers emptied ([`Document::without_template_layers_for_output`]), when
 /// the file that command `cmd` writes in format `f` with options `p` is a legacy version 7 `.ai`
 /// file: it draws the art of template layers and has no editing data. `None` when `doc` is written as
 /// it is.
@@ -2184,7 +2234,7 @@ pub fn for_format(cmd: &str, f: &Format, p: &Value, doc: &Document) -> Option<Do
     if !super::save::legacy_file(cmd, f, p) {
         return None;
     }
-    match doc.without_template_sublayers() {
+    match doc.without_template_layers_for_output() {
         Cow::Owned(d) => Some(d),
         Cow::Borrowed(_) => None,
     }
@@ -2233,6 +2283,8 @@ struct Selected {
     bounds: craft_geom::Rect,
     /// Whether measuring the selection used an outline that kept its inner lobes.
     lobe_fallback: bool,
+    /// The warning when the crop was measured with clipping paths open.
+    opened_clips: Option<&'static str>,
     /// The notes on options that the format doesn't read.
     unused: Vec<String>,
 }
@@ -2240,7 +2292,8 @@ struct Selected {
 impl Selected {
     /// `warnings`, the encoder's, with the notes from before it ran.
     fn notes(&self, mut warnings: Vec<String>) -> Vec<String> {
-        for note in self.lobe_fallback.then_some(STROKE_OUTLINE_LOBES).into_iter().chain(self.unused.iter().map(String::as_str)) {
+        let measured = self.lobe_fallback.then_some(STROKE_OUTLINE_LOBES).into_iter().chain(self.opened_clips);
+        for note in measured.chain(self.unused.iter().map(String::as_str)) {
             if !warnings.iter().any(|w| w == note) {
                 warnings.push(note.to_owned());
             }
@@ -2271,13 +2324,14 @@ fn selected(s: &Session, p: &Value, path: Option<&str>) -> Result<Selected> {
     let p = selection_page_params(C, f, &p)?;
     check_linked_scripts(C, f.id, s.doc()?, &p)?;
     let st = s.doc()?;
-    let (selection, lobe_fallback) = with_lobe_fallback(|| selection_doc(st, C, f.id));
+    let ((selection, lobe_fallback), opened_clips) =
+        crate::cmd::rasterfx::with_opened_clip_warning(|| with_lobe_fallback(|| selection_doc(st, C, f.id)));
     let (d, bounds) = selection?;
     // The selected objects' links are looked for from the document they are in.
     let links = LinkPaths::of(st);
     check_images_in(C, f.id, &d, links.base(), &p)?;
     let doc = for_format(C, f, &p, &d).unwrap_or(d);
-    Ok(Selected { f, params: p, doc, links, bounds, lobe_fallback, unused })
+    Ok(Selected { f, params: p, doc, links, bounds, lobe_fallback, opened_clips, unused })
 }
 
 impl Session {

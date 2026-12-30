@@ -2437,13 +2437,46 @@ fn a_one_way_cmyk_profile_warns_when_a_layer_becomes_rgb() {
     let mut gradient = layer("Gradient", [0, 0, 0, 0], [0; 4]);
     gradient.blocks.push((*b"GdFl", vec![0; 8]));
     for (left, want) in [(0, 1), (1, 0)] {
-        let inks = L { rect: [0, left, 1, left + 1], clipped: true, ..ink(255) };
-        let layers = [gradient.clone(), L { clipped: true, ..red() }, inks];
-        let (s, r) = open(&cmyk_file(1, 1, &layers, 8, &resources), json!({}));
-        assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "inks at {left}: merged");
+        let inks = L { rect: [0, left, 1, left + 1], ..ink(255) };
+        let clipped = |l: L| L { clipped: true, ..l };
+        // The RGB fill and the inks clipped one by one, and in a group.
+        let apart = vec![gradient.clone(), clipped(red()), clipped(inks.clone())];
+        let grouped = vec![gradient.clone(), group_end(), red(), inks, clipped(group("Group", b"norm"))];
+        for (what, layers) in [("apart", apart), ("grouped", grouped)] {
+            let (s, r) = open(&cmyk_file(1, 1, &layers, 8, &resources), json!({}));
+            assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "{what}, inks at {left}: merged");
+            let warnings = r["warnings"].as_array().unwrap();
+            let said = warnings.iter().filter(|w| w.as_str() == Some(super::psdread::UNUSABLE_INK_PROFILE)).count();
+            assert_eq!(said, want, "{what}, inks at {left}: {warnings:?}");
+        }
+    }
+}
+
+/// The inks of a merge with an RGB fill don't warn where a knockout above them cleared them, or where
+/// the layer mask of their Pass Through group hides them. What clears or hides the fill's pixel leaves
+/// the inks, which warn.
+#[test]
+fn inks_cleared_or_hidden_in_a_merge_give_no_warning_of_a_one_way_profile() {
+    let resources = super::tests_psdread::icc_resource(&super::tests_psdread::one_way_ink_profile());
+    let ink = |left| L { inks: Some([0, 255, 255, 255]), ..layer("Cyan", [0, left, 1, left + 1], [0, 0, 0, 255]) };
+    let color = descriptor(&[(b"redFloat", 1.0), (b"greenFloat", 0.0), (b"blueFloat", 0.0)]);
+    let red = L { blocks: vec![(*b"SoCo", color)], ..layer("Red", [0, 0, 0, 0], [0; 4]) };
+    let cut = |left| vec![group_end(), red.clone(), ink(1), knockout(ink(left), 1, 0), group("Group", b"norm")];
+    let masked = |mask: [u8; 2]| {
+        let pass = L { mask: Some(([0, 0, 1, 2], 0, 0, mask.to_vec())), ..group("Pass", b"pass") };
+        let clipped = L { clipped: true, ..group("Clipped", b"norm") };
+        vec![red.clone(), group_end(), red.clone(), group_end(), ink(1), pass, clipped]
+    };
+    for (what, layers, want) in
+        [("cleared inks", cut(1), 0), ("inks beside the cut", cut(0), 1), ("hidden inks", masked([255, 0]), 0), ("shown inks", masked([0, 255]), 1)]
+    {
+        let (s, r) = open(&cmyk_file(2, 1, &layers, 8, &resources), json!({}));
+        let top = &s.doc().unwrap().doc.layers;
+        let merged = if name(&top[0]) == "Group" { top[0].children().unwrap() } else { top };
+        assert_eq!(merged.len(), 1, "{what}: merged");
         let warnings = r["warnings"].as_array().unwrap();
         let said = warnings.iter().filter(|w| w.as_str() == Some(super::psdread::UNUSABLE_INK_PROFILE)).count();
-        assert_eq!(said, want, "inks at {left}: {warnings:?}");
+        assert_eq!(said, want, "{what}: {warnings:?}");
     }
 }
 

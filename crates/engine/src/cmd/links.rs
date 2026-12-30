@@ -96,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Changed Links",
             [],
             None,
-            "{} read again the active document's linked files that changed on disk since they were last seen (size, modification time or content), whatever Preferences → File Handling → Update Links says; the desktop app looks every two seconds and follows that preference. A file that is not at its link's path is looked for as links.check does. Files seen for the first time are only remembered. One undo step → {updated: [ids], ask: [], modified: []}",
+            "{} read again the active document's linked files that changed on disk since they were last seen (size, modification time or content), except those whose content the document already shows, whatever Preferences → File Handling → Update Links says; the desktop app looks every two seconds and follows that preference. A file that is not at its link's path is looked for as links.check does. Files seen for the first time are only remembered. One undo step → {updated: [ids], ask: [], modified: []}",
             has_doc,
             crate::link_watch::update_changed
         ),
@@ -317,6 +317,42 @@ pub(crate) fn watched_links_of(d: &Document, ids: Option<&[NodeId]>) -> Vec<Watc
         .filter(|g| !g.ids.is_empty())
         .map(|g| WatchedLink { ids: ids_json(&g.ids), plates: g.plate_files.into_iter().map(|f| f.name).collect(), link: g.link })
         .collect()
+}
+
+impl WatchedLink {
+    /// Whether one of the objects `ids` has the link.
+    pub(crate) fn is_of(&self, ids: &std::collections::HashSet<u64>) -> bool {
+        self.ids.iter().any(|id| ids.contains(id))
+    }
+}
+
+/// What the links of a document keep of the files that its objects show, by the objects' ids.
+pub(crate) struct KeptFiles(std::collections::HashMap<u64, Rc<(LinkInfo, Vec<PlateFile>)>>);
+
+impl KeptFiles {
+    /// Those of `d`. An object whose content still has to be read from its file is left out, except a placed
+    /// document that shows its saved preview, which counts as read ([`read_blob`]).
+    pub(crate) fn of(d: &Document) -> Self {
+        let mut kept = std::collections::HashMap::new();
+        for g in groups(d, None).into_iter().filter(|g| !stale(d, g)) {
+            let files = Rc::new((g.link, g.plate_files));
+            kept.extend(g.ids.iter().map(|id| (id.0, Rc::clone(&files))));
+        }
+        Self(kept)
+    }
+
+    /// Whether object `id` shows the file at `place` as that file is now: with `size` bytes that have `hash`,
+    /// modified at `modified` (ms). As in [`probe`], only a plate file has to keep its time too.
+    pub(crate) fn has(&self, id: u64, place: &WatchedPlace, (size, modified): (u64, u64), hash: &str) -> bool {
+        let Some((link, plates)) = self.0.get(&id).map(|files| &**files) else { return false };
+        if place.path == place.main {
+            return link.hash.as_deref() == Some(hash);
+        }
+        plates.iter().any(|plate| {
+            (plate.size, plate.modified, plate.hash.as_deref()) == (size, modified, Some(hash))
+                && super::place::dcs::plate_file_path(&place.main, &plate.name).as_ref() == Some(&place.path)
+        })
+    }
 }
 
 /// A place links lead to: that of a link's file, or of a plate file beside it of an image placed from
@@ -3796,16 +3832,6 @@ fn svg_written_with_placed(d: &Document, hidden: bool, tiny: bool) -> (super::cl
 pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboard::Clipboard {
     use super::clipboard::Clipboard;
 
-    fn restore<T>(all: &mut [T], drawn: Vec<T>, name: fn(&T) -> &str) {
-        // A name means the first definition that has it, so that one goes into the map last.
-        let mut drawn: BTreeMap<String, T> = drawn.into_iter().rev().map(|t| (name(&t).to_owned(), t)).collect();
-        for t in all {
-            if let Some(whole) = drawn.remove(name(t)) {
-                *t = whole;
-            }
-        }
-    }
-
     // `bare`: outside those images, where the art of placed files has no masks either.
     let gather = |src: &Document, nodes: Vec<Node>, bare: bool| Clipboard::gather_with_placed(src, nodes, &|n| svg_written(d, n, hidden, bare)).0;
     let masked = svg_written_art(d, hidden, false);
@@ -3834,10 +3860,56 @@ pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboar
     reached.graph_designs = used.graph_designs;
     resources(&mut reached, &mut images);
     let drawn = gather(&whole, images, false);
-    restore(&mut bare.symbols, drawn.symbols, |s| &s.name);
-    restore(&mut bare.patterns, drawn.patterns, |p| &p.name);
-    restore(&mut bare.graph_designs, drawn.graph_designs, |g| &g.name);
+    restore_definitions(&mut bare.symbols, drawn.symbols, |s| &s.name);
+    restore_definitions(&mut bare.patterns, drawn.patterns, |p| &p.name);
+    restore_definitions(&mut bare.graph_designs, drawn.graph_designs, |g| &g.name);
     gather(&bare, used.nodes, true)
+}
+
+/// `d` without the opacity masks that an SVG Tiny 1.2 file leaves out ([`svg_tiny_source_art`]), its
+/// placed documents still placed. The masks in the art of placed files stay.
+pub(crate) fn without_svg_tiny_masks(d: &Document) -> Document {
+    use super::clipboard::Clipboard;
+
+    let resources = |doc: &mut Document, images: &mut Vec<Node>| {
+        for s in &mut doc.symbols {
+            s.art = vectorcraft_doc::symbol_overrides::root_shown(&s.art);
+            drop_masks_outside_images(d, Arc::make_mut(&mut s.art), images);
+        }
+        let designs = doc.graph_designs.iter_mut().map(|g| &mut g.art);
+        for n in designs.chain(doc.patterns.iter_mut().flat_map(|p| &mut p.art)) {
+            drop_masks_outside_images(d, Arc::make_mut(n), images);
+        }
+    };
+    let mut bare = d.clone();
+    let mut images = vec![];
+    for l in &mut bare.layers {
+        drop_masks_outside_images(d, Arc::make_mut(l), &mut images);
+    }
+    resources(&mut bare, &mut vec![]);
+    // Only definitions that the remaining layer art reaches can supply raster candidates.
+    let used = Clipboard::gather(&bare, bare.layers.iter().map(|n| (**n).clone()).collect());
+    let mut reached = d.clone();
+    reached.symbols = used.symbols;
+    reached.patterns = used.patterns;
+    reached.graph_designs = used.graph_designs;
+    resources(&mut reached, &mut images);
+    let drawn = Clipboard::gather(d, images);
+    restore_definitions(&mut bare.symbols, drawn.symbols, |s| &s.name);
+    restore_definitions(&mut bare.patterns, drawn.patterns, |p| &p.name);
+    restore_definitions(&mut bare.graph_designs, drawn.graph_designs, |g| &g.name);
+    bare
+}
+
+/// Put each of `drawn` in the place of the definition in `all` that its name means.
+fn restore_definitions<T>(all: &mut [T], drawn: Vec<T>, name: fn(&T) -> &str) {
+    // A name means the first definition that has it, so that one goes into the map last.
+    let mut drawn: BTreeMap<String, T> = drawn.into_iter().rev().map(|t| (name(&t).to_owned(), t)).collect();
+    for t in all {
+        if let Some(whole) = drawn.remove(name(t)) {
+            *t = whole;
+        }
+    }
 }
 
 /// Take the opacity masks out of `n` (an object of `d`) and its members, except those inside an
@@ -4694,11 +4766,12 @@ pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) {
     for (i, found) in targets {
         s.active = Some(i);
         s.sync_front_profiles();
-        // A file that can't be read leaves what its objects show: links.check reports it.
         if found.found_elsewhere {
             let roots = caller_roots(&s.documents()[i]);
+            // test-lint: allow dropped-edit a file that can't be read leaves what its objects show, and links.check reports it
             let _ = crate::file_access::confine(roots.as_ref(), || update_where(s, Some(found.ids), None, Some(Arc::new(found.links)), None));
         } else {
+            // test-lint: allow dropped-edit a file that can't be read leaves what its objects show, and links.check reports it
             let _ = update_where(s, None, Some(&path), None, None);
         }
     }
@@ -5036,6 +5109,8 @@ fn update_where(
         Some(ahead) => ahead.take_places(),
         None => FilePlaces::find(&st.doc, ids.as_deref(), LinkBase::of(st), &included),
     };
+    // The objects that already show their files as those are.
+    let mut unchanged = vec![];
     for mut file in FileToUpdate::all(&st.doc, ids.as_deref(), &places, &policies, &included) {
         let updated = match ahead.as_mut().and_then(|ahead| ahead.take(&file)) {
             Some(updated) => updated,
@@ -5044,7 +5119,7 @@ fn update_where(
         file.group.matched.clone_from(&matched);
         match updated {
             Updated::Missing => missing.extend(ids_json(&file.group.ids)),
-            Updated::Unchanged => {}
+            Updated::Unchanged => unchanged.extend(file.group.ids.iter().map(|id| id.0)),
             Updated::Read(read) => reads.push((file.group, *read)),
             Updated::Refused(why) => warnings.push(why),
         }
@@ -5076,6 +5151,7 @@ fn update_where(
     warnings.extend(read_notes.profiles.warnings());
     warnings.extend(read_notes.colors.warnings());
     clear_markers(s, &updated)?;
+    s.note_newer_updates(updated.iter().copied().chain(unchanged));
     let mut out = json!({ "updated": updated, "missing": missing });
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
@@ -5477,6 +5553,7 @@ fn relink_with(s: &mut Session, p: &Value, ahead: Option<&RelinkRead>) -> Result
     not_found.sort();
     not_found.dedup();
     clear_markers(s, &relinked)?;
+    s.note_newer_updates(relinked.iter().copied());
     let mut out = json!({ "relinked": relinked, "notFound": not_found });
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
@@ -5505,10 +5582,14 @@ fn unpreserved_note(doc: &Document, reads: &[(Vec<NodeId>, Read)]) -> Option<Str
         .filter(|id| stored(doc, **id).is_some_and(Node::is_distorted_image))
         .map(|id| id.0.to_string())
         .collect();
-    let images = if ids.len() == 1 { "image" } else { "images" };
-    (!ids.is_empty()).then(|| {
-        format!("preserve was not applied to {images} {}: an image changed by Perspective Distort or Free Distort keeps its corners", ids.join(", "))
-    })
+    match ids.as_slice() {
+        [] => None,
+        [id] => Some(format!("preserve was not applied to image {id}: an image changed by Perspective Distort or Free Distort keeps its corners")),
+        _ => {
+            let ids = ids.join(", ");
+            Some(format!("preserve was not applied to images {ids}: an image changed by Perspective Distort or Free Distort keeps its corners"))
+        }
+    }
 }
 
 /// `links.relink {scope: "missingInFolder"}`: the other missing links of `st` (not `given`; only
@@ -6351,6 +6432,11 @@ impl EmbedRead {
         Ok(Self { links, policies, files, looked_from: (shown.path, shown.links_from), made })
     }
 
+    /// Whether one of the objects still has its link in `st` ([`Session::still_linked`]).
+    pub fn has_targets(&self, st: &crate::DocState) -> bool {
+        !self.links.left_in(st).is_empty()
+    }
+
     /// What the objects show in the document of `st` as it is now: Update Links reads a changed file
     /// again, and undoing it can show a preview again. An object that was given another link since is
     /// left out ([`Session::still_linked`]).
@@ -6674,15 +6760,17 @@ fn convert_image(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool, 
     let (width, height) = img.dimensions();
     let own = matches!(img.layout(), ChannelLayout::Rgb | ChannelLayout::Rgba);
     let converts = || !colorized && vectorcraft_doc::source_icc::source_profile(img.icc.as_deref(), own).is_some();
+    // The pixels are converted from their 8-bit numbers, as [`converted_colors`] converts the colors of
+    // the image's mask, so that each of those still matches every pixel it names.
     let raw = match format {
         Format::Jpeg => {
             let icc = img.icc.clone().filter(|icc| own && vectorcraft_doc::cmyk::valid_icc(icc, *b"RGB "));
-            let rgba = if icc.is_some() || colorized { img.to_rgba8() } else { vectorcraft_doc::source_icc::shown_rgba8(&img) };
+            let rgba = if icc.is_some() || colorized { img.to_rgba8() } else { vectorcraft_doc::source_icc::shown_rgba8_by_number(&img) };
             let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
             Image::from_raw(width, height, ChannelLayout::Rgb, SampleType::U8, rgb).map_err(|e| e.to_string())?.with_icc(icc)
         }
         Format::Gif | Format::Bmp if converts() => {
-            let rgba = vectorcraft_doc::source_icc::shown_rgba8(&img);
+            let rgba = vectorcraft_doc::source_icc::shown_rgba8_by_number(&img);
             let px = rgba.as_chunks::<4>().0.iter();
             let (layout, samples) = match img.layout() {
                 ChannelLayout::Gray => (ChannelLayout::Gray, px.map(|p| p[0]).collect()),

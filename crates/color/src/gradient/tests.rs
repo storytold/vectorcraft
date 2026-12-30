@@ -66,6 +66,76 @@ fn sample_endpoints_and_mid() {
     assert!((mid - 0.5).abs() < 1e-5);
 }
 
+/// A gradient without a vector fits each box with the aspect ratio of its shape and with its focal
+/// point at the same place in the ellipse. Pinning keeps what it draws.
+#[test]
+fn a_shape_gives_a_fitted_gradient_its_aspect_and_focal_point() {
+    let paint = |kind| GradientPaint::new(Gradient { kind, ..Gradient::default() });
+    let mut placed = paint(GradientKind::Radial);
+    let mut geom = GradientGeom { start: Point::new(50.0, 50.0), end: Point::new(90.0, 50.0), aspect: 0.5, focal: None };
+    geom.set_focal(Some(Point::new(60.0, 55.0)));
+    placed.geom = Some(geom);
+    let in_ellipse = |g: &GradientGeom| g.unit_frame().unwrap().inverse() * g.focal.unwrap();
+    let fitted = GradientPaint { geom: None, shape: placed.own_shape(), ..placed };
+    for on in [Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(100.0, 0.0, 400.0, 80.0)] {
+        let drawn = fitted.resolve(on);
+        assert!((drawn.aspect - 0.5).abs() < 1e-9, "{drawn:?}");
+        assert!((drawn.start - on.center()).hypot() < 1e-9, "{drawn:?}");
+        assert!((in_ellipse(&drawn) - in_ellipse(&geom)).hypot() < 1e-6, "{drawn:?}");
+        let mut pinned = fitted.clone();
+        pinned.pin(on);
+        assert_eq!((pinned.geom, pinned.shape), (Some(drawn), None));
+    }
+
+    // Only a conic is mirrored, and only a kind around a center has a shape.
+    let mirrored = GradientGeom { aspect: -0.5, focal: None, ..geom };
+    for (kind, aspect) in [(GradientKind::Conic, -0.5), (GradientKind::Diamond, 0.5), (GradientKind::Linear, 1.0)] {
+        let g = GradientPaint { shape: Some(mirrored), ..paint(kind) };
+        assert_eq!(g.resolve(Rect::new(0.0, 0.0, 10.0, 10.0)).aspect, aspect, "{kind:?}");
+    }
+    let round = GradientGeom { aspect: 1.0, focal: None, ..geom };
+    for (kind, geom) in [(GradientKind::Linear, mirrored), (GradientKind::Conic, round)] {
+        assert_eq!(GradientPaint { geom: Some(geom), ..paint(kind) }.own_shape(), None, "{kind:?}");
+    }
+}
+
+/// Between two fitted conic gradients that sweep opposite ways the sweep turns over halfway, also when both are flat, which
+/// only the sign of their zero aspect ratios tells.
+#[test]
+fn fitted_conic_gradients_turn_their_sweep_over_halfway() {
+    let conic = |aspect| {
+        let shape = GradientGeom { start: Point::ORIGIN, end: Point::new(1.0, 0.0), aspect, focal: None };
+        GradientPaint { shape: Some(shape), ..GradientPaint::new(Gradient { kind: GradientKind::Conic, ..Gradient::default() }) }
+    };
+    for (size, steps) in [(0.0, [0.0, 0.0]), (0.5, [0.5, -0.5])] {
+        let (one, other) = (conic(size), conic(-size));
+        for (t, size) in [(0.25, steps[0]), (0.75, steps[1])] {
+            let aspect = one.shape_between(&other, t).unwrap().aspect;
+            assert!((aspect - size).abs() < 1e-9, "{aspect} at {t}");
+            assert_eq!(aspect.is_sign_negative(), t > 0.5, "{aspect} at {t}");
+        }
+        assert_eq!(one.shape_between(&one, 0.5), one.shape);
+    }
+}
+
+/// A radial or diamond gradient that a file gives a negative aspect ratio is drawn with its size,
+/// and its shape keeps the focal point on the same side of the vector.
+#[test]
+fn a_negative_aspect_from_a_file_draws_as_its_size() {
+    let on = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let geom = GradientGeom { start: on.center(), end: Point::new(100.0, 50.0), aspect: -0.5, focal: Some(Point::new(60.0, 60.0)) };
+    let in_ellipse = |g: &GradientGeom| g.unit_frame().unwrap().inverse() * g.focal.unwrap();
+    for (kind, aspect) in [(GradientKind::Radial, 0.5), (GradientKind::Diamond, 0.5), (GradientKind::Conic, -0.5)] {
+        let placed = GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient { kind, ..Gradient::default() }) };
+        let own = placed.resolve(on);
+        assert_eq!(own, GradientGeom { aspect, ..geom }, "{kind:?}");
+        let fitted = GradientPaint { geom: None, shape: placed.own_shape(), ..placed };
+        let drawn = fitted.resolve(on);
+        assert_eq!(drawn.aspect, aspect, "{kind:?}");
+        assert!((in_ellipse(&drawn) - in_ellipse(&own)).hypot() < 1e-9, "{kind:?}: {drawn:?}");
+    }
+}
+
 /// A linear gradient from `a` to `b`, linked to the swatches "First" and "Second".
 fn two_swatches(a: Color, b: Color) -> Gradient {
     let stop = |c, name: &str, at| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, c) };
@@ -1152,6 +1222,13 @@ fn placements_interpolate_by_middle_angle_and_length() {
     let turned = GradientGeom { focal: Some(Point::new(0.0, 5.0)), ..linear((0.0, 0.0), (0.0, 10.0)) };
     let g = focal.lerp(&turned, GradientKind::Radial, 0.5);
     assert!(g.focal.is_some_and(|f| f.distance(g.start.midpoint(g.end)) < 1e-6), "{g:?}");
+    // Between radials that draw alike, one with a negative aspect from a file, the focal point stays.
+    let round = GradientGeom { aspect: 0.5, focal: Some(Point::new(4.0, 1.0)), ..linear((0.0, 0.0), (10.0, 0.0)) };
+    let negative = GradientGeom { aspect: -0.5, ..round };
+    for (from, to) in [(round, negative), (negative, round)] {
+        let g = from.lerp(&to, GradientKind::Radial, 0.5);
+        assert!(g.aspect == 0.5 && g.focal.is_some_and(|f| close(f, Point::new(4.0, 1.0))), "{g:?}");
+    }
     // Between a conic and its mirror image the sweep turns over without going flat.
     for magnitude in [1.0_f64, 0.0] {
         let original = GradientGeom { aspect: magnitude, ..linear((0.0, 0.0), (10.0, 0.0)) };
@@ -2299,6 +2376,21 @@ fn ink_pixels_dither_only_the_inks_the_ramp_has() {
     }
     assert!(noisy.iter().zip(&plain).any(|(n, p)| n[3] != p[3]), "K gets its own noise");
     assert!(noisy.iter().zip(&plain).any(|(n, p)| (n[0] != p[0]) != (n[3] != p[3])), "the noise differs from channel to channel");
+}
+
+/// White, and a channel that is full from end to end, get no noise in an RGB image, so an image that is
+/// converted to inks puts none of them where the gradient has none.
+#[test]
+fn rgb_pixels_have_no_noise_in_a_full_channel() {
+    let b = Rect::new(0.0, 0.0, 64.0, 4.0);
+    let stops = [(0.0, 1.0), (0.5, 1.0), (1.0, 0.5)].map(|(offset, green)| GradientStop::new(offset, Color::rgb(1.0, green, 1.0)));
+    let g = GradientPaint::new(Gradient { dither: true, ..Gradient::new(GradientKind::Linear, stops.to_vec()) });
+    let [noisy, plain] = [true, false].map(|fill| g.pixels(b, b, 64, 4, fill, &Color::to_rgb).collect::<Vec<_>>());
+    assert_eq!((noisy.len(), plain.len()), (256, 256));
+    assert_ne!(noisy, plain, "the green has noise");
+    assert_eq!(noisy.iter().filter(|p| [p[0], p[2]] != [255; 2]).count(), 0, "red and blue stay full");
+    let white = noisy.iter().zip(0..).filter(|(_, i)| i % 64 < 32);
+    assert_eq!(white.filter(|(p, _)| p[1] != 255).count(), 0, "the white half stays white");
 }
 
 #[test]

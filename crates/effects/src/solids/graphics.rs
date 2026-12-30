@@ -724,6 +724,53 @@ enum NotMapped {
     Full,
 }
 
+/// `path`, filled by `rule`, through `map` as [`map_path`] draws it, and the rule that fills the
+/// result. Of a path that is partly at or behind the eye, the part in front is drawn. Fails with
+/// [`NotMapped::Behind`] when no part is in front. A path that the path operations refuse to cut is cut
+/// as straight pieces ([`cut_straight`]), and an evaluation that requires whole effects fails
+/// ([`crate::try_whole_effects`]). One with too many of those pieces fails with [`NotMapped::Behind`]
+/// too, so it is left out alone.
+fn map_front(path: &PathData, rule: FillRule, map: &FaceMap, affine: Option<Affine>, room: usize) -> Result<(BezPath, FillRule), NotMapped> {
+    match map_path(path, map, affine, room) {
+        Err(NotMapped::Behind) => {
+            let part = path.bounds().and_then(|b| map.mapped_part(b)).ok_or(NotMapped::Behind)?;
+            let area = polygons_path([part.as_slice()]);
+            let op = craft_pathops::BoolOp::Intersect;
+            if let Ok(cut) = craft_pathops::try_boolean(path, rule, &area, FillRule::NonZero, op, craft_pathops::DEFAULT_PRECISION) {
+                return map_path(&cut, map, affine, room).map(|mapped| (mapped, FillRule::NonZero));
+            }
+            crate::note_incomplete_effect();
+            let cut = cut_straight(path, part).ok_or(NotMapped::Behind)?;
+            map_path(&cut, map, affine, room).map(|mapped| (mapped, rule)).map_err(|_| NotMapped::Behind)
+        }
+        done => done.map(|mapped| (mapped, rule)),
+    }
+}
+
+/// The part of `path` inside the convex polygon `window`, which the fill rule of `path` fills: each
+/// contour cut into straight pieces ([`straight_pieces`]) and clipped on its own. `None` when there are
+/// too many of those pieces.
+fn cut_straight(path: &PathData, mut window: Vec<Point>) -> Option<PathData> {
+    if lap::turn(&window) < 0.0 {
+        window.reverse();
+    }
+    let pieces = straight_pieces(&path.to_bezpath(), &mut 0)?;
+    let cut: Vec<Vec<Point>> = pieces.iter().map(|contour| map_art::clip_convex(contour, &window)).collect();
+    Some(polygons_path(cut.iter().map(Vec::as_slice)))
+}
+
+/// One path of `polygons`, each a closed contour. Those without corners are left out.
+fn polygons_path<'a>(polygons: impl IntoIterator<Item = &'a [Point]>) -> PathData {
+    let mut out = BezPath::new();
+    for polygon in polygons {
+        let Some((&first, rest)) = polygon.split_first() else { continue };
+        out.move_to(first);
+        rest.iter().for_each(|p| out.line_to(*p));
+        out.close_path();
+    }
+    PathData::from_bezpath(&out)
+}
+
 /// Curve `c` through `map`, cut into [`PERSPECTIVE_PIECES`] pieces. A piece that lies in front of
 /// the eye while a control point does not is split further ([`piece_to`]). `None` when part of a
 /// piece has no page point.
@@ -807,29 +854,7 @@ pub(super) fn face_art(
             }
             let placed = piece.path.transformed(place);
             let room = MAX_ELEMENTS - before;
-            let mut rule = piece.rule;
-            let mapped = match map_path(&placed, map, affine, room) {
-                Err(NotMapped::Behind) => {
-                    // Part of it is at or behind the eye: the part in front is drawn.
-                    let Some(part) = placed.bounds().and_then(|b| map.mapped_part(b)) else { continue };
-                    let Some(&first) = part.first() else { continue };
-                    let mut front = BezPath::new();
-                    front.move_to(first);
-                    part.iter().skip(1).for_each(|p| front.line_to(*p));
-                    front.close_path();
-                    let cut = craft_pathops::boolean(
-                        &placed,
-                        piece.rule,
-                        &PathData::from_bezpath(&front),
-                        FillRule::NonZero,
-                        craft_pathops::BoolOp::Intersect,
-                    );
-                    rule = FillRule::NonZero;
-                    map_path(&cut, map, affine, room)
-                }
-                done => done,
-            };
-            let mapped = match mapped {
+            let (mapped, rule) = match map_front(&placed, piece.rule, map, affine, room) {
                 Ok(mapped) => mapped,
                 Err(NotMapped::Full) => {
                     worked(room);
@@ -914,6 +939,8 @@ pub struct MeshGraphics {
     /// together. On a side, the opacity of the fill or stroke is in it too: the canvas draws the
     /// side's graphics within its surface.
     pub object: f32,
+    /// The color adjustments of the object, which [`mesh_graphics_art`] applies to the symbols' art.
+    pub recolor: Option<Arc<crate::ColorMap>>,
 }
 
 impl MeshGraphics {
@@ -953,10 +980,11 @@ pub(super) fn points_bounds(points: &[Point]) -> Option<Rect> {
 
 /// The art `graphics` draws on its face, flat in the art's plane or on the side unrolled, unshaded
 /// and unclipped: the fills and stroke outlines of each graphic ([`MappedGraphic`]) or of the symbol
-/// Map Art maps ([`SurfaceMap`]) at its place, back to front, as one group of objects with id `id`. A
-/// graphic whose symbol the document of `symbols` does not have, or whose art is past the limits of
-/// [`pieces_in`], is left out, as the canvas leaves it out. So are fills and strokes that draw
-/// nothing, such as those with no opacity, though they count in the bounds the art is placed by.
+/// Map Art maps ([`SurfaceMap`]) at its place, back to front, as one group of objects with id `id`, in the
+/// colors that [`MeshGraphics::recolor`] gives. A graphic whose symbol the document of `symbols` does not
+/// have, or whose art is past the limits of [`pieces_in`], is left out, as the canvas leaves it out. So are
+/// fills and strokes that draw nothing, such as those with no opacity, though they count in the bounds the
+/// art is placed by.
 /// Every call that shares `symbols` (the pictures of one export) reads each symbol once, within one
 /// work limit. `Ok(None)` when nothing is drawn; an error when the graphics' art draws more than
 /// [`MAX_ELEMENTS`] path elements together.
@@ -978,6 +1006,9 @@ pub fn mesh_graphics_art(symbols: &mut SymbolArt<'_>, id: NodeId, graphics: &Mes
             let mut paint = piece.paint.clone();
             if let Paint::Pattern { xf, .. } = &mut paint {
                 *xf = place * *xf;
+            }
+            if let Some(map) = &graphics.recolor {
+                crate::adjust::recolor_paint(symbols.document(), &mut paint, map);
             }
             let mut fill = FillLayer::new(paint);
             fill.opacity = piece.opacity;

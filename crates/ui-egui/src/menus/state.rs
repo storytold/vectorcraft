@@ -604,7 +604,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
             document_shown()
                 && app.last_pathfinder.as_ref().is_some_and(|op| {
                     let min = crate::panels::pathfinder::minimum_operands(op);
-                    crate::panels::pathfinder::operands(app) >= min
+                    crate::panels::pathfinder::operands_for(app, op) >= min
                 })
         }
         "file.export.pdf" | "ui.savePdfDialog" | "ui.fileInfoDialog" => app.session.active().is_some(),

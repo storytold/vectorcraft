@@ -63,7 +63,7 @@ pub(crate) use nodes::{
     MEASURES, OPACITY_KNOCKS_OUT,
 };
 #[cfg(test)]
-pub(crate) use paint::{CMYK_KEPT_BESIDE_SPOT, COVERED_SPOTS_SHOW, GRADIENTS_KNOCK_OUT, INK_COVERAGE, INK_SPACES, PDFA_KNOCKS_OUT};
+pub(crate) use paint::{CMYK_KEPT_BESIDE_SPOT, COVERED_SPOTS_SHOW, GRADIENTS_KNOCK_OUT, INK_COVERAGE, INK_SPACES, PDFA_KNOCKS_OUT, SOLIDS_KNOCK_OUT};
 #[cfg(test)]
 pub(crate) use tile_inks::TILES_KNOCK_OUT;
 pub(crate) use writer::{Sheet, Writer, luminosity_mask_groups, mask_art};
@@ -247,11 +247,16 @@ pub(crate) struct Exporter<'a> {
     tiles_overprint: bool,
     /// Whether what is drawn is the art of a brush on an overprinting stroke, and not the tiles of a pattern in it.
     brush_overprints: bool,
-    /// Whether the current paint blends in place of preserving the inks below it.
+    /// Whether the current paint blends in place of preserving the inks below it: it has a blend mode of its
+    /// own, or is in a fill, a stroke or an object of overprinting art with one.
     overprint_blends: bool,
     /// Whether a paint without ink still covers what was drawn before it: in a pattern cell that
-    /// draws its objects in a knockout group, or in an isolated transparency group.
+    /// draws its objects in a knockout group, in an isolated transparency group, or in an object whose
+    /// blend mode blends the inks below with themselves there.
     inkless_covers: bool,
+    /// Whether what is drawn is in an overprinting paint of an object whose blend mode blends the inks below
+    /// with themselves: a gradient without ink is written as a solid color there ([`Self::inkless_blend`]).
+    inkless_blends: bool,
     /// Whether this export is retrying with separate forms for streams with too many resources.
     split_resources: bool,
     /// Whether what is drawn is brush art or pattern tiles in the group of an opacity: the group knocks out
@@ -274,7 +279,7 @@ pub(crate) struct Exporter<'a> {
     tiles_knock_out: bool,
     /// How the objects in overprinting pattern tiles overlap, keyed in part by whether the page holds transparency groups.
     tile_inks: tile_inks::KnownTiles,
-    /// Which patterns nested too deep in such tiles are written as one paint with a blend mode.
+    /// Which patterns in such tiles, nested too deep or with too much in them, get one paint with a blend mode.
     blending_stand_ins: tile_inks::BlendingStandIns,
     /// Which patterns in see-through overprinting fills, drawn tile by tile, have tiles that blend with
     /// the art below them.
@@ -301,8 +306,13 @@ pub(crate) struct Exporter<'a> {
     inline_depth: u32,
     /// Pattern tiles being drawn inside pattern tiles ([`Self::tile_instances`]).
     pattern_depth: u32,
-    /// What the pattern tiles written one by one may still hold.
+    /// What the pattern tiles written one by one, and the periods of tiling patterns that count
+    /// ([`Self::period_copies`]), may still hold.
     pub(crate) tile_work: vectorcraft_effects::TileWork,
+    /// How many copies of its art the cell of each tiling pattern holds.
+    period_copies: vectorcraft_effects::PeriodCopies,
+    /// The cells of tiling patterns written on the page, or on one copy of its art.
+    period_cells: paint::PeriodCells,
     /// What those in knockout masks may still hold, counted apart from the others; what the others may
     /// while a knockout mask is being drawn.
     mask_tile_work: vectorcraft_effects::TileWork,

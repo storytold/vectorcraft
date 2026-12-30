@@ -634,8 +634,9 @@ impl Exporter<'_> {
     }
 
     /// Area gradients can paint every process ink as images. Pattern tiles drawn inline can mix their own inks.
-    /// The one paint of a pattern nested too deep ([`Self::one_paint_pattern`]) is drawn in the cell itself,
-    /// so its blend mode would reach the art below the fill.
+    /// The one paint of a pattern nested too deep, or that may have too much in its period
+    /// ([`Self::one_paint_pattern`]), is drawn in the cell itself, so its blend mode would reach the art
+    /// below the fill.
     fn paint_may_mix(&mut self, paint: &Paint, fill: bool, frame: Option<Affine>) -> bool {
         let Paint::Pattern { pattern, xf } = paint else {
             return matches!(paint, Paint::Gradient(_)) && self.area_paint(paint, fill);
@@ -644,7 +645,10 @@ impl Exporter<'_> {
         let Some(def) = doc.pattern(pattern) else { return false };
         // The objects of a tile are drawn one level below the fill that the tile is for.
         if !def.nests_too_deep(*xf, self.pattern_depth + 1) {
-            return frame.is_none_or(|at| !writes_tiling(def, at * *xf));
+            let instances = frame.is_none_or(|at| !writes_tiling(def, at * *xf));
+            if instances || !self.may_be_one_paint(def) {
+                return instances;
+            }
         }
         let (plate, brushes) = (self.brush_plate.is_some(), &self.brushes);
         *self.blending_stand_ins.entry((std::ptr::from_ref(def).addr(), plate)).or_insert_with(|| {
@@ -678,7 +682,7 @@ pub(super) type KnownTiles = HashMap<(usize, u32, TilePlace, bool), TileInks>;
 /// be drawn already placed.
 pub(super) type BlendingTiles = HashMap<(usize, u32, u32, bool), bool>;
 
-/// Whether the one paint of a pattern nested too deep has a blend mode, by the address of the pattern and
+/// Whether the one paint of a pattern whose tiles aren't written has a blend mode, by the address of the pattern and
 /// whether it is written on a plate. Many patterns can be painted with the same one.
 pub(super) type BlendingStandIns = HashMap<(usize, bool), bool>;
 

@@ -7,6 +7,6 @@ fn refusal(id: &str, params: serde_json::Value) -> String {
 
 /// The keys of `transparency.set` and `object.setProps`, sorted.
 const TRANSPARENCY_KEYS: [(&str, &[&str]); 2] = [
-    ("transparency.set", &["aligned", "blend", "id", "ids", "isolate", "item", "knockout", "knockoutShape", "opacity", "target"]),
+    ("transparency.set", &["aligned", "blend", "id", "ids", "isolate", "item", "knockout", "knockoutShape", "meshPoints", "opacity", "target"]),
     ("object.setProps", &["blend", "data", "id", "ids", "isolate", "knockout", "knockoutShape", "locked", "name", "opacity", "visible"]),
 ];

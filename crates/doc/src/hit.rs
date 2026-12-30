@@ -2915,7 +2915,7 @@ pub(crate) struct PreparedClip {
 /// Alternative filled areas within one required part of a clipping region.
 struct PreparedClipPart {
     regions: Vec<(BezPath, FillRule)>,
-    boundaries: std::cell::OnceCell<Vec<ClipBoundary>>,
+    boundaries: std::sync::OnceLock<Vec<ClipBoundary>>,
 }
 
 /// One filled area of a clipping region by its boundary.
@@ -4664,8 +4664,18 @@ fn locked_member(parent: &Node, id: NodeId, opt: HitOptions) -> Option<NodeId> {
 /// Does a click at `p` hit an object of `art` (the art [`drawn_art`] gives) that `accept` takes? The
 /// objects are tried front first, the members of an Intertwine group in the order they are drawn at
 /// `p` ([`hit_order`]), and `accept` is given the id and the hit kind of each object hit until it
-/// takes one.
+/// takes one. The art of a symbol instance ([`crate::NodeExtras::drawn_instance`]) is one object with
+/// the instance's id.
 fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &mut dyn FnMut(NodeId, HitKind) -> bool) -> bool {
+    if n.extras().drawn_instance {
+        let opt = HitOptions { clip_outlines: false, ..opt };
+        return pieces_hit(n, p, opt, symbols, &mut |_, kind| accept(n.id, kind));
+    }
+    pieces_hit(n, p, opt, symbols, accept)
+}
+
+/// [`art_hit`] with `accept` given the ids that the objects in `n` have, also in the art of an instance.
+fn pieces_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &mut dyn FnMut(NodeId, HitKind) -> bool) -> bool {
     if !opt.reaches_visible(n, false) {
         return false;
     }
@@ -8105,6 +8115,12 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
     fn collect_leaves(n: &Node, s: &SymbolBoxes, probe: &Probe, scope: Option<NodeId>, rules: Rules, outline: bool, out: &mut Vec<NodeId>) {
         let _kept = MasksKept::enter(n, false);
         match &n.kind {
+            // The art of a symbol instance is one object with the instance's id, as [`art_hit`] takes it.
+            NodeKind::Group { .. } if n.extras().drawn_instance => {
+                if touches(n, s, probe, scope, rules, outline) {
+                    out.push(n.id);
+                }
+            }
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children } => {
                 let outline = outline || previews_off(n);
                 // The members that the art its own geometry effects draw touches, and a group whose

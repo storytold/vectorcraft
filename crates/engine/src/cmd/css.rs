@@ -65,14 +65,18 @@ fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssShee
             return Ok((sheet, None));
         }
         let output = OutputCrops::of(doc, &pictures, super::links::LinkBase::of(st));
-        let sheet = output.measure(&pictures, |full| {
-            with_crops(full, |crops| {
-                css_rules_with(doc, &ids, &opts, &|n| match output.own(&[n.id]) {
-                    Some(own) => own.measure(&[n.id], |full| with_crops(full, |crops| crops.get(n.id, opts.position))),
-                    None => crops.get(n.id, opts.position),
+        let rules = || {
+            output.measure(&pictures, |full| {
+                with_crops(full, |crops| {
+                    css_rules_with(doc, &ids, &opts, &|n| match output.own(&[n.id]) {
+                        Some(own) => own.measure(&[n.id], |full| with_crops(full, |crops| crops.get(n.id, opts.position))),
+                        None => crops.get(n.id, opts.position),
+                    })
                 })
             })
-        });
+        };
+        let (mut sheet, opened_clips) = super::rasterfx::with_opened_clip_warning(rules);
+        sheet.warnings.extend(opened_clips.map(str::to_owned));
         Ok((sheet, Some(output)))
     })
 }

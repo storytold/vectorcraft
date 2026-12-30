@@ -987,6 +987,17 @@ pub(crate) fn outside_inputs() -> (u64, u64) {
     (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_state())
 }
 
+/// [`outside_inputs`] without which files the calling thread may read: what a tool keeps the art found
+/// for its hover by. The pointer events of automation and the canvas that shows the hover can have
+/// different access to files.
+pub(crate) fn hover_inputs() -> (u64, u64) {
+    #[cfg(test)]
+    if let Some(held) = crate::testutil::HELD_OUTSIDE_INPUTS.get() {
+        return held;
+    }
+    (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_revision())
+}
+
 /// The measurements for one key; a slot holds `None` until it is measured.
 struct Measured {
     revision: (u64, u64),
@@ -2501,6 +2512,18 @@ impl Tool for SelectionTool {
 
     fn busy(&self) -> bool {
         !matches!(self.state, State::Idle) || self.guide.busy()
+    }
+
+    fn holds_loaded_text(&self) -> bool {
+        matches!(self.state, State::Loaded(text) if !text.pressed()) && !self.guide.busy()
+    }
+
+    /// Text loaded from a port drops when its source type is gone, locked or hidden.
+    fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
+        if matches!(self.state, State::Loaded(text) if !text.has_source(cx)) {
+            self.state = State::Idle;
+        }
+        vec![]
     }
 
     fn keeps_cmd_press(&self, cx: &ToolContext, p: Point, mods: Mods) -> bool {

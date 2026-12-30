@@ -1048,7 +1048,8 @@ mod tests {
         use vectorcraft_color::{BlendMode, Color, Paint};
         use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
 
-        for stroke_only in [false, true] {
+        // A translucent object too keeps the blend mode on its fill here, and not on the group.
+        for (stroke_only, opacity) in [(false, 1.0), (true, 1.0), (false, 0.5)] {
             let mut session = editing_session();
             let id = add_named_path(&mut session, "Grouped", None);
             session
@@ -1063,14 +1064,17 @@ mod tests {
                         fill.blend = BlendMode::Multiply;
                         AppearanceItem::Fill(fill)
                     };
-                    doc.node_mut(id).unwrap().appearance.items = vec![item];
+                    let node = doc.node_mut(id).unwrap();
+                    node.appearance.items = vec![item];
+                    node.opacity = opacity;
                     Ok(())
                 })
                 .unwrap();
             let original = session.execute(QUERY, &json!({})).unwrap();
             let source = original["source"].as_str().unwrap();
-            assert!(marked_element(source, id).starts_with("<g "));
-            assert_eq!(source.matches("data-vc-source-path=").count(), 1, "stroke only: {stroke_only}");
+            let element = marked_element(source, id);
+            assert!(element.starts_with("<g ") && !element.contains("mix-blend-mode"), "opacity {opacity}: {element}");
+            assert_eq!(source.matches("data-vc-source-path=").count(), 1, "stroke only: {stroke_only}, opacity {opacity}");
             let draft = source.replace("C20 10 30 50 50 10", "C20 10 30 70 50 10");
             assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
             let current = session.execute(QUERY, &json!({})).unwrap();

@@ -325,7 +325,8 @@ fn plate_with_renderer(r: &mut Renderer, doc: &Document, plate: &str) -> Vec<u8>
 }
 
 /// 3D (Classic) with the shading color Black Overprint puts the shading on the black plate, shows
-/// it as the cyan darkened, and writes it to PDF as overprinting fills.
+/// it as the cyan darkened, and writes it to PDF as fills in Multiply, which keep the cyan below them
+/// without an overprint mark.
 #[test]
 fn classic_3d_black_overprint_shades_on_the_black_plate() {
     let doc = |params: Value| {
@@ -371,14 +372,17 @@ fn classic_3d_black_overprint_shades_on_the_black_plate() {
     }
     assert!(darker > 100, "the faces turned from the light are darker");
 
-    let pdf_overprints = |s: &mut Session| {
+    let pdf_states = |s: &mut Session| {
         let v = s.execute("document.exportPdf", &json!({"compression": {"compressText": false}, "preserveEditing": false})).unwrap();
         let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
-        String::from_utf8_lossy(&bytes).matches("/OP true/op true/OPM 1").count()
+        let text = String::from_utf8_lossy(&bytes);
+        ["/BM/Multiply", "/OP true/op true/OPM 1"].map(|state| text.matches(state).count())
     };
     let (mut over, mut black) = (over, black);
-    assert!(pdf_overprints(&mut over) > 0, "the black is written overprinting");
-    assert_eq!(pdf_overprints(&mut black), 0);
+    let [multiplied, marked] = pdf_states(&mut over);
+    assert!(multiplied > 0, "the black is written in Multiply");
+    assert_eq!(marked, 0, "a fill that only blends has no overprint mark");
+    assert_eq!(pdf_states(&mut black), [0, 0]);
 }
 
 /// A 100 pt square CMYK page with the spot inks Red Ink and Blue Ink.

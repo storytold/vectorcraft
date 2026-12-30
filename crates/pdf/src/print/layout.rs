@@ -309,7 +309,7 @@ impl<'a> Blanks<'a> {
         // The fills and strokes of the layer or group paint the shapes of its members, or of its
         // clipping path, where those draw nothing themselves, and strokes reach past the shapes.
         if n.appearance.paints_members() {
-            let shapes = if n.clips() { children.get(..1).unwrap_or_default() } else { children.as_slice() };
+            let shapes = n.clipping_path().map_or(children.as_slice(), std::slice::from_ref);
             // A visible, unpainted member lets art_draws check each container fill or stroke.
             let member = Node::path(n.id, Default::default(), Appearance::default());
             let mut container = Node::group(n.id, vec![Arc::new(member)]);
@@ -1043,5 +1043,25 @@ mod tests {
         found.sort_unstable();
         let want = [("First", true), ("Fourth", false), ("Marked", true), ("Missing", false), ("Second", true), ("Third", false)];
         assert_eq!(found, want);
+    }
+
+    /// The stroke of a clip group draws along its clipping path, below or above the art, and not along the art.
+    #[test]
+    fn the_stroke_of_a_clip_group_draws_along_its_clipping_path() {
+        use vectorcraft_color::{Color, Paint};
+
+        let doc = Document::new(400.0, 400.0);
+        let square =
+            |id, at: f64| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(at, at, at + 50.0, at + 50.0)), Appearance::default());
+        let (mut clip, art) = (square(1, 0.0), square(2, 200.0));
+        clip.set_clipping_path(true);
+        for members in [[&clip, &art], [&art, &clip]] {
+            let children = members.map(|n| Arc::new(n.clone())).to_vec();
+            let mut group = Node::new(NodeId(3), NodeKind::Group { children, clip: true });
+            group.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+            let mut blanks = Blanks::new(&doc);
+            let drawn = [0.0, 200.0].map(|at| blanks.draws(&group, Rect::new(at, at, at + 10.0, at + 10.0)));
+            assert_eq!(drawn, [true, false], "the clipping path at {:?}", group.clipping_path_index());
+        }
     }
 }

@@ -21,6 +21,7 @@ use crate::pixel::PixelSpace;
 use crate::util::{num, text};
 
 pub mod defaults;
+pub mod pictures;
 #[cfg(test)]
 mod tests;
 
@@ -302,9 +303,17 @@ const MAX_NUMBER_TEXT: usize = 327;
 /// it: each of `x`, `y`, `width` and `height` as ` height="…"` with the longest number.
 const REGION_ROOM: usize = 4 * (" height=\"\"".len() + MAX_NUMBER_TEXT);
 
-/// The longest form SVG output writes ([`svg11`]): room is left within [`SvgFilter::MAX_XML`], the
-/// longest filter SVG import reads, for the id written into it. Measured with [`written_len`].
+/// The longest form SVG output writes ([`svg11`]), without its pictures: room is left within
+/// [`SvgFilter::MAX_XML`], the longest filter SVG import reads, for the id written into it. Measured with
+/// [`written_len`].
 const MAX_WRITTEN_XML: usize = SvgFilter::MAX_XML - WRITTEN_ID_ROOM;
+
+/// Can SVG output write `xml` with `room` more bytes in a form that import reads back
+/// ([`MAX_WRITTEN_XML`], [`SvgFilter::MAX_PICTURES`])?
+fn is_short_enough_written(xml: &str, room: usize) -> bool {
+    let pictures = SvgFilter::pictures(xml);
+    written_len(xml).saturating_sub(pictures) + room <= MAX_WRITTEN_XML && pictures <= SvgFilter::MAX_PICTURES
+}
 
 /// How long `s` is as SVG output can write it and import reads it back: SVG output with the Latin-1
 /// encoding writes each character past U+00FF as `&#x…;`, which import keeps as text, so the
@@ -340,11 +349,13 @@ fn written_len(s: &str) -> usize {
 ///
 /// `None` when SVG 1.1 can't hold the filter: an `feBlend` mode SVG 1.1 lacks (`overlay` and the
 /// others in [`LATER_BLEND_MODES`]); an `feDropShadow` whose `flood-color` isn't a color, such as
-/// `currentColor` (resvg draws it black), or in a filter with `primitiveUnits="objectBoundingBox"`
-/// (where resvg fills an `feFlood` without a subregion over the object's box alone); more than
-/// [`MAX_PRIMITIVES`] primitives once the shadows are expanded; or more than [`MAX_WRITTEN_XML`]
-/// bytes. SVG output then leaves the filter out like other pixel effects, and exports that turn
-/// such effects into images draw the object as an image.
+/// `currentColor` (resvg draws it black), in a filter with `primitiveUnits="objectBoundingBox"`
+/// (where resvg fills an `feFlood` without a subregion over the object's box alone), or that reads a
+/// result whose subregion may not be the filter's region ([`uncut_results`]: the primitives written for
+/// it would not all be cut there); more than [`MAX_PRIMITIVES`] primitives once the shadows are
+/// expanded; or a form too long for import ([`is_short_enough_written`]). SVG output then leaves the
+/// filter out like other pixel effects, and exports that turn such effects into images draw the
+/// object as an image.
 fn svg11(xml: &str) -> Option<String> {
     use std::collections::HashSet;
     let (wrapped, _) = wrap(xml);
@@ -365,6 +376,12 @@ fn svg11(xml: &str) -> Option<String> {
     let named = |n: &roxmltree::Node| n.attribute("result").filter(|r| !r.trim().is_empty()).map(str::to_string);
     let mut names = Names { taken, written: primitives.iter().map(named).collect() };
     let drawn = results_of(&primitives);
+    let uncut = uncut_results(&primitives, &drawn);
+    let reads_cut =
+        |(i, n): (usize, &roxmltree::Node)| is_shadow(n) && read_by(&drawn, i, n.attribute("in")).is_some_and(|j| uncut.get(j) != Some(&true));
+    if primitives.iter().enumerate().any(reads_cut) {
+        return None;
+    }
     // Each input written as the primitive it reads when drawn: a result only usvg names (or one
     // with no name) as that primitive's written result, an unknown result as the previous
     // primitive's (`SourceGraphic` for the first), and an input usvg draws as `SourceGraphic` as
@@ -426,24 +443,17 @@ fn svg11(xml: &str) -> Option<String> {
         }
         out.push_str("</filter>");
     }
-    (written_len(&out) <= MAX_WRITTEN_XML).then_some(out)
+    is_short_enough_written(&out, 0).then_some(out)
 }
 
-/// The primitives of filter `f`, in order. usvg skips any other element in it, but stops there too
-/// when the element has a subregion without a size.
+/// The primitives of filter `f`, in order. usvg skips any other element in it.
 fn primitives_of<'a, 'i>(f: roxmltree::Node<'a, 'i>) -> Vec<roxmltree::Node<'a, 'i>> {
     f.children().filter(|c| c.is_element() && PRIMITIVES.contains(&c.tag_name().name())).collect()
 }
 
-/// The [`primitives_of`] filter `f` that usvg reads: those before the first element that stops it
-/// ([`without_size`]).
-fn read_primitives<'a, 'i>(f: roxmltree::Node<'a, 'i>) -> Vec<roxmltree::Node<'a, 'i>> {
-    let read = f.children().filter(roxmltree::Node::is_element).take_while(|n| !without_size(*n));
-    read.filter(|n| PRIMITIVES.contains(&n.tag_name().name())).collect()
-}
-
-/// Does the `width` or `height` of `n`, an element of a filter, give it a subregion without a size?
-/// `false` when that takes more than the attributes to tell, such as the size of the filter's region.
+/// Does the `width` or `height` of primitive `n` give it a subregion without a size? Its result is
+/// then clear, and the primitives after it still run. `false` when that takes more than the
+/// attributes to tell, such as the size of the filter's region.
 fn without_size(n: roxmltree::Node) -> bool {
     let length = |k: &str| n.attribute(k).filter(|v| !v.contains(char::is_whitespace)).map(|v| region_length(Some(v), 1.0, true));
     let none = |(from, size)| match (length(from), length(size)) {
@@ -479,11 +489,38 @@ fn results_of(primitives: &[roxmltree::Node]) -> Vec<String> {
     drawn
 }
 
-/// Whether every primitive that usvg reads ([`read_primitives`]) preserves transparency. Inputs read
-/// the source or earlier results, with unknown names reading the previous result or the source on the
-/// first primitive.
+/// Whether every primitive preserves transparency, as one without a size ([`without_size`]) does.
+/// Inputs read the source or earlier results, with unknown names reading the previous result or the
+/// source on the first primitive.
 fn needs_input(f: roxmltree::Node) -> bool {
-    read_primitives(f).iter().all(|p| vectorcraft_doc::appearance::INPUT_PRIMITIVES.contains(&p.tag_name().name()))
+    let keeps = |p: &roxmltree::Node| without_size(*p) || vectorcraft_doc::appearance::INPUT_PRIMITIVES.contains(&p.tag_name().name());
+    primitives_of(f).iter().all(keeps)
+}
+
+/// Which of `primitives`, whose results are named `results` ([`results_of`]), have no `x`, `y`,
+/// `width` or `height` and take the filter's region for their subregion: those that read the source
+/// or nothing, an `feTile`, and those that read the result of such a one.
+fn uncut_results(primitives: &[roxmltree::Node], results: &[String]) -> Vec<bool> {
+    let mut uncut: Vec<bool> = Vec::with_capacity(primitives.len());
+    for (i, n) in primitives.iter().enumerate() {
+        let own = ["x", "y", "width", "height"].iter().any(|a| n.has_attribute(*a));
+        let inputs = inputs_of(*n);
+        let whole = |input: &Option<&str>| read_by(results, i, *input).is_none_or(|j| uncut.get(j) == Some(&true));
+        let uncut_one = !own && (inputs.is_empty() || n.tag_name().name() == "feTile" || inputs.iter().any(whole));
+        uncut.push(uncut_one);
+    }
+    uncut
+}
+
+/// What primitive `n` reads: its `in`, its `in` and `in2`, or the `in` of each `feMergeNode`, `None`
+/// for one without a name; empty for a primitive that reads nothing.
+fn inputs_of<'a>(n: roxmltree::Node<'a, '_>) -> Vec<Option<&'a str>> {
+    match n.tag_name().name() {
+        "feFlood" | "feImage" | "feTurbulence" => vec![],
+        "feMerge" => n.children().filter(|c| c.tag_name().name() == "feMergeNode").map(|c| c.attribute("in")).collect(),
+        "feBlend" | "feComposite" | "feDisplacementMap" => vec![n.attribute("in"), n.attribute("in2")],
+        _ => vec![n.attribute("in")],
+    }
 }
 
 /// The primitive whose result primitive `i` reads as `input` (its `in`, for one), by index among the
@@ -498,33 +535,26 @@ fn read_by(results: &[String], i: usize, input: Option<&str>) -> Option<usize> {
 
 /// Does a blur reach the result of filter `f`: is an `feGaussianBlur` or `feDropShadow` with a
 /// `stdDeviation` other than zero its last primitive, or one that the last reads, also through others?
-/// The last is that of the ones usvg reads ([`read_primitives`]).
+/// The result of a primitive without a size ([`without_size`]) is clear and holds no blur.
 fn blurs_result(f: roxmltree::Node) -> bool {
-    let primitives = read_primitives(f);
+    let primitives = primitives_of(f);
     let results = results_of(&primitives);
     let mut reached = vec![false; primitives.len()];
     if let Some(last) = reached.last_mut() {
         *last = true;
     }
     for (i, p) in primitives.iter().enumerate().rev() {
-        if reached.get(i) != Some(&true) {
+        if reached.get(i) != Some(&true) || without_size(*p) {
             continue;
         }
-        let inputs: Vec<Option<&str>> = match p.tag_name().name() {
-            name @ ("feGaussianBlur" | "feDropShadow") => {
-                // Without one a shadow is blurred by 2 and a blur does nothing.
-                let blurred = |v: &str| numbers(v).is_some_and(|v| v.iter().any(|d| *d > 0.0));
-                if p.attribute("stdDeviation").map_or(name == "feDropShadow", blurred) {
-                    return true;
-                }
-                vec![p.attribute("in")]
+        if let name @ ("feGaussianBlur" | "feDropShadow") = p.tag_name().name() {
+            // Without one a shadow is blurred by 2 and a blur does nothing.
+            let blurred = |v: &str| numbers(v).is_some_and(|v| v.iter().any(|d| *d > 0.0));
+            if p.attribute("stdDeviation").map_or(name == "feDropShadow", blurred) {
+                return true;
             }
-            "feFlood" | "feImage" | "feTurbulence" => vec![],
-            "feMerge" => p.children().filter(|c| c.tag_name().name() == "feMergeNode").map(|c| c.attribute("in")).collect(),
-            "feBlend" | "feComposite" | "feDisplacementMap" => vec![p.attribute("in"), p.attribute("in2")],
-            _ => vec![p.attribute("in")],
-        };
-        for from in inputs.into_iter().filter_map(|input| read_by(&results, i, input)) {
+        }
+        for from in inputs_of(*p).into_iter().filter_map(|input| read_by(&results, i, input)) {
             if let Some(r) = reached.get_mut(from) {
                 *r = true;
             }
@@ -551,6 +581,28 @@ fn tiled(primitives: &[roxmltree::Node]) -> Vec<bool> {
         }
     }
     tiled
+}
+
+/// Where the subregion of each of `primitives` starts and ends along an axis, by its attributes
+/// `from` and `size`, in user units. One that sets neither has the union of the subregions of the
+/// results it reads. `None` for the filter's region, which one that reads the source or nothing and
+/// an `feTile` take, and for sides that can't be read here ([`sides_of`]).
+fn subregions(primitives: &[roxmltree::Node], from: &str, size: &str) -> Vec<Option<(f64, f64)>> {
+    let results = results_of(primitives);
+    let mut found: Vec<Option<(f64, f64)>> = Vec::with_capacity(primitives.len());
+    for (i, n) in primitives.iter().enumerate() {
+        let sides = if n.has_attribute(from) || n.has_attribute(size) {
+            sides_of(*n, from, size)
+        } else if n.tag_name().name() == "feTile" {
+            None
+        } else {
+            let read: Option<Vec<(f64, f64)>> =
+                inputs_of(*n).into_iter().map(|input| read_by(&results, i, input).and_then(|j| *found.get(j)?)).collect();
+            read.and_then(|read| read.into_iter().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))))
+        };
+        found.push(sides);
+    }
+    found
 }
 
 /// The result names of a filter's SVG 1.1 form ([`svg11`]): the names its elements use, and the
@@ -810,10 +862,11 @@ fn filter_element<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> Result<roxmltree:
 }
 
 /// Check filter `xml` and return its name (its `id`): one `<filter>` element with an `id`, up to
-/// [`SvgFilter::MAX_XML`] bytes, 1 to [`MAX_PRIMITIVES`] primitives, `feTurbulence` octaves up to
-/// [`MAX_OCTAVES`], `feConvolveMatrix` kernels up to [`MAX_KERNEL`] cells a side, morphology
-/// radii, standard deviations and kernel units up to [`MAX_RADIUS`], [`MAX_STD_DEVIATION`] and
-/// [`MAX_KERNEL_UNIT`], images only as PNG, JPEG, GIF or WebP `data:` URLs, that resvg can draw.
+/// [`SvgFilter::MAX_XML`] bytes beside its pictures and [`SvgFilter::MAX_PICTURES`] of them, 1 to
+/// [`MAX_PRIMITIVES`] primitives, `feTurbulence` octaves up to [`MAX_OCTAVES`], `feConvolveMatrix`
+/// kernels up to [`MAX_KERNEL`] cells a side, morphology radii, standard deviations and kernel units up
+/// to [`MAX_RADIUS`], [`MAX_STD_DEVIATION`] and [`MAX_KERNEL_UNIT`], images only as PNG, JPEG, GIF or
+/// WebP `data:` URLs, that resvg can draw.
 pub fn check(xml: &str) -> Result<String, String> {
     checked_form(xml).map(|(name, _)| name)
 }
@@ -897,10 +950,10 @@ pub fn writes_live(effects: &[vectorcraft_doc::Effect]) -> bool {
 const MAX_DEPTH: usize = 16;
 
 /// How long the form of a filter that is drawn may be: a checked filter (at most
-/// [`SvgFilter::MAX_XML`] bytes) with the region attributes and id that drawing writes into it.
-const MAX_DRAWN_XML: usize = 2 * SvgFilter::MAX_XML;
+/// [`SvgFilter::MAX_WITH_PICTURES`] bytes) with the region attributes and id that drawing writes into it.
+const MAX_DRAWN_XML: usize = SvgFilter::MAX_XML + SvgFilter::MAX_WITH_PICTURES;
 
-/// Filter `xml`, `wrapped` by [`wrap`], read as XML: refused past [`SvgFilter::MAX_XML`] bytes and,
+/// Filter `xml`, `wrapped` by [`wrap`], read as XML: refused past the limits of [`SvgFilter::fits`] and,
 /// before the parser (which recurses) sees it, when its elements nest deeper than [`MAX_DEPTH`].
 fn read<'a>(xml: &str, wrapped: &'a str) -> Result<roxmltree::Document<'a>, String> {
     within_size(xml)?;
@@ -1189,10 +1242,11 @@ pub fn primitive_forms(xml: &str) -> Option<Vec<String>> {
     Some(first_filter(tree.root())?.primitives().iter().map(|p| format!("{:?}", p.kind())).collect())
 }
 
-/// Is filter `xml` at most [`SvgFilter::MAX_XML`] bytes? Checked before the text is copied.
+/// Is filter `xml` within the limits of [`SvgFilter::fits`]? Checked before the text is copied.
 fn within_size(xml: &str) -> Result<(), String> {
-    if xml.len() > SvgFilter::MAX_XML {
-        return Err(format!("an SVG filter is at most {} KB", SvgFilter::MAX_XML / 1024));
+    if !SvgFilter::is_short_enough(xml) {
+        let (code, pictures) = (SvgFilter::MAX_XML / 1024, SvgFilter::MAX_PICTURES / 1024);
+        return Err(format!("an SVG filter is at most {code} KB without its images, and their data URLs take at most {pictures} KB in all"));
     }
     Ok(())
 }
@@ -1306,9 +1360,10 @@ fn region_attributes(region: Rect) -> Option<Attributes> {
     Some(std::iter::once(units).chain(sides.map(|(k, v)| (k, v.to_string()))).collect())
 }
 
-/// Filter `xml` (a rebuilt one, [`rebuilt`]) with `region`, in user units, as its region; `None`
-/// when `region` isn't finite.
-fn with_user_region(xml: &str, region: Rect) -> Option<String> {
+/// Filter `xml`, whose element is written without a namespace prefix (a rebuilt one, [`rebuilt`], is), with
+/// `region`, in user units, as its region. `None` when `region` isn't finite or `xml` isn't one filter element.
+/// It doesn't check that the filter can be drawn ([`check`]).
+pub fn with_user_region(xml: &str, region: Rect) -> Option<String> {
     let (wrapped, head) = wrap(xml);
     let doc = roxmltree::Document::parse(&wrapped).ok()?;
     let mut edits = vec![];
@@ -1346,14 +1401,41 @@ impl Canvas {
         }
         let primitives = primitives_of(f);
         let last = primitives.last();
-        for (n, tiled) in primitives.iter().zip(tiled(&primitives)) {
+        let along = subregions(&primitives, "x", "width").into_iter().zip(subregions(&primitives, "y", "height"));
+        for ((n, tiled), (x, y)) in primitives.iter().zip(tiled(&primitives)).zip(along) {
             set_attributes(*n, head, self.offsets(*n), &mut edits)?;
             if self.placed {
                 let others = if tiled { Lines::Size } else { Lines::Nearest };
                 let lines = self.cut_by_last.map(|cut| if cut && Some(n) == last { Lines::Around } else { others });
-                set_attributes(*n, head, self.subregion(*n, lines), &mut edits)?;
+                // A tile whose size comes from the results it is made of gets that size as its own:
+                // on the pixels nearest to each of them, their union can have another.
+                let sides = if tiled && n.tag_name().name() != "feOffset" { [x, y] } else { own_sides(*n) };
+                set_attributes(*n, head, self.subregion(sides, lines), &mut edits)?;
             }
         }
+        edited(xml, edits)
+    }
+
+    /// Filter `xml` (a rebuilt one, [`rebuilt`]) with a subregion around `region`, the filter's, on
+    /// its last primitive, which had none and read the source: without it, one that only reads
+    /// results is cut to theirs. The primitive's lengths are measured from `origin`.
+    fn uncut(&self, xml: &str, region: Rect, origin: Point) -> Option<String> {
+        let (wrapped, head) = wrap(xml);
+        let doc = roxmltree::Document::parse(&wrapped).ok()?;
+        let last = *primitives_of(filter_element(&doc).ok()?).last()?;
+        let room = edge_room(self.outer);
+        let around = region.inflate(region.width() + room, region.height() + room);
+        let sides = [
+            ("x", (around.x0 - origin.x) / self.unit.0),
+            ("y", (around.y0 - origin.y) / self.unit.1),
+            ("width", around.width() / self.unit.0),
+            ("height", around.height() / self.unit.1),
+        ];
+        if !sides.iter().all(|(_, v)| v.is_finite()) {
+            return None;
+        }
+        let mut edits = vec![];
+        set_attributes(last, head, sides.map(|(k, v)| (k, v.to_string())).into(), &mut edits)?;
         edited(xml, edits)
     }
 
@@ -1380,11 +1462,10 @@ impl Canvas {
             .collect()
     }
 
-    /// The subregion of primitive `n` on whole pixels of the canvas, its sides along x and along y
-    /// at `lines` ([`on_lines`]). In a turned view, where the canvas's lines don't run along them,
-    /// only sides that go `Around` are changed.
-    fn subregion(&self, n: roxmltree::Node, lines: [Lines; 2]) -> Attributes {
-        let [x, y] = own_sides(n);
+    /// A primitive's subregion on whole pixels of the canvas, its sides along x and along y at
+    /// `lines` ([`on_lines`]). In a turned view, where the canvas's lines don't run along them, only
+    /// sides that go `Around` are changed.
+    fn subregion(&self, [x, y]: [Option<(f64, f64)>; 2], lines: [Lines; 2]) -> Attributes {
         let mut set = vec![];
         let [within_x, within_y] = lines.map(|l| if l == Lines::Size { self.region } else { self.cut });
         for (sides, from, size, within, lines, map) in [
@@ -1486,8 +1567,9 @@ fn sides_of(n: roxmltree::Node, from: &str, size: &str) -> Option<(f64, f64)> {
 }
 
 /// The sides, along x and along y, of the subregion that resvg cuts the result of primitive `n` to,
-/// in user units; `None` along an axis where it is the filter's region. resvg doesn't cut an
-/// `feOffset`, and fits an `feImage` to its subregion.
+/// in user units; `None` along an axis where `n` doesn't set both: it then takes them from the results
+/// it reads or the filter's region. resvg doesn't cut an `feOffset`, and fits an `feImage` to its
+/// subregion.
 fn own_sides(n: roxmltree::Node) -> [Option<(f64, f64)>; 2] {
     if matches!(n.tag_name().name(), "feOffset" | "feImage") {
         return [None; 2];
@@ -1495,20 +1577,16 @@ fn own_sides(n: roxmltree::Node) -> [Option<(f64, f64)>; 2] {
     [sides_of(n, "x", "width"), sides_of(n, "y", "height")]
 }
 
-/// The sides that the last primitive of filter `f` cuts the result to ([`own_sides`]). None when an
-/// element of `f`, a primitive or not, has a subregion that can't be read here: usvg stops at one
-/// without a size, and the result is then another primitive's.
+/// The sides that the last primitive of filter `f` cuts the result to ([`own_sides`]). None when that
+/// primitive sets an `x`, `y`, `width` or `height` that can't be read here.
 fn cut_of(f: roxmltree::Node) -> [Option<(f64, f64)>; 2] {
-    let read = |n: roxmltree::Node| {
+    let read = |n: &roxmltree::Node| {
         [("x", "width"), ("y", "height")].into_iter().all(|(from, size)| {
             let whole = !n.has_attribute(from) && !n.has_attribute(size);
-            whole || sides_of(n, from, size).is_some()
+            whole || sides_of(*n, from, size).is_some()
         })
     };
-    if !f.children().filter(roxmltree::Node::is_element).all(read) {
-        return [None; 2];
-    }
-    primitives_of(f).last().map_or([None; 2], |n| own_sides(*n))
+    primitives_of(f).last().filter(|n| read(n)).map_or([None; 2], |n| own_sides(*n))
 }
 
 /// Do the axes of the user space that `outer` maps to a canvas run along the canvas's rows and
@@ -1598,7 +1676,8 @@ fn repeat_edges(canvas: &mut tiny_skia::Pixmap, cells: Rect) {
 /// Does resvg need the object's box and the region of filter `f` as they are, not on the pixels of
 /// a coarser canvas? `true` when a primitive takes a size from the box
 /// (`primitiveUnits="objectBoundingBox"`) or from the region (an `feImage`, an `feTurbulence` that
-/// stitches its tiles, and one with only one of `x` and `width` or of `y` and `height`), and when
+/// stitches its tiles, and one with only one of `x` and `width` or of `y` and `height`, whose other
+/// side comes from the results it reads or the region), and when
 /// usvg reads the region otherwise than [`region_length`] does: a length with a unit in the
 /// object's box, and a value with a space in it.
 fn fitted(f: roxmltree::Node, user: bool) -> bool {
@@ -1977,7 +2056,7 @@ impl SvgFilterFx {
     /// 1.1 can't hold it ([`Self::writes_as_svg11`]).
     pub fn written_xml(&self, user_box: Rect) -> Option<String> {
         let out = self.with_region(&self.svg11_form()?, user_box)?;
-        (written_len(&out) <= MAX_WRITTEN_XML).then_some(out)
+        is_short_enough_written(&out, 0).then_some(out)
     }
 
     /// Can SVG 1.1 output write the filter as a `<filter>` element ([`svg11`]) that SVG import
@@ -1987,7 +2066,7 @@ impl SvgFilterFx {
     }
 
     /// The filter's SVG 1.1 form ([`svg11`]) when, with any region and id that SVG output writes
-    /// into it, it is a filter SVG import reads ([`check`]): at most [`SvgFilter::MAX_XML`] bytes,
+    /// into it, it is a filter SVG import reads ([`check`]): within the limits of [`SvgFilter::fits`],
     /// [`MAX_PRIMITIVES`] primitives and [`MAX_DEPTH`] levels deep, and drawn. Remembered for the
     /// filters seen last, so export does not check a filter again for each object.
     fn svg11_form(&self) -> Option<Arc<str>> {
@@ -1996,7 +2075,7 @@ impl SvgFilterFx {
         let region = if self.measured { REGION_ROOM } else { 0 };
         remembered(&FORMS, &self.xml, |xml| {
             let form = svg11(xml)?;
-            (written_len(&form) + region <= MAX_WRITTEN_XML && check(&form).is_ok()).then(|| Arc::from(form))
+            (is_short_enough_written(&form, region) && check(&form).is_ok()).then(|| Arc::from(form))
         })
     }
 
@@ -2144,9 +2223,7 @@ impl SvgFilterFx {
         };
         // On coarser pixels than the raster's, a filter that ends by drawing the object unchanged
         // over the rest runs without that layer, and the object is drawn over it afterwards inside
-        // the region usvg resolved. That holds only when usvg reads every primitive: it stops at
-        // one whose subregion it can't resolve, and the last one is then not the result. In a
-        // turned or skewed user space the object's box is measured on the coarse canvas, so a
+        // the region usvg resolved. That holds only when usvg reads every primitive. In a turned or skewed user space the object's box is measured on the coarse canvas, so a
         // region measured against it could cut off the object's own edge: there the whole filter
         // runs on the canvas.
         let Some(mut small) = tiny_skia::Pixmap::new(sw, sh) else { return };
@@ -2154,7 +2231,14 @@ impl SvgFilterFx {
         let top = self.under.as_ref().filter(|_| back != Affine::IDENTITY && self.axes == Affine::IDENTITY).and_then(|under| {
             let (before, rest) = self.xml.split_at_checked(under.cut.start)?;
             let after = rest.get(under.cut.end.checked_sub(under.cut.start)?..)?;
-            let xml = format!("{before}{}{after}", under.put);
+            let resolved = |filter: &usvg::filter::Filter| {
+                let r = filter.rect();
+                Rect::new(f64::from(r.left()), f64::from(r.top()), f64::from(r.right()), f64::from(r.bottom()))
+            };
+            let bare = format!("{before}{}{after}", under.put);
+            // A region that isn't written for the canvas is the one usvg reads.
+            let around = if placed { region } else { resolved(&*first_filter(tree_of(in_region(&bare))?.root())?) };
+            let xml = canvas.uncut(&bare, around, if self.box_units { b.origin() } else { Point::ZERO })?;
             let tree = tree_of(in_region(&xml))?;
             let filter = first_filter(tree.root())?;
             if filter.primitives().len() != under.primitives {
@@ -2180,10 +2264,8 @@ impl SvgFilterFx {
                 }
                 small.fill(tiny_skia::Color::TRANSPARENT);
             }
-            let r = filter.rect();
-            let resolved = Rect::new(f64::from(r.left()), f64::from(r.top()), f64::from(r.right()), f64::from(r.bottom()));
             // The region written for the canvas's whole pixels gives way to the filter's own.
-            Some((if placed { region } else { resolved }, under.linear))
+            Some((if placed { region } else { resolved(&filter) }, under.linear))
         });
         if top.is_none() {
             let Some(tree) = tree_of(in_region(&self.xml)) else { return };

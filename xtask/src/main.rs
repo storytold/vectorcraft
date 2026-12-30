@@ -8,6 +8,7 @@ mod assets;
 mod brands;
 mod bundle;
 mod cache_units;
+mod changed;
 mod cursors;
 mod doc_tests;
 mod font_folder;
@@ -27,9 +28,11 @@ mod test262;
 mod test_crates;
 mod test_lint;
 mod test_seed;
+mod time_limit;
 mod ui_commands;
 mod version;
 mod web_fonts;
+mod whats_new;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -76,6 +79,11 @@ commands:
                   `build` only builds the tests, and `tests` runs them after that; with
                   CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for the build to that file,
                   and `clean` deletes the integration test executables the cache does not keep
+  ci changed <commit> [list]
+                  build and run the tests and the doctests of the crates that own a file changed since
+                  the branch left <commit>, or that declare a read of one, without the crates that
+                  depend on them (xtask/src/changed.rs); a change too large for that runs nothing and
+                  says so; `list` only prints the crates
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci's tests (xtask/src/shards.rs): from the
                   nextest archive in $NEXTEST_ARCHIVE_FILE when set, otherwise it builds them and
                   also runs the doctests of its crates
@@ -130,6 +138,12 @@ commands:
   web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site, the
                   interface's startup and demand faces also under fonts/ui/ (the Trunk post_build
                   hook; a no-op without CRAFT_FONTS_DIR)
+  whats-new [--version X.Y.Z[-pre]]
+                  fail when the entries of What's New are not for the release of the workspace
+                  version, or of --version, when there are none, or when one has no picture
+  whats-new uncovered <file>
+                  list the pull requests in <file>, one [number, \"title\"] a line, that no entry
+                  covers, as Markdown
 ";
 
 fn main() -> ExitCode {
@@ -168,6 +182,7 @@ fn main() -> ExitCode {
         Some("font-folder") => font_folder::run(&root(), &rest),
         Some("ico") => ico::run(&rest),
         Some("version") => version::run(&root(), &rest),
+        Some("whats-new") => whats_new::run(&root(), &rest),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
         Some("test262") => test262::run_suite(),
         Some("web-fonts") => web_fonts::run(&root()),
@@ -454,6 +469,7 @@ const TEST_STEPS: [&str; 3] = ["test", "doctests", "i18n-report"];
 fn ci_subcommand(args: &[&str]) -> Result<(), String> {
     match args {
         ["group", rest @ ..] => cmd_ci_group(rest),
+        ["changed", rest @ ..] => changed::run(rest),
         ["shard", ..] => cmd_ci_shard(),
         ["archive", ..] => cmd_ci_archive(),
         ["libraries", rest @ ..] => cmd_ci_libraries(rest),

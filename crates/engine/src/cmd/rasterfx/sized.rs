@@ -171,14 +171,13 @@ fn keeps_symbol(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| !i.effects().is_empty()) || n.extras().mounted_source_xf.is_some()
 }
 
-/// The anchors of the paths in `n`, those in its opacity masks included, and the points of its meshes.
+/// The anchors that the objects in `n` store ([`Node::own_anchors`]), with those of their Intertwine
+/// areas and of the art of opacity masks.
 fn anchors(n: &Node) -> usize {
-    let mut count = 0;
+    let mut count = 0usize;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-        count += n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>());
-        if let NodeKind::Mesh(m) = &n.kind {
-            count += m.points.len();
-        }
+        let areas = vectorcraft_doc::intertwine::tier_areas(n).map(|(_, area)| area.anchor_count());
+        count = areas.fold(count.saturating_add(n.own_anchors()), usize::saturating_add);
     });
     count
 }

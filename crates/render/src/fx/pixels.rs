@@ -1241,7 +1241,8 @@ impl Renderer {
             || (library.is_some() && self.brushes.has_placed_documents())
         {
             // The same linked art can be drawn inside a mask with its original blends.
-            f.symbols.darkened_overprints().0.hash(&mut h);
+            let [darkens_files, discards_white, _] = f.symbols.darkened_overprints();
+            (darkens_files, discards_white).hash(&mut h);
             effects::plugin_revision().hash(&mut h);
             // A pattern tile that showed a placed file's saved preview is drawn again once the file is
             // read. Each draw of a tile makes its own rasters, so that it finds the files they show.
@@ -1263,6 +1264,8 @@ impl Renderer {
             let overprints = crate::proof::overprints(f.opts);
             (vectorcraft_text::layout_inputs(), overprints, highlights, o.image_smoothing()).hash(&mut h);
             if overprints {
+                // Whether overprinting characters reach the art below a group: not in a mask.
+                f.symbols.darkened_overprints()[0].hash(&mut h);
                 f.doc.setup.discard_white_overprint.then_some(doc.names).hash(&mut h);
             }
         }

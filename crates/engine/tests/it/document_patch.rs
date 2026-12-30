@@ -1288,6 +1288,20 @@ fn patterns_are_made_with_their_swatch() {
     assert_eq!(tile(&s, "Dots"), [10.0, 10.0, 30.0, 30.0], "without a tile, the art's bounds");
 }
 
+/// A connector sent in a pattern's art is attached to the copies of the objects it names there.
+#[test]
+fn a_connector_in_pattern_art_is_attached_to_the_art_sent_with_it() {
+    let (mut s, _, [a, b, _]) = three_rectangles();
+    let ends = json!({"start": {"object": a, "port": "right"}, "end": {"object": b, "port": "left"}});
+    let wire = id(&s.execute("connector.create", &ends).unwrap());
+    let art = [a, b, wire].map(|id| node(&mut s, id));
+    patch(&mut s, &json!({"patterns": [{"name": "Joined", "art": art}]})).unwrap();
+    let art = &s.active().unwrap().doc.pattern("Joined").unwrap().art;
+    let connector = art[2].extras().connector.unwrap();
+    assert_eq!([connector.start, connector.end].map(|end| end.unwrap().object), [art[0].id, art[1].id]);
+    assert_ne!(art[0].id.0, a);
+}
+
 #[test]
 fn patterns_keep_what_isnt_given() {
     let (mut s, [_, b, _]) = tiles();
