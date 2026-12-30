@@ -176,7 +176,9 @@ const SETTINGS: [&str; 6] = [
 ];
 
 /// Work the variants out again after an edit of `before` that changed a symbol or a setting of one
-/// ([`derive_variants`]). A document without variants is left at once.
+/// ([`derive_variants`]). A document without variants is left at once. The variants of a symbol whose art
+/// the edit has yet to write back from its editing layer keep theirs until then
+/// ([`crate::cmd::symboledit::sync`]).
 pub(crate) fn refresh_symbol_variants(before: &Document, doc: &mut Arc<Document>, wrap: &mut WrapRefreshBudget) -> Result<()> {
     if !doc.unknown.contains_key(vectorcraft_doc::SYMBOL_VARIANTS) {
         return Ok(());
@@ -184,7 +186,12 @@ pub(crate) fn refresh_symbol_variants(before: &Document, doc: &mut Arc<Document>
     let same = before.symbols.len() == doc.symbols.len()
         && before.symbols.iter().zip(&doc.symbols).all(|(a, b)| Arc::ptr_eq(&a.art, &b.art) && a.name == b.name && a.dynamic == b.dynamic)
         && SETTINGS.iter().all(|k| before.unknown.get(*k) == doc.unknown.get(*k));
-    if same { Ok(()) } else { derive_variants(Arc::make_mut(doc), wrap) }
+    if same {
+        return Ok(());
+    }
+    let waits = crate::cmd::symboledit::waits_for_sync(before, doc);
+    let waiting = doc.symbol_variants().into_iter().filter(|(_, v)| waits.as_ref() == Some(&v.of)).map(|(name, _)| name).collect();
+    derive_variants_but(Arc::make_mut(doc), &waiting, wrap)
 }
 
 /// Give each variant its base symbol's art, with the variant's replacements in it, and its base's
@@ -194,9 +201,14 @@ pub(crate) fn refresh_symbol_variants(before: &Document, doc: &mut Arc<Document>
 /// when flowing area type around the replacements exceeds the limit of `wrap`, or when a variant would
 /// copy the opacity masks shared in the art of its base into too many objects.
 pub(crate) fn derive_variants(d: &mut Document, wrap: &mut WrapRefreshBudget) -> Result<()> {
-    derive_each(d, |_, base, own, swapped| {
+    derive_variants_but(d, &HashSet::new(), wrap)
+}
+
+/// [`derive_variants`], with the art of the variants `waiting` left as it is.
+fn derive_variants_but(d: &mut Document, waiting: &HashSet<String>, wrap: &mut WrapRefreshBudget) -> Result<()> {
+    derive_each(d, |name, base, own, swapped| {
         // Type that already flows around the replacements is not laid out again.
-        if already_flows(base, own, &swapped) { Ok(own.clone()) } else { refresh_changed_stored_wrap(base, swapped, wrap) }
+        if waiting.contains(name) || already_flows(base, own, &swapped) { Ok(own.clone()) } else { refresh_changed_stored_wrap(base, swapped, wrap) }
     })
 }
 
