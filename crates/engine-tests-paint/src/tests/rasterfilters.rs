@@ -175,6 +175,18 @@ fn each_effect_changes_the_canvas_and_draws_the_same_twice() {
             s.execute("select.set", &json!({"ids": [g, line]})).unwrap();
             g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
         }
+        if id == "video.deinterlace" {
+            // Its lines run across the page: give it art that changes from one line to the next.
+            let mut ids = vec![g];
+            for y in [60, 70, 80, 90] {
+                let line = s.execute("shape.rectangle", &json!({"x": 50, "y": y, "width": 100, "height": 1})).unwrap()["id"].as_u64().unwrap();
+                s.execute("paint.setFill", &json!({"color": "#ffffff", "ids": [line]})).unwrap();
+                s.execute("paint.setStroke", &json!({"none": true, "ids": [line]})).unwrap();
+                ids.push(line);
+            }
+            s.execute("select.set", &json!({"ids": ids})).unwrap();
+            g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        }
         // Every color drawn goes through the process-wide color settings. A test that changes them
         // runs in a process of its own (`crate::tests::in_own_process`).
         let colors = cms::active();

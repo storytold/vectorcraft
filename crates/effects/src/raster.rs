@@ -275,6 +275,15 @@ impl Rasterize {
         self.ppi.map_or(line, |ppi| 72.0 / ppi)
     }
 
+    /// Whether [`Self::apply`] gives the raster pixels along the image's edges the share of them that it
+    /// covers when the art was drawn with hard edges. In a turned view, and where the image's pixels are
+    /// left as drawn, such a pixel is painted in full or not at all.
+    pub fn softens_edges(&self, space: &PixelSpace) -> bool {
+        let straight = matches!(space.to_doc.as_coeffs(), [_, b, c, _, _, _] if b == 0.0 && c == 0.0);
+        let wide = self.cell(space.line) / space.px;
+        straight && (self.white || wide > 1.0 || (wide == 1.0 && self.color_model == RasterColorModel::Bitmap))
+    }
+
     /// These options at `ppi` when they take the document's resolution.
     pub fn at_document_ppi(self, ppi: f64) -> Self {
         Self { ppi: self.ppi.or(Some(ppi)), ..self }

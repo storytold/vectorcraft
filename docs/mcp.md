@@ -22758,6 +22758,9 @@ the art once, these patterns follow it: the Texturizer surface, both directions 
 (`pixelate.mezzotint`), the Halftone Pattern screen (`sketch.halftonePattern`), the grain and streaks of Grain
 (`texture.grain`) and the field lines of De-Interlace (`video.deinterlace`). De-Interlace's lines turn about the
 object's center; when they end up parallel to the rows or columns of the raster grid, they move to the nearest ones.
+At an edge of the art's bounds, a line that De-Interlace takes out becomes a copy of the line inside. The bounds of type
+include its layout box or frame, and those of art with a shadow or blur include the room for it. The empty lines there
+count as lines of the art, so the first line of the letters or shape can be taken out.
 An uneven scale does not stretch the patterns of Mezzotint, Halftone Pattern, Grain and De-Interlace.
 Putting Transform before one of these filters applies the filter to the already transformed art using its own axes.
 These filters preserve a baked texture frame in `_textureBasis: [a, b, c, d]`. The coefficients must be finite

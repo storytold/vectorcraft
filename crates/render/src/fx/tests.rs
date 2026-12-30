@@ -1845,6 +1845,171 @@ fn blur_glow_and_feather_soften() {
     assert_eq!(lum(feather.pixel(26, 50)), WHITE, "feather stays inside");
 }
 
+/// An Inner Glow from the edge follows the outline of the area that is painted: where one closed line
+/// goes around a part of the object twice, that part shows no glow inside the object.
+#[test]
+fn an_edge_glow_leaves_the_overlap_of_a_line_with_itself_clear() {
+    use craft_geom::{PathData, SubPath};
+    // The square from 10 to 60, then around it the one from 10 to 90.
+    let corners = [(10.0, 10.0), (60.0, 10.0), (60.0, 60.0), (10.0, 60.0), (10.0, 10.0), (90.0, 10.0), (90.0, 90.0), (10.0, 90.0)];
+    let twice = PathData::new(vec![SubPath::polyline(&corners.map(Point::from), true)]);
+    let once = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0));
+    assert_eq!(
+        [&once, &shapes::ellipse(Rect::new(10.0, 10.0, 90.0, 90.0)), &twice].map(|p| crate::may_overlap(&p.to_bezpath())),
+        [false, false, true]
+    );
+    let glow = |path: PathData| {
+        let mut d = Document::new(100.0, 100.0);
+        let mut n = Node::path(d.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let params = json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 4});
+        n.appearance.effects = vec![Effect { id: "stylize.innerGlow".into(), params, visible: true }];
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        render(&d)
+    };
+    for (name, image) in [("once around", glow(once)), ("twice around", glow(twice))] {
+        for (x, y) in [(35, 35), (59, 35), (75, 75)] {
+            assert!(lum(image.pixel(x, y)) < 30, "{name}: ({x}, {y}) lies away from the edges: {:?}", image.pixel(x, y));
+        }
+        for (x, y) in [(10, 35), (89, 75)] {
+            assert!(image.pixel(x, y)[0] > 60, "{name}: ({x}, {y}) glows at the edge: {:?}", image.pixel(x, y));
+        }
+    }
+}
+
+/// De-Interlace draws the same lines at every zoom: the first line of the object, taken out, is a copy
+/// of the one below it, and nothing is painted on the line past the last one. The miter limit of a
+/// stroke, which could reach farther than its corners do, does not move the edges.
+#[test]
+fn deinterlace_keeps_the_edges_of_an_object_at_every_zoom() {
+    use craft_geom::{PathData, SubPath};
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+    let effect = || vec![Effect { id: "video.deinterlace".into(), params: json!({"eliminate": "even"}), visible: true }];
+    let black = || Paint::solid(Color::BLACK);
+    // Each paints lines 21 to 40.
+    let area = Rect::new(20.0, 21.0, 50.0, 41.0);
+    let filled = |d: &mut Document| {
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(black(), Paint::None, 0.0));
+        n.appearance.effects = effect();
+        n
+    };
+    let plain_stroked =
+        |d: &mut Document| Node::path(d.alloc_id(), shapes::rectangle(area.inflate(-0.5, -0.5)), Appearance::basic(black(), black(), 1.0));
+    let stroked = |d: &mut Document| {
+        let mut n = plain_stroked(d);
+        n.appearance.effects = effect();
+        n
+    };
+    let grouped = |d: &mut Document| {
+        let child = plain_stroked(d);
+        let mut n = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+        n.appearance.effects = effect();
+        n
+    };
+    // A white stroke below a fill with the effect.
+    let fill_item = |d: &mut Document| {
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::default());
+        n.appearance.items = vec![
+            AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::WHITE), 1.0)),
+            AppearanceItem::Fill(FillLayer { effects: effect(), ..FillLayer::new(black()) }),
+        ];
+        n
+    };
+    // A level line whose stroke, 20 pt wide, has the effect.
+    let stroke_item = |d: &mut Document| {
+        let line = PathData::new(vec![SubPath::polyline(&[Point::new(20.0, 31.0), Point::new(50.0, 31.0)], false)]);
+        let mut n = Node::path(d.alloc_id(), line, Appearance::default());
+        n.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer { effects: effect(), ..StrokeLayer::new(black(), 20.0) })];
+        n
+    };
+    type Case<'a> = (&'a str, &'a dyn Fn(&mut Document) -> Node);
+    let cases: [Case; 5] = [
+        ("a fill", &filled),
+        ("a fill and a stroke", &stroked),
+        ("a group", &grouped),
+        ("the effect on a fill", &fill_item),
+        ("the effect on a stroke", &stroke_item),
+    ];
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    for (name, make) in cases {
+        let mut d = Document::new(100.0, 100.0);
+        assert_eq!(d.raster_effects_ppi, 72.0, "a line is a point tall");
+        let n = make(&mut d);
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        for zoom in [1, 8] {
+            let image = Renderer::new().render(&d, 100 * zoom, 100 * zoom, Affine::scale(f64::from(zoom)), &opts);
+            for line in 19..43 {
+                for y in line * zoom..(line + 1) * zoom {
+                    let shown = lum(image.pixel(35 * zoom, y));
+                    if (21..41).contains(&line) {
+                        assert!(shown < 30, "{name}, zoom {zoom}: line {line} is painted, {shown} at {y}");
+                    } else {
+                        assert_eq!(shown, WHITE, "{name}, zoom {zoom}: line {line} is empty at {y}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Without anti-aliasing, each line of translucent art keeps its opacity under De-Interlace. The second
+/// line copies the first, which the bounds of the art hold 70 percent of. The image of a Rasterize starts
+/// where the art does, so it covers a part of the first and the last line, and the lines between in full.
+#[test]
+fn deinterlace_keeps_translucent_art_even_without_anti_aliasing() {
+    let deinterlace = ("video.deinterlace", json!({"eliminate": "even"}));
+    let fine = ("rasterize", json!({"useDocumentResolution": false, "resolution": 144}));
+    // NTSC Colors does not change black.
+    let after_rasterize = vec![("video.ntscColors", json!({})), fine, deinterlace.clone()];
+    for (name, effects, full) in [("alone", vec![deinterlace], 20..41), ("after a Rasterize", after_rasterize, 21..40)] {
+        let mut d = Document::new(100.0, 100.0);
+        assert_eq!(d.raster_effects_ppi, 72.0, "a line is a point tall");
+        let area = Rect::new(20.0, 20.3, 50.0, 41.0);
+        let mut child = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        child.opacity = 0.5;
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+        group.appearance.effects = effects.into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias: crate::AntiAlias::None, ..Default::default() };
+        let image = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        let middle = lum(image.pixel(35, 30));
+        assert!((WHITE / 3..2 * WHITE / 3).contains(&middle), "{name}: the art is half opaque: {middle}");
+        for y in 20..41 {
+            let line = lum(image.pixel(35, y));
+            if full.contains(&y) {
+                // The finer image is resampled, which can round each of the three channels by one level.
+                let rounding = if name == "alone" { 0 } else { 3 };
+                assert!(line.abs_diff(middle) <= rounding, "{name}: line {y} is {line}, not {middle}");
+            } else {
+                assert!((middle + 1..WHITE).contains(&line), "{name}: line {y} is covered in part: {line}");
+            }
+        }
+    }
+}
+
+/// Without anti-aliasing, the image of a Rasterize whose pixels are larger than those of the view has
+/// soft edges: its first line covers 70 percent of a line of the view. De-Interlace makes the line below
+/// it from that one, and paints it in full.
+#[test]
+fn deinterlace_fills_the_lines_of_a_rasterized_image_without_anti_aliasing() {
+    let coarse = ("rasterize", json!({"useDocumentResolution": false, "resolution": 36}));
+    let deinterlace = ("video.deinterlace", json!({"eliminate": "even"}));
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias: crate::AntiAlias::None, ..Default::default() };
+    for (name, effects) in [
+        ("Rasterize first", vec![coarse.clone(), deinterlace.clone()]),
+        ("Rasterize after another effect", vec![("video.ntscColors", json!({})), coarse, deinterlace]),
+    ] {
+        // 15 by 10 pixels of the image.
+        let d = doc_with(Rect::new(20.0, 20.3, 50.0, 40.3), Color::BLACK, effects);
+        assert_eq!(d.raster_effects_ppi, 72.0, "a line is a point tall");
+        let image = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        let first = lum(image.pixel(35, 20));
+        assert!((30..WHITE / 2).contains(&first), "{name}: the image covers part of the first line: {first}");
+        for y in 21..40 {
+            assert!(lum(image.pixel(35, y)) < 30, "{name}: line {y} is painted in full: {:?}", image.pixel(35, y));
+        }
+    }
+}
+
 /// A blur of 1 pt shows at one pixel to the point, on the object and on its shadow: the pixels just
 /// outside the outline take some of the color and those just inside lose some.
 #[test]

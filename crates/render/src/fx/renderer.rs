@@ -22,8 +22,8 @@ use super::predicates::{draws_type_rows, evaluates_live, is_container, rasterize
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, band_work_fallbacks, content_changing, doc_raster_ppi,
     draws_from_whole_color, draws_in_bands, effect_paint, effect_rgb, grid_start, hard_edged, image_grid, image_size, inner_glows_look_around,
-    linear_key, margin_view, note_band_work_fallback, pan_margin, reads_whole_color, shade_filter, shadow_filter, shows_pixels, silhouette,
-    split_window, tile_raster_side, tile_scale, transparent_bitmap,
+    linear_key, margin_view, note_band_work_fallback, pan_margin, reads_bounds, reads_whole_color, shade_filter, shadow_filter, shows_pixels,
+    silhouette, split_window, tile_raster_side, tile_scale, transparent_bitmap,
 };
 use super::row_images::{Rows, joined, row_images};
 use super::work::{MAX_REPEAT_LEVELS, ShortShadow};
@@ -1201,7 +1201,7 @@ impl Renderer {
                 None => measure(),
             }
         };
-        let bounds = drawn.filter(|_| rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_))));
+        let bounds = drawn.filter(|_| reads_bounds(&rfx));
         let reach = drawn.map_or(reach, |b| reach.union(b));
         // One of several placements of a path's Rasterize image ([`Self::draw_staged`]).
         let placement = self.fx_placement.take();
@@ -1498,14 +1498,15 @@ impl Renderer {
         match reach {
             Some(reach) if !f.opts.outline && !rfx.is_empty() => {
                 let region = outline.or_else(|| clipped.then(|| self.painted_region(f, art, None)).flatten());
-                // A 3D effect's art is in hand: Rasterize takes its bounds, measured once while it is
-                // kept, without building it again.
+                // A 3D effect's art is in hand: Rasterize and De-Interlace take its bounds, measured once
+                // while it is kept, without building it again.
                 let rasterizes = rfx.iter().any(|x| matches!(x, RasterFx::Rasterize(_)));
+                let bounded = reads_bounds(&rfx);
                 // The image leaves out the guides and template layers that the frame does.
                 let undrawn = ViewItems::left_out(f.opts);
                 let bounds = if let Some((_, bounds, _)) = &measured {
-                    bounds.filter(|_| rasterizes)
-                } else if rasterizes && holds_view_items(f.symbols, a, undrawn) {
+                    bounds.filter(|_| bounded)
+                } else if bounded && holds_view_items(f.symbols, a, undrawn) {
                     let Some(b) = self.shown_bounds_with_brush_art(f, a, art, undrawn, cache) else {
                         // The frame draws none of the art: there is no image to make over it.
                         self.draw_snapped_fx_art(ctx, (made_in, f), a, art);
@@ -1514,21 +1515,21 @@ impl Renderer {
                     };
                     Some(b)
                 } else {
-                    match rasterizes.then(|| self.three_d_art_bounds(f.symbols, art)).flatten() {
+                    match bounded.then(|| self.three_d_art_bounds(f.symbols, art)).flatten() {
                         Some(b) => b,
                         // Finding the area that inverted dots fill unites the outlines of the art, so the
                         // box is kept from frame to frame.
-                        None if rasterizes && holds_view_items(f.symbols, a, ViewItems::EXPORT) => {
+                        None if bounded && holds_view_items(f.symbols, a, ViewItems::EXPORT) => {
                             self.shown_bounds_with_brush_art(f, a, art, undrawn, cache)
                         }
-                        None => rasterizes.then(|| self.image_bounds(f, a, cache)).flatten(),
+                        None => bounded.then(|| self.image_bounds(f, a, cache)).flatten(),
                     }
                 };
                 // A symbol's art can change while the instance doesn't: no cached shadows, nor any of
                 // the group that an image of an instance is placed in.
                 let shows_symbol = matches!(a.kind, NodeKind::SymbolInstance { .. }) || (group && crate::node_checks::holds_instance(a));
                 let cache = (cache && !shows_symbol).then_some(self.fx_place << PLACEMENT_SLOT_SHIFT);
-                // Rasterize's bounds hold the brush art already, and so does the reach of placed images.
+                // These bounds hold the brush art already, and so does the reach of placed images.
                 let reach = match bounds {
                     Some(b) => reach.union(b),
                     None if measured.is_some() => reach,
@@ -2770,9 +2771,9 @@ impl Renderer {
                     // Everything outside the shape, so the glow bleeds in from the edges.
                     let pad = blur * 2.0 + 4.0 * fr.own_px();
                     let around = clip.bounding_box().inflate(pad, pad);
-                    let subpaths = clip.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
-                    if clip_rule == FillRule::NonZero && subpaths > 1 {
-                        // Subpaths that overlap, as the places of an image can, are cut out as one.
+                    if clip_rule == FillRule::NonZero && crate::geometry::may_overlap(&clip) {
+                        // Subpaths that overlap, as the places of an image can, and a subpath that
+                        // overlaps itself are cut out as one.
                         c.fill_rect(&around);
                         c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut)), None, None, None);
                         c.set_fill_rule(peniko::Fill::NonZero);

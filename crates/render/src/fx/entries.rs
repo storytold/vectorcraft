@@ -54,8 +54,8 @@ pub(super) struct Content<'a> {
     /// Whether the content can leave parts of `outline` clear: Feather and Inner Glow then follow
     /// the pixels it draws there.
     pub(super) loose: bool,
-    /// What Rasterize makes its image over: the object's [`drawn_bounds`] as far as the effects
-    /// before it spread them (`None`: `reach`).
+    /// What Rasterize makes its image over and De-Interlace ends its picture at: the object's
+    /// [`drawn_bounds`] as far as the effects before it spread them (`None`: `reach`).
     pub(super) bounds: Option<Rect>,
     /// Where the image of the Rasterize first in these effects is kept for the effects after a
     /// split ([`Renderer::raster_fx`]), which draw this content more than once.
