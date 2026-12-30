@@ -207,9 +207,9 @@ const _: () = assert!(std::mem::align_of::<Node>() >= 8, "geom_key keeps three b
 fn needs_three_d_bounds(symbols: &SymbolBoxes, node: &Node) -> bool {
     measures_three_d(node)
         || matches!(node.kind, NodeKind::Text(_)) && holds_type_path_three_d(node)
-        || matches!(&node.kind, NodeKind::SymbolInstance { symbol, .. } if symbols.symbol(symbol).is_some_and(
-            |s| holds_measured_three_d(&s.art) || holds_type_path_three_d(&s.art) || holds_instance(&s.art) && symbols.has_effects(symbol)
-        ))
+        || matches!(&node.kind, NodeKind::SymbolInstance { symbol, .. } if fx::symbol_art_is(symbols, "3D cull bounds", symbol, |art| {
+            holds_measured_three_d(art) || holds_type_path_three_d(art) || holds_instance(art) && symbols.has_effects(symbol)
+        }))
 }
 
 fn subtree_needs_three_d_bounds(symbols: &SymbolBoxes, node: &Node) -> bool {

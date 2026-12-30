@@ -236,8 +236,8 @@ impl InlineSizes {
 pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
 
 /// A layer (kept alive) whose evaluated art was measured, the painted boxes of each piece in that art,
-/// and the brush art the measure made.
-pub(crate) type PiecesEntry = (Arc<Node>, Arc<[Vec<Rect>]>, crate::fx::LiveBrushes);
+/// and what the measure took from the counts of brush art.
+pub(crate) type PiecesEntry = (Arc<Node>, Arc<[Vec<Rect>]>, (crate::fx::LiveBrushes, Option<crate::encode::BrushesTaken>));
 
 /// An object with effects (kept alive), the art drawn for it ([`Renderer::fx_art`]), and, when that
 /// art can be made from evaluated live objects (`fx::evaluates_live`) or from type, symbol art or
