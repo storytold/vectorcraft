@@ -62,8 +62,8 @@ fn settings(tool: Tool, bytes: &[u8]) -> Option<(&[u8], PathBrush)> {
             if relative != 0.0 || codes.iter().any(|code| variation(*code).is_none()) {
                 return None;
             }
-            let brush = calligraphic([real(9)?, real(7)?, real(5)?], [real(10)?.abs(), real(8)?.abs(), real(6)?.abs()], codes);
-            Some((bytes.get(44..)?, PathBrush::Calligraphic(brush)))
+            let settings = calligraphic([real(9)?, real(7)?, real(5)?], [real(10)?.abs(), real(8)?.abs(), real(6)?.abs()], codes);
+            Some((bytes.get(44..)?, PathBrush::Calligraphic { settings, known_variations: true }))
         }
         Tool::Art if word(0)? == 0x0102_0304 => {
             let (width, spacing) = (real(1)?, real(2)?);
@@ -104,6 +104,7 @@ fn brushed_style(object: &Node, name: String, brush: PathBrush, scale: f64) -> O
                 dash: None,
                 profile: None,
                 align: s.align,
+                gradient_mode: s.gradient_mode,
                 brush: Some(brush.take()?),
                 arrows: None,
                 pattern: None,
@@ -187,7 +188,7 @@ impl Reader<'_> {
         let frame = self.frames.last_mut()?;
         // Text of an older format version with no art after the drawn art goes, as in `plugin_group_ended`.
         frame.children.truncate(drawn + 1);
-        let mut source = super::containers::remove_group(frame, at, &mut self.wrapped_masks, &mut self.type_paints);
+        let mut source = super::containers::remove_group(frame, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
         show_look_members(&mut source, &self.own_states, &self.joined_hidden);
         // A group of several objects isn't a brushed path; it goes all the same.
         let NodeKind::Group { children, .. } = &source.kind else { return Some(source) };
@@ -245,7 +246,8 @@ mod tests {
         let good = record(&words(0x0506_0708, 0x0205_0600), "Nib");
         let (name, brush) = settings(Tool::Calligraphic, &good).unwrap();
         assert_eq!(name, b"Nib");
-        assert_eq!(brush, PathBrush::Calligraphic(calligraphic([90.0, 11.0, 9.0], [180.0, 10.5, 8.0], [6.0, 5.0, 2.0])));
+        let settings_read = calligraphic([90.0, 11.0, 9.0], [180.0, 10.5, 8.0], [6.0, 5.0, 2.0]);
+        assert_eq!(brush, PathBrush::Calligraphic { settings: settings_read, known_variations: true });
         for (why, bad) in [
             ("another start", record(&words(0x0102_0304, 0x0205_0600), "Nib")),
             ("an unknown code", record(&words(0x0506_0708, 0x0905_0600), "Nib")),
