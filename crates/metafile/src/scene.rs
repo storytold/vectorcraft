@@ -1155,25 +1155,10 @@ impl ImageColor {
     /// darkness is that of the pixels in sRGB, converted from the gray or RGB ICC profile the image
     /// embeds. `None` when the image can't be decoded.
     fn pixels(self, doc: &Document, blob: &ImageBlob) -> Option<image::RgbaImage> {
-        use vectorcraft_doc::source_icc::{Scratch, converts_deep, rgba_in_srgb, rgba16_in_srgb, source_profile};
         let img = vectorcraft_doc::decode::decode_stored(&blob.bytes, &Default::default()).ok()?;
-        let (w, h, gray) = (img.width(), img.height(), img.layout().is_gray());
-        // Pixels that can't be converted stay as they are, as on the canvas.
-        let mut rgba = match source_profile(img.icc.as_deref(), !gray) {
-            // 16-bit samples, and floating-point gray ones, are converted before they lose their low
-            // byte, which keeps the steps of dark tones that a profile spreads apart.
-            Some(profile) if converts_deep(&img) => {
-                let mut deep = img.to_rgba16();
-                let _converted = rgba16_in_srgb(deep.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
-                deep.into_iter().map(|v| (v >> 8) as u8).collect()
-            }
-            Some(profile) => {
-                let mut rgba = img.to_rgba8();
-                let _converted = rgba_in_srgb(rgba.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
-                rgba
-            }
-            None => img.to_rgba8(),
-        };
+        let (w, h) = (img.width(), img.height());
+        // Converted and rounded as the canvas does it. Pixels that can't be converted stay as they are.
+        let mut rgba = vectorcraft_doc::source_icc::shown_rgba8(&img);
         let pixels = rgba.as_chunks_mut::<4>().0;
         let full = shown_rgb8(doc, &self.color);
         // The color is tinted in its own model, then converted, once for each darkness.
