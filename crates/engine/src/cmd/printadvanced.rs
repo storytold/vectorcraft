@@ -18,8 +18,8 @@ use vectorcraft_doc::marks::outset;
 use vectorcraft_doc::overprint::{DiscardWhite, any_overprints, clear_overprints, darken_overprints};
 use vectorcraft_doc::symbol_overrides::repaints;
 use vectorcraft_doc::{
-    CharStyle, Document, ImageBlob, ImageObject, InlineBounds, InlinePlacement, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes,
-    TextObject, live,
+    CharStyle, Document, ImageBlob, ImageObject, InlineBounds, InlinePlacement, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeId, NodeKind,
+    SymbolBoxes, TextObject, live,
 };
 use vectorcraft_eps::Level;
 use vectorcraft_pdf::{DocumentColors, OutputMode, PrintOverprints, PrintSettings};
@@ -360,6 +360,7 @@ pub(crate) fn outline_simulated_characters(cmd: &str, doc: &mut Document, remain
         inline_bounds: &inline_bounds,
         remaining: &remaining,
         row_effects: effects::InstanceEffectTransfer::new(&symbols),
+        passes_on: Cell::new(false),
         reaches: RefCell::default(),
     };
     let placed = pass.run()?;
@@ -463,6 +464,11 @@ impl OutlineDepth<'_> {
             in_live: self.in_live,
         }
     }
+
+    /// Does the art of an instance in perspective stay flat here, for the envelope around it to draw?
+    fn leaves_flat(self) -> bool {
+        self.in_envelope && !self.in_live
+    }
 }
 
 type ReachCache<'a> = HashMap<(&'a str, usize, u32, CharacterScan), bool>;
@@ -476,6 +482,8 @@ struct CharacterOutlines<'a> {
     inline_bounds: &'a InlineBounds<'a>,
     remaining: &'a Cell<usize>,
     row_effects: effects::InstanceEffectTransfer<'a>,
+    /// Does an instance around the art being outlined add its fill and stroke effects to it later?
+    passes_on: Cell<bool>,
     reaches: RefCell<ReachCache<'a>>,
 }
 
@@ -680,7 +688,7 @@ impl<'a> CharacterOutlines<'a> {
         // expansion does.
         let mut group = live::expanded_group_with_children(node, steps);
         group.take_effects_as_group(node);
-        if effects::builds_solid(node) {
+        if effects::draws_without_knockout(self.doc, node, &group) {
             group.knockout = Knockout::Off;
         }
         Ok(Some(group))
@@ -755,9 +763,8 @@ impl<'a> CharacterOutlines<'a> {
             _ => return self.outline_children(node, depth, inline_depth, rows),
         };
         if let Some(mut art) = art {
-            // An object with a 3D effect draws the solid of its flat art.
-            let projection = node.projection().filter(|_| !(effects::has_solid(node) || effects::has_revolve(node)));
-            let flat = depth.in_envelope && !depth.in_live;
+            let projection = drawn_projection(node);
+            let flat = depth.leaves_flat();
             if let Some(projection) = projection.filter(|_| !flat) {
                 let _fitted = effects::FittedGradients::enter(depth.in_envelope);
                 // The live objects in the art and in linked masks are evaluated for projection, so
@@ -873,12 +880,23 @@ impl<'a> CharacterOutlines<'a> {
             self.check_outline_depth(clip, depth, inline_depth)?;
         }
         let _shapes = effects::TypeOnOnePath::in_members_of(node);
-        let mut outline = |child: &mut Arc<Node>| {
+        let outline = |child: &mut Arc<Node>| {
             if paints(child) { self.outline(child, depth, inline_depth, rows) } else { Ok(()) }
+        };
+        // What the clipping type paints takes no effects of an instance around it, also as separate art. The
+        // other parts are the members of the group.
+        let members: HashSet<_> = clip.and_then(|_| node.children()).into_iter().flatten().map(Arc::as_ptr).collect();
+        let outline_part = |part: &mut Arc<Node>| -> Result<()> {
+            let member = members.contains(&Arc::as_ptr(part));
+            outline(part)?;
+            if !member {
+                effects::mark_clip_paint(Arc::make_mut(part));
+            }
+            Ok(())
         };
         if clip.is_some()
             && depth.remaining > 0
-            && let Some(separated) = effects::try_separate_type_clip_reserving(node, |nodes| self.charge(nodes), &mut outline)?
+            && let Some(separated) = effects::try_separate_type_clip_reserving(node, |nodes| self.charge(nodes), outline_part)?
         {
             *node = Arc::new(separated);
             return Ok(());
@@ -918,29 +936,131 @@ impl<'a> CharacterOutlines<'a> {
         if turn != 0.0 {
             placed.turn_boxes(turn);
         }
-        let clip_groups = |root: &Node| -> HashSet<_> {
-            paths
-                .iter()
-                .filter_map(|path| path.iter().try_fold(root, |node, &i| Some(node.children()?.get(i)?.as_ref())))
-                .map(std::ptr::from_ref)
-                .collect()
-        };
+        // Outlining and the members' effects can move these groups to another place in the art.
+        let sliced: HashSet<NodeId> = paths
+            .iter()
+            .filter_map(|path| path.iter().try_fold(&placed, |node, &i| Some(node.children()?.get(i)?.as_ref())))
+            .map(|group| group.id)
+            .collect();
+        let clip_groups = |root: &Node| slice_groups(root, &sliced);
+        let mut placed = Arc::new(placed);
+        let on_plane = drawn_projection(node).is_some() && !depth.leaves_flat();
+        // Before a plane takes the art, the effects of its members run on it without the effects that the
+        // instance's fill and stroke pass on, as on the canvas. With a symbol that shows itself, those are
+        // passed on first, as they leave out the instances of a symbol inside itself while these are instances.
+        let passes_on = effects::has_item_geometry(node) || effects::has_instance_row_raster(node);
+        let members_first = on_plane && !(passes_on && self.shows_a_symbol_in_itself(name)?);
+        if members_first {
+            let marked = passes_on || self.passes_on.get();
+            let around = self.passes_on.replace(marked);
+            let drawn = self.draw_members_first(node, &mut placed, &clip_groups, depth, inline_depth, marked);
+            self.passes_on.set(around);
+            drawn?;
+        }
         let groups = clip_groups(&placed);
         let rows = self.with_row_transfer(depth, inline_depth, |reserve, outline| {
-            self.row_effects.transfer_instance(node, &mut placed, reserve, outline, &groups)
+            self.row_effects.transfer_instance(node, Arc::make_mut(&mut placed), reserve, outline, &groups)
         })?;
-        let mut placed = Arc::new(placed);
-        // Resolve identities after the placement's mutations. A clipping text split can shift
-        // child indices while keeping the original Arc of each child it visits.
-        let clip_groups = clip_groups(&placed);
-        let depth = OutlineDepth { clip_groups: (!clip_groups.is_empty()).then_some(&clip_groups), ..depth };
-        // The instance's effects go on the group around its art.
-        let _shapes = effects::TypeOnOnePath::in_members_of(node);
-        self.outline(&mut placed, depth, inline_depth, &rows)?;
+        // The transfer can leave type in the live art that it evaluates, and it can copy these groups.
+        let groups = clip_groups(&placed);
+        self.outline_placed(node, &mut placed, &groups, depth, inline_depth, &rows)?;
+        if on_plane && !members_first {
+            self.draw_members(node, &mut placed, depth, false)?;
+        }
         let mut group = Node::group(node.id, vec![placed]);
         group.bbox_angle = node.bbox_angle;
         Ok(Some(group))
     }
+
+    /// Does the symbol named `name`, or one that its art shows, show itself again?
+    fn shows_a_symbol_in_itself(&self, name: &str) -> Result<bool> {
+        let reserve = |nodes| self.charge(nodes).is_ok();
+        self.row_effects.shows_a_symbol_in_itself(name, &reserve).ok_or_else(|| self.row_effect_error())
+    }
+
+    /// Outline `placed`, the art of symbol instance `node`, and run the effects of its members, without the
+    /// effects that the instance passes on. `groups` finds the groups made for its 9-slice guides. With
+    /// `marked`, for effects that are added later, the live objects are evaluated first and what becomes of
+    /// their strokes and clipping paths is marked.
+    fn draw_members_first(
+        &self,
+        node: &Node,
+        placed: &mut Arc<Node>,
+        groups: &dyn Fn(&Node) -> HashSet<*const Node>,
+        depth: OutlineDepth,
+        inline_depth: u32,
+        marked: bool,
+    ) -> Result<()> {
+        let _pending = effects::PendingRowEffects::enter(node);
+        let rows = effects::InstanceRowEffects::default();
+        let found = groups(placed);
+        self.outline_placed(node, placed, &found, depth, inline_depth, &rows)?;
+        if marked {
+            let found = groups(placed);
+            let marks = self.with_row_transfer(depth, inline_depth, |reserve, outline| {
+                self.row_effects.evaluate_live_art(node, Arc::make_mut(placed), reserve, outline, &found)
+            })?;
+            // That art can hold type.
+            let found = groups(placed);
+            self.outline_placed(node, placed, &found, depth, inline_depth, &marks)?;
+        }
+        self.draw_members(node, placed, depth, marked)
+    }
+
+    /// Outline `placed`, the art of symbol instance `node`, whose `groups` were made for its 9-slice guides.
+    fn outline_placed(
+        &self,
+        node: &Node,
+        placed: &mut Arc<Node>,
+        groups: &HashSet<*const Node>,
+        depth: OutlineDepth,
+        inline_depth: u32,
+        rows: &effects::InstanceRowEffects,
+    ) -> Result<()> {
+        let depth = OutlineDepth { clip_groups: (!groups.is_empty()).then_some(groups), ..depth };
+        // The instance's effects go on the group around its art.
+        let _shapes = effects::TypeOnOnePath::in_members_of(node);
+        self.outline(placed, depth, inline_depth, rows)
+    }
+
+    /// Run the effects of the members of `placed`, the flat outlined art of symbol instance `node`, for a
+    /// plane that takes it next. What they make comes out of the artwork limit. With `marked`, strokes that
+    /// become filled paths are marked for the effects that are added later.
+    fn draw_members(&self, node: &Node, placed: &mut Arc<Node>, depth: OutlineDepth, marked: bool) -> Result<()> {
+        let _fitted = effects::FittedGradients::enter(depth.in_envelope);
+        let art = std::mem::replace(placed, Arc::new(Node::group(node.id, vec![])));
+        let mut group = Node::group(node.id, vec![art]);
+        let mut left = self.remaining.get();
+        let drawn = effects::draw_print_members(&mut group, node, Some(self.doc), &mut left, marked);
+        self.remaining.set(left);
+        let art = group.children_mut().and_then(Vec::pop).filter(|_| drawn);
+        *placed = art.ok_or_else(|| self.row_effect_error())?;
+        Ok(())
+    }
+}
+
+/// The groups in `root` that enclose the 9-slice cells of the objects with the ids `sliced`: every member of
+/// one is a clip group, and the clip group has no id of its own.
+fn slice_groups(root: &Node, sliced: &HashSet<NodeId>) -> HashSet<*const Node> {
+    let mut found = HashSet::new();
+    let mut pending = if sliced.is_empty() { vec![] } else { vec![root] };
+    while let Some(node) = pending.pop() {
+        let Some(children) = node.children() else { continue };
+        let encloses_cells = sliced.contains(&node.id) && !children.is_empty() && children.iter().all(|c| c.clips() && c.id == NodeId(0));
+        if encloses_cells {
+            // The copies in the cells have the id of the object too.
+            found.insert(std::ptr::from_ref(node));
+        } else {
+            pending.extend(children.iter().map(Arc::as_ref));
+        }
+    }
+    found
+}
+
+/// The projection that the art of `node` is drawn through. `None` for an object with a 3D effect, which draws
+/// the solid of its flat art.
+fn drawn_projection(node: &Node) -> Option<craft_geom::Homography> {
+    node.projection().filter(|_| !(effects::has_solid(node) || effects::has_revolve(node)))
 }
 
 /// A clipping text's glyph region and painted artwork must be processed separately.

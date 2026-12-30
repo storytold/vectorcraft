@@ -508,9 +508,8 @@ impl Scratch {
     /// [`Self::plain_in`] for `root` of `source`, with the opacity, knockout, effects and paint of the
     /// groups and layers around it that isolation leaves out, and with their effects' use of 3D art
     /// ([`Faces`]). `n` is baked, with the 3D art those groups and layers ask for
-    /// ([`effects::bake_isolated_document`]). They do not reshape the 3D art of what is still live in it,
-    /// such as a symbol instance without geometry effects whose symbol shows an object with a 3D effect, so
-    /// that draws its 3D art as on its own.
+    /// ([`effects::bake_isolated_document`]). What is still live in it, such as a symbol instance without
+    /// geometry effects, draws its 3D art as [`Faces`] gives it.
     pub fn plain_root(&mut self, n: &Node, source: &Document, root: NodeId, output: Option<OutlineOutput<'_>>) -> Node {
         let previous = (self.ancestor_opacity, self.parent_knockout, self.in_shapes, self.faces);
         (self.ancestor_opacity, self.parent_knockout) = enclosing_transparency(source, root);
@@ -1701,6 +1700,9 @@ pub struct Faces {
     /// The art is in a group or layer that keeps its members' 3D effects past the geometry effects on it
     /// or around it. They run after those of the groups inside it too.
     kept: bool,
+    /// The effects of an object around the art make art of the symbol instances in it
+    /// ([`effects::reaches_instances`]).
+    art: bool,
 }
 
 impl Faces {
@@ -1710,10 +1712,17 @@ impl Faces {
         around.filter_map(|a| d.node(a)).fold(Self::default(), Self::inside)
     }
 
-    /// Without the effects of groups and layers that stop at `n` ([`effects::keeps_members_three_d`]). An
-    /// instance that they leave live draws its art as if they were not there.
+    /// Do the effects around `n` stop at it ([`effects::keeps_members_three_d`])? Those that make art of
+    /// symbol instances go on into it.
+    fn stop_at(self, n: &Node) -> bool {
+        let art = self.art && matches!(n.kind, NodeKind::SymbolInstance { .. }) && !effects::has_solid(n) && !effects::has_revolve(n);
+        effects::keeps_members_three_d(n) && !art
+    }
+
+    /// Without the effects of groups and layers that stop at `n` ([`Self::stop_at`]). An instance that
+    /// they leave live draws its art as if they were not there.
     fn past(self, n: &Node) -> Self {
-        if !effects::keeps_members_three_d(n) {
+        if !self.stop_at(n) {
             self
         } else if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             Self { taken: self.taken, ..Self::default() }
@@ -1729,8 +1738,9 @@ impl Faces {
         let instance = matches!(n.kind, NodeKind::SymbolInstance { .. }) && !effects::has_solid(n) && !effects::has_revolve(n);
         let by_effects = instance || effects::reshapes_three_d_members(n);
         let reshaped = outer.reshaped || effects::has_geometry(&n.appearance.effects);
-        let kept = outer.kept || reshaped && effects::keeps_members_three_d(n);
-        Self { taken: outer.taken || faces && !by_effects, reached: outer.reached || faces && by_effects && !kept, reshaped, kept }
+        let kept = outer.kept || reshaped && outer.stop_at(n);
+        let art = outer.art || effects::reaches_instances(&n.appearance.effects);
+        Self { taken: outer.taken || faces && !by_effects, reached: outer.reached || faces && by_effects && !kept, reshaped, kept, art }
     }
 
     /// [`Self::inside`] for `made`, `n` itself or the art made of it. The effects of a live object take
@@ -1789,7 +1799,14 @@ fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>, faces
 
 /// [`drawn_in_perspective`], with the wrap handoff's limit result.
 fn drawn_in_perspective_with_wrap(d: &Document, n: &Node, symbol_art: Option<&Node>, faces: bool) -> Option<(Node, bool)> {
-    with_three_d_art(faces, || effects::reshape(Some(d), n, symbol_art)).map(|mut g| {
+    let drawn = with_three_d_art(faces, || {
+        let mut art = effects::reshape(Some(d), n, symbol_art)?;
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            effects::draw_three_d_on_page(d, &mut art);
+        }
+        Some(art)
+    });
+    drawn.map(|mut g| {
         effects::settle_raised_copies(&mut g);
         g.set_clipping_path(n.is_clipping_path());
         let dropped = g.take_text_wrap(n);
@@ -2475,7 +2492,13 @@ fn outline_text_as(
     let faces = (text.projection().is_some() || holds_graphics(&text)) && shows_faces(d, &text);
     let _shapes = effects::TypeOnOnePath::under_ancestors_of(d, id);
     let piece = |d: &mut Document, n: &Node| {
-        if matches!(n.kind, NodeKind::Text(_)) { outlined_text_within(d, n, graphics, faces).map(|(art, _)| art) } else { None }
+        let art = if matches!(n.kind, NodeKind::Text(_)) { outlined_text_within(d, n, graphics, faces).map(|(art, _)| art) } else { None };
+        // A piece that stays as it is, such as the frame, gets an id of its own. Its random Transform
+        // effects keep the values that the id of the type gives them.
+        art.or_else(|| {
+            let mut piece = crate::expand::has_seeded(n).then(|| n.clone())?;
+            settle_objects(&mut piece).then_some(piece)
+        })
     };
     if let Clips::Holder(holder) = clips {
         let unpainted = without_undrawn_paint(d, &text);
@@ -3005,7 +3028,24 @@ fn settle_random(d: &mut Document, n: &mut Node) -> Result<(), effects::Incomple
         return Err(effects::IncompleteEffect);
     }
     bake_seeded_masks(d, n)?;
-    Ok(())
+    // A disabled mask is not baked.
+    if settle_masks(n) { Ok(()) } else { Err(effects::IncompleteEffect) }
+}
+
+/// Give `n` and the objects in it and in its opacity masks the values that their random Transform
+/// effects draw with under their own ids
+/// ([`settle_for_new_ids`](vectorcraft_doc::random_transform::settle_for_new_ids)). `false` when that makes
+/// too many objects.
+#[must_use]
+fn settle_objects(n: &mut Node) -> bool {
+    vectorcraft_doc::random_transform::settle_for_new_ids(n) && settle_masks(n)
+}
+
+/// [`settle_objects`] for the art of the opacity masks of `n` and of the objects in it.
+#[must_use]
+fn settle_masks(n: &mut Node) -> bool {
+    n.extras_if_any().and_then(|e| e.mask.as_mut()).is_none_or(|mask| settle_objects(Arc::make_mut(&mut mask.art)))
+        && n.children_mut().into_iter().flatten().all(|c| settle_masks(Arc::make_mut(c)))
 }
 
 /// Show and lock `piece`, a part of a group of clipping type, as that group is, and give one that
@@ -3436,8 +3476,12 @@ pub fn painted(n: &Node) -> Option<Rect> {
     let no_symbols = Document::new(0.0, 0.0);
     let symbols = no_symbols.symbol_boxes();
     let brushed = vectorcraft_brush::reach_within(&symbols, n) > 0.0;
-    let measure = if brushed { vectorcraft_render::painted_bounds_with } else { vectorcraft_render::effect_bounds };
-    craft_geom::union_opt(Some(b), vectorcraft_render::bounds_within_limit(&symbols, n, measure))
+    let drawn = if brushed {
+        vectorcraft_render::painted_bounds_within_limit(&symbols, n)
+    } else {
+        vectorcraft_render::bounds_within_limit(&symbols, n, vectorcraft_render::effect_bounds)
+    };
+    craft_geom::union_opt(Some(b), drawn)
 }
 
 /// Where the effects `fx` on art over `bounds` paint: each around what the ones before it painted.
@@ -4184,6 +4228,51 @@ mod tests {
             drop_hidden_art(&mut n, ClearShape::default());
             let art = &n.extras().mask.as_ref().unwrap().art;
             assert_eq!((art.visible, art.opacity, art.appearance.effects.len()), (visible, opacity, kept));
+        }
+    }
+
+    /// The frame that clipping type paints is an object with an id of its own once the type is
+    /// outlined. Its random Transform effect keeps the move that the id of the type gives it, and the
+    /// art of its opacity mask keeps its own, also while the mask is disabled.
+    #[test]
+    fn the_frame_of_outlined_clipping_type_keeps_its_random_move() {
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::random_transform::share;
+        use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+        for disabled in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let style = CharStyle { fill: Paint::None, ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "", style);
+            text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)) };
+            let mut look = Appearance::default_art();
+            look.effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30, "random": true}), visible: true }];
+            text.type_path_paint = Some(Box::new(look.clone()));
+            let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            text.set_clipping_path(true);
+            let id = text.id;
+            let mut mask = black_square(&mut d, Rect::new(0.0, 0.0, 50.0, 50.0));
+            mask.appearance.effects = look.effects;
+            let mask_id = mask.id;
+            let mut mask = vectorcraft_doc::OpacityMask::new(mask, true);
+            mask.disabled = disabled;
+            text.extras_mut().mask = Some(Box::new(mask));
+            let art = black_square(&mut d, Rect::new(0.0, 0.0, 50.0, 50.0));
+            let mut holder = Node::group(d.alloc_id(), vec![Arc::new(text), Arc::new(art)]);
+            holder.set_clips(true);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, holder).unwrap();
+
+            let out = outline_text_in_place(&mut d, id, &mut LiveClipWork::default(), &|_| false, &|_| {}).unwrap().unwrap();
+            let [frame] = out.painted.as_slice() else { panic!("the frame is all that the type paints: {:?}", out.painted) };
+            assert_ne!(frame.id, id);
+            let frame = d.node(frame.id).unwrap();
+            for (drawn, seed) in [(frame, id), (&*frame.extras().mask.as_ref().unwrap().art, mask_id)] {
+                let [effect] = drawn.appearance.effects.as_slice() else { panic!("the frame and its mask keep their effect") };
+                let moved = effect.params["moveH"].as_f64().unwrap();
+                assert!((moved - 30.0 * share(seed.0, 2)).abs() < 1e-9, "disabled mask: {disabled}, {}", effect.params);
+                assert_eq!(effect.params["random"], serde_json::json!(false), "disabled mask: {disabled}");
+            }
         }
     }
 
@@ -5419,9 +5508,9 @@ mod tests {
     }
 
     /// A root converted without its layer gives the image of a rendered member in its symbol's art,
-    /// or its shaded faces when the layer has an effect that reshapes paths only. That effect does not
-    /// reach the 3D art that an instance without a geometry effect of its own shows, nor art in a painted
-    /// group or layer.
+    /// or its shaded faces when the layer has an effect that reshapes paths only. That effect reaches the
+    /// art of an instance without a geometry effect of its own too, and not art in a painted group or
+    /// layer.
     #[test]
     fn rendered_members_in_a_root_follow_the_effects_of_its_layer() {
         use serde_json::json;
@@ -5429,7 +5518,8 @@ mod tests {
         for (what, layer_effect, image) in [
             ("instance", None, true),
             ("instance", Some("path.offsetPath"), false),
-            ("instance in a plain instance", Some("path.offsetPath"), true),
+            ("instance in a plain instance", Some("path.offsetPath"), false),
+            ("instance in a plain instance", Some("distort.transform"), true),
             ("instance in a painted group", Some("path.offsetPath"), true),
             ("instance on a painted layer", Some("path.offsetPath"), true),
         ] {

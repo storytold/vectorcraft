@@ -257,7 +257,8 @@ fn close_ends(sp: &mut SubPath) -> Vec<Option<usize>> {
     to
 }
 
-/// Filled Open Paths: close the open subpaths of a path with a fill and no stroke.
+/// Filled Open Paths: close the open subpaths of a path with a fill and no stroke by the straight line
+/// that the fill already ends at.
 fn close_filled(n: &Node, p: &mut PathData) -> usize {
     let items = &n.appearance.items;
     let filled = items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none()));
@@ -267,7 +268,7 @@ fn close_filled(n: &Node, p: &mut PathData) -> usize {
     }
     let mut count = 0;
     for sp in p.subpaths.iter_mut().filter(|sp| !sp.closed && sp.anchors.len() >= 2) {
-        sp.closed = true;
+        *sp = sp.closed_for_fill();
         count += 1;
     }
     count

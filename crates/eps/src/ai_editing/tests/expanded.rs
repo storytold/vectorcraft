@@ -313,44 +313,44 @@ fn outlined_type_of_nested_and_hidden_symbol_art_gives_the_warning() {
     }
 }
 
-/// A Warp of an instance bends the type of an instance without effects of its own in its symbol's art, and
-/// the file has the outlines of that type, with the warning. A color adjustment leaves such an instance as
-/// it is, on the canvas and in the file: its type stays type, without the warning.
+/// A Warp and a color adjustment of an instance, and those of a group around one, reach the type of an
+/// instance without effects of its own in the symbol's art. The canvas draws that type with the effect,
+/// and the file has its outlines as drawn, which gives the warning.
 #[test]
-fn type_of_a_nested_symbol_is_outlined_only_by_an_effect_that_reaches_it() {
-    let plain = type_in_a_nested_symbol_with(vec![]);
-    let warped = type_in_a_nested_symbol_with(vec![old_warp()]);
-    let bent = drawn_apart(&warped, &plain);
-    assert_ne!(bent, 0, "the canvas bends the type");
-    let out = export_ai_editing(&warped, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "a Warp: {:?}", out.warnings);
-    let back = read_back(&warped);
-    let mut shown = vec![];
-    paths(&back.layers, &mut shown);
-    assert!(!shown.is_empty() && shown.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })), "a Warp: {shown:?}");
-    let off = drawn_apart(&back, &warped);
-    assert!(off * 10 < bent, "the file has the bent type: {off} pixels off, where the Warp changes {bent}");
-
+fn type_of_a_nested_symbol_that_the_effects_around_it_reach_becomes_outlines() {
     // Black in this adjustment is white.
-    let white = fx("adjust.hueSaturation", serde_json::json!({"lightness": 100.0}));
-    let fill = |doc: &Document| {
-        let inner = doc.symbols.iter().find(|s| s.name == "Inner").unwrap();
-        let mut all = vec![];
-        paths(std::slice::from_ref(&inner.art), &mut all);
-        let [Node { kind: NodeKind::Text(t), .. }] = all.as_slice() else { panic!("one text object: {all:?}") };
-        t.runs[0].style.fill.clone()
+    let white = || fx("adjust.hueSaturation", serde_json::json!({"lightness": 100.0}));
+    let plain = type_in_a_nested_symbol_with(vec![]);
+    let grouped = |effect: vectorcraft_doc::Effect| {
+        let mut doc = plain.clone();
+        let id = doc.layers[0].children().unwrap()[0].id;
+        let member = Arc::unwrap_or_clone(doc.remove(id).unwrap());
+        let mut around = group(&mut doc, vec![member], false);
+        around.appearance.effects = vec![effect];
+        put(&mut doc, around);
+        doc
     };
-    let black = fill(&read_back(&plain));
-    let doc = type_in_a_nested_symbol_with(vec![white]);
-    assert_eq!(drawn_apart(&doc, &plain), 0, "the canvas draws the type without the adjustment");
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "a color adjustment: {:?}", out.warnings);
-    let back = read_back(&doc);
-    let mut shown = vec![];
-    paths(&back.layers, &mut shown);
-    let [one] = shown.as_slice() else { panic!("one object: {shown:?}") };
-    assert!(matches!(&one.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Inner"), "{one:?}");
-    assert_eq!(fill(&back), black);
+    for (what, doc) in [
+        ("a Warp", type_in_a_nested_symbol_with(vec![old_warp()])),
+        ("a color adjustment", type_in_a_nested_symbol_with(vec![white()])),
+        ("a Warp of a group", grouped(old_warp())),
+        ("a color adjustment of a group", grouped(white())),
+    ] {
+        let changed = drawn_apart(&doc, &plain);
+        assert!(changed > 0, "{what}: the canvas draws the type with the effect");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        if what == "a Warp" {
+            let off = drawn_apart(&back, &doc);
+            assert!(off * 10 < changed, "the file has the bent type: {off} pixels off, where the Warp changes {changed}");
+        }
+        let mut shown = vec![];
+        paths(&back.layers, &mut shown);
+        let outlines = shown.iter().filter(|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })).count();
+        assert!(outlines > 0, "{what}: {shown:?}");
+        assert_eq!(outlines, shown.len(), "{what}: neither an instance nor type is left: {shown:?}");
+    }
 }
 
 /// A color adjustment makes outlines of the type of an instance in a symbol's art or a pattern's tile,

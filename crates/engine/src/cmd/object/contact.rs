@@ -635,6 +635,11 @@ impl Shapes<'_, '_> {
                 }
             }
             NodeKind::Group { .. } if n.is_compound_shape() => {
+                // A clip group in it can hold type with inline graphics ([`Self::needs_box`]). The geometry
+                // effects in their art would count in the area.
+                if !self.preview && holds_graphics_with_effects(self.symbols, n) {
+                    return self.boxed(n);
+                }
                 if !self.read(n) {
                     return;
                 }
@@ -793,6 +798,37 @@ impl Shapes<'_, '_> {
             }
         }
     }
+}
+
+/// Does visible type in `n` have an inline graphic whose art, or that of a symbol in it, has effects? Type in
+/// a clipping path clips by its letters alone, so it does not count.
+fn holds_graphics_with_effects(symbols: &SymbolBoxes, n: &Node) -> bool {
+    /// Add the symbols of the inline graphics of the visible type in `n` to `out`.
+    fn graphics<'a>(n: &'a Node, out: &mut Vec<&'a str>) {
+        if !n.visible {
+            return;
+        }
+        if let NodeKind::Text(t) = &n.kind {
+            out.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|g| g.symbol.as_str()));
+        }
+        let clip = n.clipping_path().map(std::sync::Arc::as_ptr);
+        n.drawn_children().filter(|c| Some(std::sync::Arc::as_ptr(c)) != clip).for_each(|c| graphics(c, out));
+    }
+    let mut left = vec![];
+    graphics(n, &mut left);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(name) = left.pop() {
+        if !seen.insert(name) {
+            continue;
+        }
+        if symbols.has_effects(name) {
+            return true;
+        }
+        if let Some(symbol) = symbols.symbol(name) {
+            left.extend(vectorcraft_doc::art_symbol_references(&symbol.art, true));
+        }
+    }
+    false
 }
 
 /// The path segments of `n` itself.
@@ -1063,6 +1099,48 @@ mod tests {
         let outline = Outline::of(&doc, &n, false, true, &mut Work::new()).unwrap().unwrap();
         assert!(outline.limited);
         assert_eq!((outline.near_edge, outline.far_edge, outline.lo, outline.hi), (-1.0, 1.0, 0.0, 2.0));
+    }
+
+    /// Without preview bounds, a compound shape that shows an inline graphic with effects in a clip group is
+    /// measured by its box, so a Transform effect in the art of the graphic does not move its edge. With a
+    /// graphic without effects, or in hidden type, it is measured by its area, which the front square cuts.
+    #[test]
+    fn a_compound_shape_with_inline_graphics_has_a_geometric_edge_without_their_effects() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, CharStyle, Effect, InlineArt, NodeId, ShapeMode, Symbol, TextObject, TextRun};
+
+        let square = |id, x: f64, size: f64| {
+            let r = Rect::new(x, 0.0, x + size, size);
+            Node::path(NodeId(id), PathData::from_bezpath(&quad(Affine::IDENTITY, r)), Appearance::default_art())
+        };
+        // Type with the symbol as its inline graphic, as the art of "Outer" is with the square.
+        let with_graphic = |id, symbol: &str| {
+            let mut text = TextObject::point(Point::new(10.0, 40.0), "", CharStyle::default());
+            text.runs.push(TextRun::inline(InlineArt::new(symbol), CharStyle::default()));
+            Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
+        };
+        // The box also has the front square, which ends at 150.
+        let cases = [("Square", true, true, 150.0), ("Outer", true, true, 150.0), ("Outer", false, true, 50.0), ("Square", true, false, 50.0)];
+        for (symbol, moved, visible, far) in cases {
+            let mut art = square(1, 0.0, 10.0);
+            if moved {
+                art.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 500.0}), visible: true });
+            }
+            let mut doc = Document::new(100.0, 100.0);
+            doc.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+            doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(with_graphic(8, "Square")) });
+            let mut text = with_graphic(2, symbol);
+            text.visible = visible;
+            let children = vec![Arc::new(square(3, 0.0, 20.0)), Arc::new(text)];
+            let clipped = Node::new(NodeId(4), NodeKind::Group { children, clip: true });
+            let mut front = square(6, 50.0, 100.0);
+            front.extras_mut().shape_mode = ShapeMode::Subtract;
+            let mut shape = Node::group(NodeId(5), vec![Arc::new(square(7, 0.0, 100.0)), Arc::new(clipped), Arc::new(front)]);
+            shape.extras_mut().compound_shape = true;
+            let outline = Outline::of(&doc, &shape, false, true, &mut Work::new()).unwrap().unwrap();
+            let edges = (outline.near_edge, outline.far_edge);
+            assert!(edges.0.abs() < 0.01 && (edges.1 - far).abs() < 0.01, "{edges:?} for {symbol}, moved: {moved}, visible: {visible}");
+        }
     }
 
     /// Coincident profiled strokes exceed the stroke outline's sweep budget.

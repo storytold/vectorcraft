@@ -621,7 +621,12 @@ impl<'a> Scene<'a> {
         }
         // The stroke lobes baked into the outline are reported once art is written inside it.
         let region = (!self.whole_tiles).then_some(self.region);
-        let (outline, lobes) = shown_clip(region, || vectorcraft_effects::clip_outline_for_output(clip_path));
+        let mut has_region = false;
+        let (outline, lobes) = shown_clip(region, || {
+            let outline = vectorcraft_effects::clip_outline_for_output(clip_path);
+            has_region = outline.is_some();
+            outline
+        });
         if let Some((path, rule)) = outline {
             let start = self.painted;
             let outer_crop = self.crop;
@@ -649,8 +654,8 @@ impl<'a> Scene<'a> {
                 self.ops.push(Op::Unclip);
             }
         }
-        if let Some(s) = &paint.stroke {
-            self.node(s, false);
+        if let Some(s) = clip_path.strokes_over_clip(paint.stroke, || has_region) {
+            self.node(&s, false);
         }
     }
 

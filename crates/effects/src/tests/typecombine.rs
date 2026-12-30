@@ -296,6 +296,9 @@ fn letters_past_the_limits_of_an_operation_stay_apart() {
     let (kept, letters) = (paths(&reshape(None, &many, None).unwrap()), paths(&outline_text(&plain).unwrap()));
     assert_eq!(letters.len(), 1);
     assert_eq!(kept, letters);
+    // An export asks which type draws its letters apart.
+    let apart = [many, plain, with_effects(stacked(10), &add)].map(|n| crate::leaves_members_apart(None, &n, None));
+    assert_eq!(apart, [true, false, false]);
 }
 
 /// Type whose letters the effect leaves nothing of draws nothing, and takes part in the effect of the

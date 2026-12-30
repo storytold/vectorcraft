@@ -444,7 +444,7 @@ fn shut_gate() -> Gate {
 /// generation and the jobs being made: one test's bitmaps don't push out another's, and
 /// [`settle`] waits for its own. Tests that load a color profile, which also makes the bitmaps
 /// again, run in a process of their own ([`super::in_own_process`]).
-fn serial() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -674,7 +674,7 @@ fn preview_only_doc(key: &str) -> Document {
 }
 
 /// The image of a placed file of which only a white preview is stored.
-fn white_preview() -> ImageBlob {
+pub(crate) fn white_preview() -> ImageBlob {
     let white = craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255; 4])
         .expect("a 1×1 image");
     let png = craft_image_codecs::encode(&white, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
@@ -784,11 +784,19 @@ fn a_nested_file_that_cannot_be_read_is_tried_once() {
 /// A 100×100 document whose rectangle is filled with a pattern of the placed file `key` (`bytes`),
 /// which is read already.
 fn tiled_placed(key: &str, bytes: &str) -> Document {
+    let d = tiled_blob(key, ImageBlob::new("application/json", bytes.as_bytes().to_vec()), false);
+    parse_file(&d, &placed_node(50, key, 40.0, 20.0, Affine::IDENTITY));
+    d
+}
+
+/// A 100×100 document whose rectangle is filled with a pattern of the placed file `key`, stored as
+/// `blob`, with an effect on it when `moved`.
+fn tiled_blob(key: &str, blob: ImageBlob, moved: bool) -> Document {
     vectorcraft_doc::placed_document::set_loader(gated_blue_page);
     let mut d = Document::new(100.0, 100.0);
-    d.images.insert(key.into(), ImageBlob::new("application/json", bytes.as_bytes().to_vec()));
+    d.images.insert(key.into(), blob);
     let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::IDENTITY);
-    parse_file(&d, &art);
+    let art = if moved { reshaped(Arc::new(art), "effect") } else { art };
     let mut def = vectorcraft_doc::pattern::PatternDef::new("Cards", vec![Arc::new(art)]);
     def.tile = Rect::new(0.0, 0.0, 40.0, 20.0);
     d.patterns.push(def);
@@ -799,19 +807,73 @@ fn tiled_placed(key: &str, bytes: &str) -> Document {
     d
 }
 
-/// Pattern tiles and effect rasters kept with the preview of a nested file that could not be read are
-/// used during the pause and made again after it. That asks for the file again, and then its art
-/// shows, also when it is placed in a file that an envelope shows.
+/// A canvas frame that draws a linked file exactly, in a pattern tile or in Overprint Preview, shows
+/// the saved preview while a worker reads the file, and the next frame draws the file.
 #[test]
-fn kept_tiles_and_rasters_show_a_nested_file_that_can_be_read_after_the_pause() {
+fn a_linked_file_drawn_exactly_on_the_canvas_is_read_by_a_worker() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let normal = RenderOptions { overprint_preview: false, ..exact_canvas_opts() };
+    // Another document that stores the whole file has it read already.
+    let known = "later-linked-tile-known";
+    parse_file(&doc_with(known, known.as_bytes()), &placed_node(50, known, 40.0, 20.0, Affine::IDENTITY));
+    let known_moved = "later-linked-tile-known-moved";
+    parse_file(&doc_with(known_moved, known_moved.as_bytes()), &placed_node(50, known_moved, 40.0, 20.0, Affine::IDENTITY));
+    for (key, d, opts) in [
+        ("later-linked-tile", tiled_blob("later-linked-tile", white_preview(), false), &normal),
+        ("later-linked-tile-moved", tiled_blob("later-linked-tile-moved", white_preview(), true), &normal),
+        (known, tiled_blob(known, white_preview(), false), &normal),
+        (known_moved, tiled_blob(known_moved, white_preview(), true), &normal),
+        ("later-linked-overprint", preview_only_doc("later-linked-overprint"), &exact_canvas_opts()),
+    ] {
+        let mut r = Renderer::new();
+        let from = placed_document::generation();
+        let gate = shut_gate();
+        let first = r.render(&d, 100, 100, Affine::IDENTITY, opts);
+        assert_eq!(first.pixel(60, 30), [255; 4], "{key}: the preview");
+        assert!(placed_document::busy(), "{key}: a worker reads it");
+        drop(gate);
+        settle();
+        let reads = later_reads(key);
+        assert_eq!(reads.len(), 1, "{key}: read once");
+        assert_ne!(reads[0], std::thread::current().id(), "{key}: read by a worker");
+        let made = placed_document::made_between(from, placed_document::generation()).expect("the files named since");
+        assert!(made.contains(key), "{key}: named for redraw: {made:?}");
+        assert_ne!(r.render(&d, 100, 100, Affine::IDENTITY, opts).pixel(60, 30), [255; 4], "{key}: the file's art");
+        assert_eq!(later_reads(key).len(), 1, "{key}: no other read");
+    }
+}
+
+/// The caller of a render that is not for the canvas has the document's linked files read before rendering.
+#[test]
+fn a_render_that_is_not_for_the_canvas_does_not_read_a_linked_file() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let d = tiled_blob("later-linked-export", white_preview(), false);
+    assert_eq!(render(&d, false).pixel(60, 30), [255; 4]);
+    settle();
+    assert!(later_reads("later-linked-export").is_empty());
+}
+
+/// Pattern tiles and effect rasters kept with the preview of a file that could not be read, linked in
+/// the tile or nested in a placed file, are used during the pause and made again after it. That asks
+/// for the file again, and then its art shows, also when it is placed in a file that an envelope
+/// shows.
+#[test]
+fn kept_tiles_and_rasters_show_a_file_that_can_be_read_after_the_pause() {
     let _serial = serial();
     vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
     let can_read = |on: bool| LATER_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+    // Another document that stores the whole file has it read already.
+    let known = "later-back-known-moved";
+    parse_file(&doc_with(known, known.as_bytes()), &placed_node(50, known, 40.0, 20.0, Affine::IDENTITY));
     for (d, inner) in [
         (tiled_placed("nested-back-tile", "places later-back-tile"), "later-back-tile"),
         (tiled_placed("nested-back-moved", "places-moved later-back-moved"), "later-back-moved"),
         (blurred_placed("nested-back-blur", b"places later-back-blur"), "later-back-blur"),
         (doc_with("nested-back-deep", b"places-bent later-holds-back"), "later-back-deep"),
+        (tiled_blob("later-back-linked", white_preview(), false), "later-back-linked"),
+        (tiled_blob(known, white_preview(), true), known),
     ] {
         can_read(false);
         let mut r = Renderer::new();
@@ -1266,6 +1328,78 @@ fn a_spot_ink_only_a_placed_file_has_shows_on_its_own_plate() {
     assert!(r < 20 && g < 20 && b < 20, "solid ink on its own plate: {r}, {g}, {b}");
     let [r, g, b] = on_plates(&mut renderer, &d, &["Cyan", "Magenta", "Yellow", "Black", "Placed Ink"]);
     assert!(r > 150 && g < 100 && b < 100, "the red ink with every plate visible: {r}, {g}, {b}");
+}
+
+/// Duotone with Skip Spot Colors preserves a placed file's spot ink on the faces built from its art.
+#[test]
+fn duotone_preserves_a_placed_files_spot_color_in_a_solid() {
+    let _serial = serial();
+    let fills = |key: &str, skip_spot| {
+        let (file, mut art, frame) = spot_page("Placed Ink");
+        if let Some(skip_spot) = skip_spot {
+            let page = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+            page.appearance
+                .effects
+                .push(effects::new_effect(effects::addons::duotone::DUOTONE, &serde_json::json!({"skipSpot": skip_spot})).unwrap());
+        }
+        let mut doc = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+        let mut placed = placed_node(50, key, 40.0, 20.0, Affine::IDENTITY);
+        let NodeKind::PlacedDocument(p) = &placed.kind else { panic!("a placed file") };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        vectorcraft_doc::placed_document::prime(p, blob.bytes.clone(), (file, art, frame));
+        doc.images.insert(key.into(), blob);
+        placed.appearance.effects.push(effects::new_effect(effects::EXTRUDE, &serde_json::json!({"depth": 10})).unwrap());
+        let solid = effects::solid_art_in(Some(&doc), &placed).unwrap();
+        let mut colors = Vec::new();
+        solid.walk(&mut |node| {
+            if let Some(Paint::Solid { color, .. }) = node.appearance.fill().map(|fill| &fill.paint) {
+                colors.push(*color);
+            }
+        });
+        colors
+    };
+    let plain = fills("solid-spot-plain", None);
+    assert!(!plain.is_empty());
+    assert_eq!(fills("solid-spot-skip", Some(true)), plain);
+    assert_ne!(fills("solid-spot-map", Some(false)), plain);
+}
+
+/// Invert Colors on a placed document gives its exported Rendered solid the image of the file in the inverse colors.
+#[test]
+fn invert_colors_recolors_the_exported_rendered_solid_of_a_placed_file() {
+    let _serial = serial();
+    let images = |key: &str, color, invert| {
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let page = Node::path(NodeId(1), shapes::rectangle(frame), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        let art = Node::group(NodeId(0), vec![Arc::new(page)]);
+        let mut d = Document::new(100.0, 100.0);
+        let mut placed = placed_node(50, key, 40.0, 20.0, Affine::IDENTITY);
+        // The 3D effect takes the art from the read kept for the file, as an export does.
+        let NodeKind::PlacedDocument(p) = &placed.kind else { panic!("a placed file") };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        vectorcraft_doc::placed_document::prime(p, blob.bytes.clone(), (Document::new(40.0, 20.0), art, frame));
+        d.images.insert(key.into(), blob);
+        let params = serde_json::json!({"depth": 10, "render": {"mode": "rendered", "quality": "low"}});
+        placed.appearance.effects.push(effects::new_effect(effects::EXTRUDE, &params).unwrap());
+        if invert {
+            placed.appearance.effects.push(effects::new_effect(effects::addons::color::INVERT, &serde_json::json!({})).unwrap());
+        }
+        d.insert(Some(d.layers[0].id), 0, placed).unwrap();
+        let baked = effects::bake_document(&d).unwrap();
+        let mut images = vec![];
+        baked.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                let blob = im.pixels.as_deref().unwrap_or_else(|| &baked.images[&im.key]);
+                images.push(blob.bytes.clone());
+            }
+        });
+        images
+    };
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let inverse = images("rendered-placed-yellow", Color::rgb(1.0, 1.0, 0.0), false);
+    assert_eq!(inverse.len(), 1);
+    assert_ne!(images("rendered-placed-blue", blue, false), inverse);
+    assert_eq!(images("rendered-placed-inverted", blue, true), inverse);
 }
 
 /// The ink of a file placed in a placed file has a plate too.

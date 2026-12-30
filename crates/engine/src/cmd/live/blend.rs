@@ -6,7 +6,7 @@ use vectorcraft_doc::handles::{handle_factor, scale_handles, scaled_by};
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
 use vectorcraft_doc::open_fills::{joins_members, settle_blend_art};
 use vectorcraft_doc::{Effect, Knockout};
-use vectorcraft_render::effects::{builds_solid, settle_object_pieces, take_group_effects};
+use vectorcraft_render::effects::{draws_without_knockout, settle_object_pieces, take_group_effects};
 
 use super::super::expand::{
     LEFT_AS_THEY_ARE, PaintScope, before_expanding, before_steps, discard_own_paint, drop_unused_paint, paints_around_effects, paints_effects_under,
@@ -198,12 +198,12 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
                 || !n.effects_as_group().is_empty()
             {
                 let mut g = n.clone();
-                if builds_solid(&n) {
-                    g.knockout = Knockout::Off;
-                }
                 g.kind = NodeKind::Group { children: nodes.into_iter().map(Arc::new).collect(), clip: false };
                 g.extras_mut().wrap = None;
                 take_group_effects(d, &mut g, &n, || in_clipping_path(d, *b));
+                if draws_without_knockout(d, &n, &g) {
+                    g.knockout = Knockout::Off;
+                }
                 groups.push(g.id);
                 nodes = vec![g];
             }
@@ -972,10 +972,11 @@ fn drawn_blend(d: &Document, id: NodeId) -> Option<(Node, Option<Node>)> {
 
 /// Blend `n` as a group of its keys and steps with its effects, for the caller to settle
 /// ([`Node::take_effects_as_group`]), and without the fills and strokes of its own that it does not draw
-/// and a group would ([`drop_unused_paint`]). With a visible 3D effect the group's Knockout Group is Off,
-/// so its solids draw as the blend's do ([`builds_solid`]). The steps are new objects, so each clip in them
-/// has its clipping path on top; the keys keep theirs where it is. When `restore_links` is set for a
-/// blend with connectors, its steps get fresh IDs and their connectors follow those IDs.
+/// and a group would ([`drop_unused_paint`]). Where a 3D effect builds solids from the group, its
+/// Knockout Group is Off, so they draw as the blend's do ([`draws_without_knockout`]). The steps are new
+/// objects, so each clip in them has its clipping path on top; the keys keep theirs where it is. When
+/// `restore_links` is set for a blend with connectors, its steps get fresh IDs and their connectors
+/// follow those IDs.
 fn blend_group(d: &mut Document, n: &Node, restore_links: bool) -> Node {
     let mut art = vectorcraft_render::expand_live(n);
     let sources = if restore_links { blend_step_sources(n, &art) } else { None };
@@ -996,7 +997,7 @@ fn blend_group(d: &mut Document, n: &Node, restore_links: bool) -> Node {
     drop_unused_paint(d, &mut g);
     g.kind = NodeKind::Group { children, clip: false };
     g.take_effects_as_group(n);
-    if builds_solid(n) {
+    if draws_without_knockout(d, n, &g) {
         g.knockout = Knockout::Off;
     }
     g

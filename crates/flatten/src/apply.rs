@@ -6925,8 +6925,7 @@ fn filled_path_overlaps(path: &PathData, rule: FillRule, margin: f64, paint: &[(
         return true;
     }
     // Close the contours as a fill does, and allow for antialiasing and outline precision.
-    let mut boundary = path.clone();
-    boundary.subpaths.iter_mut().for_each(|s| s.closed = true);
+    let boundary = PathData::new(path.subpaths.iter().map(|s| s.closed_for_fill()).collect());
     let mut band = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0 * (margin + 0.01));
     band.join = LineJoin::Round;
     effects::stroke::written_region(&boundary, FillRule::NonZero, &band).is_none_or(|band| overlaps(&band, FillRule::NonZero))
@@ -8167,6 +8166,24 @@ mod tests {
             assert_eq!(element_shows_below(&d, &n, &o, &pixels), shows, "{case}");
             assert_eq!(knocked_out_art_shows(&d, &n, &o, &pixels), shows_as_far_as_see_through, "{case}");
         }
+    }
+
+    /// The boundary of a filled open path runs straight between its ends. Clip paint near the straight
+    /// closing edge overlaps the boundary band, while paint on the curve made by the end handles misses it.
+    #[test]
+    fn end_handles_do_not_bend_the_boundary_of_a_filled_open_path() {
+        let corner = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)].map(Point::from);
+        let mut path = PathData::single(craft_geom::SubPath::polyline(&corner, false));
+        path.subpaths[0].anchors[0].h_in = Point::new(-80.0, 90.0);
+        path.subpaths[0].anchors[2].h_out = Point::new(10.0, 190.0);
+        let paint = |x: f64, y: f64| [(shapes::rectangle(Rect::new(x - 5.0, y - 5.0, x + 5.0, y + 5.0)), FillRule::NonZero)];
+        // The middle of the curve is at (-13.75, 117.5).
+        assert!(!filled_path_overlaps(&path, FillRule::NonZero, 0.5, &paint(-13.75, 117.5)));
+        // The whole box has y > x. Its nearest corner (50, 50.25) is about 0.18 pt from the closing edge.
+        let paint = paint(45.0, 55.25);
+        let (clip, rule) = &paint[0];
+        assert!(po::try_boolean_checked(&path, FillRule::NonZero, clip, *rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION).unwrap().is_empty());
+        assert!(filled_path_overlaps(&path, FillRule::NonZero, 0.5, &paint));
     }
 
     /// The flat art does not take the place of an image that stays. When the other objects have no place

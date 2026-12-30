@@ -580,6 +580,44 @@ fn an_instance_without_ids_for_its_art_is_reported() {
     assert!(node(&s, NodeId(other)).appearance.effects.is_empty());
 }
 
+/// Expand Appearance of a symbol instance with a color adjustment expands the symbols nested in its art in
+/// the adjusted color. An instance of a symbol inside that symbol's own art stays an instance.
+#[test]
+fn a_color_adjustment_expands_nested_symbols_and_ends_at_a_cycle() {
+    use craft_geom::{Affine, Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Effect, Node, Symbol};
+
+    for (nested, left) in [("leaf", vec![]), ("top", vec!["top"])] {
+        let mut d = Document::new(100.0, 100.0);
+        let red = || Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let leaf = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red());
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), red());
+        let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: nested.into(), xf: Affine::IDENTITY });
+        let art = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(inner)]);
+        for (name, art) in [("leaf", leaf), ("top", art)] {
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let id = d.alloc_id();
+        let mut instance = Node::new(id, NodeKind::SymbolInstance { symbol: "top".into(), xf: Affine::IDENTITY });
+        instance.appearance.effects = vec![Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true }];
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), 0, instance).unwrap();
+
+        super::expand_node(&mut d, id, &[], &mut vec![], &mut super::RasterBudget::new());
+
+        let (mut fills, mut instances) = (vec![], vec![]);
+        d.node(id).unwrap().walk(&mut |n| match &n.kind {
+            NodeKind::Path { .. } => fills.push(n.appearance.fill_paint().color().unwrap().to_hex()),
+            NodeKind::SymbolInstance { symbol, .. } => instances.push(symbol.clone()),
+            _ => {}
+        });
+        assert_eq!(fills, vec!["#00ff00"; 2 - left.len()], "{nested}");
+        assert_eq!(instances, left, "{nested}");
+    }
+}
+
 /// Expand Appearance expands what a clipping path paints once to check it. The objects made for that
 /// check are given back, so the paint counts once.
 #[test]
@@ -1154,6 +1192,45 @@ fn type_path_review_safe_mode_preflight_checks_frame_effects() {
         assert!(!super::holds_plugin_effect(d, &n, false, &mut Default::default(), &Default::default()));
         assert!(!super::draws_plugin_effect(d, &n, &mut Default::default()));
     }
+}
+
+/// The check for plug-in effects looks into the symbol of an instance without effects in a group whose
+/// effects make art of it. A Transform effect of the group moves the instance and leaves its symbol linked.
+#[test]
+fn safe_mode_preflight_checks_the_symbols_that_a_groups_effects_reach() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Effect, Node, Symbol};
+
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let mut d = Document::new(100.0, 100.0);
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+    let mut art = Node::path(NodeId(101), square, Appearance::default_art());
+    art.appearance.effects.push(effect("plugin.test.nested", json!({})));
+    d.symbols.push(Symbol { name: "S".into(), art: Arc::new(art), dynamic: false });
+    let instance = Arc::new(Node::new(NodeId(102), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY }));
+    for (id, params, visible, reached) in [
+        ("adjust.hueSaturation", json!({"hue": 90}), true, true),
+        ("adjust.hueSaturation", json!({"hue": 90}), false, true),
+        ("path.offsetPath", json!({"offset": 5}), true, true),
+        // An Offset Path leaves the hidden members of its group as they are.
+        ("path.offsetPath", json!({"offset": 5}), false, false),
+        ("distort.transform", json!({"moveH": 5}), true, false),
+    ] {
+        let mut inner = Node::group(NodeId(103), vec![instance.clone()]);
+        inner.visible = visible;
+        let mut group = Node::group(NodeId(104), vec![Arc::new(inner)]);
+        group.appearance.effects.push(effect(id, params));
+        let holds = super::holds_plugin_effect(&d, &group, false, &mut Default::default(), &Default::default());
+        assert_eq!(holds, reached, "{id}, members visible: {visible}");
+    }
+
+    let hidden = Arc::new(Node { visible: false, ..(*instance).clone() });
+    let other =
+        Arc::new(Node::path(NodeId(105), craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 50.0, 100.0, 100.0)), Appearance::default_art()));
+    let blend = Node::new(NodeId(106), NodeKind::Blend { children: vec![hidden, other], spec: Box::default() });
+    let mut group = Node::group(NodeId(107), vec![Arc::new(blend)]);
+    group.appearance.effects.push(effect("path.offsetPath", json!({"offset": 5})));
+    assert!(super::holds_plugin_effect(&d, &group, false, &mut Default::default(), &Default::default()), "a hidden key of a visible blend");
 }
 
 /// The check for plug-in effects looks at the paths in a clipping path that expands, and not at a

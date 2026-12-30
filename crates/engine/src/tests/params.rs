@@ -44,7 +44,7 @@ fn export_options_pass_every_listed_key() {
         let prose = if id == "document.exportPdf" { vec!["BleedBox", "MediaBox"] } else { vec![] };
         assert_eq!(refused, prose, "{id} names and refuses these");
     }
-    let settings = serde_json::to_value(vectorcraft_pdf::PdfSettings::default()).unwrap();
+    let settings = crate::cmd::fileio::pdf::settings_value(&vectorcraft_pdf::PdfSettings::default()).unwrap();
     for key in settings.as_object().unwrap().keys() {
         assert!(OPTIONS.iter().any(|o| o.name == key), "document.formats doesn't list the PDF option `{key}`");
     }

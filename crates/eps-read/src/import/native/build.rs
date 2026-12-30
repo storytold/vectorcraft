@@ -5711,7 +5711,7 @@ fn draws_frame(part: &Node, frame: &Node, within: f64, work: &mut FrameWork) -> 
     let mut painted = part.appearance.items.iter().filter(|i| !i.paint().is_none()).peekable();
     // A fill paints a subpath as closed whether or not the path closes it.
     let stroked = |n: &Node| n.appearance.items.iter().any(|i| !i.is_fill() && !i.paint().is_none());
-    let shut = |p: &PathData| PathData::new(p.subpaths.iter().map(|s| craft_geom::SubPath { closed: true, ..s.clone() }).collect());
+    let shut = |p: &PathData| PathData::new(p.subpaths.iter().map(|s| s.closed_for_fill()).collect());
     let (shut_a, shut_b);
     let a = if stroked(part) {
         a
@@ -5739,9 +5739,13 @@ fn draws_frame(part: &Node, frame: &Node, within: f64, work: &mut FrameWork) -> 
     }
     let close = |p: craft_geom::Point, q: craft_geom::Point| (p - q).hypot() <= within;
     // Each anchor of a subpath as its point and its two handles, forwards or traced the other way
-    // (the handles swap).
+    // (the handles swap). The handles past the ends of an open one draw nothing and count as its ends.
     let points = |s: &craft_geom::SubPath, back: bool| -> Vec<[craft_geom::Point; 3]> {
-        let all = s.anchors.iter().map(|x| if back { [x.p, x.h_out, x.h_in] } else { [x.p, x.h_in, x.h_out] });
+        let all = s.anchors.iter().enumerate().map(|(i, x)| {
+            let h_in = if s.closed || i > 0 { x.h_in } else { x.p };
+            let h_out = if s.closed || i + 1 < s.anchors.len() { x.h_out } else { x.p };
+            if back { [x.p, h_out, h_in] } else { [x.p, h_in, h_out] }
+        });
         if back { all.rev().collect() } else { all.collect() }
     };
     // A closed subpath can start at any of its anchors: each anchor of `s` near `t`'s first is tried
@@ -6093,6 +6097,45 @@ mod candidate_tests {
     use vectorcraft_doc::ImageObject;
     use vectorcraft_doc::pattern::pattern_paint;
     use vectorcraft_doc::swatches::swatch_scans;
+
+    /// A fill-only open page path draws the frame it lies on also when one of the two has handles past
+    /// its ends, which its fill does not draw.
+    #[test]
+    fn handles_past_the_ends_of_a_filled_frame_do_not_tell_it_from_its_drawing() {
+        let corner = [(0.0, 0.0), (90.0, 0.0), (90.0, 90.0)].map(craft_geom::Point::from);
+        let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let path = |sp: craft_geom::SubPath| Node::path(NodeId(1), PathData::single(sp), look());
+        let frame = craft_geom::SubPath::polyline(&corner, false);
+        let mut drawing = frame.clone();
+        // Setting only `closed` keeps the same bounds but puts the closing curve's midpoint far from y = x.
+        drawing.anchors[0].h_in = craft_geom::Point::new(0.0, 90.0);
+        drawing.anchors[2].h_out = craft_geom::Point::new(0.0, 90.0);
+        let mut curved = drawing.clone();
+        curved.closed = true;
+        let frame = path(frame);
+        let mut work = FrameWork { left: MAX_FRAME_WORK, skipped: false };
+        assert!(draws_frame(&path(drawing), &frame, 0.5, &mut work));
+        assert!(!draws_frame(&path(curved), &frame, 0.5, &mut work));
+    }
+
+    /// A stroked open page path matches its frame without the handles past its ends too, traced either
+    /// way, also when no work is left for the point-by-point comparison.
+    #[test]
+    fn handles_past_the_ends_of_a_stroked_frame_do_not_tell_it_from_its_drawing() {
+        let look = || Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let path = |sp: craft_geom::SubPath| Node::path(NodeId(1), PathData::single(sp), look());
+        let corner = [(0.0, 0.0), (90.0, 0.0), (90.0, 90.0)].map(craft_geom::Point::from);
+        let frame = path(craft_geom::SubPath::polyline(&corner, false));
+        let mut back = corner;
+        back.reverse();
+        for points in [corner, back] {
+            let mut drawing = craft_geom::SubPath::polyline(&points, false);
+            drawing.anchors[0].h_in = craft_geom::Point::new(0.0, 90.0);
+            drawing.anchors[2].h_out = craft_geom::Point::new(0.0, 90.0);
+            let mut work = FrameWork { left: 0, skipped: false };
+            assert!(draws_frame(&path(drawing), &frame, 0.5, &mut work), "{points:?}");
+        }
+    }
 
     /// Ten letters of 8 points with their baseline at `y`, which need five outlines.
     fn words(y: f64) -> Vec<Arc<Node>> {

@@ -51,6 +51,7 @@ use vectorcraft_text::{
 
 pub(super) use copies::needs_inline_styles;
 
+use super::budget::first_ids;
 use super::convert::made_up;
 use super::css::{self, Styles, XNode};
 use super::foreign_object::usvg_reads;
@@ -1174,17 +1175,6 @@ const IDENTITY: &str = "matrix(1 0 0 1 0 0)";
 /// prepass has written in SVG syntax), else its `transform` attribute; empty when it has none.
 fn own_transform(css: &Styles, n: XNode) -> String {
     css.own(n, "transform").filter(|v| !v.eq_ignore_ascii_case("none")).unwrap_or_default()
-}
-
-/// Each id of `doc` with the first element that has it (a reference goes to that one, as in usvg).
-fn first_ids<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> HashMap<&'a str, XNode<'a, 'i>> {
-    let mut ids = HashMap::new();
-    for n in doc.descendants() {
-        if let Some(id) = n.attribute("id") {
-            ids.entry(id).or_insert(n);
-        }
-    }
-    ids
 }
 
 /// The properties of clip path content that the placeholder of text `t` keeps, as a `style` value:

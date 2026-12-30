@@ -408,6 +408,11 @@ const ROWS: &[Row] = &[
                 why: "it spreads the entries of hash maps in memory, and nothing outside this run reads it",
             },
             Keep {
+                file: "crates/engine/src/cmd/pathops.rs",
+                function: "aside_mark",
+                why: "it names a mark that an operation takes off its art again, and the mark needs no secret",
+            },
+            Keep {
                 file: "crates/js/src/interp.rs",
                 function: "random_seed_from",
                 why: "`Math.random` cannot fail, so it still gets a seed when the system has no random numbers",
@@ -422,6 +427,69 @@ const ROWS: &[Row] = &[
         instead: "`Document::reid_with_connectors` for one object, `Document::reid_connector_parts` for objects copied together or `Document::reid_drawn` for art that is drawn",
         reason: "it detaches the connectors in the copy from the objects copied with them",
         keeps: REID_KEEPS,
+        older: &[],
+    },
+    Row {
+        calls: &[
+            "vectorcraft_engine::cmd::links::LinkBase::default",
+            "vectorcraft_engine::cmd::fileio::encode",
+            "vectorcraft_engine::cmd::fileio::encode::encode",
+            "vectorcraft_engine::cmd::fileio::encode_all",
+            "vectorcraft_engine::cmd::fileio::encode::encode_all",
+            "vectorcraft_engine::cmd::fileio::encode_with_notes",
+            "vectorcraft_engine::cmd::fileio::encode::encode_with_notes",
+            "vectorcraft_engine::cmd::fileio::encode_with_warnings",
+            "vectorcraft_engine::cmd::fileio::encode::encode_with_warnings",
+            "vectorcraft_engine::cmd::fileio::pdf::encode",
+        ],
+        within: &["crates/engine/src/", "crates/ui-egui/src/", "crates/ui-dialogs/src/", "apps/"],
+        tests: false,
+        instead: "`LinkBase::of(st)`, or `LinkBase::file(path)` for a file that is not open, with an encoder that takes a base, such as `encode_all_with_base`",
+        reason: "a linked file is then not looked for beside the document, and the output gets its preview",
+        keeps: &[
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode_all", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode_with_notes", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode_with_warnings", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/pdf.rs", function: "encode", why: "it is for a document with no file" },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/hpgl.rs",
+                function: "with_plotted",
+                why: "its callers give the document its placed files back first, and it only measures the art",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/pdfimport.rs",
+                function: "thumbnail",
+                why: "the art of an imported file holds no link to a file beside it",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/links.rs",
+                function: "files_linked",
+                why: "it lists the files found from the document and those found without it",
+            },
+        ],
+        older: &[],
+    },
+    Row {
+        // The modules below import the crate as `po`, and their child modules take the name from them.
+        calls: &[
+            "craft_pathops::area",
+            "vectorcraft_effects::addons::halftone::po::area",
+            "vectorcraft_effects::group::po::area",
+            "vectorcraft_engine::cmd::buildcmds::po::area",
+            "vectorcraft_engine::cmd::draw2::po::area",
+            "vectorcraft_engine::cmd::pathops::po::area",
+            "vectorcraft_engine::cmd::shaper::po::area",
+            "vectorcraft_flatten::po::area",
+            "vectorcraft_tools::builder::po::area",
+            "vectorcraft_tools::draw2::po::area",
+            "vectorcraft_tools::draw2::gesture::po::area",
+        ],
+        within: &["crates/", "apps/"],
+        tests: false,
+        instead: "`craft_pathops::try_area`, and decide what its error means here",
+        reason: "`area` gives 0 for a path it cannot measure, which looks like a path without an area",
+        keeps: &[],
         older: &[],
     },
 ];
@@ -1345,6 +1413,70 @@ mod tests {
         assert_eq!(told("crates/ui-egui/src/dock.rs", chips), [(3, "vectorcraft_ui_egui::panels::color_key")], "the entry is for one file");
         let raster = "fn color_key() -> u64 {\n    1\n}\nfn key() -> Key {\n    Key { color: color_key() }\n}\n";
         assert_eq!(told("crates/ui-egui/src/canvas/raster.rs", raster), [(0, ""); 0], "another function of that name");
+    }
+
+    /// An encoder without a base looks for a linked file by its own path only, and not beside the document.
+    #[test]
+    fn an_encoder_without_the_place_of_the_document_is_reported() {
+        const FILE: &str = "crates/engine/src/cmd/fileio/export.rs";
+        const DIALOG: &str = "crates/ui-egui/src/dialogs/save.rs";
+        const OF_FILEIO: &str = "vectorcraft_engine::cmd::fileio::encode_all";
+        const BASE: &str = "vectorcraft_engine::cmd::links::LinkBase::default";
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        for (path, src, call) in [
+            (FILE, "fn export(doc: &Document) {\n    super::encode_all(doc, ID, P);\n}\n", OF_FILEIO),
+            (DIALOG, "fn export(doc: &Document) {\n    vectorcraft_engine::cmd::fileio::encode_all(doc, ID, P);\n}\n", OF_FILEIO),
+            (DIALOG, "use vectorcraft_engine::cmd::fileio;\nfn export(doc: &Document) { fileio::encode_all(doc, ID, P); }\n", OF_FILEIO),
+            (FILE, "fn export(doc: &Document) {\n    super::pdf::encode(C, doc, P);\n}\n", "vectorcraft_engine::cmd::fileio::pdf::encode"),
+            (FILE, "use super::super::links::LinkBase;\nfn export(doc: &Document) { with_base(doc, LinkBase::default()); }\n", BASE),
+        ] {
+            assert_eq!(told(path, src), [(2, call)], "{src}");
+        }
+        let with_base =
+            "use super::super::links::LinkBase;\nfn export(st: &DocState) {\n    super::encode_all_with_base(&st.doc, ID, P, LinkBase::of(st));\n}\n";
+        let own = "fn encode(doc: &Document) {}\nfn export(doc: &Document) {\n    encode(doc);\n    super::encode::anti_alias(P);\n    super::dxf::encode(doc);\n}\n";
+        let kept =
+            "use super::super::links::LinkBase;\nfn encode_all(doc: &Document) {\n    encode_all_with_base(doc, ID, P, LinkBase::default());\n}\n";
+        assert_eq!(told(FILE, with_base), [(0, ""); 0]);
+        assert_eq!(told(FILE, own), [(0, ""); 0], "the encoders of single formats take no base or need one");
+        assert_eq!(told("crates/engine/src/cmd/fileio/encode.rs", kept), [(0, ""); 0]);
+        assert_eq!(told(FILE, kept), [(3, BASE)], "only the encoder of that name in its own file is kept");
+    }
+
+    /// `area` gives 0 for a path it cannot measure, so shipped code measures with `try_area`.
+    #[test]
+    fn an_area_that_hides_a_failure_is_reported() {
+        const FILE: &str = "crates/engine/src/cmd/cut.rs";
+        const DIRECT: &str = "craft_pathops::area";
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().map(|direct| (direct.line, direct.call)).collect()
+        };
+        for (path, import, code, call) in [
+            (FILE, "use craft_geom::FillRule;", "craft_pathops::area(p, RULE) > 0.0", DIRECT),
+            (FILE, "use craft_pathops as po;", "po::area(p, RULE) > 0.0", DIRECT),
+            (FILE, "use craft_pathops::{self as po, BoolOp};", "po::area(p, RULE) > 0.0", DIRECT),
+            (FILE, "use craft_pathops::{BoolOp, area};", "area(p, RULE) > 0.0", DIRECT),
+            (
+                "crates/engine/src/cmd/buildcmds/live_paint.rs",
+                "use super::{b, po};",
+                "po::area(p, RULE) > 0.0",
+                "vectorcraft_engine::cmd::buildcmds::po::area",
+            ),
+            ("crates/tools/src/builder/map.rs", "use super::*;", "po::area(p, RULE) > 0.0", "vectorcraft_tools::builder::po::area"),
+            ("crates/flatten/src/apply.rs", "use super::{Paint, po};", "po::area(p, RULE) > 0.0", "vectorcraft_flatten::po::area"),
+        ] {
+            let src = format!("{import}\nfn shows(p: &PathData) -> bool {{\n    {code}\n}}\n");
+            assert_eq!(told(path, &src), [(3, call)], "{src}");
+        }
+        let measured = "use craft_pathops as po;\nfn shows(p: &PathData) -> bool {\n    po::try_area(p, RULE).map_or(true, |area| area > 0.0)\n}\n";
+        assert_eq!(told(FILE, measured), [(0, ""); 0]);
+        let test =
+            "use craft_pathops as po;\n#[cfg(test)]\nmod tests {\n    fn filled(p: &PathData) -> f64 {\n        super::po::area(p, RULE)\n    }\n}\n";
+        assert_eq!(told(FILE, test), [(0, ""); 0], "a test that measures its own paths may use it");
     }
 
     #[test]

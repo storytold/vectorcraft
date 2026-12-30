@@ -277,11 +277,14 @@
 //! `joined-values` reads code that ships for a message that stays in English: its text has two values side
 //! by side, and no row of a catalog can match it ([`joined_values`]).
 //!
-//! Six read code that ships for a wrong answer:
+//! Nine read code that ships for a wrong answer:
 //! - `default-extras`: the rarely set parts of an object compared with their default, which a path that was
 //!   scaled or turned never equals ([`default_extras`]).
-//! - `refused-boolean`: the area of a boolean operation that gives an empty path when it refuses its
-//!   input, so shapes too complex to combine count as shapes that do not overlap ([`refused_boolean`]).
+//! - `bent-closing-edge`: open subpaths that are closed for their fill by setting `closed`, so the handles
+//!   past their ends bend the closing edge ([`bent_closing_edge`]).
+//! - `refused-boolean`: a boolean operation that gives an empty path when it refuses its input, measured or
+//!   tested for being empty, so shapes too complex to combine count as shapes that do not overlap
+//!   ([`refused_boolean`]).
 //! - `uncut-outline`: a tool or a command that takes the outline of a path without the clipping masks
 //!   around it ([`uncut_outline`]).
 //! - `clip-by-place`: the clipping path of a clip group taken as the first member, though an open
@@ -290,6 +293,10 @@
 //!   the sources that a blend or a repeat draws again ([`settled_copies`]).
 //! - `nested-mask`: art that takes the place of an object without its opacity mask when one object in the art
 //!   has a mask ([`nested_mask`]).
+//! - `unsettled-look`: output that gives a new object the appearance of another one, whose random effects
+//!   depend on its id ([`unsettled`]).
+//! - `unsettled-members`: a command that moves objects out of their containers and leaves on them what the
+//!   container gave them ([`unsettled`]).
 //!
 //! `clamped-param` also reads code that ships: a command param outside its range that is moved into it,
 //! so the command does something other than it was asked and gives no error ([`clamped_param`]).
@@ -341,6 +348,9 @@
 //!
 //! `param-in-edit` also reads code that ships: a param that can refuse a command after its edit has ended
 //! the typing in progress ([`param_in_edit`]).
+//!
+//! `dropped-edit` also reads code that ships: an engine command that drops the error of an edit, which then
+//! leaves the art as it was without a reason ([`dropped_edit`]).
 //!
 //! `foreign-href` also reads code that ships: the link of an XML element read as the first `href` in any
 //! namespace, so an `xlink:href` before a plain `href` wins ([`foreign_href`]).
@@ -409,6 +419,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 mod bare_refusal;
+mod bent_closing_edge;
 mod cache_key;
 pub mod catalog_rows;
 mod clamped_param;
@@ -432,6 +443,7 @@ mod dev_dependency;
 mod direct_files;
 mod document_date;
 mod double_borrow;
+mod dropped_edit;
 mod dropped_frame;
 mod dropped_notes;
 mod dropped_parse;
@@ -519,6 +531,7 @@ mod unpainted_stroke;
 mod unread_params;
 mod unseeded_random;
 mod unseen_move;
+mod unsettled;
 mod untargeted_field;
 mod value_skip;
 mod whole_file;
@@ -649,6 +662,7 @@ pub enum Rule {
     RepeatScanInLoop,
     PairedSearch,
     RefusedBoolean,
+    BentClosingEdge,
     UncutOutline,
     JoinedValues,
     DefaultExtras,
@@ -658,6 +672,8 @@ pub enum Rule {
     ClipByPlace,
     SettledCopies,
     NestedMask,
+    UnsettledLook,
+    UnsettledMembers,
     UnseededRandom,
     CopiedFile,
     KeptRenderer,
@@ -672,6 +688,7 @@ pub enum Rule {
     DataLink,
     LostSetting,
     ParamInEdit,
+    DroppedEdit,
     DroppedNotes,
     ForeignHref,
     SplicedPlural,
@@ -771,6 +788,7 @@ impl Rule {
         Rule::RepeatScanInLoop,
         Rule::PairedSearch,
         Rule::RefusedBoolean,
+        Rule::BentClosingEdge,
         Rule::UncutOutline,
         Rule::JoinedValues,
         Rule::DefaultExtras,
@@ -780,6 +798,8 @@ impl Rule {
         Rule::ClipByPlace,
         Rule::SettledCopies,
         Rule::NestedMask,
+        Rule::UnsettledLook,
+        Rule::UnsettledMembers,
         Rule::UnseededRandom,
         Rule::CopiedFile,
         Rule::KeptRenderer,
@@ -794,6 +814,7 @@ impl Rule {
         Rule::DataLink,
         Rule::LostSetting,
         Rule::ParamInEdit,
+        Rule::DroppedEdit,
         Rule::DroppedNotes,
         Rule::ForeignHref,
         Rule::SplicedPlural,
@@ -893,6 +914,7 @@ impl Rule {
             Rule::RepeatScanInLoop => "repeat-scan-in-loop",
             Rule::PairedSearch => "paired-search",
             Rule::RefusedBoolean => "refused-boolean",
+            Rule::BentClosingEdge => "bent-closing-edge",
             Rule::UncutOutline => "uncut-outline",
             Rule::JoinedValues => "joined-values",
             Rule::DefaultExtras => "default-extras",
@@ -902,6 +924,8 @@ impl Rule {
             Rule::ClipByPlace => "clip-by-place",
             Rule::SettledCopies => "settled-copies",
             Rule::NestedMask => "nested-mask",
+            Rule::UnsettledLook => "unsettled-look",
+            Rule::UnsettledMembers => "unsettled-members",
             Rule::UnseededRandom => "unseeded-random",
             Rule::CopiedFile => "copied-file",
             Rule::KeptRenderer => "kept-renderer",
@@ -916,6 +940,7 @@ impl Rule {
             Rule::DataLink => "data-link",
             Rule::LostSetting => "lost-setting",
             Rule::ParamInEdit => "param-in-edit",
+            Rule::DroppedEdit => "dropped-edit",
             Rule::DroppedNotes => "dropped-notes",
             Rule::ForeignHref => "foreign-href",
             Rule::SplicedPlural => "spliced-plural",
@@ -1134,11 +1159,20 @@ impl Rule {
             Rule::ClipByPlace => {
                 "take the clipping path with `Node::clipping_path` or `Node::clipping_path_index`, or from a list of members with `vectorcraft_doc::split_clipping_path`: an open document keeps it on top of the art, so the first member is art that it clips. If the code has just built the group, say so in an allow comment"
             }
+            Rule::UnsettledLook => {
+                "call `random_transform::settle_appearance` or `settle_own` on the object before the new one gets its appearance: a Transform with Random on takes its shares from the id of its object, so the copies move. If the new object is to take shares of its own, say so in an allow comment"
+            }
+            Rule::UnsettledMembers => {
+                "call `intertwine::settle_members` after the objects are in place: an object that leaves an Intertwine group, a live object or a compound path otherwise keeps its raised areas there and loses its text wrap options or its look. If the objects cannot come from such a container, say so in an allow comment"
+            }
             Rule::PairedSearch => {
                 "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
             }
             Rule::UnseededRandom => {
                 "take the input from a `proptest!` whose config starts from `ProptestConfig::default()` or `with_cases(…)`, or write the seed in the test (`StdRng::seed_from_u64(7)`): new input on every run can fail a change that has nothing to do with the test"
+            }
+            Rule::BentClosingEdge => {
+                "close the subpath with `SubPath::closed_for_fill`, as in `*sp = sp.closed_for_fill()`: a fill closes an open subpath with a straight line, and the handles past its ends, which the subpath does not draw, bend that line when only `closed` is set. If the subpaths cannot have such handles, or the handles have to stay, say so in an allow comment"
             }
             Rule::RefusedBoolean => {
                 "use `try_boolean` (`try_boolean_n`) and `try_area`, and decide what their error means: a command that changes art stops with it, and a check that must not lose art takes the shapes to overlap"
@@ -1189,6 +1223,9 @@ impl Rule {
             }
             Rule::ParamInEdit => {
                 "read and check the param before the edit, and use the value inside it: the edit ends typing in progress first, so a param refused inside it leaves the typing as an undo step of its own"
+            }
+            Rule::DroppedEdit => {
+                "return the error, or give it as a warning in the reply. If the command goes on when there is nothing to do, compare the error with that one and leave out no other. If no error of the call matters to the user, say why in an allow comment"
             }
             Rule::PathSlash => "replace the `\\` only where `cfg!(windows)`: on other systems it is a character of a file's name",
             Rule::DataLink => {
@@ -1341,8 +1378,9 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `uncut-outline`, `clip-by-place`, `settled-copies`, `nested-mask`, `kept-renderer`, `random-source`,
-/// `path-slash`, `data-link`, `lost-setting`, `param-in-edit`, `dropped-notes`, `foreign-href`, `spliced-plural`,
+/// `bent-closing-edge`, `uncut-outline`, `clip-by-place`, `settled-copies`, `nested-mask`, `unsettled-look`,
+/// `unsettled-members`, `kept-renderer`, `random-source`, `path-slash`, `data-link`, `lost-setting`,
+/// `param-in-edit`, `dropped-edit`, `dropped-notes`, `foreign-href`, `spliced-plural`,
 /// `english-label` and `link-on-ui`, and of `cleared-cache` when the function starts to make textures, which
 /// read the code that ships too, of `hex-alpha`, whose check or caller can be on another line, and of
 /// `unchecked-row` and `dropped-range`, whose hit is on the row or the field while a later call or statement
@@ -1358,12 +1396,15 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::RepeatScanInLoop
             | Rule::PairedSearch
             | Rule::RefusedBoolean
+            | Rule::BentClosingEdge
             | Rule::UncutOutline
             | Rule::JoinedValues
             | Rule::DefaultExtras
             | Rule::ClipByPlace
             | Rule::SettledCopies
             | Rule::NestedMask
+            | Rule::UnsettledLook
+            | Rule::UnsettledMembers
             | Rule::CopiedFile
             | Rule::KeptRenderer
             | Rule::ThreadSpawn
@@ -1375,6 +1416,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::DataLink
             | Rule::LostSetting
             | Rule::ParamInEdit
+            | Rule::DroppedEdit
             | Rule::DroppedNotes
             | Rule::ForeignHref
             | Rule::SplicedPlural
@@ -4127,6 +4169,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(paired_search::hits(&file, inherited_cfgs));
     hits.extend(repeat_scan::hits(&file, inherited_cfgs));
     hits.extend(refused_boolean::hits(&file, inherited_cfgs));
+    hits.extend(bent_closing_edge::hits(&file, inherited_cfgs));
     hits.extend(uncut_outline::hits(&file, inherited_cfgs));
     hits.extend(joined_values::hits(&file, inherited_cfgs));
     hits.extend(default_extras::hits(&file, inherited_cfgs));
@@ -4136,6 +4179,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(clip_by_place::hits(&file, inherited_cfgs));
     hits.extend(settled_copies::hits(&file, inherited_cfgs));
     hits.extend(nested_mask::hits(&file, inherited_cfgs));
+    hits.extend(unsettled::hits(&file, inherited_cfgs));
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     hits.extend(copied_file::hits(&file, inherited_cfgs));
     hits.extend(kept_renderer::hits(&file, inherited_cfgs));
@@ -4153,6 +4197,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(foreign_href::hits(&file, inherited_cfgs));
     hits.extend(spliced_plural::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
+    hits.extend(dropped_edit::hits(&file, inherited_cfgs));
     hits.extend(english_label::hits(&file, inherited_cfgs));
     hits.extend(cleared_cache::hits(&file, inherited_cfgs));
     hits.extend(link_on_ui::hits(&file, inherited_cfgs));

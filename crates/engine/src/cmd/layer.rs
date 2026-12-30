@@ -159,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Empty Artboards",
             ["Window", "Artboards"],
             None,
-            "{} delete every artboard with no artwork on it (no object, hidden, locked and template art included, whose visual bounds meet or touch it, clip groups and clipping layers by their members inside the clip; guides don't count), with its guides, in one step; locked artboards stay; when every artboard is empty and none is locked, artboard 1 stays (with a locked one left, artboard 1 can go); an error, with nothing deleted, when one of them is the artboard an open Create Font Sheet dialog uses → {deleted: [index…]} (the indices before deleting)",
+            "{} delete every artboard with no artwork on it (no object, hidden, locked and template art included, whose visual bounds or brush art meet or touch it, clip groups and clipping layers by their members inside the clip; guides don't count), with its guides, in one step; locked artboards stay; when every artboard is empty and none is locked, artboard 1 stays (with a locked one left, artboard 1 can go); an error, with nothing deleted, when one of them is the artboard an open Create Font Sheet dialog uses → {deleted: [index…]} (the indices before deleting)",
             has_empty_artboards,
             artboard_delete_empty
         ),
@@ -177,7 +177,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fit to Artwork Bounds",
             ["Object", "Artboards"],
             None,
-            "{index?: n | indices?: [n…] (0-based; the app passes the selected artboards: the Artboard tool's, else the active one; default: the first)} each artboard fits the art on it that shows (with its strokes, brush art and effects; hidden objects and layers, guides and template layers don't count), in one undo step (none when every artboard already fits): an object counts for every artboard its bounds overlap, and a group or clipping layer counts as one object; an artboard with no art, or a locked one, stays as it is, and the command fails when every artboard it names is locked, none has art, or a fit would move an artboard that lies on the drawing area outside it",
+            "{index?: n | indices?: [n…] (0-based; the app passes the selected artboards: the Artboard tool's, else the active one; default: the first)} each artboard fits the art on it that shows (with its strokes, brush art and effects; hidden objects and layers, guides and template layers don't count), in one undo step (none when every artboard already fits): an object counts for every artboard its bounds overlap, and a group or clipping layer counts as one object; an artboard with no art, or a locked one, stays as it is, and the command fails when every artboard it names is locked, none has art, or a fit would move an artboard that lies on the drawing area outside it; → {warning} when the art is measured with clipping paths open because their copies exceed the object limit",
             has_doc,
             artboard_fit_art
         ),
@@ -1848,7 +1848,9 @@ fn rect_map(from: Rect, to: Rect) -> Option<Affine> {
 /// hidden objects and layers, guides and template layers don't count, nor do template sublayers in
 /// the Pathfinder effect of the layer that holds them or in the effects of a clipping one. An
 /// artboard with no art on it, or a locked one, stays as it is, and the command fails when every one
-/// it names is locked or none has art. The fits are one undo step named Artboard Options.
+/// it names is locked or none has art. The fits are one undo step named Artboard Options. The reply has a
+/// warning when the art is measured with clipping paths open
+/// ([`vectorcraft_render::encode::opened_for_size`]).
 fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let indices =
@@ -1860,22 +1862,28 @@ fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     let mut fits = vec![];
     // One renderer measures every artboard: each 3D solid is built once.
     let mut renderer = vectorcraft_render::Renderer::new();
-    let art = d.without_template_sublayers();
+    let without_templates = d.without_template_sublayers();
+    let shown = without_templates.with_open_fills_hidden();
+    let open = || vectorcraft_render::encode::opened_for_size(&shown, &shown.layers, &|_| false);
+    let (opened, warning) = super::rasterfx::with_opened_clip_warning(open);
+    let done = warning.map_or(Value::Null, |warning| json!({ "warning": warning }));
+    let art: &Document = opened.as_ref().unwrap_or(&*shown);
     for i in unlocked {
         let was = art.artboards.get(i).map(|a| a.rect).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
-        if let Some(b) = renderer.art_bounds_on(&art, was) {
+        if let Some(b) = renderer.art_bounds_on(art, was) {
             // At least 1 pt a side, as `rect_from` makes Artboard Options' sizes.
             fits.push((i, was, Rect::new(b.x0, b.y0, b.x0 + b.width().max(1.0), b.y0 + b.height().max(1.0))));
         }
     }
-    drop(art);
+    drop(shown);
+    drop(without_templates);
     if fits.is_empty() {
         return Err(EngineError::Other("no artwork".into()));
     }
     // An artboard that already fits its art changes nothing, and no undo step is recorded for it.
     fits.retain(|(_, was, now)| [now.x0 - was.x0, now.y0 - was.y0, now.x1 - was.x1, now.y1 - was.y1].iter().any(|d| d.abs() > 1e-6));
     if fits.is_empty() {
-        return ok();
+        return Ok(done);
     }
     let rects: Vec<(usize, Rect)> = fits.iter().map(|(i, _, now)| (*i, *now)).collect();
     super::panelcmds::refuse_off_drawing_area(d, &rects, "artboard.fitToArt")?;
@@ -1891,7 +1899,7 @@ fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
-    ok()
+    Ok(done)
 }
 
 /// Artboard `index` (default: the first) fits the selected art ([`crate::DocState::selected_art_bounds`]). It is at
@@ -1907,7 +1915,9 @@ fn artboard_fit_sel(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, AppearanceItem, LineCap, LineJoin, StrokeAlign, StrokeLayer, SymbolBoxes};
+    use vectorcraft_doc::{
+        Appearance, AppearanceItem, CharStyle, LineCap, LineJoin, LinkInfo, PlacedDocument, StrokeAlign, StrokeLayer, Symbol, SymbolBoxes, TextObject,
+    };
 
     use super::*;
 
@@ -1926,8 +1936,8 @@ mod tests {
                     if (paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()) && meets(clip.visual_bounds_with(s), rect) {
                         return true;
                     }
-                    let Some(b) = c.visual_bounds_with(s).filter(|b| meets(Some(*b), rect)) else { return false };
-                    let inside = Rect::new(b.x0.max(rect.x0), b.y0.max(rect.y0), b.x1.min(rect.x1), b.y1.min(rect.y1));
+                    let Some(b) = clip.clip_box(Some(s)).filter(|b| meets(Some(*b), rect)) else { return false };
+                    let inside = b.intersect(rect);
                     rest.any(|m| has(m, s, inside))
                 }
                 NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().any(|m| has(m, s, rect)),
@@ -1948,6 +1958,111 @@ mod tests {
             empty.retain(|&i| i != 0);
         }
         !empty.is_empty()
+    }
+
+    fn wide_brush(d: &mut Document) -> StrokeLayer {
+        let mut brushes = vectorcraft_brush::library(d);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(nib)) = brushes.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+            panic!("the default round brush is calligraphic");
+        };
+        nib.size = 100.0;
+        vectorcraft_brush::store(d, &brushes);
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some("3 pt. Round".into());
+        stroke
+    }
+
+    #[test]
+    fn delete_empty_artboards_keeps_only_the_boards_reached_by_a_containers_own_brush() {
+        for (layer, template, blurred) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+            let reached_x = if blurred { 105 } else { 90 };
+            s.execute("artboard.new", &json!({"x": reached_x, "y": 10, "width": 5, "height": 10})).unwrap();
+            // The blur narrows the gap between the members' brush art from 67..103 to 79..91.
+            s.execute("artboard.new", &json!({"x": 90, "y": 80, "width": 5, "height": 10})).unwrap();
+            s.edit("Container with two brushed members", |d, _| {
+                let members = [15.0, 155.0].map(|y| {
+                    let path = craft_geom::shapes::line((50.0, y - 2.0).into(), (50.0, y + 2.0).into());
+                    Arc::new(Node::path(d.alloc_id(), path, Appearance::default_art()))
+                });
+                let owner = d.alloc_id();
+                let mut n = if layer {
+                    let mut n = Node::layer(owner, "Brush owner", LayerColor::Preset(0));
+                    n.children_mut().unwrap().extend(members);
+                    if let NodeKind::Layer { template: flag, .. } = &mut n.kind {
+                        *flag = template;
+                    }
+                    n
+                } else {
+                    Node::group(owner, members.to_vec())
+                };
+                n.appearance.items.push(AppearanceItem::Stroke(wide_brush(d)));
+                if blurred {
+                    n.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 8}), visible: true });
+                }
+                let parent = d.layers[0].id;
+                d.insert(Some(parent), 0, n)?;
+                Ok(())
+            })
+            .unwrap();
+            assert!(has_empty_artboards(&s).is_ok());
+            let result = s.execute("artboard.deleteEmpty", &json!({})).unwrap();
+            assert_eq!(result["deleted"], json!([2]), "layer={layer}, template={template}, blurred={blurred}");
+            assert!(has_empty_artboards(&s).is_err());
+        }
+    }
+
+    #[test]
+    fn delete_empty_artboards_keeps_boards_reached_by_type_symbols_and_placed_brushes() {
+        for owner in ["type", "symbol", "placed"] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+            s.execute("artboard.new", &json!({"x": 80, "y": 32, "width": 5, "height": 6})).unwrap();
+            s.edit("Artwork with a wide brush", |d, _| {
+                let id = d.alloc_id();
+                let mut source = Document::new(65.0, 65.0);
+                let brush = wide_brush(if owner == "placed" { &mut source } else { d });
+                let line = || {
+                    let path = craft_geom::shapes::line((50.0, 30.0).into(), (50.0, 40.0).into());
+                    let appearance = Appearance { items: vec![AppearanceItem::Stroke(brush.clone())], ..Appearance::default() };
+                    Node::path(NodeId(11), path, appearance)
+                };
+                let n = match owner {
+                    "type" => {
+                        let style = CharStyle { size: 20.0, ..Default::default() };
+                        let t = TextObject::point((45.0, 40.0).into(), "H", style);
+                        let mut n = Node::new(id, NodeKind::Text(Box::new(t)));
+                        n.appearance.items.push(AppearanceItem::Stroke(brush));
+                        n
+                    }
+                    "symbol" => {
+                        d.symbols.push(Symbol { name: "Brushed line".into(), dynamic: false, art: Arc::new(line()) });
+                        Node::new(id, NodeKind::SymbolInstance { symbol: "Brushed line".into(), xf: Affine::IDENTITY })
+                    }
+                    _ => {
+                        let p = PlacedDocument {
+                            link: LinkInfo::new("brush-art.vectorcraft"),
+                            key: "empty-artboards-placed-brush".into(),
+                            bounding: false,
+                            page_box: Default::default(),
+                            width: 65.0,
+                            height: 65.0,
+                            xf: Affine::IDENTITY,
+                            placement: Default::default(),
+                        };
+                        d.keep_placed_read(&p, Arc::new(b"brush artwork".to_vec()), (source, line(), Rect::new(0.0, 0.0, 65.0, 65.0)));
+                        Node::new(id, NodeKind::PlacedDocument(Box::new(p)))
+                    }
+                };
+                let parent = d.layers[0].id;
+                d.insert(Some(parent), 0, n)?;
+                Ok(())
+            })
+            .unwrap();
+            assert!(has_empty_artboards(&s).is_err(), "{owner}");
+            assert!(empty_artboards(&s.doc().unwrap().doc).is_empty(), "{owner}");
+        }
     }
 
     /// On documents made from a fixed seed (one to five artboards placed anywhere, overlapping

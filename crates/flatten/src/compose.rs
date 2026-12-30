@@ -1541,8 +1541,7 @@ fn clockwise_outline(path: &PathData, rule: FillRule) -> Outline {
         if vectorcraft_doc::cancel::is_cancelled() {
             break;
         }
-        let mut one = PathData::single(sp.clone());
-        one.subpaths[0].closed = true;
+        let one = PathData::single(sp.closed_for_fill());
         let cover = match po::try_unite_all_with(&[(&one, FillRule::NonZero)], THIN) {
             Ok(p) => {
                 let signed = one.subpaths[0].signed_area();
@@ -2826,6 +2825,32 @@ mod tests {
         assert_shows_in(&shown, Rect::new(0.0, 0.0, 1100.0, 1100.0));
         for (page, painted) in [(Rect::new(5.6, 5.1, 5.9, 5.4), true), (Rect::new(5.6, 5.6, 5.9, 5.9), false)] {
             assert_eq!(shown_on(&shown, Some(&[page]), usize::MAX), painted, "{page:?}");
+        }
+    }
+
+    #[test]
+    fn the_fallback_closes_open_contours_with_a_straight_edge() {
+        use craft_geom::Shape;
+
+        let mut path = crossing_bars(false);
+        let points = [(1200.0, 0.0), (1210.0, 0.0), (1210.0, 10.0), (1200.0, 10.0)].map(|(x, y)| Point::new(x, y));
+        path.subpaths.push(SubPath::polyline(&points, false));
+        let rule = FillRule::NonZero;
+        let fallback = |path: &PathData| {
+            assert!(matches!(po::try_unite_all_with(&[(path, rule)], THIN), Err(po::PathOpsError::TooComplex)));
+            clockwise_outline(path, rule).path.to_bezpath()
+        };
+        let straight = fallback(&path);
+
+        let contour = path.subpaths.last_mut().unwrap();
+        contour.anchors.first_mut().unwrap().h_in = Point::new(1120.0, 0.0);
+        contour.anchors.last_mut().unwrap().h_out = Point::new(1120.0, 10.0);
+        let with_handles = fallback(&path);
+
+        // The old curved closing edge would also cover the point to the left of the contour.
+        for (point, covered) in [(Point::new(1205.0, 5.0), true), (Point::new(1170.0, 5.0), false)] {
+            assert_eq!(straight.winding(point) != 0, covered, "{point:?}");
+            assert_eq!(with_handles.winding(point) != 0, covered, "{point:?}");
         }
     }
 

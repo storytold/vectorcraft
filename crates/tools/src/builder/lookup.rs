@@ -788,7 +788,7 @@ pub fn shape_builder_shapes<'a>(doc: &'a Document, roots: &[NodeId], open_filled
 
 /// The paths and compound paths of `roots` that bound Fill Area areas, whatever clips them, keyed by
 /// leaf index, with the objects they came from: the open subpaths of filled paths are closed where
-/// that encloses an area (the fill bounds a region, as if an invisible edge closed it) when
+/// that encloses an area (the fill bounds a region, as if an invisible straight edge closed it) when
 /// `open_filled_as_closed`. Unfilled open paths and straight lines stay open and cut the regions
 /// they cross, and so do filled open paths without `open_filled_as_closed` or whose fills Don't Fill
 /// Open Paths keeps from drawing ([`fill_closes`]). A path, face or edge
@@ -816,7 +816,9 @@ fn outlines_of<'a>(doc: &'a Document, roots: &[NodeId], open_filled_as_closed: b
             continue;
         }
         for sp in s.path.subpaths.iter_mut().filter(|sp| !sp.closed) {
-            sp.closed = po::encloses_area(sp);
+            if po::encloses_area(sp) {
+                *sp = sp.closed_for_fill();
+            }
         }
     }
     (shapes, leaves)

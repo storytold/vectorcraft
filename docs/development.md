@@ -797,9 +797,36 @@ When drawn art takes the place of an object, it needs the opacity mask of that o
 
 ### Shapes a boolean operation refuses
 
-`craft_pathops::boolean` gives an empty path for shapes that cross too often to combine, and `area` gives 0 for a path it cannot resolve. A check such as `po::area(&po::boolean(&art, rule, &region, rule, BoolOp::Intersect), rule) > 1e-6` then takes art that covers the region for art away from it.
+`craft_pathops::boolean` gives an empty path for shapes that cross too often to combine, and `area` gives 0 for a path it cannot resolve. A check such as `po::area(&po::boolean(&art, rule, &region, rule, BoolOp::Intersect), rule) > 1e-6` then takes art that covers the region for art away from it. `po::boolean(&art, rule, &region, rule, BoolOp::Difference).is_empty()` takes it for art that the region covers.
 
-- `refused-boolean` reports `area` of a `boolean` or `boolean_n` in the code that ships, written as its argument or through one local. Use `try_boolean` or `try_boolean_n` with `try_area`, and decide what the error means: a command that changes art stops with it and leaves the document as it was, and a check that must not lose art takes the shapes to overlap. The rule does not follow a second local, a parameter or a helper, and it does not report a result tested with `is_empty`, so check for those in review. Where the shapes cannot be refused, write `// test-lint: allow refused-boolean <reason>` on the line above.
+- `refused-boolean` reports the result of a `boolean` or `boolean_n` in the code that ships, directly or through one local, as an argument of `area` or `nonempty`, and before `.is_empty()`, `.subpaths.is_empty()`, `.bounds().is_some()` and `.bounds().is_none()`. Use `try_boolean` or `try_boolean_n` with `try_area`, and decide what the error means: a command that changes art stops with it and leaves the document as it was, and a check that must not lose art takes the shapes to overlap. The rule does not follow a second local, a parameter, a helper or a value that a branch gives, so check for those in review. Where the shapes cannot be refused, write `// test-lint: allow refused-boolean <reason>` on the line above.
+
+### Open subpaths that a fill closes
+
+A fill closes an open subpath with a straight line. The first anchor of an open subpath can have an incoming handle and the last one an outgoing handle, which the subpath does not draw. When code sets only `closed`, both handles bend the new edge, and the area differs from the fill.
+
+- `bent-closing-edge` reports three forms in the code that ships: `closed` set from `encloses_area`, `subpath_without_area`, `fills_nothing`,
+  `area` or `try_area`, or set to `true` in an `if` with one of them in its condition; `closed = true` for each entry of a list of `subpaths`,
+  directly in the body of a `for` loop or a `for_each` or `map` closure, or in an `if !sp.closed` in that body;
+  and `SubPath { closed: true, ..other }`, also with a measure as the value. Use `*sp = sp.closed_for_fill()`, or
+  `path.subpaths.iter().map(|sp| sp.closed_for_fill()).collect()` for a whole path. The rule does not report code that assigns both
+  `h_in` and `h_out` in the same block, code that joins ends that meet with `pop` and an assignment of `h_in`, or the subpaths of a path from
+  `PathData::from_bezpath`, which has no such handles. It also does not report `closed = true` on one subpath without a measure, as Close Path and
+  Join set it to keep the handles, so check for that in review. It does not follow a list of subpaths or a measure that a local holds, and it
+  reads the condition of the innermost block alone. It does not check which anchors get the handles, or whether an assignment puts a subpath
+  of another path into the one from `from_bezpath`. Where the handles have to stay, write
+  `// test-lint: allow bent-closing-edge <reason>` on the line above.
+
+### Looks and members that another object takes
+
+A Transform effect with Random on takes its shares from the id of its object, and an object in an Intertwine group, a live object or a compound path has raised areas, text wrap options or a look from that container.
+
+- `unsettled-look` reads the code that ships in `crates/doc`, `crates/effects`, `crates/eps`, `crates/flatten`, `crates/pdf`, `crates/render` and `crates/svg`. It reports `a.appearance = b.appearance.clone()` and `a.appearance = std::mem::take(&mut b.appearance)` in a function that also calls `alloc_id` or `reid`. A call to `settle_appearance`, `settle_own` or `settle_deep` before the assignment in the same function exempts it. Settle the appearance using the source object's ID so the new object draws the same. The rule does not check which object gets the new id. It does not find an appearance taken through a local or in the fields of a new object, or an id from another function. The commands of the engine are not read, because an object that a command makes takes shares of its own.
+- `unsettled-members` reads the commands of `crates/engine`. It reports a `remove_many` whose objects the code uses, in a function that does not call
+  `intertwine::settle_members`. The statements `d.remove_many(&ids)?;`, `let _ = d.remove_many(&ids)?;` and `_ = d.remove_many(&ids)?;` discard the
+  removed objects and are exempt. The rule does not check the order of the calls, and it does not find objects taken with `remove`.
+
+Where the object has no such effect or cannot come from such a container, write `// test-lint: allow <rule> <reason>` on the line above.
 
 ### Rarely set parts compared with their default
 
@@ -917,6 +944,8 @@ The rule follows locals and, within the same file, only functions and closures w
 | `panels::color_key()` and `vectorcraft_render::color_settings_key(cms)` in `ui-egui` and `ui-dialogs`, for the key of a picture of art | `panels::picture_key()`, or `panels::picture_key_of(cms)` for a picture in the colors of its own document, which also change when a plug-in is installed or removed. Add `panels::definitions(doc)` where the art can draw symbols, patterns, brushes or images by name, and `panels::node_version(node)` for the object. `COLOR_KEYS` in the same file lists the keys that stay as they are: those of colors, paints and outlines, and those with the plug-ins beside the color settings |
 | `RandomState::new`, `RandomState::default` of the standard library | `getrandom::fill` or `getrandom::u64`. In the web app `RandomState` has the same keys at each load, and it reports no error when the system has no random numbers |
 | `d.reid(node)` in the commands of the engine and in `crates/addons`, `crates/effects`, `crates/flatten` and `crates/graph` | `d.reid_with_connectors(node)`, `d.reid_connector_parts(parts)` for objects copied together or `d.reid_drawn(art)` for drawn art, which attach the connectors in the copy to the objects copied with them. Copies of one path, image or type object are in `keeps` |
+| `LinkBase::default()`, and the encoders of `fileio` without a base: `encode`, `encode_all`, `encode_with_notes`, `encode_with_warnings` and `pdf::encode` | `encode_all_with_base` and the others that take a base, with `LinkBase::of(st)`, or with `LinkBase::file(path)` for a file that is not open. Without a base, a linked file is not looked for beside the document, and the output gets its preview |
+| `craft_pathops::area` in shipped code; tests may use it | `craft_pathops::try_area`, which gives an error for a path it cannot measure, where `area` gives 0. Decide what the error means at the call: a check that must not lose art takes the path to have an area |
 
 The two layout rows cover all shipped code in `crates/ui-egui/src/` and `crates/ui-dialogs/src/`.
 
@@ -989,6 +1018,20 @@ A hit on an unchanged line also fails the lint when the base did not have it, fo
 `param-in-edit` reads the code of `crates/engine` that ships. It reports calls and method chains that use the JSON params when their errors leave the edit closure through a `?`, a `return` or the end of the closure. A chain such as `p.get("rows").map(parse_rows).transpose()?` can pass on a parser error. The rule follows a local that borrows or clones the JSON, and a local called `params` or like the parameter that a function makes from it. The local can be inside the closure or before the edit. It takes the result of a function whose name ends in `_param` or `_or`, or starts with `parse` or `checked`, as a checked value.
 
 The rule checks methods named `edit` or `edit_…` except those in `NO_EDIT` in `xtask/src/test_lint/param_in_edit.rs`. Add functions that run their closure after ending typing to `EDITS` in that file. `edit_counted`, `gradient::edit_characters` and their callers, including the freeform commands, can check the closure before ending typing. When an edit needs the JSON params inside its closure, write `// test-lint: allow param-in-edit <reason>` on the line above.
+
+### Edits whose error is dropped
+
+`Session::edit` undoes an edit whose document is nested too deep or reaches past the canvas, and returns why. A command that ignores the error leaves the art as it was and gives no reason. Return the error, or give it as a warning in the reply. When a step can have nothing to do, compare the error with the one for that case and leave out no other.
+
+`dropped-edit` reads the code of `crates/engine/src/cmd` that ships. It reports a statement that drops the result (`let _ = …;`, `.ok();`, `drop(…);`) of:
+
+- a method `edit` or one whose name starts with `edit_` or `execute`;
+- a function in `EDITS` in `xtask/src/test_lint/dropped_edit.rs`;
+- a function that gets a `&mut Session` parameter or local as an argument;
+- a call that gets a closure whose last expression is the result of one of these;
+- `.map(…)` of one of these.
+
+The rule also reports a call that returns no error, such as a function that only reads the session. It does not report a method that gets the session as an argument, a function that gets it as `self` or in a field, an error that a closure gives with an early `return` or a `?`, or one that an `if let Ok(…)` or a `match` leaves out. When no error of the call matters to the user, write `// test-lint: allow dropped-edit <reason>` on the line above.
 
 ### Code that the pull request's checks refuse
 

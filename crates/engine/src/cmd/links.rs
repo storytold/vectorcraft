@@ -3832,16 +3832,6 @@ fn svg_written_with_placed(d: &Document, hidden: bool, tiny: bool) -> (super::cl
 pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboard::Clipboard {
     use super::clipboard::Clipboard;
 
-    fn restore<T>(all: &mut [T], drawn: Vec<T>, name: fn(&T) -> &str) {
-        // A name means the first definition that has it, so that one goes into the map last.
-        let mut drawn: BTreeMap<String, T> = drawn.into_iter().rev().map(|t| (name(&t).to_owned(), t)).collect();
-        for t in all {
-            if let Some(whole) = drawn.remove(name(t)) {
-                *t = whole;
-            }
-        }
-    }
-
     // `bare`: outside those images, where the art of placed files has no masks either.
     let gather = |src: &Document, nodes: Vec<Node>, bare: bool| Clipboard::gather_with_placed(src, nodes, &|n| svg_written(d, n, hidden, bare)).0;
     let masked = svg_written_art(d, hidden, false);
@@ -3870,10 +3860,56 @@ pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboar
     reached.graph_designs = used.graph_designs;
     resources(&mut reached, &mut images);
     let drawn = gather(&whole, images, false);
-    restore(&mut bare.symbols, drawn.symbols, |s| &s.name);
-    restore(&mut bare.patterns, drawn.patterns, |p| &p.name);
-    restore(&mut bare.graph_designs, drawn.graph_designs, |g| &g.name);
+    restore_definitions(&mut bare.symbols, drawn.symbols, |s| &s.name);
+    restore_definitions(&mut bare.patterns, drawn.patterns, |p| &p.name);
+    restore_definitions(&mut bare.graph_designs, drawn.graph_designs, |g| &g.name);
     gather(&bare, used.nodes, true)
+}
+
+/// `d` without the opacity masks that an SVG Tiny 1.2 file leaves out ([`svg_tiny_source_art`]), its
+/// placed documents still placed. The masks in the art of placed files stay.
+pub(crate) fn without_svg_tiny_masks(d: &Document) -> Document {
+    use super::clipboard::Clipboard;
+
+    let resources = |doc: &mut Document, images: &mut Vec<Node>| {
+        for s in &mut doc.symbols {
+            s.art = vectorcraft_doc::symbol_overrides::root_shown(&s.art);
+            drop_masks_outside_images(d, Arc::make_mut(&mut s.art), images);
+        }
+        let designs = doc.graph_designs.iter_mut().map(|g| &mut g.art);
+        for n in designs.chain(doc.patterns.iter_mut().flat_map(|p| &mut p.art)) {
+            drop_masks_outside_images(d, Arc::make_mut(n), images);
+        }
+    };
+    let mut bare = d.clone();
+    let mut images = vec![];
+    for l in &mut bare.layers {
+        drop_masks_outside_images(d, Arc::make_mut(l), &mut images);
+    }
+    resources(&mut bare, &mut vec![]);
+    // Only definitions that the remaining layer art reaches can supply raster candidates.
+    let used = Clipboard::gather(&bare, bare.layers.iter().map(|n| (**n).clone()).collect());
+    let mut reached = d.clone();
+    reached.symbols = used.symbols;
+    reached.patterns = used.patterns;
+    reached.graph_designs = used.graph_designs;
+    resources(&mut reached, &mut images);
+    let drawn = Clipboard::gather(d, images);
+    restore_definitions(&mut bare.symbols, drawn.symbols, |s| &s.name);
+    restore_definitions(&mut bare.patterns, drawn.patterns, |p| &p.name);
+    restore_definitions(&mut bare.graph_designs, drawn.graph_designs, |g| &g.name);
+    bare
+}
+
+/// Put each of `drawn` in the place of the definition in `all` that its name means.
+fn restore_definitions<T>(all: &mut [T], drawn: Vec<T>, name: fn(&T) -> &str) {
+    // A name means the first definition that has it, so that one goes into the map last.
+    let mut drawn: BTreeMap<String, T> = drawn.into_iter().rev().map(|t| (name(&t).to_owned(), t)).collect();
+    for t in all {
+        if let Some(whole) = drawn.remove(name(t)) {
+            *t = whole;
+        }
+    }
 }
 
 /// Take the opacity masks out of `n` (an object of `d`) and its members, except those inside an
@@ -4730,11 +4766,12 @@ pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) {
     for (i, found) in targets {
         s.active = Some(i);
         s.sync_front_profiles();
-        // A file that can't be read leaves what its objects show: links.check reports it.
         if found.found_elsewhere {
             let roots = caller_roots(&s.documents()[i]);
+            // test-lint: allow dropped-edit a file that can't be read leaves what its objects show, and links.check reports it
             let _ = crate::file_access::confine(roots.as_ref(), || update_where(s, Some(found.ids), None, Some(Arc::new(found.links)), None));
         } else {
+            // test-lint: allow dropped-edit a file that can't be read leaves what its objects show, and links.check reports it
             let _ = update_where(s, None, Some(&path), None, None);
         }
     }

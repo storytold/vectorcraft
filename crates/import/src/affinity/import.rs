@@ -61,9 +61,9 @@ fn import_in_chunks(
     }
 }
 
-/// Whether the reader stopped because an allocation failed, which it reports as a limit.
+/// Whether the reader stopped because an allocation failed.
 fn out_of_memory(native: &vectorcraft_affinity::Error) -> bool {
-    matches!(native, vectorcraft_affinity::Error::Limit("not enough memory for the document stream"))
+    matches!(native, vectorcraft_affinity::Error::Io(std::io::ErrorKind::OutOfMemory))
 }
 
 /// The embedded preview, for files whose native document can't be read for the reason `native`.
@@ -143,8 +143,9 @@ mod tests {
     #[test]
     fn a_failed_allocation_of_the_reader_is_not_a_limit_of_the_file() {
         use vectorcraft_affinity::Error;
-        assert!(out_of_memory(&Error::Limit("not enough memory for the document stream")));
+        assert!(out_of_memory(&Error::Io(std::io::ErrorKind::OutOfMemory)));
         assert!(!out_of_memory(&Error::Limit("too many layers")));
+        assert!(!out_of_memory(&Error::Io(std::io::ErrorKind::UnexpectedEof)));
     }
 }
 

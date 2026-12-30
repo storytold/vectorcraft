@@ -4,9 +4,10 @@ A geometry effect of a group or layer other than Transform, such as Offset Path 
 
 - Its linked opacity mask holds a placed image, a symbol instance, a live object or type with an inline graphic.
 - An object in its symbol has a linked opacity mask that holds one of these, or an image in its symbol has a linked opacity mask.
-- Its symbol holds an object with a 3D effect, or an instance with geometry effects of its own whose symbol holds one.
 - Its symbol shows itself, in its own art or through other symbols.
 - The group already holds the most symbol art that its effects can take.
+
+The effect reshapes the art of the 3D effects in such a symbol too, unless the group has a fill or stroke of its own.
 
 In a group or layer whose geometry effects are all Transform effects, a Transform effect listed after a Rasterize effect of a placed image, a symbol instance or any type turns and scales the image that Rasterize makes. The group's effects then move that image. For type this includes several runs, a stroke that the object adds to painted characters, the stroke of stretched characters, inline graphics and a painted frame. Under another geometry effect of the group, or with a raster effect such as Gaussian Blur listed after the object's Transform effect, Rasterize makes the image of these objects from their reshaped art.
 

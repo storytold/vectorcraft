@@ -755,7 +755,7 @@ impl Placing {
         self.check_limit((level.is_none_or(|at| self.heights.deepest(doc, &g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
         self.undistorted |= vectorcraft_effects::holds_distorted_repeater(doc, n, Default::default());
         g.take_effects_as_group(n);
-        if vectorcraft_effects::builds_solid(n) || vectorcraft_doc::live::draws_as_one_element(n) {
+        if vectorcraft_doc::live::draws_as_one_element(n) || vectorcraft_effects::draws_without_knockout(doc, n, &g) {
             g.knockout = vectorcraft_doc::Knockout::Off;
         }
         g.extras_mut().attrs = n.extras().attrs.clone();
@@ -1740,6 +1740,52 @@ mod repeater_review_tests {
             assert!(matches!(group.kind, NodeKind::Group { .. }), "{:?}", group.kind);
             assert_eq!(group.appearance.effects.len(), 1);
             assert_eq!(group.knockout, Knockout::Off, "3D effect visible: {visible}");
+        }
+    }
+
+    /// Separations place a blend whose key holds a stained symbol as a group. With a 3D effect and
+    /// Knockout Group On it keeps the setting where the effect builds nothing, as a key holds an image,
+    /// and has it Off where the effect builds solids.
+    #[test]
+    fn a_placed_blend_keeps_its_knockout_group_where_its_3d_effect_builds_nothing() {
+        use craft_geom::{Affine, shapes};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, ImageObject, Knockout, Symbol};
+
+        for (with_picture, want) in [(true, Knockout::On), (false, Knockout::Off)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let gray = Appearance::basic(Paint::solid(Color::gray(0.5)), Paint::None, 0.0);
+            let square = |id, x: f64| Arc::new(Node::path(id, shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), gray.clone()));
+            let art = square(doc.alloc_id(), 10.0);
+            doc.symbols.push(Symbol { name: "Square".into(), dynamic: false, art });
+            let mut stained = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+            stained.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            let mut members = vec![square(doc.alloc_id(), 20.0)];
+            if with_picture {
+                let picture = ImageObject {
+                    key: "k".into(),
+                    width: 10,
+                    height: 10,
+                    xf: Affine::IDENTITY,
+                    link: None,
+                    placement: Default::default(),
+                    pixels: None,
+                };
+                members.push(Arc::new(Node::new(doc.alloc_id(), NodeKind::Image(Box::new(picture)))));
+            }
+            let keys = [Node::group(doc.alloc_id(), vec![Arc::new(stained)]), Node::group(doc.alloc_id(), members)];
+            let children = keys.into_iter().map(|key| Arc::new(Node { opacity: 0.5, ..key })).collect();
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+            let id = doc.alloc_id();
+            let mut blend = Node::new(id, NodeKind::Blend { children, spec });
+            blend.knockout = Knockout::On;
+            blend.appearance.effects.push(vectorcraft_effects::new_effect(vectorcraft_effects::EXTRUDE, &serde_json::json!({})).unwrap());
+            doc.insert(doc.default_layer(), usize::MAX, blend).unwrap();
+
+            assert!(!place_repainted_instances(&mut doc, true).placement_limited);
+            let group = doc.node(id).unwrap();
+            assert!(matches!(group.kind, NodeKind::Group { .. }), "{:?}", group.kind);
+            assert_eq!(group.knockout, want, "with an image: {with_picture}");
         }
     }
 

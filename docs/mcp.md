@@ -3378,7 +3378,8 @@ for readers that skip `<style>`), `outlineText`, `images` (`embed` or `link`, wh
 pieces that use their original pixels and writes embedded or generated image data next to the SVG or returns it as
 `linked`; an image drawn more than once, by copies, pattern tiles, symbols or masks, is written once in the `<defs>`
 and drawn with `<use>`),
-`objectIds` (`layerNames`, `minimal`, `unique`), `decimals` (1–7), `minify`,
+`objectIds` (`layerNames`, `minimal`, `unique`; with `minimal` layers and sublayers have no names in the file, and open
+again as layers and sublayers, the layers named "Layer 1", "Layer 2" and so on), `decimals` (1–7), `minify`,
 `responsive`, `units` (`document`, `px`, `pt`, `mm`, `cm` or `in`: overrides the document unit for `width` and
 `height`; `document` follows the document unit, where a document in points writes bare numbers unless it was opened
 from an SVG whose root `width` is in `pt` (native saves keep this; with Preserve Editing, a point-sized root
@@ -3493,8 +3494,8 @@ them out, and they reopen hidden. An object's own data (`object.setProps {data: 
 markup around it: if edits outside metadata invalidate that hash, `document.open` reads it as plain SVG and says so in
 `warnings`. Metadata-only edits keep matching, readable native data in use without a stale-data warning. Such an
 SVG also keeps the document's units and ruler guides in a `<vectorcraft:settings>` element of `<metadata>`, and
-that plain read restores them (at most 10,000 valid guides, each on the first matching layer depth first, else
-on the default layer). Pixel documents with no retained guides omit the element when the root reopens in pixels.
+that plain read restores them (at most 10,000 valid guides, each on the first layer of its name depth first, else
+on the default layer; a layer without a name in the file, or with the name of another layer, is matched by the number in `data-vc-guide-layer`). Pixel documents with no retained guides omit the element when the root reopens in pixels.
 A single-artboard export omits guides on other artboards; an all-art export keeps them but restores artboard
 guides as canvas guides when the document has multiple artboards. Root transforms apply to settings and page
 bounds; transforms on child art groups do not. A vertical or horizontal guide that a root transform makes diagonal,
@@ -3622,12 +3623,38 @@ symbol (named after its `data-name`, else its id) with an instance per `<use>`; 
 (paint inherited from the `<use>`, a viewport that cuts the art) or that the canvas would draw otherwise (a scaled
 symbol with strokes) stays art. `feGaussianBlur`, `feDropShadow` and the usual shadow chains (offset, blur, flood or
 colour matrix, composite, merge) become Gaussian Blur, Drop Shadow, Outer Glow, Inner Glow and Feather effects; another
-filter, such as one with a primitive that cuts its result to an `x`, `y`, `width` or `height` of its own, is kept as an
-`svg.filter` effect, or left out and listed in `warnings` when that effect can't hold it. In an SVG shown as an image no
-filter is kept as an `svg.filter` effect, except those of an Inner Glow or a Feather that SVG export wrote from the path
-of an object, as for a stroked object or a group with a shadow on a member. There, and where that effect can't hold the filter, one of the usual filters
-with such a primitive becomes its live effect without the cut, and one whose blur differs by direction gets an even blur,
-both without a warning. Undisplayed objects (`display:none`) come back hidden, nested clip paths intersect,
+filter, such as one with a primitive that cuts its result to an `x`, `y`, `width` or `height` of its own, one whose
+colour matrix multiplies partly transparent alpha by more than 1, one that moves a solid silhouette of partly transparent
+art, one whose Inner Glow or Feather uses a different silhouette from the live effect, or one with a blur radius over
+1000 pt or a shadow moved more than 10,000 pt along an axis, is kept as an `svg.filter` effect when possible.
+A raw-alpha Feather stays a filter over a translucent image or after a blur. A raw-alpha Inner Glow can open live
+directly on a raster image. A group with opacity below 100% or a blend mode other than Normal prevents treating its
+contents as a direct raster image. A filter inside a mask makes the mask count as partly transparent for both effects.
+Over a translucent raster image or after an effect that paints a translucent silhouette, a solid Inner Glow silhouette
+with a gain of 255 needs a recorded gain of exactly 255 to open live. A gain greater than 1 and below 255 also opens
+live when the recorded gain matches the filter's slope.
+
+In a kept list, every `url()` filter is kept and the CSS functions `blur()` and `drop-shadow()` become live effects.
+If box-unit primitives or document styles make the origin of a step ambiguous, the list uses the fallback.
+Import writes regions of later `url()` filters in user units when possible so they use the original art's bounds.
+It also resolves the first or only kept filter's region against the viewport when `filterUnits="userSpaceOnUse"` and
+any of `x`, `y`, `width`, or `height` is a percentage, has a unit, or is omitted. If a region cannot be rewritten, a
+list of only `url()` filters keeps it as written, and a list with a CSS function uses the fallback. A list with a CSS
+function also uses the fallback in an alpha mask. SVGs shown as images cannot keep `svg.filter` effects, except those
+of an Inner Glow or a Feather that SVG export wrote from the path of an object, as for a stroked object or a group
+with a shadow on a member.
+The approximation warning appears when the importer falls back to the nearest live effect,
+including when that fallback leaves no effect.
+It can do this when a filter cannot be kept or when an alpha mask has a filter with a nonwhite shadow or glow
+that no live effect draws exactly. The warning also appears when a filter list needs more than four region cuts before
+its last filter. A filter that cannot be imported is left out and listed in `warnings`.
+A glow painted from the alpha of partly transparent art, not made solid, becomes a Drop Shadow with no offset, because
+an Outer Glow follows a solid silhouette.
+In a fallback, a blur that differs by direction gets an even blur, primitive cuts are dropped, a moved solid silhouette
+becomes a shadow of the art's own alpha,
+and radii and offsets stop at their limits. A Feather with a cut is left out if it cannot be kept as `svg.filter`.
+A colour matrix that boosts alpha usually gives 100% opacity. If it boosts a silhouette that export normalized
+with a recorded gain, the fallback leaves the filter out. Undisplayed objects (`display:none`) come back hidden, nested clip paths intersect,
 and reflected or repeated gradients (`spreadMethod`) import as gradients that repeat or reflect (see Spread under Examples). When something drawn uses a gradient, pattern or filter
 whose `href` leads into a circle of links it is not part of, the SVG, or an SVG image in it, opens with one link of the circle left out, and a
 warning says so. `<image>` files (relative links are
@@ -4020,7 +4047,7 @@ written as plain paragraphs, and the export warns about them. Tagged or not, a p
 or 8,191 in a PDF 1.3 or 1.4 file: the links past that are not clickable, and the export warns about them too.
 There are no heading levels, and a type object is one paragraph however many it holds. PDF 1.3, `pdfX1a` and `pdfX3`
 files refuse tagging. PDF presets do not keep it: `pdf.preset.save` refuses `tagged`, even when it is `false`, and saves
-nothing, so give `tagged` to the export instead. The Save PDF dialog has no control for it, but writes the tags it is
+nothing, so give `tagged` to the export instead. `pdf.preset.import` ignores a `tagged` in the file. The Save PDF dialog has no control for it, but writes the tags it is
 opened with (`ui.savePdfDialog`, or Save As of a document last saved as a tagged PDF). Its OK and Summary then refuse
 PDF 1.3, PDF/X-1a and PDF/X-3; File › Export As writes those without tags. `tagged` refuses `null`. A tagged file isn't
 checked against an accessibility standard. For the structure of tagged PDF, see ISO 32000-1, 14.6 to 14.8
@@ -9878,7 +9905,10 @@ video rulers show.
 `object.clippingMask.make` clips the selected objects by the topmost one, which may be a path, a compound
 path, a text object or a plain group of paths, compound paths and text objects. A path, compound path or text
 object loses its paint. The clipping path stays on top. A group's members lose their paint, while the group keeps its own appearance. A group made a clipping mask this way clips to
-where all of its visible members overlap: two members that do not overlap clip everything away. Compound
+where all of its visible members overlap: two members that do not overlap clip everything away. When the members cross
+each other too often to combine, the mask clips by the members that it can combine, and an export to a format that clips says so in its `warnings`. Pathfinder
+commands stop with an error when such a mask, or a compound shape whose members cross too often, gives them shapes. Trap still works between the objects
+inside one clip group. Compound
 holes, even-odd fills, glyph outlines, that overlap and the union of the members of a group in a clip group
 made another way (an imported SVG clip path, for example) clip alike on screen, in raster export and in SVG
 and PDF. A text clipping path on a perspective plane follows its projected glyphs, including its geometry effects.
@@ -11417,7 +11447,8 @@ already walks Image Trace. Short agent entry points:
   are removed: a shape with a fill or a stroke without a brush, as above, stays editable, and one without either leaves
   an empty group. The editable shape keeps all its effects when its copies carry a raster effect, so copies past the effects budget do not refuse the command there. Otherwise it keeps its geometry and Pathfinder effects,
   Transform included, and the group that replaces it takes the others, such as Drop Shadow. A shape too complex to evaluate is refused
-  with "the compound shape is too complex to expand". When a visible geometry effect on the shape or one of its
+  with "the compound shape is too complex to expand". It draws its members as they are, and an export says so in its
+  `warnings`, unless the exported pages or a Pathfinder effect around the shape show nothing of it. When a visible geometry effect on the shape or one of its
   members can't be applied in full, for want of its live-effect plug-in or because it passes the effects budget, a
   brushed stroke that draws brush art is refused before any edit: turn that effect off or make fewer copies first. A visible, painted brushed stroke of a compound shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
   turn off those effects or use Expand Appearance first. Hidden effects, hidden or unpainted stroke rows, effects
@@ -13777,7 +13808,8 @@ model. Colors that no row holds, such as preserved White and Black, and excluded
 
 `recolor.pickTheme {picks, colors?, hideTemplates?}` is the dialog's Color Theme Picker: it returns the color palette of the art picked
 as `colors` (keys, the most used first), `objects` (how many objects it read), and `clipWorkLimited` (whether
-clipping visibility checks left artwork out for lack of work budget), and changes nothing. Each pick is
+artwork was left out because the clipping visibility checks reached their limit or because clipping paths cross too often
+to combine), and changes nothing. Each pick is
 `{at: [x, y]}`, a click that reads the object a Selection tool click there takes with everything inside it, or
 `{rect: [x0, y0, x1, y1]}`, a marquee that reads every painted object it touches and the part of each image inside it
 (document points; 1 to 256 picks, which add up). It reads visible fills and strokes, gradient stops, text, mesh points,
@@ -13789,7 +13821,7 @@ clips, it reads only what shows inside the clipping path or the mask art, and a 
 marquee touches is read whole. The symbol instances read place at most 16,000,000 objects in all, as on the canvas,
 and an instance whose art would pass that is left out. Clipping visibility checks share a limit of 4,000,000 path
 elements, including bounding-box rejection and filled geometry. Artwork whose visibility cannot be checked within
-that limit is left out; `clipWorkLimited` is true and the dialog reports that the theme is incomplete.
+that limit, or whose clipping paths cross too often to combine, is left out; `clipWorkLimited` is true and the dialog reports that the theme is incomplete.
 The pixels read inside clip groups are tested against at most
 4,000,000 clipping-path elements in all; the picks of an image inside clip groups that would pass that are left out. Hidden or fully transparent objects and fill or stroke items are left out, and locked
 objects are read. Template layers are read unless `hideTemplates` is true (default false), which leaves them out, in
@@ -15499,7 +15531,39 @@ opacity masks and pattern tiles prepared after that, each have limits of their o
 objects share counts for each of them. An object that does not fit, such as a
 symbol instance, an envelope, a blend, a repeat or a group with effects, is written without the effects and copies that
 it and the objects in it have, and so are the later objects whose copies count toward the same limit. The clipping
-paths in it then clip without the copies too, and so do those in symbols that are drawn inline in type. The steps of a
+paths in it then clip without the copies too, and so do those in symbols that are drawn inline in type. The clipping
+paths in placed files share a limit of the same size and count at each place that shows the file. When their copies do
+not fit, those clipping paths clip without the copies. The count includes Repeat instances within clipping paths and
+the copies that each step of a blend draws of the nearer key, and counts each written pattern tile once per
+document that defines it. An instance of a symbol counts the art that its overrides show, and with 9-slice scaling an
+object once in each cell that draws it. The count can be higher than what is written for hidden and fully transparent
+objects in a blend key, which count once in the key; for a blend step whose shape and color are nearer to different
+keys, which counts the effects that make more copies; for a pattern whose place an instance's fill override takes; and
+for a symbol whose art is fully transparent as a whole. It can be lower for a blend spaced by distance or smooth color
+in a symbol instance, placed file or blend key that is drawn larger or smaller, because its steps count at the blend's
+own size. The objects that the export makes still have their limit then. The limit also applies to the symbols and
+pattern tiles that placed files draw. When the copies in a whole document's clipping paths exceed the limit, export
+warnings use measurements without those copies, except those that a clipping path or its group or layer paints,
+and editing data for other apps in AI and PDF files omits them. This case adds editing data for other apps to the PDF
+only when the PDF keeps editing data. The document stored in the PDF keeps its effects.
+Page and crop sizing opens copying clips when their copies exceed the size limit, so those sizes can be larger than
+the art that shows. Below an effect that turns, scales or bends art by its box, such as Transform about a center,
+a clip group keeps clipping by the outline of its path while those outlines fit in the limit, so that the art stays in place. Past that, and in blends, envelopes and Repeats, sizes are approximate.
+The replies of `document.export`, `document.exportPdf`,
+`document.exportEps`, `document.exportSelection`, `document.exportForScreens`, `document.exportForWeb`, `assets.export`,
+`css.selection` and `css.export` warn when they use approximate bounds, as do `document.save`, `file.saveAs`
+and `file.saveCopy` when sizing output from the art. Top-level template layers and pattern tiles are left out of this
+count. A clipping path keeps its painted copies, including when a group or layer that holds it paints its shape.
+An unpainted clipping path selected for a crop, or a retained path that clips by overlap, is measured by its clipping
+outline. The outlines of all the selected unpainted paths share one limit of the same size: after the first, a path whose
+copies do not fit in it is measured without them, unless a group or layer that holds it paints its shape. The instances
+of the Repeats in all other clipping
+paths of the document have a limit of the same size, those in a symbol counted at each instance. When they do not fit,
+each of those Repeats clips by its first instance only, and the reply has a warning. When the copies in the
+clipping paths of a placed file exceed the limit, File Place measures the art with copying clips open and with the
+copies that those paths or the groups or layers that hold them paint. It keeps the original clipping paths in the placed
+art, and warns when it uses the approximate bounds for the placement frame. Within the limit, it measures the art with its
+clipping paths as they are. The steps of a
 blend can differ from the canvas. An HP-GL plot instead leaves out a blend, an envelope, a repeat, an Intertwine group or a
 placed document whose art does not fit, its own objects included, and the later ones too. The reply has a warning for each of these. The images that Transform effects place of
 rasterized objects may add another 4,000,000 objects; an object whose placements do not fit is written as one image that
@@ -15653,8 +15717,13 @@ Pathfinder command (`object.pathfinder.unite` … `minusBack`) also takes `preci
 whatever the options are then. Unite, Minus Front, Intersect, Exclude and Minus Back close open paths, so a straight
 line encloses no area and does not change the result's shape. When a selected object is or holds such a path, the reply's
 `warning` says so and names Object › Path › Outline Stroke. When such a path leaves the result empty (Intersect, a line
-at the back in Minus Front, or a line in front in Minus Back), the error says so too. Divide with open paths among
-the objects stops with an error and leaves the art unchanged when the paths are too many or too complex to map.
+at the back in Minus Front, or a line in front in Minus Back), the error says so too. Divide closes a filled open path
+only when its fill rule gives it an area or the area is too complex to measure. The other open paths cut the filled
+objects they cross along their lines, also a filled even-odd path traced twice, which paints nothing. The live
+`pathfinder.divide` effect does the same and counts a path as filled when it has a visible fill that paints open paths.
+When closing the filled open paths passes the segment limit of the effect, or the paths are too complex to divide at all,
+the group draws its members as they are. The Divide command with open paths among the objects stops with an error and
+leaves the art unchanged when the paths are too many or too complex to map.
 This happens when the paths Divide maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where
 they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds.
 When the selected shapes exceed the sweep's work budget together, Unite can work on regions separated by
@@ -15694,7 +15763,37 @@ effects. Blends, envelopes and symbol instances inside it then take part as the 
 their opacity and blend mode to their shapes. A shape in it that its effects leave nothing of is an operand without area.
 The copies a Transform of a group or layer makes take part as the live effects make them: as separate shapes, or as one
 shape with the original, which can happen for a group whose only path has a single fill or stroke.
-Trap makes its traps from the shapes without those geometry effects.
+A shape that its own effects leave nothing of stays without area whatever effects the groups around it have, also a
+Convert to Shape effect. The symbol instances in a selected object with geometry effects can hold 262,144 objects
+together, as on the canvas; past that the operation reports an error that ends in "select fewer objects" and leaves the
+art unchanged. Trap also takes the paths, compound paths and type in the group as those effects show them, with the
+copies of a Transform, but no symbol instance, blend or envelope, as without the effects.
+Symbol instances past that limit do not stop Trap, unless one of the shapes it takes in the group is of a compound shape
+or of an object with a Pathfinder effect. For a member that is selected without its group, it takes the shapes that keep
+the style of that member; an area that a Pathfinder effect gives the style of another member is that member's. Its traps
+inside a group with a Transform effect are the exception: they are made from the shapes without the effect, which moves the traps
+with the members.
+Type takes part with its inline graphics. In a Shape Mode the letters and the graphics are one shape in the style of
+the type; the graphics of type whose own Pathfinder effect combines its letters are shapes of their own there. In
+Divide, Trim, Merge, Crop and Outline the art of each graphic is in front of the letters as shapes with their own fills
+and strokes and the opacity and blend mode of the type. An operation stops with an error and leaves the art unchanged
+when a limit leaves out some of that art. Trap takes the letters alone, except in a compound shape or a group with a
+Pathfinder effect, whose area has the graphics too.
+Members of an expanded Intertwine that are raised over others in some areas stay in front there in Divide, Trim, Merge
+and Crop. When the raised objects are too complex to compare, or the shapes and those areas are too complex
+for one planar map, the operation reports an error that ends in "select fewer objects". Divide with open paths keeps the
+stacking order where cutting its pieces by those areas is too complex, and the reply then includes a `warning` that the
+raised objects may not be in front.
+The panel turns on its Shape Modes, Trap and Repeat by the number of shapes that take part: hidden objects among several
+selected ones, objects that hold only hidden art, and a path, compound path or type that clips a group do not count. The
+clipping path of a clipping layer with a live Pathfinder effect counts, as the effect takes it. A path that a group's
+Transform copies into separate shapes counts as two. For Trap, this applies when traps stay outside that group or a
+group around it, including when a member is selected on its own. Where traps go inside the transformed group, the
+count uses the members before the effect. In a group with geometry effects, Trap counts paths, compound paths and the
+letters of type. It leaves out symbol instances, blends and envelopes, except those in a compound shape or in an object
+with a Pathfinder effect, whose area takes their art. There type counts as one shape for its letters and one for each of
+its inline graphics, for all operations. For the other operations a live object that a group's Transform
+copies counts as two, and a symbol instance in a group with geometry effects counts as the shapes of its symbol.
 Hidden objects take no part. The result of a Shape Mode or a Pathfinder operation replaces a group with everything in
 it, so a hidden member goes with the group, as an image in it does; Trap keeps the selected art and adds its traps to
 it. A selected object that is hidden, that is inside a hidden group or layer, or that shows nothing
@@ -15713,8 +15812,11 @@ opacity apply to them. The same goes for a clipping layer, and for a group or la
 opacity mask, isolated blending, raster effects or a Transform effect. The traps inside a clip group or clipping layer
 are made from the whole shapes in it, whatever else is selected, so they still fit after an edit of the clipping path.
 The command then makes one group of traps in each
-such place, and `ids` lists them back to front. A trap between art inside such a group and art outside it goes above
-both, follows only what the clipping path shows, and has the opacity of the groups around the shape it spreads from. That
+such place, and `ids` lists them back to front. The copies that the Transform effect of a group with
+traps inside it makes get no traps between one another, only with art outside the group; those of a group whose traps go
+above it do. The geometry effects of a top-level layer move its traps with the
+layer, so traps between it and another layer follow its shapes without those effects.
+A trap between art inside such a group and art outside it goes above both, follows only what the clipping path shows, and has the opacity of the groups around the shape it spreads from. That
 shape's own opacity does not change the trap.
 
 A trap of one solid color into another only adds ink to the art it is made from. Where the color it lies on is CMYK or
@@ -15740,7 +15842,8 @@ other edge, it fails with "no edges of different colours meet".
 Some groups get no traps inside them, because the group would draw a trap wrongly, lose it at the next redraw or change
 its own shape: compound shapes, graphs and other live or generated art, and groups that are locked, have Knockout on,
 have a Pathfinder, 3D or other effect that reshapes their members, or have fills or strokes of their own and no clipping
-path. Their traps go above them, which ends isolation mode when such a group is isolated. When the topmost selected object is in a top-level layer that clips or has one of the
+path. Their traps go above them, which ends isolation mode when such a group is isolated, and follow the shapes as the
+geometry effects of the group show them. When the topmost selected object is in a top-level layer that clips or has one of the
 other settings above, a trap in the area of art in another layer goes in the layer of that art. Clipping paths and the
 source shapes of a Shaper Group make no traps, also when they are selected themselves; when such a shape is the topmost
 selected object, the traps that would go above it go above the group around it. Traps that go inside another group stay
@@ -15819,14 +15922,23 @@ On type, a Pathfinder effect combines the letters, with the underlines and strik
 run: the canvas, exports, `effect.expandAppearance` and `type.createOutlines` have the shapes it leaves, and the type
 stays editable. The art of color glyphs, inline graphics and the painted frame or path of the type take no part. The
 fills and strokes that the type itself has paint the combined shapes. With a 3D effect it combines the faces instead, and
-type that is a clipping path clips by all its letters. Past the limits of a live Pathfinder the letters stay as they are,
+type that is a clipping path clips by all its letters. Past the limits of a live Pathfinder, and when Add would unite letters
+that cross each other too often to combine, the letters stay as they are, an export that draws them says so in its `warnings`,
 and `type.createOutlines` returns an error and changes nothing.
 On a path, an image, a symbol instance or a live object without a 3D effect, a Pathfinder effect draws nothing.
 
 On a group or layer, a Pathfinder effect combines its members as they draw. A group or layer inside it with a visible
-Pathfinder effect of its own takes part as the shapes that effect leaves, before the group's geometry effects. Past the
-limits of a live Pathfinder, its members take part with their own shapes instead, which count toward the limits of the
+Pathfinder effect of its own takes part as the shapes that effect leaves, before the group's geometry effects. When the
+shapes to unite cross each other too often to combine, which are all the shapes with Add, and the shapes of one member
+with Subtract, Minus Back, Intersect or Exclude, or of the object in front with Crop, the group draws its members without
+the effect, as it does past the limits of a live Pathfinder. An export says so in its `warnings`, as it does for a
+compound shape. In both cases, its members take part with their own shapes instead, which count toward the limits of the
 effect around it.
+Type in the group, and in a compound shape, takes part with its inline graphics where the canvas draws them. Add,
+Intersect, Exclude, Subtract and Minus Back take the letters and the graphics as one shape in the style of the type (in
+the style of the front graphic when the type has no letters), and the other operations take the art of each graphic as
+shapes with their own fills and strokes. The graphics count toward the 262,144 objects that the symbol instances in the
+group can hold together. In a clipping path type is its letters alone. These are VectorCraft's own rules.
 A clip group is the exception: its own Pathfinder effect does not run. How a clip group or clipping layer inside it takes
 part depends on the operation. Add, Intersect, Exclude, Subtract, Minus Back and Trap take the art it clips whole, with the
 clipping path as a shape below it. Divide, Trim, Merge, Crop, Outline, Hard Mix and Soft Mix take only what the clipping
@@ -17089,7 +17201,7 @@ back with `[1, 0, 0, 1]`, since the commands refuse `null`; each number -1000 to
 filter runs on coarser pixels when a morphology radius or kernel unit would span more than 32 of them, or a standard
 deviation more than 512. The `dx` and `dy` of an `feOffset` or `feDropShadow` move by the nearest whole pixels the
 filter runs on. On pixels coarser than the view's, the result is cut to the filter region, and to the last primitive's
-own `x` and `width` and `y` and `height` (not an `feOffset`'s, and not when a primitive's is a percentage or in em or
+own `x` and `width` and `y` and `height` (not an `feOffset`'s, and not when one of them is a percentage or in em or
 ex), at the view's pixels; the sides of another primitive's go to the nearest of the filter's own pixels, except in a
 turned view. A side on the edge that the result is cut to, or past it, goes outward to the end of the pixel it lies in,
 and a subregion that rounding would leave without a size covers one pixel. The input of an `feTile` has its width and
@@ -17108,9 +17220,11 @@ filter is drawn and written rebuilt from its filter elements and their filter at
 text, descriptions or other attributes. An image in a filter is drawn only when its bytes are a PNG, JPEG, GIF or WebP
 within the pixel limit. A filter region in user space given in percentages is measured against the object's box (x
 and y from its top-left corner), and one in em or ex or left out takes the default region of that box (10% beyond
-each side); these are VectorCraft's own rules. Scale Strokes & Effects scales
-`scale`. SVG export writes the filter as a `<filter>` element when it is the object's last effect and its only pixel
-effect (with a region measured against the object's box, its only raster effect) and SVG import can store its user
+each side); these are VectorCraft's own rules. SVG export measures that box with the art that brushed strokes draw
+in place of their weights, and with the shadows, glows, blurs and other raster effects of the object's fills, strokes
+and members. Scale Strokes & Effects scales
+`scale`. SVG export writes the filter as a `<filter>` element when it is the object's last visible effect
+(and its only raster effect if the region is measured against the object's box) and SVG import can store its user
 space again (`scale` and `axes` together within the import limits below), with the object in a
 group that places the filter's user space and such a region written in user units. When `scale` isn't 1 or the effect
 has `axes`, that group's transform is the filter's user space and the object is written in document coordinates in a
@@ -17123,8 +17237,8 @@ the inputs `BackgroundImage`, `BackgroundAlpha`, `FillPaint` and `StrokePaint` a
 names no earlier result as the previous primitive's result;
 and an `feComposite` operator SVG 1.1 lacks, or `edgeMode` on a primitive other than `feConvolveMatrix`, left out, as
 the canvas draws them. A filter with an `feBlend` mode SVG 1.1 lacks (`overlay` and the others), an `feDropShadow`
-whose `flood-color` is `currentColor` or with `primitiveUnits="objectBoundingBox"`, or more than 64 primitives once
-its shadows are expanded, has no SVG 1.1 form. Neither does a filter whose written form, with its region and id, is
+whose `flood-color` is `currentColor`, with `primitiveUnits="objectBoundingBox"` or of a result whose subregion comes
+from an `x`, `y`, `width` or `height`, or more than 64 primitives once its shadows are expanded, has no SVG 1.1 form. Neither does a filter whose written form, with its region and id, is
 one SVG import would not read, such as one longer than 64 KB without its images. In that case, otherwise, and with the SVG Tiny 1.2 profile, the object
 becomes an image. SVG import keeps a filter that the live effects (Drop Shadow, the
 glows, Gaussian Blur, Feather) can't express as an `svg.filter` effect holding the filter's XML, with `scale`,
@@ -18439,11 +18553,24 @@ it, and those listed after that effect once around all the copies. Marks do not 
 later effects or other marks are placed about, and of the later geometry effects only a Transform effect changes them. A
 raster effect listed before the Transform effect does not apply to the marks, and one listed after it applies to the
 copies together with the marks they carry. The object's color adjustments recolor it once and leave its marks in
-Registration. An object with a linked opacity mask, Vector Halftone, a perspective, a live-effect plug-in that paints what
+Registration. An object with a linked opacity mask, Vector Halftone, a live-effect plug-in that paints what
 it returns, a fill or stroke with geometry effects of its own, or a Rasterize effect before its copies has
 one set of marks: around the object without its copies when Crop Marks is listed before the Transform effect, and around
-all the copies when it is listed after it. An object with a 3D effect has them around the object itself. In the copies
-that a Repeat or another live object makes, later effects and color adjustments can treat the marks as part of the art.
+all the copies when it is listed after it. The marks of an object with a 3D effect go around the art that the 3D effect
+draws, on whichever side of that effect Crop Marks is listed: around each copy that a Transform effect after both makes,
+and around all the copies that one listed before the 3D effect makes. The marks around each copy of type or a symbol
+instance in perspective are on the plane with the copy. Both are drawn above all the copies. When a copy or its marks
+reach past the horizon, when the 3D effect is on a fill or stroke, when a symbol in perspective shows an object with a
+3D effect, or when the copies with their marks go past the limits on what effects make, one set goes around the object
+without its copies.
+One set of marks goes around what the geometry effects listed before Crop Marks draw, those of the object's fills, strokes
+and members, and those in the art of its symbol instances, included. Marks leave out characters without a paint beside a
+type path whose own effects change its shape, those in the art of a symbol instance, blend, envelope or repeat
+included, unless the own fill or stroke of a group or layer around the type paints them. When an effect of that fill or
+stroke moves it, the marks include the characters where it paints them and not where they lie unpainted.
+A Transform effect without copies listed after Crop Marks moves the marks with the object. The
+geometry effects listed between the two, such as Offset Path or Pathfinder, then count too. The marks
+of type whose letters keep their shapes go around the type's own box, such as its area frame, where Transform effects put it.
 `object.rasterize` makes its image large enough for the marks around each copy.
 SVG and PDF export can keep type whose copies carry only Crop Marks as type when every Transform effect only moves the
 copies (none rotates, scales, reflects or moves them at random), the marks of the copies do not overlap, and nothing in
@@ -18470,12 +18597,17 @@ A layer's own fills, strokes and effects are drawn without the sublayers that th
 VectorCraft also checks the art against the bleed. When a page has a bleed, the export warns with a count of the
 objects that reach within 0.5 pt of the trim edge but end more than 0.5 pt before the bleed edge on a side whose bleed
 is more than 0.5 pt, for example `3 objects reach the trim edge but stop short of the bleed`. The check measures each object on the
-visible layers (a group counts as one) by its visual bounds, strokes included. It measures a clip group or a clipping
-layer by the art inside the clipping path's geometric bounds and by the fill and stroke the clipping path paints
-itself. It leaves out hidden objects, guides, objects at 0% opacity and paths with no fill or stroke. It does not
+visible layers (a group counts as one) by its visual bounds, strokes included, after its geometry, Pathfinder and 3D
+effects. It measures a compound shape by its area, a symbol instance by the art it places (by the box of that art when
+the art holds an object that the check does not measure), and a clip group or a clipping
+layer by the art inside the bounds of the clipping path, after the effects of the path, and by the fill and stroke the
+clipping path paints itself. A gradient whose stops are all at 0% opacity and the fill of a straight line or a lone anchor
+do not count. It leaves out hidden objects, guides, objects at 0% opacity and paths with no fill or stroke. It does not
 measure objects with brushed strokes or an opacity mask, area type, type on a path, or groups that hold one of them.
-It leaves out template layers (those in groups and symbol art too), layers with an opacity mask, and layers that don't
-print unless `includeNonPrinting` is on. A blend, envelope or repeat that also holds other art is measured with its
+It leaves out template layers (those in groups and symbol art too) and layers with an opacity mask.
+Non-printing layers are left out unless `includeNonPrinting` or `createLayers` keeps them,
+and with `createLayers` the check counts surrounding layers' paint along their shapes and their own
+paint when written as ordinary art. A blend, envelope or repeat that also holds other art is measured with its
 template layers, because the boxes of all its objects place what it draws. The export writes the art and the page boxes
 unchanged. A page of the art's bounds (`useArtboards: false`) does not warn. Export for Screens warns for a PDF row of
 an artboard, with or without Include Bleed. With Include Bleed the page's trim is the artboard and the bleed lies
@@ -19750,10 +19882,13 @@ tool then has active becomes the active one.
 the art on that artboard, in one undo step. The art is what an export draws, measured with its strokes, with the brush
 art of brushed strokes and with the effects on paths, compound paths and symbol instances. The Pathfinder effect of a
 layer, and every effect of a clipping layer, is measured without the layer's template sublayers, as an export draws it.
+When copying clips exceed the page sizing limit, all requested artboards are measured with those clips open and the
+reply is `{warning}`, which says that the bounds are approximate.
 An object counts for every artboard its bounds overlap, also when it reaches past the artboard's edge or only its brush
 art is on the artboard. A group counts whole, and so does a clipping layer without a Pathfinder effect. Each piece that
 a layer's Pathfinder effect makes counts on its own, and each contour of a path it makes counts alone, unless the path
-has a visible effect: then the path counts whole. When the layer also
+has a visible effect: then the path counts whole. A clipping layer with the Trap effect counts where its clipping path
+shows its art, each contour of that path alone. When the layer also
 has a Transform effect, or clips, the piece counts with the layer's shadow, glow, blur or feather around it.
 Rasterize with Create Clipping Mask cuts the effects listed before it to the boxes of the pieces' outlines, and so does
 Feather, but for a Drop Shadow or Outer Glow with no Rasterize between it and the Feather; the
@@ -21998,7 +22133,7 @@ be placed linked" and change nothing. The plates are read from the file (`%%Plat
 from the plate files it names (`%%PlateFile: (name) EPS Local file`, and the `%%CyanPlate:`, `%%MagentaPlate:`,
 `%%YellowPlate:` and `%%BlackPlate:` comments of DCS 1.0), which are looked for by file name in the DCS file's folder.
 Each plate is the one image its program draws, and a dark pixel is ink; a plate program that draws more than one
-image, art besides its image, or its image through a clipping path is an error naming the plate. Each spot plate adds a spot swatch (when
+image, art besides its image, or its image through a clipping path is an error naming the plate. Clipping paths around the composite that cross too often to combine are an error too. Each spot plate adds a spot swatch (when
 the file is placed, and when `links.update` or `links.relink` reads it) in the
 CMYK values of the file's `%%CMYKCustomColor:` comment (else `%%RGBCustomColor:`; black, with a warning, when the file
 gives neither). A swatch of the same name that the document already has is kept, with a warning (in `warnings` of
@@ -22349,7 +22484,9 @@ selected artboards keeps its size.
 Delete Empty Artboards: `artboard.deleteEmpty {}` deletes every artboard with no artwork on it, with its guides, in
 one undo step, and returns the indices it deleted (numbered as before) as `{deleted: [index…]}`. An artboard has
 artwork when an object (hidden, locked and template art included; guides not) has visual bounds that meet or touch
-it, with the brush art of a path or of the frame or path of type; a group counts by its members, a clip group or clipping layer by its members inside the clip. Locked artboards stay; when every artboard is empty and none is locked, artboard 1 stays (with a locked
+it. Brush art counts too, including brushes on type, in symbols or placed documents, and on a group's own stroke
+along each member. A clip group or clipping layer counts by its members inside the clip and by any brush on the
+clipping path where it paints. Locked artboards stay; when every artboard is empty and none is locked, artboard 1 stays (with a locked
 artboard left, artboard 1 can go). With
 nothing to delete the command is disabled and fails with `no empty artboards to delete`.
 
@@ -23964,7 +24101,8 @@ that a template opens as a new untitled document.
 In the desktop app and `vectorcraft-cli` the conversion runs in a copy of the program started with `--dwg-worker`, so
 a damaged file stops that copy, not the app; it gives up after 30 minutes for each 512 MiB of the DWG. A drawing's DXF can take 8 GiB for
 each 512 MiB of the DWG, and one that would pass that is refused. A DWG over 512 MiB is refused if it doesn't fit in free memory with 512 MiB to spare.
-It is also refused if the amount of free memory can't be read. The reader skips any section larger than 1 GiB when unpacked.
+It is also refused if the amount of free memory can't be read. The reader skips any section that unpacks to more than 1 GiB
+for each started 512 MiB of the DWG; in 32-bit builds a section must also unpack to less than 2 GiB.
 If the objects section exceeds that limit, the DWG is refused. A DXF over 64 MiB goes to a temporary file, and the
 conversion stops with an error when the disk of the temporary files has no room for it. Export to DWG refuses a DXF past the limit the free
 memory gives: a sixteenth of it, with the memory the program holds counted as free too, and at least 1 GiB (1 GiB in
@@ -25910,7 +26048,8 @@ with the twist and taper undone, a Revolve's surface the point of the profile th
 end cap the paint of its rim. Transparent stops and a pattern's gaps are clear in the texture. This placement is
 VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
 gradient that the clipping path shows. The points of a freeform gradient spread by the size of that layout, or of the
-whole art; on a type path with a fill or stroke of its own, they spread by the size of the path.
+whole art; on a type path with a fill or stroke of its own, they spread by the size of the path. After an effect before
+the 3D effect, and on type in perspective in a group with the 3D effect, they spread by the size of the outlines drawn.
 The effects before the 3D effect, of the object, its groups, and its fill or stroke, move the paint as they
 move it on flat art: a gradient follows Transform, Free Distort and the Warp effects, and a pattern follows Transform with Transform Patterns on. When that gives a paint that the 3D effect draws a different
 place on each copy of a Transform effect, each copy is a solid of its own; otherwise, as for a pattern with Transform
@@ -25930,11 +26069,14 @@ one export (VectorCraft's own value), curves counted as the lines they are drawn
 counts as 64 more lines, and each subpath of its outline as another 64 and one for each point of the stroke's width
 profile, so an export with many simple outlines can pass the limit with fewer lines. Past the limit, the gradient is
 exported in one color and `warnings` says that its picture passes the limits. The outline of the art whose gradient or
-pattern lies under a side's graphics or mapped art counts the same way for each such side. A freeform gradient on art that an effect before the 3D effect moves, on type that any effect reshapes before the 3D
-effect, on art that any effect reshapes after a clipping path cuts it, on type in perspective or on the characters of
-stretched or sheared type is exported in one color. The one color is the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
-without a warning, except where copies that are one solid would each have it in a different place: `warnings` then
-reports it as a paint in one color. A solid with a library surface has no texture of its
+pattern lies under a side's graphics or mapped art counts the same way for each such side. A freeform gradient on copies
+that are one solid, on art that any effect reshapes after a clipping path cuts it, on type in perspective with a 3D
+effect of its own or on the characters of stretched or sheared type is exported in one color. So is one on type that an
+effect reshapes when the type path has a fill or stroke of its own, and one that paints characters of type in several
+styles when an effect reshapes the type or the type is in perspective in a group.
+The one color is the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that
+the document does not have is gray without a warning, except where copies that are one solid would each have it in a
+different place: `warnings` then reports it as a paint in one color. A solid with a library surface has no texture of its
 gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
 one color.
 Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`threeD.mapGraphic`) are exported as a PNG
@@ -31175,11 +31317,12 @@ a flare into a plain group of its parts. The document saves a flare's settings. 
 ```
 
 The Shape Builder tool's options are its Shape Builder Tool Options (dialog `shapeBuilderOptions`):
-`openFilledAsClosed` (on: a filled open path bounds a region as if an invisible edge closed it; a path counts as
-filled when any of its fill rows is shown, painted and above 0% opacity, whichever row is on top; off: it cuts regions
-as an unfilled path does), `pickColorFrom` (`swatches`, the default: a merged shape fills with the current fill, and
-the Left and Right arrow keys without Shift, Alt or Cmd/Ctrl step the current fill through the document's color
-swatches; `artwork`: a merged shape takes the appearance, opacity and blending mode of the front-most selected object
+`openFilledAsClosed` (on: an open subpath is closed by an invisible straight edge if that subpath by itself encloses a
+measurable area, any fill row is shown, painted and above 0% opacity, and Don't Fill Open Paths does not hide the fill.
+The area check ignores the object's fill rule. A tiny area for the subpath's size, or a subpath too complex to measure,
+does not count. If the option is off or any condition fails, the subpath stays open and cuts the regions it crosses),
+`pickColorFrom` (`swatches`, the default: a merged shape fills with the current fill, and the Left and Right arrow keys without Shift, Alt or Cmd/Ctrl step the
+current fill through the document's color swatches; `artwork`: a merged shape takes the appearance, opacity and blending mode of the front-most selected object
 under the drag's first point, else of the one under its last point, else of the front-most selected object; a
 `pickColorFrom` saved with the preferences is kept, except that preferences saved by an earlier version, without
 `toolSettingsVersion`, read a saved `artwork` as `swatches` once; preferences saved without one take `swatches`), `cursorSwatchPreview` (off; with `swatches`, chips above the
@@ -31218,6 +31361,7 @@ click when the pointer went no farther during the drag.
 With `pickColorFrom` `swatches`, the run takes the current fill as its stroke. The tool sends `openFilledAsClosed`,
 `pickColorFrom`, the gap length (`gap`, 0 with Gap Detection off) and, for such a click, `splitStroke: true` with
 `shapeBuilder.merge`, which takes them all as params, and `shapeBuilder.regions` takes `openFilledAsClosed` and `gap`.
+The `area` of a region in the reply of `shapeBuilder.regions` is `null` when it cannot be measured, as when its outline is too complex.
 `shapeBuilder.merge` with `splitStroke` returns the run's id as `split`. A closed path that crosses itself is cut along
 its own outline, so each area its lines enclose is a region, and a merge keeps its lines outside the merged regions.
 When the selected paths have more than 65,536 segments together, a path's own crossings do not divide its filled area.
@@ -31551,11 +31695,11 @@ which holds its reference point on the same point of the art.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
 Type and symbol instances in perspective are drawn on their plane first, and the envelope distorts the result. Those with
-a 3D effect of their own are not: the envelope distorts the solid of their flat art. Type in perspective in a group with
-a 3D effect is not either: the group's solid takes its flat outlines, and the envelope distorts that solid. A symbol
-instance in such a group is taken from its plane unless it has a 3D effect of its own. A symbol instance with a 3D effect
-that is directly, or in groups, in the symbol of an instance in perspective builds its solid from its art on the plane of
-the outer instance. This is VectorCraft's own rule.
+a 3D effect of their own are not: the envelope distorts the solid of their flat art. A group with a 3D effect builds the
+solids of the type and symbol instances in it from their art on their plane, unless they have a 3D effect of their own,
+and the envelope distorts those solids. A symbol instance with a 3D effect that is directly, or in groups, in the symbol
+of an instance in perspective builds its solid from its art on the plane of the outer instance. This is VectorCraft's own
+rule.
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out
 box (ascent to descent, or an area's frame) when the type is on its own, in groups and layers, or used as a clipping
 path. Inline graphics in the type count by their boxes. Rotated type and type in perspective map from the bounds of
@@ -32172,9 +32316,9 @@ images interpolate their transforms (type also its colours, stroke weight and si
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
 canvas as they export. `object.blend.expand` and `object.blend.release` keep the blend's name, transparency,
 opacity mask and appearance (Release on a group around the keys and spine when the blend has any), except that
-Knockout Group is off on the group with a visible 3D effect ([three-d.md](three-d.md)). `object.blend.expand` also drops
-the blend's own fills and strokes, which the canvas does not draw, unless an effect such as Outline Stroke reads them
-to shape the faces of a 3D effect. `object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
+Knockout Group is off where a visible 3D effect builds solids from the group ([three-d.md](three-d.md)).
+`object.blend.expand` also drops the blend's own fills and strokes, which the canvas does not draw, unless an effect
+such as Outline Stroke reads them to shape the faces of a 3D effect. `object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
 
 ## Objects on Path
 

@@ -1,4 +1,5 @@
 use super::drawn::{DrawnPlace, DrawnSearch};
+use super::filter_box::{raster_paint_box, with_live_brush_art, without_template_layers};
 use super::glow::inner_glow_filter;
 use super::nodes::{
     MASK, MAX_SYMBOL_NEST, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width,
@@ -1791,36 +1792,8 @@ impl<'a> Writer<'a> {
                 && k + 1 == fx.len()
             {
                 let fid = self.fresh_id("filter");
-                // The filter as it is drawn: a region given against the object's box is measured
-                // against the object alone, which is all it runs on ([`live_svg_filter`]).
-                let mut input = n.clone();
-                input.appearance.effects.clear();
-                // Its box in the filter's user space: in a turned or skewed one, the box of the
-                // object's geometry turned into it, grown by what its strokes and other paint add
-                // around it in the document: a square that far to each side, as it measures in
-                // user space along each axis (a miter corner reaches that far along both). What type
-                // paints past its box is measured where it is, in user space.
-                let symbols = self.symbol_lookup.unmeasured();
-                let mut left = MAX_BOX_OBJECTS;
-                let user_box = if sf.moves_only() {
-                    let visual = if sf.measured() { box_with_type(&symbols, &input, None, &mut left) } else { input.visual_bounds_with(&symbols) };
-                    visual.unwrap_or_default() - sf.origin()
-                } else {
-                    let visual = input.visual_bounds_with(&symbols).unwrap_or_default();
-                    let geometric = input.geometric_bounds_with(&symbols).unwrap_or(visual);
-                    let margin = [geometric.x0 - visual.x0, geometric.y0 - visual.y0, visual.x1 - geometric.x1, visual.y1 - geometric.y1]
-                        .into_iter()
-                        .fold(0.0, f64::max);
-                    let to_user = sf.to_doc().inverse();
-                    let type_box = (sf.measured() && vectorcraft_effects::type_reach_within(&symbols, &input) > 0.0)
-                        .then(|| box_with_type(&symbols, &input, Some((to_user, false)), &mut left))
-                        .flatten();
-                    input.transform(to_user, false);
-                    let [a, b, c, d, _, _] = to_user.as_coeffs();
-                    let turned = input.geometric_bounds_with(&symbols).unwrap_or_default();
-                    let painted = turned.inflate(margin * (a.abs() + c.abs()), margin * (b.abs() + d.abs()));
-                    type_box.map_or(painted, |b| painted.union(b))
-                };
+                // Only a region given against the object's box reads the box.
+                let user_box = if sf.measured() { self.live_filter_box(n, sf) } else { Rect::ZERO };
                 let def = sf.written_xml(user_box).and_then(|xml| vectorcraft_effects::svg_filter::with_id(&xml, &fid));
                 if let Some(def) = &def {
                     self.def(1, def);
@@ -1925,6 +1898,92 @@ impl<'a> Writer<'a> {
             opened.push(EffectGroup::isolated());
         }
         (opened, live_filter_written)
+    }
+
+    /// The box of `n` in the user space of its live SVG filter `sf`, which a region given against the
+    /// object's box is measured against. The filter is the only raster effect of the object itself
+    /// ([`live_svg_filter`]) and runs on what its fills, strokes and members paint with their own raster
+    /// effects, so the box holds their shadows, glows and blurs ([`raster_paint_box`]). Brushed strokes
+    /// count by the brush art they draw ([`Self::brush_box_in`]) and not by their weights. An object that
+    /// paints nothing has the box of its shape.
+    fn live_filter_box(&self, n: &Node, sf: &vectorcraft_effects::svg_filter::SvgFilterFx) -> Rect {
+        let symbols = self.symbol_lookup.unmeasured();
+        let brushes = vectorcraft_brush::BrushLookup::default();
+        let to = sf.to_doc().inverse();
+        let mut shown = without_template_layers(n);
+        // What a kept hidden or faded object paints.
+        (shown.visible, shown.opacity) = (true, 1.0);
+        shown.appearance.effects.retain(|e| !vectorcraft_effects::is_raster(&e.id));
+        let mut brushed = vectorcraft_render::can_hold_brush(&symbols, &shown);
+        shown.walk(&mut |c| brushed |= vectorcraft_brush::has_brush(c));
+        if !brushed {
+            let raster = raster_paint_box(&symbols, &brushes, &shown, to);
+            shown.appearance.effects.clear();
+            return craft_geom::union_opt(plain_filter_box(&symbols, shown, sf), raster).unwrap_or_default();
+        }
+        let mut left = MAX_BOX_OBJECTS;
+        let shown = with_live_brush_art(&symbols, &shown, &mut left);
+        let raster = raster_paint_box(&symbols, &brushes, &shown, to);
+        let mut art = without_raster_effects(&shown);
+        left = MAX_BOX_OBJECTS;
+        let drawn = self.brush_box_in(&symbols, &brushes, &art, to, &mut left);
+        let drawn = if left == 0 { vectorcraft_render::brush_art_bounds_with(&symbols, &art).map(|b| to.transform_rect_bbox(b)) } else { drawn };
+        art.appearance.effects.clear();
+        left = MAX_BOX_OBJECTS;
+        let others = without_brushed_strokes(&symbols, &brushes, &art, false, &mut left);
+        let others = others.and_then(|n| plain_filter_box(&symbols, n, sf));
+        craft_geom::union_opt(craft_geom::union_opt(others, drawn), raster)
+            .or_else(|| {
+                left = MAX_BOX_OBJECTS;
+                let shape = without_brushed_strokes(&symbols, &brushes, &art, true, &mut left)?;
+                plain_filter_box(&symbols, shape, sf)
+            })
+            .unwrap_or_default()
+    }
+
+    /// Measures brush art in the filter's space, piece by piece for turned or skewed axes.
+    /// Expanded symbols and live objects count against `left`. Stops when the budget runs out.
+    /// Art with effects uses document bounds.
+    fn brush_box_in(&self, symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node, to: Affine, left: &mut usize) -> Option<Rect> {
+        if *left == 0 {
+            return None;
+        }
+        let whole = || vectorcraft_render::brush_art_bounds_with(symbols, n).map(|b| to.transform_rect_bbox(b));
+        let [a, b, c, d, ..] = to.as_coeffs();
+        let along_axes = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
+        if along_axes || has_visible_effects(n) {
+            return whole();
+        }
+        if !n.visible || n.opacity <= 0.0 || n.is_guide() || n.is_template() {
+            return None;
+        }
+        if let Some(art) = vectorcraft_render::live_brush_art(symbols, n, left) {
+            return self.brush_box_in(symbols, brushes, &art, to, left);
+        }
+        if *left == 0 {
+            return None;
+        }
+        let member = |b: Option<Rect>, c: &Node| craft_geom::union_opt(b, self.brush_box_in(symbols, brushes, c, to, left));
+        match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+                let mut room = usize::MAX;
+                let mut painted = n.clone();
+                painted.appearance.items.retain(|i| !matches!(i, AppearanceItem::Stroke(s) if !(s.width > 0.0 && s.opacity > 0.0)));
+                let pieces = vectorcraft_brush::node_pieces_within(brushes, self.doc, &painted, &mut room)?;
+                if pieces.iter().any(holds_effects) {
+                    return whole();
+                }
+                pieces.iter().fold(None, |b, p| craft_geom::union_opt(b, brush_piece_box_in(symbols, p, to)))
+            }
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if n.appearance.items.is_empty() => {
+                if n.clips() {
+                    let paint = n.clipping_path()?.clip_paint();
+                    return [paint.background, paint.stroke].iter().flatten().fold(None, member);
+                }
+                n.drawn_children().map(AsRef::as_ref).fold(None, member)
+            }
+            _ => whole(),
+        }
     }
 
     /// The box of what the filters of `effects` run on: `n`'s visual box with the room its type needs
@@ -2150,7 +2209,7 @@ fn live_svg_filter(effects: &[vectorcraft_doc::Effect]) -> Option<vectorcraft_ef
 
 /// The most objects that the symbol instances, live objects and inline graphics in one filtered
 /// object may expand to while its box is measured ([`box_with_type`]). Nesting can multiply them.
-const MAX_BOX_OBJECTS: usize = 65_536;
+pub(super) const MAX_BOX_OBJECTS: usize = 65_536;
 
 /// The visual box of `n`, holding what the type in it draws past that box
 /// ([`vectorcraft_effects::type_reach_within`]): the type is measured by its glyph outlines, in
@@ -2220,6 +2279,114 @@ fn box_with_type(symbols: &SymbolBoxes, n: &Node, to: Option<(Affine, bool)>, le
     };
     // The outlines keep the symbol instances nested in the art, which can hold type as well.
     craft_geom::union_opt(base, drawn.and_then(|d| box_with_type(symbols, &d, to.map(|(to, _)| (to, true)), left)))
+}
+
+/// The box of `n`, an object without effects of its own, in the user space of the SVG filter `sf`, with
+/// each stroke counted by its weight. In a turned or skewed space it is the box of the object's
+/// geometry turned into it, grown by what its strokes and other paint add around it in the document: a
+/// square that far to each side, as it measures in user space along each axis (a miter corner reaches
+/// that far along both). What type paints past its box is measured where it is, in user space.
+fn plain_filter_box(symbols: &SymbolBoxes, mut n: Node, sf: &vectorcraft_effects::svg_filter::SvgFilterFx) -> Option<Rect> {
+    let mut left = MAX_BOX_OBJECTS;
+    if sf.moves_only() {
+        return box_with_type(symbols, &n, None, &mut left).map(|b| b - sf.origin());
+    }
+    let visual = n.visual_bounds_with(symbols)?;
+    let geometric = n.geometric_bounds_with(symbols).unwrap_or(visual);
+    let margin =
+        [geometric.x0 - visual.x0, geometric.y0 - visual.y0, visual.x1 - geometric.x1, visual.y1 - geometric.y1].into_iter().fold(0.0, f64::max);
+    let to_user = sf.to_doc().inverse();
+    let type_box =
+        (vectorcraft_effects::type_reach_within(symbols, &n) > 0.0).then(|| box_with_type(symbols, &n, Some((to_user, false)), &mut left)).flatten();
+    n.transform(to_user, false);
+    let [a, b, c, d, _, _] = to_user.as_coeffs();
+    let turned = n.geometric_bounds_with(symbols)?;
+    let painted = turned.inflate(margin * (a.abs() + c.abs()), margin * (b.abs() + d.abs()));
+    craft_geom::union_opt(Some(painted), type_box)
+}
+
+/// Has `n` itself, or one of its fills and strokes, a visible effect?
+fn has_visible_effects(n: &Node) -> bool {
+    let shown = |effects: &[vectorcraft_doc::Effect]| effects.iter().any(|e| e.visible);
+    shown(&n.appearance.effects) || n.appearance.items.iter().any(|i| shown(i.effects()))
+}
+
+/// Has `n` or an object in it a visible effect ([`has_visible_effects`])?
+pub(super) fn holds_effects(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds = holds || has_visible_effects(c));
+    holds
+}
+
+/// `n` without the raster effects of its own, of its fills and strokes and of the objects in it.
+fn without_raster_effects(n: &Node) -> Node {
+    let shapes = |effects: &mut Vec<vectorcraft_doc::Effect>| effects.retain(|e| !vectorcraft_effects::is_raster(&e.id));
+    let mut n = n.clone();
+    shapes(&mut n.appearance.effects);
+    n.appearance.items.iter_mut().for_each(|i| shapes(i.effects_mut()));
+    if let Some(children) = n.children_mut() {
+        children.iter_mut().for_each(|c| *c = std::sync::Arc::new(without_raster_effects(c)));
+    }
+    n
+}
+
+/// `n` without brushed strokes on its shape, its type path or the members of its plain groups.
+/// A path that only such strokes paint is left out, unless `keep` is set or its place among the
+/// members has a meaning, as in a clip group. A symbol instance or live object that shows brushed
+/// strokes is given as the art it draws, whose objects come off `left`. Past `left` it stays as it is.
+pub(super) fn without_brushed_strokes(
+    symbols: &SymbolBoxes,
+    brushes: &vectorcraft_brush::BrushLookup,
+    n: &Node,
+    keep: bool,
+    left: &mut usize,
+) -> Option<Node> {
+    let doc = symbols.document();
+    if let Some(art) = vectorcraft_render::live_brush_art(symbols, n, left) {
+        return without_brushed_strokes(symbols, brushes, &art, keep, left);
+    }
+    let mut n = n.clone();
+    match &mut n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
+            let unbrushed = |i: &AppearanceItem| !matches!(i, AppearanceItem::Stroke(s) if brushes.stroke(doc, s).is_some());
+            let items = n.appearance.items.len();
+            n.appearance.items.retain(unbrushed);
+            if let NodeKind::Text(t) = &mut n.kind
+                && let Some(paint) = &mut t.type_path_paint
+            {
+                paint.items.retain(unbrushed);
+            }
+            let bare = n.appearance.items.len() < items && !n.appearance.items.iter().any(vectorcraft_effects::paints);
+            (keep || !bare || matches!(n.kind, NodeKind::Text(_))).then_some(n)
+        }
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if n.appearance.items.is_empty() && !n.appearance.effects.iter().any(|e| e.visible) => {
+            let keep = keep || n.clips() || n.extras().shaper.is_some() || n.extras().trace.is_some();
+            if let Some(children) = n.children_mut() {
+                let members = std::mem::take(children);
+                let mut kept = Vec::with_capacity(members.len());
+                for c in &members {
+                    kept.extend(without_brushed_strokes(symbols, brushes, c, keep, left).map(std::sync::Arc::new));
+                }
+                *children = kept;
+            }
+            Some(n)
+        }
+        _ => Some(n),
+    }
+}
+
+/// Measures a brush piece in filter space, skipping unpainted paths and transparent groups.
+fn brush_piece_box_in(symbols: &SymbolBoxes, n: &Node, to: Affine) -> Option<Rect> {
+    if n.opacity > 0.0 && !paints_nothing(n) {
+        match &n.kind {
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } => {
+                n.drawn_children().fold(None, |b, c| craft_geom::union_opt(b, brush_piece_box_in(symbols, c, to)))
+            }
+            _ => painted_box_in(symbols, n, to),
+        }
+    } else {
+        None
+    }
 }
 
 /// The visual box of `n` in the space `to` maps the document to: of each path in `n`, the part of its

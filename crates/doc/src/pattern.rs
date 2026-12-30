@@ -3029,6 +3029,30 @@ impl RepeatSpec {
         }
     }
 
+    /// The sources drawn by individual placements and their counts, or `None` if every placement draws the same art.
+    pub fn selected_source_counts(&self, doc: Option<&Document>) -> Option<Vec<(&Arc<Node>, usize)>> {
+        let selects =
+            self.individual_grid().is_some() || matches!(&self.kind, RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Template);
+        if !selects {
+            return None;
+        }
+
+        let mut counts = vec![0; self.repeated().len()];
+        let mut together = 0;
+        for placed in self.placed_instances(doc) {
+            match placed.source {
+                Some(index) => {
+                    if let Some(count) = counts.get_mut(index) {
+                        *count += 1;
+                    }
+                }
+                None => together += 1,
+            }
+        }
+        let drawn = self.repeated().iter().zip(counts).map(|(source, count)| (source, count + together));
+        Some(drawn.filter(|(_, count)| *count > 0).collect())
+    }
+
     /// Whether every copy takes one color, sampled from the Repeater's backdrop, in place of each
     /// visible paint.
     pub fn samples_colors(&self) -> bool {
@@ -3591,10 +3615,16 @@ impl RepeatSpec {
     /// The instances [`Self::transforms`] places for `doc`, each with its sampled color and, when
     /// the Repeater places its sources one at a time, the source it draws centered on its cell.
     fn placed_instances(&self, doc: Option<&Document>) -> Vec<RepeatInstance> {
+        self.first_instances(doc, usize::MAX)
+    }
+
+    /// The first `most` of the [`Self::placed_instances`]. Only a Repeater lays out the others.
+    fn first_instances(&self, doc: Option<&Document>, most: usize) -> Vec<RepeatInstance> {
         let symbols = doc.map(Document::symbol_boxes);
         let count = NestedCount::new(doc).with_template_symbols(symbols.as_ref());
         let (bounds, interrupted) = self.budget_source_bounds(count.geometry());
-        let placements = self.placed_in(bounds, interrupted, count.geometry(), self.kept(&count, count.nodes(self.repeated()))).unwrap_or_default();
+        let kept = self.kept(&count, count.nodes(self.repeated())).min(most);
+        let placements = self.placed_in(bounds, interrupted, count.geometry(), kept).unwrap_or_default();
         let mut kept = placements.kept;
         if !kept.is_empty()
             && let Some(choices) = self.source_choices(placements.grid_source, count.geometry(), symbols.as_ref())
@@ -3604,6 +3634,20 @@ impl RepeatSpec {
             }
         }
         kept
+    }
+
+    /// What the first instance draws, as a group with the ids of the source. A clipped Repeater gives a clip
+    /// group of its boundary and that instance. The group is empty when no instance is drawn.
+    pub fn first_instance(&self) -> NodeKind {
+        let group = self.expand_placed(self.first_instances(None, 1), true, |_| true).and_then(|mut art| art.pop());
+        let Some(mut group) = group else { return NodeKind::Group { children: vec![], clip: false } };
+        if group.clips()
+            && let Some(children) = group.children_mut()
+            && let Some(copy) = children.pop()
+        {
+            children.extend(copy.children().into_iter().flatten().cloned());
+        }
+        group.kind
     }
 
     fn individual_grid(&self) -> Option<&RepeaterGrid> {
@@ -9756,6 +9800,19 @@ mod tests {
         assert!(r.instances(None) > 1);
         let b = r.bounds(None).unwrap();
         assert_eq!(b, Rect::new(0.0, 0.0, 100.0, 100.0), "clipped to the boundary");
+    }
+
+    /// The first instance alone keeps the source's ids, and a clipped Repeater's boundary clips it.
+    #[test]
+    fn the_first_instance_of_a_repeat_is_a_group_of_its_source() {
+        let grid = RepeatSpec::grid(vec![sq(0.0, 0.0, 10.0), sq(20.0, 0.0, 5.0)], 0.0, 0.0);
+        let NodeKind::Group { children, clip: false } = grid.first_instance() else { panic!("a plain group") };
+        let placed = |art: &[Arc<Node>]| art.iter().map(|n| (n.id, n.geometric_bounds())).collect::<Vec<_>>();
+        assert_eq!(placed(&children), placed(&grid.source));
+
+        let clipped = repeater(true);
+        let NodeKind::Group { children, clip: true } = clipped.first_instance() else { panic!("a clip group") };
+        assert_eq!(children.iter().map(|c| (c.id, c.is_clipping_path())).collect::<Vec<_>>(), [(NodeId(2), true), (NodeId(1), false)]);
     }
 
     #[test]

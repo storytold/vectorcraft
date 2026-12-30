@@ -381,6 +381,45 @@ pub fn bounds_in(symbols: &SymbolBoxes, n: &Node, a: Affine) -> Option<Rect> {
     Drawn::new(symbols).bounds_in(n, a)
 }
 
+/// The box, in the frame `a` maps document coordinates to, of what the raster effects in `n` (its own,
+/// those of its fills and strokes and those of the objects in it) paint, with the paint they are made
+/// from. A shadow counts on the side where it falls, and a blur as far as the renderer draws it. Strokes
+/// count by their weights in the document, without brushes. For a frame along the document axes,
+/// the document box is mapped to the frame. An object-level effect that paints nothing past the
+/// paint gives the paint alone. Fills and strokes whose effects cannot paint past them are left out
+/// of the raster reach. Returns `None` when there is no raster effect to measure or the frame is
+/// nonfinite or has a zero or nonfinite determinant.
+pub fn raster_paint_in(symbols: &SymbolBoxes, n: &Node, a: Affine) -> Option<Rect> {
+    let det = a.determinant();
+    if !a.is_finite() || !det.is_finite() || det == 0.0 {
+        return None;
+    }
+    let drawn = Drawn { blurs: BlurReach::Drawn, ..Drawn::new(symbols) };
+    let measured = |frame: Affine| {
+        let measure = |c: &Node| drawn.bounds_in(c, frame);
+        drawn.apart(|| drawn.paint(n, frame, &mut || measure(n), &measure, false)).filter(|p| p.raster)?.bounds
+    };
+    let [p, q, s, t, ..] = a.as_coeffs();
+    let along_axes = (q == 0.0 && s == 0.0) || (p == 0.0 && t == 0.0);
+    if along_axes {
+        return measured(Affine::IDENTITY).map(|b| a.transform_rect_bbox(b));
+    }
+    // Strokes keep their weights in any frame. Along each axis of this one, a distance in the document
+    // to every side spans as much as in the document ([`grown_in`]).
+    let (across, down) = (p.hypot(s), q.hypot(t));
+    let frame = Affine::scale_non_uniform(1.0 / across, 1.0 / down) * a;
+    let mut bounds = measured(frame)?;
+    if !crate::reshape::is_similarity(frame) {
+        // Restroking a skewed centerline can miss the original stroke's corners.
+        let margin = drawn.visual_bounds(n).zip(n.geometric_bounds_with(symbols)).map_or(0.0, |(v, g)| farthest_side(v, g));
+        bounds = grown_square_in(bounds, margin, frame);
+        if let Some(page) = measured(Affine::IDENTITY) {
+            bounds = bounds.intersect(frame.transform_rect_bbox(page));
+        }
+    }
+    Some(Affine::scale_non_uniform(across, down).transform_rect_bbox(bounds))
+}
+
 /// `n` as plain art with the geometry effects in it applied, at every depth, symbol instances
 /// measured by `symbols`, for clicks and marquees. Raster effects stay on the art. A group, layer or
 /// intertwine without a clip is rebuilt with the drawn art of each member that has one. A clip group
@@ -393,11 +432,49 @@ pub fn drawn_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     crate::group::measuring_beside_members(|| Drawn::without_3d(symbols).drawn_art(n))
 }
 
+/// Like [`drawn_art`], with the art that each 3D effect in `n`, or in the art of its symbol instances,
+/// draws in place of the object that has it, for bounds: a rendered image has its size and no pixels.
+pub(crate) fn drawn_solids_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
+    crate::group::measuring_three_d_members(|| Drawn { rendered: true, trim: false, ..Drawn::new(symbols) }.drawn_art(n))
+}
+
+/// Whether `n` holds type with a reshaped painted path, including in nested symbol art.
+pub(crate) fn holds_reshaped_type_path(symbols: &SymbolBoxes, n: &Node) -> bool {
+    Drawn::new(symbols).holds_reshaped_type_path(n)
+}
+
+/// Whether `n` or an object in it is shown and has a visible 3D effect, including in nested symbol art.
+/// The objects in a hidden group or layer are not shown.
+pub(crate) fn holds_three_d(symbols: &SymbolBoxes, n: &Node) -> bool {
+    Drawn::new(symbols).holds_three_d(n)
+}
+
+/// Does an instance in `n` show a symbol whose art a geometry or 3D effect in it changes, one on the
+/// painted type path of its type included?
+pub(crate) fn shows_reshaped_symbol(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let drawn = Drawn::new(symbols);
+    let mut found = false;
+    n.walk(&mut |c| {
+        found = found
+            || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. }
+                if drawn.symbol_draws(symbol, false) || drawn.holds_reshaped_type_path(c));
+    });
+    found
+}
+
 /// Like [`drawn_art`], evaluating members when needed for a container's own effects, live objects
 /// or symbols. Other member evaluation and clipping regions are left to the caller.
 pub fn drawn_own_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     let (mut art, _) = crate::group::measuring_beside_members(|| Drawn::without_3d(symbols).own_art(n))?;
     crate::group::take_measured_art(&mut art);
+    Some(without_carried_marks(&art).into_owned())
+}
+
+/// Like [`drawn_own_art`], with the art of the 3D effects that the canvas draws before the effects of `n`,
+/// for bounds ([`drawn_solids_art`]).
+pub(crate) fn drawn_own_solids_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
+    let drawn = Drawn { rendered: true, trim: false, ..Drawn::new(symbols) };
+    let (art, _) = crate::group::measuring_three_d_members(|| drawn.own_art(n))?;
     Some(without_carried_marks(&art).into_owned())
 }
 
@@ -990,7 +1067,7 @@ impl RasterBounds {
     /// grid at `ppi`: on white over the whole [`Self::extent`], else over the paint. With Create
     /// Clipping Mask it paints only inside `clip`. Empty paint stays empty through an effect that
     /// paints only where its input has pixels.
-    fn spread(self, fx: &RasterFx, clip: Option<Self>, a: Affine, ppi: f64) -> Self {
+    fn spread(self, fx: &RasterFx, clip: Option<Self>, a: Affine, ppi: f64, blurs: BlurReach) -> Self {
         let empty = self.empty && needs_paint(fx);
         let extent = self.grown_extent(fx, ppi);
         if let RasterFx::Rasterize(z) = fx {
@@ -1025,7 +1102,13 @@ impl RasterBounds {
             };
             return Self { frame, page: self.page.map(|_| whole), extent, empty };
         }
-        Self { frame: spread_in(fx, self.frame, a), page: self.page.map(|p| spread_in(fx, p, Affine::IDENTITY)), extent, empty }
+        let line = 72.0 / ppi;
+        Self {
+            frame: spread_in(fx, self.frame, a, blurs, line),
+            page: self.page.map(|p| spread_in(fx, p, Affine::IDENTITY, blurs, line)),
+            extent,
+            empty,
+        }
     }
 
     /// [`Self::extent`] after `fx`.
@@ -1036,14 +1119,14 @@ impl RasterBounds {
 
 /// The paint of one raster stack: each effect spreads what the effects before it paint. Rasterize can
 /// clip that to the original outline, or to the image of an earlier Rasterize on white without a
-/// clipping mask.
-fn spread_stack(fx: &[RasterFx], r: RasterBounds, clip: Option<RasterBounds>, a: Affine, ppi: f64) -> RasterBounds {
+/// clipping mask. `blurs` says how far the blurs in it reach.
+fn spread_stack(fx: &[RasterFx], r: RasterBounds, clip: Option<RasterBounds>, a: Affine, ppi: f64, blurs: BlurReach) -> RasterBounds {
     let spread = |(s, clip): (RasterBounds, Option<RasterBounds>), fx: &RasterFx| {
         if fx.is_below() && !reaches(fx) {
             // It paints nothing, and still gives the next ones more room.
             return (RasterBounds { extent: s.grown_extent(fx, ppi), ..s }, clip);
         }
-        let next = s.spread(fx, clip, a, ppi);
+        let next = s.spread(fx, clip, a, ppi, blurs);
         let image_clips = matches!(fx, RasterFx::Rasterize(z) if z.white && !z.clipping_mask);
         (next, if image_clips { Some(next) } else { clip })
     };
@@ -1057,16 +1140,48 @@ fn grown_in(r: Rect, d: f64, a: Affine) -> Rect {
     r.inflate(d * p.hypot(s), d * q.hypot(t))
 }
 
-/// The reach of a raster effect in the measurement frame. Rasterize is handled by
-/// [`RasterBounds::spread`].
-fn spread_in(fx: &RasterFx, r: Rect, a: Affine) -> Rect {
+/// Grow `r` by a square of half side `d` aligned to the document axes, measured in frame `a`.
+fn grown_square_in(r: Rect, d: f64, a: Affine) -> Rect {
+    let [p, q, s, t, ..] = a.as_coeffs();
+    r.inflate(d * (p.abs() + s.abs()), d * (q.abs() + t.abs()))
+}
+
+/// How far the blur of a shadow, glow or Gaussian Blur counts past what it blurs.
+#[derive(Clone, Copy)]
+enum BlurReach {
+    /// As far as its size, where little of it is left: Use Preview Bounds.
+    Preview,
+    /// As far as the renderer draws it ([`RasterFx::outset`]), with the growth of an Outer Glow's
+    /// silhouette ([`RasterFx::silhouette_growth`]).
+    Drawn,
+}
+
+impl BlurReach {
+    /// The reach in points of a blur of size `blur`.
+    fn of(self, blur: f64) -> f64 {
+        match self {
+            BlurReach::Preview => blur,
+            BlurReach::Drawn => 1.5 * blur,
+        }
+    }
+}
+
+/// The reach of a raster effect in the measurement frame, with raster grid lines `line` points apart.
+/// Rasterize is handled by [`RasterBounds::spread`].
+fn spread_in(fx: &RasterFx, r: Rect, a: Affine, blurs: BlurReach, line: f64) -> Rect {
     let [p, q, s, t, _, _] = a.as_coeffs();
     let linear = [p, q, s, t] == [1.0, 0.0, 0.0, 1.0];
     let grow = |r: Rect, d: f64| grown_in(r, d, a);
     match fx {
-        RasterFx::DropShadow { dx, dy, blur, .. } => r.union(grow(r + Vec2::new(p * dx + s * dy, q * dx + t * dy), *blur)),
-        RasterFx::OuterGlow { blur, .. } => grow(r, *blur),
-        RasterFx::GaussianBlur { radius, .. } => grow(r, *radius),
+        RasterFx::DropShadow { dx, dy, blur, .. } => r.union(grow(r + Vec2::new(p * dx + s * dy, q * dx + t * dy), blurs.of(*blur))),
+        RasterFx::OuterGlow { blur, .. } => {
+            let silhouette = match blurs {
+                BlurReach::Preview => r,
+                BlurReach::Drawn => grown_square_in(r, fx.silhouette_growth(line), a),
+            };
+            grow(silhouette, blurs.of(*blur))
+        }
+        RasterFx::GaussianBlur { radius, .. } => grow(r, blurs.of(*radius)),
         RasterFx::InnerGlow { .. } | RasterFx::Feather { .. } | RasterFx::Rasterize(_) => r,
         RasterFx::Pixel(px) => {
             let in_doc = if linear { r } else { a.inverse().transform_rect_bbox(r) };
@@ -1121,6 +1236,10 @@ enum SymbolCheck {
     /// Whether an object in the art, or a fill or stroke of one, has an effect whose reach can
     /// follow the size of the art ([`has_proportional_effect`]).
     ProportionalEffects,
+    /// Whether type in the art has a painted type path that its own effects reshape.
+    ReshapedTypePath,
+    /// Whether an object that the art shows has a visible 3D effect.
+    ThreeD,
 }
 
 /// What is measured of the art that a symbol instance places ([`Drawn::measure_symbol_art`]).
@@ -1249,7 +1368,7 @@ impl PlacedNode {
 struct Drawn<'s, 'd> {
     symbols: &'s SymbolBoxes<'d>,
     /// Results indexed by `SymbolCheck` for each symbol name.
-    symbol_checks: RefCell<HashMap<String, [Option<bool>; 11]>>,
+    symbol_checks: RefCell<HashMap<String, [Option<bool>; 13]>>,
     /// What the art of a symbol paints, with the instance and the frame at the origin
     /// ([`Self::measure_symbol_art`]).
     symbol_paint: RefCell<HashMap<SymbolPaintKey, SymbolPaint>>,
@@ -1285,8 +1404,11 @@ struct Drawn<'s, 'd> {
     /// effects as the plain group it makes of it.
     bent: Cell<bool>,
     three_d: bool,
+    /// Whether a 3D effect whose art is a rendered image is measured by that image, not by its shaded faces.
+    rendered: bool,
     /// Whether to measure strokes that lose lobes by their outlines.
     trim: bool,
+    blurs: BlurReach,
 }
 
 impl<'s, 'd> Drawn<'s, 'd> {
@@ -1309,7 +1431,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
             outlined_type: Cell::new(false),
             bent: Cell::new(false),
             three_d: true,
+            rendered: false,
             trim: stroke::trims_inner_lobes(),
+            blurs: BlurReach::Preview,
         }
     }
 
@@ -1359,7 +1483,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let shown = crate::shows_placed_document(self.symbols, n);
         let placed = shown.then(|| self.symbols.placed_resources()).flatten();
         let doc = placed.as_deref().or(Some(self.symbols.document()));
-        let art = crate::marks::solids_without_marks(revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n))?);
+        let built = if self.rendered { crate::three_d_bounds_art_in(doc, n) } else { revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n)) };
+        let art = crate::marks::solids_without_marks(built?);
         if copies_carry_raster(&art) {
             let (art, around) = finish_solids(doc, art);
             return Some(Projected { art, around });
@@ -1683,6 +1808,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
         union_opt(r, paint.bounds.filter(|_| paint.raster))
     }
 
+    /// Whether `n` is omitted from paint measurement. Template layers still count for Preview Bounds.
+    fn skips_paint(&self, n: &Node) -> bool {
+        !n.visible || n.opacity <= 0.0 || n.is_guide() || (matches!(self.blurs, BlurReach::Drawn) && n.is_template()) || !shows_member(n)
+    }
+
     /// What `n` (its box without raster effects is `own_box`) and the raster effects in it paint
     /// ([`spread_stack`]). Container evaluation places the appearance rows and copies before their
     /// effects are measured, and an Intertwine group with geometry effects is measured by its
@@ -1690,7 +1820,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// out: the caller adds their editing boxes. An object's own raster effects paint around the
     /// whole paint, without members and appearance rows that paint nothing.
     fn paint(&self, n: &Node, a: Affine, own_box: &mut dyn FnMut() -> Option<Rect>, measure: &dyn Fn(&Node) -> Option<Rect>, whole: bool) -> Painted {
-        if !n.visible || n.opacity <= 0.0 || n.is_guide() || !shows_member(n) {
+        if self.skips_paint(n) {
             return Painted::default();
         }
         let doc = self.symbols.document();
@@ -1782,7 +1912,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let Some(base) = RasterBounds::painted(frame, page, extent, a) else { return Painted { bounds: None, raster: true } };
         let clip =
             clip.map(|g| outline_bounds(&g, a, base.page.is_some())).or_else(|| clipped_stroke.then_some(RasterBounds { empty: false, ..base }));
-        Painted { bounds: spread_stack(fx, base, clip, a, self.symbols.document().raster_ppi()).reach(), raster: true }
+        Painted { bounds: spread_stack(fx, base, clip, a, self.symbols.document().raster_ppi(), self.blurs).reach(), raster: true }
     }
 
     /// [`Self::paint`] of `n`, which a 3D effect draws as `solids`, with the raster effects `around`
@@ -1899,7 +2029,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let clip = clip
                 .map(|g| outline_bounds(&g, a, base.page.is_some()))
                 .or_else(|| clipped_stroke.then_some(RasterBounds { empty: !paints(item), ..base }));
-            out.add(Painted { bounds: spread_stack(fx, base, clip, a, ppi).reach(), raster: true });
+            out.add(Painted { bounds: spread_stack(fx, base, clip, a, ppi, self.blurs).reach(), raster: true });
         }
         out
     }
@@ -2857,7 +2987,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
         // Close the outline for winding tests.
         for subpath in &mut path.subpaths {
-            subpath.closed = true;
+            *subpath = subpath.closed_for_fill();
         }
         let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
         let look = Appearance { items: vec![fill], ..Appearance::default() };
@@ -2933,6 +3063,26 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// Whether `n` is or holds an Intertwine group with effects, in nested symbol art too.
     fn holds_effected_intertwine(&self, n: &Node) -> bool {
         self.art_holds(n, SymbolCheck::EffectedIntertwine, is_effected_intertwine)
+    }
+
+    fn holds_reshaped_type_path(&self, n: &Node) -> bool {
+        self.art_holds(n, SymbolCheck::ReshapedTypePath, crate::marks::reshapes_type_path)
+    }
+
+    /// See [`holds_three_d`].
+    fn holds_three_d(&self, n: &Node) -> bool {
+        if !n.visible {
+            return false;
+        }
+        let in_symbol = |symbol: &str| {
+            self.symbol_check(symbol, SymbolCheck::ThreeD, || {
+                self.symbols.has_effects(symbol) && self.symbols.measure_art(symbol, |art| self.holds_three_d(art)).unwrap_or(false)
+            })
+        };
+        crate::has_solid(n)
+            || crate::has_revolve(n)
+            || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if in_symbol(symbol))
+            || n.children().into_iter().flatten().any(|c| self.holds_three_d(c))
     }
 
     /// Whether `test`, which only an object with effects passes, accepts `n` or an object in it, in
@@ -3570,7 +3720,7 @@ fn with_raised_ids(n: &Node, left: &mut usize) -> Option<Node> {
 
 /// Whether `n` itself has a geometry effect that [`Drawn::own_art`] applies, its own or one of its
 /// fill's or stroke's (a group, layer or type: also a Pathfinder effect).
-fn reshapes(n: &Node) -> bool {
+pub(crate) fn reshapes(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             has_pathfinder(n) || !geometry_effects(n).is_empty() || n.appearance.items.iter().any(|i| draws(i) && has_geometry(i.effects()))
