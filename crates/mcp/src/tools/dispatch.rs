@@ -4,11 +4,10 @@ use super::handlers::{
     screenshot, select_ids, transform,
 };
 use super::{ARTBOARD_PARAMS, Backend, Map, ToolResult, Value, json, writable_format};
-use crate::headless::packet_mods;
 use vectorcraft_doc::resample::{Resample, fitted};
 use vectorcraft_engine::cmd::fileio::check_acknowledge_loss;
 use vectorcraft_engine::cmd::filter_command_catalog;
-use vectorcraft_tools::PointerEvent;
+use vectorcraft_tools::{Mods, PointerEvent};
 
 /// The `menu` argument of the command listings.
 pub(super) const MENU_FILTER: &str =
@@ -110,7 +109,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
                 if e.get("space").and_then(Value::as_str) == Some("screen") {
                     return Err(format!("event {i}: `pointer_gesture` requires document coordinates"));
                 }
-                packet_mods(e).map_err(|error| format!("event {i}: {error}"))?;
+                PointerEvent::json_mods(e).map_err(|error| format!("event {i}: {error}"))?;
                 if e.get("backquote").is_some_and(|v| !v.is_boolean()) {
                     return Err(format!("event {i}: `backquote` must be a boolean"));
                 }
@@ -133,7 +132,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             if let Some(backquote) = a.get("backquote") {
                 p["backquote"] = backquote.clone();
             }
-            packet_mods(&p)?;
+            PointerEvent::json_mods(&p)?;
             if let Some(t) = a.get("tool").and_then(Value::as_str) {
                 b.call("ui.tool.select", json!({"tool": t}))?;
             }
@@ -161,9 +160,9 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
         }
         "press_key" => {
             let mut p = json!({"key": req_str(a, "key")?});
-            if let Some(Value::Object(m)) = a.get("mods") {
-                for (k, v) in m {
-                    p[k.as_str()] = v.clone();
+            if let Some(mods) = Mods::from_json(&json!({"mods": a.get("mods")}), false)? {
+                for (name, held) in [("shift", mods.shift), ("alt", mods.alt), ("cmd", mods.cmd), ("ctrl", mods.ctrl)] {
+                    p[name] = json!(held);
                 }
             }
             j(b.call("ui.key", p)?)
