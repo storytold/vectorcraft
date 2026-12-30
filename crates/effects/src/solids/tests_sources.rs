@@ -2281,10 +2281,20 @@ fn transform_copies_in_perspective_past_the_work_limit_are_refused_before_any_is
         (out, COPIES_MADE.with(std::cell::Cell::get))
     };
     let offset = |n: Node| with(n, "path.offsetPath", json!({"offset": 1}));
+    let mut stroked = pair();
+    stroked.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+    let mut reshaped = rect(31, 0.0, 0.0, 10.0, 10.0, 0.0);
+    reshaped.appearance.items[0].effects_mut().push(crate::new_effect("path.offsetPath", &json!({"offset": 1})).unwrap());
+    let reshaped = Node::group(NodeId(30), vec![Arc::new(reshaped), Arc::new(rect(32, 20.0, 0.0, 30.0, 10.0, 0.0))]);
     for copies in [3, 1000] {
         let own = made(pair(), &|n| copied(n, copies));
-        let inside = made(Node::group(NodeId(29), vec![Arc::new(copied(pair(), copies))]), &offset);
-        for (what, (out, count)) in [("the instance's effects", own), ("effects in the symbol", inside)] {
+        let inside = |n: &Node| made(Node::group(NodeId(29), vec![Arc::new(copied(n.clone(), copies))]), &offset);
+        for (what, (out, count)) in [
+            ("the instance's effects", own),
+            ("effects in the symbol", inside(&pair())),
+            ("effects of a group with a stroke", inside(&stroked)),
+            ("effects of a group around a fill with an effect", inside(&reshaped)),
+        ] {
             if copies == 3 {
                 assert_eq!(out, Ok(()), "{what}");
                 assert!(count >= 6, "{what}: {count}");
@@ -2294,6 +2304,34 @@ fn transform_copies_in_perspective_past_the_work_limit_are_refused_before_any_is
             }
         }
     }
+}
+
+/// A group with a stroke and 1000 copies in a symbol, whose copies hold hidden objects besides one square,
+/// around the limit of 262,144 objects. Each copy counts its objects, its group and the group around it. At 259
+/// objects a copy the copies are made. At 263 they do not fit, and none is.
+#[test]
+fn transform_copies_in_perspective_are_made_up_to_the_work_limit() {
+    use crate::distort::COPIES_MADE;
+    let made = |hidden: u64| {
+        let member = |i: u64| {
+            let mut c = rect(31 + i, 0.0, 0.0, 10.0, 10.0, 0.0);
+            c.visible = i == 0;
+            Arc::new(c)
+        };
+        let mut group = Node::group(NodeId(30), (0..=hidden).map(member).collect());
+        group.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+        let group = with(group, "distort.transform", json!({"moveH": 1, "copies": 1000}));
+        let mut d = document();
+        d.symbols.push(Symbol { dynamic: false, name: "Copied".into(), art: Arc::new(Node::group(NodeId(29), vec![Arc::new(group)])) });
+        COPIES_MADE.set(0);
+        let (out, _) = resolved_on_planes(&d, "Copied", 1);
+        (COPIES_MADE.get(), out)
+    };
+    let (copies, _) = made(256);
+    assert!(copies > 0, "within the limit the copies are made");
+    let (copies, out) = made(260);
+    assert!(out.is_err_and(|e| e.contains("hold too many objects")));
+    assert_eq!(copies, 0, "past the limit no copy is made");
 }
 
 /// A 3D effect on a group builds from the flat art of a symbol instance in perspective that has a 3D
@@ -2353,27 +2391,67 @@ fn a_solid_builds_from_the_effect_of_a_group_in_a_symbol_as_the_plane_draws_it()
     }
 }
 
-/// Under a 3D effect, the Offset Path of a group with a stroke of its own, and that of a square whose fill
-/// has an effect, run on the page: the plane draws the 100 pt square, and the effect is left on the object.
+/// Under a 3D effect, the Offset Path of a group with a stroke of its own, of a square whose fill has an
+/// effect, of a group around a group with a stroke and of a compound shape with a fill runs before the plane,
+/// which draws one 120 pt square. The stroke and the effect of the fill stay where they are, and no more
+/// paths are made for them.
 #[test]
-fn a_solid_keeps_the_effects_of_objects_that_paint_apart_for_the_page() {
+fn a_solid_builds_from_the_effects_of_objects_that_paint_apart_as_one_shape() {
+    let square = || rect(31, 0.0, 0.0, 100.0, 100.0, 0.0);
+    let group = |id: u64, n: Node| Node::group(NodeId(id), vec![Arc::new(n)]);
     let grown = |n: Node| with(n, "path.offsetPath", json!({"offset": 10}));
-    let mut stroked = Node::group(NodeId(30), vec![Arc::new(rect(31, 0.0, 0.0, 100.0, 100.0, 0.0))]);
-    stroked.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
-    let mut reshaped = rect(31, 0.0, 0.0, 100.0, 100.0, 0.0);
+    let stroked = || {
+        let mut n = group(30, square());
+        n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+        n
+    };
+    let mut reshaped = square();
     reshaped.appearance.items[0].effects_mut().push(crate::new_effect("path.offsetPath", &json!({"offset": 1})).unwrap());
-    let want = Rect::new(0.0, 0.0, 100.0 / 1.1, 100.0);
-    for (name, member) in [("Stroked group", grown(stroked)), ("Reshaped fill", grown(reshaped))] {
+    let mut moved = square();
+    let copies = json!({"moveH": 50, "copies": 2, "strokes": true});
+    moved.appearance.items[0].effects_mut().push(crate::new_effect("distort.transform", &copies).unwrap());
+    let (near_side, far_side) = (1.0 - 10.0 / 1000.0, 1.0 + 110.0 / 1000.0);
+    let want = Rect::new(-10.0 / near_side, -10.0 / near_side, 110.0 / far_side, 110.0 / near_side);
+    // The strokes of groups and the effects of fills that are left.
+    let cases = [
+        ("Stroked group", grown(stroked()), (1, 0)),
+        ("Reshaped fill", grown(reshaped), (0, 1)),
+        ("Copied fill", grown(moved), (0, 1)),
+        ("Around a stroked group", grown(group(32, stroked())), (1, 0)),
+        ("Painted compound shape", grown(painted_compound_shape(vec![square()])), (0, 0)),
+    ];
+    for (name, member, kept) in cases {
         let mut d = document();
-        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(Node::group(NodeId(29), vec![Arc::new(member)])) });
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(group(29, member)) });
         let instances = instances_on_planes(name, 1);
         let art = source::resolve(Some(&d), &instances, "Extrude & Bevel").unwrap();
-        let mut offsets = 0;
-        art.walk(&mut |n| offsets += n.appearance.effects.iter().filter(|e| e.id == "path.offsetPath").count());
-        assert_eq!(offsets, 1, "{name}");
+        let (mut offsets, mut paths, mut strokes, mut fill_effects) = (0, 0, 0, 0);
+        art.walk(&mut |n| {
+            offsets += n.appearance.effects.iter().filter(|e| e.id == "path.offsetPath").count();
+            fill_effects += n.appearance.items.iter().filter(|i| crate::has_geometry(i.effects())).count();
+            if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                paths += 1;
+            } else {
+                strokes += usize::from(n.appearance.stroke().is_some());
+            }
+        });
+        assert_eq!((offsets, paths, (strokes, fill_effects)), (0, 1, kept), "{name}");
         let got = art.geometric_bounds().unwrap();
         assert!(close(got, want, 1e-3), "{name}: {got:?}, not {want:?}");
     }
+}
+
+/// The members of a compound shape with an effect, in an instance in perspective, can be too many to combine. A
+/// 3D effect around the instance refuses that shape, and does not build the members as separate solids.
+#[test]
+fn a_solid_refuses_a_compound_shape_in_perspective_that_cannot_be_combined() {
+    let overlapping: Vec<Node> = (0..200).map(|i| f64::from(i) * 0.25).map(|x| rect(0, x, 0.0, x + 100.0, 100.0, 0.0)).collect();
+    let shape = with(painted_compound_shape(overlapping), "path.offsetPath", json!({"offset": 10}));
+    let mut d = document();
+    let art = Node::group(NodeId(29), vec![Arc::new(shape)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Overlaps".into(), art: Arc::new(art) });
+    let err = source::resolve(Some(&d), &instances_on_planes("Overlaps", 1), "Extrude & Bevel").map(|_| ()).unwrap_err();
+    assert!(err.contains("too complex to combine"), "{err}");
 }
 
 /// The clipping path grows before projection when a member inside it has geometry effects on its fill.

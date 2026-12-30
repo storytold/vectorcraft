@@ -214,6 +214,70 @@ fn a_fill_of_closed_subpaths_keeps_to_them_in_art_with_the_effects_of_the_object
     }
 }
 
+/// A solid takes one path while its fill keeps the closed subpaths the whole path no longer identifies.
+#[test]
+fn a_solid_member_keeps_its_path_whole_and_only_keeps_needed_fill_parts() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{AppearanceItem, NodeId};
+
+    let closed = closed_by_its_effect(vec![]);
+    let mut moved = closed.clone();
+    moved.appearance.effects = vec![fx("distort.transform", json!({"moveH": 20}))];
+
+    for (member, needs_part) in [(closed, true), (moved, false)] {
+        let mut art = Node::group(NodeId(8), vec![Arc::new(member)]);
+        crate::group::members_before_plane(None, &mut art, false, true);
+        let mut paths = vec![];
+        art.walk(&mut |c| {
+            if c.path_data().is_some() {
+                paths.push(c.clone());
+            }
+        });
+        let [path] = paths.as_slice() else { panic!("one path supplies the solid") };
+        let geometry = path.path_data().unwrap();
+        assert_eq!(geometry.subpaths.len(), 2);
+        assert_eq!(geometry.subpaths.iter().all(|sp| sp.closed), needs_part);
+        let AppearanceItem::Fill(fill) = &path.appearance.items[0] else { panic!("the fill comes first") };
+        assert_eq!(fill.part.is_some(), needs_part);
+        if needs_part {
+            assert_eq!(parted_fills(path), [square().subpaths]);
+            // The kept subpaths go on the plane with the path, here one that moves it 100 pt.
+            let plane = craft_geom::Homography([[1.0, 0.0, 100.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+            crate::reshape::project_leaves(&mut art, &plane, None);
+            let moved = square().bounds().unwrap() + craft_geom::Vec2::new(100.0, 0.0);
+            let kept: Vec<Rect> = parted_fills(&art).into_iter().map(|subpaths| PathData { subpaths }.bounds().unwrap()).collect();
+            assert!(matches!(kept[..], [b] if (b.x0 - moved.x0).abs() < 1e-6 && (b.x1 - moved.x1).abs() < 1e-6), "{kept:?}, not {moved:?}");
+        } else {
+            assert!(geometry.bounds().unwrap().x0 > 0.0, "the object effect moves the path");
+        }
+    }
+}
+
+/// A group that a Transform effect copies with its shadow has its stroke once on each copy in a solid, and not
+/// on the group around the copies.
+#[test]
+fn the_copies_of_a_group_with_a_shadow_each_keep_its_stroke_in_a_solid() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId};
+
+    let member = Node::path(NodeId(7), square(), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    let mut group = Node::group(NodeId(8), vec![Arc::new(member)]);
+    group.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+    group.appearance.effects = vec![fx("stylize.dropShadow", json!({})), fx("distort.transform", json!({"moveH": 200, "copies": 2}))];
+    let mut art = Node::group(NodeId(9), vec![Arc::new(group)]);
+    crate::group::members_before_plane(None, &mut art, false, true);
+
+    let (mut squares, mut strokes) = (0, 0);
+    art.walk(&mut |c| {
+        squares += usize::from(c.path_data().is_some());
+        strokes += usize::from(c.appearance.stroke().is_some());
+    });
+    assert_eq!((squares, strokes), (3, 3));
+    let copies = art.children().unwrap()[0].as_ref();
+    assert!(copies.appearance.stroke().is_none(), "the group around the copies has no stroke");
+}
+
 /// The pieces of a path whose fill holds the subpaths it paints count toward the budget of the art. A
 /// path without room for them stays whole, and its fill paints the same.
 #[test]

@@ -899,6 +899,47 @@ fn simulated_character_outlines_skip_unneeded_slice_depth() {
     });
 }
 
+/// Print separates clipping type into its region and its paint, so the members after it are one place further on
+/// when an instance in perspective adds the effect of its fill to them. The drawing levels of the 9-slice cells
+/// still count for the sliced type only, and not for the group before it, whose type is past the drawing depth.
+#[test]
+fn simulated_character_outlines_count_slice_depth_for_the_sliced_member_on_a_plane() {
+    use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, with_deep_stack};
+
+    with_deep_stack(|| {
+        let mut doc = Document::new(300.0, 100.0);
+        let across = Affine::translate((100.0, 160.0)) * Affine::scale(5.0);
+        let mut mask = text(&mut doc, true, &[]);
+        mask.transform(across, true);
+        let deep = text(&mut doc, true, &[]);
+        let mut beside = Node::group(doc.alloc_id(), vec![Arc::new(deep)]);
+        beside.name = Some("Beside".into());
+        let mut crossing = text(&mut doc, false, &[]);
+        crossing.name = Some("Across guides".into());
+        crossing.transform(across, true);
+        let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(mask), Arc::new(beside), Arc::new(crossing)]);
+        clip.set_clips(true);
+        define(&mut doc, "Mixed", clip);
+        doc.set_symbol_nine_slice("Mixed", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let mut sliced = instance(&mut doc, "Sliced", "Mixed", Affine::scale_non_uniform(2.0, 1.5));
+        sliced.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+        let shadow = vectorcraft_render::effects::new_effect("stylize.dropShadow", &json!({})).unwrap();
+        sliced.appearance.fill_mut().unwrap().effects.push(shadow);
+        attach_projection(&mut sliced, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]).to_array());
+        // The members of the clip group are at the last drawing level.
+        let art = nested_instances(&mut doc, sliced, MAX_DRAWN_DEPTH - 4);
+        insert(&mut doc, art);
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        assert!(named(&doc.layers[0], "Beside").is_some());
+        let mut sliced = false;
+        doc.layers[0].walk(&mut |node| {
+            sliced |= node.name.as_deref() == Some("Across guides") && node.children().is_some_and(|cells| cells.iter().any(|cell| cell.clips()));
+        });
+        assert!(sliced, "the group around the cells keeps the name of the type");
+    });
+}
+
 #[test]
 fn simulated_character_outlines_ignore_inline_already_beyond_slice_depth() {
     use vectorcraft_color::BlendMode;
@@ -2060,14 +2101,16 @@ fn simulated_character_outlines_project_the_live_objects_beside_the_type() {
     }
 }
 
-/// The Offset Path of a group beside that type runs before the plane: the 40 pt chip grows to 60 pt first. With
-/// an effect on the stroke of the instance, a group that has a stroke of its own keeps its Offset Path, and the
-/// plane draws the 40 pt chip.
+/// The Offset Path of a group beside that type runs before the plane: the 40 pt chip grows to 60 pt first,
+/// also in a group with a stroke of its own, and when the instance has an effect on its fill, which the chip
+/// takes, or on its stroke, which the stroke of the group takes.
 #[test]
 fn simulated_character_outlines_run_the_effect_of_a_group_beside_the_type_before_the_plane() {
     use vectorcraft_render::effects::new_effect;
 
-    for (stroke_effect, group_stroke) in [(false, false), (true, false), (true, true)] {
+    // The move is down the page, where the plane leaves the sides of the chip.
+    let moved = || new_effect("distort.transform", &json!({"moveV": 5})).unwrap();
+    for (effect_on, group_stroke) in [("nothing", false), ("fill", false), ("stroke", false), ("fill", true), ("stroke", true)] {
         let mut doc = Document::new(300.0, 100.0);
         let chip = patch(&mut doc, "Grown chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
         let mut group = Node::group(doc.alloc_id(), vec![Arc::new(chip)]);
@@ -2079,9 +2122,12 @@ fn simulated_character_outlines_run_the_effect_of_a_group_beside_the_type_before
         let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(group)]);
         define(&mut doc, "Grown", art);
         let mut placed = instance(&mut doc, "Projected", "Grown", Affine::IDENTITY);
-        if stroke_effect {
+        if effect_on == "stroke" {
             placed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
-            placed.appearance.stroke_mut().unwrap().effects.push(new_effect("distort.transform", &json!({"moveH": 5})).unwrap());
+            placed.appearance.stroke_mut().unwrap().effects.push(moved());
+        } else if effect_on == "fill" {
+            placed.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            placed.appearance.fill_mut().unwrap().effects.push(moved());
         }
         attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
         insert(&mut doc, placed);
@@ -2089,11 +2135,112 @@ fn simulated_character_outlines_run_the_effect_of_a_group_beside_the_type_before
 
         let mut offsets = 0;
         doc.layers[0].walk(&mut |n| offsets += usize::from(n.appearance.effects.iter().any(|e| e.id == "path.offsetPath")));
-        let what = format!("instance stroke effect: {stroke_effect}, group stroke: {group_stroke}");
-        assert_eq!(offsets, usize::from(group_stroke), "{what}");
+        let what = format!("instance effect on: {effect_on}, group stroke: {group_stroke}");
+        assert_eq!(offsets, 0, "{what}");
         let chip = named(&doc.layers[0], "Grown chip").expect("the symbol art").geometric_bounds().unwrap();
-        let (left, right) = if group_stroke { (20.0 / 1.1, 60.0 / 1.3) } else { (10.0 / 1.05, 70.0 / 1.35) };
+        let (left, right) = (10.0 / 1.05, 70.0 / 1.35);
         assert!((chip.x0 - left).abs() < 0.05 && (chip.x1 - right).abs() < 0.05, "{what}: {chip:?}, expected {left} to {right}");
+    }
+}
+
+/// The shadow on the fill and stroke of an instance in perspective, beside that type: a type blend is outlined
+/// with it, and the art in a type clip takes it, but not the stroke of the clipping type. In a symbol that shows
+/// itself, only the first of the nested instances passes it on.
+#[test]
+fn simulated_character_outlines_add_the_effects_of_an_instance_on_a_plane_as_the_canvas_does() {
+    // The symbol that shows itself is placed down to the drawing depth.
+    vectorcraft_doc::depth::with_deep_stack(check_the_effects_of_an_instance_on_a_plane);
+}
+
+/// The stroke of a path that an envelope bends, in an instance in perspective inside another one, takes the glow
+/// on the stroke of the outer instance and not the shadow on its fill.
+#[test]
+fn simulated_character_outlines_add_the_effects_of_an_instance_to_the_bent_strokes_of_one_on_another_plane() {
+    use vectorcraft_render::effects::new_effect;
+
+    let plane = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]).to_array();
+    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let mut doc = Document::new(300.0, 100.0);
+    let mut line = patch(&mut doc, "Line", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+    line.appearance = Appearance::basic(Paint::None, magenta.clone(), 4.0).into();
+    let bent = print_envelope(&mut doc, vec![Arc::new(line)], 30.0);
+    let glyph = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(bent)]);
+    define(&mut doc, "Bent", art);
+    let mut inner = instance(&mut doc, "Inner", "Bent", Affine::IDENTITY);
+    attach_projection(&mut inner, plane);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+    define(&mut doc, "Artwork", art);
+    let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+    placed.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+    placed.appearance.fill_mut().unwrap().effects.push(new_effect("stylize.dropShadow", &json!({})).unwrap());
+    placed.appearance.stroke_mut().unwrap().effects.push(new_effect("stylize.outerGlow", &json!({})).unwrap());
+    attach_projection(&mut placed, plane);
+    insert(&mut doc, placed);
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+
+    let mut taken = vec![];
+    doc.layers[0].walk(&mut |n| {
+        for i in n.appearance.items.iter().filter(|i| i.paint() == &magenta) {
+            taken.push(i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>());
+        }
+    });
+    assert_eq!(taken, [["stylize.outerGlow"]]);
+}
+
+fn check_the_effects_of_an_instance_on_a_plane() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeId};
+
+    let shadow = || vectorcraft_render::effects::new_effect("stylize.dropShadow", &json!({})).unwrap();
+    let mut doc = Document::new(300.0, 100.0);
+    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let clip = stroked_type_clip(&mut doc, &magenta);
+    // As the steps of a blend are: every object in them has id 0.
+    let mut without_ids = clip.clone();
+    for c in without_ids.children_mut().unwrap() {
+        Arc::make_mut(c).id = NodeId(0);
+    }
+    let keys = [text(&mut doc, false, &[]), text(&mut doc, false, &[])].map(Arc::new).into();
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec });
+    let ring = patch(&mut doc, "Ring", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+    let inner = instance(&mut doc, "Inner", "Rings", Affine::IDENTITY);
+    let rings = Node::group(doc.alloc_id(), vec![Arc::new(ring), Arc::new(inner)]);
+    define(&mut doc, "Rings", rings);
+    let nested = instance(&mut doc, "Nested", "Rings", Affine::IDENTITY);
+    for (name, member) in [("Clip", clip), ("Clip without ids", without_ids), ("Blend", blend), ("Nested", nested)] {
+        let mut doc = doc.clone();
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(member)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+        placed.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+        placed.appearance.fill_mut().unwrap().effects.push(shadow());
+        placed.appearance.stroke_mut().unwrap().effects.push(shadow());
+        attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]).to_array());
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+
+        let shadows = |n: &Node| n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.id == "stylize.dropShadow"));
+        let (mut live_type, mut outlines, mut strokes, mut ringed) = (0, 0, vec![], vec![]);
+        doc.layers[0].walk(&mut |n| {
+            live_type += usize::from(matches!(n.kind, NodeKind::Text(_)));
+            outlines += usize::from(n.path_data().is_some() && shadows(n));
+            if n.appearance.items.iter().any(|i| i.paint() == &magenta) {
+                strokes.push(shadows(n));
+            }
+            if n.name.as_deref() == Some("Ring") {
+                ringed.push(shadows(n));
+            }
+        });
+        match name {
+            "Clip" | "Clip without ids" => {
+                assert!(!strokes.is_empty() && !strokes.contains(&true), "{name}: the stroke of the clipping type: {strokes:?}");
+                assert!(shadows(named(&doc.layers[0], "Clipped art").expect("the clipped art")), "{name}");
+            }
+            "Blend" => assert!(live_type == 0 && outlines >= 4, "the type, the two keys and the step: {live_type} left, {outlines} outlines"),
+            _ => assert_eq!(ringed.iter().filter(|r| **r).count(), 1, "{ringed:?}"),
+        }
     }
 }
 
