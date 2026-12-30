@@ -1490,8 +1490,9 @@ fn select_by_path_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Crop Image's resolution: the `chosen` one, or `own`, the image's, for an image that can be cropped to at most `max`.
 /// The list's choices above that are disabled. A typed value outside the range is held to it, and the status bar shows
-/// the range; it shows the error of a value the tool refuses too.
-fn crop_resolution(app: &mut VectorcraftApp, ui: &mut Ui, chosen: Option<f64>, own: f64, max: f64) {
+/// the range; it shows the error of a value the tool refuses too. An unfinished value is dropped when `target`, the
+/// selection, changes.
+fn crop_resolution(app: &mut VectorcraftApp, ui: &mut Ui, chosen: Option<f64>, own: f64, max: f64, target: egui::IdSalt) {
     let ppi = chosen.unwrap_or(own);
     let label = |v: f64| crate::i18n::fmt(tl!("{n} ppi"), &[("n", &format!("{}", (v * 100.0).round() / 100.0))]);
     let choices: Vec<Entry<f64>> =
@@ -1501,21 +1502,22 @@ fn crop_resolution(app: &mut VectorcraftApp, ui: &mut Ui, chosen: Option<f64>, o
     let began = ui.scope_id().with("crop-resolution-began");
     let (mut set, mut put_back, mut range) = (None, None, None);
     Field::new(tl!("PPI")).show(ui, |ui, _| {
-        if let Some(v) = Select::new(tl!("PPI"), Bind::given(ppi), &choices).placeholder(label(ppi)).show(ui).events.committed().copied() {
+        let select = Select::new(tl!("PPI"), Bind::given(ppi), &choices).placeholder(label(ppi)).edit_target(target);
+        if let Some(v) = select.show(ui).events.committed().copied() {
             set = Some(json!(v));
         }
         // An image's own resolution above the limit (a linked image's, or one past 2400 ppi) still
         // shows as it is; an edit there sets at most the limit. The field holds it to the limit itself: a value
         // lowered here, after the field gave it, would end the edit as one changed from outside.
         let field = NumberField::new(tl!("Resolution"), Bind::given(Some(ppi))).range(1.0..=limit).fixed_decimals(2);
-        let out = field.show(ui);
+        let out = field.edit_target(target).show(ui);
         if out.events.began() {
-            ui.data_mut(|data| data.insert_temp(began, chosen));
+            ui.data_mut(|data| data.insert_temp(began, (target, chosen)));
         }
         if let Some(EditEvent::Cancel { reason, .. }) = out.events.last() {
-            let before = ui.data_mut(|data| data.remove_temp::<Option<f64>>(began));
-            // A resolution set from outside during the edit stays.
-            put_back = before.filter(|_| !reason.document_moved());
+            let before = ui.data_mut(|data| data.remove_temp::<(egui::IdSalt, Option<f64>)>(began));
+            // A resolution set from outside during the edit stays, and another image gets none of this one's.
+            put_back = before.filter(|(of, _)| *of == target && !reason.document_moved()).map(|(_, chosen)| chosen);
         } else if let Some(v) = out.value().copied().flatten() {
             set = Some(json!(v.min(limit)));
         }
@@ -1540,7 +1542,8 @@ fn crop_resolution(app: &mut VectorcraftApp, ui: &mut Ui, chosen: Option<f64>, o
 
 /// Crop Image's cropping options: the cropped image's resolution ([`crop_resolution`]), the reference point, the
 /// box's X and Y (that point) and size (W, H) in the general unit with the link that keeps their
-/// proportions, all set through the tool's options; then Apply (Enter) and Cancel (Escape).
+/// proportions, all set through the tool's options; then Apply (Enter) and Cancel (Escape). The
+/// fields drop an unfinished value when another image is selected.
 fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     use vectorcraft_tools::cropimage as crop;
     let opts = app.session.tool_options();
@@ -1556,10 +1559,11 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     }) else {
         return;
     };
+    let target = crate::panels::transform::selection_target(app);
     let reference = opts["reference"].as_u64().filter(|v| *v <= 8).map_or(crop::CENTER, |v| v as usize);
     let linked = opts["linked"].as_bool().unwrap_or(false);
     let mut edits = Vec::new();
-    crop_resolution(app, ui, opts["ppi"].as_f64(), own, max);
+    crop_resolution(app, ui, opts["ppi"].as_f64(), own, max, target);
     Divider::vertical().show(ui);
     let rulers = crate::canvas::rulers::general_rulers(app);
     let pivot = craft_geom::reference_point(r, reference);
@@ -1572,6 +1576,7 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         .length_decimals(crate::canvas::rulers::length_decimals)
         .reference_look(ReferencePointLook::Squares)
         .groups(groups)
+        .edit_target(target)
         .bar();
     let out = crate::panels::transform::with_length_steps(app, fields).show(ui);
     if let Some(on) = out.linked {

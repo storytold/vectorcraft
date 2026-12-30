@@ -311,6 +311,9 @@
 //! - `dropped-notes`: a command that loads a native file without the notes about what the file lost
 //!   ([`dropped_notes`]).
 //!
+//! `untargeted-field` also reads code that ships: a number field that shows a value of the selection and
+//! keeps a value typed for one object when another is selected ([`untargeted_field`]).
+//!
 //! `param-in-edit` also reads code that ships: a param that can refuse a command after its edit has ended
 //! the typing in progress ([`param_in_edit`]).
 //!
@@ -473,6 +476,7 @@ mod unpainted_stroke;
 mod unread_params;
 mod unseeded_random;
 mod unseen_move;
+mod untargeted_field;
 mod value_skip;
 mod whole_file;
 mod written_id;
@@ -621,6 +625,7 @@ pub enum Rule {
     EnglishLabel,
     ClearedCache,
     IdleFrame,
+    UntargetedField,
     ComplexType,
     FixedChunks,
     TestOnlyFn,
@@ -729,6 +734,7 @@ impl Rule {
         Rule::EnglishLabel,
         Rule::ClearedCache,
         Rule::IdleFrame,
+        Rule::UntargetedField,
         Rule::ComplexType,
         Rule::FixedChunks,
         Rule::TestOnlyFn,
@@ -837,6 +843,7 @@ impl Rule {
             Rule::EnglishLabel => "english-label",
             Rule::ClearedCache => "cleared-cache",
             Rule::IdleFrame => "idle-frame",
+            Rule::UntargetedField => "untargeted-field",
             Rule::ComplexType => "complex-type",
             Rule::FixedChunks => "fixed-chunks",
             Rule::TestOnlyFn => "test-only-fn",
@@ -1094,6 +1101,9 @@ impl Rule {
                 "keep the pictures in a `craft_ui::primitives::TextureStore`, or remove only the entries that this frame has not drawn: a window that shows more pictures than the limit makes all of them again on each frame"
             }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
+            Rule::UntargetedField => {
+                "add `.edit_target(selection_target(app))`, or `shape_edit_target(app)` where the edit clears the selected anchors. If the value is no value of the selection, say so in an allow comment"
+            }
             Rule::ComplexType => {
                 "give a part of the type a name, with a `type` alias or a struct: Clippy fails the build on a type this complex (`type_complexity`)"
             }
@@ -1214,7 +1224,8 @@ fn route_gate_changed(
 /// `dropped-notes`, `foreign-href`, `spliced-plural` and `english-label`, and of `cleared-cache` when the
 /// function starts to make textures, which read the code that ships too, and of `unchecked-row` and
 /// `dropped-range`, whose hit is on the row or the field while a later call or statement can lead to it.
-/// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
+/// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
+/// hit if the field lost its target.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
         hit.rule,
@@ -1238,6 +1249,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::EnglishLabel
             | Rule::ClearedCache
             | Rule::IdleFrame
+            | Rule::UntargetedField
     )
 }
 
@@ -3997,6 +4009,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(english_label::hits(&file, inherited_cfgs));
     hits.extend(cleared_cache::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
+    hits.extend(untargeted_field::hits(&file, inherited_cfgs));
     hits.extend(complex_type::hits(&file, &ctx.lints_off));
     hits.extend(fixed_chunks::hits(&file));
     hits.retain(|h| {

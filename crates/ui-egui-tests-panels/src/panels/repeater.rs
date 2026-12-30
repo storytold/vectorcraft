@@ -14,6 +14,55 @@ mod tests {
 
     include!("../../../ui-egui/src/tests/support/panels/repeater/tests.rs");
 
+    /// A value typed for a Repeater and not entered is dropped when another document shows a Repeater with the same id.
+    #[test]
+    fn an_unfinished_value_does_not_reach_a_repeater_of_another_document() {
+        use egui::{Key, Modifiers};
+        let mut panel = panel();
+        let first = option(&panel, "id");
+        for (command, params) in [
+            ("file.new", json!({"width": 200, "height": 200})),
+            ("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})),
+            ("shape.rectangle", json!({"x": 150, "y": 0, "width": 20, "height": 10})),
+            ("select.all", json!({})),
+            ("object.repeater.make", json!({})),
+        ] {
+            panel.app().run(command, params).unwrap();
+        }
+        assert_eq!(option(&panel, "id"), first, "both documents' Repeaters have the same id");
+        panel.click_role("Space X", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("40");
+        panel.app().run("document.activate", json!({"index": 0})).unwrap();
+        let before = option(&panel, "spaceX");
+        panel.frame();
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert_ne!(before, json!(40.0));
+        assert_eq!(option(&panel, "spaceX"), before, "the first document's Repeater keeps its spacing");
+    }
+
+    /// Undo and Make give another Repeater the same id, and it does not get a value typed for the one before.
+    #[test]
+    fn an_unfinished_value_does_not_reach_a_repeater_that_reuses_the_id() {
+        use egui::{Key, Modifiers};
+        let mut panel = panel();
+        let (id, before) = (option(&panel, "id"), option(&panel, "spaceX"));
+        panel.click_role("Space X", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("40+");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert!(selected(&mut panel.app()).is_none(), "the typing is no undo step, so Undo takes Make back");
+        panel.app().run("select.all", json!({})).unwrap();
+        panel.app().run("object.repeater.make", json!({})).unwrap();
+        assert_eq!(option(&panel, "id"), id, "the new Repeater has the id of the one undone");
+        panel.frame();
+        panel.type_text("2");
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(option(&panel, "spaceX"), before, "the new Repeater keeps its spacing");
+    }
+
     #[test]
     fn ring_spacing_edits_only_the_shape_options() {
         let mut panel = panel();

@@ -530,7 +530,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut run: Option<&'static str> = None;
     let template = selected_template(app);
     let (actions, make_reason) = actions_enabled(app, true);
-    FieldGroup::new(tl!("Repeater")).id_salt(r["id"].as_u64()).show(ui, |ui, _| {
+    // The fields belong to this Repeater, so an unfinished value is dropped when the panel shows another one. In another
+    // document, or after File › Revert, Undo, Redo or a rollback, the same id can name another Repeater.
+    let shown = app.session.active().map(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks, r["id"].as_u64()));
+    FieldGroup::new(tl!("Repeater")).id_salt(shown).show(ui, |ui, _| {
         let layout = r["geometry"].as_str().unwrap_or("grid");
         let has_template = r["templateAreas"].as_u64().is_some_and(|count| count > 0);
         edits.extend(layout_option(ui, layout, &r["pathOptions"], has_template, template));

@@ -904,6 +904,12 @@ It also fails on a hit of `dropped-range` in the same code. A `NumberField` that
 
 A hit of either rule on an unchanged line also fails the lint when the base did not have it, for example after a change to a later statement that reads the field's events.
 
+### Number fields that keep a value for the next selection
+
+A `NumberField` keeps what the user has typed and not entered while its panel shows it. When another object is selected in between, Enter gives the value to that object. Give a field that shows a value of the selection `.edit_target(selection_target(app))`, from `crates/ui-egui/src/panels/transform.rs`: the field drops the value when the target changes. Use `shape_edit_target(app)` where the edit itself clears the selected anchors.
+
+The lint fails on a hit of `untargeted-field`, which reads the code of `crates/ui-egui` that ships, without its dialogs. In a file that calls `apply_edits`, `apply_event`, `apply_number` or `apply_number_event`, it reports a `NumberField` made with `Bind::given`, and a `fields::size_field`, in a function that names no `edit_target`. It does not report a function that returns the field. It does not find a field without a target in a function that gives one to another field, or a field in a file that calls none of these functions. For a value that is no value of the selection, such as a preference, write `// test-lint: allow untargeted-field <reason>` above the field.
+
 ### Menu choices that stay in English
 
 The `label()` of a type outside the interface, such as `Dither::label`, gives an English text. Translate it where a menu or a radio row shows it: `Entry::new(dither, tl!(dither.label()))`.
