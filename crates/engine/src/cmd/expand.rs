@@ -45,7 +45,7 @@ use super::effectcmd::{
     EFFECT_INCOMPLETE, EFFECTS_LEFT, EffectObjects, FACES_LEFT, FacesAround, PATTERN_NESTING_LIMIT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT,
     STROKE_TOO_COMPLEX, STROKES_LEFT,
 };
-use super::intertwine::Arrivals;
+use super::intertwine::{Arrivals, fit_expanded_wraps};
 use super::menucmds::squash;
 use super::object::as_clipping_path;
 use super::pathops::{assemble, node_path, outlinable, outline_stroke_except, replace_leaves, styled_copy, with_transparency, with_trim_param};
@@ -667,7 +667,12 @@ fn expand_selected_placed(
     }
     passes.kept.clone_from(&kept.now);
     let roots = selected_roots(s)?;
-    let in_blends = s.edit("Expand", |d, _| expand_placed_under(d, &roots, left, expanded_blends, passes))?;
+    let in_blends = s.edit("Expand", |d, _| {
+        let before = d.clone();
+        let in_blends = expand_placed_under(d, &roots, left, expanded_blends, passes)?;
+        fit_expanded_wraps(&before, d, &roots)?;
+        Ok(in_blends)
+    })?;
     kept.note(&passes.kept);
     paint_selected(s, paint, e)?;
     *e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
@@ -693,8 +698,9 @@ fn blends_to_painted_steps(
         return Ok(());
     }
     s.edit("Expand", |d, _| {
+        let before = d.clone();
         expanded_blends.extend(super::live::expand_blends(d, &roots, left, kept.listed(), |_| true)?);
-        Ok(())
+        fit_expanded_wraps(&before, d, &roots)
     })?;
     *e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
     kept.before(s, Step::LiveObjects, e)?;
@@ -727,7 +733,10 @@ fn expand_selected_repeats(
         }
     }
     let linked = s.edit_with_placed_backdrops("Expand", |d, _, placed| {
-        super::patterncmds::expand_repeats(d, &roots, placed, (!painting).then_some(&mut kept_copies), &mut enveloped)
+        let before = d.clone();
+        let linked = super::patterncmds::expand_repeats(d, &roots, placed, (!painting).then_some(&mut kept_copies), &mut enveloped)?;
+        fit_expanded_wraps(&before, d, &roots)?;
+        Ok(linked)
     })?;
     kept_copies.extend(enveloped);
     stays.note(&kept_copies);
@@ -1137,13 +1146,21 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     if object && e.intertwines {
         let roots = selected_roots(s)?;
         refuse_painted(paint.is_some() && paints_effects_under(&s.doc()?.doc, &roots))?;
-        s.edit("Expand", |d, _| super::intertwine::expand_intertwines(d, &roots, &stays.now, &expanded_blends, &mut left).map(|_| ()))?;
+        s.edit("Expand", |d, _| {
+            let before = d.clone();
+            super::intertwine::expand_intertwines(d, &roots, &stays.now, &expanded_blends, &mut left)?;
+            fit_expanded_wraps(&before, d, &roots)
+        })?;
         stays.before(s, Step::LiveObjects, &mut e)?;
     }
     // The other blends, including blends in generated steps. Other art in their steps expands below.
     if object && e.blends {
         let roots = selected_roots(s)?;
-        s.edit("Expand", |d, _| super::live::expand_blends(d, &roots, &mut left, stays.listed(), |_| true))?;
+        s.edit("Expand", |d, _| {
+            let before = d.clone();
+            super::live::expand_blends(d, &roots, &mut left, stays.listed(), |_| true)?;
+            fit_expanded_wraps(&before, d, &roots)
+        })?;
         stays.before(s, Step::LiveObjects, &mut e)?;
     }
     paint_selected(s, paint.as_deref_mut(), &mut e)?;
@@ -1282,7 +1299,11 @@ fn expand_selected_envelopes(
         return Ok(true);
     }
     let mut stay = vec![];
-    let result = s.edit("Expand", |d, _| super::live::expand_envelopes(d, envelopes, &mut stay));
+    let result = s.edit("Expand", |d, _| {
+        let before = d.clone();
+        super::live::expand_envelopes(d, envelopes, &mut stay)?;
+        fit_expanded_wraps(&before, d, &roots)
+    });
     if let (AppearanceExpansion::Skipped { warning, .. }, Err(EngineError::Other(message))) = (appearance, &result)
         && ((*warning == STROKES_LEFT && message == super::live::ENVELOPE_STROKE_TOO_COMPLEX)
             || (*warning == EFFECTS_LEFT && message == super::live::ENVELOPE_EFFECT_INCOMPLETE))

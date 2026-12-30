@@ -7,8 +7,10 @@ use super::{
 use vectorcraft_doc::hit::{AncestorClips, HitOptions};
 
 use crate::cmd::edit::{check_editable, check_named_editable};
+use crate::cmd::intertwine::fit_freed_wraps;
 use crate::cmd::shaper::editing_layer;
 use crate::cmd::textwrap::taken_to;
+use crate::cmd::textwrap_results::{warn_dropped, with_dropped};
 
 /// `options` as stored on a Live Paint group named `name`: none for the defaults, unless the name
 /// doesn't mark the group as one ([`is_live_paint`]).
@@ -612,7 +614,8 @@ fn live_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
 pub(super) fn lp_release(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = live_targets(s, p)?;
     check_named_editable(s, p, &targets, "livePaint.release")?;
-    let ids = s.edit_keeping_template_sources("Release Live Paint", &targets, |d, sel| {
+    let release = |d: &mut Document, sel: &mut Selection| {
+        let before = d.clone();
         let mut out = vec![];
         let mut released = Beside::replacing(d, &targets);
         for g in &targets {
@@ -624,10 +627,15 @@ pub(super) fn lp_release(s: &mut Session, p: &Value) -> Result<Value> {
             released.put(d, *g, srcs)?;
         }
         released.finish(d)?;
+        // The group hid its paths from the type below, with their outlines and their own options.
+        fit_freed_wraps(&before, d, out.iter().copied())?;
         sel.set(out.iter().copied());
         Ok(out)
-    })?;
-    Ok(json!({ "ids": ids_json(&ids) }))
+    };
+    let (ids, wrap_dropped) = with_dropped(|| s.edit_keeping_template_sources("Release Live Paint", &targets, release))?;
+    let mut reply = json!({ "ids": ids_json(&ids) });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// Does face or edge `n` draw on the canvas: it is shown, its opacity is above 0, and a fill or

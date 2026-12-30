@@ -13,8 +13,9 @@ use super::super::expand::{
     refuse_painted, report_left_because,
 };
 use super::super::flatten::in_clipping_path;
-use super::super::intertwine::marks_around;
+use super::super::intertwine::{fit_expanded_wraps, fit_freed_wraps, marks_around};
 use super::super::path::SegmentBend;
+use super::super::textwrap_results::{warn_dropped, with_dropped};
 use super::common::{
     DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, selected_of, spacing_param,
     starts_param, whole_roots_param, wrap,
@@ -22,7 +23,7 @@ use super::common::{
 use super::mesh::index_param;
 use super::{
     Affine, Anchor, Appearance, Arc, Beside, BlendDefaults, BlendOrientation, BlendSpacing, BlendSpec, Document, EngineError, Node, NodeId, NodeKind,
-    Paint, PathData, Point, Result, Session, Spine, Value, Vec2, bad, f64_req, json, live, number_or, ok, str_param, switch_or,
+    Paint, PathData, Point, Result, Selection, Session, Spine, Value, Vec2, bad, f64_req, json, live, number_or, ok, str_param, switch_or,
 };
 
 /// The first blend among `roots`.
@@ -168,7 +169,8 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
     let blends = selected_of(s, is_blend);
-    let (ids, spines, groups) = s.edit("Release Blend", |d, sel| {
+    let release = |d: &mut Document, sel: &mut Selection| {
+        let before = d.clone();
         let (mut keys, mut spines, mut groups) = (vec![], vec![], vec![]);
         let mut released = Beside::replacing(d, &blends);
         for b in &blends {
@@ -210,16 +212,19 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
             released.put(d, *b, nodes)?;
         }
         released.finish(d)?;
+        fit_freed_wraps(&before, d, keys.iter().copied())?;
         if groups.is_empty() {
             sel.set(spines.iter().chain(&keys).copied());
         } else {
             sel.set(groups.iter().copied());
         }
         Ok((keys, spines, groups))
-    })?;
+    };
+    let ((ids, spines, groups), wrap_dropped) = with_dropped(|| s.edit("Release Blend", release))?;
     let mut r = ids_json(&ids);
     r["spines"] = json!(spines.iter().map(|i| i.0).collect::<Vec<_>>());
     r["groups"] = json!(groups.iter().map(|i| i.0).collect::<Vec<_>>());
+    warn_dropped(&mut r, wrap_dropped);
     Ok(r)
 }
 
@@ -920,16 +925,20 @@ pub(super) fn blend_create_spine(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let blends = selected_of(s, is_blend);
-    let (ids, left) = s.edit("Expand Blend", |d, sel| {
+    let expand = |d: &mut Document, sel: &mut Selection| {
+        let before = d.clone();
         let (ids, left) = before_expanding(d, &blends)?;
         for b in &ids {
             expand_blend(d, *b)?;
         }
+        fit_expanded_wraps(&before, d, &ids)?;
         sel.set(ids.iter().copied());
         Ok((ids, left))
-    })?;
+    };
+    let ((ids, left), wrap_dropped) = with_dropped(|| s.edit("Expand Blend", expand))?;
     let mut reply = ids_json(&ids);
     report_left_because(&mut reply, &left, LEFT_AS_THEY_ARE);
+    warn_dropped(&mut reply, wrap_dropped);
     Ok(reply)
 }
 

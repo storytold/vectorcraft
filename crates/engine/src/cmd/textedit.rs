@@ -2502,9 +2502,9 @@ fn type_out_of_path(d: &mut Document, sel: &mut Selection, pid: NodeId, parent: 
     if is_tracing(d) && !was_tracing {
         return Err(bad(C, "Only Image Trace can make a tracing: rename the group the path is in first"));
     }
-    super::intertwine::settle_members(d, &[], &left, before.as_ref())?;
+    let wraps = super::intertwine::settle_members(d, &[], &left)?;
     live_paint.finish(d, sel, &[id])?;
-    Ok(())
+    wraps.fit(before.as_ref(), d)
 }
 
 fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {

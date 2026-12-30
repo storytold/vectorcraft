@@ -1,4 +1,6 @@
 use super::{Appearance, Arc, Document, EngineError, FillRule, Node, NodeId, NodeKind, PathData, Result, Session, Value, json, ok, selected_roots};
+use crate::cmd::intertwine::{fit_freed_wraps, joining_with_wraps_fitted};
+use crate::cmd::textwrap_results::{warn_dropped, with_dropped};
 use craft_geom::SubPath;
 pub(in super::super) use vectorcraft_flatten::clipping::{as_clipping_path, is_clipping_path_kind};
 use vectorcraft_flatten::clipping::{check_clipping_path, mark_clipping_path, unpaint};
@@ -6,7 +8,7 @@ use vectorcraft_flatten::clipping::{check_clipping_path, mark_clipping_path, unp
 pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
     let Some(backmost) = ids.first().copied() else { return Err(EngineError::Other("nothing selected".into())) };
-    let id = s.edit("Make Compound Path", |d, sel| {
+    let make = |d: &mut Document| -> Result<NodeId> {
         d.node(backmost).ok_or(EngineError::NoNode(backmost))?;
         let mut units: Vec<Unit> = vec![];
         let mut backmost = None;
@@ -77,10 +79,18 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
         super::mark_replacement(d, &ids, &mut c);
         c.gather_text_wrap();
         d.wrap(&ids, |_| c)?;
-        sel.set([cid]);
         Ok(cid)
+    };
+    let (id, wrap_dropped) = with_dropped(|| {
+        s.edit("Make Compound Path", |d, sel| {
+            let cid = joining_with_wraps_fitted(d, &ids, make)?;
+            sel.set([cid]);
+            Ok(cid)
+        })
     })?;
-    Ok(json!({ "id": id.0 }))
+    let mut reply = json!({ "id": id.0 });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// Paths that Make Compound Path takes together, and the fill rule they were painted with.
@@ -413,7 +423,8 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
     }
     let copied = ids.iter().filter_map(|id| d.node(*id)).map(released_mask_objects);
     check_mask_objects(copied.fold(0, usize::saturating_add))?;
-    s.edit_keeping_template_sources("Release Compound Path", &ids, |d, sel| {
+    let release = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| {
+        let before = d.clone();
         let mut out = vec![];
         let mut released = vec![];
         for id in &ids {
@@ -459,10 +470,14 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
             released.push((*id, parts));
         }
         d.insert_beside(released, true)?;
+        fit_freed_wraps(&before, d, out.iter().copied())?;
         sel.set(out);
         Ok(())
-    })?;
-    ok()
+    };
+    let ((), wrap_dropped) = with_dropped(|| s.edit_keeping_template_sources("Release Compound Path", &ids, release))?;
+    let mut reply = Value::Null;
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// Make `top` (a path, compound path or text object) the clipping path: it loses its paint (it
@@ -569,7 +584,7 @@ pub(super) fn can_make_clip(s: &Session) -> std::result::Result<(), String> {
 
 pub(super) fn clip_make(s: &mut Session, _: &Value) -> Result<Value> {
     let (ids, top) = clipping_selection(s)?;
-    let gid = s.edit("Make Clipping Mask", |d, sel| {
+    let clip = |d: &mut Document| {
         let n = d.node_mut(top).ok_or(EngineError::NoNode(top))?;
         if matches!(n.kind, NodeKind::Group { .. }) {
             as_clipping_group(n);
@@ -584,10 +599,18 @@ pub(super) fn clip_make(s: &mut Session, _: &Value) -> Result<Value> {
             g.extras_mut().clip_wrapper = true;
             g
         })?;
-        sel.set([gid]);
         Ok(gid)
+    };
+    let (gid, wrap_dropped) = with_dropped(|| {
+        s.edit("Make Clipping Mask", |d, sel| {
+            let gid = joining_with_wraps_fitted(d, &ids, clip)?;
+            sel.set([gid]);
+            Ok(gid)
+        })
     })?;
-    Ok(json!({ "id": gid.0 }))
+    let mut reply = json!({ "id": gid.0 });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// Whether Release Clipping Mask can act on an outermost selected object.

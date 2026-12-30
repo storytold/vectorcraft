@@ -89,7 +89,7 @@ pub(super) fn send_to_current_layer(s: &mut Session, _: &Value) -> Result<Value>
     }
     let placed = crate::cmd::intertwine::Placed::leaving(&st.doc, &ids, Some(layer));
     let left = crate::cmd::intertwine::groups_of(&st.doc, &ids);
-    let before = (!left.is_empty()).then(|| st.doc.clone());
+    let before = crate::cmd::intertwine::Placed::needs_before(&placed, &left).then(|| Arc::clone(&st.doc));
     let ((), wrap_dropped) = with_dropped(|| {
         s.edit("Send to Current Layer", |d, sel| {
             d.keep_template_sources(&ids, |d| -> Result<()> {
@@ -98,7 +98,7 @@ pub(super) fn send_to_current_layer(s: &mut Session, _: &Value) -> Result<Value>
                 let at = Node::guide_run_start(ch);
                 ch.splice(at..at, moved);
                 // Members sent out of an Intertwine group leave it as ordinary art.
-                crate::cmd::intertwine::settle_members(d, &placed, &left, before.as_deref())
+                crate::cmd::intertwine::settle_members(d, &placed, &left)?.fit(before.as_deref(), d)
             })?;
             sel.prune(d);
             Ok(())
@@ -111,14 +111,18 @@ pub(super) fn send_to_current_layer(s: &mut Session, _: &Value) -> Result<Value>
 
 pub(super) fn group(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
-    let gid = s.edit("Group", |d, sel| {
-        // The group goes where the topmost object was, which can be in an Intertwine group.
-        crate::cmd::intertwine::check_joining(d, &ids, "object.group")?;
-        let gid = group_nodes(d, &ids)?;
-        sel.set([gid]);
-        Ok(gid)
+    let (gid, wrap_dropped) = with_dropped(|| {
+        s.edit("Group", |d, sel| {
+            // The group goes where the topmost object was, which can be in an Intertwine group.
+            crate::cmd::intertwine::check_joining(d, &ids, "object.group")?;
+            let gid = crate::cmd::intertwine::joining_with_wraps_fitted(d, &ids, |d| group_nodes(d, &ids))?;
+            sel.set([gid]);
+            Ok(gid)
+        })
     })?;
-    Ok(json!({ "id": gid.0 }))
+    let mut reply = json!({ "id": gid.0 });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// `object.newGroup`: an empty group, or with `compound` an empty compound path, in a layer or a
