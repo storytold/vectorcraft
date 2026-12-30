@@ -165,6 +165,7 @@ pub use raster::{
     stage_maps, staged, valid_stored_raster_effects, white_image_outline, without_geometry,
 };
 pub use reshape::FittedGradients;
+pub use reshape::PendingRowEffects;
 pub use reshape::builds_solid;
 pub use reshape::clear_clipping_text_paint;
 pub use reshape::inline_graphics_held;

@@ -1180,10 +1180,13 @@ fn plain_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes
 /// its fills and strokes on its plane.
 fn placed_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
     let marks = MarkedCharacterStrokes::for_instance(n);
+    let pending = crate::PendingRowEffects::enter(n);
     let mut art = instance_art(doc, n, hook, nodes)?;
     if n.projection().is_some() {
         let left = nodes.left();
         if crate::reshape::shown_copies(&art) > left {
+            // The operation around the instance then knows that art was left out.
+            nodes.spend();
             return None;
         }
         let before = art.count_with_masks() as u64;
@@ -1194,6 +1197,7 @@ fn placed_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, node
             return None;
         }
     }
+    drop(pending);
     let rows = crate::reshape::add_instance_row_effects(doc, n, &mut art);
     crate::reshape::outline_type_with_rows(doc, &mut art, rows);
     MarkedCharacterStrokes::finish(marks, &mut art);
@@ -1716,6 +1720,13 @@ fn shaped_leaves(doc: Option<&Document>, lv: Vec<Node>, segments: &mut usize) ->
     lv.into_iter().map(|l| shaped_leaf(doc, l, segments)).collect()
 }
 
+/// [`shaped_leaves`] of one member. A shape mode (`shape_mode`) makes one shape of them with the paint of
+/// the last that still has points, which removes the strokes of the others.
+fn shaped_operand(doc: Option<&Document>, lv: Vec<Node>, shape_mode: bool, segments: &mut usize) -> Vec<Node> {
+    let end = (shape_mode && crate::PendingRowEffects::on_weightless()).then_some(PaintingEnd::Front);
+    from_painting_end(end, lv.into_iter(), |l| shaped_leaf(doc, l, segments), |l| !has_no_points(l))
+}
+
 /// `l`, one of [`leaves`], as the shape its paint draws ([`shaped_by_paint`]), with its segments
 /// added to `segments`. Once those pass [`PATHFINDER_MAX_SEGMENTS`], the operation does not run and
 /// `l` stays as it is.
@@ -1932,9 +1943,11 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             // The raster effects in the art then follow the instance's own Transform effects as well.
             let later = crate::raster::LaterGroups::enter(n);
             let marks = MarkedCharacterStrokes::for_instance(n);
+            let pending = crate::PendingRowEffects::enter(n);
             let mut art = instance_art(doc, n, hook?, nodes)?;
             crate::reshape::outline_nested_text(doc, &mut art, false);
             three_d::keeping_three_d_members(|| counted_in(nodes, || instance_members_as_drawn(doc, n, &mut art)));
+            drop(pending);
             crate::reshape::add_instance_row_effects(doc, n, &mut art);
             MarkedCharacterStrokes::finish(marks, &mut art);
             drop(later);
@@ -2182,6 +2195,8 @@ fn combined_members(
         return Err(None);
     }
     let (counted, charges) = (CountedArt::now(nodes), RepeaterCharges::now());
+    // The area has the paint of the compound shape and none of the members' strokes.
+    let _removed = crate::PendingRowEffects::strokes_removed();
     let mut all: Vec<Node> = vec![];
     // Each member that has a shape: its operation and how many of the leaves are its.
     let mut members: Vec<(po::BoolOp, usize)> = vec![];
@@ -2770,6 +2785,59 @@ fn in_normal_mode(item: &mut AppearanceItem) {
 /// Does `op` remove the strokes of its members?
 fn removes_strokes(op: PathfinderOp) -> bool {
     matches!(op, PathfinderOp::Trim | PathfinderOp::Merge | PathfinderOp::Crop)
+}
+
+/// How the members of `group` take the effects that a symbol instance around it adds later, when one of its
+/// Pathfinder effects does not keep their strokes: Trim, Merge, Crop, Hard Mix and Soft Mix remove them,
+/// and Outline makes its own ([`crate::PendingRowEffects`]).
+fn pending_in_operations(group: &Node) -> Option<crate::PendingRowEffects> {
+    let ops = || group.appearance.effects.iter().filter(|e| e.visible).filter_map(|e| op_of(&e.id));
+    if ops().any(|op| op == PathfinderOp::Outline) {
+        return Some(crate::PendingRowEffects::outlined());
+    }
+    if ops().any(|op| removes_strokes(op) || matches!(op, PathfinderOp::HardMix | PathfinderOp::SoftMix)) {
+        return crate::PendingRowEffects::strokes_removed();
+    }
+    None
+}
+
+/// The end of a stack of objects whose paint one shape made of them has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaintingEnd {
+    Back,
+    Front,
+}
+
+/// The end of the members of shape mode `op` whose paint its result has: the back one for Minus Front, and
+/// the front one for the others. `None` for an operation that is no shape mode, and when no effects are
+/// pending for strokes of no weight, as the members then give the same shapes whichever paints.
+fn painting_end(op: PathfinderOp) -> Option<PaintingEnd> {
+    let end = if op == PathfinderOp::MinusFront { PaintingEnd::Back } else { PaintingEnd::Front };
+    (is_shape_mode(op) && crate::PendingRowEffects::on_weightless()).then_some(end)
+}
+
+/// What `make` gives for each of `items`, back to front, in that order. With `end`, they are made from that
+/// end on, and the first one that `has_shape` once its effects have run gives the result its paint. The
+/// strokes of those after it are removed ([`crate::PendingRowEffects::strokes_removed`]).
+fn from_painting_end<T, R>(
+    end: Option<PaintingEnd>,
+    items: impl DoubleEndedIterator<Item = T>,
+    mut make: impl FnMut(T) -> R,
+    has_shape: impl Fn(&R) -> bool,
+) -> Vec<R> {
+    let mut painted = false;
+    let one = |item: T| {
+        let _removed = painted.then(crate::PendingRowEffects::strokes_removed);
+        let made = make(item);
+        painted = painted || (end.is_some() && has_shape(&made));
+        made
+    };
+    if end != Some(PaintingEnd::Front) {
+        return items.map(one).collect();
+    }
+    let mut out: Vec<R> = items.rev().map(one).collect();
+    out.reverse();
+    out
 }
 
 /// `leaves`, the shapes Trim, Merge or Crop takes from one member, without their strokes: these three
@@ -3504,6 +3572,7 @@ fn pathfinder_pieces(
     let effects = || group.appearance.effects.iter().filter(|e| e.visible);
     // The operations that keep a clipping path only for its fills tell its strokes apart as well.
     let _marked = effects().any(|e| op_of(&e.id).is_some_and(|op| !is_shape_mode(op))).then(crate::reshape::ShapeSources::mark);
+    let _pending = pending_in_operations(group);
     for (at, e) in effects().enumerate() {
         let mixes = |e: &Effect| matches!(op_of(&e.id), Some(PathfinderOp::HardMix | PathfinderOp::SoftMix));
         let _mixing = Mixing::enter(effects().skip(at).any(mixes));
@@ -3558,20 +3627,20 @@ fn pathfinder_pieces(
         // that the art the clip group shows stays.
         let mut crop_region: Option<Node> = None;
         // The leaves of each member, and their places in the order of the objects.
-        let (mut all, mut orders): (Vec<Vec<Node>>, Vec<Vec<usize>>) = stack
-            .iter()
-            .map(|c| {
-                let mut lv = vec![];
-                operand_leaves(doc, c, hook, nodes, Some(&paint), &mut lv);
-                clipped::drop_unfilled(&paint, &mut lv);
-                let order = paint.take_order(lv.len());
-                let region = paint.take_crop_region(&lv, &order);
-                if region.is_some() || order.iter().zip(&lv).any(|(&at, l)| at > 0 && shows_shape(l)) {
-                    crop_region = region;
-                }
-                (shaped_leaves(doc, lv, &mut segments), order)
-            })
-            .unzip();
+        let member_shapes = |c: &Arc<Node>| {
+            let mut lv = vec![];
+            operand_leaves(doc, c, hook, nodes, Some(&paint), &mut lv);
+            clipped::drop_unfilled(&paint, &mut lv);
+            let order = paint.take_order(lv.len());
+            let region = paint.take_crop_region(&lv, &order);
+            if region.is_some() || order.iter().zip(&lv).any(|(&at, l)| at > 0 && shows_shape(l)) {
+                crop_region = region;
+            }
+            (shaped_operand(doc, lv, shape_mode, &mut segments), order)
+        };
+        let has_shape = |(lv, _): &(Vec<Node>, Vec<usize>)| !lv.iter().all(has_no_points);
+        let (mut all, mut orders): (Vec<Vec<Node>>, Vec<Vec<usize>>) =
+            from_painting_end(painting_end(op), stack.iter(), member_shapes, has_shape).into_iter().unzip();
         let raised = if depends_on_order(op, all.iter().flatten().filter(|l| !has_no_points(l))) {
             paint.raise_copies(stack.iter(), &mut all.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>(), nodes);
             paint.take_raised()
@@ -3813,9 +3882,11 @@ pub fn paints_when_shown(item: &AppearanceItem) -> bool {
 
 /// Does `item` draw anything: does it paint ([`paints`]), or is it a stroke of no weight whose own
 /// effects create pixels without painted input, such as a Rasterize on white or an SVG filter with
-/// a flood ([`crate::raster::item_paints_without_input`])?
+/// a flood ([`crate::raster::item_paints_without_input`])? The effects that a symbol instance adds later
+/// to the strokes in its art count while that art is made ([`crate::PendingRowEffects`]).
 pub fn draws(item: &AppearanceItem) -> bool {
-    paints(item) || (item.visible() && !item.paint().is_none() && crate::raster::item_paints_without_input(item))
+    let without_paint = || crate::raster::item_paints_without_input(item) || crate::PendingRowEffects::draw(item);
+    paints(item) || (item.visible() && !item.paint().is_none() && without_paint())
 }
 
 /// Does `item` make a piece of its own when a path's fills and strokes are taken apart: does it
@@ -4099,9 +4170,10 @@ pub(crate) fn shape_node(id: NodeId, path: PathData, rule: FillRule, ap: Appeara
 /// One of a container's own fills or strokes as art: `item` painting every shape of `shapes`, an
 /// unplaced gradient placed across `bounds` (the whole group). Several shapes share the item's
 /// opacity and blend mode as one layer, as one fill would, and each has them on its own item for a
-/// mix ([`Mixing`]), whose faces do not take them. An item with a Rasterize on white keeps them on
-/// each path too, where they fade and blend its paint and not the white background
-/// ([`crate::raster::fades_only_paint`]). `None` when there are no shapes.
+/// mix ([`Mixing`]), whose faces do not take them. An item with a Rasterize on white, or one that takes
+/// it later from a symbol instance ([`crate::PendingRowEffects`]), keeps them on each path too, where
+/// they fade and blend its paint and not the white background ([`crate::raster::fades_only_paint`]).
+/// `None` when there are no shapes.
 pub(crate) fn item_art(id: NodeId, item: &AppearanceItem, shapes: &[(PathData, FillRule)], bounds: Option<Rect>) -> Option<Node> {
     if shapes.is_empty() {
         return None;
@@ -4113,7 +4185,7 @@ pub(crate) fn item_art(id: NodeId, item: &AppearanceItem, shapes: &[(PathData, F
     if let [(path, rule)] = shapes {
         return Some(shape_node(id, path.clone(), *rule, ap));
     }
-    let shared = !MIXING.get() && !crate::raster::fades_only_paint(item);
+    let shared = !MIXING.get() && !crate::raster::fades_only_paint(crate::PendingRowEffects::on(item).as_ref().unwrap_or(item));
     if shared {
         match &mut ap.items[0] {
             AppearanceItem::Fill(f) => (f.opacity, f.blend) = (1.0, Default::default()),
@@ -5563,6 +5635,7 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
 fn draw_clip_path(path: &mut Arc<Node>) {
     // Its region is the one it clips to on the canvas, also around the shapes of a solid.
     let _drawn = SolidShapes::leave();
+    let _pending = crate::PendingRowEffects::leave();
     if let Some(applied) = replaced(path, || crate::clip::with_clip_effects_applied_while(path, DrawnFrame::take_member)) {
         *path = Arc::new(applied);
     }
@@ -6146,6 +6219,7 @@ fn holds_live(n: &Node) -> bool {
 /// calls running have no more members to visit ([`DrawnFrame::spent`]) before all of the art is drawn.
 fn drawn_mask(doc: Option<&Document>, mask: &vectorcraft_doc::OpacityMask) -> Option<Node> {
     let _hidden = mask.disabled.then(crate::HiddenArt::enter);
+    let _pending = crate::PendingRowEffects::leave();
     // An effect that leaves an instance in a mask as it is leaves the masked object too
     // ([`has_placed_mask`]).
     let _instances = crate::reshape::ReshapedInstances::leave();

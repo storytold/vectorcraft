@@ -991,6 +991,7 @@ impl<'a> CharacterOutlines<'a> {
         inline_depth: u32,
         marked: bool,
     ) -> Result<()> {
+        let _pending = effects::PendingRowEffects::enter(node);
         let rows = effects::InstanceRowEffects::default();
         let found = groups(placed);
         self.outline_placed(node, placed, &found, depth, inline_depth, &rows)?;

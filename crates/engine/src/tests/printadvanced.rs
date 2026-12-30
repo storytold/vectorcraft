@@ -2143,6 +2143,49 @@ fn simulated_character_outlines_run_the_effect_of_a_group_beside_the_type_before
     }
 }
 
+/// Beside that type, a group's stroke of no weight keeps the shape that the group's Offset Path gives it and
+/// takes the Rasterize on white of the instance in perspective, or of an instance in perspective around it.
+#[test]
+fn simulated_character_outlines_keep_a_group_stroke_of_no_weight_that_the_instances_rasterize_draws() {
+    let plane = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array();
+    // Two of these planes in a row make one with twice the perspective.
+    for (what, nested, perspective) in [("one instance", false, 0.005), ("an instance in another one", true, 0.01)] {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Grown chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(chip)]);
+        group.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0).into();
+        group.appearance.effects.push(vectorcraft_render::effects::new_effect("path.offsetPath", &json!({"offset": 10})).unwrap());
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(group)]);
+        define(&mut doc, "Grown", art);
+        let mut shown = "Grown";
+        if nested {
+            let mut inner = instance(&mut doc, "Inner", "Grown", Affine::IDENTITY);
+            attach_projection(&mut inner, plane);
+            let art = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+            define(&mut doc, "Outer", art);
+            shown = "Outer";
+        }
+        let mut placed = instance(&mut doc, "Projected", shown, Affine::IDENTITY);
+        placed.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+        let white = vectorcraft_doc::Effect { id: "rasterize".into(), params: json!({"background": "white"}), visible: true };
+        placed.appearance.stroke_mut().unwrap().effects.push(white);
+        attach_projection(&mut placed, plane);
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+
+        let mut strokes = vec![];
+        doc.layers[0].walk(&mut |n| {
+            let rasterized = n.appearance.items.iter().any(|i| !i.is_fill() && i.effects().iter().any(|e| e.id == "rasterize"));
+            if rasterized && n.path_data().is_some() {
+                strokes.extend(n.geometric_bounds());
+            }
+        });
+        let [left, right] = [10.0, 70.0].map(|x| x / (1.0 + perspective * x));
+        assert!(matches!(strokes[..], [s] if (s.x0 - left).abs() < 0.05 && (s.x1 - right).abs() < 0.05), "{what}: {strokes:?}");
+    }
+}
+
 /// The shadow on the fill and stroke of an instance in perspective, beside that type: a type blend is outlined
 /// with it, and the art in a type clip takes it, but not the stroke of the clipping type. In a symbol that shows
 /// itself, only the first of the nested instances passes it on.

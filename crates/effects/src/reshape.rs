@@ -690,6 +690,104 @@ impl InstanceRowEffects {
     }
 }
 
+/// The effects that the fills and strokes in the art made now take once it is made ([`PendingRowEffects`]).
+#[derive(Clone)]
+struct PendingEffects {
+    fill: Vec<Effect>,
+    stroke: Vec<Effect>,
+    /// Those that a stroke of no weight draws with: `stroke`, without those that it does not take because a
+    /// Pathfinder operation removes it.
+    weightless: Vec<Effect>,
+}
+
+impl PendingEffects {
+    const NONE: Self = Self { fill: vec![], stroke: vec![], weightless: vec![] };
+}
+
+thread_local! {
+    static PENDING_EFFECTS: RefCell<PendingEffects> = const { RefCell::new(PendingEffects::NONE) };
+}
+
+/// Until it is dropped, [`crate::draws`] counts a stroke of no weight that draws once it has the effects
+/// that a symbol instance passes on to the strokes in its art ([`add_instance_row_effects`]). It is held
+/// while that art is made and the effects of its members run, before the instance's effects are added, so
+/// that the members keep such a stroke.
+pub struct PendingRowEffects(PendingEffects);
+
+impl PendingRowEffects {
+    /// Add the effects of the active fill and stroke of symbol instance `n` before those of the instances
+    /// around it. `None` for another object and for an instance that passes none on.
+    pub fn enter(n: &Node) -> Option<Self> {
+        if !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            return None;
+        }
+        let mut fill = active_fill(n).map_or(vec![], |f| row_effects_of(&f.effects));
+        let mut stroke = active_stroke(n).map_or(vec![], |s| row_effects_of(&s.effects));
+        if fill.is_empty() && stroke.is_empty() {
+            return None;
+        }
+        let mut weightless = stroke.clone();
+        PENDING_EFFECTS.with_borrow(|around| {
+            fill.extend_from_slice(&around.fill);
+            stroke.extend_from_slice(&around.stroke);
+            weightless.extend_from_slice(&around.weightless);
+        });
+        Some(Self(PENDING_EFFECTS.replace(PendingEffects { fill, stroke, weightless })))
+    }
+
+    /// The art made now takes none of these effects: that of an opacity mask or a clipping path.
+    pub(crate) fn leave() -> Self {
+        Self(PENDING_EFFECTS.replace(PendingEffects::NONE))
+    }
+
+    /// A Pathfinder operation removes the strokes of the art made now, so its strokes of no weight do not
+    /// draw. Its fills still take the effects. `None` when no effects are pending for these strokes.
+    pub(crate) fn strokes_removed() -> Option<Self> {
+        PENDING_EFFECTS.with_borrow_mut(|pending| {
+            if pending.weightless.is_empty() {
+                return None;
+            }
+            let before = pending.clone();
+            pending.weightless.clear();
+            Some(Self(before))
+        })
+    }
+
+    /// Are effects pending for the strokes of no weight in the art made now?
+    pub(crate) fn on_weightless() -> bool {
+        PENDING_EFFECTS.with_borrow(|pending| !pending.weightless.is_empty())
+    }
+
+    /// The Outline operation makes strokes with a weight from the fills and strokes of the art made now, which
+    /// then take the effects of strokes. Its strokes of no weight do not draw.
+    pub(crate) fn outlined() -> Self {
+        PENDING_EFFECTS.with_borrow_mut(|pending| {
+            let before = pending.clone();
+            pending.fill.clone_from(&pending.stroke);
+            pending.weightless.clear();
+            Self(before)
+        })
+    }
+
+    /// `item` with the pending effects after its own. `None` when they cannot create pixels without
+    /// painted input.
+    pub(crate) fn on(item: &AppearanceItem) -> Option<AppearanceItem> {
+        PENDING_EFFECTS.with_borrow(|pending| with_row_effects(item, if item.is_fill() { &pending.fill } else { &pending.stroke }))
+    }
+
+    /// Does `item`, a visible stroke of no weight with a paint, draw once it has the pending effects?
+    pub(crate) fn draw(item: &AppearanceItem) -> bool {
+        let with = PENDING_EFFECTS.with_borrow(|pending| with_row_effects(item, &pending.weightless));
+        with.is_some_and(|with| crate::raster::item_paints_without_input(&with))
+    }
+}
+
+impl Drop for PendingRowEffects {
+    fn drop(&mut self) {
+        PENDING_EFFECTS.set(std::mem::replace(&mut self.0, PendingEffects::NONE));
+    }
+}
+
 thread_local! {
     /// The effects that the type outlined now takes on its characters ([`TypeRows`]).
     static TYPE_ROWS: RefCell<Option<Rc<InstanceRowEffects>>> = const { RefCell::new(None) };
@@ -1746,9 +1844,11 @@ fn takes_row_effects(item: &AppearanceItem, fx: &[Effect]) -> bool {
     if crate::draws(item) {
         return true;
     }
-    if !item.visible() || item.paint().is_none() {
-        return false;
-    }
+    item.visible() && !item.paint().is_none() && with_row_effects(item, fx).is_some_and(|with| crate::draws(&with))
+}
+
+/// `item` with `fx` after its own effects. `None` when `fx` cannot create pixels without painted input.
+fn with_row_effects(item: &AppearanceItem, fx: &[Effect]) -> Option<AppearanceItem> {
     // Incoming effects can paint without input or push a Rasterize past the limit and let an
     // existing effect paint without input.
     if !fx.iter().any(Effect::paints_without_input) {
@@ -1758,12 +1858,12 @@ fn takes_row_effects(item: &AppearanceItem, fx: &[Effect]) -> bool {
             || incoming + rasterizes(item.effects()) <= vectorcraft_doc::appearance::MAX_RASTERIZE
             || !item.effects().iter().any(Effect::paints_without_input)
         {
-            return false;
+            return None;
         }
     }
     let mut with = item.clone();
     with.effects_mut().extend_from_slice(fx);
-    crate::draws(&with)
+    Some(with)
 }
 
 /// Add `fill` to the effects of the fills of `n` itself, and `stroke` to those of its strokes, that
@@ -4350,6 +4450,7 @@ fn outlined_art(
     // Held until the effects of what `n` holds are applied, those the boundary's effects follow included.
     let _total = if evaluates_live { crate::group::PlacedTotal::enter() } else { live_total(n) };
     let marked_type = MarkedCharacterStrokes::for_instance(n);
+    let pending = PendingRowEffects::enter(n);
     // Whether evaluating the live members marked their strokes ([`MarkedStrokes`]).
     let mut marked_live = false;
     let mut art = match &n.kind {
@@ -4402,6 +4503,7 @@ fn outlined_art(
             crate::group::instance_members_as_drawn(paint_doc, n, &mut art);
         }
         drop(marked);
+        drop(pending);
         add_instance_row_effects(symbols, n, &mut art);
         if marked_type.is_some() || (marked_live && !marks_character_strokes()) {
             // Expand Appearance can make this art objects of the document, which does not save the mark.
@@ -8069,6 +8171,7 @@ fn measured_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, fx:
         return Default::default();
     };
     if undrawn {
+        let _pending = PendingRowEffects::enter(n);
         crate::group::instance_members_as_drawn(doc, n, &mut art);
     }
     let paths = |art: &Node| MeasuredPaths::of(doc, art);
@@ -9334,6 +9437,8 @@ fn as_mask_art(art: &Node, f: impl FnOnce(&Node) -> Node) -> Node {
     let _painted = PaintedType::members(OutlineUse::Paint);
     let _shapes = TypeOnOnePath::separate();
     let _instances = ReshapedInstances::leave();
+    // Opacity masks take no effects of an instance around them.
+    let _pending = PendingRowEffects::leave();
     crate::group::as_painted(|| f(art))
 }
 
