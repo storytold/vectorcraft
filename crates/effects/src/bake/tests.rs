@@ -10313,9 +10313,9 @@ fn symbols_shown_at_many_levels_count_nothing_past_the_depth_limit() {
     assert!(!clip_copies_over(&d, 0));
 }
 
-/// Symbols that show one another as inline graphics are looked into only as deep as art draws.
-#[test]
-fn a_long_chain_of_inline_graphics_is_measured() {
+/// Type 900 that shows symbol "0" as an inline graphic, whose art shows "1" in the same way, and so on up to
+/// "20000", which the document does not have.
+fn long_chain_of_inline_graphics() -> Document {
     let shows = |id, name: String| {
         let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
         text.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new(name), CharStyle::default())];
@@ -10325,7 +10325,28 @@ fn a_long_chain_of_inline_graphics_is_measured() {
     for i in 0..20_000 {
         add_symbol(&mut d, &i.to_string(), shows(1000 + i, (i + 1).to_string()));
     }
-    assert!(measured_without_clip_copies(&d).is_none());
+    d
+}
+
+/// Symbols that show one another as inline graphics are looked into only as deep as art draws.
+#[test]
+fn a_long_chain_of_inline_graphics_is_measured() {
+    assert!(measured_without_clip_copies(&long_chain_of_inline_graphics()).is_none());
+}
+
+/// What is around type reaches the art at the end of a long chain of inline graphics: the clip there opens
+/// for measuring, but not below an effect that places art by its box.
+#[test]
+fn copying_clips_open_at_the_end_of_a_long_chain_of_inline_graphics() {
+    for boxed in [false, true] {
+        let mut d = long_chain_of_inline_graphics();
+        add_symbol(&mut d, "20000", clipped_by_copies(2));
+        if boxed {
+            d.node_mut(NodeId(900)).unwrap().appearance.effects.push(fx("distort.transform", json!({"scaleH": 50})));
+        }
+        let opened = layers_with_open_clips(&d, &d.layers, &ClipRoom::new(100), &|_, clip| clip_without_copies(clip));
+        assert_eq!(opened.symbols[20_000].art.clips(), boxed, "below an effect that places by the box: {boxed}");
+    }
 }
 
 /// A document is measured without the copies in its clipping paths only when all of them do not fit, with

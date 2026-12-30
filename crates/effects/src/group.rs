@@ -2844,9 +2844,13 @@ fn from_painting_end<T, R>(
 }
 
 /// The one shape that a shape mode makes of `leaves`, the shapes of one member. It is empty when they have no
-/// area together. Fails when they cannot be united ([`unite_usable`]).
-fn united_leaves(leaves: &[Node], precision: f64) -> Result<PathData, po::PathOpsError> {
-    unite_parts(&leaves.iter().filter_map(geometry).collect::<Vec<_>>(), precision)
+/// area together. With the index of the leaf whose look it takes: the last one, or the last one in it when
+/// paths in front of that are left out. Fails when they cannot be united ([`unite_usable`]).
+fn united_leaves(leaves: &[Node], precision: f64) -> Result<(PathData, usize), po::PathOpsError> {
+    let (at, parts): (Vec<usize>, Vec<_>) = leaves.iter().enumerate().filter_map(|(i, l)| Some((i, geometry(l)?))).unzip();
+    let (united, front) = unite_parts(&parts, precision)?;
+    let left_out_front = front.filter(|i| i + 1 < parts.len());
+    Ok((united, left_out_front.map_or(leaves.len().saturating_sub(1), |i| at[i])))
 }
 
 /// Does a shape mode take a shape from `leaves`, those of one member? One leaf with points is that shape, also
@@ -2857,7 +2861,7 @@ fn gives_shape(leaves: &[Node], precision: f64) -> bool {
         0 => false,
         1 => true,
         // The operation counts the steps of this union when it makes it for the result.
-        _ => !within_budget(leaves) || !united_leaves(leaves, precision).is_ok_and(|united| united.is_empty()),
+        _ => !within_budget(leaves) || !united_leaves(leaves, precision).is_ok_and(|(united, _)| united.is_empty()),
     }
 }
 
@@ -2991,27 +2995,30 @@ fn unite_front_shapes(leaves: &mut Vec<Node>, precision: f64) -> Result<bool, po
     let at = front_shapes_at(leaves);
     let Some(id) = leaves.last().map(|l| l.id).filter(|_| leaves.len() - at > 1) else { return Ok(true) };
     let parts: Vec<(PathData, FillRule)> = leaves.drain(at..).filter_map(|l| geometry(&l)).collect();
-    let united = unite_parts(&parts, precision)?;
+    let (united, _) = unite_parts(&parts, precision)?;
     let has_area = !united.is_empty();
     leaves.push(Node::path(id, united, Appearance::default()));
     Ok(has_area)
 }
 
-/// The union of `parts`. A path that no operation takes, such as one with coordinates that are not finite
-/// or too large, is left out of it. Fails when the others cannot be united, and when a path is too complex.
-fn unite_usable(parts: &[(&PathData, FillRule)], precision: f64) -> Result<PathData, po::PathOpsError> {
+/// The union of `parts`, and the index of the last one in it, `None` when it has none. A path that no
+/// operation takes, such as one with coordinates that are not finite or too large, is left out of it. Fails
+/// when the others cannot be united, and when a path is too complex.
+fn unite_usable(parts: &[(&PathData, FillRule)], precision: f64) -> Result<(PathData, Option<usize>), po::PathOpsError> {
     let unusable = |e: &po::PathOpsError| *e != po::PathOpsError::TooComplex;
     let united = po::try_unite_all_with(parts, precision);
     if !united.as_ref().is_err_and(unusable) {
-        return united;
+        return united.map(|path| (path, parts.len().checked_sub(1)));
     }
     let alone = |part: &(&PathData, FillRule)| po::try_unite_all_with(std::slice::from_ref(part), precision);
-    let usable: Vec<(&PathData, FillRule)> = parts.iter().filter(|part| !alone(part).as_ref().is_err_and(unusable)).copied().collect();
-    if usable.len() == parts.len() { united } else { po::try_unite_all_with(&usable, precision) }
+    let (at, usable): (Vec<usize>, Vec<(&PathData, FillRule)>) =
+        parts.iter().copied().enumerate().filter(|(_, part)| !alone(part).as_ref().is_err_and(unusable)).unzip();
+    let united = if usable.len() == parts.len() { united } else { po::try_unite_all_with(&usable, precision) };
+    united.map(|path| (path, at.last().copied()))
 }
 
 /// [`unite_usable`] of the shapes `parts` of one object.
-fn unite_parts(parts: &[(PathData, FillRule)], precision: f64) -> Result<PathData, po::PathOpsError> {
+fn unite_parts(parts: &[(PathData, FillRule)], precision: f64) -> Result<(PathData, Option<usize>), po::PathOpsError> {
     unite_usable(&parts.iter().map(|(p, r)| (p, *r)).collect::<Vec<_>>(), precision)
 }
 
@@ -3054,18 +3061,17 @@ fn operand_shapes(
             continue;
         }
         if shape_mode && lv.len() > 1 {
-            let united = united_leaves(&lv, precision)?;
+            let (united, top) = united_leaves(&lv, precision)?;
             let key = sources.len() as u64;
             let mark = lv.iter().flat_map(|l| l.appearance.items.iter()).find(|i| is_region_mark(i)).cloned();
-            if let Some(mut top) = lv.pop() {
-                let mark = mark.filter(|_| !has_visible_fill(&top));
-                top.appearance.items.extend(mark);
-                if united.is_empty() {
-                    collapsed.push(key);
-                }
-                shapes.push(po::Shape::new(united, FillRule::NonZero, key));
-                sources.push(top);
+            let mut top = lv.swap_remove(top);
+            let mark = mark.filter(|_| !has_visible_fill(&top));
+            top.appearance.items.extend(mark);
+            if united.is_empty() {
+                collapsed.push(key);
             }
+            shapes.push(po::Shape::new(united, FillRule::NonZero, key));
+            sources.push(top);
         } else {
             for l in lv {
                 if is_empty_operand(&l) {
@@ -3096,14 +3102,16 @@ fn operand_shapes(
     Ok((!shapes.is_empty()).then_some(OperandShapes { shapes, sources }))
 }
 
-/// What `op` leaves of `shapes`. Fails when Unite is refused by the path operations. The other
-/// operations leave nothing then.
+/// What `op` leaves of `shapes`. The shape that Unite makes has the key of the front shape in it. Fails when
+/// Unite is refused by the path operations. The other operations leave nothing then.
 fn combine_shapes(op: PathfinderOp, shapes: &[po::Shape], weaves: &[po::Weave], precision: f64) -> Result<Vec<po::Shape>, po::PathOpsError> {
     let Some(front) = shapes.last().filter(|_| op == PathfinderOp::Unite) else {
         return Ok(po::pathfinder_woven(op, shapes, weaves, precision));
     };
     let refs: Vec<(&PathData, FillRule)> = shapes.iter().map(|s| (&s.path, s.rule)).collect();
-    Ok(vec![po::Shape::new(unite_usable(&refs, precision)?, FillRule::NonZero, front.key)])
+    let (united, used) = unite_usable(&refs, precision)?;
+    let key = used.map_or(front.key, |i| shapes[i].key);
+    Ok(vec![po::Shape::new(united, FillRule::NonZero, key)])
 }
 
 /// Does `op` give each place the paint of what is in front there, or mix the paint of what lies there

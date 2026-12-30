@@ -12791,6 +12791,25 @@ fn a_path_with_unusable_coordinates_leaves_the_others_combined() {
     }
 }
 
+/// A united shape takes its paint from the front path in it. A path in front of that, whose coordinates no
+/// operation takes, gives it none: in Add, and in a member that takes part as one shape.
+#[test]
+fn a_left_out_path_in_front_gives_no_paint() {
+    let (green, red) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
+    let far = shapes::rectangle(Rect::new(1e14, 1e14, 1e14 + 1000.0, 1e14 + 1000.0));
+    let far = Arc::new(Node::path(NodeId(9), far, Appearance::basic(Paint::solid(red), Paint::None, 0.0)));
+    let shapes = vec![sq(1, 0.0, green), sq(2, 5.0, Color::BLACK), far];
+    let made = |op: &str, members: Vec<Arc<Node>>| -> Vec<(Rect, Paint)> {
+        let group = with_effect(Node::group(NodeId(10), members), effect(op, serde_json::json!({})));
+        let pieces = pathfinder_children(None, &group, None).unwrap();
+        pieces.iter().map(|n| (n.geometric_bounds().unwrap().round(), n.appearance.fill().unwrap().paint.clone())).collect()
+    };
+    let black = Paint::solid(Color::BLACK);
+    assert_eq!(made("pathfinder.add", shapes.clone()), [(Rect::new(0.0, 0.0, 15.0, 10.0), black.clone())]);
+    let member = Arc::new(Node::group(NodeId(11), shapes));
+    assert_eq!(made("pathfinder.subtract", vec![member, sq(3, 12.0, green)]), [(Rect::new(0.0, 0.0, 12.0, 10.0), black)]);
+}
+
 /// An operation leaves the members as they are when the shapes of one member that takes part as one
 /// shape, or of the object that Crop crops to, cannot be united.
 #[test]

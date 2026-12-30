@@ -1807,8 +1807,8 @@ impl<'a> Printed<'a> {
     }
 
     /// Notes in [`Printed::uncombined`] whether type, group or layer `n`, which `mask` clips, is too
-    /// complex to combine. One whose members are drawn apart outside `areas` or the boxes `shown_in`
-    /// ([`Printed::shown_in`]) is left out, and so are one that [does not show](Self::is_left_out) and
+    /// complex to combine. One outside `areas` or the boxes `shown_in` ([`Printed::shown_in`]) is left
+    /// out, and so are one whose members are drawn apart that [does not show](Self::is_left_out) and
     /// reshaped art that is walked for its brushes alone.
     fn note_uncombined(&mut self, n: &Node, mask: Option<&Node>, areas: Option<&PrintAreas<'_>>, shown_in: Option<&[Rect]>) {
         if self.brushes_only.is_some() {
@@ -1817,7 +1817,7 @@ impl<'a> Printed<'a> {
         let Some(mut found) = self.uncombined.filter(|found| self.in_hidden || !found.hidden_only) else { return };
         let past = |b: Rect| areas.is_some_and(|a| !a.meets(b)) || shown_in.is_some_and(|boxes| !boxes.iter().any(|&shown| meets_rect(shown, b)));
         let outside = || (areas.is_some() || shown_in.is_some()) && self.written_bounds(n).is_some_and(past);
-        found.clip = found.clip || mask.is_some_and(clips_partly);
+        found.clip = found.clip || (mask.is_some_and(clips_partly) && !outside());
         found.shape = found.shape || (leaves_members_apart(self.d, n) && !outside() && !self.is_left_out(n));
         self.uncombined = Some(found);
     }
@@ -4531,8 +4531,13 @@ mod tests {
     /// Whether an export of `page`, with `n` as the only object of `doc`, says that the members of an
     /// operation are apart.
     fn warns_of_members_apart(doc: &mut Document, n: &Node, page: Rect) -> bool {
+        warns(doc, n, page, MEMBERS_APART)
+    }
+
+    /// Whether an export of `page`, with `n` as the only object of `doc`, gives `warning`.
+    fn warns(doc: &mut Document, n: &Node, page: Rect, warning: &str) -> bool {
         *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = vec![Arc::new(n.clone())];
-        export_type_warnings(doc, &doc.layers, Some(&[page])).iter().any(|w| w == MEMBERS_APART)
+        export_type_warnings(doc, &doc.layers, Some(&[page])).iter().any(|w| w == warning)
     }
 
     /// A black path over `rects`.
@@ -4562,10 +4567,27 @@ mod tests {
     /// the group, which can reach the page, it is reported for both.
     #[test]
     fn an_operation_off_the_page_in_a_filled_group_is_not_reported() {
+        check_reported_pages(refused_add(), MEMBERS_APART);
+    }
+
+    /// A clipping path that clips by only some of its members, in a group with a fill, is reported for the
+    /// same pages as an operation there.
+    #[test]
+    fn a_partial_clip_off_the_page_in_a_filled_group_is_not_reported() {
+        let mut clip = Node::clone(&refused_add());
+        clip.appearance = Default::default();
+        clip.extras_mut().clip_intersect = true;
+        let children = vec![Arc::new(clip), black_boxes(1007, [Rect::new(0.0, 0.0, 20.0, 20.0)])];
+        check_reported_pages(Arc::new(Node::new(NodeId(1008), NodeKind::Group { children, clip: true })), PARTIAL_CLIP);
+    }
+
+    /// Checks for which pages an export with `refused`, which lies from 0 to 550 pt, in a group with a fill
+    /// gives `warning`.
+    fn check_reported_pages(refused: Arc<Node>, warning: &str) {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
         let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        let mut filled = Node::group(NodeId(1003), vec![refused_add(), black_boxes(1004, [Rect::new(700.0, 0.0, 750.0, 50.0)])]);
+        let mut filled = Node::group(NodeId(1003), vec![refused, black_boxes(1004, [Rect::new(700.0, 0.0, 750.0, 50.0)])]);
         filled.appearance = black_boxes(1005, []).appearance.clone();
         let mut moved = filled.clone();
         moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 1000}), visible: true });
@@ -4575,9 +4597,9 @@ mod tests {
             [("filled", &filled, 0.0, [true, false]), ("moved", &moved, 1000.0, [true, false]), ("stroked", &stroked, 0.0, [true, true])]
         {
             let pages = [Rect::new(x, 0.0, x + 600.0, 600.0), Rect::new(x + 690.0, 0.0, x + 800.0, 600.0)];
-            assert_eq!(pages.map(|page| warns_of_members_apart(doc, n, page)), expected, "{what}");
+            assert_eq!(pages.map(|page| warns(doc, n, page, warning)), expected, "{what}");
             let around = Node::group(NodeId(1006), vec![Arc::new(n.clone())]);
-            assert_eq!(pages.map(|page| warns_of_members_apart(doc, &around, page)), expected, "{what}, in a group");
+            assert_eq!(pages.map(|page| warns(doc, &around, page, warning)), expected, "{what}, in a group");
         }
     }
 

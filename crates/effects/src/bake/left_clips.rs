@@ -359,18 +359,19 @@ impl ArtAround {
         let symbols = d.symbols.iter().rev().map(|s| (s.name.as_str(), &s.art)).collect();
         let art = SharedArt { symbols, files: d.placed_art().into_iter().collect() };
         let mut found = Self::default();
-        for layer in &d.layers {
-            found.note(&art, layer, Around { shown: !layer.is_template(), ..Around::default() });
-        }
-        for n in d.symbols.iter().map(|symbol| &symbol.art).chain(art.files.values()) {
-            found.note(&art, n, Around::default());
+        let layers = d.layers.iter().map(|layer| (&**layer, Around { shown: !layer.is_template(), ..Around::default() }));
+        let shared = d.symbols.iter().map(|symbol| &symbol.art).chain(art.files.values());
+        // Symbols can show one another in a chain of any length, so what they show waits here.
+        let mut left: Vec<(&Node, Around)> = shared.map(|n| (&**n, Around::default())).chain(layers).collect();
+        while let Some((n, around)) = left.pop() {
+            found.note(&art, n, around, &mut left);
         }
         found
     }
 
-    /// Notes the shared `art` that `n` shows. A group paints the shapes of a placed file in it, but not those
-    /// of a symbol instance.
-    fn note(&mut self, art: &SharedArt, n: &Node, around: Around) {
+    /// Notes the shared `art` that `n` shows, and adds it to what is `left` to note when that changes what is
+    /// around it. A group paints the shapes of a placed file in it, but not those of a symbol instance.
+    fn note<'a>(&mut self, art: &'a SharedArt<'_>, n: &Node, around: Around, left: &mut Vec<(&'a Node, Around)>) {
         let here = around.with(n);
         let in_file = Around { blended: false, ..here };
         let in_symbol = Around { painted: false, ..in_file };
@@ -379,25 +380,26 @@ impl ArtAround {
                 if let Some(joined) = join(&mut self.files, &p.key, in_file)
                     && let Some(file) = art.files.get(&p.key)
                 {
-                    self.note(art, file, joined);
+                    left.push((&**file, joined));
                 }
             }
-            NodeKind::SymbolInstance { symbol, .. } => self.note_symbol(art, symbol, in_symbol),
+            NodeKind::SymbolInstance { symbol, .. } => self.note_symbol(art, symbol, in_symbol, left),
             NodeKind::Text(t) => {
-                t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|inline| self.note_symbol(art, &inline.symbol, in_symbol));
+                t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|inline| self.note_symbol(art, &inline.symbol, in_symbol, left));
             }
             _ => {}
         }
         for (i, c) in n.children().into_iter().flatten().enumerate() {
-            self.note(art, c, here.member(n, i));
+            self.note(art, c, here.member(n, i), left);
         }
     }
 
-    fn note_symbol(&mut self, art: &SharedArt, name: &str, around: Around) {
+    /// [`Self::note`] for the symbol `name`.
+    fn note_symbol<'a>(&mut self, art: &'a SharedArt<'_>, name: &str, around: Around, left: &mut Vec<(&'a Node, Around)>) {
         if let Some(joined) = join(&mut self.symbols, name, around)
             && let Some(symbol) = art.symbols.get(name)
         {
-            self.note(art, symbol, joined);
+            left.push((&***symbol, joined));
         }
     }
 }

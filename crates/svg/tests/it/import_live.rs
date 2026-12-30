@@ -2000,11 +2000,13 @@ fn effects_inside_other_art_open_live_where_the_canvas_draws_them() {
         ("a clear member", format!(r#"{rect}<g opacity="0">{rect}</g>"#), [true; 3]),
         ("a faint member in an SVG image", format!("{rect}{}", as_image(&svg(faint))), [false, true, false]),
     ] {
-        for ((effect, filter), live) in inside_effects().into_iter().zip(live) {
+        let effects = ["stylize.innerGlow", "stylize.innerGlow", "stylize.feather"];
+        for (((effect, filter), id), live) in inside_effects().into_iter().zip(effects).zip(live) {
             let (d, warnings) = open(&format!(r#"<defs>{filter}</defs><g filter="url(#f)">{body}</g>"#));
             assert!(warnings.is_empty(), "{what}, {effect}: {warnings:?}");
-            let kept = effect_ids(&d).iter().any(|id| id == "svg.filter");
-            assert_eq!(kept, !live, "{what}, {effect}: {:?}", effect_ids(&d));
+            let ids = effect_ids(&d);
+            let found = ["svg.filter", id].map(|id| ids.iter().filter(|found| *found == id).count());
+            assert_eq!(found, if live { [0, 1] } else { [1, 0] }, "{what}, {effect}: {ids:?}");
         }
     }
     let [_, (_, solid), _] = inside_effects();
