@@ -5845,8 +5845,8 @@ fn any_shown(n: &Node, counts: &dyn Fn(&Node) -> bool, left: &Cell<usize>) -> bo
 
 /// Whether `counts` holds for a member of `n`. The hidden objects and guides in the keys of a blend, and
 /// the painted strokes without width in them, count as the steps draw them: a step can give such a stroke
-/// a width, and can take its other settings from the other key. True too when the steps hold more than
-/// `left` objects.
+/// a width, and can take its other settings from the other key. The boundary of a Repeater does not draw.
+/// True too when the steps hold more than `left` objects.
 pub(super) fn any_drawn_member(n: &Node, counts: impl Fn(&Node) -> bool, left: &Cell<usize>) -> bool {
     /// Whether `holds` accepts a stroke of `key` or of a member of a group. A step copies the blends in its
     /// keys as they are, and those look at their own keys.
@@ -5855,8 +5855,10 @@ pub(super) fn any_drawn_member(n: &Node, counts: impl Fn(&Node) -> bool, left: &
             || matches!(&key.kind, NodeKind::Group { children, .. } if children.iter().any(|child| has_stroke(child, holds)))
     }
 
-    let NodeKind::Blend { children: keys, spec } = &n.kind else {
-        return n.children().into_iter().flatten().any(|member| counts(member));
+    let (keys, spec) = match &n.kind {
+        NodeKind::Blend { children, spec } => (children, spec),
+        NodeKind::Repeat(repeat) => return repeat.repeated().iter().any(|source| counts(source)),
+        _ => return n.children().into_iter().flatten().any(|member| counts(member)),
     };
     // Matched rows can borrow width from a hidden stroke or, for a pattern, an unpainted stroke.
     let gives_width = keys.iter().any(|key| has_stroke(key, |s| s.width > 0.0));
@@ -7664,9 +7666,6 @@ fn shows_overprint(symbols: &vectorcraft_doc::SymbolBoxes<'_>, n: &Node, around:
     let art = pathfinder.then(|| effects::evaluate_container(Some(d), n)).flatten();
     let n = art.as_ref().unwrap_or(n);
     let children = around.for_children(n);
-    if let NodeKind::Repeat(spec) = &n.kind {
-        return spec.repeated().iter().any(|c| shows_overprint(symbols, c, children.for_child(c.id), left));
-    }
     let outlined = |c: &Node| effects::outline_object(Some(d), c);
     !matches!(n.kind, NodeKind::Compound { .. })
         && any_drawn_member(
@@ -8179,6 +8178,36 @@ mod tests {
                 (layer.isolate, layer.knockout) = (false, Knockout::On);
                 assert_eq!(setting_changes_art(&layer), want, "{what} with Knockout Group");
             }
+        }
+    }
+
+    /// A blend mode and an opacity count for the settings of a layer on the art that a Repeater copies, and not
+    /// on its boundary, which does not draw.
+    #[test]
+    fn a_layers_settings_count_the_copied_art_of_a_repeater_and_not_its_boundary() {
+        let square = |id, side, (blend, opacity)| {
+            let path = shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+            let mut n = Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            (n.blend, n.opacity) = (blend, opacity);
+            Arc::new(n)
+        };
+        let (plain, multiply, faint) = ((BlendMode::Normal, 1.0), (BlendMode::Multiply, 1.0), (BlendMode::Normal, 0.5));
+        let cases = [
+            ("a Multiply boundary", plain, multiply, (false, false)),
+            ("a boundary at half opacity", plain, faint, (false, false)),
+            ("copies that Multiply", multiply, plain, (true, true)),
+            ("copies at half opacity", faint, plain, (false, true)),
+        ];
+        for (what, copied, boundary, (blends, knocked_out)) in cases {
+            let spec = vectorcraft_doc::RepeatSpec::repeater(vec![square(1, 10.0, copied)], square(2, 30.0, boundary));
+            let repeater = Node::new(NodeId(3), NodeKind::Repeat(spec));
+            assert_eq!(reads_backdrop(&repeater), blends, "{what} over the art below it");
+            let mut layer = Node::layer(NodeId(4), "Art", vectorcraft_doc::LayerColor::Preset(0));
+            layer.children_mut().unwrap().push(Arc::new(repeater));
+            layer.isolate = true;
+            assert_eq!(setting_changes_art(&layer), blends, "{what} with Isolate Blending");
+            (layer.isolate, layer.knockout) = (false, Knockout::On);
+            assert_eq!(setting_changes_art(&layer), knocked_out, "{what} with Knockout Group");
         }
     }
 

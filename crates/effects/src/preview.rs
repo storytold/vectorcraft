@@ -300,8 +300,12 @@ fn glyph_box_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> 
     {
         // The fills' and characters' strokes and those in inline graphics paint around the glyphs, as
         // in `Node::visual_bounds_with`.
-        let o = if m.preview { n.appearance.outset().max(t.char_paint_outset()).max(drawn.symbols.inline_outset_in(t, a)) } else { 0.0 };
-        return Some(r.inflate(o, o));
+        if !m.preview {
+            return Some(r);
+        }
+        let o = n.appearance.outset().max(t.char_fill_paint_outset()).max(drawn.symbols.inline_outset_in(t, a));
+        let chars = t.char_stroke_outsets_in(a);
+        return Some(r.inflate(o.max(chars.x), o.max(chars.y)));
     }
     None
 }
@@ -2451,8 +2455,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let drawn = ran.as_deref().unwrap_or(n);
         let rows = n.appearance.items.iter().zip(&drawn.appearance.items).enumerate();
         let rows = rows.filter(|(_, (i, _))| evaluated.is_none() && draws(i) && i.effects().iter().any(|e| e.visible));
+        let type_rows = std::cell::LazyCell::new(|| crate::TypeRows::of(self.symbols, n));
         let grown = |(j, (i, shown)): (usize, (&AppearanceItem, &AppearanceItem))| {
             let fx = item_raster(drawn, shown);
+            // The renderer starts these effects of type from its letters, and `b` holds the art itself.
+            if let Some(rows) = &*type_rows {
+                return if fx.is_empty() { None } else { Some(self.grown_extent(rows.painted(i, b)?, &fx)) };
+            }
             // Without raster effects, the copy is measured only here ([`own_raster`]).
             let alone = if fx.is_empty() { Arc::new(with_item_alone(n, i)) } else { self.with_items(n, Items::One(j), || with_item_alone(n, i)) };
             Some(self.grown_extent(self.item_box(&alone)?, &fx))

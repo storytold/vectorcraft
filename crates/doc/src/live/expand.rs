@@ -3365,7 +3365,7 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// ([`crate::blend::steps_outset`]). The paint of a group or layer adds to that of the type, compound
 /// shapes, clip groups and live objects in it, which it goes round, and not to that of paths, images
 /// and symbol instances ([`Node::visual_of_measured_members`]). Unpainted Repeater boundary subtrees
-/// are excluded.
+/// and the strokes that a clip group cuts off ([`painted_past_clip`]) are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
     outset_of(nodes, symbols, Some(false), 0.0, Reshaping::Keeps)
 }
@@ -3400,6 +3400,7 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
         let (art, turns) = match &c.kind {
             NodeKind::Repeat(r) => (r.repeated(), r.turns_copies()),
             NodeKind::Blend { children, spec } => (children.as_slice(), spec.turns_steps()),
+            _ if cuts_off_members(c) => (painted_past_clip(c), false),
             _ => (c.children().map_or(&[][..], |children| children.as_slice()), false),
         };
         let art_turned = turned.map(|turned| turned || turns);
@@ -3425,6 +3426,19 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
     o
 }
 
+/// Returns true when a group or layer clips its members to the clipping path. Pathfinder effects that
+/// replace the members bypass the clip. Trap keeps the clip in place.
+fn cuts_off_members(n: &Node) -> bool {
+    n.clips() && !crate::open_fills::replaces_members(n)
+}
+
+/// The member of clip group or clipping layer `n` whose strokes can paint past the clip: its clipping
+/// path when that paints ([`Node::strokes_past_clip`]), as [`Node::visual_bounds`] measures `n`. The
+/// clip cuts off the strokes of the other members.
+fn painted_past_clip(n: &Node) -> &[Arc<Node>] {
+    n.clipping_path().filter(|clip| clip.strokes_past_clip()).map_or(&[], std::slice::from_ref)
+}
+
 /// How far the characters, the type path and the inline graphics of type `n` reach, or the art that
 /// symbol instance `n` shows, as [`outset_of`] counts them. 0 for any other object.
 fn content_outset(n: &Node, symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>, around: Reshaping) -> f64 {
@@ -3443,7 +3457,9 @@ fn content_outset(n: &Node, symbols: Option<&crate::SymbolBoxes>, turned: Option
             } else {
                 0.0
             };
-            t.char_paint_outset().max(plane).max(path).max(inline)
+            // The copies of a grid lie as their source does. Other live objects can turn the letters.
+            let chars = if turned == Some(false) { t.char_paint_outset() } else { t.char_paint_outset_turned() };
+            chars.max(plane).max(path).max(inline)
         }
         (NodeKind::SymbolInstance { symbol, xf }, Some(s)) => {
             let Some(art) = s.art(symbol) else { return 0.0 };
@@ -3461,20 +3477,23 @@ fn content_outset(n: &Node, symbols: Option<&crate::SymbolBoxes>, turned: Option
 }
 
 /// How much more room than its keys a blend's steps need for the brushed art of the symbol instances in
-/// them: that art can turn more sharply at a step than at either key.
+/// them: that art can turn more sharply at a step than at either key. The instances that a clip group cuts
+/// off ([`painted_past_clip`]) take none.
 pub(crate) fn blend_step_room(keys: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    let mut steps: f64 = 0.0;
-    if let Some(s) = symbols.filter(|s| s.leaves_brush_room()) {
-        for key in keys {
-            key.walk_art(&mut |n| {
-                if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
-                    let pad = |around| s.scaled_brush_pad(n, symbol, *xf, || around);
-                    steps = steps.max(pad(Reshaping::Makes) - pad(Reshaping::Keeps));
-                }
-            });
-        }
+    fn room(n: &Node, s: &crate::SymbolBoxes) -> f64 {
+        let art = match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let pad = |around| s.scaled_brush_pad(n, symbol, *xf, || around);
+                return (pad(Reshaping::Makes) - pad(Reshaping::Keeps)).max(0.0);
+            }
+            NodeKind::Repeat(r) => r.repeated(),
+            _ if cuts_off_members(n) => painted_past_clip(n),
+            _ => n.children().map_or(&[][..], |children| children.as_slice()),
+        };
+        art.iter().map(|c| room(c, s)).fold(0.0, f64::max)
     }
-    steps
+    let Some(s) = symbols.filter(|s| s.leaves_brush_room()) else { return 0.0 };
+    keys.iter().map(|key| room(key, s)).fold(0.0, f64::max)
 }
 
 /// The farthest the character fills and strokes in symbol art `art` can paint past their glyphs in
@@ -3490,6 +3509,7 @@ pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
             own.char_reach.max(shown) * symbols.placed_stretch(symbol, *xf)
         }),
         NodeKind::Repeat(r) => r.reach_of_copies(symbols, |n| max_char_reach(n, symbols)),
+        _ if cuts_off_members(art) => painted_past_clip(art).iter().map(|n| max_char_reach(n, symbols)).fold(0.0, f64::max),
         _ => art.children().into_iter().flatten().map(|n| max_char_reach(n, symbols)).fold(0.0, f64::max),
     }
 }

@@ -107,8 +107,11 @@ impl Measure {
             && let Some(ink) = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).ink_bounds()
         {
             let r = t.xf.transform_rect_bbox(ink);
-            let o = if self.preview { t.char_paint_outset().max(d.symbol_boxes().inline_outset(t)) } else { 0.0 };
-            return Some(r.inflate(o, o));
+            if !self.preview {
+                return Some(r);
+            }
+            let (chars, o) = (t.char_stroke_outsets(), t.char_fill_paint_outset().max(d.symbol_boxes().inline_outset(t)));
+            return Some(r.inflate(o.max(chars.x), o.max(chars.y)));
         }
         effects::preview::bounds_of(d, &[id], self.preview)
     }

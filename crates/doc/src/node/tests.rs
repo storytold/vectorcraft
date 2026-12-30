@@ -1110,6 +1110,84 @@ fn perspective_type_visual_bounds_use_the_larger_character_stroke_margin_on_both
     assert!((outset - mx.max(my)).abs() < 1e-9, "{outset}, not {mx} or {my}");
 }
 
+/// Type stretched three times as wide as it is tall has character strokes that reach three times as far
+/// across. A live object leaves room for that wider reach, also for type skewed so that the strokes
+/// reach farthest at a slant, where it can turn the letters.
+#[test]
+fn live_objects_leave_room_for_the_wider_character_strokes_of_unevenly_scaled_type() {
+    use crate::text::{CharStyle, TextObject};
+    let style = CharStyle { stroke: vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), stroke_width: 4.0, ..Default::default() };
+    let type_with = |xf: Affine| {
+        let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Ab", style.clone());
+        t.xf = xf;
+        [Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(t))))]
+    };
+    let wide = type_with(Affine::scale_non_uniform(3.0, 1.0));
+    let (still, bent) = (crate::live::max_outset(&wide, None), crate::live::max_outset_enveloped(&wide, None));
+    assert!((still - 6.0).abs() < 1e-9 && (bent - 6.0).abs() < 1e-9, "half of 4 pt, three times as wide: {still}, {bent}");
+    // Turned by 45 degrees, the strokes reach 6 pt along the slant and less along both axes.
+    let slanted = type_with(craft_geom::rotate_deg(45.0) * Affine::scale_non_uniform(3.0, 1.0));
+    let margins = slanted[0].char_stroke_outsets();
+    let along = margins.x.max(margins.y);
+    let (still, turned) = (crate::live::max_outset(&slanted, None), crate::live::max_outset_turned(&slanted, None, true));
+    assert!((still - along).abs() < 1e-9, "copies that lie as their source: {still}, not {along}");
+    assert!(along < 5.0 && (turned - 6.0).abs() < 1e-9, "copies that turn: {turned}, past {along}");
+    // Align to Path turns the steps of a blend, also along the lines between its keys.
+    let blend = |orientation| {
+        let spec = crate::BlendSpec { orientation, ..Default::default() };
+        let children = vec![slanted[0].clone(), slanted[0].clone()];
+        crate::live::max_outset(&[Arc::new(Node::new(NodeId(2), NodeKind::Blend { children, spec: Box::new(spec) }))], None)
+    };
+    let (still, turned) = (blend(crate::BlendOrientation::default()), blend(crate::BlendOrientation::AlignToPath));
+    assert!((still - along).abs() < 1e-9 && (turned - 6.0).abs() < 1e-9, "steps on the page: {still}, on the path: {turned}");
+}
+
+/// A live object leaves room for the strokes that a clip group in it draws: those of its clipping path,
+/// and not those of the art it clips.
+#[test]
+fn live_objects_leave_no_room_for_strokes_that_a_clip_cuts_off() {
+    use vectorcraft_color::{Color, Paint};
+    let square = |id, width: f64| {
+        let stroke = if width > 0.0 { Paint::solid(Color::BLACK) } else { Paint::None };
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::basic(Paint::None, stroke, width)))
+    };
+    let outsets = |n: Arc<Node>| {
+        let content = std::slice::from_ref(&n);
+        [crate::live::max_outset(content, None), crate::live::max_outset_enveloped(content, None)]
+    };
+    let [path, _] = outsets(square(1, 10.0));
+    assert!(path >= 5.0, "half of the 10 pt stroke on its own: {path}");
+    let clip_group = |members: Vec<Arc<Node>>| Arc::new(Node::new(NodeId(3), NodeKind::Group { children: members, clip: true }));
+    for (clip, member, want) in [(0.0, 40.0, 0.0), (10.0, 40.0, path), (10.0, 0.0, path)] {
+        let members = vec![square(1, clip), square(2, member)];
+        let mut layer = Node::layer(NodeId(3), "Layer", LayerColor::Preset(0));
+        let NodeKind::Layer { children, clip: clips, .. } = &mut layer.kind else { panic!("a layer") };
+        (*children, *clips) = (members.clone(), true);
+        // Divide draws every piece of the layer's members, without the clip.
+        let mut divided = layer.clone();
+        divided.appearance.effects = vec![crate::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true }];
+        let mut trapped = layer.clone();
+        trapped.appearance.effects = vec![crate::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true }];
+        for (what, n) in [("group", clip_group(members)), ("layer", Arc::new(layer)), ("layer with Trap", Arc::new(trapped))] {
+            assert_eq!(outsets(n), [want; 2], "a {what}: a clipping path with a stroke of {clip} pt over art with one of {member} pt");
+        }
+        let widest = outsets(square(2, clip.max(member)));
+        assert_eq!(outsets(Arc::new(divided)), widest, "a layer with Divide: strokes of {clip} pt and {member} pt");
+    }
+    // Between an inside stroke and a centered one, the steps of a blend can paint past both keys, but not
+    // past the clipping paths.
+    let mut inside = Node::clone(&square(2, 40.0));
+    inside.appearance.stroke_mut().unwrap().align = crate::StrokeAlign::Inside;
+    let inside = Arc::new(inside);
+    let blend = |keys: Vec<Arc<Node>>| Arc::new(Node::new(NodeId(4), NodeKind::Blend { children: keys, spec: Box::default() }));
+    let [open, _] = outsets(blend(vec![inside.clone(), square(2, 40.0)]));
+    assert!(open >= 20.0, "half of the 40 pt stroke of the steps: {open}");
+    for (clip, want) in [(0.0, 0.0), (10.0, path)] {
+        let keys = vec![clip_group(vec![square(1, clip), inside.clone()]), clip_group(vec![square(1, clip), square(2, 40.0)])];
+        assert_eq!(outsets(blend(keys)), [want; 2], "a blend of clip groups whose clipping paths have a stroke of {clip} pt");
+    }
+}
+
 /// Strokes outlined under uneven scaling grow with a projection that enlarges them, while their
 /// contour distance stays in document units.
 #[test]

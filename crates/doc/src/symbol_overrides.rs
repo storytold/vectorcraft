@@ -611,7 +611,7 @@ pub(crate) fn parts_widened_by_paint(
 /// strokes them with a solid paint.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TypeReach {
-    /// [`crate::TextObject::char_paint_outset`].
+    /// [`crate::TextObject::char_paint_outset_turned`].
     outset: f64,
     /// [`crate::TextObject::char_paint_radius`].
     radius: f64,
@@ -631,7 +631,7 @@ impl TypeReach {
             let mut n = n.clone();
             stroked.apply(&mut n, None, None);
             if let NodeKind::Text(t) = &n.kind {
-                most.outset = most.outset.max(t.char_paint_outset());
+                most.outset = most.outset.max(t.char_paint_outset_turned());
                 most.radius = most.radius.max(t.char_paint_radius(n.projection().as_ref()));
                 most.stretch = most.stretch.max(crate::image_quad::max_stretch(t.xf));
             }
@@ -1368,6 +1368,18 @@ mod tests {
             assert_eq!(widened_by(&group, &[clip]), Some(&[clip][..]));
             assert_eq!(widened_by(&group, &[1 - clip]), None, "the clipped art");
         }
+    }
+
+    /// An instance can turn the art, so the stroke that an override paints on type stretched at a slant
+    /// reaches as far as the longest stretch takes it, which is farther than along the axes.
+    #[test]
+    fn the_reach_of_an_overridden_type_stroke_holds_at_any_turn_of_the_art() {
+        let style = crate::CharStyle { stroke_width: 4.0, ..Default::default() };
+        let mut t = crate::TextObject::point(craft_geom::Point::ZERO, "Ab", style);
+        t.xf = craft_geom::rotate_deg(45.0) * craft_geom::Affine::scale_non_uniform(3.0, 1.0);
+        let reach = TypeReach::of(&Node::new(NodeId(1), NodeKind::Text(Box::new(t))));
+        // Half of 4 pt, three times as far. Along both axes the stroke reaches less than 5 pt.
+        assert!((reach.outset - 6.0).abs() < 1e-9 && (reach.radius - 6.0).abs() < 1e-9, "{reach:?}");
     }
 
     /// The art of a symbol instance takes its effects without its visible Pathfinder effects, and

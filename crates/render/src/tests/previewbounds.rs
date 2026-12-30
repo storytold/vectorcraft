@@ -1636,6 +1636,51 @@ fn type_with_a_shadow_on_its_own_fill_measures_as_it_is_painted() {
     }
 }
 
+/// The image that a Rasterize on white makes of type has the room of the shadows on the type's own fills
+/// and strokes. They fall from the letters, and not from the strokes of the characters or the painted
+/// frame around the letters. Blanks cast none.
+#[test]
+fn an_image_of_type_has_the_room_of_the_shadows_around_its_letters() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let frame = Rect::new(40.0, 40.0, 340.0, 340.0);
+    for (what, text, characters, framed, stroke) in [
+        ("point type with stroked characters", "HI", 8.0, false, 0.0),
+        ("a word in the corner of a painted frame", "HI", 0.0, true, 0.0),
+        ("blanks in a painted frame", "   ", 0.0, true, 0.0),
+        ("point type with stroked characters and a stroke of its own", "HI", 8.0, false, 6.0),
+    ] {
+        let paint = if characters > 0.0 { black() } else { Paint::None };
+        let style = vectorcraft_doc::CharStyle { stroke: paint, stroke_width: characters, ..Default::default() };
+        let mut t = vectorcraft_doc::TextObject::point(Point::new(100.0, 100.0), text, style);
+        if framed {
+            t.xf = Affine::IDENTITY;
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(black(), Paint::None, 0.0)));
+        }
+        let (layout, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), &t);
+        t.cached_bounds = Some(layout.bounds);
+        t.cached_ink = Some((layout.bounds, ink));
+        let letters = t.xf.transform_rect_bbox(layout.bounds);
+        let mut d = doc();
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let mut row = if stroke > 0.0 {
+            // Round joins reach half the width, and miter joins could reach further.
+            let join = vectorcraft_doc::LineJoin::Round;
+            AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer { join, ..vectorcraft_doc::StrokeLayer::new(black(), stroke) })
+        } else {
+            AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(black()))
+        };
+        *row.effects_mut() = vec![shadow(20.0, 0.0)];
+        n.appearance.items = vec![row];
+        let measured = assert_measured_as_painted(d, with(n, &[rasterize(true, false, 0.0)]), 1.5, what);
+        // The room is as wide on each side as the shadow is long, past the letters and the row's stroke.
+        let shadowed = letters.inflate(20.0 + stroke / 2.0, 20.0 + stroke / 2.0);
+        let art = if framed { frame } else { letters.inflate(characters / 2.0, characters / 2.0) };
+        let expected = if ink.is_some() { art.union(shadowed) } else { art };
+        assert!(near(measured, expected, 1.5), "{what}: {measured:?}, not {expected:?}");
+    }
+}
+
 /// A stroke of no weight with a Rasterize on white measures as the image it paints, over the box of
 /// the path. Create Clipping Mask clips the image to the stroke's empty outline, and a Rasterize
 /// without a background has nothing to draw.

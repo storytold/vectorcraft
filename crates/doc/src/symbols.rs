@@ -5896,6 +5896,28 @@ mod tests {
         }
     }
 
+    /// The art that a clip group cuts off takes no room past the group: neither the brushed art of an
+    /// instance in the steps of a blend, nor the character strokes of type in a symbol.
+    #[test]
+    fn clipped_brush_art_and_character_strokes_take_no_room() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut angle = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), 1.0);
+        angle.appearance.stroke_mut().unwrap().brush = Some("Bar".into());
+        symbol(&mut d, "Angle", vec![angle]);
+        let style = crate::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 10.0, ..Default::default() };
+        let text = crate::TextObject::point(Point::ZERO, "Ab", style);
+        let nib = instance(&mut d, "Angle", Affine::IDENTITY);
+        let letters = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let mask = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), 0.0));
+        let group = |art: Node, clip: bool| Arc::new(Node::new(NodeId(90), NodeKind::Group { children: vec![mask.clone(), Arc::new(art)], clip }));
+        let boxes = d.symbol_boxes().with_brush_art(least_brush_reach);
+        let steps = |clip: bool| crate::live::blend_step_room(&[group(nib.clone(), clip), group(nib.clone(), clip)], Some(&boxes));
+        let characters = |clip: bool| crate::live::max_char_reach(&group(letters.clone(), clip), &boxes);
+        let shown = (steps(false), characters(false));
+        assert!(shown.0 > 0.0 && (shown.1 - 5.0).abs() < 1e-9, "without a clip: {shown:?}");
+        assert_eq!((steps(true), characters(true)), (0.0, 0.0));
+    }
+
     #[test]
     fn effect_reaches_are_measured_once_for_each_linear_part_and_up_to_a_limit() {
         // `Leaf` holds a square; `Holder` and `Other` each hold an instance of `Leaf`.
