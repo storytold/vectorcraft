@@ -2720,11 +2720,10 @@ fn expand_node_except(
     let _marks = super::intertwine::marks_around(d, id);
     let _shapes = effects::TypeOnOnePath::under_ancestors_of(d, id);
     let next = d.peek_next_id();
-    // Only the art of a symbol holds a blend that [`settle_expanded_ids`] can refuse.
-    let mut places_symbol = false;
-    n.walk(&mut |n| places_symbol |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
-    let document_before = places_symbol.then(|| d.clone());
+    // Art from outside the layers has the ids that [`settle_expanded_ids`] can refuse.
+    let document_before = shows_stored_art(&n).then(|| d.clone());
     let budget = (raster.images, raster.pixels, raster.blends_lost, raster.wrap_dropped);
+    let left = raster.left_counts();
     let mut listed = vec![];
     let (at, m) = match clip_place(d, id) {
         Some(ClipPlace::Clips(group)) => (group, expanded_clip_alone(d, group, brushes, skip, &mut listed, raster)),
@@ -2786,6 +2785,7 @@ fn expand_node_except(
             }
             (raster.images, raster.pixels, raster.blends_lost, raster.wrap_dropped) = budget;
             raster.effects_left += 1;
+            raster.leave_parent(left);
             // The blend's own limit or a shortage of ids can also leave the object whole.
             raster.refusals += usize::from(raster.refusals == refusals);
             raster.note_refused(at, refusals);
@@ -2796,6 +2796,20 @@ fn expand_node_except(
         }
     }
     out.extend(listed.into_iter().map(|(id, _)| id));
+}
+
+/// Does `n`, or an object in it or in their opacity masks, show art that is stored outside the layers:
+/// a symbol's, as an instance or an inline graphic of type, or a placed document's?
+fn shows_stored_art(n: &Node) -> bool {
+    let mut shows = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+        shows |= match &n.kind {
+            NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => true,
+            NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
+            _ => false,
+        };
+    });
+    shows
 }
 
 /// Give the objects in `m`, art that takes the place of object `at` of `d`, ids that no other object has.

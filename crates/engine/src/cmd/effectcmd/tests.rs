@@ -362,6 +362,174 @@ fn a_random_blend_in_a_symbol_mask_counts_toward_the_object_limit() {
     }
 }
 
+/// A square whose opacity mask, which does not move with it, blends two squares with random moves.
+fn square_masked_by_a_random_blend(d: &mut vectorcraft_doc::Document) -> vectorcraft_doc::Node {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Node, OpacityMask};
+
+    let square = |d: &mut vectorcraft_doc::Document, x: f64| {
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 100.0, x + 20.0, 120.0));
+        Node::path(d.alloc_id(), shape, Appearance::default_art())
+    };
+    let keys = [100.0, 140.0].map(|x| {
+        let mut key = square(d, x);
+        key.appearance.effects.push(effects::new_effect("distort.transform", &json!({"random": true, "moveH": 10})).unwrap());
+        Arc::new(key)
+    });
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec });
+    let mut n = square(d, 100.0);
+    let mut mask = OpacityMask::new(blend, false);
+    mask.linked = false;
+    n.extras_mut().mask = Some(Box::new(mask));
+    n
+}
+
+/// A document with one object, listed with it, that shows a square masked by a random blend and casts a
+/// shadow: a symbol instance, type with an inline graphic, or a placed document.
+fn document_showing_stored_art(what: &str) -> (vectorcraft_doc::Document, NodeId) {
+    use craft_geom::{Affine, Point, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::text::{InlineArt, TextRun};
+    use vectorcraft_doc::{Document, ImageBlob, LinkInfo, Node, PlacedDocument, Symbol, TextObject};
+
+    let mut d = Document::new(400.0, 400.0);
+    let kind = if what == "placed document" {
+        let mut file = Document::new(400.0, 400.0);
+        file.raise_next_id(1_000);
+        let square = square_masked_by_a_random_blend(&mut file);
+        let art = Node::group(file.alloc_id(), vec![Arc::new(square)]);
+        let p = PlacedDocument {
+            link: LinkInfo::new("expand-stored-art.vectorcraft"),
+            key: "engine-expand-stored-art".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 400.0,
+            height: 400.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", b"expand-stored-art".to_vec());
+        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 400.0, 400.0)));
+        d.images.insert(p.key.clone(), blob);
+        NodeKind::PlacedDocument(Box::new(p))
+    } else {
+        let art = Arc::new(square_masked_by_a_random_blend(&mut d));
+        d.symbols.push(Symbol { name: "Box".into(), art, dynamic: false });
+        if what == "inline graphic" {
+            let mut text = TextObject::point(Point::new(100.0, 200.0), "A", Default::default());
+            text.runs.push(TextRun::inline(InlineArt::new("Box"), Default::default()));
+            NodeKind::Text(Box::new(text))
+        } else {
+            NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY }
+        }
+    };
+    let id = d.alloc_id();
+    let mut n = Node::new(id, kind);
+    for (effect, params) in [("distort.transform", json!({"moveH": 10})), ("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 2}))] {
+        n.appearance.effects.push(effects::new_effect(effect, &params).unwrap());
+    }
+    let layer = d.default_layer().unwrap();
+    d.insert(Some(layer), 0, n).unwrap();
+    (d, id)
+}
+
+/// An object whose expanded art would have too many objects, or gets no ids, stays as it is, and the
+/// document does not keep the image made of its shadow. The raster budget gets back what the image took.
+#[test]
+fn an_object_left_whole_leaves_no_image_of_its_stored_art() {
+    for what in ["symbol instance", "inline graphic", "placed document"] {
+        let (d, id) = document_showing_stored_art(what);
+        let expand = |objects_left, next_id| {
+            let mut d = d.clone();
+            d.raise_next_id(next_id);
+            let mut budget = super::RasterBudget { objects_left, ..super::RasterBudget::new() };
+            let mut out = vec![];
+            super::expand_node(&mut d, id, &[], &mut out, &mut budget);
+            (d, budget, out)
+        };
+        let (expanded, budget, out) = expand(1_000, 0);
+        assert_eq!((budget.effects_left, budget.left), (0, 0), "{what}");
+        assert!(out.contains(&id), "{what}");
+        assert!(expanded.images.len() > d.images.len(), "{what}: the shadow becomes an image");
+        assert!(budget.images < super::MAX_RASTER_IMAGES, "{what}");
+
+        let spent = 1_000 - budget.objects_left;
+        assert!(spent > 0, "{what}");
+        // One object too few, then no id left below the limit of 2^62.
+        for (objects_left, next_id) in [(spent - 1, 0), (1_000, 1 << 62)] {
+            let (whole, budget, out) = expand(objects_left, next_id);
+            let mut before = d.clone();
+            before.raise_next_id(whole.peek_next_id());
+            assert!(whole == before, "{what}: {objects_left} objects, next id {next_id}");
+            assert!(out.is_empty(), "{what}");
+            assert_eq!((budget.images, budget.pixels), (super::MAX_RASTER_IMAGES, super::MAX_RASTER_PIXELS), "{what}");
+            assert_eq!((budget.effects_left, budget.left), (1, 0), "{what}");
+            assert!(budget.refused.contains(&id), "{what}");
+        }
+    }
+}
+
+/// A group left whole is counted once for each reason, not once for each member that has it.
+#[test]
+fn a_group_left_whole_without_ids_counts_once_for_each_reason() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Node;
+
+    let (mut d, instance) = document_showing_stored_art("symbol instance");
+    d.node_mut(instance).unwrap().appearance.effects.retain(|e| e.id == "distort.transform");
+    let shadowed = [200.0, 300.0].map(|x| {
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 100.0, x + 20.0, 120.0));
+        let mut n = Node::path(d.alloc_id(), shape, vectorcraft_doc::Appearance::default_art());
+        n.appearance.effects.push(effects::new_effect("stylize.dropShadow", &json!({"x": 5, "y": 5})).unwrap());
+        Arc::new(n)
+    });
+    let members = std::iter::once(Arc::new(d.node(instance).cloned().unwrap())).chain(shadowed).collect();
+    d.remove(instance).unwrap();
+    let group = Node::group(d.alloc_id(), members);
+    let id = group.id;
+    let layer = d.default_layer().unwrap();
+    d.insert(Some(layer), 0, group).unwrap();
+
+    let expand = |next_id| {
+        let mut d = d.clone();
+        d.raise_next_id(next_id);
+        let mut budget = super::RasterBudget { images: 0, ..super::RasterBudget::new() };
+        super::expand_node(&mut d, id, &[], &mut vec![], &mut budget);
+        (d.layers, (budget.left, budget.effects_left))
+    };
+    let (layers, left) = expand(0);
+    assert!(layers != d.layers, "the instance expands");
+    assert_eq!(left, (2, 0), "both shadows stay");
+    let (layers, left) = expand(1 << 62);
+    assert!(layers == d.layers);
+    assert_eq!(left, (1, 1));
+}
+
+/// Expand Appearance reports an instance that gets no ids for its art with the error for a geometry effect
+/// that could not be applied in full, or with that warning when another object expands.
+#[test]
+fn an_instance_without_ids_for_its_art_is_reported() {
+    let (mut s, square) = session_with_rect();
+    s.execute("select.set", &json!({"ids": [square.0]})).unwrap();
+    let id = s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"ids": [id], "effect": "distort.transform", "params": {"moveH": 10}})).unwrap();
+    let other = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"ids": [other], "effect": "path.offsetPath", "params": {"offset": 5}, "item": null})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).raise_next_id(1 << 62);
+    let before = s.doc().unwrap().doc.clone();
+
+    let error = s.execute("effect.expandAppearance", &json!({"ids": [id]})).unwrap_err();
+    assert_eq!(error.to_string(), super::EFFECT_INCOMPLETE);
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    let result = s.execute("effect.expandAppearance", &json!({"ids": [id, other]})).unwrap();
+    assert_eq!(result["ids"], json!([other]));
+    assert_eq!(result["warning"], super::EFFECTS_LEFT);
+    assert_eq!(node(&s, NodeId(id)), *before.node(NodeId(id)).unwrap());
+    assert!(node(&s, NodeId(other)).appearance.effects.is_empty());
+}
+
 /// Expand Appearance expands what a clipping path paints once to check it. The objects made for that
 /// check are given back, so the paint counts once.
 #[test]
