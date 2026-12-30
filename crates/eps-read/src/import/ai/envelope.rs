@@ -1460,6 +1460,9 @@ pub struct WarpedTypeSave {
     /// How many comparisons with pages were made, for type and paths written live or not
     /// ([`MAX_PAGE_COMPARISONS`]).
     compared: usize,
+    /// How many comparisons with pages the envelopes, images and paths on the layers take
+    /// ([`Self::left_for_masks`]).
+    on_layers: usize,
     /// What geometry effects may still make for the comparisons, of what is written live or not
     /// ([`SAVE_WORK`]).
     pub work: EffectWork,
@@ -1500,15 +1503,28 @@ impl WarpedTypeSave {
     /// half of what the comparisons may differ by on a page, or [`PATH_SHARES`] of one that one of
     /// `others` is on, whatever those differ by, and the comparisons `others` leave.
     pub fn new(boxes: impl IntoIterator<Item = Rect>, others: &[Option<Rect>], paths: &[Option<Rect>]) -> Self {
+        Self::with_definitions(boxes, others, paths, 0)
+    }
+
+    /// Like [`Self::new`], with `definitions` additional images or envelopes that reserve checks and
+    /// page comparisons for type. The mask budget counts only the page comparisons for `others` and `paths`.
+    pub fn with_definitions(boxes: impl IntoIterator<Item = Rect>, others: &[Option<Rect>], paths: &[Option<Rect>], definitions: usize) -> Self {
         let pages = compared_pages(boxes);
-        let room = MAX_CHECKED.saturating_sub(others.len().saturating_add(paths.len()));
+        let room = MAX_CHECKED.saturating_sub(others.len().saturating_add(paths.len()).saturating_add(definitions));
         let (mut spent, mut own) = (Spent::default(), Spent::default());
-        // With no room and no paths, nothing is compared.
-        for &page in pages.iter().filter(|_| room > 0 || !paths.is_empty()) {
+        let mut on_layers = 0usize;
+        for &page in &pages {
             let there = |boxes: &[Option<Rect>]| boxes.iter().filter(|b| on_page(b.map_or(page, around), page).is_some()).count();
             let (before, warped) = (there(others), there(paths));
-            if before + warped > 0 {
-                spent.compared = spent.compared.saturating_add(before + warped);
+            on_layers = on_layers.saturating_add(before + warped);
+            let before = before.saturating_add(if on_page(page, page).is_some() { definitions } else { 0 });
+            // With no room and no paths, nothing is compared.
+            if room == 0 && paths.is_empty() {
+                continue;
+            }
+            let reserved = before.saturating_add(warped);
+            if reserved > 0 {
+                spent.compared = spent.compared.saturating_add(reserved);
                 spent.set(page, MAX_DIFFERENCE / 2.0, MAX_SOLID_DIFFERENCE / 2.0);
             }
             // One limit holds the comparisons with every page, with a path on it or not.
@@ -1529,9 +1545,17 @@ impl WarpedTypeSave {
             left: MAX_CHECKED,
             room,
             compared: 0,
+            on_layers,
             work: save_work(),
             brushes: Brushes::default(),
         }
+    }
+
+    /// How many of the [`MAX_PAGE_COMPARISONS`] the envelopes, images and paths on the layers, and the
+    /// type with `typed` of them, leave for the objects in opacity masks, which the reader compares last
+    /// ([`WarpedType::settle_masked`]).
+    pub fn left_for_masks(&self, typed: usize) -> usize {
+        MAX_PAGE_COMPARISONS.saturating_sub(self.on_layers.saturating_add(typed))
     }
 
     /// How many more objects of type may be written live.

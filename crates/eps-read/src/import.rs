@@ -135,7 +135,7 @@ pub(crate) use ai::principal_axes;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::with_type_paint_limit;
 pub use ai::{
-    BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, CopyChecks, DEFORM_PLUGIN, EVEN_ALONG_CURVES_KEY, EnvelopeGridPoint,
+    BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushWork, BrushesRead, CopyChecks, DEFORM_PLUGIN, EVEN_ALONG_CURVES_KEY, EnvelopeGridPoint,
     IMAGE_RASTER_EFFECTS, KEEP_STROKE_WEIGHT_KEY, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS,
     MAX_BRUSHED_ART, MAX_BRUSHED_TYPE, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_FLOWED_TEXT, MAX_GRADIENT_STOPS, MAX_KEY_SLOTS,
     MAX_LISTED, MAX_LISTED_NAME, MAX_MESH_LINK_BYTES, MAX_MESH_SIDE, MAX_ON_PATH_IDS, MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATH_WARPS,
@@ -157,7 +157,7 @@ pub use ai::{MAX_DASH_CHECKS, aligns_dashes, dashed_path_opens_live, dashed_type
 pub use ai::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{MAX_OUTLINE_LINES, OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
-pub use ai::{MAX_PAGE_COMPARISONS, compared_pages, page_comparisons};
+pub use ai::{MAX_PAGE_COMPARISONS, compared_in_mask, compared_pages, page_comparisons, shown_in_masks};
 pub use ai::{PathShares, bends_path, blurs_follow, image_checks, path_row_takes, stores_too_many, without_raster_effects};
 pub use ate::mojikumi as mojikumi_file;
 pub use ate::{

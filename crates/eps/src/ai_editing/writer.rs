@@ -66,8 +66,8 @@ pub(super) use on_path::ON_PATH;
 pub(super) use on_path::unbaked_on_path;
 #[cfg(test)]
 pub(super) use styles::{
-    COPY_WORK, DEFINITION_STYLES, FOLDED_STYLES, OUTLINE_WORK, OUTLINES_READ, PANEL_DISTORTS, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS,
-    TYPE_DISTORTS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance,
+    APPLIED_PATHFINDERS, COPY_WORK, DEFINITION_STYLES, FOLDED_STYLES, MASK_COMPARISONS, OUTLINE_WORK, OUTLINES_READ, PANEL_DISTORTS, PANEL_EMPTY,
+    PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_DISTORTS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance,
 };
 pub(super) use styles::{
     LARGE_CANVAS_STYLES, StyledMap, UnbakedType, WARPED_PATHS, WarpedArt, applied_groups, baked_copies_lose_warp, defined_groups, style_links,
@@ -254,15 +254,17 @@ struct Charges {
     kept_links: usize,
     /// The objects written with a style ([`styles::Styles::used`]).
     styled: usize,
-    /// The reader's work comparing the colors of brushed paths ([`brushes::Brushes::compared`]), and
-    /// that for the paths in the definitions written.
-    compared: usize,
-    kept_compared: usize,
+    /// What the reader spends on brushed paths ([`brushes::Brushes::compared`]), and what it spends on
+    /// those in the definitions written.
+    compared: crate::import::BrushWork,
+    kept_compared: crate::import::BrushWork,
     /// The reader's checks left ([`Writer::checks_left`]), and those the definitions written took.
     checks_left: usize,
     kept_checks: usize,
-    /// [`Writer::page_comparisons`], which the art in definitions takes none of.
+    /// [`Writer::page_comparisons`] and [`Writer::mask_comparisons_left`], which the art in definitions
+    /// takes none of.
     page_comparisons: usize,
+    mask_comparisons_left: usize,
     /// The images written without their Warp for lack of a check, and those in the definitions written.
     drawn_warps: usize,
     kept_drawn_warps: usize,
@@ -574,8 +576,8 @@ pub(super) struct Writer<'a> {
     definition_tile_work: usize,
     /// The objects in those definitions written with the graphic style they are linked to.
     definition_links: usize,
-    /// The reader's work comparing the colors of the brushed paths in those definitions.
-    definition_compared: usize,
+    /// What the reader spends on the brushed paths in those definitions.
+    definition_compared: crate::import::BrushWork,
     /// The reader's checks the art in those definitions takes ([`Self::checks_left`]).
     definition_checks: usize,
     /// How many images with a Warp or Transforms were written as their drawn look with too few checks
@@ -939,6 +941,13 @@ pub(super) struct Writer<'a> {
     /// those pages once one of them is written ([`Self::compared_pages`]).
     page_comparisons: usize,
     compared_pages: Option<Arc<[craft_geom::Rect]>>,
+    /// How many pages the reader compares each object that shows in the layers' opacity masks with, by
+    /// id, once there may be too many comparisons ([`Self::weigh_masked`]), and how many more it makes
+    /// for such objects written live.
+    mask_pages: HashMap<NodeId, usize>,
+    mask_comparisons_left: usize,
+    /// The reader counts these members and their masks in the page comparisons for their group.
+    mask_members_compared_together: bool,
     /// The comparisons of paths (with a Warp or an effect on a fill or stroke) and type (with a Warp)
     /// with their drawn looks, once there is one ([`Self::path_reads`], [`Self::warp_reads`]).
     warped_type: Option<crate::import::WarpedTypeSave>,
@@ -1218,6 +1227,9 @@ impl<'a> Writer<'a> {
             checks_left: crate::import::ENVELOPE_CHECKS,
             page_comparisons: 0,
             compared_pages: None,
+            mask_pages: HashMap::new(),
+            mask_comparisons_left: crate::import::MAX_PAGE_COMPARISONS,
+            mask_members_compared_together: false,
             warped_type: None,
             stroke_bound_pairs: crate::import::MAX_FILE_LOOK_PAIRS,
             effect_work: crate::import::save_work(),
@@ -1273,7 +1285,7 @@ impl<'a> Writer<'a> {
             symbols_left_out: 0,
             definition_objects: 0,
             definition_links: 0,
-            definition_compared: 0,
+            definition_compared: crate::import::BrushWork::default(),
             definition_checks: 0,
             drawn_warps: 0,
             definition_drawn_warps: 0,
@@ -1434,6 +1446,7 @@ impl<'a> Writer<'a> {
             checks_left: self.checks_left,
             kept_checks: self.definition_checks,
             page_comparisons: self.page_comparisons,
+            mask_comparisons_left: self.mask_comparisons_left,
             drawn_warps: self.drawn_warps,
             kept_drawn_warps: self.definition_drawn_warps,
             image_shapes: self.image_shapes,
@@ -1576,7 +1589,7 @@ impl<'a> Writer<'a> {
         self.definition_copied_anchors = c.kept_copied_anchors + (self.copied_anchors - c.copied_anchors);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
         self.styles.keep_uses(c.styled);
-        self.definition_compared = c.kept_compared + (self.brush_set.compared() - c.compared);
+        self.definition_compared = c.kept_compared.plus(self.brush_set.compared().less(c.compared));
         self.definition_checks = c.kept_checks + (c.checks_left - self.checks_left);
         self.definition_drawn_warps = c.kept_drawn_warps + (self.drawn_warps - c.drawn_warps);
         self.definition_image_shapes = c.kept_image_shapes.plus(self.image_shapes.less(c.image_shapes));
@@ -1623,9 +1636,9 @@ impl<'a> Writer<'a> {
     /// Art written since `c` as `lines` is not used: the objects, symbol art, pattern tiles and anchors
     /// of copies charged since, the mesh patches and piece stops its gradients used, the bytes of swatch
     /// names of its gradient meshes ([`Self::mesh_link_bytes`]), the objects counted as
-    /// written with a style, the reader's work comparing the colors of brushed paths
-    /// ([`Self::compare_back`]), its checks ([`Self::checks_left`], [`Self::copies_left`],
-    /// [`Self::dash_checks_left`]) and its comparisons with pages ([`Self::page_comparisons`]), the room
+    /// written with a style, what the reader spends on brushed paths ([`Self::compare_back`]), its checks ([`Self::checks_left`], [`Self::copies_left`],
+    /// [`Self::dash_checks_left`]) and its comparisons with pages ([`Self::page_comparisons`],
+    /// [`Self::mask_comparisons_left`]), the room
     /// taken by images with Transforms or a Warp ([`Self::image_shapes`]), the images
     /// they left no room for their effects ([`Self::image_effects_short`],
     /// [`Self::image_effects_crowded`]), the shaped images with effects
@@ -1647,7 +1660,7 @@ impl<'a> Writer<'a> {
         self.styles.take_back_uses(c.styled);
         self.compare_back(c);
         self.checks_left = c.checks_left - (self.definition_checks - c.kept_checks);
-        self.page_comparisons = c.page_comparisons;
+        (self.page_comparisons, self.mask_comparisons_left) = (c.page_comparisons, c.mask_comparisons_left);
         self.drawn_warps = c.drawn_warps + (self.definition_drawn_warps - c.kept_drawn_warps);
         self.image_shapes = c.image_shapes.plus(self.definition_image_shapes.less(c.kept_image_shapes));
         if self.drawn_warps == 0 {
@@ -1724,10 +1737,10 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Give back the reader's work comparing the colors of the brushed paths checked since `c`, except
-    /// those of the definitions written since.
+    /// Give back what the reader spends on the brushed paths checked since `c`, except those of the
+    /// definitions written since.
     fn compare_back(&mut self, c: Charges) {
-        self.brush_set.compare_back(c.compared + (self.definition_compared - c.kept_compared));
+        self.brush_set.compare_back(c.compared.plus(self.definition_compared.less(c.kept_compared)));
     }
 
     /// Take back the warnings after the first `before`, whose art is written again another way. Those

@@ -24517,6 +24517,24 @@ fn an_object_takes_a_comparison_for_each_page_it_is_on() {
     assert_eq!([takes(20.0, 40.0), takes(320.0, 340.0), takes(20.0, 340.0), takes(230.0, 260.0)], [2, 1, 3, 0]);
 }
 
+/// The objects in opacity masks have the comparisons with pages that the envelopes, images and paths on the
+/// layers and the type leave, also when those take every check: one for each page each of them is on.
+#[test]
+fn objects_in_masks_have_the_page_comparisons_that_the_rest_leaves() {
+    use super::envelope::{MAX_CHECKED, MAX_PAGE_COMPARISONS, WarpedTypeSave};
+    let boxes = || (0..5).map(|i| Rect::new(0.0, 0.0, 200.0 + 10.0 * f64::from(i), 100.0));
+    let (inside, beside) = (Some(Rect::new(20.0, 20.0, 60.0, 60.0)), Some(Rect::new(500.0, 500.0, 510.0, 510.0)));
+    let left = |others: &[Option<Rect>], paths: &[Option<Rect>], typed| WarpedTypeSave::new(boxes(), others, paths).left_for_masks(typed);
+    assert_eq!(left(&[], &[], 0), MAX_PAGE_COMPARISONS);
+    // An envelope that may be on any page, an image on every one and a path on every one, beside art on none.
+    assert_eq!(left(&[None, inside, beside], &[inside, beside], 7), MAX_PAGE_COMPARISONS - 3 * 5 - 7);
+    assert_eq!(left(&[inside; MAX_CHECKED], &[], 0), MAX_PAGE_COMPARISONS - 5 * MAX_CHECKED);
+    assert_eq!(left(&[inside], &[], MAX_PAGE_COMPARISONS), 0);
+    let with_definitions = WarpedTypeSave::with_definitions(boxes(), &[inside], &[inside], 3);
+    assert_eq!(with_definitions.left_for_masks(7), 2031);
+    assert_eq!(with_definitions.room(), MAX_CHECKED - 5);
+}
+
 /// A save makes no more comparisons with pages than the reader, counting those made for paths and type
 /// that aren't written after them. Type that no page shows needs none.
 #[test]

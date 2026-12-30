@@ -2448,12 +2448,15 @@ fn moves_more(object: &Node, appearance: &Appearance) -> bool {
         && (twisted_stroke() || !moves_plainly(object, appearance.items.iter().any(|i| placed_paint(i.paint()))))
 }
 
-/// A retained member can be a filled stroke outline. An uneven scale, or one with Scale Strokes
-/// off, may move that outline differently from the stroke the file draws.
+/// Does group `object` hold some of the `looks` retained for its members under a Transform that scales
+/// strokes apart from their outlines ([`scales_strokes_apart`])? A retained member can be such an outline.
 fn scales_retained_members(object: &Node, appearance: &Appearance, looks: &HashSet<NodeId>) -> bool {
-    if looks.is_empty() || !matches!(object.kind, NodeKind::Group { .. }) {
-        return false;
-    }
+    !looks.is_empty() && matches!(object.kind, NodeKind::Group { .. }) && scales_strokes_apart(appearance) && looks_inside(object, looks) > 0
+}
+
+/// Has `appearance` a Transform that may move a stroke's filled outline differently from the stroke the
+/// file draws: an uneven scale, or one with Scale Strokes off?
+fn scales_strokes_apart(appearance: &Appearance) -> bool {
     appearance.effects.iter().any(|effect| {
         if !effect.visible || effect.id != "distort.transform" || effect.params["objects"].as_bool() == Some(false) {
             return false;
@@ -2461,7 +2464,7 @@ fn scales_retained_members(object: &Node, appearance: &Appearance, looks: &HashS
         let scale = |axis| effect.params[axis].as_f64().unwrap_or(100.0).abs();
         let (h, v) = (scale("scaleH"), scale("scaleV"));
         h != v || (h != 100.0 && effect.params["strokes"].as_bool() != Some(true))
-    }) && looks_inside(object, looks) > 0
+    })
 }
 
 /// Does `appearance` have a stroke that shows?
@@ -2957,6 +2960,21 @@ fn within_shares(
 /// with a Warp or an effect that reshapes a fill or stroke, or with the copies of a Transform?
 fn draws_apart(object: &Node, appearance: &Appearance) -> bool {
     aligns_dashes(appearance) || is_reshaped_image(object, appearance) || is_reshaped_path(object, appearance) || makes_copies(object, appearance)
+}
+
+/// Is `object`, which isn't type, compared with the pages it is on once the layers are read when a file
+/// holds it with its style in the art of an opacity mask ([`super::super::WarpedType::settle_masked`]):
+/// may it draw a little apart from its drawn look ([`draws_apart`]), does an effect move more than its
+/// outline ([`moves_more`]), or is it a group with paint of its own, or with effects that may have it read
+/// with the drawn looks of its members ([`with_member_looks`], [`scales_retained_members`])?
+pub fn compared_in_mask(object: &Node) -> bool {
+    let ap = &object.appearance;
+    let with_looks = || {
+        use crate::import::ai::style::ArtStyle;
+        let st = ArtStyle { effects: ap.effects.clone(), ..ArtStyle::default() };
+        scales_strokes_apart(ap) || (st.moves_outline() && !moves_with(object, &st))
+    };
+    draws_apart(object, ap) || moves_more(object, ap) || (matches!(object.kind, NodeKind::Group { .. }) && (!ap.items.is_empty() || with_looks()))
 }
 
 /// `look`, the drawn look of `object`, which came in with its appearance in a mask, as it can take the
@@ -8191,6 +8209,32 @@ mod tests {
         let distort = style(effect("distort.freeDistort", serde_json::json!({"corners": [[0.1, 0.0], [1.1, 0.0], [1.0, 1.0], [0.0, 1.0]]})));
         assert!(!moves_with(&image, &distort));
         assert!(moves_with(&path, &distort));
+    }
+
+    /// An effect that moves a gradient has an object in a mask compared with its pages, as a Transform's
+    /// copies and an uneven scale of a group do. One that moves outlines alone doesn't, nor does a shadow.
+    #[test]
+    fn objects_in_masks_are_compared_for_what_may_draw_apart() {
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let solid = || square(2, Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0)));
+        let graded = || square(3, Paint::Gradient(Box::new(vectorcraft_color::gradient::GradientPaint::new(Gradient::default()))));
+        let group = || Arc::new(Node::group(NodeId(1), vec![solid()]));
+        let moved = || effect("distort.transform", serde_json::json!({"moveH": 20.0}));
+        let copied = || effect("distort.transform", serde_json::json!({"moveH": 20.0, "copies": 1}));
+        let shadow = || effect("stylize.dropShadow", serde_json::json!({}));
+        for (what, object, e, compared) in [
+            ("a solid path moved", solid(), moved(), false),
+            ("a solid path copied", solid(), copied(), true),
+            ("a gradient moved", graded(), moved(), true),
+            ("a gradient with a shadow", graded(), shadow(), false),
+            ("a group moved", group(), moved(), false),
+            ("a group widened", group(), effect("distort.transform", serde_json::json!({"scaleH": 200.0})), true),
+            ("a group with a shadow", group(), shadow(), false),
+        ] {
+            let mut n = Node::clone(&object);
+            n.appearance.effects = vec![e];
+            assert_eq!(compared_in_mask(&n), compared, "{what}");
+        }
     }
 
     /// A Free Distort that makes a group smaller leaves its strokes as wide, so a filled member takes

@@ -52,7 +52,8 @@ pub use blend::{
     holds_blend, holds_type, laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read,
 };
 pub use brush::{
-    BrushesRead, MANAGER_NAME as BRUSH_MANAGER, brushes_kept, plugin_name as brush_plugin_name, read_brush_object, turn_over as turn_brush_art_over,
+    BrushWork, BrushesRead, MANAGER_NAME as BRUSH_MANAGER, brushes_kept, plugin_name as brush_plugin_name, read_brush_object,
+    turn_over as turn_brush_art_over,
 };
 #[cfg(any(test, feature = "work-count"))]
 pub use brush::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
@@ -84,6 +85,7 @@ pub use envelope::{PathShares, aligns_dashes, bends_path, dashed_path_opens_live
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
 pub use image_look::{ImageLook, blurs_follow, checks_needed as image_checks, image_draws_as, stores_too_many, without_raster_effects};
+pub use masked_type::shown_in_masks;
 pub use mesh::{MAX_LINK_BYTES as MAX_MESH_LINK_BYTES, MAX_SIDE as MAX_MESH_SIDE, links_swatch as mesh_links_swatch, mesh_reads};
 pub(crate) use obj::SWATCH_NAMES_SHORTENED;
 pub use obj::{NameEncoding, Names, short_swatch_name};
@@ -96,7 +98,6 @@ pub use read::MAX_AI_ART_COORD;
 pub use read::MAX_OUTLINE_LINES;
 #[cfg(any(test, feature = "work-count"))]
 pub use read::objects_read;
-pub use read::outlines_countable;
 #[cfg(test)]
 pub use read::read;
 #[cfg(test)]
@@ -122,6 +123,7 @@ pub(crate) use read::{
     MAX_PLACED_ELSEWHERE, default_black, font_name, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, program_artboard,
     read_eps_locks, read_leaving_out, read_locks, read_over_page, read_program, scale_perspective, shortened_inks, slot_frame, slot_of, take_plane,
 };
+pub use read::{compared_in_mask, outlines_countable};
 #[cfg(any(test, feature = "work-count"))]
 pub use style::ART_STYLE_PARSES;
 pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;

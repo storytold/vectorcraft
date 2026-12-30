@@ -251,7 +251,7 @@ private editing data. VectorCraft:
   other than Trap, with its Precision (0.001 to 10 pt), its Remove Redundant Points and Soft Mix's Mixing Rate. Divide and
   Outline also keep Divide and Outline Will Remove Unpainted Artwork; the other operations don't use it, and the file doesn't
   keep it for them. A group that holds type, an image, a symbol instance, a gradient mesh, a blend or an envelope at any depth is written with the operation applied. Trap is always written applied. A group written with the operation applied keeps its shadows, glows and feathers
-  live on the pieces, whatever members the operation cuts. They are left out with a warning when the group or an object in it
+  live on the pieces, whatever members the operation cuts, with a warning that the Pathfinder effect is applied. They are left out with a warning when the group or an object in it
   is bound to a variable; when a member that stays beside the pieces (a hidden one, or any member under Trap alone) is not a
   path, a compound path or a group of them, or has a shadow, glow, feather or blur of its own; when the group also has an
   effect that an object's own style can't hold, such as Gaussian Blur, or Crop Marks; and when the group's opacity defines
@@ -290,7 +290,7 @@ private editing data. VectorCraft:
   moved images or the bent pieces without them, and both saving and opening keep the effects only where the image draws
   with them as that look, with the last copy showing, within 256 checks for one file: an envelope, a path with a Warp or an
   effect on a fill or stroke, a type object with a Warp and an image with Transforms alone take one, and an image with a Warp takes one for each image drawn under each Warp and Transform (one
-  in all for a single Warp), 32 at most. Envelopes and images without copies also take a comparison for each artboard they are on, of 2,048 for one file; saving writes those past them as their art or drawn look, with a warning. Saving does not count images in opacity masks, which opening compares last and opens as their drawn look past the 2,048. The image's opacity mask is neither bent nor moved. A random Transform is applied
+  in all for a single Warp), 32 at most. Envelopes and images without copies also take a comparison for each artboard they are on, of 2,048 for one file; saving writes those past them as their art or drawn look, with a warning. Images, paths and groups in opacity masks that show, compared last when the file is opened, take the comparisons that the rest leaves; saving writes those past them as their drawn look, with a warning. The image's opacity mask is neither bent nor moved. A random Transform is applied
   to the drawn art. A Gaussian Blur may be listed before Transforms that scale the width and the height by the same
   percentage or have Transform Objects off. Gaussian Blur, shadows, glows, and Feather are kept in their listed order.
   A Gaussian Blur listed before a Warp, any other Transform, one that makes copies
