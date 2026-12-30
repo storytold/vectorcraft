@@ -436,11 +436,12 @@ fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<(Sett
     let outside = |id: &NodeId| d.node(*id).is_some_and(|n| !n.is_ruler_guide()) && !d.ancestry(*id).is_some_and(|above| above.contains(&into));
     let released = moved.iter().any(outside).then_some(into);
     let unclipped: Vec<NodeId> = emptied.iter().copied().chain(released).collect();
-    // A clipping path that clipped to where its members overlap has the outline of all of them after it.
+    // A clipping path that clipped to where its members, or those of a group in it, overlap has the
+    // outline of all of them after it.
     let masks: Vec<NodeId> = unclipped
         .iter()
         .filter_map(|id| d.node(*id)?.clipping_path())
-        .filter(|c| c.clips_by_overlap() && c.holds_text_wrap())
+        .filter(|c| c.holds_clip_overlap() && c.holds_text_wrap())
         .map(|c| c.id)
         .collect();
     let before = (!masks.is_empty() || super::intertwine::Placed::needs_before(&placed, &left)).then(|| d.clone());

@@ -449,7 +449,9 @@ const ROWS: &[Row] = &[
                 function: "clipping_wrap_members",
                 why: "an overlap inside another group is a wrap member of its own",
             },
+            Keep { file: "crates/doc/src/text/wrap.rs", function: "overlaps_as_clip", why: "it asks each member outside a clip group" },
             Keep { file: "crates/doc/src/blend.rs", function: "matching_copy_points", why: "it compares the marks of two groups" },
+            Keep { file: "crates/doc/src/blend.rs", function: "with_whole_overlaps", why: "it looks at each group in the key by itself" },
             Keep { file: "crates/doc/src/intertwine.rs", function: "Comparison::holds_alike", why: "it compares the marks of two groups" },
             Keep {
                 file: "crates/effects/src/reshape.rs",
@@ -471,6 +473,7 @@ const ROWS: &[Row] = &[
                 function: "clipping_ancestor_reshapes_runs",
                 why: "it looks at the effects of each group around the type by itself",
             },
+            Keep { file: "crates/flatten/src/wraps.rs", function: "clips_in_one_piece", why: "it asks for the groups in it in the same condition" },
             Keep { file: "crates/flatten/src/wraps.rs", function: "wraps_clip_region", why: "it looks at each member by itself" },
             Keep {
                 file: "crates/render/src/fx/bounds.rs",

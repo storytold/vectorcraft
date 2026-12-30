@@ -315,9 +315,9 @@ fn unclipped(before: &[Arc<Node>], after: &[Arc<Node>], lookup: &ReleaseLookup<'
                 None => surviving_descendants(was, lookup, out),
             }
         }
-        if let Some(path) = was.clipping_path().filter(|path| path.clips_by_overlap()) {
+        if let Some(path) = was.clipping_path().filter(|path| path.holds_clip_overlap()) {
             let clips = |n: &Node| {
-                n.clips_by_overlap()
+                n.holds_clip_overlap()
                     && lookup.doc.parent_of(n.id).and_then(|p| lookup.node(p)).and_then(Node::clipping_path).is_some_and(|c| c.id == n.id)
             };
             match lookup.node(path.id) {

@@ -1788,8 +1788,9 @@ mod tests {
         use vectorcraft_doc::{Appearance, Node};
 
         // Each command, whether the clipping path is in a clip group or in the layer itself, and whether it
-        // has the options or the clip group does.
-        for (command, in_group, on_mask) in [
+        // has the options or the clip group does. The members overlap in the clipping path itself or in a
+        // group in it.
+        for ((command, in_group, on_mask), nested) in [
             ("object.clippingMask.release", true, true),
             ("object.clippingMask.release", true, false),
             ("layer.clippingMask.toggle", true, true),
@@ -1799,8 +1800,11 @@ mod tests {
             ("addon.cleanup.releaseAll", false, true),
             ("layer.merge", false, true),
             ("layer.flatten", false, true),
-        ] {
-            let case = format!("{command}, in a group {in_group}, options on the clipping path {on_mask}");
+        ]
+        .into_iter()
+        .flat_map(|row| [(row, false), (row, true)])
+        {
+            let case = format!("{command}, in a group {in_group}, options on the clipping path {on_mask}, nested {nested}");
             let (mut s, t, _) = type_page();
             let layer = s.doc().unwrap().doc.layers[0].id;
             let (holder, wrapped) = s
@@ -1808,6 +1812,9 @@ mod tests {
                     let members = [0, 1].map(|_| Arc::new(Node::path(d.alloc_id(), zigzag(COSTLY / 2), Appearance::default_art())));
                     let mut mask = Node::group(d.alloc_id(), members.into());
                     mask.extras_mut().clip_intersect = true;
+                    if nested {
+                        mask = Node::group(d.alloc_id(), vec![Arc::new(mask)]);
+                    }
                     mask.extras_mut().wrap = on_mask.then_some(WRAP);
                     mask.set_clipping_path(true);
                     let mask_id = mask.id;
@@ -1862,9 +1869,16 @@ mod tests {
         use craft_geom::{Rect, shapes};
         use vectorcraft_doc::{Appearance, Node};
 
-        // Each command and whether the clipping path has the options or the group does.
-        for (command, on_mask) in [("edit.clear", false), ("layer.move", true), ("object.ungroup", true)] {
-            let case = format!("{command}, options on the clipping path {on_mask}");
+        // Each command, whether the clipping path has the options or the group does, and whether the
+        // members overlap in a group in the clipping path.
+        for (command, on_mask, nested) in [
+            ("edit.clear", false, false),
+            ("layer.move", true, false),
+            ("layer.move", true, true),
+            ("object.ungroup", true, false),
+            ("object.ungroup", true, true),
+        ] {
+            let case = format!("{command}, options on the clipping path {on_mask}, nested {nested}");
             let (mut s, t, _) = type_page();
             let layer = s.doc().unwrap().doc.layers[0].id;
             let (group, mask) = s
@@ -1874,6 +1888,9 @@ mod tests {
                         let members = [0, 1].map(|_| Arc::new(Node::path(d.alloc_id(), zigzag(COSTLY / 2), Appearance::default_art())));
                         let mut mask = Node::group(d.alloc_id(), members.into());
                         mask.extras_mut().clip_intersect = true;
+                        if nested {
+                            mask = Node::group(d.alloc_id(), vec![Arc::new(mask)]);
+                        }
                         mask.extras_mut().wrap = Some(WRAP);
                         (mask, small)
                     } else {

@@ -22,7 +22,7 @@ pub(crate) use vectorcraft_flatten::symbols::{
     InstanceClip, MAX_EXPAND_NODES, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, stored_natural_size,
 };
 use vectorcraft_flatten::symbols::{expand_in_place, expanded_bound, expanded_instance, take_nested_instance_wrap};
-use vectorcraft_flatten::wraps::{on_copy, pieces_join, runs_inside, set_wrap_alone, stops_joining};
+use vectorcraft_flatten::wraps::{clips_in_one_piece, on_copy, pieces_join, runs_inside, set_wrap_alone, stops_joining};
 
 // ---------- symbols ----------
 
@@ -1360,9 +1360,11 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bo
         *children = list_without_instances(d, old, take, clip);
     }
     vectorcraft_doc::live::keep_envelope_source(&mut n, source);
-    let clips_overlap = is_clip && n.clips_by_overlap();
     take.wraps.settled.solid = solid;
-    if !clips_overlap && wrapped.is_some_and(|from| stops_joining(&from, &n)) && !take.wraps.settled.joins(d, &n, take.names, !take.in_dynamic) {
+    if wrapped.is_some_and(|from| stops_joining(&from, &n))
+        && !(is_clip && clips_in_one_piece(&n))
+        && !take.wraps.settled.joins(d, &n, take.names, !take.in_dynamic)
+    {
         n.extras_mut().wrap = None;
         note_dropped(true);
         take.rewrapped.push(n.id);

@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_members, wrap_outline_units};
+use vectorcraft_doc::text::{MAX_TAKEN_WRAP, clipping_wrap_members, wrap_members, wrap_outline_units};
 use vectorcraft_doc::{Node, NodeKind, TextWrap};
 
 use crate::Result;
@@ -174,10 +174,15 @@ pub fn pieces_keep(wrap: TextWrap, pieces: &[Arc<Node>], source_units: usize) ->
 }
 
 /// Whether the pieces of `n` are few enough for type to run into, or inside, their joined area. A clipping
-/// path that clips to where its members overlap wraps type by that area, which is one piece.
+/// path that clips to where members overlap wraps type by that area ([`clips_in_one_piece`]).
 pub fn pieces_join(n: &Node) -> bool {
-    let overlap = n.is_clipping_path() && n.clips_by_overlap();
-    overlap || wrap_outline_units(n) <= MAX_JOINED_UNITS || wrap_members(n).len() < 2
+    wrap_outline_units(n) <= MAX_JOINED_UNITS || (n.is_clipping_path() && clips_in_one_piece(n)) || wrap_members(n).len() < 2
+}
+
+/// Whether `n` wraps type by one piece where it is a clipping path, because it or a group in it clips to
+/// where its members overlap.
+pub fn clips_in_one_piece(n: &Node) -> bool {
+    n.clips_by_overlap() || (n.holds_clip_overlap() && clipping_wrap_members(&Arc::new(n.clone())).len() < 2)
 }
 
 /// Whether type runs into, or inside, the joined area of `source` as its options ask, and cannot do so
@@ -231,4 +236,43 @@ pub(crate) fn clear_wraps(n: &mut Node) {
 /// Nothing in it has any: type does not run around the objects in the symbol of an instance.
 pub fn carry_wrap(source: &Node, plain: &mut Node) {
     set_wrap_alone(plain, own_wrap(source));
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::kurbo;
+    use vectorcraft_doc::{Appearance, NodeId};
+
+    use super::*;
+
+    /// A disk with 500 anchors: two of them have more than [`MAX_JOINED_UNITS`].
+    fn disk(id: u64, x: f64) -> Arc<Node> {
+        let mut path = kurbo::BezPath::new();
+        for i in 0..500 {
+            let (sin, cos) = (f64::from(i) * std::f64::consts::TAU / 500.0).sin_cos();
+            let p = kurbo::Point::new(x + 50.0 * cos, 50.0 * sin);
+            if i == 0 { path.move_to(p) } else { path.line_to(p) }
+        }
+        path.close_path();
+        Arc::new(Node::path(NodeId(id), craft_geom::PathData::from_bezpath(&path), Appearance::default()))
+    }
+
+    /// A clipping path wraps by one piece when all of it is one overlap, its own or that of the only group
+    /// in it. A second member makes two pieces, and so does a group that is no clipping path.
+    #[test]
+    fn a_clipping_path_joins_where_all_of_it_is_one_overlap() {
+        let mut overlap = Node::group(NodeId(1), vec![disk(2, 0.0), disk(3, 30.0)]);
+        overlap.extras_mut().clip_intersect = true;
+        let inner = Arc::new(overlap.clone());
+        let cases = [
+            ("its own overlap", overlap, true),
+            ("a group in it", Node::group(NodeId(4), vec![Arc::clone(&inner)]), true),
+            ("a group and a path", Node::group(NodeId(4), vec![inner, disk(5, 200.0)]), false),
+        ];
+        for (case, mut n, joins) in cases {
+            assert!(!pieces_join(&n), "{case}: no clipping path");
+            n.set_clipping_path(true);
+            assert_eq!(pieces_join(&n), joins, "{case}");
+        }
+    }
 }

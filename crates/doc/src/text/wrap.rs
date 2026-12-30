@@ -662,18 +662,24 @@ pub fn wrap_outline_units(n: &Node) -> usize {
 }
 
 /// How many clipping paths that clip to where their members overlap ([`overlapping`]) object `n` has
-/// where it is in `doc`: itself, when it is the clipping path of a clip group or clipped layer, and those
-/// of the clip groups in it. Type wraps around that area in place of the members, which
-/// [`wrap_outline_units`] counts for `n` itself.
+/// where it is in `doc`: itself, when it is the clipping path of a clip group or clipped layer and wraps
+/// by other outlines once it is not ([`overlaps_as_clip`]), and those of the clip groups in it. Type
+/// wraps around that area in place of the members, which [`wrap_outline_units`] counts for `n` itself.
 pub fn overlap_masks_in(doc: &Document, n: &Node) -> usize {
     let clips = || doc.parent_of(n.id).and_then(|parent| doc.node(parent)?.clipping_path()).is_some_and(|clip| clip.id == n.id);
-    let mut found = usize::from(matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.extras().clip_intersect && clips());
+    let mut found = usize::from(overlaps_as_clip(n) && clips());
     n.walk(&mut |c| {
         if let NodeKind::Group { children, clip: true } = &c.kind {
             found += usize::from(overlapping(children).is_some());
         }
     });
     found
+}
+
+/// Whether `n`, or a group in it, clips to where its members overlap only while `n` is a clipping path. A
+/// clip group in it keeps its own clipping path when `n` is released.
+fn overlaps_as_clip(n: &Node) -> bool {
+    !matches!(n.kind, NodeKind::Group { clip: true, .. }) && (n.clips_by_overlap() || n.clip_members().any(|c| overlaps_as_clip(c)))
 }
 
 /// [`wrap_outline_units`] of `objects` (bottom first) together. One budget goes to the overlaps of all

@@ -239,7 +239,7 @@ impl Parts {
     fn clip_region(&mut self, clip: &Node) -> Option<(PathData, FillRule)> {
         match &clip.kind {
             NodeKind::Path { guide: true, .. } => Some((PathData::default(), FillRule::NonZero)),
-            NodeKind::Group { clip: false, .. } if clip.extras().clip_pieces && !clip.clips_by_overlap() => {
+            NodeKind::Group { clip: false, .. } if clip.extras().clip_pieces => {
                 if clip.holds_clip_overlap() {
                     return None;
                 }
