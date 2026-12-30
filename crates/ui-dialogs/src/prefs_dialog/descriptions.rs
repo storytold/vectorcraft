@@ -522,7 +522,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "addToolSubmenus",
         "The Add Tool… menu of a toolbar you made lists its tools in an Add Tool submenu, beside Add Command and Add Menu Item; off, the menu lists the tools itself.",
     ),
-    ("uiToolIcons", "The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current."),
+    ("uiToolIcons", "The pictures the tools are shown with: Classic, based on the tool icons of version 0.24, or Current."),
     (
         "toolIconSize",
         "The size of the tool buttons and their icons in the Tools panel, its flyouts and the toolbars you made. The rest of the window keeps its size; UI Scaling changes everything.",

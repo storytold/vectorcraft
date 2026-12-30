@@ -1780,9 +1780,9 @@ fn detach_takes_the_chosen_object_off_the_path() {
     assert_eq!((sel.objects.iter().map(|i| i.0).collect::<Vec<_>>(), sel.on_path_member), (vec![first], None));
 }
 
-/// #3759: with area type selected, the Properties panel's Paragraph section shows Align Top, Align
-/// Center, Align Bottom and Justify Vertically; a click sets the alignment on every selected frame
-/// in one undo step. Point type shows none; frames with rows or columns and threaded frames turn
+/// #3759: with area type selected, the Properties panel's Paragraph section shows Align Text to Top,
+/// Center Text Vertically, Align Text to Bottom and Justify Text Vertically; a click sets the alignment on
+/// every selected frame in one undo step. Point type shows none; frames with rows or columns and threaded frames turn
 /// the buttons off, as the public documentation limits vertical alignment to them.
 #[test]
 fn vertical_alignment_buttons_align_the_selected_area_type() {
@@ -1805,7 +1805,7 @@ fn vertical_alignment_buttons_align_the_selected_area_type() {
     let mut panel = Panel::new(app, type_sections);
     assert!(panel.shows("Paragraph"));
     let undo = undo_depth(&panel.app());
-    panel.click("Align Center");
+    panel.click("Center Text Vertically");
     assert_eq!(
         {
             let app = panel.app();
@@ -1821,9 +1821,9 @@ fn vertical_alignment_buttons_align_the_selected_area_type() {
     panel.app().run("text.areaOptions", json!({"ids": [b], "columns": 2})).unwrap();
     panel.frame();
     assert_eq!(vertical_align::shown(&*panel.app()).map(|s| s.enabled), Some(false));
-    assert!(!panel.enabled("Align Center"));
+    assert!(!panel.enabled("Center Text Vertically"));
     let undo = undo_depth(&panel.app());
-    panel.click("Align Center");
+    panel.click("Center Text Vertically");
     assert_eq!(undo_depth(&panel.app()), undo, "turned off: no change");
     assert_eq!(align(&panel.app(), a), VerticalAlign::Center);
     // So does threading: a and c threaded, b left out of the selection.
