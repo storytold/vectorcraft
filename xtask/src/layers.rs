@@ -92,6 +92,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("addons", Class::Layer(4)),
     ("flatten", Class::Layer(4)),
     ("text-import", Class::Layer(4)),
+    ("testkit-core", Class::Testkit),
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).
@@ -197,7 +198,7 @@ pub enum Violation {
     Unregistered { krate: String },
     Upward { krate: String, dep: String, from: u8, to: u8, kind: DepKind },
     StandaloneHasWorkspaceDep { krate: String, dep: String },
-    TestkitAsNormalDep { krate: String },
+    TestkitAsNormalDep { krate: String, dep: String },
     UiBelowL6 { krate: String, dep: String, layer: u8 },
 }
 
@@ -213,8 +214,8 @@ impl std::fmt::Display for Violation {
             Violation::StandaloneHasWorkspaceDep { krate, dep } => {
                 write!(f, "{krate}: standalone crate must not depend on workspace crate {dep}")
             }
-            Violation::TestkitAsNormalDep { krate } => {
-                write!(f, "{krate}: vectorcraft-testkit may only be a dev-dependency")
+            Violation::TestkitAsNormalDep { krate, dep } => {
+                write!(f, "{krate}: {dep} may only be a dev-dependency")
             }
             Violation::UiBelowL6 { krate, dep, layer } => {
                 write!(f, "{krate} (L{layer}) depends on UI crate `{dep}`; UI toolkits are only allowed in L6+")
@@ -245,11 +246,13 @@ pub fn check(crates: &[Crate]) -> Vec<Violation> {
                     out.push(Violation::StandaloneHasWorkspaceDep { krate: c.name.clone(), dep: d.name.clone() });
                     continue;
                 }
+                // The testkit exports the helpers of the testkit that does not need the engine.
+                let on_core = (short_name(&c.name), short_name(&d.name), d.kind) == ("testkit", "testkit-core", DepKind::Normal);
                 match classify(&d.name) {
                     // Unregistered deps are reported on their own entry.
                     None => {}
-                    Some(Class::Testkit) if d.kind != DepKind::Dev => {
-                        out.push(Violation::TestkitAsNormalDep { krate: c.name.clone() });
+                    Some(Class::Testkit) if d.kind != DepKind::Dev && !on_core => {
+                        out.push(Violation::TestkitAsNormalDep { krate: c.name.clone(), dep: d.name.clone() });
                     }
                     // The testkit as a dev-dependency is how tests use it.
                     Some(Class::Testkit) => {}
@@ -423,6 +426,17 @@ mod tests {
         let v = check(&[c("vectorcraft-render", &[("vectorcraft-testkit", Normal, true)])]);
         assert!(matches!(v[..], [Violation::TestkitAsNormalDep { .. }]));
         assert!(check(&[c("vectorcraft-render", &[("vectorcraft-testkit", Dev, true)])]).is_empty());
+        let v = check(&[c("vectorcraft-render", &[("vectorcraft-testkit-core", Normal, true)])]);
+        assert_eq!(
+            v.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            ["vectorcraft-render: vectorcraft-testkit-core may only be a dev-dependency"]
+        );
+        // Only the testkit builds on its part without the engine.
+        assert!(check(&[c("vectorcraft-testkit", &[("vectorcraft-testkit-core", Normal, true)])]).is_empty());
+        for (krate, kind) in [("vectorcraft-engine-test-support", Normal), ("vectorcraft-testkit", Build)] {
+            let v = check(&[c(krate, &[("vectorcraft-testkit-core", kind, true)])]);
+            assert!(matches!(v[..], [Violation::TestkitAsNormalDep { .. }]), "{krate} {kind:?}: {v:?}");
+        }
         // testkit itself may use anything up to L5 but not L6 crates.
         assert!(check(&[c("vectorcraft-testkit", &[("vectorcraft-engine", Normal, true)])]).is_empty());
         assert!(!check(&[c("vectorcraft-testkit", &[("vectorcraft-ui-egui", Normal, true)])]).is_empty());

@@ -378,6 +378,62 @@ fn a_pattern_fill_is_written_within_the_limit() {
     }
 }
 
+/// EPS flattens a rotated pattern fill whose tiles hold a see-through square and a symbol. When the
+/// symbol's art takes the tiles past what a page can hold, the fill is written as one color instead.
+#[test]
+fn a_see_through_pattern_fill_past_the_limit_is_not_flattened_for_eps() {
+    let _one = measuring();
+    set_up();
+    let mut d = holding(|d| {
+        let fill = Paint::Pattern { pattern: "tile".into(), xf: craft_geom::rotate_deg(90.0) };
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(fill, Paint::None, 0.0))
+    });
+    let black = |d: &mut Document| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+    };
+    let members = (0..50).map(|_| black(&mut d)).collect();
+    let art = Arc::new(group(&mut d, members));
+    d.symbols.push(Symbol { name: "squares".into(), art, dynamic: false });
+    let mut clear = black(&mut d);
+    clear.opacity = 0.5;
+    let instance = node(&mut d, NodeKind::SymbolInstance { symbol: "squares".into(), xf: Affine::IDENTITY });
+    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    d.patterns.push(PatternDef { tile, ..PatternDef::new("tile", vec![Arc::new(clear), Arc::new(instance)]) });
+
+    for (limit, one_color) in [(MAX_GENERATED, false), (LIMIT, true)] {
+        let (_, warnings) = with_max_generated(limit, || fileio::encode_with_warnings(&d, "eps", &json!({}))).unwrap();
+
+        assert_eq!(warnings.iter().any(|w| w.contains("flattened")), !one_color, "limit {limit}: {warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w == TILES_TOO_DETAILED), one_color, "limit {limit}: {warnings:?}");
+    }
+
+    // The same when the symbol is what is see-through, and for a fill in a group.
+    let mut see_through_symbol = d.clone();
+    Arc::make_mut(&mut see_through_symbol.patterns[0].art[0]).opacity = 1.0;
+    Arc::make_mut(&mut see_through_symbol.symbols[0].art).opacity = 0.5;
+    let mut grouped = d.clone();
+    let layer = Arc::make_mut(&mut grouped.layers[0]).children_mut().unwrap();
+    let fill = layer.remove(0);
+    let holder = group(&mut grouped, vec![(*fill).clone()]);
+    let id = grouped.default_layer().unwrap();
+    grouped.insert(Some(id), 0, holder).unwrap();
+    // A second fill of the same pattern that fits is flattened.
+    let mut beside_small = d.clone();
+    let paint = Paint::Pattern { pattern: "tile".into(), xf: craft_geom::rotate_deg(90.0) };
+    let look = Appearance::basic(paint, Paint::None, 0.0);
+    let small = Node::path(beside_small.alloc_id(), shapes::rectangle(Rect::new(120.0, 120.0, 130.0, 130.0)), look);
+    beside_small.insert(Some(id), 0, small).unwrap();
+    let cases = [("see-through symbol", see_through_symbol, false), ("in a group", grouped, false), ("beside a small fill", beside_small, true)];
+    for (case, d, flattened) in cases {
+        for (limit, expected) in [(MAX_GENERATED, true), (LIMIT, flattened)] {
+            let (_, warnings) = with_max_generated(limit, || fileio::encode_with_warnings(&d, "eps", &json!({}))).unwrap();
+
+            assert_eq!(warnings.iter().any(|w| w.contains("flattened")), expected, "{case}, limit {limit}: {warnings:?}");
+        }
+    }
+}
+
 #[test]
 fn an_art_brush_is_written_within_the_limit() {
     check(art_brush, &[]);

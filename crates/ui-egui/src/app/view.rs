@@ -125,9 +125,11 @@ impl VectorcraftApp {
         // Each source holds a box for every object of its drawing.
         self.canvas.content_bounds.retain(|((uid, _), _)| uids.contains(uid));
         self.canvas.content_bounds_sources.retain(|uid, _| uids.contains(uid));
+        let closed: Vec<u64> = self.view_uids.iter().filter(|u| !uids.contains(u)).copied().collect();
+        self.closed_memory.closed(&closed);
         if let Some(ctx) = &self.ui_ctx {
-            for closed in self.view_uids.iter().filter(|u| !uids.contains(u)) {
-                panels::layers::forget(ctx, *closed);
+            for uid in closed {
+                panels::layers::forget(ctx, uid);
             }
             panels::layers::retain_open(ctx, uids);
             panels::history::retain_bookmark_thumbnails(ctx, docs);

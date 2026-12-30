@@ -2721,7 +2721,7 @@ impl Session {
             cmd::repeat_neighbors(&st.doc, &st.selection, &preview.1, &mut options);
             Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options))
         } else if preview.0 == "object.transformEach" && changed {
-            Some(LastTransform::Each(cmd::menucmds::repeated_each_params(&preview.1)))
+            Some(LastTransform::Each(cmd::menucmds::repeated_each_params(&preview.1, st.doc.coord_limit())))
         } else {
             None
         };
@@ -2759,6 +2759,7 @@ impl Session {
         if deselected {
             self.notify_deselection();
         }
+        self.keep_crop_box_for_selected();
         if self.tool.id() == vectorcraft_tools::curvature_circle::ID || self.tool.holds_numbered_points() || (changed && field_preview) {
             self.after_command(None);
         }

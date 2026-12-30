@@ -42,7 +42,8 @@ serde_json = { workspace = true }
 craft-eps = { workspace = true }
 # Images read with little memory.
 vectorcraft-doc = { workspace = true, features = ["image-room"] }
-vectorcraft-testkit = { workspace = true }
+# Without vectorcraft-engine, which depends on this crate.
+vectorcraft-testkit = { package = "vectorcraft-testkit-core", path = "../testkit-core" }
 vectorcraft-text = { workspace = true, features = ["test-fonts", "bundled-fonts"] }
 # The counters vectorcraft-engine's tests turn on, also when this crate is tested without
 # vectorcraft-engine (`cargo xtask ci shard`).

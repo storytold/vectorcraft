@@ -48,6 +48,11 @@ windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite", "Win32_G
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFString", "CFURL"] }
 objc2-core-text = { version = "0.3", default-features = false, features = ["std", "CTFontManager"] }
 
+# `mallopt`, which limits glibc's memory arenas (the desktop app's src/linux_malloc.rs, shared).
+# MIT OR Apache-2.0, already in the build through rayon.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
 vectorcraft-testkit = { workspace = true }
@@ -59,6 +64,7 @@ serde_json = { workspace = true }
 [package.metadata.craft]
 reads = [
     "apps/vectorcraft/src/agent_settings.rs",
+    "apps/vectorcraft/src/linux_malloc.rs",
     "apps/vectorcraft/src/mac_fonts.rs",
     "apps/vectorcraft/src/prefs_dir.rs",
     "apps/vectorcraft/src/profile.rs",

@@ -6,27 +6,39 @@
 name: Windows ARM64
 
 # Nightly on main and on pushes to `release` (dependency and runner-image drift shows up within a
-# day, and always before a release ships), and on PRs that change the Windows packaging itself.
+# day, and always before a release ships), and on PRs that change the Windows packaging itself, after
+# a label starts their tests (start-ci.yml).
 on:
   schedule:
     - cron: "3 5 * * *"
   push:
     branches: [release]
   pull_request:
+    types: [synchronize, labeled]
     paths:
       - .github/workflows/windows-arm64.yml
       - packaging/windows/**
   workflow_dispatch:
 
+# Adding a label that starts no tests gets a group of its own, so it never cancels a real run.
 concurrency:
-  group: windows-arm64-${{ github.ref }}
+  group: windows-arm64-${{ github.event.action == 'labeled' && !contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name) && github.run_id || github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  # Lets a pull request's tests start once every review thread is resolved.
+  start:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/start-ci.yml
+
   windows-arm64:
+    needs: start
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
     uses: storytold/craft-common-actions/.github/workflows/windows-arm64.yml@main
     with:

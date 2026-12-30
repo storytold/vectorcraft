@@ -677,7 +677,14 @@ impl<'a> FnCompiler<'a> {
                     Binding::Name(name) => self.named_expr(init, &name.name)?,
                     Binding::Pattern(_) => self.expr(init)?,
                 }
-                self.bind_to(&d.target, Mode::Var)?;
+                match &d.target {
+                    Binding::Name(name) if d.constant => {
+                        self.at(name.span.start);
+                        let n = self.var_name(&name.name);
+                        self.emit(Op::InitConstant(n));
+                    }
+                    target => self.bind_to(target, Mode::Var)?,
+                }
             }
         }
         Ok(())

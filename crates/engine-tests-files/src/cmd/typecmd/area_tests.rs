@@ -360,7 +360,7 @@ fn whole_point_advances_keep_their_width_through_scale_text_attributes() {
 }
 
 /// Paragraph panel menu › Hyphenation…: `text.setFormat` sets each paragraph's hyphenation
-/// options, rounded and clamped, in one undo step; they are saved only when not the defaults,
+/// options, rounded and within their ranges, in one undo step; they are saved only when not the defaults,
 /// and paragraph styles carry them.
 #[test]
 fn hyphenation_options_are_set_per_paragraph_and_saved_only_when_not_default() {
@@ -379,7 +379,7 @@ fn hyphenation_options_are_set_per_paragraph_and_saved_only_when_not_default() {
     s.execute("select.set", &json!({"ids": [id]})).unwrap();
     s.execute(
         "text.setFormat",
-        &json!({"wordsLongerThan": 7.6, "afterFirst": 0, "beforeLast": 40, "hyphenLimit": 2, "hyphenationZone": 18, "hyphenateCapitalized": false, "start": 5, "end": 5}),
+        &json!({"wordsLongerThan": 7.6, "afterFirst": 1, "beforeLast": 15, "hyphenLimit": 2, "hyphenationZone": 18, "hyphenateCapitalized": false, "start": 5, "end": 5}),
     )
     .unwrap();
     let want = HyphenationOptions { words_longer_than: 8, after_first: 1, before_last: 15, hyphen_limit: 2, zone: 18.0, capitalized: false };
@@ -388,7 +388,7 @@ fn hyphenation_options_are_set_per_paragraph_and_saved_only_when_not_default() {
     assert_eq!(serde_json::to_value(&second).unwrap()["hyphenation"]["hyphen_limit"], 2);
     let back: vectorcraft_doc::ParaStyle = serde_json::from_value(serde_json::to_value(&second).unwrap()).unwrap();
     assert_eq!(back.hyphenation, want);
-    s.execute("text.setFormat", &json!({"hyphenLimit": -3, "hyphenationZone": 5000})).unwrap();
+    s.replay("text.setFormat", &json!({"hyphenLimit": -3, "hyphenationZone": 5000})).unwrap();
     assert_eq!((paras(&s).0.hyphenation.hyphen_limit, paras(&s).1.hyphenation.zone), (0, 1296.0));
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
@@ -1579,7 +1579,7 @@ fn create_outlines_makes_a_path_of_the_bullet() {
 }
 
 /// Paragraph panel menu › Justification…: `text.setFormat` sets each paragraph's word and
-/// letter spacing, glyph scaling, Auto Leading and Single Word Justification, clamped to their
+/// letter spacing, glyph scaling, Auto Leading and Single Word Justification, within their
 /// ranges, in one undo step; Minimum ≤ Desired ≤ Maximum must hold or nothing changes. They
 /// are saved only when not the defaults, and paragraph styles carry them.
 #[test]
@@ -1600,7 +1600,7 @@ fn justification_options_are_set_per_paragraph_and_saved_only_when_not_default()
     s.execute(
         "text.setFormat",
         &json!({
-            "wordSpacing": [60, 90, 2000], "letterSpacing": {"max": 10}, "glyphScaling": [95, 100, 105],
+            "wordSpacing": [60, 90, 1000], "letterSpacing": {"max": 10}, "glyphScaling": [95, 100, 105],
             "autoLeading": 150, "singleWordJustification": "alignCenter", "start": 5, "end": 5
         }),
     )
@@ -3038,13 +3038,15 @@ fn area_options_set_a_gutter_between_rows_of_its_own() {
         _ => panic!(),
     };
     assert_eq!(area(&s).row_gutter, Some(30.0));
-    // The reply passed back keeps it; out of range it is capped; the gutter's value is none of its own.
+    // The reply passed back keeps it; out of range it is refused, or capped in a saved step; the gutter's value is none of its own.
     s.execute("text.areaOptions", &json!({"rowGutter": 12})).unwrap();
     assert_eq!(area(&s).row_gutter, None);
     s.execute("text.areaOptions", &json!({"rowGutter": 30})).unwrap();
     s.execute("text.areaOptions", &r).unwrap();
     assert_eq!(area(&s).row_gutter, Some(30.0));
-    s.execute("text.areaOptions", &json!({"rowGutter": -5})).unwrap();
+    assert!(s.execute("text.areaOptions", &json!({"rowGutter": -5})).is_err());
+    assert_eq!(area(&s).row_gutter, Some(30.0));
+    s.replay("text.areaOptions", &json!({"rowGutter": -5})).unwrap();
     assert_eq!(area(&s).row_gutter, Some(0.0));
     s.execute("text.areaOptions", &json!({"gutter": 8})).unwrap();
     assert_eq!((area(&s).gutter, area(&s).row_gutter), (8.0, None));
@@ -3080,7 +3082,10 @@ fn area_options_keep_lengths_past_the_limit_that_a_frame_has() {
     let first = json!({"ids": both, "gutter": gutter, "rowGutter": rows, "inset": inset, "firstBaselineMin": min});
     s.execute("text.areaOptions", &first).unwrap();
     assert_eq!(ids.map(|id| lengths(&s, id)), [sizes[0]; 2]);
-    s.execute("text.areaOptions", &json!({"ids": both, "gutter": 10_500, "rowGutter": 10_600, "inset": 10_700, "firstBaselineMin": 10_800})).unwrap();
+    let past = json!({"ids": both, "gutter": 10_500, "rowGutter": 10_600, "inset": 10_700, "firstBaselineMin": 10_800});
+    assert!(s.execute("text.areaOptions", &past).is_err());
+    assert_eq!(ids.map(|id| lengths(&s, id)), [sizes[0]; 2]);
+    s.replay("text.areaOptions", &past).unwrap();
     assert_eq!(ids.map(|id| lengths(&s, id)), [[10_000.0; 4]; 2]);
 }
 

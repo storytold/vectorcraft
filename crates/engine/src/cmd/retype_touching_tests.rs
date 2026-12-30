@@ -10,8 +10,8 @@ use vectorcraft_text::{FontDb, FontFace};
 
 use super::{
     COMPARED, Cut, FaceFit, Fit, Fitted, Letter, MAX_CUT_PARTS, MAX_RUNS, MAX_VALLEYS, Near, Part, PartReading, Piece, RUN_OUTLINES, Reading, Room,
-    Run, Search, Step, Touching, anchors, best_row, cut_parts, fitted, near_keys, on_one_line, prefer_whole_glyphs, preferred_face, read, read_batch,
-    read_latin, reading_from_fits, reading_of, runs, separated, unread_ink,
+    Run, Search, Step, Touching, anchors, best_row, column_ink, cut_parts, fitted, near_keys, on_one_line, prefer_whole_glyphs, preferred_face, read,
+    read_batch, read_latin, reading_from_fits, reading_of, runs, separated, unread_ink,
 };
 use crate::Session;
 
@@ -84,6 +84,28 @@ fn read_in_sans(pieces: &[Piece], fitted: &[Fitted]) -> Vec<Touching> {
 /// The number of each part read, with its letters.
 fn texts(read: &[Touching]) -> Vec<(usize, String)> {
     read.iter().map(|t| (t.piece, t.letters.iter().map(|l| l.matches[0].ch).collect())).collect()
+}
+
+#[test]
+fn an_outline_that_crosses_its_columns_too_often_is_not_measured() {
+    // Lines from side to side, 1,024 columns wide: each crosses all of them.
+    let zigzag = |lines: usize| {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        for k in 1..=lines {
+            path.line_to((if k % 2 == 1 { 800.0 } else { 0.0 }, 100.0 * k as f64 / lines as f64));
+        }
+        path.close_path();
+        path
+    };
+    let measured = |lines: usize| column_ink(&zigzag(lines), Rect::new(0.0, 0.0, 800.0, 100.0)).map(|ink| ink.len());
+    assert_eq!([measured(200), measured(300)], [Some(1024), None]);
+    // The rest of an outline past the limit is not read.
+    let path = zigzag(3000);
+    let mut read = 0;
+    let ink = super::ink_from(path.iter().inspect(|_| read += 1), 100.0, 0.0, 800.0 / 1024.0, 1024.0);
+    assert_eq!(ink, None);
+    assert!(read < 300, "{read} of {} elements read", path.elements().len());
 }
 
 #[test]

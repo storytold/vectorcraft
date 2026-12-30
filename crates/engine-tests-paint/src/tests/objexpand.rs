@@ -1041,8 +1041,9 @@ fn a_types_shadow_beside_that_of_its_fill_expands_scaled_by_a_later_transform() 
         eprintln!("skipped: built without a font that draws the type");
         return;
     }
-    // The edges of the letters lie between whole pixels. Images finer than the canvas keep them sharp.
-    run(&mut s, "document.rasterEffectsSettings", json!({"resolution": 140}));
+    // The edges of the letters lie between whole pixels. Images that are finer than the canvas after the
+    // Transform effect doubles their size keep them sharp.
+    run(&mut s, "document.rasterEffectsSettings", json!({"resolution": 288}));
     let id = NodeId(run(&mut s, "text.create", json!({"x": 70, "y": 120, "text": "HI", "size": 60}))["id"].as_u64().unwrap());
     run(&mut s, "select.set", json!({"ids": [id.0]}));
     run(&mut s, "paint.setFill", json!({"none": true}));

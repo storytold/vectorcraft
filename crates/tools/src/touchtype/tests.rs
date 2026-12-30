@@ -333,6 +333,9 @@ fn the_handles_scale_and_rotate_the_character() {
     let acts = drag(&mut t, &cx, tr, pen + (tr - pen) * 0.5);
     let ps = preview(&acts[1]);
     assert!(close(ps["hScale"].as_f64().unwrap(), 50.0) && close(ps["vScale"].as_f64().unwrap(), 50.0), "{ps}");
+    // A scale past the largest the command takes is sent as the largest.
+    let acts = drag(&mut t, &cx, br, br + Vec2::new(w * 200.0, 0.0));
+    assert_eq!(preview(&acts[1])["hScale"], json!(10_000.0));
     // The top handle: a quarter turn counter-clockwise about its pen position on the baseline.
     let top = tl.midpoint(tr);
     let pivot = Point::new(100.0, 200.0) + (y.xf * y.turn_center).to_vec2();

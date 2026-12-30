@@ -1,0 +1,247 @@
+//! The files `links.update` reads again: finding, reading and decoding each one, in the command or on
+//! another thread ahead of it ([`Session::prepare_update`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use serde_json::Value;
+use vectorcraft_color::cms;
+use vectorcraft_doc::{ColorMode, Document, NodeId};
+
+use super::super::{EngineError, Result, Session, fileio, ids_param};
+use super::{
+    EmbedLinks, FileOf, Group, ImageReads, LinkBase, LinkPaths, LinkPlace, Places, Read, ShownInks, Status, groups, groups_apart, is_unread,
+    link_place, places_of, probe, read_image, read_page, stale, with_brush_art, with_other_relatives,
+};
+
+pub(super) const CMD: &str = "links.update";
+
+/// Where the links of one stored path and content lead that have different relative paths.
+#[derive(Default)]
+pub(super) struct FilePlaces {
+    /// The links that were looked for.
+    looked_for: BTreeSet<LinkPlace>,
+    places: Places,
+}
+
+impl FilePlaces {
+    /// Looks from `base` for the files of the groups of `d` that `include` accepts (only those of objects
+    /// `ids` when given).
+    pub(super) fn find(d: &Document, ids: Option<&[NodeId]>, base: LinkBase, include: &impl Fn(&Group) -> bool) -> Self {
+        let mut all = groups(d, None);
+        all.retain(include);
+        let alike = with_other_relatives(d, &all, ids);
+        Self { looked_for: alike.iter().flat_map(|g| g.links()).map(|link| link_place(&link)).collect(), places: places_of(&alike, base) }
+    }
+
+    /// Whether every link of `d` that has to be looked for (only those of objects `ids` when given) was.
+    /// No file is looked for.
+    fn cover(&self, d: &Document, ids: Option<&[NodeId]>) -> bool {
+        let all = groups(d, None);
+        with_other_relatives(d, &all, ids).iter().flat_map(|g| g.links()).all(|link| self.looked_for.contains(&link_place(&link)))
+    }
+}
+
+/// A linked file to read again for the objects of `group`, with what the read takes from their
+/// document.
+pub(super) struct FileToUpdate {
+    pub(super) group: Group,
+    /// Whether it is a placed document whose file was never read ([`is_unread`]).
+    unread: bool,
+    /// Whether the document does not have the file's content ([`stale`]).
+    stale: bool,
+    inks: ShownInks,
+}
+
+/// What tells a [`FileToUpdate`] from the others of a document: its link and content, and whether
+/// placed documents show it.
+type UpdateOf = (FileOf, bool);
+
+impl FileToUpdate {
+    /// The files of the groups of `d` that `include` accepts (only those of objects `ids` when given),
+    /// the links told apart by `places`, with the color settings of `policies`, which are the document's.
+    /// No file is looked for.
+    pub(super) fn all(
+        d: &Document,
+        ids: Option<&[NodeId]>,
+        places: &FilePlaces,
+        policies: &fileio::ImagePolicies,
+        include: &impl Fn(&Group) -> bool,
+    ) -> Vec<Self> {
+        let shows_own = d.color_mode != ColorMode::Cmyk;
+        let of = |group: Group| Self {
+            unread: group.document.is_some() && is_unread(d, &group.link, &group.key, true),
+            stale: stale(d, &group),
+            inks: ShownInks { through: Arc::clone(policies.color_settings()), own: group.own_profile && shows_own },
+            group,
+        };
+        groups_apart(d, ids, &places.places).into_iter().filter(include).map(of).collect()
+    }
+
+    fn of(&self) -> UpdateOf {
+        (self.group.file_read(), self.group.document.is_some())
+    }
+
+    /// Whether `other`, with the same [`UpdateOf`] and color settings, reads the same.
+    fn reads_as(&self, other: &Self) -> bool {
+        let of = |f: &Self| (f.group.document, f.unread, f.stale, f.inks.own);
+        self.group.link == other.group.link && of(self) == of(other)
+    }
+
+    /// Finds the file from `base` and reads it. An unchanged file whose content the document has is
+    /// read only when it was `asked` for.
+    pub(super) fn read(&self, base: LinkBase, asked: bool, reads: &mut ImageReads) -> Result<Updated> {
+        vectorcraft_doc::cancel::check()?;
+        let g = &self.group;
+        let mut found = match probe(g, base) {
+            (Status::Missing, _) | (_, None) => return Ok(Updated::Missing),
+            (Status::Ok, Some(_)) if !asked && !self.stale => return Ok(Updated::Unchanged),
+            (_, Some(found)) => found,
+        };
+        let read = match read_page(&mut found, g, self.unread, CMD) {
+            Ok(None) => read_image(&mut found, &g.link, Some(&self.inks), reads).map(Read::Image),
+            Ok(Some(page)) => Ok(page),
+            Err(e) => Err(e),
+        };
+        match read.map(Read::with_plate_names) {
+            Ok(Ok(read)) => Ok(Updated::Read(Box::new(read))),
+            Ok(Err(e)) => Ok(Updated::Refused(e.to_string())),
+            Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
+            // Unreadable as an image (or a document) counts as missing.
+            Err(_) => Ok(Updated::Missing),
+        }
+    }
+}
+
+/// What became of a [`FileToUpdate`].
+pub(super) enum Updated {
+    Missing,
+    /// The document shows the file as it is.
+    Unchanged,
+    Read(Box<Read>),
+    /// The file was read, but the names its plates were given can't be used: why.
+    Refused(String),
+}
+
+/// A `links.update` call, with what finds, reads and decodes its files on any thread ahead of the
+/// command ([`Session::prepare_update`]).
+pub struct UpdateJob {
+    ids: Option<Vec<NodeId>>,
+    /// The links of all the objects the first job was given. `None` until that job is read, and when it
+    /// was given none.
+    links: Option<EmbedLinks>,
+    doc: Arc<Document>,
+    paths: LinkPaths,
+    policies: fileio::ImagePolicies,
+}
+
+impl UpdateJob {
+    fn new(st: &crate::DocState, ids: Option<Vec<NodeId>>, links: Option<EmbedLinks>) -> Self {
+        Self { ids, links, doc: Arc::clone(&st.doc), paths: LinkPaths::of(st), policies: fileio::ImagePolicies::of(&st.doc) }
+    }
+
+    /// The names of the files, by their stored paths.
+    fn names(&self) -> BTreeMap<String, String> {
+        groups(&self.doc, self.ids.as_deref()).into_iter().map(|g| (g.link.path.clone(), g.link.name().to_owned())).collect()
+    }
+
+    /// The name of the file it reads ("photo.tif"), or how many there are ("3 files").
+    pub fn name(&self) -> String {
+        let mut names = self.names();
+        match names.len() {
+            1 => names.pop_first().map(|(_, name)| name).unwrap_or_default(),
+            n => format!("{n} files"),
+        }
+    }
+
+    /// Finds, reads and decodes the files. The command reports those that are missing.
+    pub fn read(self) -> Result<UpdateRead> {
+        let Self { ids, links, doc, paths, policies } = self;
+        let links = links.or_else(|| ids.as_ref().map(|ids| EmbedLinks::of(&with_brush_art(&doc), ids.iter().copied())));
+        let (places, files) = cms::with_active(Arc::clone(policies.color_settings()), || {
+            let include = |_: &Group| true;
+            let places = FilePlaces::find(&doc, ids.as_deref(), paths.base(), &include);
+            let files = FileToUpdate::all(&doc, ids.as_deref(), &places, &policies, &include);
+            // The files are read without keeping the document as it was.
+            drop(doc);
+            let mut reads = ImageReads::new();
+            let read = |file: FileToUpdate| -> Result<_> {
+                let updated = file.read(paths.base(), ids.is_some(), &mut reads)?;
+                Ok((file.of(), (file, updated)))
+            };
+            let files = files.into_iter().map(read).collect::<Result<BTreeMap<_, _>>>()?;
+            Ok::<_, EngineError>((places, files))
+        })?;
+        Ok(UpdateRead { links, places, files, paths, policies })
+    }
+}
+
+/// What an [`UpdateJob`] read, for the `links.update` that follows ([`Session::hand_in_update`]).
+pub struct UpdateRead {
+    links: Option<EmbedLinks>,
+    places: FilePlaces,
+    files: BTreeMap<UpdateOf, (FileToUpdate, Updated)>,
+    paths: LinkPaths,
+    policies: fileio::ImagePolicies,
+}
+
+impl UpdateRead {
+    /// The links the objects named by the call had when the first job was made. `None` when it named none.
+    pub fn links(&self) -> Option<&EmbedLinks> {
+        self.links.as_ref()
+    }
+
+    /// Whether the files were looked for and read as a call for objects `ids` in the document of `st`
+    /// does now, whose policies are `policies`.
+    pub(super) fn follows(&self, st: &crate::DocState, policies: &fileio::ImagePolicies, ids: Option<&[NodeId]>) -> bool {
+        self.links.is_some() == ids.is_some() && self.paths == LinkPaths::of(st) && self.policies.same_as(policies) && self.places.cover(&st.doc, ids)
+    }
+
+    /// The places the links lead to, for the one call that uses what was read.
+    pub(super) fn take_places(&mut self) -> FilePlaces {
+        std::mem::take(&mut self.places)
+    }
+
+    fn holds(&self, file: &FileToUpdate) -> bool {
+        self.files.get(&file.of()).is_some_and(|(read, _)| read.reads_as(file))
+    }
+
+    /// What was read of `file`. `None` when its objects had another link or content then.
+    pub(super) fn take(&mut self, file: &FileToUpdate) -> Option<Updated> {
+        if !self.holds(file) {
+            return None;
+        }
+        self.files.remove(&file.of()).map(|(_, updated)| updated)
+    }
+
+    /// A job for reads that no longer match the document's links, color settings, or link base.
+    /// For explicit ids, it keeps only objects that still have their links. No file lookup runs here.
+    pub fn again(&self, st: &crate::DocState) -> Option<UpdateJob> {
+        let ids = self.links.as_ref().map(|links| links.left_in(st));
+        if ids.as_ref().is_some_and(Vec::is_empty) {
+            return None;
+        }
+        let now = UpdateJob::new(st, ids, self.links.clone());
+        let ids = now.ids.as_deref();
+        let read = self.follows(st, &now.policies, ids)
+            && FileToUpdate::all(&st.doc, ids, &self.places, &now.policies, &|_: &Group| true).iter().all(|file| self.holds(file));
+        (!read).then_some(now)
+    }
+}
+
+impl Session {
+    /// What finds, reads and decodes the files that `links.update` with `p` reads again in the active
+    /// document, ahead of the command and on any thread. `None` when it names no linked object, and when
+    /// the command would refuse `p`: it then runs at once.
+    pub fn prepare_update(&self, p: &Value) -> Option<UpdateJob> {
+        let ids = ids_param(p, "ids", CMD).ok()?;
+        let job = UpdateJob::new(self.active()?, ids, None);
+        (!job.names().is_empty()).then_some(job)
+    }
+
+    /// Gives the next `links.update` the files an [`UpdateJob`] read. It reads those itself whose
+    /// objects have another link by then. `None` drops what was given and not used.
+    pub fn hand_in_update(&mut self, read: Option<UpdateRead>) {
+        self.update_hand_off = read;
+    }
+}

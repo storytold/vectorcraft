@@ -50,6 +50,58 @@ pub fn number_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
     }
 }
 
+/// [`number_or`] for a number that older versions recorded without checking it: while a saved step
+/// plays ([`reading_saved_step`]), any value that is not a number reads as `default`.
+pub fn recorded_number_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
+    if SAVED_STEP.get() { Ok(p.get(key).and_then(Value::as_f64).unwrap_or(default)) } else { number_or(p, key, default, cmd) }
+}
+
+/// The number `p` gives for `key`, as [`number_or`] reads it, or `default` when `p` leaves it out. A
+/// number outside `range` is an error, as [`in_range`] words it. While a saved step plays, the
+/// nearest end is used.
+pub fn number_in(p: &Value, key: &str, default: f64, range: (f64, f64), cmd: &str) -> Result<f64> {
+    if given(p, key).is_none() { Ok(default) } else { in_range(number_or(p, key, default, cmd)?, key, range, cmd) }
+}
+
+/// Reads an optional number. Returns `None` when the key is omitted or null in a saved step.
+/// A live call rejects null and values outside the range. A saved step uses the nearest limit.
+pub fn param_in(p: &Value, key: &str, range: (f64, f64), cmd: &str) -> Result<Option<f64>> {
+    given(p, key).map(|_| number_in(p, key, 0.0, range, cmd)).transpose()
+}
+
+/// `v`, which a command was given for `key`, or an error when it is outside `lo` to `hi`: "`{key}`
+/// must be from {lo} to {hi}, not {v}". While a saved step plays, the nearest end is used, as when
+/// the step was recorded. NaN is refused even while a saved step plays. The lower bound `lo` must be at most `hi`.
+pub fn in_range(v: f64, key: &str, (lo, hi): (f64, f64), cmd: &str) -> Result<f64> {
+    if (lo..=hi).contains(&v) {
+        Ok(v)
+    } else if SAVED_STEP.get() && !v.is_nan() {
+        Ok(v.clamp(lo, hi))
+    } else {
+        Err(bad(cmd, format!("`{key}` must be from {lo} to {hi}, not {v}")))
+    }
+}
+
+/// The number `p` gives for `key`, as [`number_or`] reads it, or `default` when `p` leaves it out. A
+/// number below `lo` is an error, as [`at_least`] words it. While a saved step plays, only a number
+/// below `lo` reads as `lo`.
+pub fn number_at_least(p: &Value, key: &str, default: f64, lo: f64, cmd: &str) -> Result<f64> {
+    if given(p, key).is_none() { Ok(default) } else { at_least(number_or(p, key, default, cmd)?, key, lo, cmd) }
+}
+
+/// `v`, which a command was given for `key`, or an error when it is below `lo`: "`{key}` must be {lo}
+/// or more, not {v}". While a saved step plays, only a number below `lo` reads as `lo`. NaN is always
+/// refused.
+pub fn at_least(v: f64, key: &str, lo: f64, cmd: &str) -> Result<f64> {
+    if v >= lo {
+        Ok(v)
+    } else if SAVED_STEP.get() && !v.is_nan() {
+        Ok(lo)
+    } else {
+        Err(bad(cmd, format!("`{key}` must be {lo} or more, not {v}")))
+    }
+}
+
 /// The true or false `p` gives for `key`, or `default` when `p` leaves it out. Any other value,
 /// null and `"false"` included, is an error: "`{key}` must be true or false".
 pub fn switch_or(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
@@ -172,6 +224,21 @@ mod tests {
     }
 
     #[test]
+    fn a_recorded_number_of_another_type_is_refused_except_in_a_saved_step() {
+        let p = json!({"scale": 2.5, "text": "2", "on": true, "none": null});
+        for saved in [false, true] {
+            reading_saved_step(saved, || {
+                assert_eq!(recorded_number_or(&p, "scale", 1.0, C).unwrap(), 2.5);
+                assert_eq!(recorded_number_or(&p, "missing", 1.0, C).unwrap(), 1.0);
+            });
+        }
+        for key in ["text", "on", "none"] {
+            assert!(message(recorded_number_or(&p, key, 1.0, C)).contains(&format!("`{key}`")), "{key}");
+            assert_eq!(reading_saved_step(true, || recorded_number_or(&p, key, 1.0, C)).unwrap(), 1.0, "{key}");
+        }
+    }
+
+    #[test]
     fn a_list_of_another_type_is_refused() {
         let p = json!({"names": ["A", "B"], "empty": [], "mixed": ["A", 5], "one": "A", "none": null});
         assert_eq!(texts_param(&p, "names", C).unwrap(), Some(vec!["A", "B"]));
@@ -205,5 +272,13 @@ mod tests {
             assert_eq!(reading_saved_step(saved, || recorded_text(&p, "name", C)).unwrap(), Some(" Ink "));
             assert_eq!(reading_saved_step(saved, || trimmed_param(&p, "name", C)).unwrap(), Some("Ink"));
         }
+    }
+
+    #[test]
+    fn a_saved_step_uses_the_lower_limit_and_refuses_nan() {
+        reading_saved_step(true, || {
+            assert!(at_least(f64::NAN, "offset", 0.0, C).is_err());
+            assert_eq!(at_least(-1.0, "offset", 0.0, C).unwrap(), 0.0);
+        });
     }
 }

@@ -96,6 +96,13 @@ pub trait HostCalls {
     /// in the Preferences window does.
     fn prefs_dialog_moved_set(&mut self, key: &str, on: bool) -> Result<serde_json::Value, String>;
 
+    /// Sets the preferences in `values` together, as `prefs.set` does, and has the host write the preferences file now. The
+    /// open Preferences window shows them. With no values it does nothing.
+    fn prefs_dialog_save(&mut self, values: serde_json::Map<String, serde_json::Value>) -> Result<(), String>;
+
+    /// Whether View › Smart Guides is on.
+    fn smart_guides_on(&self) -> bool;
+
     /// Runs `id` as a step that an action plays.
     fn replay(&mut self, id: &str, params: serde_json::Value) -> Result<serde_json::Value, String>;
 }

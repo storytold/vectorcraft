@@ -61,6 +61,7 @@ pub use wrap::{
     MAX_TAKEN_WRAP, MAX_WRAP_WORK, changed_wrap_copy_units, clipping_wrap_members, has_area_type_below, resolve_symbol_wrap,
     resolve_symbol_wrap_with_context, resolve_wrap, resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, symbol_wrap_sources,
     wrap_copy_units, wrap_ids_with_area_type_below, wrap_members, wrap_outline, wrap_outline_units, wrap_source_objects, wrap_sources, wrap_work,
+    wrapped_area_type,
 };
 
 /// Whether the first and the last paragraph of a frame of threaded text are in polytonic Greek

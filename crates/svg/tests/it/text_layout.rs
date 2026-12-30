@@ -7,7 +7,7 @@ use skrifa::raw::TableProvider;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeKind, TextKind, TextObject, TextRun};
 use vectorcraft_svg::{ExportOptions, export};
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
@@ -1387,6 +1387,51 @@ fn type_on_a_path_is_written_as_drawn() {
     assert_eq!(tspans(&out.svg).iter().map(|t| attr(t, "dy")).collect::<Vec<_>>(), [None; 4], "{}", out.svg);
 }
 
+/// The layout adds tracking once after a character that All Caps shows as several, and a viewer draws
+/// each capital where the canvas does.
+#[test]
+fn tracked_capitals_of_one_character_are_drawn_where_the_canvas_draws_them() {
+    let caps = CharStyle { all_caps: true, tracking: 200.0, ..style(20.0) };
+    let d = area_doc(vec![run("H\u{df}n n", caps)], 280.0, Justify::Left);
+    let t = the_text(&d);
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let canvas: Vec<Point> = lay.glyphs.iter().filter(|g| !g.outline.elements().is_empty()).map(|g| t.xf * g.xf * Point::ZERO).collect();
+    assert_eq!(canvas.len(), 5, "H, the two capitals and the two others");
+    let (_, faces) = canvas_glyph_positions(&d);
+    for fewer_tspans in [false, true] {
+        let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+        let viewer: Vec<Point> = viewer_glyph_positions(&svg, &faces).into_iter().map(|(_, at, _)| at).collect();
+        assert_eq!(viewer.len(), canvas.len(), "{svg}");
+        assert!(viewer.iter().zip(&canvas).all(|(a, b)| a.distance(*b) < 0.05), "{viewer:?} vs {canvas:?}: {svg}");
+    }
+}
+
+/// On a path and beside right-to-left characters, the capitals before the last of one character are
+/// written without letter spacing too.
+#[test]
+fn tracked_capitals_of_one_character_have_one_letter_space() {
+    let caps = CharStyle { all_caps: true, tracking: 200.0, ..style(12.0) };
+    let on_path = path_doc(vec![run("a\u{df}b", caps.clone())], &level_path());
+    let bidi = area_doc(vec![run("\u{5d0}\u{5d1} ", style(12.0)), run("a\u{df}b", caps)], 280.0, Justify::Left);
+    // The spacing a `<tspan>` gives itself: the `<text>` has that of its first run.
+    for (d, expected) in [
+        (on_path, vec![("A", None), ("S", Some(0.0)), ("SB", None)]),
+        (bidi, vec![("\u{5d0}\u{5d1} ", None), ("A", Some(2.4)), ("S", None), ("SB", Some(2.4))]),
+    ] {
+        let svg = export(&d, &ExportOptions::default());
+        let written: Vec<(&str, Option<f64>)> = svg
+            .split("<tspan")
+            .skip(1)
+            .filter_map(|s| {
+                let (tag, rest) = s.split_once('>')?;
+                Some((rest.split_once("</tspan>")?.0, attr(tag, "letter-spacing")))
+            })
+            .filter(|(text, _)| !text.contains('<'))
+            .collect();
+        assert_eq!(written, expected, "{svg}");
+    }
+}
+
 /// A character drawn with a chosen glyph is written as outlines: a reader's `<text>` would draw the
 /// default glyph.
 #[test]
@@ -1604,14 +1649,43 @@ fn canvas_glyph_positions(d: &Document) -> (Vec<Drawn>, Vec<Arc<vectorcraft_text
 /// Asserts that a viewer draws every character of `d`'s live SVG text where the canvas draws it,
 /// as wide as the canvas draws it.
 fn assert_drawn_in_place(d: &Document) {
+    let (svg, canvas, viewer) = assert_placed(d);
+    for ((s, _, vs), (_, _, cs)) in viewer.iter().zip(&canvas) {
+        assert!((vs / cs - 1.0).abs() < 0.002, "{s}: the viewer scales it by {vs}, the canvas by {cs}: {svg}");
+    }
+}
+
+/// Asserts that a viewer draws every character of `d`'s live SVG text at the point where the canvas
+/// draws it. Returns the SVG and the characters as the canvas and as the viewer draw them.
+fn assert_placed(d: &Document) -> (String, Vec<Drawn>, Vec<Drawn>) {
     let svg = export(d, &ExportOptions::default());
     let (canvas, faces) = canvas_glyph_positions(d);
     let viewer = viewer_glyph_positions(&svg, &faces);
     let chars = |v: &[Drawn]| v.iter().map(|(s, _, _)| s.as_str()).collect::<String>();
     assert_eq!(chars(&viewer), chars(&canvas), "{svg}");
-    for ((s, v, vs), (_, c, cs)) in viewer.iter().zip(&canvas) {
+    for ((s, v, _), (_, c, _)) in viewer.iter().zip(&canvas) {
         assert!((v.x - c.x).abs() < 0.05 && (v.y - c.y).abs() < 0.05, "{s}: the viewer draws it at {v:?}, the canvas at {c:?}: {svg}");
-        assert!((vs / cs - 1.0).abs() < 0.002, "{s}: the viewer scales it by {vs}, the canvas by {cs}: {svg}");
+    }
+    (svg, canvas, viewer)
+}
+
+/// [`assert_drawn_in_place`] for tracked type of `size` points whose characters are each written in a
+/// `<tspan>` with a `textLength`. That length holds the letter spacing after the character
+/// (<https://www.w3.org/TR/SVG2/text.html#TextElementTextLengthAttribute>). usvg divides it by the
+/// character's own width alone, so the width comes from the file and the font's advance instead.
+fn assert_tracked_in_place(d: &Document, size: f64) {
+    let (svg, canvas, _) = assert_placed(d);
+    let (_, faces) = canvas_glyph_positions(d);
+    let [face] = faces.as_slice() else { panic!("one face draws the type") };
+    let spacing = attr(&svg, "letter-spacing").expect("the type is tracked");
+    let tags = tspans(&svg);
+    assert_eq!(tags.len(), canvas.len(), "{svg}");
+    let unit = size / face.units_per_em();
+    for (tag, (s, _, scale)) in tags.iter().zip(&canvas) {
+        assert!(tag.contains(" lengthAdjust=\"spacingAndGlyphs\""), "{s}: the length stretches the character: {svg}");
+        let advance = face.advance(face.glyph_for(s.chars().next().unwrap())) * unit + spacing;
+        let stretched = attr(tag, "textLength").expect("a length to stretch to") / advance * unit;
+        assert!((stretched / scale - 1.0).abs() < 0.002, "{s}: the file scales it by {stretched}, the canvas by {scale}: {svg}");
     }
 }
 
@@ -1893,6 +1967,144 @@ fn spacing_in_uniformly_scaled_type_takes_the_scale() {
         CharStyle { h_scale: 150.0, v_scale: 150.0, kerning: Some(80.0), ..style(12.0) },
     ] {
         assert_drawn_in_place(&area_doc(vec![run("tracked wide", st)], 280.0, Justify::Left));
+    }
+}
+
+/// A named setting of a type object.
+type Setting = (&'static str, fn(&mut TextObject));
+
+/// The spacing that is the layout's own on every line: whole-point advances, also ones that Scale Text
+/// Attributes made another width, and Optical kerning.
+const LAYOUT_SPACING: [Setting; 5] = [
+    ("System Layout", |t| t.system_layout = true),
+    ("Fractional Widths off", |t| t.fractional_widths = false),
+    ("wider points", |t| (t.fractional_widths, t.whole_width) = (false, 1.3)),
+    ("Optical kerning", |t| t.runs.iter_mut().for_each(|r| r.style.optical_kerning = true)),
+    ("Optical kerning in whole points", |t| {
+        t.system_layout = true;
+        t.runs.iter_mut().for_each(|r| r.style.optical_kerning = true);
+    }),
+];
+
+/// `d` with its only type changed by `edit`.
+fn with_type(mut d: Document, edit: impl FnOnce(&mut TextObject)) -> Document {
+    let id = d.layers[0].children().unwrap()[0].id;
+    if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+        edit(t);
+    }
+    d
+}
+
+/// Whole-point advances and Optical kerning are the layout's own: a viewer sets the font's widths and
+/// kerning. Live text puts each character where the canvas draws it, in lines aligned each way, in
+/// type scaled horizontally and in list markers.
+#[test]
+fn layout_spacing_places_each_character() {
+    use vectorcraft_doc::text::{NumberStyle, ParaList};
+    let wide = CharStyle { h_scale: 150.0, ..style(9.0) };
+    let mut docs = vec![("scaled", area_doc(vec![run("AVA To waltz", wide)], 280.0, Justify::Left))];
+    for justify in [Justify::Left, Justify::Center, Justify::Right, Justify::JustifyLeft] {
+        docs.push(("aligned", area_doc(vec![run("AVA To waltz, Yes ", style(9.0)), run("Tomorrow", style(8.3))], 60.0, justify)));
+    }
+    let list = area_doc(vec![run("alpha To\nbeta\ngamma", style(9.0))], 120.0, Justify::Left);
+    docs.push((
+        "list",
+        with_type(list, |t| {
+            t.para.list = Some(ParaList::numbered(NumberStyle::UpperRoman));
+            t.para.left_indent = 18.0;
+            t.para.first_line_indent = -18.0;
+        }),
+    ));
+    for (name, edit) in LAYOUT_SPACING {
+        for (kind, plain) in &docs {
+            let d = with_type(plain.clone(), edit);
+            let (before, after) = (canvas_glyph_positions(plain).0, canvas_glyph_positions(&d).0);
+            let moved = before.iter().zip(&after).any(|((_, a, _), (_, b, _))| (*a - *b).hypot() > 0.1);
+            assert!(moved, "{name}, {kind}: the setting moves characters");
+            assert_drawn_in_place(&d);
+        }
+    }
+
+    for tracking in [0.0, 80.0] {
+        let wide = CharStyle { tracking, h_scale: 150.0, ..style(9.0) };
+        let d = with_type(area_doc(vec![run("internationalization", wide)], 75.0, Justify::Left), |t| {
+            t.para.hyphenate = true;
+            t.fractional_widths = false;
+        });
+        let hyphens = canvas_glyph_positions(&d).0.iter().filter(|(text, _, _)| text == "-").count();
+        assert_eq!(hyphens, 1, "tracking {tracking}: the layout adds a hyphen");
+        if tracking == 0.0 {
+            assert_drawn_in_place(&d);
+        } else {
+            assert_tracked_in_place(&d, 9.0);
+        }
+    }
+}
+
+/// Characters placed one by one would each draw a piece of the underline, with gaps between them: type
+/// in whole points keeps its unbroken lines as outlines, with a warning. With Fewer `<tspan>` Elements,
+/// whose lines are not split, it stays live, and so does type whose underlined characters a viewer
+/// spaces as the layout does.
+#[test]
+fn underlined_type_with_layout_spacing_is_outlined() {
+    let optical = run("AVA To\n", CharStyle { optical_kerning: true, ..style(9.0) });
+    let underlined = CharStyle { underline: true, ..style(9.0) };
+    let runs = vec![optical.clone(), run("Tomorrow", underlined.clone())];
+    let out = vectorcraft_svg::export_full(&area_doc(runs, 280.0, Justify::Left), &ExportOptions::default(), None);
+    assert!(out.svg.contains(">Tomorrow</tspan>") && out.warnings.is_empty(), "{:?} {}", out.warnings, out.svg);
+
+    let runs = vec![optical, run("aa bb", underlined.clone())];
+    let justified = with_type(area_doc(runs, 280.0, Justify::Left), |t| {
+        let spread = vectorcraft_doc::ParaStyle { justify: Justify::JustifyAll, ..t.para.clone() };
+        t.set_paragraph_styles(vec![t.para.clone(), spread]);
+    });
+    let out = vectorcraft_svg::export_full(&justified, &ExportOptions::default(), None);
+    assert!(out.svg.contains("<text") && out.warnings.is_empty(), "{:?} {}", out.warnings, out.svg);
+
+    let whole = LAYOUT_SPACING.into_iter().filter(|(name, _)| !name.starts_with("Optical"));
+    for (name, edit) in whole {
+        for (underline, strikethrough) in [(true, false), (false, true), (false, false)] {
+            let st = CharStyle { underline, strikethrough, ..style(9.0) };
+            let d = with_type(area_doc(vec![run("Tomorrow", st)], 280.0, Justify::Left), edit);
+            for fewer_tspans in [false, true] {
+                let out = vectorcraft_svg::export_full(&d, &ExportOptions { fewer_tspans, ..Default::default() }, None);
+                let live = fewer_tspans || !(underline || strikethrough);
+                assert_eq!((out.svg.contains("<text"), out.warnings.len()), (live, usize::from(!live)), "{name}: {:?} {}", out.warnings, out.svg);
+            }
+        }
+    }
+
+    // At 9 pt, the advance of o rounds up from 4.878 pt to 5 pt, leaving a gap before the tab.
+    let tab = area_doc(vec![run("o\tT", underlined.clone())], 280.0, Justify::Left);
+    let mut inline = area_doc(
+        vec![run("i", underlined.clone()), TextRun::inline(vectorcraft_doc::InlineArt::new("Square"), style(9.0)), run("T", underlined)],
+        280.0,
+        Justify::Left,
+    );
+    let art = Node::path(
+        inline.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+        vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    inline.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    for (separator, plain, first) in [("tab", tab, "o"), ("inline graphic", inline, "i")] {
+        let d = with_type(plain, |t| t.fractional_widths = false);
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        let drawn = viewer_glyph_positions(&out.svg, &[]);
+        assert_eq!(drawn.iter().map(|(text, _, _)| text.as_str()).collect::<Vec<_>>(), [first, "T"], "{separator}: {}", out.svg);
+        assert!(out.warnings.is_empty(), "{separator}: {:?}", out.warnings);
+    }
+
+    // At 9 pt, the advance of Y rounds from 4.284 pt down to 4 pt, so the two bars only overlap.
+    let stops = [0.0, 1.0].map(|at| GradientStop { opacity: 0.5, ..GradientStop::new(at, Color::BLACK) });
+    let translucent = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))));
+    for (fill, live) in [(Paint::solid(Color::BLACK), true), (translucent, false)] {
+        let st = CharStyle { underline: true, fill, ..style(9.0) };
+        let d = with_type(area_doc(vec![run("YY", st)], 280.0, Justify::Left), |t| t.fractional_widths = false);
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        assert_eq!(out.svg.contains("<text"), live, "{:?} {}", out.warnings, out.svg);
+        assert_eq!(out.svg.matches(">Y</tspan>").count(), if live { 2 } else { 0 }, "{}", out.svg);
+        assert_eq!(out.warnings.len(), usize::from(!live), "{:?}", out.warnings);
     }
 }
 

@@ -579,8 +579,8 @@ pub fn save_command_output(
 }
 
 /// Run an engine command that returns `{data}` or `{dataBase64}` and write the bytes to a file
-/// picked with file name `name` suggested next to the document (the web downloads them as `name`);
-/// `then` gets where they went.
+/// picked with file name `name` suggested next to the document (the web downloads them as `name`),
+/// reported with the command's warnings ([`report_saved`]); `then` gets where they went.
 pub(crate) fn save_command_output_named(
     app: &mut VectorcraftApp,
     id: &str,
@@ -603,7 +603,7 @@ pub(crate) fn save_command_output_named_for(
     let mut v = app.session.execute(id, &params).map_err(|e| e.to_string())?;
     let bytes = take_output(&mut v)?;
     write_named_for(app, context, None, name, bytes, move |app, path| {
-        app.status(format!("Saved {path}"));
+        report_saved(app, &path, &v);
         then(app, path)
     })
 }

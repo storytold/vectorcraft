@@ -87,10 +87,10 @@ pub use predicates::casts_alone;
 
 pub(crate) use bounds::{
     LiveBrushes, SideBudget, brush_art_bounds_without, brush_art_meets_without, brushed_cull_bounds, cull_bounds, drawn_bounds, drawn_outline,
-    drawn_outline_on_pixels, drawn_outlines, drawn_raster_effects, effect_cull_bounds, export_clip_bounds, export_cull_bounds, export_measures_paint,
-    instance_painted_brush, measuring_left_out, painted_brush_tip, painted_cull_bounds, painted_reach, painted_reach_without, paints_in_without,
-    paints_near_each_object, path_cull_bounds, placed_type_outline_on_pixels, plain_cull_bounds, rasterize_stage, reach_on_sides,
-    sharing_live_brushes, three_d_art_bounds, with_reach_around,
+    drawn_outline_in, drawn_outline_on_pixels, drawn_outlines, drawn_raster_effects, effect_cull_bounds, export_clip_bounds, export_cull_bounds,
+    export_measures_paint, instance_painted_brush, measuring_left_out, painted_brush_tip, painted_cull_bounds, painted_reach, painted_reach_without,
+    paints_in_without, paints_near_each_object, path_cull_bounds, placed_type_outline_on_pixels, plain_cull_bounds, rasterize_stage, reach_on_sides,
+    sharing_live_brushes, three_d_art_bounds, white_box_without, with_reach_around,
 };
 #[cfg(test)]
 pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
@@ -103,6 +103,8 @@ pub(crate) use brush_reach::{
 #[cfg(test)]
 pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, PlacedImages, PlacedReach, Reads, ShadowEntry, StagePlaces};
+#[cfg(test)]
+pub(crate) use pixels::SHADOWS_UNSWEPT;
 pub(crate) use pixels::{DrawWork, paint_names};
 pub(crate) use predicates::{
     draws_type_rows, has_drawn_fx, has_fx, has_object_fx, has_own_effects, keeps_undrawn, plain_in_outline, snaps_type_rows, without_member_effects,

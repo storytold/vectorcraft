@@ -1,107 +1,13 @@
 //! Type 1 fonts embedded in the file: their encrypted part (`eexec`) is read for their glyphs
 //! (Adobe Type 1 Font Format, chapters 6 and 7), so their type keeps the font's own widths, and
-//! glyphs that stand for no character are drawn from their outlines. The font here is written
-//! from scratch: two square and triangle glyphs in hand-made charstrings.
+//! glyphs that stand for no character are drawn from their outlines. The font is the one of
+//! [`vectorcraft_testkit::type1`].
 
 use vectorcraft_doc::{NodeKind, TextObject};
+use vectorcraft_testkit::type1::{OWN, cs, font, font_private, font_with};
 
 use super::tests::{all, bounds, check, program_warnings, read};
 use crate::import::import;
-
-/// A Type 1 charstring number (§6.2).
-fn num(v: i32) -> Vec<u8> {
-    match v {
-        -107..=107 => vec![(v + 139) as u8],
-        108..=1131 => vec![((v - 108) / 256 + 247) as u8, ((v - 108) % 256) as u8],
-        -1131..=-108 => vec![((-v - 108) / 256 + 251) as u8, ((-v - 108) % 256) as u8],
-        _ => [vec![255], v.to_be_bytes().to_vec()].concat(),
-    }
-}
-
-/// A charstring (`hsbw` 13, `rmoveto` 21, `rlineto` 5, `closepath` 9, `endchar` 14).
-fn cs(parts: &[(&[i32], u8)]) -> Vec<u8> {
-    parts.iter().flat_map(|(args, op)| args.iter().flat_map(|a| num(*a)).chain([*op])).collect()
-}
-
-/// `plain` encrypted with key `r` after 4 leading bytes (§7.1: 55665 for the encrypted part,
-/// 4330 for charstrings).
-fn encrypt(plain: &[u8], mut r: u16) -> Vec<u8> {
-    [0u8; 4]
-        .iter()
-        .chain(plain)
-        .map(|&p| {
-            let c = p ^ (r >> 8) as u8;
-            r = (u16::from(c).wrapping_add(r)).wrapping_mul(52845).wrapping_add(22719);
-            c
-        })
-        .collect()
-}
-
-/// Font `/TestOne`: A a square (100 to 500 across, 500 high) 600 wide, B a triangle (500
-/// across, 400 high) 500 wide, and the triangle again under the name `g1`, which says nothing,
-/// at code 67 (C). Its encoding is `encoding` (a PostScript expression); its encrypted part
-/// written in hexadecimal when `hex`.
-pub(super) fn font(encoding: &str, hex: bool) -> Vec<u8> {
-    font_with(encoding, hex, &[], None)
-}
-
-/// [`font`] with subroutines `subrs` and, when given, charstring `a` for A.
-fn font_with(encoding: &str, hex: bool, subrs: &[Vec<u8>], a: Option<Vec<u8>>) -> Vec<u8> {
-    font_private(encoding, hex, subrs, a, b"")
-}
-
-/// [`font_with`] with `extra` in the encrypted part, after `Subrs` and before `CharStrings`.
-fn font_private(encoding: &str, hex: bool, subrs: &[Vec<u8>], a: Option<Vec<u8>>, extra: &[u8]) -> Vec<u8> {
-    let square = a.unwrap_or_else(|| cs(&[(&[0, 600], 13), (&[100, 0], 21), (&[400, 0], 5), (&[0, 500], 5), (&[-400, 0], 5), (&[], 9), (&[], 14)]));
-    let triangle = cs(&[(&[0, 500], 13), (&[0, 0], 21), (&[500, 0], 5), (&[-250, 400], 5), (&[], 9), (&[], 14)]);
-    let notdef = cs(&[(&[0, 250], 13), (&[], 14)]);
-    let mut private = b"dup /Private 8 dict dup begin\n/RD {string currentfile exch readstring pop} executeonly def\n\
-        /ND {noaccess def} executeonly def\n/NP {noaccess put} executeonly def\n/lenIV 4 def\n/password 5839 def\n\
-        /MinFeature {16 16} def\n"
-        .to_vec();
-    private.extend(format!("/Subrs {} array\n", subrs.len()).into_bytes());
-    for (i, subr) in subrs.iter().enumerate() {
-        let e = encrypt(subr, 4330);
-        private.extend(format!("dup {i} {} RD ", e.len()).into_bytes());
-        private.extend(e);
-        private.extend(b" NP\n");
-    }
-    private.extend(b"readonly def\n");
-    private.extend(extra);
-    private.extend(b"2 index /CharStrings 4 dict dup begin\n");
-    for (name, glyph) in [(".notdef", &notdef), ("A", &square), ("B", &triangle), ("g1", &triangle)] {
-        let e = encrypt(glyph, 4330);
-        private.extend(format!("/{name} {} RD ", e.len()).into_bytes());
-        private.extend(e);
-        private.extend(b" ND\n");
-    }
-    private.extend(b"end\nend\nreadonly put\nnoaccess put\ndup /FontName get exch definefont pop\nmark currentfile closefile\n");
-    let encrypted = encrypt(&private, 55665);
-    let mut out = format!(
-        "%!FontType1-1.0: TestOne 001\n12 dict begin\n/FontName /TestOne def /FontType 1 def /PaintType 0 def\n\
-         /FontMatrix [0.001 0 0 0.001 0 0] readonly def /FontBBox {{0 0 1000 1000}} readonly def\n\
-         /Encoding {encoding} def\ncurrentdict end\ncurrentfile eexec\n"
-    )
-    .into_bytes();
-    if hex {
-        for line in encrypted.chunks(32) {
-            out.extend(line.iter().map(|b| format!("{b:02x}")).collect::<String>().into_bytes());
-            out.push(b'\n');
-        }
-    } else {
-        out.extend(encrypted);
-        out.push(b'\n');
-    }
-    for _ in 0..8 {
-        out.extend(b"0".repeat(64));
-        out.push(b'\n');
-    }
-    out.extend(b"cleartomark\n");
-    out
-}
-
-/// The font's own encoding: A, B and `g1` at codes 65 to 67.
-pub(super) const OWN: &str = "256 array 0 1 255 {1 index exch /.notdef put} for dup 65 /A put dup 66 /B put dup 67 /g1 put readonly";
 
 fn texts(r: &crate::Imported) -> Vec<TextObject> {
     all(&r.document)
@@ -269,39 +175,6 @@ fn a_second_glyph_for_a_character_keeps_its_type_as_outlines() {
     assert!(glyphs.iter().all(|g| g.2));
     let paths: Vec<_> = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).map(|n| bounds(n)).collect();
     assert!(paths.iter().any(|b| (b.width() - 10.0).abs() < 0.05 && (b.height() - 25.0).abs() < 0.05), "the narrow A as outlines: {paths:?}");
-}
-
-/// The type opened in the app keeps the file's glyphs through a save and a reopen, takes the
-/// fallback font once its text is edited, and gets the file's glyphs back on undo, as PDF type in
-/// a font the file carries does.
-#[test]
-fn kept_type1_glyphs_survive_saving_and_go_when_the_text_is_edited() {
-    use vectorcraft_testkit::{Session, json};
-    let head = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n".to_vec();
-    let file = [head, font(OWN, false), b"/TestOne findfont 50 scalefont setfont 10 20 moveto (AB) show\nshowpage\n%%EOF\n".to_vec()].concat();
-    let mut s = Session::new();
-    let opened = s.execute("document.open", &json!({"name": "kept.eps", "dataBase64": vectorcraft_testkit::format::base64_encode(&file)})).unwrap();
-    assert!(opened["warnings"].to_string().contains("until their text is edited"), "{opened}");
-    let carried = |s: &Session| {
-        let (mut glyphs, mut id) = (vec![], None);
-        s.doc().unwrap().doc.walk(|n| {
-            if let NodeKind::Text(t) = &n.kind {
-                glyphs.extend(laid_out(t).into_iter().map(|g| g.2));
-                id = Some(n.id);
-            }
-        });
-        (glyphs, id)
-    };
-    let (glyphs, id) = carried(&s);
-    assert_eq!(glyphs, [true, true]);
-    let native = s.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap()["dataBase64"].as_str().unwrap().to_string();
-    s.execute("document.open", &json!({"name": "kept.vectorcraft", "dataBase64": native})).unwrap();
-    assert_eq!(carried(&s).0, [true, true], "saved and opened again");
-    let id = carried(&s).1.or(id).unwrap();
-    s.execute("text.setText", &json!({"id": id, "text": "ABA"})).unwrap();
-    assert!(carried(&s).0.iter().all(|g| !g), "edited: the fallback font");
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(carried(&s).0, [true, true], "undone: the file's glyphs again");
 }
 
 #[test]

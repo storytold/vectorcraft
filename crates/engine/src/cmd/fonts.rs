@@ -934,6 +934,12 @@ struct Printed<'a> {
     /// Whether the walk is in a live object that only shapes a clipping region, which leaves out
     /// opacity masks and the art of paints and brushes.
     region_only: bool,
+    /// Set inside an operation that replaces its members, such as a compound shape or Pathfinder effect.
+    /// Counts what nested clip groups and clipped Repeaters clip without measuring it against the clip.
+    region_cut: bool,
+    /// How many objects the walk visited.
+    #[cfg(test)]
+    visits: usize,
     /// The current placement depth when checking artwork rendered as pixels for SVG.
     raster_depth: Option<usize>,
     raster_inputs: Option<BTreeSet<String>>,
@@ -1174,6 +1180,9 @@ impl<'a> Printed<'a> {
             knockout: d.page_knockout,
             mask_only: false,
             region_only: false,
+            region_cut: false,
+            #[cfg(test)]
+            visits: 0,
             raster_depth: None,
             raster_inputs: None,
             owner: None,
@@ -1254,6 +1263,15 @@ impl<'a> Printed<'a> {
     }
 
     fn node_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>, force_root: bool) {
+        #[cfg(test)]
+        {
+            self.visits += 1;
+        }
+        // A template layer that shapes a clipping region adds only its fonts.
+        if self.region_only && n.visible && n.is_template() {
+            self.clip_fonts(n);
+            return;
+        }
         if (!n.visible && !force_root && !self.writes_when_hidden(n)) || n.is_template() {
             return;
         }
@@ -1267,7 +1285,8 @@ impl<'a> Printed<'a> {
         }
         self.in_effect |= self.members_drawn_as_image(n);
         self.knockout = n.knocks_out(knockout);
-        self.painting &= self.fallbacks.is_none() || n.opacity > 0.0;
+        // Art that shapes a clipping region does so at any opacity.
+        self.painting &= self.region_only || self.fallbacks.is_none() || n.opacity > 0.0;
         if self.painting || self.preflight.is_some() {
             let counted = (self.unbrushed, self.brushes_only.clone(), self.inline_art, self.placed);
             self.brushes_beneath_effects(n, areas);
@@ -1422,6 +1441,10 @@ impl<'a> Printed<'a> {
         self.inline_art = Self::inline_art_in(n, inline_art, solid.is_some());
         self.placed = placed;
         self.live_brushes(n, areas);
+        if self.region_only && !matches!(n.kind, NodeKind::Text(_) | NodeKind::Blend { .. }) {
+            self.region_contents(n);
+            return;
+        }
         match &n.kind {
             NodeKind::Text(t) => self.text_contents(n, t, &drawn),
             NodeKind::Image(im) => self.record_image(n, &self.d.shown_image(n, im)),
@@ -1439,8 +1462,6 @@ impl<'a> Printed<'a> {
                 }
             }
             NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol),
-            // A clipping path takes only its frame.
-            NodeKind::PlacedDocument(_) if self.region_only => {}
             NodeKind::PlacedDocument(p) => {
                 if let Some(depth) = self.raster_depth {
                     self.rasterized_placement(p, depth);
@@ -1462,8 +1483,9 @@ impl<'a> Printed<'a> {
                 self.own = own;
             }
             NodeKind::Blend { children, spec } => {
-                // The steps can draw type of hidden keys and of hidden objects in the keys.
-                if self.hidden != HiddenArtwork::Included {
+                // The steps can draw type of hidden keys and of hidden objects in the keys. In a clipping
+                // region, no other walk reaches the hidden objects of a shown key.
+                if self.region_only || self.hidden != HiddenArtwork::Included {
                     let own = std::mem::replace(&mut self.own, false);
                     vectorcraft_doc::blend::blend_steps_from_hidden(children, spec, |step| {
                         self.step_images(&step);
@@ -1572,8 +1594,9 @@ impl<'a> Printed<'a> {
                 }
                 self.fonts.extend(fonts);
             }
-            // Inline graphics draw their symbols' art.
-            if self.inline_art != InlineArt::LeftOut
+            // Inline graphics draw their symbols' art, which adds nothing to a clipping region.
+            if !self.region_only
+                && self.inline_art != InlineArt::LeftOut
                 && let Some(art) = r.inline.as_ref().filter(|_| draws_inline(r))
             {
                 self.symbol(&art.symbol);
@@ -1893,8 +1916,7 @@ impl<'a> Printed<'a> {
     }
 
     fn record_image(&mut self, n: &Node, im: &ImageObject) {
-        // A clipping path takes only the frame.
-        if self.region_only || self.brushes_only.is_some() {
+        if self.brushes_only.is_some() {
             return;
         }
         let blob = self.d.image_blob(im);
@@ -2085,7 +2107,7 @@ impl<'a> Printed<'a> {
     }
 
     /// Adds the fonts whose glyph outlines `n` clips to as a hidden clipping path: its own type,
-    /// the clipping path of a clip group, or the visible members of another group or layer.
+    /// or the members of a group or layer that shape the region ([`Printed::each_region_member`]).
     /// [`Node::clip_shapes`] expands live objects before outlining them, so count their type
     /// conservatively without expanding them here.
     fn clip_fonts(&mut self, n: &Node) {
@@ -2094,21 +2116,11 @@ impl<'a> Printed<'a> {
         }
         match &n.kind {
             NodeKind::Text(t) => self.text_fonts(t),
-            NodeKind::Group { clip: true, .. } => {
-                if let Some(c) = n.clipping_path() {
-                    self.clip_fonts(c);
-                }
-            }
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-                for c in children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible) {
-                    self.clip_fonts(c);
-                }
-            }
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => self.each_region_member(n, |walk, c, _| walk.clip_fonts(c)),
+            // One walk also finds the template layers and zero-opacity art in it. A second one would
+            // double the visits at each level of nested live objects.
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
-                self.in_region(|walk| {
-                    walk.node_contents(n, None, true);
-                    walk.region_templates(n);
-                });
+                self.in_region(|walk| walk.node_contents(n, None, true));
             }
             _ => {}
         }
@@ -2125,45 +2137,77 @@ impl<'a> Printed<'a> {
         self.own = own;
     }
 
-    /// Adds the fonts of the type on the template layers in live object `n`, or in a member of one,
-    /// that shape the region the object clips to. What a clip group clips shapes nothing, and a
-    /// clipped Repeater clips to its boundary.
-    fn region_templates(&mut self, n: &Node) {
-        let art: &[Arc<Node>] = match &n.kind {
-            NodeKind::Group { clip: true, .. } => n.clipping_path().map_or(&[], std::slice::from_ref),
-            NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.clipped) => &[],
-            NodeKind::Repeat(r) => r.repeated(),
-            _ => n.children().map(Vec::as_slice).unwrap_or_default(),
+    /// Visits visible members that shape the region, excluding Shaper source art. Also visits a
+    /// clip group's clipping path or a clipped Repeater's boundary at any visibility. Inside a
+    /// Pathfinder operation, the count conservatively includes all visible art a clip group clips
+    /// without measuring it against the clipping path. Trim, for example, uses only what the clip shows.
+    /// `visit` also gets whether `n` is a clip group or clipping layer that clips the member, which
+    /// [`Printed::node`] measures against the clipping path.
+    fn each_region_member(&mut self, n: &Node, visit: fn(&mut Self, &Node, bool)) {
+        let around = self.region_cut;
+        self.region_cut |= vectorcraft_render::effects::cuts_members(n);
+        let own_clip = n.clipping_path();
+        let (members, clip) = match &n.kind {
+            NodeKind::Group { children, clip: true } => (children.as_slice(), own_clip),
+            NodeKind::Repeat(r) => match (&r.kind, r.boundary()) {
+                (vectorcraft_doc::RepeatKind::Repeater(grid), Some(boundary)) if grid.clipped => (r.source.as_slice(), Some(boundary)),
+                _ => (r.repeated(), None),
+            },
+            _ => {
+                let members = n.children().map(Vec::as_slice).unwrap_or_default();
+                // Outside an operation, a clipping layer shapes the region with its members alone.
+                (members.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), own_clip.filter(|_| around))
+            }
         };
-        // A hidden clipping path clips too.
-        let clips = matches!(n.kind, NodeKind::Group { clip: true, .. });
-        for c in art.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| clips || c.visible) {
-            self.region_template(c);
+        for c in members {
+            let shapes = match clip {
+                Some(clip) if Arc::ptr_eq(clip, c) => true,
+                Some(_) => self.region_cut && c.visible,
+                None => c.visible,
+            };
+            if shapes {
+                visit(self, c, own_clip.is_some_and(|clip| !Arc::ptr_eq(clip, c)));
+            }
         }
+        self.region_cut = around;
+    }
+
+    /// Adds the fonts of the members of `n` that shape a clipping region.
+    fn region_contents(&mut self, n: &Node) {
+        self.each_region_member(n, |walk, c, _| if c.visible { walk.node(c, None) } else { walk.clip_fonts(c) });
+    }
+
+    /// Adds fonts from the art that shapes the clipping region of a visible live object and that
+    /// [`Printed::node`] leaves out: template layers, zero-opacity art, and what a nested clip group
+    /// or clipping layer clips.
+    fn region_templates(&mut self, n: &Node) {
+        self.each_region_member(n, Self::region_template);
         if let NodeKind::Blend { children, spec } = &n.kind {
             // The steps can show template layers that the keys hide.
-            vectorcraft_doc::blend::blend_steps_from_hidden(children, spec, |step| self.region_template(&step));
+            vectorcraft_doc::blend::blend_steps_from_hidden(children, spec, |step| self.region_template(&step, false));
         }
     }
 
-    /// Adds the fonts of `n` when it is a template layer, or of the template layers in it.
-    fn region_template(&mut self, n: &Node) {
-        if n.is_template() {
+    /// Adds all clipping fonts of `n` when it is `clipped`, a template layer or zero-opacity art, and
+    /// those of such members otherwise.
+    fn region_template(&mut self, n: &Node, clipped: bool) {
+        if clipped || unpainted(n) {
             self.clip_fonts(n);
         } else {
             self.region_templates(n);
         }
     }
 
-    /// Adds the fonts of the type on the template layers in the visible clipping path `n`, which the
-    /// walk of the clipping path leaves out: it shapes the region as the other members do. Only the
-    /// objects that meet one of `areas` count, as in [`Printed::node`]. `template`: a template layer
-    /// holds `n`. A clip group outside those layers adds the fonts of its own clipping path.
-    fn template_clip_fonts(&mut self, n: &Node, template: bool, areas: Option<&PrintAreas<'_>>) {
+    /// Adds region-shaping fonts from the art in the visible clipping path `n` that [`Printed::node`]
+    /// leaves out: template layers, zero-opacity art, and what a nested clip group in a Pathfinder
+    /// operation or a nested clipping layer clips. `all` tracks whether an ancestor makes all of `n`
+    /// such art. Checks each object as a whole against `areas`. `areas` does not apply inside a
+    /// container whose effects move its members.
+    fn template_clip_fonts(&mut self, n: &Node, all: bool, areas: Option<&PrintAreas<'_>>) {
         if self.brushes_only.is_some() {
             return;
         }
-        let template = template || n.is_template();
+        let all = all || unpainted(n);
         let live = matches!(
             n.kind,
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::Repeat(_) | NodeKind::Intertwine { .. }
@@ -2177,19 +2221,33 @@ impl<'a> Printed<'a> {
         };
         let areas = areas.filter(|_| !container || !n.appearance.effects.iter().any(moves));
         match &n.kind {
-            NodeKind::Group { clip: true, .. } => {
-                if let Some(c) = n.clipping_path().filter(|_| template) {
-                    self.template_clip_fonts(c, true, areas);
+            NodeKind::Group { children, clip: true } => {
+                // An operation around it takes what it clips too.
+                let cut = self.region_cut;
+                for c in children {
+                    let clips = n.clips_by(c);
+                    if (all && clips) || (cut && c.visible) {
+                        self.template_clip_fonts(c, all || !clips, areas);
+                    }
                 }
             }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-                for c in children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible) {
-                    self.template_clip_fonts(c, template, areas);
+                let around = self.region_cut;
+                self.region_cut |= vectorcraft_render::effects::cuts_members(n);
+                let clip = n.clipping_path();
+                for c in children.iter().skip(usize::from(n.extras().shaper.is_some())) {
+                    let clips = clip.is_some_and(|clip| Arc::ptr_eq(clip, c));
+                    if c.visible || (around && clips) {
+                        // A clipping layer shapes the region with all of what it clips.
+                        let left_out = if clips { !c.visible } else { clip.is_some() };
+                        self.template_clip_fonts(c, all || left_out, areas);
+                    }
                 }
+                self.region_cut = around;
             }
             // The effects of its fills and strokes can move what type paints, but not the region.
-            _ if (template || live) && areas.is_none_or(|a| self.meets(n, a) || n.geometric_bounds().is_some_and(|b| a.meets(b))) => {
-                if template {
+            _ if (all || live) && areas.is_none_or(|a| self.meets(n, a) || n.geometric_bounds().is_some_and(|b| a.meets(b))) => {
+                if all {
                     self.clip_fonts(n);
                 } else {
                     self.in_region(|walk| walk.region_templates(n));
@@ -2199,8 +2257,7 @@ impl<'a> Printed<'a> {
         }
     }
 
-    /// Adds the fonts used to outline the drawn runs of a hidden clipping path, or of a template
-    /// layer in a visible one, excluding fonts carried by its file.
+    /// Adds fonts used to outline drawn runs for clipping, excluding fonts carried by their file.
     fn text_fonts(&mut self, t: &TextObject) {
         if self.mask_only {
             return;
@@ -2629,6 +2686,11 @@ fn cuts_members(n: &Node) -> bool {
 /// the type in it.
 fn cut_area(n: &Node, shift: Vec2) -> Option<Clip> {
     cuts_members(n).then(|| Clip::new(ClipShape::Cut(n.clone()), shift))
+}
+
+/// Returns whether `n` is a template layer or has zero opacity.
+fn unpainted(n: &Node) -> bool {
+    n.is_template() || n.opacity <= 0.0
 }
 
 /// Whether fill or stroke `i` paints something: it has a paint ([`vectorcraft_render::effects::paints`])
@@ -3859,6 +3921,45 @@ mod tests {
             let clip = Node::group(inner, vec![on_page.clone(), Arc::new(clip)]);
             let found = families(clip_group(clip), Some(&PrintAreas::Sheet(&page)));
             assert_eq!(!found.is_empty(), moved, "moved: {moved}");
+        }
+    }
+
+    /// Each level of Repeats nested as hidden clipping paths at an opacity of 0 adds the same number of
+    /// visits, and the type in the innermost one, on a template layer too, is still found.
+    #[test]
+    fn nested_transparent_clipping_repeats_visit_each_member_once() {
+        let walk_of = |depth: usize, in_template: bool| {
+            let mut doc = Document::new(100.0, 80.0);
+            let style = CharStyle { font_family: "Region Font".into(), ..Default::default() };
+            let text = TextObject::point(craft_geom::Point::new(40.0, 40.0), "x", style);
+            let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            let mut layer = Node::layer(doc.alloc_id(), "Type", vectorcraft_doc::LayerColor::Preset(0));
+            if let NodeKind::Layer { children, template, .. } = &mut layer.kind {
+                children.push(Arc::new(text));
+                *template = in_template;
+            }
+            let mut art = layer;
+            for _ in 0..depth {
+                let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(art)], 5.0, 5.0);
+                if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+                    (*rows, *cols) = (1, 1);
+                }
+                let mut path = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+                (path.visible, path.opacity) = (false, 0.0);
+                let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0));
+                let square = Node::path(doc.alloc_id(), square, Default::default());
+                art = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(path), Arc::new(square)], clip: true });
+            }
+            let mut walk = Printed::new(&doc);
+            walk.children(&[Arc::new(art)], None);
+            let families: Vec<String> = walk.fonts.into_iter().map(|(family, ..)| family).collect();
+            (walk.visits, families)
+        };
+        for in_template in [false, true] {
+            let [(two, _), (four, _), (six, families)] = [2, 4, 6].map(|depth| walk_of(depth, in_template));
+            assert!(four > two, "{two} visits, then {four}");
+            assert_eq!(six - four, four - two, "on a template layer: {in_template}");
+            assert_eq!(families, ["Region Font"], "on a template layer: {in_template}");
         }
     }
 

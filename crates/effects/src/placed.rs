@@ -81,6 +81,8 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
     }
     // The file's art is evaluated in the file's coordinates, so its symbols keep their own origin.
     let _origin = crate::live::Mounted::enter(Vec2::ZERO);
+    // The instances in it that nothing in the file reshapes become art below, for the effects around it.
+    let _instances = crate::reshape::ReshapedInstances::leave();
     let host = file.resources(doc);
     let symbols = host.symbol_boxes();
     let drawn = |n: &Node| outline(n).or_else(|| drawn_instance(&symbols, n));
@@ -340,8 +342,9 @@ impl<'a> LiveInstances<'a> {
     }
 
     /// The art of instance `n`, once `nodes` counts it: `None` when it refuses the art, and from then
-    /// on. Every tile of a pattern holds the same instances, so there the most objects that the art
-    /// can have must fit, and art past that is not placed.
+    /// on. Its 9-slice cells are clipped only for a writer that clips ([`crate::bake::clips_slices`]).
+    /// Every tile of a pattern holds the same instances, so there the most objects that the art can have
+    /// must fit, and art past that is not placed.
     fn art_of(&self, n: &Node) -> Option<Node> {
         // Counting `u64::MAX` refuses the art.
         let refuse = || self.nodes.charge_count(u64::MAX);
@@ -357,7 +360,8 @@ impl<'a> LiveInstances<'a> {
         let fits = |most: u64| most < self.nodes.left() || refuse();
         let fits = self.tile.is_some().then_some(&fits as &dyn Fn(u64) -> bool);
         let placement = vectorcraft_doc::live::PlacementCharges::now();
-        let art = crate::live::outline_object_within(Some(self.doc), n, fits).filter(|art| self.nodes.charge_with_masks(art));
+        let clip_slices = crate::bake::clips_slices();
+        let art = crate::live::outline_placed(Some(self.doc), n, clip_slices, fits).filter(|art| self.nodes.charge_with_masks(art));
         let Some(art) = art else {
             // Art that `nodes` refuses once it is placed is dropped, so it takes no placement work.
             placement.take_back_unrefused();

@@ -20,6 +20,7 @@ use egui::{Rect, Stroke, pos2};
 use serde_json::{Map, Value};
 
 use super::effect_params::{EffectCx, FILM_GRAIN_FIELDS, GLASS, SHADES, choices, generic, glass_textures, texturizer_textures};
+use super::set_rules::SetRule;
 use super::tool_options::set_reference;
 use super::transform_each::{self, ScaleLink};
 use super::{duotone, effect_adjust, form};
@@ -154,6 +155,20 @@ fn scribble_setting(fields: &DialogFields) -> &'static str {
     vectorcraft_effects::scribble_setting_id(&Value::Object(values)).unwrap_or("custom")
 }
 
+/// The values of the Settings preset `id`; `None` for `custom` and for an id that names none.
+fn scribble_preset(id: &str) -> Option<&'static Map<String, Value>> {
+    vectorcraft_effects::scribble_settings().iter().find(|p| p.id == id)?.params.as_object()
+}
+
+/// Writes the values of a preset to the rows that hold them.
+fn fill_rows(fields: &mut DialogFields, preset: &Map<String, Value>) {
+    for (key, value) in preset {
+        if let Ok(value) = serde_json::from_value::<FieldValue>(value.clone()) {
+            fields.set(key.as_str(), value);
+        }
+    }
+}
+
 /// Scribble: a Settings menu whose pick fills the other rows, then the effect's own rows.
 pub(crate) fn scribble(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     let settings = Param::custom("__scribbleSetting", lbl!("Settings"), |ui, fields, _| {
@@ -181,15 +196,21 @@ pub(crate) fn scribble(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
                 }
             }
         } else if let Some(id) = picked.events.landed().cloned()
-            && let Some(preset) = presets.iter().find(|p| p.id == id).and_then(|p| p.params.as_object())
+            && let Some(preset) = scribble_preset(&id)
         {
-            for (key, value) in preset {
-                if let Ok(value) = serde_json::from_value::<FieldValue>(value.clone()) {
-                    fields.set(key.as_str(), value);
-                }
-            }
+            fill_rows(fields, preset);
         }
         picked.response
+    })
+    .on_set(|fields, key, value| {
+        let id = value.as_str().unwrap_or_default();
+        if let Some(preset) = scribble_preset(id) {
+            fill_rows(fields, preset);
+        } else if id != scribble_setting(fields) {
+            // Custom is the menu's answer to rows that match no setting: it names no values of its own.
+            return Err(FieldRefusal::Rejects(&value).message(key));
+        }
+        Ok(())
     });
     std::iter::once(settings).chain(generic(cx, fields)).collect()
 }
@@ -224,14 +245,43 @@ pub(crate) fn film_grain(_cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
         .collect()
 }
 
+/// Sets Glass' texture from outside its row.
+fn set_glass_texture(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    set_texture(fields, key, &value, glass_textures)
+}
+
+/// Sets Texturizer's or Rough Pastels' texture from outside its row.
+fn set_texturizer_texture(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    set_texture(fields, key, &value, texturizer_textures)
+}
+
+/// Sets a texture menu ID, ignoring case, or sets the image from a stored string or an image source object.
+/// A null image is refused, because `effect.setParams` cannot take a stored image out of an effect. The texture
+/// selection is its own field.
+fn set_texture(fields: &mut DialogFields, key: &str, value: &Value, menu: fn(bool) -> form::Choices) -> Result<(), String> {
+    use vectorcraft_effects::pixel::{TEXTURE_IMAGE, texture};
+    let refused = || FieldRefusal::Rejects(value).message(key);
+    if key != TEXTURE_IMAGE {
+        // Loaded too when there is no image yet: a call that sets both can give the image after it.
+        let table = menu(true);
+        let id = value.as_str().and_then(|text| table.iter().find(|(_, id)| id.eq_ignore_ascii_case(text)));
+        fields.set(key, id.ok_or_else(refused)?.1);
+    } else if value.is_object() {
+        let stored = vectorcraft_engine::cmd::read_texture_image(value, "ui.dialog.set").map_err(|e| format!("`{key}`: {e}"))?;
+        fields.set(key, stored);
+    } else {
+        fields.set(key, value.as_str().filter(|image| texture(image).is_some()).ok_or_else(refused)?);
+    }
+    Ok(())
+}
+
 /// Glass, Texturizer and Rough Pastels: the Texture menu with the loaded texture's size, a path to load one from,
 /// then the other rows. The list does not depend on the values, so one list serves the dialog and the gallery.
 pub(crate) fn textured(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     use vectorcraft_effects::pixel::{TEXTURE_IMAGE, texture};
     let menu: fn(bool) -> form::Choices = if cx.id == GLASS { glass_textures } else { texturizer_textures };
-    let exts: Vec<String> = vectorcraft_engine::cmd::fileio::FORMATS
-        .iter()
-        .filter(|f| f.read && f.raster)
+    let exts: Vec<String> = vectorcraft_engine::cmd::fileio::read_formats()
+        .filter(|f| f.raster)
         .flat_map(|f| vectorcraft_engine::cmd::fileio::read_extensions(f).iter().map(|e| e.to_string()))
         .collect();
     let exts: Vec<&str> = exts.iter().map(String::as_str).collect();
@@ -256,7 +306,8 @@ pub(crate) fn textured(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
         cx.gesture(&picked.events);
         picked.response
     })
-    .companions([TEXTURE_IMAGE]);
+    .companions([TEXTURE_IMAGE])
+    .on_set(if cx.id == GLASS { set_glass_texture as SetRule } else { set_texturizer_texture });
     let own = ["texture", "texturePath", TEXTURE_IMAGE];
     [picker, Param::new("texturePath", lbl!("Texture File"), ParamKind::text("")).browse(PathKind::open_file(&exts))]
         .into_iter()

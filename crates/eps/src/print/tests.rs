@@ -913,12 +913,13 @@ fn white_overprints_knock_out_on_postscript_plates_with_discard_white_overprint(
 
 #[test]
 fn an_overprinting_gradient_with_a_hard_stop_at_an_end_keeps_the_ink_below_on_a_postscript_plate() {
-    // Two stops at an end, one with cyan and one without: Level 2's bands pad with the end stop,
-    // Level 3's shading with the stretch next to it, so each level is checked against its own
-    // plate of the gradient alone.
+    // Two stops at an end, one with cyan and one without: a linear or radial gradient pads with the
+    // end stop at both levels. So do the bands of a diamond at Level 2, but its shadings at Level 3
+    // pad with the stretch next to it, so each level is checked against its own plate of the
+    // gradient alone.
     let (inked, none) = (Color::cmyk(0.6, 0.3, 0.0, 0.0), Color::cmyk(0.0, 0.3, 0.0, 0.0));
-    // Each with where it puts cyan at Level 3 and at Level 2: halfway along its vector, before its
-    // start and past its end.
+    // Each with where it puts cyan, as a diamond at Level 3 and otherwise: halfway along its vector,
+    // before its start and past its end.
     let ends = [
         ("none then cyan at 0", [(0.0, none), (0.0, inked), (1.0, inked)], [[true, true, true], [true, false, true]]),
         ("cyan then none at 1", [(0.0, inked), (1.0, inked), (1.0, none)], [[true, true, true], [true, true, false]]),
@@ -940,13 +941,14 @@ fn an_overprinting_gradient_with_a_hard_stop_at_an_end_keeps_the_ink_below_on_a_
     ];
     let mut cases = vec![];
     let mut wrong = vec![];
-    for (name, stops, inks) in &ends {
+    for (name, stops, [stretch, end_stop]) in &ends {
         for (kind, geom, shape, probes) in shapes {
+            let smooth = if kind == GradientKind::Diamond { stretch } else { end_stop };
             let fill = gradient(kind, stops, geom, pad);
             let art = overprinting(fill, Paint::None);
             // The gradient's own cyan prints at the probes where it puts some down, alone and over
             // the cyan below; elsewhere the plate is paper alone and the cyan below prints.
-            for (level, inks) in [Level::Three, Level::Two].into_iter().zip(inks) {
+            for (level, inks) in [(Level::Three, smooth), (Level::Two, end_stop)] {
                 let (_, alone) = plate_of(&over(None, std::slice::from_ref(&art)), "Cyan", level);
                 let (_, printed) = plate_of(&over(Some(cyan.clone()), std::slice::from_ref(&art)), "Cyan", level);
                 for (p, ink) in probes.iter().zip(inks).filter_map(|(p, ink)| p.map(|p| (p, *ink))) {

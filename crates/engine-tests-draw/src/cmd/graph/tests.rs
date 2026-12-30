@@ -432,6 +432,59 @@ fn gradient_edits_skip_characters_of_generated_design_art() {
     assert_eq!(s.doc().unwrap().history.undo.len(), history);
 }
 
+/// Overprint edits of selected type paths leave out the type of a graph design in a series, and an aligned `item` is
+/// still a row of that type when it comes first. `attributes.info` reads the type paths an edit changes, and the graph
+/// design's own when no other type path is selected.
+#[test]
+fn overprint_of_type_paths_leaves_a_graph_designs_type_out() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, StrokeLayer};
+    let (mut s, art) = generated_area_text_design();
+    let made = s.execute("text.create", &json!({"x": 600, "y": 700, "text": "Own", "size": 20, "area": {"width": 120, "height": 40}})).unwrap();
+    let frame = NodeId(made["id"].as_u64().unwrap());
+    let black = || Paint::solid(vectorcraft_color::Color::BLACK);
+    let fill = |overprint| AppearanceItem::Fill(FillLayer { overprint, ..FillLayer::new(black()) });
+    let stroke = || AppearanceItem::Stroke(StrokeLayer::new(black(), 2.0));
+    s.edit("Paint the type paths", |doc, _| {
+        for (id, items) in [(art, vec![fill(true), stroke()]), (frame, vec![stroke(), fill(false)])] {
+            let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+            t.type_path_paint = Some(Box::new(Appearance { items, ..Default::default() }));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let overprints = |s: &Session, id: NodeId| -> Vec<bool> {
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("not text") };
+        t.type_path_paint.as_deref().unwrap().items.iter().map(|item| item.overprint()).collect()
+    };
+    let info = |s: &mut Session| {
+        let info = s.execute("attributes.info", &json!({})).unwrap();
+        [info["overprintFill"].clone(), info["overprintStroke"].clone()]
+    };
+
+    s.execute("select.typePath", &json!({"ids": [art.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = s.doc().unwrap().history.undo.len();
+    for (cmd, p) in [
+        ("object.setOverprint", json!({"fill": false, "stroke": true})),
+        ("attributes.set", json!({"overprintFill": false, "overprintStroke": true})),
+    ] {
+        s.execute(cmd, &p).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{cmd}");
+    }
+    assert_eq!(info(&mut s), [json!(true), json!(false)], "the rows of the graph design's type");
+
+    s.execute("select.typePath", &json!({"ids": [art.0, frame.0]})).unwrap();
+    assert_eq!(info(&mut s), [json!(false), json!(false)], "the rows of the other type path alone");
+    assert_eq!(s.execute("object.setOverprint", &json!({"stroke": true})).unwrap()["changed"], json!(1));
+    assert_eq!((overprints(&s, art), overprints(&s, frame)), (vec![true, false], vec![true, false]), "the stroke of the frame");
+    assert_eq!(info(&mut s), [json!(false), json!(true)]);
+
+    let aligned = json!({"ids": [art.0, frame.0], "typePaths": true, "item": 0, "aligned": true, "fill": true});
+    assert_eq!(s.execute("object.setOverprint", &aligned).unwrap()["changed"], json!(1));
+    assert_eq!((overprints(&s, art), overprints(&s, frame)), (vec![true, false], vec![true, true]), "the frame's only fill");
+}
+
 #[test]
 fn aligned_overprint_keeps_a_graph_designs_row_as_the_explicit_anchor() {
     let (mut s, _, _, art, _) = design_art();
@@ -5410,7 +5463,11 @@ fn value_axis_tick_marks_take_a_length_and_a_count_per_division() {
     let v = s.execute("graph.setType", &json!({})).unwrap();
     assert_eq!((v["tickLength"].clone(), v["tickMarks"].clone(), v["rightTickMarks"].clone()), (json!("short"), json!(2), json!(4)));
     assert!(s.execute("graph.setType", &json!({"tickLength": "long"})).is_err());
-    s.execute("graph.setType", &json!({"tickMarks": 1_000_000})).unwrap();
+    let past = json!({"tickMarks": 1_000_000});
+    let error = s.execute("graph.setType", &past).unwrap_err().to_string();
+    assert!(error.contains("`tickMarks` must be"), "{error}");
+    assert_eq!(spec(&s, id).tick_marks, 2);
+    s.replay("graph.setType", &past).unwrap();
     assert_eq!(spec(&s, id).tick_marks, 20);
 }
 
@@ -5518,7 +5575,11 @@ fn counts_come_back_from_the_dialog_as_floats_and_are_capped() {
     s.execute("graph.setType", &json!({"tickMarks": 3.0, "ticks": 4.0, "categoryTickMarks": 2.6})).unwrap();
     let g = spec(&s, id);
     assert_eq!((g.tick_marks, g.ticks, g.category_tick_marks), (3, 4, 3));
-    s.execute("graph.setType", &json!({"categoryTickMarks": 0, "rightTickMarks": 1e300})).unwrap();
+    // A count past its limit is refused, and a saved step stops at the limit.
+    let past = json!({"categoryTickMarks": 0, "rightTickMarks": 1e300});
+    s.execute("graph.setType", &past).unwrap_err();
+    assert!(spec(&s, id) == g);
+    s.replay("graph.setType", &past).unwrap();
     let g = spec(&s, id);
     assert_eq!((g.category_tick_marks, g.right_tick_marks, g.right_ticks), (1, 20, 0));
     // A negative count is refused.
@@ -7459,7 +7520,8 @@ fn widths_past_100_overlap_and_the_first_row_or_column_goes_in_front() {
     let (a, b) = (marks(&s, id, 0), marks(&s, id, 1));
     assert!(a[0].x1 > b[0].x0, "the columns of a cluster overlap: {:?} {:?}", a[0], b[0]);
     assert!(b[0].x1 > a[1].x0, "and so do the clusters: {:?} {:?}", b[0], a[1]);
-    assert_eq!(s.execute("graph.setType", &json!({"clusterWidth": 5000})).map(|_| spec(&s, id).cluster_width).unwrap(), 1000.0);
+    assert!(s.execute("graph.setType", &json!({"clusterWidth": 5000})).is_err());
+    assert_eq!(s.replay("graph.setType", &json!({"clusterWidth": 5000})).map(|_| spec(&s, id).cluster_width).unwrap(), 1000.0);
     let order = |s: &Session| -> Vec<u32> {
         s.doc().unwrap().doc.node(id).unwrap().children().unwrap().iter().filter_map(|c| c.extras().series_index).collect()
     };
@@ -10509,6 +10571,249 @@ fn labels_keep_an_edit_of_their_styles_when_the_graph_is_drawn_again() {
     assert_eq!((st.fill.color().unwrap().to_hex(), st.baseline_shift), ("#ffffff".into(), 3.0), "on the black wedge");
 }
 
+/// A character or paragraph style applied to a graph label, or to the whole graph, is kept for every label of the kind, so
+/// drawing the graph again brings it back. A style given to a range of a label's text is not kept.
+#[test]
+fn labels_keep_an_applied_style_when_the_graph_is_drawn_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("charStyle.new", &json!({"name": "Spaced", "attrs": {"tracking": 40.0}})).unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Wide", "attrs": {"space_before": 2.0}, "charAttrs": {"baseline_shift": 3.0}})).unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Plain", "attrs": {"space_before": 1.0}})).unwrap();
+    // The character style's name and tracking, and the paragraph style's name, space before and baseline shift.
+    type Look = (Option<String>, f64, Option<String>, f64, f64);
+    let redrawn = |s: &mut Session, first: &str, text: &str| -> Look {
+        s.execute("graph.setData", &json!({"id": id.0, "csv": format!(",2024,2025\nQ1,{first}\nQ2,5,4\nQ3,-1,6")})).unwrap();
+        let group = if text == "2024" { "Legend" } else { "Axes" };
+        let label = text_id(s, id, group, text);
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(label).unwrap().kind else { panic!("not text") };
+        let st = &t.runs[0].style;
+        (st.style_name.clone(), st.tracking, t.para.style_name.clone(), t.para.space_before, st.baseline_shift)
+    };
+    let name = |n: &str| Some(n.to_string());
+    let label = text_id(&s, id, "Axes", "4");
+    s.execute("charStyle.apply", &json!({"name": "Spaced", "id": label.0, "start": 0, "end": 1})).unwrap();
+    assert_eq!(redrawn(&mut s, "4,2", "4"), (None, 0.0, None, 0.0, 0.0), "a range of the text");
+    let label = text_id(&s, id, "Axes", "4");
+    s.execute("charStyle.apply", &json!({"name": "Spaced", "ids": [label.0]})).unwrap();
+    assert_eq!(redrawn(&mut s, "3,2", "0"), (name("Spaced"), 40.0, None, 0.0, 0.0), "another value label");
+    assert_eq!(redrawn(&mut s, "4,2", "Q1"), (None, 0.0, None, 0.0, 0.0), "a label of another kind");
+    s.execute("paraStyle.apply", &json!({"name": "Wide", "id": id.0})).unwrap();
+    assert_eq!(redrawn(&mut s, "3,2", "4"), (name("Spaced"), 40.0, name("Wide"), 2.0, 3.0), "over the character style");
+    for text in ["Q1", "2024"] {
+        assert_eq!(redrawn(&mut s, "4,2", text), (None, 0.0, name("Wide"), 2.0, 3.0), "{text}");
+    }
+    // The next style leaves the baseline shift out, so the labels lose the one the old style gave them.
+    let label = text_id(&s, id, "Axes", "Q2");
+    s.execute("paraStyle.apply", &json!({"name": "Plain", "ids": [label.0]})).unwrap();
+    assert_eq!(redrawn(&mut s, "3,2", "Q1"), (None, 0.0, name("Plain"), 1.0, 0.0), "all category labels");
+    assert_eq!(redrawn(&mut s, "4,2", "4"), (name("Spaced"), 40.0, name("Wide"), 2.0, 3.0), "value labels stay");
+    // Clearing overrides also takes away what the graph keeps beside the style.
+    let kept = |s: &Session| spec(s, id).label_styles.categories.map(|st| (st.style_name, st.tracking));
+    let label = text_id(&s, id, "Axes", "Q2");
+    s.execute("text.setStyle", &json!({"ids": [label.0], "tracking": 25})).unwrap();
+    assert_eq!(kept(&s), Some((None, 25.0)));
+    s.execute("charStyle.apply", &json!({"name": "[Normal Character Style]", "ids": [label.0], "clearOverrides": true})).unwrap();
+    assert_eq!(kept(&s), Some((None, 0.0)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(kept(&s), Some((None, 25.0)), "undone with the edit");
+}
+
+/// On a pie with Legends in Wedges, legend labels show the fill that an applied style gives them, black included. When a
+/// style without a fill, an edit of the style or `clearOverrides` takes the fill away, the pie picks black or white by the
+/// wedge again. The label shows its fill at once, as it does when the graph is drawn again.
+#[test]
+fn wedge_legend_labels_show_the_fill_of_a_style_and_the_contrast_without_one() {
+    let clear = |name: &str| json!({"name": name, "clearOverrides": true});
+    let style = |name: &str| json!({"name": name});
+    let black_fill = || ("paint.setFill", json!({"color": "#000000"}));
+    let picks = json!({"appearance": false, "character": false, "paragraph": true});
+    let (white, black, red) = ("#ffffff", "#000000", "#ff0000");
+    let cases = [
+        (vec![("charStyle.apply", clear("[Normal Character Style]"))], white),
+        (vec![("charStyle.apply", clear("Plain"))], white),
+        (vec![("charStyle.apply", style("Black"))], black),
+        (vec![("charStyle.apply", style("Black")), ("charStyle.apply", clear("Plain"))], white),
+        (vec![black_fill(), ("charStyle.apply", style("Plain"))], black),
+        (vec![black_fill(), ("charStyle.apply", clear("Plain"))], white),
+        (vec![("paraStyle.apply", style("Red"))], red),
+        (vec![("paraStyle.apply", style("Black"))], black),
+        (vec![("paraStyle.apply", style("Red")), ("paraStyle.apply", style("Plain"))], white),
+        (vec![("paraStyle.apply", style("Black")), ("paraStyle.apply", style("Plain"))], white),
+        (vec![black_fill(), ("paraStyle.apply", style("Plain"))], black),
+        (vec![("paraStyle.apply", style("Red")), ("appearance.copyFrom", json!({"apply": picks}))], white),
+        (vec![("paraStyle.apply", style("Red")), ("paraStyle.setAttrs", json!({"name": "Red", "charAttrs": {"tracking": 10.0}}))], white),
+    ];
+    every_case(cases, |(steps, want)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "rgb"})).unwrap();
+        let fill = |hex: &str| Paint::solid(vectorcraft_color::Color::from_hex(hex).unwrap());
+        s.execute("charStyle.new", &json!({"name": "Plain", "attrs": {"tracking": 10.0}})).unwrap();
+        s.execute("charStyle.new", &json!({"name": "Black", "attrs": {"fill": fill(black)}})).unwrap();
+        for (name, chars) in [("Plain", json!({})), ("Black", json!({"fill": fill(black)})), ("Red", json!({"fill": fill(red)}))] {
+            s.execute("paraStyle.new", &json!({"name": name, "attrs": {}, "charAttrs": chars})).unwrap();
+        }
+        let source = s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Source"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paraStyle.apply", &json!({"name": "Plain", "ids": [source]})).unwrap();
+        let id = make(&mut s, "pie", ",a,b\nP1,1,2");
+        s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+        let shown = |s: &Session| label_run_style(s, id, "Legend", "a").fill.color().map(|c| c.to_hex()).unwrap_or_default();
+        assert_eq!(shown(&s), white, "on the black wedge");
+        for (command, params) in steps {
+            let mut params = params.clone();
+            if *command != "paraStyle.setAttrs" {
+                params["ids"] = json!([text_id(&s, id, "Legend", "a").0]);
+            }
+            if *command == "appearance.copyFrom" {
+                params["source"] = json!(source);
+            }
+            s.execute(command, &params).unwrap();
+        }
+        assert_eq!(shown(&s), *want, "after the commands");
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[2, 1]]})).unwrap();
+        assert_eq!(shown(&s), *want, "drawn again");
+    });
+}
+
+/// Legend labels of a pie with Legends in Wedges follow an edit that gives their style a fill or takes it away, in the
+/// layers, an opacity mask, a symbol and a graph design. Without the fill, the pie picks white on the black wedge.
+#[test]
+fn wedge_legend_labels_follow_the_fill_an_edit_gives_their_style_wherever_the_pie_is() {
+    let (white, black, red) = ("#ffffff", "#000000", "#ff0000");
+    let places = ["layer", "mask", "symbol", "design"];
+    every_case(["charStyle", "paraStyle"].into_iter().flat_map(|kind| places.map(|place| (kind, place))), |(kind, place)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "rgb"})).unwrap();
+        s.execute(&format!("{kind}.new"), &json!({"name": "Own", "attrs": {}})).unwrap();
+        let under = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 500, "height": 500})).unwrap()["id"].as_u64().unwrap();
+        let id = make(&mut s, "pie", ",a,b\nP1,1,2");
+        s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+        let label = text_id(&s, id, "Legend", "a");
+        s.execute(&format!("{kind}.apply"), &json!({"name": "Own", "ids": [label.0]})).unwrap();
+        match *place {
+            "mask" => {
+                s.execute("transparency.makeOpacityMask", &json!({"ids": [under, id.0]})).unwrap();
+            }
+            "symbol" => {
+                s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap();
+            }
+            "design" => {
+                let art = std::sync::Arc::new(s.doc().unwrap().doc.node(id).unwrap().clone());
+                s.edit("Design", |d, _| {
+                    d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Chart".into(), art });
+                    Ok(())
+                })
+                .unwrap();
+                s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+            }
+            _ => {}
+        }
+        // The fill each label "a" of the document shows, and whether its pie keeps that fill as the labels' own.
+        let shown = |s: &Session| {
+            let mut found = vec![];
+            for root in s.doc().unwrap().doc.art_roots() {
+                vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                    let Some(g) = n.extras().graph.as_deref() else { return };
+                    for t in group(n, "Legend").children().into_iter().flatten() {
+                        if let NodeKind::Text(text) = &t.kind
+                            && text.plain_text() == "a"
+                        {
+                            let fill = text.runs[0].style.fill.color().map(|c| c.to_hex()).unwrap_or_default();
+                            found.push((fill, g.label_styles.legend_fill_is_own()));
+                        }
+                    }
+                });
+            }
+            found
+        };
+        assert_eq!(shown(&s), [(white.to_string(), false)], "on the black wedge");
+        for (fill, want) in [(Some(black), (black, true)), (Some(red), (red, true)), (None, (white, false)), (Some(red), (red, true))] {
+            let attrs = fill.map_or(json!({}), |hex| json!({"fill": Paint::solid(vectorcraft_color::Color::from_hex(hex).unwrap())}));
+            let key = if *kind == "charStyle" { "attrs" } else { "charAttrs" };
+            s.execute(&format!("{kind}.setAttrs"), &json!({"name": "Own", key: attrs})).unwrap();
+            assert_eq!(shown(&s), [(want.0.to_string(), want.1)], "after the fill {fill:?}");
+        }
+    });
+}
+
+/// A gradient that a paragraph style places on its characters is kept without that placement for the labels in the style,
+/// and still follows the style: another style, or another paint in the style, replaces it.
+#[test]
+fn a_placed_gradient_of_a_paragraph_style_on_labels_follows_the_style() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "rgb"})).unwrap();
+    let id = graph(&mut s, "column");
+    let source = NodeId(s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Source"})).unwrap()["id"].as_u64().unwrap());
+    let gradient = json!({"start": [600, 600], "end": [650, 600]});
+    s.execute("paint.setFill", &json!({"ids": [source.0], "gradient": gradient})).unwrap();
+    let NodeKind::Text(t) = &s.doc().unwrap().doc.node(source).unwrap().kind else { panic!("not text") };
+    let fill = t.runs[0].style.fill.clone();
+    assert!(matches!(&fill, Paint::Gradient(g) if g.geom.is_some()));
+    s.execute("paraStyle.new", &json!({"name": "Fade", "attrs": {}, "charAttrs": {"fill": fill}})).unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Plain", "attrs": {}, "charAttrs": {}})).unwrap();
+    let kept = |s: &Session| spec(s, id).label_styles.values.unwrap().fill;
+    let fitted = |fill: &Paint| matches!(fill, Paint::Gradient(g) if g.geom.is_none());
+    let drawn = |s: &Session| {
+        let label = text_id(s, id, "Axes", "4");
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(label).unwrap().kind else { panic!("not text") };
+        t.runs[0].style.fill.clone()
+    };
+    let redraw = |s: &mut Session, first| {
+        s.execute("graph.setData", &json!({"id": id.0, "csv": format!(",2024,2025\nQ1,{first},2\nQ2,5,4\nQ3,-1,6")})).unwrap();
+    };
+    let apply = |s: &mut Session, name: &str| {
+        let label = text_id(s, id, "Axes", "4");
+        s.execute("paraStyle.apply", &json!({"name": name, "ids": [label.0]})).unwrap();
+    };
+    let before = spec(&s, id).label_styles.values.map_or(Paint::solid(vectorcraft_color::Color::BLACK), |st| st.fill);
+    apply(&mut s, "Fade");
+    assert!(fitted(&kept(&s)), "{:?}", kept(&s));
+    assert!(fitted(&drawn(&s)), "the label before the graph is drawn again: {:?}", drawn(&s));
+    redraw(&mut s, 4);
+    assert!(fitted(&drawn(&s)), "{:?}", drawn(&s));
+    apply(&mut s, "Plain");
+    assert_eq!(kept(&s), before, "the style without a fill");
+    assert_eq!(drawn(&s), before, "the drawn label follows Plain");
+    apply(&mut s, "Fade");
+    assert!(fitted(&kept(&s)), "{:?}", kept(&s));
+    redraw(&mut s, 3);
+    let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+    s.execute("paraStyle.setAttrs", &json!({"name": "Fade", "charAttrs": {"fill": red}})).unwrap();
+    assert_eq!(kept(&s), red, "the style's new fill");
+    assert_eq!(drawn(&s), red, "the drawn label follows the new fill");
+
+    s.execute("paraStyle.setAttrs", &json!({"name": "Fade", "charAttrs": {"fill": fill}})).unwrap();
+    redraw(&mut s, 4);
+    assert!(fitted(&drawn(&s)), "{:?}", drawn(&s));
+    s.execute("paraStyle.apply", &json!({"name": "Plain", "ids": [source.0], "clearOverrides": true})).unwrap();
+    let label = text_id(&s, id, "Axes", "4");
+    let picks = json!({"appearance": false, "character": false, "paragraph": true});
+    s.execute("appearance.copyFrom", &json!({"source": source.0, "ids": [label.0], "apply": picks})).unwrap();
+    assert_eq!(drawn(&s), before, "the drawn label follows the picked style");
+
+    // One paragraph of a label of two takes the style and leaves it again.
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ|1,4,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+    let label = text_id(&s, id, "Axes", "Q\n1");
+    let second = |s: &Session| {
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(label).unwrap().kind else { panic!("not text") };
+        t.runs.last().unwrap().style.fill.clone()
+    };
+    let own = second(&s);
+    for (name, gradient) in [("Fade", true), ("Plain", false)] {
+        s.execute("paraStyle.apply", &json!({"name": name, "id": label.0, "start": 2, "end": 3})).unwrap();
+        assert_eq!(fitted(&second(&s)), gradient, "{name}: {:?}", second(&s));
+    }
+    assert_eq!(second(&s), own, "the second paragraph follows Plain");
+
+    // The style's gradient fits the label as a fill although the stroke holds the placed gradient.
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(label).unwrap().kind else { panic!("not text") };
+    t.runs.iter_mut().for_each(|r| r.style.stroke = fill.clone());
+    s.execute("paraStyle.apply", &json!({"name": "Fade", "id": label.0, "start": 2, "end": 3})).unwrap();
+    assert!(fitted(&second(&s)), "{:?}", second(&s));
+}
+
 #[test]
 fn a_legend_across_top_spaces_its_labels_by_their_kept_paragraph_settings() {
     let mut s = Session::new();
@@ -10742,10 +11047,11 @@ fn graph_commands_refuse_params_of_the_wrong_type() {
         ("columnWidth", json!("50"), "`columnWidth` must be a number, not \"50\""),
         ("clusterWidth", json!(false), "`clusterWidth` must be a number"),
         ("ticks", json!("5"), "`ticks` must be a number, not \"5\""),
-        ("ticks", json!(-2), "`ticks` must be 0 or more"),
+        ("ticks", json!(-2), "`ticks` must be from 0 to 100, not -2"),
+        ("ticks", json!(-0.4), "`ticks` must be from 0 to 100, not -0.4"),
         ("rightTicks", json!("5"), "`rightTicks` must be a number"),
         ("tickMarks", json!("2"), "`tickMarks` must be a number"),
-        ("rightTickMarks", json!(-1), "`rightTickMarks` must be 0 or more"),
+        ("rightTickMarks", json!(-1), "`rightTickMarks` must be from 1 to 20, not -1"),
         ("categoryTickMarks", json!(true), "`categoryTickMarks` must be a number"),
         ("legend", json!("false"), "`legend` must be true or false"),
         ("markPoints", json!(0), "`markPoints` must be true or false"),

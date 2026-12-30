@@ -103,11 +103,11 @@ pub use analysis::{
     separate_clipping_type, shown_art, shows_faces, with_three_d_art,
 };
 pub use apply::{
-    Applied, ExpandedTiles, OutputNotes, Plan, apply, apply_with_repeat_placement, brush_art_shows_transparency, expand_tiles_noting,
-    flatten_document_noting_in, flatten_document_noting_undecoded, flatten_expanded_noting_in, flatten_source_noting_in, flattened_clip_layers,
-    group_clip_layers, group_flattened_layers, has_transparent_tile_images, is_live_group, mask_drops_on, needs_selected_repeat_placement,
-    place_selected_repeat_sources, placed_art_shows_transparency, plan, plan_placed_sources, raster_scale, see_through_clip_layers,
-    symbol_art_shows_transparency,
+    Applied, ExpandedTiles, OutputNotes, Plan, apply, apply_with_repeat_placement, brush_art_shows_transparency, drawn_art_shows_transparency,
+    expand_tiles_noting, flatten_document_noting_in, flatten_document_noting_undecoded, flatten_expanded_noting_in, flatten_source_noting_in,
+    flattened_clip_layers, group_clip_layers, group_flattened_layers, has_transparent_tile_images, is_live_group, mask_drops_on,
+    needs_selected_repeat_placement, place_selected_repeat_sources, placed_art_shows_transparency, plan, plan_placed_sources, raster_scale,
+    see_through_clip_layers, symbol_art_shows_transparency, unexpanded_tiles_show_transparency,
 };
 pub use files::{live_instance_warning, unread_warning};
 pub use options::{FlattenOptions, OverWhite, can_hold_group_effects};

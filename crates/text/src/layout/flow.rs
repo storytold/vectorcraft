@@ -341,12 +341,12 @@ pub(super) fn source_breaks(
         // The tracking after its last character, which an aligned line is set without.
         let tail = sg.get(trimmed..end).unwrap_or_default();
         let aligned = matches!(para.justify, Justify::Center | Justify::Right | Justify::JustifyCenter | Justify::JustifyRight) && !justified;
-        let trailing = shown_end(sg, from..trimmed, tail.is_empty() && end < sg.len())
+        let ends_drawn = ends_as_drawn(tail, end < sg.len());
+        let trailing = shown_end(sg, from..trimmed, ends_drawn)
             .checked_sub(1)
             .filter(|&k| k >= from)
             .and_then(|k| sg.get(k))
-            .filter(|g| aligned && hyphen.is_none() && hang.is_none() && opt_r == 0.0 && g.tracking.is_finite())
-            .filter(|_| ends_as_drawn(tail, end < sg.len()))
+            .filter(|g| ends_drawn && aligned && hyphen.is_none() && hang.is_none() && opt_r == 0.0 && g.tracking.is_finite())
             .map_or(0.0, |g| g.tracking);
         // The start credit narrows the first glyph, which a tab after it may take up again.
         let width = drawn_width(sg, &drawn, &para.tabs, para.tab_interval(), ind_l - start_credit, trim) - start_credit - trailing;
@@ -395,11 +395,11 @@ fn ends_as_drawn(tail: &[SGlyph], goes_on: bool) -> bool {
     }
 }
 
-/// The end of what glyphs `line` of `sg` show: a soft hyphen the line wraps at (`wraps`) without a
-/// drawn hyphen is not its last character.
-fn shown_end(sg: &[SGlyph], line: Range<usize>, wraps: bool) -> usize {
+/// The end of what glyphs `line` of `sg` show: with the line's last character the last one it draws
+/// (`ends_drawn`, [`ends_as_drawn`]), soft hyphens at its end, which draw nothing, are not that one.
+fn shown_end(sg: &[SGlyph], line: Range<usize>, ends_drawn: bool) -> usize {
     let (start, end) = (line.start, line.end);
-    if !wraps {
+    if !ends_drawn {
         return end;
     }
     sg.get(line).and_then(|line| line.iter().rposition(|g| !g.is_soft_hyphen())).map_or(end, |k| start + k + 1)
@@ -1245,7 +1245,7 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
     // last character hangs, and vertical and right-to-left lines keep the tracking.
     let tail = sg.get(trimmed..position.end).unwrap_or_default();
     let ends_drawn = ends_as_drawn(tail, position.end < n);
-    let aligned_end = shown_end(sg, index..trimmed, tail.is_empty() && position.end < n)
+    let aligned_end = shown_end(sg, index..trimmed, ends_drawn)
         .checked_sub(1)
         .and_then(|k| sg.get(k))
         .filter(|g| trimmed > index && !g.level.is_rtl() && !cx.vertical && !paragraph.rtl && hyphen.is_none() && hang.is_none() && opt_r == 0.0);

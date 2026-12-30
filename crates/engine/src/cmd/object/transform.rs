@@ -929,6 +929,8 @@ fn apply_transform_moving_guides(
         let doc = &s.doc()?.doc;
         let frames: HashMap<NodeId, Affine> =
             if drawn && objects { drawn_transforms(doc, ids.iter().copied()).into_iter().collect() } else { HashMap::new() };
+        // Where blends draw older envelopes, whose contents turn from there also without `drawn`.
+        let corners = doc.corner_placements(ids.iter().copied().filter(|_| objects && !is_translation));
         let copied_keys = HeldKeys::of(doc, ids.iter().copied().filter(|_| drawn && objects && copy));
         let originals: Vec<NodeId> = ids.iter().copied().filter(|id| paths.contains_key(id)).collect();
         let transform_mesh = |doc: &Document, id| {
@@ -976,7 +978,7 @@ fn apply_transform_moving_guides(
             // case; copies and a settled typing session need paths from the edited document.
             let paths = if reindex { d.index_paths(targets.iter().copied()) } else { paths };
             let mut extent_targets = Vec::new();
-            let turned_copies = copy && !(frames.is_empty() && copied_keys.is_empty());
+            let turned_copies = copy && !(frames.is_empty() && corners.is_empty() && copied_keys.is_empty());
             let copies: Vec<(NodeId, NodeId)> = if turned_copies { originals.iter().copied().zip(targets.iter().copied()).collect() } else { vec![] };
             let copied_from: HashMap<NodeId, NodeId> = copies.iter().map(|(from, to)| (*to, *from)).collect();
             let frame_for = |id: &NodeId| frames.get(copied_from.get(id).unwrap_or(id)).copied().unwrap_or(Affine::IDENTITY);
@@ -1005,6 +1007,9 @@ fn apply_transform_moving_guides(
                     // A frame out of reach is refused: transforming the object would scale its type.
                     if objects && areas && super::bounds::area_text(n).is_some() {
                         return Err(bad("object.transform", "an area type frame would reach past the canvas"));
+                    }
+                    if let Some(placement) = corners.get(copied_from.get(id).unwrap_or(id)) {
+                        n.start_corner_axes(*placement, Some((by, sc.repeater_extent)));
                     }
                     snapped |= transform_node_in_frame(n, by, xf, frame, sc, objects);
                     if before_extent.is_some() {

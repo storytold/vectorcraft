@@ -1412,17 +1412,25 @@ fn simulated_character_outlines_respect_nested_envelope_inline_depth() {
 }
 
 /// The inline graphics of type in a blend with Offset Path draw as deep as those of the same type in a
-/// plain group, and no deeper.
+/// plain group, and no deeper. So do those of type in the pieces of a clipping path that paint.
 #[test]
 fn simulated_character_outlines_respect_inline_depth_in_a_blend_with_effects() {
     use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, with_deep_stack};
     use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
 
-    let draws_chip = |parents: usize, blended: bool| {
+    fn clipped_by_pieces(doc: &mut Document) -> Node {
+        let letters = text(doc, false, &["Chip"]);
+        let mut pieces = Node::group(doc.alloc_id(), vec![Arc::new(letters)]);
+        pieces.extras_mut().clip_pieces = true;
+        let art = patch(doc, "Clipped", Color::WHITE, Rect::new(0.0, 0.0, 60.0, 40.0));
+        Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(pieces), Arc::new(art)], clip: true })
+    }
+    let draws_chip = |parents: usize, blended: bool, clips: bool| {
         let mut doc = Document::new(300.0, 100.0);
         let chip = patch(&mut doc, "Blend chip", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
         define(&mut doc, "Chip", chip);
-        let keys = vec![Arc::new(text(&mut doc, false, &["Chip"])), Arc::new(text(&mut doc, false, &["Chip"]))];
+        let mut key = || if clips { clipped_by_pieces(&mut doc) } else { text(&mut doc, false, &["Chip"]) };
+        let keys = vec![Arc::new(key()), Arc::new(key())];
         let mut member = if blended {
             let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
             Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec })
@@ -1442,13 +1450,15 @@ fn simulated_character_outlines_respect_inline_depth_in_a_blend_with_effects() {
         named(&doc.layers[0], "Blend chip").is_some()
     };
     with_deep_stack(|| {
-        let mut seen = [false; 2];
-        for parents in MAX_DRAWN_DEPTH - 9..MAX_DRAWN_DEPTH - 2 {
-            let drawn = draws_chip(parents, false);
-            assert_eq!(draws_chip(parents, true), drawn, "{parents} instances around");
-            seen[usize::from(drawn)] = true;
+        for clips in [false, true] {
+            let mut seen = [false; 2];
+            for parents in MAX_DRAWN_DEPTH - 12..MAX_DRAWN_DEPTH - 2 {
+                let drawn = draws_chip(parents, false, clips);
+                assert_eq!(draws_chip(parents, true, clips), drawn, "{parents} instances around, in a clipping path: {clips}");
+                seen[usize::from(drawn)] = true;
+            }
+            assert_eq!(seen, [true; 2], "the depths reach both sides of the limit, in a clipping path: {clips}");
         }
-        assert_eq!(seen, [true; 2], "the depths reach both sides of the limit");
     });
 }
 
@@ -2121,6 +2131,48 @@ fn simulated_character_outlines_keep_the_art_of_a_projected_solid_flat() {
         let right = if solid { 60.0 } else { 60.0 / 1.3 };
         assert!((chip.x1 - right).abs() < 0.05, "bent: {bent}, solid: {solid}: {chip:?}");
     }
+}
+
+/// The symbol instances with a 3D effect in a blend beside the type of an instance in perspective build
+/// their solids from the art on the plane, as groups with that effect do.
+#[test]
+fn simulated_character_outlines_build_the_solids_of_a_blend_beside_the_type_from_the_plane() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    use vectorcraft_render::effects::{EXTRUDE, new_effect, solid_art_in};
+
+    // The right side of the solid that the last key makes.
+    let right = |grouped: bool, projected: bool| {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(0.0, 0.0, 40.0, 40.0));
+        define(&mut doc, "Chip", chip);
+        let keys = [20.0, 120.0].map(|x| {
+            let mut key = if grouped {
+                let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(x, 20.0, x + 40.0, 60.0));
+                Node::group(doc.alloc_id(), vec![Arc::new(chip)])
+            } else {
+                instance(&mut doc, "Solid", "Chip", Affine::translate((x, 20.0)))
+            };
+            key.name = Some("Solid".into());
+            key.appearance.effects.push(new_effect(EXTRUDE, &json!({})).unwrap());
+            Arc::new(key)
+        });
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(blend)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+        if projected {
+            attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
+        }
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let solid = named(&doc.layers[0], "Solid").expect("the object with the 3D effect");
+        solid_art_in(Some(&doc), solid).expect("a solid").geometric_bounds().unwrap().x1
+    };
+    let (instance, group, flat) = (right(false, true), right(true, true), right(false, false));
+    assert!((instance - group).abs() < 0.05, "{instance}, not {group}");
+    assert!((flat - group).abs() > 1.0, "the plane moves the solid: {flat}, {group}");
 }
 
 #[test]

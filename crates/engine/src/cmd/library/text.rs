@@ -404,6 +404,7 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
         }
         _ => clear_param(s, p, id, C)?,
     };
+    kept.check_paste_masks(s.doc()?, 1)?;
     // Typing in progress is an undo step of its own.
     if super::super::edit::typing_in_progress(s) {
         s.set_tool_option("commitTyping", &Value::Bool(true));

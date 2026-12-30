@@ -27,10 +27,12 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use craft_geom::{PathData, PathEl, Point, Rect, Shape, SubPath};
+use craft_geom::{Affine, FillRule, PathData, PathEl, Point, Rect, Shape, SubPath, Vec2, shapes};
+use craft_pathops::BoolOp;
 use vectorcraft_brush::{Brush, type_size};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::live::{EnvelopeKind, gradient_lines, paint_lines, with_copy_room_of, without_copies};
@@ -85,6 +87,8 @@ thread_local! {
     pub(in crate::ai_editing) static PIECES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many tiles of pattern fills written as their tiles have been made on this thread.
     pub(in crate::ai_editing) static TILES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many anchors the regions that those tiles were cut to had, in all.
+    pub(in crate::ai_editing) static TILE_CLIP_ANCHORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The bytes of long names ([`long_names`]) in the copies of symbols' art and the pieces of brushes
     /// made on this thread to write them.
     pub(in crate::ai_editing) static NAMES_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -325,6 +329,138 @@ impl Region {
         }
         winding != 0
     }
+}
+
+/// The anchors of a shape times its pattern tiles from which on the shape is cut down to the tiles
+/// ([`TileClips`]) before each of them is cut to it.
+const MIN_TILE_CLIP_WORK: usize = 1_000_000;
+
+/// A region of at most this many anchors isn't cut down further for the tiles in it.
+const SMALL_TILE_CLIP: usize = 64;
+
+/// How many times a region is cut down to a run of tiles, each time a little farther out, before the run
+/// keeps the region around it.
+const CUT_TRIES: u32 = 3;
+
+/// The region that a shape's pattern tiles are cut to, cut down to what each tile can reach. The tiles
+/// are halved in the order they are written, and each half gets its part of the region of both, so all
+/// tiles together read each anchor of the shape about as often as the tiles can be halved, not once each.
+pub(super) struct TileClips<'o> {
+    offsets: &'o [Vec2],
+    /// The box a tile of offset 0 paints in, with some room around it.
+    reach: Rect,
+    /// The tiles from which the last region was asked for on, each run a half of the one before, and the
+    /// region in the pattern's space that they can reach.
+    runs: Vec<TileRun>,
+}
+
+/// Tiles of [`TileClips`] and the region they are cut to.
+struct TileRun {
+    tiles: Range<usize>,
+    region: Rc<PathData>,
+    /// The region couldn't be cut down to these tiles, so it is that of the run around them, and it isn't
+    /// cut down further.
+    uncut: bool,
+}
+
+impl<'o> TileClips<'o> {
+    /// For the tiles at `offsets` that paint in `reach`, relative to their offset, and are cut to
+    /// `region`, filled non-zero. `None` when a box or the region isn't finite.
+    fn new(region: &PathData, reach: Rect, offsets: &'o [Vec2]) -> Option<Self> {
+        let room = (reach.width().max(reach.height()) * 0.01).max(1e-3);
+        let reach = reach.inflate(room, room);
+        if !reach.is_finite() || !region.to_bezpath().bounding_box().is_finite() {
+            return None;
+        }
+        Some(Self { offsets, reach, runs: vec![TileRun { tiles: 0..offsets.len(), region: Rc::new(region.clone()), uncut: false }] })
+    }
+
+    /// The region that tile `i` is cut to, in the pattern's space. The tiles are asked for in their order.
+    fn at(&mut self, i: usize) -> Option<&PathData> {
+        while self.runs.len() > 1 && self.runs.last().is_some_and(|run| !run.tiles.contains(&i)) {
+            self.runs.pop();
+        }
+        while let Some(TileRun { tiles, region, uncut: false }) = self.runs.last()
+            && tiles.len() > 1
+            && anchor_count(&region.subpaths) > SMALL_TILE_CLIP
+        {
+            let mid = tiles.start + tiles.len() / 2;
+            let half = if i < mid { tiles.start..mid } else { mid..tiles.end };
+            let part = self.cut_down(region, half.clone());
+            let uncut = part.is_none();
+            let region = part.unwrap_or_else(|| region.clone());
+            self.runs.push(TileRun { tiles: half, region, uncut });
+        }
+        self.runs.last().map(|run| &*run.region)
+    }
+
+    /// The part of `region` that the tiles `run` can reach. A cut whose edge takes a piece off a detailed
+    /// outline that is too thin to keep is made again a little farther out. Returns `None` if each of
+    /// [`CUT_TRIES`] cuts fails or drops a contour.
+    fn cut_down(&self, region: &Rc<PathData>, run: Range<usize>) -> Option<Rc<PathData>> {
+        let area = self.offsets.get(run)?.iter().map(|o| self.reach + *o).reduce(|a, b| a.union(b))?;
+        if area.contains_rect(region.to_bezpath().bounding_box()) {
+            return Some(region.clone());
+        }
+        let rule = FillRule::NonZero;
+        let step = self.reach.width().max(self.reach.height()) * 0.01;
+        (0..CUT_TRIES).find_map(|k| {
+            let room = step * f64::from(k);
+            let area = shapes::rectangle(area.inflate(room, room));
+            // The tiles are cut to the part again, so it is made finer than what is written.
+            let precision = craft_pathops::DEFAULT_PRECISION * 0.01;
+            craft_pathops::try_boolean_checked(region, rule, &area, rule, BoolOp::Intersect, precision).ok().map(Rc::new)
+        })
+    }
+}
+
+/// Adds to `ink` the box of the letters of the type in `n`, art of `doc`, which can stand out of the box
+/// that the type is measured by. `false` when `n` can paint outside its measured box otherwise: it
+/// holds hidden art, a placed file, or type whose letters aren't measured or are moved by an effect, a
+/// live object or a symbol instance, or symbols nested [`MAX_NEST`] deep. `moved`: `n` is in one of these.
+/// `seen`: the symbols looked at; `nest`: how many of them `n` is in.
+fn add_letters<'d>(doc: &'d Document, n: &'d Node, (moved, nest): (bool, u32), seen: &mut HashSet<&'d str>, ink: &mut Option<Rect>) -> bool {
+    let still =
+        matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
+    let moved = moved || !still || n.appearance.effects.iter().any(|e| e.visible);
+    if !n.visible {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::PlacedDocument(_) => return false,
+        NodeKind::Text(t) => {
+            let Some(letters) = t.ink().filter(|_| !moved) else { return false };
+            let paint = t.char_paint_reach() + n.appearance.outset();
+            *ink = craft_geom::union_opt(*ink, letters.map(|r| t.xf.transform_rect_bbox(r).inflate(paint, paint)));
+        }
+        NodeKind::SymbolInstance { .. } if nest >= MAX_NEST => return false,
+        NodeKind::SymbolInstance { symbol, .. } if seen.insert(symbol) => {
+            let art = doc.symbols.iter().find(|s| s.name == *symbol).map(|s| &*s.art);
+            if !art.is_none_or(|art| add_letters(doc, art, (true, nest + 1), seen, ink)) {
+                return false;
+            }
+        }
+        _ => {}
+    }
+    n.children().into_iter().flatten().all(|c| add_letters(doc, c, (moved, nest), seen, ink))
+}
+
+/// The region that the tile of `def` at `offset`, tile `i`, is cut to, in the space of its art: the part of
+/// the shape in `clips`, or else all of it, `region`, which `inverse` takes from the art's space there.
+pub(super) fn tile_clip(
+    clips: &mut Option<TileClips<'_>>,
+    i: usize,
+    (def, offset): (&PatternDef, Vec2),
+    (region, inverse): (&PathData, Affine),
+) -> PathData {
+    let (mut clip, inverse) = match clips.as_mut().and_then(|clips| clips.at(i)) {
+        Some(part) => (part.clone(), def.instance_xf(offset).inverse()),
+        None => (region.clone(), inverse),
+    };
+    clip.transform(inverse);
+    #[cfg(test)]
+    TILE_CLIP_ANCHORS.with(|c| c.set(c.get() + anchor_count(&clip.subpaths)));
+    clip
 }
 
 /// The anchors and mesh points that art holds, which a copy of it copies: those of its paths and of
@@ -874,6 +1010,24 @@ impl Writer<'_> {
         Some((region, boxes?.into_iter().reduce(|a, b| a.union(b))?))
     }
 
+    /// `region`, the shape that the tiles of `def` at `offsets` are cut to, in the pattern's space, cut
+    /// down to them ([`TileClips`]). `None` where cutting each tile to all of it takes little work, and
+    /// where what a tile paints isn't known.
+    pub(super) fn tile_clips<'o>(&self, def: &PatternDef, region: &PathData, offsets: &'o [Vec2]) -> Option<TileClips<'o>> {
+        let anchors = anchor_count(&region.subpaths);
+        if anchors <= SMALL_TILE_CLIP || anchors.saturating_mul(offsets.len()) < MIN_TILE_CLIP_WORK {
+            return None;
+        }
+        let (mut reach, mut seen) = (None, HashSet::new());
+        for n in &def.art {
+            if !add_letters(self.doc, n, (false, 0), &mut seen, &mut reach) {
+                return None;
+            }
+            reach = craft_geom::union_opt(reach, vectorcraft_render::painted_bounds(self.doc, n));
+        }
+        TileClips::new(region, reach? - def.tile.origin().to_vec2(), offsets)
+    }
+
     /// Whether a copy of `art` is left out before it is made ([`Self::copy_in_room`]). Otherwise its
     /// anchors count as made.
     pub(super) fn copy_left_out<'n>(&mut self, art: impl IntoIterator<Item = &'n Node>, whole: bool) -> bool {
@@ -1099,11 +1253,131 @@ impl Writer<'_> {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::{Affine, shapes};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::Appearance;
 
     use super::*;
+
+    /// A shape of many points cut down to its tiles cuts each tile as the whole shape does, and the parts
+    /// of all tiles hold few of its points.
+    #[test]
+    fn a_shape_cut_down_to_its_tiles_cuts_each_tile_as_the_whole_shape_does() {
+        const POINTS: usize = 5000;
+        let at = |i: usize| Vec2::from_angle(i as f64 / POINTS as f64 * std::f64::consts::TAU);
+        // The edges are jagged, so each of their points counts.
+        let jagged = |i: usize, r: f64| (at(i) * if i.is_multiple_of(2) { r } else { r - 3.0 }).to_point();
+        let ring = |r: f64| SubPath::polyline(&(0..POINTS).map(|i| jagged(i, r)).collect::<Vec<_>>(), true);
+        let ring = PathData::new(vec![ring(100.0), ring(60.0)]);
+        let shape = craft_pathops::boolean(&ring, FillRule::EvenOdd, &ring, FillRule::EvenOdd, BoolOp::Intersect);
+        // Rows of tiles of 10 pt, each painting 2 pt past its tile, from above the shape to below it.
+        let offsets: Vec<Vec2> = (-11..=11).flat_map(|j| (-11..=11).map(move |i| Vec2::new(f64::from(i), f64::from(j)) * 10.0)).collect();
+        let reach = Rect::new(-2.0, -2.0, 12.0, 12.0);
+        let mut clips = TileClips::new(&shape, reach, &offsets).unwrap();
+        let area = |clip: &PathData, o: Vec2| {
+            let tile = shapes::rectangle(reach + o);
+            craft_pathops::boolean(&tile, FillRule::NonZero, clip, FillRule::NonZero, BoolOp::Intersect).to_bezpath().area().abs()
+        };
+        let (mut held, mut painted) = (0, 0);
+        for (i, o) in offsets.iter().enumerate() {
+            let clip = clips.at(i).unwrap().clone();
+            held += anchor_count(&clip.subpaths);
+            // The whole shape is cut to a few tiles only, as that takes long.
+            if i % 23 == 5 {
+                let (part, whole) = (area(&clip, *o), area(&shape, *o));
+                assert!((part - whole).abs() < 0.5, "tile {i}: {part}, not {whole}");
+                painted += usize::from(whole > 1.0);
+            }
+        }
+        assert!(painted > 3, "{painted} tiles compared with art");
+        assert!(held < 12 * POINTS, "{held} points for {} tiles", offsets.len());
+    }
+
+    /// Where cutting the shape down to a half of the tiles would drop a contour, that half is cut to the
+    /// whole shape, and the other half still to the parts it reaches.
+    #[test]
+    fn a_contour_too_thin_to_keep_leaves_only_the_tiles_around_it_uncut() {
+        // A comb in each of eight tiles in a row, and beside the first one a contour thinner than what a cut keeps.
+        let comb = |tile: usize| {
+            let x = tile as f64 * 10.0;
+            let mut points: Vec<Point> =
+                (0..40).map(|i| Point::new(x + 1.0 + f64::from(i) * 0.2, if i % 2 == 0 { 2.0 } else { 4.0 + f64::from(i) * 0.05 })).collect();
+            points.extend([Point::new(x + 9.0, 9.0), Point::new(x + 1.0, 9.0)]);
+            SubPath::polyline(&points, true)
+        };
+        let thin = shapes::rectangle(Rect::new(0.5, 2.0, 0.5 + 4e-5, 8.0));
+        let shape = PathData::new((0..8).map(comb).chain(thin.subpaths).collect());
+        let offsets: Vec<Vec2> = (0..8).map(|i| Vec2::new(f64::from(i) * 10.0, 0.0)).collect();
+        let mut clips = TileClips::new(&shape, Rect::new(0.0, 0.0, 10.0, 10.0), &offsets).unwrap();
+        let whole = anchor_count(&shape.subpaths);
+        let held: Vec<usize> = (0..8).map(|i| anchor_count(&clips.at(i).unwrap().subpaths)).collect();
+        assert_eq!(held[..4], [whole; 4]);
+        assert!(held[4..].iter().max().is_some_and(|most| *most <= SMALL_TILE_CLIP), "{held:?}");
+        assert!(held[4..].iter().min().is_some_and(|least| *least > 0), "{held:?}");
+    }
+
+    /// Where a tile's art can paint outside its measured box, the shape isn't cut down to the tiles: with
+    /// hidden art, a placed file, type without measured letters, and type or symbols in a symbol.
+    #[test]
+    fn only_a_tile_that_paints_in_its_measured_box_gives_the_box_of_its_letters() {
+        use vectorcraft_doc::{Effect, LinkInfo, PlacedDocument, Symbol, TextObject};
+
+        let square = || {
+            Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let within = |n: Node| Node::group(NodeId(2), vec![Arc::new(square()), Arc::new(n)]);
+        let ink = Rect::new(-1.0, -8.0, 21.0, 3.0);
+        let text = |measured: bool| {
+            let mut t = TextObject::point(Point::new(10.0, 20.0), "Ag", Default::default());
+            let bounds = Rect::new(0.0, -8.0, 20.0, 2.0);
+            t.cached_bounds = Some(bounds);
+            t.cached_ink = measured.then_some((bounds, Some(ink)));
+            Node::new(NodeId(3), NodeKind::Text(Box::new(t)))
+        };
+        let instance = |symbol: &str| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let mut hidden = square();
+        hidden.visible = false;
+        let mut moved = text(true);
+        moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 5}), visible: true });
+        let placed = PlacedDocument {
+            link: LinkInfo::new("/art/tile.vectorcraft"),
+            key: "tile".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut doc = Document::new(100.0, 100.0);
+        let mut add = |name: String, art: Node| doc.symbols.push(Symbol { name, art: Arc::new(art), dynamic: false });
+        add("Square".into(), square());
+        add("Type".into(), text(true));
+        // In an instance of `Nested 8`, the instance of `Square` is in nine symbols.
+        add("Nested 0".into(), instance("Square"));
+        for i in 1..=8 {
+            add(format!("Nested {i}"), instance(&format!("Nested {}", i - 1)));
+        }
+        let lettered = Some(ink + Vec2::new(10.0, 20.0));
+        for (what, n, known, letters) in [
+            ("a square", square(), true, None),
+            ("type", text(true), true, lettered),
+            ("a symbol", instance("Square"), true, None),
+            ("symbols in one another", instance("Nested 0"), true, None),
+            ("hidden art", hidden, false, None),
+            ("a placed file", Node::new(NodeId(5), NodeKind::PlacedDocument(Box::new(placed))), false, None),
+            ("type that isn't measured", text(false), false, None),
+            ("type an effect moves", moved, false, None),
+            ("type in a symbol", instance("Type"), false, None),
+            ("symbols too deep in one another", instance("Nested 8"), false, None),
+        ] {
+            let mut found = None;
+            assert_eq!(add_letters(&doc, &within(n), (false, 0), &mut HashSet::new(), &mut found), known, "{what}");
+            assert_eq!(found.is_some(), letters.is_some(), "{what}");
+            if let (Some(found), Some(letters)) = (found, letters) {
+                assert!(found.contains_rect(letters), "{what}: {found:?} around {letters:?}");
+            }
+        }
+    }
 
     /// A marked clipping path above the art of its group cuts that art away as one below it does.
     #[test]

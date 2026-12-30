@@ -475,6 +475,30 @@ fn unrolled_and_cycle_stops() {
     assert!(matches!(Gradient::default().unrolled(), std::borrow::Cow::Borrowed(_)));
 }
 
+#[test]
+fn fitted_reports_when_a_whole_run_is_left_out() {
+    let repeat = spread(GradientKind::Linear, GradientSpread::Repeat, 3);
+    assert!(repeat.fitted_thinned(4).1);
+    assert!(!repeat.fitted_thinned(6).1);
+}
+
+#[test]
+fn unrolled_reports_when_reflected_hue_curves_are_thinned() {
+    for (count, repeats, thinned) in [(2_u16, 2, false), (100, MAX_REPEATS, true)] {
+        let stops = (0..count).map(|i| {
+            let color = if i.is_multiple_of(2) { Color::rgb8(255, 0, 0) } else { Color::rgb8(0, 255, 255) };
+            GradientStop::new(f32::from(i) / f32::from(count - 1), color)
+        });
+        let g = Gradient {
+            method: GradientMethod::HueClockwise,
+            spread: GradientSpread::Reflect,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, stops.collect())
+        };
+        assert_eq!(g.unrolled_thinned().1, thinned, "{count} stops before expanding the curve");
+    }
+}
+
 /// Holding the end colors out to the ends of a run adds no midpoint to those that count toward
 /// [`MAX_SMOOTH_MIDPOINTS`]: a gradient with exactly that many between inks stays Smooth.
 #[test]
@@ -514,6 +538,7 @@ fn unrolled_many_stops_keep_every_run() {
         assert!(stop.color.to_rgb().iter().zip(want.to_rgb()).all(|(a, b)| (a - b).abs() < 1e-5), "{:?}", stop.color);
     }
     assert!(matches!(pad.fitted(500), std::borrow::Cow::Borrowed(_)));
+    assert!(pad.fitted_thinned(16).1 && !pad.fitted_thinned(500).1, "only the fit to 16 stops leaves some out");
 }
 
 /// One run of more stops than the limit (255 inside it, and a copy of each end color at 0 and 1)

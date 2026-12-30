@@ -293,9 +293,11 @@ pub struct ToolContext<'a> {
     /// Smart Guides › Snap to Slices while the slices are shown (View → Show Slices): with Smart
     /// Guides on, the edges and centers of the user slices are snap targets too.
     pub snap_to_slices: bool,
-    /// View → Show Guides with Lock Guides off: the selection tools pick and drag ruler guides.
-    pub guides: bool,
-    /// Whether guide paths are drawn, including locked guides.
+    /// View → Show Guides with Lock Guides off: the tools pick and drag ruler guides and guide paths.
+    /// Whether a guide can be a snap target depends on [`Self::guides_visible`].
+    pub guides_pickable: bool,
+    /// View → Show Guides: ruler guides and guide paths are drawn. The ones shown, locked or not, can be
+    /// snap targets when the snapping options allow it.
     pub guides_visible: bool,
     /// The Allow Snapping preference. When off, the session clears `smart_guides`, `snap_to_grid`, `snap_to_pixel` and `snap_to_point`.
     /// The slice tools read this field for their own ruler-guide pass.
@@ -766,7 +768,7 @@ impl ToolContext<'_> {
             hide_templates: false,
             type_path_only: self.type_path_only,
             scope: self.isolation,
-            skip_guides: !self.guides,
+            skip_guides: !self.guides_pickable,
             clip_outlines: false,
             area_type_interior: false,
             ignore_layer_preview: false,

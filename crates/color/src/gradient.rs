@@ -13,6 +13,8 @@ pub use image::{image_area, shown_area};
 mod inks;
 mod midpoints;
 pub use midpoints::{MAX_SMOOTH_MIDPOINTS, MidpointCurve};
+mod premultiplied;
+pub use premultiplied::{ExpandedStop, PremultipliedStops, premultiplied_stops};
 mod spot;
 pub use spot::SpotMix;
 mod spread;
@@ -1875,6 +1877,67 @@ impl GradientPaint {
     pub fn new(gradient: Gradient) -> Self {
         Self { gradient, geom: None, angle: 0.0, swatch: None, freeform: None, contour: None }
     }
+
+    /// Does an axial or radial gradient change color within `near` of its start, and of its end,
+    /// where it pads? A radial one doesn't pad at its start.
+    fn hard_padding(&self, near: f64) -> (bool, bool) {
+        let g = &self.gradient;
+        if g.is_spread() || !matches!(g.kind, GradientKind::Linear | GradientKind::Radial) {
+            return (false, false);
+        }
+        let stops = g.stops.as_slice();
+        let first = matches!(stops, [a, b, ..] if a.offset == 0.0 && f64::from(b.offset) <= near);
+        let last = matches!(stops, [.., a, b] if b.offset == 1.0 && f64::from(a.offset) >= 1.0 - near);
+        (g.kind == GradientKind::Linear && first, last)
+    }
+
+    /// Represent a hard padded end as an explicit constant span for a shading that skips
+    /// zero-width intervals. The original transitions stay in place, and the outside color
+    /// keeps its opacity, swatch link and ink amounts. This is for drawing or export only.
+    pub fn with_hard_padding(&self, bounds: Rect, padding: f64) -> Option<Self> {
+        self.padded_ends(bounds, padding, 0.0)
+    }
+
+    /// [`Self::with_hard_padding`] for a lookup table whose cells are `cell` wide, which also misses
+    /// the color at an end whose interval is narrower than a cell.
+    pub fn with_drawn_padding(&self, bounds: Rect, cell: f64) -> Option<Self> {
+        self.padded_ends(bounds, cell, cell)
+    }
+
+    /// The ends that change color within `near` ([`Self::hard_padding`]) with a constant span of
+    /// `padding` before them.
+    fn padded_ends(&self, bounds: Rect, padding: f64, near: f64) -> Option<Self> {
+        let (at_start, at_end) = self.hard_padding(near);
+        if !(at_start || at_end) || !padding.is_finite() || padding <= 0.0 {
+            return None;
+        }
+        let g = &self.gradient;
+        let geom = self.resolve(bounds);
+        if !geom.length().is_finite() || geom.length() < 1e-9 {
+            return None;
+        }
+        let (first, last) = (g.stops.first()?, g.stops.last()?);
+        let lo = if at_start { -padding } else { 0.0 };
+        let hi = if at_end { 1.0 + padding } else { 1.0 };
+        let span = hi - lo;
+        let geom = match g.kind {
+            GradientKind::Linear => GradientGeom { start: geom.start.lerp(geom.end, lo), end: geom.start.lerp(geom.end, hi), ..geom },
+            _ => geom.levels_scaled(g.kind, hi),
+        };
+        let mut out = self.clone();
+        for stop in &mut out.gradient.stops {
+            stop.offset = ((f64::from(stop.offset) - lo) / span) as f32;
+        }
+        if lo < 0.0 {
+            out.gradient.stops.insert(0, GradientStop { offset: 0.0, midpoint: half(), ..first.clone() });
+        }
+        if hi > 1.0 {
+            out.gradient.stops.push(GradientStop { offset: 1.0, ..last.clone() });
+        }
+        out.geom = Some(geom);
+        Some(out)
+    }
+
     /// The contour settings of a contour paint, with defaults for a swatch or an unplaced paint.
     pub fn contour(&self) -> Option<ContourGradient> {
         (self.gradient.kind == GradientKind::Contour).then(|| self.contour.unwrap_or_default())

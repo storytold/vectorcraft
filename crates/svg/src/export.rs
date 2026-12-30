@@ -30,18 +30,21 @@ mod drawn;
 mod glow;
 mod images;
 mod nodes;
+mod outlined;
 mod output;
 mod paint;
 mod text;
 mod variables;
 
+pub(crate) use glow::GLOW_OVER_ART;
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
 use nodes::{BlendSearch, BlendsInside, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
+pub(crate) use outlined::{FEATHER, GLOW, OUTLINED, outlined_as};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
-pub use paint::SHARED_IMAGE_SIZE;
+pub use paint::{CMYK_IMAGES, CMYK_NO_MEMORY, SHARED_IMAGE_SIZE};
 pub(crate) use paint::{one_place, shown_gradient, smooth_offset_decimals};
 use text::{CarriedFace, FaceKey, FontPlace, FontUse};
 
@@ -106,11 +109,11 @@ fn export_scoped(
     let masks = opts.profile != Profile::Tiny12;
     let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden, masks, tiles: true };
     let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers);
-    let doc = baked.as_ref().unwrap_or(doc);
+    let (source, doc) = (doc, baked.as_ref().unwrap_or(doc));
     let unique = opts.object_ids == ObjectIds::Unique;
     // Unique ids: write the body once with a placeholder prefix ([`UNIQUE_PLACEHOLDER`]),
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
-    let (mut out, ids) = write(doc, opts, native, if unique { UNIQUE_PLACEHOLDER } else { "" }, observe);
+    let (mut out, ids) = write(doc, source, opts, native, if unique { UNIQUE_PLACEHOLDER } else { "" }, observe);
     if unique {
         let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
         out.svg = out.svg.replace(UNIQUE_PLACEHOLDER, &prefix);
@@ -209,9 +212,10 @@ fn physical_num(v: f64) -> String {
 }
 
 /// `doc` as SVG with `opts`, the native file `native` embedded for Preserve Editing, its generated
-/// ids starting with `id_prefix`.
+/// ids starting with `id_prefix`. `source` is the document before its effects were baked.
 fn write(
     doc: &Document,
+    source: &Document,
     opts: &ExportOptions,
     native: Option<&[u8]>,
     id_prefix: &str,
@@ -312,12 +316,13 @@ fn write(
         non_latin1_names: false,
         foreign_ns: BTreeMap::new(),
         bound: HashMap::new(),
+        bound_type: Default::default(),
         spot_swatches: doc.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect(),
         converted_colors: HashSet::new(),
         noted_sources: paint::SourceInkLists::default(),
     };
     w.assign_name_ids();
-    w.assign_bound_ids();
+    w.assign_bound_ids(source);
     // Page Isolated Blending / Page Knockout Group: the page content is one isolated group.
     let page_group = doc.page_isolate || doc.page_knockout;
     if page_group {
@@ -489,6 +494,8 @@ pub(crate) enum KnockoutMark {
     Clip,
     /// The isolated `<g>` that export writes around one element.
     Element,
+    /// The `<g>` of a neutral group whose members are elements of the knockout group around it.
+    Neutral,
 }
 
 impl KnockoutMark {
@@ -499,6 +506,7 @@ impl KnockoutMark {
             Self::Group { isolate: true } => "isolate",
             Self::Clip => "clip",
             Self::Element => "element",
+            Self::Neutral => "neutral",
         }
     }
 
@@ -510,7 +518,9 @@ impl KnockoutMark {
     /// The mark on element `g`.
     pub(crate) fn of(g: usvg::roxmltree::Node) -> Option<Self> {
         let value = g.attribute(KNOCKOUT)?;
-        [Self::Group { isolate: false }, Self::Group { isolate: true }, Self::Clip, Self::Element].into_iter().find(|m| m.label() == value)
+        [Self::Group { isolate: false }, Self::Group { isolate: true }, Self::Clip, Self::Element, Self::Neutral]
+            .into_iter()
+            .find(|m| m.label() == value)
     }
 }
 
@@ -924,6 +934,8 @@ struct Writer<'a> {
     /// Include Variable Data: the objects text variables are bound to, with the element id each
     /// was written with, once written ([`Writer::note_bound`]).
     bound: HashMap<NodeId, variables::Bound>,
+    /// Include Variable Data: the type each text variable is written bound to.
+    bound_type: variables::BoundType<'a>,
     /// The names of the document's spot swatches, collected once for [`Writer::note_color`].
     spot_swatches: HashSet<&'a str>,
     /// The CMYK, Lab and spot colors written as sRGB, each once ([`Writer::note_color`]).

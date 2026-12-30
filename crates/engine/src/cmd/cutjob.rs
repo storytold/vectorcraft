@@ -716,13 +716,20 @@ pub(crate) fn file_extension(doc: &Document, p: &Value) -> &'static str {
 pub fn program(s: &Session, p: &Value, file: Option<&str>) -> Result<(Plan, Program)> {
     const C: &str = "cut.export";
     if let Some(losses) = file.and_then(|file| super::fileio::overwrite_losses(s.doc().ok()?, file, &json!({}))) {
-        let what = super::fileio::losses_summary(losses);
-        return Err(bad(
-            C,
-            format!(
-                "this is the file the document was read from, and reading it left things out ({what}): sending the job there would lose them for good. Choose another file"
+        return Err(match super::fileio::listed_losses(losses) {
+            (what, 0) => bad(
+                C,
+                format!(
+                    "this is the file the document was read from, and reading it left things out ({what}): sending the job there would lose them for good. Choose another file"
+                ),
             ),
-        ));
+            (what, n) => bad(
+                C,
+                format!(
+                    "this is the file the document was read from, and reading it left things out ({what}; {n} more): sending the job there would lose them for good. Choose another file"
+                ),
+            ),
+        });
     }
     let (mut plan, _) = planned(s, p, C)?;
     let (program, warnings) = vectorcraft_cut::program(&plan).map_err(|e| bad(C, e.to_string()))?;

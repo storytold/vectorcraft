@@ -3822,6 +3822,46 @@ fn an_svg_with_variable_data_opens_with_its_variables_data_sets_and_bindings() {
     }
 }
 
+/// Type that an effect moves, or that has crop marks, is a group in the SVG, and its text variable is
+/// bound to the type in it. Type that an effect copies or turns into paths is written unbound, with a
+/// warning.
+#[test]
+fn an_svg_binds_the_type_that_effects_put_in_a_group() {
+    const REPEATED: &str =
+        "Type that its effects draw more than once is written as several objects: its text variables were written unbound in the SVG's variable data";
+    const OUTLINED: &str = "Type written as outlines opens as art: its text variables were written unbound in the SVG's variable data";
+    for (effect, params, warning) in [
+        ("distort.transform", json!({"moveH": 15, "copies": 0}), None),
+        ("cropMarks", json!({}), None),
+        ("distort.transform", json!({"moveH": 200, "copies": 1}), Some(REPEATED)),
+        ("distort.roughen", json!({"size": 4}), Some(OUTLINED)),
+    ] {
+        let mut s = session();
+        let t = text(&mut s, "Alice");
+        s.execute("variable.define", &json!({"name": "Name", "kind": "text"})).unwrap();
+        s.execute("variable.bind", &json!({"variable": "Name", "ids": [t.0]})).unwrap();
+        s.execute("dataset.new", &json!({"name": "Row", "values": {"Name": "Bob"}})).unwrap();
+        let effect = vectorcraft_doc::Effect { id: effect.into(), params, visible: true };
+        {
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            doc.node_mut(t).unwrap().appearance.effects.push(effect.clone());
+        }
+
+        let (svg, warnings) = svg_export(&mut s, json!({"variableData": true}));
+        let given: Vec<&str> = [REPEATED, OUTLINED].into_iter().filter(|w| warnings.contains(&json!(w))).collect();
+        assert_eq!(given, Vec::from_iter(warning), "{effect:?}: {warnings:?}");
+        assert_eq!(svg.matches("docRef=\"id('").count(), usize::from(warning.is_none()), "{effect:?}: {svg}");
+
+        let (mut o, _) = svg_opened(&svg, "vars.svg");
+        let bound = o.doc().unwrap().doc.variables.objects_of("Name");
+        assert_eq!(bound.len(), usize::from(warning.is_none()), "{effect:?}: {svg}");
+        o.execute("dataset.select", &json!({"name": "Row"})).unwrap();
+        for id in bound {
+            assert_eq!(plain(&o, id), "Bob", "{effect:?}");
+        }
+    }
+}
+
 /// Without Include Variable Data the SVG holds no variable data, and a document without variables
 /// writes none with it on. Outlined type is written unbound, characters XML can't hold are left
 /// out of the values, and variable data past the 8 MiB or 2,000,000-node cap is left out, each

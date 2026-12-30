@@ -8,7 +8,8 @@
 //!
 //! On screen ([`RenderOptions::progressive_placed`]): a placed document can't be edited, so what
 //! it shows is cached as a bitmap per file, color context and zoom step (a power of two, in device
-//! pixels per point), shared by objects showing that file with the same color settings and profiles. Images inside it whose pixels can't be
+//! pixels per point), shared by objects showing that file with the same color settings, profiles,
+//! readable files and saved preview ([`shown_key`]). Images inside it whose pixels can't be
 //! decoded are drawn as crossed boxes in the bitmap when the frame marks them
 //! ([`RenderOptions::mark_undecoded_images`]), and the bitmaps with and without marks are kept
 //! apart. A bitmap of a file that draws plug-in effects or type is made again once a plug-in is
@@ -29,7 +30,8 @@
 //! tell of that read as they do of a bitmap ([`Renderer::ask_for_placed_files`]).
 //!
 //! A document opened with only its placed documents' previews ([`ImageBlob::is_proxy`]) shows them
-//! up to their resolution; past it the file is read again in the background
+//! up to their resolution in the color settings they were made or first drawn in; past it, and in
+//! other color settings, the file is read again in the background
 //! ([`vectorcraft_doc::placed_document::full_bytes`]), the preview standing in until then (and for
 //! good when the file can't be found). Placed documents inside a placed document are drawn the
 //! same way, up to [`MAX_DEPTH`] deep; deeper ones show their previews. Exact canvas drawing uses
@@ -73,9 +75,129 @@ const MIN_STEP: f64 = 1.0 / 64.0;
 /// ([`crate::RenderOptions::mark_undecoded_images`]), whether images are smoothed
 /// ([`crate::RenderOptions::smooth_images`]), whether black-and-white colorized images keep
 /// hard pixels ([`crate::RenderOptions::hard_image_masks`]) and whether pure CMYK black shows as
-/// RGB black ([`crate::RenderOptions::rich_black`]), plus the color settings and profile generation
-/// and the stroke trimming setting in effect.
+/// RGB black ([`crate::RenderOptions::rich_black`]), plus what else decides its colors and files
+/// ([`shown_key`]) and the stroke trimming setting in effect.
 type BitmapKey = (String, u64, Images, u64, bool);
+
+/// What a bitmap of `p`'s file (`blob`) shows besides the file: the color settings and profile
+/// generation of `cms`, the files that the calling thread may read, the folder that the file's links
+/// start in, and the saved preview that stands in when the file can't be read.
+fn shown_key(cms: &vectorcraft_color::cms::Cms, p: &PlacedDocument, blob: Option<&ImageBlob>) -> u64 {
+    use vectorcraft_doc::placed_document::{caller_number, link_folder, saved_preview};
+    let preview = blob.and_then(saved_preview).map(preview_id);
+    let mut h = DefaultHasher::new();
+    (crate::color_settings_key(cms), caller_number(), link_folder(&p.link.path), preview).hash(&mut h);
+    h.finish()
+}
+
+/// The most buffers whose [`preview_id`] is remembered.
+const PREVIEW_IDS: usize = 4096;
+
+/// A number for the contents of a saved preview: equal previews in two buffers have the same one.
+fn preview_id(bytes: &Arc<Vec<u8>>) -> u64 {
+    /// By the buffer's address, which no other buffer has while the weak pointer is kept.
+    type Ids = HashMap<usize, (Weak<Vec<u8>>, u64)>;
+    static IDS: LazyLock<Mutex<Ids>> = LazyLock::new(Default::default);
+    let at = Arc::as_ptr(bytes).addr();
+    if let Some((_, id)) = lock(&IDS).get(&at) {
+        return *id;
+    }
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    let id = h.finish();
+    let mut ids = lock(&IDS);
+    if ids.len() >= PREVIEW_IDS {
+        ids.retain(|_, (bytes, _)| bytes.strong_count() > 0);
+        if ids.len() >= PREVIEW_IDS {
+            ids.clear();
+        }
+    }
+    ids.insert(at, (Arc::downgrade(bytes), id));
+    id
+}
+
+/// The color settings that each saved preview is right in, by the file it shows ([`file_preview`]).
+static PREVIEW_COLORS: LazyLock<Mutex<PreviewColors>> = LazyLock::new(Default::default);
+/// The most previews whose colors are remembered, and the most color settings of each.
+const PREVIEW_COLORS_KEPT: (usize, usize) = (4096, 8);
+
+/// See [`PREVIEW_COLORS`].
+#[derive(Default)]
+struct PreviewColors {
+    /// By [`file_preview`]: when each was looked up last, and its color settings ([`preview_colors`]).
+    previews: HashMap<u64, (u64, Vec<u64>)>,
+    clock: u64,
+}
+
+impl PreviewColors {
+    /// The color settings that preview `id` is right in, marked used.
+    fn of(&mut self, id: u64) -> &mut Vec<u64> {
+        self.clock += 1;
+        if self.previews.len() >= PREVIEW_COLORS_KEPT.0
+            && !self.previews.contains_key(&id)
+            && let Some(oldest) = self.previews.iter().min_by_key(|(_, (used, _))| *used).map(|(id, _)| *id)
+        {
+            self.previews.remove(&oldest);
+        }
+        let (used, colors) = self.previews.entry(id).or_default();
+        *used = self.clock;
+        colors
+    }
+}
+
+/// What decides the colors of a preview made with `cms`: its RGB and CMYK profiles, the intent and the
+/// black point compensation.
+fn preview_colors(cms: &vectorcraft_color::cms::Cms) -> u64 {
+    use vectorcraft_color::cms::ProfileKind;
+    let profiles = [ProfileKind::Rgb, ProfileKind::Cmyk].map(|kind| cms.source_profile_identity(kind));
+    let mut h = DefaultHasher::new();
+    (profiles, cms.settings().intent, cms.settings().bpc).hash(&mut h);
+    h.finish()
+}
+
+/// The [`PREVIEW_COLORS`] entry of the saved preview `bytes` of file `key`: another file with an equal
+/// preview can show others in the same color settings.
+fn file_preview(key: &str, bytes: &Arc<Vec<u8>>) -> u64 {
+    let mut h = DefaultHasher::new();
+    (key, preview_id(bytes)).hash(&mut h);
+    h.finish()
+}
+
+/// Remember that the saved preview `bytes` shows file `key` as the color settings `cms` do.
+pub fn note_preview_colors(key: &str, bytes: &Arc<Vec<u8>>, cms: &vectorcraft_color::cms::Cms) {
+    let (id, now) = (file_preview(key, bytes), preview_colors(cms));
+    let mut kept = lock(&PREVIEW_COLORS);
+    let colors = kept.of(id);
+    if !colors.contains(&now) {
+        if colors.len() >= PREVIEW_COLORS_KEPT.1 {
+            colors.remove(0);
+        }
+        colors.push(now);
+    }
+}
+
+/// Whether the saved preview `bytes` shows file `key` as the color settings `cms` do. `None` when
+/// nothing is known of it ([`note_preview_colors`]).
+pub fn preview_shows(key: &str, bytes: &Arc<Vec<u8>>, cms: &vectorcraft_color::cms::Cms) -> Option<bool> {
+    let (id, now) = (file_preview(key, bytes), preview_colors(cms));
+    let mut kept = lock(&PREVIEW_COLORS);
+    kept.previews.contains_key(&id).then(|| kept.of(id).contains(&now))
+}
+
+/// [`preview_shows`] in the active color settings. A preview of which nothing is known, as one of a
+/// document just opened, counts as made with those it is first drawn in.
+fn preview_shows_now(key: &str, bytes: &Arc<Vec<u8>>) -> bool {
+    let cms = vectorcraft_color::cms::active();
+    let (id, now) = (file_preview(key, bytes), preview_colors(&cms));
+    let mut kept = lock(&PREVIEW_COLORS);
+    let colors = kept.of(id);
+    if colors.is_empty() {
+        colors.push(now);
+        true
+    } else {
+        colors.contains(&now)
+    }
+}
 
 /// How a bitmap's images are drawn: (marked when undecoded, smoothed
 /// ([`crate::RenderOptions::image_smoothing`]), image masks kept hard), and whether the art's pure
@@ -115,6 +237,9 @@ struct Inputs {
     image_places: bool,
     /// The contour gradients in the pixels that were not drawn at their resolution.
     contours: ContourCounts,
+    /// The [`shown_key`] without a preview, for a bitmap drawn from its file: beside another saved
+    /// preview the file shows the same ([`Bitmaps::adopt`]).
+    from_file: Option<u64>,
 }
 
 impl Inputs {
@@ -291,15 +416,15 @@ pub(crate) fn scheduled(key: &str) -> usize {
     lock(&SCHEDULED).get(key).copied().unwrap_or(0)
 }
 
-/// Mark the bitmaps of file `key` at zoom `step`, with and without marks on undecoded images, as
-/// not kept past [`MAX_BYTES`].
+/// Mark the bitmaps of `object`'s file (`blob`) at zoom `step`, with and without marks on undecoded
+/// images, as not kept past [`MAX_BYTES`].
 #[cfg(test)]
-pub(crate) fn mark_unkept(key: &str, step: f64) {
+pub(crate) fn mark_unkept(object: &PlacedDocument, blob: &ImageBlob, step: f64) {
     for mark in [false, true] {
         for (smooth, hard) in [(false, false), (false, true), (true, false), (true, true)] {
-            let colors = crate::color_settings_key(&vectorcraft_color::cms::active());
+            let shown = shown_key(&vectorcraft_color::cms::active(), object, Some(blob));
             for (shrunk, rich) in [(false, false), (false, true), (true, false), (true, true)] {
-                lock(&UNKEPT).insert((key.to_string(), step.to_bits(), (mark, (smooth, shrunk), hard, rich), colors, trims_inner_lobes()));
+                lock(&UNKEPT).insert((object.key.clone(), step.to_bits(), (mark, (smooth, shrunk), hard, rich), shown, trims_inner_lobes()));
             }
         }
     }
@@ -330,6 +455,26 @@ impl Bitmaps {
         let b = self.map.get_mut(k)?;
         b.used = clock;
         Some((b.pm.clone(), b.inputs))
+    }
+
+    /// Keep a bitmap drawn from the file beside another saved preview as bitmap `k` too, when there is
+    /// no bitmap `k`. `from_file` is what [`Inputs::from_file`] of such a bitmap is.
+    fn adopt(&mut self, k: &BitmapKey, from_file: u64) {
+        if self.map.contains_key(k) {
+            return;
+        }
+        let same = |other: &BitmapKey| (&other.0, other.1, other.2, other.4) == (&k.0, k.1, k.2, k.4);
+        let Some(b) = self.map.iter().find(|(other, b)| b.inputs.from_file == Some(from_file) && same(other)).map(|(_, b)| b) else {
+            return;
+        };
+        let size = b.pm.width() as usize * b.pm.height() as usize * 4;
+        if self.bytes + size > MAX_BYTES {
+            return;
+        }
+        self.clock += 1;
+        let adopted = Bitmap { pm: b.pm.clone(), step: b.step, used: self.clock, inputs: b.inputs };
+        self.bytes += size;
+        self.map.insert(k.clone(), adopted);
     }
 
     /// The nearest zoom step for the same file, image options and color context. Prefer the
@@ -447,6 +592,8 @@ struct Job {
     scope: Option<Scoped>,
     /// The color context the requesting frame used to key this bitmap.
     cms: Arc<vectorcraft_color::cms::Cms>,
+    /// The bitmap's [`Inputs::from_file`] when it is drawn from the file. 0 for the read of a file.
+    from_file: u64,
 }
 
 /// Device pixels per point of `object`'s box its preview `bytes` have.
@@ -1050,14 +1197,16 @@ fn render_inside_marked(
 }
 
 /// `object`'s file (`blob`) as a bitmap of `step` device pixels per point of its box: from its
-/// preview when that is all there is and is fine enough, else from the file (read again when
-/// needed; the preview when it can't be). Images whose pixels can't be decoded are drawn as
-/// crossed boxes when its first flag is set, and images are smoothed when its second is. With it,
-/// what the art read from outside the file ([`Inputs`]), taken before the art is drawn.
+/// preview when that is all there is, is fine enough and shows the active color settings
+/// ([`preview_shows_now`]), else from the file (read again when needed; the preview when it can't be).
+/// Images whose pixels can't be decoded are drawn as crossed boxes when its first flag is set, and
+/// images are smoothed when its second is. With it, what the art read from outside the file
+/// ([`Inputs`]), taken before the art is drawn.
 fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, images: Images) -> Option<(Pixmap, Inputs)> {
     let (w, h) = (pixels(object.width * step), pixels(object.height * step));
     let preview = if blob.is_proxy() { Some(blob.bytes.clone()) } else { blob.proxy.clone() };
-    let wanted_file = !blob.is_proxy() || step > preview_density(object, &blob.bytes) * 1.01;
+    let other_colors = preview.as_ref().is_some_and(|preview| !preview_shows_now(&object.key, preview));
+    let wanted_file = !blob.is_proxy() || other_colors || step > preview_density(object, &blob.bytes) * 1.01;
     let stand_ins = Some(vectorcraft_doc::placed_document::stand_ins_revision());
     let (ended, paused) = (pauses_ended(), PAUSED_READS.get());
     let Some(e) = wanted_file.then(|| read_for_bitmap(object, blob, || read_in_turn(object, blob))).flatten() else {
@@ -1085,7 +1234,8 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
         f();
     }
     let data = img.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| vello_cpu::color::PremulRgba8 { r, g, b, a }).collect();
-    let inputs = Inputs { plugins, fonts, trim, stand_ins, ended_pauses, unread: false, no_inks, image_places: e.holds_image_places(), contours };
+    let image_places = e.holds_image_places();
+    let inputs = Inputs { plugins, fonts, trim, stand_ins, ended_pauses, unread: false, no_inks, image_places, contours, from_file: None };
     Some((Pixmap::from_parts(data, w, h), inputs))
 }
 
@@ -1133,7 +1283,10 @@ fn run(r: &mut Renderer, mut job: Job) {
             let stand_ins = vectorcraft_doc::placed_document::stand_ins_revision();
             let inputs_before = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key(), stand_ins);
             let (ended, paused) = (pauses_ended(), PAUSED_READS.get());
-            let bitmap = make(r, &job.object, &job.blob, job.step, job.key.2);
+            let mut bitmap = make(r, &job.object, &job.blob, job.step, job.key.2);
+            if let Some((_, inputs)) = &mut bitmap {
+                inputs.from_file = inputs.trim.map(|_| job.from_file);
+            }
             let kept = bitmap
                 .as_ref()
                 .filter(|(_, inputs)| inputs.unread)
@@ -1286,9 +1439,11 @@ fn run_here(job: Job) {
 #[cfg(test)]
 pub(crate) fn make_here(object: &PlacedDocument, blob: ImageBlob, step: f64, scope: Scoped) {
     let cms = vectorcraft_color::cms::active();
-    let key = (object.key.clone(), step.to_bits(), (false, (true, false), true, false), crate::color_settings_key(&cms), trims_inner_lobes());
+    let shown = shown_key(&cms, object, Some(&blob));
+    let key = (object.key.clone(), step.to_bits(), (false, (true, false), true, false), shown, trims_inner_lobes());
     lock(&PENDING).insert(key.clone());
-    run_here(Job { key, object: object.clone(), blob, step, keep: 0, scope: Some(scope), cms });
+    let from_file = shown_key(&cms, object, None);
+    run_here(Job { key, object: object.clone(), blob, step, keep: 0, scope: Some(scope), cms, from_file });
 }
 
 /// Could a bitmap of file `key` not be made?
@@ -1996,7 +2151,8 @@ fn read_at_hand(f: &Frame, p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
 fn bitmap_key(f: &Frame, p: &PlacedDocument, cms: &vectorcraft_color::cms::Cms) -> Option<(BitmapKey, f64)> {
     let step = step(mean_scale(f.view * p.xf))?;
     let images = (f.opts.mark_undecoded_images, f.opts.image_smoothing(), f.opts.hard_image_masks, f.ink == Ink::RichBlack);
-    Some(((p.key.clone(), step.to_bits(), images, crate::color_settings_key(cms), trims_inner_lobes()), step))
+    let shown = shown_key(cms, p, f.doc.images.get(&p.key));
+    Some(((p.key.clone(), step.to_bits(), images, shown, trims_inner_lobes()), step))
 }
 
 /// Have the file of `p` read again in the background when images are around `n`, which `f` just drew
@@ -2029,7 +2185,7 @@ fn ask_for_file(f: &Frame, p: PlacedDocument, wanted: impl Fn(&PlacedDocument) -
     }
     let Some(blob) = f.doc.images.get(&p.key).cloned() else { return };
     let (scope, cms) = (Some(capture_scope()), vectorcraft_color::cms::active());
-    schedule(Job { key, object: p, blob, step: 0.0, keep, scope, cms });
+    schedule(Job { key, object: p, blob, step: 0.0, keep, scope, cms, from_file: 0 });
 }
 
 /// Whether drafts can change placed documents' art, by key: found once, when a bitmap or a draft
@@ -2038,7 +2194,7 @@ static DRAFT_SENSITIVE: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(D
 
 /// Whether a draft can change the art `e` read for the file under `key`, kept for [`draft_changes`].
 fn draft_sensitive(key: &str, e: &vectorcraft_doc::placed_document::ReadDocument) -> bool {
-    let can = crate::pattern::draft_can_change(&e.doc, std::slice::from_ref(&e.art));
+    let can = crate::pattern::draft_can_change(&e.doc.symbol_boxes(), std::slice::from_ref(&e.art));
     let mut known = lock(&DRAFT_SENSITIVE);
     if known.len() >= 1024 {
         known.clear();
@@ -2439,8 +2595,13 @@ impl Renderer {
         if lock(&UNKEPT).contains(&key) {
             return false;
         }
+        let known = lock(&BITMAPS).map.contains_key(&key);
+        let from_file = (!known).then(|| shown_key(&cms, p, None));
         let (found, nearest, keep) = {
             let mut b = lock(&BITMAPS);
+            if let Some(from_file) = from_file {
+                b.adopt(&key, from_file);
+            }
             // The clock when this frame first drew a placed document's bitmap.
             let keep = *self.placed_frame.get_or_insert(b.clock);
             let found = b.for_display(&key);
@@ -2460,7 +2621,8 @@ impl Renderer {
             // step's doesn't count as lacking an image: drawing again wouldn't make it either.
             _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|(pm, drawn)| (pm, Inputs { no_inks: false, ..drawn }))),
             _ => {
-                schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: Some(capture_scope()), cms });
+                let from_file = shown_key(&cms, p, None);
+                schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: Some(capture_scope()), cms, from_file });
                 // Made here and now (no threads), or meanwhile the one made before or another step's,
                 // or one made now that is already out of date.
                 let mut b = lock(&BITMAPS);

@@ -1006,6 +1006,31 @@ fn mixed_gradient_stops_are_in_the_space_the_objects_were_copied_in() {
     }
 }
 
+/// An RGB stop after a CMYK one is written in the inks of the CMYK profile the objects were copied
+/// with, and a gray one as black ink alone.
+#[test]
+fn mixed_gradient_stops_take_the_inks_of_the_copied_profile() {
+    use vectorcraft_color::cms::{self, Intent};
+    let blue = Color::rgb8(51, 102, 153);
+    let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    let stops = [Color::cmyk(1.0, 0.0, 0.0, 0.0), blue, Color::gray(0.4)];
+    let stops = stops.iter().zip([0.0, 0.5, 1.0]).map(|(c, at)| GradientStop::new(at, *c)).collect();
+    let n = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(gradient(GradientKind::Linear, geom, stops))]);
+    let clip = Clipboard { nodes: vec![n], source_profiles: Some([cms::SRGB.into(), cms::FOGRA51_CMYK.into()]), ..Clipboard::default() };
+    let out = to_objects(&clip);
+    let CoKind::Path(p) = &out.nodes[0].kind else { panic!("{:?}", out.nodes[0].kind) };
+    let [CoPaint::Gradient(g)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+    let profiles = cms::for_document(Some(cms::SRGB), Some(cms::FOGRA51_CMYK));
+    let inks = profiles.srgb_to_cmyk(blue.to_rgb_uncalibrated(), Intent::RelativeColorimetric);
+    assert_eq!(g.stops.len(), 3);
+    for (stop, want) in g.stops.iter().zip([[1.0, 0.0, 0.0, 0.0], inks, [0.0, 0.0, 0.0, 0.4]]) {
+        assert_eq!((stop.colour.space, stop.colour.components.len()), (ColourSpace::Cmyk, 4));
+        for (got, want) in stop.colour.components.iter().zip(want) {
+            assert!((got - f64::from(want)).abs() < 1e-3, "{:?}, not {want}", stop.colour.components);
+        }
+    }
+}
+
 /// A session with a symbol instance and point type on the right plane of a two-point grid: the
 /// session, the instance's id and the type's id.
 fn in_perspective() -> (crate::Session, NodeId, NodeId) {
@@ -2669,6 +2694,75 @@ fn copy_document_placed_by(
     (dir, clip)
 }
 
+/// A copied placed file, `name`, of a square in the spot ink "Ink" of `color`, at half its tint.
+fn placed_square_in_ink(name: &str, color: Color) -> (crate::tests_links::Folder, Clipboard) {
+    let ink = Swatch { name: "Ink".into(), paint: Paint::solid(color), global: true, spot: true };
+    let half = Paint::Solid { color: color.tinted(0.5), swatch: Some("Ink".into()), tint: 0.5 };
+    let square = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), vec![fill(half)]);
+    copy_document_placed_whole(name, &Clipboard { nodes: vec![square], swatches: vec![ink], ..Clipboard::default() }.to_document())
+}
+
+/// The spot ink, the swatch's name and the tint of each solid fill in the paths that stand in for the
+/// objects of `payload`.
+fn fallback_inks(payload: &Payload) -> Vec<(Option<&str>, Option<&str>, Option<f64>)> {
+    fn solids<'a>(n: &'a CoNode, out: &mut Vec<&'a Solid>) {
+        match &n.kind {
+            CoKind::Group(g) => g.children.iter().for_each(|c| solids(c, out)),
+            CoKind::Path(p) => out.extend(p.fills.iter().filter_map(|f| if let CoPaint::Solid(s) = f { Some(s) } else { None })),
+            _ => {}
+        }
+    }
+    let mut found = vec![];
+    for n in &payload.nodes {
+        let Some(Fallback::Nodes(nodes)) = &n.fallback else { panic!("no paths: {:?}", n.fallback) };
+        nodes.iter().for_each(|n| solids(n, &mut found));
+    }
+    let name = |s: &Solid| s.swatch.map(|id| payload.swatches[id.0 as usize].name.as_str());
+    found.into_iter().map(|s| (s.colour.spot.as_deref(), name(s), s.tint)).collect()
+}
+
+/// A placed file's spot ink stays an ink in the paths that stand in for the file, at its tint, and a
+/// paste of them brings the ink's swatch.
+#[test]
+fn a_placed_files_spot_ink_is_copied_with_its_art() {
+    let (_dir, clip) = placed_square_in_ink("clipboard-placed-ink", Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let payload = to_objects(&clip);
+    // GUARDS: the paths had the tint's process color, without a swatch or an ink.
+    assert_eq!(fallback_inks(&payload), [(Some("Ink"), Some("Ink"), Some(0.5))]);
+    assert_eq!(payload.swatches.iter().map(|s| (s.name.as_str(), s.spot)).collect::<Vec<_>>(), [("Ink", true)]);
+
+    let (back, _) = round_trip(&clip);
+    let ink = back.swatches.iter().find(|s| s.name == "Ink").expect("the ink's swatch");
+    assert!(ink.spot && ink.global, "{ink:?}");
+    let mut links = vec![];
+    back.nodes[0].walk(&mut |n| {
+        if let Paint::Solid { swatch: Some(name), tint, .. } = n.appearance.fill_paint() {
+            links.push((name, tint));
+        }
+    });
+    assert_eq!(links, [("Ink".to_string(), 0.5)]);
+}
+
+/// Two placed files that define an ink alike share its swatch in a copy. The art of a file that defines
+/// another ink by the same name is not linked to the first file's.
+#[test]
+fn placed_files_share_a_copied_swatch_only_for_the_same_ink() {
+    let magenta = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+    for (what, other, shared) in [("same", magenta, true), ("other", Color::cmyk(1.0, 0.0, 0.0, 0.0), false)] {
+        let (_first, mut clip) = placed_square_in_ink(&format!("clipboard-placed-ink-{what}-1"), magenta);
+        let (_second, second) = placed_square_in_ink(&format!("clipboard-placed-ink-{what}-2"), other);
+        clip.nodes.extend(second.nodes.into_iter().map(|n| Node { id: NodeId(9100), ..n }));
+        clip.images.extend(second.images.iter().map(|(key, blob)| (key.clone(), blob.clone())));
+
+        let payload = to_objects(&clip);
+        let inks = fallback_inks(&payload);
+        let [first, second] = inks[..] else { panic!("{what}: {inks:?}") };
+        assert_eq!(first, (Some("Ink"), Some("Ink"), Some(0.5)), "{what}");
+        assert_eq!((second.0 == Some("Ink"), second.1 == Some("Ink")), (shared, shared), "{what}: {second:?}");
+        assert_eq!(payload.swatches.iter().filter(|s| s.name == "Ink").count(), 1, "{what}");
+    }
+}
+
 /// What Object › Expand makes of a placed document counts against the room of the copy, also when it
 /// leaves no symbol instance.
 #[test]
@@ -3256,7 +3350,8 @@ fn the_picture_an_object_pastes_as_holds_its_brush_art() {
     }
 }
 
-/// The image that stands for a warped image reaches as far as the brush art of a piece's clipping path.
+/// The picture of a warped image includes the clipping path's brush art whether the path is below
+/// or above the image. If more art sits above the path, the lowest clipped object is still the image.
 #[test]
 fn the_picture_of_a_distorted_image_holds_the_brush_art_of_its_clip() {
     let (mut doc, stroke) = nib(20.0, 1.0);
@@ -3266,16 +3361,69 @@ fn the_picture_of_a_distorted_image_holds_the_brush_art_of_its_clip() {
     let mut piece = clipped_by_stroked_square(stroke);
     piece.extras_mut().warp_piece = true;
     piece.children_mut().unwrap()[1] = image;
-    let warped = Node::group(NodeId(4), vec![Arc::new(piece)]);
-    let clip = Clipboard::gather(&doc, vec![warped.clone()]);
+    let mut opened = piece.clone();
+    opened.children_mut().unwrap().reverse();
+    let mut opened_with_more_art = opened.clone();
+    opened_with_more_art.children_mut().unwrap().push(Arc::new(large_square(5)));
+    for (name, piece) in [("path below", piece), ("path above", opened), ("path between the image and more art", opened_with_more_art)] {
+        let warped = Node::group(NodeId(4), vec![Arc::new(piece)]);
+        let clip = Clipboard::gather(&doc, vec![warped.clone()]);
 
-    let mut writer = super::write::Writer::new(&clip, usize::MAX);
-    let mut art = [warped];
-    assert_eq!(writer.draw_distorted_images(&mut art, 1.0, None), Some(()));
-    assert!(matches!(art[0].kind, NodeKind::Image(_)));
-    // A 20 pt nib paints 10 pt past the square, whose sides the 1 pt stroke covers half a point past.
-    let bounds = art[0].geometric_bounds().unwrap();
-    assert!(bounds.inflate(0.5, 0.5).contains_rect(Rect::new(330.0, 330.0, 370.0, 370.0)), "{bounds:?}");
+        let mut writer = super::write::Writer::new(&clip, usize::MAX);
+        let mut art = [warped];
+        assert_eq!(writer.draw_distorted_images(&mut art, 1.0, None), Some(()), "{name}");
+        assert!(matches!(art[0].kind, NodeKind::Image(_)), "{name}: {:?}", art[0].kind);
+        // A 20 pt nib paints 10 pt past the square, whose sides the 1 pt stroke covers half a point past.
+        let bounds = art[0].geometric_bounds().unwrap();
+        assert!(bounds.inflate(0.5, 0.5).contains_rect(Rect::new(330.0, 330.0, 370.0, 370.0)), "{name}: {bounds:?}");
+    }
+}
+
+/// A group in which a piece of a warped image clips nothing keeps its members: only the distorted image
+/// in it becomes an image.
+#[test]
+fn a_warped_image_with_a_piece_that_clips_nothing_stays_a_group() {
+    let clip = group_with_distorted_images(&[Rect::new(280.0, 280.0, 420.0, 420.0)]);
+    let image = clip.nodes[0].children().unwrap().last().unwrap().clone();
+    let outline = |id| {
+        let mut n = path(id, shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), vec![]);
+        n.set_clipping_path(true);
+        n
+    };
+    let mut whole = clip_group(11, outline(10), (*image).clone());
+    whole.extras_mut().warp_piece = true;
+    for (name, members) in [("only a clipping path", vec![Arc::new(outline(12))]), ("empty", vec![])] {
+        let mut bare = Node::new(NodeId(13), NodeKind::Group { children: members, clip: true });
+        bare.extras_mut().warp_piece = true;
+        let group = Node::group(NodeId(14), vec![Arc::new(whole.clone()), Arc::new(bare)]);
+        let clip = Clipboard { nodes: vec![group.clone()], ..clip.clone() };
+
+        let mut writer = super::write::Writer::new(&clip, usize::MAX);
+        let mut art = [group];
+        assert_eq!(writer.draw_distorted_images(&mut art, 1.0, None), Some(()), "{name}");
+        let pieces = art[0].children().unwrap_or_else(|| panic!("{name}: {:?}", art[0].kind));
+        assert_eq!(pieces.iter().map(|c| c.id).collect::<Vec<_>>(), [NodeId(11), NodeId(13)], "{name}");
+        let drawn = &pieces[0].children().unwrap()[1];
+        assert!(matches!(drawn.kind, NodeKind::Image(_)) && !drawn.is_distorted_image(), "{name}: {:?}", drawn.kind);
+    }
+}
+
+/// The pieces that draw a distorted image become one image, with the path of its corners below them or
+/// above them.
+#[test]
+fn the_pieces_of_a_distorted_image_become_one_image_in_either_clip_order() {
+    let clip = group_with_distorted_images(&[Rect::new(280.0, 280.0, 420.0, 420.0)]);
+    let image = clip.nodes[0].children().unwrap().last().unwrap().clone();
+    let cut = vectorcraft_doc::image_quad::distorted_art(&image).unwrap();
+    let mut opened = cut.clone();
+    opened.children_mut().unwrap().reverse();
+    for (name, cut) in [("path below", cut), ("path above", opened)] {
+        let clip = Clipboard { nodes: vec![cut.clone()], ..clip.clone() };
+        let mut writer = super::write::Writer::new(&clip, usize::MAX);
+        let mut art = [cut];
+        assert_eq!(writer.draw_distorted_images(&mut art, 1.0, None), Some(()), "{name}");
+        assert!(matches!(art[0].kind, NodeKind::Image(_)), "{name}: {:?}", art[0].kind);
+    }
 }
 
 /// A picture holds all of the brush art of an object, however far that reaches past its strokes. When it
@@ -3617,17 +3765,61 @@ fn an_instance_left_by_expand_draws_the_paint_of_the_groups_in_its_art() {
 /// they would draw more.
 #[test]
 fn a_copy_whose_images_draw_too_much_symbol_art_leaves_the_format_out() {
-    use super::budget::SymbolBudget;
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::MAX_SYMBOL_NODES;
 
     let (clip, large) = (doubling_symbols(3), doubling_symbols(40));
-    for (drawn_before, offered) in [(false, true), (true, false)] {
-        let mut w = super::write::Writer::new(&clip, usize::MAX);
+    for (what, clip, drawn_before, offered) in [
+        ("an instance", &clip, false, true),
+        ("an instance after as much art as one PNG draws", &clip, true, false),
+        ("an instance of more art than one PNG draws", &large, false, false),
+    ] {
+        let mut w = super::write::Writer::new(clip, usize::MAX);
         w.symbols = SymbolBudget::with_room(1);
         if drawn_before {
-            assert_eq!(w.symbols.fallback(&large.to_document(), &large.nodes[0], true, false), Ok(()));
+            assert_eq!(w.symbols.spend(MAX_SYMBOL_NODES), Err(NoRoom));
         }
-        assert_eq!(w.payload().is_some(), offered, "drawn before: {drawn_before}");
+        assert_eq!(w.payload().is_some(), offered, "{what}");
     }
+}
+
+/// A PNG can fit when it skips large symbol art that is hidden or on a template layer.
+#[test]
+fn a_png_with_much_hidden_symbol_art_counts_as_the_most_that_one_draws() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::node::LayerColor;
+
+    let large = doubling_symbols(40);
+    let doc = large.to_document();
+    for (visible, fits) in [(false, Ok(())), (true, Err(NoRoom))] {
+        let mut instance = large.nodes[0].clone();
+        instance.visible = visible;
+        let group = Node::group(NodeId(9500), vec![Arc::new(small_square(9501, 0.0)), Arc::new(instance)]);
+        assert_eq!(SymbolBudget::default().fallback(&doc, &group, true, false), fits, "visible: {visible}");
+    }
+    let mut layer = Node::layer(NodeId(9502), "Template", LayerColor::Preset(1));
+    let NodeKind::Layer { children, template, .. } = &mut layer.kind else { panic!("a layer") };
+    *template = true;
+    children.push(Arc::new(large.nodes[0].clone()));
+    let group = Node::group(NodeId(9500), vec![Arc::new(small_square(9501, 0.0)), Arc::new(layer)]);
+    assert_eq!(SymbolBudget::default().fallback(&doc, &group, true, false), Ok(()));
+}
+
+/// The objects in placed documents are estimated, so many of them in one PNG count as all that it draws and
+/// do not make it too much.
+#[test]
+fn a_png_of_many_placed_documents_counts_as_the_most_that_one_draws() {
+    use super::budget::{NoRoom, PLACED_FILE_OBJECTS, SymbolBudget};
+    use vectorcraft_doc::MAX_SYMBOL_NODES;
+
+    let (_dir, clip) = copy_placed_document("clipboard-many-placed-documents", &doubling_symbols(0).to_document());
+    let placed = Arc::new(clip.nodes[0].clone());
+    assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)));
+    let group = Node::group(NodeId(9500), vec![placed; 300]);
+    const { assert!(300 * PLACED_FILE_OBJECTS > MAX_SYMBOL_NODES) }
+    let (doc, mut budget) = (clip.to_document(), SymbolBudget::default());
+    assert_eq!(budget.fallback(&doc, &group, true, false), Ok(()));
+    assert_eq!(budget.fallback(&doc, &group, true, false), Err(NoRoom));
 }
 
 /// An instance too large for a PNG copies as paths when there is room for them. Without room the copy
@@ -3984,6 +4176,56 @@ fn pngs_count_the_steps_of_a_blend_in_a_scaled_symbol_at_its_placed_size() {
         // With the instance, the blend and its two keys.
         assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 4 + counted, what);
     }
+}
+
+/// A PNG counts the steps of a Smooth Color blend of one color in a turned symbol, which has more of them than
+/// the symbol's art when its keys are narrower where they are turned to.
+#[test]
+fn pngs_count_the_steps_that_a_smooth_color_blend_makes_in_a_turned_symbol() {
+    use vectorcraft_doc::blend::blend_steps;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    // Bars 100 pt long and 4 pt high, 3,000 pt apart across their length, turned by 45 degrees.
+    let turned = [(1, 0.0), (2, 3000.0)].map(|(id, y)| {
+        let mut bar = path(id, shapes::rectangle(Rect::new(0.0, y, 100.0, y + 4.0)), vec![fill(Paint::solid(Color::BLACK))]);
+        bar.transform(craft_geom::rotate_deg(45.0), true);
+        bar
+    });
+    let back = craft_geom::rotate_deg(-45.0);
+    let [made, drawn] = [Affine::IDENTITY, back].map(|xf| {
+        let keys = turned.clone().map(|mut key| {
+            key.transform(xf, true);
+            Arc::new(key)
+        });
+        blend_steps(&keys, &BlendSpec { spacing: BlendSpacing::SmoothColor, ..BlendSpec::default() })
+    });
+    assert_eq!([made, drawn], [[28], [749]]);
+
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(blend(3, turned.to_vec(), BlendSpacing::SmoothColor));
+    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S0".into(), xf: back };
+    // The instance, the blend, its two keys and the most steps that Smooth Color makes.
+    assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 4 + 1000, "turned");
+}
+
+/// The steps of a blend in the symbol of an inline graphic count at the size that the type and its transform
+/// give the graphic.
+#[test]
+fn pngs_count_the_steps_of_a_blend_in_an_inline_graphic_at_its_size_in_the_type() {
+    use vectorcraft_doc::{BlendSpacing, InlineArt};
+
+    // Keys 200 pt apart and 10 pt high.
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::Distance(4.0)));
+    let doc = clip.to_document();
+    // A graphic is as high as its characters are large, so this one is 8 times its symbol's size.
+    let mut text = TextObject::point(Point::ZERO, "A", CharStyle::default());
+    text.runs.push(TextRun::inline(InlineArt::new("S0"), CharStyle { size: 80.0, ..CharStyle::default() }));
+    text.xf = Affine::scale(2.0);
+    assert!(doc.resolve_text_inline(&mut text));
+    let text = Node::new(NodeId(9003), NodeKind::Text(Box::new(text)));
+    // The keys are 3,200 pt apart. With the group that holds the art, the blend and its two keys.
+    assert_png_objects(&doc, &text, false, 4 + 799, "an inline graphic");
 }
 
 /// A blend in a symbol placed larger than the scales a PNG counts by has the most steps its spacing can

@@ -41,10 +41,21 @@ impl Gate {
 /// where the test says.
 pub fn with_jobs(app: &mut VectorcraftApp, jobs: Arc<dyn craft::host::Jobs>) {
     let ctx = crate::testing::ui_context();
+    install_jobs(&ctx, jobs);
+    *app.ui_ctx_mut() = Some(ctx);
+}
+
+/// Installs a window host over `jobs` in `ctx`.
+fn install_jobs(ctx: &egui::Context, jobs: Arc<dyn craft::host::Jobs>) {
     craft::host::Host::builder(craft::host::AppInfo { id: "vectorcraft", name: "VectorCraft", version: env!("CARGO_PKG_VERSION") })
         .jobs(jobs)
-        .install(&ctx);
-    *app.ui_ctx_mut() = Some(ctx);
+        .install(ctx);
+}
+
+/// [`threaded`] in the window `app` already has, so its open dialogs stay.
+pub fn threaded_in_window(app: &mut VectorcraftApp) {
+    let ctx = app.ui_ctx_mut().clone().expect("the app has a window");
+    install_jobs(&ctx, Arc::new(craft::host::ThreadJobs));
 }
 
 /// Background work on a thread per job, so a writer that waits on a [`Gate`] doesn't hold the test.

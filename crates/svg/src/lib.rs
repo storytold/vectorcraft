@@ -538,7 +538,7 @@ pub fn export_full(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) 
     export_full_observing_image_sources(doc, opts, native, None)
 }
 
-pub use export::{ImageSource, ImageSourceObserver, SHARED_IMAGE_SIZE};
+pub use export::{CMYK_IMAGES, CMYK_NO_MEMORY, ImageSource, ImageSourceObserver, SHARED_IMAGE_SIZE};
 
 /// A callback receiving an emitted image's key and original pixel blob.
 pub type ImageObserver<'a> = dyn Fn(&str, &vectorcraft_doc::ImageBlob) + 'a;
@@ -657,7 +657,8 @@ pub fn compress_bytes(svg: &[u8]) -> Vec<u8> {
 }
 
 /// Most bytes an SVGZ file may unpack to for each [`chunks::PACKED`] bytes of it (a guard against
-/// decompression bombs). The SVGZ images of an SVG may unpack to this for each chunk of that SVG.
+/// decompression bombs). The SVGZ images of an SVG may unpack to this for each chunk that they may unpack
+/// in ([`chunks::Room::unpacked`]).
 pub(crate) const MAX_SVGZ: u64 = 512 << 20;
 
 /// SVG text from SVG or SVGZ bytes: UTF-8, UTF-16 (after a byte order mark) or, when the XML
@@ -671,11 +672,11 @@ pub fn text_of(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, SvgError> {
 }
 
 /// [`text_of`], SVGZ bytes unpacking within what `unpacked`, the bytes SVGZ data unpacked to so
-/// far, leaves of [`MAX_SVGZ`] for each chunk of the SVG being imported. What they unpack to is added
-/// to it, whether or not it decodes.
+/// far, leaves of [`chunks::Room::unpacked`] in the SVG being imported. What they unpack to is added to
+/// it, whether or not it decodes.
 pub(crate) fn text_within<'a>(bytes: &'a [u8], unpacked: &std::sync::atomic::AtomicU64) -> Result<std::borrow::Cow<'a, str>, SvgError> {
     use std::sync::atomic::Ordering;
-    let room = chunks::Room::here(MAX_SVGZ).after(unpacked.load(Ordering::Relaxed));
+    let room = chunks::Room::unpacked().after(unpacked.load(Ordering::Relaxed));
     text_in(bytes, room, |len| {
         unpacked.fetch_add(len, Ordering::Relaxed);
     })
@@ -734,8 +735,8 @@ pub fn import_with(svg: &str, opts: &ImportOptions) -> Result<(Document, Vec<Str
 }
 
 /// [`import_with`], capping the objects the document may expand to at `max_nodes` for each chunk of the
-/// SVG: 64 MiB of its text, or as many elements as one chunk may expand to. In the web app the cap holds
-/// for the whole SVG.
+/// SVG: 64 MiB of its text, or as many elements as one chunk may expand to. The SVG files it links to, and
+/// the files those show, count with it. In the web app the cap holds for the whole SVG.
 pub fn import_within(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Result<(Document, Vec<String>), SvgError> {
     // usvg converts the tree by recursion, in large stack frames: the nesting it is given is
     // capped (`import::depth`), and it gets room for that cap whatever thread asks.

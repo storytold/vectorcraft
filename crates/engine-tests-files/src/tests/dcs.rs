@@ -54,6 +54,43 @@ fn a_dcs_file_places_as_one_linked_image_of_its_plates() {
 }
 
 #[test]
+fn a_dcs_relink_read_ahead_covers_the_plate_names_it_prepared() {
+    let dir = temp_dir("relink-plate-names");
+    let source = write(&dir, "pic.eps", &two_plates());
+    let replacement = write(&dir, "replacement.eps", &two_plates());
+    let mut s = session();
+    let ids = [0, 1].map(|_| {
+        let placed = s.execute("file.place", &json!({"path": source})).unwrap();
+        image_of(&s, &placed["ids"][0]).id
+    });
+    let rename = |s: &mut Session, id, to: &str| {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Image(im) = &mut doc.node_mut(id).unwrap().kind else { not_an_image() };
+        im.link.as_mut().unwrap().plate_names.insert("PANTONE 185 C".to_owned(), to.to_owned());
+    };
+    rename(&mut s, ids[0], "First Ink");
+    let calls = [json!({"ids": ids.map(|id| id.0), "path": replacement})];
+    let read = s.prepare_relink(&calls).unwrap().read().unwrap();
+    std::fs::remove_file(&replacement).unwrap();
+    s.hand_in_relink(Some(read));
+    let call = |id: NodeId| json!({"ids": [id.0], "path": replacement});
+    let reply = s.execute("links.relink", &call(ids[0])).unwrap();
+    assert_eq!(reply["relinked"], json!([ids[0].0]));
+    let doc = &s.doc().unwrap().doc;
+    let NodeKind::Image(im) = &doc.node(ids[0]).unwrap().kind else { not_an_image() };
+    assert_eq!(im.link.as_ref().unwrap().plate_names["PANTONE 185 C"], "First Ink");
+    let plates = doc.images[&im.key].separated().unwrap();
+    assert_eq!(plates.plates[1].name, "First Ink");
+    assert_eq!(plates.plates[1].data, [128, 0, 128, 0]);
+
+    rename(&mut s, ids[1], "Second Ink");
+    let reason = error(&mut s, "links.relink", call(ids[1]));
+    assert!(reason.contains("replacement.eps"), "{reason}");
+    let NodeKind::Image(im) = &s.doc().unwrap().doc.node(ids[1]).unwrap().kind else { not_an_image() };
+    assert_eq!(im.link.as_ref().unwrap().path, source);
+}
+
+#[test]
 fn a_dcs_file_is_never_opened_or_embedded() {
     let dir = temp_dir("refused");
     let bytes = two_plates();

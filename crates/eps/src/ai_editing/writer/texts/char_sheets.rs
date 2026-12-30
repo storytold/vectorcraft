@@ -122,8 +122,14 @@ impl TextDoc {
         let given = normals.next();
         let base = CharStyle::default();
         let fonts = self.fonts.len();
-        let (mut style, mut own, mut held) =
-            given.map_or((base.clone(), vec![], true), |d| self.char_defined(&base, &d.attrs, scales.scale(&d.name)));
+        let (mut style, mut own, mut held) = given.map_or((base.clone(), vec![], true), |d| {
+            let mut attrs = d.attrs.clone();
+            // Normal's sheet always has a weight, so a stroke without one takes the weight type has.
+            if attrs.contains_key("stroke") {
+                attrs.entry("stroke_width").or_insert_with(|| json!(base.stroke_width));
+            }
+            self.char_defined(&base, &attrs, scales.scale(&d.name))
+        });
         // Every Normal sheet has Standard Vertical Roman Alignment, where new type starts
         // ([`TextDoc::normal_char`]): the reader doesn't take it as the style's own.
         held &= !style.standard_vertical_roman;
@@ -178,9 +184,7 @@ impl TextDoc {
                 let room = self.style_room(&dict(vec![characters()]), fonts);
                 // A font record sets both the family and the style, so one given alone also sets the inherited other.
                 let fixes_font = d.char_attrs.contains_key("font_style") != d.char_attrs.contains_key("font_family");
-                // A stroke is written with its weight, so one given without a weight also sets the inherited weight.
-                let fixes_weight = value(&set, 63).is_some() && !d.char_attrs.contains_key("stroke_width");
-                lost |= !held || !room || fixes_font || fixes_weight;
+                lost |= !held || !room || fixes_font;
                 if room && !set.is_empty() {
                     self.para_sheets.0.give(at, characters());
                     own = set;
@@ -423,7 +427,7 @@ fn sets(attrs: &Map<String, Value>, key: u32) -> bool {
         60 => &["overprint_stroke"],
         61 => &["stroke_cap"],
         62 => &["stroke_join"],
-        63 => &["stroke", "stroke_width"],
+        63 => &["stroke_width"],
         64 => &["stroke_miter_limit"],
         _ => return false,
     };

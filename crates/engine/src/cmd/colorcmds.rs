@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Saturate…",
             ["Edit", "Edit Colors"],
             None,
-            "{intensity: -100..100 (%; a number outside the range counts as its nearest end), fill?, stroke?, includeImages?, includePatterns?, ids?} scale saturation by (1 + intensity/100) (a CMYK color takes its new inks through the document's CMYK profile, and black ink alone stays as it is), reaching what edit.colors.invert does → {changed, notChanged, warning?} (as edit.colors.invert)",
+            "{intensity: -100..100 (%; a number outside the range is an error), fill?, stroke?, includeImages?, includePatterns?, ids?} scale saturation by (1 + intensity/100) (a CMYK color takes its new inks through the document's CMYK profile, and black ink alone stays as it is), reaching what edit.colors.invert does → {changed, notChanged, warning?} (as edit.colors.invert)",
             has_selection,
             saturate
         ),
@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Adjust Color Balance…",
             ["Edit", "Edit Colors"],
             None,
-            "{mode?: \"rgb\"|\"cmyk\"|\"gray\"|\"global\" (default: from the channels given), r?, g?, b? | c?, m?, y?, k? | gray? | tint?: -100..100 (% added per channel, default 0; `tint` is global mode: it shifts the tints of colours and gradient stops linked to global and spot swatches, which stay linked, and leaves other colours and images alone), convert?: false (true: the results stay in the adjusted model; false: each colour keeps its own), fill?, stroke?, includeImages?, includePatterns?, ids?} reaching what edit.colors.invert does; with mode \"cmyk\" the inks a color starts from are those edit.colors.toCMYK gives it, and without convert a color of another model goes the same share of the way to black or white as those inks' look, so it stays as it is when none of them move → {changed, notChanged, warning?} (as edit.colors.invert; with mode \"cmyk\", convert true and no ink moved, images are converted and the reply is as for edit.colors.toCMYK)",
+            "{mode?: \"rgb\"|\"cmyk\"|\"gray\"|\"global\" (default: from the channels given), r?, g?, b?, c?, m?, y?, k?, gray?, tint? (global mode: shifts the tints of colors and gradient stops linked to global and spot swatches, which stay linked, and leaves other colors and images alone), convert?: false (true: the results stay in the adjusted model; false: each color keeps its own), fill?, stroke?, includeImages?, includePatterns?, ids?} each channel, including tint, takes -100 to 100 (% added, default 0). Reaches what edit.colors.invert does; with mode \"cmyk\" the inks a color starts from are those edit.colors.toCMYK gives it, and without convert a color of another model goes the same share of the way to black or white as those inks' look, so it stays as it is when none of them move → {changed, notChanged, warning?} (as edit.colors.invert; with mode \"cmyk\", convert true and no ink moved, images are converted and the reply is as for edit.colors.toCMYK)",
             has_selection,
             adjust_balance
         ),
@@ -347,6 +347,29 @@ impl InkImages<'_> {
 /// with whether it is hidden ([`pass_targets`]).
 type Targets = (Vec<NodeId>, Vec<(NodeId, bool)>);
 
+/// Apply `f`, which moves linked colors to other tints of their swatches, to `p` ([`map_links`]). A gradient stop that
+/// prints a spot ink with process plates takes the color of its mix at the new tint, and the other stops the source of
+/// their tints. True when `p` changed.
+fn shift_tints(d: &Document, p: &mut Paint, f: &LinkMap) -> bool {
+    let tints: Vec<f32> = match &*p {
+        Paint::Gradient(g) => g.gradient.stops.iter().map(|s| s.tint).collect(),
+        _ => vec![],
+    };
+    let changed = map_links(p, f);
+    if changed && let Paint::Gradient(g) = p {
+        let cms = cms::active();
+        for (stop, _) in g.gradient.stops.iter_mut().zip(tints).filter(|(stop, was)| stop.tint != *was) {
+            if let (Some(name), Some(plates)) = (&stop.swatch, stop.plates)
+                && let Some(mix) = vectorcraft_doc::inks::mixed_stop_color(d, &cms, name, stop.tint, plates, cms.settings().intent)
+            {
+                stop.color = mix;
+            }
+        }
+        d.source_stops(&mut g.gradient);
+    }
+    changed
+}
+
 /// The identity colour map (a pass that only maps linked colours).
 fn same(c: Color) -> Color {
     c
@@ -388,7 +411,7 @@ pub(crate) struct Recolor<'a> {
     f: &'a dyn Fn(Color) -> Color,
     /// Maps solid colours and gradient stops with their link and tint in place of `f`.
     links: Option<&'a LinkMap<'a>>,
-    /// Refresh tint sources of gradients changed by a tint adjustment.
+    /// `links` moves colors to other tints of their swatches, which gradient stops follow ([`shift_tints`]).
     source_stops: bool,
     scope: Scope,
     /// Recolored images are stored with one gray channel ([`ImageBlob::map_gray`]).
@@ -509,13 +532,16 @@ impl<'a> Recolor<'a> {
 
     /// Recolour the objects `ids` and everything inside them (each once), add the new images and
     /// pattern swatches, and return the number of paints, meshes and images changed. An error, the
-    /// document left as it is, when there isn't enough memory for the inks of one of the images.
+    /// document left as it is, when there isn't enough memory for the inks of one of the images, and when
+    /// the new patterns would copy the opacity masks that objects of a tile share into too many objects
+    /// ([`super::object::check_shared_masks`]).
     pub(crate) fn run(mut self, d: &mut Document, ids: &[NodeId]) -> Result<usize> {
         let targets: HashSet<NodeId> = ids.iter().copied().collect();
         let layers: Vec<(usize, Node)> = d.layers.iter().enumerate().filter_map(|(i, l)| Some((i, self.find(d, l, &targets)?))).collect();
         if let Some(e) = self.too_large {
             return Err(EngineError::Other(e.to_string()));
         }
+        super::object::check_shared_masks(self.new_patterns.iter().flat_map(|p| &p.art).map(|n| &**n))?;
         for (i, l) in layers {
             d.layers[i] = Arc::new(l);
         }
@@ -569,14 +595,11 @@ impl<'a> Recolor<'a> {
             Paint::Pattern { pattern, .. } if self.scope.patterns => self.pattern(d, pattern).map(|new| *pattern = new).is_some(),
             _ => match self.links {
                 Some(f) => {
-                    let changed = map_links(p, f);
-                    if changed
-                        && self.source_stops
-                        && let Paint::Gradient(g) = p
-                    {
-                        d.source_stops(&mut g.gradient);
+                    if self.source_stops {
+                        shift_tints(d, p, f)
+                    } else {
+                        map_links(p, f)
                     }
-                    changed
                 }
                 None => map_paint(p, self.f),
             },
@@ -1192,8 +1215,9 @@ fn shows_same(ix: &Indexed, rgba: &[u8]) -> bool {
 }
 
 fn saturate(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = (f64_req(p, "intensity", "edit.colors.saturate")?.clamp(-100.0, 100.0) / 100.0) as f32;
-    recolor(s, p, "edit.colors.saturate", "Saturate", &move |c| {
+    const C: &str = "edit.colors.saturate";
+    let i = (super::in_range(f64_req(p, "intensity", C)?, "intensity", (-100.0, 100.0), C)? / 100.0) as f32;
+    recolor(s, p, C, "Saturate", &move |c| {
         let [h, sat, v] = c.to_hsb();
         let to = (sat * (1.0 + i)).clamp(0.0, 1.0);
         // A color whose saturation stays the same is returned as it is, so it keeps its swatch link.
@@ -1207,7 +1231,9 @@ fn saturate(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.colors.adjustBalance";
-    check_numbers(p, &["r", "g", "b", "c", "m", "y", "k", "gray", "tint"], C)?;
+    for key in ["r", "g", "b", "c", "m", "y", "k", "gray", "tint"] {
+        super::number_in(p, key, 0.0, (-100.0, 100.0), C)?;
+    }
     let convert = switch_or(p, "convert", false, C)?;
     let given = |keys: &[&str]| keys.iter().any(|k| p.get(*k).is_some());
     let mode = match text_param(p, "mode", C)? {
@@ -1218,17 +1244,17 @@ fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
         None if given(&["tint"]) => "global".into(),
         None => return Err(bad(C, "give a mode or r/g/b, c/m/y/k, gray or tint adjustments")),
     };
+    // A saved step can hold a number outside the range, which counts as its nearest end.
     let g = |k: &str| (f64_or(p, k, 0.0).clamp(-100.0, 100.0) / 100.0) as f32;
     let cl = |v: f32| v.clamp(0.0, 1.0);
     let adjust: Box<dyn Fn(Color) -> Color> = match mode.as_str() {
         "rgb" => {
             let (dr, dg, db) = (g("r"), g("g"), g("b"));
+            let moved = move |[r, g, b]: [f32; 3]| [cl(r + dr), cl(g + dg), cl(b + db)];
             Box::new(move |c| {
-                let [r, gg, b] = c.to_rgb();
-                let to = [cl(r + dr), cl(gg + dg), cl(b + db)];
                 // The kept model takes the display numbers themselves: the working RGB space may
                 // not hold them.
-                if convert { c.in_model(Model::Rgb).showing(to) } else { c.showing(to) }
+                if convert { c.in_model(Model::Rgb).showing(moved(c.to_rgb())) } else { c.changed_by(moved) }
             })
         }
         "cmyk" => {
@@ -1359,8 +1385,10 @@ fn blend(s: &mut Session, order: BlendOrder) -> Result<Value> {
     }
     let first = ids.first().and_then(|id| d.node(*id)).and_then(fill_color).unwrap_or_default();
     let last = ids.last().and_then(|id| d.node(*id)).and_then(fill_color).unwrap_or_default();
-    // Ends in one model blend in it; mixed ones give colours in the document's model.
+    // Ends in one model blend in it; mixed ones give colours in the document's model, which mix the
+    // inks of both ends when that is CMYK.
     let model = if first.model() == last.model() { first.model() } else { d.color_mode.model() };
+    let [first, last] = [first, last].map(|c| if model == Model::Cmyk { c.separated() } else { c });
     let n = ids.len();
     let label = match order {
         BlendOrder::Stack => "Blend Front to Back",
@@ -1377,10 +1405,7 @@ fn blend(s: &mut Session, order: BlendOrder) -> Result<Value> {
             let f: Box<dyn Fn(Color) -> Color> = match d.node(*id).map(|n| (&n.kind, fill_color(n))) {
                 Some((NodeKind::Mesh(_), Some(mean))) => {
                     let ([cr, cg, cb], [mr, mg, mb]) = (c.to_rgb(), mean.to_rgb());
-                    Box::new(move |p| {
-                        let [r, g, b] = p.to_rgb();
-                        p.showing([r + cr - mr, g + cg - mg, b + cb - mb].map(|v| v.clamp(0.0, 1.0)))
-                    })
+                    Box::new(move |p| p.changed_by(|[r, g, b]| [r + cr - mr, g + cg - mg, b + cb - mb].map(|v| v.clamp(0.0, 1.0))))
                 }
                 _ => Box::new(move |_| c),
             };
@@ -1403,8 +1428,8 @@ fn harmony(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     check_numbers(p, &["steps", "amount"], C)?;
     let mut opts = GuideOptions::default();
-    if let Some(n) = p.get("steps").and_then(Value::as_u64) {
-        opts.steps = n.min(u32::MAX as u64) as u32;
+    if let Some(n) = super::recorded_index(p, "steps", C)? {
+        opts.steps = u32::try_from(n).unwrap_or(u32::MAX);
     }
     if let Some(v) = text_param(p, "variation", C)? {
         opts.variation = harmony::parse_variation(v).ok_or_else(|| bad(C, format!("unknown variation `{v}` (tintsShades|warmCool|vividMuted)")))?;
@@ -2213,12 +2238,9 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         return Err("the selected objects' colors differ: give `color`".into());
     }
     let (fill, stroke_paint) = s.proxy_paints();
-    let freeform = s
-        .proxy_text_selection()
-        .filter(|_| !targets_layer_row && !s.tool_paints(stroke))
-        .and_then(|scope| super::freeform::characters_freeform(&s.active()?.doc, scope, stroke))
-        .map(|(f, _)| f);
-    let proxy = linked_paint_color(s, if stroke { &stroke_paint } else { &fill }, freeform);
+    let paint = if stroke { &stroke_paint } else { &fill };
+    let freeform = fitted_freeform(paint, || s.proxy_freeform(stroke));
+    let proxy = linked_paint_color(s, paint, freeform);
     // The Fill proxy shows a gradient mesh's picked points, each drawn at its own opacity.
     let points = if stroke { vec![] } else { s.fill_mesh_points() };
     let source = || {
@@ -2263,14 +2285,12 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
                     super::paint::character_styles(&text.runs, *start, *end)
                         .map(|(_, style)| {
                             let paint = if stroke { &style.stroke } else { &style.fill };
-                            let freeform = super::freeform::character_freeform(text, style, stroke).map(|(f, _)| f);
+                            let freeform = fitted_freeform(paint, || super::freeform::character_freeform(text, style, stroke));
                             linked_paint_color(s, paint, freeform)
                         })
                         .collect()
-                } else if item.is_none() {
-                    super::paint::compared_paints(n, stroke).map(|paint| linked_paint_color(s, &paint, None)).collect()
                 } else {
-                    vec![linked_paint_color(s, &super::paint::proxy_paint(n, stroke, item), None)]
+                    shown_paint_colors(s, n, item, stroke)
                 };
                 if measured.is_none() {
                     measured = colors.iter().flatten().next().cloned();
@@ -2317,6 +2337,37 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         Some((color, opacity)) => (Some(color), at(&drawing, opacity)),
         None => (None, drawing),
     })
+}
+
+/// Fit points only when the paint to measure is freeform. A solid proxy can still have a
+/// freeform source, for example when it reports the color of one selected gradient mesh point.
+fn fitted_freeform(paint: &Paint, fit: impl FnOnce() -> Option<(vectorcraft_color::Freeform, f64)>) -> Option<vectorcraft_color::Freeform> {
+    match paint {
+        Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Freeform => fit().map(|(f, _)| f),
+        _ => None,
+    }
+}
+
+/// Colors of the active row, or the paints compared without an active row.
+fn shown_paint_colors(s: &Session, node: &Node, item: Option<usize>, stroke: bool) -> Vec<Option<(LinkedColor, f32)>> {
+    if item.is_none()
+        && let NodeKind::Text(text) = &node.kind
+        && (stroke || node.extras().colorize.is_none())
+    {
+        let mut styles = text.proxy_styles().peekable();
+        if styles.peek().is_some() {
+            return styles
+                .map(|style| {
+                    let paint = if stroke { &style.stroke } else { &style.fill };
+                    let freeform = fitted_freeform(paint, || super::freeform::character_freeform(text, style, stroke));
+                    linked_paint_color(s, paint, freeform)
+                })
+                .collect();
+        }
+    }
+    let paint = super::paint::proxy_paint(node, stroke, item);
+    let freeform = fitted_freeform(&paint, || node.proxy_freeform(stroke, item));
+    vec![linked_paint_color(s, &paint, freeform)]
 }
 
 /// The proxy's color, swatch link and opacity in `paint`, at its selected stop or freeform point.

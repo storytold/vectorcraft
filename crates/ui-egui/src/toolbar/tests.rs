@@ -95,9 +95,11 @@ fn tools_open_their_options() {
     assert!(open_options(&mut app, "pieGraph").is_err());
     app.run("graph.create", json!({"type": "column", "x": 0, "y": 0, "width": 200, "height": 150})).unwrap();
     assert_eq!(kind(&mut app, "pieGraph"), "graphType");
-    // Nothing selected: the transform and selection tools refuse, as their menu items are disabled.
+    // Nothing selected: the transform and selection tools refuse, as their menu items are disabled. Rotate opens for the
+    // preferences it holds.
     app.run("select.set", json!({"ids": []})).unwrap();
-    for tool in ["rotate", "scale", "reflect", "shear", "selection", "directSelection", "groupSelection", "sharedPoints"] {
+    assert_eq!(kind(&mut app, "rotate"), "rotate");
+    for tool in ["scale", "reflect", "shear", "selection", "directSelection", "groupSelection", "sharedPoints"] {
         assert_eq!(open_options(&mut app, tool), Err("nothing selected".into()), "{tool}");
     }
     assert!(open_options(&mut app, "lasso").is_err(), "a tool without options");
@@ -1212,6 +1214,95 @@ fn a_double_click_shows_why_a_tools_options_do_not_open() {
     assert_eq!(app.ui.status, "", "a tool without options shows nothing");
     double_click_options(&mut app, "artboard");
     assert_eq!(app.ui.status, "no document");
+}
+
+/// The settings a right click offers. Scale, Hand and Direct Selection have a double-click and no settings, and Pen has
+/// neither.
+#[test]
+fn tool_settings_open_for_the_tools_that_have_them() {
+    let mut app = windowed(app_with(300, 200));
+    let open = |app: &mut VectorcraftApp, params: Value| app.run("tool.settings", params);
+    for (tool, dialog) in [("selection", "selectionToolSettings"), ("rotate", "rotate"), ("eyedropper", "eyedropperOptions")] {
+        assert_eq!(open(&mut app, json!({ "tool": tool })).unwrap()["dialog"], dialog, "{tool}");
+    }
+    for tool in ["scale", "hand", "directSelection", "pen"] {
+        assert_eq!(open(&mut app, json!({ "tool": tool })), Err(format!("the {tool} tool has no settings")));
+        assert!(menu_tool(tool).settings.is_none(), "{tool}");
+    }
+    assert_eq!(open(&mut app, json!({ "tool": "none" })), Err("unknown tool `none`".into()));
+    for bad in [json!(3), json!(null)] {
+        assert_eq!(open(&mut app, json!({ "tool": bad })), Err("`tool` must be a string".into()), "{bad}");
+    }
+    assert_eq!(open(&mut app, json!({ "tol": "rotate" })), Err("unknown parameter `tol`; the command takes: tool".into()));
+    assert_eq!(open(&mut app, json!([])), Err("the params must be an object, not []".into()));
+    // Without a tool, the active one's.
+    app.select_tool("selection");
+    assert_eq!(open(&mut app, json!({})).unwrap()["dialog"], "selectionToolSettings");
+    app.select_tool("pen");
+    assert_eq!(open(&mut app, json!({})), Err("the pen tool has no settings".into()));
+
+    // Without a window no dialog opens. The rectangle is selected, so Rotate has something to turn.
+    let mut app = app_with(300, 200);
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap();
+    for tool in ["selection", "rotate", "eyedropper"] {
+        assert_eq!(open(&mut app, json!({ "tool": tool })), Err("no window".into()), "{tool}");
+    }
+}
+
+/// A right click on a group's button lists its tools and the settings of the tool it shows, which need not be the first
+/// tool of the group, and the row opens the settings of that tool.
+#[test]
+fn a_right_click_on_a_group_opens_the_settings_of_the_tool_it_shows() {
+    let mut app = windowed(app_with(300, 200));
+    app.run("window.toolbarAdvanced", json!({"advanced": true})).unwrap();
+    let ctx = app.ui_ctx.clone().expect("a window");
+    // The rail remembers the group's tool in a frame that shows it active.
+    app.select_tool("blobBrush");
+    settled(&mut app, &ctx, 0.0, 2000.0);
+    app.select_tool("selection");
+    let at = tool_rect(&settled(&mut app, &ctx, 0.5, 2000.0), "blobBrush").center();
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    frame(&mut app, &ctx, 1.0, vec![Event::PointerMoved(at), button(true)], 2000.0);
+    frame(&mut app, &ctx, 1.05, vec![button(false)], 2000.0);
+    let nodes = settled(&mut app, &ctx, 1.1, 2000.0);
+    let row = named_rect(&nodes, "Blob Brush Tool Settings…").center();
+    click(&mut app, &ctx, 2.0, row, 2000.0);
+    settled(&mut app, &ctx, 2.2, 2000.0);
+    let (_, opened) = tool_dialog(&app).expect("the settings are open");
+    let mut options = |tool: &str, time| {
+        app.run("tool.options", json!({ "tool": tool })).unwrap();
+        settled(&mut app, &ctx, time, 2000.0);
+        tool_dialog(&app).expect("the options are open").1
+    };
+    assert_eq!(opened, options("blobBrush", 3.0));
+    assert_ne!(opened, options("paintbrush", 4.0), "the group's first tool has other options");
+}
+
+/// A right click on the Selection tool, which is alone in its slot, offers its settings alone, and the row opens them.
+#[test]
+fn a_right_click_on_the_selection_tool_opens_its_settings() {
+    let mut app = windowed(app_with(300, 200));
+    let ctx = app.ui_ctx.clone().expect("a window");
+    ctx.enable_accesskit();
+    let menu_rows = |nodes: &[Node]| -> Vec<String> {
+        nodes.iter().filter(|n| matches!(n.role(), Role::MenuItem | Role::MenuItemCheckBox)).filter_map(|n| n.label().map(str::to_owned)).collect()
+    };
+    let nodes = settled(&mut app, &ctx, 0.0, 1000.0);
+    let at = tool_rect(&nodes, "selection").center();
+    // The window's menu bar has menu items too.
+    let menu_bar = menu_rows(&nodes);
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    frame(&mut app, &ctx, 1.0, vec![Event::PointerMoved(at), button(true)], 1000.0);
+    frame(&mut app, &ctx, 1.05, vec![button(false)], 1000.0);
+    let nodes = settled(&mut app, &ctx, 1.1, 1000.0);
+    let mut rows = menu_rows(&nodes);
+    rows.retain(|row| !menu_bar.contains(row));
+    assert_eq!(rows, ["Selection Tool Settings…"]);
+    let row = named_rect(&nodes, "Selection Tool Settings…").center();
+    click(&mut app, &ctx, 2.0, row, 1000.0);
+    settled(&mut app, &ctx, 2.2, 1000.0);
+    let (_, fields) = tool_dialog(&app).expect("the settings are open");
+    assert_eq!(fields["marqueeSelection"], json!("touching"));
 }
 
 /// A new drawing mode, or a Show choice of the All Tools drawer, runs the mode buttons alone, and they show it.

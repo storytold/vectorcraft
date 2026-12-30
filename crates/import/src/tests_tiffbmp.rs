@@ -113,6 +113,39 @@ fn a_canceled_read_of_a_tiff_past_the_limit_is_a_cancel() {
     assert_eq!(decode::decodes(), before);
 }
 
+/// A CMYK TIFF past the limit is placed as it is, with its inks, when each of its strips is within the
+/// limit, and shown in tiles; a cancel while its inks are checked is a cancel.
+#[test]
+fn a_cmyk_tiff_past_the_limit_is_placed_as_it_is() {
+    use tiff::encoder::{TiffEncoder, colortype::CMYK8};
+    use vectorcraft_doc::cancel;
+
+    for strip_rows in [8, 24] {
+        let mut file = std::io::Cursor::new(Vec::new());
+        let mut encoder = TiffEncoder::new(&mut file).unwrap();
+        let mut image = encoder.new_image::<CMYK8>(64, 64).unwrap();
+        image.rows_per_strip(strip_rows).unwrap();
+        image.write_data(&[64, 96, 128, 32].repeat(64 * 64)).unwrap();
+        let file = file.into_inner();
+        vectorcraft_doc::with_max_raster_alloc(8_000, || {
+            let rows = vectorcraft_doc::cmyk::InkRows::open(&file).unwrap();
+            assert!(rows.held() <= 7_000);
+            if strip_rows == 24 {
+                assert!(rows.pixels_at_once() < 64 * u64::from(strip_rows));
+            }
+            let (w, h) = vectorcraft_render::reduced_size(&file).unwrap();
+            assert!(w < 64 && h < 64);
+        });
+        let open = || vectorcraft_doc::with_max_raster_alloc(8_000, || raster_image(&file).map(|image| (image, super::load::size_note(&file))));
+        let (placed, note) = open().unwrap();
+        assert_eq!((placed.width, placed.height, placed.blob.is_cmyk(), note), (64, 64, true, None));
+        assert_eq!(placed.blob.bytes.as_slice(), file);
+        let token = cancel::CancelToken::new();
+        token.cancel();
+        assert!(matches!(cancel::scope(&token, None, open), Err(super::EngineError::Cancelled)));
+    }
+}
+
 #[test]
 fn a_large_tiff_needs_room_for_its_metadata_copies() {
     use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
