@@ -276,7 +276,7 @@ fn workflow(workflow: &str, groups: &[GateGroup]) -> Result<(), String> {
         }
     }
     let gate = job(workflow, "gate").unwrap_or_default();
-    for text in [format!("needs: [turn, {}]", names.join(", ")), format!("for group in {}; do", names.join(" "))] {
+    for text in [format!("needs: [turn, start, {}]", names.join(", ")), format!("for group in {}; do", names.join(" "))] {
         if !gate.iter().any(|l| l.trim() == text) {
             return Err(format!("{WHERE}: the `gate` job has no `{text}`"));
         }
@@ -425,7 +425,7 @@ mod tests {
             ),
             ("rest", "            (rest)\n", "            (other)\n", "the `rest` job differs from `interface` in `steps`"),
             ("gate", "for group in interface engine rest; do", "for group in interface rest; do", "the `gate` job has no `for group in"),
-            ("gate", "needs: [turn, interface, engine, rest]\n", "needs: [turn, interface, engine]\n", "the `gate` job has no `needs:"),
+            ("gate", "needs: [turn, start, interface, engine, rest]\n", "needs: [turn, start, interface, engine]\n", "the `gate` job has no `needs:"),
         ] {
             let at = lf.find(&format!("\n  {id}:\n")).unwrap();
             let changed = format!("{}{}", &lf[..at], lf[at..].replacen(from, to, 1));

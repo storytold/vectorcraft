@@ -77,6 +77,8 @@ VectorCraft is an open-source, Rust-native vector illustration app (Illustrator-
 ### Checks
 For the crates you changed: `cargo fmt`, `cargo clippy -p <crate> --all-targets`, `cargo xtask test` or `cargo nextest run -p <crate>`. Repository-wide steps when they apply: `cargo xtask assets`, `cargo xtask brands`, `cargo xtask layers`, `cargo xtask wasm`. `cargo xtask ci` runs all of them. Workspace lints (`unsafe_code = "deny"`, no `unwrap`/`expect`/`panic!` outside tests) are in `Cargo.toml`.
 
+A push to a pull request starts only the lint and other short checks. The builds and tests start when a person with triage access adds the label `run-ci` (or `full-ci`, for every crate), after every review thread is resolved ([When CI runs](docs/development.md#when-ci-runs)). So resolve each thread you have answered, and do not wait for tests that nobody has started.
+
 ### Paths and conventions
 - Finder previews: macOS API bindings in `apps/vectorcraft-ql/src/mac/` and the local `apps/vectorcraft-ql/examples/ql_probe.rs` client may allow `unsafe_code` within their macOS modules. The shared preview reader forbids unsafe code.
 - `unsafe`: the workspace denies it. The desktop app's platform modules in `apps/vectorcraft/src/` call OS APIs that have no safe binding and allow it with a scoped `#[allow(unsafe_code)]`: the `mac_*.rs` and `windows_*.rs` files, `caps_lock.rs`, `clipboard.rs`, `cursor_theme.rs`, `display_profile.rs`, `host_services.rs`, `open_documents.rs`, `portal_save.rs` and `system_fonts.rs`. Doc tests are built without the workspace lints, so every library root carries `#![doc(test(attr(forbid(unsafe_code))))]` (`deny` in a crate without `#![forbid(unsafe_code)]`), and `cargo xtask layers` reports a root without it.

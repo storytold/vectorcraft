@@ -5,12 +5,15 @@ name: CI
 # xtask/src/gate_groups.rs, build and run the tests side by side. Every night they build cold: the
 # safety net for the workspace crates the cache keeps between runs (`cache-workspace-crates`), and a
 # fresh start for that cache entry.
+#
+# On a pull request only the `lint` job runs by itself. The label `run-ci` or `full-ci` starts the
+# tests, once every review thread is resolved (start-ci.yml).
 on:
   push:
     branches: [main]
   schedule:
     - cron: "37 3 * * *"
-  # `labeled` so adding the `full-ci` label starts a run of every group.
+  # `labeled` so adding one of the two labels starts a run.
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
@@ -18,10 +21,11 @@ on:
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run; every push to main runs to the end. Adding
-# any label other than `full-ci` gets a group of its own, so it never cancels a real run.
+# A newer push to a PR branch cancels its older run, tests included; every push to main runs to the
+# end. A run that starts the tests also cancels the commit's `lint` in progress and has its own.
+# Adding any other label gets a group of its own, so it never cancels a real run.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name)) && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -37,6 +41,14 @@ jobs:
       # (the nightly signer needs one for its exact commit).
       interval-minutes: 0
 
+  # On a pull request, lets the tests below start when one of the two labels was added and every
+  # review thread is resolved. Other events skip it, and the tests do not wait for it there.
+  start:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/start-ci.yml
+
   # The three group jobs, `interface`, `engine` and `rest`, have the same steps. Each one builds the
   # tests of its group's crates, runs them, and runs their doctests (`cargo xtask ci group <job id>`).
   #
@@ -46,14 +58,14 @@ jobs:
   # group has none of the selected crates ends there and passes. Pushes to main, the nightly run and
   # the `full-ci` label test every crate.
   #
-  # A run for another label skips the jobs under other names, so their skipped checks do not hide the
-  # results of the real run.
+  # A pull request's run that `start` did not let through skips these jobs under other names. So the
+  # skipped checks hide no result of a real run, and none of them looks like a passed test.
   interface:
-    name: ${{ (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && 'gate / interface (ubuntu-24.04)' || 'interface (another label)' }}
-    needs: turn
+    name: ${{ (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') && 'gate / interface (ubuntu-24.04)' || 'interface (not started)' }}
+    needs: [turn, start]
     if: >-
       ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
-      && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     # Covers a cold build of a group (the nightly run, or any run after a toolchain or lockfile
     # change) and its tests. A cold build of the whole workspace's tests took about two hours on
@@ -233,11 +245,11 @@ jobs:
         run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
 
   engine:
-    name: ${{ (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && 'gate / engine (ubuntu-24.04)' || 'engine (another label)' }}
-    needs: turn
+    name: ${{ (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') && 'gate / engine (ubuntu-24.04)' || 'engine (not started)' }}
+    needs: [turn, start]
     if: >-
       ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
-      && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     permissions:
@@ -379,11 +391,11 @@ jobs:
   # and .github/nightly-signing-policy.json find it by the name of the job that saved it before the
   # tests were split into groups.
   rest:
-    name: ${{ (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && 'gate / build (ubuntu-24.04)' || 'rest (another label)' }}
-    needs: turn
+    name: ${{ (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') && 'gate / build (ubuntu-24.04)' || 'rest (not started)' }}
+    needs: [turn, start]
     if: >-
       ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
-      && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     permissions:
@@ -521,15 +533,15 @@ jobs:
         shell: bash
         run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
 
-  # The `cargo xtask ci` steps that are not tests, on every pull request, whatever groups its changes
-  # reach. It builds in check mode, so it has a dependency cache entry of its own. This check is not
-  # part of `gate`.
+  # The `cargo xtask ci` steps that are not tests, on every push to a pull request, whatever groups its
+  # changes reach. It does not wait for `start`. It builds in check mode, so it has a dependency cache
+  # entry of its own. This check is not part of `gate`.
   lint:
-    name: ${{ (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && 'gate / lint (ubuntu-24.04)' || 'lint (another label)' }}
+    name: ${{ (github.event.action != 'labeled' || contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name)) && 'gate / lint (ubuntu-24.04)' || 'lint (another label)' }}
     needs: turn
     if: >-
       ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
-      && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+      && (github.event.action != 'labeled' || contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     permissions:
@@ -594,11 +606,11 @@ jobs:
   # changes reach none of the group's crates. .github/nightly-signing-policy.json requires this check
   # and `gate / lint` by their names. `lint` and `font-tests` are checks of their own.
   gate:
-    name: ${{ (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && 'gate / gate (ubuntu-24.04)' || 'gate (another label)' }}
-    needs: [turn, interface, engine, rest]
+    name: ${{ (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') && 'gate / gate (ubuntu-24.04)' || 'gate (not started)' }}
+    needs: [turn, start, interface, engine, rest]
     if: >-
       ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
-      && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -729,10 +741,10 @@ jobs:
   # passes the pull request's selection, and the command runs nothing when that selects only some
   # tests and the changes touch no fonts code.
   font-tests:
-    needs: turn
+    needs: [turn, start]
     if: >-
       ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
-      && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     permissions:
       contents: read
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
