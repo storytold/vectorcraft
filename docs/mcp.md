@@ -20179,7 +20179,7 @@ Enable `alignOpticalCenters` in General preferences or the Align panel menu to u
 alignment and center distribution. Filled shapes and closed stroke-only shapes use their enclosed area, with
 compound-path holes subtracted. Paint on a group or layer can also contribute when an individual member
 is selected. Text uses the outlines of painted glyphs. Text with an inline graphic, image glyph, or color
-glyph in a painted run uses the center of its alignment bounds. Objects without a usable outline use the center of
+glyph, which draw without a painted run too, uses the center of its alignment bounds. Objects without a usable outline use the center of
 their alignment bounds. In preview mode (`bounds: "preview"`, or Use Preview Bounds with no override),
 objects with geometry-changing or projected 3D effects fall back to their preview bounds. For selected
 point or area text with ink and the corresponding Align to Glyph Bounds preference enabled, the fallback

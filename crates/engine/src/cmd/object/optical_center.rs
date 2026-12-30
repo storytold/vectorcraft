@@ -248,6 +248,11 @@ fn pattern_corners_draw(doc: &Document, node: &Node, art: BrushArtCoverage) -> b
     };
     match &node.kind {
         NodeKind::Path { path, .. } => draws(path),
+        // The brush follows the combined shape, which can lack the corners of a member.
+        NodeKind::Group { .. } if node.is_compound_shape() => {
+            let hook = |member: &Node| effects::outline_object(Some(doc), member);
+            effects::compound_shape_area(Some(doc), node, Some(&hook)).is_some_and(|area| draws(&area))
+        }
         NodeKind::Group { .. } | NodeKind::Layer { .. } => effects::member_shapes(Some(doc), node).iter().any(|(path, _)| draws(path)),
         _ => crate::cmd::pathops::node_path(node).is_some_and(|(path, _)| draws(&path)),
     }
@@ -494,22 +499,23 @@ fn keep_enclosed(path: &mut PathData, paint: Coverage) {
     }
 }
 
-/// Object or ancestor paint covers the entire outline. Character paint is local to its run.
+/// Object or ancestor paint covers the entire outline. Character paint is local to its run. `None` when
+/// the text shows an inline graphic, an image glyph or a color glyph, which draw without a painted run too.
 fn painted_glyphs(doc: &Document, text: &TextObject, paint: Coverage, brushes: &BrushCoverage) -> Option<PathData> {
     let text = doc.inline_resolved(text);
     let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
     let runs: Vec<_> =
         if paint == Coverage::None { text.runs.iter().map(|run| character_can_draw(doc, &run.style, brushes.page())).collect() } else { Vec::new() };
     let painted = |run| paint != Coverage::None || runs.get(run) == Some(&true);
-    if layout.inlines.iter().any(|inline| painted(inline.run) && layout.glyphs.get(inline.glyph).is_some_and(|glyph| !glyph.off_path)) {
+    if layout.inlines.iter().any(|inline| layout.glyphs.get(inline.glyph).is_some_and(|glyph| !glyph.off_path)) {
         return None;
     }
     let mut outline = BezPath::new();
-    for glyph in layout.glyphs.iter().chain(&layout.ruby) {
-        if !glyph.off_path && painted(glyph.run) {
-            if glyph.image.is_some() || glyph.colour.is_some() {
-                return None;
-            }
+    for glyph in layout.glyphs.iter().chain(&layout.ruby).filter(|glyph| !glyph.off_path) {
+        if glyph.image.is_some() || glyph.colour.is_some() {
+            return None;
+        }
+        if painted(glyph.run) {
             outline.extend(glyph.outline.iter());
         }
     }
