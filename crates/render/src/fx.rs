@@ -123,7 +123,7 @@ pub use raster::{
     without_rasterize_band_fallbacks,
 };
 #[cfg(test)]
-pub(crate) use renderer::{PLACED_MEASURES, PLACED_OUTLINES, SHADOW_PIXEL_BUDGET, shape_bounds_measures};
+pub(crate) use renderer::{PLACED_MEASURES, PLACED_OUTLINES, SHADOW_PIXEL_BUDGET, shape_bounds_measures, silhouettes};
 pub(crate) use renderer::{outline_type_art, own_image_grid};
 pub(crate) use work::{RepeatCharge, WorkAsked};
 #[cfg(test)]

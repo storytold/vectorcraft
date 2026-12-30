@@ -248,6 +248,10 @@ debug = false
 opt-level = 1
 debug = "line-tables-only"
 
+# Matching outlines with the glyphs of fonts takes most of the time of the Retype tests.
+[profile.dev.package.vectorcraft-text]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 # Give LLVM room to compile in parallel without dropping ThinLTO.

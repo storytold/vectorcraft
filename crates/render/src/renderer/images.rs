@@ -114,10 +114,6 @@ impl Renderer {
             && let Some(edge) = &frame
             && let Some(art) = self.distorted_art(n, f.view, cache)
         {
-            let layer = |ctx: &mut RenderContext, compose: Compose| {
-                ctx.set_transform(Affine::IDENTITY);
-                ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, compose)), None, None, None);
-            };
             // The pieces along the edges reach past the corners: the corners clip them.
             ctx.set_transform(f.view);
             ctx.push_layer(Some(edge), Some(BlendMode::new(Mix::Normal, Compose::SrcOver)), None, None, None);
@@ -125,13 +121,14 @@ impl Renderer {
                 let Some([clip, image]) = piece.children().map(Vec::as_slice) else { continue };
                 let (NodeKind::Path { path, .. }, NodeKind::Image(im)) = (&clip.kind, &image.kind) else { continue };
                 let region = (path.to_bezpath(), FillRule::NonZero);
-                layer(ctx, Compose::DestOut);
+                let cover = self.pixels_over(ctx, f, &region.0);
+                crate::group::push_piece_layer(ctx, cover.as_ref(), Compose::DestOut);
                 ctx.set_transform(f.view);
                 ctx.set_paint(f.ink.fixed([255, 255, 255, 255]));
                 ctx.set_fill_rule(fill_rule(region.1));
                 ctx.fill_path(&region.0);
                 ctx.pop_layer();
-                layer(ctx, Compose::Plus);
+                crate::group::push_piece_layer(ctx, cover.as_ref(), Compose::Plus);
                 let shown = f.doc.shown_image(image.as_ref(), im.as_ref());
                 self.draw_image_in(ctx, f, &shown, Some(&region), None, image.extras());
                 ctx.pop_layer();
