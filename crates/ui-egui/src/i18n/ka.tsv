@@ -18,7 +18,6 @@
 # Rows from main without Georgian (2026-11-25)
 	Share	გაზიარება
 	Icon	ხატულა
-	VectorCraft	VectorCraft
 	no window	ფანჯარა არ არის
 	Recover	აღდგენა
 	Comment	კომენტარი
@@ -97,7 +96,6 @@
 	Add Registration Marks	რეგისტრაციის ნიშნების დამატება
 	Cutting	ჭრა
 	Registration Marks	რეგისტრაციის ნიშნები
-	OpenType	OpenType
 	Set Saved State	შენახვის მდგომარეობის დაყენება
 	Report	ანგარიში
 	Mapped graphic	მიბმული გრაფიკა
@@ -117,7 +115,6 @@
 	Roughness	უხეშობა
 	Set New Art Appearance	ახალი ნახატის იერსახის დაყენება
 	Use Profile Defaults	პროფილის ნაგულისხმევი პარამეტრების გამოყენება
-	Web	ვები
 	Install Language Pack	ენის პაკეტის დაინსტალირება
 	Language Packs	ენის პაკეტები
 	Remove Language Pack	ენის პაკეტის წაშლა
@@ -255,7 +252,6 @@
 	Number	ნომერი
 	Index	ინდექსი
 	Values	მნიშვნელობები
-	Tracing	ვექტორიზაცია
 	Tip	წვერი
 	Date	თარიღი
 	Reply	პასუხი
@@ -287,15 +283,6 @@
 	Run on its own when the selection, a document or a layer changes	თავისით გაშვება მონიშნულის, დოკუმენტის ან შრის შეცვლისას
 	Steps	ნაბიჯები
 	1 file	1 ფაილი
-	Typography	Typography
-	[1P-High View]	[1-წერტილიანი: ხედი მაღლიდან]
-	[1P-Low View]	[1-წერტილიანი: ხედი დაბლიდან]
-	[1P-Normal View]	[1-წერტილიანი: ჩვეულებრივი ხედი]
-	[2P-High View]	[2-წერტილიანი: ხედი მაღლიდან]
-	[2P-Low View]	[2-წერტილიანი: ხედი დაბლიდან]
-	[2P-Normal View]	[2-წერტილიანი: ჩვეულებრივი ხედი]
-	[3P-Low View]	[3-წერტილიანი: ხედი დაბლიდან]
-	[3P-Normal View]	[3-წერტილიანი: ჩვეულებრივი ხედი]
 	Fidelity	სიზუსტე
 	Sides	გვერდები
 	Deleted	წაშლილი
@@ -520,7 +507,6 @@
 	Snap to Glyph Options…	გლიფზე მიბმის პარამეტრები…
 	Click again	ხელახლა დაწკაპუნება
 	Open-source vector illustration in pure Rust.	ღია კოდის ვექტორული ილუსტრაცია სუფთა Rust-ზე.
-	Essentials	Essentials
 	Label:	იარლიყი:
 	No matching commands	შესაბამისი ბრძანება ვერ მოიძებნა
 	Rename Button	ღილაკის სახელის შეცვლა
@@ -553,7 +539,6 @@
 	Character Set	სიმბოლოთა ნაკრები
 	Composite Font	კომპოზიტური შრიფტი
 	Composite Fonts can only change the document where it was opened.	„კომპოზიტური შრიფტები“ მხოლოდ იმ დოკუმენტს ცვლის, რომელშიც გაიხსნა.
-	Layout	განლაგება
 	Arrow Style	ისრის სტილი
 	Font Style	შრიფტის სტილი
 	Document Setup can only change the document where it was opened.	„დოკუმენტის პარამეტრები“ მხოლოდ იმ დოკუმენტს ცვლის, რომელშიც გაიხსნა.
@@ -850,11 +835,6 @@
 	Tables	ცხრილები
 	Update check is not supported in the web browser.	განახლებების შემოწმება ვებბრაუზერში მხარდაჭერილი არ არის.
 	VectorCraft Nightly's updates come from ArtCraft Launcher.	VectorCraft Nightly-ს ArtCraft Launcher აახლებს.
-	Automation	Automation
-	Essentials Classic	Essentials Classic
-	Painting	Painting
-	Printing and Proofing	Printing and Proofing
-	Touch	Touch
 @msgplural	{n} RGB colour|{n} RGB colours	{n} RGB ფერი|{n} RGB ფერი
 @msgplural	{n} RGB image that is written in RGB, not CMYK: to write it in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset|{n} RGB images that are written in RGB, not CMYK: to write them in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset	{n} RGB გამოსახულება, რომელიც CMYK-ის ნაცვლად RGB-ში იწერება: CMYK-ში ჩასაწერად აირჩიეთ „გამოტანა“ › „ფერის გარდაქმნა“ › „სამიზნეში გარდაქმნა“ CMYK დანიშნულებით ან პრესეტი PDF/X-1a:2001|{n} RGB გამოსახულება, რომელიც CMYK-ის ნაცვლად RGB-ში იწერება: CMYK-ში ჩასაწერად აირჩიეთ „გამოტანა“ › „ფერის გარდაქმნა“ › „სამიზნეში გარდაქმნა“ CMYK დანიშნულებით ან პრესეტი PDF/X-1a:2001
 @msgplural	{n} RGB image|{n} RGB images	{n} RGB გამოსახულება|{n} RGB გამოსახულება
