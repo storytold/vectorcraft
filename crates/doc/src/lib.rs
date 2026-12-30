@@ -142,6 +142,7 @@ pub use symbols::{art_boxes_measured, symbols_read};
 pub mod text;
 mod tiff_page;
 pub mod tiff_parts;
+pub mod tile_overprint;
 pub mod trace;
 pub mod twist;
 pub mod variables;

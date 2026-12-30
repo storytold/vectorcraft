@@ -12,6 +12,7 @@ use vectorcraft_doc::{
 
 use super::*;
 
+mod brush_overprint;
 mod copies;
 mod effect_pixels;
 mod expanded;
