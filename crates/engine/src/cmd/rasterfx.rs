@@ -2099,9 +2099,10 @@ fn walk_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) {
     if matches!(report.which, Which::Pixel { filters: false, .. }) {
         return;
     }
+    let id = n.id;
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && !m.disabled
-        && let Some(art) = report.prepare_mask(m, |report| walk_baked(out, &m.drawn_art(), report))
+        && let Some(art) = report.in_mask_of(id, |report| report.prepare_mask(m, |report| walk_baked(out, &m.drawn_art(), report)))
     {
         m.art = art;
     }
@@ -2131,9 +2132,11 @@ fn walk(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node
         return None;
     }
     let checkpoint = report.checkpoint();
-    let result = hidden::prepared(out, n, |out, n| walk_inner(out, n, report));
-    report.attribute_since(checkpoint, n);
-    result
+    report.in_object(n, |report| {
+        let result = hidden::prepared(out, n, |out, n| walk_inner(out, n, report));
+        report.attribute_since(checkpoint, n);
+        result
+    })
 }
 
 fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
@@ -2252,7 +2255,7 @@ fn walk_members(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Nod
     let enclosing = (report.knocked_out, report.reshaping, report.reserved);
     (report.knocked_out, report.reshaping) = (n.knocks_out(report.knocked_out), report.reshaping || reshapes_members(n));
     report.reserved |= counted;
-    let ch = walk_all(out, &members, report);
+    let ch = report.in_members(|report| walk_all(out, &members, report));
     (report.knocked_out, report.reshaping, report.reserved) = enclosing;
     if let Some(mut ch) = ch
         && let Some(slot) = m.children_mut()
@@ -3665,7 +3668,7 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vecto
     let run = || match masked {
         Some(masked) => {
             report.mask_definitions = masked.names;
-            report.mask_files = masked.files;
+            report.mask_sources = masked.sources;
             flatten_noting(&masked.doc, &mut report)
         }
         None => flatten_noting(doc, &mut report),
@@ -4020,6 +4023,7 @@ mod tests {
     use vectorcraft_doc::NodeKind;
 
     use crate::Session;
+    use crate::cmd::fonts::SharedArt;
 
     include!("../tests/support/cmd/rasterfx/tests.rs");
 
@@ -4311,11 +4315,11 @@ mod tests {
         masked.extras_mut().mask = Some(Box::new(OpacityMask::new(placed, true)));
         let masked_id = masked.id;
         d.insert(Some(d.layers[0].id), 0, masked).unwrap();
-        let super::masks::OwnMaskArt { doc: out, names, files } = super::masks::own_definitions(&d).expect("a copy for the mask");
+        let super::masks::OwnMaskArt { doc: out, names, sources } = super::masks::own_definitions(&d).expect("a copy for the mask");
         let NodeKind::PlacedDocument(p) = &out.node(masked_id).unwrap().extras().mask.as_ref().unwrap().art.kind else { panic!("the placed file") };
         assert_ne!(p.key, key);
+        assert_eq!(sources.get(&SharedArt::File(p.key.clone())), Some(&SharedArt::File(key.into())));
         assert!(names.contains(&p.key) && !names.contains(key), "{names:?}");
-        assert_eq!(files.get(&p.key).map(String::as_str), Some(key), "what the copy is made of");
         assert!(out.placed_art_of(&p.key).is_some(), "the copy shows the file");
     }
 
@@ -4339,7 +4343,7 @@ mod tests {
         file.images.insert("inner".into(), read.images[inner].clone());
         let (d, _) = placing(outer, 54, file, vec![visible, masked]);
 
-        let super::masks::OwnMaskArt { doc: out, names, files } = super::masks::own_definitions(&d).expect("a copy for the mask");
+        let super::masks::OwnMaskArt { doc: out, names, sources } = super::masks::own_definitions(&d).expect("a copy for the mask");
         let (mut shown, mut in_masks) = (vec![], vec![]);
         out.placed_art_of(outer).unwrap().walk(&mut |n| {
             let mask = n.extras().mask.as_ref().map(|m| &m.art.kind);
@@ -4353,7 +4357,61 @@ mod tests {
         assert_eq!(in_masks.len(), 1);
         assert_ne!(in_masks[0], inner);
         assert!(names.contains(&in_masks[0]) && !names.contains(inner), "{names:?}");
-        assert_eq!(files.get(&in_masks[0]).map(String::as_str), Some(inner), "what the copy is made of");
+        assert_eq!(sources.get(&SharedArt::File(in_masks[0].clone())), Some(&SharedArt::File(inner.into())), "what the copy is made of");
+    }
+
+    /// Baking puts the art of a placed file with a geometry effect into a group with the id of the placed
+    /// file, and the objects in it keep the ids of the file. The report tells them from the document's own
+    /// objects by that group.
+    #[test]
+    fn baking_puts_the_art_of_a_placed_file_in_a_group_with_its_id() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId};
+
+        let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(20.0, 30.0, 60.0, 50.0)), Appearance::default_art());
+        let (mut d, placed) = placing("engine-baked-group", 66, Document::new(100.0, 100.0), vec![square]);
+        let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+        d.node_mut(placed.id).unwrap().appearance.effects.push(moved);
+        let baked = super::effects::bake_document(&d).expect("the effect is baked");
+        let group = baked.node(placed.id).expect("a group for the placed file");
+        assert!(matches!(group.kind, NodeKind::Group { .. }));
+        let mut ids = vec![];
+        group.walk(&mut |n| ids.push(n.id));
+        assert!(ids.contains(&NodeId(1)), "{ids:?}");
+    }
+
+    /// The copy of a placed file that an opacity mask shows brings copies of the symbols of the file and of
+    /// the files placed in it, and an image lost in one of those counts as one of its source.
+    #[test]
+    fn the_symbols_and_files_in_a_masks_copy_of_a_placed_file_have_their_sources() {
+        use std::sync::Arc;
+
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, OpacityMask, Symbol};
+
+        let mut shadowed = Node::path(NodeId(2), shapes::rectangle(Rect::new(20.0, 30.0, 60.0, 50.0)), Appearance::default_art());
+        shadowed.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+        let (outer, inner) = ("engine-masked-outer", "placed:engine-masked-outer/inner");
+        let (read, mut nested) = placing(inner, 63, Document::new(100.0, 100.0), vec![shadowed.clone()]);
+        let NodeKind::PlacedDocument(p) = &mut nested.kind else { panic!("a placed file") };
+        p.key = "inner".into();
+        nested.id = NodeId(4);
+        let mut file = Document::new(100.0, 100.0);
+        file.images.insert("inner".into(), read.images[inner].clone());
+        file.symbols.push(Symbol { name: "Badge".into(), art: Arc::new(shadowed), dynamic: false });
+        let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+        let (mut d, placed) = placing(outer, 64, file, vec![nested, instance]);
+        d.remove(placed.id).unwrap();
+        let mut masked = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)), Appearance::default_art());
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(placed, true)));
+        d.insert(Some(d.layers[0].id), 0, masked).unwrap();
+
+        let sources = super::masks::own_definitions(&d).expect("a copy for the mask").sources;
+        let mut found: Vec<String> = sources.values().map(|source| format!("{source:?}")).collect();
+        found.sort();
+        let expected = [SharedArt::File(outer.into()), SharedArt::File(inner.into()), SharedArt::Symbol("placed:engine-masked-outer/Badge".into())];
+        assert_eq!(found, expected.map(|source| format!("{source:?}")));
+        assert!(!sources.keys().any(|copy| sources.values().any(|source| source == copy)), "{sources:?}");
     }
 
     /// No images are made for a placed file that shows only in a disabled opacity mask or in a hidden

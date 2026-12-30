@@ -567,7 +567,8 @@ fn add_fonts(n: &Node, fonts: &mut BTreeSet<UsedFont>) {
 /// The objects of a blend, envelope, repeat or compound path, or of a layer or group with effects,
 /// fills or strokes of its own, are taken with it when what it paints meets an area, and so is the
 /// art of a placed document (`d` as [`Document::with_placed_art`] gives it, for that art's
-/// resources).
+/// resources). Of a layer or group with shadows, glows, blurs, Feather or Rasterize as its only
+/// appearance, those that these effects draw in an area are taken ([`Printed::spread_areas`]).
 pub(super) fn printed_art(
     d: &Document,
     layers: &[Arc<Node>],
@@ -1575,7 +1576,8 @@ impl<'a> Printed<'a> {
                         (None, Some(c)) => self.template_clip_fonts(c, false, None),
                         (None, None) => {}
                     }
-                    self.children(children, None);
+                    let spread = self.spread_areas(n, own_paint, areas);
+                    self.children(children, spread.as_ref());
                     return;
                 }
                 // The measured bounds include the move. Bring them back to child coordinates
@@ -2369,6 +2371,37 @@ impl<'a> Printed<'a> {
     /// ([`vectorcraft_render::bounds_within_limit`]).
     fn painted_bounds(&self, n: &Node) -> Option<Rect> {
         vectorcraft_render::bounds_within_limit(&self.boxes.unmeasured(), n, vectorcraft_render::painted_bounds_with)
+    }
+
+    /// `areas` for the members of group or layer `n`, whose raster effects draw it as a whole, while the
+    /// images are collected: a member that reaches none of them even spread by those effects is not seen
+    /// there. `None` when all the members count: for a clip group, in a knockout group, for Print when `n`
+    /// has fills or strokes of its own (`own_paint`), and without a [`Self::raster_reach`].
+    fn spread_areas<'b>(&self, n: &Node, own_paint: bool, areas: Option<&'b PrintAreas<'b>>) -> Option<PrintAreas<'b>> {
+        if self.images.is_none() || n.clips() || self.knockout || own_paint && self.makes_image.is_none() {
+            return None;
+        }
+        Some(PrintAreas::Spread(self.raster_reach(n)?, areas?))
+    }
+
+    /// How far to each side of a member the effects of group or layer `n` draw what the member paints.
+    /// `None` when one of them can draw it anywhere, as a filter over the pixels of the whole object does,
+    /// and when `n` has a visible effect that is not a raster effect.
+    fn raster_reach(&self, n: &Node) -> Option<f64> {
+        use vectorcraft_render::effects::{PixelGrid, RasterFx, raster_effects_of};
+
+        let effects = raster_effects_of(&n.appearance.effects, n.id.0);
+        let shown = n.appearance.effects.iter().filter(|e| e.visible).count();
+        if effects.len() != shown || effects.iter().any(|fx| matches!(fx, RasterFx::Pixel(_))) {
+            return None;
+        }
+        // Each effect draws what the ones before it made, in pixels that a large object and a Rasterize make
+        // wider, and a pixel shows the art across it.
+        let bounds = self.painted_bounds(n)?;
+        let line = 72.0 / self.d.raster_ppi();
+        let grid = PixelGrid { px: vectorcraft_render::effect_pixel(bounds, line), line }.before(&effects);
+        let reach = effects.iter().map(|fx| fx.reads_on(bounds, grid) + 2.0 * grid.px).sum::<f64>();
+        reach.is_finite().then_some(reach)
     }
 
     /// The bounds of what `n` paints in the output, with the hidden objects that the output writes. The

@@ -450,6 +450,51 @@ mod tests {
         }
     }
 
+    /// A blurred group becomes one image across its artboards. An image missing in a member is noted on an
+    /// artboard that the member's blur reaches, and not on one that shows only other members. A filter over
+    /// the pixels of the whole group can draw the member anywhere.
+    #[test]
+    fn a_missing_image_in_a_blurred_group_is_noted_where_its_blur_reaches() {
+        let blur = || Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 4}), visible: true };
+        // Feather reads that far around a pixel, though it paints nothing outside the art.
+        let feather = || Effect { id: "stylize.feather".into(), params: serde_json::json!({"radius": 4}), visible: true };
+        // The pixels of a Rasterize after a blur are 72 points wide.
+        let coarse = Effect { id: "rasterize".into(), params: serde_json::json!({"useDocumentResolution": false, "resolution": 1}), visible: true };
+        // Where the image is, and whether it is noted on the artboard and beside it.
+        let cases = [
+            (vec![blur()], 210.0, [false, true]),
+            (vec![blur()], 103.0, [true, false]),
+            (vec![feather()], 210.0, [false, true]),
+            (vec![feather()], 103.0, [true, false]),
+            (vec![blur(), coarse], 150.0, [true, true]),
+            (vec![radial()], 210.0, [true, true]),
+        ];
+        for (effects, x, noted) in cases {
+            let mut doc = Document::new(100.0, 100.0);
+            let shape = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 20.0));
+            let member = Node::path(doc.alloc_id(), shape, Appearance::default_art());
+            let mut missing = blurred_missing_image(&mut doc);
+            missing.appearance.effects.clear();
+            if let NodeKind::Image(image) = &mut missing.kind {
+                image.xf = Affine::translate((x, 10.0));
+            }
+            // The effects of the group reach the members of a plain group in it.
+            let inner = Node::group(doc.alloc_id(), vec![Arc::new(missing)]);
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(member), Arc::new(inner)]);
+            let what: Vec<_> = effects.iter().map(|effect| effect.id.clone()).collect();
+            group.appearance.effects = effects;
+            let id = group.id;
+            doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+
+            let beside = Rect::new(200.0, 0.0, 300.0, 100.0);
+            for (area, expected) in [doc.artboards[0].rect, beside].into_iter().zip(noted) {
+                let mut warnings = vec![];
+                lost_by(id, None, Which::All).note_over(&doc, Some(&[area]), HiddenArtwork::Omitted, false, &mut warnings);
+                assert_eq!(warnings, vec![UNDECODED; usize::from(expected)], "{what:?} with the image at {x}, over {area:?}");
+            }
+        }
+    }
+
     /// An object of a placed file and one of the document have one id. The loss of the first is noted
     /// where the file shows, and not where only the second does.
     #[test]

@@ -208,6 +208,8 @@ pub(super) fn without_converted_spots(doc: &Document, set: &PrintSettings) -> Do
 /// The definitions copied for opacity masks ([`with_own_mask_art`]), each as the name of the source and
 /// that of the copy.
 pub struct MaskCopies {
+    pub symbols: Vec<(String, String)>,
+    pub patterns: Vec<(String, String)>,
     /// The keys of the placed files mounted once more. Not those of the files placed in them.
     pub placed_files: Vec<(String, String)>,
 }
@@ -1921,6 +1923,7 @@ impl<'a> MaskArt<'a> {
         }
     }
 
+    /// Put the copies into `d`, and return the names of those that are definitions.
     fn finish(mut self, d: &mut Document, mut colorized: BTreeMap<String, String>) -> MaskCopies {
         let mut updated_brushes = vec![];
         for &index in &self.brush_resources.prepared {
@@ -1981,7 +1984,7 @@ impl<'a> MaskArt<'a> {
         }
         let placed_files = self.placements.iter().map(|(source, copy)| (source.clone(), copy.key.clone())).collect();
         d.mount_placed_aliases(self.doc, self.placements);
-        MaskCopies { placed_files }
+        MaskCopies { symbols: self.symbols.into_iter().collect(), patterns: self.patterns.into_iter().collect(), placed_files }
     }
 
     fn prepare_copy(&mut self, art: &mut Arc<Node>) {

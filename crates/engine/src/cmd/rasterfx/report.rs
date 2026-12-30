@@ -38,8 +38,8 @@ pub(super) struct FlattenReport {
     /// The names of the symbols and patterns and the keys of the placed files that only opacity masks
     /// show ([`super::masks::own_definitions`]).
     pub mask_definitions: BTreeSet<String>,
-    /// The key of the placed file that each file of `mask_definitions` is a copy of, by the key of the copy.
-    pub mask_files: HashMap<String, String>,
+    /// The file, symbol or pattern that each of `mask_definitions` is a copy of, by the copy.
+    pub mask_sources: HashMap<SharedArt, SharedArt>,
     /// The key of the placed file whose art is made into images, which has object ids of its own.
     file: Option<String>,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
@@ -48,6 +48,13 @@ pub(super) struct FlattenReport {
     own_next_id: u64,
     /// The symbols and patterns of the document itself, as [`Definition::key`].
     own_definitions: HashSet<(bool, String)>,
+    /// The ids of the placed files among the objects of the document's own layers, and of its symbols
+    /// and patterns, by [`Definition::key`]. Opacity masks are included.
+    placed_files: PlacedFiles,
+    /// The placed file whose art is being looked at where baking put it into the document's own art.
+    /// The group that holds the art has this id, and the objects in it have the ids of the file, which can
+    /// be the same id. With `true` the group itself is looked at, and with `false` an object in it.
+    baked_file: Option<(NodeId, bool)>,
     /// The names of the symbols made for the sizes of instances, and of the symbol each one is made from.
     pub sized_from: HashMap<String, String>,
     /// Whether the images being made are those of staging, which later effects can draw.
@@ -135,6 +142,9 @@ pub(in crate::cmd) struct MembersLeft {
     /// ([`super::strip_member_images`]).
     pub stripped: BTreeSet<NodeId>,
 }
+
+/// The ids of placed files: those among the objects of layers, and those in each definition, by [`Definition::key`].
+type PlacedFiles = (HashSet<NodeId>, HashMap<(bool, String), HashSet<NodeId>>);
 
 type MaskContext = (MaskId, bool, bool, super::effects::ArtAllowance, super::effects::RasterStagingWork);
 
@@ -255,6 +265,8 @@ pub(super) struct Reduction {
     /// [`FlattenReport::file`] of the object `id`.
     pub file: Option<String>,
     pub id: NodeId,
+    /// Whether `id` is of an object in the art of [`FlattenReport::baked_file`].
+    in_baked_file: bool,
     name: Option<String>,
     /// `None` for an image in the layers or in the art of a placed file.
     pub definition: Option<Definition>,
@@ -276,6 +288,26 @@ fn limit_met(image: &ImageObject) -> &'static str {
     }
 }
 
+/// Collects placed-file ids in `art`, visiting each node once and including disabled opacity masks.
+fn placed_files_in(art: &[Arc<Node>]) -> HashSet<NodeId> {
+    let mut ids = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut pending: Vec<_> = art.iter().collect();
+    while let Some(n) = pending.pop() {
+        if !seen.insert(Arc::as_ptr(n)) {
+            continue;
+        }
+        if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+            ids.insert(n.id);
+        }
+        pending.extend(n.children().into_iter().flatten());
+        if let Some(mask) = n.extras().mask.as_deref() {
+            pending.push(&mask.art);
+        }
+    }
+    ids
+}
+
 impl Reduction {
     /// The achieved resolution as a share of the requested one.
     fn share(&self) -> f64 {
@@ -288,6 +320,14 @@ impl FlattenReport {
     pub fn new(which: Which, doc: &Document) -> Self {
         let symbols = doc.symbols.iter().map(|symbol| (false, symbol.name.clone()));
         let patterns = doc.patterns.iter().map(|pattern| (true, pattern.name.clone()));
+        let mut placed_files = (placed_files_in(&doc.layers), HashMap::new());
+        let tiles = doc.patterns.iter().map(|pattern| ((true, &pattern.name), &pattern.art[..]));
+        for ((pattern, name), art) in doc.symbols.iter().map(|symbol| ((false, &symbol.name), std::slice::from_ref(&symbol.art))).chain(tiles) {
+            let ids = placed_files_in(art);
+            if !ids.is_empty() {
+                placed_files.1.insert((pattern, name.clone()), ids);
+            }
+        }
         Self {
             which,
             clips: true,
@@ -298,11 +338,13 @@ impl FlattenReport {
             shadow_cache: None,
             spot_plates: Default::default(),
             mask_definitions: Default::default(),
-            mask_files: HashMap::new(),
+            mask_sources: HashMap::new(),
             file: None,
             first_new_id: doc.peek_next_id(),
             own_next_id: doc.peek_next_id(),
             own_definitions: symbols.chain(patterns).collect(),
+            placed_files,
+            baked_file: None,
             sized_from: Default::default(),
             staging: false,
             definition: None,
@@ -395,14 +437,59 @@ impl FlattenReport {
         if own { self.own_next_id } else { self.first_new_id }
     }
 
-    /// The placed file, symbol or pattern whose art is being looked at. `None` in the layers. The copy of a
-    /// file that opacity masks show counts as the file that the document has.
+    /// The placed file, symbol or pattern whose art is being looked at. `None` in the layers. For the copy
+    /// that opacity masks show, the source, which is the one that the document names.
     fn shared_art(&self) -> Option<SharedArt> {
-        if let Some(key) = &self.file {
-            return Some(SharedArt::File(self.mask_files.get(key).unwrap_or(key).clone()));
+        let art = if let Some(key) = &self.file {
+            SharedArt::File(key.clone())
+        } else {
+            let (pattern, name) = &self.definition.as_ref()?.key;
+            if *pattern { SharedArt::Pattern(name.clone()) } else { SharedArt::Symbol(name.clone()) }
+        };
+        Some(self.mask_sources.get(&art).cloned().unwrap_or(art))
+    }
+
+    /// Run `make` on `n`, marking the wrapper where baking puts the art of a placed file. Rewalking
+    /// the wrapper preserves that context. The art of a symbol instance reports through the instance.
+    pub fn in_object<T>(&mut self, n: &Node, make: impl FnOnce(&mut Self) -> T) -> T {
+        let around = self.baked_file;
+        let own = self.file.is_none() && self.instance.is_none();
+        if around.is_none() && own && !matches!(n.kind, NodeKind::PlacedDocument(_)) {
+            let placed = match &self.definition {
+                Some(definition) => self.placed_files.1.get(&definition.key),
+                None => Some(&self.placed_files.0),
+            };
+            self.baked_file = placed.is_some_and(|ids| ids.contains(&n.id)).then_some((n.id, true));
         }
-        let (pattern, name) = &self.definition.as_ref()?.key;
-        Some(if *pattern { SharedArt::Pattern(name.clone()) } else { SharedArt::Symbol(name.clone()) })
+        let made = make(self);
+        self.baked_file = around;
+        made
+    }
+
+    /// Run `make` on a container's members. The members of a baked wrapper use the placed file's ids,
+    /// including when a member shares the wrapper's id.
+    pub fn in_members<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
+        let around = self.baked_file;
+        self.baked_file = around.map(|(file, _)| (file, false));
+        let made = make(self);
+        self.baked_file = around;
+        made
+    }
+
+    /// Whether `id`, of an object being looked at, is one that the object has in a placed file whose art
+    /// baking put there.
+    fn in_baked_file(&self, id: NodeId) -> bool {
+        self.baked_file.is_some_and(|(file, whole)| !whole || file != id)
+    }
+
+    /// Run `make` on the opacity mask of `n`. The mask of the group that holds the art of a placed file is
+    /// one of the document.
+    pub fn in_mask_of<T>(&mut self, n: NodeId, make: impl FnOnce(&mut Self) -> T) -> T {
+        let around = self.baked_file;
+        self.baked_file = around.filter(|(file, whole)| !whole || *file != n);
+        let made = make(self);
+        self.baked_file = around;
+        made
     }
 
     /// Run `make` on the art of the symbol `name`, or the pattern `name` with `pattern`, as
@@ -444,10 +531,11 @@ impl FlattenReport {
 
     /// Run `make` on the art of the symbol that instance `instance` shows, made for that instance alone.
     /// The members of the art keep their ids, which are not those of objects in the layers, so its
-    /// reductions note the instance: the outermost one, when the art shows other symbols.
+    /// reductions note the instance: the outermost one, when the art shows other symbols. An instance in
+    /// the art of a placed file that baking put there is no object of the document, and is not noted.
     pub fn in_instance<T>(&mut self, instance: NodeId, make: impl FnOnce(&mut Self) -> T) -> T {
         let around = self.instance;
-        self.instance = around.or(Some(instance));
+        self.instance = around.or_else(|| (!self.in_baked_file(instance)).then_some(instance));
         let made = make(self);
         self.instance = around;
         made
@@ -604,7 +692,8 @@ impl FlattenReport {
                 let (id, name) = (original.id, original.name.clone());
                 let (file, definition, instance) = (self.file.clone(), self.definition.clone(), self.instance);
                 let limit = limit_met(image);
-                self.reductions.push(Reduction { file, id, name, definition, instance, requested_ppi, achieved_ppi, limit });
+                let in_baked_file = self.in_baked_file(id);
+                self.reductions.push(Reduction { file, id, in_baked_file, name, definition, instance, requested_ppi, achieved_ppi, limit });
             }
         }
     }
@@ -668,7 +757,7 @@ impl FlattenReport {
         }
         let first_unnamed = self.first_unnamed_id();
         let generated = |id: NodeId| id.0 >= first_unnamed;
-        if generated(original.id) {
+        if generated(original.id) || self.in_baked_file(original.id) {
             return;
         }
         let around_instances = self.instance.is_none();
@@ -676,7 +765,8 @@ impl FlattenReport {
             if around_instances && reduction.instance.is_some_and(generated) {
                 reduction.instance = Some(original.id);
             }
-            if generated(reduction.id) || (reduction.id == original.id && reduction.name.is_none()) {
+            if generated(reduction.id) || reduction.in_baked_file || (reduction.id == original.id && reduction.name.is_none()) {
+                reduction.in_baked_file = false;
                 reduction.id = original.id;
                 reduction.name.clone_from(&original.name);
             }
@@ -747,6 +837,35 @@ pub(super) fn reduction_warnings(reductions: impl IntoIterator<Item = Reduction>
 mod tests {
     use super::*;
     use craft_geom::Affine;
+    use vectorcraft_doc::{LinkInfo, PageBox, PlacedDocument};
+
+    #[test]
+    fn placed_files_are_found_through_nested_shared_masks() {
+        let placed_id = NodeId(1);
+        let placed = PlacedDocument {
+            link: LinkInfo::new("placed.vectorcraft"),
+            key: "placed".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 10.0,
+            height: 10.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut levels = vec![Arc::new(Node::new(placed_id, NodeKind::PlacedDocument(Box::new(placed))))];
+        for level in 0..40 {
+            let id = 2 + 3 * level;
+            let mask = OpacityMask { art: Arc::clone(levels.last().unwrap()), clip: true, invert: false, disabled: true, linked: true };
+            let first = Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone())));
+            let second = Node::group(NodeId(id + 1), vec![]).with_mask(Some(Box::new(mask)));
+            levels.push(Arc::new(Node::group(NodeId(id + 2), vec![Arc::new(first), Arc::new(second)])));
+        }
+
+        let ids = placed_files_in(std::slice::from_ref(levels.last().unwrap()));
+        // Dropping outer levels first keeps destruction from recursing through the mask chain.
+        levels.into_iter().rev().for_each(drop);
+        assert_eq!(ids, HashSet::from([placed_id]));
+    }
 
     #[test]
     fn mask_preparation_reuses_only_results_in_the_same_context() {
@@ -847,7 +966,7 @@ mod tests {
 
         // In the copy of a placed file, a loss names the file that the copy is made of.
         report.lost.clear();
-        report.mask_files.insert("File copy".into(), "File".into());
+        report.mask_sources.insert(SharedArt::File("File copy".into()), SharedArt::File("File".into()));
         for key in ["File copy", "File"] {
             report.file = Some(key.into());
             lose_image(&mut doc, &source, &mut report);
@@ -1001,6 +1120,78 @@ mod tests {
             let expected = if own { placed.id } else { in_file.id };
             let warnings = report.warnings();
             assert!(matches!(&warnings[..], [w] if w.contains(&format!("object {}:", expected.0))), "{definition:?}: {warnings:?}");
+        }
+    }
+
+    /// A loss in the copy of a symbol, pattern or file that opacity masks show is one of its source, also
+    /// when it is of a piece that the flattening made.
+    #[test]
+    fn a_loss_in_a_masks_copy_is_noted_under_its_source() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut report = FlattenReport::new(Which::All, &doc);
+        let piece = Node::group(NodeId(doc.peek_next_id()), vec![]);
+        let kinds: [fn(String) -> SharedArt; 3] = [SharedArt::Symbol, SharedArt::Pattern, SharedArt::File];
+        report.mask_sources = kinds.iter().map(|art| (art("copy".into()), art("source".into()))).collect();
+        report.mask_definitions.insert("copy".into());
+        report.in_definition(false, "copy", |report| lose_image(&mut doc, &piece, report));
+        report.in_definition(true, "copy", |report| lose_image(&mut doc, &piece, report));
+        report.in_placed_file("copy", |report| lose_image(&mut doc, &piece, report));
+        report.in_definition(false, "other", |report| lose_image(&mut doc, &piece, report));
+
+        let lost: Vec<_> = report.lost.iter().map(|loss| (loss.art.clone(), loss.piece)).collect();
+        let [symbol, pattern, file] = kinds.map(|art| (Some(art("source".into())), true));
+        assert_eq!(lost, [symbol, pattern, file, (Some(SharedArt::Symbol("other".into())), true)]);
+    }
+
+    /// Baking puts the art of a placed file into the document's layers in a group with the id of the placed
+    /// file. The objects in it have low ids of the file, which the document can have too. The
+    /// warning names the placed file, and that of an own object with the same id stays apart. The opacity
+    /// mask of the placed file is art of the document.
+    #[test]
+    fn baked_file_art_with_the_id_of_another_object_is_reported_under_the_placed_file() {
+        use super::super::tests::placing;
+
+        let (mut doc, placed) = placing("engine-report-baked-file", 65, Document::new(100.0, 100.0), vec![]);
+        doc.raster_effects_ppi = 300.0;
+        let own = Node::group(doc.alloc_id(), vec![]);
+        let in_mask = Node::group(doc.alloc_id(), vec![]);
+        let in_unbaked_mask = Node::group(doc.alloc_id(), vec![]);
+        let in_file = own.clone();
+        // One has the id of the placed file itself.
+        let mut same_id = Node::group(placed.id, vec![]);
+        same_id.name = Some("In the file".into());
+        let baked = Node::group(placed.id, vec![Arc::new(in_file.clone()), Arc::new(same_id.clone())]);
+        let mut report = FlattenReport::new(Which::All, &doc);
+        let walked = |report: &mut FlattenReport, object: &Node, ppi: f64| {
+            let checkpoint = report.checkpoint();
+            report.in_object(object, |report| {
+                report.record(&doc, object, &image(ppi));
+                report.attribute_since(checkpoint, object);
+            });
+        };
+        walked(&mut report, &own, 150.0);
+        let checkpoint = report.checkpoint();
+        report.in_object(&baked, |report| {
+            report.in_members(|report| {
+                walked(report, &in_file, 100.0);
+                walked(report, &same_id, 90.0);
+            });
+            report.in_mask_of(baked.id, |report| walked(report, &in_mask, 75.0));
+            let rewalk = report.checkpoint();
+            report.in_object(&baked, |report| {
+                report.in_mask_of(baked.id, |report| walked(report, &in_mask, 40.0));
+                report.attribute_since(rewalk, &baked);
+            });
+            report.attribute_since(checkpoint, &baked);
+        });
+        // The placed file itself holds no art that baking put there.
+        report.in_object(&placed, |report| walked(report, &in_unbaked_mask, 50.0));
+
+        let warnings = report.warnings();
+        let expected = [(own.id, "150.0"), (placed.id, "90.0"), (in_mask.id, "40.0"), (in_unbaked_mask.id, "50.0")];
+        assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
+        for (warning, (id, ppi)) in warnings.iter().zip(expected) {
+            assert!(warning.contains(&format!("object {}:", id.0)) && warning.contains(&format!("achieved {ppi} ppi")), "{warnings:?}");
         }
     }
 

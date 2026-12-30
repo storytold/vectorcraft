@@ -3,19 +3,22 @@
 //! while visible art that uses the same symbols, patterns and files keeps its spot inks on their plates.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use vectorcraft_doc::{Document, Node};
+use vectorcraft_pdf::MaskCopies;
 
 use super::{Which, definitions_need, needs, needs_shown, scoped_when};
+use crate::cmd::fonts::SharedArt;
 
-/// What [`own_definitions`] makes of a document.
+/// A document whose opacity masks show copies of what they use.
 pub(super) struct OwnMaskArt {
     pub doc: Document,
-    /// The names of the symbols and patterns and the keys of the placed files that only masks show.
+    /// The names of the symbols and patterns and the keys of the placed files copied.
     pub names: BTreeSet<String>,
-    /// The key of the placed file that each copied file is made of, by the key of the copy.
-    pub files: HashMap<String, String>,
+    /// What each copy is made of, by the copy.
+    pub sources: HashMap<SharedArt, SharedArt>,
 }
 
 /// `doc` with its opacity masks showing copies of what they use ([`vectorcraft_pdf::with_own_mask_art`]).
@@ -42,23 +45,66 @@ pub(super) fn own_definitions(doc: &Document) -> Option<OwnMaskArt> {
     }
     let mut names: BTreeSet<String> = copies.into_iter().map(|(name, _)| name.clone()).collect();
     names.extend(out.placed_files_where(|_| true).into_iter().filter(|key| !doc.prepared_placement(key)));
-    let files = file_sources(doc, &out, copied.placed_files);
-    Some(OwnMaskArt { doc: out, names, files })
+    let sources = copy_sources(doc, &out, copied);
+    Some(OwnMaskArt { doc: out, names, sources })
 }
 
-/// The key in `doc` of what each placed file of `out` is a copy of, by the key of the copy: those of
-/// `copied`, given as source and copy, and the files placed in them.
-fn file_sources(doc: &Document, out: &Document, copied: Vec<(String, String)>) -> HashMap<String, String> {
-    let (held, made) = (doc.placed_files_where(|_| true), out.placed_files_where(|_| true));
-    let mut sources = HashMap::new();
-    let mut left = copied;
-    while let Some((source, copy)) = left.pop() {
+/// What the copies `copied` that `out` holds are made of in `doc`, by the copy, with the symbols,
+/// patterns and files that the copies of placed files bring with them.
+fn copy_sources(doc: &Document, out: &Document, copied: MaskCopies) -> HashMap<SharedArt, SharedArt> {
+    let symbols = copied.symbols.into_iter().map(|(source, copy)| (SharedArt::Symbol(copy), SharedArt::Symbol(source)));
+    let patterns = copied.patterns.into_iter().map(|(source, copy)| (SharedArt::Pattern(copy), SharedArt::Pattern(source)));
+    let mut sources: HashMap<SharedArt, SharedArt> = symbols.chain(patterns).collect();
+    let mut files = copied.placed_files;
+    if files.is_empty() {
+        return sources;
+    }
+    let (held, made) = (Names::of(doc), Names::of(out));
+    while let Some((source, copy)) = files.pop() {
         let (from, to) = (doc.placed_prefix(&source), out.placed_prefix(&copy));
-        if sources.insert(copy, source).is_some() || from.is_empty() || to.is_empty() {
+        sources.insert(SharedArt::File(copy), SharedArt::File(source));
+        // Art that a document gave the file names the document's own resources.
+        if from.is_empty() || to.is_empty() {
             continue;
         }
-        let inner = made.iter().filter_map(|key| Some((format!("{from}{}", key.strip_prefix(&to)?), key.clone())));
-        left.extend(inner.filter(|(original, name)| held.contains(original) && !sources.contains_key(name)));
+        for (original, name) in copies_under(&held.symbols, &made.symbols, &from, &to) {
+            if let (Some(original), Some(name)) = (doc.unsliced_copy(&original), out.unsliced_copy(&name)) {
+                sources.insert(SharedArt::Symbol(name.to_owned()), SharedArt::Symbol(original.to_owned()));
+            }
+            sources.insert(SharedArt::Symbol(name), SharedArt::Symbol(original));
+        }
+        for (original, name) in copies_under(&held.patterns, &made.patterns, &from, &to) {
+            sources.insert(SharedArt::Pattern(name), SharedArt::Pattern(original));
+        }
+        for (original, name) in copies_under(&held.files, &made.files, &from, &to) {
+            if sources.insert(SharedArt::File(name.clone()), SharedArt::File(original.clone())).is_none() {
+                files.push((original, name));
+            }
+        }
     }
     sources
+}
+
+/// The names of the definitions of a document, and the keys of the placed files it has read.
+struct Names {
+    symbols: BTreeSet<String>,
+    patterns: BTreeSet<String>,
+    files: BTreeSet<String>,
+}
+
+impl Names {
+    fn of(doc: &Document) -> Self {
+        Self {
+            symbols: doc.symbols.iter().map(|symbol| symbol.name.clone()).collect(),
+            patterns: doc.patterns.iter().map(|pattern| pattern.name.clone()).collect(),
+            files: doc.placed_files_where(|_| true).into_iter().collect(),
+        }
+    }
+}
+
+/// Each name in `held` that starts with `from`, with the name in `made` that has `to` for that start.
+fn copies_under(held: &BTreeSet<String>, made: &BTreeSet<String>, from: &str, to: &str) -> Vec<(String, String)> {
+    let names = made.range::<str, _>((Bound::Included(to), Bound::Unbounded));
+    let ends = names.map_while(|name| Some((name.strip_prefix(to)?, name)));
+    ends.map(|(end, name)| (format!("{from}{end}"), name.clone())).filter(|(original, _)| held.contains(original)).collect()
 }

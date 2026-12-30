@@ -5059,7 +5059,7 @@ impl Document {
     /// brushed strokes keep the brushes of their own file, by the names here that
     /// [`Self::set_carried_brushes`] gave when it did. What [`Self::bake_placed_art`] made of the
     /// file gives way to this art, and so does what it made of the files that this one is placed in,
-    /// unless that still shows this file at each of its places.
+    /// unless that still shows this file at each of its places and no definition of that file places it.
     pub fn set_placed_art(&mut self, key: &str, art: Arc<Node>) {
         self.copy_placed_art(key, key, art);
         let mut baked = vec![];
@@ -7649,6 +7649,42 @@ pub(crate) mod tests {
         assert_eq!(art, own, "the first group shows the nested file as it was");
         let (art, baked) = shown(group(2, vec![nested(8, &inner.key), square(10, 5.0)]));
         assert_eq!(art, baked);
+    }
+
+    /// Baked art of a file whose symbol places the nested file gives way too: an image can stand for the
+    /// instance that showed it.
+    #[test]
+    fn baked_art_gives_way_when_a_symbol_of_its_file_places_the_nested_one() {
+        let (outer, inner) = (placed("baked-symbol"), placed("placed:baked-symbol/inner"));
+        let frame = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let square = |id: u64, side: f64| {
+            let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+            Arc::new(Node::path(NodeId(id), square, Default::default()))
+        };
+        let nested = |id: u64, key: &str| {
+            let p = PlacedDocument { key: key.into(), ..inner.clone() };
+            Arc::new(Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p))))
+        };
+        let blob = |bytes: &[u8]| ImageBlob::new("application/json", bytes.to_vec());
+        let (outer_blob, inner_blob) = (blob(b"baked symbol"), blob(b"baked symbol inside"));
+        let mut file = Document::new(40.0, 40.0);
+        file.images.insert("inner".into(), inner_blob.clone());
+        file.symbols.push(Symbol { name: "Logo".into(), art: nested(2, "inner"), dynamic: false });
+        let instance = NodeKind::SymbolInstance { symbol: "Logo".into(), xf: Affine::IDENTITY };
+        let art = Node::group(NodeId(0), vec![Arc::new(Node::new(NodeId(3), instance)), nested(5, "inner")]);
+        prime(&inner, inner_blob.bytes, (Document::new(40.0, 40.0), Node::group(NodeId(0), vec![square(1, 10.0)]), frame));
+        prime(&outer, outer_blob.bytes.clone(), (file, art, frame));
+        let mut host = Document::new(200.0, 200.0);
+        host.images.insert(outer.key.clone(), outer_blob);
+        let node = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(outer.clone())));
+        host.insert(Some(host.layers[0].id), 0, node).unwrap();
+        let mut d = host.with_placed_art().into_owned();
+
+        let own = d.placed_file_art(&outer.key).unwrap();
+        // The place beside the instance is still there.
+        d.bake_placed_art(&outer.key, Node::group(NodeId(0), vec![square(3, 20.0), nested(5, &inner.key)]));
+        d.set_placed_art(&inner.key, Arc::new(Node::group(NodeId(0), vec![square(1, 30.0)])));
+        assert_eq!(d.placed_file_art(&outer.key), Some(own));
     }
 
     /// Baked art is what a placed document expands to in place of the art of its file, under the same
