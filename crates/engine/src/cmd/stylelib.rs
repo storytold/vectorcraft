@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Graphic Styles",
             ["Window", "Graphic Style Libraries"],
             None,
-            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look) isn't added again. If it names a missing brush the library supplies under that name, the style is reused and the brush is restored in the same undo step. A name taken by another style gets a number (\"Halo 2\"). The patterns and brushes they paint with come along, the brushes their pattern tiles' strokes use included (a name taken by another pattern or swatch, by another brush, or by a missing brush that a document stroke names gets a number, including references in type paths, opacity masks, Shaper edits, graphic styles and the art of unused brushes; otherwise, one the document already has under any name is used as it is) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn), warning?: a brush the styles use is in neither the library nor the document, so their strokes are drawn without it, or the type in a pattern keeps its saved Text Wrap shapes, warningDetails?: the same warnings as separate strings}",
+            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look, whether or not its colors are linked to swatches) isn't added again. If it names a missing brush the library supplies under that name, the style is reused and the brush is restored in the same undo step. A name taken by another style gets a number (\"Halo 2\"). The patterns and brushes they paint with come along, the brushes their pattern tiles' strokes use included (a name taken by another pattern or swatch, by another brush, or by a missing brush that a document stroke names gets a number, including references in type paths, opacity masks, Shaper edits, graphic styles and the art of unused brushes; otherwise, one the document already has under any name is used as it is) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn), warning?: a brush the styles use is in neither the library nor the document, so their strokes are drawn without it, or the type in a pattern keeps its saved Text Wrap shapes, warningDetails?: the same warnings as separate strings}",
             has_doc,
             add
         ),
@@ -426,6 +426,9 @@ fn reusable_plain_style(d: &Document, lib: &StyleLibrary, brushes: &Brushes, sty
     d.graphic_style(&name).map(|_| name)
 }
 
+/// Does the document's style `have` look like library style `style`? `have` is compared as a library holds it
+/// ([`GraphicStyle::standalone_with_inks`]), so its links to swatches make no difference. Call it with the document's
+/// color settings active.
 fn matches_plain_style(d: &Document, lib: &StyleLibrary, brushes: &Brushes, have: &GraphicStyle, style: &GraphicStyle) -> bool {
     let mut candidate = style.clone();
     for (item, have_item) in candidate.appearance.items.iter_mut().zip(&have.appearance.items) {
@@ -437,7 +440,7 @@ fn matches_plain_style(d: &Document, lib: &StyleLibrary, brushes: &Brushes, have
         }
         pattern.clone_from(kept);
     }
-    brushes.match_names(&mut candidate, have) && have.same_look(&candidate)
+    brushes.match_names(&mut candidate, have) && have.standalone_with_inks(Some(d)).same_look(&candidate)
 }
 
 /// The styles `names` of `d` (empty: all of them) as a library named `name` with the brushes they use, made with the

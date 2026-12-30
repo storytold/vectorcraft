@@ -314,8 +314,8 @@ fn rarity_tiers() -> Vec<GraphicStyle> {
 /// Read a `.vcstyles` file; an unnamed library is called `name`. A version 1 file was written by
 /// an app that turned Twist counterclockwise: its Twist angles are negated. A file before version 3
 /// has its Pucker & Bloat amounts halved, and one before version 4 its Scribble angles negated. The
-/// values of the pattern tiles' art are kept within their ranges ([`Node::keep_values_in_range`]), and the art is
-/// unlinked from the swatches and graphic styles a file can name ([`unlink_art`]).
+/// values of the pattern tiles' art are kept within their ranges ([`Node::keep_values_in_range`]). The styles and that
+/// art are unlinked from the swatches and graphic styles a file can name ([`GraphicStyle::standalone`], [`unlink_art`]).
 pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     let f: NativeFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("not a graphic style library: {e}"))?;
     if f.format != STYLES_EXT {
@@ -340,6 +340,7 @@ pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
         Arc::make_mut(art).keep_values_in_range();
     }
     lib.unlink_tiles();
+    lib.styles.iter_mut().for_each(|g| *g = g.standalone());
     if lib.name.trim().is_empty() {
         lib.name = name.into();
     }
@@ -1160,6 +1161,24 @@ mod tests {
         let g = GraphicStyle::new("G", Appearance::basic(Paint::Gradient(Box::new(gp)), Paint::None, 1.0)).standalone();
         let Paint::Gradient(gp) = g.appearance.fill_paint() else { panic!("a gradient") };
         assert!(gp.swatch.is_none() && gp.gradient.stops.iter().all(|s| s.swatch.is_none() && s.tint == 1.0));
+    }
+
+    /// A style read from a file that gives it an id, a linked fill and a linked stroke gradient has no id and no links, and
+    /// keeps the colors it shows.
+    #[test]
+    fn a_style_read_from_a_file_is_unlinked_from_its_swatches() {
+        let ink = Paint::Solid { color: hex("#ff8080"), swatch: Some("Red".into()), tint: 0.5 };
+        let mut gp = GradientPaint::new(gradient(GradientKind::Linear, &[(0.0, "#ff0000", 1.0), (1.0, "#8080ff", 1.0)]));
+        let plain = Paint::Gradient(Box::new(gp.clone()));
+        gp.swatch = Some("Sunset".into());
+        gp.gradient.stops[0].set_color(hex("#ff0000"), Some(("Red".into(), 1.0)));
+        gp.gradient.stops[1].set_color(hex("#8080ff"), Some(("Blue".into(), 0.5)));
+        let mut linked = GraphicStyle::new("Linked", Appearance::basic(ink, Paint::Gradient(Box::new(gp)), 1.0));
+        linked.id = 9;
+        let lib = read(&write(&StyleLibrary { name: "Mine".into(), styles: vec![linked], ..Default::default() }), "Mine").unwrap();
+        let style = lib.style("Linked").unwrap();
+        assert_eq!((style.id, style.appearance.fill_paint()), (0, Paint::solid(hex("#ff8080"))));
+        assert_eq!(style.appearance.stroke_paint(), plain);
     }
 
     /// A pattern tile's art, unlinked in a library taken from a document or read from a file that has the links, names no

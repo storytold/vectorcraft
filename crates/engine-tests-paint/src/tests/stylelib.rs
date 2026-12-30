@@ -499,7 +499,7 @@ fn stops(p: &Paint) -> Vec<GradientStop> {
 
 /// A gradient between two spot inks in a style's own fill, or in the art of the brush it strokes with, keeps the colors
 /// of the inks printed over each other, without the links, in a library file and in a library loaded from the document.
-/// The document finds its own brush in the library again.
+/// The document finds its own fill and its own brush in the library again.
 #[test]
 fn a_style_library_fill_and_brush_keep_the_overlap_of_two_spot_inks() {
     use vectorcraft_color::cms;
@@ -539,10 +539,89 @@ fn a_style_library_fill_and_brush_keep_the_overlap_of_two_spot_inks() {
             let brush = lib.brushes.iter().find(|b| b["name"] == "Slab").unwrap_or_else(|| panic!("{mode}, {name}: the brush"));
             let brush = vectorcraft_brush::Brush::from_json(brush.clone()).unwrap();
             assert_eq!(stops(&brush.art()[0].appearance.fill_paint()), expected, "{mode}, {name}: the brush");
-            let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Inked"}));
-            assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Inked"])), "{mode}, {name}");
+            let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "names": ["Filled", "Inked"]}));
+            assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Filled", "Inked"])), "{mode}, {name}");
         }
     }
+}
+
+/// A style whose fill or stroke is linked to a swatch is not added again from a library saved from the document or
+/// loaded from it, and keeps its links. After the swatch changes color, the style in the library is another one.
+#[test]
+fn a_style_linked_to_swatches_is_reused_with_its_links() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Ink One", "color": "#cc3300", "global": true}));
+    let id = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    let tint = doc(&s).tint_paint("Ink One", 0.5).unwrap();
+    let ink = doc(&s).tint_paint("Ink One", 1.0).unwrap();
+    s.edit("Ink", |d, _| {
+        let look = &mut d.node_mut(id).unwrap().appearance;
+        look.set_fill(tint.clone());
+        look.set_stroke(ink.clone());
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "graphicStyle.new", json!({"name": "Inked", "id": id.0}));
+    let file = run(&mut s, "graphicStyle.saveLibrary", json!({"names": ["Inked"], "name": "Kit"}))["data"].clone();
+    let document = run(&mut s, "document.serialize", json!({}))["dataBase64"].clone();
+    let before = doc(&s).clone();
+    let steps = undo_len(&s);
+    let sources = [json!({"data": file, "name": "Kit.vcstyles"}), json!({"dataBase64": document, "name": "Inks.vectorcraft"})];
+    let libraries = sources.map(|source| run(&mut s, "graphicStyle.loadLibrary", source)["library"].clone());
+    for library in &libraries {
+        let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Inked"}));
+        assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Inked"])), "{library}");
+        assert_eq!(*doc(&s), before, "{library}: the document's own style is used");
+        assert_eq!(undo_len(&s), steps, "{library}");
+    }
+    let style = doc(&s).graphic_style("Inked").unwrap();
+    assert_eq!((style.appearance.fill_paint(), style.appearance.stroke_paint()), (tint, ink));
+
+    run(&mut s, "swatch.edit", json!({"name": "Ink One", "color": "#0033cc"}));
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": libraries[0], "name": "Inked"}));
+    assert_eq!((&r["added"], &r["existing"]), (&json!(["Inked 2"]), &json!([])));
+}
+
+/// In a CMYK document with a profile of its own, a style's gradient between two spot inks is saved in the inks of that
+/// profile, also while a document without one is in front. The document finds the style again.
+#[test]
+fn a_saved_style_mixes_two_spot_inks_with_the_documents_own_cmyk_profile() {
+    use vectorcraft_color::cms;
+    // The commands make each document's profiles active in the whole process.
+    if !crate::tests::in_own_process("tests::stylelib::a_saved_style_mixes_two_spot_inks_with_the_documents_own_cmyk_profile") {
+        return;
+    }
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+    run(&mut s, "edit.assignProfile", json!({"cmyk": cms::FOGRA51_CMYK}));
+    let paint = two_ink_gradient(&mut s);
+    let id = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    s.edit("Gradient", |d, _| {
+        d.node_mut(id).unwrap().appearance.set_fill(paint.clone());
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "graphicStyle.new", json!({"name": "Filled", "id": id.0}));
+    let mixed = |s: &Session, colors| {
+        let mut shown = cms::with_active(colors, || vectorcraft_doc::inks::shown_paint(doc(s), &paint).into_owned());
+        vectorcraft_doc::style_libs::unlink_paint(&mut shown);
+        stops(&shown)
+    };
+    let expected = mixed(&s, cmd::colormgmt::doc_cms(doc(&s)));
+    assert_ne!(expected, mixed(&s, cms::working()), "the profiles mix the inks differently");
+
+    // Another session brings a document without profiles to the front.
+    let mut other = Session::new();
+    let mut working_in_front = || run(&mut other, "file.new", json!({"width": 100, "height": 100}));
+    working_in_front();
+    let file = run(&mut s, "graphicStyle.saveLibrary", json!({"names": ["Filled"], "name": "Kit"}))["data"].clone();
+    working_in_front();
+    let library = run(&mut s, "graphicStyle.loadLibrary", json!({"data": file, "name": "Kit.vcstyles"}))["library"].clone();
+    let (_, lib) = cmd::stylelib::library(&s, library.as_str().unwrap()).unwrap();
+    assert_eq!(stops(&lib.style("Filled").unwrap().appearance.fill_paint()), expected);
+    working_in_front();
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Filled"}));
+    assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Filled"])));
 }
 
 /// A pattern tile with a gradient between two spot inks keeps, in a library loaded from its document, the colors of the

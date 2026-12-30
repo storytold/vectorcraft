@@ -14034,7 +14034,8 @@ Sack (`texture.texturizer`), Cracked Glaze (`texture.craquelure`), Mosaic Floor 
 (`id`, `name`, `category`: `builtIn`, `user` or `loaded`, `count`) and `graphicStyle.library {library}` returns one's
 styles in the `graphicStyle.list` shape (`library` is an id or a name). `graphicStyle.addFromLibrary {library, name? |
 names?}` copies styles into the document's Graphic Styles as one undo step (no names: the whole library); styles the
-document already has (same name and look) are reported under `existing`, a name another look has gets a number, and
+document already has (same name and look, whether or not the document's colors are linked to swatches) are reported
+under `existing`, a name another look has gets a number, and
 the patterns and brushes the styles paint with come along, including the brushes the strokes in those patterns' tiles
 use (a tile that comes in names each brush as the document does). If a matching style names a missing brush that the library
 supplies under that name, the style is reused and the brush is restored in the same undo step. Otherwise, a brush the
