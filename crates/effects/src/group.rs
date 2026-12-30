@@ -46,7 +46,7 @@ use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
 use crate::member_images::without_places;
 use crate::open_operands::close_filled;
 use crate::reshape::{ArtOf, MarkedCharacterStrokes, MeasuredArt, SymbolNodes};
-use crate::touching::{TooManyEdges, close_gaps, close_shape_gaps, joining_precision};
+use crate::touching::{TooManyEdges, close_gaps, close_shape_gaps, joining_precision, may_leave_gaps};
 
 mod clipped;
 mod three_d;
@@ -2305,7 +2305,8 @@ fn member_area(members: &[(po::BoolOp, usize)], parts: &[(PathData, FillRule)]) 
 
 /// Close thin gaps between added or excluded leaves and the art behind them, using the remaining area
 /// after a cut. Keep the original leaves if the search stops. Areas use at most
-/// [`PATHFINDER_MAX_SEGMENTS`] segments in total.
+/// [`PATHFINDER_MAX_SEGMENTS`] segments in total. Past that, it is an error
+/// only when one of the leaves that are left may have a gap ([`may_leave_gaps`]).
 fn close_member_gaps(members: &[(po::BoolOp, usize)], parts: &mut [(PathData, FillRule)]) -> Result<(), TooManyEdges> {
     let leaves = |members: &[(po::BoolOp, usize)]| members.iter().map(|(_, count)| count).sum::<usize>();
     let mut segments_left = PATHFINDER_MAX_SEGMENTS;
@@ -2326,7 +2327,17 @@ fn close_member_gaps(members: &[(po::BoolOp, usize)], parts: &mut [(PathData, Fi
         }
         if !cut.is_empty() {
             let segments = behind.iter().flat_map(|(p, _)| &p.subpaths).map(|sp| sp.segment_count()).sum();
-            segments_left = segments_left.checked_sub(segments).ok_or(TooManyEdges)?;
+            let Some(left) = segments_left.checked_sub(segments) else {
+                // One look at all the leaves from here on.
+                let from = parts.len() - rest.len() - touching.len();
+                let joins = members.iter().flat_map(|(op, count)| std::iter::repeat_n(matches!(op, po::BoolOp::Union | po::BoolOp::Xor), *count));
+                let joined: Vec<bool> = joins.enumerate().map(|(i, joins)| joins && i >= from).collect();
+                if may_leave_gaps(parts, &joined, po::DEFAULT_PRECISION)? {
+                    return Err(TooManyEdges);
+                }
+                break;
+            };
+            segments_left = left;
             if !spend_union_work(&behind.iter().map(|(p, _)| p).collect::<Vec<_>>()) {
                 return Err(TooManyEdges);
             }

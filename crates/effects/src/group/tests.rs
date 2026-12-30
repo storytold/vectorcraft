@@ -92,6 +92,40 @@ fn members_close_gaps_to_what_a_cut_leaves() {
     assert_eq!(parts, drawn);
 }
 
+/// Past the segments that the areas after the cuts can use, a compound shape is incomplete only when a member
+/// beside an edge leaves a thin gap. Without one it is made in full, as when no gaps are looked for.
+#[test]
+fn a_compound_shape_past_the_area_limit_is_incomplete_only_with_a_gap() {
+    use vectorcraft_doc::ShapeMode::{Add, Subtract};
+    const CUTS: u32 = 5;
+    let teeth = PATHFINDER_MAX_SEGMENTS / 3;
+    let mut outline = vec![Point::new(1000.0, 0.0), Point::new(0.0, 0.0)];
+    outline.extend((0..teeth).map(|i| Point::new(1000.0 * i as f64 / teeth as f64, 100.0 + (i % 2) as f64)));
+    let back = PathData::single(craft_geom::SubPath::polyline(&outline, true));
+    // Each cut makes a hole with a square in it. The last square starts at `from` in its hole, which starts at 410.
+    let made = |from: f64| {
+        let mut shape = Node::group(NodeId(1), vec![]);
+        shape.extras_mut().compound_shape = true;
+        let mut add = |path, mode| {
+            let children = shape.children_mut().unwrap();
+            let mut member = Node::path(NodeId(2 + children.len() as u64), path, Appearance::default());
+            member.extras_mut().shape_mode = mode;
+            children.push(Arc::new(member));
+        };
+        add(back.clone(), Add);
+        for cut in 0..CUTS {
+            let x = 10.0 + 100.0 * f64::from(cut);
+            let start = if cut + 1 == CUTS { from } else { x + 2.0 };
+            add(shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0)), Subtract);
+            add(shapes::rectangle(Rect::new(start, 12.0, x + 8.0, 18.0)), Add);
+        }
+        crate::noting_incomplete_effects(|| compound_shape_area(None, &shape, None).unwrap().subpaths.len())
+    };
+    assert_eq!(made(412.0), (11, false), "no edges beside each other");
+    assert_eq!(made(410.0), (10, false), "edges that meet");
+    assert_eq!(made(410.004), (11, true), "a thin gap");
+}
+
 fn group_with(effect: &str) -> Node {
     let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::rgb(1.0, 0.0, 0.0)), sq(2, 5.0, Color::rgb(0.0, 0.0, 1.0))]);
     g.appearance.effects.push(Effect { id: effect.into(), params: serde_json::json!({}), visible: true });

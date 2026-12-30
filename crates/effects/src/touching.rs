@@ -33,6 +33,9 @@ const LINE_STEPS: usize = 64;
 /// Steps to measure two edges against each other when one of them is a curve.
 const CURVE_STEPS: usize = 512;
 
+/// How many times two edges are halved to tell whether they can run beside each other when one of them is a curve.
+const CURVE_HALVINGS: u32 = 6;
+
 /// Points an edge is measured at, apart from its end and those beside the ends of the other edge.
 const SAMPLES: u32 = 8;
 
@@ -59,8 +62,7 @@ fn close_gaps_within(paths: &[(&PathData, FillRule)], precision: f64, steps: usi
     if paths.len() < 2 || precision.is_nan() || precision <= MEETS {
         return Ok(vec![]);
     }
-    // The gap of coordinates that are not exact in binary can be a rounding error wider than their decimals.
-    let widest = precision.min(WIDEST_CLOSED_GAP) * (1.0 + 1e-6);
+    let widest = widest_at(precision);
     let mut edges: Vec<Option<Edges>> = paths.iter().map(|(path, rule)| Edges::of(path, *rule)).collect();
     let work = Work(Cell::new(steps));
     let mut closed = vec![];
@@ -76,6 +78,73 @@ fn close_gaps_within(paths: &[(&PathData, FillRule)], precision: f64, steps: usi
         }
     }
     Ok(closed)
+}
+
+/// The widest gap closed at `precision`. The gap of coordinates that are not exact in binary can be a rounding
+/// error wider than their decimals.
+fn widest_at(precision: f64) -> f64 {
+    precision.min(WIDEST_CLOSED_GAP) * (1.0 + 1e-6)
+}
+
+/// Can an edge of one of `paths`, back to front, that `joined` marks have a gap to one behind it that
+/// [`close_gaps`] closes at `precision`, also after other shapes cut parts off the edges and the areas? `true`
+/// where that is not certain.
+pub(crate) fn may_leave_gaps(paths: &[(PathData, FillRule)], joined: &[bool], precision: f64) -> Result<bool, TooManyEdges> {
+    let widest = widest_at(precision);
+    let edges: Vec<Option<Edges>> = paths.iter().map(|(path, rule)| Edges::of(path, *rule)).collect();
+    let work = Work(Cell::new(MAX_STEPS));
+    for (i, behind) in beside_each_other(&edges, widest, &work)?.into_iter().enumerate() {
+        let Some(Some(front)) = edges.get(i).filter(|_| joined.get(i) == Some(&true)) else { continue };
+        for back in behind.iter().filter_map(|&k| edges.get(k)?.as_ref()) {
+            for edge in front.bands.near(&front.boxes, back.bounds.inflate(widest, widest), &work)? {
+                for k in back.bands.near(&back.boxes, front.boxes[edge].inflate(widest, widest), &work)? {
+                    if may_run_beside(&front.segs[edge], &back.segs[k], widest, &work)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Can a part of `front` run beside a part of `back` with a gap of at most `widest`? Curves are compared in small
+/// pieces. Edges that meet all along, or that cross at an angle, do not.
+fn may_run_beside(front: &PathSeg, back: &PathSeg, widest: f64, work: &Work) -> Result<bool, TooManyEdges> {
+    let halvings = match (front, back) {
+        (PathSeg::Line(a), PathSeg::Line(b)) if apart(a, b, widest) => return Ok(false),
+        (PathSeg::Line(_), PathSeg::Line(_)) => 0,
+        _ => CURVE_HALVINGS,
+    };
+    let halves = |seg: &PathSeg| [seg.subsegment(0.0..0.5), seg.subsegment(0.5..1.0)];
+    let leaves_gap = |seg: &PathSeg, beside: &PathSeg| {
+        [0.0, 0.5, 1.0].into_iter().any(|t| {
+            let p = seg.eval(t);
+            let f = foot(beside, p);
+            f.gap > MEETS && !passes_end(beside, &f, p)
+        })
+    };
+    let mut parts = vec![(*front, *back, halvings)];
+    while let Some((a, b, halvings)) = parts.pop() {
+        work.spend(1)?;
+        if !overlaps(control_box(&a).inflate(widest, widest), control_box(&b)) {
+            continue;
+        }
+        if halvings > 0 {
+            parts.extend(halves(&a).into_iter().flat_map(|a| halves(&b).map(|b| (a, b, halvings - 1))));
+            continue;
+        }
+        work.spend(LINE_STEPS)?;
+        // Edges that run along each other have about the same direction ([`runs_along`]). A piece of a long curve
+        // that still turns can have any.
+        let [of_a, of_b] = [&a, &b].map(|seg| [0.0, 1.0].map(|t| bez::tangent(seg, t)));
+        let turns = |[from, to]: [Vec2; 2]| from.dot(to) < 0.98;
+        let along = turns(of_a) || turns(of_b) || of_a[0].dot(of_b[0]).abs() >= 0.8;
+        if along && (leaves_gap(&a, back) || leaves_gap(&b, front)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// [`close_gaps`] between the shapes, back to front, that `op` joins where they touch ([`joining_precision`]):
@@ -452,13 +521,19 @@ fn passes_end(along: &PathSeg, foot: &Foot, p: Point) -> bool {
 }
 
 /// Does `edge` run in about the direction of `along` at `places`? The places on `along` beside an edge that
-/// leaves it at an angle are closer together than those on the edge.
+/// leaves it at an angle are closer together than those on the edge. The parts of the edge past the ends of
+/// `along` do not count: they are most of what is beside an edge shorter than the gap.
 fn runs_along(edge: &PathSeg, along: &PathSeg, places: &[f64]) -> bool {
-    let points: Vec<Point> = places.iter().map(|&t| edge.eval(t)).collect();
-    let feet: Vec<Point> = points.iter().map(|&p| foot(along, p).at).collect();
-    let length = |points: &[Point]| points.iter().zip(points.iter().skip(1)).map(|(a, b)| a.distance(*b)).sum::<f64>();
-    let covered = length(&feet);
-    covered > 0.0 && covered >= 0.9 * length(&points)
+    let feet: Vec<(Point, Foot)> = places.iter().map(|&t| edge.eval(t)).map(|p| (p, foot(along, p))).collect();
+    let (mut length, mut covered) = (0.0, 0.0);
+    for ((p, f), (q, g)) in feet.iter().zip(feet.iter().skip(1)) {
+        let past_end = f.t.max(g.t) <= 0.0 || f.t.min(g.t) >= 1.0;
+        if !past_end {
+            length += p.distance(*q);
+            covered += f.at.distance(g.at);
+        }
+    }
+    covered > 0.0 && covered >= 0.9 * length
 }
 
 /// Keep each part of an edge once, preferring stretches that already meet, then those further back.

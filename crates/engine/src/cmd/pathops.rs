@@ -27,9 +27,7 @@ pub(crate) use vectorcraft_flatten::outline::{
 use vectorcraft_flatten::own_paint::{PaintScope, before_leaving};
 use vectorcraft_render::effects::open_operands::{close_filled, fills_nothing, subpath_without_area};
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
-use vectorcraft_render::effects::{
-    SymbolArtBudget, close_gaps, close_shape_gaps, joining_precision, note_incomplete_effect, noting_incomplete_effects, offset_filled,
-};
+use vectorcraft_render::effects::{SymbolArtBudget, close_gaps, close_shape_gaps, joining_precision, note_incomplete_effect, offset_filled};
 
 use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
 use super::expand::{LEFT_AS_THEY_ARE, report_left_because};
@@ -1905,11 +1903,11 @@ fn no_shapes_error<'a>(label: &str, leaves: impl Iterator<Item = &'a ClippedLeaf
 const THIN_GAPS_LEFT_WARNING: &str = "the shapes have too many edges to close thin gaps between them; select fewer objects to close the gaps";
 
 /// The warning when an edit uses geometry from an incomplete effect.
-pub(super) const INCOMPLETE_EFFECT_WARNING: &str = "a geometry effect could not be applied in full";
+pub const INCOMPLETE_EFFECT_WARNING: &str = "a geometry effect could not be applied in full";
 
-/// Take the shapes of `n` and report whether an effect was left incomplete.
+/// Take the shapes of `n` as the canvas shows them, and report whether an effect was left incomplete.
 fn take_pf_operand(operands: &mut Operands<'_>, n: &Node) -> Result<bool> {
-    let (taken, incomplete) = noting_incomplete_effects(|| operands.take(n, None));
+    let (taken, incomplete) = operands.take_as_drawn(n);
     if incomplete {
         note_incomplete_effect();
     }

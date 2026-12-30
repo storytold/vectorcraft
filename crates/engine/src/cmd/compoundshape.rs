@@ -355,8 +355,9 @@ fn expand_shapes(s: &mut Session) -> Result<Value> {
             let hook = |c: &Node| effects::outline_object(Some(d), c);
             // In a clipping path, placed documents take part as their frames, by which it clips.
             let framed = if d.stored_in_clipping_path(*id) { shape.with_placed_frames(Some(&effects::clipping_text_outline)) } else { None };
+            // The area as the canvas shows it, also when an effect of a member is left incomplete.
             let (area, partial) =
-                effects::noting_incomplete_effects(|| effects::compound_shape_area(Some(d), framed.as_ref().unwrap_or(&shape), Some(&hook)));
+                effects::noting_incomplete_effects_as_drawn(|| effects::compound_shape_area(Some(d), framed.as_ref().unwrap_or(&shape), Some(&hook)));
             if partial {
                 effects::note_incomplete_effect();
                 incomplete = true;

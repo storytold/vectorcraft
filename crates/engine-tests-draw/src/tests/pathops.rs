@@ -346,6 +346,32 @@ fn unite_keeps_the_gap_when_the_search_stops() {
     assert_eq!(reply, json!({"ids": [made[0].0], "warning": warning, "warningDetails": [warning]}));
 }
 
+/// A group whose effects are a Transform and a plug-in that is not installed takes part where the Transform puts
+/// it, as on the canvas, each of its shapes once, and the reply warns about the plug-in.
+#[test]
+fn pathfinder_applies_the_transform_of_a_group_with_a_missing_plug_in() {
+    use crate::cmd::INCOMPLETE_EFFECT_WARNING;
+    let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let transform = effect("distort.transform", json!({"moveH": 100}));
+    let missing = effect("plugin.test.engine.pathfinderabsent", json!({}));
+    for effects in [[transform.clone(), missing.clone()], [missing, transform]] {
+        for (op, area) in [("unite", 4500.0), ("exclude", 4500.0), ("minusFront", 2500.0)] {
+            let mut s = session();
+            let back = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+            let members = [rect(&mut s, 0.0, 0.0, 20.0, 50.0), rect(&mut s, 30.0, 0.0, 20.0, 50.0)];
+            s.execute("select.set", &json!({"ids": members.map(|m| m.0)})).unwrap();
+            let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            doc.node_mut(group).unwrap().appearance.effects.extend(effects.clone());
+            s.execute("select.set", &json!({"ids": [back.0, group.0]})).unwrap();
+            let reply = s.execute(&format!("object.pathfinder.{op}"), &json!({})).unwrap();
+            assert_eq!(reply["warningDetails"], json!([INCOMPLETE_EFFECT_WARNING]), "{op}, {effects:?}");
+            let made = area_of(&s, ids(&reply)[0]);
+            assert!((made - area).abs() < 0.01, "{op}, {effects:?}: area {made}");
+        }
+    }
+}
+
 #[test]
 fn crop_and_outline() {
     let mut s = session();

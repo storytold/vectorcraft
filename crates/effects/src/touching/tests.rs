@@ -298,6 +298,44 @@ fn degenerate_paths_are_left_alone() {
     }
 }
 
+/// A gap that a cut could leave is found along the whole edge, also where the points that a search measures miss
+/// it. Shapes that meet, cross at an angle or are farther apart have none, and only the marked ones are looked at.
+#[test]
+fn shapes_that_may_leave_a_gap_after_a_cut_are_told() {
+    let leaves = |back: PathData, front: PathData, joined: bool| {
+        may_leave_gaps(&[(back, FillRule::NonZero), (front, FillRule::NonZero)], &[true, joined], PRECISION).unwrap()
+    };
+    // The long lower side crosses y = 0 between the points that are measured on the edge there.
+    let sloped = || PathData::single(polygon(&[(0.0, -0.125), (1000.0, 1.875), (1000.0, 50.0), (0.0, 50.0)]));
+    let bar = || rect(0.0, -10.0, 1000.0, 0.0);
+    assert!(unchanged(&[sloped(), bar()]));
+    assert!(leaves(sloped(), bar(), true));
+    assert!(!leaves(sloped(), bar(), false));
+
+    let square = |x: f64| rect(x, 0.0, x + 10.0, 10.0);
+    let turned = PathData::single(polygon(&[(10.0, 5.0), (15.0, 10.0), (10.0, 15.0), (5.0, 10.0)]));
+    for (front, expected) in [(square(10.004), true), (square(10.0), false), (square(10.02), false), (turned, false)] {
+        assert_eq!(leaves(square(0.0), front.clone(), true), expected, "{front:?}");
+    }
+    // The curve y = 0.1 (x - lowest)², which runs beside a short edge below its lowest point and turns away within
+    // a small part of its length.
+    for lowest in [0.0, 504.0] {
+        let end = |x: f64, third: f64| {
+            let (y, slope) = (0.1 * (x - lowest).powi(2), 0.2 * (x - lowest));
+            Anchor::with_handles(Point::new(x, y), Point::new(x - third, y - slope * third), Point::new(x + third, y + slope * third))
+        };
+        let mut ends = [end(0.0, 1000.0 / 3.0), end(1000.0, 1000.0 / 3.0)];
+        // The side that closes the shape is straight.
+        (ends[0].h_in, ends[1].h_out) = (ends[0].p, ends[1].p);
+        let bowl = PathData::single(SubPath::new(ends.to_vec(), true));
+        assert!(leaves(bowl, rect(lowest + 0.02, -1.0, lowest + 0.12, -0.004), true), "{lowest}");
+    }
+    // Half disks beside each other along the diameter, and one in front of the disk's own arc.
+    for (x, right, expected) in [(0.004, true, true), (0.0, true, false), (0.0, false, false), (-0.004, false, true)] {
+        assert_eq!(leaves(half_disk(0.0, false), half_disk(x, right), true), expected, "{x}, right {right}");
+    }
+}
+
 /// Merge closes gaps between shapes of one fill only, and Divide closes none.
 #[test]
 fn only_shapes_that_an_operation_joins_are_moved() {

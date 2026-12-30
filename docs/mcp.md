@@ -15801,8 +15801,8 @@ Exclude and Merge (between shapes of one fill) put the edge in front on the one 
 path. The Unite, Exclude and Merge effects do the same, and the members that a compound shape adds or excludes close
 gaps up to 0.01 pt. Gaps inside one path stay. A search that stops at its work limit leaves the gaps it was to close,
 and direct Pathfinder commands include a `warning`. Gaps already closed inside a group stay closed. If a selected
-shape's live effect or compound shape could not be evaluated in full, the command uses the shapes that evaluation
-produced and warns that a geometry effect could not be applied in full. In replies from `object.pathfinder.unite`
+shape's live effect or compound shape could not be evaluated in full, the command uses the shapes as the canvas shows
+them, with the other effects applied, and warns that a geometry effect could not be applied in full. In replies from `object.pathfinder.unite`
 through `object.pathfinder.minusBack`, `warningDetails` lists each warning whenever `warning` is present. `warning`
 joins multiple warnings with `; `. Expand Appearance reports an incomplete effect as a warning if other objects
 expand or an error if nothing expands and no higher-priority error applies. Each Shape Mode and
@@ -16126,7 +16126,7 @@ the Layers panel, isolation mode). `object.compoundShape.setMode {mode, ids?}` s
 selection is or is in, `object.compoundShape.release` gives the members back as they were, except
 that they can take the shape's text wrap options (see Text Wrap around groups), and
 `object.compoundShape.expand` turns each compound shape into the path, or compound path, of its area.
-If the area was made with an incomplete geometry effect, the command expands that area and reports
+If the area was made with an incomplete geometry effect, the command expands the area that the canvas shows and reports
 "a geometry effect could not be applied in full" in `warning` and `warningDetails`.
 `object.path.outlineStroke`, and `object.expand` with `stroke` on, turn a compound shape with a stroke of its own into the
 path of its area and the filled outline of that stroke, if the stroke is visible and has paint and a width above 0. The strokes its members keep paint nothing, so they are left out. A saved file
