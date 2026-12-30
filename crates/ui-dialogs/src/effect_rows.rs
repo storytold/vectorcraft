@@ -6,7 +6,8 @@
 use std::ops::RangeInclusive;
 
 use craft::behavior::{EditEvent, Mixed};
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::choice::{Radio, RadioGroup};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, clicked};
 use craft::ui::dialog::FieldRefusal;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind};
@@ -72,7 +73,50 @@ pub(crate) fn is_relative(fields: &DialogFields) -> bool {
 /// The key of the row that holds Transform's Scale, Move and Rotate groups.
 const TRANSFORM_ROW: &str = "transform";
 
-/// Transform: Transform Each's rows, the options, Copies, the reflections and the reference point.
+/// Companion field set to `true` when the user interacts with Transform's `Stacking Order:` row,
+/// so choosing `Below` still sends `"stackOrder": "below"` even when the opening value is `"below"`.
+pub const STACK_ORDER_CHOSEN: &str = "stackOrderChosen";
+
+/// Transform's `Stacking Order:` radio row (`Below` / `Above`), recording [`STACK_ORDER_CHOSEN`]
+/// whenever the user picks either option via pointer, keyboard, or `ui.dialog.set`.
+fn stack_order_param(cx: &EffectCx) -> Param {
+    let options: Vec<(String, Label)> = choices(&cx.id, "stackOrder")
+        .unwrap_or_default()
+        .iter()
+        .map(|(label, value)| ((*value).to_owned(), Label::from(crate::i18n::tr_ctx(crate::i18n::current(), "effect", label).to_string())))
+        .collect();
+    Param::custom("stackOrder", lbl!("Stacking Order:"), move |ui, fields, _| {
+        let held = fields.text("stackOrder").filter(|v| matches!(*v, "below" | "above")).unwrap_or("below").to_owned();
+        let mut picked = None;
+        let group = RadioGroup::new(lbl!("Stacking Order:"), Bind::given(held)).show(ui, |ui, _| {
+            Row::new().show(ui, |ui, _| {
+                for (value, label) in &options {
+                    if clicked(&Radio::new(value.clone()).label(label.clone()).show(ui)) {
+                        picked = Some(value.clone());
+                    }
+                }
+            });
+        });
+        if let Some(value) = group.output.events.committed().cloned().or(picked) {
+            fields.set("stackOrder", value);
+            fields.set(STACK_ORDER_CHOSEN, true);
+        }
+        group.output.response
+    })
+    .companions([STACK_ORDER_CHOSEN])
+    .opens_with("below")
+    .on_set(|fields, key, value| match key {
+        "stackOrder" => {
+            let s = value.as_str().filter(|s| matches!(*s, "below" | "above")).ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?;
+            fields.set("stackOrder", s);
+            fields.set(STACK_ORDER_CHOSEN, true);
+            Ok(())
+        }
+        _ => Err(FieldRefusal::Unknown.message(key)),
+    })
+}
+
+/// Transform: Transform Each's rows, the options, Copies, Stacking Order, the reflections and the reference point.
 pub(crate) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
     let lengths = cx.lengths;
     vec![
@@ -91,6 +135,7 @@ pub(crate) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
         Param::new("patterns", lbl!("Transform Patterns"), ParamKind::bool(false)),
         Param::new("strokes", lbl!("Scale Strokes & Effects"), ParamKind::bool(false)),
         Param::new("copies", lbl!("Copies:"), ParamKind::int(Some(0), Some(1000), 0)),
+        stack_order_param(cx),
         Param::new("reflectX", lbl!("Reflect X"), ParamKind::bool(false)),
         Param::new("reflectY", lbl!("Reflect Y"), ParamKind::bool(false)),
         Param::new("random", lbl!("Random"), ParamKind::bool(false)),

@@ -6044,3 +6044,42 @@ fn an_instances_fill_with_a_geometry_effect_draws_the_same_with_and_without_a_pa
     assert_eq!(painted.0, unpainted.0, "the paths");
     assert!(near(&painted.1, &unpainted.1), "{painted:?} {unpainted:?}");
 }
+
+#[test]
+fn stage_maps_respects_stack_order_and_nested_orders() {
+    let base = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let xs_of = |effects: Vec<Effect>, at: &[usize]| -> Vec<f64> {
+        let mut n = Node::path(NodeId(300), base.clone(), Appearance::default_art());
+        n.appearance.effects = effects;
+        let maps = crate::raster::stage_maps(&n, at, &|_| (base.clone(), crate::Carry::default())).expect("stage maps");
+        maps.into_iter().map(|m| m.as_coeffs()[4]).collect()
+    };
+    let rasterize = Effect { id: crate::raster::RASTERIZE.into(), params: json!({}), visible: true };
+    assert_eq!(xs_of(vec![rasterize.clone(), transform(json!({"moveH": 20, "copies": 2, "stackOrder": "above"}))], &[1]), [0.0, 20.0, 40.0]);
+    assert_eq!(xs_of(vec![rasterize.clone(), transform(json!({"moveH": 20, "copies": 2, "stackOrder": "below"}))], &[1]), [40.0, 20.0, 0.0]);
+    // Two Transforms after Rasterize with different orders:
+    // T1 (above): [0, 10]; T2 (below, moveH 100): copy [100, 110] below original [0, 10].
+    assert_eq!(
+        xs_of(
+            vec![
+                rasterize.clone(),
+                transform(json!({"moveH": 10, "copies": 1, "stackOrder": "above"})),
+                transform(json!({"moveH": 100, "copies": 1, "stackOrder": "below"})),
+            ],
+            &[1, 2],
+        ),
+        [100.0, 110.0, 0.0, 10.0]
+    );
+    // T1 (below): [10, 0]; T2 (above, moveH 100): copy [110, 100] above original [10, 0].
+    assert_eq!(
+        xs_of(
+            vec![
+                rasterize,
+                transform(json!({"moveH": 10, "copies": 1, "stackOrder": "below"})),
+                transform(json!({"moveH": 100, "copies": 1, "stackOrder": "above"})),
+            ],
+            &[1, 2],
+        ),
+        [10.0, 0.0, 110.0, 100.0]
+    );
+}

@@ -154,6 +154,7 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
         "_rasterEffects" => effect == "distort.transform",
         "version" => takes_map_version(effect),
         "style" => effect == "cropMarks",
+        "stackOrder" => effect == "distort.transform",
         "bevelName" | "bevelProfile" => matches!(effect, "threeD.extrude" | "threeD.classicExtrude"),
         "moveMap" | "referenceMap" => effect == "distort.transform",
         _ => false,

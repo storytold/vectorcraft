@@ -72,7 +72,13 @@ pub fn has_gradient_copies(n: &Node) -> bool {
 /// an object of its own below the one before ([`copy_leaf`]), as Expand Appearance makes it
 /// (#5920, #6316).
 pub(crate) fn has_layered_copies(n: &Node) -> bool {
-    has_transform_copies(n) && leaf_geometry(n).is_some_and(|(path, rule)| paints_copies_apart(&n.appearance, &path, rule))
+    let split_brushes = n.appearance.effects.iter().any(|e| {
+        e.visible
+            && e.id == "distort.transform"
+            && crate::distort::has_stack_order(&e.params)
+            && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0
+    });
+    has_transform_copies(n) && leaf_geometry(n).is_some_and(|(path, rule)| paints_copies_apart(&n.appearance, &path, rule, split_brushes))
 }
 
 /// Do the fills and strokes `a` of `path` with fill rule `rule` paint a Transform effect's copies
@@ -83,8 +89,9 @@ pub(crate) fn has_layered_copies(n: &Node) -> bool {
 /// likewise, the even-odd rule leaves holes where copies overlap, and a partly transparent or
 /// blended fill or stroke paints overlapping copies twice (#5920). Arrowheads
 /// go on the start and the end of a whole path, so one path of every copy has them on its first and
-/// last copy only.
-fn paints_copies_apart(a: &Appearance, path: &PathData, rule: FillRule) -> bool {
+/// last copy only. Brushed strokes split only when `split_brushes` is set (an explicit `stackOrder`
+/// on a copying Transform), so existing documents without `stackOrder` keep painting as one path.
+fn paints_copies_apart(a: &Appearance, path: &PathData, rule: FillRule, split_brushes: bool) -> bool {
     let mut painting = a.items.iter().filter(|i| crate::draws(i));
     let (Some(one), None) = (painting.next(), painting.next()) else {
         // None draws (nothing to draw either way), or several do.
@@ -100,7 +107,7 @@ fn paints_copies_apart(a: &Appearance, path: &PathData, rule: FillRule) -> bool 
         || one.blend() != Default::default()
         || match one {
             AppearanceItem::Fill(_) => rule != FillRule::NonZero,
-            AppearanceItem::Stroke(s) => arrows(s),
+            AppearanceItem::Stroke(s) => (split_brushes && s.brush.is_some()) || arrows(s),
         }
 }
 
@@ -163,6 +170,23 @@ pub fn has_transform_art(n: &Node) -> bool {
         || has_painted_effects(n)
         || (matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && copied_raster_at(n).is_some())
         || has_copied_row_raster(n)
+        || has_copied_row_brush(n)
+}
+
+/// Is `n` a path or compound path with a brushed stroke row whose own Transform effect makes
+/// copies with an explicit `stackOrder` ([`copies_brush_order`])?
+pub(crate) fn has_copied_row_brush(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
+        && n.appearance.items.iter().any(|i| crate::draws(i) && i.effects().iter().any(|e| copies_brush_order(i, e)))
+}
+
+/// Does `e` make copies on a brushed stroke row with an explicit `stackOrder`?
+fn copies_brush_order(item: &AppearanceItem, e: &Effect) -> bool {
+    matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some())
+        && e.visible
+        && e.id == "distort.transform"
+        && crate::distort::has_stack_order(&e.params)
+        && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0
 }
 
 /// Is `n` a path or compound path with a fill or stroke that paints and whose raster effects are
@@ -425,14 +449,15 @@ pub(crate) fn copied_container_art(
         // The raster effects of the copies then follow the Transform effects after `t`.
         let _later = crate::raster::LaterGroups::enter_listed(&later, n.id.0);
         let (m, copies) = crate::distort::transform_map(bounds, &params, n.id.0);
+        let options = crate::distort::TransformOptions::of(&params);
         let room = copy_room(&art);
-        let (made, wrapped) = copy_art(&mut art, m, copies, copy_scaling(crate::distort::TransformOptions::of(&params)), max, &room);
+        let (made, wrapped) = copy_art(&mut art, m, copies, copy_scaling(options), max, &room, options.copies_above);
         max = max.at_least(made);
         if wrapped && let Some(children) = art.children_mut() {
-            // The original is last, and each copy above it is mapped once more by `m`.
+            // Each copy away from the original is mapped once more by `m`.
             let step = m.with_translation(craft_geom::Vec2::ZERO);
             let (mut a, mut xf) = (Affine::IDENTITY, Affine::IDENTITY);
-            for (k, c) in children.iter_mut().rev().enumerate() {
+            for_each_copy_order(children, options.copies_above, |k, c| {
                 // Each copy is the piece in a group of its own: the piece takes its place.
                 if let Some([one]) = c.children().map(Vec::as_slice) {
                     *c = one.clone();
@@ -448,7 +473,7 @@ pub(crate) fn copied_container_art(
                     follow_carried(copy, &original, n.id, a);
                     map_filters(copy, &original, n.id, xf);
                 }
-            }
+            });
         }
     }
     let copied = (!later.is_empty()).then(|| art.clone());
@@ -7348,7 +7373,7 @@ fn copied_raster_art(
         }
         let max = budget.at_least(art_cost(&art));
         let room = copy_room(&art);
-        let (_, wrapped) = copy_art(&mut art, m, copies, scaling, max, &room);
+        let (_, wrapped) = copy_art(&mut art, m, copies, scaling, max, &room, options.copies_above);
         if let Some((_, complete)) = check.as_mut()
             && art.children().map_or(0, Vec::len) <= copies
             && !vectorcraft_doc::live::copies_left_out()
@@ -7356,7 +7381,7 @@ fn copied_raster_art(
             **complete = false;
         }
         if wrapped && let Some(children) = art.children_mut() {
-            copies_follow(children, m, n.id, live.as_ref().map(|(piece, earlier)| (piece, *earlier)), filters.as_ref());
+            copies_follow(children, m, n.id, live.as_ref().map(|(piece, earlier)| (piece, *earlier)), filters.as_ref(), options.copies_above);
         }
     }
     let rows = has_copied_row_raster(n);
@@ -7373,12 +7398,12 @@ fn copied_raster_art(
 /// group [`copy_art`] puts it in. With `live`, the piece of a live object and how many of its earlier
 /// Transform effects made copies in it ([`copying_splits`]), only the object's own effects follow
 /// ([`follow_live_copy`]). `filters` is the piece when it has SVG filters ([`map_filters`]).
-fn copies_follow(copies: &mut [Arc<Node>], m: Affine, id: NodeId, live: Option<(&Node, usize)>, filters: Option<&Node>) {
-    // The original is last, and each copy above it is mapped once more by `m`.
+fn copies_follow(copies: &mut [Arc<Node>], m: Affine, id: NodeId, live: Option<(&Node, usize)>, filters: Option<&Node>, copies_above: bool) {
+    // Each copy away from the original is mapped once more by `m`.
     let step = m.with_translation(craft_geom::Vec2::ZERO);
     let (mut a, mut xf) = (Affine::IDENTITY, Affine::IDENTITY);
     let none = HashSet::new();
-    for (k, c) in copies.iter_mut().rev().enumerate() {
+    for_each_copy_order(copies, copies_above, |k, c| {
         if k > 0 {
             a *= step;
             xf *= m;
@@ -7391,7 +7416,7 @@ fn copies_follow(copies: &mut [Arc<Node>], m: Affine, id: NodeId, live: Option<(
             *c = one.clone();
         }
         if k == 0 {
-            continue;
+            return;
         }
         if let Some((piece, earlier)) = live {
             follow_live_copy(Arc::make_mut(c), piece, id, a, earlier);
@@ -7399,7 +7424,7 @@ fn copies_follow(copies: &mut [Arc<Node>], m: Affine, id: NodeId, live: Option<(
         if let Some(piece) = filters {
             map_filters(Arc::make_mut(c), piece, id, xf);
         }
-    }
+    });
 }
 
 /// How many Transform effects of live object `n` split its effects so that their copies carry the
@@ -10074,9 +10099,9 @@ impl Step<'_> {
         if follows {
             scaling.effects = options.strokes.then_some(scale_unfollowed as fn(&mut Effect, f64));
         }
-        let (made, wrapped) = copy_art(art, m, copies, scaling, max, &self.room);
+        let (made, wrapped) = copy_art(art, m, copies, scaling, max, &self.room, options.copies_above);
         if follows && wrapped {
-            follow_whole_copies(art, m);
+            follow_whole_copies(art, m, options.copies_above);
         }
         made
     }
@@ -10144,7 +10169,7 @@ impl Step<'_> {
             && art.geometric_bounds().is_some()
         {
             let before = copy_cost(art);
-            let (made, count) = copy_object(art, m, copies, copy_scaling(options), max.minus(used.minus(before)), &self.room);
+            let (made, count) = copy_object(art, m, copies, copy_scaling(options), max.minus(used.minus(before)), &self.room, options.copies_above);
             *used = used.minus(before).plus(made);
             let short = count < copies;
             return Ran { kept: false, took: true, masks: false, short, whole: None };
@@ -10167,7 +10192,7 @@ impl Step<'_> {
             let rest = used.minus(before).plus(art.extras().mask.as_deref().map_or(Budget { anchors: 0, lines: 0 }, |k| copy_cost(&k.art)));
             // Art that its own effects left empty has nothing to copy.
             let empty = art.geometric_bounds().or_else(|| apart_overlap_bounds(art)).is_none();
-            let (made, _) = copy_art(art, m, copies, copy_scaling(options), max.minus(rest), &self.room);
+            let (made, _) = copy_art(art, m, copies, copy_scaling(options), max.minus(rest), &self.room, options.copies_above);
             *used = rest.plus(made);
             let short = !empty && art.children().is_some_and(|c| c.iter().filter(|c| !c.is_guide()).count() <= copies);
             let none = HashSet::new();
@@ -10200,7 +10225,8 @@ impl Step<'_> {
                 if object.geometric_bounds().is_none() {
                     return;
                 }
-                let (made, count) = copy_object(object, m, copies, copy_scaling(options), max.minus(used.minus(before)), &self.room);
+                let (made, count) =
+                    copy_object(object, m, copies, copy_scaling(options), max.minus(used.minus(before)), &self.room, options.copies_above);
                 *used = used.minus(before).plus(made);
                 took = true;
                 short |= counts(object.id) && count < copies;
@@ -10236,7 +10262,7 @@ impl Step<'_> {
                         || crate::member_images::has_place(leaf)
                         || leaf.appearance.has_unplaced_gradient()
                         || leaf.appearance.has_placed_gradient()
-                        || paints_copies_apart(&leaf.appearance, &path, rule)
+                        || paints_copies_apart(&leaf.appearance, &path, rule, crate::distort::has_stack_order(&e.params))
                         || leaf.extras().mask.as_ref().is_some_and(|m| m.linked));
                 // The copies of a path replace it by a group of them, the path included. A compound
                 // path left as it is has members, not copies.
@@ -10247,7 +10273,7 @@ impl Step<'_> {
                     *used = used.minus(before).plus(made);
                     took |= moved;
                     if moved && rows {
-                        follow_copies(leaf, map, None);
+                        follow_copies(leaf, map, None, options.copies_above);
                     }
                     if moved {
                         // With Transform Objects off the path stays, and its mask takes the
@@ -10265,9 +10291,9 @@ impl Step<'_> {
                 }
                 if separate {
                     let scaling = vectorcraft_doc::Scaling { keep_fit_when_flat: true, ..Default::default() };
-                    let made = copy_leaf(leaf, &path, m, copies, scaling, (room, &self.room), None);
+                    let made = copy_leaf(leaf, &path, m, copies, scaling, (room, &self.room), (None, options.copies_above));
                     if rows {
-                        follow_copies(leaf, m, None);
+                        follow_copies(leaf, m, None, options.copies_above);
                     }
                     *used = used.minus(before).plus(made);
                     took = true;
@@ -10376,7 +10402,7 @@ impl Step<'_> {
             if raster_map.is_some() {
                 scaling.effects = options.strokes.then_some(scale_unfollowed as fn(&mut Effect, f64));
             }
-            stayed = transform_placed(art, m, copies, scaling, &self.room);
+            stayed = transform_placed(art, m, copies, scaling, &self.room, options.copies_above);
             // Images and symbol instances take the effect whatever the budget, except those whose move
             // was refused.
             took = took || placed_count(art) > stayed;
@@ -10914,7 +10940,7 @@ fn transform_leaf(
         keep_listed(leaf, kept);
         return (Budget::of(&moved), true);
     }
-    (copy_leaf(leaf, path, m, copies, scaling, (budget, room), kept), true)
+    (copy_leaf(leaf, path, m, copies, scaling, (budget, room), (kept, options.copies_above)), true)
 }
 
 /// Does a Transform effect's copies of `art` copy it whole ([`copy_art`])? They do when `art` is a
@@ -11143,8 +11169,16 @@ fn without_empty_subpaths(n: &mut Node) -> usize {
 /// Shaper group's original shapes are not copied, and its art is no Shaper group
 /// ([`crate::group::drop_shaper_sources`]). The original and the copies of type's outlines with a
 /// gradient are type's outlines too ([`each_letters`]). Returns the cost and whether it installed wrappers.
-fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget, room: &Cell<isize>) -> (Budget, bool) {
-    copy_art_counting(art, m, copies, scaling, budget, (room, 0))
+fn copy_art(
+    art: &mut Node,
+    m: Affine,
+    copies: usize,
+    scaling: vectorcraft_doc::Scaling,
+    budget: Budget,
+    room: &Cell<isize>,
+    copies_above: bool,
+) -> (Budget, bool) {
+    copy_art_counting(art, m, copies, scaling, budget, (room, 0), copies_above)
 }
 
 /// [`copy_art`], where the caller takes `around` nodes out of each copy after, which take nothing
@@ -11156,6 +11190,7 @@ fn copy_art_counting(
     scaling: vectorcraft_doc::Scaling,
     budget: Budget,
     (room, around): (&Cell<isize>, usize),
+    copies_above: bool,
 ) -> (Budget, bool) {
     crate::group::drop_shaper_sources(art);
     let Some(mut members) = art.children().cloned() else { return (art_cost(art), false) };
@@ -11225,10 +11260,19 @@ fn copy_art_counting(
     if placements.len() < copies && bounds(&drawn).is_some() && !vectorcraft_doc::live::copies_left_out() {
         crate::note_incomplete_effect();
     }
-    // The last copy is the lowest.
-    placements.reverse();
-    placements.push(Arc::new(original));
-    placements.extend(guides);
+    if copies_above {
+        // The original is lowest, then each copy above the one before, guides above all.
+        let mut ordered = Vec::with_capacity(placements.len() + 1 + guides.len());
+        ordered.push(Arc::new(original));
+        ordered.extend(placements);
+        ordered.extend(guides);
+        placements = ordered;
+    } else {
+        // The last copy is the lowest.
+        placements.reverse();
+        placements.push(Arc::new(original));
+        placements.extend(guides);
+    }
     if let Some(children) = art.children_mut() {
         *children = placements;
     }
@@ -11249,6 +11293,7 @@ fn copy_object(
     scaling: vectorcraft_doc::Scaling,
     budget: Budget,
     room: &Cell<isize>,
+    copies_above: bool,
 ) -> (Budget, usize) {
     let mut drawn = object.clone();
     let freed = without_empty_subpaths(&mut drawn);
@@ -11266,7 +11311,7 @@ fn copy_object(
         children.push(Arc::new(one));
     }
     // Each copy is a group of the object's one member, which is taken out of the group below.
-    let (made, wrapped) = copy_art_counting(object, m, copies, scaling, budget, (room, 1));
+    let (made, wrapped) = copy_art_counting(object, m, copies, scaling, budget, (room, 1), copies_above);
     if !wrapped {
         if let Some(original) = object.children_mut().and_then(Vec::pop) {
             *object = Arc::unwrap_or_clone(original);
@@ -11325,7 +11370,7 @@ fn copy_leaf(
     copies: usize,
     scaling: vectorcraft_doc::Scaling,
     (budget, room): (Budget, &Cell<isize>),
-    kept: Kept,
+    (kept, copies_above): (Kept, bool),
 ) -> Budget {
     let mut made = Budget::of(path);
     let (mut drawn, mut shape) = (leaf.clone(), path.clone());
@@ -11393,9 +11438,11 @@ fn copy_leaf(
     if placements.len() <= copies && !path.is_empty() && !vectorcraft_doc::live::copies_left_out() {
         crate::note_incomplete_effect();
     }
-    // The copies become nodes of their own under a group with the object's id and name, the object
-    // on top.
-    placements.reverse();
+    // The copies become nodes of their own under a group with the object's id and name, with the
+    // original on top (default) or at the bottom (`copies_above`).
+    if !copies_above {
+        placements.reverse();
+    }
     let mut g = Node::group(leaf.id, placements);
     g.name = leaf.name.clone();
     move_attributes(leaf, &mut g);
@@ -11884,12 +11931,14 @@ fn makes_piece(e: &Effect) -> bool {
     reaches_appearance(e) || painted_plugin(e).is_some()
 }
 
-/// Where the fill's or stroke's own effects `fx` make its piece of a path an object of its own: the
-/// index of the first effect that [`makes_piece`], or of the Transform effect whose copies carry the
-/// raster effects before it ([`copied_row_raster_at`]), whichever is listed first.
-fn piece_at(fx: &[Effect]) -> Option<usize> {
+/// Where the fill's or stroke's own effects make its piece of a path an object of its own: the
+/// index of the first effect that [`makes_piece`], [`copies_brush_order`], or of the Transform
+/// effect whose copies carry the raster effects before it ([`copied_row_raster_at`]), whichever is
+/// listed first.
+fn piece_at(item: &AppearanceItem) -> Option<usize> {
+    let fx = item.effects();
     let copied = copied_row_raster_at(fx);
-    match fx.iter().position(makes_piece) {
+    match fx.iter().position(|e| makes_piece(e) || copies_brush_order(item, e)) {
         Some(at) => Some(copied.map_or(at, |t| t.min(at))),
         None => copied,
     }
@@ -11898,7 +11947,7 @@ fn piece_at(fx: &[Effect]) -> Option<usize> {
 /// Does `item` draw ([`crate::draws`]) and carry an effect that makes its piece an object of its own
 /// ([`piece_at`])?
 fn item_makes_piece(item: &AppearanceItem) -> bool {
-    crate::draws(item) && piece_at(item.effects()).is_some()
+    crate::draws(item) && piece_at(item).is_some()
 }
 
 /// `leaf`, a path or compound path with a fill or stroke whose own Transform effect has Transform
@@ -11967,7 +12016,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
     *used = used.minus(cost);
     let later = |i: usize| (i + 1..transformed.len()).filter(|&j| transformed[j] || j == i + 1 || transformed[j - 1]).count();
     for (i, item) in original.appearance.items.iter().enumerate() {
-        let Some(at) = piece_at(item.effects()).filter(|_| crate::draws(item)) else {
+        let Some(at) = piece_at(item).filter(|_| crate::draws(item)) else {
             plain.push(item.clone());
             continue;
         };
@@ -12155,7 +12204,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         };
         *used = used.plus(made);
         if moved && copied {
-            follow_copies(&mut p, map, Some(0..after));
+            follow_copies(&mut p, map, Some(0..after), options.copies_above);
         } else if moved && !held_later {
             follow_piece(&mut p, kept_before.get(from..).unwrap_or_default(), from, &fx[at], ctx.seed);
         }
@@ -12284,7 +12333,8 @@ fn transform_piece(
             let ctx = GeomContext { seed, doc, rule, appearance: Some(&appearance), item: Some(0), stage: Some(stage), ..Default::default() };
             let room = max.minus(used.minus(art_cost(p)));
             // The copies of a Transform effect are objects of their own where [`piece_stage`] makes them so.
-            let apart = reaches_appearance(e) || copies_carry(effects, e, (j, outer));
+            let apart =
+                reaches_appearance(e) || copies_carry(effects, e, (j, outer)) || appearance.items.first().is_some_and(|i| copies_brush_order(i, e));
             let params = merged_params(&e.id, &pinned(e, seed, &turned).params);
             let next = measure_whole(e, &params, paths, (bounds, room), &ctx, apart);
             if next.is_none() && crate::raster::holds_back(e) {
@@ -12761,7 +12811,7 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         return paint_piece(leaf, &item, (appearance, index), (plugin, &params), at.bounds, room, at.doc, Some(at.stage));
     }
     let copied = copies_carry(item.effects(), e, (at.j, at.outer));
-    if reaches_appearance(e) || copied {
+    if reaches_appearance(e) || copied || copies_brush_order(&item, e) {
         let params = merged_params(&e.id, &e.params);
         let (_, copies) = crate::distort::transform_map(at.bounds, &params, at.seed);
         let options = crate::distort::TransformOptions::of(&params);
@@ -12779,7 +12829,7 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
             for k in 0..=j {
                 if k == j || fx.get(k).is_some_and(|f| f.id == "distort.transform") {
                     if start < k {
-                        follow_copies(leaf, map, Some(start..k));
+                        follow_copies(leaf, map, Some(start..k), options.copies_above);
                     }
                     start = k + 1;
                 }
@@ -12947,18 +12997,34 @@ fn follow_piece(leaf: &mut Node, was: &[Effect], from: usize, t: &Effect, seed: 
     }
 }
 
+fn for_each_copy_order(children: &mut [Arc<Node>], copies_above: bool, mut f: impl FnMut(usize, &mut Arc<Node>)) {
+    if copies_above {
+        for (k, c) in children.iter_mut().enumerate() {
+            f(k, c);
+        }
+    } else {
+        for (k, c) in children.iter_mut().rev().enumerate() {
+            f(k, c);
+        }
+    }
+}
+
 /// Make the raster effects that follow a Transform effect ([`crate::raster::follows`]) on the fills
 /// and strokes of each copy [`copy_leaf`] made of `leaf` with map `m` follow that copy's map: the
-/// copy `k` places below the original takes the linear part of `m` `k` times
-/// ([`crate::raster::follow_contents`]), and the original, on top, keeps its effects. `range`, when
-/// given, is which of each fill's or stroke's effects follow; the others keep their values. A path
-/// or compound path that [`copy_leaf`] left as it is has no copies.
-fn follow_copies(leaf: &mut Node, m: Affine, range: Option<std::ops::Range<usize>>) {
+/// copy `k` places away from the original takes the linear part of `m` `k` times
+/// ([`crate::raster::follow_contents`]), and the original (on top by default, or at the bottom with
+/// `copies_above`) keeps its effects. `range`, when given, is which of each fill's or stroke's
+/// effects follow; the others keep their values. A path or compound path that [`copy_leaf`] left as
+/// it is has no copies.
+fn follow_copies(leaf: &mut Node, m: Affine, range: Option<std::ops::Range<usize>>, copies_above: bool) {
     let step = m.with_translation(craft_geom::Vec2::ZERO);
     let seed = leaf.id.0;
     let NodeKind::Group { children, .. } = &mut leaf.kind else { return };
     let mut a = Affine::IDENTITY;
-    for c in children.iter_mut().rev().skip(1) {
+    for_each_copy_order(children, copies_above, |k, c| {
+        if k == 0 {
+            return;
+        }
         a *= step;
         for item in &mut Arc::make_mut(c).appearance.items {
             let fx = item.effects_mut();
@@ -12968,20 +13034,23 @@ fn follow_copies(leaf: &mut Node, m: Affine, range: Option<std::ops::Range<usize
             };
             crate::raster::follow_contents(fx, a, Affine::IDENTITY, seed);
         }
-    }
+    });
 }
 
 /// [`follow_copies`] for the copies that [`copy_art`] made with map `m` of `art`, the pieces of one path:
 /// the raster effects in each copy follow that copy's map ([`follow_art`]), those of the pieces' fills and
 /// strokes, those that a fill's or stroke's own copies share, and those in linked masks.
-fn follow_whole_copies(art: &mut Node, m: Affine) {
+fn follow_whole_copies(art: &mut Node, m: Affine, copies_above: bool) {
     let step = m.with_translation(craft_geom::Vec2::ZERO);
     let Some(children) = art.children_mut() else { return };
     let mut a = Affine::IDENTITY;
-    for c in children.iter_mut().rev().skip(1) {
+    for_each_copy_order(children, copies_above, |k, c| {
+        if k == 0 {
+            return;
+        }
         a *= step;
         follow_art(Arc::make_mut(c), a, None, Some(Affine::IDENTITY), 0);
-    }
+    });
 }
 
 /// Move the raster effects from index `after` on of the fills and strokes of the paths under `p`,
@@ -13355,8 +13424,8 @@ pub(crate) fn box_map(from: Rect, to: Rect) -> craft_geom::Affine {
 /// path's mask does. The images in an object copied whole ([`is_whole_object`]) take nothing with
 /// copies: [`copy_object`] mapped them. The copies keep to `room` ([`copy_room`]). Returns how many
 /// objects could not be moved, as [`copy_placed`] does.
-fn transform_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, room: &Cell<isize>) -> usize {
-    copy_placed(n, m, copies, scaling, room)
+fn transform_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, room: &Cell<isize>, copies_above: bool) -> usize {
+    copy_placed(n, m, copies, scaling, room, copies_above)
 }
 
 /// [`transform_placed`] whose copies make at most `max` nodes of the art, the originals and the
@@ -13365,7 +13434,7 @@ fn transform_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft
 #[cfg(test)]
 pub(crate) fn transform_placed_within(n: &mut Node, m: Affine, copies: usize, max: usize) {
     let room = Cell::new(room_for(max) - room_for(n.count_with_masks()));
-    transform_placed(n, m, copies, vectorcraft_doc::Scaling::default(), &room);
+    transform_placed(n, m, copies, vectorcraft_doc::Scaling::default(), &room, false);
 }
 
 /// Rows and columns of the pieces a Warp effect cuts an image into (VectorCraft's own number).
@@ -13714,12 +13783,12 @@ fn is_placed(n: &Node) -> bool {
 /// each copy counts its steps of 3D geometry first ([`placing_work`]), and none is made past those left.
 /// An object that is to be moved without copies, and whose move is refused, is marked as left as it
 /// was ([`holds_kept`]). Returns how many are.
-fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, room: &Cell<isize>) -> usize {
+fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, room: &Cell<isize>, copies_above: bool) -> usize {
     let mut stayed = 0;
     let Some(children) = n.children_mut() else { return stayed };
     for c in children.iter_mut().filter(|c| copies == 0 || !is_whole_object(c)) {
         if !is_placed(c) {
-            stayed += copy_placed(Arc::make_mut(c), m, copies, scaling, room);
+            stayed += copy_placed(Arc::make_mut(c), m, copies, scaling, room, copies_above);
             continue;
         }
         let mut src = (**c).clone();
@@ -13811,8 +13880,10 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
             placements.push(Arc::new(with_mask(copy, xf)));
         }
         room.set(room.get() - room_for((placements.len() - 1) * one));
-        // The object stays on top of its copies, as a path does.
-        placements.reverse();
+        // The object stays on top of its copies (default) or at the bottom (`copies_above`).
+        if !copies_above {
+            placements.reverse();
+        }
         let mut g = Node::group(src.id, placements);
         g.name = src.name.clone();
         *c = Arc::new(with_attributes(g, c));
@@ -14422,7 +14493,7 @@ mod review11_marks {
         drawn.extras_mut().drawn_object = true;
         drawn.extras_mut().mask = Some(mask);
         let room = Cell::new(20);
-        let (_, count) = copy_object(&mut drawn, m, 3, vectorcraft_doc::Scaling::default(), Budget::EFFECTS, &room);
+        let (_, count) = copy_object(&mut drawn, m, 3, vectorcraft_doc::Scaling::default(), Budget::EFFECTS, &room, false);
         assert_eq!((count, placed_count(&drawn)), (3, 4));
     }
 
@@ -14439,7 +14510,8 @@ mod review11_marks {
         assert_eq!(drawn.count_with_masks(), 3);
         for (nodes, kept) in [(3, 0), (4, 1), (6, 1), (7, 2), (10, 3), (100, 3)] {
             let (mut art, room) = (drawn.clone(), Cell::new(nodes));
-            let (_, count) = copy_object(&mut art, Affine::translate((1.0, 0.0)), 3, vectorcraft_doc::Scaling::default(), Budget::EFFECTS, &room);
+            let (_, count) =
+                copy_object(&mut art, Affine::translate((1.0, 0.0)), 3, vectorcraft_doc::Scaling::default(), Budget::EFFECTS, &room, false);
             assert_eq!((count, placed_count(&art)), (kept, kept + 1), "room for {nodes}");
             assert_eq!(nodes - room.get(), room_for(art.count_with_masks()) - 3, "what the copies take of room for {nodes}");
         }
@@ -14491,7 +14563,7 @@ mod review11_marks {
         drawn.extras_mut().drawn_object = true;
         for (nodes, kept) in [(11, 10), (10, 9)] {
             let (mut art, room) = (drawn.clone(), Cell::new(nodes));
-            let (_, count) = copy_object(&mut art, m, 10, scaling, Budget::EFFECTS, &room);
+            let (_, count) = copy_object(&mut art, m, 10, scaling, Budget::EFFECTS, &room, false);
             assert_eq!((count, art.count_with_masks()), (kept, 45 - 4 * (10 - kept)), "an object with room for {nodes} nodes");
         }
 
@@ -14500,7 +14572,7 @@ mod review11_marks {
         let leaf = masked(Node::path(NodeId(1), path.clone(), Appearance::default_art()));
         for (nodes, kept) in [(1, 10), (0, 9)] {
             let (mut art, room) = (leaf.clone(), Cell::new(nodes));
-            copy_leaf(&mut art, &path, m, 10, scaling, (Budget::EFFECTS, &room), None);
+            copy_leaf(&mut art, &path, m, 10, scaling, (Budget::EFFECTS, &room), (None, false));
             assert_eq!(art.count_with_masks(), 34 - 3 * (10 - kept), "a path with room for {nodes} nodes");
         }
     }
@@ -17065,18 +17137,18 @@ mod row_effect_transfer_tests {
         let of_path = || {
             let mut art = leaf(2);
             let room = copy_room(&art);
-            copy_leaf(&mut art, &path, m, 3, scaling, (Budget::EFFECTS, &room), None);
+            copy_leaf(&mut art, &path, m, 3, scaling, (Budget::EFFECTS, &room), (None, false));
             art.children().map_or(0, Vec::len) - 1
         };
         let of_object = || {
             let mut art = leaf(2);
             let room = copy_room(&art);
-            copy_object(&mut art, m, 3, scaling, Budget::EFFECTS, &room).1
+            copy_object(&mut art, m, 3, scaling, Budget::EFFECTS, &room, false).1
         };
         let of_art = || {
             let mut art = pair.clone();
             let room = copy_room(&art);
-            copy_art(&mut art, m, 3, scaling, Budget::EFFECTS, &room);
+            copy_art(&mut art, m, 3, scaling, Budget::EFFECTS, &room, false);
             art.children().map_or(0, Vec::len) - 1
         };
         let pixels =

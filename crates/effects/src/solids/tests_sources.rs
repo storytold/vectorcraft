@@ -1634,7 +1634,7 @@ fn a_warp_measures_the_strokes_that_transforms_before_it_scaled() {
 
     // A Transform that flattens the path leaves its strokes no width, unless it leaves the path alone.
     for (objects, want) in [(true, 0.0), (false, 1.0)] {
-        let options = crate::distort::TransformOptions { objects, patterns: false, strokes: true };
+        let options = crate::distort::TransformOptions { objects, patterns: false, strokes: true, copies_above: false };
         assert_eq!(crate::geometry::stroke_scale(Affine::scale_non_uniform(1.0, 0.0), options), want, "Transform Objects: {objects}");
     }
 
@@ -3798,5 +3798,17 @@ fn a_shaper_groups_original_shapes_do_not_refuse_a_three_d_effect() {
         assert!(validate_three_d_in(Some(&d), &n, id, &json!({})).is_err_and(|e| e.contains("at least two anchors")), "{id}");
         assert!(art(&d, &n, id).is_none(), "{id}");
         assert!(three_d_meshes_in(Some(&d), &n).is_err(), "{id}");
+    }
+}
+
+#[test]
+fn solid_shapes_respects_transform_stack_order() {
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    for (order, want_xs) in [("below", [40.0, 20.0, 0.0]), ("above", [0.0, 20.0, 40.0])] {
+        let mut n = Node::path(NodeId(91), path.clone(), Appearance::basic(red_to_blue(), Paint::None, 0.0));
+        n.appearance.effects.push(crate::new_effect("distort.transform", &json!({"moveH": 20, "copies": 2, "stackOrder": order})).unwrap());
+        let shapes = solid_shapes(&n, (path.clone(), FillRule::NonZero), solid_paints(&n), &n.appearance.effects, (EXTRUDE, &json!({})));
+        let xs: Vec<f64> = shapes.iter().map(|s| s.path.bounds().unwrap().x0).collect();
+        assert_eq!(xs, want_xs, "{order}: {xs:?}");
     }
 }
