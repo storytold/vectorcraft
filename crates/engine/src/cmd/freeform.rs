@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Freeform Point",
             [],
             None,
-            "{at: [x,y] (document coordinates), color? (default: the gradient's colour there; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %; the radius of pure colour around the point, a fraction of half the object's larger side; default 0), line?: true (join it to the selected point: extends the line ending there, else starts one; without a selected point this is an error), lineIndex?: line index to extend when `line` is true (starts a new line when the selected point is not an end of it; default: the line ending or starting at the selected point), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} add a point to the freeform gradient (an unplaced one keeps its automatic points first) and select it. A saved step with `line: true`, no `lineIndex` and no selected point adds the point without joining a line. This and the other paint.freeform edits change only the characters selected by the Type tool when paint.editGradient does. On a path directly in a graph series, the graph also stores the edited gradient when it is on the topmost visible fill or stroke, as for the other paint.freeform edits (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its points); the points on a label's characters are not stored; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
+            "{at: [x,y] (document coordinates), color? (default: the gradient's colour there; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %; the radius of pure colour around the point, a fraction of half the object's larger side; default 0), line?: true (join it to `from`, or the selected point: extends the line ending there, else starts one; without `from` or a selected point this is an error), from?: point index to start the joined line from when `line` is true (default: the selected point), lineIndex?: line index to extend when `line` is true (starts a new line when the start point is not an end of it; default: the line ending or starting at the start point), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} add a point to the freeform gradient (an unplaced one keeps its automatic points first) and select it. A saved step with `line: true`, no `lineIndex` and no selected point adds the point without joining a line. This and the other paint.freeform edits change only the characters selected by the Type tool when paint.editGradient does. On a path directly in a graph series, the graph also stores the edited gradient when it is on the topmost visible fill or stroke, as for the other paint.freeform edits (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its points); the points on a label's characters are not stored; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
             has_doc,
             add_point
         ),
@@ -584,12 +584,19 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
     if line_index.is_some() && p.get("line") != Some(&Value::Bool(true)) {
         return Err(bad(C, "`lineIndex` needs `line: true`"));
     }
+    let from_point = index_opt(p, "from", C)?;
+    if from_point.is_some() && p.get("line") != Some(&Value::Bool(true)) {
+        return Err(bad(C, "`from` needs `line: true`"));
+    }
     let join = match p.get("line") {
         None | Some(Value::Bool(false)) => None,
-        Some(Value::Bool(true)) => match mark_for_owner(s, owner).filter(|mark| mark.tag == 0 || !names_objects(p)) {
-            Some(mark) => Some(mark),
-            None if line_index.is_none() && is_reading_saved_step() => None,
-            None => return Err(bad(C, "`line: true` needs a selected point")),
+        Some(Value::Bool(true)) => match from_point {
+            Some(i) => Some(PointIndex::of(i, 0)),
+            None => match mark_for_owner(s, owner).filter(|mark| mark.tag == 0 || !names_objects(p)) {
+                Some(mark) => Some(mark),
+                None if line_index.is_none() && is_reading_saved_step() => None,
+                None => return Err(bad(C, "`line: true` needs a selected point or `from`")),
+            },
         },
         Some(_) => return Err(bad(C, "`line` must be true or false")),
     };
@@ -602,7 +609,7 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
         let from = match join {
             Some(selected) => match selected.in_paint(f) {
                 Ok(from) => Some(from),
-                Err(e) if line_index.is_some() => return Err(e),
+                Err(e) if line_index.is_some() || from_point.is_some() => return Err(e),
                 Err(_) => None,
             },
             None => None,

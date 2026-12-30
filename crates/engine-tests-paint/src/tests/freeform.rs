@@ -1165,6 +1165,191 @@ fn a_row_change_between_press_and_release_keeps_the_press_row() {
     let on_second = node(&s, id).proxy_freeform(false, Some(second)).unwrap().0;
     assert_eq!(on_first.lines, vec![vec![a, b]], "the join runs on the press row");
     assert_eq!(on_second.lines, Vec::<Vec<usize>>::new(), "the other row is unchanged");
+    // A click on the joined neighbor while the row changes selects no point of the other row.
+    run(&mut s, "appearance.setActiveItem", json!({"index": first}));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": b}));
+    s.pointer(&PointerEvent::new(PointerKind::Down, a_at.x, a_at.y), v).unwrap();
+    run(&mut s, "appearance.setActiveItem", json!({"index": second}));
+    s.pointer(&PointerEvent::new(PointerKind::Up, a_at.x, a_at.y), v).unwrap();
+    assert_eq!(s.selected_freeform_point(), None, "the click selects no point of the other row");
+    assert_eq!(node(&s, id).proxy_freeform(false, Some(second)).unwrap().0.lines, Vec::<Vec<usize>>::new());
+}
+
+/// A dropped press after a joining click commits the join instead of canceling it: the line and its
+/// undo step remain.
+#[test]
+fn a_dropped_press_after_a_joining_click_keeps_the_join() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    let (a, b) = (add(&mut s, [120.0, 120.0]), add(&mut s, [180.0, 120.0]));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let click = |s: &mut Session, at: Point| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    };
+    let (a_at, b_at) = (points(&s, id).points[a].at, points(&s, id).points[b].at);
+    click(&mut s, a_at);
+    let before = s.doc().unwrap().history.undo.len();
+    click(&mut s, b_at);
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]]);
+    assert!(s.in_interaction(), "the join is held open after the click");
+    // Press on B again and drop the press (a long touch, a canceled touch, a second finger).
+    s.pointer(&PointerEvent::new(PointerKind::Down, b_at.x, b_at.y), v).unwrap();
+    s.drop_tool_press(v).unwrap();
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]], "the line stays");
+    assert!(!s.in_interaction(), "the join is its own undo step");
+    assert_eq!(s.doc().unwrap().history.undo.len(), before + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(points(&s, id).lines.is_empty(), "Undo takes back the join");
+}
+
+/// A dialog or panel interaction started after a joining click commits the join first, so its
+/// preview starts from the joined document and the join keeps its own undo step.
+#[test]
+fn an_interaction_after_a_joining_click_keeps_the_join() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    let (a, b) = (add(&mut s, [120.0, 120.0]), add(&mut s, [180.0, 120.0]));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let click = |s: &mut Session, at: Point| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    };
+    let (a_at, b_at) = (points(&s, id).points[a].at, points(&s, id).points[b].at);
+    click(&mut s, a_at);
+    click(&mut s, b_at);
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]]);
+    let before = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5.0, "dy": 0.0})).unwrap();
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]], "the preview starts from the joined document");
+    s.cancel_interaction().unwrap();
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), before + 1, "the join is an undo step of its own");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(points(&s, id).lines.is_empty(), "Undo takes back the join");
+}
+
+/// Once the double-click time has passed after a joining click, the join commits on its own and no
+/// interaction is open.
+#[test]
+fn a_joining_click_commits_after_the_double_click_time() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    let (a, b) = (add(&mut s, [120.0, 120.0]), add(&mut s, [180.0, 120.0]));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let click = |s: &mut Session, at: Point| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    };
+    let (a_at, b_at) = (points(&s, id).points[a].at, points(&s, id).points[b].at);
+    click(&mut s, a_at);
+    click(&mut s, b_at);
+    assert!(s.in_interaction(), "the join is held open");
+    assert!(s.tool_wants_ticks(), "the tool counts the double-click time");
+    s.tool_tick(0.1, v).unwrap();
+    assert!(s.in_interaction(), "still open before the double-click time");
+    s.tool_tick(0.3, v).unwrap();
+    assert!(!s.in_interaction(), "no interaction is open after the double-click time");
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]]);
+}
+
+/// Leaving the canvas after a joining click commits the join.
+#[test]
+fn leaving_the_canvas_after_a_joining_click_keeps_the_join() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    let (a, b) = (add(&mut s, [120.0, 120.0]), add(&mut s, [180.0, 120.0]));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let click = |s: &mut Session, at: Point| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    };
+    let (a_at, b_at) = (points(&s, id).points[a].at, points(&s, id).points[b].at);
+    click(&mut s, a_at);
+    click(&mut s, b_at);
+    assert!(s.in_interaction());
+    s.tool_hover_ended(v);
+    assert!(!s.in_interaction(), "the join is kept as its own step when the pointer leaves");
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]]);
+}
+
+/// A Fill/Stroke focus switch between press and release keeps a held click on the art joined to
+/// the point selected on the pressed paint.
+#[test]
+fn a_focus_switch_before_release_keeps_a_held_add_on_the_press_paint() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    let (a, b) = (add(&mut s, [120.0, 120.0]), add(&mut s, [180.0, 120.0]));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let a_at = points(&s, id).points[a].at;
+    s.pointer(&PointerEvent::new(PointerKind::Down, a_at.x, a_at.y), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, a_at.x, a_at.y), v).unwrap();
+    let before = points(&s, id);
+    let at = Point::new(150.0, 165.0);
+    s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+    run(&mut s, "paint.toggleActive", json!({}));
+    s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    let after = points(&s, id);
+    let new = before.points.len();
+    assert_eq!(after.points.len(), new + 1, "the point is added on the pressed fill");
+    assert_eq!(after.lines, vec![vec![a, new]], "the point joins the line from A on the pressed fill");
+    assert_eq!(points(&s, id).points[b].at, before.points[b].at);
+}
+
+/// An Appearance row change between press and release keeps a held click on the art joined to the
+/// point selected on the pressed row.
+#[test]
+fn a_row_change_before_release_keeps_a_held_add_on_the_press_row() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    let (a, b) = (add(&mut s, [120.0, 120.0]), add(&mut s, [180.0, 120.0]));
+    run(&mut s, "appearance.addFill", json!({}));
+    let rows: Vec<usize> = node(&s, id).appearance.items.iter().enumerate().filter(|(_, item)| item.is_fill()).map(|(i, _)| i).collect();
+    assert_eq!(rows.len(), 2);
+    let (first, second) = (rows[0], rows[1]);
+    run(&mut s, "appearance.setActiveItem", json!({"index": first}));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let a_at = node(&s, id).proxy_freeform(false, Some(first)).unwrap().0.points[a].at;
+    s.pointer(&PointerEvent::new(PointerKind::Down, a_at.x, a_at.y), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, a_at.x, a_at.y), v).unwrap();
+    let first_before = node(&s, id).proxy_freeform(false, Some(first)).unwrap().0;
+    let second_before = node(&s, id).proxy_freeform(false, Some(second)).unwrap().0;
+    let at = Point::new(150.0, 165.0);
+    s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+    run(&mut s, "appearance.setActiveItem", json!({"index": second}));
+    s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    let first_after = node(&s, id).proxy_freeform(false, Some(first)).unwrap().0;
+    let second_after = node(&s, id).proxy_freeform(false, Some(second)).unwrap().0;
+    let new = first_before.points.len();
+    assert_eq!(first_after.points.len(), new + 1, "the point is added on the pressed row");
+    assert_eq!(first_after.lines, vec![vec![a, new]], "the point joins the line from A on the pressed row");
+    assert_eq!(second_after, second_before, "the other row is unchanged");
+    assert_eq!(points(&s, id).points[b].at, first_before.points[b].at);
 }
 
 /// A point double-click cancels the join from its first release and closes the open line without

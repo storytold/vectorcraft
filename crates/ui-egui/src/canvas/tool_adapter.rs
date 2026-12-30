@@ -1468,7 +1468,18 @@ const REST_SLOP: f64 = 2.0;
 fn work_held_brush(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, view: ViewInfo, pointer: Option<PointerEvent>) {
     let last = app.canvas.brush_rest.take();
     let pressed = app.canvas.brush_press && app.canvas.grab.is_some() && ToolHost::in_gesture(ui.ctx(), pass.id);
-    if !pressed || !app.session.tool_wants_ticks() {
+    if !app.session.tool_wants_ticks() {
+        return;
+    }
+    if !pressed {
+        // A tool counting time without a press (the Gradient tool's joined click waits out the
+        // double-click time) gets the frame's elapsed time and asks for the next pass.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        let dt = craft::ui::runtime::frame::pass_elapsed(ui.ctx()).min(MAX_HELD_SECS);
+        if dt > 0.0 {
+            let r = app.session.tool_tick(dt, view);
+            apply_requests(app, r);
+        }
         return;
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));

@@ -458,6 +458,12 @@ impl StopOwner {
         self.freeform_mark
     }
 
+    /// The document, paint owner, paint row and Fill/Stroke (`stroke`) the mark was made on, even
+    /// when another proxy, row, selection or object has focus now.
+    pub(crate) fn selected_paint(self) -> Option<(u64, NodeId, Option<usize>, bool)> {
+        Some((self.doc?, self.source?, self.source_item, !self.fill))
+    }
+
     /// Point count on this mark's paint, even when another proxy or object is active.
     pub(crate) fn freeform_point_count(self, s: &Session) -> Option<usize> {
         Some(self.freeform_points(s)?.points.len())

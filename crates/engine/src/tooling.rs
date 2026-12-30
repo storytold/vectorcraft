@@ -1053,6 +1053,11 @@ impl Session {
         let new_type_attrs = crate::cmd::newtype::in_setup(st, &st.new_type_attrs);
         let fit_bounds = |id| st.clicked_art_bounds(doc, id);
         let step_undone = |step| st.history.undone(step);
+        let freeform_point_mark = if self.tool.id() == "eyedropper" {
+            None
+        } else {
+            self.freeform_point.and_then(|(index, owner)| owner.selected_paint().map(|(doc, id, item, stroke)| (index, doc, id, item, stroke)))
+        };
         let cx = ToolContext {
             doc,
             ruler_origin: doc.ruler_origin_for(view.artboard),
@@ -1109,6 +1114,7 @@ impl Session {
             constrain_angle: self.prefs.constrain_angle,
             keyboard_increment: self.prefs.keyboard_increment,
             freeform_point: if self.tool.id() == "eyedropper" { self.pick_freeform_point() } else { self.selected_freeform_point() },
+            freeform_point_mark,
             raster_sample: self.prefs.eyedropper.sample_size,
             preview_bounds: self.prefs.use_preview_bounds,
             scale_strokes: self.prefs.scale_strokes,
@@ -1621,6 +1627,9 @@ impl Session {
     /// dropped press. Pointer events held after the last held release belong to the press the tool
     /// has, and are removed with it.
     pub fn drop_tool_press(&mut self, view: ViewInfo) -> Result<()> {
+        if self.active().is_some_and(|st| st.interaction.is_some()) && self.tool.take_held_interaction_commit() {
+            self.commit_interaction()?;
+        }
         let (from, held) = self.held_press();
         let keep: Vec<bool> = (self.held_input.iter().enumerate())
             .map(|(j, (_, input, _))| match input {
@@ -2420,10 +2429,18 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.ime_caret(cx))
     }
 
-    /// The pointer stopped hovering for the active tool ([`vectorcraft_tools::Tool::hover_ended`]).
+    /// The pointer stopped hovering for the active tool ([`vectorcraft_tools::Tool::hover_ended`]). A
+    /// held interaction the tool kept open (the Gradient tool's joined click) is committed first,
+    /// so leaving the canvas keeps it as its own undo step.
     pub fn tool_hover_ended(&mut self, view: ViewInfo) {
         self.borrowed_handle_hover = None;
         self.with_tool_cx(view, |t, cx| t.hover_ended(cx));
+        if self.active().is_some_and(|st| st.interaction.is_some())
+            && self.tool.take_held_interaction_commit()
+            && let Err(e) = self.commit_interaction()
+        {
+            log::warn!("committing the tool's held interaction on leaving the canvas: {e}");
+        }
     }
 
     /// A press on the canvas went elsewhere ([`vectorcraft_tools::Tool::press_elsewhere`]).

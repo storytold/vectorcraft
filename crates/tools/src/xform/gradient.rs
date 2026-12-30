@@ -85,6 +85,9 @@ const OFF_BAR: f64 = 24.0;
 const TICK: f64 = 5.0;
 /// A press becomes a drag after this much movement.
 const DRAG_START: f64 = 3.0;
+/// The longest gap between presses that still count as one multi-click (the host's double-click
+/// time, `craft::behavior::press::MULTI_CLICK_TIME`), in seconds.
+pub const MULTI_CLICK_TIME: f64 = 0.3;
 /// Arrow-key nudges of the selected stop (Shift: the big step).
 const NUDGE: f32 = 0.01;
 const NUDGE_BIG: f32 = 0.1;
@@ -264,16 +267,27 @@ struct Gesture {
     stop: Option<Option<usize>>,
 }
 
+/// A point join held in an undo interaction until the next input distinguishes a click from a
+/// double-click that opens the point's colour popover.
+#[derive(Clone, Copy, Debug)]
+struct FreeClick {
+    at: Point,
+    /// The presses after the release that made the join: the first can be the second click of a
+    /// double-click, the second means a later double-click and commits the join.
+    presses: u8,
+    /// Seconds passed since the joining release, counted by [`Tool::tick`]; once the double-click
+    /// time has passed, the join commits on its own.
+    waited: f64,
+}
+
 #[derive(Default)]
 pub struct GradientTool {
     gesture: Option<Gesture>,
     /// A press on a freeform gradient's annotator.
     free: Option<freeform::Gesture>,
-    /// A point join held in an undo interaction until the next input distinguishes a click from
-    /// a double-click that opens the point's colour popover. The count is the presses after the
-    /// release that made the join: the first can be the second click of a double-click, the second
-    /// means a later double-click and commits the join.
-    free_click: Option<(Point, u8)>,
+    /// A point join held in an undo interaction until the next input, a dialog or panel edit, the
+    /// pointer leaving the canvas, or the double-click time passing commits it.
+    free_click: Option<FreeClick>,
     /// The line Lines mode is drawing on a freeform gradient.
     pub(super) lines: freeform::Lines,
     /// Smart Guides for the vector being drawn or the handle being dragged, and for the pointer
@@ -854,8 +868,8 @@ impl Tool for GradientTool {
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let mut out = vec![];
-        if let Some((at, presses)) = self.free_click {
-            let near = ev.pos.distance(at) <= cx.tol(freeform::POINT_HIT);
+        if let Some(mut click) = self.free_click {
+            let near = ev.pos.distance(click.at) <= cx.tol(freeform::POINT_HIT);
             if ev.kind == PointerKind::DoubleClick && near {
                 self.free_click = None;
                 if let Some(a) = FreeformAnnotator::of(cx) {
@@ -867,10 +881,11 @@ impl Tool for GradientTool {
                 return vec![Action::Cancel];
             }
             if ev.kind == PointerKind::Down && near {
-                if presses == 0 {
+                if click.presses == 0 {
                     // The first press after the joining release can be the second click of the
                     // double-click that cancels the join.
-                    self.free_click = Some((at, 1));
+                    click.presses = 1;
+                    self.free_click = Some(click);
                 } else {
                     // A second press is a later double-click: commit the join.
                     self.free_click = None;
@@ -912,7 +927,7 @@ impl Tool for GradientTool {
                     }
                     if self.free_click.is_none() && actions.iter().any(|a| matches!(a, Action::Exec(cmd, _) if cmd == "paint.freeform.connectPoints"))
                     {
-                        self.free_click = Some((ev.pos, 0));
+                        self.free_click = Some(FreeClick { at: ev.pos, presses: 0, waited: 0.0 });
                         out.push(Action::Begin("Gradient".into()));
                     }
                     out.extend(actions);
@@ -957,6 +972,27 @@ impl Tool for GradientTool {
         }
         matches!(key, ToolKey::Delete | ToolKey::Backspace | ToolKey::Left | ToolKey::Right)
             && cx.gradient_stop.is_some_and(|i| Annotator::of(cx).is_some_and(|a| i < a.gradient.stops.len()))
+    }
+
+    /// Counts the time since a joining release while no press is held: once the double-click time
+    /// has passed, a later press cannot be the second click of a double-click, so the join commits.
+    fn tick(&mut self, _cx: &ToolContext, dt: f64) -> Vec<Action> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return vec![];
+        }
+        let Some(click) = self.free_click.as_mut().filter(|_| self.free.is_none() && self.gesture.is_none()) else {
+            return vec![];
+        };
+        click.waited += dt;
+        if click.waited < MULTI_CLICK_TIME {
+            return vec![];
+        }
+        self.free_click = None;
+        vec![Action::Commit]
+    }
+
+    fn wants_ticks(&self) -> bool {
+        self.free_click.is_some() && self.free.is_none() && self.gesture.is_none()
     }
 
     /// A dropped drag is canceled as by Escape. A dropped click does nothing, and the line Lines

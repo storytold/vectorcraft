@@ -413,7 +413,11 @@ impl Gesture {
             && self.mode == a.freeform.mode
             && self.points == a.freeform.points
             && self.lines == a.freeform.lines
-            && self.add_join.as_ref().is_none_or(|j| a.selected(cx) == Some(j.from))
+            && self.add_join.as_ref().is_none_or(|j| {
+                // Check the start point on the pressed paint: a Fill/Stroke or Appearance row change
+                // hides it from `cx.freeform_point` but does not move the selection on that paint.
+                cx.freeform_point_on(self.id, self.item, self.stroke).filter(|i| *i < a.freeform.points.len()) == Some(j.from)
+            })
     }
 }
 
@@ -459,10 +463,11 @@ fn select_gesture(g: &Gesture, index: usize) -> Action {
     }
 }
 
-/// Select the gesture's point only while the pressed paint still has the focus: `selectPoint`
-/// acts on the focused paint, so after a Fill/Stroke focus switch it would select the other paint's point.
+/// Select the gesture's point only while the pressed paint still has the focus: `selectPoint` acts
+/// on the focused paint, so after a Fill/Stroke focus switch or an Appearance row change it would
+/// select the other paint's or row's point.
 fn select_focused(cx: &ToolContext, g: &Gesture, index: usize) -> Option<Action> {
-    (g.stroke == !cx.fill_active).then(|| select_gesture(g, index))
+    (g.stroke == !cx.fill_active && g.owner.item() == cx.appearance_item).then(|| select_gesture(g, index))
 }
 
 /// Is `p` on selected art or on the object whose points the annotator shows, such as the compound
@@ -757,7 +762,9 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
                 let params = on_press_proxy(cx, &g, json!({ "at": at, "line": false }));
                 return vec![Action::Exec("paint.freeform.addPoint".into(), params)];
             };
-            let mut params = json!({ "at": at, "line": true });
+            // The start point is the one the press saw selected on its paint, passed explicitly so
+            // the join stays on that paint after a Fill/Stroke or Appearance row change.
+            let mut params = json!({ "at": at, "line": true, "from": j.from });
             if let Some(l) = j.line {
                 params["lineIndex"] = json!(l);
             }
@@ -935,8 +942,12 @@ mod tests {
                 *preview = false;
             }
         };
-        let add = |x: f64, y: f64, line: bool| {
-            Action::Exec("paint.freeform.addPoint".into(), json!({"at": [x, y], "line": line, "stroke": false, "item": null}))
+        let add = |x: f64, y: f64, line: bool, from: Option<usize>| {
+            let mut params = json!({"at": [x, y], "line": line, "stroke": false, "item": null});
+            if let Some(from) = from {
+                params["from"] = json!(from);
+            }
+            Action::Exec("paint.freeform.addPoint".into(), params)
         };
         for (outline, path_only) in [(true, false), (false, true), (false, false)] {
             let case = format!("outline {outline}, path only {path_only}");
@@ -947,7 +958,7 @@ mod tests {
             (cx.outline, cx.path_only, cx.type_path_only) = (outline, path_only, path_only);
             let mut t = GradientTool::default();
             cx.freeform_point = Some(2);
-            assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, false)], "{case}");
+            assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, false, None)], "{case}");
             assert_eq!(click(&mut t, &cx, 400.0, 400.0), vec![select(None)], "{case}");
             // Lines mode: a line starts at the selected point, the rubber band follows the
             // pointer over the fill and a click there extends the line.
@@ -961,7 +972,7 @@ mod tests {
             t.pointer(&cx, &ev(PointerKind::Move, 140.0, 150.0));
             let dashed = t.overlays(&cx).iter().filter(|o| matches!(o, Overlay::Path { dashed: true, .. })).count();
             assert_eq!(dashed, 2, "the rubber band and the spread ring, {case}");
-            assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, true)], "{case}");
+            assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, true, Some(2))], "{case}");
             assert_eq!(click(&mut t, &cx, 400.0, 400.0), vec![select(None)], "{case}");
             assert!(!t.claims_key(&cx, ToolKey::Escape), "off the painted art the line ended, {case}");
         }
@@ -982,7 +993,7 @@ mod tests {
             a,
             vec![Action::Exec(
                 "paint.freeform.addPoint".into(),
-                json!({"at": [190.0, 190.0], "line": true, "lineIndex": 0, "stroke": false, "item": null})
+                json!({"at": [190.0, 190.0], "line": true, "from": 1, "lineIndex": 0, "stroke": false, "item": null})
             )]
         );
         t.pointer(&cx, &ev(PointerKind::Down, 120.0, 121.0));
@@ -1025,7 +1036,8 @@ mod tests {
         let dashed = |t: &GradientTool, cx: &ToolContext| t.overlays(cx).iter().filter(|o| matches!(o, Overlay::Path { dashed: true, .. })).count();
         assert_eq!(dashed(&t, &cx), 2, "the rubber band and the selected point's spread ring");
         // A click inside the art adds a new point joined from it.
-        let add = Action::Exec("paint.freeform.addPoint".into(), json!({"at": [140.0, 150.0], "line": true, "stroke": false, "item": null}));
+        let add =
+            Action::Exec("paint.freeform.addPoint".into(), json!({"at": [140.0, 150.0], "line": true, "from": 0, "stroke": false, "item": null}));
         assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add]);
         // Clicking the selected point again joins nothing.
         cx.freeform_point = Some(1);
@@ -1094,7 +1106,7 @@ mod tests {
         // A click on the art joins the new point to the active line too.
         let add = Action::Exec(
             "paint.freeform.addPoint".into(),
-            json!({"at": [140.0, 140.0], "line": true, "lineIndex": 1, "stroke": false, "item": null}),
+            json!({"at": [140.0, 140.0], "line": true, "from": 2, "lineIndex": 1, "stroke": false, "item": null}),
         );
         assert_eq!(click(&mut t, &cx, 140.0, 140.0), vec![Action::Commit, add]);
     }
@@ -1320,7 +1332,7 @@ mod tests {
             t.pointer(&cx, &ev(PointerKind::Up, 140.0, 150.0)),
             vec![Action::Exec(
                 "paint.freeform.addPoint".into(),
-                json!({"at": [140.0, 150.0], "line": true, "lineIndex": 0, "stroke": false, "item": null})
+                json!({"at": [140.0, 150.0], "line": true, "from": 1, "lineIndex": 0, "stroke": false, "item": null})
             )]
         );
         // A click on a directly joined neighbor selects its point only while the pressed paint
@@ -1364,7 +1376,8 @@ mod tests {
         }
         let mut cx = cx(&d, &s, &p);
         cx.freeform_point = Some(3);
-        let add = Action::Exec("paint.freeform.addPoint".into(), json!({"at": [150.0, 150.0], "line": true, "stroke": false, "item": null}));
+        let add =
+            Action::Exec("paint.freeform.addPoint".into(), json!({"at": [150.0, 150.0], "line": true, "from": 3, "stroke": false, "item": null}));
         assert_eq!(click(&mut t, &cx, 150.0, 150.0), vec![add]);
     }
 
@@ -1389,7 +1402,7 @@ mod tests {
         cx.freeform_point = Some(1);
         let add = Action::Exec(
             "paint.freeform.addPoint".into(),
-            json!({"at": [150.0, 160.0], "line": true, "lineIndex": 1, "stroke": false, "item": null}),
+            json!({"at": [150.0, 160.0], "line": true, "from": 1, "lineIndex": 1, "stroke": false, "item": null}),
         );
         assert_eq!(click(&mut t, &cx, 150.0, 160.0), vec![add]);
     }
@@ -1447,7 +1460,8 @@ mod tests {
         assert_eq!(click(&mut t, &cx, 180.0, 120.0), vec![select(Some(1))]);
         assert_eq!(t.lines.line, None, "the Fill line is not inherited by Stroke");
         cx.freeform_point = Some(1);
-        let add = Action::Exec("paint.freeform.addPoint".into(), json!({"at": [140.0, 150.0], "line": true, "stroke": true, "item": null}));
+        let add =
+            Action::Exec("paint.freeform.addPoint".into(), json!({"at": [140.0, 150.0], "line": true, "from": 1, "stroke": true, "item": null}));
         assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add], "no stale lineIndex from Fill");
     }
 
@@ -1457,11 +1471,15 @@ mod tests {
         let p = paint();
         let mut cx = cx(&d, &s, &p);
         let mut t = GradientTool::default();
-        let add = |x: f64, y: f64, line: bool| {
-            Action::Exec("paint.freeform.addPoint".into(), json!({"at": [x, y], "line": line, "stroke": false, "item": null}))
+        let add = |x: f64, y: f64, line: bool, from: Option<usize>| {
+            let mut params = json!({"at": [x, y], "line": line, "stroke": false, "item": null});
+            if let Some(from) = from {
+                params["from"] = json!(from);
+            }
+            Action::Exec("paint.freeform.addPoint".into(), params)
         };
         // The first click starts a line; the engine selects each new point, which the next joins.
-        assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, false)]);
+        assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, false, None)]);
         // (The engine selects the new point; any existing one stands in for it here.)
         cx.freeform_point = Some(2);
         assert!(t.claims_key(&cx, ToolKey::Escape));
@@ -1475,19 +1493,19 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Move, 170.0, 160.0));
         assert_eq!(dashed(&t, &cx), 2, "the rubber band returns with the pointer");
         // A click inside the object extends the line.
-        assert_eq!(click(&mut t, &cx, 170.0, 160.0), vec![add(170.0, 160.0, true)]);
+        assert_eq!(click(&mut t, &cx, 170.0, 160.0), vec![add(170.0, 160.0, true, Some(2))]);
         // Escape ends the line: the next click starts another.
         assert!(t.key(&cx, ToolKey::Escape, Default::default()).is_empty());
         assert!(!t.claims_key(&cx, ToolKey::Escape));
         assert_eq!(dashed(&t, &cx), 1);
-        assert_eq!(click(&mut t, &cx, 130.0, 170.0), vec![add(130.0, 170.0, false)]);
+        assert_eq!(click(&mut t, &cx, 130.0, 170.0), vec![add(130.0, 170.0, false, None)]);
         // Points mode never joins.
         let (d, s) = doc(FreeformMode::Points);
         let mut cx = crate::testutil::cx(&d, &s, &p);
         cx.freeform_point = Some(0);
         let mut t = GradientTool::default();
         click(&mut t, &cx, 120.0, 120.0);
-        assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, false)]);
+        assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, false, None)]);
         assert!(!t.claims_key(&cx, ToolKey::Escape));
     }
 
@@ -1504,29 +1522,33 @@ mod tests {
         let p = paint();
         let mut cx = cx(&d, &s, &p);
         let mut t = GradientTool::default();
-        let add = |x: f64, y: f64, line: bool| {
-            Action::Exec("paint.freeform.addPoint".into(), json!({"at": [x, y], "line": line, "stroke": false, "item": null}))
+        let add = |x: f64, y: f64, line: bool, from: Option<usize>| {
+            let mut params = json!({"at": [x, y], "line": line, "stroke": false, "item": null});
+            if let Some(from) = from {
+                params["from"] = json!(from);
+            }
+            Action::Exec("paint.freeform.addPoint".into(), params)
         };
         let dashed = |t: &GradientTool, cx: &ToolContext| t.overlays(cx).iter().filter(|o| matches!(o, Overlay::Path { dashed: true, .. })).count();
-        assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, false)]);
+        assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, false, None)]);
         cx.freeform_point = Some(2);
         // Inside the object, over the other art as well, the line stays open.
         t.pointer(&cx, &ev(PointerKind::Move, 130.0, 130.0));
         t.pointer(&cx, &ev(PointerKind::Move, 180.0, 190.0));
         assert!(t.claims_key(&cx, ToolKey::Escape));
-        assert_eq!(click(&mut t, &cx, 150.0, 140.0), vec![add(150.0, 140.0, true)]);
+        assert_eq!(click(&mut t, &cx, 150.0, 140.0), vec![add(150.0, 140.0, true, Some(2))]);
         // Out of the object (here still over the other art) and back: the line has ended.
         t.pointer(&cx, &ev(PointerKind::Move, 210.0, 210.0));
         assert!(!t.claims_key(&cx, ToolKey::Escape), "no line is left for Escape to end");
         t.pointer(&cx, &ev(PointerKind::Move, 170.0, 130.0));
         assert_eq!(dashed(&t, &cx), 1, "only the spread ring: no rubber band");
-        assert_eq!(click(&mut t, &cx, 170.0, 130.0), vec![add(170.0, 130.0, false)]);
+        assert_eq!(click(&mut t, &cx, 170.0, 130.0), vec![add(170.0, 130.0, false, None)]);
         // The next click joins the new line.
-        assert_eq!(click(&mut t, &cx, 130.0, 170.0), vec![add(130.0, 170.0, true)]);
+        assert_eq!(click(&mut t, &cx, 130.0, 170.0), vec![add(130.0, 170.0, true, Some(2))]);
         // Out past an edge with no other art there ends it too.
         t.pointer(&cx, &ev(PointerKind::Move, 60.0, 150.0));
         t.pointer(&cx, &ev(PointerKind::Move, 140.0, 160.0));
-        assert_eq!(click(&mut t, &cx, 140.0, 160.0), vec![add(140.0, 160.0, false)]);
+        assert_eq!(click(&mut t, &cx, 140.0, 160.0), vec![add(140.0, 160.0, false, None)]);
     }
 
     /// The object's stroke is part of the object: moving onto it past the filled area keeps the
@@ -1550,7 +1572,10 @@ mod tests {
             t.pointer(&cx, &ev(PointerKind::Move, 206.0, 150.0));
             assert!(t.claims_key(&cx, ToolKey::Escape), "on the stroke the line stays open (Preview {preview})");
             if preview {
-                let add = Action::Exec("paint.freeform.addPoint".into(), json!({"at": [160.0, 150.0], "line": true, "stroke": false, "item": null}));
+                let add = Action::Exec(
+                    "paint.freeform.addPoint".into(),
+                    json!({"at": [160.0, 150.0], "line": true, "from": 2, "stroke": false, "item": null}),
+                );
                 assert_eq!(click(&mut t, &cx, 160.0, 150.0), vec![add]);
             }
             t.pointer(&cx, &ev(PointerKind::Move, 230.0, 150.0));
@@ -1699,10 +1724,14 @@ mod tests {
         let p = paint();
         let mut cx = cx(&d, &s, &p);
         let mut t = GradientTool::default();
-        let add = |x: f64, y: f64, line: bool| {
-            Action::Exec("paint.freeform.addPoint".into(), json!({"at": [x, y], "line": line, "stroke": false, "item": null}))
+        let add = |x: f64, y: f64, line: bool, from: Option<usize>| {
+            let mut params = json!({"at": [x, y], "line": line, "stroke": false, "item": null});
+            if let Some(from) = from {
+                params["from"] = json!(from);
+            }
+            Action::Exec("paint.freeform.addPoint".into(), params)
         };
-        assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, false)]);
+        assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, false, None)]);
         cx.freeform_point = Some(2);
         assert!(t.claims_key(&cx, ToolKey::Escape));
         // The engine sends the release after the drop.
@@ -1710,7 +1739,7 @@ mod tests {
         assert!(t.drop_press(&cx).is_empty());
         assert!(t.pointer(&cx, &ev(PointerKind::Up, 170.0, 160.0)).is_empty(), "the dropped click adds no point");
         assert!(t.claims_key(&cx, ToolKey::Escape), "the line stays open");
-        assert_eq!(click(&mut t, &cx, 160.0, 140.0), vec![add(160.0, 140.0, true)]);
+        assert_eq!(click(&mut t, &cx, 160.0, 140.0), vec![add(160.0, 140.0, true, Some(2))]);
         t.pointer(&cx, &ev(PointerKind::Down, 120.0, 121.0));
         let a = t.pointer(&cx, &ev(PointerKind::Drag, 130.0, 140.0));
         assert_eq!(a[0], select(Some(0)), "the drag selects the point the press would have joined");

@@ -2155,6 +2155,11 @@ impl Session {
         if self.plugin_calls_open() {
             return Err(EngineError::PluginBusy);
         }
+        // A held interaction the tool kept open (the Gradient tool's joined click) becomes its own
+        // undo step first, so the dialog's or panel's edit does not start from the snapshot before it.
+        if self.active().is_some_and(|st| st.interaction.is_some()) && self.tool.take_held_interaction_commit() {
+            self.commit_interaction()?;
+        }
         // Typing in progress is kept first: a drag or a dialog's preview would otherwise start
         // from the snapshot taken before the typing, and drop it (#1881).
         if label != "Typing" && cmd::typing_in_progress(self) {
