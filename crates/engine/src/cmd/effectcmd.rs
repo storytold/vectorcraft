@@ -329,6 +329,42 @@ impl Session {
         let cmd = if index.is_some() { "effect.setParams" } else { "effect.apply" };
         effect_targets(self, p, item_target(self, p, cmd)?, index, cmd)
     }
+
+    /// Can the effects of `node`, an object of the active document, those of its fill or stroke `item`
+    /// when given, have `onArt` on?
+    pub fn accepts_on_art(&self, node: &Node, item: Option<usize>) -> bool {
+        self.active().is_some_and(|st| accepts_on_art(&st.doc, node, item))
+    }
+
+    /// Returns the `onArt` default (on) for a new effect without reading `onArt` or `defaultOnArt` in `p`.
+    /// With `index`, returns the shared setting for the edited effects, with an absent option treated as off.
+    /// Returns `None` if the targets can't be resolved, there are no targets, the option is unsupported,
+    /// or the edited effects disagree.
+    pub fn effect_on_art(&self, id: &str, p: &Value, index: Option<usize>) -> Option<bool> {
+        if !effects::takes_on_art(id) {
+            return None;
+        }
+        let targets = self.effect_dialog_targets(p, index).ok()?;
+        let d = &self.doc().ok()?.doc;
+        let mut shared = None;
+        for (node, at, k) in targets {
+            let n = d.node(node)?;
+            let on = if index.is_some() {
+                // An edit leaves a target with no effect at the index as it is.
+                let Some(e) = n.appearance.effects_at(at).and_then(|fx| fx.get(k)) else { continue };
+                if e.id != id {
+                    return None;
+                }
+                e.params.get(ON_ART) == Some(&Value::Bool(true))
+            } else {
+                true
+            };
+            if !accepts_on_art(d, n, at) || *shared.get_or_insert(on) != on {
+                return None;
+            }
+        }
+        shared
+    }
 }
 
 pub(crate) fn effect_targets(s: &Session, p: &Value, item: ItemTarget, index: Option<usize>, cmd: &str) -> Result<Vec<EffectTarget>> {

@@ -2508,6 +2508,30 @@ mod tests {
         assert_eq!(updated["params"]["frequency"].as_f64(), Some(27.0), "entry params updated in place: {updated}");
     }
 
+    /// Effect Settings… of a recorded Convert to Shape has no Apply to Fills and Strokes box, also with a path selected,
+    /// and OK keeps the entry's `onArt`.
+    #[test]
+    fn effect_settings_keeps_the_entrys_on_art() {
+        let effect = "convertToShape.ellipse";
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        let drawn = run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }))["id"].as_u64().unwrap();
+        run(&mut app, "effect.apply", json!({ "ids": [drawn], "effect": effect, "params": { "onArt": false } }));
+        let entry_id = entry_ids(&app, "effect.apply")[0];
+        let stored = |app: &VectorcraftApp| app.session.active().unwrap().action_studio.find_entry(entry_id).unwrap().params.clone();
+        let recorded = stored(&app);
+        crate::dialogs::effect::open_for_action_studio(&mut app, entry_id, effect, recorded).unwrap();
+        let open = app.effect_dialogs.effect.as_ref().unwrap();
+        assert_eq!(open.cx.on_art, None);
+        let (ctx, dialog_id) = (app.ui_ctx.clone().unwrap(), open.id);
+        app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog_id, "extraW", json!(27.0))).unwrap();
+        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog_id));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let updated = stored(&app);
+        assert_eq!((updated["params"]["extraW"].as_f64(), &updated["params"]["onArt"]), (Some(27.0), &json!(false)), "{updated}");
+    }
+
     #[test]
     fn vector_halftone_command_reopens_and_updates_in_place() {
         use craft::ui::patterns::form_dialogs::HostedParamDialog;
