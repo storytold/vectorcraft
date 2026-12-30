@@ -18,7 +18,6 @@ use craft::ui::dialog::DialogId; // PLAN: assumed path of `DialogId` in the craf
 use craft::ui::layout_components::Row;
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::memory::SaveKey;
-use egui::Response;
 use serde_json::{Map, Value, json};
 
 use super::form::{fields_of, grid_params, paired};
@@ -59,7 +58,7 @@ fn locked_angle(angle: f64, lock: Option<&str>) -> f64 {
 
 /// Accepts a direction set from outside the row: empty, or one of the two locked values.
 fn set_direction(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
-    let id = value.as_str().filter(|id| *id == "" || *id == CLOCKWISE || *id == COUNTERCLOCKWISE);
+    let id = value.as_str().filter(|id| id.is_empty() || *id == CLOCKWISE || *id == COUNTERCLOCKWISE);
     fields.set(key, FieldValue::Text(id.ok_or_else(|| format!("`{key}`: it takes `clockwise`, `counterclockwise` or empty"))?.to_owned()));
     Ok(())
 }
