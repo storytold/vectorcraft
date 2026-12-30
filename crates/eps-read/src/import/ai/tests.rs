@@ -32998,7 +32998,7 @@ fn a_multi_layer_mask_of_type_that_does_not_clip_leaves_its_objects_whole() {
         let groups = b.children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).count();
         let expected = if clips { (0, 1, 1) } else { (1, 2, 0) };
         assert_eq!((filled(a), filled(b), groups), expected, "{what}: {:?}", r.doc.layers);
-        assert_eq!(r.warnings.iter().any(|w| w.contains("clipping group in each layer")), clips, "{what}: {:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w == read::PER_LAYER), clips, "{what}: {:?}", r.warnings);
         for loss in [UNREAD_CMAP, MASK_NOT_CLIPPED] {
             assert_eq!(r.warnings.iter().any(|w| w == loss), warning == Some(loss), "{what}: {:?}", r.warnings);
         }
