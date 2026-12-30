@@ -956,6 +956,9 @@ pub(crate) struct LineStrokes {
     opacities: Vec<f32>,
     /// They are over some characters of the line alone: the line with its strokes.
     of: Option<Box<(TextLine, StrokeLayers)>>,
+    /// The [`undrawn_ink`](TextLine::undrawn_ink) of the line. Strokes over some of its characters get what is
+    /// theirs of it.
+    pub undrawn: Vec<(std::ops::Range<usize>, Rect)>,
 }
 
 /// The layers the strokes taken off a line are on, over it and over each other.
@@ -984,7 +987,13 @@ impl LineStrokes {
     /// ([`DrawnLine::place`]). Where one of them can't be, those of its layer are one object with
     /// all the text of the line, which is set as the line is: each layer makes at most one.
     pub fn finish(self, t: &TextObject, facts: &LineFacts) -> Vec<(TextObject, f32, LineFacts)> {
-        let Some(of) = self.of else { return self.lines.into_iter().filter_map(|(_, line)| line.finish()).collect() };
+        let undrawn = self.undrawn;
+        // The strokes of a layer with all the text of the line.
+        let with_all_text = |line: TextLine| {
+            let (t, opacity, told) = line.finish()?;
+            Some((t, opacity, LineFacts { undrawn_ink: undrawn.iter().map(|(_, ink)| *ink).collect(), ..told }))
+        };
+        let Some(of) = self.of else { return self.lines.into_iter().filter_map(|(_, line)| with_all_text(line)).collect() };
         let (of, layers) = *of;
         let line = DrawnLine::of(t, facts);
         // The layer that is one object, and where the objects of the layer finished last start.
@@ -1000,20 +1009,23 @@ impl LineStrokes {
             }
             let opacity = stroke.opacity;
             let Some(from) = stroke.over_from else {
-                finished.extend(stroke.finish());
+                finished.extend(with_all_text(stroke));
                 continue;
             };
+            let to = stroke.runs.iter().fold(from, |to, (.., text)| to.saturating_add(text.chars().count()));
             let Some((mut stroke, _, mut told)) = stroke.finish() else { continue };
             if let Some(back) = line.place(&mut stroke, from) {
                 if let Some(spacing) = &mut told.respace {
                     spacing.back = back;
                 }
                 told.over_from = Some(from);
+                let first = undrawn.partition_point(|(chars, _)| chars.end <= from);
+                told.undrawn_ink = undrawn.iter().skip(first).take_while(|(chars, _)| chars.start < to).map(|(_, ink)| *ink).collect();
                 finished.push((stroke, opacity, told));
                 continue;
             }
             finished.truncate(last.1);
-            finished.extend(of.stroked_whole(&layers, layer).finish());
+            finished.extend(with_all_text(of.stroked_whole(&layers, layer)));
             whole = Some(layer);
         }
         finished
@@ -1803,10 +1815,10 @@ impl TextLine {
         let blank = self.blank_strokes.iter().copied().filter(|&opacity| !stays(opacity));
         let opacities = layers.opacities.iter().copied().chain(blank).collect();
         let strokes = match first.filter(|_| shown_on.all(|on| on == first)) {
-            Some(layer) => LineStrokes { lines: vec![(layer, self.stroked_whole(&layers, layer))], opacities, of: None },
+            Some(layer) => LineStrokes { lines: vec![(layer, self.stroked_whole(&layers, layer))], opacities, of: None, undrawn: vec![] },
             None => {
                 let lines = self.stroked_pieces(&layers, &inks);
-                LineStrokes { lines, opacities, of: Some(Box::new((self.clone(), layers.clone()))) }
+                LineStrokes { lines, opacities, of: Some(Box::new((self.clone(), layers.clone()))), undrawn: vec![] }
             }
         };
         for ((look, ..), on) in self.runs.iter_mut().zip(&layers.runs) {
@@ -1916,16 +1928,22 @@ impl TextLine {
     }
 
     /// The ink of each run of replacement text that the file's glyphs don't draw, as the type is
-    /// [laid out](Self::laid_inks): [`PAST_ANY_PAGE`] where that isn't known.
-    pub fn undrawn_ink(&self) -> Vec<Rect> {
-        let shows = |(.., text): &(Look, f64, String)| !text.chars().all(is_space);
-        let undrawn: Vec<bool> = self.undrawn_runs().into_iter().zip(&self.runs).map(|(undrawn, run)| undrawn && shows(run)).collect();
-        if !undrawn.contains(&true) {
+    /// [laid out](Self::laid_inks): [`PAST_ANY_PAGE`] where that isn't known. With each, the characters of
+    /// the line that the run holds.
+    pub fn undrawn_ink(&self) -> Vec<(std::ops::Range<usize>, Rect)> {
+        let mut end = 0usize;
+        let run = |(undrawn, (.., text)): (bool, &(Look, f64, String))| {
+            let start = end;
+            end = end.saturating_add(text.chars().count());
+            (undrawn && !text.chars().all(is_space)).then_some(start..end)
+        };
+        let undrawn: Vec<Option<std::ops::Range<usize>>> = self.undrawn_runs().into_iter().zip(&self.runs).map(run).collect();
+        if undrawn.iter().all(Option::is_none) {
             return vec![];
         }
         let laid = self.laid_inks();
         let ink = |i: usize| laid.get(i).copied().filter(|ink| *ink != EVERYWHERE).unwrap_or(PAST_ANY_PAGE);
-        undrawn.into_iter().enumerate().filter(|(_, undrawn)| *undrawn).map(|(i, _)| ink(i)).collect()
+        undrawn.into_iter().enumerate().filter_map(|(i, chars)| Some((chars?, ink(i)))).collect()
     }
 
     /// Which runs hold replacement text that the file's glyphs don't draw.
@@ -4321,6 +4339,35 @@ mod tests {
                 let inks = [ink(0.0), ink(8.0), ink(8.0 + gap)];
                 assert_eq!(line.layers_that_touch(&layers, &inks), [touch], "ink {gap} points apart, round pen: {round_pen}");
             }
+        }
+    }
+
+    /// Strokes taken off apart from each other have the ink of their own replacement text alone, and those with
+    /// all the text of the line have the ink of all of it.
+    #[test]
+    fn strokes_apart_have_the_ink_of_their_own_undrawn_text() {
+        use TextContent::{Actual, Divided};
+        let at = |x: f64| Placement { origin: Point::new(x, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        let ink = |x: f64| Rect::new(x, 90.0, x + 8.0, 100.0);
+        for (stroked, want) in [
+            (vec![0.0, 40.0], vec![("a", Some(0), vec![ink(0.0)]), ("c", Some(2), vec![ink(40.0)])]),
+            (vec![0.0, 20.0, 40.0], vec![("abc", None, vec![ink(0.0), ink(20.0), ink(40.0)])]),
+        ] {
+            let (look, stroke) = filled_and_stroke();
+            let mut line = TextLine::new(at(0.0), 1.0);
+            for (x, content) in [(0.0, Actual("a")), (20.0, Divided("b")), (40.0, Divided("c"))] {
+                assert!(line.push_content(&look, at(x), 1.0, 20.0, content), "the glyph at {x}");
+            }
+            for x in &stroked {
+                assert!(line.stroke_actual(1, at(*x), 0.5, stroke.clone(), false), "the stroke at {x}");
+            }
+            let mut strokes = line.split_strokes();
+            strokes.undrawn = vec![(0..1, ink(0.0)), (1..2, ink(20.0)), (2..3, ink(40.0))];
+            let (t, _, facts) = line.finish().unwrap();
+            let told: Vec<(String, Option<usize>, Vec<Rect>)> =
+                strokes.finish(&t, &facts).into_iter().map(|(t, _, told)| (t.plain_text(), told.over_from, told.undrawn_ink)).collect();
+            let want: Vec<(String, Option<usize>, Vec<Rect>)> = want.into_iter().map(|(text, from, ink)| (text.to_string(), from, ink)).collect();
+            assert_eq!(told, want, "strokes at {stroked:?}");
         }
     }
 

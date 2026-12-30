@@ -3035,11 +3035,11 @@ impl<'p> Builder<'p> {
         let mut over: Vec<usize> = line.strokes_by_type().filter(unlike_type).map(|(at, _)| at).collect();
         over.append(&mut line.strokes_apart);
         over.sort_unstable();
-        let strokes = line.split_strokes();
+        let mut strokes = line.split_strokes();
         // Only type of a text object with text knockout on is compared by it.
-        let undrawn_ink = if glyphs.first().is_some_and(|g| g.text.object.is_some()) { line.undrawn_ink() } else { vec![] };
+        strokes.undrawn = if glyphs.first().is_some_and(|g| g.text.object.is_some()) { line.undrawn_ink() } else { vec![] };
         if let Some((mut t, opacity, mut facts)) = line.finish() {
-            facts.undrawn_ink = undrawn_ink;
+            facts.undrawn_ink = strokes.undrawn.iter().map(|(_, ink)| *ink).collect();
             let as_drawn = facts.as_drawn.take();
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
             let note = if conflict {
@@ -3240,14 +3240,12 @@ impl<'p> Builder<'p> {
         (round_stroke, replaced): (Option<Rect>, Option<Rect>),
     ) {
         let LineFacts { knockout_object, apart, fill_stroke, strokes_own_fills, .. } = facts;
-        let undrawn_ink = facts.undrawn_ink.clone();
         let line = self.id();
         if let Some(bounds) = round_stroke {
             self.pages.round_strokes.insert(line, bounds);
         }
         let over = strokes.finish(&t, &facts).into_iter().map(|(t, opacity, told)| {
-            let undrawn_ink = undrawn_ink.clone();
-            let facts = LineFacts { undrawn_ink, knockout_object, apart, fill_stroke, strokes_own_fills, as_drawn: None, over: Some(line), ..told };
+            let facts = LineFacts { knockout_object, apart, fill_stroke, strokes_own_fills, as_drawn: None, over: Some(line), ..told };
             (t, opacity, facts)
         });
         for (t, opacity, facts) in std::iter::once((t, opacity, facts)).chain(over) {
