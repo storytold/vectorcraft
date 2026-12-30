@@ -34,7 +34,7 @@ use craft::ui::table::Table;
 use craft::ui::text::TextField;
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, NodeId, NodeKind, VariableKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, VariableKind};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::fileio::lossy_source;
 use vectorcraft_engine::cmd::{VariableSort, VariableSortKey, variable_order};
@@ -281,7 +281,7 @@ struct Picked {
     selection_bound: bool,
     /// Make Text Dynamic needs one type object without an existing text variable.
     single_type: bool,
-    /// Make Image Dynamic needs exactly one image object.
+    /// Make Image Dynamic needs exactly one image object or placed document.
     single_image: bool,
     /// Make Graph Dynamic needs a selection of graph roots only.
     selection_graph: bool,
@@ -299,7 +299,7 @@ fn picked(st: &vectorcraft_engine::DocState) -> Picked {
             .is_none_or(|bound| !st.doc.variables.variables.iter().any(|v| v.kind == VariableKind::Text && bound.contains(&v.name))),
         _ => false,
     };
-    let single_image = matches!(selected, [one] if st.doc.node(*one).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))));
+    let single_image = matches!(selected, [one] if st.doc.node(*one).is_some_and(Node::takes_image_variable));
     let selection_graph = !selected.is_empty() && selected.iter().all(|id| st.doc.node(*id).is_some_and(|n| n.extras().graph.is_some()));
     Picked { has_selection: !selected.is_empty(), selection_bound, single_type, single_image, selection_graph }
 }

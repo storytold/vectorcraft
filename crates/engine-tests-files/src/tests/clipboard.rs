@@ -520,6 +520,46 @@ fn a_pasted_graph_brings_and_follows_its_label_styles_and_paints() {
     assert_eq!(graph_links(&s, ids_of(&v)[0]), (vec!["Brand".to_string(); 4], None, None));
 }
 
+/// Text pasted without formatting takes the document's Normal styles, its language and its black,
+/// whatever a swatch the copied objects use has for a color there.
+#[test]
+fn text_pasted_without_formatting_takes_the_documents_normal_styles() {
+    let mut s = session();
+    let r = swatched_rect(&mut s, "Brand", "#ff0000");
+    let t = id_of(&s.execute("text.create", &json!({"x": 20, "y": 90, "text": "One\nTwo", "size": 40, "color": "#00ff00"})).unwrap());
+    s.execute("text.setStyle", &json!({"ids": [t.0], "justify": "center"})).unwrap();
+    copy(&mut s, &[r, t]);
+
+    // A CMYK document's black, with no redefined style.
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+    s.execute("document.setup", &json!({"language": "German"})).unwrap();
+    let pasted = ids_of(&s.execute("edit.pasteWithoutFormatting", &json!({})).unwrap());
+    let NodeKind::Text(plain) = &node(&s, pasted[1]).kind else { panic!("not text") };
+    assert_eq!(plain.runs.len(), 1);
+    let style = &plain.runs[0].style;
+    assert_eq!((plain.plain_text().as_str(), style.size, style.language.as_deref()), ("One\nTwo", 12.0, Some("de")));
+    assert_eq!(style.fill, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+
+    // Redefined Normal styles, with a fill in a swatch named as one that comes with the paste.
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "rgb"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Brand", "color": "#0000ff", "global": true})).unwrap();
+    let blue = json!(linked(hex("#0000ff"), "Brand", 1.0));
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"size": 30.0, "tracking": 25.0, "fill": blue}})).unwrap();
+    s.execute("paraStyle.setAttrs", &json!({"name": "[Normal Paragraph Style]", "attrs": {"space_after": 6.0}})).unwrap();
+    let pasted = ids_of(&s.execute("edit.pasteWithoutFormatting", &json!({"swatchConflict": "add"})).unwrap());
+    assert_eq!(fill(&s, pasted[0]), linked(hex("#ff0000"), "Brand 2", 1.0));
+    let NodeKind::Text(styled) = &node(&s, pasted[1]).kind else { panic!("not text") };
+    assert_eq!(styled.runs.len(), 1);
+    let style = &styled.runs[0].style;
+    assert_eq!((style.size, style.tracking, style.style_name.as_deref()), (30.0, 25.0, None));
+    assert_eq!(style.fill, linked(hex("#0000ff"), "Brand", 1.0));
+    assert_eq!([0, 1].map(|i| styled.para_at(i).space_after), [6.0, 6.0]);
+    // It is measured at that size.
+    let height = |t: &vectorcraft_doc::TextObject| t.cached_bounds.unwrap().height();
+    let NodeKind::Text(source) = &s.clipboard.nodes[1].kind else { panic!("not text") };
+    assert!(height(styled) < height(source), "{} against {} at 40 pt", height(styled), height(source));
+}
+
 /// Each label of graph `id` (the text of its Axes and Legend groups) with its size and its first paragraph's format.
 fn graph_label_looks(s: &Session, id: NodeId) -> Vec<(String, f64, vectorcraft_doc::ParaStyle)> {
     let mut out = vec![];

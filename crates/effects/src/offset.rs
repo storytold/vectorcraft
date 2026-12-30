@@ -10,11 +10,16 @@ use vectorcraft_doc::Effect;
 /// wind like the shape around it, and an inset must not cut along edges inside the fill, where
 /// subpaths overlap or a path crosses itself. Open subpaths are outlined as [`try_offset_path`]
 /// outlines them, and a path whose outline is too complex to make or offset is offset as it is.
+/// If offsetting the fill outline fails, this reports an incomplete effect when the evaluation
+/// requires whole effects.
 pub fn offset_filled(path: &PathData, rule: FillRule, delta: f64, join: Join, miter_limit: f64) -> Result<PathData, PathOpsError> {
     // First, so that a path too complex to offset isn't swept for its outline.
     let offset = try_offset_path(path, delta, join, miter_limit)?;
     let Some(outline) = fill_outline(path, rule, delta < 0.0) else { return Ok(offset) };
-    Ok(try_offset_path(&outline, delta, join, miter_limit).unwrap_or(offset))
+    Ok(try_offset_path(&outline, delta, join, miter_limit).unwrap_or_else(|_| {
+        crate::note_incomplete_effect();
+        offset
+    }))
 }
 
 /// The outline of what `rule` fills in `path`, with the open subpaths, when the non-zero rule fills

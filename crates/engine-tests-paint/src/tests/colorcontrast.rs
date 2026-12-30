@@ -2026,9 +2026,10 @@ fn with_nothing_selected_the_color_is_drawn_as_new_art() {
     assert!((ratio(&quarter) - light).abs() < 1e-3, "the 50 % layer draws it at 25 %: {quarter}");
 }
 
-/// Staining replaces a spot-linked solid with an unlinked solid, even at a partial tint.
+/// A full stain gives a spot-linked solid the paint of the stain: no swatch for a plain color, which the
+/// Duotone recolors, and the swatch of a stain in a spot ink, which the Duotone skips.
 #[test]
-fn stained_spot_parts_are_recolored_but_unstained_parts_keep_their_link() {
+fn stained_spot_parts_take_the_swatch_link_of_the_stain() {
     let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
     let mut s = black_square();
     s.execute("swatch.new", &json!({"name": "Ink", "color": "#000080", "spot": true})).unwrap();
@@ -2044,9 +2045,14 @@ fn stained_spot_parts_are_recolored_but_unstained_parts_keep_their_link() {
     assert!(ratio(&plain) > 1.5, "the unstained spot keeps its link: {plain}");
     s.active_mut().unwrap().selection.symbol_part = None;
     s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
-    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path });
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: path.clone() });
     let stained = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
     assert!(ratio(&stained) < ratio(&plain) && ratio(&stained) < 1.01, "the unlinked stain is recolored white: {stained}");
+    s.active_mut().unwrap().selection.symbol_part = None;
+    s.execute("paint.setFill", &json!({"swatch": "Ink", "tint": 100})).unwrap();
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path });
+    let linked = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    assert!(ratio(&linked) > ratio(&plain), "the stain in the full ink is darker than half of it: {linked}");
 }
 
 /// Two selected navy objects with the same adjustment, one spot-linked and one unlinked.

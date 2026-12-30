@@ -3740,6 +3740,36 @@ fn deferred_commit_forwards_preview_warnings() {
     assert!(ui.iter().any(|r| matches!(r, UiRequest::Status(m) if m.contains("type"))), "{ui:?}");
 }
 
+#[test]
+fn deferred_commit_groups_both_font_warnings_in_one_request() {
+    use vectorcraft_tools::Action;
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let missing = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Hi", "font": "No Such Font Family"})).unwrap();
+    let sans = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Hi", "font": "Source Sans 3"})).unwrap();
+    set_pref(&mut s, "missingGlyphProtection", json!(false));
+    let params = json!({"ids": [missing["id"], sans["id"]], "style": "Black Wide"});
+
+    // With Real-time Drawing on, tool actions applied directly run the preview immediately.
+    set_pref(&mut s, "realTimeDrawing", json!(true));
+    let live = s.apply_actions(vec![Action::Begin("Character".into()), Action::Preview("text.setStyle".into(), params.clone())]).unwrap();
+    s.apply_actions(vec![Action::Cancel]).unwrap();
+
+    set_pref(&mut s, "realTimeDrawing", json!(false));
+    s.begin_interaction("Character").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().preview = Some(("text.setStyle".into(), params));
+    let ui = s.apply_actions(vec![Action::Commit]).unwrap();
+    let requests: Vec<_> = ui.iter().filter(|r| matches!(r, UiRequest::Warnings(_))).collect();
+    let [UiRequest::Warnings(warnings)] = requests.as_slice() else { panic!("expected one warning request: {ui:?}") };
+    assert!(
+        matches!(warnings.as_slice(), [family, style] if family.contains("No Such Font Family") && style.contains("Source Sans 3") && style.contains("Black Wide")),
+        "{warnings:?}"
+    );
+    let live_requests: Vec<_> = live.iter().filter(|r| matches!(r, UiRequest::Warnings(_))).collect();
+    assert_eq!(live_requests, requests);
+}
+
 /// A session with a rectangle selected, and type too with `with_type`, tool `tool` chosen,
 /// Real-time Drawing off, and an interaction labeled `label` whose deferred Bloat preview warns
 /// that type is skipped when type is selected.
@@ -3769,6 +3799,7 @@ fn settling_a_deferred_preview_keeps_its_warning() {
     assert_eq!(r["undone"], "Bloat", "{r}");
     assert!(r["warning"].as_str().is_some_and(|w| w.contains("type")), "{r}");
     assert_eq!(r["previewWarning"], r["warning"], "{r}");
+    assert_eq!(r["warningDetails"], json!([r["warning"]]), "{r}");
     assert_eq!(s.doc().unwrap().history.undo.len(), before, "the preview was a step of its own, and Undo took it back");
     let r = s.execute("edit.redo", &json!({})).unwrap();
     assert!(r.get("warning").is_none() && r.get("previewWarning").is_none(), "nothing was settled: {r}");

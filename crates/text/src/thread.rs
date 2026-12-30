@@ -4,8 +4,10 @@
 //! testing need nothing special; after an edit the engine joins the slices and re-distributes them
 //! with [`distribute`].
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
+use craft_geom::Affine;
 use vectorcraft_doc::text::ListCounts;
 use vectorcraft_doc::{CharStyle, ParaStyle, PolytonicEnds, RubySpan, TextKind, TextObject, TextRun, TypeFragment};
 
@@ -18,6 +20,164 @@ pub fn story(frames: &[&TextObject]) -> Vec<TextRun> {
     let mut runs: Vec<TextRun> = frames.iter().flat_map(|f| f.runs.iter().cloned()).collect();
     normalize(&mut runs);
     runs
+}
+
+/// [`story`] for one type object placed by `to` to hold: the patterns and placed gradients of every
+/// frame's characters stay where the document has them.
+pub fn story_placed(frames: &[&TextObject], to: Affine) -> Vec<TextRun> {
+    let mut runs = story(frames);
+    if let Some(spaces) = PaintSpaces::of(&runs, frames) {
+        spaces.place(&mut runs, 0, to);
+    }
+    runs
+}
+
+/// `runs`, the [`story`] that the frames `held` hold, as [`distribute`] fits it into frames: with its
+/// patterns and placed gradients all in one space, so that characters are in one run when they are
+/// painted alike on the page. A letter pair joins into one glyph only within a run.
+pub fn runs_to_fit<'a>(runs: &'a [TextRun], held: &[&TextObject]) -> Cow<'a, [TextRun]> {
+    let Some(spaces) = PaintSpaces::of(runs, held) else { return Cow::Borrowed(runs) };
+    let Some(to) = spaces.fitted_in() else { return Cow::Borrowed(runs) };
+    let mut fitted = runs.to_vec();
+    spaces.place(&mut fitted, 0, to);
+    Cow::Owned(fitted)
+}
+
+/// Keep the patterns and placed gradients of `parts` where the document has them. `parts` are the
+/// slices of [`runs_to_fit`] of `runs` and `held`, each for type placed by the transform at its place
+/// in `to`.
+pub fn place_paints(parts: &mut [Slice], runs: &[TextRun], held: &[&TextObject], to: impl IntoIterator<Item = Affine>) {
+    let Some(spaces) = PaintSpaces::of(runs, held) else { return };
+    let fitted_in = spaces.fitted_in();
+    let mut rest = Rest { runs, run: 0, skip: 0, raw: true, len: runs_len(runs) };
+    let mut start = 0;
+    for (part, to) in parts.iter_mut().zip(to) {
+        let len = runs_len(&part.runs);
+        match fitted_in {
+            // A frame without text has the style of the story as it was fitted.
+            Some(from) if len == 0 => part.runs.iter_mut().for_each(|r| {
+                map_paints(&mut r.style, from, to);
+            }),
+            _ => {
+                if fitted_in.is_some() {
+                    part.runs = rest.slice(0, len);
+                }
+                spaces.place(&mut part.runs, start, to);
+            }
+        }
+        rest = rest.after(len);
+        start += len;
+    }
+}
+
+/// The text spaces that the patterns and placed gradients of a story are in: a frame's are in its
+/// own.
+struct PaintSpaces {
+    /// Where the text of each stretch of frames in one space ends in the story, and the transform of
+    /// that space. Frames without text are left out, unless no frame has any.
+    ends: Vec<(usize, Affine)>,
+}
+
+impl PaintSpaces {
+    /// The spaces of `runs`, the story of `frames`, or `None` when no character has such a paint. The
+    /// characters' styles can differ from the frames': a frame can take the paragraph style of the one
+    /// before it.
+    fn of(runs: &[TextRun], frames: &[&TextObject]) -> Option<Self> {
+        if !runs.iter().any(|r| r.style.has_placed_paints()) {
+            return None;
+        }
+        let mut ends: Vec<(usize, Affine)> = vec![];
+        let mut at = 0;
+        for f in frames {
+            let len = runs_len(&f.runs);
+            at += len;
+            match ends.last_mut() {
+                _ if len == 0 => {}
+                Some((end, xf)) if *xf == f.xf => *end = at,
+                _ => ends.push((at, f.xf)),
+            }
+        }
+        if ends.is_empty() {
+            ends.push((0, frames.first()?.xf));
+        }
+        Some(Self { ends })
+    }
+
+    /// The space [`runs_to_fit`] puts the story in, or `None` when all of it is in one already.
+    fn fitted_in(&self) -> Option<Affine> {
+        match self.ends.as_slice() {
+            [(_, first), _, ..] => Some(*first),
+            _ => None,
+        }
+    }
+
+    /// The space of byte `at` of the story and where it ends. The end of the story is in the space of
+    /// the last character.
+    fn at(&self, at: usize) -> Option<(usize, Affine)> {
+        let i = self.ends.partition_point(|(end, _)| *end <= at);
+        self.ends.get(i).or(self.ends.last()).copied()
+    }
+
+    /// Map the paints of `runs`, the story's text from byte `start`, into the space of type placed by
+    /// `to`. Text that was in that space already keeps its paints as they are, and a paint mapped to
+    /// within rounding of the one beside it takes that one.
+    fn place(&self, runs: &mut Vec<TextRun>, start: usize, to: Affine) {
+        let (mut at, count) = (start, runs.len());
+        let mut out: Vec<(TextRun, bool)> = Vec::with_capacity(runs.len());
+        for mut run in runs.drain(..) {
+            let len = run.text.len();
+            let placed = run.style.has_placed_paints();
+            let mut done = 0;
+            // The story joins equal runs of frames in different spaces, whose paints differ on the page.
+            while placed
+                && let Some((end, from)) = self.at(at + done)
+                && let Some(cut) = end.checked_sub(at).filter(|cut| (done + 1..len).contains(cut) && run.text.is_char_boundary(*cut))
+            {
+                let mut style = run.style.clone();
+                let moved = map_paints(&mut style, from, to);
+                out.push((TextRun { text: run.text[done..cut].into(), style, inline: run.inline.clone() }, moved));
+                // A glyph choice is for the run's first character.
+                run.style.glyph_alternate = None;
+                done = cut;
+            }
+            let moved = self.at(at + done).is_some_and(|(_, from)| map_paints(&mut run.style, from, to));
+            if done > 0 {
+                run.text = run.text[done..].into();
+            }
+            at += len;
+            out.push((run, moved));
+        }
+        let changed = out.len() != count || out.iter().any(|(_, moved)| *moved);
+        for i in 0..out.len() {
+            let (before, rest) = out.split_at_mut(i);
+            let Some(((run, true), after)) = rest.split_first_mut() else { continue };
+            if let Some((beside, _)) = before.last() {
+                run.style.snap_placed_paints(&beside.style);
+            }
+            if let Some((beside, false)) = after.first() {
+                run.style.snap_placed_paints(&beside.style);
+            }
+        }
+        runs.extend(out.into_iter().map(|(run, _)| run));
+        if changed {
+            normalize(runs);
+        }
+    }
+}
+
+/// Map the patterns and placed gradients of `style` from type placed by `from` to type placed by
+/// `to`, so that they stay where the document has them. Returns whether they were mapped: paints
+/// already in that space, and those for type flattened to a line or a point, stay as they are.
+pub fn map_paints(style: &mut CharStyle, from: Affine, to: Affine) -> bool {
+    if from == to || !style.has_placed_paints() {
+        return false;
+    }
+    let map = to.inverse() * from;
+    if !map.is_finite() {
+        return false;
+    }
+    style.transform_placed_paints(map);
+    true
 }
 
 /// Every frame's ruby in story byte coordinates.

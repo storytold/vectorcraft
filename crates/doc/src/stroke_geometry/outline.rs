@@ -473,7 +473,7 @@ fn hit_outline(st: &StrokeLayer, bp: &BezPath, width: f64, probe: impl FnOnce(&H
 
 /// Put `entry` first in `memo` and drop the oldest entries past `limit` or past
 /// [`HIT_OUTLINE_ELEMENT_LIMIT`] of what `elements` counts.
-fn keep_recent<T>(memo: &mut Vec<T>, entry: T, limit: usize, elements: impl Fn(&T) -> usize) {
+pub(super) fn keep_recent<T>(memo: &mut Vec<T>, entry: T, limit: usize, elements: impl Fn(&T) -> usize) {
     let mut total = elements(&entry);
     let kept = memo
         .iter()

@@ -210,6 +210,8 @@ pub struct LegacyAiOutput {
     pub warnings: Vec<String>,
     /// Notes on what the options asked for: hidden objects left out or written visible.
     pub setting_notes: Vec<String>,
+    /// How the type was written.
+    pub written_type: vectorcraft_text::WrittenType,
 }
 
 /// Whether image node `n` of `doc` is written as a 1-bit image mask in its colorize color
@@ -376,6 +378,9 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
     let mut prepared = doc.clone();
     // The symbols whose hidden objects are written, and the symbol that each copy among them is of.
     let (in_hidden, copies) = if hidden == HiddenObjects::Omit { split_symbols(doc, &mut prepared) } else { Default::default() };
+    // The type is laid out by all of the art of the symbols in it.
+    let whole = prepared.clone();
+    prepared.keep_inline_sizes_of(&whole);
     let sampled = symbols_sampled(&prepared);
     let unsampled = prepared.symbols.iter_mut().filter(|s| !sampled.contains(&s.name));
     prepared.layers.iter_mut().chain(unsampled.map(|s| &mut s.art)).for_each(empty_masks);
@@ -1908,7 +1913,8 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: boo
         0 => 0,
         definitions => w.body.lines().filter(|l| !l.starts_with('%')).count().saturating_mul(2).saturating_add(definitions),
     };
-    Ok((LegacyAiOutput { bytes: s.into_bytes(), warnings: w.warnings, setting_notes: w.setting_notes }, most))
+    let out = LegacyAiOutput { bytes: s.into_bytes(), warnings: w.warnings, setting_notes: w.setting_notes, written_type: w.written_type };
+    Ok((out, most))
 }
 
 #[cfg(test)]

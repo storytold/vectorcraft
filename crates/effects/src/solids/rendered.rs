@@ -166,7 +166,7 @@ pub(crate) fn draw_recolored(
     if let Some(message) = fallback {
         warning.get_or_insert(message);
     }
-    Some(super::without_instance_pathfinder(n, art))
+    Some(super::without_idle_pathfinder(n, art))
 }
 
 /// The plain art that Revolve (`revolves`) or the other 3D effects of `n` build from, with the color

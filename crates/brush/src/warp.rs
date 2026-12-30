@@ -2436,7 +2436,7 @@ pub(crate) fn scatter(
 /// Anchors `n` and its children hold. Walked with a stack rather than by recursion, and a tree
 /// deeper or wider than [`MAX_WALK`] nodes is charged the whole budget rather than undercounted,
 /// so an art tile cannot buy room by nesting.
-fn anchors_of(n: &Node) -> usize {
+pub(crate) fn anchors_of(n: &Node) -> usize {
     let (mut total, mut seen) = (0usize, 0usize);
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
@@ -2521,7 +2521,7 @@ impl Room<'_> {
     }
 
     /// Take piece `n`, whose paths hold `anchors` anchors ([`anchors_of`]), off what is left.
-    fn charge(&mut self, n: &Node, anchors: impl FnOnce() -> usize) {
+    pub(crate) fn charge(&mut self, n: &Node, anchors: impl FnOnce() -> usize) {
         if let Room::SizeWithLines(left) = self {
             let (mut lines, mut unpainted) = (0_usize, 0_usize);
             vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {

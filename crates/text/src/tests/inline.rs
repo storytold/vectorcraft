@@ -478,6 +478,22 @@ fn a_raised_graphic_stays_inside_a_flat_topped_frame() {
     assert!(b.y0 >= bounds.y0 - 0.01 && b.y1 <= bounds.y1 + 0.01, "{b:?} outside {bounds:?}");
 }
 
+/// An underlined inline graphic has the bar that the letters beside it have, whatever the size of its
+/// art.
+#[test]
+fn an_inline_graphic_is_underlined_as_the_letters_beside_it_are() {
+    for scale in [1.0, 3.0] {
+        let mut t = text("A", art(scale), "B", 20.0);
+        t.runs.iter_mut().for_each(|r| r.style.underline = true);
+        let l = layout(db(), &t);
+        let bars: Vec<(usize, Rect)> = decorations(&l, db(), &t).iter().map(|(run, bar)| (*run, bar.bounding_box())).collect();
+        assert_eq!(bars.iter().map(|(run, _)| *run).collect::<Vec<_>>(), [0, 1, 2]);
+        let (letter, graphic) = (bars[0].1, bars[1].1);
+        assert!((graphic.y0 - letter.y0).abs() < 1e-6 && (graphic.y1 - letter.y1).abs() < 1e-6, "scale {scale}: {graphic:?}, {letter:?}");
+        assert!((graphic.width() - inline_glyph(&l).advance).abs() < 1e-6, "scale {scale}: {graphic:?}");
+    }
+}
+
 #[test]
 fn inline_art_moves_with_vertically_aligned_lines() {
     use vectorcraft_doc::text::{AreaOptions, VerticalAlign};

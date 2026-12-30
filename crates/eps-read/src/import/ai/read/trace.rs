@@ -300,7 +300,7 @@ impl Reader<'_> {
         }
         group.extras_mut().trace = Some(Box::new(record));
         group.set_trace_made(&TraceMade::of(made.into_iter().filter(|n| *n != id)));
-        super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
+        super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
     }
 }
 

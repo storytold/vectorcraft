@@ -1831,6 +1831,7 @@ pub fn apply_requests(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Ve
                         }
                     }
                     vectorcraft_engine::UiRequest::Status(msg) => app.status(msg),
+                    vectorcraft_engine::UiRequest::Warnings(warnings) => app.show_warnings(&warnings),
                     vectorcraft_engine::UiRequest::ClearStatus(msg) => {
                         if app.ui.status == msg {
                             app.status("");

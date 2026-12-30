@@ -324,6 +324,7 @@ pub(super) fn document_with_center_lines(doc: &Document) -> Option<Document> {
     }
     for (i, art) in symbols {
         if let Some(s) = d.symbols.get_mut(i) {
+            // test-lint: allow lost-symbol-size an envelope that keeps its stroke weight has the same box
             s.art = art;
         }
     }

@@ -355,6 +355,117 @@ fn expand_counts_symbol_gradient_fills_only_outside_compound_shapes() {
     }
 }
 
+/// Groups the object to the document's nesting limit and returns the outermost group's ID.
+fn nest_to_the_limit(s: &mut Session, id: NodeId) -> u64 {
+    run(s, "select.set", json!({"ids": [id.0]}));
+    let mut root = id.0;
+    let refused = (0..=vectorcraft_doc::MAX_DEPTH).find_map(|_| match s.execute("object.group", &json!({})) {
+        Ok(group) => {
+            root = group["id"].as_u64().unwrap();
+            None
+        }
+        Err(e) => Some(e.to_string()),
+    });
+    assert_eq!(refused.as_deref(), Some(TOO_DEEP), "grouping stops at the limit");
+    root
+}
+
+/// An object in as many groups as a document may nest keeps the effects, type or fills whose art would go
+/// deeper. Expand gives the reason as a warning when it changes other art, and as its error when it changes
+/// nothing.
+#[test]
+fn expand_says_why_art_at_the_nesting_limit_stays() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+
+    for kept in ["effects", "type", "gradient fills", "pattern fills"] {
+        let mut s = session();
+        let dot = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+        run(&mut s, "object.pattern.make", json!({"ids": [dot], "name": "Dots", "width": 20, "height": 20, "edit": false}));
+        let shape = json!({"x": 50, "y": 50, "width": 40, "height": 40});
+        let deep = match kept {
+            "type" => run(&mut s, "text.create", json!({"x": 50, "y": 90, "text": "Hi", "size": 24})),
+            _ => run(&mut s, "shape.rectangle", shape),
+        };
+        let deep = NodeId(deep["id"].as_u64().unwrap());
+        let paint = match kept {
+            "gradient fills" => Some(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())))),
+            "pattern fills" => Some(Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY }),
+            _ => None,
+        };
+        if let Some(paint) = paint {
+            s.edit("Set fill", |d, _| {
+                d.node_mut(deep).unwrap().appearance.fill_mut().unwrap().paint = paint;
+                Ok(())
+            })
+            .unwrap();
+        }
+        if kept == "effects" {
+            run(&mut s, "select.set", json!({"ids": [deep.0]}));
+            run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": {"x": 5, "y": 5, "blur": 0}}));
+        }
+        let root = nest_to_the_limit(&mut s, deep);
+        let nested = node(&s, deep).appearance;
+        // A live shape that Expand makes a plain path.
+        let other = run(&mut s, "shape.rectangle", json!({"x": 120, "y": 120, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+
+        run(&mut s, "select.set", json!({"ids": [root, other]}));
+        let reply = run(&mut s, "object.expand", json!({"stroke": false}));
+        let warnings = reply["warningDetails"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{kept}: {reply}");
+        let warning = warnings[0].as_str().unwrap();
+        assert!(warning.contains(kept) && warning.ends_with(TOO_DEEP), "{kept}: {warning}");
+        assert_eq!(node(&s, deep).appearance, nested, "{kept}");
+        assert!(matches!(node(&s, NodeId(other)).kind, vectorcraft_doc::NodeKind::Path { live: None, .. }), "{kept}");
+
+        run(&mut s, "select.set", json!({"ids": [root, other]}));
+        let before = s.doc().unwrap().doc.clone();
+        let error = s.execute("object.expand", &json!({"stroke": false})).unwrap_err();
+        assert_eq!(error.to_string(), TOO_DEEP, "{kept}");
+        assert_eq!(s.doc().unwrap().doc.layers, before.layers, "{kept}");
+    }
+}
+
+/// A gradient fill at the nesting limit stays in place while Expand turns a shallow pattern fill into tiles.
+#[test]
+fn expand_keeps_a_deep_gradient_and_expands_a_shallow_pattern() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+
+    let mut s = session();
+    let dot = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    run(&mut s, "object.pattern.make", json!({"ids": [dot], "name": "Dots", "width": 20, "height": 20, "edit": false}));
+    let [deep, shallow] =
+        [50, 120].map(|x| NodeId(run(&mut s, "shape.rectangle", json!({"x": x, "y": 50, "width": 40, "height": 40}))["id"].as_u64().unwrap()));
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let pattern = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
+    s.edit("Set fills", |d, _| {
+        d.node_mut(deep).unwrap().appearance.fill_mut().unwrap().paint = gradient.clone();
+        d.node_mut(shallow).unwrap().appearance.fill_mut().unwrap().paint = pattern;
+        Ok(())
+    })
+    .unwrap();
+    let root = nest_to_the_limit(&mut s, deep);
+    run(&mut s, "select.set", json!({"ids": [root, shallow.0]}));
+
+    let reply = run(&mut s, "object.expand", json!({"object": false, "stroke": false}));
+    assert_eq!(node(&s, deep).appearance.fill().unwrap().paint, gradient);
+    let ids = reply["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 2, "{reply}");
+    assert!(ids.contains(&json!(root)), "{reply}");
+    let replacement = ids.iter().map(|id| id.as_u64().unwrap()).find(|&id| id != root).unwrap();
+    let art = node(&s, NodeId(replacement));
+    assert!(matches!(art.kind, vectorcraft_doc::NodeKind::Group { .. }));
+    assert!(!art.children().unwrap().is_empty());
+    art.walk(&mut |n| {
+        for item in &n.appearance.items {
+            assert!(!matches!(item.paint(), Paint::Pattern { .. }));
+        }
+    });
+    let warnings = reply["warningDetails"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{reply}");
+    let warning = warnings[0].as_str().unwrap();
+    assert!(warning.contains("gradient fills") && warning.ends_with(TOO_DEEP), "{warning}");
+}
+
 /// The art that Break Link leaves of a linked symbol instance has the instance's link. Art with a link of
 /// its own keeps that one, in a group with the instance's.
 #[test]

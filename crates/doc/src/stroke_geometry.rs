@@ -19,6 +19,7 @@
 //! - [`stretched`]: lines a file draws under a transform, as strokes or as their outlines.
 
 mod dash;
+mod dash_caps;
 mod enlarged;
 mod expand;
 mod gradient;
@@ -44,6 +45,9 @@ pub(crate) use arrow::push_seg;
 pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
 pub use dash::MIN_ENTRY as MIN_DASH_ENTRY;
 pub use dash::{Dashed, Dot, dash, dash_count, dash_kept, dot_outline};
+#[cfg(test)]
+pub(crate) use dash_caps::DASH_CAP_BUILDS;
+pub(crate) use dash_caps::{DashCap, any_dash_cap};
 pub use enlarged::{EnlargedStroke, enlarged_for_writer, writes_outline};
 pub use expand::expand;
 pub use gradient::gradient_meshes_reserving;

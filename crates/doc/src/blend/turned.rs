@@ -15,12 +15,22 @@ use crate::live::{BlendSpacing, BlendSpec};
 /// The directions that [`most_ratio`] measures two keys along.
 const DIRECTIONS: u32 = 64;
 
+/// What placing art can do to the keys of a blend in it, besides scaling them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyPlacing {
+    /// Both axes have the same scale.
+    Even,
+    /// The axes can have different scales.
+    Uneven,
+    /// The art can also be turned by any angle or slanted.
+    Turned,
+}
+
 /// The most steps that `keys` blended with `spec` make between each pair of keys, in art placed at
-/// `scale`, a positive number, or a smaller one, and with `turned` also turned by any angle or slanted.
-/// Unless every blend in it makes a set number of steps, the counts are not lowered to
-/// [`super::MAX_BLEND_STEPS`] in all: a pair that makes fewer steps at a smaller scale leaves more of them to
-/// the others.
-pub fn most_blend_steps_at(keys: &[Arc<Node>], spec: &BlendSpec, scale: f64, turned: bool) -> Vec<usize> {
+/// `scale`, a positive number, or a smaller one, as `placing` says. Unless every blend in it makes a set number
+/// of steps, the counts are not lowered to [`super::MAX_BLEND_STEPS`] in all: a pair that makes fewer steps at
+/// a smaller scale leaves more of them to the others.
+pub fn most_blend_steps_at(keys: &[Arc<Node>], spec: &BlendSpec, scale: f64, placing: KeyPlacing) -> Vec<usize> {
     if makes_set_steps(keys, spec) {
         return blend_steps_at(keys, spec, scale);
     }
@@ -29,7 +39,7 @@ pub fn most_blend_steps_at(keys: &[Arc<Node>], spec: &BlendSpec, scale: f64, tur
         for (i, (pair, made)) in keys.windows(2).zip(&mut steps).enumerate() {
             if let [a, b] = pair {
                 let (a, b, distance) = smooth_sources(a, b, i, spec);
-                *made = smooth_steps_turned(a, b, distance, scale, turned || scale < 1.0, *made);
+                *made = smooth_steps_turned(a, b, distance, scale, placing, *made);
             }
         }
     }
@@ -64,9 +74,9 @@ pub(super) fn smooth_sources<'a>(a: &'a Arc<Node>, b: &'a Arc<Node>, i: usize, s
     }
 }
 
-/// The most steps [`super::smooth_steps`] makes between two keys at `scale` or a smaller one, including when
-/// both keys are turned by the same angle or slanted alike.
-fn smooth_steps_turned(a: &Node, b: &Node, distance: Option<f64>, scale: f64, measure_turned: bool, requested: usize) -> usize {
+/// The most steps [`super::smooth_steps`] makes between two keys at `scale` or a smaller one, when both are
+/// placed alike as `placing` says. It makes `requested` steps at `scale`.
+fn smooth_steps_turned(a: &Node, b: &Node, distance: Option<f64>, scale: f64, placing: KeyPlacing, requested: usize) -> usize {
     let levels = distance.filter(|d| d * 255.0 > 1e-3);
     let fills = only_fills(a) && only_fills(b);
     // A non-uniform placement can bring a miter within its limit and extend the stroke.
@@ -75,7 +85,12 @@ fn smooth_steps_turned(a: &Node, b: &Node, distance: Option<f64>, scale: f64, me
     {
         return level_steps(d) as usize;
     }
-    if !measure_turned && (levels.is_some() || fills) {
+    let keeps_steps = match placing {
+        KeyPlacing::Even => levels.is_some() || fills,
+        KeyPlacing::Uneven => levels.is_some() || (fills && !measured_in_the_other_direction(a, b, scale)),
+        KeyPlacing::Turned => false,
+    };
+    if keeps_steps {
         return requested;
     }
     match levels {
@@ -88,6 +103,15 @@ fn smooth_steps_turned(a: &Node, b: &Node, distance: Option<f64>, scale: f64, me
         }
         _ => ratio_steps(most_ratio(a, b)),
     }
+}
+
+/// Whether two keys have a width and no height, or the other way round. [`super::spatial_steps`] then divides
+/// the distance across them by their size along the other axis, so scaling the axes unevenly changes the steps.
+fn measured_in_the_other_direction(a: &Node, b: &Node, scale: f64) -> bool {
+    counted_bounds(a).zip(counted_bounds(b)).is_some_and(|(ba, bb)| {
+        let none = |length: f64| length / 2.0 * scale <= 1e-9;
+        none(ba.width() + bb.width()) != none(ba.height() + bb.height())
+    })
 }
 
 /// Plain filled paths and their containers have no stroke or effect reach to account for. The axes of a
@@ -261,8 +285,8 @@ mod tests {
         let flat = blend_steps(&placed(&keys, rotate_deg(-45.0)), &spec);
         assert_eq!(flat, [14], "60 pt are 15 heights of the bar");
 
-        let most = most_blend_steps_at(&keys, &spec, 1.0, true)[0];
-        assert_eq!(most_blend_steps_at(&keys, &spec, 1.0, false), [1]);
+        let most = most_blend_steps_at(&keys, &spec, 1.0, KeyPlacing::Turned)[0];
+        assert_eq!(most_blend_steps_at(&keys, &spec, 1.0, KeyPlacing::Uneven), [1]);
         for by in (0..12).map(|k| rotate_deg(15.0 * f64::from(k))) {
             for shape in [Affine::IDENTITY, Affine::scale(0.3), Affine::scale_non_uniform(0.2, 1.0)] {
                 let made = blend_steps(&placed(&keys, shape * by), &spec)[0];
@@ -281,7 +305,64 @@ mod tests {
             Arc::new(Node::path(NodeId(id), PathData::single(SubPath::polyline(&points, false)), Appearance::default()))
         };
         let keys = [line(1, 0.0), line(2, 50.0)];
-        assert_eq!(most_blend_steps_at(&keys, &smooth(), 1.0, true), [1000]);
+        assert_eq!(most_blend_steps_at(&keys, &smooth(), 1.0, KeyPlacing::Turned), [1000]);
+    }
+
+    /// Filled lines are measured by their length across themselves, so stretching only the distance between them
+    /// gives them more steps. Bars keep theirs, because their width is stretched along with the distance.
+    #[test]
+    fn filled_keys_without_a_width_count_the_steps_of_an_uneven_scale() {
+        use vectorcraft_color::Paint;
+
+        let filled = |id, path| Arc::new(Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        // Ten points long and 30 pt apart, upright and level.
+        let upright = |id, x: f64| filled(id, PathData::single(SubPath::polyline(&[Point::new(x, 0.0), Point::new(x, 10.0)], false)));
+        let level = |id, y: f64| filled(id, PathData::single(SubPath::polyline(&[Point::new(0.0, y), Point::new(10.0, y)], false)));
+        let bar = |id, x: f64| filled(id, shapes::rectangle(Rect::new(x, 0.0, x + 2.0, 10.0)));
+        let (across, down) = (Affine::scale_non_uniform(10.0, 1.0), Affine::scale_non_uniform(1.0, 10.0));
+        let spec = smooth();
+        for (keys, by, unplaced, made, most) in [
+            ([upright(1, 0.0), upright(2, 30.0)], across, 2, 29, 1000),
+            ([level(1, 0.0), level(2, 30.0)], down, 2, 29, 1000),
+            ([bar(1, 0.0), bar(2, 30.0)], across, 14, 14, 14),
+        ] {
+            assert_eq!(blend_steps(&keys, &spec), [unplaced]);
+            assert_eq!(blend_steps(&placed(&keys, by), &spec), [made]);
+            let counted = [KeyPlacing::Even, KeyPlacing::Uneven].map(|placing| most_blend_steps_at(&keys, &spec, 10.0, placing));
+            assert_eq!(counted, [[unplaced], [most]]);
+        }
+    }
+
+    #[test]
+    fn same_color_bars_keep_their_steps_when_scaled_down() {
+        use vectorcraft_color::Paint;
+
+        let bar = |id, y| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, y, 100.0, y + 4.0)), look))
+        };
+        let keys = [bar(1, 0.0), bar(2, 60.0)];
+        let spec = smooth();
+        assert_eq!(blend_steps(&placed(&keys, Affine::scale(0.5)), &spec), [14]);
+        for placing in [KeyPlacing::Even, KeyPlacing::Uneven] {
+            assert_eq!(most_blend_steps_at(&keys, &spec, 0.5, placing), [14]);
+        }
+    }
+
+    #[test]
+    fn uneven_scaling_bounds_steps_when_scaled_height_counts_as_zero() {
+        use vectorcraft_color::Paint;
+
+        let bar = |id, y| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, y, 100.0, y + 1.5e-9)), look))
+        };
+        let keys = [bar(1, 0.0), bar(2, 1e-6)];
+        let spec = smooth();
+        let even = blend_steps(&placed(&keys, Affine::scale(0.5)), &spec)[0];
+        let uneven = blend_steps(&placed(&keys, Affine::scale_non_uniform(2e-11, 0.5)), &spec)[0];
+        let most = most_blend_steps_at(&keys, &spec, 0.5, KeyPlacing::Uneven)[0];
+        assert!(even < uneven && uneven <= most, "{even} even, {uneven} uneven, {most} counted");
     }
 
     /// A lone anchor point far from the shapes in its key, which the key's box leaves out, does not make the
@@ -294,7 +375,7 @@ mod tests {
             Arc::new(Node::path(NodeId(id), path, Appearance::default()))
         };
         let far = Some(Point::new(5000.0, 5000.0));
-        let counted = [None, far].map(|p| most_blend_steps_at(&[key(1, 0.0, p), key(2, 200.0, p)], &smooth(), 1.0, true)[0]);
+        let counted = [None, far].map(|p| most_blend_steps_at(&[key(1, 0.0, p), key(2, 200.0, p)], &smooth(), 1.0, KeyPlacing::Turned)[0]);
         assert_eq!(counted[1], 1000);
         assert!((19..30).contains(&counted[0]), "{} steps", counted[0]);
     }
@@ -322,10 +403,10 @@ mod tests {
         let made = blend_steps(&keys, &spec)[0];
         let flat = blend_steps(&placed(&keys, rotate_deg(-45.0)), &spec)[0];
         assert!(made < flat, "{made} steps, {flat} when turned back");
-        let most = most_blend_steps_at(&keys, &spec, 1.0, true)[0];
+        let most = most_blend_steps_at(&keys, &spec, 1.0, KeyPlacing::Turned)[0];
         let distance = color_distance(&keys[0], &keys[1], spec.rings).unwrap();
         assert!(most >= flat && most < level_steps(distance) as usize);
-        assert_eq!(most_blend_steps_at(&keys, &spec, 1.0, false), [made]);
+        assert_eq!(most_blend_steps_at(&keys, &spec, 1.0, KeyPlacing::Uneven), [made]);
     }
 
     #[test]
@@ -344,8 +425,8 @@ mod tests {
         let placed = placed(&keys, Affine::scale_non_uniform(1.0, 0.6));
         let made = blend_steps(&placed, &spec)[0];
         assert!(made > blend_steps(&keys, &spec)[0]);
-        for turned in [false, true] {
-            let count = most_blend_steps_at(&keys, &spec, 1.0, turned)[0];
+        for placing in [KeyPlacing::Uneven, KeyPlacing::Turned] {
+            let count = most_blend_steps_at(&keys, &spec, 1.0, placing)[0];
             assert_eq!(count, level_steps(distance) as usize);
             assert!(made <= count);
         }
@@ -363,7 +444,7 @@ mod tests {
         let spec = smooth();
         // The painted width grows from 10 to 12 pt while the horizontal spacing grows from 30 to 60 pt.
         let unplaced = blend_steps(&keys, &spec)[0];
-        let most = most_blend_steps_at(&keys, &spec, 2.0, false)[0];
+        let most = most_blend_steps_at(&keys, &spec, 2.0, KeyPlacing::Uneven)[0];
         for by in [Affine::scale(2.0), Affine::scale_non_uniform(2.0, 1.0)] {
             let made = blend_steps(&placed(&keys, by), &spec)[0];
             assert!(unplaced < made && made <= most, "{unplaced} unplaced, {made} placed, {most} counted");
@@ -382,11 +463,11 @@ mod tests {
         let scale = 0.125;
         for (color, gap) in [(Color::WHITE, 20.0), (Color::BLACK, 240.0)] {
             let keys = [square(1, 0.0, Color::BLACK), square(2, gap, color)];
-            for (turned, by) in [(false, Affine::IDENTITY), (true, rotate_deg(45.0))] {
+            for (placing, by) in [(KeyPlacing::Even, Affine::IDENTITY), (KeyPlacing::Turned, rotate_deg(45.0))] {
                 let shrunk = placed(&keys, by * Affine::scale(scale));
                 let made = blend_steps(&shrunk, &spec)[0];
-                let most = most_blend_steps_at(&keys, &spec, scale, turned)[0];
-                assert!(made <= most, "{made} steps, {most} counted with {color:?} and turned = {turned}");
+                let most = most_blend_steps_at(&keys, &spec, scale, placing)[0];
+                assert!(made <= most, "{made} steps, {most} counted with {color:?}, {placing:?}");
             }
         }
     }
@@ -407,7 +488,7 @@ mod tests {
         let small = blend_steps(&placed(&keys, Affine::scale(0.5)), &spec);
         let large = blend_steps(&keys, &spec);
         assert!(large[0] < small[0], "{} and {} steps", large[0], small[0]);
-        let most = most_blend_steps_at(&keys, &spec, 1.0, false);
+        let most = most_blend_steps_at(&keys, &spec, 1.0, KeyPlacing::Even);
         assert_eq!(most.len(), small.len());
         for (made, most) in small.iter().zip(&most) {
             assert!(made <= most, "{made} steps, {most} counted");
@@ -415,6 +496,6 @@ mod tests {
 
         // A set number of steps is the same at any scale, and is lowered as the blend lowers it.
         let set = BlendSpec { spacing: BlendSpacing::Steps(1000), ..BlendSpec::default() };
-        assert_eq!(most_blend_steps_at(&keys, &set, 1.0, true), blend_steps(&keys, &set));
+        assert_eq!(most_blend_steps_at(&keys, &set, 1.0, KeyPlacing::Turned), blend_steps(&keys, &set));
     }
 }

@@ -93,10 +93,7 @@ impl eframe::App for App {
         {
             vectorcraft_ui_egui::sysclip::clear_shortcut_offers(ctx);
             if let Some(error) = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.cut_error"))) {
-                self.app.status(vectorcraft_ui_egui::i18n::fmt(
-                    vectorcraft_ui_egui::i18n::t("Couldn't cut to the clipboard: {error}"),
-                    &[("error", &error)],
-                ));
+                self.app.status(format!("Couldn't cut to the clipboard: {error}"));
             }
             if let Some(error) = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))) {
                 self.app.status(format!("Couldn't paste from the clipboard: {error}"));
