@@ -2790,9 +2790,16 @@ fn pair_open_anchors(
     // exact at the keys, instead of following a length the two keys do not share.
     match stations {
         Some(stations) => {
+            // Refine only a pair whose steps will be blended by arc length: a pair that takes the
+            // plain blend because it has a true corner or a point would only gain anchors that then
+            // show after Expand, without changing any step.
+            let plain_blend = (0..sa.anchors.len()).any(|i| turns_at(sa, i))
+                || (0..sb.anchors.len()).any(|i| turns_at(sb, i))
+                || point_of(sa).is_some()
+                || point_of(sb).is_some();
             // The Hermite steps only reach a key as `t -> 0`/`t -> 1` where its own handles agree
             // with the canonical ones, so split those station intervals before aligning.
-            let stations = refine_stations(sa, sb, stations);
+            let stations = if plain_blend { stations } else { refine_stations(sa, sb, stations) };
             let parts = (align_anchors(sa, &stations), align_anchors(sb, &stations));
             OpenAnchors { stations: Some(stations), parts }
         }
@@ -9792,6 +9799,29 @@ mod tests {
         assert!(!pair.aligned[0], "the open pair did not take a shared station list");
         let r = pair.at(0.01).bounds().expect("the step has bounds");
         assert!(r.x0 >= -1e-6 && r.x1 <= 100.0 + 1e-6, "the step leaves both keys: {r:?}");
+    }
+
+    /// Refining only helps a pair whose steps are blended by arc length: a pair with a true corner
+    /// and a curved segment keeps the anchors of its station union, which is all the plain blend
+    /// needs (#12166 review).
+    #[test]
+    fn a_corner_pair_is_not_refined() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let corner = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Corner };
+        let mut sa = SubPath::new(
+            vec![
+                corner((0.0, 0.0), (0.0, 0.0), (10.0, 30.0)),
+                corner((50.0, 0.0), (40.0, 30.0), (80.0, -10.0)),
+                Anchor { p: at((100.0, 0.0)), h_in: at((90.0, -10.0)), h_out: at((100.0, 0.0)), kind: AnchorKind::Smooth },
+            ],
+            false,
+        );
+        assert!(turns_at(&sa, 1), "the middle anchor is a true corner");
+        let mut sb = SubPath::polyline(&[at((0.0, 0.0)), at((25.0, 0.0)), at((75.0, 0.0)), at((100.0, 0.0))], false);
+        let paired = pair_open_anchors(&mut sa, &mut sb, 4, [3, 4], false, true, None);
+        assert!(paired.stations.is_some(), "the counts differ, so the pair still aligns");
+        assert_eq!(sa.anchors.len(), sb.anchors.len());
+        assert!(sa.anchors.len() <= 7, "refinement grew the pair to {} anchors", sa.anchors.len());
     }
 
     /// A step next to a key approaches that key at both ends (#12166 review): refining the stations
