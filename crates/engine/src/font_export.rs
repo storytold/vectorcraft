@@ -3027,7 +3027,15 @@ fn spread_to_families<'a>(glyphs: &mut BTreeSet<char>, families: impl Iterator<I
     }
 }
 
-fn required_shared_glyphs(families: &[Vec<char>], sample: Option<&str>, auto_space: bool, features: &Features) -> BTreeSet<char> {
+/// The characters whose outlines the weight families of `sample` need. A family takes part in a shared
+/// metric only when all its characters are `mapped`.
+fn required_shared_glyphs(
+    families: &[Vec<char>],
+    sample: Option<&str>,
+    auto_space: bool,
+    features: &Features,
+    mapped: impl Fn(char) -> bool,
+) -> BTreeSet<char> {
     let required_families = families.iter().filter(|family| needs_shared_outline(family[0], sample));
     let mut required: BTreeSet<_> = required_families.clone().flatten().copied().collect();
     if !auto_space || sample.is_none() {
@@ -3037,9 +3045,10 @@ fn required_shared_glyphs(families: &[Vec<char>], sample: Option<&str>, auto_spa
     // A retained contour can trigger the visible-fill fallback for a required
     // custom origin through a shared metric. A standalone origin has no such dependency.
     let mut connected: BTreeSet<_> = required_families.filter(|family| features.glyph_metrics.contains_key(&family[0])).flatten().copied().collect();
+    let complete: Vec<_> = families.iter().filter(|family| family.iter().all(|ch| mapped(*ch))).collect();
     loop {
         let count = connected.len();
-        for family in families {
+        for &family in &complete {
             if family.iter().any(|ch| connected.contains(ch) && features.glyph_metrics.contains_key(ch)) {
                 connected.extend(family);
             }
@@ -3244,7 +3253,7 @@ pub(crate) fn collect_outlines(
     let ArtboardMapping { mut letters, boards, named_boards, sampled, mut families, master_boards } =
         map_artboards(doc, sequence, baseline, auto_space, use_for, features)?;
     let sample = sampled.as_deref();
-    let required_helpers = required_shared_glyphs(&families, sample, auto_space, features);
+    let required_helpers = required_shared_glyphs(&families, sample, auto_space, features, |ch| letters.contains_key(&ch));
     let required = |ch| sample.is_none_or(|sample| sample.contains(ch)) || required_helpers.contains(&ch);
     let mut shapes = if use_for.whole_font() {
         collect_named_and_nominal_shapes(doc, &mut letters, &boards, &named_boards, auto_space, margin)?
@@ -5514,6 +5523,40 @@ mod tests {
         let mut base = Rect::new(0., 0., 100., 200.).to_path(0.1);
         base.truncate(base.elements().len() - 1);
         check_kerning_with_unfinished_weight_base(base)
+    }
+
+    /// A weight family with a master that has no artboard takes no part, so an open path in it is no error.
+    #[test]
+    fn kerning_skips_an_open_path_in_a_family_without_all_its_artboards() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let mut open = Rect::new(0., 0., 100., 200.).to_path(0.1);
+        open.truncate(open.elements().len() - 1);
+        let mut session = crate::Session::new();
+        let glyph = Rect::new(0., 0., 40., 200.).to_path(0.1);
+        session.add_document(metric_artboards([('A', glyph.clone()), ('B', open), ('V', glyph)])?, None);
+        let mut params = json!({"sample":"AA","autoSpace":true,"features":{
+            "weightMasters":"A=V","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}});
+        let alone = session.execute(command, &params)?;
+        params["features"]["weightMasters"] = "A=V, B=A".into();
+        params["features"]["intermediateMasters"] = json!({"650":"B=X"});
+        assert_eq!(session.execute(command, &params)?, alone);
+        Ok(())
+    }
+
+    /// A rule for a character without an artboard is not used, so its master is measured as any other glyph.
+    #[test]
+    fn kerning_reports_a_collapsed_master_of_an_unused_rule() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let mut collapsed = Rect::new(0., 0., 40., 200.).to_path(0.1);
+        collapsed.extend(Rect::new(60.1, 0., 60.3, 200.).to_path(0.1));
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', Rect::new(0., 0., 40., 200.).to_path(0.1)), ('B', collapsed)])?, None);
+        let mut params = json!({"sample":"AB","features":{"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}});
+        let alone = session.execute(command, &params).unwrap_err().to_string();
+        assert!(alone.contains("collapsed contours"), "{alone}");
+        params["features"]["weightMasters"] = "X=B".into();
+        assert_eq!(session.execute(command, &params).unwrap_err().to_string(), alone);
+        Ok(())
     }
 
     #[test]
