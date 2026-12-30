@@ -3059,7 +3059,8 @@ impl Clipboard {
     /// Compare candidates with one incoming tile, drawing each comparison form only once. A tile with the incoming art
     /// as it was copied is the same only when its graphs draw with the same designs here
     /// ([`Self::draws_alike`]). With Size Tile to Art on, a tile whose graphs are drawn again with this document's
-    /// designs is found by its art: the document may have fitted it to that art.
+    /// designs is found by its art when the document has fitted it to that art. One that still has another
+    /// rectangle than the incoming tile, as a pasted tile does, isn't the same.
     fn pattern_matcher<'a>(
         &'a self,
         d: &'a Document,
@@ -3078,8 +3079,9 @@ impl Clipboard {
             if bare(ours) != bare(theirs) {
                 return false;
             }
-            let same_tile = ours.tile == theirs.tile;
-            let ours = all_as_copied(d, &ours.art);
+            let def = ours;
+            let same_tile = def.tile == theirs.tile;
+            let ours = all_as_copied(d, &def.art);
             if same_tile && same_art(&out.relink, &ours, &theirs.art) && *alike.get_or_init(|| self.draws_alike(d, &incoming, same_doc, out)) {
                 return true;
             }
@@ -3089,7 +3091,7 @@ impl Clipboard {
                     .get_or_init(|| self.redrawn_art(d, &incoming, same_doc, out, as_drawn))
                     .as_ref()
                     .is_some_and(|art| same_symbol_art(&out.relink, &ours, &incoming, Some(art)))
-            })
+            }) && (same_tile || crate::cmd::graph::tile_fits_art(d, def))
         }
     }
 

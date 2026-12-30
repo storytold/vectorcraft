@@ -1059,6 +1059,30 @@ fn a_tile_fitted_to_its_redrawn_graph_is_reused() {
     }
 }
 
+/// A tile sized to its art that came in keeps the rectangle it was copied with, so the same art with another
+/// rectangle comes in as a tile of its own.
+#[test]
+fn a_tile_that_does_not_fit_its_redrawn_graph_is_reused_only_with_its_rectangle() {
+    let [near, wide] = [5.0, 10.0].map(|margin| {
+        let mut source = chart_tile_document();
+        let mut tile = source.patterns[0].clone();
+        tile.size_tile_to_art = true;
+        tile.fit_tile_to_art(&source);
+        tile.tile = tile.tile.inflate(margin, margin);
+        source.patterns[0] = tile;
+        source
+    });
+    for route in ["paste", "library"] {
+        let mut s = session();
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.push(bar_design(2));
+        for source in [&near, &wide, &near, &wide] {
+            bring_chart_tile(&mut s, source, route);
+        }
+        let tiles: Vec<_> = doc(&s).patterns.iter().map(|p| (p.name.as_str(), p.tile)).collect();
+        assert_eq!(tiles, [("Chart tile", near.patterns[0].tile), ("Chart tile 2", wide.patterns[0].tile)], "{route}");
+    }
+}
+
 /// A paste within one document paints with its tile, also after the design of the tile's graph changed.
 #[test]
 fn a_paste_within_one_document_reuses_a_tile_with_a_graph() {

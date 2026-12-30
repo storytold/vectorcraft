@@ -463,14 +463,20 @@ fn graph_value(el: &craft_xml::El, set: &str, cmd: &str) -> Result<Option<DataVa
         })
         .collect();
     let categories = if labelled { read.iter().map(|(name, _)| name.clone().unwrap_or_default()).collect() } else { vec![] };
-    let mut spec = GraphSpec { series, categories, ..GraphSpec::default() };
-    spec.set_cells(read.into_iter().map(|(_, numbers)| numbers).collect());
-    // Data set values hold graph data without the line break at its end.
-    let csv = spec.to_csv().trim_end().to_string();
-    if csv.len() > MAX_GRAPH_CSV {
-        return Err(bad(cmd, format!("data set `{set}` holds a graph value for `{var}` longer than {MAX_GRAPH_CSV} bytes")));
+    match loaded_graph(series, categories, read.into_iter().map(|(_, numbers)| numbers).collect()) {
+        Some(csv) => Ok(Some(DataValue::Graph(csv))),
+        None => Err(bad(cmd, format!("data set `{set}` holds a graph value for `{var}` longer than {MAX_GRAPH_CSV} bytes"))),
     }
-    Ok(Some(DataValue::Graph(csv)))
+}
+
+/// The graph value that a library's `data` element with these labels and numbers loads as, with every row
+/// as long as the longest, or `None` when it is longer than graph values hold. Data set values hold graph
+/// data without the line break at its end.
+fn loaded_graph(series: Vec<String>, categories: Vec<String>, rows: Vec<Vec<Option<f64>>>) -> Option<String> {
+    let mut spec = GraphSpec { series, categories, ..GraphSpec::default() };
+    spec.set_cells(rows);
+    let csv = spec.to_csv().trim_end().to_string();
+    (csv.len() <= MAX_GRAPH_CSV).then_some(csv)
 }
 
 /// The variable library an SVG carries (SVG Options › Include Variable Data), read as
@@ -767,8 +773,8 @@ fn push_escaped(out: &mut String, c: char, attribute: bool) {
 /// number is marked `type="string"`, and so is a blank category. CSV that names series and has no
 /// rows is written as the `propertyRow` alone. Refused for CSV with neither rows nor series, which
 /// reads back as no value, for more than [`MAX_GRAPH_CATEGORIES`] rows or [`MAX_GRAPH_SERIES`] series
-/// (what a graph holds), when a label holds a character XML can't hold, and when `xml` grows past
-/// `room` bytes.
+/// (what a graph holds), when a label holds a character XML can't hold, when `xml` grows past `room`
+/// bytes, and for data that would load as a longer value than graph values hold ([`loaded_graph`]).
 fn push_graph(xml: &mut String, var: &str, csv: &str, room: usize) -> std::result::Result<(), GraphRefusal> {
     let (series, categories, rows) = super::super::graph::parse_csv(csv);
     if rows.is_empty() && series.is_empty() {
@@ -810,7 +816,7 @@ fn push_graph(xml: &mut String, var: &str, csv: &str, room: usize) -> std::resul
         }
     }
     let _ = writeln!(xml, "\t\t\t\t\t\t</values>\n\t\t\t\t\t</data>\n\t\t\t\t</{var}>");
-    Ok(())
+    loaded_graph(series, categories, rows).map(drop).ok_or(GraphRefusal::TooLong)
 }
 
 /// What a graph holds at most, for the errors about graph data past it.
@@ -828,6 +834,8 @@ enum GraphRefusal {
     Empty,
     /// The library grew past the room it has.
     TooLarge,
+    /// With every row as long as the longest, the data is longer than graph values hold.
+    TooLong,
 }
 
 /// Save Variable Library: the document's variables and its data sets as a variable library in the
@@ -976,6 +984,10 @@ pub(super) fn save_library(s: &mut Session, p: &Value) -> Result<Value> {
                         return Err(bad(C, format!("data set `{name}` holds a graph value for `{var}` without rows or series")));
                     }
                     Err(GraphRefusal::TooLarge) => return Err(too_large()),
+                    Err(GraphRefusal::TooLong) => {
+                        let long = format!("longer than {MAX_GRAPH_CSV} bytes with every row as long as the longest");
+                        return Err(bad(C, format!("data set `{name}` holds a graph value for `{var}` {long}")));
+                    }
                 },
             }
             if xml.len() > room {

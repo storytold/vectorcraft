@@ -241,6 +241,11 @@ fn fit_tiles(d: &mut Document, names: &BTreeSet<String>, original: bool) {
     }
 }
 
+/// Whether the tile of `def` has Size Tile to Art on and is the one that fits its art in `d`.
+pub(crate) fn tile_fits_art(d: &Document, def: &PatternDef) -> bool {
+    def.size_tile_to_art && fitted_tile(&symbols_sized(d), def) == def.tile
+}
+
 /// The tile that fits the art of `def`, measured in `sized` ([`symbols_sized`]): the end of the edit lays out
 /// the type that shows symbols inline.
 fn fitted_tile(sized: &Document, def: &PatternDef) -> Rect {
