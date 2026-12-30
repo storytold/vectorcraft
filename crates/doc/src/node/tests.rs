@@ -2887,9 +2887,9 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
 }
 
 /// The group that takes the place of one object leaves out its visible Pathfinder effects, unless a
-/// visible 3D effect builds faces for them to combine: from a path, a compound path, type, a blend,
-/// an envelope or a repeat, but not from the other live objects. On a visible fill or stroke it does
-/// so only for the first three. The Pathfinder effects of a symbol instance do nothing on its faces either.
+/// visible 3D effect builds faces for them to combine: from a path, a compound path, type or a live
+/// object. On a visible fill or stroke it does so only for the first three. The Pathfinder effects of a
+/// symbol instance do nothing on its faces either.
 #[test]
 fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
     let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
@@ -2906,6 +2906,18 @@ fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
         options: Default::default(),
         frame: Box::new(Affine::IDENTITY),
     };
+    let placed = crate::PlacedDocument {
+        link: crate::LinkInfo::new("a.vectorcraft"),
+        key: "k".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 10.0,
+        height: 10.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let grid = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let mesh = crate::GradientMesh::for_path(&grid, 1, 1, vectorcraft_color::Color::BLACK, crate::live::MeshAppearance::Flat, 0.0).unwrap();
     // Whether a 3D effect on the object, and one on its fill, build faces.
     let kinds = [
         ("path", square().kind.clone(), true, true),
@@ -2915,7 +2927,9 @@ fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
         ("blend", NodeKind::Blend { children: vec![square(), square()], spec: Box::default() }, true, false),
         ("envelope", envelope, true, false),
         ("repeat", NodeKind::Repeat(RepeatSpec::grid(vec![square()], 2.0, 2.0)), true, false),
-        ("Intertwine group", NodeKind::Intertwine { children: vec![square(), square()] }, false, false),
+        ("Intertwine group", NodeKind::Intertwine { children: vec![square(), square()] }, true, false),
+        ("gradient mesh", NodeKind::Mesh(mesh), true, false),
+        ("placed document", NodeKind::PlacedDocument(Box::new(placed)), true, false),
     ];
     for (what, kind, on_object, on_fill) in kinds {
         let mut n = Node::new(NodeId(1), kind);

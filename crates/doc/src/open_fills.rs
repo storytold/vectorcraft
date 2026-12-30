@@ -1614,11 +1614,6 @@ mod tests {
             for id in ["pathfinder.add", "pathfinder.divide"] {
                 assert_eq!(drawn_members(&kind, &[effect(id)]), plain, "{what} with {id}");
             }
-            // A 3D effect builds no faces from an Intertwine group.
-            if matches!(kind, NodeKind::Intertwine { .. }) {
-                let solid = [effect("threeD.extrude"), effect("pathfinder.add")];
-                assert_eq!(drawn_members(&kind, &solid), plain, "{what} with a 3D effect too");
-            }
             // The fill of a group around it paints the closed subpaths alone.
             let mut inner = Node::new(NodeId(10), kind);
             inner.appearance.effects = vec![effect("pathfinder.add")];
@@ -1643,6 +1638,7 @@ mod tests {
             ("blend", blend, true),
             ("envelope", envelope(), true),
             ("repeat", repeat, true),
+            ("Intertwine group", NodeKind::Intertwine { children: closed_and_open() }, true),
             ("clip group", group(true), true),
         ];
         for (what, kind, solid) in kinds {
@@ -1661,6 +1657,70 @@ mod tests {
         shape.extras_mut().compound_shape = true;
         let drawn = doc(vec![]).with_open_fills_hidden_in(&shape).into_owned();
         assert!(keeps_fill(&drawn.children().unwrap()[1]), "a compound shape");
+    }
+
+    /// A 3D effect builds nothing from a live object that shows an image, so its Pathfinder effect
+    /// joins nothing and the open path loses its fill. Hidden images and plain images outside the
+    /// clipping box are left out. An image's own effects can move it into the clip. A group is
+    /// joined whatever it shows.
+    #[test]
+    fn a_live_object_that_shows_an_image_has_no_faces_to_join() {
+        let image = |visible: bool| {
+            let pixels = crate::ImageObject {
+                key: "k".into(),
+                width: 2,
+                height: 2,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let mut n = Node::new(NodeId(13), NodeKind::Image(Box::new(pixels)));
+            n.visible = visible;
+            Arc::new(n)
+        };
+        let holding = |member: Arc<Node>| {
+            let mut members = closed_and_open();
+            members.push(member);
+            members
+        };
+        // In a group, clipped by a triangle at `clip`.
+        let in_group = |clip: Option<f64>, member| {
+            let area = clip.map(|x| Arc::new(Node::path(NodeId(15), PathData::new(vec![triangle(x, true)]), filled())));
+            let children = area.into_iter().chain([member]).collect();
+            Arc::new(Node::new(NodeId(14), NodeKind::Group { children, clip: clip.is_some() }))
+        };
+        let plain = image(true);
+        let mut moving = plain.clone();
+        let mut transform = effect("distort.transform");
+        transform.params = serde_json::json!({"moveH": 40.0});
+        Arc::make_mut(&mut moving).appearance.effects.push(transform.clone());
+        let mut inner_path = Node::path(NodeId(17), PathData::new(vec![triangle(0.0, true)]), filled());
+        inner_path.appearance.effects.push(transform);
+        let inner = Arc::new(Node::new(NodeId(16), NodeKind::Group { children: vec![Arc::new(inner_path), plain.clone()], clip: true }));
+        let empty_path = Arc::new(Node::path(NodeId(19), PathData::default(), filled()));
+        let in_empty = Arc::new(Node::new(NodeId(18), NodeKind::Group { children: vec![empty_path, plain.clone()], clip: true }));
+        let effects = [effect("threeD.extrude"), effect("pathfinder.add")];
+        for (what, member, joined) in [
+            ("an image in an empty clipping path", in_empty, true),
+            ("an image", plain.clone(), false),
+            ("an image in a group", in_group(None, plain.clone()), false),
+            ("an image in its clipping path", in_group(Some(0.0), plain.clone()), false),
+            ("an image outside its clipping path", in_group(Some(40.0), plain), true),
+            ("an image moved into its clip by Transform", in_group(Some(40.0), moving), false),
+            ("an image outside the outer clip with a visible effect on the inner clipping path", in_group(Some(40.0), inner), true),
+            ("a hidden image", image(false), true),
+        ] {
+            let kinds = [
+                ("blend", NodeKind::Blend { children: holding(member.clone()), spec: Default::default() }, joined),
+                ("repeat", NodeKind::Repeat(crate::RepeatSpec::grid(holding(member.clone()), 2.0, 2.0)), joined),
+                ("Intertwine group", NodeKind::Intertwine { children: holding(member.clone()) }, joined),
+                ("group", NodeKind::Group { children: holding(member), clip: false }, true),
+            ];
+            for (object, kind, joined) in kinds {
+                assert_eq!(keeps_fill(&drawn_members(&kind, &effects)[1]), joined, "{object} with {what}");
+            }
+        }
     }
 
     #[test]

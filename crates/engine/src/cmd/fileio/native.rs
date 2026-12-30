@@ -215,6 +215,26 @@ const PUCKER_BLOAT_LIMITED: &str =
 const HALFTONE_LIMITED: &str =
     "the file's version can't hold Color Halftone radii under 4 pt or over 127 pt: they are saved at 4 pt or 127 pt, and their dots change size";
 
+/// The warning of a file whose version holds a placed document with a 3D effect and a Pathfinder effect
+/// as a group of its art.
+const PLACED_FACES_APART: &str = "the file's version holds placed documents as groups of their art, without their Pathfinder effects: the faces of those with a 3D effect are saved uncombined";
+
+/// Does `doc`, including its stored brush art, hold a placed document whose visible Pathfinder
+/// effect combines the faces that its 3D effect builds
+/// ([`builds_faces`](vectorcraft_render::effects::builds_faces))? A group for an older version leaves
+/// the Pathfinder effect off. A placed document in a clipping path clips by its frame, which has no
+/// faces.
+fn combines_placed_faces(doc: &Document) -> bool {
+    use vectorcraft_render::effects::{builds_faces, is_pathfinder};
+    let doc = &*crate::cmd::links::with_brush_art(doc);
+    let mut any = false;
+    doc.visit_placed(|n, _| {
+        any = any
+            || n.appearance.effects.iter().any(|e| e.visible && is_pathfinder(&e.id)) && !doc.stored_in_clipping_path(n.id) && builds_faces(doc, n);
+    });
+    any
+}
+
 /// A warning for each kind of effect setting that the version of a file can't hold.
 fn limited_warnings(limited: vectorcraft_format::Limited) -> Vec<&'static str> {
     let vectorcraft_format::Limited { pucker_bloat, halftone_radius } = limited;
@@ -222,9 +242,9 @@ fn limited_warnings(limited: vectorcraft_format::Limited) -> Vec<&'static str> {
 }
 
 /// The `.vectorcraft` file of `doc` with the options in `p`, with a note for the placed documents
-/// (and with Include Linked Files the linked images) of which it holds only the previews, and for
-/// each kind of effect setting that its version can't hold. The document's links are looked for from
-/// `base`.
+/// (and with Include Linked Files the linked images) of which it holds only the previews, for those
+/// whose combined 3D faces its version can't hold, and for each kind of effect setting that it can't.
+/// The document's links are looked for from `base`.
 pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let mut out = Vec::new();
     let warnings = encode_to(cmd, f, doc, p, base, &mut out)?;
@@ -259,6 +279,9 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
         (Cow::Borrowed(doc), Vec::new())
     };
     let _reads = full.use_prepared_placed_reads();
+    if so.version < vectorcraft_format::PLACED_SINCE && combines_placed_faces(&full) {
+        warnings.push(PLACED_FACES_APART.to_owned());
+    }
     // With a precision, the preview and PDF show the rounded art the file holds.
     let drawn = match so.precision {
         Some(decimals) if extras.preview || extras.pdf => Cow::Owned(rounded(&full, so.version, decimals)),

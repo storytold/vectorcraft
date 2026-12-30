@@ -205,19 +205,50 @@ impl Node {
     /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
     /// place? On a group or layer that is no clip group it combines the members. A clip group gives it
     /// faces to combine only with a visible 3D effect of its own, and any other object when it has 3D
-    /// faces ([`Node::has_faces`]). The letters of type are combined before that group is made
+    /// faces ([`Node::has_faces`]) and shows no image, which no 3D effect builds faces from
+    /// ([`Node::shows_image`]). The letters of type are combined before that group is made
     /// ([`Node::combines_letters`]).
     pub(crate) fn runs_pathfinder(&self) -> bool {
         match self.kind {
             NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } => true,
             NodeKind::Group { clip: true, .. } => three_d(&self.appearance.effects),
-            _ => self.has_faces(),
+            _ => self.has_faces() && !self.shows_image(None),
         }
     }
 
-    /// Does a visible 3D effect build faces from this object, which is no group or layer? That is
+    /// Is this object an image that shows, or does it hold one at any depth? `shown` is the box that
+    /// the clipping paths around the object show together. The test compares boxes, so an image beside
+    /// its clipping path but inside the path's box counts. It does not look in the art of symbols and
+    /// placed documents.
+    fn shows_image(&self, shown: Option<Rect>) -> bool {
+        let shown = shown.filter(|_| !self.appearance.effects.iter().any(|e| e.visible));
+        if matches!(self.kind, NodeKind::Image(_)) {
+            return self.appearance.items.iter().any(|i| i.visible())
+                || shown.is_none_or(|clip| self.geometric_bounds().is_none_or(|bounds| bounds.intersect(clip).area() > 0.0));
+        }
+        let index = self.clipping_path_index();
+        let inner = self.clipping_path().and_then(|path| {
+            use std::ops::ControlFlow::{Break, Continue};
+            let has_effects =
+                |n: &Node| n.appearance.effects.iter().any(|e| e.visible) || n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible));
+            if matches!(path.kind, NodeKind::Text(_)) || path.try_walk(&mut |n| if has_effects(n) { Break(()) } else { Continue(()) }).is_break() {
+                return None;
+            }
+            // An empty clipping path shows nothing.
+            Some(path.geometric_bounds().unwrap_or(Rect::ZERO))
+        });
+        let shown = inner.map(|bounds| shown.map_or(bounds, |outer| bounds.intersect(outer))).or(shown);
+        self.editing_children()
+            .iter()
+            .enumerate()
+            .any(|(i, c)| c.visible && !c.is_guide() && index != Some(i) && !c.is_compound_shape() && c.shows_image(shown))
+    }
+
+    /// Can a visible 3D effect build faces from this object, which is no group or layer? That is
     /// one on a path, a compound path or type, or on a visible fill or stroke of it, and one on a
-    /// blend, an envelope or a repeat itself. Other objects have no faces. Those of a symbol
+    /// live object itself: a blend, an envelope, a repeat, a gradient mesh, an Intertwine group or a
+    /// placed document, but for the crossed box that Outline mode shows for that
+    /// ([`crate::placed_document::Crossed`]). Other objects have no faces. Those of a symbol
     /// instance are not counted: its Pathfinder effects do nothing, on its 3D art either
     /// ([`crate::symbol_overrides::drop_instance_pathfinder`]).
     pub fn has_faces(&self) -> bool {
@@ -226,7 +257,8 @@ impl Node {
             NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
                 on_object || self.appearance.items.iter().any(|i| i.visible() && three_d(i.effects()))
             }
-            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => on_object,
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Mesh(_) | NodeKind::Intertwine { .. } => on_object,
+            NodeKind::PlacedDocument(_) => on_object && !crate::placed_document::crossed(),
             _ => false,
         }
     }

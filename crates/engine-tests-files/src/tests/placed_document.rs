@@ -1200,6 +1200,56 @@ fn a_native_save_warns_of_placed_documents_it_holds_only_as_previews() {
     }
 }
 
+/// A save for a version without placed documents says that the Pathfinder effect of one no longer
+/// combines the faces of its 3D effect, including in stored brush art. Without a 3D effect, for a
+/// version that holds the placed document, and where the 3D effect builds no faces (in a clipping path
+/// or from art with an image), nothing is lost and no warning is given.
+#[test]
+fn a_native_save_warns_of_placed_documents_whose_3d_faces_it_leaves_apart() {
+    let dir = Folder::new("placed-save-faces");
+    let shapes_only = dir.file("src.vectorcraft");
+    source(&shapes_only, 100.0, 50.0, RED, 1);
+    let with_image = dir.file("image.vectorcraft");
+    let photo = dir.file("photo.png");
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let mut s = session();
+    crate::tests_links::place(&mut s, &photo);
+    save(&mut s, &with_image);
+    let effect = |id: &str| vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true };
+    let older = vectorcraft_format::PLACED_SINCE - 1;
+    let both = || vec!["threeD.extrude", "pathfinder.add"];
+    for (src, effects, version, stored, warned) in [
+        (&shapes_only, both(), older, "layer", true),
+        (&shapes_only, both(), older, "brush", true),
+        (&shapes_only, both(), older, "clipping path", false),
+        (&with_image, both(), older, "layer", false),
+        (&shapes_only, both(), vectorcraft_format::LIVE_STAR_SINCE, "layer", false),
+        (&shapes_only, vec!["threeD.extrude"], older, "layer", false),
+        (&shapes_only, vec!["pathfinder.add"], older, "layer", false),
+    ] {
+        let mut s = session();
+        let id = place(&mut s, src);
+        s.edit("test", |d, _| {
+            d.node_mut(id).unwrap().appearance.effects = effects.iter().map(|id| effect(id)).collect();
+            if stored == "brush" {
+                let art = d.remove(id).unwrap();
+                let kind = vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush { art: Node::clone(&art), ..Default::default() });
+                vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Placed Art".into(), kind }]);
+            } else if stored == "clipping path" {
+                let clip = d.remove(id).unwrap();
+                let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::default());
+                let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip, std::sync::Arc::new(art)], clip: true });
+                d.insert(Some(d.layers[0].id), 0, group).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        let out = s.execute("document.serialize", &json!({"format": "vectorcraft", "version": version})).unwrap();
+        let said = out["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("3D effect"));
+        assert_eq!(said, warned, "{src} with {effects:?} in version {version}, in a {stored}: {}", out["warnings"]);
+    }
+}
+
 /// The other ways to a native file give the warning too: a save written to a path as it is encoded
 /// and a template. The open document keeps its placed object.
 #[test]
@@ -2398,8 +2448,9 @@ fn with_link_a_pdf_page_places_linked() {
     assert!(near(centre_colour(&s.doc().unwrap().doc), RED));
 }
 
-/// A Pathfinder effect on a placed document does nothing. Break Link and Expand leave it off the
-/// group of the art, which they make as they do without it, and keep a hidden one listed.
+/// A Pathfinder effect on a placed document without a 3D effect does nothing. Break Link and Expand
+/// leave it off the group of the art, which they make as they do without it, and keep a hidden one
+/// listed. Break Link keeps it for the faces that a visible 3D effect builds.
 #[test]
 fn an_editable_copy_leaves_out_the_placed_documents_pathfinder_effect() {
     let dir = Folder::new("placed-pathfinder-effect");
@@ -2424,6 +2475,10 @@ fn an_editable_copy_leaves_out_the_placed_documents_pathfinder_effect() {
         assert!(copy(command, vec![effect(true)]) == plain, "{command}: the art it gives without the effect");
     }
     assert_eq!(copy("links.embed", vec![effect(true), effect(false)]).appearance.effects, [effect(false)]);
+    let extrude = |visible| vectorcraft_doc::Effect { id: "threeD.extrude".into(), params: json!({}), visible };
+    let solid = [extrude(true), effect(true)];
+    assert_eq!(copy("links.embed", solid.to_vec()).appearance.effects, solid);
+    assert_eq!(copy("links.embed", vec![extrude(false), effect(true)]).appearance.effects, [extrude(false)]);
 }
 
 /// The colour at the centre of `r` in `doc`.
