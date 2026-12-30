@@ -140,7 +140,7 @@ pub fn settle_appearance(look: &mut Shared<Appearance>, seed: u64) {
 
 /// Whether a visible Transform effect of `n` itself takes random shares: one of the object, of a fill
 /// or stroke, of a type path, or of a Repeater's boundary.
-fn is_random_here(n: &Node) -> bool {
+pub(crate) fn is_random_here(n: &Node) -> bool {
     is_random_look(&n.appearance)
         || match &n.kind {
             NodeKind::Text(t) => t.type_path_paint.as_deref().is_some_and(is_random_look),

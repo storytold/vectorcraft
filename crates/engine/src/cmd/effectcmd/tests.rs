@@ -304,6 +304,64 @@ fn copies_past_the_objects_left_leave_the_object() {
     }
 }
 
+#[test]
+fn a_random_blend_in_a_symbol_mask_counts_toward_the_object_limit() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Effect, Node, OpacityMask, swatches::walk_with_masks};
+
+    let (mut s, square) = session_with_rect();
+    s.execute("select.set", &json!({"ids": [square.0]})).unwrap();
+    let id = NodeId(s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Mask the symbol", |d, _| {
+        let keys = [0.0, 40.0].map(|x| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 20.0, 20.0));
+            let mut key = Node::path(d.alloc_id(), shape, Appearance::default_art());
+            key.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"random": true, "moveH": 10}), visible: true });
+            Arc::new(key)
+        });
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec });
+        Arc::make_mut(&mut d.symbols[0].art).extras_mut().mask = Some(Box::new(OpacityMask::new(blend, false)));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": {"moveH": 10}})).unwrap();
+    let d = s.doc().unwrap().doc.as_ref();
+
+    let expand = |objects_left, next_id| {
+        let mut d = d.clone();
+        d.raise_next_id(next_id);
+        let mut budget = super::RasterBudget { objects_left, ..super::RasterBudget::new() };
+        let mut out = vec![];
+        super::expand_node(&mut d, id, &[], &mut out, &mut budget);
+        (d, budget, out)
+    };
+    let (expanded, budget, out) = expand(1_000, 0);
+    assert_eq!(budget.effects_left, 0);
+    assert!(out.contains(&id));
+    let mut ids = HashSet::new();
+    walk_with_masks(&d.symbols[0].art, &mut |n| assert!(ids.insert(n.id)));
+    let mut grouped_mask = false;
+    walk_with_masks(expanded.node(id).unwrap(), &mut |n| {
+        assert!(ids.insert(n.id), "duplicate id {:?}", n.id);
+        grouped_mask |=
+            n.extras().mask.as_ref().is_some_and(|mask| matches!(&mask.art.kind, NodeKind::Group { children, .. } if children.len() == 3));
+    });
+    assert!(grouped_mask);
+
+    let spent = 1_000 - budget.objects_left;
+    assert!(spent > 0);
+    // One object too few, then no id left below the limit of 2^62.
+    for (objects_left, next_id) in [(spent - 1, 0), (1_000, 1 << 62)] {
+        let (short, budget, out) = expand(objects_left, next_id);
+        assert_eq!(short.layers, d.layers, "{objects_left} objects, next id {next_id}");
+        assert!(out.is_empty());
+        assert_eq!(budget.effects_left, 1);
+        assert!(budget.refused.contains(&id));
+    }
+}
+
 /// Expand Appearance expands what a clipping path paints once to check it. The objects made for that
 /// check are given back, so the paint counts once.
 #[test]
