@@ -821,6 +821,11 @@ fn a_paint_turned_before_the_3d_effect_is_exported_turned() {
     })
     .unwrap();
     let reply = export(&mut s);
+    assert!(reply["warnings"].is_null(), "{}", reply["warnings"]);
+    assert_eq!(files(&reply).len(), 2, "a turned freeform gradient has a picture");
+    // The copies are one outline, whose box is not that of the art of one copy.
+    transform_first(&mut s, asset, json!({"moveH": 150.0, "copies": 1}));
+    let reply = export(&mut s);
     assert_eq!(files(&reply).len(), 1, "no picture");
     assert_eq!(
         reply["warnings"],

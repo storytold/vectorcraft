@@ -280,7 +280,7 @@ pub(super) fn resolve_recolored<'a>(doc: Option<&Document>, n: &'a Node, revolve
 /// too, as nothing recolors the meshes afterward.
 pub(super) fn resolve_placed<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
     let resolved = resolve_with(doc, n, label, carried_solid(n), true, true)?;
-    Ok(mesh_paint::settled(&resolved).map_or(resolved, Cow::Owned))
+    Ok(mesh_paint::settled(&resolved, false).map_or(resolved, Cow::Owned))
 }
 
 /// [`resolve_for`], with the gradients of art a clipping path cuts placed before the cut when `place`
@@ -694,7 +694,7 @@ impl Resolver<'_> {
                     // The cut pieces have the paints of `c` and not its effects.
                     let recolored = crate::adjust::member_recolored(self.doc(), c);
                     let c = recolored.as_ref().unwrap_or(c);
-                    let placed = self.place.then(|| mesh_paint::settled(c)).flatten();
+                    let placed = self.place.then(|| mesh_paint::settled(c, true)).flatten();
                     if let Some(c) = self.clipped(placed.as_ref().unwrap_or(c), &clip, depth + 1)? {
                         out.push(Arc::new(c));
                     }
@@ -844,10 +844,10 @@ impl Resolver<'_> {
                 let mut cut = vec![];
                 for mut s in shapes {
                     let one_color = if self.place { s.in_one_color() } else { Adrift::default() };
-                    let fit = s.gradient_box().filter(|_| self.place);
-                    if let Some(b) = fit {
+                    if let Some(b) = s.gradient_box().filter(|_| self.place) {
                         mesh_paint::before_cut(&mut s.items, b);
                     }
+                    let fit = s.spread_box().filter(|_| self.place);
                     let whole = one_color.on(mesh_paint::cut_from(shape(n, s.path, s.rule, s.items), fit, s.whole));
                     if let Some(c) = self.clipped(&whole, clip, depth + 1)? {
                         cut.push((s.scopes, c));
@@ -884,6 +884,7 @@ impl Resolver<'_> {
         let mut shapes = vec![carried::profile_of(n, path, rule, items)];
         carried::reshape(&n.appearance.effects, &mut shapes, &GeomContext::of(n), self.room);
         carried::pin_frames(&mut shapes);
+        carried::onto_plane(n, &mut shapes);
         let more = made.saturating_mul(shapes.len().saturating_sub(1));
         self.count_apart(more)?;
         self.spend(more)?;
@@ -896,10 +897,10 @@ impl Resolver<'_> {
         let mut pieces = vec![];
         for mut art in shapes {
             let one_color = if self.place { art.in_one_color() } else { Adrift::default() };
-            let fit = art.gradient_box().filter(|_| self.place);
-            if let Some(b) = fit {
+            if let Some(b) = art.gradient_box().filter(|_| self.place) {
                 mesh_paint::before_cut(&mut art.items, b);
             }
+            let fit = art.spread_box().filter(|_| self.place);
             let (path, rule, items) = (&art.path, art.rule, &art.items);
             // The cut leaves an area to fill without the outline that a contour gradient, or one
             // along or across a stroke, follows.

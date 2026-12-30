@@ -688,7 +688,7 @@ impl<'a> CharacterOutlines<'a> {
         // expansion does.
         let mut group = live::expanded_group_with_children(node, steps);
         group.take_effects_as_group(node);
-        if effects::builds_solid(node) {
+        if effects::draws_without_knockout(self.doc, node, &group) {
             group.knockout = Knockout::Off;
         }
         Ok(Some(group))

@@ -207,7 +207,7 @@ fn a_mesh_takes_the_gradient_as_the_art_shows_it_without_the_effect() {
         assert!((xf * Point::new(160.0, 150.0)).distance(right) < 1e-9, "{patterns}: {xf:?}");
     }
     // The clear parts of a gradient left as one color do not thin the graphics on its faces: a
-    // freeform gradient takes one color once an effect moves it.
+    // freeform gradient takes one color on copies in one outline.
     let mut clear = square(red_to_blue(), Paint::None);
     for item in &mut clear.appearance.items {
         if let Paint::Gradient(g) = item.paint_mut() {
@@ -215,7 +215,7 @@ fn a_mesh_takes_the_gradient_as_the_art_shows_it_without_the_effect() {
             g.gradient.stops[1].opacity = 0.0;
         }
     }
-    let n = with(clear, "distort.transform", json!({"rotate": 90.0}));
+    let n = with(clear, "distort.transform", json!({"moveH": 150.0, "copies": 1}));
     let n = with(n, EXTRUDE, json!({"graphics": [{"face": "front", "symbol": "s"}]}));
     let made = three_d_meshes(&n).unwrap();
     let front = made.iter().find_map(|m| m.graphics.as_ref().map(|g| (g.opacity, m.color[3])));
@@ -320,9 +320,9 @@ fn mesh_fit(n: &Node) -> Option<Rect> {
 
 /// The points of a freeform gradient on art that a clipping path cuts spread by the size of the box
 /// the gradient fits without the cut: in one clipping path and in two, on a stroke, on type, and on a
-/// group whose members an effect reshapes before the cut. An effect that moves the art, or that
-/// reshapes what the cut left, leaves the gradient one color, and the cut art keeps no box for a
-/// gradient that does not spread by it.
+/// group whose members an effect reshapes before the cut. An effect that moves the art before the cut
+/// moves the box too. One that reshapes what the cut left leaves the gradient one color, and the cut
+/// art keeps no box for a gradient that does not spread by it.
 #[test]
 fn a_freeform_gradient_on_clipped_art_spreads_by_the_size_of_the_whole_art() {
     let whole = Rect::new(100.0, 100.0, 200.0, 200.0);
@@ -337,8 +337,10 @@ fn a_freeform_gradient_on_clipped_art_spreads_by_the_size_of_the_whole_art() {
     let layout = text.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text).bounds);
     let mut word = Node::new(NodeId(60), NodeKind::Text(Box::new(text)));
     word.appearance = Appearance::basic(freeform(), Paint::None, 0.0).into();
+    let moved = with(art.clone(), "distort.transform", json!({"moveH": 10.0}));
     let cases = [
         ("fill", art, whole),
+        ("moved", moved, whole + craft_geom::Vec2::new(10.0, 0.0)),
         ("two clips", twice, whole),
         ("stroke", stroked, whole.inflate(2.0, 2.0)),
         ("group", rounded, whole),
@@ -350,12 +352,9 @@ fn a_freeform_gradient_on_clipped_art_spreads_by_the_size_of_the_whole_art() {
             assert!(fit.is_some_and(|fit| close(fit, want, 1e-6)), "{what} {id}: {fit:?}, not {want:?}");
         }
     }
-    let moved = clip_group(10, clip, with(filled_square(freeform()), "distort.transform", json!({"moveH": 10.0})));
     let grown = with(clip_group(10, clip, filled_square(freeform())), "path.offsetPath", json!({"offset": 5.0}));
-    for (what, art) in [("moved", moved), ("reshaped after the cut", grown)] {
-        let made = three_d_meshes(&with(art, EXTRUDE, json!({}))).unwrap();
-        assert_eq!((made.len(), made[0].averaged, made[0].paint.is_none()), (1, true, true), "{what}");
-    }
+    let made = three_d_meshes(&with(grown, EXTRUDE, json!({}))).unwrap();
+    assert_eq!((made.len(), made[0].averaged, made[0].paint.is_none()), (1, true, true));
     let linear = mesh_fit(&with(clip_group(10, clip, filled_square(red_to_blue())), EXTRUDE, json!({})));
     assert!(linear.is_some_and(|fit| close(fit, clip, 1e-6)), "{linear:?}");
 }
@@ -578,7 +577,7 @@ fn a_rotated_diamond_within_reach_keeps_its_gradient_without_copy_room() {
 }
 
 /// A paint whose place an effect leaves unknown is one color, and the mesh tells that it is: a
-/// freeform gradient that an effect moves, the copies of a Transform effect past the limit or under
+/// freeform gradient on copies in one outline, the copies of a Transform effect past the limit or under
 /// Extrude & Bevel (Classic), and copies on the fill that carries the 3D effect.
 #[test]
 fn a_paint_that_an_effect_moves_out_of_reach_is_one_color() {
@@ -595,7 +594,7 @@ fn a_paint_that_an_effect_moves_out_of_reach_is_one_color() {
         }
     }
     for (what, n) in [
-        ("freeform", on_object(freeform, json!({"rotate": 90.0}), EXTRUDE)),
+        ("freeform", on_object(freeform, copies(1), ROTATE)),
         ("past the limit", on_object(red_to_blue(), copies(carried::MAX_APART), ROTATE)),
         ("Classic", on_object(red_to_blue(), copies(1), CLASSIC_EXTRUDE)),
         ("fill", on_fill),
@@ -873,15 +872,18 @@ fn a_gradient_on_type_fits_the_layout() {
         let n = with(Node::new(NodeId(32), NodeKind::Text(Box::new(t))), "path.outlineStroke", json!({}));
         three_d_meshes(&with(n, ROTATE, json!({}))).unwrap()
     });
-    // An effect that reshapes the outlines leaves the freeform gradient one color.
-    assert!(gradient[0].paint.is_none() && gradient[0].averaged && !solid[0].averaged);
+    // The freeform gradient spreads by the size of the outlines that an effect leaves.
+    let outlines = gradient[0].paint.as_ref().unwrap();
+    let (fit, drawn) = (outlines.fit.unwrap(), outlines.art_bounds().unwrap());
+    assert!(close(fit, drawn, 0.05) && !close(fit, layout, 1.0), "{fit:?}, not {drawn:?}");
+    assert!(!gradient[0].averaged && !solid[0].averaged);
     assert_eq!(gradient[0].mesh, solid[0].mesh);
-    // So does a Transform effect whose copies are solids of their own, on the type it copies too.
+    // So it does on the copies of a Transform effect that are solids of their own.
     let mut copied = n.clone();
     copied.appearance = Appearance::basic(freeform.clone(), red_to_blue(), 0.5).into();
     let copied = with(copied, "distort.transform", json!({"moveH": 50.0, "copies": 1}));
     let made = three_d_meshes(&with(copied, EXTRUDE, json!({}))).unwrap();
-    assert_eq!((made.len(), made.iter().filter(|m| m.averaged && m.paint.is_none()).count()), (4, 2));
+    assert_eq!((made.len(), made.iter().filter(|m| m.averaged || m.paint.is_none()).count()), (4, 0));
     let placed = |xf: Affine| {
         let mut t = characters.clone();
         t.xf = characters.xf * xf;
@@ -926,6 +928,132 @@ fn a_gradient_on_type_fits_the_layout() {
     let [r, g, b, a] = made[0].color;
     assert!((r - 0.5).abs() < 0.01 && g < 0.01 && (b - 0.5).abs() < 0.01 && a == 1.0, "{:?}", made[0].color);
     assert!(made[0].paint.is_none() && made[0].averaged);
+}
+
+/// The points of a freeform gradient on a path spread by the size of the outline that the effects
+/// before the 3D effect leave.
+#[test]
+fn a_freeform_gradient_spreads_by_the_outline_the_effects_leave() {
+    let whole = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let diagonal = 100.0 * std::f64::consts::SQRT_2;
+    for (what, effect, params, want) in [
+        ("turned", "distort.transform", json!({"rotate": 45.0}), Rect::from_center_size(whole.center(), (diagonal, diagonal))),
+        ("larger", "distort.transform", json!({"scaleH": 200.0}), Rect::new(50.0, 100.0, 250.0, 200.0)),
+        ("offset", "path.offsetPath", json!({"offset": 10.0}), whole.inflate(10.0, 10.0)),
+    ] {
+        for id in [EXTRUDE, ROTATE] {
+            let fit = mesh_fit(&with(with(filled_square(freeform()), effect, params.clone()), id, json!({})));
+            assert!(fit.is_some_and(|fit| close(fit, want, 1e-3)), "{what} {id}: {fit:?}, not {want:?}");
+        }
+    }
+}
+
+/// Type in several runs without a paint of its own has no single box for the freeform gradient of one
+/// of them once an effect reshapes it, so the gradient is one color.
+#[test]
+fn a_freeform_gradient_on_one_run_of_reshaped_type_is_one_color() {
+    let style = vectorcraft_doc::CharStyle { size: 24.0, fill: freeform(), ..Default::default() };
+    let word = |runs: usize| {
+        let mut text = vectorcraft_doc::TextObject::point(Point::new(20.0, 60.0), "xx", style.clone());
+        text.runs = vec![text.runs[0].clone(); runs];
+        let turned = with(Node::new(NodeId(34), NodeKind::Text(Box::new(text))), "distort.transform", json!({"rotate": 30.0}));
+        three_d_meshes(&with(turned, EXTRUDE, json!({}))).unwrap()
+    };
+    for (runs, one_color) in [(1, false), (2, true)] {
+        let made = word(runs);
+        assert!(!made.is_empty(), "{runs}");
+        assert_eq!((made[0].averaged, made[0].paint.is_none()), (one_color, one_color), "{runs}");
+    }
+}
+
+/// The outline of type with a painted type path is that of the path and the letters together, which is
+/// not the box of the path that a freeform gradient paints, so the gradient is one color once an effect
+/// reshapes the type.
+#[test]
+fn a_freeform_gradient_on_the_path_of_reshaped_type_is_one_color() {
+    let mut text = area_type();
+    text.type_path_paint = Some(Box::new(Appearance::basic(freeform(), Paint::None, 0.0)));
+    let plain = Node::new(NodeId(33), NodeKind::Text(Box::new(text)));
+    let offset = with(plain.clone(), "path.offsetPath", json!({"offset": 10.0}));
+    let turned = with(plain.clone(), "distort.transform", json!({"rotate": 30.0}));
+    for (what, n, one_color) in [("plain", plain, false), ("offset", offset, true), ("turned", turned, true)] {
+        let made = three_d_meshes(&with(n, EXTRUDE, json!({}))).unwrap();
+        assert_eq!((made[0].averaged, made[0].paint.is_none()), (one_color, one_color), "{what}");
+    }
+}
+
+/// The projection of [`receding`] type.
+const RECEDING: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0];
+
+/// Type `n` in perspective.
+fn receding(mut n: Node) -> Node {
+    n.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment { projection: Some(RECEDING), ..Default::default() }));
+    n
+}
+
+/// Type in perspective in a group with a 3D effect makes the solid of its outlines on its plane, also
+/// after an effect of its own and in a clipping path, as those outlines in its place do. Type with a
+/// 3D effect of its own in the group keeps its flat outlines.
+#[test]
+fn type_in_perspective_in_a_group_is_built_on_its_plane() {
+    let style = vectorcraft_doc::CharStyle { size: 48.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let text = vectorcraft_doc::TextObject::point(Point::new(20.0, 60.0), "HH", style);
+    let plain = Node::new(NodeId(35), NodeKind::Text(Box::new(text)));
+    let wider = with(plain.clone(), "distort.transform", json!({"scaleH": 150.0}));
+    let map = craft_geom::Homography::from_array(RECEDING).unwrap();
+    // The outlines that a group builds its solids from.
+    let built = |n: Node| {
+        let made = members(&plain_group(36, vec![n]), "").unwrap();
+        assert_eq!(made.len(), 1);
+        made[0].path.bounds().unwrap()
+    };
+    let clip = Rect::new(0.0, 0.0, 45.0, 200.0);
+    for (what, word) in [("plain", plain.clone()), ("wider", wider)] {
+        let flat = members(&plain_group(37, vec![word.clone()]), "").unwrap().remove(0);
+        let mut outlines = Node::path(NodeId(38), flat.path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let flat = bounds(&outlines);
+        crate::reshape::project_leaves(&mut outlines, &map, None);
+        let want = bounds(&outlines);
+        assert!(!close(want, flat, 1.0), "{what}: the projection moves the type");
+        let drawn = built(receding(word.clone()));
+        assert!(close(drawn, want, 1e-6), "{what}: {drawn:?}, not {want:?}");
+        // The faces are those of the outlines too.
+        let faces = |n: Node| bounds(&solid_art_in(None, &with(plain_group(39, vec![n]), ROTATE, front())).unwrap());
+        let (drawn, want) = (faces(receding(word.clone())), faces(outlines.clone()));
+        assert!(close(drawn, want, 1e-6), "{what}: {drawn:?}, not {want:?}");
+        let cut = |n: Node| bounds(&solid_art_in(None, &with(clip_group(40, clip, n), ROTATE, front())).unwrap());
+        let (drawn, want) = (cut(receding(word)), cut(outlines));
+        assert!(close(drawn, want, 1e-3), "{what}, cut: {drawn:?}, not {want:?}");
+    }
+    let own = |n: Node| built(with(n, EXTRUDE, json!({})));
+    assert!(close(own(receding(plain.clone())), own(plain), 1e-9), "a 3D effect of its own");
+}
+
+/// A freeform gradient on type in perspective in a group spreads by the size of the outlines on the
+/// plane, those of the whole type in a clipping path that cuts it. The solid of the type's own 3D
+/// effect is flat, and its gradient is one color.
+#[test]
+fn a_freeform_gradient_on_type_in_perspective_spreads_on_its_plane() {
+    let style = vectorcraft_doc::CharStyle { size: 48.0, fill: freeform(), ..Default::default() };
+    let text = vectorcraft_doc::TextObject::point(Point::new(20.0, 60.0), "HH", style);
+    let characters = receding(Node::new(NodeId(35), NodeKind::Text(Box::new(text))));
+    let mut object = characters.clone();
+    if let NodeKind::Text(t) = &mut object.kind {
+        t.runs.iter_mut().for_each(|r| r.style.fill = Paint::None);
+    }
+    object.appearance = Appearance::basic(freeform(), Paint::None, 0.0).into();
+    for (what, word) in [("characters", characters), ("object", object)] {
+        let made = three_d_meshes(&with(plain_group(36, vec![word.clone()]), EXTRUDE, json!({}))).unwrap();
+        let paint = made[0].paint.as_ref().unwrap_or_else(|| panic!("{what}: one color"));
+        let (fit, drawn) = (paint.fit.unwrap(), paint.art_bounds().unwrap());
+        assert!(close(fit, drawn, 0.05), "{what}: {fit:?}, not {drawn:?}");
+        // The clipping path cuts the type in half.
+        let half = Rect::new(0.0, 0.0, drawn.center().x, 200.0);
+        let cut = mesh_fit(&with(clip_group(37, half, word.clone()), EXTRUDE, json!({})));
+        assert!(cut.is_some_and(|cut| close(cut, fit, 1e-6)), "{what}, cut: {cut:?}, not {fit:?}");
+        let alone = three_d_meshes(&with(word, EXTRUDE, json!({}))).unwrap();
+        assert!(alone[0].averaged && alone[0].paint.is_none(), "{what} with its own 3D effect");
+    }
 }
 
 fn area_type() -> vectorcraft_doc::TextObject {

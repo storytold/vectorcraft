@@ -4804,6 +4804,40 @@ fn a_distorted_repeater_without_3d_faces_is_not_combined_by_its_pathfinder_effec
     assert_eq!(drawn(vec![extrude(), fx("pathfinder.intersect", json!({}))]), plain);
 }
 
+/// The group that a bake makes of a blend with a 3D effect keeps Knockout Group On where the effect
+/// builds nothing, as a key holds an image, and has it Off where the effect builds solids.
+#[test]
+fn a_baked_blend_keeps_its_knockout_group_where_its_3d_effect_builds_nothing() {
+    let square = |id, x: f64| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), look))
+    };
+    for (with_picture, want) in [(true, Knockout::On), (false, Knockout::Off)] {
+        let mut members = vec![square(901, 10.0)];
+        if with_picture {
+            let picture = vectorcraft_doc::ImageObject {
+                key: "picture".into(),
+                width: 5,
+                height: 5,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            members.push(Arc::new(Node::new(NodeId(902), NodeKind::Image(Box::new(picture)))));
+        }
+        let keys = [Node::group(NodeId(903), vec![square(904, 0.0)]), Node::group(NodeId(905), members)];
+        let children = keys.into_iter().map(|key| Arc::new(Node { opacity: 0.5, ..key })).collect();
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let mut blend = Node::new(NodeId(906), NodeKind::Blend { children, spec: Box::new(spec) });
+        blend.appearance.effects.push(fx(crate::EXTRUDE, json!({})));
+        blend.knockout = Knockout::On;
+        let group = expanded_with_look(&doc_with(blend.clone()), &blend);
+        assert!(matches!(group.kind, NodeKind::Group { .. }), "{:?}", group.kind);
+        assert_eq!(group.knockout, want, "with an image: {with_picture}");
+    }
+}
+
 /// The distorted Repeaters of placed documents in a clipping path share the objects that a bake lets
 /// them generate too: with room for one of them, the second stays live.
 #[test]

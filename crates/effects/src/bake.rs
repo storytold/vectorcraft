@@ -984,7 +984,7 @@ fn expanded_with_look(d: &Document, n: &Node) -> Node {
     m.extras_mut().attrs = n.extras().attrs.clone();
     m.extras_mut().slice = n.slice_for_art();
     m.extras_mut().wrap = n.extras().wrap;
-    if crate::builds_solid(n) || vectorcraft_doc::live::draws_as_one_element(n) {
+    if vectorcraft_doc::live::draws_as_one_element(n) || draws_without_knockout(d, n, &m) {
         m.knockout = Knockout::Off;
     }
     m
@@ -2854,7 +2854,7 @@ fn settle(doc: &Document, art: &mut Node, clipping: bool, bent: Option<bool>) ->
 
 /// Does a visible 3D effect on `n` itself build faces?
 pub fn builds_faces(doc: &Document, n: &Node) -> bool {
-    n.appearance.effects.iter().any(|e| e.visible && crate::is_three_d(&e.id)) && builds_three_d_art(doc, n)
+    n.appearance.effects.iter().any(|e| e.visible && crate::is_three_d(&e.id)) && builds_three_d_art(Some(doc), n)
 }
 
 /// Does a 3D effect on an object around object `id` of `doc` (a group, a layer, a blend, an envelope
@@ -3014,7 +3014,7 @@ pub fn take_group_effects(doc: &Document, art: &mut Node, from: &Node, clipping:
         return;
     }
     let clipping = clipping();
-    if combines && !art.awaits_faces() && (clipping || !builds_three_d_art(doc, from)) {
+    if combines && !art.awaits_faces() && (clipping || !builds_three_d_art(Some(doc), from)) {
         art.appearance.effects.retain(Effect::goes_on_art);
     }
     if holds(art, &is_object_pieces) {
@@ -3039,10 +3039,45 @@ pub fn take_live_effects(doc: &Document, art: &mut Node, from: &Node, clipping: 
 /// limits it is drawn with. An evaluation around this one is not charged for the art and does not
 /// fail for an effect or a stroke outline left incomplete in it, and its room for copies isn't taken
 /// by it ([`vectorcraft_doc::live::with_copy_room`]).
-fn builds_three_d_art(doc: &Document, n: &Node) -> bool {
+fn builds_three_d_art(doc: Option<&Document>, n: &Node) -> bool {
     let refusals = vectorcraft_doc::live::generation_refusals();
-    let built = || vectorcraft_doc::live::without_copy_room(|| crate::three_d_bounds_art_in(Some(doc), n)).is_some();
+    let built = || vectorcraft_doc::live::without_copy_room(|| crate::three_d_bounds_art_in(doc, n)).is_some();
     crate::measuring_effects(|| crate::geometry::with_drawn_outlines(|| vectorcraft_doc::live::without_second_charge(refusals, built)))
+}
+
+/// Must `group`, which takes the place of live object `n` and has its effects, have [`Knockout::Off`] to
+/// draw as `n` does? The solids of a 3D effect never knock each other out ([`crate::builds_solid`]). A
+/// blend whose 3D effect builds nothing from its steps draws them flat, with its own Knockout Group,
+/// unless geometry effects reshape it.
+pub fn draws_without_knockout(doc: &Document, n: &Node, group: &Node) -> bool {
+    crate::builds_solid(n) && (!flat_steps_knock_out(n) || builds_three_d_art(Some(doc), group))
+}
+
+/// Do the steps of blend `n` knock each other out where its 3D effect builds nothing from them?
+fn flat_steps_knock_out(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Blend { .. }) && n.knockout != Knockout::Off && !crate::reshape::reshapes_for_drawing(n)
+}
+
+/// Does live object `n`, whose 3D effect is to build from its art, draw that art flat with its own
+/// Knockout Group ([`draws_without_knockout`])? The live objects in `n` are not asked while `n` is:
+/// whether solids are built does not depend on their Knockout Groups, and asking at each level would
+/// take twice the time for each blend around.
+pub(crate) fn draws_flat_steps(doc: Option<&Document>, n: &Node) -> bool {
+    thread_local! {
+        static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    /// Lets the next object be asked again when dropped.
+    struct Asked;
+    impl Drop for Asked {
+        fn drop(&mut self) {
+            ASKED.set(false);
+        }
+    }
+    if !flat_steps_knock_out(n) || ASKED.replace(true) {
+        return false;
+    }
+    let _asked = Asked;
+    !builds_three_d_art(doc, n)
 }
 
 /// Is `n` a blend that has only color adjustments of its own, which it takes on its steps?
