@@ -28,6 +28,7 @@ mod test262;
 mod test_crates;
 mod test_lint;
 mod test_seed;
+mod time_limit;
 mod ui_commands;
 mod version;
 mod web_fonts;

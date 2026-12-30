@@ -1105,9 +1105,15 @@ crate counts as changed when it owns a changed file, or reads one that `[package
 
 - A head that conflicts with the base is tested alone when the tests are started by hand, and the status says so.
 - A change of the documentation, the workflows or the assets runs no test and passes, unless a crate reads the file.
-- A change of the root `Cargo.toml`, the toolchain, `.cargo` or `.config`, or in more crates than the job has time for,
-  also runs no test here. The check passes, and its result says that the full CI tests the change. A crate that only
-  reads a changed file is left out when it does not fit beside the others. `xtask/src/changed.rs` has the limit.
+- A change of the root `Cargo.toml`, the toolchain, `.cargo` or `.config`, or one whose build and tests take longer than
+  the job has time for, also runs no test here. The check passes, and its result says that the full CI tests the change.
+  A crate that only reads a changed file is left out when it does not fit beside the others. `xtask/src/changed.rs` has
+  the limit and the measured minutes: the engine or the interface fits alone, but not beside a changed library that the
+  engine uses.
+- A build or a test run that is not finished after 50 minutes is stopped. The check passes when nothing failed until
+  then, and its result says how many of the tests passed. It fails when a test failed, and names it, or when the build
+  had an error. A test that hangs fails when it reaches nextest's own limit of 30 minutes before that; otherwise the
+  full CI finds it.
 
 `cargo xtask ci changed upstream/main` runs the same tests on your computer, for the committed and the uncommitted
 changes of tracked files. With `list` after it, the command only prints the crates. It needs
