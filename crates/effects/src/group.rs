@@ -4672,6 +4672,22 @@ fn faces_bounds(doc: Option<&Document>, source: &Node, piece: &Node) -> Option<R
     measured_bounds(doc, &Node::group(source.id, members.iter().filter(|c| c.id != source.id).cloned().collect()))
 }
 
+/// The art of the Shaper group `source` without that of its own fills and strokes, when a shape it
+/// draws has the group's id, as all the objects in a blend step have, so that [`faces_bounds`] cannot
+/// tell the two apart: `source` evaluated without its fills, strokes and original shapes.
+fn unpainted_faces(doc: Option<&Document>, source: &Node) -> Option<Node> {
+    source.extras().shaper.as_ref()?;
+    if !source.children()?.iter().skip(1).any(|c| c.id == source.id) {
+        return None;
+    }
+    let mut bare = source.clone();
+    bare.appearance.items.clear();
+    bare.appearance.contents_index = None;
+    drop_shaper_sources(&mut bare);
+    let art = evaluate_container_carrying(doc, &bare, None, draws, false, false).map(|(art, _)| art);
+    Some(art.unwrap_or(bare))
+}
+
 /// Take the open subpaths out of the art that the own fills of the container `id` paint in `art`, its
 /// evaluated art, where those fills paint only closed ones ([`open_fills::fills_only_closed`]).
 fn settle_closed_parts(id: NodeId, art: &mut Node) {
@@ -4833,15 +4849,18 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     // members out of them, and a group does not. A Shaper group's are those of the shapes it draws,
     // without the art of its own fills and strokes, which paint its original shapes too. The crop
     // marks that the copies of an earlier Transform effect carry are left out as well.
+    let unpainted = before.again(|| without_places(|| unpainted_faces(doc, &source)));
+    let by_id = source.extras().shaper.is_some() && unpainted.is_none();
+    let measured = unpainted.as_ref().unwrap_or(&piece);
     let measure = |piece: &Node| {
         let piece = &*crate::without_carried_marks(piece);
-        let bounds = if source.extras().shaper.is_some() { faces_bounds(doc, &source, piece) } else { measured_bounds(doc, piece) };
+        let bounds = if by_id { faces_bounds(doc, &source, piece) } else { measured_bounds(doc, piece) };
         bounds.or_else(|| crate::reshape::apart_overlap_bounds(piece))
     };
     // Its reference point counts the raster effects before it as the Transform effects that ran left them.
     let mut ran = n.appearance.effects.clone();
     left.hide_skipped(&mut ran);
-    let about = measure(&piece).zip(ran.get(t).map(|e| crate::reshape::params_on(&ran, e, &piece, n.id.0, measure)));
+    let about = measure(measured).zip(ran.get(t).map(|e| crate::reshape::params_on(&ran, e, measured, n.id.0, measure)));
     if closes_later {
         settle_closed_parts(n.id, &mut piece);
     }

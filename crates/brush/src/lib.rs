@@ -1396,6 +1396,65 @@ impl BrushLookup {
         let boxes = stroke_pieces_within(doc, &brush, path, &stroke, left).into_iter().filter_map(|p| p.visual_bounds_with(symbols));
         boxes.reduce(|a, b| a.union(b))
     }
+
+    /// The [`random_reach`] of the stroke's brush along `path`, the same wherever the path lies. The
+    /// objects and anchors of the brush's art come off `left` before `art_box` measures it. `None` when
+    /// they use it up, when nothing random is drawn and without a brush.
+    pub fn random_reach_along(
+        &self,
+        doc: &Document,
+        path: &BezPath,
+        stroke: &StrokeLayer,
+        left: &mut usize,
+        art_box: impl FnOnce(&Node) -> Option<Rect>,
+    ) -> Option<f64> {
+        let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
+        let measured = |art: &Node| {
+            warp::Room::Size(&mut *left).charge(art, || warp::anchors_of(art));
+            if *left == 0 { None } else { art_box(art) }
+        };
+        random_reach(&brush, path, &stroke, measured)
+    }
+
+    /// The pieces that the stroke's brush draws along `path`: [`Self::pieces_along`], or for a brush
+    /// without art of its own the shapes it makes from the path. `None` when the brush is unknown. The
+    /// pieces come off `left` ([`stroke_pieces_within`]). Shapes that may take more than `left` are not
+    /// made, which sets it to 0.
+    pub fn drawn_along(&self, doc: &Document, path: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
+        let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
+        if let Some(pieces) = brush.art_along(doc, Some(path), &stroke, left) {
+            return Some(composited(pieces, &stroke));
+        }
+        if !shapes_fit(&brush, path, &stroke, *left) {
+            *left = 0;
+            return Some(vec![]);
+        }
+        let shapes = stroke_pieces(doc, &brush, path, &stroke);
+        let mut room = warp::Room::Size(left);
+        for shape in &shapes {
+            room.charge(shape, || warp::anchors_of(shape));
+        }
+        Some(shapes)
+    }
+}
+
+/// Whether the shapes that `brush`, a Calligraphic or a Bristle brush, makes along `bp` have at most
+/// about `most` anchors, counted before any is made.
+fn shapes_fit(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize) -> bool {
+    use kurbo::{ParamCurve, PathEl};
+
+    let brush = with_stroke_settings(brush, stroke);
+    let BrushKind::Bristle(bristle) = &brush.kind else { return draw_count(&brush, bp, stroke, most).is_ok() };
+    // Each strand has an anchor on both sides of each point of the flattened path.
+    let each = 2 * calli::strands(bristle);
+    let mut count = 0usize;
+    for segment in bp.segments() {
+        craft_geom::flatten([PathEl::MoveTo(segment.start()), segment.as_path_el()], warp::TRACK_TOL, |_| count = count.saturating_add(each));
+        if count > most {
+            return false;
+        }
+    }
+    true
 }
 
 /// [`mounted_brush`], and whether its art uses images, patterns, symbols or placed files.

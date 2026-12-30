@@ -970,8 +970,7 @@ pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) 
 
 /// The options and the pixels of the image that [`rasterize_effect_image`] makes of `n`: 0 pixels
 /// when `n` draws only guides and template layers. `None` when [`effect_image`] makes the image of
-/// `n`, because `n` has other raster effects or is past the limits of Object › Rasterize, and when `n`
-/// paints nothing.
+/// `n`, when the image is past the limits of Object › Rasterize, and when `n` paints nothing.
 fn rasterize_effect_size(d: &Document, n: &Node) -> Option<(effects::Rasterize, u64)> {
     let (mut art, r, _) = rasterize_effect_art(d, n)?;
     // Measured as Object › Rasterize measures it, hidden art as if shown.
@@ -998,11 +997,9 @@ fn draws_view_items_alone(d: &Document, whole: &Node) -> bool {
     })
 }
 
-/// The images Effect › Rasterize makes of `n`, keeping its spot inks when eligible, when
-/// that is the only visible raster effect of its own, or that of its one fill or stroke when
-/// Transform effects move the image ([`one_item_image`]): made of `n`
-/// without that effect and without its transparency, which stays on the object, with what the raster
-/// effects of its fills and strokes paint. When Transform
+/// The images Effect › Rasterize makes of `n` ([`rasterize_effect_art`]), keeping spot inks when eligible.
+/// The image includes what the raster effects of the fills and strokes paint, while the object's
+/// transparency stays on the object. When Transform
 /// effects after the Rasterize effect move or copy its image ([`vectorcraft_render::rasterize_stage`]),
 /// the image is made of the art before them once and placed by each of their maps, as the canvas
 /// draws it: with copies, a group of the placements with the lowest first. A Rasterize effect right
@@ -1175,10 +1172,10 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value, ink_amounts: bo
 /// effect's options; and the maps those Transform effects place the image by, the lowest first,
 /// without those that flatten it. The Rasterize effect is `n`'s own, or that of its one fill or stroke
 /// that paints, with an image that Transform effects move ([`one_item_image`]). One that makes its image
-/// of what Transform effects place of an earlier one's keeps the raster effects listed before it in the
-/// art. Those of the fills and strokes of `n` paint before its own, so the art keeps them too. `None`
-/// when `n` has other raster effects of its own, when the last of its own is not such a Rasterize
-/// effect, or when those Transform effects flatten every placement.
+/// of what Transform effects place of an earlier one's, or of copies that carry raster effects, keeps
+/// those effects in the art. Those of the fills and strokes of `n` paint before its own, so the art
+/// keeps them too. `None` when `n` has other raster effects of its own, when the last of its own is not
+/// such a Rasterize effect, or when those Transform effects flatten every placement.
 fn rasterize_effect_art(d: &Document, n: &Node) -> Option<(Node, effects::Rasterize, Option<Vec<Affine>>)> {
     let item = one_item_image(n);
     let n = item.as_ref().unwrap_or(n);
@@ -1199,6 +1196,9 @@ fn rasterize_effect_art(d: &Document, n: &Node) -> Option<(Node, effects::Raster
         None => (None, None),
     };
     let n = stage.as_ref().unwrap_or(n);
+    let images_copies = stage.is_some()
+        && effects::images_copies(n)
+        && matches!(&effects::raster_effects_of(effects::outer_effects(n), n.id.0)[..], [RasterFx::Rasterize(_)]);
     let at = n.appearance.effects.iter().rposition(|e| e.visible && e.id == effects::RASTERIZE)?;
     let mut whole = effect_source(n);
     if !before.is_empty() {
@@ -1206,7 +1206,7 @@ fn rasterize_effect_art(d: &Document, n: &Node) -> Option<(Node, effects::Raster
         whole = effects::staged(&whole, &[]);
     }
     whole.appearance.effects.remove(at);
-    if !before.is_empty() && vectorcraft_render::rasterize_stage(d, &whole).is_none() {
+    if !before.is_empty() && !images_copies && vectorcraft_render::rasterize_stage(d, &whole).is_none() {
         return None;
     }
     if rows && matches!(whole.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
@@ -1216,6 +1216,10 @@ fn rasterize_effect_art(d: &Document, n: &Node) -> Option<(Node, effects::Raster
         let mut extras = whole.extras_mut();
         let marks = extras.image_marks.get_or_insert_default();
         marks.draws = marks.draws.max(1).saturating_mul(2);
+    }
+    if images_copies && effects::images_transform_art(n) {
+        // The copies' own appearances determine the image bounds and clipping outline.
+        whole = effects::reshape(Some(d), &whole, None)?;
     }
     Some((whole, r, maps))
 }
@@ -3180,6 +3184,48 @@ mod tests {
         let (art, r, maps) = super::rasterize_effect_art(&Document::new(100.0, 100.0), &n).unwrap();
         assert!(art.appearance.effects.is_empty() && r.add_around == 6.0 && maps.is_none());
         assert_eq!((placed(&n), placed(&art)), (2, 2));
+    }
+
+    #[test]
+    fn rasterized_copies_keep_their_pixel_grid_and_carried_shadows() {
+        use craft_geom::{Affine, Point, Rect, shapes};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node};
+
+        let mut d = Document::new(120.0, 80.0);
+        d.raster_effects_ppi = 72.0;
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0));
+        let mut n = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.appearance.effects = vec![
+            effect("stylize.dropShadow", json!({"x": 0, "y": 8, "blur": 0, "opacity": 50, "mode": "normal"})),
+            effect("distort.transform", json!({"moveH": 35, "copies": 1})),
+            effect("rasterize", json!({"antiAlias": "none", "background": "transparent", "clippingMask": false, "addAround": 3})),
+            effect("distort.transform", json!({"moveH": 0.375})),
+        ];
+        let (stage, _) = vectorcraft_render::rasterize_stage(&d, &n).unwrap();
+        let bounds = vectorcraft_render::effect_source_bounds(&d.symbol_boxes(), &stage).unwrap().inflate(3.0, 3.0);
+        let id = n.id;
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let mut report = super::FlattenReport::new(super::Which::All, &d);
+        let flat = super::flatten(&d, &mut report).unwrap();
+        let baked = flat.node(id).unwrap();
+        assert!(baked.appearance.effects.is_empty());
+        let NodeKind::Image(image) = &baked.kind else { panic!("expected one image of the copies") };
+        let (width, height, pixels) = flat.image_blob(image).unwrap().rgba().unwrap();
+        assert_eq!(image.xf, Affine::translate((bounds.x0 + 0.375, bounds.y0)));
+        let whole = super::effects::Rasterize::whole_pixels;
+        assert_eq!((f64::from(width), f64::from(height)), (whole(bounds.width()), whole(bounds.height())));
+        let alpha_at = |point: Point| {
+            let pixel = image.xf.inverse() * point;
+            assert!(pixel.x >= 0.0 && pixel.y >= 0.0 && pixel.x < f64::from(width) && pixel.y < f64::from(height));
+            pixels[4 * (pixel.y as usize * width as usize + pixel.x as usize) + 3]
+        };
+        for x in [25.375, 60.375] {
+            assert_eq!(alpha_at(Point::new(x, 25.0)), 255);
+            assert!((126..=129).contains(&alpha_at(Point::new(x, 35.0))), "one shadow at {x}");
+        }
+        assert_eq!(alpha_at(Point::new(42.375, 35.0)), 0);
     }
 
     /// The images that Transform effects place of all objects share a limit. An object whose placements do

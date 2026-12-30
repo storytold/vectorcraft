@@ -523,6 +523,61 @@ fn preview_bounds_follow_trimmed_strokes_through_groups_and_symbols() {
     });
 }
 
+/// The scale and the stroke width in each place that `transforms` put the image of a Rasterize in, by
+/// scale: the image of a 100 pt square with a 10 pt stroke and its left side at `x`.
+fn placed_strokes(x: f64, transforms: impl IntoIterator<Item = Value>) -> Vec<[f64; 2]> {
+    let square = shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0));
+    let mut n = Node::path(NodeId(7), square, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0));
+    n.appearance.effects = vec![Effect { id: crate::RASTERIZE.into(), params: json!({}), visible: true }];
+    n.appearance.effects.extend(transforms.into_iter().map(transform));
+    let d = Document::new(200.0, 200.0);
+    let art = crate::preview::drawn_art(&d.symbol_boxes(), &n).expect("the smaller images are measured as art");
+    let mut places: Vec<[f64; 2]> = leaves(&art).iter().map(|c| [c.geometric_bounds().unwrap().width() / 100.0, stroke_of(c).0]).collect();
+    places.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    places
+}
+
+/// Asserts that `places` ([`placed_strokes`]) are `want`.
+fn assert_places(places: &[[f64; 2]], want: &[[f64; 2]]) {
+    assert_eq!(places.len(), want.len(), "{places:?}");
+    for (place, want) in places.iter().zip(want) {
+        assert!((place[0] - want[0]).abs() < 1e-6 && (place[1] - want[1]).abs() < 1e-6, "{places:?}");
+    }
+}
+
+/// Transform effects after a Rasterize place its image four times, and only the first of them scales
+/// strokes. Each place enlarges the 10 pt stroke by what that effect does to it there, at most by the
+/// scale of the place, and a place that is smaller narrows it.
+#[test]
+fn each_place_of_an_image_has_the_stroke_its_own_transforms_make() {
+    let places = placed_strokes(
+        0.0,
+        [
+            json!({"scaleH": 200, "scaleV": 200, "copies": 1, "strokes": true}),
+            json!({"scaleH": 300, "scaleV": 300, "copies": 1}),
+            json!({"scaleH": 75, "scaleV": 75}),
+        ],
+    );
+    assert_places(&places, &[[0.75, 7.5], [1.5, 15.0], [2.25, 10.0], [4.5, 20.0]]);
+}
+
+/// The second Transform effect makes one of its three copies, because the next one lies too far from
+/// the origin. Every enlarged place then has the most that the effects enlarge a stroke in any place,
+/// twice its width, and a place that is smaller narrows it.
+#[test]
+fn places_of_an_image_whose_copies_stop_early_share_the_widest_stroke() {
+    let places = placed_strokes(
+        crate::distort::MAX_REACH - 3550.0,
+        [
+            json!({"scaleH": 300, "scaleV": 300}),
+            json!({"moveH": 2000, "copies": 3}),
+            json!({"scaleH": 200, "scaleV": 200, "copies": 1, "strokes": true}),
+            json!({"scaleH": 10, "scaleV": 10, "copies": 1}),
+        ],
+    );
+    assert_places(&places, &[[0.3, 3.0], [0.3, 3.0], [0.6, 6.0], [0.6, 6.0], [3.0, 20.0], [3.0, 20.0], [6.0, 20.0], [6.0, 20.0]]);
+}
+
 /// Three strokes, each with three max-detail Roughens (#3578: nearly one effect budget on their
 /// own) before its own Transform effect: their paths keep to one effect budget together, not one
 /// each.

@@ -306,7 +306,7 @@ fn instances(d: &mut Document, count: usize, fx: &[Effect]) -> NodeId {
 fn selection_box(d: &Document, id: NodeId, angle: f64) -> Rect {
     let frame = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
     let m = effects::preview::Measure { preview: true, glyphs: false };
-    effects::preview::bounds_in_with(&d.symbol_boxes(), d.node(id).unwrap(), frame, m).unwrap()
+    effects::preview::shown_bounds_in_with(&d.symbol_boxes(), &Default::default(), d.node(id).unwrap(), frame, m).unwrap()
 }
 
 #[test]
@@ -1040,6 +1040,200 @@ fn an_image_holds_the_brush_art_of_a_stroke() {
             assert!(near(measured, expected, 1.0), "{what}: {measured:?}, not {expected:?}");
         }
     }
+}
+
+/// A 1 pt line under a round 40 pt nib measures as the 40 pt wide brush art that it paints, on its own,
+/// in a group and in the art of a symbol instance. A shadow of the stroke or of the line falls from that
+/// brush art, and adding one to the group or the instance moves its bottom edge as far.
+#[test]
+fn a_brushed_stroke_measures_as_its_brush_art() {
+    let art = Rect::new(80.0, 180.0, 220.0, 220.0);
+    for shadowed in ["nothing", "the stroke", "the line", "the holder"] {
+        for holder in ["none", "group", "instance"] {
+            let mut d = doc();
+            let mut look = wide_nib(&mut d);
+            if shadowed == "the stroke" {
+                look.stroke_mut().unwrap().effects = vec![shadow(0.0, 60.0)];
+            }
+            let mut line = path(&mut d, shapes::line((100.0, 200.0).into(), (200.0, 200.0).into()), look);
+            if shadowed == "the line" {
+                line = with(line, &[shadow(0.0, 60.0)]);
+            }
+            let mut n = match holder {
+                "none" => line,
+                "group" => group(&mut d, vec![line]),
+                _ => instance(&mut d, line, Affine::IDENTITY),
+            };
+            if shadowed == "the holder" {
+                n = with(n, &[shadow(0.0, 60.0)]);
+            }
+            let what = format!("holder {holder}, shadow on {shadowed}");
+            let measured = assert_measured_as_painted(d, n, 1.0, &what);
+            let expected = if shadowed == "nothing" { art } else { Rect { y1: art.y1 + 60.0, ..art } };
+            assert!(near(measured, expected, 1.0), "{what}: {measured:?}, not {expected:?}");
+        }
+    }
+}
+
+/// The brush art of a turned line is measured along the sides of the turned box, as that of a level line is
+/// on the page.
+#[test]
+fn a_brushed_stroke_measures_as_wide_in_a_turned_frame() {
+    let measured = |angle: f64| {
+        let mut d = doc();
+        let look = wide_nib(&mut d);
+        let turned = OrientedBox { angle, rect: Rect::ZERO }.to_doc();
+        let [from, to] = [(200.0, 100.0), (300.0, 100.0)].map(|p| turned * Point::from(p));
+        let n = path(&mut d, shapes::line(from, to), look);
+        let id = insert(&mut d, n);
+        selection_box(&d, id, angle)
+    };
+    let (level, turned) = (measured(0.0), measured(30.0));
+    assert!(near(level, Rect::new(180.0, 80.0, 320.0, 120.0), 0.5), "{level:?}");
+    assert!(near(level, turned, 0.5), "{level:?} {turned:?}");
+}
+
+/// A scatter brush draws its art, a square with a shadow 60 pt below it, along the line. The box takes in
+/// the shadows too.
+#[test]
+fn a_brushed_stroke_measures_with_the_shadows_in_its_brush() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let mut d = doc();
+    let mut art = square(&mut d, -5.0, -5.0, 10.0);
+    art.appearance.effects.push(shadow(0.0, 60.0));
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Squares".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let mut look = Appearance::basic(Paint::None, black(), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Squares".into());
+    let line = path(&mut d, shapes::line((100.0, 200.0).into(), (200.0, 200.0).into()), look);
+    let measured = assert_measured_as_painted(d, line, 1.0, "a scatter brush with shadows");
+    assert!(near(Rect { x0: 0.0, x1: 0.0, ..measured }, Rect::new(0.0, 195.0, 0.0, 265.0), 1.0), "{measured:?}");
+}
+
+/// The strands of a bristle brush take random values from where the path lies. The box holds them and moves
+/// with the path without a change of its size.
+#[test]
+fn a_stroke_with_random_brush_art_keeps_the_size_of_its_box_as_it_moves() {
+    use vectorcraft_brush::{Bristle, Brush, BrushKind};
+
+    let measured = |x: f64| {
+        let mut d = doc();
+        let bristle = Bristle { size: 30.0, stiffness: 1.0, ..Default::default() };
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Loose".into(), kind: BrushKind::Bristle(bristle) }]);
+        let mut look = Appearance::basic(Paint::None, black(), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Loose".into());
+        let line = path(&mut d, shapes::line((x, 200.0).into(), (x + 100.0, 200.0).into()), look);
+        let id = insert(&mut d, line);
+        let (measured, painted) = (effects::preview::bounds_of(&d, &[id], true).unwrap(), painted(&d).unwrap());
+        assert!(measured.inflate(1.0, 1.0).contains_rect(painted), "{x}: {measured:?} {painted:?}");
+        measured
+    };
+    let (here, there) = (measured(100.0), measured(137.3));
+    assert!(here.height() > 30.0, "{here:?}");
+    assert!(near(here + craft_geom::Vec2::new(37.3, 0.0), there, 1e-6), "{here:?} {there:?}");
+}
+
+/// The limit on the brush art of one measurement is shared by its objects: past it, an object is measured
+/// by the width of its stroke, and another measurement has all of it again.
+#[test]
+fn brush_art_past_the_limit_is_measured_by_its_strokes() {
+    use effects::preview::{BrushBoxes, Measure, shown_bounds_in_with};
+
+    let mut d = doc();
+    let look = wide_nib(&mut d);
+    let line = path(&mut d, shapes::line((100.0, 200.0).into(), (200.0, 200.0).into()), look.clone());
+    // A path with more anchors than one measurement makes of brush art.
+    let zigzag: Vec<Point> = (0..=effects::MAX_LOOKED_AT).map(|i| Point::new(100.0 + (i % 100) as f64, 200.0 + (i % 2) as f64)).collect();
+    let long = path(&mut d, PathData::single(SubPath::polyline(&zigzag, false)), look);
+    let brushed_doc = d.clone();
+    let symbols = brushed_doc.symbol_boxes();
+    let brushes = BrushBoxes::default();
+    let measure = |n: &Node| shown_bounds_in_with(&symbols, &brushes, n, Affine::IDENTITY, Measure { preview: true, glyphs: false }).unwrap();
+    let brushed = measure(&line);
+    assert!(near(brushed, Rect::new(80.0, 180.0, 220.0, 220.0), 1.0), "{brushed:?}");
+    brushes.renew();
+    assert!(near(measure(&long), effects::preview::visual_bounds(&symbols, &long).unwrap(), 1e-9));
+    let by_stroke = measure(&line);
+    assert!(near(by_stroke, effects::preview::visual_bounds(&symbols, &line).unwrap(), 1e-9), "{by_stroke:?}");
+    assert!(by_stroke.height() < 2.0, "{by_stroke:?}");
+    assert!(!symbols.bounds_work_limit_hit() && brushes.spent());
+    brushes.renew();
+    assert_eq!(measure(&line), brushed);
+    // In a group, the brush art of the line is measured before the longer path passes the limit.
+    brushes.renew();
+    let both = Node::group(NodeId(9_000), vec![Arc::new(line), Arc::new(long)]);
+    let grouped = measure(&both);
+    assert!(near(grouped, brushed, 1e-9) && brushes.spent(), "{grouped:?}");
+    // The page readout says that its box is an estimate past the limit.
+    let id = insert(&mut d, both);
+    let m = Measure { preview: true, glyphs: false };
+    let approximate = |d: &Document| effects::preview::page_bounds_readout_with(d, &[id], m).unwrap().approximate;
+    assert!(approximate(&d));
+    d.node_mut(id).unwrap().children_mut().unwrap().pop();
+    assert!(!approximate(&d));
+}
+
+/// The shadow of a brushed stroke falls from the brush art measured for the stroke, which counts once
+/// toward the limit.
+#[test]
+fn brush_art_counts_once_for_its_shadow() {
+    use effects::preview::{BrushBoxes, Measure, shown_bounds_in_with};
+
+    let used = |fx: Vec<Effect>| {
+        let mut d = doc();
+        let mut look = wide_nib(&mut d);
+        look.stroke_mut().unwrap().effects = fx;
+        let line = path(&mut d, shapes::line((100.0, 200.0).into(), (200.0, 200.0).into()), look);
+        let brushes = BrushBoxes::default();
+        let m = Measure { preview: true, glyphs: false };
+        let bottom = shown_bounds_in_with(&d.symbol_boxes(), &brushes, &line, Affine::IDENTITY, m).unwrap().y1;
+        (brushes.made_art(), bottom)
+    };
+    let ((plain, art), (shadowed, shadow)) = (used(vec![]), used(vec![shadow(0.0, 60.0)]));
+    assert!((shadow - art - 60.0).abs() < 1e-6, "{art} {shadow}");
+    assert!(plain > 0 && shadowed < 2 * plain, "{plain} {shadowed}");
+}
+
+/// A Transform effect after a Rasterize makes the image of a brushed line half as large, and the brush art
+/// in it with it, though the effect does not scale strokes.
+#[test]
+fn a_smaller_image_of_a_brushed_stroke_holds_smaller_brush_art() {
+    for grouped in [false, true] {
+        let mut d = doc();
+        let look = wide_nib(&mut d);
+        let line = path(&mut d, shapes::line((100.0, 200.0).into(), (200.0, 200.0).into()), look);
+        let half = effect("distort.transform", json!({"scaleH": 50, "scaleV": 50}));
+        let mut n = with(line, &[rasterize(true, false, 0.0), half]);
+        if grouped {
+            n = group(&mut d, vec![n]);
+        }
+        let what = format!("grouped {grouped}");
+        let measured = assert_measured_as_painted(d, n, 1.0, &what);
+        assert!(near(measured, Rect::new(115.0, 190.0, 185.0, 210.0), 1.0), "{what}: {measured:?}");
+    }
+}
+
+/// A Transform effect after a Rasterize turns the image of a brushed line. The brush art is measured in the
+/// turned image, not as the box around the box it has before the turn, and its measurement in each other
+/// angle counts toward the limit.
+#[test]
+fn a_turned_image_of_a_brushed_stroke_is_measured_as_it_lies() {
+    use effects::preview::{BrushBoxes, Measure, shown_bounds_in_with};
+
+    let mut d = doc();
+    let look = wide_nib(&mut d);
+    let line = path(&mut d, shapes::line((100.0, 200.0).into(), (200.0, 200.0).into()), look);
+    let turned =
+        |copies: usize| with(line.clone(), &[rasterize(false, false, 0.0), effect("distort.transform", json!({"rotate": 40, "copies": copies}))]);
+    let made = |copies: usize| {
+        let brushes = BrushBoxes::default();
+        let m = Measure { preview: true, glyphs: false };
+        shown_bounds_in_with(&d.symbol_boxes(), &brushes, &turned(copies), Affine::IDENTITY, m).unwrap();
+        brushes.made_art()
+    };
+    let (one, three) = (made(1), made(3));
+    assert!(one > 0 && three > one, "{one} {three}");
+    assert_measured_as_painted(d.clone(), turned(0), 1.5, "a turned image of a brushed line");
 }
 
 /// The image of a Rasterize on white has no room for the brush art of a line at 0% opacity.

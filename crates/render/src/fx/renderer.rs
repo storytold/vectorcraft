@@ -940,8 +940,8 @@ impl Renderer {
             self.fx_placement = shared.clone();
             self.fx_placed = placed.clone();
             match shape {
-                Some((bp, rule)) => self.draw_shape_fx(ctx, &fr, &stage, bp, rule),
-                None => self.draw_staged_art(ctx, &fr, &stage, kept),
+                Some((bp, rule)) if !effects::images_transform_art(&stage) => self.draw_shape_fx(ctx, &fr, &stage, bp, rule),
+                _ => self.draw_staged_art(ctx, &fr, &stage, kept),
             }
             self.fx_placement = None;
             self.fx_placed = None;

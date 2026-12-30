@@ -12,6 +12,7 @@
 mod own_paint;
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -28,8 +29,8 @@ use vectorcraft_doc::random_transform::settle_own;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, TextObject};
 use vectorcraft_flatten::expand::{
-    Definitions, drop_live, expand_patterns_where, expand_pieces, expanded_image, fill_effects, image_at, item_images, only_shapes, pattern_fill,
-    placing_images, unexpanded_copy, with_path,
+    Definitions, draws_pieces, drop_live, expand_drawn, expand_patterns_where, expanded_image, fill_effects, image_at, item_images, only_shapes,
+    pattern_fill, placing_images, unexpanded_copy, with_path,
 };
 pub(super) use vectorcraft_flatten::expand::{bake_seeded, clear_own_paint, discard_own_paint, drop_unused_paint, refuse_painted};
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, fill_shape, has_seeded, reshaped};
@@ -79,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand…",
             ["Object"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances, and so does an instance that is a clipping path or in one, where it adds nothing to the region: one in an envelope there stays undistorted, and a repeat's copies with sampled colors stay linked), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand; Expand fails and changes nothing if a perspective type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or if the art of an inline graphic they reshape can't be made in full), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches, graph designs and images joining the document (in a clipping path, clipped to their frames, by which the path keeps clipping; a blend that holds placed documents → its steps first, so each step is a copy placed as the canvas draws it, the strokes, effects, pattern tiles and opacity masks in the art of its symbols included. A symbol whose art changes for the copies' sizes, turns or places joins as several definitions; Expand fails and changes nothing past 4,096 of them (1024 when all the copies have one place, turn and size, and for the copies outside the art of symbol instances when those do) besides one for each symbol of the file, or past the size limits for placing a file's symbols). Expand fails and changes nothing if that, or the tiles of a pattern fill, puts an object that object.intertwine.make refuses in an Intertwine group that stays one (the repeats and Intertwine groups in the art of placed documents and symbol instances become plain groups first). With Object on and Stroke off, Expand fails if a stroke too complex to outline or a geometry effect that can't be applied in full stops Expand Appearance and no other step changes the art. Expand fails and changes nothing if an envelope's content has a geometry effect that can't be applied in full), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline, or when its tiles would hold more than 10,000,000 objects, path and mesh points and bytes of text, with the art of their opacity masks. A path whose geometry effects can't be applied in full keeps its gradient and pattern fills, with a warning, or an error when nothing else changes. A path in a compound shape keeps them too: the compound shape does not paint them. A fill that Don't Fill Open Paths hides stays a fill, on a path of the open subpaths when the path has closed ones too), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline or a geometry effect on a path with strokes can't be applied in full), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked. The art looks as before: where the fills and strokes of a group or layer would paint other shapes once Object expands what it holds, they become paths among its members first; when they can't (the group is not selected, or its effects reshape its members), those objects stay live, listed in `leftLive`, and Expand fails when nothing else changes. They become paths for the strokes that Stroke outlines as well, as object.path.outlineStroke says, and a path that keeps its strokes for that is listed too → {ids, linkedSampledSymbols?, leftLive?, warning? (a stroke outline was too complex to trim, from Expand Appearance, objects that Expand Appearance left because the faces of a 3D effect around them would change, fills left because a geometry effect could not be applied in full, sampled symbol copies stayed linked, the art of a placed document nested too deep and was merged or left out, objects stayed live, or the new art lost text wrap options because wrapping text around it would take too much work), warningDetails? (the same warnings as separate strings in order)}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances, and so does an instance that is a clipping path or in one, where it adds nothing to the region: one in an envelope there stays undistorted, and a repeat's copies with sampled colors stay linked), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand; Expand fails and changes nothing if a perspective type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or if the art of an inline graphic they reshape can't be made in full), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches, graph designs and images joining the document (in a clipping path, clipped to their frames, by which the path keeps clipping; a blend that holds placed documents → its steps first, so each step is a copy placed as the canvas draws it, the strokes, effects, pattern tiles and opacity masks in the art of its symbols included. A symbol whose art changes for the copies' sizes, turns or places joins as several definitions; Expand fails and changes nothing past 4,096 of them (1024 when all the copies have one place, turn and size, and for the copies outside the art of symbol instances when those do) besides one for each symbol of the file, or past the size limits for placing a file's symbols). Expand fails and changes nothing if that, or the tiles of a pattern fill, puts an object that object.intertwine.make refuses in an Intertwine group that stays one (the repeats and Intertwine groups in the art of placed documents and symbol instances become plain groups first). With Object on and Stroke off, Expand fails if a stroke too complex to outline or a geometry effect that can't be applied in full stops Expand Appearance and no other step changes the art. Expand fails and changes nothing if an envelope's content has a geometry effect that can't be applied in full), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline, or when its tiles would hold more than 10,000,000 objects, path and mesh points and bytes of text, with the art of their opacity masks. A path whose geometry effects can't be applied in full, or whose copies would expand to more than 4,000,000 objects, keeps its gradient and pattern fills, with a warning, or an error when nothing else changes. A path in a compound shape keeps them too: the compound shape does not paint them. A fill that Don't Fill Open Paths hides stays a fill, on a path of the open subpaths when the path has closed ones too), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline or a geometry effect on a path with strokes can't be applied in full), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked. The art looks as before: where the fills and strokes of a group or layer would paint other shapes once Object expands what it holds, they become paths among its members first; when they can't (the group is not selected, or its effects reshape its members), those objects stay live, listed in `leftLive`, and Expand fails when nothing else changes. They become paths for the strokes that Stroke outlines as well, as object.path.outlineStroke says, and a path that keeps its strokes for that is listed too → {ids, linkedSampledSymbols?, leftLive?, warning? (a stroke outline was too complex to trim, from Expand Appearance, objects that Expand Appearance left because the faces of a 3D effect around them would change, fills left because a geometry effect could not be applied in full, sampled symbol copies stayed linked, the art of a placed document nested too deep and was merged or left out, objects stayed live, or the new art lost text wrap options because wrapping text around it would take too much work), warningDetails? (the same warnings as separate strings in order)}",
             has_selection,
             expand
         ),
@@ -472,14 +473,18 @@ fn gradient_fill(i: &AppearanceItem) -> Option<(&FillLayer, &GradientPaint)> {
 
 /// Whether path `l` has a gradient fill that Fill expands ([`expand_fills`]): one that repeats or
 /// reflects stays a gradient when its box needs more runs than are written ([`padded_on`]). For a
-/// path that live-effect plug-ins paint, whether a piece of the art they paint has one
-/// ([`expand_pieces`]).
+/// path drawn through art of separate objects, whether an object of that art has one
+/// ([`expand_drawn`]).
 fn gradient_expands(d: &Document, l: &Node) -> bool {
     if !l.appearance.items.iter().any(|i| gradient_fill(i).is_some()) {
         return false;
     }
     if !vectorcraft_render::effects::has_painted_effects(l) {
-        return piece_gradient_expands(d, l);
+        // Only a gradient that repeats or reflects depends on the box it is painted in.
+        let spread = l.appearance.items.iter().filter_map(gradient_fill).any(|(_, g)| g.gradient.is_spread());
+        if !spread || !draws_pieces(l) {
+            return piece_gradient_expands(d, l);
+        }
     }
     let Some(art) = vectorcraft_render::effects::reshape(Some(d), l, None) else { return false };
     let mut any = false;
@@ -556,7 +561,7 @@ fn text_object_gradient_expands(d: &Document, n: &Node, path: &PathData, tb: Rec
     gradient_expands(d, &Node::path(NodeId(u64::MAX), path.clone(), appearance))
 }
 
-/// [`gradient_expands`] for a path that no live-effect plug-in paints ([`expand_piece_fills`]).
+/// [`gradient_expands`] for a path that is not drawn through art of separate objects ([`expand_piece_fills`]).
 fn piece_gradient_expands(d: &Document, l: &Node) -> bool {
     if !l.appearance.items.iter().filter_map(gradient_fill).any(|(_, g)| g.gradient.is_spread()) {
         return l.appearance.items.iter().any(|i| gradient_fill(i).is_some());
@@ -1285,8 +1290,9 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
 /// The warning for paths that kept their gradient and pattern fills because a geometry effect could
 /// not be applied in full.
 const FILLS_LEFT: &str = "Expand left some gradient and pattern fills as they were because a geometry effect could not be applied in full";
-/// Expand's error when nothing else changes and such a path kept its fills.
-const FILLS_INCOMPLETE: &str = "Expand: a geometry effect could not be applied in full";
+/// Expand's error when nothing else changes and such a path kept its fills. Public for integration tests.
+#[doc(hidden)]
+pub const FILLS_INCOMPLETE: &str = "Expand: a geometry effect could not be applied in full";
 
 /// Add [`FILLS_LEFT`] to Expand's `result`, unless Expand Appearance gave the same reason there.
 fn add_fills_warning(result: &mut Value) {
@@ -1467,23 +1473,23 @@ fn effect_objects(d: &Document, l: &Node, picked: impl Fn(&AppearanceItem) -> bo
 /// What `expand` makes of a path, or `None`, which keeps the path with its effects, when a geometry
 /// effect or the outline of a stroke one makes could not be made in full, or when the `objects` that its
 /// effects make ([`FillEffects::objects_of`]) are more than may still be made or `None`. `effects.left` is
-/// then set if the path has a fill to expand, of its own (`own_fill`) or in what its effects made.
-fn with_whole_effects(effects: &mut FillEffects, objects: Option<usize>, own_fill: bool, expand: impl FnOnce() -> Option<Node>) -> Option<Node> {
+/// then set if the path has a fill to expand, of its own (`own_fill`) or in what its effects made, for
+/// which `expand` sets the cell it gets.
+fn with_whole_effects(
+    effects: &mut FillEffects,
+    objects: Option<usize>,
+    own_fill: bool,
+    expand: impl FnOnce(&Cell<bool>) -> Option<Node>,
+) -> Option<Node> {
     use vectorcraft_render::effects::{try_live_outlines, try_whole_effects};
     let Some(objects_left) = objects.and_then(|objects| effects.objects.left.checked_sub(objects)) else {
         effects.left |= own_fill;
         return None;
     };
-    let mut expands = own_fill;
-    let made = try_live_outlines(|| {
-        try_whole_effects(|| {
-            let made = expand();
-            expands |= made.is_some();
-            made
-        })
-    });
+    let has_fill = Cell::new(own_fill);
+    let made = try_live_outlines(|| try_whole_effects(|| expand(&has_fill)));
     let Ok(Ok(made)) = made else {
-        effects.left |= expands;
+        effects.left |= has_fill.get();
         return None;
     };
     if made.is_some() {
@@ -1507,7 +1513,9 @@ fn expand_gradient_fills(s: &mut Session, to: GradientTo, effects: &mut FillEffe
                     return Ok(None);
                 }
                 let objects = effects.objects_of(d, &drawn, own_fill, |i| gradient_fill(i).is_some());
-                Ok(with_whole_effects(effects, objects, own_fill, || expand_fills(d, &drawn, to).map(|art| with_open_parts(d, l, &drawn, art))))
+                Ok(with_whole_effects(effects, objects, own_fill, |found| {
+                    expand_fills(d, &drawn, to, found).map(|art| with_open_parts(d, l, &drawn, art))
+                }))
             })?;
             ids.push(id);
             changed += n;
@@ -1671,22 +1679,25 @@ fn baked_open_fill(d: &mut Document, from: &Node, items: &[AppearanceItem], inde
 /// Path `l` with each gradient fill turned into art, in appearance order: the other items stay
 /// on plain copies of the path. The path's geometry effects ([`reshaped`]) and each fill's own
 /// ([`fill_shape`]) shape the outline the art fills first, as on the canvas. `None` when no
-/// gradient fill can be expanded. A path that live-effect plug-ins paint is expanded piece by piece
-/// ([`expand_pieces`]).
-fn expand_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node> {
-    if vectorcraft_render::effects::has_painted_effects(l) {
-        return expand_pieces(d, l, usize::MAX, |d, piece, _| expand_piece_fills(d, piece, to));
-    }
-    expand_piece_fills(d, l, to)
+/// gradient fill can be expanded. A path drawn through art of separate objects, such as copies that each
+/// paint the gradient, is expanded object by object ([`expand_drawn`]). If the expanded pieces together
+/// pass the generated object limit, the path keeps its fills and Expand warns. Sets `found` when the
+/// path or an object of that art has a gradient fill.
+fn expand_fills(d: &mut Document, l: &Node, to: GradientTo, found: &Cell<bool>) -> Option<Node> {
+    let picked = |_: &Document, i: &AppearanceItem| gradient_fill(i).is_some();
+    expand_drawn(d, l, usize::MAX, &picked, &mut |d, piece, _| {
+        found.set(found.get() || piece.appearance.items.iter().any(|i| gradient_fill(i).is_some()));
+        expand_piece_fills(d, piece, to)
+    })
 }
 
-/// [`expand_fills`] of a path with no live-effect plug-in that paints what it returns.
+/// [`expand_fills`] of a path that is not drawn through art of separate objects.
 fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node> {
     if !matches!(l.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !l.appearance.items.iter().any(|i| gradient_fill(i).is_some()) {
         return None;
     }
     if let Some(image) = PlacedImage::of(l) {
-        let placed = expanded_image(d, &image, usize::MAX, |d, art| expand_piece_fills(d, art, to))?;
+        let placed = expanded_image(d, &image, usize::MAX, |d, art, _| expand_piece_fills(d, art, to))?;
         return Some(stand_in(d, l, placed));
     }
     let images = item_images(l, |i| gradient_fill(i).is_some());
@@ -1701,7 +1712,7 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
     for (at, item) in l.appearance.items.iter().enumerate() {
         // Items that paint nothing go; a gradient that can't be expanded stays.
         let art = if let Some(image) = image_at(&images, at) {
-            expanded_image(d, image, usize::MAX, |d, art| expand_piece_fills(d, art, to))
+            expanded_image(d, image, usize::MAX, |d, art, _| expand_piece_fills(d, art, to))
         } else {
             gradient_fill(item).and_then(|_| {
                 let (fl, path, bounds, moved) = fill_shape(d, l, item, &path, bounds)?;
@@ -1785,7 +1796,9 @@ fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()
                 }
                 let objects = effects.objects_of(d, &drawn, own_fill, |i| pattern_fill(d, i).is_some());
                 let definitions = Definitions::of(d);
-                let art = with_whole_effects(effects, objects, own_fill, || expand_patterns(d, &drawn).map(|art| with_open_parts(d, l, &drawn, art)));
+                let art = with_whole_effects(effects, objects, own_fill, |found| {
+                    expand_patterns(d, &drawn, found).map(|art| with_open_parts(d, l, &drawn, art))
+                });
                 if art.is_none() {
                     definitions.restore(d);
                 }
@@ -1808,9 +1821,16 @@ fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()
 /// path. The path's geometry effects ([`reshaped`]) and each fill's own ([`fill_shape`]) shape
 /// that outline first, as on the canvas. The tiles are drawn as the canvas draws them
 /// (`pattern_tiles` in vectorcraft-flatten). A pattern fill that lays no tile there stays. `None` when no pattern fill
-/// lays a tile.
-fn expand_patterns(d: &mut Document, l: &Node) -> Option<Node> {
-    expand_patterns_where(d, l, |_, _| true, usize::MAX)
+/// lays a tile. A path drawn through art of separate objects, such as copies, expands object by object
+/// ([`expand_drawn`]). If the expanded pieces together pass the generated object limit, the path keeps
+/// its fills and Expand warns. Sets `found` when the path or an object of that art has a pattern fill.
+fn expand_patterns(d: &mut Document, l: &Node, found: &Cell<bool>) -> Option<Node> {
+    // Called for the pattern fills only.
+    let which = |_: &Document, _: &AppearanceItem| {
+        found.set(true);
+        true
+    };
+    expand_patterns_where(d, l, which, usize::MAX)
 }
 
 /// The color and opacity gradient fill `g` paints at a document point of an object whose box is

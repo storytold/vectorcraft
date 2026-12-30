@@ -19,14 +19,14 @@ pub mod marks;
 mod tests;
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::Rng;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OrientedBox, SymbolBoxes, TransformedMasks};
-use vectorcraft_render::effects;
+use vectorcraft_render::effects::{self, preview::BrushBoxes};
 
 use super::super::appearance::series_children_in_paint_order;
 use super::super::colorcmds::{edit_if_changed, prepare_edit_if_changed};
@@ -126,7 +126,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Group by Row",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{direction?: \"row\" (objects whose vertical extents overlap) | \"column\" (objects whose horizontal extents overlap) (\"row\" when omitted; null is invalid)} group the selected objects (the top-level ones, at most 20000) into one group for each row (column), as one undo step. Parameters must be an object. An object joins a row when its visual bounds overlap the row's extent across it. Measurement includes strokes and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is, and each new group goes where its frontmost member was in the stacking order; the new groups (top to bottom, or left to right) and the objects left alone stay selected. A run with no row of two or more objects makes no step → {groups: [id…], grouped (how many objects went into groups)}",
+            "{direction?: \"row\" (objects whose vertical extents overlap) | \"column\" (objects whose horizontal extents overlap) (\"row\" when omitted; null is invalid)} group the selected objects (the top-level ones, at most 20000) into one group for each row (column), as one undo step. Parameters must be an object. An object joins a row when its visual bounds overlap the row's extent across it. Measurement includes strokes, the art that brushes draw along them, and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs, except those in the art of a brush. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is, and each new group goes where its frontmost member was in the stacking order; the new groups (top to bottom, or left to right) and the objects left alone stay selected. A run with no row of two or more objects makes no step → {groups: [id…], grouped (how many objects went into groups)}",
             has_multi,
             group_rows
         ),
@@ -264,7 +264,9 @@ fn grid(s: &mut Session, p: &Value) -> Result<Value> {
     let center = switch_or(p, "centerOnArtboard", false, C)?;
     let roots = selected_roots(s)?;
     let d = &s.doc()?.doc;
-    let items: Vec<(NodeId, Rect)> = roots.iter().filter_map(|id| Some((*id, effects::preview::bounds_of(d, &[*id], true)?))).collect();
+    let brushes = BrushBoxes::default();
+    let items: Vec<(NodeId, Rect)> =
+        roots.iter().filter_map(|id| Some((*id, effects::preview::shown_bounds_of(d, &brushes, &[*id], true)?))).collect();
     let Some(all) = items.iter().map(|(_, b)| *b).reduce(|a, b| a.union(b)) else { return Ok(json!({ "count": 0 })) };
     let n = items.len();
     let cols = match layout {
@@ -321,10 +323,11 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = selected_roots(s)?;
     let d = &s.doc()?.doc;
     // The objects in stacking order from the back, each with its leading and trailing edge along the direction.
+    let brushes = BrushBoxes::default();
     let mut items: Vec<(NodeId, f64, f64)> = roots
         .iter()
         .filter_map(|id| {
-            let b = effects::preview::bounds_of(d, &[*id], true)?;
+            let b = effects::preview::shown_bounds_of(d, &brushes, &[*id], true)?;
             Some(if row { (*id, b.x0, b.x1) } else { (*id, b.y0, b.y1) })
         })
         .collect();
@@ -392,7 +395,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     c
                 };
-                let now = effects::preview::bounds_of(m, &[id], true).map(|b| if row { b.x1 } else { b.y1 });
+                let now = effects::preview::shown_bounds_of(m, &brushes, &[id], true).map(|b| if row { b.x1 } else { b.y1 });
                 end = Some(now.unwrap_or(finish + shift));
             }
         }
@@ -579,6 +582,8 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let mut pinned: HashMap<NodeId, Point> = HashMap::new();
     // The turned targets whose reference point is checked after pixel snapping.
     let mut checked: HashMap<NodeId, Point> = HashMap::new();
+    // The targets sized by the width of their brushed strokes, whose brush art misses the size.
+    let mut by_strokes: HashSet<NodeId> = HashSet::new();
     let symbols = if rotate { aligned_symbols(&s.doc()?.doc) } else { HashMap::new() };
     let still = |xf: &Affine| xf.as_coeffs().iter().zip(Affine::IDENTITY.as_coeffs()).all(|(a, b)| (a - b).abs() <= 1e-9);
     for &id in &targets {
@@ -610,19 +615,37 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             xf = turned * xf;
             let preview = s.bounds_measure().preview;
             let d = &s.doc()?.doc;
-            if preview && d.node(id).is_some_and(|n| effects::preview::draws_geometry(&d.symbol_boxes(), n)) {
+            let boxes = d.symbol_boxes();
+            let reshaped = preview && d.node(id).is_some_and(|n| effects::preview::draws_geometry(&boxes, n));
+            // The nib and the copies of a brush do not all turn with the path either.
+            if reshaped || preview && d.node(id).is_some_and(|n| effects::preview::shows_brush_art(&boxes, n)) {
                 pinned.insert(id, at);
             }
             // Pixel snapping after the turn can move a pixel-aligned target: its point is checked
             // too, but not put back, since that would move its aligned art off the grid.
-            if pinned.contains_key(&id) || d.node(id).is_some_and(|n| snaps_after_edit(n, &symbols)) {
+            if reshaped || d.node(id).is_some_and(|n| snaps_after_edit(n, &symbols)) {
                 checked.insert(id, at);
             }
         }
         if wanted.is_some() {
             let art_strokes = p.get("symbolArtStrokes").and_then(Value::as_bool);
-            let fit = Fit { at, refi: reference as usize, goal: match_goal(size, (w, h), b.rect), strokes, corners, art_strokes };
-            xf = fit_turned(s, id, (xf, turned), fit, C)?.ok_or_else(|| bad(C, format!("object {} can't take the requested size", id.0)))?;
+            let fit = Fit { at, refi: reference as usize, goal: match_goal(size, (w, h), b.rect), strokes, corners, art_strokes, by_strokes: false };
+            let mut fitted = fit_turned(s, id, (xf, turned), fit, C)?;
+            // The copies of a scatter brush change the size in steps, which can miss the size wanted.
+            // The stroke then takes that size, and its own reference point stays in place.
+            if fitted.is_none()
+                && let Some(b) = stroke_box(&s.doc()?.doc, id, s.bounds_measure())
+            {
+                let at = b.to_doc() * craft_geom::reference_point(b.rect, reference as usize);
+                let fit = Fit { at, goal: match_goal(size, (w, h), b.rect), by_strokes: true, ..fit };
+                fitted = fit_turned(s, id, (xf, turned), fit, C)?;
+                by_strokes.insert(id);
+                pinned.remove(&id);
+                if let Some(point) = checked.get_mut(&id) {
+                    *point = at;
+                }
+            }
+            xf = fitted.ok_or_else(|| bad(C, format!("object {} can't take the requested size", id.0)))?;
         }
         if still(&xf) {
             unchanged.push(id);
@@ -731,7 +754,11 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             crate::cmd::refresh_pixel_aligned(before, &mut snapped);
             for (id, _) in &xfs {
                 let Some(at) = checked.get(id) else { continue };
-                let ob = effects::preview::oriented_bounds_with(&snapped, &[*id], measure);
+                let ob = if by_strokes.contains(id) {
+                    stroke_box(&snapped, *id, measure)
+                } else {
+                    effects::preview::oriented_bounds_with(&snapped, &[*id], measure)
+                };
                 let kept = ob.is_some_and(|b| (*at - b.to_doc() * craft_geom::reference_point(b.rect, reference as usize)).hypot() <= 1e-6);
                 let misses = !kept
                     || ob.is_none_or(|b| match size {
@@ -763,6 +790,7 @@ fn match_goal(size: &str, (w, h): (f64, f64), b: Rect) -> [f64; 2] {
 }
 
 /// What [`fit_turned`] fits a target of Match Objects to.
+#[derive(Clone, Copy)]
 struct Fit {
     /// The target's reference point, which stays in place.
     at: Point,
@@ -776,6 +804,8 @@ struct Fit {
     corners: bool,
     /// The `symbolArtStrokes` value of the command's params, else the preference.
     art_strokes: Option<bool>,
+    /// Whether brushed strokes are measured by their width, without the brush art.
+    by_strokes: bool,
 }
 
 /// `xf`, which sizes and turns object `id`, made to give the object the size `fit.goal` (within
@@ -783,10 +813,11 @@ struct Fit {
 /// ends in. When it misses, for example when a stroke or an effect does not turn with the art,
 /// scales in that frame are fitted with [`refit_drawn`] from the object turned by `turned` alone,
 /// and point `fit.refi` of the fitted box goes to `fit.at`. The object is measured before Align to
-/// Pixel Grid snaps it, as every transform snaps it after. `None` when no scale gives the size, and
-/// an error of command `cmd` when the size can only be estimated.
+/// Pixel Grid snaps it, as every transform snaps it after. `None` when no scale gives the size or
+/// there is too much brush art to measure, and an error of command `cmd` when the size can only be
+/// estimated.
 fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: Fit, cmd: &str) -> Result<Option<Affine>> {
-    let Fit { at, refi, goal, strokes, corners, art_strokes } = fit;
+    let Fit { at, refi, goal, strokes, corners, art_strokes, by_strokes } = fit;
     let mut q = json!({ "strokes": strokes, "corners": corners });
     if let Some(on) = art_strokes {
         q["symbolArtStrokes"] = json!(on);
@@ -809,13 +840,19 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
     let to_local = frame.to_doc().inverse();
     // Each has the whole work allowance, as the measurement of the object before the match has.
     let boxes = || d.symbol_boxes().with_exact_geometry();
+    let brushes = BrushBoxes::default();
     // Set by a measurement that reached the work limit: no size is taken from it or after it.
     let limited = Cell::new(false);
     let measure_with = |symbols: &SymbolBoxes, xf: Affine| {
         if limited.get() {
             return None;
         }
-        let b = effects::preview::bounds_in_with(symbols, &moved(xf), to_local, how);
+        let b = if by_strokes {
+            effects::preview::bounds_in_with(symbols, &moved(xf), to_local, how)
+        } else {
+            let b = effects::preview::shown_bounds_in_with(symbols, brushes.renew(), &moved(xf), to_local, how);
+            b.filter(|_| !brushes.spent())
+        };
         limited.set(symbols.bounds_work_limit_hit());
         b.filter(|_| !limited.get())
     };
@@ -856,6 +893,16 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
     if limited.get() { Err(bounds_work_limit(cmd)) } else { Ok(fitted) }
 }
 
+/// The box of object `id` with its brushed strokes measured by their width, when Use Preview Bounds
+/// takes their brush art into its box. `None` for any other object.
+fn stroke_box(d: &Document, id: NodeId, how: effects::preview::Measure) -> Option<OrientedBox> {
+    let symbols = d.symbol_boxes().with_exact_geometry();
+    let n = d.node(id).filter(|n| how.preview && effects::preview::shows_brush_art(&symbols, n))?;
+    let frame = OrientedBox { angle: n.bbox_angle, rect: Rect::ZERO };
+    let rect = effects::preview::bounds_in_with(&symbols, n, frame.to_doc().inverse(), how)?;
+    (!symbols.bounds_work_limit_hit()).then_some(OrientedBox { rect, ..frame })
+}
+
 fn group_overlapping(s: &mut Session, _: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.groupOverlapping";
     let roots = selected_roots(s)?;
@@ -863,8 +910,9 @@ fn group_overlapping(s: &mut Session, _: &Value) -> Result<Value> {
         return Err(bad(C, "too many objects selected (at most 20000)"));
     }
     let d = &s.doc()?.doc;
+    let brushes = BrushBoxes::default();
     let items: Vec<(NodeId, (Option<NodeId>, Rect))> =
-        roots.iter().filter_map(|id| Some((*id, (d.parent_of(*id), effects::preview::bounds_of(d, &[*id], true)?)))).collect();
+        roots.iter().filter_map(|id| Some((*id, (d.parent_of(*id), effects::preview::shown_bounds_of(d, &brushes, &[*id], true)?)))).collect();
     let keyed: Vec<(Option<NodeId>, Rect)> = items.iter().map(|(_, k)| *k).collect();
     let sets: Vec<Vec<NodeId>> = overlapping(&keyed).into_iter().map(|set| set.iter().filter_map(|i| Some(items.get(*i)?.0)).collect()).collect();
     group_each(s, "Group Overlapping Objects", &roots, sets)
@@ -907,6 +955,7 @@ fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
     // Each object's row key (its parent and its artboard) and its extent across the rows.
     type Keyed = ((NodeId, usize), (f64, f64));
     let symbols = d.symbol_boxes();
+    let brushes = BrushBoxes::default();
     let mut clips = vectorcraft_doc::ClippingPathCache::default();
     let items: Vec<(NodeId, Keyed)> = editable_roots
         .iter()
@@ -915,7 +964,7 @@ fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
             if clips.get(d, parent) == Some(*id) {
                 return None;
             }
-            let b = effects::preview::visual_bounds(&symbols.unmeasured(), d.node(*id)?)?;
+            let b = effects::preview::shown_visual_bounds(&symbols.unmeasured(), brushes.renew(), d.node(*id)?)?;
             let extent = if rows { (b.y0, b.y1) } else { (b.x0, b.x1) };
             Some((*id, ((parent, d.artboard_for_bounds(b)?), extent)))
         })

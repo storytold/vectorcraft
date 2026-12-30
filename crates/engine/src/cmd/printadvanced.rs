@@ -498,6 +498,35 @@ struct Surroundings {
     painted_around: bool,
     /// The clipping type of the clip group around the object. What that type paints has its id.
     clip_id: Option<NodeId>,
+    /// Whether an object at 0% opacity here changes what prints.
+    clear: ClearArt,
+}
+
+/// What makes objects at 0% opacity change the art around them. Other such objects print nothing.
+#[derive(Clone, Copy, Default)]
+struct ClearArt {
+    /// The objects are in a knockout group, where their shapes remove what is below.
+    knockout: bool,
+    /// An object around them uses their shapes or bounds: an envelope, a compound path or shape, a blend, or
+    /// a group with a fill or stroke of its own or with an effect that is not a raster effect.
+    shapes: bool,
+}
+
+impl ClearArt {
+    /// That of the members of `node`, which is in art with this one.
+    fn in_members_of(self, node: &Node) -> Self {
+        let made_of_shapes = matches!(node.kind, NodeKind::Envelope { .. } | NodeKind::Compound { .. } | NodeKind::Blend { .. })
+            || node.is_compound_shape()
+            || node.extras().shaper.is_some()
+            || effects::has_own_paint(node)
+            || node.appearance.effects.iter().any(|e| e.visible && !effects::is_raster(&e.id));
+        Self { knockout: node.members_knock_out(self.knockout), shapes: self.shapes || made_of_shapes }
+    }
+
+    /// Does `node` in this art paint, or change what is painted?
+    fn shows(self, node: &Node) -> bool {
+        paints(node) || (node.visible && (self.shapes || (self.knockout && !node.knockout_shape)))
+    }
 }
 
 /// Is `node`, a group or layer in the surroundings `around`, painted before the outlines in it get ids of
@@ -509,9 +538,18 @@ fn paints_own(node: &Node, around: Surroundings) -> bool {
 }
 
 impl Surroundings {
-    /// Those of an artwork root of the document.
-    const ROOT: Self =
-        Self { in_envelope: false, in_repeat: false, frames: MarkedFrames::Members, shared_ids: false, painted_around: false, clip_id: None };
+    /// Those of an artwork root of the document, which can be in a knockout group (`knockout`).
+    fn root(knockout: bool) -> Self {
+        Self {
+            in_envelope: false,
+            in_repeat: false,
+            frames: MarkedFrames::Members,
+            shared_ids: false,
+            painted_around: false,
+            clip_id: None,
+            clear: ClearArt { knockout, shapes: false },
+        }
+    }
 
     /// Those of the members of `node`, which has these itself. The guard is that of
     /// [`MarkedFrames::in_members_of`].
@@ -523,6 +561,7 @@ impl Surroundings {
             frames,
             painted_around: self.painted_around && matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }),
             clip_id: clipping_text(node).map(|clip| clip.id),
+            clear: self.clear.in_members_of(node),
             ..self
         };
         (members, left_out)
@@ -593,8 +632,10 @@ impl<'a> CharacterOutlines<'a> {
         // keep the shared original, including its geometry for inline layout.
         let symbols = std::mem::take(&mut placed.symbols);
         let mut roots: Vec<_> = placed.art_roots().cloned().collect();
-        for root in &mut roots {
-            self.replace(root, &mut placed, MAX_DRAWN_DEPTH, Surroundings::ROOT)?;
+        for (i, root) in roots.iter_mut().enumerate() {
+            // The roots after the layers are stored art, which can be drawn in a knockout group.
+            let knockout = self.doc.page_knockout || i >= self.doc.layers.len();
+            self.replace(root, &mut placed, MAX_DRAWN_DEPTH, Surroundings::root(knockout))?;
         }
         for (root, outlined) in placed.art_roots_mut().zip(roots) {
             *root = outlined;
@@ -739,7 +780,7 @@ impl<'a> CharacterOutlines<'a> {
             self.paint_groups_of_shared_ids(node)?;
             if !around.shared_ids {
                 self.ids_shared.set(false);
-                self.renew_ids(placed, &source, node)?;
+                self.renew_ids(placed, &source, node, around.clear)?;
             }
         }
         Ok(())
@@ -759,7 +800,7 @@ impl<'a> CharacterOutlines<'a> {
             if around.shared_ids && effects::shares_ids(&separated) {
                 self.ids_shared.set(true);
             } else {
-                self.renew_ids(placed, node, &mut separated)?;
+                self.renew_ids(placed, node, &mut separated, around.clear)?;
             }
             *node = separated;
         } else if matches!(node.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
@@ -778,7 +819,7 @@ impl<'a> CharacterOutlines<'a> {
             if keeps_ids {
                 self.ids_shared.set(true);
             } else {
-                let mut settled = self.settled(node, None, true)?.unwrap_or_else(|| Node::clone(node));
+                let mut settled = self.settled(node, None, true, around.clear)?.unwrap_or_else(|| Node::clone(node));
                 effects::keep_pieces_told(&mut settled);
                 keep_marks_untold(&mut settled);
                 *node = Arc::new(placed.reid(&settled));
@@ -840,8 +881,8 @@ impl<'a> CharacterOutlines<'a> {
 
     /// Give new ids to the pieces of `outlined`, the outlined copy of `source`, that have the id of another
     /// piece or one that `source` does not have, such as those of symbol art. Their Transform effects with
-    /// Random on keep the values that they take by the ids they had.
-    fn renew_ids(&self, placed: &mut Document, source: &Node, outlined: &mut Arc<Node>) -> Result<()> {
+    /// Random on keep the values that they take by the ids they had. `clear` is that of the art around it.
+    fn renew_ids(&self, placed: &mut Document, source: &Node, outlined: &mut Arc<Node>, clear: ClearArt) -> Result<()> {
         let (mut own, mut made) = (HashSet::new(), HashSet::from([NodeId(0)]));
         collect_ids(source, &mut own);
         collect_ids(outlined, &mut made);
@@ -852,7 +893,7 @@ impl<'a> CharacterOutlines<'a> {
                 renewed.insert(piece.id);
             }
         });
-        if let Some(settled) = self.settled(outlined, Some(&renewed), true)? {
+        if let Some(settled) = self.settled(outlined, Some(&renewed), true, clear)? {
             *outlined = Arc::new(settled);
         }
         effects::keep_pieces_told(Arc::make_mut(outlined));
@@ -869,15 +910,16 @@ impl<'a> CharacterOutlines<'a> {
     /// settled: the steps copy those with their ids, and `own_ids` is off for the keys. The objects in a
     /// repeat and the masks in it all draw with id 0. Hidden objects and disabled masks are left as they
     /// are, except a hidden part of a compound path or a hidden clipping path, which gives a shape, and the
-    /// hidden objects in the keys of a blend, whose steps show them.
-    fn settled(&self, node: &Node, renewed: Renewed<'_>, own_ids: bool) -> Result<Option<Node>> {
+    /// hidden objects in the keys of a blend, whose steps show them. Objects and masks at 0% opacity that
+    /// print nothing are left as they are too ([`ClearArt::shows`]). `clear` is that of the art around `node`.
+    fn settled(&self, node: &Node, renewed: Renewed<'_>, own_ids: bool, clear: ClearArt) -> Result<Option<Node>> {
         let mut out = (own_ids && takes_other_shares(node, renewed)).then(|| {
             let mut own = node.clone();
             settle_own(&mut own);
             own
         });
-        if let Some(mask) = node.extras().mask.as_ref().filter(|mask| !mask.disabled)
-            && let Some(art) = self.settled(&mask.art, renewed, true)?
+        if let Some(mask) = node.extras().mask.as_ref().filter(|mask| !mask.disabled && mask.art.opacity > 0.0)
+            && let Some(art) = self.settled(&mask.art, renewed, true, ClearArt::default())?
             && let Some(mask) = out.get_or_insert_with(|| node.clone()).extras_mut().mask.as_mut()
         {
             mask.art = Arc::new(art);
@@ -895,10 +937,11 @@ impl<'a> CharacterOutlines<'a> {
         let source = out.as_ref().unwrap_or(node);
         let shapes = matches!(source.kind, NodeKind::Compound { .. } | NodeKind::Blend { .. });
         let clip = source.clipping_path_index();
+        let clear = clear.in_members_of(source);
         let mut members = vec![];
         for (i, child) in source.children().into_iter().flatten().enumerate() {
-            if (shapes || !own_ids || child.visible || clip == Some(i))
-                && let Some(child) = self.settled(child, renewed, own_ids)?
+            if (shapes || !own_ids || clear.shows(child) || clip == Some(i))
+                && let Some(child) = self.settled(child, renewed, own_ids, clear)?
             {
                 members.push((i, child));
             }

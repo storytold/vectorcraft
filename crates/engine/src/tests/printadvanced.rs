@@ -2713,33 +2713,85 @@ fn simulated_character_outlines_keep_random_transforms_in_masks_and_blends() {
     assert_eq!(drawn_turns(&doc.layers[0]), expected);
 }
 
-/// The steps of a blend show the hidden members of its keys with the opacity masks in them. The Transform
-/// effects with Random on in those masks keep the angles that they had.
+/// The steps of a blend show the members of its keys that are hidden or at 0% opacity, with the opacity masks
+/// in them. The Transform effects with Random on in those masks keep the angles that they had.
 #[test]
 fn simulated_character_outlines_keep_random_transforms_in_masks_of_hidden_blend_members() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, OpacityMask};
 
-    let mut doc = Document::new(300.0, 100.0);
-    let companion = text(&mut doc, true, &[]);
-    // Type and a group do not morph into each other, so each step is a copy of the nearer one.
-    let shown = text(&mut doc, false, &[]);
-    let first = Node::group(doc.alloc_id(), vec![Arc::new(shown)]);
-    let covered = patch(&mut doc, "Covered", Color::BLACK, Rect::new(60.0, 10.0, 80.0, 30.0));
-    let covered = covered.with_mask(Some(Box::new(OpacityMask::new(randomly_turned(&mut doc, "Mask art"), false))));
-    let mut hidden = Node::group(doc.alloc_id(), vec![Arc::new(covered)]);
-    hidden.visible = false;
-    let second = Node::group(doc.alloc_id(), vec![Arc::new(hidden)]);
-    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() });
-    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: vec![Arc::new(first), Arc::new(second)], spec });
-    let expected = drawn_turns(&blend);
-    assert_eq!(expected.len(), 2, "the mask in the key and the one in the step nearer to it: {expected:?}");
-    let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(blend)]);
-    define(&mut doc, "Artwork", art);
-    let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
-    insert(&mut doc, placed);
+    for (visible, opacity) in [(false, 1.0), (true, 0.0)] {
+        let mut doc = Document::new(300.0, 100.0);
+        let companion = text(&mut doc, true, &[]);
+        // Type and a group do not morph into each other, so each step is a copy of the nearer one.
+        let shown = text(&mut doc, false, &[]);
+        let first = Node::group(doc.alloc_id(), vec![Arc::new(shown)]);
+        let covered = patch(&mut doc, "Covered", Color::BLACK, Rect::new(60.0, 10.0, 80.0, 30.0));
+        let covered = covered.with_mask(Some(Box::new(OpacityMask::new(randomly_turned(&mut doc, "Mask art"), false))));
+        let mut unseen = Node::group(doc.alloc_id(), vec![Arc::new(covered)]);
+        (unseen.visible, unseen.opacity) = (visible, opacity);
+        let second = Node::group(doc.alloc_id(), vec![Arc::new(unseen)]);
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() });
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: vec![Arc::new(first), Arc::new(second)], spec });
+        let expected = drawn_turns(&blend);
+        assert_eq!(expected.len(), 2, "the mask in the key and the one in the step nearer to it: {expected:?}");
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(blend)]);
+        define(&mut doc, "Artwork", art);
+        let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+        insert(&mut doc, placed);
 
-    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
-    assert_eq!(drawn_turns(&doc.layers[0]), expected);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        assert_eq!(drawn_turns(&doc.layers[0]), expected, "visible: {visible}, opacity: {opacity}");
+    }
+}
+
+/// A blend at 0% opacity beside outlined type, also in an opacity mask, prints nothing, so its steps do not
+/// count toward the print artwork limit. In a knockout group it removes what is below, unless its knockout
+/// shape follows its opacity, and its steps count as those of a visible blend do.
+#[test]
+fn simulated_character_outlines_do_not_expand_transparent_blends_with_random_keys() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Knockout, OpacityMask};
+
+    // The opacity of the blend, the knockout of the group around it, whether its knockout shape follows its
+    // opacity, whether it is in an opacity mask instead, and whether its steps count.
+    let cases = [
+        (0.0, Knockout::Neutral, false, false, false),
+        (0.5, Knockout::Neutral, false, false, true),
+        (0.0, Knockout::On, false, false, true),
+        (0.0, Knockout::On, true, false, false),
+        (0.0, Knockout::Neutral, false, true, false),
+        (0.5, Knockout::Neutral, false, true, true),
+    ];
+    for (opacity, knockout, follows, masking, counts) in cases {
+        let mut doc = Document::new(300.0, 100.0);
+        let letters = text(&mut doc, true, &[]);
+        let keys = ["First key", "Second key"].map(|name| Arc::new(randomly_turned(&mut doc, name)));
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(400), ..Default::default() });
+        let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+        (blend.opacity, blend.knockout_shape) = (opacity, follows);
+        let beside = if masking {
+            let covered = patch(&mut doc, "Covered", Color::BLACK, Rect::new(60.0, 10.0, 80.0, 30.0));
+            covered.with_mask(Some(Box::new(OpacityMask::new(blend, false))))
+        } else {
+            blend
+        };
+        let mut art = Node::group(doc.alloc_id(), vec![Arc::new(letters), Arc::new(beside)]);
+        art.knockout = knockout;
+        define(&mut doc, "Artwork", art);
+        let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+        insert(&mut doc, placed);
+
+        let result = outline_simulated_characters("file.print", &mut doc, 200);
+        let case = format!("opacity {opacity}, {knockout:?}, follows its opacity: {follows}, in a mask: {masking}");
+        if counts {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("print artwork limit"), "{case}: {error}");
+        } else {
+            result.unwrap_or_else(|error| panic!("{case}: {error}"));
+            let mut type_left = false;
+            doc.layers[0].walk(&mut |n| type_left |= matches!(n.kind, NodeKind::Text(_)));
+            assert!(!type_left, "{case}: the type is outlined");
+        }
+    }
 }
 
 /// Print makes a group of the keys and steps of a blend that has a Transform effect with Random on in a

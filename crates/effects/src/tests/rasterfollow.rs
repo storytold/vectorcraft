@@ -1258,6 +1258,47 @@ fn a_fill_whose_image_stays_is_drawn_with_the_object() {
     assert_eq!(members(&copied).len(), 0);
 }
 
+/// The image of the copies that a fill's own Transform effect makes moves with a later one when each copy
+/// is an object of its own, carrying the shadow before it. A partly transparent fill paints other copies
+/// as one path, which copies that overlap as objects would not match, so its art moves instead.
+#[test]
+fn a_fills_image_of_copies_moves_when_each_carries_a_shadow() {
+    let copies = || transform(json!({"moveH": 10, "copies": 2}));
+    let after = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))];
+    let list = |before: Vec<Effect>| before.into_iter().chain(after()).collect::<Vec<_>>();
+    let shaded = || list(vec![shadow(1.0, 1.0, 0.0), copies()]);
+    let copied_first = list(vec![copies(), shadow(1.0, 1.0, 0.0), copies()]);
+    // The effects of the fill, its opacity, and the members that are images.
+    let cases = [(shaded(), 1.0, 1), (shaded(), 0.5, 1), (list(vec![copies()]), 1.0, 1), (list(vec![copies()]), 0.5, 0), (copied_first, 0.5, 0)];
+    for (effects, opacity, images) in cases {
+        let what = format!("opacity {opacity}: {effects:?}");
+        let fill = FillLayer { effects, opacity, ..FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))) };
+        let mut n = filled(vec![vec![]], vec![]);
+        n.appearance.items = vec![AppearanceItem::Fill(fill)];
+        assert_eq!(members(&n).len(), images, "{what}");
+    }
+}
+
+/// The image of copies that each carry a shadow does not move when an effect cuts it to the outline of what
+/// a stroke paints: that outline is of one path, not of the copies. A fill has no such outline.
+#[test]
+fn a_strokes_image_of_copies_stays_when_an_effect_cuts_to_its_outline() {
+    let list = |first: Effect, clipped: bool| {
+        let copies = transform(json!({"moveH": 10, "copies": 2}));
+        vec![first, copies, fx(crate::RASTERIZE, json!({"clippingMask": clipped})), transform(json!({"rotate": 30}))]
+    };
+    let feather = fx("stylize.feather", json!({"radius": 2}));
+    // The effects, and the members that are images for a fill and for a stroke.
+    let cases = [(list(shadow(1.0, 1.0, 0.0), false), 1, 1), (list(shadow(1.0, 1.0, 0.0), true), 1, 0), (list(feather, false), 1, 0)];
+    for (effects, of_fill, of_stroke) in cases {
+        let fill = filled(vec![effects.clone()], vec![]);
+        let mut stroke = fill.clone();
+        let layer = StrokeLayer { effects: effects.clone(), ..StrokeLayer::new(Paint::solid(Color::BLACK), 2.0) };
+        stroke.appearance.items = vec![AppearanceItem::Stroke(layer)];
+        assert_eq!([members(&fill).len(), members(&stroke).len()], [of_fill, of_stroke], "{effects:?}");
+    }
+}
+
 /// The image of a stroke's own Rasterize moves with the stroke's or the object's Transform effect,
 /// also with an effect that cuts to the outline of what the stroke paints. The path that draws it is
 /// marked, so that the effect does not cut the stroke to the path. The image stays when such an effect
@@ -3397,6 +3438,24 @@ fn each_copy_of_a_shaper_group_carries_the_shadow_listed_before_the_transform() 
     let b = baked(g);
     assert!(near(&shadows_in(&b), &[(10.0, 0.0); 3]), "{:?}", shadows_in(&b));
     assert_eq!(shaper_leftovers(&b, 250), 0, "baked");
+}
+
+/// The copies of a Shaper group with a fill of its own turn about the faces it draws, also when the
+/// group and its members all have the id 0, as the objects in a blend step have.
+#[test]
+fn copies_of_a_shaper_group_whose_objects_share_an_id_turn_about_its_faces() {
+    fn share_id(n: &mut Node) {
+        n.id = NodeId(0);
+        n.children_mut().into_iter().flatten().for_each(|c| share_id(Arc::make_mut(c)));
+    }
+    let mut g = shaper(250, vec![shadow(10.0, 0.0, 4.0), transform(json!({"rotate": 180, "copies": 1}))]);
+    g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))))];
+    let copies = |g: &Node| copy_bounds(&crate::evaluate_container(None, g).unwrap());
+    let want = copies(&g);
+    assert_eq!(want.len(), 2);
+    share_id(&mut g);
+    let got = copies(&g);
+    assert!(rects_close(&got, &want), "{got:?}, not {want:?}");
 }
 
 /// A group or Shaper group with a linked opacity mask keeps the shadow listed before its copying

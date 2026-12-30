@@ -7,6 +7,7 @@ use craft_geom::{Affine, BezPath, PathData, Rect};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, StrokeLayer};
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, MAX_TILE_WORK, PatternDef, art_size, place_art};
+use vectorcraft_doc::random_transform::settle_own;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling};
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::{PlacedImage, is_id_seeded as seeded};
@@ -14,6 +15,7 @@ use vectorcraft_render::effects::{PlacedImage, is_id_seeded as seeded};
 use crate::clipping::as_clipping_path;
 use crate::outline::{
     assemble, node_path, outlinable, replace_leaves, stand_in, stand_in_once, stroke_brush, styled_copy, try_outline_strokes, with_transparency,
+    without_paint,
 };
 use crate::own_paint::PaintScope;
 pub use crate::tile_depth::Definitions;
@@ -102,15 +104,174 @@ pub fn drop_live(n: &mut Node) {
     }
 }
 
-/// Path `l`, which live-effect plug-ins paint, as the art the canvas draws
-/// ([`reshape`](vectorcraft_render::effects::reshape)) with ids of its own, each piece of the art
-/// replaced by what `expand` makes of it (`expand` gets the piece and how many objects it may become;
-/// `None` keeps the piece with its own paints). The art has the attributes and compound shape mode of
-/// `l` once ([`stand_in_once`]). `None` when the art would hold more than `budget`
-/// objects or no piece expands.
-pub fn expand_pieces(d: &mut Document, l: &Node, budget: usize, mut expand: impl FnMut(&mut Document, &Node, usize) -> Option<Node>) -> Option<Node> {
+/// What replaces the fills of a path: it gets a path and how many objects that may become, and `None`
+/// keeps the path with its own paints.
+pub type ExpandPiece<'a> = dyn FnMut(&mut Document, &Node, usize) -> Option<Node> + 'a;
+
+/// What `expand` makes of path `l`, some of whose fills `picked` picks, as the canvas draws the path. Art
+/// of separate objects, such as copies that each paint a gradient by themselves
+/// ([`has_transform_art`](vectorcraft_render::effects::has_transform_art)), is expanded object by object
+/// ([`expand_pieces`]). When Transform effects place Rasterize images of single fills and strokes of such
+/// a path, those stay images beside the art ([`expand_beside_images`]). `expand` places the image of the
+/// whole path itself ([`PlacedImage::of`]). `None` when it makes nothing, or more than `budget` objects.
+/// If the expanded pieces together pass the generated object limit, expansion stops, the path stays,
+/// and the command reports an incomplete effect.
+pub fn expand_drawn(
+    d: &mut Document,
+    l: &Node,
+    budget: usize,
+    picked: &dyn Fn(&Document, &AppearanceItem) -> bool,
+    expand: &mut ExpandPiece<'_>,
+) -> Option<Node> {
+    // A plug-in can paint a fill that `l` does not have.
+    let plugin = vectorcraft_render::effects::has_painted_effects(l);
+    if !plugin {
+        if !l.appearance.items.iter().any(|i| picked(d, i)) {
+            return None;
+        }
+        if !draws_pieces(l) {
+            return expand(d, l, budget);
+        }
+    }
+    let images = if plugin { vec![] } else { PlacedImage::item_indices(l) };
+    within_generated_limit(expand, |expand| {
+        if images.is_empty() { expand_pieces(d, l, budget, expand) } else { expand_beside_images(d, l, budget, &images, picked, expand) }
+    })
+}
+
+/// The art that `run` makes with `expand`, whose pieces count against the generated object limit
+/// ([`max_generated`](vectorcraft_doc::live::max_generated)) as they are made. Once they pass it, no more
+/// pieces expand. `None` then and when the art itself passes the limit, with an incomplete effect
+/// reported.
+fn within_generated_limit(expand: &mut ExpandPiece<'_>, run: impl FnOnce(&mut ExpandPiece<'_>) -> Option<Node>) -> Option<Node> {
+    let limit = vectorcraft_doc::live::max_generated();
+    let mut count = 0usize;
+    let art = run(&mut |d: &mut Document, piece: &Node, room: usize| {
+        if count > limit {
+            return None;
+        }
+        let made = expand(d, piece, room)?;
+        count = count.saturating_add(made.count_with_masks());
+        (count <= limit).then_some(made)
+    });
+    // The finished art also counts every placement of an expanded image.
+    if count > limit || art.as_ref().is_some_and(|art| art.count_with_masks() > limit) {
+        vectorcraft_render::effects::note_incomplete_effect();
+        return None;
+    }
+    art
+}
+
+/// Is path `l` drawn through art of separate objects
+/// ([`has_transform_art`](vectorcraft_render::effects::has_transform_art)) that no Transform effect places
+/// as one Rasterize image ([`PlacedImage::of`])? A clipping path stays one path.
+pub fn draws_pieces(l: &Node) -> bool {
+    vectorcraft_render::effects::has_transform_art(l) && !l.is_clipping_path() && PlacedImage::of(l).is_none()
+}
+
+/// [`expand_drawn`] of path `l`, when Transform effects place Rasterize images of its fills and strokes at
+/// the indices `images`. The picked ones among them are expanded in their images ([`expanded_image`]), and
+/// the others stay on copies of the path ([`unexpanded_copy`]). Each run of the fills and strokes without
+/// an image becomes the art that a path with only them makes. What does not fit in `budget` stays.
+fn expand_beside_images(
+    d: &mut Document,
+    l: &Node,
+    budget: usize,
+    images: &[usize],
+    picked: &dyn Fn(&Document, &AppearanceItem) -> bool,
+    expand: &mut ExpandPiece<'_>,
+) -> Option<Node> {
+    use vectorcraft_render::effects::{draws, has_transform_art};
+    let taken_apart = item_images(l, |i| picked(d, i));
+    let reshaped = reshaped(d, l);
+    let placing = reshaped.as_ref().and_then(|_| placing_images(d, l));
+    let shown = reshaped.as_ref().unwrap_or(l);
+    let (mut others, items) = without_paint(l);
+    let drawn: Vec<usize> = items.iter().enumerate().filter(|(_, i)| draws(i)).map(|(at, _)| at).collect();
+    // What stays when nothing expands: each picked image, each run of other images and each run of the
+    // fills and strokes without one.
+    let kind = |at: usize| (images.contains(&at), image_at(&taken_apart, at).map(|_| at));
+    let runs: Vec<&[usize]> = drawn.chunk_by(|a, b| kind(*a) == kind(*b)).collect();
+    let mut parts = Vec::with_capacity(runs.len());
+    for run in &runs {
+        let imaged = run.iter().any(|at| images.contains(at));
+        others.appearance.items = run.iter().filter_map(|at| items.get(*at)).cloned().collect();
+        let art = if !imaged && has_transform_art(&others) { drawn_pieces(d, &others) } else { None };
+        let placing = placing.as_ref().filter(|_| imaged);
+        parts.push(art.unwrap_or_else(|| unexpanded_copy(d, shown, placing, run)));
+    }
+    // The opacity mask of the path, and the group of the parts.
+    let around = l.count_with_masks().saturating_sub(l.count()) + 1;
+    let mut left = parts.iter().try_fold(budget.checked_sub(around)?, |left, part| left.checked_sub(part.count_with_masks()))?;
+    let mut expanded = false;
+    // What the expanded parts may still hold: an image past it is refused before its places are made.
+    let mut generated = vectorcraft_doc::live::max_generated();
+    for (run, part) in runs.iter().zip(&mut parts) {
+        let room = left.saturating_add(part.count_with_masks());
+        let image = run.first().and_then(|at| image_at(&taken_apart, *at));
+        let definitions = Definitions::of(d);
+        let made = if let Some(image) = image {
+            expanded_image_within(d, image, (room, room.min(generated)), &mut *expand)
+        } else if run.iter().any(|at| images.contains(at)) {
+            None
+        } else {
+            others.appearance.items = run.iter().filter_map(|at| items.get(*at)).cloned().collect();
+            if !others.appearance.items.iter().any(|i| picked(d, i)) {
+                None
+            } else if has_transform_art(&others) {
+                expand_pieces(d, &others, room, &mut *expand)
+            } else {
+                expand(d, &others, room)
+            }
+        };
+        let Some(made) = made.filter(|made| made.count_with_masks() <= room) else {
+            definitions.restore(d);
+            continue;
+        };
+        let count = made.count_with_masks();
+        left = room.saturating_sub(count);
+        generated = generated.saturating_sub(count);
+        *part = made;
+        expanded = true;
+    }
+    if expanded { assemble(d, shown, parts) } else { None }
+}
+
+/// The art the canvas draws for path `l` through separate objects
+/// ([`reshape`](vectorcraft_render::effects::reshape)), with ids of its own ([`with_own_ids`]).
+pub(crate) fn drawn_pieces(d: &mut Document, l: &Node) -> Option<Node> {
     let art = vectorcraft_render::effects::reshape(Some(d), l, None)?;
-    let mut art = d.reid(&art);
+    Some(with_own_ids(d, art))
+}
+
+/// `art`, which the canvas draws for a path or compound shape, with new ids so that it can take the
+/// place of that object. Random in a Transform effect takes its seed from the id, so the ones in the
+/// paths of `art` get the values they have there, with Random off. The opacity mask of `art` moves to
+/// the new art as it is, with the ids and the Random of its objects.
+pub(crate) fn with_own_ids(d: &mut Document, mut art: Node) -> Node {
+    fn settle(n: &mut Node) {
+        settle_own(n);
+        // The members of a compound path draw nothing of their own.
+        if !matches!(n.kind, NodeKind::Compound { .. }) {
+            n.children_mut().into_iter().flatten().for_each(|c| settle(Arc::make_mut(c)));
+        }
+    }
+    let mask = art.extras_if_any().and_then(|e| e.mask.take());
+    settle(&mut art);
+    let mut own = d.reid(&art);
+    if mask.is_some() {
+        own.extras_mut().mask = mask;
+    }
+    own
+}
+
+/// Path `l`, which its effects make into separate objects, as the art the canvas draws
+/// ([`drawn_pieces`]), each piece of the art replaced by what `expand` makes of it (`expand` gets the
+/// piece and how many objects it may become; `None` keeps the piece with its own paints). The art has the
+/// attributes and compound shape mode of `l` once ([`stand_in_once`]). `None` when the art would hold more
+/// than `budget` objects or no piece expands.
+pub fn expand_pieces(d: &mut Document, l: &Node, budget: usize, mut expand: impl FnMut(&mut Document, &Node, usize) -> Option<Node>) -> Option<Node> {
+    let mut art = drawn_pieces(d, l)?;
     art.locked = l.locked;
     stand_in_once(&mut art, l);
     let mut left = budget.checked_sub(art.count_with_masks())?;
@@ -150,8 +311,9 @@ fn expand_piece_leaves(
 /// strokes following its Transform effects
 /// ([`follow_items`](vectorcraft_render::effects::follow_items)). `None` when it has no
 /// visible geometry effect. The swatches and patterns that live-effect plug-ins painting their
-/// pieces name are looked up in `doc`. This merges the pieces of such a plug-in into one path, so a
-/// path that one paints goes through [`expand_pieces`] instead.
+/// pieces name are looked up in `doc`. This merges the pieces of such a plug-in, and the copies of a
+/// Transform effect, into one path, so a path drawn through art of separate objects goes through
+/// [`expand_drawn`] instead.
 pub fn reshaped(doc: &Document, l: &Node) -> Option<Node> {
     use vectorcraft_render::effects::{GeomContext, apply_geometry_carrying, has_geometry, without_geometry};
     if !has_geometry(&l.appearance.effects) {
@@ -225,15 +387,34 @@ pub fn image_at(images: &[ItemImage], at: usize) -> Option<&PlacedImage> {
 }
 
 /// What `expand` makes of the art in `image`, where the Transform effects place the image
-/// ([`PlacedImage::placed`]). `None` when it makes nothing, or more than `limit` objects once placed.
+/// ([`PlacedImage::placed`]). Art of separate objects, such as copies that each paint a gradient by
+/// themselves ([`images_transform_art`](vectorcraft_render::effects::images_transform_art)), is expanded
+/// object by object ([`expand_pieces`]). `expand` gets a path and how many objects it may become. `None`
+/// when it makes nothing, or more than `limit` objects once placed.
 pub fn expanded_image(
     d: &mut Document,
     image: &PlacedImage,
     limit: usize,
-    expand: impl FnOnce(&mut Document, &Node) -> Option<Node>,
+    expand: impl FnMut(&mut Document, &Node, usize) -> Option<Node>,
 ) -> Option<Node> {
-    let art = expand(d, &image.art)?;
-    image.placed(d, art, limit)
+    expanded_image_within(d, image, (limit, limit), expand)
+}
+
+/// [`expanded_image`] with `limit` objects for the art in the image and `placed` for all its places. Past
+/// `placed`, or when the objects of the art pass the generated object limit together, it reports an
+/// incomplete effect.
+fn expanded_image_within(
+    d: &mut Document,
+    image: &PlacedImage,
+    (limit, placed): (usize, usize),
+    mut expand: impl FnMut(&mut Document, &Node, usize) -> Option<Node>,
+) -> Option<Node> {
+    let art = if vectorcraft_render::effects::images_transform_art(&image.art) {
+        within_generated_limit(&mut expand, |expand| expand_pieces(d, &image.art, limit, expand))?
+    } else {
+        expand(d, &image.art, limit)?
+    };
+    image.placed(d, art, placed)
 }
 
 /// Path `l` for the copies of it whose Rasterize images its own Transform effects place
@@ -873,31 +1054,31 @@ fn blended(n: &Node) -> bool {
 /// whose tiles have a stroke that cannot be outlined for placement. When Transform effects place the
 /// Rasterize image of the path or of a pattern fill, the fill expands in that image
 /// ([`expanded_image`]), and `l` or the fill stays when its copies do not fit. A
-/// path that live-effect plug-ins paint is expanded piece by piece ([`expand_pieces`]).
+/// path drawn through art of separate objects is expanded object by object ([`expand_drawn`]).
 /// Adds patterns and swatches to `d` that the returned art names, and removes them on `None`.
 /// Callers that discard the art can remove them with [`Definitions`].
 pub fn expand_patterns_where(d: &mut Document, l: &Node, which: impl Fn(&Document, &AppearanceItem) -> bool, budget: usize) -> Option<Node> {
     let definitions = Definitions::of(d);
-    let art = if vectorcraft_render::effects::has_painted_effects(l) {
-        expand_pieces(d, l, budget, |d, piece, room| {
-            // A refused piece can stay beside pieces that expand.
-            let definitions = Definitions::of(d);
-            let art = expand_piece_patterns(d, piece, &which, room);
-            if art.is_none() {
-                definitions.restore(d);
-            }
-            art
-        })
-    } else {
-        expand_piece_patterns(d, l, &which, budget)
-    };
+    let picked = |d: &Document, i: &AppearanceItem| pattern_fill(d, i).is_some() && which(d, i);
+    let art = expand_drawn(d, l, budget, &picked, &mut |d, piece, room| expand_or_restore(d, piece, &which, room));
     if art.is_none() {
         definitions.restore(d);
     }
     art
 }
 
-/// [`expand_patterns_where`] of a path with no live-effect plug-in that paints what it returns.
+/// [`expand_piece_patterns`] of a piece that can stay beside pieces that expand: the patterns and
+/// swatches it adds to `d` are removed when it stays.
+fn expand_or_restore(d: &mut Document, piece: &Node, which: &dyn Fn(&Document, &AppearanceItem) -> bool, room: usize) -> Option<Node> {
+    let definitions = Definitions::of(d);
+    let art = expand_piece_patterns(d, piece, which, room);
+    if art.is_none() {
+        definitions.restore(d);
+    }
+    art
+}
+
+/// [`expand_patterns_where`] of a path that is not drawn through art of separate objects.
 fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &AppearanceItem) -> bool, budget: usize) -> Option<Node> {
     if !matches!(l.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         || !l.appearance.items.iter().any(|i| pattern_fill(d, i).is_some() && which(d, i))
@@ -908,7 +1089,7 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
         // The opacity mask of `l`, and the group that its transparency can need.
         let around = l.count_with_masks().saturating_sub(l.count()) + usize::from(blended(l));
         let room = budget.saturating_sub(around);
-        let placed = expanded_image(d, &image, room, |d, art| expand_piece_patterns(d, art, which, room))?;
+        let placed = expanded_image(d, &image, room, |d, art, room| expand_or_restore(d, art, which, room))?;
         return Some(stand_in(d, l, placed));
     }
     let images = item_images(l, |i| pattern_fill(d, i).is_some() && which(d, i));
@@ -946,7 +1127,7 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
         let room = if later > 0 { left.saturating_sub(l.count() + 1) } else { left };
         let image = image_at(&images, at).filter(|_| !full);
         let definitions = Definitions::of(d);
-        let placed = image.and_then(|image| expanded_image(d, image, room, |d, art| expand_piece_patterns(d, art, which, room)));
+        let placed = image.and_then(|image| expanded_image(d, image, room, |d, art, room| expand_or_restore(d, art, which, room)));
         full |= image.is_some() && placed.is_none() && budget < usize::MAX;
         let tiles = fill.filter(|_| !full && image.is_none()).and_then(|(f, def, xf)| {
             let (fl, _, bounds, _) = fill_shape(d, l, item, &path, bounds)?;
