@@ -763,7 +763,7 @@ impl Document {
 
     fn root_in_knockout_group(&self, root: StoredRoot) -> bool {
         match root {
-            StoredRoot::Layer(_) => self.page_knockout,
+            StoredRoot::Layer(i) => self.layers.get(i).is_some_and(|l| self.in_knockout_page(l.id)),
             StoredRoot::Symbol(_) | StoredRoot::GraphDesign(_) | StoredRoot::Mounted(_) => true,
             StoredRoot::Pattern { .. } => false,
         }
@@ -1046,6 +1046,9 @@ mod tests {
         assert_eq!(d.roots_in_knockout_groups(), [false, true, true, true, false, false], "the layer, two symbols, the design and two patterns");
         d.page_knockout = true;
         assert_eq!(may_be(&d), [true, false, true, true, false, true, false, false, true, false], "Page Knockout Group");
+        d.mask_edit = Some(crate::MaskEdit { object: NodeId(10), layer: d.layers[0].id });
+        assert_eq!(may_be(&d), [false, false, true, true, false, true, false, false, true, false], "the layer is opacity-mask art that is edited");
+        assert_eq!(d.roots_in_knockout_groups(), [false, true, true, true, false, false], "an edited layer");
     }
 
     /// The objects of a symbol variant's art are visited, but not found by their ids, which name

@@ -1096,10 +1096,15 @@ fn rasterize_effect_image(
         Some(image)
     };
     let key = maps.as_ref().and_then(|_| placed_rasters::Key::new(&whole, &p));
-    let mut image = match (report.as_deref_mut(), key) {
-        (Some(report), Some(key)) => shared_raster(d, report, key, make)?,
-        (report, _) => make(d, report.map(|r| &r.spot_plates))?,
+    // `n` holds the knockout it takes from the objects and the page around it ([`with_taken_knockout`]).
+    // The page adds none to the copy, which is in no layer.
+    let page_knockout = std::mem::take(&mut d.page_knockout);
+    let image = match (report.as_deref_mut(), key) {
+        (Some(report), Some(key)) => shared_raster(d, report, key, make),
+        (report, _) => make(d, report.map(|r| &r.spot_plates)),
     };
+    d.page_knockout = page_knockout;
+    let mut image = image?;
     // A shared raster can cost more than the remaining allowance.
     let cost = placement_cost(&image);
     if cost > room {
@@ -3007,7 +3012,8 @@ fn reserve_live_images_group(out: &Document, n: &Node, report: &mut FlattenRepor
     Some(group)
 }
 
-/// Estimate the images that staging makes in this subtree. Nested live objects reserve their own work.
+/// Estimate the images that staging makes in this subtree, those of opacity masks only when the file has
+/// masks ([`staged_mask`]). Nested live objects reserve their own work.
 fn reserve_stage_images(
     out: &Document,
     n: &Node,
@@ -3066,7 +3072,8 @@ fn reserve_stage_members(
     budget: &mut LiveRasterBudget,
 ) -> Option<()> {
     // Only the opacity mask of a clipping path is staged ([`staged_members`]).
-    if let Some(mask) = n.clipping_path().filter(|c| budget.masks && c.visible).and_then(|c| c.extras().mask.as_ref()).filter(|m| !m.disabled) {
+    let clip = n.clipping_path().filter(|c| budget.masks && c.visible);
+    if let Some(mask) = clip.and_then(|c| c.extras().mask.as_ref()).filter(|m| !m.disabled) {
         reserve_stage_images(out, &mask.drawn_art(), copies, None, budget)?;
     }
     n.children_over_clipping_path()
@@ -6071,6 +6078,32 @@ mod tests {
         let repeat = Node::new(NodeId(3), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(member)], 5.0, 5.0)));
         let needed = [true, false].map(|filters| super::needs(&repeat, super::Which::Pixel { cmyk: false, filters }));
         assert_eq!(needed, [true, false]);
+    }
+
+    /// The turned images of the members of a repeat take all of the room for images. In SVG Tiny 1.2, which
+    /// has no opacity masks, the turned image in the mask of a member takes none of it. In SVG with masks it
+    /// does, and the repeat gets no images.
+    #[test]
+    fn turned_images_in_masks_take_no_room_in_a_file_without_masks() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Node, OpacityMask, RepeatSpec};
+
+        let (mut doc, turned) = turned_square();
+        doc.raster_effects_ppi = 72.0;
+        let mut art = turned.clone();
+        art.id = doc.alloc_id();
+        let member = turned.with_mask(Some(Box::new(OpacityMask::new(art, true))));
+        let spec = RepeatSpec::grid(vec![Arc::new(member)], 10.0, 10.0);
+        let copies = spec.instances(Some(&doc));
+        let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+        let left = [false, true].map(|filters| {
+            let mut out = doc.clone();
+            let mut report = super::FlattenReport::new(super::Which::Pixel { cmyk: false, filters }, &doc);
+            report.live_raster.images = copies;
+            super::staged(&mut out, &repeat, &mut report);
+            (report.members_left.stripped.contains(&repeat.id), report.live_raster.images)
+        });
+        assert_eq!(left, [(false, 0), (true, copies)]);
     }
 
     /// Two shadows in different blend modes reserve the pixels of an image each, not twice those of an

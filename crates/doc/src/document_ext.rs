@@ -128,13 +128,23 @@ impl Document {
         self.views = kept;
     }
 
-    /// Is the layer that holds object `id` in a page that is a knockout group? The art of an opacity
-    /// mask or a pattern that is being edited is drawn apart from the page.
-    pub fn in_knockout_page(&self, id: NodeId) -> bool {
+    /// Is object `id` art of an opacity mask or a pattern that is being edited, which is drawn apart from
+    /// the page?
+    pub fn is_edited_apart(&self, id: NodeId) -> bool {
         // Without its definition, a pattern is not drawn: its layer is one of the page then.
         let tile = self.pattern_edit.as_ref().filter(|pe| self.pattern(&pe.pattern).is_some());
         let edited = [self.mask_edit.map(|me| me.layer), tile.map(|pe| pe.layer)];
-        self.page_knockout && self.layer_of(id).is_none_or(|layer| !edited.contains(&Some(layer)))
+        if edited == [None, None] {
+            return false;
+        }
+        let apart = |layer: NodeId| edited.contains(&Some(layer));
+        // The object is looked up only when such a layer is there.
+        self.layers.iter().any(|l| apart(l.id)) && self.layer_of(id).is_some_and(apart)
+    }
+
+    /// Is the layer that holds object `id` in a page that is a knockout group ([`Self::is_edited_apart`])?
+    pub fn in_knockout_page(&self, id: NodeId) -> bool {
+        self.page_knockout && !self.is_edited_apart(id)
     }
 
     /// Leave opacity-mask editing and symbol editing: drop the temporary editing layer, a working

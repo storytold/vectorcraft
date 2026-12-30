@@ -57,7 +57,8 @@ impl<'a> OutlineOutput<'a> {
         let Some(bounds) = vectorcraft_render::painted_bounds(doc, n) else { return self.regions.is_some() };
         let mut bounds = vec![bounds];
         let enclosing = self.enclosing();
-        let knockout = enclosing.iter().rev().fold(self.source.page_knockout, |knockout, (parent, _)| parent.knocks_out(knockout));
+        let on_page = self.source.in_knockout_page(self.root);
+        let knockout = enclosing.iter().rev().fold(on_page, |knockout, (parent, _)| parent.knocks_out(knockout));
         if !knockout && !enclosing.iter().any(|(parent, _)| draws_member_shapes(parent)) {
             keep_in_mask(n, &mut bounds, |art| vectorcraft_render::painted_bounds(doc, art));
         }
@@ -86,9 +87,10 @@ impl<'a> OutlineOutput<'a> {
         };
         let inner = std::iter::successors(self.parent, |p| p.outer).map(|p| (doc, p.node, p.child));
         let around: Vec<_> = inner.chain(enclosing.iter().map(|(parent, child)| (self.source, *parent, *child))).collect();
+        let on_page = in_masks && self.source.in_knockout_page(self.root);
         for (i, (doc, parent, child)) in around.iter().enumerate() {
             bounds = within(doc, parent, *child, bounds);
-            let in_knockout = || around[i + 1..].iter().rev().fold(self.source.page_knockout, |knockout, (_, p, _)| p.knocks_out(knockout));
+            let in_knockout = || around[i + 1..].iter().rev().fold(on_page, |knockout, (_, p, _)| p.knocks_out(knockout));
             let in_shapes = || around[i + 1..].iter().any(|(_, p, _)| draws_member_shapes(p));
             if in_masks && !in_knockout() && !in_shapes() {
                 keep_in_mask(parent, &mut bounds, |art| vectorcraft_render::painted_bounds(doc, art));
@@ -517,7 +519,7 @@ impl Scratch {
         let _marks = crate::intertwine::marks_around(source, root);
         let ancestry = source.ancestry(root).unwrap_or_default();
         let mut around = ancestry.iter().filter(|id| **id != root).filter_map(|id| source.node(*id));
-        self.in_shapes = around.clone().fold(source.page_knockout, |knockout, a| a.knocks_out(knockout)) || around.any(draws_member_shapes);
+        self.in_shapes = around.clone().fold(source.in_knockout_page(root), |knockout, a| a.knocks_out(knockout)) || around.any(draws_member_shapes);
         let _shapes = effects::TypeOnOnePath::under_ancestors_of(source, root);
         let plain = self.plain_in(n, output);
         (self.ancestor_opacity, self.parent_knockout, self.in_shapes, self.faces) = previous;
@@ -2004,9 +2006,10 @@ pub(crate) struct ClearShape {
 }
 
 impl ClearShape {
-    /// For an object of `d` drawn on its own: only a page that is a knockout group uses its shape.
-    pub(crate) fn on_page(d: &Document) -> Self {
-        Self { knockout: d.page_knockout, ..Self::default() }
+    /// For object `id` of `d` drawn without the layers and groups around it: only a knockout group or page
+    /// around it uses its shape.
+    pub(crate) fn drawn_alone(d: &Document, id: NodeId) -> Self {
+        Self { knockout: crate::envelope::in_knockout_group(d, id), ..Self::default() }
     }
     pub(super) fn shows(self) -> bool {
         self.knockout || self.in_shapes()
@@ -2022,7 +2025,7 @@ impl ClearShape {
 pub(super) fn clear_shape(d: &Document, id: NodeId) -> ClearShape {
     let ancestry = d.ancestry(id).unwrap_or_default();
     let around = ancestry.iter().filter(|holder| **holder != id).filter_map(|holder| d.node(*holder));
-    let knockout = around.fold(d.page_knockout, |knockout, a| a.knocks_out(knockout)) && !draws_nothing_at_opacity(d, id);
+    let knockout = around.fold(d.in_knockout_page(id), |knockout, a| a.knocks_out(knockout)) && !draws_nothing_at_opacity(d, id);
     let mut clear = ClearShape { knockout, ..Default::default() };
     let mut clipped = false;
     for pair in ancestry.windows(2).rev() {
@@ -2737,17 +2740,22 @@ pub(crate) fn drop_hidden_art(n: &mut Node, clear: ClearShape) {
     clear_nonpainting_row_effects(n, true);
 }
 
-/// The art of `nodes`, objects of `d` drawn on their own, that shows ([`drop_hidden_art`]). In a page
-/// knockout group, art at 0% opacity still removes the art below it, so it stays unless its knockout
-/// shape follows its opacity. The commands draw an object of `nodes` that is hidden too, so it counts as
-/// visible.
+/// The art of `nodes`, objects of `d` drawn without the layers and groups around them, that shows
+/// ([`drop_hidden_art`]). In a knockout group or page, art at 0% opacity still removes the art below it,
+/// so it stays unless its knockout shape follows its opacity. The commands draw an object of `nodes` that
+/// is hidden too, so it counts as visible.
 pub fn shown_art(d: &Document, nodes: &[Node]) -> Vec<Node> {
-    let mut shown: Vec<Node> = nodes.iter().filter(|n| n.opacity > 0.0 || (d.page_knockout && !n.knockout_shape)).cloned().collect();
-    for n in &mut shown {
-        n.visible = true;
-        drop_hidden_art(n, ClearShape::on_page(d));
-    }
-    shown
+    let shows = |n: &Node, clear: ClearShape| n.opacity > 0.0 || (!n.knockout_shape && clear.knockout);
+    let with_clear = nodes.iter().map(|n| (n, ClearShape::drawn_alone(d, n.id)));
+    with_clear
+        .filter(|(n, clear)| shows(n, *clear))
+        .map(|(n, clear)| {
+            let mut n = n.clone();
+            n.visible = true;
+            drop_hidden_art(&mut n, clear);
+            n
+        })
+        .collect()
 }
 
 /// [`effects::bake_art`], where an effect that could not be applied in full fails the enclosing
@@ -3239,7 +3247,7 @@ pub fn clipped_away(d: &Document, n: &Node) -> bool {
 /// it. A member of a knockout group, or of a page that is one, removes the art below it at any opacity,
 /// unless its opacity and mask define its knockout shape ([`Node::knockout_shape`]).
 pub(super) fn draws_nothing_at_opacity(d: &Document, id: NodeId) -> bool {
-    let mut in_knockout = d.page_knockout;
+    let mut in_knockout = d.in_knockout_page(id);
     d.ancestry(id).into_iter().flatten().filter_map(|id| d.node(id)).any(|n| {
         let removes = in_knockout && !n.knockout_shape;
         in_knockout = n.knocks_out(in_knockout);
@@ -5724,6 +5732,11 @@ mod tests {
             }
             let shows = LiveClipWork::default().shows(&d, id);
             assert_eq!(shows, !shape, "in a group: {grouped}, page knockout: {on_page}, opacity shapes the knockout: {shape}");
+            if on_page {
+                d.mask_edit = Some(vectorcraft_doc::MaskEdit { object: id, layer });
+                let shows = LiveClipWork::default().shows(&d, id);
+                assert!(!shows, "in a group: {grouped}, opacity-mask art that is edited is drawn apart from the page");
+            }
         }
     }
 

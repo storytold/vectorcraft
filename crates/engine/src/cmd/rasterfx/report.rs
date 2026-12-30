@@ -150,7 +150,7 @@ pub(super) struct LiveRasterBudget {
     pub clips: bool,
     /// Can the images hold ink amounts, whose transparency is an opacity mask of its own?
     pub inks: bool,
-    /// Does staging make the images in opacity masks ([`Which::writes_masks`])?
+    /// Does the file have opacity masks ([`Which::writes_masks`]), whose art gets images of its own?
     pub masks: bool,
 }
 
