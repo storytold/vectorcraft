@@ -50,24 +50,19 @@ impl ArtTrees {
     /// objects, and keeps the names of what stands in for the art of the masks.
     #[must_use]
     pub fn map(mut self, mut change: impl FnMut(Arc<Node>, bool) -> Arc<Node>) -> Self {
-        let empty = Arc::new(Node::group(NodeId(0), vec![]));
-        for (i, (tree, masks)) in self.trees.iter_mut().enumerate() {
-            let mut changed = Arc::clone(tree);
-            if !masks.is_empty() {
-                // The name goes along with the object that has the mask, wherever `change` puts it.
-                let mut places = masks.drain(..);
-                replace_mask_art(&mut changed, &mut |_| {
-                    let mut named = Node::group(NodeId(0), vec![]);
-                    named.name = places.next().map(|place| place.to_string());
-                    Arc::new(named)
-                });
-            }
-            changed = change(changed, i < self.roots);
-            replace_mask_art(&mut changed, &mut |art| {
-                masks.extend(art.name.as_deref().and_then(|name| name.parse::<usize>().ok()));
-                Arc::clone(&empty)
-            });
-            *tree = changed;
+        for (i, tree) in self.trees.iter_mut().enumerate() {
+            *tree = with_mask_places(change(with_named_masks(tree), i < self.roots));
+        }
+        self
+    }
+
+    /// The trees with what `change` makes of those given, all at once: a connector can name objects of
+    /// another one. It gets them as [`Self::map`] does, and returns one tree for each.
+    #[must_use]
+    pub fn map_roots(mut self, change: impl FnOnce(&[Arc<Node>]) -> Vec<Arc<Node>>) -> Self {
+        let named: Vec<_> = self.trees.iter().take(self.roots).map(with_named_masks).collect();
+        for (tree, changed) in self.trees.iter_mut().zip(change(&named)) {
+            *tree = with_mask_places(changed);
         }
         self
     }
@@ -102,6 +97,32 @@ impl ArtTrees {
         }
         (true, compared)
     }
+}
+
+/// `tree` with the place of each mask's art as the name of what stands in for that art. The name goes along
+/// with the object that has the mask, wherever a change puts it.
+fn with_named_masks((tree, masks): &(Arc<Node>, Vec<usize>)) -> Arc<Node> {
+    let mut named = Arc::clone(tree);
+    if !masks.is_empty() {
+        let mut places = masks.iter();
+        replace_mask_art(&mut named, &mut |_| {
+            let mut place = Node::group(NodeId(0), vec![]);
+            place.name = places.next().map(ToString::to_string);
+            Arc::new(place)
+        });
+    }
+    named
+}
+
+/// `tree`, whose masks are named by [`with_named_masks`], with empty groups for their art and the places of it.
+fn with_mask_places(mut tree: Arc<Node>) -> (Arc<Node>, Vec<usize>) {
+    let empty = Arc::new(Node::group(NodeId(0), vec![]));
+    let mut masks = vec![];
+    replace_mask_art(&mut tree, &mut |art| {
+        masks.extend(art.name.as_deref().and_then(|name| name.parse::<usize>().ok()));
+        Arc::clone(&empty)
+    });
+    (tree, masks)
 }
 
 /// Is `have` the same art as `wanted`, with the same ids? Each pair of opacity masks is compared once, and

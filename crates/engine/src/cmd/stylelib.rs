@@ -198,14 +198,16 @@ fn tile_options(pattern: &PatternDef) -> PatternDef {
 /// styles of `doc`, wherever each clip keeps its clipping path and whatever ids the objects have
 /// ([`vectorcraft_doc::comparable_art`]).
 fn comparable_tile(tile: &[Arc<Node>], doc: Option<&Document>) -> ArtTrees {
-    // Fitted text binds to the first sibling with the stored id in the original order, so the clipping
-    // paths move after a copy.
-    let bound = clipping_paths_on_top(&copy_tile_art(&mut Document::new(1.0, 1.0), tile));
-    // The objects are numbered again, in one order wherever the clipping paths were: a connector names
-    // its objects by id, also those in another object of the tile.
     let mut d = Document::new(1.0, 1.0);
-    let linked = copy_tile_art(&mut d, &bound);
-    ArtTrees::of(&linked).map(|tree, root| {
+    let trees = ArtTrees::of(tile).map_roots(|tile| {
+        // Fitted text binds to the first sibling with the stored id in the original order, so the clipping
+        // paths move after a copy.
+        let bound = clipping_paths_on_top(&copy_tile_art(&mut Document::new(1.0, 1.0), tile));
+        // The objects are numbered again, in one order wherever the clipping paths were: a connector names
+        // its objects by id, also those in another object of the tile.
+        copy_tile_art(&mut d, &bound)
+    });
+    trees.map(|tree, root| {
         // The art of a mask is a tree of its own, and shows spot inks as a mask does. A connector in it
         // stays bound to objects of that art, as in a copy of the mask.
         let copy = if root {
