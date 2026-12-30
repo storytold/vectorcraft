@@ -474,19 +474,16 @@ fn own_media_upright(own: Media, (width, height): (f64, f64)) -> bool {
     own.size().is_some_and(|(w, h)| (w - width).abs() <= 0.5 && (h - height).abs() <= 0.5)
 }
 
-/// How far in points a listed paper can be from the size its driver states: Windows' listed sizes are cut to tenths of a
-/// millimeter and rounded to hundredths of an inch.
-const LISTED_OFF: f64 = 0.65;
-
-/// The Size choice for a paper of `size` points: the nearest of the printer's `papers` within [`LISTED_OFF`] on each
-/// side, else the dialog's own paper of that size, else Custom.
+/// The Size choice for a paper of `size` points: the nearest of the printer's `papers` within half a point on each side
+/// (Windows' listed sizes are rounded to hundredths of an inch), else the dialog's own paper of that size, else Custom.
 fn choice_of_size(papers: &[Paper], size: (f64, f64)) -> String {
     let off = |p: &Paper| (p.width - size.0).abs().max((p.height - size.1).abs());
     papers
         .iter()
-        .filter(|p| off(p) <= LISTED_OFF)
-        .min_by(|a, b| off(a).total_cmp(&off(b)))
-        .and_then(|p| upright_choice(p, papers))
+        .filter(|p| off(p) <= 0.5)
+        .filter_map(|p| Some((off(p), upright_choice(p, papers)?)))
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))
+        .map(|(_, choice)| choice)
         .or_else(|| Media::ALL.iter().copied().find(|m| own_media_upright(*m, size)).map(|m| m.id().to_string()))
         .unwrap_or_else(|| Media::Custom.id().to_string())
 }
@@ -504,34 +501,34 @@ fn set_sheet(fields: &mut DialogFields, papers: &[Paper], ppd: bool, sheet: &Val
         fields.set("media", choice);
     }
     if let Some(landscape) = sheet["landscape"].as_bool() {
-        let shown = fields.text("orientation").and_then(Orientation::from_name).is_some_and(|o| o.landscape() == landscape);
-        if fields.bool("autoRotate") == Some(true) || !shown {
+        fields.set("autoRotate", false);
+        let shown = fields.text("orientation").is_some_and(|id| Orientation::ALL.iter().any(|o| o.id() == id && o.landscape() == landscape));
+        if !shown {
             let turned = if landscape { Orientation::Landscape } else { Orientation::Portrait };
-            fields.set("autoRotate", false);
             fields.set("orientation", turned.id());
         }
     }
 }
 
-/// Shows what Setup… changed of the paper in the rows, once the printer's paper sizes are listed; dropped when another
-/// printer is chosen by then. Done pressed meanwhile keeps the new rows. Print pressed meanwhile keeps the rows it was
-/// pressed on, so it is refused until the new preview was seen. → the new Size choice.
+/// Shows what Setup… changed of the paper in the rows on the frame after it; dropped when another printer is chosen by
+/// then. Done pressed meanwhile keeps the new rows. Print pressed meanwhile keeps the rows it was pressed on, so it is
+/// refused until the new preview was seen. → the new Size choice.
 fn show_setup_sheet(ctx: &egui::Context, dialogs: &WindowDialogs, open: &mut Open, d: &mut Drained) -> Option<String> {
-    if open.papers_pending {
-        return None;
-    }
     let (_, sheet) = open.setup_sheet.take().filter(|(printer, _)| *printer == d.printer)?;
     let ppd = matches!(&open.ppd.1, Some(Ok(info)) if info["pageSizes"].as_array().is_some_and(|sizes| !sizes.is_empty()));
-    let papers = &open.papers.1;
+    // While the driver is asked for its papers, the list still holds the printer before it, so a built-in paper or
+    // Custom takes the size.
+    let papers: &[Paper] = if open.papers_pending { &[] } else { &open.papers.1 };
     if let Some(answer) = d.ok.as_mut().filter(|answer| !matches!(answer.finish, PrintFinish::Print)) {
         set_sheet(&mut answer.fields, papers, ppd, &sheet);
     }
-    let (media, settings) = on(dialogs, |p| {
+    let (before, media, settings) = on(dialogs, |p| {
         let fields = p.fields_mut();
+        let before = fields.text("media").map(str::to_string);
         set_sheet(fields, papers, ppd, &sheet);
-        (fields.text("media").map(str::to_string), settings(fields))
+        (before, fields.text("media").map(str::to_string), settings(fields))
     })?;
-    if settings != d.settings {
+    if media != before || settings != d.settings {
         announce(ctx, tl!("Paper settings updated from the printer's Setup.").to_string(), Politeness::Polite);
     }
     d.settings = settings;
@@ -1068,10 +1065,13 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             let fields = p.fields_mut();
             if let Some(new) = printer_paper(fields, &open.papers.1)
                 && chosen.as_ref().is_none_or(|old| same_size(old, new))
+                && let Some(id) = upright_choice(new, &open.papers.1)
             {
-                let own = own_media_choice(new, &open.papers.1)?;
-                fields.set("media", own.id());
-                return Some((own.id().to_string(), settings(fields)));
+                if fields.text("media") == Some(id.as_str()) {
+                    return None;
+                }
+                fields.set("media", id.as_str());
+                return Some((id, settings(fields)));
             }
             // The new printer lists the same paper under another key: it stays chosen.
             // A built-in paper takes its place only the same way up, since the built-in paper prints at its own size.
@@ -1093,10 +1093,10 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         media = id;
         d.settings = s;
     }
+    let ppd_changed = load_ppd(app, dialogs, open, &mut d.settings);
     if let Some(id) = show_setup_sheet(ctx, dialogs, open, &mut d) {
         media = id;
     }
-    let ppd_changed = load_ppd(app, dialogs, open, &mut d.settings);
     // Another unit chosen beside Size: every length shows in it, with its own arrow step.
     let unit = on(dialogs, |p| p.fields().text(UNITS).and_then(Unit::named)).flatten().unwrap_or(open.unit);
     let unit_changed = unit != open.unit;
@@ -2754,6 +2754,9 @@ mod plate_cache_tests {
         assert_eq!(shown(false, a4.clone()), own(Media::A4, Orientation::LandscapeFlipped));
         assert_eq!(shown(true, a4), own(Media::A5, Orientation::LandscapeFlipped), "a PPD supplies the sizes");
         assert_eq!(shown(false, json!({"landscape": false})), own(Media::A5, Orientation::Portrait));
+        let mut turning = fields_of(&PrintSettings { auto_rotate: true, ..kept.clone() }).unwrap();
+        set_sheet(&mut turning, &[], false, &json!({"landscape": true}));
+        assert_eq!((turning.bool("autoRotate"), turning.text("orientation")), (Some(false), Some(Orientation::LandscapeFlipped.id())));
         // 0.3 mm wider than A4 is not the A4 that the driver lists.
         let listed = Paper { key: "A4".into(), label: "A4".into(), width: 595.44, height: 841.68, saved: false };
         assert_eq!(choice_of_size(&[listed], (210.3 * 72.0 / 25.4, 297.0 * 72.0 / 25.4)), Media::Custom.id());

@@ -26485,8 +26485,8 @@ there (print quality, media type and the driver's other options), and a `directP
 scaling win over the driver's standard ones, and the standard pages per sheet, binding and poster options are left out;
 a driver that also keeps such an option in its private settings can still apply it. The command answers with the paper
 and orientation the user changed in the driver's dialog: `{width?, height?, landscape?}`, where `width` and `height` are the
-upright paper in points and are given when another paper was chosen, and `landscape` is given when the orientation was
-changed. It answers null when neither changed, and for the dialogs of macOS and Linux. The driver's dialog opens on the driver's default paper,
+upright paper in points and are given when a paper of another size was chosen, and `landscape` is given when the orientation was
+changed. A paper that the driver gives no size for is left out. It answers null when neither is given, and for the dialogs of macOS and Linux. The driver's dialog opens on the driver's default paper,
 not on the job's. Setup… in the Print dialog sets Size to the paper chosen (the printer's paper of that size, else a built-in
 one, else Custom with its Width and Height) and Orientation to the orientation chosen, with Auto-Rotate off; while a PPD
 supplies the paper sizes, Size stays as it is. `file.print` with params does not take them: pass them in its `settings`. A `printer` that is

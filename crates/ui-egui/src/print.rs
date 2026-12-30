@@ -21,8 +21,11 @@ use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
 
 use crate::{VectorcraftApp, io};
 
+/// What [`PrintService::setup`] answers: the size of the paper chosen, in micrometers, and the orientation chosen;
+/// `None` for one that did not change.
+pub use craft::print::DriverSheet;
+pub use craft::print::PrinterOption;
 pub use craft::print::ui::Printer;
-pub use craft::print::{DriverSheet, PrinterOption};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use std::time::Instant as PpdInstant;

@@ -1543,8 +1543,16 @@ impl PrintService for SetupPrint {
     }
 }
 
-/// One printer, Card, whose driver lists US Letter, A4 and a CR80 card, and whose Setup… answers with the sheet held.
-struct SheetPrint(Rc<Cell<DriverSheet>>);
+/// What the drivers of [`SheetPrint`] answer.
+struct SheetDriver {
+    /// The paper and orientation changed in Setup…; `None`: the driver refuses to open it.
+    sheet: Cell<Option<DriverSheet>>,
+    /// Whether Card's driver has listed its papers.
+    listed: Cell<bool>,
+}
+
+/// One printer, Card, whose driver lists US Letter, A4 and a CR80 card.
+struct SheetPrint(Rc<SheetDriver>);
 
 impl PrintService for SheetPrint {
     fn printers(&mut self) -> Vec<Printer> {
@@ -1556,9 +1564,12 @@ impl PrintService for SheetPrint {
     }
 
     fn papers(&mut self, _printer: &str, _fresh: bool) -> Papers {
+        if !self.0.listed.get() {
+            return Papers::Pending;
+        }
         let paper = |key: &str, width, height| crate::print::Paper { key: key.into(), label: key.into(), width, height, saved: false };
-        // Windows lists sizes in hundredths of an inch: A4 is 827 x 1169.
-        Papers::Ready(vec![paper("Letter", 612.0, 792.0), paper("A4", 595.44, 841.68), paper("CR80", 153.0, 243.36)])
+        // Windows lists sizes in hundredths of an inch: A4 is 827 x 1169, and a 54 x 86 mm card 213 x 339.
+        Papers::Ready(vec![paper("Letter", 612.0, 792.0), paper("A4", 595.44, 841.68), paper("CR80", 153.36, 244.08)])
     }
 
     fn has_setup(&self) -> bool {
@@ -1566,7 +1577,7 @@ impl PrintService for SheetPrint {
     }
 
     fn setup(&mut self, _printer: Option<&str>) -> Result<DriverSheet, String> {
-        Ok(self.0.get())
+        self.0.sheet.get().ok_or_else(|| "the driver did not answer".to_string())
     }
 }
 
@@ -1578,23 +1589,58 @@ fn driver_sheet(size: Option<(u32, u32)>, landscape: Option<bool>) -> DriverShee
     sheet
 }
 
-/// The Print dialog of [`SheetPrint`], with the sheet its Setup… answers with.
-fn sheet_app() -> (VectorcraftApp, Rc<Cell<DriverSheet>>) {
-    let sheet = Rc::new(Cell::new(DriverSheet::default()));
-    let services = Services { print: Some(Box::new(SheetPrint(sheet.clone()))), ..Default::default() };
+/// The Print dialog of [`SheetPrint`] on Letter, with its drivers; `listed` as [`SheetDriver::listed`].
+fn sheet_app(listed: bool) -> (VectorcraftApp, Rc<SheetDriver>) {
+    let driver = Rc::new(SheetDriver { sheet: Cell::new(Some(DriverSheet::default())), listed: Cell::new(listed) });
+    let services = Services { print: Some(Box::new(SheetPrint(driver.clone()))), ..Default::default() };
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
     app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
     app.run("file.print", json!({})).unwrap();
     pump(&mut app);
-    (app, sheet)
+    set(&mut app, "media", json!("letter"));
+    (app, driver)
+}
+
+#[test]
+fn a_paper_chosen_in_setup_while_the_sizes_are_looked_up_is_kept() {
+    const A4: Option<(u32, u32)> = Some((210_000, 297_000));
+    // Done before the driver lists its papers: the document keeps the paper chosen in Setup….
+    let (mut app, driver) = sheet_app(false);
+    driver.sheet.set(Some(driver_sheet(A4, None)));
+    press(&mut app, "Setup…");
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    assert_eq!(app.session.active().unwrap().doc.print_setup.as_ref().unwrap()["media"], "a4");
+    // A Size chosen after Setup… stays when the driver lists its papers.
+    let (mut app, driver) = sheet_app(false);
+    driver.sheet.set(Some(driver_sheet(A4, None)));
+    press(&mut app, "Setup…");
+    pump(&mut app);
+    assert_eq!(fields(&app)["media"], "a4");
+    set(&mut app, "media", json!("letter"));
+    driver.listed.set(true);
+    pump(&mut app);
+    pump(&mut app);
+    assert_eq!(fields(&app)["media"], "letter");
+}
+
+#[test]
+fn a_setup_the_driver_refuses_changes_no_paper() {
+    let (mut app, driver) = sheet_app(true);
+    driver.sheet.set(None);
+    let before = fields(&app);
+    press(&mut app, "Setup…");
+    assert!(app.ui.status.contains("the driver did not answer"), "{}", app.ui.status);
+    pump(&mut app);
+    assert_eq!(fields(&app), before);
 }
 
 #[test]
 fn the_paper_chosen_in_setup_becomes_the_dialogs_size() {
-    let (mut app, sheet) = sheet_app();
-    set(&mut app, "media", json!("letter"));
+    let (mut app, driver) = sheet_app(true);
     let setup = |app: &mut VectorcraftApp, size: Option<(u32, u32)>| {
-        sheet.set(driver_sheet(size, None));
+        driver.sheet.set(Some(driver_sheet(size, None)));
         press(app, "Setup…");
         pump(app);
         pump(app);
@@ -1614,13 +1660,13 @@ fn the_paper_chosen_in_setup_becomes_the_dialogs_size() {
 
 #[test]
 fn the_orientation_chosen_in_setup_becomes_the_dialogs_orientation() {
-    let (mut app, sheet) = sheet_app();
+    let (mut app, driver) = sheet_app(true);
     set(&mut app, "autoRotate", json!(true));
     let before = fields(&app);
     press(&mut app, "Setup…");
     pump(&mut app);
     assert_eq!(fields(&app)["autoRotate"], true, "nothing changed in Setup…");
-    sheet.set(driver_sheet(None, Some(true)));
+    driver.sheet.set(Some(driver_sheet(None, Some(true))));
     press(&mut app, "Setup…");
     pump(&mut app);
     pump(&mut app);
@@ -1628,7 +1674,7 @@ fn the_orientation_chosen_in_setup_becomes_the_dialogs_orientation() {
     assert_eq!((&shown["orientation"], &shown["autoRotate"]), (&json!("landscape"), &json!(false)));
     assert_eq!(shown["media"], before["media"], "the paper stays");
     // The command answers with the change, in points.
-    sheet.set(driver_sheet(Some((254_000, 127_000)), Some(false)));
+    driver.sheet.set(Some(driver_sheet(Some((254_000, 127_000)), Some(false))));
     assert_eq!(app.run("print.printerSetup", json!({})).unwrap(), json!({"width": 720.0, "height": 360.0, "landscape": false}));
 }
 

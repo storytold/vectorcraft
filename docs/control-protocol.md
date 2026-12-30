@@ -1425,7 +1425,8 @@ where Setup… shows the driver's own dialog) and `print.printerSetup {printer?}
 Windows it shows the printer driver's own dialog (print quality, media type and the driver's other options), and the jobs
 printed through the driver on that printer for the rest of the session use the settings chosen there (a `directPdf` job
 does not). It answers with the paper and orientation changed there (`{width?, height?, landscape?}`, in points, else
-null), and Setup… in the Print dialog sets Size and Orientation to them; a driver without such a dialog opens the printer's preferences instead, and a printer's
+null; a paper the driver gives no size for is left out), and Setup… in the Print dialog sets Size and Orientation to them
+(Size stays while a PPD supplies the paper sizes); a driver without such a dialog opens the printer's preferences instead, and a printer's
 driver still being asked for its paper sizes after 3 seconds makes it an error. Desktop submission returns `{background: true, printed: false, printer, status}`
 while the spooler runs on a worker. `ui.inspect` lists it under `background`; completion or refusal
 appears in `ui.status`. Quit waits for submissions. PDF/PostScript export and the browser's print
