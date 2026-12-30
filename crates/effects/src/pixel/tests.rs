@@ -1791,11 +1791,13 @@ fn directional_texture(effects: &[Effect], w: usize) -> Vec<u8> {
 
 /// As [`directional_texture`], on speckled art: strokes leave flat art as it is.
 fn directional_strokes(effects: &[Effect], w: usize) -> Vec<u8> {
-    let speckle = |x: usize, y: usize| {
-        let h = (x as u32).wrapping_mul(374_761_393).wrapping_add((y as u32).wrapping_mul(668_265_263));
-        ((h ^ (h >> 13)).wrapping_mul(1_274_126_177) >> 26) as u8
-    };
     painted_through(effects, image(w, w, |x, y| grey(110 + speckle(x, y))), w)
+}
+
+/// A random level (0..64) for pixel (`x`, `y`).
+fn speckle(x: usize, y: usize) -> u8 {
+    let h = (x as u32).wrapping_mul(374_761_393).wrapping_add((y as u32).wrapping_mul(668_265_263));
+    ((h ^ (h >> 13)).wrapping_mul(1_274_126_177) >> 26) as u8
 }
 
 fn painted_through(effects: &[Effect], mut art: Vec<u8>, w: usize) -> Vec<u8> {
@@ -1882,6 +1884,56 @@ fn a_transform_turns_and_reflects_the_patterns_before_it() {
         }
         if reflects {
             assert_ne!(flipped, plain, "{id} {params}");
+        }
+    }
+}
+
+/// Art under strokes or fibers before a Transform effect looks as those do alone, turned a quarter
+/// counterclockwise or flipped left to right with the art. After the Transform effect the filter
+/// draws along its own axes. (Rough Pastels has no relief here: its surface keeps the page's axes.)
+#[test]
+fn a_transform_turns_and_reflects_the_strokes_before_it() {
+    let w = 64;
+    let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true };
+    let flip = Effect { id: "distort.transform".into(), params: json!({"reflectX": true}), visible: true };
+    // Dark above a diagonal that rises to the right, light below it, speckled for the filters that
+    // need detail.
+    let art = |(x, y): (usize, usize), speckled: bool| {
+        let tone: u8 = if x + y < w { 40 } else { 180 };
+        grey(if speckled { tone + speckle(x, y) } else { tone })
+    };
+    // How many pixels away from the raster's sides differ visibly.
+    let differing = |a: &[u8], b: &[u8]| {
+        let inside = 8..w - 8;
+        let far = |x: usize, y: usize| (0..3).any(|c| at(a, w, x, y)[c].abs_diff(at(b, w, x, y)[c]) > 8);
+        inside.clone().map(|y| inside.clone().filter(|x| far(*x, y)).count()).sum::<usize>()
+    };
+    for (id, params, speckled) in [
+        ("artistic.coloredPencil", json!({}), true),
+        ("artistic.roughPastels", json!({"relief": 0}), true),
+        ("artistic.smudgeStick", json!({"strokeLength": 8}), true),
+        ("brushStrokes.darkStrokes", json!({}), true),
+        ("brushStrokes.inkOutlines", json!({"strokeLength": 20}), true),
+        ("brushStrokes.sumiE", json!({"strokeWidth": 12}), true),
+        ("sketch.chalkCharcoal", json!({}), true),
+        // The line along an edge that rises to the right.
+        ("sketch.charcoal", json!({}), false),
+        ("sketch.waterPaper", json!({}), true),
+    ] {
+        let paint = Effect { id: id.into(), params, visible: true };
+        let plain = painted_through(std::slice::from_ref(&paint), image(w, w, |x, y| art((x, y), speckled)), w);
+        for transform in [&turn, &flip] {
+            // The pixel of the art that the Transform effect takes to (x, y).
+            let from = |x: usize, y: usize| if transform == &turn { (w - 1 - y, x) } else { (w - 1 - x, y) };
+            let moved = image(w, w, |x, y| art(from(x, y), speckled));
+            let want = image(w, w, |x, y| {
+                let (x, y) = from(x, y);
+                at(&plain, w, x, y)
+            });
+            let before = painted_through(&[paint.clone(), transform.clone()], moved.clone(), w);
+            let after = painted_through(&[transform.clone(), paint.clone()], moved, w);
+            let (off, kept) = (differing(&before, &want), differing(&after, &want));
+            assert!(off * 4 < kept, "{id} {}: {off} pixels differ, and {kept} along the filter's own axes", transform.params);
         }
     }
 }
@@ -2598,15 +2650,16 @@ fn brush_strokes_params_take_defaults_and_stay_in_range() {
     assert_eq!(fx("brushStrokes.crosshatch", json!({})), crosshatch(9.0, 6.0, 1));
     assert_eq!(fx("brushStrokes.crosshatch", json!({"strokeLength": 51, "sharpness": -1, "strength": 2.6})), crosshatch(50.0, 0.0, 3));
     assert_eq!(fx("brushStrokes.crosshatch", json!({"strength": -7})), crosshatch(9.0, 6.0, 1));
-    assert_eq!(fx("brushStrokes.darkStrokes", json!({})), PixelFx::DarkStrokes { balance: 5.0, black: 6.0, white: 2.0 });
+    let basis = Affine::IDENTITY;
+    assert_eq!(fx("brushStrokes.darkStrokes", json!({})), PixelFx::DarkStrokes { balance: 5.0, black: 6.0, white: 2.0, basis });
     assert_eq!(
         fx("brushStrokes.darkStrokes", json!({"balance": 11, "blackIntensity": -1, "whiteIntensity": 1e9})),
-        PixelFx::DarkStrokes { balance: 10.0, black: 0.0, white: 10.0 }
+        PixelFx::DarkStrokes { balance: 10.0, black: 0.0, white: 10.0, basis }
     );
-    assert_eq!(fx("brushStrokes.inkOutlines", json!({})), PixelFx::InkOutlines { length: 4.0, dark: 20.0, light: 10.0 });
+    assert_eq!(fx("brushStrokes.inkOutlines", json!({})), PixelFx::InkOutlines { length: 4.0, dark: 20.0, light: 10.0, basis });
     assert_eq!(
         fx("brushStrokes.inkOutlines", json!({"strokeLength": 0, "darkIntensity": 51, "lightIntensity": -5})),
-        PixelFx::InkOutlines { length: 1.0, dark: 50.0, light: 0.0 }
+        PixelFx::InkOutlines { length: 1.0, dark: 50.0, light: 0.0, basis }
     );
     assert_eq!(fx("brushStrokes.spatter", json!({})), PixelFx::Spatter { radius: 10.0, smoothness: 5.0 });
     assert_eq!(fx("brushStrokes.spatter", json!({"sprayRadius": 26, "smoothness": 0})), PixelFx::Spatter { radius: 25.0, smoothness: 1.0 });
@@ -2619,10 +2672,10 @@ fn brush_strokes_params_take_defaults_and_stay_in_range() {
         PixelFx::SprayedStrokes { length: 0.0, radius: 25.0, direction: StrokeDirection::Vertical }
     );
     assert_eq!(fx("brushStrokes.sprayedStrokes", json!({"strokeDirection": "diagonal"})), fx("brushStrokes.sprayedStrokes", json!({})));
-    assert_eq!(fx("brushStrokes.sumiE", json!({})), PixelFx::SumiE { width: 10.0, pressure: 2.0, contrast: 16.0 });
+    assert_eq!(fx("brushStrokes.sumiE", json!({})), PixelFx::SumiE { width: 10.0, pressure: 2.0, contrast: 16.0, basis });
     assert_eq!(
         fx("brushStrokes.sumiE", json!({"strokeWidth": 2, "strokePressure": 16, "contrast": -1})),
-        PixelFx::SumiE { width: 3.0, pressure: 15.0, contrast: 0.0 }
+        PixelFx::SumiE { width: 3.0, pressure: 15.0, contrast: 0.0, basis }
     );
     brush_strokes_outsets();
 }
@@ -2880,10 +2933,11 @@ fn chalk_charcoal(p: serde_json::Value, src: &[u8], w: usize, h: usize, s: &Pixe
 
 #[test]
 fn chalk_charcoal_params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("sketch.chalkCharcoal", json!({})), PixelFx::ChalkCharcoal { chalk: 6.0, charcoal: 6.0, pressure: 1.0 });
+    let basis = Affine::IDENTITY;
+    assert_eq!(fx("sketch.chalkCharcoal", json!({})), PixelFx::ChalkCharcoal { chalk: 6.0, charcoal: 6.0, pressure: 1.0, basis });
     assert_eq!(
         fx("sketch.chalkCharcoal", json!({"chalkArea": 1e9, "charcoalArea": -2, "strokePressure": 99})),
-        PixelFx::ChalkCharcoal { chalk: 20.0, charcoal: 0.0, pressure: 5.0 }
+        PixelFx::ChalkCharcoal { chalk: 20.0, charcoal: 0.0, pressure: 5.0, basis }
     );
     let doc = crate::effect_info("sketch.chalkCharcoal").unwrap().params;
     assert!(doc.contains("chalkArea") && doc.contains("charcoalArea") && doc.contains("strokePressure"), "{doc}");
@@ -3006,10 +3060,11 @@ fn note_paper_params_take_defaults_and_stay_in_range() {
 
 #[test]
 fn water_paper_params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("sketch.waterPaper", json!({})), PixelFx::WaterPaper { fiber_length: 15.0, brightness: 60.0, contrast: 80.0 });
+    let basis = Affine::IDENTITY;
+    assert_eq!(fx("sketch.waterPaper", json!({})), PixelFx::WaterPaper { fiber_length: 15.0, brightness: 60.0, contrast: 80.0, basis });
     assert_eq!(
         fx("sketch.waterPaper", json!({"fiberLength": 1, "brightness": -5, "contrast": 200})),
-        PixelFx::WaterPaper { fiber_length: 3.0, brightness: 0.0, contrast: 100.0 }
+        PixelFx::WaterPaper { fiber_length: 3.0, brightness: 0.0, contrast: 100.0, basis }
     );
     let f = fx("sketch.waterPaper", json!({"fiberLength": 40}));
     assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0, "no color beyond the object");
@@ -3280,10 +3335,11 @@ fn ramp(w: usize, h: usize) -> Vec<u8> {
 
 #[test]
 fn artistic_params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("artistic.coloredPencil", json!({})), PixelFx::ColoredPencil { width: 4.0, pressure: 8.0, paper: 25.0 });
+    let basis = Affine::IDENTITY;
+    assert_eq!(fx("artistic.coloredPencil", json!({})), PixelFx::ColoredPencil { width: 4.0, pressure: 8.0, paper: 25.0, basis });
     assert_eq!(
         fx("artistic.coloredPencil", json!({"pencilWidth": 0, "strokePressure": 200, "paperBrightness": -5})),
-        PixelFx::ColoredPencil { width: 1.0, pressure: 15.0, paper: 0.0 }
+        PixelFx::ColoredPencil { width: 1.0, pressure: 15.0, paper: 0.0, basis }
     );
     assert_eq!(fx("artistic.coloredPencil", json!({})).reach(1.0), Some(drawn::colored_pencil_reach(4.0)));
     assert_eq!(fx("artistic.cutout", json!({})), PixelFx::Cutout { levels: 4.0, simplicity: 4.0, fidelity: 2.0 });
@@ -3333,14 +3389,32 @@ fn artistic_params_take_defaults_and_stay_in_range() {
     );
     assert_eq!(
         fx("artistic.roughPastels", json!({})),
-        PixelFx::RoughPastels { length: 6.0, detail: 4.0, texture: Texture::Canvas, scaling: 1.0, relief: 20.0, light: Light::Bottom, invert: false }
+        PixelFx::RoughPastels {
+            length: 6.0,
+            detail: 4.0,
+            texture: Texture::Canvas,
+            scaling: 1.0,
+            relief: 20.0,
+            light: Light::Bottom,
+            invert: false,
+            basis
+        }
     );
     assert_eq!(
         fx(
             "artistic.roughPastels",
             json!({"strokeLength": 0, "strokeDetail": 99, "texture": -3, "scaling": 10, "relief": 60, "lightDirection": "up", "invert": true})
         ),
-        PixelFx::RoughPastels { length: 0.0, detail: 20.0, texture: Texture::Canvas, scaling: 0.5, relief: 50.0, light: Light::Top, invert: true }
+        PixelFx::RoughPastels {
+            length: 0.0,
+            detail: 20.0,
+            texture: Texture::Canvas,
+            scaling: 0.5,
+            relief: 50.0,
+            light: Light::Top,
+            invert: true,
+            basis
+        }
     );
     assert_eq!(fx("artistic.fresco", json!({})), PixelFx::Fresco { brush_size: 2.0, brush_detail: 8.0, texture: 1.0 });
     assert_eq!(
@@ -3437,7 +3511,16 @@ fn artistic_filters_leave_invalid_coordinate_spaces_alone() {
             light: Light::Top,
             invert: false,
         },
-        PixelFx::RoughPastels { length: 6.0, detail: 10.0, texture: Texture::Canvas, scaling: 1.0, relief: 4.0, light: Light::Top, invert: false },
+        PixelFx::RoughPastels {
+            length: 6.0,
+            detail: 10.0,
+            texture: Texture::Canvas,
+            scaling: 1.0,
+            relief: 4.0,
+            light: Light::Top,
+            invert: false,
+            basis: Affine::IDENTITY,
+        },
     ];
     for f in &filters {
         assert_ne!(run(f, &space(w, h)), src, "{f:?} changes the art in a valid space");
