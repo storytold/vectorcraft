@@ -33646,6 +33646,10 @@ with the drawn route it has in the file. An end whose shape was not placed stays
 Break Link to Symbol and expanding an instance keep the drawn route that the instance shows.
 A connector in the art of a pattern, a brush or a graph design is attached to the shapes in that art. Making, editing,
 recoloring and placing that art, and bringing it in from a library, keep the attachments between its copies.
+Pasting, duplicating rows, Step and Repeat, Replace with Top Object, Release to Layers (Build) and graph designs attach
+a copied connector to the shapes copied with it, and so do Expand and Expand Appearance in each pattern tile, brush
+copy, repeat copy and symbol instance. An end whose shape was not copied stays where it is, attached to nothing.
+A connector whose stroke is expanded to an outline is no connector anymore.
 
 `connector.create` takes `start` and `end`, each either `{object, port}` or `[x, y]` in document points. `route` defaults
 to `straight`, and `arrow` defaults to `false`. `connector.get {id}` reports the bindings and current positions.

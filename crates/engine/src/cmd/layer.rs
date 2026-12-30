@@ -1199,11 +1199,14 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
         let taken: &[NodeId] = if copy { &[] } else { &ids };
         let out = d.keep_template_sources(taken, |d| -> Result<Vec<NodeId>> {
             let nodes = if copy {
-                let mut nodes = vec![];
+                let mut rows = vec![];
                 for id in &ids {
-                    let n = row_to_copy(d, *id)?;
-                    // A copied layer's ruler guides are copied with it.
-                    let mut n = d.reid(&n);
+                    rows.push(Arc::new(row_to_copy(d, *id)?));
+                }
+                let mut nodes = vec![];
+                // A copied layer's ruler guides are copied with it, and a copied connector is attached to
+                // the objects copied with it.
+                for (id, mut n) in ids.iter().zip(d.reid_connector_parts(&rows)) {
                     // A copy outside the live object or compound path the row is in has its text wrap.
                     if let Some(wrap) = d.parent_of(*id).and_then(|from| super::textwrap::wrap_to_take_along(d, *id, from, parent)) {
                         n.extras_mut().wrap = Some(wrap);

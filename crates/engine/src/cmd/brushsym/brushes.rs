@@ -1439,7 +1439,7 @@ fn expand_brush_art(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(n) = d.node(*id).cloned() else { continue };
             let expanded = if n.is_compound_shape() { expand_compound_brush(d, &n)? } else { brush::expand(d, &n) };
             let Some(g) = expanded else { continue };
-            let mut g = d.reid(&g);
+            let mut g = d.reid_drawn(g);
             let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
             crate::cmd::object::mark_replacement(d, &[*id], &mut g);
             let gid = g.id;

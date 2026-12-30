@@ -18,6 +18,7 @@ pub(super) mod colormgmt;
 mod colourfonts;
 mod compare;
 mod contour_warnings;
+mod copied_connectors;
 mod css;
 mod cutjob;
 pub(super) mod dcs;

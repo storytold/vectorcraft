@@ -743,7 +743,8 @@ fn expand_live_with_transparent_image_patterns(
         } else {
             effects::take_live_effects(d, &mut g, n, clipping);
         }
-        fresh_ids(d, &mut g);
+        d.with_connectors_kept(&mut g, fresh_ids);
+        d.release_moved_connector_ends(&mut g);
         *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = g;
         count += 1;
     }
@@ -954,9 +955,9 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
                 full = true;
                 return None;
             };
-            (!t.is_empty()).then_some((f, fl, t, def))
+            (!t.nodes.is_empty()).then_some((f, fl, t, def))
         });
-        let art = placed.or_else(|| tiles.and_then(|(f, fl, t, def)| tile_art(d, &fl, f, &t, &def)));
+        let art = placed.or_else(|| tiles.and_then(|(f, fl, t, def)| tile_art(d, &fl, f, t, &def)));
         full |= art.as_ref().is_some_and(|a| a.count_with_masks() > room);
         let Some(art) = art.filter(|a| a.count_with_masks() <= room) else {
             definitions.restore(d);
@@ -981,6 +982,15 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
     assemble(d, l, parts)
 }
 
+/// Copies of the art of a pattern ([`pattern_tiles`]).
+#[derive(Default)]
+struct Tiles {
+    /// A node for each one of `art`, for one tile after the other, without ids.
+    nodes: Vec<Node>,
+    /// The art that the tiles are copies of, with its ids: the pattern's, or what it was baked into.
+    art: Vec<Arc<Node>>,
+}
+
 /// The tiles pattern `def` placed by `xf` lays over `bounds` in document `d`, as the canvas draws
 /// them: their stroke weights and effects scale with the pattern, and when it also turns, flips,
 /// stretches or shears them, the strokes (brushed ones included) and geometry effects of their
@@ -996,16 +1006,16 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
 /// hold more than [`MAX_TILE_WORK`] objects and points. The patterns in the art that are drawn in one
 /// paint for their depth keep it ([`tile_depth::keep_depth`](crate::tile_depth::keep_depth)).
 /// `None` when the tiles would hold more than `budget` objects.
-fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, budget: usize) -> Option<Vec<Node>> {
+fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, budget: usize) -> Option<Tiles> {
     if !moves_only(xf) && def.art.iter().any(|a| has_instances(a)) {
-        return Some(vec![]);
+        return Some(Tiles::default());
     }
     let Some(def) = seeds_baked(d, def) else {
-        return Some(vec![]);
+        return Some(Tiles::default());
     };
     let brushes = vectorcraft_brush::library(d);
     let Some(def) = random_brushes_baked(d, &brushes, def) else {
-        return Some(vec![]);
+        return Some(Tiles::default());
     };
     let def = &*def;
     let per_tile = def.art.iter().map(|a| a.count_with_masks()).sum::<usize>();
@@ -1014,16 +1024,16 @@ fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, b
         return None;
     }
     if !def.copies_fit(count) {
-        return Some(vec![]);
+        return Some(Tiles::default());
     }
     let scaling = Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), patterns: true, ..Scaling::default() };
     if scales_evenly(xf) && (moves_only(xf) || !def.art.iter().any(|a| has_geometry_effects(a))) {
-        let mut tiles = def.instances_in_with(xf, bounds, scaling);
-        keep_depth(d, &mut tiles);
-        return Some(tiles);
+        let mut nodes = def.instances_in_with(xf, bounds, scaling);
+        keep_depth(d, &mut nodes);
+        return Some(Tiles { nodes, art: def.art.clone() });
     }
     if def.art.iter().any(|a| has_unbakeable_effects(a)) {
-        return Some(vec![]);
+        return Some(Tiles::default());
     }
     let placed = Scaling { patterns: true, ..Scaling::default() };
     let mut tiles = def.instances_in_with(Affine::IDENTITY, xf.inverse().transform_rect_bbox(bounds), placed);
@@ -1031,18 +1041,18 @@ fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, b
     let (mut left, mut work) = (budget, MAX_TILE_WORK);
     for t in &mut tiles {
         let Some(art) = prepared(d, &brushes, t) else {
-            return Some(vec![]);
+            return Some(Tiles::default());
         };
         *t = art;
         left = left.checked_sub(t.count_with_masks())?;
         let Some(rest) = work.checked_sub(art_size(t)) else {
-            return Some(vec![]);
+            return Some(Tiles::default());
         };
         work = rest;
         place_art(t, xf, scaling);
     }
     keep_depth(d, &mut tiles);
-    Some(tiles)
+    Some(Tiles { nodes: tiles, art: def.art.clone() })
 }
 
 /// Pattern `def` with each path in its art (opacity masks included) that has a random Transform
@@ -1270,11 +1280,12 @@ fn baked(d: &Document, n: &Node) -> Option<Node> {
 /// their blending (as the canvas draws a tile on its own), with the fill's opacity, blend mode and
 /// effects other than geometry effects ([`fill_effects`]). `def`: their pattern. The tiles of an
 /// overprinting fill overprint in a group that is not isolated, as an isolated group knocks out
-/// ([`overprint_tiles`]), unless art in them could blend with what is under the object.
-fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node], def: &PatternDef) -> Option<Node> {
+/// ([`overprint_tiles`]), unless art in them could blend with what is under the object. The connectors
+/// in a tile stay attached to its objects ([`Document::release_moved_connector_ends`]).
+fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: Tiles, def: &PatternDef) -> Option<Node> {
     let mut clip = styled_copy(d, l, vec![]);
     as_clipping_path(&mut clip).ok()?;
-    let mut tiles: Vec<Node> = tiles.iter().map(|t| d.reid(t)).collect();
+    let mut tiles = d.reid_placed_parts(&tiles.art, tiles.nodes);
     let overprints = f.overprint && f.blend == BlendMode::Normal && !tiles.iter().take(def.art.len()).any(may_blend_through);
     if overprints {
         overprint_tiles(&mut tiles, def);
@@ -1284,6 +1295,7 @@ fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node], def: &Pat
     art.isolate = !overprints;
     let mut art = with_transparency(d, art, f.opacity, f.blend);
     art.appearance.effects = fill_effects(l, f);
+    d.release_moved_connector_ends(&mut art);
     Some(art)
 }
 

@@ -318,10 +318,10 @@ impl Node {
 pub const PLACED_ROUNDING: f64 = 1e-6;
 
 impl Document {
-    /// Detaches each connector end in `art`, whose connectors are attached to objects of it, where the
-    /// port is not at the end, as after a perspective plane or an effect reshaped the art. The
-    /// connectors keep their paths ([`Connector::keep_copied_route`]). `art` is not in the document.
-    /// Connectors in opacity-mask art stay as they are.
+    /// Checks each connector end in `art` against its target in `art` or, if absent there, in the
+    /// document. For a group target in `art`, attaches the end to the first descendant in paint order
+    /// whose port of the same kind is within [`PLACED_ROUNDING`]. Detaches ends with no matching port.
+    /// The connectors keep their paths. `art` is outside the document, and this skips opacity masks.
     pub fn release_moved_connector_ends(&self, art: &mut Node) {
         let mut wires = vec![];
         art.walk(&mut |n| {
@@ -345,10 +345,15 @@ impl Document {
             }
         });
         let boxes = self.symbol_boxes();
+        let group_ports: HashMap<_, _> = held.values().flatten().filter_map(|target| group_port_frames(target, &boxes)).collect();
         let at = |binding: Binding, end: Option<Point>| {
-            let target = held.get(&binding.object).copied().flatten()?;
-            let (port, _) = PortFrame::of(target, &boxes)?.resolve(binding.port)?;
-            (port.distance(end?) < PLACED_ROUNDING).then_some(binding)
+            let end = end?;
+            let matches = |frame: PortFrame| frame.resolve(binding.port).is_some_and(|(port, _)| port.distance(end) < PLACED_ROUNDING);
+            if let Some(frames) = group_ports.get(&binding.object) {
+                return frames.iter().find_map(|&(object, frame)| matches(frame).then_some(Binding { object, ..binding }));
+            }
+            let target = held.get(&binding.object).copied().flatten().or_else(|| self.node(binding.object))?;
+            matches(PortFrame::of(target, &boxes)?).then_some(binding)
         };
         let mut kept = HashMap::new();
         for (n, mut connector) in wires {
@@ -360,6 +365,16 @@ impl Document {
         }
         put_connectors(art, &kept);
     }
+}
+
+/// Measures the port frames of a group's descendants in paint order.
+fn group_port_frames(group: &Node, boxes: &SymbolBoxes) -> Option<(NodeId, Vec<(NodeId, PortFrame)>)> {
+    let NodeKind::Group { children, .. } = &group.kind else { return None };
+    let mut frames = vec![];
+    for child in children {
+        child.walk(&mut |n| frames.extend(PortFrame::of(n, boxes).map(|frame| (n.id, frame))));
+    }
+    Some((group.id, frames))
 }
 
 /// Gives the objects of `n` the connectors that `kept` has for their ids.
@@ -525,6 +540,126 @@ mod tests {
             let copied = copies[2].extras().connector.unwrap();
             assert_eq!([copied.start, copied.end].map(|end| end.map(|end| end.object)), [Some(copies[0].id), Some(copies[1].id)]);
             assert_eq!(copied.keep_copied_route, kept);
+        }
+    }
+
+    /// Two rectangles joined by a straight connector, starting at horizontal position `x`.
+    fn joined(doc: &mut Document, x: f64) -> Vec<std::sync::Arc<Node>> {
+        let square = |x: f64| craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 20.0));
+        let a = Node::path(doc.alloc_id(), square(x), Appearance::default_art());
+        let b = Node::path(doc.alloc_id(), square(x + 100.0), Appearance::default_art());
+        let line = Route::Straight.path(Point::new(x + 40.0, 10.0), Point::new(x + 100.0, 10.0), Vec2::ZERO, Vec2::ZERO);
+        let mut wire = Node::path(doc.alloc_id(), line, Appearance::default_art());
+        wire.extras_mut().connector = Some(Connector {
+            route: Route::Straight,
+            start: Some(Binding { object: a.id, port: Port::Right }),
+            end: Some(Binding { object: b.id, port: Port::Left }),
+            keep_copied_route: false,
+        });
+        [a, b, wire].into_iter().map(std::sync::Arc::new).collect()
+    }
+
+    /// `parts` are the art of [`joined`], its connector attached to both squares.
+    fn assert_joined(parts: &[std::sync::Arc<Node>]) {
+        let connector = parts[2].extras().connector.unwrap();
+        assert_eq!([connector.start, connector.end].map(|end| end.map(|end| end.object)), [Some(parts[0].id), Some(parts[1].id)]);
+    }
+
+    /// The same art twice, in a group each and next to each other: after the second copy got IDs of its
+    /// own, and in a drawn copy of it all, each connector goes with its own squares.
+    #[test]
+    fn repeated_art_keeps_each_connector_with_its_own_copy() {
+        use std::sync::Arc;
+        for grouped in [false, true] {
+            let mut doc = Document::new(500.0, 500.0);
+            let first = joined(&mut doc, 0.0);
+            let mut second = first.clone();
+            second.iter_mut().for_each(|n| Arc::make_mut(n).transform(Affine::translate((200.0, 0.0)), false));
+            let children =
+                if grouped { [first, second].map(|art| Arc::new(Node::group(doc.alloc_id(), art))).to_vec() } else { [first, second].concat() };
+            let mut art = Node::group(doc.alloc_id(), children);
+            let copies = |art: &Node| -> Vec<Arc<Node>> {
+                let children = art.children().unwrap();
+                if grouped { children.iter().flat_map(|group| group.children().unwrap().clone()).collect() } else { children.clone() }
+            };
+
+            let drawn = copies(&doc.reid_drawn(art.clone()));
+            assert_eq!(drawn.len(), 6);
+            assert_ne!(drawn[0].id, drawn[3].id);
+            assert_ne!(drawn[1].id, drawn[4].id);
+            drawn.chunks(3).for_each(assert_joined);
+
+            doc.with_connectors_kept(&mut art, |doc, art| {
+                let children = art.children_mut().unwrap();
+                let repeated = if grouped { Arc::make_mut(&mut children[1]).children_mut().unwrap().as_mut_slice() } else { &mut children[3..] };
+                repeated.iter_mut().for_each(|n| Arc::make_mut(n).id = doc.alloc_id());
+            });
+            let kept = copies(&art);
+            assert_ne!(kept[0].id, kept[3].id);
+            kept.chunks(3).for_each(assert_joined);
+        }
+    }
+
+    /// A drawn copy keeps the end whose port is there and detaches the one whose object the art moved.
+    #[test]
+    fn a_drawn_copy_detaches_an_end_away_from_its_port() {
+        let mut doc = Document::new(500.0, 500.0);
+        let mut art = joined(&mut doc, 0.0);
+        std::sync::Arc::make_mut(&mut art[1]).transform(Affine::translate((0.0, 30.0)), false);
+        let copy = doc.reid_drawn_with_connectors(Node::group(NodeId(0), art), NodeId(777));
+        assert_eq!(copy.id, NodeId(777));
+        let copies = copy.children().unwrap();
+        let connector = copies[2].extras().connector.unwrap();
+        assert_eq!(connector.start.map(|end| end.object), Some(copies[0].id));
+        assert_eq!((connector.end, connector.keep_copied_route), (None, true));
+    }
+
+    #[test]
+    fn a_group_target_uses_the_first_matching_port_in_paint_order() {
+        use std::sync::Arc;
+
+        let mut doc = Document::new(500.0, 500.0);
+        let mut parts = joined(&mut doc, 0.0);
+        let target = parts[0].id;
+        let children = [2.0, 0.5, 0.0].map(|offset| {
+            let mut child = doc.reid(&parts[0]);
+            child.transform(Affine::translate((offset * PLACED_ROUNDING, 0.0)), false);
+            Arc::new(child)
+        });
+        let first_match = children[1].id;
+        parts[0] = Arc::new(Node::group(target, children.into()));
+        let wire = Arc::make_mut(&mut parts[2]);
+        let mut connector = wire.extras().connector.unwrap();
+        connector.end = Some(Binding { object: target, port: Port::Left });
+        wire.extras_mut().connector = Some(connector);
+        let mut art = Node::group(doc.alloc_id(), parts);
+
+        doc.release_moved_connector_ends(&mut art);
+
+        let connector = art.children().unwrap()[2].extras().connector.unwrap();
+        assert_eq!(connector.start, Some(Binding { object: first_match, port: Port::Right }));
+        assert_eq!((connector.end, connector.keep_copied_route), (None, true));
+    }
+
+    /// Placed copies of art lose their IDs, and the connector in each goes with its own squares. So does
+    /// the connector of brush art that a stroke in the copy was made into.
+    #[test]
+    fn placed_copies_without_ids_keep_each_connector_with_its_own_copy() {
+        let mut doc = Document::new(500.0, 500.0);
+        let mut parts = joined(&mut doc, 0.0);
+        parts.push(std::sync::Arc::new(Node::path(doc.alloc_id(), PathData::default(), Appearance::default_art())));
+        let mut placed = vec![];
+        for x in [0.0, 200.0] {
+            placed.extend(parts[..3].iter().map(|part| crate::pattern::placed_copy(part, Affine::translate((x, 0.0)), false)));
+            let brushed = joined(&mut doc, x);
+            placed.push(Node::group(NodeId(0), brushed));
+        }
+        let copies: Vec<_> = doc.reid_placed_parts(&parts, placed).into_iter().map(std::sync::Arc::new).collect();
+        assert_eq!(copies.len(), 8);
+        assert_ne!(copies[0].id, copies[4].id);
+        for copy in copies.chunks(4) {
+            assert_joined(&copy[..3]);
+            assert_joined(copy[3].children().unwrap());
         }
     }
 
