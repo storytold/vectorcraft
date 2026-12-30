@@ -5478,6 +5478,11 @@ fn sharing_fits(a: &Node, b: &Node, pairs: &MemberPairs) -> bool {
     weight.saturating_add(growth.anchors) <= limit && growth.work.saturating_sub(growth.largest) <= MAX_SHARED_GROWTH
 }
 
+/// Whether `sp` has a segment that is not a straight line.
+fn has_curve(sp: &SubPath) -> bool {
+    (0..sp.segment_count()).any(|i| !sp.segment_is_line(i))
+}
+
 /// What [`PathPair`] adds to the paths of members that blend to each other.
 #[derive(Default)]
 struct PairGrowth {
@@ -5526,7 +5531,16 @@ impl PairGrowth {
                 };
                 let (p_size, q_size) = (sizes(p), sizes(q));
                 let (short, long) = if p_size.0 < q_size.0 { (p_size, q_size) } else { (q_size, p_size) };
-                self.anchors = self.anchors.saturating_add(long.0.saturating_sub(p.anchors.len().saturating_add(q.anchors.len())));
+                // Two open curved contours of different anchor counts align by station and are
+                // refined, which can grow each to 32 times the union of their anchor fractions (and
+                // never past the contour budget). Count that growth here rather than only the
+                // anchors needed to equalise their counts.
+                let grown = if !folds && !p.closed && !q.closed && p.anchors.len() != q.anchors.len() && (has_curve(p) || has_curve(q)) {
+                    2 * REFINE_GROWTH.saturating_mul(p.anchors.len().saturating_add(q.anchors.len())).min(contours::MAX_ANCHORS)
+                } else {
+                    long.0
+                };
+                self.anchors = self.anchors.saturating_add(grown.saturating_sub(p.anchors.len().saturating_add(q.anchors.len())));
                 // `grow_by` adds at most 20,000 anchors.
                 work = work.saturating_add(short.1.saturating_mul((long.0 - short.0).min(20_000)));
             }
@@ -20559,6 +20573,27 @@ mod tests {
         growth = PairGrowth::default();
         growth.add(&nested, &open);
         assert_eq!((growth.anchors, growth.work, growth.largest), (0, 60 * 148 + 2 * 147, 2 * 147), "open contours do not fold against each other");
+    }
+
+    /// Two open curved contours of different anchor counts are aligned by station and refined, so
+    /// their growth toward the refinement limit counts toward the shared weight (#12166 review).
+    #[test]
+    fn refined_open_pairs_count_toward_the_shared_weight() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let arc = |anchors: Vec<Anchor>| {
+            Node::path(NodeId(2), PathData::single(SubPath::new(anchors, false)), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0))
+        };
+        let two = arc(vec![anc((0.0, 0.0), (0.0, 0.0), (0.0, 60.0)), anc((100.0, 0.0), (100.0, 60.0), (100.0, 0.0))]);
+        let three = arc(vec![
+            anc((0.0, 0.0), (0.0, 0.0), (0.0, 60.0)),
+            anc((50.0, 60.0), (30.0, 90.0), (70.0, 90.0)),
+            anc((100.0, 0.0), (100.0, 60.0), (100.0, 0.0)),
+        ]);
+        let mut growth = PairGrowth::default();
+        growth.add(&two, &three);
+        assert!(growth.anchors > 0, "the refinement growth is not counted");
+        assert!(growth.anchors <= 2 * REFINE_GROWTH * (2 + 3), "the growth passes the refinement limit: {}", growth.anchors);
     }
 
     /// Sharing a path that has many more anchors than each of several detailed members is left out
