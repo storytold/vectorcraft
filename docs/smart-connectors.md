@@ -24,7 +24,8 @@ Where an end attaches depends on where the pointer is:
 
 ## Routes
 
-A connector takes one of four routes. The tool starts with a rounded elbow and an end arrowhead.
+A connector takes one of four routes. The tool starts with a straight line without an arrowhead; the other
+routes and the arrowhead are in its options.
 
 <p align="center">
   <img src="images/art-connector-routes.png" alt="Four pairs of boxes, each joined by a connector with an arrowhead: a straight line, a curve, an elbow with square corners and a rounded elbow" width="100%">
@@ -132,7 +133,7 @@ connector has one label; double-clicking a connector that has one selects it.
 
 Everything above is available without the window, through `connector.create`, `connector.set`, `connector.get`
 and `connector.label`. Called with only its two ends, `connector.create` draws what the tool draws by default, a
-rounded elbow with an end arrowhead:
+straight line without an arrowhead (`route` and `arrow` choose another):
 
 ```sh
 vectorcraft-cli run --cmd file.new --params '{"width":400,"height":200}' \

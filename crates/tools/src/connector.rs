@@ -1,7 +1,7 @@
 use craft_geom::kurbo::{ParamCurveArclen, ParamCurveNearest};
 use craft_geom::{ParamCurve, PathSeg, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::connector::{Attachment, Binding, Port, Route, attach, target_bounds, waypoints_around};
+use vectorcraft_doc::connector::{Attachment, Binding, Port, Route, attach, elbow_through, target_bounds, waypoints_around, waypoints_reattached};
 use vectorcraft_doc::hit::{AncestorClips, HitOptions, shaper_hides, shaper_hides_object};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 
@@ -63,6 +63,30 @@ impl Rewire {
         let [first, last] = connector_ends(node)?;
         let (at, binding) = if self.end { (first, connector.start) } else { (last, connector.end) };
         Some((connector.route, End { at, binding }))
+    }
+
+    /// The waypoints and the corner radius the connector has once its dragged end is where `ends` has it, as
+    /// `connector.set` with `reroute` leaves them: the corners of an elbow beside that end found again, the rest
+    /// kept. `ends` are both ends in path order, each with the object it is attached to.
+    fn rerouted(self, cx: &ToolContext, ends: [(Attachment, Option<NodeId>); 2]) -> (Vec<Point>, Option<f64>) {
+        let Some((node, connector)) = cx.doc.node(self.connector).and_then(|node| Some((node, node.extras().connector?))) else {
+            return (Vec::new(), None);
+        };
+        let stored = &node.extras().connector_waypoints;
+        let was = match connector_ends(node) {
+            Some([a, b]) if matches!(connector.route, Route::Elbow | Route::Rounded) => {
+                let [from, to] = route_ends(cx, End { at: a, binding: connector.start }, End { at: b, binding: connector.end });
+                elbow_through(from, to, stored)
+            }
+            _ => Vec::new(),
+        };
+        let waypoints = match was.as_slice() {
+            [_, corners @ .., _] if !corners.is_empty() => {
+                waypoints_reattached(cx.doc, &cx.doc.symbol_boxes(), connector.route, ends, corners, self.end)
+            }
+            _ => stored.clone(),
+        };
+        (waypoints, connector.radius)
     }
 }
 
@@ -168,6 +192,9 @@ pub(crate) struct ConnectorTool {
     /// That connector's route and whether it had an end arrowhead when the options last followed it, so that an
     /// option set since then stays until the connector changes.
     followed: Option<(NodeId, Route, bool)>,
+    /// The route and the arrowhead option were set since the pointer last came by: each stays when the options
+    /// next follow a connector.
+    chosen: [bool; 2],
 }
 
 impl Default for ConnectorTool {
@@ -175,13 +202,14 @@ impl Default for ConnectorTool {
         Self {
             start: None,
             cursor: None,
-            route: Route::Rounded,
-            arrow: true,
+            route: Route::Straight,
+            arrow: false,
             rewire: None,
             snap: Snap::default(),
             direct: false,
             like: None,
             followed: None,
+            chosen: [false; 2],
         }
     }
 }
@@ -316,6 +344,7 @@ impl ConnectorTool {
     /// Takes the route and end arrowhead of the last selected connector as the options for the next one, and
     /// remembers that connector for its look.
     fn follow(&mut self, cx: &ToolContext) {
+        let [route_chosen, arrow_chosen] = std::mem::take(&mut self.chosen);
         let selected = cx.selection.objects.iter().rev().find_map(|&id| {
             let node = cx.doc.node(id)?;
             let arrow = node.appearance.stroke().is_some_and(|stroke| stroke.end_arrow.is_some());
@@ -325,7 +354,12 @@ impl ConnectorTool {
         self.like = Some(selected.0);
         if self.followed != Some(selected) {
             self.followed = Some(selected);
-            (_, self.route, self.arrow) = selected;
+            if !route_chosen {
+                self.route = selected.1;
+            }
+            if !arrow_chosen {
+                self.arrow = selected.2;
+            }
         }
     }
 
@@ -376,11 +410,13 @@ impl Tool for ConnectorTool {
             "route" => {
                 if let Ok(route) = serde_json::from_value(value.clone()) {
                     self.route = route;
+                    self.chosen[0] = true;
                 }
             }
             "arrow" => {
                 if let Some(arrow) = value.as_bool() {
                     self.arrow = arrow;
+                    self.chosen[1] = true;
                 }
             }
             "float" => {
@@ -481,14 +517,23 @@ impl Tool for ConnectorTool {
         let ends = match shown {
             Some((route, [first, last])) => {
                 let [from, to] = route_ends(cx, first, last);
-                // A new connector shows the way around shapes it will take; a moved end keeps the connector's waypoints.
-                let waypoints = if self.rewire.is_none() && !self.direct {
-                    let ends = [first.binding.map(|b| b.object), last.binding.map(|b| b.object)];
-                    waypoints_around(cx.doc, &cx.doc.symbol_boxes(), route, from, to, ends)
-                } else {
-                    Vec::new()
+                let ends = [first.binding.map(|b| b.object), last.binding.map(|b| b.object)];
+                // What the release gives: a moved end keeps the connector's waypoints but for the corners beside it,
+                // and a new connector takes the way around shapes and the corner radius of the connector it follows.
+                let (waypoints, radius) = match self.rewire {
+                    Some(rewire) => rewire.rerouted(cx, [(from, ends[0]), (to, ends[1])]),
+                    None => {
+                        let waypoints =
+                            if self.direct { Vec::new() } else { waypoints_around(cx.doc, &cx.doc.symbol_boxes(), route, from, to, ends) };
+                        (waypoints, self.like.and_then(|id| cx.doc.node(id)?.extras().connector?.radius))
+                    }
                 };
-                overlays.push(Overlay::Path { path: route.path_through(from, to, &waypoints, None).to_bezpath(), color, width: 1.0, dashed: false });
+                overlays.push(Overlay::Path {
+                    path: route.path_through(from, to, &waypoints, radius).to_bezpath(),
+                    color,
+                    width: 1.0,
+                    dashed: false,
+                });
                 vec![(first, from.at), (last, to.at)]
             }
             None => vec![(end, end.at)],
@@ -611,8 +656,8 @@ mod tests {
                     json!({
                         "start": Binding { object, port: Port::Center },
                         "end": [240.0, 240.0],
-                        "route": Route::Rounded,
-                        "arrow": true,
+                        "route": Route::Straight,
+                        "arrow": false,
                         "around": true,
                     })
                 )],
@@ -677,7 +722,7 @@ mod tests {
             tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 430.0, 120.0)),
             vec![Action::Exec(
                 "connector.create".into(),
-                json!({"start": auto(left), "end": auto(right), "route": "elbow", "arrow": true, "around": true})
+                json!({"start": auto(left), "end": auto(right), "route": "elbow", "arrow": false, "around": true})
             )]
         );
         // A drag that ends inside the shape it began in draws nothing.
@@ -802,8 +847,36 @@ mod tests {
         one.set([curved]);
         assert_eq!(draw(&mut tool, &doc, &one), (json!("curved"), json!(false), json!(curved)));
 
+        // An option set before the pointer first comes by is kept, and the other one follows.
+        let mut early = ConnectorTool::default();
+        early.set_option("route", &json!("straight"));
+        assert_eq!(draw(&mut early, &doc, &both), (json!("straight"), json!(false), json!(elbow)));
+
         doc.remove(curved).unwrap();
         assert_eq!(draw(&mut tool, &doc, &none).2, Value::Null, "a connector that is gone is not followed");
+    }
+
+    #[test]
+    fn a_dragged_end_previews_the_route_through_the_waypoints_the_connector_keeps() {
+        use vectorcraft_doc::connector::Connector;
+        let (mut doc, _) = doc_with_live_rect();
+        let wire = doc.alloc_id();
+        let mut node =
+            Node::path(wire, Route::Straight.path(Point::new(500.0, 400.0), Point::new(600.0, 400.0), Vec2::ZERO, Vec2::ZERO), Default::default());
+        node.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end: None, keep_copied_route: false, radius: None });
+        let waypoint = Point::new(550.0, 450.0);
+        node.extras_mut().connector_waypoints = vec![waypoint];
+        doc.insert(Some(doc.layers[0].id), 1, node).unwrap();
+        let mut selection = Selection::default();
+        selection.set([wire]);
+        let paint = paint();
+        let ctx = cx(&doc, &selection, &paint);
+        let mut tool = ConnectorTool::default();
+        tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, 600.0, 400.0));
+        tool.pointer(&ctx, &PointerEvent::new(PointerKind::Move, 700.0, 420.0));
+        let overlays = tool.overlays(&ctx);
+        let Overlay::Path { path, .. } = &overlays[0] else { panic!("missing preview") };
+        assert!(path.elements().iter().any(|el| el.end_point() == Some(waypoint)), "{path:?}");
     }
 
     #[test]

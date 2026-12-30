@@ -365,7 +365,8 @@ impl Layout {
             lines
         };
         for (ordinal, handles) in all.iter().enumerate() {
-            if drag.is_none() {
+            // An elbow's legs carry its handles: its line takes no waypoint.
+            if drag.is_none() && handles.legs.is_none() {
                 for line in flat(&handles.path) {
                     // The line takes a press only with Cmd, which adds a waypoint there: a plain press on it is the tool's.
                     let hit = HitShape::polyline_within(line, false, connector_edit::LEG_REACH as f32);
@@ -835,7 +836,9 @@ pub(super) fn handle_key(app: &mut VectorcraftApp, view: &CanvasView, index: u64
         HandleKey::Nudge(direction, shift, cmd) => {
             let by = view.unmap_vec(direction);
             let length = by.hypot();
-            (length > 0.0).then(|| connector_edit::nudge(cx, index, by / length, Mods { shift, cmd, ..Mods::default() }))
+            // Right and Up as the screen shows them, however the view is turned.
+            let larger = direction.x - direction.y > 0.0;
+            (length > 0.0).then(|| connector_edit::nudge(cx, index, by / length, larger, Mods { shift, cmd, ..Mods::default() }))
         }
         HandleKey::Activate => Some(connector_edit::activate(cx, index)),
         HandleKey::Delete => connector_edit::delete(cx, index),

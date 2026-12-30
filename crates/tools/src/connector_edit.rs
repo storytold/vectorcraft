@@ -106,6 +106,16 @@ pub enum Part {
     Leg,
 }
 
+impl Part {
+    /// The index the part carries, or 0 for an end and for the line.
+    fn index(self) -> usize {
+        match self {
+            Self::Waypoint(i) | Self::Middle(i) | Self::Corner(i) => i,
+            Self::End(_) | Self::Leg => 0,
+        }
+    }
+}
+
 /// A stable number for `part` of the selected connector at `ordinal`, the same from press to release.
 pub fn part_key(ordinal: usize, part: Part) -> u64 {
     let (kind, index) = match part {
@@ -205,11 +215,7 @@ impl Handles {
         let reach = cx.tol(REACH);
         let handle = self.parts().into_iter().filter(|&(_, at)| at.distance(p) <= reach).min_by(|a, b| a.1.distance(p).total_cmp(&b.1.distance(p)));
         if let Some((part, _)) = handle {
-            let index = match part {
-                Part::Waypoint(i) | Part::Middle(i) | Part::Corner(i) => i,
-                _ => 0,
-            };
-            return Some((part, index));
+            return Some((part, part.index()));
         }
         let gap = |path: &BezPath| path.segments().map(|piece| piece.nearest(p, 1e-3).distance_sq).fold(f64::INFINITY, f64::min);
         if gap(&self.path) > cx.tol(LEG_REACH).powi(2) || self.waypoints.len() >= MAX_WAYPOINTS {
@@ -347,6 +353,12 @@ impl ConnectorDrag {
         if part == Part::Leg && !mods.cmd {
             return None;
         }
+        Some(Self::press(ordinal, &handles, part, index, p, mods))
+    }
+
+    /// The drag a press at `p` begins on `part` of `handles`, the selected connector at `ordinal`. `index` is where
+    /// a waypoint added to the line there would go.
+    fn press(ordinal: usize, handles: &Handles, part: Part, index: usize, p: Point, mods: Mods) -> Self {
         let mut waypoints = handles.stored.clone();
         match part {
             // The middle of an elbow's leg moves the leg: it adds no waypoint of its own.
@@ -355,7 +367,7 @@ impl ConnectorDrag {
             Part::Leg => waypoints.insert(index, p),
             _ => {}
         }
-        Some(Self {
+        Self {
             id: handles.id,
             part,
             key: part_key(ordinal, part),
@@ -373,7 +385,7 @@ impl ConnectorDrag {
             index,
             snap: Snap::default(),
             target: None,
-        })
+        }
     }
 
     /// The number of the part the press took ([`part_key`]).
@@ -581,11 +593,13 @@ fn handle_of(cx: &ToolContext, key: u64) -> Option<(Part, Point)> {
     Handles::of(cx).iter().enumerate().find_map(|(ordinal, handles)| handles.parts().into_iter().find(|(part, _)| part_key(ordinal, *part) == key))
 }
 
-/// The press on handle `key` that a key makes in place of the pointer, and where the handle is.
+/// The press on handle `key` that a key makes in place of the pointer, and where the handle is. The press is on the
+/// handle the key names, whatever else a pointer there would take: another handle or connector can be at its place.
 fn keyed_press(cx: &ToolContext, key: u64, mods: Mods) -> Option<(ConnectorDrag, Point)> {
-    let (_, at) = handle_of(cx, key)?;
-    let drag = ConnectorDrag::hit(cx, at, mods).filter(|drag| drag.key == key)?;
-    Some((drag, at))
+    Handles::of(cx).iter().enumerate().find_map(|(ordinal, handles)| {
+        let (part, at) = handles.parts().into_iter().find(|(part, _)| part_key(ordinal, *part) == key)?;
+        Some((ConnectorDrag::press(ordinal, handles, part, part.index(), at, mods), at))
+    })
 }
 
 /// `part` of the connector that `key` names a handle of.
@@ -596,24 +610,27 @@ fn sibling(key: u64, part: Part) -> u64 {
 /// An arrow key on handle `key`: the drag of that handle by the keyboard increment toward `direction` (a unit
 /// vector; ten times with Shift, a tenth with Cmd), as one undo step. A waypoint and an elbow's leg move exactly
 /// that far, without being drawn into line; a plus sign becomes a waypoint that far from it; a corner widget makes
-/// the radius larger with Right and Up and smaller with Left and Down. An end moves freely and attaches where the
+/// the radius the connector keeps that much larger when `larger` is true (Right and Up on the screen) and that much
+/// smaller otherwise. An end moves freely and attaches where the
 /// move brings it nearer to a port or an outline within the pointer's reach of it, so a move away from where it is
 /// attached lets go.
-pub fn nudge(cx: &ToolContext, key: u64, direction: Vec2, mods: Mods) -> Keyed {
+pub fn nudge(cx: &ToolContext, key: u64, direction: Vec2, larger: bool, mods: Mods) -> Keyed {
     let step = crate::context::nudge_step(cx.keyboard_increment, mods.shift, mods.cmd);
     let Some((mut drag, at)) = keyed_press(cx, key, Mods::default()) else { return Keyed::default() };
-    drag.moved = true;
-    let by = match (drag.part, drag.turn) {
-        (Part::Corner(_), Some(turn)) => {
-            let out = at - turn.at;
-            if out.hypot() <= 0.0 {
-                return Keyed::default();
-            }
-            out / out.hypot() * if direction.x - direction.y > 0.0 { step } else { -step }
+    if let Part::Corner(_) = drag.part {
+        // From the radius the connector keeps, not from where the widget is: in a tight corner it stays a little
+        // inside the corner, further in than the radius it shows.
+        let Some(connector) = cx.doc.node(drag.id).and_then(|node| node.extras().connector) else { return Keyed::default() };
+        let was = connector.radius.unwrap_or(CORNER_RADIUS);
+        let radius = ((was + if larger { step } else { -step }).clamp(0.0, MAX_RADIUS) * 100.0).round() / 100.0;
+        if radius == was {
+            return Keyed::default();
         }
-        _ => direction * step,
-    };
-    let (to, free) = (at + by, Mods { alt: true, ..Mods::default() });
+        let set = Action::Preview("connector.set".into(), json!({"id": drag.id, "radius": radius}));
+        return Keyed { actions: vec![Action::Begin("Corner Radius".into()), set, Action::Commit], focus: None };
+    }
+    drag.moved = true;
+    let (to, free) = (at + direction * step, Mods { alt: true, ..Mods::default() });
     let ended = matches!(drag.part, Part::End(_));
     let mut actions = drag.drag(cx, to, if ended { Mods::default() } else { free });
     if ended && drag.target.is_some_and(|end| end.binding.is_some() && end.at.distance(to) >= end.at.distance(at)) {
@@ -826,6 +843,38 @@ mod tests {
         // A sharp elbow has no corner widgets.
         let (doc, selection, ..) = joined();
         assert!(Handles::of(&cx(&doc, &selection, &paint))[0].corners.is_empty());
+    }
+
+    #[test]
+    fn a_key_acts_on_the_handle_it_is_on_and_changes_a_corner_from_the_radius_the_connector_keeps() {
+        let (mut doc, selection, id, _) = joined_by(Route::Straight);
+        let paint = paint();
+        // A waypoint on the connector's start, where a pointer takes the end.
+        doc.node_mut(id).unwrap().extras_mut().connector_waypoints = vec![Point::new(160.0, 130.0), Point::new(250.0, 60.0)];
+        let ctx = cx(&doc, &selection, &paint);
+        let removed = delete(&ctx, part_key(0, Part::Waypoint(0))).expect("the waypoint takes Delete");
+        assert_eq!(waypoints(&removed.actions[0]), [[250.0, 60.0]]);
+        assert!(delete(&ctx, part_key(0, Part::End(false))).is_none(), "an end leaves Delete to the selection");
+
+        // A sharp rounded elbow: its widget stays inside the corner, further in than the radius it shows.
+        let (mut doc, selection, id, _) = joined_by(Route::Rounded);
+        let node = doc.node_mut(id).unwrap();
+        node.extras_mut().connector_waypoints = [(220.0, 130.0), (220.0, 250.0), (340.0, 250.0), (340.0, 130.0)].map(Point::from).to_vec();
+        node.extras_mut().connector.as_mut().unwrap().radius = Some(0.0);
+        let ctx = cx(&doc, &selection, &paint);
+        let handles = &Handles::of(&ctx)[0];
+        let (i, widget) = handles.corners[0];
+        let shown = Turn::at(handles.legs.as_ref().unwrap(), i).unwrap().radius(widget);
+        let key = part_key(0, Part::Corner(i));
+        let radius = |keyed: Keyed| {
+            keyed.actions.iter().find_map(|action| match action {
+                Action::Preview(_, params) => params["radius"].as_f64(),
+                _ => None,
+            })
+        };
+        assert_eq!(radius(nudge(&ctx, key, Vec2::new(-1.0, 0.0), false, Mods::default())), None, "a sharp corner has no radius to lose");
+        let wider = radius(nudge(&ctx, key, Vec2::new(1.0, 0.0), true, Mods::default())).unwrap();
+        assert!(wider > 0.0 && wider < shown, "one step up from sharp, not from where the widget stands: {wider} and {shown}");
     }
 
     #[test]

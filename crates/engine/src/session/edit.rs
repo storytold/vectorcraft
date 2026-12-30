@@ -279,6 +279,10 @@ fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selecti
     if !current.text_threads.is_empty() {
         cmd::fileio::reflow_edited_threads(&first_route, current);
     }
+    if doc.connectors {
+        // The labels of the connectors routed again here go with them in the same step.
+        cmd::connector::refresh_labels(doc, selection);
+    }
     Ok(snapped)
 }
 

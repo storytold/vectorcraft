@@ -155,10 +155,12 @@ fn renumber(root: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, next: &mut imp
     }
 }
 
-/// Whether `n`, anything below it or their opacity-mask art is a connector or a linked dimension.
+/// Whether `n`, anything below it or their opacity-mask art is a connector, a connector's label or a linked
+/// dimension.
 pub(crate) fn holds_link(n: &Node) -> bool {
     let extras = n.extras();
     extras.connector.is_some()
+        || extras.connector_label.is_some()
         || extras.dimension.as_ref().is_some_and(|d| d.source.is_some())
         || extras.mask.as_ref().is_some_and(|m| holds_link(&m.art))
         || n.children().into_iter().flatten().any(|c| holds_link(c))

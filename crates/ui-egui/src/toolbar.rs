@@ -1428,7 +1428,10 @@ pub(crate) fn connector_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(st) = app.session.active() else { return };
     let connectors: Vec<_> = st.selection.objects.iter().filter_map(|id| Some((*id, st.doc.node(*id)?.extras().connector?))).collect();
     let Some(&(first, connector)) = connectors.first() else { return };
+    let weight = |id: vectorcraft_doc::NodeId| st.doc.node(id).and_then(|node| node.appearance.painted_strokes().next()).map(|stroke| stroke.width);
     let stroke = st.doc.node(first).and_then(|node| node.appearance.painted_strokes().next()).cloned();
+    // Blank when the selected connectors differ, as the Stroke panel's weight is.
+    let same_weight = connectors.iter().all(|&(id, _)| weight(id) == weight(first));
     let route_key = |route| serde_json::to_value(route).ok().and_then(|v| CONNECTOR_ROUTES.iter().map(|&(key, _)| key).find(|key| v == *key));
     let route = match route_key(connector.route) {
         Some(key) if connectors.iter().all(|(_, other)| other.route == connector.route) => Mixed::Same(key),
@@ -1458,7 +1461,7 @@ pub(crate) fn connector_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     crate::panels::stroke::arrow_selects(app, ui, stroke.as_ref(), true);
     if let Some(stroke) = &stroke {
         let target = crate::panels::stroke::edit_target(app, ui.ctx());
-        let out = crate::panels::stroke::weight_number(app, Some(stroke.width), &target).show(ui);
+        let out = crate::panels::stroke::weight_number(app, same_weight.then_some(stroke.width), &target).show(ui);
         crate::panels::stroke::apply_weight(app, &out, crate::panels::stroke::WeightTarget::Shown);
     }
     let dashed = stroke.as_ref().is_some_and(|s| s.dash.is_some());

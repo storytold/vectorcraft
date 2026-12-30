@@ -31,7 +31,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Connector",
             ["Object"],
             None,
-            "{start: [x, y] | {object, port}, end: [x, y] | {object, port}, route?: straight|curved|elbow|rounded = rounded, arrow?: bool = true, like?: connector (the new connector takes that connector's appearance and corner radius, and its route and end arrowhead where `route` and `arrow` are not given; `arrow: true` keeps the shape of its end arrowhead), around?: bool = false (an elbow or rounded route that would cross a shape gets waypoints that take it around the shapes; they are found once and kept as waypoints when the objects move), select?: bool = true (false keeps the prior selection)} draws a connector between free points or ports (top, right, bottom, left, center, auto, or {outline: {segment, t}}) on editable shapes and symbols. The path follows the bound objects until an endpoint is moved directly or its object is removed. An outline port is the place t (0 to 1) along a segment of the object's path, counting the segments of every subpath in order, and the connector leaves squarely from the outline there. An auto port attaches to the whole object and uses the side facing the other end, changing side as the objects move. A rounded route is an elbow route with rounded corners → {id}",
+            "{start: [x, y] | {object, port}, end: [x, y] | {object, port}, route?: straight|curved|elbow|rounded = straight, arrow?: bool = false, like?: connector (the new connector takes that connector's appearance and corner radius, and its route and end arrowhead where `route` and `arrow` are not given; `arrow: true` keeps the shape of its end arrowhead), around?: bool = false (an elbow or rounded route that would cross a shape gets waypoints that take it around the shapes; they are found once and kept as waypoints when the objects move), select?: bool = true (false keeps the prior selection)} draws a connector between free points or ports (top, right, bottom, left, center, auto, or {outline: {segment, t}}) on editable shapes and symbols. The path follows the bound objects until an endpoint is moved directly or its object is removed. An outline port is the place t (0 to 1) along a segment of the object's path, counting the segments of every subpath in order, and the connector leaves squarely from the outline there. An auto port attaches to the whole object and uses the side facing the other end, changing side as the objects move. A rounded route is an elbow route with rounded corners → {id}",
             has_doc,
             create
         ),
@@ -117,7 +117,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             Some(found.ok_or_else(|| bad(CREATE, "`like` must be the id of a smart connector"))?)
         }
     };
-    let route = route_param(p, CREATE)?.or(like.as_ref().map(|(connector, _)| connector.route)).unwrap_or(Route::Rounded);
+    let route = route_param(p, CREATE)?.or(like.as_ref().map(|(connector, _)| connector.route)).unwrap_or(Route::Straight);
     let radius = like.as_ref().and_then(|(connector, _)| connector.radius);
     let parent = st.target_parent_for_path()?;
     let arrow = match given(p, "arrow") {
@@ -148,10 +148,10 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         // A copied end arrowhead stays as it is unless `arrow` says otherwise, and `arrow` keeps its shape.
         match arrow {
             Some(false) => stroke.end_arrow = None,
-            None if copied => {}
+            // A connector that follows no other has no arrowhead unless `arrow` is true.
+            None => {}
             Some(true) if stroke.end_arrow.is_some() => {}
-            // A connector that follows no other has an end arrowhead unless `arrow` is false.
-            Some(true) | None => stroke.end_arrow = Some(Arrowhead::Triangle),
+            Some(true) => stroke.end_arrow = Some(Arrowhead::Triangle),
         }
     }
     let id = s.edit("Smart Connector", |doc, selection| {
@@ -263,6 +263,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 if let (true, false, [first, last]) = (reroute, given, moved.map(|end| end.is_some()))
                     && first != last
+                    // `was` holds the corners an elbow would have: another route has none to find again.
+                    && matches!(connector.route, Route::Elbow | Route::Rounded)
                     && was.len() > 2
                 {
                     let ends = [(from, connector.start.map(|b| b.object)), (to, connector.end.map(|b| b.object))];
@@ -297,8 +299,9 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
-/// `roots` and, after them, the label of each connector among them that is not among them or inside one of them
-/// already: a label is copied with its connector.
+/// `roots` and, after them, the label of each connector among them or inside one of them that is not among them or
+/// inside one of them already: a label is copied with its connector. A label is listed once for each time the root
+/// that holds its connector is, so that every copy of the connector has its label.
 pub(crate) fn with_labels(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
     let mut all = roots.to_vec();
     if !doc.connectors {
@@ -306,15 +309,18 @@ pub(crate) fn with_labels(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
     }
     let mut labels = Vec::new();
     doc.walk(|node| {
-        if let Some(label) = node.extras().connector_label
-            && roots.contains(&label.connector)
-        {
-            labels.push(node.id);
+        if let Some(label) = node.extras().connector_label {
+            labels.push((node.id, label.connector));
         }
     });
-    for label in labels {
-        if !doc.ancestry(label).is_some_and(|up| up.iter().any(|id| roots.contains(id))) {
-            all.push(label);
+    // How many times the root that holds `id` is listed.
+    let listed = |id: NodeId| {
+        let held = doc.ancestry(id).unwrap_or_default();
+        held.iter().map(|up| roots.iter().filter(|root| *root == up).count()).max().unwrap_or(0)
+    };
+    for (label, connector) in labels {
+        if listed(label) == 0 {
+            all.extend(std::iter::repeat_n(label, listed(connector)));
         }
     }
     all
@@ -1023,6 +1029,43 @@ mod tests {
     }
 
     #[test]
+    fn an_end_moved_with_reroute_gives_a_straight_or_curved_route_no_corners() {
+        let mut session = Session::new();
+        two_boxes(&mut session);
+        for route in ["straight", "curved"] {
+            let id = session.execute("connector.create", &json!({"start": [20, 300], "end": [120, 360], "route": route})).unwrap()["id"].clone();
+            session.execute("connector.set", &json!({"id": id, "end": [150, 390], "reroute": true})).unwrap();
+            assert_eq!(session.execute("connector.get", &json!({"id": id})).unwrap()["waypoints"], json!([]), "{route}");
+        }
+    }
+
+    #[test]
+    fn a_label_outside_the_group_its_connector_is_in_is_copied_with_each_copy_of_the_group() {
+        let mut s = Session::new();
+        let (left, right, wire) = joined_boxes(&mut s);
+        s.execute("connector.label", &json!({"id": wire.0})).unwrap();
+        s.execute("select.set", &json!({"ids": [left.0, right.0, wire.0]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let group = s.doc().unwrap().selection.objects[0];
+        // The connectors that have a label, one entry for each label.
+        let labelled = |s: &Session| {
+            let mut found = Vec::new();
+            s.doc().unwrap().doc.walk(|node| found.extend(node.extras().connector_label.map(|label| label.connector)));
+            found.sort_unstable();
+            found
+        };
+        assert_eq!(labelled(&s), [wire]);
+        s.execute("edit.duplicate", &json!({"dx": 0, "dy": 150})).unwrap();
+        assert_eq!(labelled(&s).len(), 2, "the copied group's connector has a label");
+        // The group listed twice is copied twice, and each copy's connector has a label of its own.
+        s.execute("object.transform", &json!({"ids": [group.0, group.0], "matrix": [1, 0, 0, 1, 0, 300], "copy": true})).unwrap();
+        let mut all = labelled(&s);
+        assert_eq!(all.len(), 4);
+        all.dedup();
+        assert!(all.len() == 4 && all.iter().all(|id| connector_of(&s, *id).is_some()), "{all:?}");
+    }
+
+    #[test]
     fn waypoints_stay_on_the_route_and_follow_when_both_shapes_move_together() {
         let mut session = Session::new();
         let (left, right) = two_boxes(&mut session);
@@ -1420,10 +1463,19 @@ mod tests {
             assert_eq!(connector["points"][1], json!([port.x, port.y]));
         };
         check(&mut session, 152.5);
+        let label = NodeId(session.execute("connector.label", &json!({"id": outgoing})).unwrap()["id"].as_u64().unwrap());
+        // How far the label is from its place on its connector's route.
+        let off_route = |session: &Session| {
+            let doc = &session.doc().unwrap().doc;
+            let node = doc.node(label).unwrap();
+            let link = node.extras().connector_label.unwrap();
+            node.geometric_bounds().unwrap().center().distance(link.center(doc.node(link.connector).unwrap().path_data().unwrap()))
+        };
         let before_edit = ROUTE_DISCOVERY_PASSES.get();
         session.execute("object.move", &json!({"ids": [target], "dx": 20, "dy": 0})).unwrap();
         assert_eq!(ROUTE_DISCOVERY_PASSES.get() - before_edit, 3);
         check(&mut session, 157.5);
+        assert!(off_route(&session) < 1e-6, "the label goes with the route the rebuilt fill moved: {}", off_route(&session));
         session.execute("edit.undo", &json!({})).unwrap();
         check(&mut session, 152.5);
         session.execute("edit.redo", &json!({})).unwrap();
