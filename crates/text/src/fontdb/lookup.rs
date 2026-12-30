@@ -722,12 +722,8 @@ impl FontDb {
         let mut paths: Vec<PathBuf> = self.catalog().faces().iter().filter_map(|f| f.path.clone()).collect();
         paths.sort();
         paths.dedup();
-        let mut complete = true;
         for p in paths {
-            let Ok(metadata) = std::fs::metadata(&p) else {
-                complete = false;
-                continue;
-            };
+            let Ok(metadata) = std::fs::metadata(&p) else { continue };
             if metadata.len() > 40 << 20 {
                 continue;
             }
@@ -750,8 +746,9 @@ impl FontDb {
                 self.sys.lock().unwrap().coverage_reads += 1;
             }
             let files = font_files(&p);
+            // Nothing is remembered for a file that could not be read: the next rescan reads it
+            // again, and the search goes on through the other files.
             if files.is_empty() {
-                complete = false;
                 continue;
             }
             for data in files {
@@ -781,7 +778,9 @@ impl FontDb {
             }
         }
         let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
-        if complete && sys.scans == scans {
+        // Remembered whether or not every file could be read, as before: a lookup that forgot
+        // nothing would search every file again at each relayout and use up the search budget.
+        if sys.scans == scans {
             sys.misses.insert(c);
         }
         false

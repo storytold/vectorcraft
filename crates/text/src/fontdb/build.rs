@@ -199,9 +199,26 @@ pub(super) fn weight_distance(face_weight: f32, face_italic: bool, weight: f32, 
 mod tests {
     use super::*;
 
-    /// `font` with a `GDEF` table whose `sets` mark glyph sets all point at one coverage table of
-    /// 65,535 glyphs: a small file whose coverage work is `sets` times that.
-    fn with_mark_sets(font: &[u8], sets: u32) -> Vec<u8> {
+    /// A format 1 coverage table of 65,535 glyphs.
+    fn glyph_coverage() -> Vec<u8> {
+        let mut coverage = vec![0, 1];
+        coverage.extend(65_535u16.to_be_bytes());
+        coverage.extend((0..65_535u16).flat_map(u16::to_be_bytes));
+        coverage
+    }
+
+    /// A format 2 coverage table of 65,535 range records that all span glyphs 0 to 511: as many
+    /// records as [`glyph_coverage`] has glyphs, and 512 times the glyphs to walk.
+    fn range_coverage() -> Vec<u8> {
+        let mut coverage = vec![0, 2];
+        coverage.extend(65_535u16.to_be_bytes());
+        coverage.extend((0..65_535u16).flat_map(|i| [0, 511, i]).flat_map(u16::to_be_bytes));
+        coverage
+    }
+
+    /// `font` with a `GDEF` table whose `sets` mark glyph sets all point at the one `coverage`
+    /// table: a small file whose coverage work is `sets` times that table's.
+    fn with_mark_sets(font: &[u8], sets: u32, coverage: &[u8]) -> Vec<u8> {
         let mut gdef = vec![0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 14];
         gdef.extend(1u16.to_be_bytes());
         gdef.extend((sets as u16).to_be_bytes());
@@ -209,9 +226,7 @@ mod tests {
         for _ in 0..sets {
             gdef.extend(coverage_at.to_be_bytes());
         }
-        gdef.extend(1u16.to_be_bytes());
-        gdef.extend(65_535u16.to_be_bytes());
-        gdef.extend((0..65_535u16).flat_map(u16::to_be_bytes));
+        gdef.extend_from_slice(coverage);
         let f = skrifa::FontRef::new(font).unwrap();
         let mut tables: Vec<([u8; 4], Vec<u8>)> =
             f.table_directory.table_records().iter().map(|r| (r.tag().to_be_bytes(), f.table_data(r.tag()).unwrap().as_bytes().to_vec())).collect();
@@ -242,10 +257,24 @@ mod tests {
         let info = FileFontInfo { family: "Mark Sets Regression".into(), style: "Regular".into(), ..Default::default() };
         let glyph = FileGlyph { ch: 'A', outline: kurbo::Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
         let font = build_file_font(&info, &[glyph]).unwrap();
-        let few = with_mark_sets(&font, 4);
+        let few = with_mark_sets(&font, 4, &glyph_coverage());
         assert!(mark_sets_within_budget(&skrifa::FontRef::new(&few).unwrap()), "a few sets are fine");
-        let many = with_mark_sets(&font, 400);
+        let many = with_mark_sets(&font, 400, &glyph_coverage());
         assert!(many.len() < 1 << 20, "the font itself stays small");
         assert!(!mark_sets_within_budget(&skrifa::FontRef::new(&many).unwrap()), "400 sets of 65,535 glyphs are refused");
+    }
+
+    /// Harfrust walks a format 2 range glyph by glyph, so the budget counts a range's glyphs, not
+    /// the record: one set of 65,535 records that each span 512 glyphs is 33 million entries.
+    #[test]
+    fn a_font_whose_mark_set_ranges_overlap_is_counted_by_their_glyphs() {
+        use crate::{FileFontInfo, FileGlyph, build_file_font};
+        use kurbo::Shape;
+        let info = FileFontInfo { family: "Mark Set Ranges Regression".into(), style: "Regular".into(), ..Default::default() };
+        let glyph = FileGlyph { ch: 'A', outline: kurbo::Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
+        let font = build_file_font(&info, &[glyph]).unwrap();
+        let ranges = with_mark_sets(&font, 1, &range_coverage());
+        assert!(ranges.len() < 1 << 20, "the font itself stays small");
+        assert!(!mark_sets_within_budget(&skrifa::FontRef::new(&ranges).unwrap()), "one set of 65,535 overlapping ranges is refused");
     }
 }

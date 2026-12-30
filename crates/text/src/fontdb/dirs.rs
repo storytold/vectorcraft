@@ -252,27 +252,35 @@ pub(crate) fn open_font_file(path: &Path) -> std::io::Result<std::fs::File> {
 fn open_resolved_font(path: &Path) -> std::io::Result<std::fs::File> {
     use rustix::fs::{Mode, OFlags, open, openat};
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    let mut dir = open("/", flags | OFlags::DIRECTORY, Mode::empty())?;
+    // Folders on the way are only walked through: held as path handles where the kernel has
+    // them, they need search permission alone, as `File::open` did below a search-only folder.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let dir_flags = flags | OFlags::DIRECTORY | OFlags::PATH;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let dir_flags = flags | OFlags::DIRECTORY;
+    let mut dir = open("/", dir_flags, Mode::empty())?;
     let mut parts = path.components().skip(1).peekable();
     while let Some(part) = parts.next() {
         let std::path::Component::Normal(name) = part else { return Err(std::io::ErrorKind::PermissionDenied.into()) };
-        let mode = if parts.peek().is_some() { flags | OFlags::DIRECTORY } else { flags };
+        let mode = if parts.peek().is_some() { dir_flags } else { flags };
         dir = openat(&dir, name, mode, Mode::empty())?;
     }
     Ok(dir.into())
 }
 
-/// Hold ancestors without delete sharing and refuse reparse points on the handles themselves.
+/// Hold ancestors without delete sharing and refuse links (symbolic links, junctions: the
+/// name-surrogate reparse points) on the handles themselves. Other reparse points, such as the
+/// files a cloud drive keeps online, open as any file does.
 #[cfg(windows)]
 fn open_resolved_font(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    const REPARSE: u32 = 0x400;
+    use std::os::windows::fs::OpenOptionsExt;
     const BACKUP_SEMANTICS: u32 = 0x02000000;
     const OPEN_REPARSE_POINT: u32 = 0x00200000;
     let mut held = Vec::new();
     for part in path.ancestors().collect::<Vec<_>>().into_iter().rev().filter(|p| p.file_name().is_some()) {
         let file = std::fs::OpenOptions::new().read(true).share_mode(3).custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT).open(part)?;
-        if file.metadata()?.file_attributes() & REPARSE != 0 {
+        // `is_symlink` reads the handle's reparse tag and is true for name surrogates only.
+        if file.metadata()?.file_type().is_symlink() {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         held.push(file);
