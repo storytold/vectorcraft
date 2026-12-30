@@ -665,6 +665,16 @@ fn lines_that_add_no_area_are_reported() {
     fn line_of(s: &mut Session) -> NodeId {
         NodeId(run(s, "shape.line", json!({"x1": 20, "y1": 50, "x2": 180, "y2": 50}))["id"].as_u64().unwrap())
     }
+    fn line_with_end_handles_of(s: &mut Session) -> NodeId {
+        // Any area from a curved closing edge would lie entirely to the right of the square.
+        let anchors = json!([{"x": 120, "y": 50, "in": [120, 190]}, {"x": 180, "y": 50, "out": [180, 190]}]);
+        let id = NodeId(run(s, "path.create", json!({ "anchors": anchors }))["id"].as_u64().unwrap());
+        let line = node(s, id);
+        let anchors = &line.path_data().unwrap().subpaths[0].anchors;
+        assert_eq!(anchors[0].h_in, craft_geom::Point::new(120.0, 190.0));
+        assert_eq!(anchors[1].h_out, craft_geom::Point::new(180.0, 190.0));
+        id
+    }
     fn vee_of(s: &mut Session) -> NodeId {
         let anchors = json!([{"x": 20, "y": 50}, {"x": 100, "y": 150}, {"x": 180, "y": 50}]);
         NodeId(run(s, "path.create", json!({ "anchors": anchors }))["id"].as_u64().unwrap())
@@ -687,6 +697,17 @@ fn lines_that_add_no_area_are_reported() {
     fn two_open_squares_of(s: &mut Session) -> NodeId {
         evenodd_of(s, "M20 20 L80 20 L80 80 L20 80 M20 20 L80 20 L80 80 L20 80")
     }
+    fn two_open_squares_one_with_end_handles_of(s: &mut Session) -> NodeId {
+        let id = two_open_squares_of(s);
+        s.edit("Set end handles", |d, _| {
+            let square = &mut d.node_mut(id).unwrap().path_data_mut().unwrap().subpaths[1];
+            square.anchors[0].h_in = craft_geom::Point::new(50.0, 40.0);
+            square.anchors[3].h_out = craft_geom::Point::new(50.0, 60.0);
+            Ok(())
+        })
+        .unwrap();
+        id
+    }
     fn open_over_closed_of(s: &mut Session) -> NodeId {
         evenodd_of(s, "M20 20 L80 20 L80 80 L20 80 Z M20 20 L80 20 L80 80 L20 80")
     }
@@ -697,9 +718,11 @@ fn lines_that_add_no_area_are_reported() {
     type Build = fn(&mut Session) -> NodeId;
     // (case, mode, the other member, whether it goes behind the 100 pt square, warned, area drawn)
     type Case = (&'static str, &'static str, Build, bool, bool, Option<f64>);
-    let cases: [Case; 13] = [
+    let cases: [Case; _] = [
+        ("a line with handles past its ends", "add", line_with_end_handles_of, false, true, Some(10_000.0)),
         ("an open evenodd square traced twice", "add", twice_around_of, false, true, Some(10_000.0)),
         ("two open evenodd squares on one another", "add", two_open_squares_of, false, true, Some(10_000.0)),
+        ("two open evenodd squares, one with handles past its ends", "add", two_open_squares_one_with_end_handles_of, false, true, Some(10_000.0)),
         ("an open evenodd square on the same closed square", "add", open_over_closed_of, false, true, Some(10_000.0)),
         ("a line", "add", line_of, false, true, Some(10_000.0)),
         ("a line, subtracting", "subtract", line_of, false, true, Some(10_000.0)),
@@ -816,6 +839,27 @@ fn outlining_the_stroke_of_a_compound_shape_keeps_its_size() {
             assert_eq!(strokes, 0, "{what}: a stroke is left");
         }
     }
+}
+
+/// Outline Stroke leaves the fill of a compound shape where the fill's own random Transform effect moved it
+/// on the canvas, also with an effect on the shape itself.
+#[test]
+fn outlining_the_stroke_of_a_compound_shape_keeps_its_random_fill_in_place() {
+    let (mut s, _, _) = two_squares();
+    let id = make(&mut s, "add");
+    run(&mut s, "paint.setFill", json!({"color": "#33aa55"}));
+    run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+    run(&mut s, "stroke.set", json!({"weight": 10}));
+    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 8}}));
+    let shape = node(&s, id);
+    let fill = shape.appearance.items.iter().position(|i| i.is_fill()).unwrap();
+    let random = json!({"moveH": 150, "moveV": 150, "random": true});
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": random, "item": fill}));
+    let before = picture(&s);
+    run(&mut s, "object.path.outlineStroke", json!({}));
+    let after = picture(&s);
+    let off = before.pixels.iter().zip(after.pixels.iter()).filter(|(a, b)| a.abs_diff(**b) > 40).count();
+    assert!(off < 40, "{off} values differ");
 }
 
 /// A compound shape without a stroke has nothing to outline, whatever its members keep.

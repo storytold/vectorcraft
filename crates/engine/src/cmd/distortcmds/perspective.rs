@@ -1,4 +1,7 @@
+use std::collections::HashMap;
+
 use vectorcraft_doc::hit::drawn_transform;
+use vectorcraft_tools::distort::start_warp_corner_axes;
 
 use crate::cmd::edit::{check_editable, not_editable};
 use crate::cmd::oncanvas::holding;
@@ -99,12 +102,14 @@ pub(super) fn grid_set(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Define Perspective Grid", |d, _| {
         if reproject {
             old.adopt_stored_attachments(d);
-            for (id, plane, depth) in persp::attached_roots(d) {
+            let attached = persp::attached_roots(d);
+            let corners = d.corner_placements(attached.iter().map(|(id, ..)| *id));
+            for (id, plane, depth) in attached {
                 let planes = Planes { from: old.homography_at(plane, depth), to: g.homography_at(plane, depth) };
                 let h = planes.from.and_then(|h| h.inverse()).zip(planes.to);
                 let m = h.and_then(|(hi, h)| h.checked_then_after(&hi));
                 let m = m.ok_or_else(|| EngineError::Other("an object in perspective would leave the edited grid".into()))?;
-                warp_checked(d, &symbols, id, &m, planes)?;
+                warp_checked(d, &symbols, &corners, id, &m, planes)?;
             }
         }
         store_grid(d, &g);
@@ -305,15 +310,22 @@ struct Planes {
     to: Option<Homography>,
 }
 
+/// The [`Document::corner_placements`] of the objects an edit maps.
+type Corners = HashMap<NodeId, Affine>;
+
 /// Map object `id` with `h` (type and symbols in perspective keep their art and are drawn through it)
 /// onto the plane `planes.to`, failing if any point would leave the plane's visible side or a
 /// projection would not be finite. An object moved as a whole goes by the derivative of `h` at its
 /// center, which can take a corner of its box past the horizon although `h` does not, so the points of
 /// the mapped object are checked on the plane as well. A member of it that reached past the horizon of
 /// `planes.from` before, as a grid change can leave it, needs no place there after the edit either.
-/// `symbols` measures the symbol instances.
-fn warp_checked(d: &mut Document, symbols: &SymbolBoxes, id: NodeId, h: &Homography, planes: Planes) -> Result<()> {
+/// `symbols` measures the symbol instances, and `corners` are the [`Document::corner_placements`] of the
+/// edit's objects before it changes the first.
+fn warp_checked(d: &mut Document, symbols: &SymbolBoxes, corners: &Corners, id: NodeId, h: &Homography, planes: Planes) -> Result<()> {
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+    if let Some(placement) = corners.get(&id) {
+        start_warp_corner_axes(n, *placement, Some(h));
+    }
     let [from, to] = [planes.from, planes.to].map(|h| h.and_then(|h| h.inverse()));
     let before = from.map(|hi| members_in_front(n, symbols, &hi)).unwrap_or_default();
     let stays = |n: &Node, hi: &Homography| {
@@ -363,8 +375,16 @@ fn on_plane(d: &Document, g: &PerspectiveGrid, id: NodeId, plane: Plane) -> bool
 
 /// Attach `id` to `plane`: projected by `map`, else by the map that keeps its proportions and its
 /// bounds' top-left corner ([`PerspectiveGrid::keep_shape_homography`]). Without `map`, an object
-/// already on `plane` stays where it is, at its own depth. `symbols` measures the symbol instances.
-fn attach_in(d: &mut Document, symbols: &SymbolBoxes, g: &mut PerspectiveGrid, id: NodeId, plane: Plane, map: Option<Homography>) -> Result<()> {
+/// already on `plane` stays where it is, at its own depth. `symbols` and `corners` are as in [`warp_checked`].
+fn attach_in(
+    d: &mut Document,
+    symbols: &SymbolBoxes,
+    corners: &Corners,
+    g: &mut PerspectiveGrid,
+    id: NodeId,
+    plane: Plane,
+    map: Option<Homography>,
+) -> Result<()> {
     if map.is_none() && on_plane(d, g, id, plane) {
         g.attached.insert(id.0.to_string(), plane);
         return Ok(());
@@ -373,7 +393,7 @@ fn attach_in(d: &mut Document, symbols: &SymbolBoxes, g: &mut PerspectiveGrid, i
         Some(m) => m,
         None => g.keep_shape_homography(plane, bounds_of(d, symbols, id)?).ok_or_else(object_beyond_horizon)?,
     };
-    warp_checked(d, symbols, id, &m, Planes { from: None, to: g.homography(plane) })?;
+    warp_checked(d, symbols, corners, id, &m, Planes { from: None, to: g.homography(plane) })?;
     persp::set_attachment(d.node_mut(id).ok_or(EngineError::NoNode(id))?, plane, g.offset(plane));
     g.attached.insert(id.0.to_string(), plane);
     Ok(())
@@ -397,8 +417,9 @@ pub(super) fn attach(s: &mut Session, p: &Value) -> Result<Value> {
     let before = s.doc()?.doc.clone();
     let symbols = before.symbol_boxes();
     s.edit("Attach to Active Plane", |d, _| {
+        let corners = d.corner_placements(ids.iter().copied());
         for id in &ids {
-            attach_in(d, &symbols, &mut g, *id, plane, None)?;
+            attach_in(d, &symbols, &corners, &mut g, *id, plane, None)?;
         }
         store_grid(d, &g);
         Ok(())
@@ -496,19 +517,20 @@ fn persp_edit(
             None => ids.to_vec(),
         };
         let mut first = None;
+        let corners = d.corner_placements(targets.iter().copied());
         for id in &targets {
             let (plane, depth) = match g.attachment_of(d, *id) {
                 Some(a) => a,
                 None => {
                     let pl = fallback.ok_or_else(|| EngineError::Other("the object isn't on a perspective plane".into()))?;
-                    attach_in(d, &symbols, &mut g, *id, pl, None)?;
+                    attach_in(d, &symbols, &corners, &mut g, *id, pl, None)?;
                     (pl, g.offset(pl))
                 }
             };
             first.get_or_insert((plane, depth));
             let from = g.homography_at(plane, depth);
             let (h, depth) = step(&g, plane, depth)?;
-            warp_checked(d, &symbols, *id, &h, Planes { from, to: g.homography_at(plane, depth) })?;
+            warp_checked(d, &symbols, &corners, *id, &h, Planes { from, to: g.homography_at(plane, depth) })?;
             persp::set_attachment(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, plane, depth);
         }
         store_grid(d, &g);
@@ -554,8 +576,9 @@ fn with_fallback<'a>(d: &'a Document, ids: &[NodeId], fallback: Option<Plane>) -
     let Some(plane) = fallback.filter(|_| !loose.is_empty()) else { return Ok(std::borrow::Cow::Borrowed(d)) };
     let symbols = d.symbol_boxes();
     let mut out = d.clone();
+    let corners = d.corner_placements(loose.iter().copied());
     for id in loose {
-        if attach_in(&mut out, &symbols, &mut g, id, plane, None).is_err() {
+        if attach_in(&mut out, &symbols, &corners, &mut g, id, plane, None).is_err() {
             return Ok(std::borrow::Cow::Borrowed(d));
         }
     }
@@ -786,7 +809,12 @@ pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(b)) => from + b,
         (None, None) => return Err(bad(C, "give offset or by")),
     };
-    let objects = crate::cmd::object::choice(p, C, "objects", &["none", "move", "copy"])?.unwrap_or("none");
+    // A saved step with a value of another type moves the plane alone, as when it was recorded.
+    let objects = if crate::cmd::is_reading_saved_step() && !p["objects"].is_string() {
+        "none"
+    } else {
+        crate::cmd::object::choice(p, C, "objects", &["none", "move", "copy"])?.unwrap_or("none")
+    };
     let mut g = PerspectiveGrid { inferred: None, ..old.clone() };
     g.set_offset(plane, to);
     g.validate().map_err(|e| bad(C, e))?;
@@ -840,9 +868,10 @@ pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             };
             let m = old.transform_map(plane, from, Affine::IDENTITY, to - from).ok_or_else(beyond_horizon)?;
+            let corners = d.corner_placements(ids.iter().copied());
             for id in &ids {
                 let planes = Planes { from: old.homography_at(plane, from), to: old.homography_at(plane, to) };
-                warp_checked(d, &symbols, *id, &m, planes)?;
+                warp_checked(d, &symbols, &corners, *id, &m, planes)?;
                 persp::set_attachment(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, plane, to);
             }
         }
@@ -1062,7 +1091,8 @@ fn draw_on_plane(s: &mut Session, req: DrawRequest) -> Result<Value> {
                     Some(m) => m,
                     None => g.attach_homography(plane, bounds_of(d, &symbols, id)?, snap).ok_or_else(object_beyond_horizon)?,
                 };
-                attach_in(d, &symbols, &mut g, id, plane, Some(map))?;
+                let corners = d.corner_placements([id]);
+                attach_in(d, &symbols, &corners, &mut g, id, plane, Some(map))?;
                 place(d, shown.inverse());
                 store_grid(d, &g);
                 Ok(())

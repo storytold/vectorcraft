@@ -16,6 +16,7 @@
 // PLAN: assumed import paths for the framework facade (`craft_ui`) and the `HostedPrint` builders
 // (`layout`, `mode`, `header`, `check_name`, `held_ok`, `take_ok`, `answer_ok`, `take_setup`,
 // `set_presets`, `set_message`, `set_sheet(Option<_>)`, `set_field`, `sheet_index`); export-w7 writes them.
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock, mpsc};
 
 use craft::behavior::{ColumnWidth, EditEvent, EditEvents, IconId, Mixed};
@@ -156,6 +157,8 @@ struct Open {
     preview_failed: Option<crate::print::PpdInstant>,
     /// The printer row's driver controls, as the dialog was last given them.
     driver: DriverControls,
+    /// The printer Setup… ran for with its answer (`print.printerSetup`), until the rows show it.
+    setup_sheet: Option<(String, Value)>,
     /// The printer whose driver options the Printer Options section lists (`None`: none yet).
     listed: Option<String>,
     options_pending: Option<String>,
@@ -458,6 +461,99 @@ fn own_media_choice(p: &Paper, papers: &[Paper]) -> Option<Media> {
     (!papers.iter().any(|q| own_media_of(q) == Some(own) && (q.width, q.height) != (p.width, p.height))).then_some(own)
 }
 
+/// The Size choice for `p`, one of the printer's `papers`, that prints it the same way up: `printer:<keyword>`, or the
+/// dialog's own paper that stands for it in the list. `None` when that own paper is `p` turned.
+fn upright_choice(p: &Paper, papers: &[Paper]) -> Option<String> {
+    match own_media_choice(p, papers) {
+        None => Some(format!("{PRINTER_PAPER}{}", p.key)),
+        Some(own) => own_media_upright(own, (p.width, p.height)).then(|| own.id().to_string()),
+    }
+}
+
+/// Whether `own` has this width and height, to within half a point.
+fn own_media_upright(own: Media, (width, height): (f64, f64)) -> bool {
+    own.size().is_some_and(|(w, h)| (w - width).abs() <= 0.5 && (h - height).abs() <= 0.5)
+}
+
+/// The Size choice for a paper of `size` points: the nearest of the printer's `papers` within half a point on each side
+/// (Windows' listed sizes are rounded to hundredths of an inch), else the dialog's own paper of that size, else Custom.
+fn choice_of_size(papers: &[Paper], size: (f64, f64)) -> String {
+    let off = |p: &Paper| (p.width - size.0).abs().max((p.height - size.1).abs());
+    papers
+        .iter()
+        .filter(|p| off(p) <= 0.5)
+        .filter_map(|p| Some((off(p), upright_choice(p, papers)?)))
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))
+        .map(|(_, choice)| choice)
+        .or_else(|| Media::ALL.iter().copied().find(|m| own_media_upright(*m, size)).map(|m| m.id().to_string()))
+        .unwrap_or_else(|| Media::Custom.id().to_string())
+}
+
+/// Sets the Size and Orientation rows to `sheet`, the paper and orientation changed in the printer's settings
+/// (`print.printerSetup`'s answer). Size stays while a PPD supplies the sizes (`ppd`), and for a size too small or too
+/// large for Custom. An orientation turns Auto-Rotate
+/// off, and one the rows already have stays, flipped or not.
+fn set_sheet(fields: &mut DialogFields, papers: &[Paper], ppd: bool, sheet: &Value) {
+    if !ppd && let Some(size) = sheet["width"].as_f64().zip(sheet["height"].as_f64()) {
+        let choice = choice_of_size(papers, size);
+        let custom = choice == Media::Custom.id();
+        let sides = vectorcraft_pdf::MIN_PAPER_SIDE..=vectorcraft_pdf::MAX_PAPER_SIDE;
+        if !custom || (sides.contains(&size.0) && sides.contains(&size.1)) {
+            if custom {
+                fields.set("width", round2(size.0));
+                fields.set("height", round2(size.1));
+            }
+            fields.set("media", choice);
+        }
+    }
+    if let Some(landscape) = sheet["landscape"].as_bool() {
+        fields.set("autoRotate", false);
+        let shown = fields.text("orientation").is_some_and(|id| Orientation::ALL.iter().any(|o| o.id() == id && o.landscape() == landscape));
+        if !shown {
+            let turned = if landscape { Orientation::Landscape } else { Orientation::Portrait };
+            fields.set("orientation", turned.id());
+        }
+    }
+}
+
+/// Shows what Setup… changed of the paper in the rows on the frame after it; dropped when another printer is chosen by
+/// then. Done pressed meanwhile keeps the new rows. Print pressed meanwhile keeps the rows it was pressed on, so it is
+/// refused until the new preview was seen. → the new Size choice.
+fn show_setup_sheet(ctx: &egui::Context, dialogs: &WindowDialogs, open: &mut Open, d: &mut Drained) -> Option<String> {
+    let (_, sheet) = open.setup_sheet.take().filter(|(printer, _)| *printer == d.printer)?;
+    let ppd = matches!(&open.ppd.1, Some(Ok(info)) if info["pageSizes"].as_array().is_some_and(|sizes| !sizes.is_empty()));
+    // While the driver is asked for its papers, the list still holds the printer before it, so a built-in paper or
+    // Custom takes the size.
+    let papers: &[Paper] = if open.papers_pending { &[] } else { &open.papers.1 };
+    if let Some(answer) = d.ok.as_mut().filter(|answer| !matches!(answer.finish, PrintFinish::Print)) {
+        set_sheet(&mut answer.fields, papers, ppd, &sheet);
+    }
+    let (before, media, settings) = on(dialogs, |p| {
+        let fields = p.fields_mut();
+        let before = fields.text("media").map(str::to_string);
+        set_sheet(fields, papers, ppd, &sheet);
+        (before, fields.text("media").map(str::to_string), settings(fields))
+    })?;
+    if media != before || settings != d.settings {
+        announce(ctx, tl!("Paper settings updated from the printer's Setup.").to_string(), Politeness::Polite);
+    }
+    d.settings = settings;
+    media
+}
+
+/// Setup…: opens the settings of `printer`, the one `chosen` in the dialog, and keeps the paper and orientation changed
+/// there for the next frame to show.
+fn run_setup(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut Open, printer: &str, chosen: &str) {
+    match app.run("print.printerSetup", json!({ "printer": printer })) {
+        Ok(Value::Null) => {}
+        Ok(sheet) => {
+            open.setup_sheet = Some((chosen.to_string(), sheet));
+            ctx.request_repaint();
+        }
+        Err(e) => app.status(e),
+    }
+}
+
 /// The printer's paper the Size row names (`printer:CR80`), when it is one of `papers`.
 fn printer_paper<'a>(fields: &DialogFields, papers: &'a [Paper]) -> Option<&'a Paper> {
     let key = fields.text("media")?.strip_prefix(PRINTER_PAPER)?;
@@ -681,6 +777,7 @@ fn start(
         submission: None,
         preview_failed: None,
         driver,
+        setup_sheet: None,
         papers: (printer, papers),
         papers_pending,
         media,
@@ -974,20 +1071,18 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             let fields = p.fields_mut();
             if let Some(new) = printer_paper(fields, &open.papers.1)
                 && chosen.as_ref().is_none_or(|old| same_size(old, new))
+                && let Some(id) = upright_choice(new, &open.papers.1)
             {
-                let own = own_media_choice(new, &open.papers.1)?;
-                fields.set("media", own.id());
-                return Some((own.id().to_string(), settings(fields)));
+                if fields.text("media") == Some(id.as_str()) {
+                    return None;
+                }
+                fields.set("media", id.as_str());
+                return Some((id, settings(fields)));
             }
             // The new printer lists the same paper under another key: it stays chosen.
             // A built-in paper takes its place only the same way up, since the built-in paper prints at its own size.
             if let Some(new) = chosen.as_ref().and_then(|old| same_paper(old, &open.papers.1))
-                && let Some(id) = match own_media_choice(new, &open.papers.1) {
-                    None => Some(format!("{PRINTER_PAPER}{}", new.key)),
-                    Some(own) => {
-                        own.size().filter(|&(w, h)| (w - new.width).abs() <= 0.5 && (h - new.height).abs() <= 0.5).map(|_| own.id().to_string())
-                    }
-                }
+                && let Some(id) = upright_choice(new, &open.papers.1)
             {
                 fields.set("media", id.as_str());
                 return Some((id, settings(fields)));
@@ -1005,6 +1100,9 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         d.settings = s;
     }
     let ppd_changed = load_ppd(app, dialogs, open, &mut d.settings);
+    if let Some(id) = show_setup_sheet(ctx, dialogs, open, &mut d) {
+        media = id;
+    }
     // Another unit chosen beside Size: every length shows in it, with its own arrow step.
     let unit = on(dialogs, |p| p.fields().text(UNITS).and_then(Unit::named)).flatten().unwrap_or(open.unit);
     let unit_changed = unit != open.unit;
@@ -1112,10 +1210,8 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
-    if let Some(printer) = &d.setup
-        && let Err(e) = app.run("print.printerSetup", json!({ "printer": printer }))
-    {
-        app.status(e);
+    if let Some(printer) = &d.setup {
+        run_setup(app, ctx, open, printer, &d.printer);
     }
     let doc = app.session.active().map_or((0, 0), |s| (s.uid, s.revision));
     let submitting = d.ok.as_ref().is_some_and(|answer| matches!(answer.finish, PrintFinish::Print));
@@ -1435,7 +1531,7 @@ fn load_preview(
             (result, refused_inks)
         });
         let previous_art = open.preview.as_ref().and_then(|(_, p)| p.as_ref().as_ref().ok()).map(|(_, art)| art);
-        if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(previous, art)) {
+        if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(&previous.doc, &art.doc)) {
             clear_preview_textures(open);
         }
         open.refused_inks = refused_inks;
@@ -1930,19 +2026,28 @@ fn art_key(
     Some((st.uid, st.revision, layers, area, ART_PX as u32, separated, simulate, order, copies, trim_key()))
 }
 
+/// The document that the pictures of sheets show: the art that the preview prepared, else that of `st`
+/// without the temporary layer of symbol or opacity mask editing, which does not print.
+fn printed_art<'a>(open: &'a Open, st: &'a vectorcraft_engine::DocState) -> Cow<'a, vectorcraft_doc::Document> {
+    let prepared = open.preview.as_ref().and_then(|(_, preview)| preview.as_ref().as_ref().ok());
+    prepared.map_or_else(|| st.doc.without_edit_modes(), |(_, art)| Cow::Borrowed(art.doc.as_ref()))
+}
+
 /// The art of `area` as it prints ([`art_image`]); kept until its pixel inputs change.
 fn art_texture(app: &VectorcraftApp, open: &mut Open, area: DRect, plate: Option<(PrintSettings, &str)>, key: ArtKey) -> Option<egui::TextureHandle> {
     let st = app.session.active()?;
-    let art = open.preview.as_ref().and_then(|(_, preview)| preview.as_ref().as_ref().ok()).map_or(st.doc.as_ref(), |(_, art)| art.as_ref());
     if let Some((k, tex)) = &open.art
         && *k == key
     {
         return Some(tex.clone());
     }
-    let _reads = art.use_prepared_placed_reads();
     let (_, _, layers, _, _, _, simulate, order, copies, trim) = &key;
     let plate = plate.as_ref().map(|(set, ink)| (set, *ink));
-    let mut image = order.apply(with_trim_inner_lobes(trim & 1 != 0, || art_image(art, *layers, area, plate, *simulate)));
+    let mut image = {
+        let art = printed_art(open, st);
+        let _reads = art.use_prepared_placed_reads();
+        order.apply(with_trim_inner_lobes(trim & 1 != 0, || art_image(&art, *layers, area, plate, *simulate)))
+    };
     if let Some(copies) = copies {
         image = copies.paint(&image);
     }
@@ -2650,6 +2755,32 @@ mod plate_cache_tests {
         }
     }
 
+    #[test]
+    fn a_paper_from_setup_keeps_a_ppd_size_and_a_flipped_orientation() {
+        let kept = PrintSettings { media: Media::A5, orientation: Orientation::LandscapeFlipped, auto_rotate: false, ..Default::default() };
+        let shown = |ppd: bool, sheet: Value| {
+            let mut fields = fields_of(&kept).unwrap();
+            set_sheet(&mut fields, &[], ppd, &sheet);
+            (fields.text("media").unwrap().to_string(), fields.text("orientation").unwrap().to_string())
+        };
+        let own = |media: Media, orientation: Orientation| (media.id().to_string(), orientation.id().to_string());
+        // A driver that lists no papers: the dialog's own paper of the size.
+        let a4 = json!({"width": 210.0 * 72.0 / 25.4, "height": 297.0 * 72.0 / 25.4, "landscape": true});
+        assert_eq!(shown(false, a4.clone()), own(Media::A4, Orientation::LandscapeFlipped));
+        assert_eq!(shown(true, a4), own(Media::A5, Orientation::LandscapeFlipped), "a PPD supplies the sizes");
+        assert_eq!(shown(false, json!({"landscape": false})), own(Media::A5, Orientation::Portrait));
+        for side in [2.0, 14_500.0] {
+            let sheet = json!({"width": 300.0, "height": side});
+            assert_eq!(shown(false, sheet), own(Media::A5, Orientation::LandscapeFlipped), "Custom can't be {side} pt high");
+        }
+        let mut turning = fields_of(&PrintSettings { auto_rotate: true, ..kept.clone() }).unwrap();
+        set_sheet(&mut turning, &[], false, &json!({"landscape": true}));
+        assert_eq!((turning.bool("autoRotate"), turning.text("orientation")), (Some(false), Some(Orientation::LandscapeFlipped.id())));
+        // 0.3 mm wider than A4 is not the A4 that the driver lists.
+        let listed = Paper { key: "A4".into(), label: "A4".into(), width: 595.44, height: 841.68, saved: false };
+        assert_eq!(choice_of_size(&[listed], (210.3 * 72.0 / 25.4, 297.0 * 72.0 / 25.4)), Media::Custom.id());
+    }
+
     /// Done checks the settings without decoding the images that nothing has tried to decode.
     #[test]
     fn done_keeps_the_settings_without_decoding_the_images() {
@@ -2670,6 +2801,26 @@ mod plate_cache_tests {
         assert_eq!(vectorcraft_render::image_known_decodable(&cut), None, "Done decodes nothing");
         let preview = app.session.execute("print.preview", &json!({})).unwrap();
         assert!(names_undecoded(&preview), "the image prints: {preview}");
+    }
+
+    /// Without the art of a preview, the pictures of the sheets show the document without the layer of a symbol
+    /// that is being edited.
+    #[test]
+    fn a_sheet_without_a_preview_leaves_out_the_editing_layer() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.session.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        let dot = app.session.execute("shape.ellipse", &json!({"x": 40, "y": 20, "width": 20, "height": 20})).unwrap()["id"].clone();
+        app.session.execute("symbol.new", &json!({"name": "Dot", "ids": [dot], "keepArt": true})).unwrap();
+        app.session.execute("symbol.edit", &json!({"name": "Dot"})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        open.preview = None;
+        let st = app.session.active().unwrap();
+        let editing = st.doc.symbol_edit.as_ref().expect("the symbol is still being edited").layer;
+        let art = printed_art(&open, st);
+        assert!(st.doc.node(editing).is_some());
+        assert!(art.node(editing).is_none(), "the editing layer does not print");
+        assert_eq!(art.layers.len(), 1, "the layer of the page prints");
     }
 
     /// The dialog's preview decodes no images itself. Once the background check finds one that
@@ -3088,13 +3239,13 @@ mod plate_cache_tests {
         load_preview(&mut app, &mut open, &settings, false, stamp, now);
         let preview = open.preview.as_ref().unwrap().1.clone();
         let (_, art) = preview.as_ref().as_ref().unwrap();
-        let (key, recovered) = art.images.iter().find(|(_, blob)| blob.bytes.as_slice() == bytes).unwrap();
+        let (key, recovered) = art.doc.images.iter().find(|(_, blob)| blob.bytes.as_slice() == bytes).unwrap();
         let placed = json!({"output": {"mode": "separations"}, "copies": 2, "placement": {"x": 15.0}});
         for (settings, postscript) in [(json!({"output": {"mode": "separations"}, "copies": 2}), false), (placed.clone(), false), (placed, true)] {
             assert!(load_preview(&mut app, &mut open, &settings, postscript, stamp, now));
             let (pv, art) = open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap();
             assert!(pv["pages"].as_u64().unwrap() > 1);
-            assert!(Arc::ptr_eq(&art.images[key].bytes, &recovered.bytes), "the preview reread the linked original");
+            assert!(Arc::ptr_eq(&art.doc.images[key].bytes, &recovered.bytes), "the preview reread the linked original");
         }
     }
 
@@ -3409,7 +3560,7 @@ mod plate_cache_tests {
         dialog_preview(&mut app, &mut open, &json!({}));
         let preview = open.preview.as_ref().unwrap().1.clone();
         let (_, art) = preview.as_ref().as_ref().unwrap();
-        assert!((height(art, id) - laid_out).abs() < 0.01, "the sheet has the frame the other fonts sized: {}", height(art, id));
+        assert!((height(&art.doc, id) - laid_out).abs() < 0.01, "the sheet has the frame the other fonts sized: {}", height(&art.doc, id));
         assert!(app.session.tool_busy() && Arc::ptr_eq(&app.session.doc().unwrap().doc, &shown), "the open document was replaced");
     }
 

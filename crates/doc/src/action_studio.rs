@@ -35,6 +35,39 @@ impl Lock {
     }
 }
 
+/// The ids of the objects a recorded command, or a step of a recorded `command.batch`, made, in the
+/// order it made them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MadeArt {
+    /// The place of the step in the batch, counting from 0. `None` when the whole command made them.
+    pub step: Option<usize>,
+    /// Those in art that was there before the command.
+    pub roots: Vec<u64>,
+    /// Those inside other objects the command made.
+    pub inner: Vec<u64>,
+    /// The list's next id when an Undo took the objects back. An entry recorded since that has one of
+    /// their ids names another object.
+    pub undone_at: Option<u64>,
+}
+
+impl MadeArt {
+    /// Whether an object has an id from `next_id` on.
+    fn reaches(&self, next_id: u64) -> bool {
+        self.roots.iter().chain(&self.inner).any(|&id| id >= next_id)
+    }
+
+    /// Whether these objects are in the document and one has an id from `next_id` on.
+    fn is_taken_back_to(&self, next_id: u64) -> bool {
+        self.undone_at.is_none() && self.reaches(next_id)
+    }
+
+    /// Whether the ids of these objects, which the entry `maker` made, name them in the entry `entry`:
+    /// it was recorded after them and before an Undo took them back.
+    pub fn is_named_in(&self, maker: u64, entry: u64) -> bool {
+        maker <= entry && self.undone_at.is_none_or(|at| entry < at)
+    }
+}
+
 /// One recorded command in the list.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,6 +81,9 @@ pub struct LiveEntry {
     /// The entry of the preceding hand-drawn stroke that this command ran on, by selection or by id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_on_stroke: Option<u64>,
+    /// What the command or its steps made, when type is among it: a later step can name that type.
+    #[serde(skip)]
+    pub made: Vec<MadeArt>,
     #[serde(default)]
     pub lock: Lock,
     /// Pause recording commands of this entry's type while ticked.
@@ -348,23 +384,24 @@ impl ActionStudio {
     /// Record a command and return take-back info for the journal entry that recorded it,
     /// or `None` when nothing was recorded (paused, type-paused, limit 0, or id overflow).
     pub fn record_tracked(&mut self, name: String, command: String, params: serde_json::Value) -> Option<RecordedEntry> {
-        self.record_tracked_on_stroke(name, command, params, None)
+        self.record_tracked_with_art(name, command, params, None, Vec::new())
     }
 
-    /// Record a command with the id of the stroke it ran on, if any.
-    pub fn record_tracked_on_stroke(
+    /// Record a command with the id of the stroke it ran on, if any, and the art it made.
+    pub fn record_tracked_with_art(
         &mut self,
         name: String,
         command: String,
         params: serde_json::Value,
         ran_on_stroke: Option<u64>,
+        made: Vec<MadeArt>,
     ) -> Option<RecordedEntry> {
         if self.recording_paused || self.limit == 0 || self.type_paused(&command) {
             return None;
         }
         let id = self.alloc_id()?;
         self.revision = new_revision();
-        let entry = LiveEntry { id, name, command, params, ran_on_stroke, lock: Lock::None, pause_type: false, hotkey: None };
+        let entry = LiveEntry { id, name, command, params, ran_on_stroke, made, lock: Lock::None, pause_type: false, hotkey: None };
         let size = entry_bytes(&entry);
         self.nodes.push(LiveNode::Entry(entry));
         self.set_size(id, size);
@@ -381,6 +418,49 @@ impl ActionStudio {
         // The new entry itself can go again when everything older is locked.
         let entry = self.find_entry(id).is_some().then_some(id);
         Some(RecordedEntry { id: entry, evicted })
+    }
+
+    /// The entries in list order, with those in groups.
+    fn entries(&self) -> impl Iterator<Item = &LiveEntry> {
+        self.nodes.iter().flat_map(|node| match node {
+            LiveNode::Entry(e) => std::slice::from_ref(e),
+            LiveNode::Group(g) => g.children.as_slice(),
+        })
+    }
+
+    fn entries_mut(&mut self) -> impl Iterator<Item = &mut LiveEntry> {
+        self.nodes.iter_mut().flat_map(|node| match node {
+            LiveNode::Entry(e) => std::slice::from_mut(e),
+            LiveNode::Group(g) => g.children.as_mut_slice(),
+        })
+    }
+
+    /// Note that the document took back the objects with an id from `next_id` on, and that other
+    /// objects can get those ids. The entries recorded until now go on naming the objects taken back.
+    /// Returns the entries that made them, for [`Self::note_redone`].
+    pub fn note_undone(this: &mut std::sync::Arc<Self>, next_id: u64) -> Vec<u64> {
+        let made_them = |e: &&LiveEntry| e.made.iter().any(|made| made.is_taken_back_to(next_id));
+        let makers: Vec<u64> = this.entries().filter(made_them).map(|e| e.id).collect();
+        if !makers.is_empty() {
+            let live = std::sync::Arc::make_mut(this);
+            let at = live.next_id;
+            for made in live.entries_mut().flat_map(|e| &mut e.made).filter(|made| made.is_taken_back_to(next_id)) {
+                made.undone_at = Some(at);
+            }
+        }
+        makers
+    }
+
+    /// Note that a Redo brought back the objects that the entries `makers` made ([`Self::note_undone`]),
+    /// `next_id` being the document's next id after it.
+    pub fn note_redone(this: &mut std::sync::Arc<Self>, makers: &[u64], next_id: u64) {
+        if makers.is_empty() {
+            return;
+        }
+        let live = std::sync::Arc::make_mut(this);
+        for made in live.entries_mut().filter(|e| makers.contains(&e.id)).flat_map(|e| &mut e.made).filter(|made| !made.reaches(next_id)) {
+            made.undone_at = None;
+        }
     }
 
     /// Undo a [`ActionStudio::record_tracked`] call: remove the entry it recorded and
@@ -1125,7 +1205,9 @@ fn group_header_bytes(g: &LiveGroup) -> usize {
 }
 
 fn entry_bytes(e: &LiveEntry) -> usize {
-    std::mem::size_of::<LiveEntry>() + e.name.capacity() + e.command.capacity() + json_heap_bytes(&e.params)
+    let ids = |made: &MadeArt| (made.roots.capacity() + made.inner.capacity()) * std::mem::size_of::<u64>();
+    let made = e.made.capacity() * std::mem::size_of::<MadeArt>() + e.made.iter().map(ids).sum::<usize>();
+    std::mem::size_of::<LiveEntry>() + e.name.capacity() + e.command.capacity() + json_heap_bytes(&e.params) + made
 }
 
 fn json_heap_bytes(v: &serde_json::Value) -> usize {
@@ -1159,6 +1241,35 @@ mod tests {
             LiveNode::Group(g) => format!("({})", g.children.iter().map(|e| e.command.as_str()).collect::<String>()),
         };
         live.nodes.iter().map(node).collect()
+    }
+
+    #[test]
+    fn undone_art_stays_named_in_the_entries_recorded_before() {
+        let mut live = recorded(&[]);
+        for (command, roots, inner) in [("a", vec![4], vec![]), ("b", vec![5], vec![6]), ("c", vec![7], vec![])] {
+            let made = vec![MadeArt { roots, inner, ..MadeArt::default() }];
+            live.record_tracked_with_art(command.into(), command.into(), serde_json::json!({}), None, made).unwrap();
+        }
+        let ids: Vec<u64> = live.nodes.iter().map(LiveNode::id).collect();
+        live.group_onto(ids[2], ids[1]).unwrap();
+        let mut live = std::sync::Arc::new(live);
+        let named =
+            |live: &ActionStudio, entry: u64| ids.iter().map(|&id| live.find_entry(id).unwrap().made[0].is_named_in(id, entry)).collect::<Vec<_>>();
+
+        // A later Undo, which takes nothing more back, leaves the place of the first one.
+        assert_eq!(ActionStudio::note_undone(&mut live, 6), ids[1..]);
+        let later = std::sync::Arc::make_mut(&mut live).record("d".into(), "d".into(), serde_json::json!({})).unwrap();
+        assert!(ActionStudio::note_undone(&mut live, 6).is_empty());
+        assert_eq!((named(&live, ids[2]), named(&live, later)), (vec![true; 3], vec![true, false, false]));
+        // An entry does not name art that a later one made.
+        assert_eq!(named(&live, ids[0]), [true, false, false]);
+
+        // The Redo of a step brings back only the art with ids below the next one.
+        ActionStudio::note_redone(&mut live, &ids[1..], 7);
+        assert_eq!(named(&live, later), [true, true, false]);
+        ActionStudio::note_redone(&mut live, &ids[1..], 8);
+        assert_eq!(named(&live, later), [true; 3]);
+        assert_eq!(live.bytes(), live.estimated_bytes());
     }
 
     fn commands(live: &ActionStudio) -> Vec<String> {

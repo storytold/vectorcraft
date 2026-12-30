@@ -134,12 +134,12 @@ fn reads_alike(t: &TextObject, lay: &TextLayout, fewer: bool) -> bool {
 /// `lay`. Complex scripts in a Standard composer, which sets them unshaped, are the layout's own, and
 /// so is the glyph of a character that no font has. The file says which ligatures, contextual
 /// alternates, capital forms and optical size the font draws ([`crate::css::type_props`],
-/// [`crate::css::font_props`]). The layout adds tracking once after a character that All Caps shows
-/// as several (`ß`), and a reader adds it after each of them.
+/// [`crate::css::font_props`]). The capitals of a tracked character that All Caps shows as several
+/// (`ß`) are in more than one `<tspan>` ([`super::capital_pieces`]), and a reader may leave out the
+/// font's kerning between two of them.
 fn shaped_alike(t: &TextObject, lay: &TextLayout) -> bool {
-    let tracked_caps = |st: &CharStyle| st.all_caps && st.tracking + st.kerning.unwrap_or(0.0) != 0.0;
     let grows = |r: &TextRun| r.text.chars().any(|c| c.to_uppercase().nth(1).is_some());
-    if t.runs.iter().any(|r| tracked_caps(&r.style) && grows(r)) {
+    if t.runs.iter().any(|r| super::tracked_capitals(&r.style) && grows(r)) {
         return false;
     }
     let text = t.plain_text();

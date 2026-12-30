@@ -1850,6 +1850,98 @@ fn art_in_one_shading_pattern_shares_the_clip_at_its_ends() {
     assert_eq!(o.iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).count(), 3, "the masks are in no clip: {o:#?}");
 }
 
+fn kshow_type3_font(shown: &str) -> String {
+    format!(
+        "/T3 << /FontType 3 /FontMatrix [1 0 0 1 0 0] /FontBBox [0 0 20 20] /Encoding 256 array \
+             /BuildChar {{ exch pop 30 0 setcharwidth {shown} {{ 0 0 20 20 rectfill }} if }} >> \
+             dup /Encoding get 0 1 255 {{ 1 index exch /a put }} for pop definefont pop /T3 findfont setfont"
+    )
+}
+
+/// Art drawn by `kshow`'s procedure goes after the Type 3 glyph group.
+#[test]
+fn art_a_kshow_procedure_draws_stays_out_of_the_group_of_type3_glyphs() {
+    let all_shown = kshow_type3_font("pop true");
+    let r = read(&format!("{all_shown} 30 30 moveto {{ pop pop currentpoint 2 2 rectfill }} (abc) kshow"));
+    let o = objects(&r.document);
+    let [glyphs, first, second] = o.as_slice() else { panic!("{o:#?}") };
+    assert_eq!((glyphs.name.as_deref(), glyphs.children().map(Vec::len)), (Some("abc"), Some(3)), "{o:#?}");
+    assert_eq!([first, second].map(|n| bounds(n).width()), [2.0, 2.0], "{o:#?}");
+    assert!(bounds(first).x0 < bounds(second).x0, "in the order drawn: {o:#?}");
+
+    // A stroke along a path just filled joins the fill, but not between a glyph and the procedure.
+    let stroked = all_shown.replace("rectfill", "rectstroke");
+    for (font, art, glyphs_filled) in [(&all_shown, "30 30 20 20 rectstroke", true), (&stroked, "60 30 20 20 rectfill", false)] {
+        let r = read(&format!("{font} 30 30 moveto {{ pop pop {art} }} (ab) kshow"));
+        let o = objects(&r.document);
+        let [glyphs, drawn] = o.as_slice() else { panic!("{art}: {o:#?}") };
+        let glyphs: Vec<_> = glyphs.children().expect("a group").iter().map(|n| (fill(n).is_some(), stroke(n).is_some())).collect();
+        assert_eq!(glyphs, [(glyphs_filled, !glyphs_filled); 2], "{art}: {o:#?}");
+        assert_eq!((fill(drawn).is_some(), stroke(drawn).is_some()), (!glyphs_filled, glyphs_filled), "{art}: {o:#?}");
+    }
+
+    let only_a = kshow_type3_font("97 eq");
+    for show in ["(a) show", "{ pop pop 5 0 rmoveto } (ab) kshow"] {
+        let r = read(&format!("{only_a} 30 30 moveto {show} 30 30 20 20 rectstroke"));
+        let o = objects(&r.document);
+        let [joined] = o.as_slice() else { panic!("{show}: the stroke joins the glyph: {o:#?}") };
+        assert!(fill(joined).is_some() && stroke(joined).is_some(), "{show}: {o:#?}");
+    }
+    let r = read(&format!("{only_a} 30 30 moveto {{ pop pop -30 0 rmoveto 100 100 2 2 rectfill }} (ba) kshow 30 30 20 20 rectstroke"));
+    let o = objects(&r.document);
+    let [glyph, square, line] = o.as_slice() else { panic!("{o:#?}") };
+    assert_eq!([glyph, square, line].map(|n| bounds(n).width()), [20.0, 2.0, 20.0], "{o:#?}");
+    assert_eq!([glyph, square, line].map(|n| stroke(n).is_some()), [false, false, true], "{o:#?}");
+
+    let r = read(&format!("{only_a} 30 30 moveto {{ {{ pop pop 1 (a) add }} (aa) kshow }} stopped {{ 30 30 20 20 rectstroke }} if"));
+    let o = objects(&r.document);
+    let [joined] = o.as_slice() else { panic!("the stroke joins the glyph: {o:#?}") };
+    assert!(fill(joined).is_some() && stroke(joined).is_some(), "{joined:#?}");
+
+    let r = read(&format!("{only_a} 30 30 moveto {{ {{ pop pop 70 70 2 2 rectfill 1 (a) add }} (ab) kshow }} stopped {{ 70 70 2 2 rectstroke }} if"));
+    let o = objects(&r.document);
+    let [_, square, line] = o.as_slice() else { panic!("{o:#?}") };
+    assert!(fill(square).is_some() && stroke(square).is_none(), "{square:#?}");
+    assert!(fill(line).is_none() && stroke(line).is_some(), "{line:#?}");
+}
+
+#[test]
+fn a_clip_repeated_during_or_after_kshow_can_leave_an_unpainted_path() {
+    let around = "newpath -500 -500 moveto 500 -500 lineto 500 500 lineto -500 500 lineto clip";
+    let all_shown = kshow_type3_font("pop true");
+    let only_a = kshow_type3_font("97 eq");
+    // The second square prevents a repeat of the first run's clip.
+    for (font, inside, after, glyph_count, unpainted_count) in
+        [(&all_shown, around, "", 3, 0), (&only_a, around, "", 2, 1), (&only_a, "", around, 2, 1)]
+    {
+        let r =
+            read(&format!("{font} gsave 30 30 moveto {{ pop pop 70 70 2 2 rectfill {around} {inside} 60 30 moveto }} (aab) kshow {after} grestore"));
+        let o = objects(&r.document);
+        let [glyphs, first, second, unpainted @ ..] = o.as_slice() else { panic!("{o:#?}") };
+        assert_eq!(glyphs.children().map(Vec::len), Some(glyph_count), "{o:#?}");
+        assert_eq!([first, second].map(|n| bounds(n).width()), [2.0, 2.0], "{o:#?}");
+        assert_eq!(unpainted.len(), unpainted_count, "{o:#?}");
+        if let [node] = unpainted {
+            let NodeKind::Path { path, clipping: false, .. } = &node.kind else { panic!("{node:#?}") };
+            let [subpath] = path.subpaths.as_slice() else { panic!("{node:#?}") };
+            assert!(!subpath.closed && node.appearance.items.is_empty(), "{node:#?}");
+        }
+    }
+}
+
+#[test]
+fn a_kshow_clip_change_keeps_type3_glyphs_separate_and_the_marker_last() {
+    let font = kshow_type3_font("pop true");
+    let r = read(&format!("{font} 30 30 moveto {{ pop pop currentpoint 55 20 40 70 rectclip moveto 85 70 2 2 rectfill }} (ab) kshow"));
+    let o = objects(&r.document);
+    let [first, group] = o.as_slice() else { panic!("{o:#?}") };
+    let NodeKind::Group { children, clip: true } = &group.kind else { panic!("{group:#?}") };
+    let [mask, second, marker] = children.as_slice() else { panic!("{group:#?}") };
+    assert!(matches!(mask.kind, NodeKind::Path { clipping: true, .. }), "{mask:#?}");
+    assert!([first, second, marker].iter().all(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. }) && fill(n).is_some()), "{o:#?}");
+    assert_eq!([first, second, marker].map(|n| bounds(n).x0), [30.0, 60.0, 85.0], "{o:#?}");
+}
+
 /// Type keeps the color it was shown in when `kshow`'s procedure sets another: it is cut at the
 /// ends of its own gradient alone.
 #[test]

@@ -283,7 +283,7 @@ const PANELS: &[(&str, &[&str])] = &[
         ],
     ),
     ("tabs", &["X:", "Y:", "Leader:", "Align On:"]),
-    ("assetExport", &["Scale", "Suffix", "Format:"]),
+    ("assetExport", &["Use Artboard Size", "Scale", "Suffix", "Format:"]),
     (
         "colorWheel",
         &[

@@ -4,7 +4,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
@@ -12,7 +12,7 @@ use craft_geom::{Affine, Rect, Vec2};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms, RetainedProfile};
-use vectorcraft_doc::{Document, ImageBlob, Node, NodeId};
+use vectorcraft_doc::{Document, ImageBlob, Node};
 use vectorcraft_eps::{DataFormat, DeviceInk, Level, MAX_PPD_BYTES, Ppd, PrintFonts, PrintJob, PrintPage};
 use vectorcraft_pdf::{
     Choice as _, DocumentColors, MAX_PAPER_SIDE, MIN_PAPER_SIDE, Media, PostScriptLevel, PrintDataFormat, PrintLayers, PrintOptions, PrintPreview,
@@ -25,11 +25,12 @@ use vectorcraft_text::FontDb;
 use super::fileio::pdf::{merge, pdf_error};
 use super::fileio::{extension, write_or_return};
 use super::flatten::{FlattenOptions, live_instance_warning};
-use super::fonts::PrintedImage;
+use super::fonts::{PrintedImage, PrintedObjects};
 use super::printadvanced::JobFormat;
 use super::rasterfx::{LostImages, any_undecodable};
 use super::{
-    CommandSpec, EngineError, Result, Session, always, bad, bool_or, bristle_strokes, cmd, has_doc, str_param, switch_or, text_param, u64_req,
+    CommandSpec, EngineError, Result, Session, always, bad, bristle_strokes, cmd, has_doc, recorded_switch_or, str_param, switch_or, text_param,
+    u64_req,
 };
 
 const SETUP: &str = "print.setup";
@@ -267,7 +268,7 @@ struct CachedPreviewArt {
     changed_plates: BTreeSet<vectorcraft_doc::NodeId>,
     /// The fonts the document was laid out in ([`Document::type_measured`]).
     type_measured: u64,
-    art: Arc<Document>,
+    art: PreparedPrintArt,
     files: Arc<super::links::OutputFiles>,
 }
 
@@ -392,7 +393,7 @@ impl PreviewArtCache {
 
     #[cfg(test)]
     pub(crate) fn prepared_art(&self) -> Option<Arc<Document>> {
-        self.prepared.as_ref().map(|art| art.art.clone())
+        self.prepared.as_ref().map(|art| art.art.doc.clone())
     }
 
     #[cfg(test)]
@@ -405,7 +406,7 @@ impl PreviewArtCache {
         self.prepared.as_ref().is_some_and(|art| !art.files.is_empty())
     }
 
-    fn art(&mut self, state: &crate::DocState, layers: PrintLayers, changed_plates: &BTreeSet<vectorcraft_doc::NodeId>) -> Arc<Document> {
+    fn art(&mut self, state: &crate::DocState, layers: PrintLayers, changed_plates: &BTreeSet<vectorcraft_doc::NodeId>) -> PreparedPrintArt {
         if let Some(cached) = &self.prepared
             && cached.matches_document(state)
             && cached.layers == layers
@@ -415,7 +416,6 @@ impl PreviewArtCache {
             return cached.art.clone();
         }
         let (art, files) = super::links::OutputFiles::capture(|| full_print_art(state, layers));
-        let art = Arc::new(art);
         self.link_check = None;
         self.prepared = Some(CachedPreviewArt {
             document: (state.uid, state.revision),
@@ -431,8 +431,17 @@ impl PreviewArtCache {
     }
 }
 
+/// Artwork prepared for a print preview, with warnings from reading its linked files.
+#[derive(Clone, Debug)]
+pub struct PreparedPrintArt {
+    /// The document the sheets draw.
+    pub doc: Arc<Document>,
+    /// The warnings for the colors that linked files left off.
+    color_notes: Vec<String>,
+}
+
 /// The print preview and the prepared artwork used for its sheet layout.
-pub type PreviewArtwork = (Value, Arc<Document>);
+pub type PreviewArtwork = (Value, PreparedPrintArt);
 
 pub fn preview_with_art(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Result<PreviewArtwork> {
     // A preview that fails leaves no images to check.
@@ -458,11 +467,12 @@ pub fn document_inks(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Res
         return Ok(Value::Null);
     }
     // Baking the art for printing keeps its swatches, which the inks come from, so the cached art is enough.
-    let (inks, _) = vectorcraft_pdf::document_inks(&cache.art(state, set.print_layers, &BTreeSet::new()), &set);
+    let (inks, _) = vectorcraft_pdf::document_inks(&cache.art(state, set.print_layers, &BTreeSet::new()).doc, &set);
     serde_json::to_value(inks).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -> Result<PreviewArtwork> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let (result, fallback) = with_lobe_fallback(|| preview_job(s, p, cache));
     let (mut preview, art) = result?;
     add_print_lobe_warning(&mut preview, fallback);
@@ -492,13 +502,14 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     let flattener = super::printadvanced::flattener(C, &flattened, &s.prefs.flattener_presets)?;
     let include_fill = super::fileio::include_artboard_fill(p).map_err(|e| bad(C, e))?;
     let (laid, ppd) = laid_out(C, set.clone())?;
-    let full = match cache.as_deref_mut() {
+    let art = match cache.as_deref_mut() {
         Some(cache) => cache.art(state, laid.print_layers, &BTreeSet::new()),
-        None => Arc::new(full_print_art(state, laid.print_layers)),
+        None => full_print_art(state, laid.print_layers),
     };
+    let full = &art.doc;
     let _reads = full.use_prepared_placed_reads();
     let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
-    let doc = filled.as_ref().unwrap_or(&full);
+    let doc = filled.as_ref().unwrap_or(full);
     let (pv, fallback) = with_lobe_fallback(|| vectorcraft_pdf::preview_for_output(doc, &laid, postscript));
     let mut pv = pv.map_err(|e| pdf_error(C, e))?;
     if fallback {
@@ -530,6 +541,7 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
         warnings.push(super::rasterfx::UNDECODED.to_owned());
     }
     warnings.append(&mut pv.warnings);
+    warnings.extend(art.color_notes.iter().cloned());
     warnings.extend(typed);
     warnings.extend(bristle_strokes::warning(&state.doc).map(str::to_owned));
     // What the job loses comes first, then the notes on the options.
@@ -542,7 +554,7 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     v["settings"] = to_json(&set)?;
     // Keep the resolved paper and unprintable edges together for preview consumers.
     v["layout"] = json!({"settings": to_json(&laid)?, "imageable": laid.imageable});
-    Ok((v, full))
+    Ok((v, art))
 }
 
 /// Read the paper settings from a preview, including the edges omitted when saving settings.
@@ -580,9 +592,9 @@ pub(super) fn preflight_context<'a>(
     super::printadvanced::flattener("document.preflight", &set, &s.prefs.flattener_presets)?;
     let full = if let Some(cache) = cache {
         cache.invalidate_changed_links(Some(state));
-        (*cache.art(state, set.print_layers, changed_plates)).clone()
+        (*cache.art(state, set.print_layers, changed_plates).doc).clone()
     } else {
-        full_print_art(state, set.print_layers)
+        full_print_art_of(&state.doc, super::links::LinkBase::of(state), set.print_layers).0
     };
     let _reads = full.use_prepared_placed_reads();
     let filled = full.with_artboard_fills(0..full.artboards.len());
@@ -674,7 +686,7 @@ struct ArtWarnings {
     /// Whether an image prints without its pixels ([`super::fonts::PrintedArt::missing_image`]).
     missing_image: bool,
     /// The objects that print ([`super::fonts::PrintedArt::objects`]).
-    objects: HashSet<NodeId>,
+    objects: PrintedObjects,
 }
 
 /// What the art of `doc` over the printed `areas` warns of. `omits`: the output leaves out the
@@ -702,9 +714,9 @@ fn art_warnings(doc: &Document, set: &PrintSettings, areas: &[Rect], bitmap: boo
     };
     let printed = super::fonts::printed_art(&doc, &layers, areas, omits.then_some(&omitted), plates);
     let mut fallbacks = fallback_warnings(&printed.fallbacks);
-    fallbacks.extend(incomplete.map(str::to_owned));
+    fallbacks.extend(incomplete.filter(|_| printed.fallbacks.uninspected).map(str::to_owned));
     let overflow: Vec<_> = printed.overflow.into_iter().collect();
-    let typed = super::fonts::substitution_warning_of(printed.fonts).into_iter().chain(super::typecmd::overflow_warning(&overflow)).collect();
+    let typed = super::fonts::export_font_warnings_of(printed.fonts).into_iter().chain(super::typecmd::overflow_warning(&overflow)).collect();
     ArtWarnings { fallbacks, typed, images: printed.images, missing_image: printed.missing_image, objects: printed.objects }
 }
 
@@ -713,7 +725,8 @@ pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> V
     super::links::warn_image_previews(fallbacks.images.len(), &mut warnings);
     super::links::warn_image_preview_limit(fallbacks.image_read_limit.len(), &mut warnings);
     super::place::document::warn_placed_previews(fallbacks.placed.len(), &mut warnings);
-    super::place::document::warn_placed_preview_limit(fallbacks.placed_read_limit.len(), &mut warnings);
+    let limited = fallbacks.placed_read_limit.len() + fallbacks.placed_left_out.len();
+    super::place::document::warn_placed_preview_limit(limited, &mut warnings);
     warnings
 }
 
@@ -743,10 +756,11 @@ fn omit_templates(nodes: &mut Vec<Arc<Node>>) {
     });
 }
 
-/// `doc` with the layers that print as `which` says, without template layers. Symbol art and the other
-/// art of the document leave out the template sublayers that an appearance would read.
+/// `doc` with the layers that print as `which` says, without template layers and without the temporary
+/// layer of opacity mask or symbol editing. Symbol art and the other art of the document leave out the
+/// template sublayers that an appearance would read.
 fn select_print_layers(doc: &Document, which: PrintLayers) -> Document {
-    let mut selected = doc.clone();
+    let mut selected = doc.without_edit_modes().into_owned();
     vectorcraft_pdf::keep_layers(&mut selected.layers, which);
     omit_templates(&mut selected.layers);
     match selected.without_template_sublayers() {
@@ -782,21 +796,24 @@ fn print_leaves_template_sublayers_out_of_a_symbols_fill() {
     }
 }
 
-fn full_print_art(state: &crate::DocState, which: PrintLayers) -> Document {
-    full_print_art_of(&state.doc, super::links::LinkBase::of(state), which)
+fn full_print_art(state: &crate::DocState, which: PrintLayers) -> PreparedPrintArt {
+    let (doc, color_notes) = full_print_art_of(&state.doc, super::links::LinkBase::of(state), which);
+    PreparedPrintArt { doc: Arc::new(doc), color_notes }
 }
 
 /// [`full_print_art`] of `doc`, whose links are looked for from `base`.
-fn full_print_art_of(doc: &Document, base: super::links::LinkBase<'_>, which: PrintLayers) -> Document {
+fn full_print_art_of(doc: &Document, base: super::links::LinkBase<'_>, which: PrintLayers) -> (Document, Vec<String>) {
     let selected = select_print_layers(doc, which);
     let selected = match selected.with_open_fills_hidden() {
         Cow::Borrowed(_) => selected,
         Cow::Owned(drawn) => drawn,
     };
-    match super::place::document::full_print_documents(&selected, doc, base) {
+    let (full, warnings) = super::place::document::full_print_documents(&selected, doc, base);
+    let full = match full {
         Cow::Borrowed(_) => selected,
         Cow::Owned(full) => full,
-    }
+    };
+    (full, warnings)
 }
 
 fn print(s: &mut Session, p: &Value) -> Result<Value> {
@@ -857,7 +874,7 @@ struct PrintRequest {
     /// The document's file and the file it was read from, which its links are looked for beside.
     link_paths: (Option<String>, Option<String>),
     /// The artwork of a confirmed Print dialog preview, printed as it is.
-    preview_art: Option<Arc<Document>>,
+    preview_art: Option<PreparedPrintArt>,
     set: PrintSettings,
     postscript: bool,
     spooler_copies: bool,
@@ -1015,7 +1032,7 @@ fn print_request(s: &Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         set,
         postscript,
         spooler_copies,
-        for_printer: bool_or(p, "forPrinter", false),
+        for_printer: recorded_switch_or(p, "forPrinter", false, PRINT)?,
         colors,
         level,
         data,
@@ -1044,6 +1061,7 @@ fn pages_by_artboards(doc: &Document, set: &PrintSettings) -> Result<Option<usiz
 
 /// Prepare the document of `request` and make its PDF or PostScript job.
 fn compose(request: PrintRequest) -> Result<ComposedPrint> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let PrintRequest {
         source,
         link_paths,
@@ -1076,11 +1094,12 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
             return Ok(pages_only(pages));
         }
     }
-    let full = match &preview_art {
-        Some(art) => Cow::Borrowed(art.as_ref()),
+    let (full, color_notes) = match &preview_art {
+        Some(art) => (Cow::Borrowed(art.doc.as_ref()), art.color_notes.clone()),
         None => {
             let base = super::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
-            Cow::Owned(full_print_art_of(&source, base, set.print_layers))
+            let (art, notes) = full_print_art_of(&source, base, set.print_layers);
+            (Cow::Owned(art), notes)
         }
     };
     let _reads = full.use_prepared_placed_reads();
@@ -1094,7 +1113,8 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     // Raster effects print as images at the document's raster effects resolution.
     let flatten = || super::rasterfx::flatten_raster_effects_noting(warning_art, Some(&set));
     let separations = set.output.mode == vectorcraft_pdf::OutputMode::Separations;
-    let (flat, lost) = if separations { vectorcraft_render::effects::keeping_spot_blends(flatten) } else { flatten() };
+    let (flat, mut lost) = if separations { vectorcraft_render::effects::keeping_spot_blends(flatten) } else { flatten() };
+    keep_spot_ink_notes(&mut lost, warning_art, &set, (!postscript).then_some(colors), bitmap);
     let flattened = vectorcraft_render::rasterize_band_fallbacks();
     let contours = [contours, super::rasterfx::contour_counts()];
     let doc = flat.as_ref().unwrap_or(warning_art);
@@ -1140,7 +1160,8 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         let found = art_warnings(warning_art, &set, &printed_areas, bitmap, live, false);
         refuse_without_inks(&found, &prepared_losses)?;
         note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
-        let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
+        prepared_losses.extend(lost.unturned_from(&found.objects));
+        let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
         // The driver's options go to the print queue with the job, not into the PDF.
         let driver = set.printer_options.clone();
         let copies = spooler_copies.then_some((set.copies.max(1), set.collate));
@@ -1152,16 +1173,17 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         let r = vectorcraft_pdf::print(printed, &options).map_err(|e| pdf_error(PRINT, e))?;
         // What the job loses comes first, then the notes on the options. Preparing the art and the
         // PDF writer can both report the same loss.
-        for w in &prepared_losses {
+        for w in prepared_losses.iter().chain(&color_notes) {
             if !warnings.contains(w) {
                 warnings.push(w.clone());
             }
         }
-        warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
+        warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w) && !color_notes.contains(w)));
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
-        warnings.extend(printed_blend_warning(doc, &printed_areas, &lost, bitmap));
+        warnings.extend(printed_image_warnings(doc, &printed_areas, &lost, bitmap));
         note_printed_contours(warning_art, &printed_areas, &contours, bitmap, &mut warnings);
+        warnings.extend(printed_resolution_warnings(&lost, warning_art, doc, &objects, &printed_areas, bitmap));
         super::rasterfx::note_left_out(printed_left_out(warning_art, &printed_areas, left_out, bitmap), &mut warnings);
         warnings.extend(typed);
         warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
@@ -1249,13 +1271,15 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let found = art_warnings(warning_art, &options.settings, &areas, bitmap, omits, true);
     refuse_without_inks(&found, &prepared_losses)?;
     note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
-    let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
+    prepared_losses.extend(lost.unturned_from(&found.objects));
+    let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
     warnings.extend(transparency_flattened.then(|| TRANSPARENCY_FLATTENED.to_owned()));
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
-    warnings.extend(printed_blend_warning(doc, &areas, &lost, bitmap));
+    warnings.extend(printed_image_warnings(doc, &areas, &lost, bitmap));
     note_printed_contours(warning_art, &areas, &contours, bitmap, &mut warnings);
-    for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
+    warnings.extend(printed_resolution_warnings(&lost, warning_art, doc, &objects, &areas, bitmap));
+    for w in prepared_losses.iter().chain(&color_notes).chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
         }
@@ -1297,19 +1321,24 @@ fn printed_strokes_warning(art: &Document, areas: &[Rect], before: u64) -> Optio
 }
 
 /// `before`, the count that a print job compares with, without the steps of blends that baking all of
-/// `art` left out when no such blend reaches the printed `areas`, extended by 1 pt on each side for
-/// vector printing only.
+/// `art` left out when no such blend reaches the printed `areas`, and without the effects it left
+/// incomplete when none of those reaches them. The areas are extended by 1 pt on each side for vector
+/// printing only.
 fn printed_left_out(art: &Document, areas: &[Rect], before: super::rasterfx::LeftOut, bitmap: bool) -> super::rasterfx::LeftOut {
     // Vector pages write objects within 1 pt of their area.
     let shown: Cow<'_, [Rect]> = if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) };
-    before.blend_steps_over(art, &shown, super::fileio::HiddenArtwork::Omitted)
+    let hidden = super::fileio::HiddenArtwork::Omitted;
+    let held = super::fileio::HeldArt::with_hidden(hidden);
+    before.incomplete_effects_over(art, Some(&shown), held).blend_steps_over(art, &shown, hidden)
 }
 
 /// Add the undecoded image note to `losses` when an image prints whose pixels the document doesn't
 /// hold, or when the raster effects of the art that prints miss an image
 /// ([`LostImages::missing_from`]). The effects of all of `art` are rendered, also where nothing
-/// prints, and the writer finds only the finished pixels.
+/// prints, and the writer finds only the finished pixels. The warning of
+/// [`LostImages::note_unsized_symbols`] is added too.
 fn note_undecoded(lost: &LostImages, art: &Document, printed: &ArtWarnings, losses: &mut Vec<String>) -> Result<()> {
+    lost.note_unsized_symbols(losses);
     if losses.iter().any(|w| w == super::rasterfx::UNDECODED) {
         return Ok(());
     }
@@ -1317,6 +1346,35 @@ fn note_undecoded(lost: &LostImages, art: &Document, printed: &ArtWarnings, loss
         losses.push(super::rasterfx::UNDECODED.to_owned());
     }
     Ok(())
+}
+
+/// The warnings of a print job about the images of raster effects that a size limit made coarser than
+/// they were asked for ([`LostImages::resolution_warnings`]). Staged images can be drawn into other
+/// images, so they count where the source uses them. The others count where the prepared art uses them.
+fn printed_resolution_warnings(
+    lost: &LostImages,
+    source: &Document,
+    prepared: &Document,
+    objects: &PrintedObjects,
+    areas: &[Rect],
+    bitmap: bool,
+) -> Vec<String> {
+    // No area means that no artwork was printed.
+    if areas.is_empty() {
+        return vec![];
+    }
+    let (before, after) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
+    lost.resolution_warnings(source, objects, |staged, key| {
+        let (art, used) = if staged { (source, &before) } else { (prepared, &after) };
+        let used = used.get_or_init(|| {
+            let scoped = vectorcraft_brush::with_placed_brushes(art);
+            let mounted = scoped.with_placed_art();
+            let art = mounted.without_template_layers();
+            let shown = super::fileio::shown_art(&art, &shown_areas(areas, bitmap), super::fileio::HiddenArtwork::Omitted);
+            super::fileio::drawn_definitions(&shown).0
+        });
+        used.contains(key)
+    })
 }
 
 /// The Rasterize band warning of a print job. The fallbacks counted from `before` to `flattened`
@@ -1334,14 +1392,31 @@ fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: 
     super::rasterfx::rasterize_band_warning(before).filter(|_| printed).map(str::to_owned)
 }
 
-/// The warning of a print job for the images of raster effects that lose a blend mode, those `lost`
-/// lists, when `art` over the printed `areas` shows one of them. `art` is the document whose raster
-/// effects are images.
-fn printed_blend_warning(art: &Document, areas: &[Rect], lost: &LostImages, bitmap: bool) -> Option<String> {
+/// Forget the images that mix a stain by the amounts of each ink when the job prints every spot ink of
+/// `doc` in process colors: a page printed as a bitmap, or one that `colors` converts to sRGB. PostScript
+/// has no `colors`. Separations leave the inks that they convert out of those notes.
+fn keep_spot_ink_notes(lost: &mut LostImages, doc: &Document, set: &PrintSettings, colors: Option<DocumentColors>, bitmap: bool) {
+    let composite = set.output.mode == vectorcraft_pdf::OutputMode::Composite;
+    if bitmap || (composite && !vectorcraft_pdf::spots_printed_as_process(doc, set, colors).is_empty()) {
+        lost.inks_mixed.clear();
+    }
+}
+
+/// The warnings of a print job for the images of raster effects that lose a blend mode and for those that
+/// mix a stain by the amounts of each ink, as `lost` lists them, when `art` over the printed `areas`
+/// shows one of them. `art` is the document whose raster effects are images.
+fn printed_image_warnings(art: &Document, areas: &[Rect], lost: &LostImages, bitmap: bool) -> Vec<String> {
     use super::fileio::{HiddenArtwork, writes_blend_loss};
+    use super::rasterfx::{BLENDS_LOST, INKS_MIXED, writes_ink_mix};
     // No area means that no artwork was printed.
-    let printed = !areas.is_empty() && writes_blend_loss(art, &shown_areas(areas, bitmap), HiddenArtwork::Omitted, &lost.blends_lost);
-    printed.then(|| super::rasterfx::BLENDS_LOST.to_owned())
+    if areas.is_empty() {
+        return vec![];
+    }
+    let shown = shown_areas(areas, bitmap);
+    let blends_lost = writes_blend_loss(art, &shown, HiddenArtwork::Omitted, &lost.blends_lost);
+    let inks_mixed = writes_ink_mix(art, &shown, HiddenArtwork::Omitted, &lost.inks_mixed);
+    let noted = [(blends_lost, BLENDS_LOST), (inks_mixed, INKS_MIXED)];
+    noted.into_iter().filter(|(printed, _)| *printed).map(|(_, warning)| warning.to_owned()).collect()
 }
 
 /// The areas whose objects print: vector pages write objects within 1 pt of theirs.

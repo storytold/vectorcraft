@@ -56,6 +56,8 @@ pub(super) struct LivePaints {
 pub(super) struct PendingLivePaint {
     /// The group holding the source paths.
     source: NodeId,
+    /// Where the container the group is in starts in the data ([`super::types::Frame::start`]).
+    container: usize,
     /// `None` when the gap settings can't be read.
     gaps: Option<GapOptions>,
 }
@@ -175,7 +177,7 @@ fn drawn_parts<'a>(n: &'a Node, fills: &mut Vec<Drawn<'a>>, strokes: &mut Vec<Dr
         AppearanceItem::Fill(f) => !f.effects.is_empty(),
         AppearanceItem::Stroke(s) => !s.effects.is_empty(),
     });
-    if !n.visible || effects || !n.appearance.effects.is_empty() || *n.extras() != Default::default() {
+    if !n.visible || effects || !n.appearance.effects.is_empty() || !n.extras().only_ports() {
         return None;
     }
     let (mut fill, mut stroke) = (false, false);
@@ -601,7 +603,8 @@ impl Reader<'_> {
         let NodeKind::Group { clip, .. } = source.kind else { return };
         source.visible = false;
         let gaps = if clip { None } else { gaps };
-        if self.live_paint.pending.replace(PendingLivePaint { source: id, gaps }).is_some() {
+        let Some(container) = self.frames.last().map(|f| f.start) else { return };
+        if self.live_paint.pending.replace(PendingLivePaint { source: id, container, gaps }).is_some() {
             self.warn(DRAWN);
         }
     }
@@ -610,11 +613,8 @@ impl Reader<'_> {
     /// after them become one Live Paint group, or, where they can't, the drawn art stays. Whether
     /// the group is live.
     pub(super) fn end_live_paint(&mut self) -> bool {
-        let Some(waiting) = &self.live_paint.pending else { return false };
-        if !self.frames.last().is_some_and(|f| f.children.iter().rev().any(|n| n.id == waiting.source)) {
-            return false;
-        }
-        let Some(waiting) = self.live_paint.pending.take() else { return false };
+        let Some(container) = self.frames.last().map(|f| f.start) else { return false };
+        let Some(waiting) = self.live_paint.pending.take_if(|p| p.container == container) else { return false };
         let live = self.make_live_paint(&waiting).is_some();
         if !live {
             self.warn(DRAWN);
@@ -659,10 +659,10 @@ impl Reader<'_> {
         group.name.get_or_insert_with(|| LIVE_PAINT_NAME.into());
         // They mark the group as Live Paint under any name.
         group.extras_mut().live_paint_gaps = Some(Box::new(gaps));
-        let children = &mut self.frames.last_mut()?.children;
-        *children.get_mut(drawn_at.unwrap_or(at))? = group;
+        let f = self.frames.last_mut()?;
+        *f.children.get_mut(drawn_at.unwrap_or(at))? = group;
         if drawn_at.is_some() {
-            children.remove(at);
+            super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
         }
         Some(())
     }
@@ -961,9 +961,14 @@ mod tests {
         assert!(drawn_parts(&reversed, &mut vec![], &mut vec![]).is_none());
 
         let ordered = node(vec![fill, stroke, AppearanceItem::Fill(hidden)]);
-        let (mut fills, mut strokes) = (vec![], vec![]);
-        assert!(drawn_parts(&ordered, &mut fills, &mut strokes).is_some());
-        assert_eq!((fills.len(), strokes.len()), (1, 1));
+        // Scaling a path sets the axes of its connector ports, which draw nothing.
+        let mut scaled = ordered.clone();
+        scaled.transform(kurbo::Affine::scale(2.0), false);
+        for art in [ordered, scaled] {
+            let (mut fills, mut strokes) = (vec![], vec![]);
+            assert!(drawn_parts(&art, &mut fills, &mut strokes).is_some());
+            assert_eq!((fills.len(), strokes.len()), (1, 1));
+        }
     }
 
     #[test]

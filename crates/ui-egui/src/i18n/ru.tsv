@@ -806,6 +806,12 @@ font-technology	Variable	Вариативные
 	Edit Path	Редактировать контур
 	Mask	Маска
 	Crop Marks	Метки обрезки
+page-box	Art	Иллюстрация
+page-box	Bleed	Вылет
+page-box	Bounding Box	Ограничительная рамка
+page-box	Crop	Обрезка
+page-box	Media	Носитель
+page-box	Trim	Обрезной формат
 	Crop To	Обрезать до
 	Crystallize Tool	Инструмент «Кристаллизация»
 	CSS Properties	Свойства CSS

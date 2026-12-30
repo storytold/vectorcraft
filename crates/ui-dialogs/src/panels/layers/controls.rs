@@ -86,6 +86,7 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         _ => false,
     };
     let release_ok = matches!(targets.as_slice(), [id] if vectorcraft_engine::cmd::can_release_to_layers(doc, *id));
+    let build_ok = matches!(targets.as_slice(), [id] if vectorcraft_engine::cmd::can_build_layers(doc, *id));
     let taken = (rows.len() >= 2).then(|| vectorcraft_engine::cmd::rows_taken(&st.doc, &st.highlighted_rows()));
     let first_layer = targets.iter().filter_map(|id| doc.node(*id)).find(|n| n.is_layer());
     let template = first_layer.is_some_and(|l| l.is_template());
@@ -158,7 +159,7 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
             ],
         ),
         command("layer.releaseToLayers", json!({}), tl!("Release to Layers (Sequence)"), release_ok),
-        command("layer.releaseToLayersBuild", json!({}), tl!("Release to Layers (Build)"), release_ok),
+        command("layer.releaseToLayersBuild", json!({}), tl!("Release to Layers (Build)"), build_ok),
         command("layer.reverse", json!({}), tl!("Reverse Order"), taken.is_some_and(|t| t.reverse)),
         Item::Separator,
         toggle_or_enabled_template(first_layer.is_some(), template),
@@ -560,7 +561,8 @@ pub fn footer(tree: &DocLayers, ui: &mut Ui, out: &mut Vec<(String, Value)>) {
             .also_accepts_drops(move |d: &PanelDrag| d.appearance_for(uid, reverts).is_some()),
         FooterAction::new(icon("dc-new-item"), tl!("Create New Layer").to_string()).enabled(new_layer_ok).accepts_drops(duplicate),
         FooterAction::new(icon("dc-new-sublayer"), tl!("Create New Sublayer").to_string()).enabled(new_sublayer_ok),
-        FooterAction::new(icon("frame"), tl!("Make/Release Clipping Mask").to_string()).enabled(vectorcraft_engine::cmd::can_toggle_layer_clip(st)),
+        FooterAction::new(icon("dc-clipping-mask"), tl!("Make/Release Clipping Mask").to_string())
+            .enabled(vectorcraft_engine::cmd::can_toggle_layer_clip(st)),
         FooterAction::new(icon("search"), if layers_only { tl!("Locate Layer").to_string() } else { tl!("Locate Object").to_string() })
             .enabled(locate_ok),
     ];
@@ -593,8 +595,8 @@ pub fn footer(tree: &DocLayers, ui: &mut Ui, out: &mut Vec<(String, Value)>) {
 /// guide, hidden, locked and nested ones included), it asks first: OK deletes those rows, by id, in
 /// the same document (`doc`, its uid, and `reverts`, its saved-content generation, with `confirmed`).
 /// Switching documents or reverting the drawing invalidates the approval. In isolation mode a row
-/// outside the isolated art is an error. Other rows, and rows `layer.delete` refuses (an unknown id, every top-level layer),
-/// go to `layer.delete` at once. → `layer.delete`'s result, or null while the question is open
+/// outside the isolated art is an error. Other rows, and rows `layer.delete` refuses (an unknown id, every top-level layer,
+/// an object on a locked artboard), go to `layer.delete` at once. → `layer.delete`'s result, or null while the question is open
 pub fn delete(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     super::unrevealed(app, |app| delete_rows(app, p))
 }
@@ -654,6 +656,11 @@ fn delete_rows(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let every_layer = st.doc.layers.iter().all(|l| listed.contains(&l.id));
     if every_layer || !roots.iter().any(|n| n.is_layer() && holds_art(n)) {
         return app.run("layer.delete", json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }));
+    }
+    // `layer.delete` refuses these objects, and with them the rows, so there is nothing to ask.
+    let held = st.doc.locked_artboards().held_in(&ids, 20);
+    if !held.is_empty() {
+        return app.run("layer.delete", json!({ "ids": held.iter().map(|i| i.0).collect::<Vec<_>>() }));
     }
     let message = match roots.as_slice() {
         [n] if n.is_layer() => tl!("Delete this layer and its artwork?"),

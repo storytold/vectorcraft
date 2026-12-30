@@ -78,6 +78,43 @@ fn create_outlines_turns_svg_glyphs_into_groups() {
     assert!(matches!(ch[1].kind, NodeKind::Path { .. } | NodeKind::Compound { .. }), "the `F` an outline");
 }
 
+/// The stroke of a group around type with an SVG glyph does not go around the paths in the glyph's art, so
+/// Create Outlines makes a path of it first.
+#[test]
+fn create_outlines_keeps_the_stroke_of_a_group_around_svg_glyphs() {
+    use vectorcraft_color::{Color, Paint};
+
+    let _fonts = crate::adding_fonts();
+    let g = source_sans_gid(SVG_CHAR).unwrap();
+    // Two halves, with an edge in the middle of the glyph that a stroke of the art would show.
+    let doc = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg"><g id="glyph{g}"><path fill="#f00" d="M0 0h250v-700h-250z"/><path fill="#0f0" d="M250 0h250v-700h-250z"/></g></svg>"##
+    );
+    let mut s = with_svg_type("Svgtest Painted Group", &doc);
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let text = node(&s, group).children().unwrap()[0].id;
+    let blue = Paint::solid(Color::rgb8(0, 0, 255));
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(group).unwrap().appearance =
+        vectorcraft_doc::Appearance::basic(Paint::None, blue, 3.0).into();
+    s.execute("select.set", &json!({"ids": [text.0]})).unwrap();
+    let picture = |s: &Session| {
+        let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 100, 100, craft_geom::Affine::IDENTITY, &opts).pixels
+    };
+    let before = picture(&s);
+
+    s.execute("type.createOutlines", &json!({})).unwrap();
+
+    let group = node(&s, group);
+    group.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Text(_)), "the type is outlined"));
+    assert!(group.appearance.items.is_empty(), "the group's stroke is a path");
+    let after = picture(&s);
+    let changed = before.as_chunks::<4>().0.iter().zip(after.as_chunks::<4>().0);
+    let changed = changed.filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 64)).count();
+    // A stroke along the edge between the halves covers more than 60 pixels.
+    assert!(changed < 30, "{changed} pixels changed");
+}
+
 /// Create Outlines of a struck-through letter in a font with `CFF2` outlines, which run against
 /// `glyf` ones: the letter's own path keeps the font's direction, and the path the type object's
 /// fill paints, letter and bar together, has no hole where they cross.

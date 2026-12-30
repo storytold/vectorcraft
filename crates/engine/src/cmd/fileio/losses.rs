@@ -6,15 +6,20 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::absolute_path;
 use super::load::{KnownFiles, ResolvedFile};
 use crate::DocState;
+use crate::cmd::{Result, bad, is_reading_saved_step};
 
 /// The most files [`OtherLosses`] lists.
 pub const MAX_OTHER_FILES: usize = 100;
 
-/// The most files [`OtherLosses::replaced`] has, and the most that `acknowledgeLoss` lists: more than
-/// a save with a file for each of the most artboards writes.
+/// The most files [`OtherLosses::replaced`] has: more than a save with a file for each of the most
+/// artboards writes.
 const MAX_REPLACED: usize = 2000;
+
+/// The most files that `acknowledgeLoss` lists.
+pub const MAX_ACKNOWLEDGED: usize = MAX_REPLACED;
 
 /// What a write over a file that is there may lose once [`OtherLosses`] no longer lists every file.
 const UNLISTED: &str = "this document was read from more files than are listed, so this file may hold something it lacks";
@@ -132,10 +137,11 @@ impl LossySource {
     }
 
     /// The file that writing `target` would replace, and what the write would lose.
-    /// `acknowledgeLoss` names the resolved path of that file.
+    /// `acknowledgeLoss` names the resolved path of that file, which is absolute also when the file is
+    /// gone ([`check_acknowledge_loss`]).
     pub fn lost(&self, target: &str) -> Option<FileLosses> {
         let (listed, losses) = self.lost_in(target)?;
-        Some(FileLosses { file: real_path(listed.unwrap_or(target)), losses: losses.to_vec() })
+        Some(FileLosses { file: absolute_path(&real_path(listed.unwrap_or(target))), losses: losses.to_vec() })
     }
 
     /// Adds what writing the file `target` would lose of `other`, the files of another document, so
@@ -158,13 +164,31 @@ impl LossySource {
     }
 }
 
+/// Refuses an `acknowledgeLoss` in the params `p` of `cmd` that is not true or false or, where the
+/// command takes `lists`, a list of at most [`MAX_ACKNOWLEDGED`] absolute file paths. A null is a
+/// value left out. In a saved step that plays ([`crate::cmd::reading_saved_step`]), any value passes
+/// and is read as before the check: the paths of a list count ([`acknowledged_files`]), and any other
+/// value is false.
+pub fn check_acknowledge_loss(p: &Value, cmd: &str, lists: bool) -> Result<()> {
+    let absolute = |file: &Value| file.as_str().is_some_and(|file| Path::new(file).is_absolute());
+    match p.get("acknowledgeLoss") {
+        None | Some(Value::Null | Value::Bool(_)) => Ok(()),
+        Some(Value::Array(files)) if lists && files.len() <= MAX_ACKNOWLEDGED && files.iter().all(absolute) => Ok(()),
+        Some(_) if is_reading_saved_step() => Ok(()),
+        Some(_) if lists => {
+            Err(bad(cmd, format!("`acknowledgeLoss` must be true, false or a list of at most {MAX_ACKNOWLEDGED} absolute file paths")))
+        }
+        Some(_) => Err(bad(cmd, "`acknowledgeLoss` must be true or false")),
+    }
+}
+
 /// The files whose losses the write with params `p` accepts: `acknowledgeLoss` with a list of paths
 /// accepts those of these files alone, where `true` accepts those of every file. The files past the
-/// first [`MAX_REPLACED`] still ask.
+/// first [`MAX_ACKNOWLEDGED`] still ask.
 fn acknowledged_files(p: &Value) -> Vec<String> {
     let files = p.get("acknowledgeLoss").and_then(Value::as_array).into_iter().flatten();
     // test-lint: allow silent-cut a file past the limit is not accepted, so writing it still asks and names what is lost
-    files.filter_map(Value::as_str).take(MAX_REPLACED).map(str::to_string).collect()
+    files.filter_map(Value::as_str).take(MAX_ACKNOWLEDGED).map(str::to_string).collect()
 }
 
 /// What writing the file `target` for document `st` with params `p` would lose ([`lost_in`]).
@@ -312,6 +336,38 @@ mod tests {
         assert_eq!(source.lost(&path("link.svg")).map(|lost| lost.file.into()), Some(real("b.svg")));
         std::fs::remove_file(path("a.svg")).unwrap();
         assert_eq!(source.lost(&path("a.svg")), None, "nothing is left to lose");
+    }
+
+    /// The file that a question names is one that the list takes, also for a relative path to a file
+    /// that is gone.
+    #[test]
+    fn a_file_that_is_gone_is_named_by_an_absolute_path() {
+        let gone = "vectorcraft-losses-gone/a.svg";
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let st = s.doc_mut().unwrap();
+        st.imported_from = Some(gone.into());
+        st.import_losses = vec!["hidden layers".into()];
+        let lost = LossySource::of(st, &json!({})).unwrap().lost(gone).unwrap();
+        assert!(Path::new(&lost.file).is_absolute() && Path::new(&lost.file).ends_with(gone), "{}", lost.file);
+        let answer = json!({"acknowledgeLoss": [lost.file]});
+        assert_eq!(check_acknowledge_loss(&answer, "document.save", true).map_err(|e| e.to_string()), Ok(()));
+        assert_eq!(document_losses(st, gone, &answer), None);
+    }
+
+    /// A step that an older version saved with a wrong value plays, and the write still asks.
+    #[test]
+    fn a_wrong_value_in_a_saved_step_reads_as_false() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let st = s.doc_mut().unwrap();
+        st.imported_from = Some("a.svg".into());
+        st.import_losses = vec!["hidden layers".into()];
+        let step = json!({"acknowledgeLoss": "true"});
+        let check = || check_acknowledge_loss(&step, "document.export", false).map_err(|e| e.to_string());
+        assert_eq!(crate::cmd::reading_saved_step(true, check), Ok(()));
+        assert!(check().unwrap_err().contains("must be true or false"));
+        assert_eq!(super::super::overwrite_losses(st, "a.svg", &step), Some(&["hidden layers".to_string()][..]));
     }
 
     #[cfg(unix)]

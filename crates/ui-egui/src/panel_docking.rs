@@ -112,6 +112,9 @@ pub(crate) struct Runtime {
     pub(crate) rail_models: HashMap<String, crate::toolbar::RailModel>,
     /// Automatic tool strip closures requested during the dock pass.
     pub(crate) pending_strip_closures: Vec<String>,
+    /// The layout was switched while plug-ins loaded, so its torn-off groups are checked once they have
+    /// ([`check_switched_strips`]).
+    strips_unchecked: bool,
     /// A panel just floated out of a tool rail, whose window takes over the held press on the next
     /// pass, with the pointer at this point inside it ([`continue_move`]).
     hand_over: Option<(String, egui::Vec2)>,
@@ -219,7 +222,7 @@ pub(crate) fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     let windows: Vec<Value> = app.dock_rt.windows.iter().map(|(panel, viewport)| json!({"panel": panel, "viewport": viewport.0.value()})).collect();
     json!({
         "layout": layout,
-        "hidden": workspace.hidden().iter().map(|(panel, _)| panel).filter(|panel| !REMOVED_PANELS.contains(&panel.as_str())).collect::<Vec<_>>(),
+        "hidden": workspace.hidden().iter().map(|(panel, _)| panel).filter(|panel| registered(panel) && !rail_gone(app, panel)).collect::<Vec<_>>(),
         "flyout": app.ui.open_panel,
         "focused": app.dock_rt.focused.as_ref().filter(|p| layout.contains(p)),
         "autoCollapse": app.session.prefs.auto_collapse_icon_panels,
@@ -288,6 +291,11 @@ fn rail_owner_among(toolbars: impl Iterator<Item = u32>, id: &str) -> Option<Own
         .find(|owner| owner.panel() == id)
 }
 
+/// Is `panel` a tool rail with nothing to draw: its toolbar is gone, or its toolbar does not have the group torn off?
+fn rail_gone(app: &VectorcraftApp, panel: &str) -> bool {
+    is_rail(panel) && !rail_owner(&app.ui, panel).is_some_and(|owner| crate::toolbar::has_rail(app, &owner))
+}
+
 /// The workspace a fresh window starts with: the Tools rail one column wide at the start edge, the
 /// canvas, and at the end edge the Properties · Layers · Libraries column and the icon column.
 /// Each of `fronts` comes to the front of the group that holds it.
@@ -317,25 +325,61 @@ pub(crate) fn builtin_workspace(fronts: &[&str], tools_steps: u16) -> Workspace<
     Workspace::new(Layout::new(Some(root), Vec::new()))
 }
 
-/// Fits a loaded or switched-to workspace to the panels the app knows now ([`registered`]):
-/// unknown panels go back to hidden, missing default panels come back, the canvas always shows. A tab closed together
-/// with one of [`REMOVED_PANELS`] reopens without it, in the place it had.
-pub(crate) fn reconcile(ws: &mut Arc<Workspace<String>>) {
+/// Fits the loaded layout of `ui` to the panels the app knows now ([`registered`]) and to the toolbars `ui` holds: a
+/// toolbar that is gone, and the groups torn off it, go back to hidden with the unknown panels ([`fit_layout`]). The
+/// other torn-off groups stay, since the plug-ins whose tools they may hold have not loaded yet.
+pub(crate) fn reconcile(ui: &mut UiState) {
+    let bars: Vec<u32> = ui.custom_toolbars.iter().map(|bar| bar.id).collect();
+    fit_layout(&mut ui.dock_workspace, |panel| registered(panel) && (!is_rail(panel) || rail_owner_among(bars.iter().copied(), panel).is_some()));
+}
+
+/// [`reconcile`] for the layout of a workspace switched to or reset: a torn-off group that its toolbar does not have now
+/// goes back to hidden too ([`rail_gone`]). Returns how many open strips this call hid: 0 while plug-ins load, when
+/// [`check_switched_strips`] hides them later.
+pub(crate) fn reconcile_switched(app: &mut VectorcraftApp) -> usize {
+    let loading = app.session.plugins_loading();
+    reconcile_switched_with(app, loading)
+}
+
+/// [`reconcile_switched`], with `loading` whether plug-ins still load in the background: a group is then known in full
+/// only once their tools have loaded, so the layout is fitted as a loaded one is until [`check_switched_strips`] runs.
+fn reconcile_switched_with(app: &mut VectorcraftApp, loading: bool) -> usize {
+    app.dock_rt.strips_unchecked = loading;
+    if loading {
+        reconcile(&mut app.ui);
+        return 0;
+    }
+    let ws = &app.ui.dock_workspace;
+    let mut gone: Vec<String> = ws.layout().panels().into_iter().filter(|panel| rail_gone(app, panel)).cloned().collect();
+    let closed_strips = gone.iter().filter(|panel| panel.starts_with("strip:")).count();
+    gone.extend(ws.hidden().iter().map(|(panel, _)| panel).filter(|panel| rail_gone(app, panel)).cloned());
+    fit_layout(&mut app.ui.dock_workspace, |panel| registered(panel) && !gone.iter().any(|p| p == panel));
+    closed_strips
+}
+
+/// Per frame, before the panels are drawn: once the plug-ins that loaded during a workspace switch are in, hides the
+/// torn-off groups that their toolbars do not have.
+pub(crate) fn check_switched_strips(app: &mut VectorcraftApp) {
+    if app.dock_rt.strips_unchecked && !app.session.plugins_loading() {
+        let count = reconcile_switched(app);
+        crate::toolbar::announce_closed_strips(app, count);
+    }
+}
+
+/// Fits `ws` to the panels `known` accepts: the others go back to hidden, missing default panels come back, the canvas
+/// always shows. A tab closed together with a panel that is not known reopens without it, in the place it had.
+fn fit_layout(ws: &mut Arc<Workspace<String>>, known: impl Fn(&str) -> bool) {
     let ws = Arc::make_mut(ws);
-    ws.reconcile(|p: &String| registered(p), |p: &String| permissions(p), &default_workspace(&[]));
-    let removed = |p: &String| REMOVED_PANELS.contains(&p.as_str());
-    if ws.hidden().iter().any(|(_, place)| place.closed_with.iter().any(removed)) {
-        // The removed panel's own record stays: the place of a tab beside it can refer to it.
+    ws.reconcile(|p: &String| known(p), |p: &String| permissions(p), &default_workspace(&[]));
+    if ws.hidden().iter().any(|(_, place)| place.closed_with.iter().any(|p| !known(p))) {
+        // The unknown panel's own record stays: the place of a tab beside it can refer to it.
         let mut hidden = ws.hidden().to_vec();
         for (_, place) in &mut hidden {
-            place.closed_with.retain(|p| !removed(p));
+            place.closed_with.retain(|p| known(p));
         }
         ws.replace(Workspace::from_parts(ws.layout().clone(), hidden, ws.floated().to_vec()));
     }
 }
-
-/// Panels that a saved layout can hold and that no longer exist.
-const REMOVED_PANELS: [&str; 2] = ["generateImage", "artcraftLibrary"];
 
 /// Changes the workspace by `actions`, all or none. While a dock pass runs on `ctx` (a panel body
 /// ran the command) the area takes them and applies them when its pass ends, and this returns no
@@ -348,7 +392,44 @@ pub(crate) fn apply(app: &mut VectorcraftApp, ctx: Option<&egui::Context>, actio
         },
         None => actions,
     };
-    let closed = Arc::make_mut(&mut app.ui.dock_workspace).apply_all(actions, false, |p: &String| permissions(p)).map_err(|e| e.to_string())?;
+    let moved: BTreeSet<String> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Move { panel, .. }
+            | Action::Float { panel, .. }
+            | Action::MoveGroup { panel, .. }
+            | Action::StepGroup { panel, .. }
+            | Action::MoveColumn { panel, .. }
+            | Action::MoveWindow { panel, .. }
+            | Action::MovePanel { panel, .. }
+            | Action::Restore { panel, .. }
+                if is_rail(panel) =>
+            {
+                Some(panel.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let rights = |p: &String| permissions(p);
+    let closed = if moved.is_empty() {
+        Arc::make_mut(&mut app.ui.dock_workspace).apply_all(actions, false, rights).map_err(|e| e.to_string())?
+    } else {
+        // Commands outside a dock pass must do the same sizing as moves handled by the DockArea.
+        let before = layout_of(&app.ui);
+        let mut next = (*app.ui.dock_workspace).clone();
+        let closed = next.apply_all(actions, false, rights).map_err(|e| e.to_string())?;
+        let sizes = ctx.map_or_else(|| DockSizes::of(&egui::Context::default()), DockSizes::of);
+        let after = next.layout();
+        let spec = |panel: &String| match rail_owner(&app.ui, panel) {
+            Some(owner) => PanelSpec::new(panel.clone()).grid(crate::toolbar::dock_grid(app, &owner)),
+            None => PanelSpec::new(panel.clone()),
+        };
+        let shown = |panel: &String| after.panel_state(panel) == PanelState::Front;
+        let steps: Vec<_> = moved.iter().filter_map(|panel| sizes.missing_steps(before, after, panel, &spec, &shown)).collect();
+        next.apply_all(steps, false, rights).map_err(|e| e.to_string())?;
+        app.ui.dock_workspace = Arc::new(next);
+        closed
+    };
     settle(app);
     Ok(closed)
 }
@@ -921,6 +1002,28 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Opt
     })
 }
 
+/// Resolves the move zone, using tab placement for a center move with `before`.
+fn move_zone(params: &Value) -> Result<&str, String> {
+    let zone = match params.get("zone") {
+        None | Some(Value::Null) => "center",
+        Some(zone) => zone.as_str().ok_or_else(|| format!("zone must be a string, not `{zone}`"))?,
+    };
+    if zone.eq_ignore_ascii_case("tab") || (zone.eq_ignore_ascii_case("center") && params.get("before").is_some_and(|value| !value.is_null())) {
+        return Ok("tab");
+    }
+    Ok(zone)
+}
+
+/// Reads a floating rect and checks that its components are finite as `f32`.
+fn float_rect_param(params: &Value) -> Result<[f32; 4], String> {
+    let rect: [f32; 4] =
+        serde_json::from_value(params.get("rect").cloned().unwrap_or_default()).map_err(|e| format!("rect must be [x, y, width, height]: {e}"))?;
+    if !rect.iter().all(|value| value.is_finite()) {
+        return Err("rect holds a number that is too large".into());
+    }
+    Ok(rect)
+}
+
 /// `ui.dock`, the other shape of the docking commands: `{action}` is `window.panel.layout`, and
 /// `{operation, …}` runs the `window.panel` command the operation names. `move` puts the panel in
 /// `target`'s `zone` (center when none), as a tab before `before` when one is given; `float` and
@@ -935,18 +1038,12 @@ fn ui_dock(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
         "open" | "activate" => shared_command(app, "window.panel.activate", &json!({"panel": panel})),
         "close" => shared_command(app, "window.panel.close", &json!({"panel": panel})),
         "move" => {
-            let before = params.get("before");
-            let zone = params.get("zone").and_then(Value::as_str);
-            let zone = match (zone, before) {
-                (None | Some("center" | "Center" | "tab"), Some(_)) => "tab",
-                (zone, _) => zone.unwrap_or("center"),
-            };
-            let move_params = json!({"panel": panel, "anchor": params.get("target"), "zone": zone, "before": before});
+            let zone = move_zone(params)?;
+            let move_params = json!({"panel": panel, "anchor": params.get("target"), "zone": zone, "before": params.get("before")});
             shared_command(app, "window.panel.move", &move_params)
         }
         "float" | "moveFloating" => {
-            let [x, y, width, height]: [f32; 4] = serde_json::from_value(params.get("rect").cloned().unwrap_or_default())
-                .map_err(|e| format!("rect must be [x, y, width, height]: {e}"))?;
+            let [x, y, width, height] = float_rect_param(params)?;
             float_or_dock(app, "window.panel.float", &json!({"panel": panel, "x": x, "y": y, "width": width, "height": height}))
         }
         "setStackOpen" => {
@@ -955,6 +1052,27 @@ fn ui_dock(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
         }
         "resizeStack" | "resizeSplit" => Err(format!("ui.dock `{operation}` is not available in VectorCraft")),
         other => Err(format!("unknown ui.dock operation `{other}`")),
+    }
+}
+
+/// Refuses to open panel `panel` when it would show no content: the app does not know the id ([`registered`]), its
+/// toolbar or tool group is gone, or its panel plug-in is not installed. A panel the layout holds already is not opened,
+/// so it passes, and so does a library panel: [`crate::panels::library_panel::tidy`] closes one whose library is gone.
+fn check_opens(app: &VectorcraftApp, panel: &str) -> Result<(), String> {
+    if layout_of(&app.ui).contains(&panel.to_owned()) {
+        return Ok(());
+    }
+    if !registered(panel) || rail_gone(app, panel) {
+        return Err(format!("unknown panel `{panel}`"));
+    }
+    crate::panels::plugin_panel::parse(panel).map_or(Ok(()), crate::panels::plugin_panel::check_panel_plugin)
+}
+
+/// The panel `action` puts in the layout when the layout does not hold it; every other action refuses such a panel.
+fn opened_by(action: &Action<String>) -> Option<&str> {
+    match action {
+        Action::Open { panel, .. } | Action::OpenAt { panel, .. } | Action::Float { panel, .. } => Some(panel),
+        _ => None,
     }
 }
 
@@ -1080,7 +1198,7 @@ fn restore_hidden_group(app: &mut VectorcraftApp, panel: &str) -> Result<Value, 
     let ws = &app.ui.dock_workspace;
     let mut actions: Vec<Action<String>> = members
         .into_iter()
-        .filter(|member| registered(member) && ws.hidden().iter().any(|(id, _)| id == member))
+        .filter(|member| registered(member) && !rail_gone(app, member) && ws.hidden().iter().any(|(id, _)| id == member))
         .flat_map(|member| dock_actions(ws, &member))
         .collect();
     actions.push(Action::activate(panel.to_owned()));
@@ -1142,11 +1260,17 @@ pub(crate) fn reveal_tool_panel(app: &mut VectorcraftApp, panel: &str) -> Result
     } else {
         reveal_panel(app, panel)?
     };
+    expand_group(app, panel)?;
+    Ok(shown)
+}
+
+/// Expand the group holding `panel` if it is minimized.
+pub(crate) fn expand_group(app: &mut VectorcraftApp, panel: &str) -> Result<(), String> {
     if group_minimized(layout_of(&app.ui), panel) {
         let ctx = app.ui_ctx.clone();
         apply(app, ctx.as_ref(), vec![Action::set_minimized(panel.to_owned(), false)])?;
     }
-    Ok(shown)
+    Ok(())
 }
 
 /// `window.collapseDock {collapsed?}`: collapse every dock column of panels to icons, or expand the
@@ -1454,8 +1578,12 @@ fn shared_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<
     shared_command_with(app, id, params, Extra::default())
 }
 
-/// `window.panel.layout`: runs the layout `action` and shows the panel it opens or activates.
+/// `window.panel.layout`: runs the layout `action` and shows the panel it opens or activates. An action that opens a
+/// panel with no content to show is refused ([`check_opens`]).
 fn layout_command(app: &mut VectorcraftApp, action: Action<String>) -> Result<Value, String> {
+    if let Some(panel) = opened_by(&action) {
+        check_opens(app, panel)?;
+    }
     let reveal = match &action {
         Action::Activate { panel, .. } | Action::Open { panel, .. } => {
             check_panel_reveal(app, panel)?;
@@ -1496,6 +1624,7 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
         check_panel_reveal(app, &panel)?;
     }
     if !matches!(id, "window.panel.close" | "window.panel.minimize") {
+        check_opens(app, &panel)?;
         show_alone(app, &panel);
     }
     let os_windows = float_host(app);

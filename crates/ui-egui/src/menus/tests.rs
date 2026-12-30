@@ -662,6 +662,45 @@ fn discover_results_show_the_current_shortcut_and_language_after_a_change() {
     assert_eq!(back["results"][index]["path"][0], crate::i18n::tr(de, "File"));
 }
 
+fn app_with_minimized_help() -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let panel = crate::panels::discover::ID;
+    app.run("window.panel", json!({"panel": panel})).unwrap();
+    assert!(crate::panel_docking::panel_body_shown(&app, panel));
+    app.run("window.panel.minimize", json!({"panel": panel, "minimized": true})).unwrap();
+    assert!(!crate::panel_docking::panel_body_shown(&app, panel));
+    app
+}
+
+#[test]
+fn opening_help_expands_the_minimized_panel() {
+    let mut app = app_with_minimized_help();
+    app.run("help.discover", json!({})).unwrap();
+    assert!(crate::panel_docking::panel_body_shown(&app, crate::panels::discover::ID));
+}
+
+#[test]
+fn searching_help_expands_the_minimized_panel() {
+    let mut app = app_with_minimized_help();
+    let found = app.run("help.discover.search", json!({"query": "rectangle"})).unwrap();
+    assert!(crate::panel_docking::panel_body_shown(&app, crate::panels::discover::ID));
+    assert_eq!(found["query"], "rectangle");
+    assert!(found["results"].as_array().unwrap().iter().any(|hit| hit["id"] == "rectangle"));
+}
+
+#[test]
+fn choosing_a_help_result_and_going_back_expand_the_minimized_panel() {
+    let mut app = app_with_minimized_help();
+    let panel = crate::panels::discover::ID;
+    app.run("help.discover.search", json!({"query": "rectangle"})).unwrap();
+    for (command, params, selected) in [("help.discover.choose", json!({"index": 0}), Some(0)), ("help.discover.back", json!({}), None)] {
+        app.run("window.panel.minimize", json!({"panel": panel, "minimized": true})).unwrap();
+        app.run(command, params).unwrap();
+        assert!(crate::panel_docking::panel_body_shown(&app, panel), "{command}");
+        assert_eq!(app.ui.discover.selected, selected, "{command}");
+    }
+}
+
 /// The Document Bar is on in Touch and off elsewhere until its command sets it, and each workspace keeps its setting.
 /// Touch layouts saved without the field show the bar.
 #[test]
@@ -1306,6 +1345,56 @@ fn construction_guide_angles_sets_the_preference_and_checks_the_set_in_use() {
         assert!(app.ui.status.contains("turn on Construction Guides first"), "{params}: {}", app.ui.status);
         assert_eq!(app.session.prefs.construction_angles, "30° Angles", "{params}");
     }
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+}
+
+/// The rotation steps' submenus in View › Smart Guides (#973) set the preferences the tools read and check the step in
+/// use, each its own. The ticks' step is dimmed with a reason while Angle Ticks While Rotating is off, and Shift's never
+/// is. With no parameters a command reads its step, and a refused call changes nothing.
+#[test]
+fn rotation_steps_set_their_preferences_and_check_the_step_in_use() {
+    use super::smart_guides::{SHIFT_STEP, TICK_STEP};
+    let view = menu_nodes("View");
+    let items = submenu_nodes(&view, "Smart Guides").expect("View › Smart Guides");
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.session.prefs.rotation_angle_ticks = true;
+    let undo = app.session.active().unwrap().history.undo.len();
+    for (command, label, key, default) in
+        [(TICK_STEP, "Angle Tick Step", "rotationTickStep", "5°"), (SHIFT_STEP, "Shift Step While Rotating", "rotationShiftStep", "45°")]
+    {
+        let rows = command_rows(submenu_nodes(items, label).unwrap_or_else(|| panic!("no {label}")));
+        assert_eq!(rows.len(), super::smart_guides::STEP_CHOICES.len() + 1, "{label}: the ready steps and the row that asks for another");
+        let ready: Vec<f64> = rows.iter().filter_map(|(_, _, p)| p["angle"].as_f64()).collect();
+        assert_eq!(ready, [1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 20.0, 30.0, 45.0, 90.0], "{label}");
+        assert!(rows.iter().all(|(_, id, _)| *id == command), "{label}");
+        let shown = |app: &VectorcraftApp| -> Vec<String> {
+            rows.iter().filter(|(_, id, p)| checked(app, id, p) == Some(true)).map(|(label, ..)| label.to_string()).collect()
+        };
+        assert_eq!(shown(&app), [default], "{label}: the default");
+        assert_eq!(app.run(command, json!({"angle": 15})).unwrap(), json!({"angle": 15.0}));
+        assert_eq!(app.run("prefs.get", json!({"key": key})).unwrap(), json!(15.0));
+        assert_eq!(app.ui.engine_prefs[key], json!(15.0), "the preferences to save hold it");
+        assert_eq!(shown(&app), ["15°"], "{label}");
+        for bad in [json!({"angle": 0}), json!({"angle": 181}), json!({"angle": "15"}), json!({"step": 15}), json!({"angle": 5, "x": 1}), json!([])] {
+            assert!(app.run(command, bad.clone()).is_err(), "{bad}");
+            assert_eq!(app.run(command, json!({})).unwrap(), json!({"angle": 15.0}), "{bad} changes nothing");
+        }
+    }
+
+    app.session.prefs.rotation_angle_ticks = false;
+    let why = "turn on Angle Ticks While Rotating first";
+    assert_eq!(super::why_off(&app, TICK_STEP), Some(Some(why.into())));
+    assert!(enabled(&app, SHIFT_STEP), "Shift's step needs no ticks");
+    // A shortcut of a dimmed row runs it too: it says why and changes nothing.
+    for params in [json!({"angle": 30}), json!({})] {
+        app.ui.status.clear();
+        invoke(&mut app, TICK_STEP, params.clone());
+        assert!(app.ui.status.contains(why), "{params}: {}", app.ui.status);
+        assert_eq!(app.session.prefs.rotation_tick_step, 15.0, "{params}");
+    }
+    invoke(&mut app, SHIFT_STEP, json!({"angle": 30}));
+    assert_eq!(app.session.prefs.rotation_shift_step, 30.0);
     assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
 }
 

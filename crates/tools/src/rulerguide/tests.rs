@@ -29,7 +29,7 @@ fn picks_the_guide_within_the_tolerance_unless_hidden_or_locked() {
     // Where they cross, the nearer one.
     assert_eq!(guide_at(&c, Point::new(301.0, 398.0)), Some(0));
     assert_eq!(guide_at(&c, Point::new(305.0, 50.0)), None, "beyond the 3 px tolerance");
-    let hidden = ToolContext { guides: false, ..cx(&d, &s, &p) };
+    let hidden = ToolContext { guides_pickable: false, ..cx(&d, &s, &p) };
     assert_eq!(guide_at(&hidden, Point::new(300.0, 50.0)), None);
 }
 
@@ -905,7 +905,7 @@ fn constrained_snap_crosses_angled_ruler_guides_within_their_span() {
         let targets = Targets::rulers(&cx(&d, &s, &paint));
         let dir = Vec2::new(1.0, 0.0);
         let p = crossing + dir * 3.0;
-        let (q, _) = targets.snap_point_along(p, dir, 2.0);
+        let (q, _) = targets.snap_point_along(p, None, dir, 2.0);
         let expected = if snaps { crossing } else { p };
         assert!(q.distance(expected) < 1e-9, "{crossing:?}, scoped: {scoped}, snapped to {q:?}");
     }

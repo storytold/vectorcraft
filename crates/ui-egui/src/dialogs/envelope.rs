@@ -157,7 +157,7 @@ pub fn open(app: &mut VectorcraftApp, id: &str) -> Result<Value, String> {
     let (kind, fields) = match id {
         MAKE_WARP | RESET_WARP => {
             let warp = info["type"] == "warp";
-            let own = |k: &str, d: f64| if warp { num(k, d) } else { d };
+            let own = |k: &str, d: f64| if warp { num(k, d).clamp(-100.0, 100.0) } else { d };
             let style = if warp { info["style"].clone() } else { json!("arc") };
             let horizontal = if !warp || info["horizontal"] != false { "horizontal" } else { "vertical" };
             (
@@ -601,6 +601,26 @@ mod tests {
             matches!(envelope(&app).1.kind, NodeKind::Envelope { ref kind, .. } if matches!(**kind, EnvelopeKind::Warp { .. })),
             "cancel rolls back"
         );
+    }
+
+    #[test]
+    fn reset_warp_opens_at_the_limits_for_percentages_outside_the_range() {
+        let (mut app, _) = app_with_rect();
+        app.run(MAKE_WARP, json!({})).unwrap();
+        let id = envelope(&app).0;
+        let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        let NodeKind::Envelope { kind, .. } = &mut doc.node_mut(id).unwrap().kind else { panic!("an envelope") };
+        let EnvelopeKind::Warp { bend, h, v, .. } = kind.as_mut() else { panic!("a warp") };
+        (*bend, *h, *v) = (150.0, -130.0, 120.0);
+
+        open(&mut app, RESET_WARP).unwrap();
+        let id = dialog(&app);
+        let fields = json_fields(&app, id);
+        assert_eq!([fields["bend"].as_f64(), fields["h"].as_f64(), fields["v"].as_f64()], [Some(100.0), Some(-100.0), Some(100.0)]);
+        accept(&mut app, id);
+        assert!(open_ids(&app).is_empty());
+        let info = app.run("object.envelope.info", json!({})).unwrap();
+        assert_eq!([info["bend"].as_f64(), info["h"].as_f64(), info["v"].as_f64()], [Some(100.0), Some(-100.0), Some(100.0)]);
     }
 
     #[test]

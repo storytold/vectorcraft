@@ -15,6 +15,61 @@ fn session() -> (Session, u64) {
     (s, id)
 }
 
+/// While an opacity mask is edited, the editing layer neither prints nor counts as art that prints: a
+/// mask shape far left of the masked object moves no page, and the job has the same objects as after the
+/// edit.
+#[test]
+fn the_layer_of_an_edited_mask_does_not_print() {
+    let (mut s, masked) = session();
+    let mask = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"color": "#ffffff", "ids": [mask]})).unwrap();
+    s.execute("print.setup", &json!({"settings": {"artboards": "ignore", "scaling": "tileFull", "autoRotate": false}})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [masked, mask]})).unwrap();
+    s.execute("transparency.editOpacityMask", &json!({"id": masked})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": -300, "y": 20, "width": 40, "height": 40})).unwrap();
+    assert!(s.doc().unwrap().doc.mask_edit.is_some());
+
+    // The object starts at 10, with half of its stroke left of that.
+    let near = |at: &Value| (at.as_f64().unwrap() - 10.0).abs() < 2.0;
+    let preview = s.execute("print.preview", &json!({})).unwrap();
+    assert!(near(&preview["sheets"][0]["area"][0]), "the preview: {}", preview["sheets"][0]);
+    let tiling = s.execute("print.tiling", &json!({})).unwrap();
+    assert!(near(&tiling["pages"][0]["page"][0]), "the pages on the canvas: {}", tiling["pages"][0]);
+    let placed = s.execute("print.tiling.set", &json!({"origin": [20, 20]})).unwrap();
+    assert!(near(&placed["tileOrigin"]["x"]), "10 pt from the printed area: {placed}");
+
+    let objects = |s: &mut Session| vectorcraft_pdf::import(&print(s, json!({})).0).unwrap().node_count();
+    let while_edited = objects(&mut s);
+    s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
+    assert_eq!(objects(&mut s), while_edited);
+}
+
+/// While a symbol without an instance is edited, its art on the editing layer, far left of the object that
+/// prints, moves no page and is not in the job.
+#[test]
+fn the_layer_of_an_edited_symbol_does_not_print() {
+    let (mut s, _) = session();
+    let dot = s.execute("shape.ellipse", &json!({"x": 40, "y": 20, "width": 20, "height": 20})).unwrap()["id"].clone();
+    s.execute("symbol.new", &json!({"name": "Dot", "ids": [dot], "keepArt": true})).unwrap();
+    s.execute("print.setup", &json!({"settings": {"artboards": "ignore", "scaling": "tileFull", "autoRotate": false}})).unwrap();
+    s.execute("symbol.edit", &json!({"name": "Dot", "x": -300, "y": 20})).unwrap();
+    assert!(s.doc().unwrap().doc.symbol_edit.is_some());
+
+    // The rectangle starts at 10, with half of its stroke left of that.
+    let near = |at: &Value| (at.as_f64().unwrap() - 10.0).abs() < 2.0;
+    let preview = s.execute("print.preview", &json!({})).unwrap();
+    assert!(near(&preview["sheets"][0]["area"][0]), "the preview: {}", preview["sheets"][0]);
+    let tiling = s.execute("print.tiling", &json!({})).unwrap();
+    assert!(near(&tiling["pages"][0]["page"][0]), "the pages on the canvas: {}", tiling["pages"][0]);
+    let placed = s.execute("print.tiling.set", &json!({"origin": [20, 20]})).unwrap();
+    assert!(near(&placed["tileOrigin"]["x"]), "10 pt from the printed area: {placed}");
+
+    let objects = |s: &mut Session| vectorcraft_pdf::import(&print(s, json!({})).0).unwrap().node_count();
+    let while_edited = objects(&mut s);
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    assert_eq!(objects(&mut s), while_edited);
+}
+
 #[test]
 fn a_hidden_symbol_root_recovers_its_printed_link_and_warns_until_it_can() {
     use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
@@ -182,12 +237,11 @@ fn print_fallback_warnings_follow_the_selected_sheets() {
     }
 }
 
-#[test]
-fn bitmap_preflight_matches_print_preview_past_the_vector_placement_limit() {
+/// A session whose document places a file that holds `count` placed files without art, each read already.
+fn session_placing(count: usize) -> Session {
     use std::sync::Arc;
 
     use craft_geom::{Affine, Rect};
-    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
     use vectorcraft_doc::{Document, ImageBlob, LinkInfo, Node, NodeId, NodeKind, PlacedDocument};
 
     let (mut s, _) = session();
@@ -206,7 +260,7 @@ fn bitmap_preflight_matches_print_preview_past_the_vector_placement_limit() {
     let data = ImageBlob::new("application/json", b"verified-test-placement".to_vec());
     let mut parent = Document::new(40.0, 40.0);
     let mut children = Vec::new();
-    for i in 0..=MAX_PLACED_READS {
+    for i in 0..count {
         let child = placement(format!("preflight-policy-child-{i}"));
         let id = NodeId(1000 + i as u64);
         parent.images.insert(child.key.clone(), ImageBlob { proxy: Some(preview.clone()), ..data.clone() });
@@ -223,6 +277,31 @@ fn bitmap_preflight_matches_print_preview_past_the_vector_placement_limit() {
     let id = doc.alloc_id();
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(root)))).unwrap();
+    s
+}
+
+/// The warnings of previews in output drawn in pixels say that they count only part of the art when a
+/// placed file that the output shows holds more placed files than are inspected. So does the check of a
+/// document that prints as a bitmap.
+#[test]
+fn pixel_output_warns_when_it_inspects_only_part_of_the_placed_files() {
+    for (count, shown, partial) in [(4096, true, false), (4097, true, true), (4097, false, false)] {
+        let mut s = session_placing(count);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+        std::sync::Arc::make_mut(&mut layer.children_mut().unwrap()[0]).visible = shown;
+        let png = s.execute("document.serialize", &json!({"format": "png", "ppi": 72})).unwrap();
+        let told = png["warnings"].to_string();
+        assert_eq!(told.contains("count only part of the placed artwork"), partial, "{count}, shown: {shown}: {told}");
+        s.execute("print.setup", &json!({"settings": {"advanced": {"printAsBitmap": true}}})).unwrap();
+        let told = s.execute("document.preflight", &json!({"output": "print"})).unwrap()["outputWarnings"].to_string();
+        assert_eq!(told.contains("checked only part of the placed artwork"), partial, "print, {count}, shown: {shown}: {told}");
+    }
+}
+
+#[test]
+fn bitmap_preflight_matches_print_preview_past_the_vector_placement_limit() {
+    let mut s = session_placing(vectorcraft_doc::placed_document::MAX_PLACED_READS + 1);
     for bitmap in [false, true] {
         let settings = json!({"advanced": {"printAsBitmap": bitmap}});
         s.execute("print.setup", &json!({"settings": settings})).unwrap();
@@ -1268,7 +1347,7 @@ fn print_keeps_a_hidden_symbol_root_visible_inside_its_recovered_file_clip() {
 
     let render = || {
         let (reply, art) = cmd::print::preview_with_art(&s, &json!({}), &mut cmd::print::PreviewArtCache::default()).unwrap();
-        let img = Renderer::new().render_region(&art, craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0), 1.0, false);
+        let img = Renderer::new().render_region(&art.doc, craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0), 1.0, false);
         (reply["warnings"].to_string().contains("linked image output as its preview"), img)
     };
     assert!(render().0, "the missing EPS uses its placeholder");

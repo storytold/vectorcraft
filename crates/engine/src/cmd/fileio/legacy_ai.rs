@@ -38,7 +38,7 @@
 //! gradient or pattern fills) and type with rotated characters are always outlines.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Anchor, FillRule, PathData, Point, Rect, SubPath};
@@ -48,6 +48,7 @@ use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_eps::{AiVersion, HiddenObjects};
 
+use super::super::fonts::{UsedFont, flattened_image_fonts};
 use super::super::links::LinkBase;
 use super::super::{Affine, EngineError, NodeId, Result, bad};
 use super::{ArtboardPick, Encoded, Format};
@@ -172,7 +173,7 @@ fn see_through(cmd: &str, p: &Value) -> Result<SeeThrough> {
 
 /// What the format loses against a VectorCraft document, reported with every save.
 const FIDELITY: &str = "a legacy .ai (version 7) keeps layers, groups, compound paths, clipping groups, type, colours, gradients and images, not the rest: save as VectorCraft to keep everything editable";
-const FLATTENED: &str = "transparent images (see-through pixels, an enabled opacity mask, opacity or a blending mode) are flattened with the art under them into opaque images";
+pub(super) const FLATTENED: &str = "transparent images (see-through pixels, an enabled opacity mask, opacity or a blending mode) are flattened with the art under them into opaque images";
 const OMITTED: &str = "transparent images (see-through pixels, an enabled opacity mask, opacity or a blending mode) are left out";
 const SEPARATE: &str = "legacy .ai files have one artboard: each artboard is saved to a file of its own";
 const SYMBOLS_LEFT: &str = "some symbol instances are written without effects and without all the fills and strokes of their art: \
@@ -212,8 +213,10 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
     let created = vectorcraft_doc::metadata::output_time();
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let left_out = super::super::rasterfx::LeftOut::so_far();
     let mut contours = contour_counts();
     let mut uncut = None;
+    let mut fonts = BTreeSet::new();
     let drawn = super::save::DrawnBoxes::of(doc);
     for b in boards {
         let uncut_before = uncut_strokes();
@@ -257,6 +260,8 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
         if fallback {
             note(&mut enc.warnings, vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES);
         }
+        // Flattening gives the images of effects other ids than their objects have.
+        let expanded = (mode == SeeThrough::Flatten && !outline_text).then(|| d.clone());
         if mode == SeeThrough::Flatten {
             expand_image_patterns(&mut d)?;
         }
@@ -265,14 +270,17 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
         if !images.is_empty() {
             if mode == SeeThrough::Flatten {
                 note(&mut enc.warnings, FLATTENED);
-                flatten_images(&mut d, &images)?;
+                flatten_images(&mut d, &images, (!outline_text).then_some(&mut fonts))?;
             } else {
                 // A note on the options: `transparentImages: omit` leaves them out.
                 enc.add_setting_notes([OMITTED.to_string()]);
                 let left_out = images.iter().filter_map(|(_, id)| d.node(*id)).flat_map(image_keys).collect();
                 for (_, id) in images {
+                    let parent = d.position(id).and_then(|(parent, ..)| parent);
                     let _ = d.remove(id); // Inside an image left out before: gone already.
                     omitted.push(id);
+                    // A layer or group whose effects made the image of all its art keeps its own id.
+                    omitted.extend(parent.filter(|p| d.node(*p).and_then(Node::children).is_some_and(|c| c.is_empty())));
                 }
                 // The contour gradients drawn for those images are not in the file.
                 let shown = d.layers.iter().flat_map(|l| image_keys(l)).collect();
@@ -281,7 +289,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
             }
         }
         let o = vectorcraft_eps::LegacyAiOptions { title: doc.info_title().to_owned(), created, hidden, outline_text };
-        let out = vectorcraft_eps::export_legacy_ai(&d, &o).map_err(|e| bad(cmd, e))?;
+        let (out, opened_clips) = super::super::rasterfx::with_opened_clip_warning(|| vectorcraft_eps::export_legacy_ai(&d, &o));
+        let out = out.map_err(|e| bad(cmd, e))?;
+        enc.add_warnings(opened_clips);
         let previews = if placed.is_empty() { vec![] } else { written_preview_warnings(&placed, source.clone(), hidden, &omitted) };
         for w in previews.iter().chain(&out.warnings) {
             note(&mut enc.warnings, w);
@@ -291,6 +301,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
         }
         enc.add_setting_notes(out.setting_notes);
         enc.files.push((Some(b), out.bytes));
+        let art = || Cow::Owned(with_plain_templates(expanded.as_ref().unwrap_or(&d).clone()));
+        let kept = crate::cmd::fonts::KeptType { written: &out.written_type, art: &art };
+        fonts.extend(written_fonts(source.clone(), hidden, &omitted, (!outline_text).then_some(&kept)));
         uncut = written_strokes_warning(source, hidden, uncut_before).or(uncut);
     }
     // Expanding raster effects and flattening images draw the art, and an image the renderer
@@ -301,6 +314,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
     for w in rasterize_band_warning(band_fallbacks).into_iter().chain(contour_warnings(contours)).chain(uncut) {
         note(&mut enc.warnings, w);
     }
+    // The writer bakes only the art of the artboard it writes.
+    super::super::rasterfx::note_left_out(left_out, &mut enc.warnings);
+    enc.warnings.extend(crate::cmd::fonts::export_font_warnings_of(fonts));
     Ok(enc)
 }
 
@@ -309,7 +325,15 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
 /// `hidden` leaves out and of the objects at opacity 0.
 fn written_strokes_warning(d: Document, hidden: HiddenObjects, before: u64) -> Option<&'static str> {
     super::super::rasterfx::uncut_strokes_warning(before)?;
-    super::export::uncut_strokes_warning_over(&written_art(d, hidden), &[], super::export::HiddenArtwork::Included, before)
+    let d = in_one_document(written_art(d, hidden, false));
+    super::export::uncut_strokes_warning_over(&d, &[], super::export::HiddenArtwork::Included, before)
+}
+
+/// The layers of both documents of [`written_art`] in the first, for the checks that count the art of
+/// a whole file once.
+fn in_one_document((mut d, visible): (Document, Option<Document>)) -> Document {
+    d.layers.extend(visible.into_iter().flat_map(|visible| visible.layers));
+    d
 }
 
 /// Those of the warnings `all` about previews of linked files that hold for the art of `d` that its
@@ -318,11 +342,40 @@ fn written_preview_warnings(all: &[String], mut d: Document, hidden: HiddenObjec
     for id in omitted {
         let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
     }
-    let mut d = written_art(d, hidden);
-    for layer in &mut d.layers {
-        make_templates_plain(Arc::make_mut(layer));
-    }
+    let d = in_one_document(written_art_with_templates(d, hidden, false));
     crate::cmd::fonts::drawn_preview_warnings(all, &d, &[], None, super::export::HiddenArtwork::Included)
+}
+
+/// [`written_art`] with its template layers as ordinary layers, which the file holds too.
+fn written_art_with_templates(d: Document, hidden: HiddenObjects, keep_clip_type: bool) -> (Document, Option<Document>) {
+    let (d, visible) = written_art(d, hidden, keep_clip_type);
+    (with_plain_templates(d), visible.map(with_plain_templates))
+}
+
+/// `d` with its template layers, those in symbols included, as ordinary layers.
+fn with_plain_templates(mut d: Document) -> Document {
+    for art in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)) {
+        make_templates_plain(Arc::make_mut(art));
+    }
+    d
+}
+
+/// The fonts of the type in the art of `d` that its file holds as outlines or pixels. Type that the
+/// effects of its object move off the artboard isn't in the file, and neither are the objects
+/// `omitted`, whose images are left out. `kept`: the type of a file without `outlineText`.
+fn written_fonts(
+    mut d: Document,
+    hidden: HiddenObjects,
+    omitted: &[NodeId],
+    kept: Option<&crate::cmd::fonts::KeptType<'_>>,
+) -> std::collections::BTreeSet<crate::cmd::fonts::UsedFont> {
+    for id in omitted {
+        let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
+    }
+    let page = d.artboards.first().map(|a| [a.rect]);
+    let page = page.as_ref().map(|page| &page[..]);
+    let (d, visible) = written_art_with_templates(d, hidden, true);
+    [Some(d), visible].iter().flatten().flat_map(|d| crate::cmd::fonts::legacy_ai_fonts(d, &d.layers, page, kept)).collect()
 }
 
 /// Make the template layers in layer or group `n`, and `n` itself, ordinary layers.
@@ -336,14 +389,31 @@ fn make_templates_plain(n: &mut Node) {
 }
 
 /// `d` without the art that the writer leaves out: the hidden objects that `hidden` leaves out and
-/// the objects at opacity 0.
-fn written_art(mut d: Document, hidden: HiddenObjects) -> Document {
+/// the objects at opacity 0. `keep_clip_type` retains the source of clipping outlines for font checks.
+/// A hidden layer is written with the hidden objects in it and in the symbols and patterns it shows.
+/// When `hidden` leaves those objects out elsewhere, the first document has the hidden layers and the
+/// second the visible ones.
+fn written_art(mut d: Document, hidden: HiddenObjects, keep_clip_type: bool) -> (Document, Option<Document>) {
     let omit = matches!(hidden, HiddenObjects::Omit);
     d.layers.retain(|l| paints(l));
-    for layer in &mut d.layers {
-        // A hidden layer is written with the hidden objects in it.
-        let omit = omit && layer.visible;
-        drop_unwritten(Arc::make_mut(layer), omit, false);
+    if !omit || d.layers.iter().all(|l| l.visible) {
+        return (without_unwritten(d, omit, keep_clip_type), None);
+    }
+    let mut visible = d.clone();
+    visible.layers.retain(|l| l.visible);
+    d.layers.retain(|l| !l.visible);
+    (without_unwritten(d, false, keep_clip_type), Some(without_unwritten(visible, true, keep_clip_type)))
+}
+
+/// `d` without the members of its layers, symbols and patterns that the writer leaves out: those at
+/// opacity 0, and with `omit` the hidden ones.
+fn without_unwritten(mut d: Document, omit: bool, keep_clip_type: bool) -> Document {
+    for pattern in &mut d.patterns {
+        pattern.art.retain(|n| paints(n) && (n.visible || !omit));
+    }
+    let patterns = d.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
+    for art in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(patterns) {
+        drop_unwritten(Arc::make_mut(art), omit, false, keep_clip_type);
     }
     d
 }
@@ -356,12 +426,12 @@ fn paints(n: &Node) -> bool {
 /// Take the members the writer leaves out ([`paints`], and hidden ones with `omit`) out of layer or
 /// group `n`. The fills, strokes and effects of a layer or group (`n`'s own, or with `shaping` those
 /// of one around it) can take in the shapes of members at opacity 0, which stay then.
-fn drop_unwritten(n: &mut Node, omit: bool, shaping: bool) {
+fn drop_unwritten(n: &mut Node, omit: bool, shaping: bool, keep_clip_type: bool) {
     let shaping = shaping || !n.appearance.items.is_empty() || !n.appearance.effects.is_empty();
     let clip_at = n.clipping_path_index();
     let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &mut n.kind else { return };
     // One that paints nothing in the file still clips.
-    if let Some(clip) = clip_at.and_then(|at| children.get_mut(at)).filter(|c| !c.visible && omit || !paints(c)) {
+    if !keep_clip_type && let Some(clip) = clip_at.and_then(|at| children.get_mut(at)).filter(|c| !c.visible && omit || !paints(c)) {
         super::export::keep_clip_outline(Arc::make_mut(clip));
     }
     let mut at = 0;
@@ -372,7 +442,7 @@ fn drop_unwritten(n: &mut Node, omit: bool, shaping: bool) {
         clipping || ((shaping || paints(c)) && (c.visible || !omit))
     });
     for c in children {
-        drop_unwritten(Arc::make_mut(c), omit, shaping);
+        drop_unwritten(Arc::make_mut(c), omit, shaping, keep_clip_type);
     }
 }
 
@@ -653,7 +723,7 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId], h
             // The stroke of the clipping path that is above the clipping group is not in that group.
             let apart = i == at && clipped.is_some();
             let clip = n.clipping_path();
-            let stroke = || clip.filter(|_| !apart).and_then(|c| c.clip_paint().stroke);
+            let stroke = || clip.filter(|_| !apart).and_then(|c| vectorcraft_render::effects::shown_clip_paint(c).stroke);
             // The clipping path paints its fill under the art, wherever it is among the members.
             let above = n.children().into_iter().flatten().skip_while(|c| c.id != *inside).skip(1);
             let mut members = above.filter(|c| clip.is_none_or(|clip| clip.id != c.id));
@@ -827,8 +897,10 @@ fn separate_changed_clip(d: &mut Document, id: NodeId, places: &HashSet<NodeId>)
     let Some(children) = container.children_mut() else { return };
     let clip = children.remove(clip_at);
     // An empty region hides the art it clips.
-    let region = vectorcraft_render::effects::clip_region_path(&clip).filter(|p| p.path_data().is_some_and(|p| !p.is_empty()));
-    let paint = clip.clip_paint();
+    let region = vectorcraft_render::effects::clip_region_path(&clip);
+    let mut paint = clip.clip_paint();
+    paint.stroke = clip.strokes_over_clip(paint.stroke.take(), || region.is_some());
+    let region = region.filter(|p| p.path_data().is_some_and(|p| !p.is_empty()));
     let mut piece = |part: Node| {
         let mut part = d.reid(&part);
         part.set_clipping_path(false);
@@ -939,11 +1011,11 @@ fn transparent(d: &Document, id: NodeId) -> bool {
 /// Replace each of `images` (from [`see_through_images`]) with an opaque image of what shows
 /// where it is, clipped to where it changes that; one that changes nothing is left out. Each is
 /// rendered from `d` as it was, so images over one another flatten as they look.
-fn flatten_images(d: &mut Document, images: &[(usize, NodeId)]) -> Result<()> {
+fn flatten_images(d: &mut Document, images: &[(usize, NodeId)], mut fonts: Option<&mut BTreeSet<UsedFont>>) -> Result<()> {
     let src = d.clone();
     for &(at, id) in images {
         let Some((parent, idx, _)) = d.position(id) else { continue };
-        let flat = flattened(&src, at, id)?;
+        let flat = flattened(&src, at, id, fonts.as_deref_mut())?;
         d.remove(id)?;
         if let Some(flat) = flat {
             let png = flat.png;
@@ -984,7 +1056,7 @@ const SMOOTH: f64 = 0.35;
 /// The image `id` (the `at`th node in paint order of `src`) flattened: `src` drawn up to and
 /// including it, over white, cropped and clipped to the cells where drawing it changes the
 /// result. `None` when it changes nothing.
-fn flattened(src: &Document, at: usize, id: NodeId) -> Result<Option<Flat>> {
+fn flattened(src: &Document, at: usize, id: NodeId, fonts: Option<&mut BTreeSet<UsedFont>>) -> Result<Option<Flat>> {
     let (Some(n), Some(bounds)) = (src.node(id), src.bounds_of(&[id], true)) else { return Ok(None) };
     let NodeKind::Image(im) = &n.kind else { return Ok(None) };
     // The image's own resolution (points per pixel from its placement).
@@ -1058,6 +1130,9 @@ fn flattened(src: &Document, at: usize, id: NodeId) -> Result<Option<Flat>> {
                 clip.subpaths.push(SubPath::new(anchors, true));
             }
         }
+    }
+    if let Some(fonts) = fonts {
+        fonts.extend(flattened_image_fonts(&without, &clip));
     }
     let xf = Affine::translate(at(px0, py0).to_vec2()) * Affine::scale(1.0 / scale);
     Ok(Some(Flat { png, width: crop.width, height: crop.height, xf, clip }))

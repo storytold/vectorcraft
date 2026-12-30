@@ -633,6 +633,46 @@ fn synthetic_pointer_rejects_an_unknown_kind_before_any_event_runs() {
     }
 }
 
+/// `ui.pointer` refuses a screen position too large for the screen's 32-bit coordinates before any of the packet's
+/// events runs, and takes the same number as a document position. A `leave` needs no position and ends the hover.
+#[test]
+fn synthetic_pointer_refuses_a_far_screen_position_and_leaves_the_canvas() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    assert!(app.canvas_view().is_none());
+    let r = input_request(&mut app, "ui.pointer", json!({"events": [{"kind": "leave", "space": "screen"}]}));
+    assert_eq!(r["ok"], true, "{r}");
+    let ctx = crate::testing::ui_context();
+    crate::testing::synthetic::key_frame(&mut app, &ctx, vec![]);
+    let center = app.canvas_view().unwrap().rect.center();
+    assert_eq!(input_request(&mut app, "ui.tool.select", json!({"tool": "anchorEraserBrush"}))["ok"], true);
+    let circles = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.overlays(view).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Path { .. })).count()
+    };
+    let near = json!({"kind": "move", "x": center.x, "y": center.y, "space": "screen"});
+    for (axis, far) in [("x", 1e300), ("y", -1e39), ("x", 1_000_001.0)] {
+        let mut event = near.clone();
+        event[axis] = json!(far);
+        let r = input_request(&mut app, "ui.pointer", json!({"events": [near, event]}));
+        assert_eq!(r["ok"], false, "{event}: {r}");
+        assert!(r["error"].as_str().is_some_and(|e| e.starts_with(&format!("`{axis}` must be from"))), "{r}");
+        assert_eq!(circles(&mut app), 0, "{event}: the first move does not run");
+    }
+    let r = input_request(&mut app, "ui.pointer", json!({"events": [{"kind": "leave", "x": 1e300, "space": "screen"}]}));
+    assert_eq!(r["ok"], false, "{r}");
+    for (events, shown) in [
+        (json!([near]), 1),
+        (json!([{"kind": "leave"}]), 0),
+        (json!([{"kind": "move", "x": 1_000_001, "y": 5}]), 1),
+        (json!([{"kind": "leave", "space": "screen"}]), 0),
+    ] {
+        let r = input_request(&mut app, "ui.pointer", json!({"events": events}));
+        assert_eq!(r["ok"], true, "{events}: {r}");
+        assert_eq!(circles(&mut app), shown, "{events}");
+    }
+}
+
 /// `ui.pointer` replies with the key object: a click on one of two selected objects makes it
 /// the key, and a click on the key again lets it go.
 #[test]

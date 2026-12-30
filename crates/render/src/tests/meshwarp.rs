@@ -572,6 +572,101 @@ fn outline_mode_paints_a_distorted_images_pixels_once_where_its_pieces_overlap()
     assert_eq!(off, vec![], "outline alpha against preview alpha");
 }
 
+/// A distorted image has the same pixels with each piece's layers over the piece alone as with layers over
+/// the whole picture, also in a clip group where art that blends makes the clip a clip path of each drawing.
+#[test]
+fn the_size_of_a_pieces_layers_changes_no_pixel_of_a_distorted_image() {
+    let drawn = |clipped: bool, outline: bool, whole: bool| {
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert("pic".into(), ImageBlob::png(png_of(32, [255, 0, 0, 160])));
+        d.setup.outline_images = true;
+        let (placement, xf) = (Default::default(), Affine::IDENTITY);
+        let im = ImageObject { key: "pic".into(), width: 32, height: 32, xf, link: None, placement, pixels: None };
+        let mut art = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        // The image reaches past the picture on the left.
+        art.set_image_corners([(-20.0, 3.3), (97.0, 0.0), (90.0, 95.0), (10.0, 99.5)].map(|(x, y)| Point::new(x, y))).unwrap();
+        if clipped {
+            let clip = Node::path(d.alloc_id(), craft_geom::shapes::ellipse(Rect::new(25.0, 25.0, 75.0, 75.0)), Appearance::default());
+            let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+            let mut blends = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(48.0, 48.0, 52.0, 52.0)), white);
+            blends.blend = vectorcraft_color::BlendMode::Multiply;
+            let children = [clip, art, blends].map(Arc::new).to_vec();
+            art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+        }
+        d.insert(Some(d.layers[0].id), 0, art).unwrap();
+        crate::group::WHOLE_LAYERS.set(whole);
+        let options = RenderOptions { outline, background: None, ..Default::default() };
+        let image = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &options);
+        crate::group::WHOLE_LAYERS.set(false);
+        assert!(image.pixel(40, 40)[3] > 100, "clipped {clipped}, outline {outline}: the image is drawn");
+        image
+    };
+    for (clipped, outline) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (bounded, whole) = (drawn(clipped, outline, false), drawn(clipped, outline, true));
+        let differs = (0..100).flat_map(|y| (0..100).map(move |x| (x, y))).find(|&(x, y)| bounded.pixel(x, y) != whole.pixel(x, y));
+        let shown = differs.map(|(x, y)| (x, y, bounded.pixel(x, y), whole.pixel(x, y)));
+        assert_eq!(shown, None, "clipped {clipped}, outline {outline}: the first pixel that differs");
+    }
+}
+
+/// A stroke on the clipping path of a warped image's piece is drawn past the piece, at its whole width.
+#[test]
+fn the_stroke_of_a_warp_pieces_clipping_path_reaches_past_the_piece() {
+    let blue_beside = |width: f64| {
+        let d = warped(&|p| p, false, false, |g| {
+            let last = Arc::make_mut(g.children_mut().unwrap().last_mut().unwrap());
+            let clip = Arc::make_mut(&mut last.children_mut().unwrap()[0]);
+            clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 0.0, 1.0)), width).into();
+        });
+        let drawn = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { background: None, ..Default::default() });
+        // The last piece lies in the cell (70, 70)–(90, 90).
+        let beside = (0..100).flat_map(|y| (0..100).map(move |x| (x, y))).filter(|&(x, y)| x < 67 || y < 67);
+        beside.filter(|&(x, y)| drawn.pixel(x, y)[2] > 200).count()
+    };
+    assert_eq!(blue_beside(0.0), 0);
+    assert!(blue_beside(10.0) > 20, "{} blue pixels beside the piece", blue_beside(10.0));
+}
+
+/// Each piece of a distorted image is drawn in layers over the piece alone, in the preview and in Show
+/// Images in Outline Mode: layers over the whole picture take as many times the image's pixels as it has
+/// pieces.
+#[test]
+fn the_layers_of_a_distorted_images_pieces_cover_the_pieces_alone() {
+    let mut d = Document::new(800.0, 100.0);
+    d.images.insert("pic".into(), ImageBlob::png(png_of(32, [255, 0, 0, 255])));
+    d.setup.outline_images = true;
+    let im = ImageObject { key: "pic".into(), width: 32, height: 32, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    n.set_image_corners([(0.0, 0.0), (800.0, 0.0), (720.0, 100.0), (80.0, 100.0)].map(|(x, y)| Point::new(x, y))).unwrap();
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    for outline in [false, true] {
+        crate::group::PIECE_LAYERS.with_borrow_mut(Vec::clear);
+        let options = RenderOptions { outline, background: None, ..Default::default() };
+        let drawn = Renderer::new().render(&d, 800, 100, Affine::IDENTITY, &options);
+        assert!(drawn.pixel(400, 50)[3] > 250, "outline {outline}: the image is drawn");
+        let areas = crate::group::PIECE_LAYERS.with_borrow(Vec::clone);
+        assert!(areas.len() > 100, "outline {outline}: {} layers", areas.len());
+        let whole = 800.0 * 100.0;
+        let covered: f64 = areas.iter().sum();
+        assert!(covered < 0.1 * whole * areas.len() as f64, "outline {outline}: {covered} pixels in {} layers", areas.len());
+        if outline {
+            crate::group::PIECE_LAYERS.with_borrow_mut(Vec::clear);
+            let (left, top) = (384, 32);
+            let view = Affine::translate((-f64::from(left), -f64::from(top)));
+            let crop = Renderer::new().render(&d, 32, 32, view, &options);
+            let layers = crate::group::PIECE_LAYERS.with_borrow(Vec::len);
+            assert!(layers < areas.len() / 4, "{layers} layers in the crop, {} in the whole image", areas.len());
+            for y in 0..32 {
+                for x in 0..32 {
+                    let (a, b) = (crop.pixel(x, y), drawn.pixel(left + x, top + y));
+                    let apart = [0, 1, 2, 3].map(|c| a[c].abs_diff(b[c])).into_iter().max();
+                    assert!(apart <= Some(1), "crop pixel ({x}, {y}): {a:?} for {b:?}");
+                }
+            }
+        }
+    }
+}
+
 /// The sides kept for the pieces of bent images do not keep the pieces: they are freed when the
 /// cache that counts their bytes drops them.
 #[test]
@@ -604,6 +699,29 @@ fn the_canvas_cuts_a_distorted_images_mesh_for_the_zoom() {
     // takes a finer mesh than an unscaled one.
     let (plain, stretched) = (pieces(1.0), r_pieces(&n, Affine::scale_non_uniform(16.0, 1.0 / 16.0)));
     assert!(stretched > plain, "{stretched} {plain}");
+}
+
+/// The opacity mask of a warp piece is white in the color model of its document. A mask that shows as
+/// white gives the piece its shape, whatever the model and the swatch, and one with ink or gray does not.
+#[test]
+fn a_mask_that_shows_white_in_any_color_model_is_a_white_shape() {
+    let swatch = |color, tint| Paint::Solid { color, swatch: Some("Paper".into()), tint };
+    let cases = [
+        ("RGB white", Paint::solid(Color::WHITE), true),
+        ("CMYK without ink", Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), true),
+        ("gray without ink", Paint::solid(Color::gray(0.0)), true),
+        ("Lab white", Paint::solid(Color::lab(100.0, 0.0, 0.0)), true),
+        ("a Lab yellow", Paint::solid(Color::lab(97.0, 0.0, 60.0)), false),
+        ("a white swatch at half its tint", swatch(Color::cmyk(0.0, 0.0, 0.0, 0.0), 0.5), true),
+        ("light gray", Paint::solid(Color::gray(0.1)), false),
+        ("a yellow swatch", swatch(Color::cmyk(0.0, 0.0, 0.5, 0.0), 1.0), false),
+    ];
+    for (what, paint, white) in cases {
+        let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let art = Node::path(NodeId(1), shape, Appearance::basic(paint, Paint::None, 0.0));
+        let mask = vectorcraft_doc::OpacityMask::new(art, true);
+        assert_eq!(crate::blobs::white_shape_mask(&mask), white, "{what}");
+    }
 }
 
 fn r_pieces(n: &std::sync::Arc<Node>, view: Affine) -> usize {

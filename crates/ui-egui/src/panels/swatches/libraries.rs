@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -12,13 +13,14 @@ use vectorcraft_color::libraries::{BuiltinLibrary, GRADIENT_LIBRARIES, SWATCH_LI
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint, Swatch, SwatchLibrary};
 use vectorcraft_doc::{Document, inks};
 use vectorcraft_engine::cmd::patternlib::{CATEGORY as PATTERN_CATEGORY, PATTERN_LIBRARIES};
-use vectorcraft_engine::cmd::swatchlib;
+use vectorcraft_engine::cmd::swatchlib::{self, LabSpots};
 
 use super::actions::deletable;
 use super::library_panel::{self, LibraryKey, LibraryKind, LibraryRef, Row};
 use super::{describe, item, kind_icons, paint_swatch, selected};
 use crate::VectorcraftApp;
 use crate::menus::{Node, Sep, c, cp, sub};
+use crate::panels::memo::Memo;
 
 fn library_refs(libs: Vec<swatchlib::LibraryInfo>) -> Vec<LibraryRef> {
     libs.into_iter().map(|l| LibraryRef { submenu: library_panel::submenu(l.category), id: l.id, name: l.name }).collect()
@@ -104,6 +106,36 @@ pub(crate) struct TileInputs {
     patterns: PatternSources,
     /// The swatches the gradient swatches link to, whose spot inks print over each other.
     inks: LinkedInks,
+    /// The Lab spot colors the tints and gradients link to, and how the active document shows them.
+    labs: LabInks,
+}
+
+/// The Lab spot colors of a library as the active document's Spot Colors option shows them.
+struct LabInks {
+    /// Those the library's tints and gradients link to.
+    linked: LabSpots,
+    /// Whether the document shows Lab spot colors in Lab values, not CMYK values; `None` without a document.
+    lab_values: Option<bool>,
+}
+
+impl LabInks {
+    /// `w`'s paint in the colors it has in the document once it is added; `None` when it has them.
+    fn shown(&self, w: &Swatch) -> Option<Paint> {
+        match w.paint {
+            Paint::Solid { color: color @ Color::Lab { .. }, swatch: None, .. } if self.lab_values == Some(false) && w.spot => {
+                Some(Paint::solid(Document::cmyk_ink(color)))
+            }
+            _ => self.linked.shown(&w.paint),
+        }
+    }
+}
+
+/// By the names and Lab colors, as `Debug` writes them, and the option.
+impl MemoProps for LabInks {
+    fn key(&self, key: &mut MemoKey) {
+        format!("{:?}", self.linked).key(key);
+        self.lab_values.key(key);
+    }
 }
 
 /// The swatches that a library's gradients between two swatches link to, by the name the library gives them: the name
@@ -162,10 +194,24 @@ impl MemoProps for LinkedInks {
     }
 }
 
-/// The documents a library's pattern swatches draw from, by swatch name.
+/// The documents a library's pattern swatches draw from, by swatch name, as the active document shows them
+/// ([`shown_source`]).
 struct PatternSources(HashMap<String, Arc<Document>>);
 
-/// Covered by the browser's rows: they name the library, whose pattern documents stay as it loaded them.
+/// `src`, the document that holds a library's patterns, with their art in the colors that `doc`, the active document,
+/// shows it in ([`swatchlib::shown_patterns`]), which are made once for each Spot Colors option and color settings.
+fn shown_source(doc: Option<&Document>, src: Arc<Document>) -> Arc<Document> {
+    thread_local! {
+        static SHOWN: RefCell<Memo<Document, Option<Arc<Document>>>> = RefCell::default();
+    }
+    let Some(d) = doc.filter(|d| !(d.spot_use_lab && src.spot_use_lab)) else { return src };
+    let stamp = crate::panels::color_key() ^ u64::from(d.spot_use_lab);
+    let shown = SHOWN.with(|memo| memo.borrow_mut().get(&src, stamp, || swatchlib::shown_patterns(d, &src).map(Arc::new)));
+    (*shown).clone().unwrap_or(src)
+}
+
+/// Covered by the browser's rows, which name the library, whose pattern documents stay as it loaded them, and by
+/// [`TileInputs`]' color settings and Lab spot colors, which [`shown_source`] reads.
 impl MemoProps for PatternSources {
     fn key(&self, _: &mut MemoKey) {}
 }
@@ -222,8 +268,9 @@ impl LibraryKind for SwatchLibraries {
     fn needs_thumb_context(item: &Self::Item) -> bool {
         match &item.paint {
             Paint::Pattern { .. } => true,
-            Paint::Gradient(g) => g.gradient.mixes_inks(),
-            _ => false,
+            Paint::Gradient(g) => g.gradient.stops.iter().any(|s| s.swatch.is_some()),
+            Paint::Solid { swatch, .. } => swatch.is_some(),
+            Paint::None => false,
         }
     }
     /// A built-in library's swatch or color group in the UI language, a numbered one ("Warm Gray
@@ -243,20 +290,25 @@ impl LibraryKind for SwatchLibraries {
     }
     fn thumbs(app: &VectorcraftApp, lib: &Self::Lib, context_items: &[library_panel::ItemIndex]) -> TileInputs {
         let items = || context_items.iter().filter_map(|&index| Self::item_at(lib, index));
-        let sources = items().filter_map(|w| swatchlib::pattern_source(&app.session, w).map(|doc| (w.name.clone(), doc)));
+        let doc = app.session.active().map(|st| &*st.doc);
+        let sources = items().filter_map(|w| swatchlib::pattern_source(&app.session, w).map(|src| (w.name.clone(), shown_source(doc, src))));
         let patterns = PatternSources(sources.collect());
         let gradients = items().filter_map(|w| match &w.paint {
-            Paint::Gradient(g) => Some(&g.gradient),
+            Paint::Gradient(g) if g.gradient.mixes_inks() => Some(&g.gradient),
             _ => None,
         });
-        let inks = LinkedInks::of(app.session.active().map(|st| &*st.doc), lib, gradients);
-        TileInputs { cmyk: crate::panels::color::cmyk_document(app), colors: crate::panels::color_key(), patterns, inks }
+        let inks = LinkedInks::of(doc, lib, gradients);
+        let linked = doc.map(|d| LabSpots::of(d, lib, items().map(|w| &w.paint))).unwrap_or_default();
+        let labs = LabInks { linked, lab_values: doc.map(|d| d.spot_use_lab) };
+        TileInputs { cmyk: crate::panels::color::cmyk_document(app), colors: crate::panels::color_key(), patterns, inks, labs }
     }
     /// The swatch's tile as the active document shows its colors; a pattern library's pattern, or a loaded library's,
     /// drawn from the library, and a gradient's spot inks side by side printed over each other.
     fn thumb(inputs: &TileInputs, cx: &ContentPainterCx<'_>, rect: Rect, w: &Swatch) {
-        let shown = inputs.inks.shown(&w.paint, inputs.cmyk);
-        let paint = shown.as_ref().unwrap_or(&w.paint);
+        let recolored = inputs.labs.shown(w);
+        let own = recolored.as_ref().unwrap_or(&w.paint);
+        let shown = inputs.inks.shown(own, inputs.cmyk);
+        let paint = shown.as_ref().unwrap_or(own);
         paint_swatch(cx, rect, paint, inputs.cmyk, false, (w.global, w.spot), inputs.patterns.0.get(&w.name));
     }
     fn drags() -> bool {

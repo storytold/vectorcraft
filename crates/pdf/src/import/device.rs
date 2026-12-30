@@ -199,6 +199,25 @@ impl Builder<'_> {
         same.then(move || (Arc::make_mut(last), written))
     }
 
+    /// Is what is drawn now an element of a knockout group that is in another one, or that holds art before
+    /// the object drawn last?
+    fn draws_over_elements(&self) -> bool {
+        if self.open_groups.draws_elements_inside() {
+            return true;
+        }
+        if !self.open_groups.draws_elements() {
+            return false;
+        }
+        let mut held = self.masked.art.len();
+        for frame in self.stack.iter().rev() {
+            held = held.saturating_add(frame.children.len());
+            if held > 1 || matches!(frame.kind, FrameKind::Group { .. }) {
+                break;
+            }
+        }
+        held > 1
+    }
+
     /// The area the clips open now, the boxes of forms among them, leave of what the interpreter
     /// draws.
     fn clipped_view(&self) -> craft_geom::Rect {
@@ -665,7 +684,7 @@ impl<'a> Device<'a> for Builder<'_> {
             PathDrawMode::Stroke(props) => {
                 let mut st = stroke_layer(paint, opacity, props, scales, self.strokes_in_range);
                 st.overprint = overprint;
-                let inside = self.open_groups.draws_elements_inside();
+                let inside = self.draws_over_elements();
                 // The fill just drawn that this strokes the outline of.
                 let filled = self.take_filled(&bp).filter(|_| band.is_none() && boxed.is_none());
                 if let Some(outline) = outline {

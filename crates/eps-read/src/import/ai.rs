@@ -34,6 +34,7 @@ pub(crate) mod plates;
 mod read;
 mod style;
 mod type_paint;
+mod type_places;
 
 use std::io::Read as _;
 
@@ -48,14 +49,15 @@ pub use blend::blend_work;
 pub(crate) use blend::{DRAWN as BLEND_DRAWN, DrawnSteps, StepRoom, TypedBlends, for_copies, keep_rescaled_steps, scaled_distance};
 pub use blend::{
     EVEN_ALONG_CURVES_KEY, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_KEYS as MAX_BLEND_KEYS, MAX_TYPED_BLENDS, PLUGIN as BLEND_PLUGIN, blend_reads,
-    holds_blend, holds_type, laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read, wrapped_around,
+    holds_blend, holds_type, laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read,
 };
-pub(crate) use brush::art_weight;
 pub use brush::{
-    BrushesRead, MANAGER_NAME as BRUSH_MANAGER, brushes_kept, plugin_name as brush_plugin_name, read_brush_object, turn_over as turn_brush_art_over,
+    BrushWork, BrushesRead, MANAGER_NAME as BRUSH_MANAGER, brushes_kept, plugin_name as brush_plugin_name, read_brush_object,
+    turn_over as turn_brush_art_over,
 };
 #[cfg(any(test, feature = "work-count"))]
 pub use brush::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
+pub(crate) use brush::{art_weight, is_brush_loss};
 #[cfg(any(test, feature = "work-count"))]
 pub use brushed_type::BRUSH_CHECKS_MADE;
 pub use brushed_type::{MAX_BRUSHED_ART, MAX_BRUSHED_TYPE, MAX_FLOWED_TEXT, art_strokes, draws_as_look, flow_left, shows_nothing};
@@ -74,6 +76,7 @@ pub use envelope::{
     CopyChecks, GridPoint as EnvelopeGridPoint, KEEP_STROKE_WEIGHT_KEY, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, WARPED_TYPE_DRAWN, WarpedTypeSave,
     copies as transform_copies, last_copy_shows, outline as envelope_outline, replaceable, upright as envelope_upright, warps,
 };
+pub use envelope::{MAX_PAGE_COMPARISONS, compared_pages, page_comparisons};
 pub(crate) use envelope::{MAX_SOLID as ENVELOPE_MAX_SOLID, fitted_any};
 #[cfg(any(test, feature = "work-count"))]
 pub use envelope::{OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
@@ -81,7 +84,8 @@ pub use envelope::{PathShares, aligns_dashes, bends_path, dashed_path_opens_live
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
-pub use image_look::{ImageLook, blurs_follow, checks_needed as image_checks, image_draws_as, stores_too_many};
+pub use image_look::{ImageLook, blurs_follow, checks_needed as image_checks, image_draws_as, stores_too_many, without_raster_effects};
+pub use masked_type::shown_in_masks;
 pub use mesh::{MAX_LINK_BYTES as MAX_MESH_LINK_BYTES, MAX_SIDE as MAX_MESH_SIDE, links_swatch as mesh_links_swatch, mesh_reads};
 pub(crate) use obj::SWATCH_NAMES_SHORTENED;
 pub use obj::{NameEncoding, Names, short_swatch_name};
@@ -94,14 +98,11 @@ pub use read::MAX_AI_ART_COORD;
 pub use read::MAX_OUTLINE_LINES;
 #[cfg(any(test, feature = "work-count"))]
 pub use read::objects_read;
-pub use read::outlines_countable;
 #[cfg(test)]
 pub use read::read;
-#[cfg(test)]
-pub(crate) use read::with_image_limits;
 pub(crate) use read::{
-    APPEARANCE_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, NESTED_MASK_LEFT_OUT, PATH_EFFECTS_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT,
-    TYPE_STYLE_UNREAD,
+    APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, FONT_NAMES_CUT, GROUP_CLIPS_NOT_JOINED, GROUP_FILLS_CUT, INSTANCE_CHANGES_LEFT_OUT,
+    NESTED_MASK_LEFT_OUT, PATH_EFFECTS_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, TYPE_STYLE_UNREAD,
 };
 pub use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
@@ -110,16 +111,19 @@ pub use read::{
     read_style_list, reshapes_whole, symbol_art_member,
 };
 pub use read::{
-    BindingRef, Brushes, GraphicStyles, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage,
-    STYLES_UNREAD, Structure, Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside,
-    read_in, symbols, variables,
+    BindingRef, Brushes, GraphicStyles, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PLACED_COPIES_LEFT_OUT, PaletteSwatches,
+    PlacedEps, PlacedPage, STYLES_UNREAD, Structure, Symbols, TypeFills, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes,
+    graphic_styles, palette, read_beside, read_in, symbols, variables,
 };
 pub use read::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub use read::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
 pub(crate) use read::{
-    MAX_PLACED_ELSEWHERE, default_black, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, program_artboard, read_eps_locks,
-    read_leaving_out, read_locks, read_over_page, read_program, scale_perspective, shortened_inks, slot_frame, slot_of, take_plane,
+    MAX_PLACED_ELSEWHERE, default_black, font_name, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, program_artboard,
+    read_eps_locks, read_leaving_out, read_locks, read_over_page, read_program, scale_perspective, shortened_inks, slot_frame, slot_of, take_plane,
 };
+pub use read::{compared_in_mask, outlines_countable};
+#[cfg(test)]
+pub(crate) use read::{with_image_limits, with_placed_document_limit};
 #[cfg(any(test, feature = "work-count"))]
 pub use style::ART_STYLE_PARSES;
 pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
@@ -129,8 +133,11 @@ pub use style::{
     MAX_LISTED, MAX_LISTED_NAME, MAX_PATH_WARPS, affine as affine_corners, path_row_takes, pathfinder_command, pathfinder_precision,
     pathfinder_removes_unpainted, warp_number,
 };
+pub use type_places::{GradientLook, GradientPlaces, GradientRow, gradient_rows_to_place, type_gradient_places};
+
 #[cfg(test)]
 pub(crate) use type_paint::MAX_TYPE_PAINT;
+pub(crate) use type_paint::PaintRoom;
 #[cfg(any(test, feature = "work-count"))]
 pub use type_paint::with_type_paint_limit;
 pub use type_paint::{TYPE_PAINTS_LEFT_OUT, TypePaint, gradient_size, type_paint_limit};
@@ -536,6 +543,31 @@ fn too_large_at(limit: u64) -> String {
     format!("it decompresses to more than {} MB", limit >> 20)
 }
 
+/// The kinds of art that [`unread_error`] and the notes on art that is left out list, beside operators in backticks. The
+/// interface translates each one by its name here, so a kind that a reader records needs an entry.
+pub const UNREAD_KINDS: [&str; 13] = [
+    "gradient meshes it can't read",
+    "opacity masks",
+    "opacity masks of text of an older format version",
+    "opacity masks without an owning object",
+    "opacity masks without readable art",
+    "pattern fills",
+    "patterns inside patterns",
+    "placed files",
+    "symbols",
+    "text of an older format version",
+    "type in a pattern",
+    "very large images",
+    "whole blends and masked objects with symbols that are left out",
+];
+
+/// The entry of [`unread_error`]'s list for the operators the reader doesn't know: `{ops}` is the operators, each in
+/// backticks, separated by commas.
+pub const UNKNOWN_OPERATORS: &str = "operators VectorCraft doesn't know ({ops})";
+
+/// The kind of art that is left out with its dictionary, whose type, `{type}`, the reader doesn't know.
+pub const UNKNOWN_PART: &str = "art in a part of the file that VectorCraft doesn't know (`{type}`)";
+
 /// Name the unread kinds that keep a file from opening without page art.
 pub(super) fn unread_error<'a>(unread: impl Iterator<Item = &'a String>) -> String {
     use std::collections::BTreeSet;
@@ -544,7 +576,7 @@ pub(super) fn unread_error<'a>(unread: impl Iterator<Item = &'a String>) -> Stri
     let (ops, other): (Vec<&str>, Vec<&str>) = kinds.into_iter().partition(|k| k.starts_with('`'));
     let mut list: BTreeSet<String> = other.into_iter().map(String::from).collect();
     if !ops.is_empty() {
-        list.insert(format!("operators VectorCraft doesn't know ({})", ops.join(", ")));
+        list.insert(UNKNOWN_OPERATORS.replace("{ops}", &ops.join(", ")));
     }
     let list: Vec<&str> = list.iter().map(String::as_str).collect();
     format!("it has {}, which VectorCraft doesn't read from it yet", join_and(&list))

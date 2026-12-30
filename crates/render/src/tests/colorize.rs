@@ -2687,9 +2687,9 @@ fn opaque_tint_decode_reduction_converts_samples_before_averaging() {
             }
             let _restore = Restore;
             crate::paint::TEST_ALLOWANCE.with(|v| v.set(Some(800 * 800)));
-            let refused = crate::paint::with_decode_room(0, || crate::paint::decode_reduced_tinted(&bytes, &tint));
+            let refused = crate::paint::with_decode_room(0, || crate::paint::decode_reduced_tinted(&bytes, &tint, None));
             assert_eq!(refused.err(), Some(crate::paint::Undecoded::NoRoom));
-            let pm = crate::paint::decode_reduced_tinted(&bytes, &tint).unwrap();
+            let pm = crate::paint::decode_reduced_tinted(&bytes, &tint, None).unwrap();
             assert!(pm.width() < 800 && pm.height() < 800, "the decode allowance still reduces the image");
             let endpoint = color.to_rgb();
             let want = endpoint.map(|v| ((v + 1.0) * f32::from(alpha) / 2.0).round() as u8);
@@ -2699,7 +2699,7 @@ fn opaque_tint_decode_reduction_converts_samples_before_averaging() {
                 "tinted source samples must be averaged: {px:?} vs {want:?}"
             );
             let failures = crate::paint::decode_failures();
-            assert!(crate::paint::decode_reduced_tinted(&[1, 2, 3], &tint).is_err());
+            assert!(crate::paint::decode_reduced_tinted(&[1, 2, 3], &tint, None).is_err());
             assert!(crate::paint::decode_failures() > failures, "failed decode is reported");
             let opts = RenderOptions { background: None, smooth_images: false, ..Default::default() };
             let shown = Renderer::new().render(&d, 40, 20, Affine::scale(1.0 / 30.0), &opts);

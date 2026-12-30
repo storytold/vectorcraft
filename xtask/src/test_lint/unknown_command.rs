@@ -24,7 +24,7 @@ use super::{File, command_specs, contains, dropped_frame, is_ident, literals_in,
 use crate::ui_commands::MIRROR;
 
 /// The commands that the app runs and its list leaves out.
-const UNLISTED: &[&str] = &["window.panel.minimize"];
+const UNLISTED: &[&str] = &["ui.dock", "window.panel.minimize"];
 
 /// What the ids `ui.<name>.<command>` that the app's list holds start with. Panels put the other ones
 /// together from parts.

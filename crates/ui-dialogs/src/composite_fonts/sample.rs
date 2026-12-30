@@ -300,7 +300,7 @@ pub(super) fn measure(f: &CompositeFont, size: f64) -> (BezPath, Heights) {
 }
 
 thread_local! {
-    static RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+    static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
 }
 
 /// Show Sample's area under the table: the sample of `f` with the marks `fields` show, then a swatch

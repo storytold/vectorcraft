@@ -295,7 +295,8 @@ The egui frontend is separate from the engine. See [architecture](docs/architect
 Agent and contributor rules are the shared rules in
 [`AGENTS.md`](AGENTS.md), which also lists the checks for the crates you change; [`docs/development.md`](docs/development.md#robustness-vectorcraft-never-crashes)
 explains how VectorCraft avoids crashing, and [`docs/releasing.md`](docs/releasing.md) how releases are built,
-signed and published. Every bundled asset is listed with its licence in [`ASSETS.md`](ASSETS.md).
+signed and published. [When CI runs](docs/development.md#when-ci-runs) describes which checks a pull request gets
+on each push, and how its builds and tests are started after the review. Every bundled asset is listed with its licence in [`ASSETS.md`](ASSETS.md).
 
 ## Downloads
 

@@ -61,6 +61,18 @@ pub(crate) fn started(app: &VectorcraftApp, uid: u64) -> bool {
     app.autosave.started.contains(&uid) && io::save::checking(app, uid)
 }
 
+/// Whether document `uid`'s automatic save has started and not yet ended.
+pub(crate) fn saving(app: &VectorcraftApp, uid: u64) -> bool {
+    app.autosave.saving.contains(&uid)
+}
+
+/// Document `uid`'s save was canceled before it wrote: its automatic save, if it was one, has ended. A later save
+/// is not taken for it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn flow_ended(app: &mut VectorcraftApp, uid: u64) {
+    app.autosave.saving.retain(|u| *u != uid);
+}
+
 /// A save the user or an agent asks for takes document `uid` over: its pending automatic save is
 /// cancelled and the document is no longer the timer's, so the new save's comparison is never
 /// taken for an automatic one, and a document whose automatic save was refused is saved

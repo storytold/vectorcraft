@@ -318,9 +318,9 @@ font-technology	Variable	Променливи
 	Black and White	Черно-бяло
 	Black and White Logo	Черно-бяло лого
 	BLANK DOCUMENT PRESETS	ПРЕДВАРИТЕЛНИ НАСТРОЙКИ ЗА ПРАЗЕН ДОКУМЕНТ
-	Bleed	Изтичане
-	Bleed:	Изтичане:
-	Bleeds	Изтичания
+	Bleed	Наддаване
+	Bleed:	Наддаване:
+	Bleeds	Наддаване
 	Blend	Преливане
 	Blend Front to Back	Преливане от пред на гръб
 	Blend Horizontally	Хоризонтално преливане
@@ -778,6 +778,12 @@ font-technology	Variable	Променливи
 	Edit Path	Редактиране на контура
 	Mask	Маска
 	Crop Marks	Знаци за изрязване
+page-box	Art	Илюстрация
+page-box	Bleed	Наддаване
+page-box	Bounding Box	Ограничителна рамка
+page-box	Crop	Изрязване
+page-box	Media	Медия
+page-box	Trim	Краен формат
 	Crop To	Изрязване до
 	Crystallize Tool	Инструмент „Кристализация“
 	CSS Properties	CSS свойства
@@ -2199,7 +2205,7 @@ font-technology	Variable	Променливи
 	Inches	Инчове
 	Include Artboard Fill	Включване на запълването на работната област
 	Include Blacks with CMY:	Включване на черни към CMY:
-	Include Bleed	Включване на изтичане
+	Include Bleed	Включване на наддаване
 	Include Cmy Blacks	Включване на CMYK черни
 	Include CMYK PostScript in RGB Files	Включване на CMYK PostScript в RGB файлове
 	Include Document Thumbnails	Включване на миниатюри на документа
@@ -2463,7 +2469,7 @@ font-technology	Variable	Променливи
 	Maintain Envelope Shape	Запазване на формата на обвивката
 	Make	Създаване
 	Make a theme on Create and save it.	Създайте тема в Create и я запазете.
-	Make all bleed settings the same	Установяване на еднакви настройки за изтичане
+	Make all bleed settings the same	Установяване на еднакви настройки за наддаване
 	Make and Expand	Създаване и разширяване
 	Make Clipping Mask	Създаване на маска за изрязване
 	Make Compound Shape	Създаване на съставна фигура
@@ -2472,7 +2478,7 @@ font-technology	Variable	Променливи
 	Make Mask	Създаване на маска
 	Make Opacity Mask	Създаване на маска за непрозрачност
 	Make Pixel Perfect	Постигане на пикселна прецизност
-	Make the bleed values differ	Задаване на различни стойности за изтичане
+	Make the bleed values differ	Задаване на различни стойности за наддаване
 	Make with Mesh…	Създаване с мрежа…
 	Make with Top Object	Създаване с горен обект
 	Make with Warp…	Създаване с изкривяване…
@@ -2485,8 +2491,8 @@ font-technology	Variable	Променливи
 	Use System Defaults for Edit Original	Системни настройки по подразбиране за „Редактиране на оригинал“
 	Marker…	Маркер…
 	Marks	Маркери
-	Marks and Bleed	Маркери и изтичане
-	Marks and Bleeds	Маркери и изтичане
+	Marks and Bleed	Маркери и наддаване
+	Marks and Bleeds	Маркери и наддаване
 	Match User Interface Brightness	Съгласуване с яркостта на потребителския интерфейс
 	Light Gray	Светлосиво
 	Medium Gray	Средносиво
@@ -4732,7 +4738,7 @@ digits	Malayalam	Малаялам
 	Use Black Point Compensation	Използване на компенсация на черната точка
 	Use Compression	Използване на компресия
 	Include Editing Data for Other Apps	Включване на данни за редактиране за други приложения
-	Use document bleed settings	Използване на настройките за изтичане на документа
+	Use document bleed settings	Използване на настройките за наддаване на документа
 	Use Even-Odd Fill Rule	Използване на правило за запълване четно-нечетно
 	Use Japanese Crop Marks	Използване на японски марки за изрязване
 	Use Low Resolution Proxy for Linked EPS	Използване на нискорезолютивно прокси за свързани EPS файлове
@@ -5985,8 +5991,8 @@ axis	Both	И двете
 @msgplural	{n} image couldn't be decoded and shows as a crossed box|{n} images couldn't be decoded and show as crossed boxes	{n} изображение не може да бъде декодирано: показва се като зачеркната рамка|{n} изображения не могат да бъдат декодирани: показват се като зачеркнати рамки
 @msgplural	{n} linked image changed on disk: Update Links shows the new version|{n} linked images changed on disk: Update Links shows the new versions	{n} свързано изображение е променено на диска: „Обновяване на връзките“ показва новата версия|{n} свързани изображения са променени на диска: „Обновяване на връзките“ показва новите версии
 @msgplural	Updated {n} linked file changed on disk|Updated {n} linked files changed on disk	Обновен е {n} свързан файл, променен на диска|Обновени са {n} свързани файла, променени на диска
-@msg	the document sets a bleed that this PDF/X file leaves out: turn on Use document bleed settings	документът задава изтичане, което този PDF/X файл пропуска: включете „Използване на настройките за изтичане на документа“
-@msgplural	{n} object reaches the trim edge but stops short of the bleed|{n} objects reach the trim edge but stop short of the bleed	{n} обект достига ръба на обрязване, но не стига до изтичането|{n} обекта достигат ръба на обрязване, но не стигат до изтичането
+@msg	the document sets a bleed that this PDF/X file leaves out: turn on Use document bleed settings	документът задава наддаване, което този PDF/X файл пропуска: включете „Използване на настройките за наддаване на документа“
+@msgplural	{n} object reaches the trim edge but stops short of the bleed|{n} objects reach the trim edge but stop short of the bleed	{n} обект достига ръба на обрязване, но не стига до наддаването|{n} обекта достигат ръба на обрязване, но не стигат до наддаването
 @msgplural	Exported {what} with {n} note: {first}|Exported {what} with {n} notes: {first}	{what} е експортиран с {n} бележка: {first}|{what} е експортиран с {n} бележки: {first}
 @msgplural	{n} font file is now in {folder}|{n} font files are now in {folder}	{n} шрифтов файл вече е в {folder}|{n} шрифтови файла вече са в {folder}
 @msgplural	{n} font file is now in {folder}; {failed} couldn't be added: {reason}|{n} font files are now in {folder}; {failed} couldn't be added: {reason}	{n} шрифтов файл вече е в {folder}; {failed} не можаха да бъдат добавени: {reason}|{n} шрифтови файла вече са в {folder}; {failed} не можаха да бъдат добавени: {reason}

@@ -847,17 +847,18 @@ pub const UNASSOCIATED_EXTS: &[&str] = &[
     "jp2", "j2k", "j2c", "jpc", "heic", "heif", "avif", "jxl", "cdr", "cdt", "cmx", "pct", "pic", "pict", "cgm", "pcraft",
 ];
 
-/// The extension that picks each writable format when exporting (the format's first; PNG-8 shares
-/// `.png` with PNG, so `.png` comes once), in [`FORMATS`] order.
+/// The extension that picks each format this build writes when exporting (the format's first; PNG-8
+/// shares `.png` with PNG, so `.png` comes once), in [`FORMATS`] order.
 pub fn export_extensions() -> Vec<&'static str> {
-    let mut v: Vec<&'static str> = Vec::new();
+    export_extensions_in(Decoders::BUILT)
+}
+
+/// [`export_extensions`] in a build with `decoders`.
+fn export_extensions_in(decoders: Decoders) -> Vec<&'static str> {
     let added = plugin_formats();
-    for e in FORMATS.iter().chain(added.iter().copied()).filter(|f| f.write).filter_map(|f| f.extensions.first()) {
-        if !v.contains(e) {
-            v.push(e);
-        }
-    }
-    v
+    let mut seen = std::collections::HashSet::new();
+    let written = FORMATS.iter().chain(added.iter().copied()).filter(|f| writes_in(f, decoders));
+    written.filter_map(|f| f.extensions.first().copied()).filter(|e| seen.insert(*e)).collect()
 }
 
 /// The Open and Place dialogs' Word filter: Word documents and Word 97-2003 documents.
@@ -989,7 +990,7 @@ pub(crate) fn recognized_format(ext: &str) -> Option<&'static Format> {
 /// The decoders that only some builds have.
 #[derive(Clone, Copy)]
 struct Decoders {
-    /// DWG drawings ([`vectorcraft_cad::dwg::DECODES`]).
+    /// DWG drawings ([`vectorcraft_cad::dwg::DECODES`]). A build without the decoder has no DWG writer either.
     dwg: bool,
     /// AVIF images ([`super::avifread::DECODES`]).
     avif: bool,
@@ -1017,6 +1018,37 @@ pub(crate) fn reads(f: &Format) -> bool {
 /// Whether format `f` reads in a build with `decoders`.
 fn reads_in(f: &Format, decoders: Decoders) -> bool {
     f.read && (decoders.dwg || !reads_as_dwg(f.id)) && (decoders.avif || f.id != "avif")
+}
+
+/// Whether this build writes format `f`: DWG drawings only where craft-dwg is built in.
+pub(crate) fn writes(f: &Format) -> bool {
+    writes_in(f, Decoders::BUILT)
+}
+
+/// Whether a build with `decoders` writes format `f`.
+fn writes_in(f: &Format, decoders: Decoders) -> bool {
+    f.write && (decoders.dwg || !reads_as_dwg(f.id))
+}
+
+/// Why this build can't write format `f`, which other builds write. `None` for a format it writes
+/// and for one that no build writes.
+pub fn unwritten_in_this_build(f: &Format) -> Option<String> {
+    unwritten_in(f, Decoders::BUILT)
+}
+
+/// [`unwritten_in_this_build`] in a build with `decoders`.
+fn unwritten_in(f: &Format, decoders: Decoders) -> Option<String> {
+    (f.write && !writes_in(f, decoders)).then(|| format!("{} files can't be written in this build; save as DXF", f.label))
+}
+
+/// The built-in formats this build reads, in the order of [`FORMATS`].
+pub fn read_formats() -> impl Iterator<Item = &'static Format> {
+    FORMATS.iter().filter(|f| reads(f))
+}
+
+/// The built-in formats this build writes, in the order of [`FORMATS`].
+pub fn written_formats() -> impl Iterator<Item = &'static Format> {
+    FORMATS.iter().filter(|f| writes(f))
 }
 
 /// `exts` less `.dwg`, `.dws` and `.dwt` in a build without a DWG decoder, and less `.avif` in one
@@ -1407,7 +1439,8 @@ pub fn format_for_name(name: &str) -> Option<&'static Format> {
 }
 
 /// The format to write: `format` (an id or extension), else the path's extension, else PNG. For a
-/// `.ait` template it returns an error that names `file.saveAsTemplate`, which writes it.
+/// `.ait` template it returns an error that names `file.saveAsTemplate`, which writes it, and for a
+/// format only other builds write the reason ([`unwritten_in_this_build`]).
 pub fn writable_format(format_param: Option<&str>, path: Option<&str>) -> std::result::Result<&'static Format, String> {
     // Formats that can't be written say what to use instead.
     let unknown = |what: String, key: &str| unsupported(key).map_or(what, |u| u.hint.to_string());
@@ -1422,8 +1455,10 @@ pub fn writable_format(format_param: Option<&str>, path: Option<&str>) -> std::r
         (None, Some(e)) => format(&e).ok_or_else(|| unknown(format!("unknown extension `.{e}`: pass `format` (see document.formats)"), &e))?,
         (None, None) => format("png").ok_or("no PNG encoder")?,
     };
-    if f.write {
+    if writes(f) {
         Ok(f)
+    } else if let Some(refusal) = unwritten_in_this_build(f) {
+        Err(refusal)
     } else if TEMPLATE_FORMATS.contains(&f.id) {
         Err(format!("{} files are written by file.saveAsTemplate", f.label))
     } else if let Some(hint) = super::dxf::write_hint(f.id) {
@@ -1438,15 +1473,20 @@ pub(super) fn writable(cmd: &str, format_param: Option<&str>, path: Option<&str>
     writable_format(format_param, path).map_err(|e| bad(cmd, e))
 }
 
+/// `document.formats`.
 pub(super) fn formats(_: &mut Session, _: &Value) -> Result<Value> {
+    Ok(formats_in(Decoders::BUILT, open_extensions()))
+}
+
+/// What `document.formats` answers in a build with `decoders` whose File › Open reads `open_extensions`.
+fn formats_in(decoders: Decoders, open_extensions: &[&str]) -> Value {
     let added = plugin_formats();
     let all = || FORMATS.iter().chain(added.iter().copied());
-    let ids = |pick: fn(&Format) -> bool| all().filter(|f| pick(f)).map(|f| f.id).collect::<Vec<_>>();
+    let ids = |pick: fn(&Format, Decoders) -> bool| all().filter(|f| pick(f, decoders)).map(|f| f.id).collect::<Vec<_>>();
     let listed = |f: &Format| {
         let mut v = f.to_json();
-        if f.read && !reads(f) {
-            v["read"] = json!(false);
-        }
+        v["read"] = json!(reads_in(f, decoders));
+        v["write"] = json!(writes_in(f, decoders));
         if let Some(id) = vectorcraft_plugins::export::plugin_id(f.id) {
             v["plugin"] = json!(id);
             if vectorcraft_plugins::import::by_format(f.id).is_some_and(|p| p.manifest().place) {
@@ -1455,13 +1495,13 @@ pub(super) fn formats(_: &mut Session, _: &Value) -> Result<Value> {
         }
         v
     };
-    Ok(json!({
+    json!({
         "formats": all().map(listed).collect::<Vec<_>>(),
-        "readable": ids(reads),
-        "writable": ids(|f| f.write),
-        "openExtensions": open_extensions(),
+        "readable": ids(reads_in),
+        "writable": ids(writes_in),
+        "openExtensions": open_extensions,
         "unsupported": UNSUPPORTED.iter().map(Unsupported::to_json).collect::<Vec<_>>(),
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -1500,12 +1540,43 @@ mod decoder_listing_tests {
     }
 
     #[test]
+    fn dwg_is_offered_for_writing_only_in_a_build_that_reads_it() {
+        let without = Decoders { dwg: false, avif: true };
+        for (decoders, dwg) in [(ALL, true), (without, false)] {
+            let listed = formats_in(decoders, &listed_in(OPEN_EXTS, decoders));
+            let names = |key: &str| listed[key].as_array().unwrap().iter().any(|id| id == "dwg");
+            assert_eq!([names("readable"), names("writable"), names("openExtensions")], [dwg; 3], "document.formats lists");
+            let row = listed["formats"].as_array().unwrap().iter().find(|f| f["id"] == "dwg").unwrap();
+            assert_eq!((&row["read"], &row["write"]), (&json!(dwg), &json!(dwg)), "the format's own row");
+            assert_eq!(export_extensions_in(decoders).contains(&"dwg"), dwg);
+        }
+        // Nothing else depends on the DWG converter, and an AVIF decoder has no bearing on writing.
+        let written = |decoders| FORMATS.iter().filter(|f| writes_in(f, decoders)).map(|f| f.id).collect::<Vec<_>>();
+        let mut others = written(ALL);
+        others.retain(|id| *id != "dwg");
+        assert_eq!(written(without), others);
+        assert_eq!(written(Decoders { dwg: true, avif: false }), written(ALL));
+        // The export dialogs refuse DWG by name there, and nothing else.
+        let refused = |decoders| FORMATS.iter().filter(|f| unwritten_in(f, decoders).is_some()).map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!((refused(ALL), refused(without)), (vec![], vec!["dwg"]));
+        // This build offers DWG exactly when it has the converter.
+        assert_eq!(written_formats().any(|f| f.id == "dwg"), vectorcraft_cad::dwg::DECODES);
+        // An export that names DWG, by format or by path, is refused in the other builds, with what to save instead.
+        let dwg = format("dwg").unwrap();
+        assert!(unwritten_in(dwg, without).unwrap().contains("DXF"));
+        let asked = unwritten_in_this_build(dwg).map_or(Ok("dwg"), Err);
+        assert_eq!(writable_format(Some("dwg"), None).map(|f| f.id), asked);
+        assert_eq!(writable_format(None, Some("plan.dwg")).map(|f| f.id), asked);
+    }
+
+    #[test]
     fn avif_is_listed_only_in_a_build_that_decodes_it() {
         listed_only_with_its_decoder("avif", Decoders { dwg: true, avif: false }, &["avif"]);
         let avif = super::super::avifread::DECODES;
         assert_eq!(open_exts().contains(&"avif"), avif);
         assert_eq!(place_exts().contains(&"avif"), avif);
         assert_eq!(readable_format("avif").is_some(), avif);
+        assert_eq!(read_formats().any(|f| f.id == "avif"), avif);
         assert_eq!(recognized_format("avif").map(|f| f.id), Some("avif"), "a file is still recognized, and refused with a message");
     }
 }

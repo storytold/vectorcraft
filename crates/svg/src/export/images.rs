@@ -7,6 +7,8 @@
 //! is an `<image>` where it is drawn. One drawn more often is an `<image>` in the `<defs>`, and each
 //! drawing is a `<use>` of it.
 
+use vectorcraft_effects::dataurl::is_data_url;
+
 use super::{Arc, BTreeMap, HashMap, Writer, xml_escape};
 
 /// The attribute that marks an `<image>` in the `<defs>` as one the writer put there, so import
@@ -182,7 +184,7 @@ impl Writer<'_> {
     /// element.
     fn tag(&mut self, href: String, width: &str, height: &str, linked: bool) -> ImageTag {
         let picture = Picture { href, width: width.into(), height: height.into() };
-        if self.opts.editor_markers || !(linked || picture.href.starts_with("data:")) {
+        if self.opts.editor_markers || !(linked || is_data_url(&picture.href)) {
             return ImageTag { name: "image".into(), size: picture.size(), aspect: ASPECT.into(), href: xml_escape(&picture.href) };
         }
         let picture = Arc::new(picture);

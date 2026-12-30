@@ -11,9 +11,15 @@
 //!   and the rows of the tables in it.
 //! - The tables in a note, a header or a footer are its own, and those of the text around a note go on
 //!   after it.
-//! - The cell above is the one with the same edges: `\cellx` is a cell's right edge, and the edge of the
-//!   cell before it, or the row's `\trleft`, is its left one. A cell that continues no set keeps its
-//!   contents, and the cells after it can continue the set that it starts.
+//! - The cell above is the one with the same edges, or with edges at most 3 twips from them
+//!   ([`super::super::cells`]): `\cellx` is a cell's right edge, and the edge of the cell before it, or the
+//!   row's `\trleft`, is its left one. A cell that continues no set keeps its contents, and the cells after
+//!   it can continue the set that it starts.
+//! - `\cldel` says that a cell is deleted: "the table cell technically no longer exists in the document". It
+//!   is left out with what it holds, and a row that has only such cells ends no paragraph, unless text
+//!   comes between them and its end. Neither such a
+//!   cell nor one whose mark is deleted (`\deleted`) starts a set: the cell after it starts the rest of a
+//!   set merged across.
 //! - A row's definitions (`\trowd` and the words after it) can come before its cells, after them, or both,
 //!   and a row without any has those of the row before it. The ones at the row's end count, so a file with
 //!   merged cells is read twice: first for which of its cells are covered ([`Scan`]).
@@ -32,6 +38,7 @@
 //! - A row that the file doesn't end merges no cells. Neither do the cells of a row past [`MAX_CELLS`] and
 //!   of tables nested deeper than [`MAX_NESTED`]: their text is placed.
 
+use super::super::cells::{Contents, Merge, RowCell, Sets};
 use super::{Chars, Dest, Group, Reader};
 
 /// The most cells of a row whose definitions are read.
@@ -39,7 +46,7 @@ const MAX_CELLS: usize = 1024;
 /// The deepest nesting of tables whose cells are merged.
 const MAX_NESTED: usize = 64;
 
-/// What the text up to the end of a cell or a row, from the end before it, is.
+/// What the text up to the end of a paragraph, a cell or a row, from the end before it, is.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Text {
     /// Text that is placed.
@@ -49,17 +56,12 @@ enum Text {
     Blank,
     /// Other text of a covered cell: it is left out, and no cell or row ends with it.
     LeftOut,
-}
-
-/// A cell's place in a set of cells merged in one direction.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Merge {
-    /// In no set.
-    #[default]
-    No,
-    First,
-    /// In the set of the cell before it.
-    Next,
+    /// The last text of a cell whose definition says that it is deleted: it is left out, and no cell ends
+    /// with it, also not one before it whose mark is hidden.
+    Deleted,
+    /// The text after the last cell of a row of such cells: it is placed, and without any the row ends no
+    /// paragraph.
+    DeletedRow,
 }
 
 /// A cell's definition.
@@ -69,13 +71,23 @@ struct Cell {
     right: i32,
     across: Merge,
     down: Merge,
+    /// It is deleted (`\cldel`).
+    deleted: bool,
 }
 
-/// The left and right edges of a cell or a set of cells.
-type Edges = (i32, i32);
+/// A cell of the row being read that has ended.
+struct Ended {
+    /// The first and the last of [`Scan::texts`] in it.
+    texts: (usize, usize),
+    /// Its mark is deleted.
+    deleted: bool,
+}
 
 /// The definitions of a table's rows: [`Table::cells`], [`Table::defined`] and [`Table::left`].
 type Definitions = (Vec<Cell>, usize, i32);
+
+/// A covered or deleted cell: the first and the last of [`Scan::texts`] in it, and what the last one is.
+type CoveredCell = ((usize, usize), Text);
 
 /// The table being read at one depth.
 #[derive(Default)]
@@ -98,21 +110,20 @@ pub(super) struct Table {
     loose: bool,
     /// Some of the row's cells can be those of a row nested in it.
     unsure: bool,
-    /// The first and the last of [`Scan::texts`] in each cell of the row that has ended.
-    ended: Vec<(usize, usize)>,
-    /// The first of them in the cell being read.
+    /// The cells of the row that have ended.
+    ended: Vec<Ended>,
+    /// The first of [`Scan::texts`] in the cell being read.
     start: usize,
     /// How many cells of the row have ended, with those past [`MAX_CELLS`].
     count: usize,
-    /// The edges of the last row's cells that are in a set with the cells above or below them, from the
-    /// left on.
-    sets: Vec<Edges>,
+    /// The sets that the last row's cells are in with the cells above or below them.
+    sets: Sets,
 }
 
 /// Finds the covered cells of a file. Nothing is placed meanwhile.
 #[derive(Default)]
 struct Scan {
-    /// The text up to each end of a cell or a row in the file.
+    /// The text up to each end of a paragraph, a cell or a row in the file.
     texts: Vec<Text>,
     /// The tables around the text being read, the outermost one first.
     tables: Vec<Table>,
@@ -149,8 +160,8 @@ impl Scan {
         }
     }
 
-    /// A cell of the table at `depth` ends.
-    fn end_cell(&mut self, depth: usize) {
+    /// A cell of the table at `depth` ends; `deleted`: its mark is deleted.
+    fn end_cell(&mut self, depth: usize, deleted: bool) {
         self.tables.truncate(depth);
         self.settle_definitions(depth);
         let end = self.texts.len();
@@ -159,7 +170,7 @@ impl Scan {
             table.count += 1;
             // Only a cell with a definition can be covered.
             if table.ended.len() < MAX_CELLS {
-                table.ended.push((start, end));
+                table.ended.push(Ended { texts: (start, end), deleted });
             }
         }
         self.texts.push(Text::Placed);
@@ -180,7 +191,8 @@ impl Scan {
             (table.start, table.begun, table.unclear) = (next, false, false);
             table.merge()
         });
-        for ((start, end), text) in covered.unwrap_or_default() {
+        let (covered, row) = covered.unwrap_or_default();
+        for ((start, end), text) in covered {
             if let Some(cell) = self.texts.get_mut(start..=end) {
                 cell.fill(Text::LeftOut);
             }
@@ -188,7 +200,7 @@ impl Scan {
                 *last = text;
             }
         }
-        self.texts.push(Text::Placed);
+        self.texts.push(row);
     }
 
     /// A paragraph that is `depth` deep in tables ends.
@@ -196,53 +208,48 @@ impl Scan {
         // A row's paragraphs should say how deep they are, but some may not: no table ends in its row.
         let in_rows = self.tables.iter().rposition(|table| table.begun || !table.ended.is_empty()).map_or(0, |at| at + 1);
         self.tables.truncate(depth.max(in_rows));
+        // The first cell of a table starts with this paragraph, and not with the ones before the table.
+        self.table(depth);
+        self.texts.push(Text::Placed);
     }
 }
 
 impl Table {
-    /// Ends the row: the covered ones of its cells, and what the last text of each is.
-    fn merge(&mut self) -> Vec<((usize, usize), Text)> {
+    /// Ends the row: the texts of the ones of its cells that are covered or deleted, with what the last text
+    /// of each is, and what the row's end is.
+    fn merge(&mut self) -> (Vec<CoveredCell>, Text) {
         let (ended, count) = (std::mem::take(&mut self.ended), std::mem::take(&mut self.count));
         let unsure = std::mem::take(&mut self.unsure);
-        let mut covered = vec![];
         if ended.is_empty() {
-            return covered;
+            return Default::default();
         }
         // With another number of cells than of definitions, which one each cell has isn't known.
         if unsure || count != self.defined {
-            self.sets.clear();
-            return covered;
+            self.sets = Sets::default();
+            return Default::default();
         }
-        // Each set of cells merged across the row as its first cell, with the edges of all of them.
-        let mut merged: Vec<((usize, usize), Merge, Edges)> = vec![];
-        let (mut right, mut in_set) = (self.left, false);
-        for (&texts, cell) in ended.iter().zip(&self.cells) {
-            let left = right;
-            right = cell.right.max(left);
-            if in_set
-                && cell.across == Merge::Next
-                && let Some((_, _, edges)) = merged.last_mut()
-            {
-                edges.1 = right;
-                covered.push((texts, Text::LeftOut));
-                continue;
-            }
-            in_set = cell.across != Merge::No;
-            merged.push((texts, cell.down, (left, right)));
+        let mut right = self.left;
+        let cells: Vec<RowCell> = ended
+            .iter()
+            .zip(&self.cells)
+            .map(|(ended, cell)| {
+                let left = right;
+                right = cell.right.max(left);
+                RowCell { edges: (left, right), across: cell.across, down: cell.down, deleted: ended.deleted || cell.deleted }
+            })
+            .collect();
+        let mut covered = vec![];
+        for ((ended, cell), contents) in ended.iter().zip(&self.cells).zip(self.sets.end_row(&cells)) {
+            let text = match contents {
+                _ if cell.deleted => Text::Deleted,
+                Contents::Placed => continue,
+                Contents::Blank => Text::Blank,
+                Contents::Across => Text::LeftOut,
+            };
+            covered.push((ended.texts, text));
         }
-        let mut above = self.sets.iter().peekable();
-        let mut sets = vec![];
-        for (texts, down, edges) in merged {
-            while above.next_if(|set| set.1 <= edges.0).is_some() {}
-            if down == Merge::Next && above.peek().is_some_and(|set| **set == edges) {
-                covered.push((texts, Text::Blank));
-            }
-            if down != Merge::No {
-                sets.push(edges);
-            }
-        }
-        self.sets = sets;
-        covered
+        let deleted = count == cells.len() && self.cells.iter().all(|cell| cell.deleted);
+        (covered, if deleted { Text::DeletedRow } else { Text::Placed })
     }
 }
 
@@ -253,6 +260,8 @@ pub(super) struct Cells {
     scan: Option<Scan>,
     /// What it found.
     texts: Vec<Text>,
+    /// The one of `texts` being read.
+    at: usize,
     /// How many cells and rows have ended.
     pub(super) ended: usize,
 }
@@ -285,14 +294,20 @@ impl Cells {
         if self.scan.is_some() {
             return Text::LeftOut;
         }
-        self.texts.get(self.ended).copied().unwrap_or_default()
+        self.texts.get(self.at).copied().unwrap_or_default()
+    }
+
+    /// A cell or a row ends.
+    fn end(&mut self) {
+        self.at += 1;
+        self.ended += 1;
     }
 }
 
-/// May the RTF text `bytes` have a covered cell?
+/// May the RTF text `bytes` have a covered or a deleted cell?
 fn has_covered_cells(bytes: &[u8]) -> bool {
     let has = |word: &[u8]| bytes.windows(word.len()).any(|w| w == word);
-    has(b"\\clmrg") || has(b"\\clvmrg")
+    has(b"\\clmrg") || has(b"\\clvmrg") || has(b"\\cldel")
 }
 
 /// The covered cells of the RTF text `bytes`, for the second reading of it by a reader that starts as
@@ -307,9 +322,15 @@ pub(super) fn covered_cells(bytes: &[u8], reader: impl FnOnce() -> Reader) -> Ce
 }
 
 impl Reader {
-    /// Is the text being read that of a covered cell, which is left out?
+    /// Is the text being read that of a covered or a deleted cell, which is left out?
     pub(super) fn covered(&self) -> bool {
-        self.cells.text() != Text::Placed
+        !matches!(self.cells.text(), Text::Placed | Text::DeletedRow)
+    }
+
+    /// Does the row being read, which ends, have only deleted cells and no text after them?
+    fn no_row(&self) -> bool {
+        let text = self.flow.cell_text || self.flow.cell_note.is_some();
+        self.cells.text() == Text::DeletedRow && !text
     }
 
     /// How deep the paragraph being read is in tables.
@@ -349,7 +370,7 @@ impl Reader {
             _ => {}
         }
         let Some(scan) = &mut self.cells.scan else { return false };
-        if !matches!(w, "trowd" | "trleft" | "tcelld" | "clmgf" | "clmrg" | "clvmgf" | "clvmrg" | "cellx") {
+        if !matches!(w, "trowd" | "trleft" | "tcelld" | "clmgf" | "clmrg" | "clvmgf" | "clvmrg" | "cldel" | "cellx") {
             return false;
         }
         let Some(table) = scan.table(depth) else { return true };
@@ -364,6 +385,7 @@ impl Reader {
             }
             "trleft" => table.left = v,
             "tcelld" => table.cell = Cell::default(),
+            "cldel" => table.cell.deleted = true,
             "clmgf" => table.cell.across = Merge::First,
             "clvmgf" => table.cell.down = Merge::First,
             "clmrg" if table.cell.across == Merge::No => table.cell.across = Merge::Next,
@@ -412,6 +434,7 @@ impl Reader {
                     self.flow.cell_end = (para, Chars { underline: false, strike: false, ..format });
                 }
             }
+            Text::Deleted => self.revisions = true,
             Text::Blank if hidden => self.flow.hidden_end = Some(depth),
             // A cell merged into the one to its left ends that one when the mark of that one is hidden.
             text if text == Text::Blank || (!hidden && self.flow.hidden_end == Some(depth)) => {
@@ -436,12 +459,12 @@ impl Reader {
         self.flow.covered_end = self.covered().then_some((para, Chars { hidden: false, ..chars }));
         match &mut self.cells.scan {
             Some(scan) => {
-                scan.end_cell(depth);
+                scan.end_cell(depth, self.group.deleted);
                 if loose && let Some(table) = scan.tables.get_mut(1) {
                     table.loose = true;
                 }
             }
-            None => self.cells.ended += 1,
+            None => self.cells.end(),
         }
     }
 
@@ -450,7 +473,11 @@ impl Reader {
     pub(super) fn end_table_row(&mut self, w: &str) {
         self.finish_bytes();
         let depth = if w == "nestrow" { self.table_depth().max(2) } else { 1 };
-        if !self.covered() {
+        if self.no_row() {
+            if !self.flow.line.begun {
+                self.flow.drawn.clear();
+            }
+        } else if !self.covered() {
             let group = self.group;
             self.group.dest = Dest::Body;
             // A row that ends in the formatting of a covered cell takes that of the cell before it, but text
@@ -483,15 +510,16 @@ impl Reader {
                     table.defined = 0;
                 }
             }
-            None => self.cells.ended += 1,
+            None => self.cells.end(),
         }
     }
 
     /// Ends a paragraph of the text, which can end the tables before it.
     pub(super) fn end_tables(&mut self) {
         let depth = self.table_depth();
-        if let Some(scan) = &mut self.cells.scan {
-            scan.end_paragraph(depth);
+        match &mut self.cells.scan {
+            Some(scan) => scan.end_paragraph(depth),
+            None => self.cells.at += 1,
         }
     }
 }
@@ -811,7 +839,9 @@ mod tests {
     #[test]
     fn deleted_marks_keep_the_place_of_their_cells() {
         let across = [(A, 100), (ACROSS, 200), ("", 300)];
-        assert_eq!(text(&row(&across, &[r"a{\deleted\cell}x", "c"])), "a\tc");
+        // A cell whose mark is deleted starts no set, so the cell after it keeps its text, which the text
+        // before the mark joins.
+        assert_eq!(text(&row(&across, &[r"a{\deleted\cell}x", "c"])), "ax\tc");
         assert_eq!(text(&row(&across, &["a", r"x{\deleted\cell}c"])), "a\tc");
         // The cells of two rows stay apart when the mark between them is deleted.
         let table = defs(&across) + &cells(&["a", "x", "b"]) + r"{\deleted\row}" + &row(&across, &["c", "y", "d"]);
@@ -956,6 +986,76 @@ mod tests {
         assert_eq!(text(&marked), "b\td\te\n1) a\t2) c");
     }
 
+    /// A table of three columns, whose cells have the words `merges` and their row and column as text
+    /// ("r0c1"). `deleted` are the rows and columns of the cells deleted with their marks.
+    fn with_deleted(merges: &[[&str; 3]], deleted: &[(usize, usize)]) -> String {
+        let row = |(r, words): (usize, &[&str; 3])| {
+            let cell = |c: usize| if deleted.contains(&(r, c)) { format!(r"{{\deleted r{r}c{c}\cell}}") } else { format!(r"r{r}c{c}\cell ") };
+            defs(&[(words[0], 100), (words[1], 200), (words[2], 300)]) + r"\pard\intbl " + &(0..3).map(cell).collect::<String>() + r"\row "
+        };
+        merges.iter().enumerate().map(row).collect()
+    }
+
+    #[test]
+    fn a_deleted_cell_starts_no_set_and_ends_none() {
+        let below = [r"\clmgf\clvmrg", r"\clmrg\clvmrg", ""];
+        let block = [[r"\clmgf\clvmgf", r"\clmrg\clvmgf", ""], below, below];
+        let down = [[D, "", ""], [DOWN, "", ""], [DOWN, "", ""]];
+        let whole = "r0c0\tr0c2\n\tr1c2\n\tr2c2";
+        assert_eq!(text(&with_deleted(&block, &[])), whole);
+        // One cell of the block's second row, and the second cell of its first one.
+        for deleted in [(1, 0), (1, 1), (0, 1)] {
+            assert_eq!(text(&with_deleted(&block, &[deleted])), whole, "{deleted:?}");
+        }
+        // Without the first cell of the block, the one after it has other edges than the sets below it.
+        assert_eq!(text(&with_deleted(&block, &[(0, 0)])), "r0c1\tr0c2\nr1c0\tr1c2\n\tr2c2");
+        assert_eq!(text(&with_deleted(&block, &[(0, 0), (1, 0)])), "r0c1\tr0c2\n\tr1c2\nr2c0\tr2c2");
+        // All cells of a set leave no blank cell, and those of a row, whose own mark is not deleted, a blank line.
+        assert_eq!(text(&with_deleted(&block, &[(1, 0), (1, 1)])), "r0c0\tr0c2\nr1c2\n\tr2c2");
+        assert_eq!(text(&with_deleted(&block, &[(1, 0), (1, 1), (1, 2)])), "r0c0\tr0c2\n\n\tr2c2");
+        // The first cell of a set merged down.
+        assert_eq!(text(&with_deleted(&down, &[(0, 0)])), "r0c1\tr0c2\nr1c0\tr1c1\tr1c2\n\tr2c1\tr2c2");
+    }
+
+    #[test]
+    fn a_cell_whose_definition_is_deleted_is_left_out() {
+        let gone = r"\cldel\cldelauth1\cldeldttm1";
+        let (_, warnings) = import(format!(r"{{\rtf1\ansi {}}}", row(&[(gone, 100), ("", 200)], &["x", "b"])).as_bytes(), "file.place").unwrap();
+        assert_eq!(warnings, ["the RTF file's tracked changes were accepted: deleted text was left out and inserted text kept"]);
+        assert_eq!(text(&row(&[(gone, 100), ("", 200)], &["x", "b"])), "b");
+        assert_eq!(text(&(row(&[("", 100), (gone, 200)], &["a", "x"]) + r"\pard b")), "a\nb");
+        // A note in it is not counted.
+        let note = row(&[("", 100), (gone, 200)], &["a", r"x\par y\chftn{\footnote\chftn  n}"]) + r"\pard b\chftn{\footnote\chftn  z}";
+        assert_eq!(text(&note), "a\nb1\n1 z");
+        assert_eq!(text(&(nested(2, &[(gone, 50), ("", 90)], &["x", "b"]) + r"\pard after")), "b\nafter");
+        // The cell after it starts the rest of a set merged across.
+        assert_eq!(text(&row(&[(r"\cldel\clmgf", 100), (ACROSS, 200), ("", 300)], &["x", "b", "c"])), "b\tc");
+        // It doesn't end a cell before it whose mark is hidden.
+        assert_eq!(text(&row(&[("", 100), (gone, 200), ("", 300)], &[r"a{\v\cell}x", "c"])), "ac");
+        // A row of such cells is no row, and the cells below it continue the sets above it.
+        let table =
+            row(&[(D, 100), ("", 200)], &["a", "b"]) + &row(&[(gone, 100), (gone, 200)], &["x", "y"]) + &row(&[(DOWN, 100), ("", 200)], &["z", "c"]);
+        assert_eq!(text(&table), "a\tb\n\tc");
+        // The text before the table is placed, and so is that before a nested one in its cell.
+        let table = row(&[(gone, 100), ("", 200)], &["x", "b"]);
+        assert_eq!(text(&(r"\pard Intro\par ".to_string() + &table)), "Intro\nb");
+        let inner = nested(2, &[(gone, 50), ("", 90)], &[r"x\par y", "b"]);
+        assert_eq!(text(&(r"\pard\intbl outer\par ".to_string() + &inner + r"\pard after")), "outer\nb\nafter");
+        let inner = nested(2, &[(gone, 50), (gone, 90)], &["x", "y"]);
+        let outer = format!(r"before{{\v\par}}{inner}\pard\intbl  after");
+        assert_eq!(text(&row(&[("", 100)], &[&outer])), "before after");
+        // The text after its last cell is placed.
+        assert_eq!(text(&(defs(&[(gone, 100)]) + r"\pard\intbl x\cell y\row\pard b")), "y\nb");
+        assert_eq!(text(&(defs(&[(gone, 100)]) + r"\pard\intbl x\cell\row\pard b")), "b");
+    }
+
+    #[test]
+    fn cells_with_edges_a_few_twips_apart_are_merged_down() {
+        let table = |right: i32| row(&[(D, 100), ("", 200)], &["a", "b"]) + &row(&[(DOWN, right), ("", 200)], &["x", "c"]);
+        assert_eq!(text(&table(103)), "a\tb\n\tc");
+        assert_eq!(text(&table(104)), "a\tb\nx\tc");
+    }
+
     #[test]
     fn cells_past_the_most_that_are_read_keep_their_text() {
         let table = |defined: usize, cells: usize| {
@@ -971,7 +1071,7 @@ mod tests {
         // The places of the cells after them are not kept.
         let mut scan = Scan::default();
         for _ in 0..MAX_CELLS * 2 {
-            scan.end_cell(1);
+            scan.end_cell(1, false);
         }
         assert_eq!(scan.tables.first().map(|t| t.ended.len()), Some(MAX_CELLS));
     }
@@ -995,6 +1095,7 @@ mod tests {
     fn only_a_file_with_covered_cells_is_read_twice() {
         assert!(has_covered_cells(br"{\rtf1\trowd\clmgf\cellx1\clmrg\cellx2"));
         assert!(has_covered_cells(br"\clvmrg"));
+        assert!(has_covered_cells(br"\cldel"));
         assert!(!has_covered_cells(br"{\rtf1\trowd\clmgf\clvmgf\cellx1 clmrg"));
         assert!(!has_covered_cells(b""));
     }

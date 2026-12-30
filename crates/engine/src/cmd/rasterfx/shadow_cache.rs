@@ -55,7 +55,7 @@ impl ShadowCache {
             || doc.raster_effects != Default::default()
             || !self.cms.rgb_is_srgb()
             || !Arc::ptr_eq(&self.cms, &cms::active())
-            || whole.extras != Default::default()
+            || !whole.extras().only_ports()
             || whole.isolate
             || whole.knockout != Default::default()
             || whole.knockout_shape

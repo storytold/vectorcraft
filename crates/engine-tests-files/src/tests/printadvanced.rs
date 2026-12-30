@@ -211,6 +211,200 @@ fn an_export_warns_once_of_live_objects_whose_effects_do_not_fit() {
     }
 }
 
+/// An effect whose plug-in is missing gives one warning in each file and print job that holds its art,
+/// also beside a raster effect, for which the document is baked before the writer gets it. A hidden
+/// object, one off the artboard and an effect that is applied in full give none.
+#[test]
+fn an_export_warns_once_of_an_effect_left_incomplete_in_the_art_it_holds() {
+    use vectorcraft_doc::Effect;
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let [on_page, beside, off_page] = [10, 100, 400].map(|x| {
+        let made = s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 20, "height": 20})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    });
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let absent = || effect("plugin.test.engine.exportabsent", json!({}));
+    let mut wrong = vec![];
+    for (state, incomplete, visible, shadow, want) in [
+        ("whole", None, true, false, 0),
+        ("incomplete", Some(on_page), true, false, 1),
+        ("beside a shadow", Some(on_page), true, true, 1),
+        ("hidden", Some(on_page), false, true, 0),
+        ("off the artboard", Some(off_page), true, true, 0),
+    ] {
+        s.edit("Set Up", |d, _| {
+            for id in [on_page, beside, off_page] {
+                let n = d.node_mut(id).unwrap();
+                n.visible = visible || id != on_page;
+                n.appearance.effects = if incomplete == Some(id) { vec![absent()] } else { vec![] };
+                n.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+                if shadow && id == beside {
+                    n.appearance.effects.push(effect("stylize.dropShadow", json!({})));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        for (command, params) in [
+            ("document.export", json!({"format": "svg", "artboard": 0})),
+            ("document.export", json!({"format": "eps", "useArtboards": true})),
+            ("document.export", json!({"format": "dxf", "useArtboards": true})),
+            ("document.export", json!({"format": "emf"})),
+            ("document.export", json!({"format": "wmf"})),
+            ("document.export", json!({"format": "hpgl"})),
+            ("document.export", json!({"format": "cmx"})),
+            ("document.export", json!({"format": "ai", "editingData": false})),
+            ("document.exportPdf", json!({"compatibility": "1.3", "preserveEditing": false})),
+            ("document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": false})),
+            ("file.print", json!({"format": "pdf"})),
+            ("file.print", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}})),
+            ("file.print", json!({"format": "postscript"})),
+        ] {
+            let out = s.execute(command, &params).unwrap();
+            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+            let got = warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count();
+            if got != want {
+                wrong.push(format!("{state}, {command} {params}: {got}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn pdf_warns_of_an_incomplete_effect_when_only_raster_padding_reaches_the_artboard() {
+    use vectorcraft_doc::{Effect, setup::Background};
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.edit("Set Up", |d, _| {
+        d.raster_effects_ppi = 72.0;
+        d.raster_effects.background = Background::White;
+        d.raster_effects.clipping_mask = false;
+        d.raster_effects.add_around = 20.0;
+        let mut path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(110.0, 30.0, 122.0, 42.0)), Appearance::default_art());
+        path.appearance.effects = vec![
+            Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true },
+            Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true },
+        ];
+        d.insert(Some(d.layers[0].id), 0, path).unwrap();
+        Ok(())
+    })
+    .unwrap();
+
+    let out = s.execute("document.exportPdf", &json!({"compatibility": "1.7", "preserveEditing": false, "thumbnails": false})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
+    let image = b"/Subtype/Image";
+    assert!(bytes.windows(image.len()).any(|w| w == image));
+    let warnings = out["warnings"].as_array().unwrap();
+    assert_eq!(warnings.iter().filter(|w| **w == INCOMPLETE_EFFECTS).count(), 1);
+}
+
+/// The editing copy and the pages of one file give the warning of an incomplete effect once.
+#[test]
+fn a_file_with_an_editing_copy_warns_once_of_an_incomplete_effect() {
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 20, "height": 20})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+    s.edit("Set Up", |d, _| {
+        d.node_mut(id).unwrap().appearance.effects.push(absent);
+        Ok(())
+    })
+    .unwrap();
+    for params in [json!({"format": "ai"}), json!({"format": "eps", "editableEps": true})] {
+        let out = s.execute("document.export", &params).unwrap();
+        let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+        assert_eq!(warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count(), 1, "{params}");
+    }
+}
+
+/// A group whose effects are applied before an image in it is moved by a Transform effect has no live
+/// effects left when the document is baked. The warning of one left incomplete stays.
+#[test]
+fn an_incomplete_effect_applied_before_an_image_is_placed_gives_a_warning() {
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let made = s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap();
+    let member = NodeId(made["id"].as_u64().unwrap());
+    let group = NodeId(s.execute("object.group", &json!({"ids": [member.0]})).unwrap()["id"].as_u64().unwrap());
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    for (id, want) in [("path.offsetPath", 0), ("plugin.test.engine.exportabsent", 1)] {
+        s.edit("Set Up", |d, _| {
+            let rasterize = effect("rasterize", json!({"useDocumentResolution": false, "resolution": 72}));
+            d.node_mut(member).unwrap().appearance.effects = vec![rasterize, effect("distort.transform", json!({"moveH": 10, "rotate": 30}))];
+            d.node_mut(group).unwrap().appearance.effects = vec![effect(id, json!({})), effect("path.offsetPath", json!({"offset": 4}))];
+            Ok(())
+        })
+        .unwrap();
+        for format in ["svg", "eps", "emf"] {
+            let out = s.execute("document.export", &json!({"format": format})).unwrap();
+            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+            assert_eq!(warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count(), want, "{format}, {id}");
+        }
+        let out = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false, "thumbnails": false})).unwrap();
+        let warnings = out["warnings"].as_array().into_iter().flatten();
+        assert_eq!(warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count(), want, "pdf 1.3, {id}");
+    }
+}
+
+/// A raster effect on a symbol's art or instance turns the art into an image. An incomplete
+/// effect in that art gives the warning when the instance is shown.
+#[test]
+fn an_incomplete_effect_in_a_symbols_image_gives_a_warning() {
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let blur = || effect("blur.gaussian", json!({"radius": 3}));
+    for raster_on_instance in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        // An export needs visible art while the instance is hidden.
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 40, "width": 20, "height": 20})).unwrap();
+        let made = s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        s.edit("Set Up", |d, _| {
+            let effects = &mut d.node_mut(id).unwrap().appearance.effects;
+            effects.push(effect("plugin.test.engine.exportabsent", json!({})));
+            if !raster_on_instance {
+                effects.push(blur());
+            }
+            Ok(())
+        })
+        .unwrap();
+        let made = s.execute("symbol.new", &json!({"ids": [id.0], "name": "Mark"})).unwrap();
+        let instance = NodeId(made["id"].as_u64().unwrap());
+        if raster_on_instance {
+            s.edit("Blur Instance", |d, _| {
+                d.node_mut(instance).unwrap().appearance.effects.push(blur());
+                Ok(())
+            })
+            .unwrap();
+        }
+        for shown in [true, false] {
+            s.edit("Show", |d, _| {
+                d.node_mut(instance).unwrap().visible = shown;
+                Ok(())
+            })
+            .unwrap();
+            for format in ["eps", "emf"] {
+                let out = s.execute("document.export", &json!({"format": format})).unwrap();
+                let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+                assert_eq!(
+                    warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count(),
+                    usize::from(shown),
+                    "{format}, shown {shown}, raster effect on instance {raster_on_instance}"
+                );
+            }
+        }
+    }
+}
+
 /// A group with a fill and a Transform effect loses the effect when the distorted Repeater in it does
 /// not fit in the allowance. Flattening and Print as Bitmap then draw the Repeater, so no writer
 /// finds it, and the reply still says once that the effect can be missing. A group without a fill

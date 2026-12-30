@@ -57,8 +57,14 @@ fn read_profile(icc: Option<&[u8]>, color: bool) -> Option<(&[u8], IccProfile)> 
 /// profile the file embeds, as their CMYK space when it is a well-formed CMYK profile
 /// ([`crate::cmyk::valid_icc`]) with a usable transform. The active ones alone otherwise.
 pub fn cmyk_source(icc: Option<&[u8]>) -> Arc<Cms> {
+    let own = icc.filter(|icc| crate::cmyk::valid_icc(icc, *b"CMYK")).and_then(|icc| IccProfile::from_bytes(None, icc).ok());
+    cmyk_source_of(own.map(Arc::new))
+}
+
+/// [`cmyk_source`] of a file whose well-formed CMYK profile `profile` has been read.
+pub fn cmyk_source_of(profile: Option<Arc<IccProfile>>) -> Arc<Cms> {
     let active = vectorcraft_color::cms::active();
-    let own = icc.filter(|icc| crate::cmyk::valid_icc(icc, *b"CMYK")).and_then(|icc| active.with_cmyk_icc(icc).ok());
+    let own = profile.and_then(|profile| active.with_cmyk_profile(profile).ok());
     note(Noted { inks: Some(InkSource::of(&active, own.is_some())), previews: None });
     own.map_or(active, Arc::new)
 }
@@ -334,17 +340,54 @@ pub fn in_srgb(mut img: DynamicImage, icc: Option<&[u8]>) -> DynamicImage {
 }
 
 /// Decoded image `img` as straight 8-bit RGBA in sRGB, its gray or RGB samples converted from the
-/// ICC profile it carries by the rules of [`in_srgb`].
+/// ICC profile it carries by the rules of [`in_srgb`]. The samples the renderer reads at 16 bits
+/// ([`converts_deep`]) are converted before they are rounded, as it draws them.
 pub fn shown_rgba8(img: &craft_image_codecs::Image) -> Vec<u8> {
-    use craft_image_codecs::ChannelLayout;
+    let gray = img.layout().is_gray();
+    let Some(profile) = source_profile(img.icc.as_deref(), !gray) else { return img.to_rgba8() };
+    let deep = if converts_deep(img) { deep_in_srgb(img, &profile, gray) } else { None };
+    deep.unwrap_or_else(|| shown_rgba8_by_number(img))
+}
 
-    let gray = matches!(img.layout(), ChannelLayout::Gray | ChannelLayout::GrayA);
+/// [`shown_rgba8`] with every sample rounded to 8 bits before it is converted: pixels with the same
+/// 8-bit numbers, which a color picked from the image names, get the same color.
+pub fn shown_rgba8_by_number(img: &craft_image_codecs::Image) -> Vec<u8> {
+    let gray = img.layout().is_gray();
     let mut rgba = img.to_rgba8();
     if let Some(profile) = source_profile(img.icc.as_deref(), !gray) {
         // A failed conversion fails on its first run, before any sample changed.
         let _converted = rgba_in_srgb(rgba.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
     }
     rgba
+}
+
+/// Whether the samples of `img` are converted from its profile at 16 bits: 16-bit integers, and the
+/// floating-point gray samples that [`crate::decode::decode_image`] makes 16-bit.
+pub fn converts_deep(img: &craft_image_codecs::Image) -> bool {
+    img.sample_type() == craft_image_codecs::SampleType::U16 || (img.layout().is_gray() && img.sample_type().is_float())
+}
+
+/// `img` as RGBA, converted from `profile` to sRGB at 16 bits, a run of pixels at a time, and then
+/// rounded to 8 bits. `None` when the CMS can't convert from `profile`.
+fn deep_in_srgb(img: &craft_image_codecs::Image, profile: &IccProfile, gray: bool) -> Option<Vec<u8>> {
+    use craft_image_codecs::{ChannelLayout, SampleType, convert_samples};
+
+    let from = (img.layout(), img.sample_type());
+    let pixel = from.0.channels() * from.1.bytes();
+    let mut out = Vec::with_capacity(img.pixel_count() * 4);
+    let mut scratch = Scratch::default();
+    let mut run: Vec<[u16; 4]> = Vec::with_capacity(RUN);
+    for pixels in img.data().chunks(RUN * pixel) {
+        let width = u32::try_from(pixels.len() / pixel).ok()?;
+        let rgba = convert_samples(pixels, width, 1, from, (ChannelLayout::Rgba, SampleType::U16)).ok()?;
+        run.clear();
+        run.extend(rgba.as_chunks::<8>().0.iter().map(|&[r0, r1, g0, g1, b0, b1, a0, a1]| {
+            [u16::from_ne_bytes([r0, r1]), u16::from_ne_bytes([g0, g1]), u16::from_ne_bytes([b0, b1]), u16::from_ne_bytes([a0, a1])]
+        }));
+        rgba16_in_srgb(&mut run, profile, gray, &mut scratch)?;
+        out.extend(run.as_flattened().iter().map(|&v| crate::cmyk::rounded(v)));
+    }
+    Some(out)
 }
 
 /// Converts an image in place using the same rules as [`in_srgb`].

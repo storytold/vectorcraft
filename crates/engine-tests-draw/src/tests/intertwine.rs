@@ -1802,6 +1802,33 @@ fn installing_a_live_effect_plug_in_finds_the_overlaps_again() {
     vectorcraft_plugins::registry::remove(ID);
 }
 
+/// An object raised in an area that an overlap cannot be combined with is an error, and the document
+/// and its history stay as they were.
+#[test]
+fn arrange_with_a_raised_area_too_complex_to_change_is_an_error() {
+    use craft_geom::{PathData, Rect, shapes::rectangle};
+
+    let mut s = session();
+    let (g, a, _) = intertwined(&mut s);
+    // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+    let bar = |i: u32| {
+        let at = f64::from(i) * 0.5;
+        let across = rectangle(Rect::new(0.0, at, 550.0, at + 0.25));
+        across.subpaths.into_iter().chain(rectangle(Rect::new(at, 0.0, at + 0.25, 550.0)).subpaths)
+    };
+    let bars = PathData::new((0..1100).flat_map(bar).collect());
+    s.edit("bars", |d, _| {
+        d.node_mut(a).unwrap().extras_mut().intertwine = Some(Box::new(bars));
+        Ok(())
+    })
+    .unwrap();
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    let error = s.execute("object.intertwine.arrange", &json!({"id": g.0, "at": [50, 30]})).unwrap_err().to_string();
+    assert!(error.contains(&craft_pathops::PathOpsError::TooComplex.to_string()), "{error}");
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &before));
+    assert_eq!(undo_len(&s), undo);
+}
+
 #[test]
 fn arrange_with_explicit_id_works_without_active_selection() {
     let mut s = session();

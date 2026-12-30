@@ -1,6 +1,8 @@
 name: Windows file paths
 on:
+  # A label starts a pull request's tests (start-ci.yml).
   pull_request:
+    types: [synchronize, labeled]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -50,11 +52,19 @@ on:
       - ".github/workflows/windows-paths.yml"
 permissions:
   contents: read
-# A newer push to a PR branch cancels its older run.
+# A newer push to a PR branch cancels its older run. Adding a label that starts no tests gets a group
+# of its own, so it never cancels a real run.
 concurrency:
-  group: windows-paths-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: windows-paths-${{ github.event.action == 'labeled' && !contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name) && github.run_id || github.ref }}
+  cancel-in-progress: true
 jobs:
+  # Lets the tests start once every review thread is resolved.
+  start:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/start-ci.yml
+
   # The library tests of vectorcraft-engine, vectorcraft-engine-base, vectorcraft-script, the
   # vectorcraft-engine-tests crates and vectorcraft-plugins on Windows, through the suite's shared
   # gate, for pull requests that change how the engine reads, compares or grants file paths (script
@@ -71,6 +81,8 @@ jobs:
   # The library tests of vectorcraft-engine. In the single job their build took 36 minutes and their
   # run 25, so one job builds them into an archive and two jobs run half of them each.
   engine:
+    needs: start
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
@@ -96,6 +108,8 @@ jobs:
   # The other crates. Each group also builds the engine's library, so the two crates whose tests run
   # longest (12 and 9 minutes) have a job each.
   tests:
+    needs: start
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -122,11 +136,12 @@ jobs:
       tools: ""
       command: cargo test --locked ${{ matrix.packages }} --lib --no-fail-fast
 
-  # Passes when every group passed, under the name of the job that ran them all.
+  # Passes when every group passed, under the name of the job that ran them all. In a run that did not
+  # start the tests it is skipped under another name, so it does not look like a passed test.
   gate:
-    name: windows / gate (windows-2022)
-    needs: [engine, tests]
-    if: ${{ !cancelled() }}
+    name: ${{ (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') && 'windows / gate (windows-2022)' || 'windows (not started)' }}
+    needs: [start, engine, tests]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -236,7 +236,7 @@ fn a_later_transform_measures_the_faces_with_their_shadow() {
         let art = if id == crate::REVOLVE { crate::revolve_art(&n) } else { super::super::solid_art(&n) }.unwrap();
         let mut drawn = art.clone();
         let fx: Vec<&Effect> = art.appearance.effects.iter().collect();
-        crate::reshape::reshape_leaves(&mut drawn, &fx, &art.appearance.effects, None);
+        crate::reshape::reshape_leaves(&mut drawn, &fx, &art.appearance.effects, crate::reshape::ArtOf::Object, None);
         // The shadow is the art's first member; the surfaces follow it.
         let surfaces: Vec<PathData> = drawn.children().unwrap().iter().skip(1).flat_map(|c| face_paths(c)).collect();
         let a = bounds(&surfaces);
