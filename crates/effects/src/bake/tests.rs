@@ -172,7 +172,7 @@ fn fill_and_stop_colors(d: &Document) -> Vec<Color> {
     d.walk(|n| {
         if matches!(n.kind, NodeKind::Path { .. }) {
             match n.appearance.fill_paint() {
-                Paint::Gradient(paint) => out.extend(paint.gradient.stops.iter().map(|stop| stop.color.clone())),
+                Paint::Gradient(paint) => out.extend(paint.gradient.stops.iter().map(|stop| stop.color)),
                 paint => out.extend(paint.color()),
             }
         }
