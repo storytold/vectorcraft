@@ -24079,7 +24079,9 @@ art), `includeBleed` grows each artboard by the document's bleed (a PDF row's pa
 TrimBox and puts the row's `bleed` around it once: the row's own values, zero included, else the document's bleed
 when the row sets none and its PDF preset gives none or a bleed of 0; a native, `.ai` or EPS file of an artboard
 holds the grown artboard with a bleed of 0, so the bleed is not added again when the file is opened), `includeArtboardFill: false` (Include Artboard
-Fill unchecked) leaves the artboards' background colors out of the files, `pdfs: "single"` (Export PDFs As › Single file)
+Fill unchecked) leaves the artboards' background colors out of the files, `artboardSize: true` (Use Artboard Size, off by
+default) gives each file of `assets`, `layers` or `selection` the size of the artboard its art is on, as described below,
+`pdfs: "single"` (Export PDFs As › Single file)
 writes the artboards a PDF row exports as the pages of one PDF named after the document (it is refused with
 `assets`, `layers` or `selection: "each"`, whose files each hold one item's art), `subfolders` puts each
 row's files in a sub-folder (its size or format, or its own `folder`; `folders: "format"` sorts by format instead), `preset: "mobile"` or `"density"` (Android-style ldpi…xxxhdpi
@@ -24122,6 +24124,9 @@ Batch exports (#1935):
   writes the type. Export Selection to DXF, DWG, WMF, PICT and CMX measures clipped objects whole.
   An object of a blend, envelope, repeat or intertwine is drawn on its own. Those layers are drawn even when they are
   hidden, template or non-printing layers, and a PSD of the file names its layers after them.
+  Hidden and template sublayers of a layer export are kept as editing data and excluded from the crop and the picture.
+  With `artboardSize`, a VectorCraft file of a layer that is on an artboard omits their objects off that artboard, except those
+  that an effect of the layer needs, the clipping path of objects that stay and objects whose bounds cannot be measured.
   `document.exportSelection` and the pictures of `css.export {rasterize: true}` draw the selected objects the same way.
 - **Names:** `name` is a pattern for every file: `<filename>` (the document's file name without its extension, or
   its title before it is saved; the Full Document file and the `.zip` use the same name), `<name>` (the artboard,
@@ -24165,17 +24170,29 @@ Batch exports (#1935):
   too, keeps the settings. Deleting a saved preset turns it off in every document and in an open Export for Screens, also
   when the same batch saves another under its name. `assets.settings.set {exportPreset}` applies a preset to the settings the panel shares: its rows or
   `preset`, its format settings, its prefix (none when it has none), its `folders` (Create Sub-folders is on for `rows`
-  only) and anti-aliasing. With Create Sub-folders off, `assets.export` writes every file into the folder itself,
+  only), its anti-aliasing and its Use Artboard Size. A preset without `artboardSize`, as the built-in ones are, leaves
+  Use Artboard Size as it is: give `artboardSize: false` as well to turn it off. With Create Sub-folders off, `assets.export` writes every file into the folder itself,
   mobile and density rows included. Saved `folders` of `format`, `item` or `itemFormat` still sort the files when `subfolders` is saved as
   false; `subfolders: false` in the call itself turns them off, unless the call also gives `folders`, which wins.
+- **Use Artboard Size** (`artboardSize`, off by default) writes the files of `assets`, `layers` or `selection` at the size
+  of the artboard the art is on, with the art at its place and nothing drawn behind it. Art on several artboards
+  goes on the one that shows most of the visible art, or on the first of those that show as much. Pictures are cut
+  at the artboard's edge. `includeBleed` does not grow these files; a PDF row's own `bleed` still applies. DXF, DWG, WMF,
+  PICT, CMX and VectorCraft files, and AI, EPS, PDF and SVG files with editing data, can keep whole objects or groups past
+  the edge, and `warnings` says so. Art on no artboard keeps its own size, and `warnings` says so. The files of
+  artboards and of `fullDocument` are the same with it on. The checkbox is in the Export Settings of the Asset Export
+  panel, in that panel's menu, and on the Assets and Layers tabs of the Export for Screens dialog. The document
+  remembers it (`document.exportSettings`), an export preset can hold it, and `ui.inspect` reports it for the panel as
+  `assetExport.artboardSize`. The dialog's Layers tab shows with More Options on, and
+  while it is the open tab.
 - **What the dialog keeps:** the Export for Screens dialog opens on the document's own export settings
   (`document.exportSettings`). For a setting the document doesn't have, it opens on the one the dialog was last accepted
-  with, also after a restart (`lastScreenExport` in `prefs.get`; the artboards and assets that were chosen are not kept).
+  with, also after a restart (`lastScreenExport` in `prefs.get`; the artboards, assets and layers that were chosen are not kept).
   A document that sets any member of a group inherits none of that group from the last export.
   The groups are (`formats`, `preset`), (`folders`, `subfolders`), (`settings`, `antiAlias`), and
   (`name`, `counterStart`, `counterPer`, `date`).
   The settings carried over omit PDF protection that requires a password.
-  The Asset Export panel shows and exports with the same formats, format settings, prefix, sub-folders and folder; it
+  The Asset Export panel shows and exports with the same formats, format settings, prefix, Use Artboard Size, sub-folders and folder; it
   names files without the filename pattern. Commands read the document's settings only. The tab, the grid or list view
   and Export to the Document's Folder are those of the last accepted dialog in every document.
   When no folder is picked and Export to the Document's Folder is on, the Asset Export panel uses the document's folder
@@ -24189,8 +24206,10 @@ Batch exports (#1935):
   default), the Export for Screens dialog also shows Export Preset (Custom and every preset, with Save Preset… and
   Delete Preset buttons; Delete applies to a saved preset only), Folders (the five `folders` modes, in place of Create
   Sub-folders), Insert (adds a token to the end of the filename pattern), Start at (`counterStart`, a whole number from
-  0 to 999999), an example of the first file's name, and a Preset list for the format rows (Custom, or the mobile or
-  density rows). With it off, the dialog shows its standard controls only, and a line names the choices the export still
+  0 to 999999), an example of the first file's name, a Preset list for the format rows (Custom, or the mobile or
+  density rows), and a Layers tab. The Layers tab lists the visible layers and sublayers that hold visible art, with
+  the layers that are not sublayers checked when the dialog opens, and OK writes a file of each checked layer, named
+  after it (`ui.dialog.set` fields `tab: "layers"` and `layers: [layer id…]`). With it off, the dialog shows its standard controls only, and a line names the choices the export still
   uses: item folders, and a counter start other than 1 when the filename pattern has a counter (`#`). Whatever the
   preference, `ui.dialog.set` on the dialog takes `folders` (one of the five modes) and `counterStart` (a whole number
   from 0 to 999999) and refuses other values, and `ui.inspect` reports the folder mode in effect as `folders`. The other
@@ -25617,12 +25636,14 @@ would find nothing to collect: a layer with nothing in it but ruler guides and e
 
 `assets.export {assets?, folder?, zip?}` writes each asset's art alone, cropped to it and named after it, in every
 format row of the document's export settings, the ones Export for Screens remembers (`document.exportSettings`); any
-`formats`, `preset`, `settings`, `prefix`, `subfolders` or `folders` given win for that export. `assets.settings.set` changes
+`formats`, `preset`, `settings`, `prefix`, `artboardSize`, `subfolders` or `folders` given win for that export. With
+`artboardSize: true` (the panel's Use Artboard Size) each file has the size of the artboard its art is on. `assets.settings.set` changes
 those shared settings (not an undo step); its `subfolders: true` sets Export for Screens' Folders to a folder per row,
 and `subfolders: false` sets a folder per row (without `exportPreset`, also a folder per format or item) back to All
 in One Folder. Its `openLocation: true|false`
 is Open Location after Export, kept in `document.exportSettings` (not in presets). The file manager opens only for an
-export that a person asks for, not for one that a control or MCP request asks for. The panel menu's Create Sub-folders and
+export that a person asks for, not for one that a control or MCP request asks for. Use Artboard Size, in the panel and its
+menu, sets `artboardSize`; it is off when the panel would export 3D assets alone. The panel menu's Create Sub-folders and
 Open Location after Export run these two (sub-folders sort the pictures; `assets.export3D` writes mesh files in the
 folder itself), and its Format Settings… opens Export for Screens on the first row's format
 settings (it is off when the panel would export 3D assets alone). `document.exportForScreens {assets: [id…]}` does the

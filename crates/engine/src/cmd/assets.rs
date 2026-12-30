@@ -62,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Assets",
             [],
             None,
-            "{assets?: [asset id…] (default all but the 3D assets, which assets.export3D writes), folder?, zip?, openLocation?, formats?, preset?, settings?, prefix?, subfolders?, folders? (as document.exportForScreens takes it), antiAlias?, acknowledgeLoss?: bool (as document.exportForScreens takes it)} each asset's art alone, cropped to it, in every format row: document.exportForScreens {assets} at the document's export settings (document.exportSettings) under the ones given; with subfolders false and no folders given every file goes into the folder itself, mobile and density rows too (a saved subfolders false keeps a saved folder per format or item) → what document.exportForScreens returns (no folder: the files, or one zip, as dataBase64; warnings name a key in the rows or settings given that only another format takes, not one in the remembered settings). Leaves the remembered settings as they are (assets.settings.set changes them)",
+            "{assets?: [asset id…] (default all but the 3D assets, which assets.export3D writes), folder?, zip?, openLocation?, formats?, preset?, settings?, prefix?, subfolders?, folders? (as document.exportForScreens takes it), antiAlias?, artboardSize?: bool (Use Artboard Size: each file has the size of the artboard its art is on, as document.exportForScreens takes it), acknowledgeLoss?: bool (as document.exportForScreens takes it)} each asset's art alone, cropped to it (or, with artboardSize, at the size of its artboard), in every format row: document.exportForScreens {assets} at the document's export settings (document.exportSettings) under the ones given; with subfolders false and no folders given every file goes into the folder itself, mobile and density rows too (a saved subfolders false keeps a saved folder per format or item) → what document.exportForScreens returns (no folder: the files, or one zip, as dataBase64; warnings name a key in the rows or settings given that only another format takes, not one in the remembered settings). Leaves the remembered settings as they are (assets.settings.set changes them)",
             has_doc,
             export
         ),
@@ -98,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Asset Export Settings",
             [],
             None,
-            "{exportPreset?: (a preset of document.exportPresets.list: its formats or preset, its format settings over the saved ones, its prefix (none when it has none), its folders (or subfolders: rows or none) with subfolders on for rows, and antiAlias; the other keys go over it), formats?, preset?: mobile|density|\"\" (none), settings?, prefix?, subfolders?: true|false (Create Sub-folders: true sorts the files into a folder per row; false puts assets.export's files in the folder itself and, given without exportPreset, sets a remembered folder per format or item to none as well), antiAlias?, openLocation?: true|false (Open Location after Export: remembered in document.exportSettings, not in presets or the reply; given alone to a document without settings, Create Sub-folders stays on)} change the export settings the Asset Export panel and Export for Screens share (document.exportSettings; the values of document.exportForScreens; null removes one): formats replace a preset, a preset replaces the formats → {settings}. Not an undo step",
+            "{exportPreset?: (a preset of document.exportPresets.list: its formats or preset, its format settings over the saved ones, its prefix (none when it has none), its folders (or subfolders: rows or none) with subfolders on for rows, antiAlias, and artboardSize; the other keys go over it), formats?, preset?: mobile|density|\"\" (none), settings?, prefix?, subfolders?: true|false (Create Sub-folders: true sorts the files into a folder per row; false puts assets.export's files in the folder itself and, given without exportPreset, sets a remembered folder per format or item to none as well), antiAlias?, artboardSize?: true|false (Use Artboard Size: the files of assets have the size of the artboard their art is on, as document.exportForScreens takes it; false by default), openLocation?: true|false (Open Location after Export: remembered in document.exportSettings, not in presets or the reply); given only artboardSize, openLocation or both, a document without settings keeps Create Sub-folders as the last export left it, else on} change the export settings the Asset Export panel and Export for Screens share (document.exportSettings; the values of document.exportForScreens; null removes one): formats replace a preset, a preset replaces the formats → {settings}. Not an undo step",
             has_doc,
             settings_set
         ),
@@ -121,7 +121,7 @@ fn clean_name(name: &str) -> Option<String> {
 
 /// Ids of art under `id`: the id itself when it is not a layer, else every non-layer under it
 /// (sublayers unfolded). Layers alone have nothing to collect.
-pub(crate) fn art_under(doc: &vectorcraft_doc::Document, id: NodeId, out: &mut Vec<NodeId>) {
+fn art_under(doc: &vectorcraft_doc::Document, id: NodeId, out: &mut Vec<NodeId>) {
     let _ = visit_art(doc, id, &mut |art| {
         out.push(art);
         ControlFlow::Continue(())
@@ -789,16 +789,17 @@ fn settings_set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(k) = o.keys().find(|k| !SCREEN_SETTINGS_KEYS.contains(&k.as_str()) && !matches!(k.as_str(), "exportPreset" | "openLocation")) {
         return Err(bad(C, format!("`{k}` isn't an export setting: {}, openLocation", SCREEN_SETTINGS_KEYS.join(", "))));
     }
-    for k in ["subfolders", "openLocation"] {
+    for k in ["subfolders", "artboardSize", "openLocation"] {
         if o.get(k).is_some_and(|v| !v.is_boolean() && !v.is_null()) {
             return Err(bad(C, format!("`{k}` is true or false")));
         }
     }
     let mut settings = readable_screen_settings(s.doc()?.doc.export_settings.clone());
     let mut given = o.clone();
-    // Open Location after Export set on its own in a document without settings leaves Create
-    // Sub-folders as Export for Screens opens on it: as the last export left it, else on.
-    if settings.is_empty() && o.len() == 1 && o.get("openLocation").is_some_and(Value::is_boolean) {
+    // Use Artboard Size and Open Location after Export set without other settings in a document without settings
+    // leave Create Sub-folders as Export for Screens opens on it: as the last export left it, else on.
+    let leaves_folders = |(k, v): (&String, &Value)| matches!(k.as_str(), "artboardSize" | "openLocation") && v.is_boolean();
+    if settings.is_empty() && !o.is_empty() && o.iter().all(leaves_folders) {
         settings.extend(first_screen_folders(&s.prefs));
     }
     if let Some(name) = given.remove("exportPreset") {
