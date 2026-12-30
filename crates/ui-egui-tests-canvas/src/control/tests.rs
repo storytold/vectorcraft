@@ -647,9 +647,9 @@ fn synthetic_pointer_refuses_a_far_screen_position_and_leaves_the_canvas() {
     crate::testing::synthetic::key_frame(&mut app, &ctx, vec![]);
     let center = app.canvas_view().unwrap().rect.center();
     assert_eq!(input_request(&mut app, "ui.tool.select", json!({"tool": "anchorEraserBrush"}))["ok"], true);
-    let circles = |app: &mut VectorcraftApp| {
+    let has_circle = |app: &mut VectorcraftApp| {
         let view = app.view_info();
-        app.session.overlays(view).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Path { .. })).count()
+        app.session.tool_pointer_circle(view).is_some()
     };
     let near = json!({"kind": "move", "x": center.x, "y": center.y, "space": "screen"});
     for (axis, far) in [("x", 1e300), ("y", -1e39), ("x", 1_000_001.0)] {
@@ -658,19 +658,19 @@ fn synthetic_pointer_refuses_a_far_screen_position_and_leaves_the_canvas() {
         let r = input_request(&mut app, "ui.pointer", json!({"events": [near, event]}));
         assert_eq!(r["ok"], false, "{event}: {r}");
         assert!(r["error"].as_str().is_some_and(|e| e.starts_with(&format!("`{axis}` must be from"))), "{r}");
-        assert_eq!(circles(&mut app), 0, "{event}: the first move does not run");
+        assert!(!has_circle(&mut app), "{event}: the first move does not run");
     }
     let r = input_request(&mut app, "ui.pointer", json!({"events": [{"kind": "leave", "x": 1e300, "space": "screen"}]}));
     assert_eq!(r["ok"], false, "{r}");
     for (events, shown) in [
-        (json!([near]), 1),
-        (json!([{"kind": "leave"}]), 0),
-        (json!([{"kind": "move", "x": 1_000_001, "y": 5}]), 1),
-        (json!([{"kind": "leave", "space": "screen"}]), 0),
+        (json!([near]), true),
+        (json!([{"kind": "leave"}]), false),
+        (json!([{"kind": "move", "x": 1_000_001, "y": 5}]), true),
+        (json!([{"kind": "leave", "space": "screen"}]), false),
     ] {
         let r = input_request(&mut app, "ui.pointer", json!({"events": events}));
         assert_eq!(r["ok"], true, "{events}: {r}");
-        assert_eq!(circles(&mut app), shown, "{events}");
+        assert_eq!(has_circle(&mut app), shown, "{events}");
     }
 }
 
