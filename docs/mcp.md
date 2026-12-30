@@ -19808,9 +19808,10 @@ fill or stroke paints, on the members of its groups that do not clip, and on a c
 Shadow adds a copy of the art moved by its X and Y Offset and grown by its Blur, an Outer Glow grows the art by its
 Blur and a Gaussian Blur by its Radius, a pixel filter by how far it paints, and Effect â€º Rasterize adds its image
 with Add Around Object. Create Clipping Mask clips the image and any earlier effects it contains to the art's
-outline, or after an earlier Rasterize with a white background, to that image. When the outline fills nothing, as a
-straight open path does, the image is empty and later shadows, glows, blurs and pixel filters other than an SVG
-filter add no reach. A Rasterize with a white background measures as its whole image, over the art with the same
+outline, or after an earlier Rasterize with a white background, to that image. The art's outline includes the images
+that Rasterize effects on white make of its fills and strokes and of the objects in it. When the outline fills
+nothing, as a straight open path does, the image is empty and later shadows, glows, blurs and pixel filters other
+than an SVG filter add no reach. A Rasterize with a white background measures as its whole image, over the art with the same
 room on every side for the effects before it, also after a Create Clipping Mask cut the paint. An object's own
 effects are measured around what it paints, without its unpainted members, its fills and strokes at 0% opacity and
 the art outside its clipping path, and its editing box is added to that. When a 3D effect draws a group, layer or
@@ -22505,9 +22506,10 @@ become opaque black and the rest become transparent. The description of Effect â
 its own Bitmap conversion can keep partial alpha. These settings also provide the defaults of `object.rasterize`,
 whose params override them. That command makes process-color images, and its `clippingMask` puts the image in a
 clip group with the art's outline, or with the edges of the image that a Rasterize effect on white makes of the art
-when that effect does not clip to the art. Where a Transform effect moves such an image of a fill or stroke, the clip
-group has the edges of that image and the outline of the rest of the art, and so do exports and Expand Appearance of
-an object whose own Rasterize effect has `clippingMask`. With no params, `document.rasterEffectsSettings` reports the
+when that effect does not clip to the art. The art's outline includes the edges of such images of its fills and strokes
+and of the objects in it. Where a Transform effect moves such an image of a fill or stroke, the clip group has the
+edges of that image and the outline of the rest of the art, and so do exports and Expand Appearance of an object
+whose own Rasterize effect has `clippingMask`. With no params, `document.rasterEffectsSettings` reports the
 settings. Changes take one undo step.
 
 With `preserveSpotColors` (default true) and the document's `colorModel`, PDF export and Expand Appearance keep the spot
@@ -22655,7 +22657,8 @@ each fill and stroke of an object that has a live-effect plug-in, has Outline St
 has more than one fill or stroke that its own Transform effect copies. A stroke's own Feather, Inner Glow and
 `clippingMask` cut its image to the outline of the stroke with its arrowheads or of its brush art, and the image moves
 with that outline.
-After Rasterize on white without `clippingMask`, Feather and Inner Glow follow the edges of the image.
+After Rasterize on white without `clippingMask`, Feather and Inner Glow follow the edges of the image. On an object
+or a group, they also follow the edges of such images of the fills, strokes and objects in it.
 When Feather, Inner Glow or a second Rasterize with `clippingMask` is listed after a Transform that moves the image of
 an earlier Rasterize in the stroke's effects, and all three are visible, no image is placed, and the stroke's raster
 effects apply to the moved art. A fill's or stroke's own Rasterize on type, an image, a symbol instance, a group or a layer makes its image of the

@@ -188,14 +188,26 @@ pub(crate) fn rasterizes_on_white(n: &Node) -> bool {
     if n.is_guide() {
         return false;
     }
-    let on_white = |e: &vectorcraft_doc::Effect| e.params.get("background").and_then(|b| b.as_str()).is_some_and(|b| b.eq_ignore_ascii_case("white"));
-    n.appearance.effects.iter().any(|e| e.visible && e.id == effects::RASTERIZE && on_white(e))
+    makes_white_image(&n.appearance.effects)
 }
 
-/// Is an object in `n`, at any depth, drawn as an image on white ([`rasterizes_on_white`])?
+/// Is there a visible Rasterize effect on white in `list`?
+pub(crate) fn makes_white_image(list: &[vectorcraft_doc::Effect]) -> bool {
+    let on_white = |e: &vectorcraft_doc::Effect| e.params.get("background").and_then(|b| b.as_str()).is_some_and(|b| b.eq_ignore_ascii_case("white"));
+    list.iter().any(|e| e.visible && e.id == effects::RASTERIZE && on_white(e))
+}
+
+/// Does a fill or stroke of `n` draw with a visible Rasterize effect on white of its own? Guides draw
+/// without their effects.
+pub(crate) fn rasterizes_row_on_white(n: &Node) -> bool {
+    !n.is_guide() && n.appearance.items.iter().any(|i| makes_white_image(i.effects()) && effects::draws(i))
+}
+
+/// Is an object in `n`, at any depth, drawn as an image on white ([`rasterizes_on_white`]), or a fill or
+/// stroke of `n` or of such an object ([`rasterizes_row_on_white`])?
 pub(crate) fn holds_white_image(n: &Node) -> bool {
     let mut holds = false;
-    n.walk(&mut |c| holds = holds || (!std::ptr::eq(c, n) && rasterizes_on_white(c)));
+    n.walk(&mut |c| holds = holds || (!std::ptr::eq(c, n) && rasterizes_on_white(c)) || rasterizes_row_on_white(c));
     holds
 }
 
