@@ -608,7 +608,7 @@ fn cmd_ci_archive() -> Result<(), String> {
     let selection = archive_selection(shards::run(Some(shards::WINDOWS_TARGET))?, shard, &metadata()?)?;
     eprintln!("ci archive {shard}/{count}: the tests of {}", shards::names(selection.crates()));
     let lock = rustc_lock::lock_folder()?;
-    let (build, what) = for_windows(group_build(&selection, lock.path())?);
+    let (build, what) = windows_build(&selection, lock.path())?;
     run(build, &what)?;
     drop(lock);
     let (archive, what) = archive_command(&selection, &file);
@@ -637,6 +637,11 @@ fn archive_command(selection: &Selection, file: &Path) -> (Command, String) {
     for_windows((c, format!("cargo nextest archive {} --archive-file {}", selection.shown(), file.display())))
 }
 
+/// The [`group_build`] of `selection` for Windows, of `ci archive` and `ci libraries`.
+fn windows_build(selection: &Selection, lock: &Path) -> Result<(Command, String), String> {
+    group_build(selection, lock).map(for_windows)
+}
+
 /// `cmd`, a cargo command and its description, with the target of windows-tests.yml. Its build jobs run
 /// on Linux, and its test jobs run the programs on Windows.
 fn for_windows((mut cmd, what): (Command, String)) -> (Command, String) {
@@ -662,7 +667,7 @@ fn cmd_ci_libraries(args: &[&str]) -> Result<(), String> {
     let meta = metadata()?;
     let selection = Selection::app(&meta)?;
     let lock = rustc_lock::lock_folder()?;
-    let (mut build, what) = for_windows(group_build(&selection, lock.path())?);
+    let (mut build, what) = windows_build(&selection, lock.path())?;
     rustc_lock::stop_after(&mut build, Duration::from_secs(60 * u64::from(minutes)))?;
     match run(build, &what) {
         Err(_) if rustc_lock::stopped(lock.path()) => {
@@ -1252,7 +1257,7 @@ mod tests {
                 continue;
             }
             let selection = archive_selection(shards::assigned().unwrap(), shard, &meta).unwrap();
-            let (build, built) = for_windows(group_build(&selection, lock).unwrap());
+            let (build, built) = windows_build(&selection, lock).unwrap();
             let (archive, written) = archive_command(&selection, file);
             // The archives run where the build's font folder is missing, so their tests compile the fonts in.
             assert!(embeds(&build) && embeds(&archive));
