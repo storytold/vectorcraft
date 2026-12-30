@@ -2848,13 +2848,23 @@ fn the_parts_of_a_clipping_object_keep_the_rows_a_plug_in_is_given() {
     assert_eq!(on_row(true), (vec![(true, true), (false, false)], vec![(false, true)]), "on the fill");
     assert_eq!(on_row(false), (vec![(true, true)], vec![(true, false), (false, true)]), "on the stroke");
 
-    let mut t = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+    let white = Paint::solid(Color::WHITE);
+    let mut t = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle { fill: white.clone(), ..Default::default() });
     (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (Paint::solid(Color::BLACK), 4.0);
     let mut text = Node::new(NodeId(2), NodeKind::Text(Box::new(t)));
     text.appearance.effects.push(plugin(true));
-    let fill = text.clip_paint().fill.unwrap();
+    let (fill, stroke) = parts(&text);
     let NodeKind::Text(t) = &fill.kind else { panic!("expected text") };
     assert_eq!((fill.extras().hidden_text_strokes, t.runs[0].style.stroke_width), (true, 4.0), "the weight of the characters' stroke");
+    // The paint of the characters that each part does not paint, as (fill, stroke) for each run.
+    let kept = |n: &Node| n.extras().hidden_text_paints.iter().map(|p| (p.fill.clone(), p.stroke.clone())).collect::<Vec<_>>();
+    assert_eq!(kept(&fill), [(Paint::None, Paint::solid(Color::BLACK))], "the fill of type");
+    assert_eq!(kept(&stroke), [(white.clone(), Paint::None)], "the stroke of type");
+    assert_eq!(kept(&fill.clip_paint().fill.unwrap()), kept(&fill), "the fill of the fill");
+    assert_eq!(kept(&text.only_fills().only_strokes()), [(white, Paint::solid(Color::BLACK))], "neither painted");
+    text.appearance.effects[0].visible = false;
+    let (fill, stroke) = parts(&text);
+    assert_eq!([kept(&fill), kept(&stroke)], [vec![], vec![]], "a hidden plug-in");
 }
 
 #[test]

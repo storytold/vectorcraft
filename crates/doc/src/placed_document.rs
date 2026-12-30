@@ -521,7 +521,7 @@ pub fn place_materialized_art(art: &mut Node, frame: Affine) {
             place(Arc::make_mut(child), frame, scaling, scope);
         }
     }
-    let scaling = crate::Scaling { patterns: true, ..Default::default() };
+    let scaling = crate::Scaling { patterns: true, stretch_corners: true, ..Default::default() };
     place(art, frame, scaling, crate::pattern::MaskScope::default());
 }
 

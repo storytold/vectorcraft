@@ -4010,6 +4010,46 @@ fn a_pattern_fill_that_lays_no_tiles_stays_live() {
     assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }), "the fill is kept");
 }
 
+/// The tiles of a stretched pattern keep the corners of a live rectangle in it as the canvas draws them:
+/// stretched with the pattern.
+#[test]
+fn a_stretched_pattern_expands_with_stretched_corners() {
+    let mut s = session();
+    let id = pattern_rect(&mut s, Rect::new(20.0, 20.0, 140.0, 100.0), false);
+    let shape = vectorcraft_doc::LiveShape::Rectangle {
+        w: 10.0,
+        h: 8.0,
+        radii: [2.0; 4],
+        kinds: Default::default(),
+        radii_relative: false,
+        xf: Default::default(),
+    };
+    let red = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let mut card = Node::path(NodeId(0), shape.to_path(), red);
+    let NodeKind::Path { live, .. } = &mut card.kind else { panic!("not a path") };
+    *live = Some(Box::new(shape));
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap().art = vec![std::sync::Arc::new(card)];
+    run(&mut s, "pattern.transform", json!({"ids": [id.0], "matrix": [3, 0, 0, 1, 0, 0]}));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "object.expand", json!({"object": false, "stroke": false}));
+    let g = selected(&s);
+    let (_, tiles) = clip_parts(&g);
+    let mut corners = vec![];
+    for tile in tiles {
+        tile.walk(&mut |n| {
+            if let Some(path) = n.path_data() {
+                assert!(n.live_shape().is_none(), "the shape would cut circular corners");
+                let anchors = &path.subpaths[0].anchors;
+                let corner = anchors[2].p - anchors[1].p;
+                corners.push((corner.x.abs(), corner.y.abs()));
+            }
+        });
+    }
+    assert!(!corners.is_empty(), "the tiles hold the rectangle");
+    assert!(corners.iter().all(|(w, h)| (w - 6.0).abs() < 1e-6 && (h - 2.0).abs() < 1e-6), "{corners:?}");
+}
+
 #[test]
 fn type_filled_with_a_pattern_expands_to_outlines_holding_the_tiles() {
     let mut s = session();

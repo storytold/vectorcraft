@@ -485,7 +485,7 @@ impl<'a> LiveInstances<'a> {
             if let Some(tile) = tile {
                 // Patterns and unlinked masks stay in the symbol's coordinates, and move by the frame
                 // from there, as those of other instances do.
-                art.transform(tile.xf, false);
+                art.transform(tile.xf, Scaling { stretch_corners: true, ..Default::default() });
                 vectorcraft_doc::placed_document::place_materialized_art(&mut art, self.frame.get());
             }
             art = crate::reshape::dressed(art, n);
@@ -552,7 +552,8 @@ struct Tile {
 
 /// Cuts the symbol instances in a pattern's tiles that are written or reshaped as objects
 /// ([`PatternDef::instances_in`]) at the size they have in the pattern, as the canvas draws them.
-/// The 9-slice guides of their symbols would otherwise cut the scale of the pattern too.
+/// The 9-slice guides of their symbols would otherwise cut the scale of the pattern too, and live shapes
+/// in their art would cut their corners again under a pattern that is stretched.
 pub struct TileSlices<'d>(Option<LiveInstances<'d>>);
 
 impl<'d> TileSlices<'d> {
@@ -563,14 +564,19 @@ impl<'d> TileSlices<'d> {
         if placed_alike || !def.art.iter().any(|a| holds_instance(a)) {
             return Self(None);
         }
-        let symbols: HashSet<String> = doc.symbols_with_slices().into_iter().map(str::to_owned).collect();
+        let mut symbols = doc.symbols_with_slices();
+        if !crate::reshape::is_similarity(xf) {
+            symbols.extend(doc.symbols_with_cut_corners());
+        }
+        let symbols: HashSet<String> = symbols.into_iter().map(str::to_owned).collect();
         let tile = Some(Tile { xf, inverse });
         Self((!symbols.is_empty()).then(|| LiveInstances { tile, ..LiveInstances::new(doc, symbols) }))
     }
 
-    /// Placed tile art `n` with the instances that 9-slice guides cut given as their art, whose
-    /// patterns and unlinked masks move by `frame` as the writer moves those of the art of other
-    /// instances ([`vectorcraft_doc::placed_document::place_materialized_art`]): the transform that
+    /// Placed tile art `n` with the instances that 9-slice guides cut, or whose corners the pattern
+    /// stretches, given as their art. The patterns and unlinked masks of that art move by `frame` as the
+    /// writer moves those of the art of other instances
+    /// ([`vectorcraft_doc::placed_document::place_materialized_art`]): the transform that
     /// placed the tile ([`PatternDef::instance_xf`]) where its patterns moved with it. The
     /// instances that [`LiveInstances`] leaves alone and the inline symbols of type stay as they
     /// are. So does an instance whose art would take the art given past
@@ -1717,6 +1723,54 @@ mod mask_tests {
             assert_eq!(corner(frame), (width, frame * at));
         }
         assert!(TileSlices::new(&doc, &def, Affine::translate((3.0, 4.0))).cut(&placed, Affine::IDENTITY).is_none(), "a tile that only moves");
+    }
+
+    /// A stretched pattern stretches the corners of a live shape that its tile shows by symbols, one in
+    /// the other, and those in an unlinked opacity mask of the symbol. An even scale leaves the instance.
+    #[test]
+    fn a_stretched_tile_stretches_the_corners_in_its_symbols() {
+        let mut doc = Document::new(100.0, 100.0);
+        let shape = vectorcraft_doc::LiveShape::Rectangle {
+            w: 40.0,
+            h: 30.0,
+            radii: [10.0; 4],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: Affine::IDENTITY,
+        };
+        let card = |id| {
+            let mut n = square(id);
+            let NodeKind::Path { path, live, .. } = &mut n.kind else { panic!("not a path") };
+            (*path, *live) = (shape.to_path(), Some(Box::new(shape.clone())));
+            n
+        };
+        let mut masked = card(20);
+        masked.extras_mut().mask = Some(Box::new(OpacityMask { linked: false, ..OpacityMask::new(card(21), true) }));
+        let instance = |id, symbol: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        for (name, art) in [("Card", masked), ("Outer", Node::group(NodeId(23), vec![Arc::new(instance(22, "Card"))]))] {
+            doc.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let shown = instance(24, "Outer");
+        let def = PatternDef::new("Cards", vec![Arc::new(shown.clone())]);
+        let cut = |xf: Affine| {
+            let mut placed = shown.clone();
+            vectorcraft_doc::pattern::place_art(&mut placed, xf, false);
+            TileSlices::new(&doc, &def, xf).cut(&placed, xf)
+        };
+        assert!(cut(Affine::scale(4.0)).is_none(), "an even scale");
+        let art = cut(Affine::scale_non_uniform(4.0, 1.0)).unwrap();
+        // The width and height of the first corner arc of each rectangle.
+        let mut arcs = vec![];
+        walk_with_masks(&art, &mut |n| {
+            if let Some(path) = n.path_data() {
+                assert!(n.live_shape().is_none(), "the shape would cut its corners again");
+                let anchors = &path.subpaths[0].anchors;
+                let corner = anchors[2].p - anchors[1].p;
+                arcs.push((corner.x.abs(), corner.y.abs()));
+            }
+        });
+        assert_eq!(arcs.len(), 2, "the shape and its mask: {arcs:?}");
+        assert!(arcs.iter().all(|(w, h)| (w - 40.0).abs() < 1e-9 && (h - 10.0).abs() < 1e-9), "{arcs:?}");
     }
 
     /// An instance in a tile whose art is past the symbol art limit stays, and its art does not count

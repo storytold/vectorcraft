@@ -15,8 +15,8 @@ use craft_geom::path::MAX_READ_ANCHORS;
 use craft_geom::{Affine, Rect};
 use vectorcraft_doc::pattern::{MaskScope, place_unlinked_masks, transform_pattern_paints};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, InstancePieces, LiveShape, NineSliceMap, Node, NodeId, NodeKind, SYMBOL_HALF, Scaling, SymbolBoxes,
-    SymbolNineSlice, name_template_sources, name_template_sources_in,
+    Appearance, AppearanceItem, CornerPieces, Document, InstancePieces, LiveShape, NineSliceMap, Node, NodeId, NodeKind, SYMBOL_HALF, Scaling,
+    SliceCell, SymbolBoxes, SymbolNineSlice, name_template_sources, name_template_sources_in,
 };
 use vectorcraft_engine_art::{is_tiled, overrides_tiles, place_override_tiles};
 use vectorcraft_engine_base::{Result, bad};
@@ -39,7 +39,7 @@ use weight::weight;
 /// 9-slice guides, and the symbols that show it, different copies depending on how its instances
 /// are turned and sized. Art that needs too many distinct fits or too much additional symbol art is an error for `cmd`.
 /// Copies made only for cut corners take up to half of those limits, and the instances past that show live
-/// corners.
+/// corners, or in a copy fitted for its 9-slice guides the corners of the symbol.
 /// Template Repeaters keep their original source label when a fitted dynamic symbol no longer
 /// supports its recorded swaps ([`name_changed_sources`]).
 pub fn fit(src: &mut Document, nodes: &mut [Node], m: Affine, cmd: &str) -> Result<()> {
@@ -147,7 +147,7 @@ pub fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affine], sp
     spent.copied_nodes = fitter.copied_nodes;
     spent.copied_weight = fitter.copied_weight;
     spent.work = fitter.work;
-    let copies = fitter.copies;
+    let (copies, cell_corners) = (fitter.copies, fitter.cell_corners);
     if copies.is_empty() {
         return Ok(fitted);
     }
@@ -156,9 +156,15 @@ pub fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affine], sp
     for (copy, new) in copies.iter().zip(&names) {
         let mut def = src.symbols[copy.index].clone();
         let art = Arc::make_mut(&mut def.art);
+        // The cells are those of the shapes of the symbol itself. Placing the art makes plain paths of the
+        // shapes in its unlinked masks, which no cell and no instance stretches.
+        let in_cells = copy.corners.as_ref().filter(|cuts| cuts.iter().any(|(cell, _)| cell.is_some()));
+        if let Some(cuts) = in_cells {
+            keep_drawn_corners(art, cuts, cell_corners.get(&copy.index).map(|cells| &**cells));
+        }
         copy.placement.place(art);
-        if let Some(xf) = copy.corners {
-            keep_drawn_corners(art, xf);
+        if let Some(cuts) = copy.corners.as_ref().filter(|_| in_cells.is_none()) {
+            keep_drawn_corners(art, cuts, None);
         }
         show_copies(std::slice::from_mut(art), &copy.shows, &names);
         let mut options = SymbolOptions::of(src, &def.name);
@@ -350,24 +356,65 @@ struct Copy {
     size: (f64, f64),
     /// The copy that each instance in its art shows ([`Shows::instances`]); `None` keeps its symbol.
     shows: Vec<Option<usize>>,
-    /// The instance transform its live shapes keep the drawn corners of ([`keep_drawn_corners`]).
-    /// `None` leaves them live.
-    corners: Option<Affine>,
+    /// The transforms its live shapes keep the drawn corners of ([`keep_drawn_corners`]). `None` leaves
+    /// them live.
+    corners: Option<Cuts>,
     /// The placement it is made for.
     placement: Placement,
 }
 
+/// The transforms that the corners in a symbol's art are cut for, other than even ones, which leave the
+/// corners as they are: that of each cell of its 9-slice guides, or one for the whole art (`None`).
+type Cuts = Vec<(Option<SliceCell>, Affine)>;
+
+/// [`Cuts`] with the transforms [`rounded`], to compare them.
+type CutKey = Vec<(Option<SliceCell>, Linear)>;
+
 /// The four linear coefficients of a transform, [`rounded`].
 type Linear = [u64; 4];
 
-/// A symbol as an instance shows it: its place in the list, its slice state, whether its width needs
-/// adjustment, [`Fitter::keep_live`], and its linear transform.
-type Met = (usize, Option<bool>, bool, bool, Linear);
-
 /// A [`Copy`] with its size [`rounded`], to compare copies, and what its art takes of the placement:
 /// the transform when it draws in the file's coordinates, else the scale when that changes its
-/// effects. The last is the transform its corners are cut for ([`Copy::corners`]).
-type Look = (usize, [u64; 2], Vec<Option<usize>>, Option<[u64; 6]>, Option<Linear>);
+/// effects. The last is what its corners are cut for ([`Copy::corners`]).
+type Look = (usize, [u64; 2], Vec<Option<usize>>, Option<[u64; 6]>, Option<CutKey>);
+
+/// What an instance shows of a symbol: the symbol, its slice state, whether its width needs adjustment,
+/// [`Fitter::keep_live`], its linear transform, and what the cells of its guides cut corners for
+/// ([`Fitter::cell_cuts`]).
+type Met = (usize, Option<bool>, bool, bool, Linear, CutKey);
+
+/// Where the 9-slice guides of a symbol place the cut corners that its art draws.
+struct CellCorners {
+    /// The cell of each live shape with cut corners in the art, in the order [`each_mut`] visits them.
+    /// `None` for one that no single cell places ([`NineSliceMap::shape_cells`]).
+    shapes: Vec<Option<SliceCell>>,
+    /// The cells that place those shapes, and the instances of symbols that draw some.
+    cells: BTreeSet<SliceCell>,
+    /// The box of the art, which the guides cut.
+    bounds: Rect,
+    /// The guides, for one of the instances. The cells are the same for all of them.
+    map: NineSliceMap,
+}
+
+impl CellCorners {
+    /// Whether `cell` still places a shape whole, and the guides stay where they are, when the box of the
+    /// shape changes from `from` to `to`. The corners of a star or polygon also set how far it reaches,
+    /// and the box of the art places the guides.
+    fn keeps_place(&self, cell: Option<SliceCell>, from: Option<Rect>, to: Option<Rect>) -> bool {
+        let (Some(from), Some(to)) = (from, to) else { return false };
+        cell.is_some() && self.map.box_cell(to) == cell && reaches_alike(self.bounds, from, to)
+    }
+}
+
+/// The linear coefficients of `xf`, [`rounded`].
+fn linear(xf: Affine) -> Linear {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    [a, b, c, d].map(rounded)
+}
+
+fn cut_key(cuts: &[(Option<SliceCell>, Affine)]) -> CutKey {
+    cuts.iter().map(|(cell, xf)| (*cell, linear(*xf))).collect()
+}
 
 /// The bits of `v` in units of 1e-10, rounded to a whole number: finer than the difference in scale
 /// at which 9-slice guides start to apply. Large values stay apart, and -0 gives the bits of 0.
@@ -394,6 +441,10 @@ struct Fitter<'a> {
     /// Whether the symbols being resolved keep their live corners, because the copies with cut corners
     /// have taken their share of the limits ([`Self::has_room_for`]).
     keep_live: bool,
+    /// The copy in this placement for each symbol whose guides apply, its size, [`rounded`], and what the
+    /// corners in its cells are cut for, whichever way its instances are turned. Only symbols that show no
+    /// other guides are here.
+    cell_copies: HashMap<(usize, [u64; 2], CutKey), Option<usize>>,
     read: HashMap<usize, Rc<Shows<'a>>>,
     /// Whether scaling the effects in the art of a symbol by a scale, [`rounded`], changes them.
     rescales: HashMap<(usize, u64), bool>,
@@ -402,6 +453,8 @@ struct Fitter<'a> {
     frames: HashMap<usize, Option<Frame>>,
     /// The instances in the art of the symbols whose guides place it.
     pieces: HashMap<usize, Rc<InstancePieces>>,
+    /// The cells that place the cut corners in the art of the symbols with guides.
+    cell_corners: HashMap<usize, Rc<CellCorners>>,
     /// The [`weight`] of the symbols copied more than once.
     weights: HashMap<usize, usize>,
     /// The copy in this placement for each [`Met`].
@@ -453,10 +506,12 @@ impl<'a> Fitter<'a> {
             sized: BTreeSet::new(),
             cornered: BTreeSet::new(),
             keep_live: false,
+            cell_copies: HashMap::new(),
             read: HashMap::new(),
             rescales: HashMap::new(),
             frames: HashMap::new(),
             pieces: HashMap::new(),
+            cell_corners: HashMap::new(),
             weights: HashMap::new(),
             known: HashMap::new(),
             open: vec![],
@@ -482,6 +537,7 @@ impl<'a> Fitter<'a> {
         self.placement = *placement;
         self.frames.clear();
         self.known.clear();
+        self.cell_copies.clear();
         if !placement.even() && !self.found_oriented {
             self.found_oriented = true;
             self.find_oriented();
@@ -517,10 +573,6 @@ impl<'a> Fitter<'a> {
         self.cornered.extend(cornered.iter().copied());
         while let Some(index) = cornered.pop() {
             for &parent in &parents[index] {
-                // The cells of a symbol with guides place the corners in the symbols it shows.
-                if self.src.symbol_nine_slice(&self.src.symbols[parent].name).is_some() {
-                    self.sized.insert(parent);
-                }
                 if self.cornered.insert(parent) {
                     cornered.push(parent);
                 }
@@ -539,7 +591,7 @@ impl<'a> Fitter<'a> {
         } else if self.oriented.contains(&index) {
             normalized_linear(xf)
         } else if self.cuts(index) {
-            corner_xf(xf)
+            corner_stretch(xf).unwrap_or(Affine::IDENTITY)
         } else {
             Affine::IDENTITY
         }
@@ -550,9 +602,45 @@ impl<'a> Fitter<'a> {
         !self.keep_live && !self.placement.even() && self.cornered.contains(&index)
     }
 
-    /// Whether another copy of symbol `index` for its cut corners keeps the additional copies within half
-    /// of each limit, which leaves the rest to the copies that the file cannot be placed without.
+    /// The transforms that the cells of `map`, which places symbol `index`, cut the corners in them for,
+    /// without the cells that leave the corners as they are.
+    fn cell_cuts(&mut self, index: usize, map: &NineSliceMap, bounds: Rect) -> Cuts {
+        let corners = self.cell_corners(index, map, bounds);
+        corners.cells.iter().filter_map(|cell| Some((Some(*cell), corner_stretch(map.slice_cell_xf(*cell))?))).collect()
+    }
+
+    /// Where the guides of symbol `index`, whose art has the box `bounds`, place the corners in it, found
+    /// the first time only. No cells when finding them would take more than half of the work.
+    fn cell_corners(&mut self, index: usize, map: &NineSliceMap, bounds: Rect) -> Rc<CellCorners> {
+        if let Some(corners) = self.cell_corners.get(&index) {
+            return corners.clone();
+        }
+        let shows = self.read_symbol(index);
+        let mut corners = CellCorners { shapes: vec![], cells: BTreeSet::new(), bounds, map: *map };
+        let work = self.work.saturating_add(shows.nodes as u64);
+        if work > self.work_limit / 2 {
+            return Rc::new(corners);
+        }
+        self.work = work;
+        let instances = self.instance_pieces(index);
+        if shows.cuts_corners {
+            corners.shapes = map.shape_cells(&CornerPieces::of(&self.src.symbols[index].art, &self.boxes));
+            corners.cells.extend(corners.shapes.iter().flatten());
+        }
+        let shown = map.instance_cells(&instances).into_iter().zip(&shows.instances);
+        corners.cells.extend(shown.filter(|(_, s)| s.index.is_some_and(|i| self.cornered.contains(&i))).filter_map(|(cell, _)| cell));
+        let corners = Rc::new(corners);
+        self.cell_corners.insert(index, corners.clone());
+        corners
+    }
+
+    /// Whether another copy of symbol `index` for its cut corners keeps the additional copies, the turns and
+    /// sizes and the work within half of each limit, which leaves the rest to the copies that the file
+    /// cannot be placed without.
     fn has_room_for(&mut self, index: usize) -> bool {
+        if self.known.len() >= self.src.symbols.len() + MAX_MET / 2 || self.work > self.work_limit / 2 {
+            return false;
+        }
         if !self.copied.contains(&(index, true)) {
             return true;
         }
@@ -708,14 +796,19 @@ impl<'a> Fitter<'a> {
         let uneven = !self.placement.even();
         let exact = uneven && self.sized.contains(&index) || natural_size.is_some();
         let met = self.met(index, xf, exact);
-        let [a, b, c, d, ..] = met.as_coeffs();
         // Slice state and width adjustment distinguish instances whose normalized transforms would have matched.
         let sliced = if map.is_some() { Some(true) } else { natural_size.map(|_| false) };
-        let key = (index, sliced, adjust_width, self.keep_live, [a, b, c, d].map(rounded));
+        let cuts = self.cuts(index);
+        let cells = map.zip(measured).filter(|_| cuts).map(|(map, (_, bounds))| self.cell_cuts(index, &map, bounds)).unwrap_or_default();
+        let key: Met = (index, sliced, adjust_width, self.keep_live, linear(met), cut_key(&cells));
         if let Some(copy) = self.known.get(&key) {
             return *copy;
         }
-        let cuts = self.cuts(index);
+        // Without guides in the symbols it shows, sliced art depends only on its size and the cuts in its cells.
+        let cut = (cuts && map.is_some() && !self.sized.contains(&index)).then(|| (index, [rounded(size.0), rounded(size.1)], key.5.clone()));
+        if let Some(copy) = cut.as_ref().and_then(|cut| self.cell_copies.get(cut)) {
+            return *copy;
+        }
         if cuts && !self.has_room_for(index) {
             // The symbol and the ones it shows need only the copies they need without cut corners.
             self.keep_live = true;
@@ -728,7 +821,8 @@ impl<'a> Fitter<'a> {
             return None;
         }
         let shows = self.read_symbol(index);
-        let sliced_art = map.filter(|_| self.sized.contains(&index)).map(|map| (map, self.instance_pieces(index)));
+        let in_cells = self.sized.contains(&index) || !cells.is_empty();
+        let sliced_art = map.filter(|_| in_cells).map(|map| (map, self.instance_pieces(index)));
         if !self.spend(sliced_art.as_ref().map_or(shows.instances.len(), |(_, pieces)| pieces.len())) {
             return None;
         }
@@ -736,7 +830,9 @@ impl<'a> Fitter<'a> {
         debug_assert!(placed.as_ref().is_none_or(|placed| placed.len() == shows.instances.len()), "one transform for each instance in the art");
         let placed = placed.filter(|placed| placed.len() == shows.instances.len());
         self.open.push(index);
-        let shown = self.resolve_all(&shows, met, placed.as_deref(), depth + 1);
+        // The cells do not stretch the corners in sliced art here, so its instances keep those they show.
+        let drawn = if uneven && map.is_some() && !in_cells { Affine::IDENTITY } else { met };
+        let shown = self.resolve_all(&shows, drawn, placed.as_deref(), depth + 1);
         self.open.pop();
         if self.too_many || self.known.len() >= self.src.symbols.len() + MAX_MET {
             self.too_many = true;
@@ -746,18 +842,17 @@ impl<'a> Fitter<'a> {
         if self.too_many {
             return None;
         }
-        // The corner cells of sliced art do not stretch what they draw, so it keeps the corners the symbol has.
-        let corners = if uneven && shows.cuts_corners && sliced == Some(true) {
-            Some(Affine::IDENTITY)
+        let changed = takes.is_some() || size != (1.0, 1.0) || shown.iter().any(Option::is_some);
+        let corners = if !uneven || !shows.cuts_corners {
+            None
+        } else if sliced == Some(true) {
+            // A copy that sliced art needs for something else keeps the corners the symbol has.
+            (cuts || changed).then_some(cells)
         } else {
-            (cuts && shows.cuts_corners).then(|| corner_xf(met))
+            cuts.then(|| corner_stretch(met).map(|xf| (None, xf)).into_iter().collect())
         };
-        let copy = if takes.is_some() || corners.is_some() || size != (1.0, 1.0) || shown.iter().any(Option::is_some) {
-            let cut_for = corners.map(|xf| {
-                let [a, b, c, d, ..] = xf.as_coeffs();
-                [a, b, c, d].map(rounded)
-            });
-            let look = (index, [rounded(size.0), rounded(size.1)], shown.clone(), takes, cut_for);
+        let copy = if changed || corners.is_some() {
+            let look = (index, [rounded(size.0), rounded(size.1)], shown.clone(), takes, corners.as_deref().map(cut_key));
             if let Some(&copy) = self.same.get(&look) {
                 Some(copy)
             } else {
@@ -777,6 +872,9 @@ impl<'a> Fitter<'a> {
             None
         };
         self.known.insert(key, copy);
+        if let Some(cut) = cut {
+            self.cell_copies.insert(cut, copy);
+        }
         copy
     }
 }
@@ -811,27 +909,48 @@ fn scales_evenly(xf: Affine, (w, h): (f64, f64)) -> bool {
     (w - h).abs() <= 1e-9 * w && (a * c + b * d).abs() <= 1e-9 * w * h
 }
 
-/// The transform that the corners of live shapes shown by an instance with `xf` are cut for: the
-/// stretch and shear of `xf` when it is uneven. Its translation, turn, reflection and size do not
-/// change how the corners are cut. An even one leaves the corners as they are.
-fn corner_xf(xf: Affine) -> Affine {
-    let Some((w, h)) = axis_scales(xf).filter(|size| !scales_evenly(xf, *size)) else { return Affine::IDENTITY };
+/// The transform that the corners of live shapes placed by `xf` are cut for: the stretch and shear of
+/// `xf`. Its translation, turn, reflection and size do not change how the corners are cut. `None` when
+/// it is even, which leaves the corners as they are, and when it flattens the shapes.
+fn corner_stretch(xf: Affine) -> Option<Affine> {
+    let (w, h) = axis_scales(xf).filter(|size| !scales_evenly(xf, *size))?;
     let [a, b, c, d, ..] = xf.as_coeffs();
-    normalized_linear(Affine::new([w, 0.0, (a * c + b * d) / w, h, 0.0, 0.0]))
+    Some(normalized_linear(Affine::new([w, 0.0, (a * c + b * d) / w, h, 0.0, 0.0])))
 }
 
-/// Make the live shapes with cut corners in symbol art `art` the plain paths that an instance with `xf`
-/// draws, so an uneven placement of the instance stretches their corners.
-fn keep_drawn_corners(art: &mut Node, xf: Affine) {
+/// Make the live shapes with cut corners in symbol art `art` the plain paths that an instance draws,
+/// so an uneven placement of the instance stretches their corners. `cuts` are the transforms they are
+/// drawn by. `cells` has the cells of the 9-slice guides that place the shapes, when the symbol has
+/// guides: a shape keeps the corners it has when no single cell places it, and when the others would take
+/// it out of its cell or move the guides ([`CellCorners::keeps_place`]).
+fn keep_drawn_corners(art: &mut Node, cuts: &[(Option<SliceCell>, Affine)], cells: Option<&CellCorners>) {
+    let mut shapes = cells.into_iter().flat_map(|cells| &cells.shapes);
     each_mut(art, &mut |n| {
         let NodeKind::Path { path, live, .. } = &mut n.kind else { return };
         let Some(mut shape) = live.take_if(|l| l.cuts_corners()) else { return };
-        let back = xf.inverse();
-        if xf != Affine::IDENTITY && back.is_finite() && shape.transform(xf) {
-            *path = shape.to_path();
-            path.transform(back);
+        let cell = shapes.next().copied().flatten();
+        let cut = cuts.iter().find(|(of, _)| of.is_none() || *of == cell);
+        if let Some((of, xf)) = cut
+            && let back = xf.inverse()
+            && back.is_finite()
+            && shape.transform(*xf)
+        {
+            let mut drawn = shape.to_path();
+            drawn.transform(back);
+            if of.is_none() || cells.is_some_and(|cells| cells.keeps_place(cell, path.bounds(), drawn.bounds())) {
+                *path = drawn;
+            }
         }
     });
+}
+
+/// Whether a shape of art with the box `art` leaves that box as it is when its own box changes from
+/// `from` to `to`.
+fn reaches_alike(art: Rect, from: Rect, to: Rect) -> bool {
+    let eps = 1e-9 * art.width().max(art.height()).max(1.0);
+    // How far each edge lies inside the edge of the art.
+    let inside = |b: Rect| [b.x0 - art.x0, b.y0 - art.y0, art.x1 - b.x1, art.y1 - b.y1];
+    inside(from).into_iter().zip(inside(to)).all(|(from, to)| to >= -eps && (from > eps || to <= eps))
 }
 
 /// A transform that art is placed by, and how it scales the art.
@@ -923,16 +1042,6 @@ mod tests {
 
     fn square(d: &mut Document, paint: Paint) -> Node {
         Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(paint, Paint::None, 0.0))
-    }
-
-    /// A live rectangle with round corners.
-    fn rounded_card(d: &mut Document, paint: Paint) -> Node {
-        let shape =
-            LiveShape::Rectangle { w: 80.0, h: 60.0, radii: [10.0; 4], kinds: Default::default(), radii_relative: false, xf: Affine::IDENTITY };
-        let mut card = square(d, paint);
-        let NodeKind::Path { path, live, .. } = &mut card.kind else { panic!("not a path") };
-        (*path, *live) = (shape.to_path(), Some(Box::new(shape)));
-        card
     }
 
     fn symbol(d: &mut Document, name: &str, art: Node) {
@@ -1409,7 +1518,7 @@ mod tests {
     fn stretched_corners_in_symbols_stay_within_the_limits_on_copies() {
         let mut d = Document::new(100.0, 100.0);
         for name in ["A", "B", "C", "D", "E"] {
-            let card = rounded_card(&mut d, Paint::solid(Color::BLACK));
+            let card = rounded_card(&mut d, (80.0, 60.0), 10.0, Affine::IDENTITY);
             symbol(&mut d, name, card);
         }
         let placement = Placement::of(Affine::scale_non_uniform(4.0, 1.0)).unwrap();
@@ -1440,7 +1549,8 @@ mod tests {
             let mut d = Document::new(100.0, 100.0);
             let mut placed = vec![];
             for i in 0..6 {
-                let card = rounded_card(&mut d, paint.clone());
+                let mut card = rounded_card(&mut d, (80.0, 60.0), 10.0, Affine::IDENTITY);
+                card.appearance = Appearance::basic(paint.clone(), Paint::None, 0.0).into();
                 let name = format!("Card {i}");
                 symbol(&mut d, &name, card);
                 if nested {
@@ -1459,7 +1569,7 @@ mod tests {
             assert_eq!((fitter.too_many, fitter.copied_again), (false, 2), "{what}");
             for copy in last {
                 // Only the tiles need a copy, and it keeps the corners live.
-                assert_eq!(copy.map(|copy| fitter.copies[copy].corners), (what == "tiled").then_some(None), "{what}");
+                assert_eq!(copy.map(|copy| fitter.copies[copy].corners.clone()), (what == "tiled").then_some(None), "{what}");
             }
         }
     }
@@ -1490,6 +1600,145 @@ mod tests {
         let anchors = &card.path_data().unwrap().subpaths[0].anchors;
         let corner = anchors[2].p - anchors[1].p;
         assert!((corner.x.abs() - 10.0).abs() < 1e-6 && (corner.y.abs() - 10.0).abs() < 1e-6, "{corner:?}");
+    }
+
+    /// A live rectangle with corners of `radius` that lies at `xf`.
+    fn rounded_card(d: &mut Document, (w, h): (f64, f64), radius: f64, xf: Affine) -> Node {
+        let shape = LiveShape::Rectangle { w, h, radii: [radius; 4], kinds: Default::default(), radii_relative: false, xf };
+        let mut card = square(d, Paint::solid(Color::BLACK));
+        let NodeKind::Path { path, live, .. } = &mut card.kind else { panic!("not a path") };
+        (*path, *live) = (shape.to_path(), Some(Box::new(shape)));
+        card
+    }
+
+    /// A 40 pt square symbol "Panel" with guides 10 pt from its edges, which holds `members` too.
+    fn panel(d: &mut Document, members: Vec<Node>) {
+        let mut frame = square(d, Paint::solid(Color::BLACK));
+        frame.transform(Affine::scale(4.0), false);
+        let art = Node::group(d.alloc_id(), std::iter::once(frame).chain(members).map(Arc::new).collect());
+        symbol(d, "Panel", art);
+        d.set_symbol_nine_slice("Panel", Some(SymbolNineSlice::default()));
+    }
+
+    /// The width and height of the first corner arc of a rectangle that is no live shape.
+    fn first_corner(n: &Node) -> (f64, f64) {
+        assert!(n.live_shape().is_none(), "the placement would cut the corners again");
+        let anchors = &n.path_data().unwrap().subpaths[0].anchors;
+        let corner = anchors[2].p - anchors[1].p;
+        (corner.x.abs(), corner.y.abs())
+    }
+
+    fn placed_as(d: &mut Document, name: &str, xf: Affine) -> Node {
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf })
+    }
+
+    /// The cells of 9-slice guides stretch the corners of the live shapes and symbols in them as the file
+    /// draws them: circles in the file, also in a cell that is stretched. A shape across a guide keeps the
+    /// corners of the symbol.
+    #[test]
+    fn stretched_cells_keep_the_corners_that_the_file_draws_in_them() {
+        let mut d = Document::new(100.0, 100.0);
+        let card = rounded_card(&mut d, (80.0, 60.0), 10.0, Affine::IDENTITY);
+        symbol(&mut d, "Card", card);
+        let mut members = vec![];
+        // In the top left cell, in the top middle one, and across the guide between them.
+        for x in [2.0, 16.0, 7.0] {
+            members.push(rounded_card(&mut d, (6.0, 8.0), 1.0, Affine::translate((x, 1.0))));
+        }
+        members.push(placed_as(&mut d, "Card", Affine::translate((16.0, 2.0)) * Affine::scale(0.05)));
+        panel(&mut d, members);
+        let mut nodes = vec![placed_as(&mut d, "Panel", Affine::scale_non_uniform(3.0, 1.0))];
+        fit(&mut d, &mut nodes, Affine::scale_non_uniform(4.0, 1.0));
+        let members = art(&d, shows(&nodes[0])).children().unwrap();
+        // The middle column is 20 pt wide in the symbol, and 100 pt in the instance. A radius grows by the
+        // mean of the two scales, and the corner is a circle in the instance.
+        let k = 5.0_f64.sqrt();
+        let near = |(w, h): (f64, f64), want: (f64, f64)| (w - want.0).abs() < 1e-6 && (h - want.1).abs() < 1e-6;
+        for (what, n, want) in [
+            ("a corner cell", &*members[1], (1.0, 1.0)),
+            ("the middle column", &*members[2], (k / 5.0, k)),
+            ("across a guide", &*members[3], (1.0, 1.0)),
+            ("a symbol in the middle column", art(&d, shows(&members[4])), (2.0 * k, 10.0 * k)),
+        ] {
+            assert!(near(first_corner(n), want), "{what}: {:?}", first_corner(n));
+        }
+    }
+
+    /// Instances of different sizes share the definition when their guides keep the cells with corners at
+    /// one size. Sizes that stretch the corners differently make copies up to half of a limit, and more of
+    /// them do not stop the placement.
+    #[test]
+    fn corners_in_cells_stay_within_the_limits_on_copies() {
+        let placement = Placement::of(Affine::scale_non_uniform(4.0, 1.0)).unwrap();
+        for (x, several) in [(2.0, false), (16.0, true)] {
+            let mut d = Document::new(100.0, 100.0);
+            let card = rounded_card(&mut d, (80.0, 60.0), 10.0, Affine::IDENTITY);
+            symbol(&mut d, "Card", card);
+            let shown = placed_as(&mut d, "Card", Affine::translate((x, 2.0)) * Affine::scale(0.05));
+            let own = rounded_card(&mut d, (6.0, 4.0), 1.0, Affine::translate((x, 2.0)));
+            panel(&mut d, vec![shown, own]);
+            let mut fitter = Fitter::new(&d, &placement);
+            for i in 0..2 * MAX_ORIENTATIONS {
+                fitter.resolve(1, Affine::scale_non_uniform(2.0 + i as f64 * 0.01, 1.0), 0).unwrap();
+            }
+            assert!(!fitter.too_many, "a card at {x}");
+            if several {
+                let half = MAX_ORIENTATIONS / 2;
+                assert!((half..half + 4).contains(&fitter.copied_again), "{} copies", fitter.copied_again);
+            } else {
+                // One of the panel and one of the card.
+                assert_eq!((fitter.copies.len(), fitter.copied_again), (2, 0));
+            }
+        }
+    }
+
+    /// An instance turned by half shares the cut corners of an earlier copy when there is no room for
+    /// another, and finding the corners in cells takes no more than half of the work.
+    #[test]
+    fn corners_in_cells_share_copies_and_leave_half_of_the_work() {
+        let mut d = Document::new(100.0, 100.0);
+        let own = rounded_card(&mut d, (6.0, 8.0), 1.0, Affine::translate((16.0, 1.0)));
+        panel(&mut d, vec![own]);
+        let placement = Placement::of(Affine::scale_non_uniform(4.0, 1.0)).unwrap();
+        let stretch = Affine::scale_non_uniform(3.0, 1.0);
+        let mut fitter = Fitter::new(&d, &placement);
+        let first = fitter.resolve(0, stretch, 0).unwrap();
+        fitter.copied_again = fitter.copy_limit / 2;
+        assert_eq!(fitter.resolve(0, Affine::scale(-1.0) * stretch, 0), Some(first), "turned by half");
+        let other = fitter.resolve(0, Affine::scale_non_uniform(5.0, 1.0), 0).unwrap();
+        assert_eq!(fitter.copies[other].corners, Some(vec![]), "a new stretch without room");
+
+        let mut fitter = Fitter::new(&d, &placement);
+        fitter.work_limit = 4;
+        let copy = fitter.resolve(0, stretch, 0).unwrap();
+        assert_eq!((fitter.copies[copy].corners.clone(), fitter.too_many), (Some(vec![]), false), "little work left");
+    }
+
+    /// A shape that other corners would take across a guide, such as a star with rounded points, does not
+    /// keep its place.
+    #[test]
+    fn a_shape_keeps_its_place_only_inside_its_cell() {
+        let mut d = Document::new(100.0, 100.0);
+        panel(&mut d, vec![]);
+        let map = d.symbol_slice_map("Panel", Affine::scale_non_uniform(3.0, 1.0)).unwrap();
+        let cells = CellCorners { shapes: vec![], cells: BTreeSet::new(), bounds: Rect::new(0.0, 0.0, 40.0, 40.0), map };
+        let place = |x0: f64| Some(Rect::new(x0, 2.0, 20.0, 8.0));
+        let keeps = |to: f64| cells.keeps_place(Some((1, 0)), place(12.0), place(to));
+        assert_eq!([keeps(11.0), keeps(10.0), keeps(9.0)], [true, true, false], "the guide is at 10");
+        assert!(!cells.keeps_place(None, place(12.0), place(12.0)), "no cell");
+    }
+
+    /// A shape at the edge of the art keeps its own path when other corners would move that edge, which
+    /// places the guides.
+    #[test]
+    fn a_shape_reaches_alike_only_while_the_box_of_the_art_stays() {
+        let art = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let inside = Rect::new(5.0, 5.0, 10.0, 10.0);
+        assert!(reaches_alike(art, inside, Rect::new(4.0, 5.0, 11.0, 10.0)), "inside the art");
+        assert!(!reaches_alike(art, inside, Rect::new(-1.0, 5.0, 10.0, 10.0)), "past the edge");
+        let edge = Rect::new(0.0, 5.0, 10.0, 10.0);
+        assert!(!reaches_alike(art, edge, Rect::new(1.0, 5.0, 10.0, 10.0)), "off the edge");
+        assert!(reaches_alike(art, edge, Rect::new(0.0, 6.0, 10.0, 10.0)), "on the edge");
     }
 
     /// Placements and instances that scale by 1e9 and more keep a copy for each turn.

@@ -36,7 +36,7 @@ pub use attributes::{
 pub(crate) use changed::COUNTERPART_LOOKUPS;
 pub use changed::changed_nodes;
 pub use clip::{ClipHooks, ClipPaint, Intersector, Uniter};
-pub use extras::{BentType, ClipPaintBounds, Extras, ExtrasMut, ImageMarks, NodeExtras, ShapeSource, WovenPart};
+pub use extras::{BentType, ClipPaintBounds, Extras, ExtrasMut, HiddenTextPaint, ImageMarks, NodeExtras, ShapeSource, WovenPart};
 pub use ids::{LAYER_COLORS, LayerColor, NodeId};
 pub use kind::{ImageObject, MAX_BUFFERED_VALUES, NodeKind, with_buffered_value_budget};
 pub(crate) use kind::{TaggedKind, deserialize_tagged_kind};

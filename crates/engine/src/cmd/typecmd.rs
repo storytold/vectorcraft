@@ -750,7 +750,7 @@ fn type_piece(d: &mut Document, n: &Node, t: &TextObject, bounds: kurbo::Rect, r
         return vec![];
     }
     let mut node = shape_node(d, path, None);
-    let stroke = vectorcraft_render::effects::paint_run_piece(n, &mut node, &st, bounds, t.xf);
+    let stroke = vectorcraft_render::effects::paint_run_piece(n, &mut node, (run, &st), bounds, t.xf);
     let mut out = vec![node];
     if let Some(s) = stroke
         && let Some(path) = s.path_data()
@@ -1318,6 +1318,8 @@ fn clip_unpainted(d: &mut Document, n: &Node, clip: NodeId, reshaped: bool, on_p
         let mut unpainted = without_paint(&hidden);
         (unpainted.appearance.items, unpainted.appearance.effects) = (items, n.appearance.effects.clone());
         unpainted.appearance.effects.retain(|e| !e.visible || e.id != vectorcraft_render::effects::CROP_MARKS);
+        // A saved document does not have the paints of the characters, so they do not shape the type here.
+        unpainted.extras_mut().hidden_text_paints.clear();
         unpainted
     } else {
         return Ok(());
