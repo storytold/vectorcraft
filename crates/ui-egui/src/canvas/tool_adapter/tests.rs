@@ -33,96 +33,6 @@ fn a_pointer_event_carries_the_document_point_and_pressure() {
     }
 }
 
-/// The physical Control key is kept in `ctrl` even where the normalised modifiers report it as Cmd.
-#[test]
-fn a_pointer_event_keeps_the_physical_control_key() {
-    let view = view();
-    let cx = context(view);
-    let ctx = crate::testing::ui_context();
-    craft::ui::testing::windows::set_os(&ctx, craft::keymap::Platform::Windows);
-    let at = egui::pos2(250.0, 175.0);
-    // Off macOS egui reports Ctrl as Cmd: the normalised modifiers have `ctrl` false.
-    let cmd = craft::keymap::Mods { cmd: true, ..craft::keymap::Mods::NONE };
-    let pointer = ToolPointer::new(at, craft::behavior::PointerButton::Primary, 0.0).mods(cmd);
-    let ev = pointer_event(&ctx, PointerKind::Drag, &pointer, &cx, true);
-    // Off macOS the folded Cmd is cleared so a Ctrl-held Rotate press is not lent to Selection.
-    assert!(ev.mods.ctrl && !ev.mods.cmd, "{:?}", ev.mods);
-    let ev = pointer_event(&ctx, PointerKind::Drag, &pointer, &cx, false);
-    assert!(ev.mods.cmd && !ev.mods.ctrl, "{:?}", ev.mods);
-}
-
-/// The physical Control key is only propagated for Rotate's axis lock, and only when the preference and Smart
-/// Guides are on; otherwise every tool keeps the normalised modifier contract, so Selection's Ctrl+Shift pattern
-/// transform stays governed by its own preference and a Ctrl-held Rotate press still borrows a selection tool.
-#[test]
-fn physical_control_is_scoped_to_rotate() {
-    use vectorcraft_engine::{Prefs, ViewInfo};
-    let on = Prefs { rotation_ctrl_axis_lock: true, ..Prefs::default() };
-    let off = Prefs::default();
-    let no_snapping = Prefs { allow_snapping: false, ..on.clone() };
-    let view = ViewInfo { smart_guides: true, ..ViewInfo::default() };
-    let no_guides = ViewInfo { smart_guides: false, ..view };
-    let pixel = ViewInfo { pixel_preview: true, ..view };
-    assert!(uses_physical_ctrl("rotate", &on, &view), "Rotate's axis lock needs the preference and Smart Guides");
-    assert!(!uses_physical_ctrl("rotate", &off, &view), "without the preference Ctrl lends a selection tool");
-    assert!(!uses_physical_ctrl("rotate", &on, &no_guides), "without Smart Guides Ctrl lends a selection tool");
-    assert!(!uses_physical_ctrl("rotate", &on, &pixel), "with Pixel Preview Ctrl lends a selection tool");
-    assert!(!uses_physical_ctrl("rotate", &no_snapping, &view), "with Allow Snapping off Ctrl lends a selection tool");
-    for tool in ["selection", "directSelection", "groupSelection", "rectangle", "scale"] {
-        assert!(!uses_physical_ctrl(tool, &on, &view), "{tool} keeps the normalised modifiers");
-    }
-}
-
-/// Physical Ctrl at a release is taken from the release event, the same boundary as `frame.pick_mods`, not from
-/// the pass's final modifier state: a Ctrl pressed after pointer-up does not count for that release.
-#[test]
-fn release_ctrl_uses_the_release_event_not_the_end_of_pass_modifiers() {
-    let ctx = crate::testing::ui_context();
-    let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
-    let up =
-        |modifiers| egui::Event::PointerButton { pos: egui::pos2(100.0, 100.0), button: egui::PointerButton::Primary, pressed: false, modifiers };
-    let run = |events: Vec<egui::Event>| {
-        let raw =
-            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
-        let mut out = ctx.run_ui(raw, |_| {});
-        out.textures_delta.clear();
-    };
-    run(vec![up(egui::Modifiers::NONE), egui::Event::ModifiersChanged(ctrl)]);
-    assert!(ctx.input(|i| i.modifiers.ctrl), "the pass ended with Ctrl down");
-    assert!(!release_ctrl(&ctx, craft::behavior::PointerButton::Primary), "Ctrl came after pointer-up");
-
-    run(vec![egui::Event::ModifiersChanged(ctrl), up(ctrl)]);
-    assert!(release_ctrl(&ctx, craft::behavior::PointerButton::Primary), "Ctrl was held at pointer-up");
-    assert!(!release_ctrl(&ctx, craft::behavior::PointerButton::Secondary), "another button's release is not this one");
-
-    run(vec![up(egui::Modifiers::NONE), up(ctrl)]);
-    assert!(release_ctrl(&ctx, craft::behavior::PointerButton::Primary), "the last release had Ctrl");
-    run(vec![egui::Event::ModifiersChanged(ctrl), up(ctrl), up(egui::Modifiers::NONE)]);
-    assert!(!release_ctrl(&ctx, craft::behavior::PointerButton::Primary), "the last release had no Ctrl");
-}
-
-/// Physical Ctrl at a press is taken from the press event, the same boundary as `release_ctrl`: Ctrl let go before
-/// pointer-down in the same frame does not turn the press into a borrowed selection press.
-#[test]
-fn press_ctrl_uses_the_press_event_not_the_end_of_pass_modifiers() {
-    let ctx = crate::testing::ui_context();
-    let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
-    let down =
-        |modifiers| egui::Event::PointerButton { pos: egui::pos2(100.0, 100.0), button: egui::PointerButton::Primary, pressed: true, modifiers };
-    let run = |events: Vec<egui::Event>| {
-        let raw =
-            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
-        ctx.run_ui(raw, |_| {}).textures_delta.clear();
-    };
-    run(vec![down(ctrl), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
-    assert!(!ctx.input(|i| i.modifiers.ctrl), "the pass ended without Ctrl");
-    assert!(press_ctrl(&ctx, craft::behavior::PointerButton::Primary), "Ctrl was held at pointer-down");
-
-    run(vec![egui::Event::ModifiersChanged(ctrl), down(egui::Modifiers::NONE)]);
-    assert!(ctx.input(|i| i.modifiers.ctrl), "the pass ended with Ctrl");
-    assert!(!press_ctrl(&ctx, craft::behavior::PointerButton::Primary), "Ctrl came after pointer-down");
-}
-
 /// A pick that consumed a press is not a click of the run: pick, then a single, then a double.
 #[test]
 fn a_consumed_pick_does_not_count_toward_the_click_run() {
@@ -571,4 +481,94 @@ fn a_pencil_pass_of_four_moves_off_the_canvas_previews_once() {
     frame(&mut app, &ctx, (1..=4).map(off).collect());
     assert_eq!(revision(&app) - before, one, "a pass of 4 moves off the canvas previews the stroke once");
     assert!(craft::ui::runtime::drag::active::<crate::canvas::drops::CarriedArt>(&ctx).is_none(), "a stroke carries no art");
+}
+
+/// The physical Control key is kept in `ctrl` even where the normalised modifiers report it as Cmd.
+#[test]
+fn a_pointer_event_keeps_the_physical_control_key() {
+    let view = view();
+    let cx = context(view);
+    let ctx = crate::testing::ui_context();
+    craft::ui::testing::windows::set_os(&ctx, craft::keymap::Platform::Windows);
+    let at = egui::pos2(250.0, 175.0);
+    // Off macOS egui reports Ctrl as Cmd: the normalised modifiers have `ctrl` false.
+    let cmd = craft::keymap::Mods { cmd: true, ..craft::keymap::Mods::NONE };
+    let pointer = ToolPointer::new(at, craft::behavior::PointerButton::Primary, 0.0).mods(cmd);
+    let ev = pointer_event(&ctx, PointerKind::Drag, &pointer, &cx, true);
+    // Off macOS the folded Cmd is cleared so a Ctrl-held Rotate press is not lent to Selection.
+    assert!(ev.mods.ctrl && !ev.mods.cmd, "{:?}", ev.mods);
+    let ev = pointer_event(&ctx, PointerKind::Drag, &pointer, &cx, false);
+    assert!(ev.mods.cmd && !ev.mods.ctrl, "{:?}", ev.mods);
+}
+
+/// The physical Control key is only propagated for Rotate's axis lock, and only when the preference and Smart
+/// Guides are on; otherwise every tool keeps the normalised modifier contract, so Selection's Ctrl+Shift pattern
+/// transform stays governed by its own preference and a Ctrl-held Rotate press still borrows a selection tool.
+#[test]
+fn physical_control_is_scoped_to_rotate() {
+    use vectorcraft_engine::{Prefs, ViewInfo};
+    let on = Prefs { rotation_ctrl_axis_lock: true, ..Prefs::default() };
+    let off = Prefs::default();
+    let no_snapping = Prefs { allow_snapping: false, ..on.clone() };
+    let view = ViewInfo { smart_guides: true, ..ViewInfo::default() };
+    let no_guides = ViewInfo { smart_guides: false, ..view };
+    let pixel = ViewInfo { pixel_preview: true, ..view };
+    assert!(uses_physical_ctrl("rotate", &on, &view), "Rotate's axis lock needs the preference and Smart Guides");
+    assert!(!uses_physical_ctrl("rotate", &off, &view), "without the preference Ctrl lends a selection tool");
+    assert!(!uses_physical_ctrl("rotate", &on, &no_guides), "without Smart Guides Ctrl lends a selection tool");
+    assert!(!uses_physical_ctrl("rotate", &on, &pixel), "with Pixel Preview Ctrl lends a selection tool");
+    assert!(!uses_physical_ctrl("rotate", &no_snapping, &view), "with Allow Snapping off Ctrl lends a selection tool");
+    for tool in ["selection", "directSelection", "groupSelection", "rectangle", "scale"] {
+        assert!(!uses_physical_ctrl(tool, &on, &view), "{tool} keeps the normalised modifiers");
+    }
+}
+
+/// Physical Ctrl at a release is taken from the release event, the same boundary as `frame.pick_mods`, not from
+/// the pass's final modifier state: a Ctrl pressed after pointer-up does not count for that release.
+#[test]
+fn release_ctrl_uses_the_release_event_not_the_end_of_pass_modifiers() {
+    let ctx = crate::testing::ui_context();
+    let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+    let up =
+        |modifiers| egui::Event::PointerButton { pos: egui::pos2(100.0, 100.0), button: egui::PointerButton::Primary, pressed: false, modifiers };
+    let run = |events: Vec<egui::Event>| {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |_| {});
+        out.textures_delta.clear();
+    };
+    run(vec![up(egui::Modifiers::NONE), egui::Event::ModifiersChanged(ctrl)]);
+    assert!(ctx.input(|i| i.modifiers.ctrl), "the pass ended with Ctrl down");
+    assert!(!release_ctrl(&ctx, craft::behavior::PointerButton::Primary), "Ctrl came after pointer-up");
+
+    run(vec![egui::Event::ModifiersChanged(ctrl), up(ctrl)]);
+    assert!(release_ctrl(&ctx, craft::behavior::PointerButton::Primary), "Ctrl was held at pointer-up");
+    assert!(!release_ctrl(&ctx, craft::behavior::PointerButton::Secondary), "another button's release is not this one");
+
+    run(vec![up(egui::Modifiers::NONE), up(ctrl)]);
+    assert!(release_ctrl(&ctx, craft::behavior::PointerButton::Primary), "the last release had Ctrl");
+    run(vec![egui::Event::ModifiersChanged(ctrl), up(ctrl), up(egui::Modifiers::NONE)]);
+    assert!(!release_ctrl(&ctx, craft::behavior::PointerButton::Primary), "the last release had no Ctrl");
+}
+
+/// Physical Ctrl at a press is taken from the press event, the same boundary as `release_ctrl`: Ctrl let go before
+/// pointer-down in the same frame does not turn the press into a borrowed selection press.
+#[test]
+fn press_ctrl_uses_the_press_event_not_the_end_of_pass_modifiers() {
+    let ctx = crate::testing::ui_context();
+    let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+    let down =
+        |modifiers| egui::Event::PointerButton { pos: egui::pos2(100.0, 100.0), button: egui::PointerButton::Primary, pressed: true, modifiers };
+    let run = |events: Vec<egui::Event>| {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+        ctx.run_ui(raw, |_| {}).textures_delta.clear();
+    };
+    run(vec![down(ctrl), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    assert!(!ctx.input(|i| i.modifiers.ctrl), "the pass ended without Ctrl");
+    assert!(press_ctrl(&ctx, craft::behavior::PointerButton::Primary), "Ctrl was held at pointer-down");
+
+    run(vec![egui::Event::ModifiersChanged(ctrl), down(egui::Modifiers::NONE)]);
+    assert!(ctx.input(|i| i.modifiers.ctrl), "the pass ended with Ctrl");
+    assert!(!press_ctrl(&ctx, craft::behavior::PointerButton::Primary), "Ctrl came after pointer-down");
 }
