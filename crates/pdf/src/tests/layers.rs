@@ -1131,8 +1131,8 @@ fn a_hidden_sublayer_keeps_its_place_in_a_knockout_layer() {
     assert_eq!([below, above].map(|part| part.matches("\nf\n").count()), [1, 1], "{below}, {above}");
     assert!(!opaque.replace(' ', "").contains("/Ktrue"));
 
-    // The lowest object, over the sublayer, has a translucent fill: the sublayer is drawn through a mask of
-    // it, and the objects, which need no masks, without one.
+    // Objects that need no masks are in a PDF knockout group above the lowest sublayer, also where the lowest
+    // object has a translucent fill: that leaves as much of the sublayer as its knockout shape does.
     let mut d = over_a_hidden_sublayer(false, 0.5);
     let over = rect(&mut d, 30.0, RED);
     let members = std::sync::Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
@@ -1140,7 +1140,7 @@ fn a_hidden_sublayer_keeps_its_place_in_a_knockout_layer() {
     members.push(over.into());
     let kept = String::from_utf8_lossy(&with_layers(&d)).replace(' ', "");
     let count = |what: &str| kept.matches(what).count();
-    assert_eq!([count("/Ktrue"), count("/S/Luminosity"), count("/OC/VCoc1BDC")], [0, 1, 1]);
+    assert_eq!([count("/Ktrue"), count("/S/Luminosity"), count("/OC/VCoc1BDC")], [1, 0, 1]);
 }
 
 /// Under a translucent object that knocks out all that it covers, a hidden sublayer of a knockout layer is
