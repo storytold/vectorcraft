@@ -44,7 +44,7 @@ use super::{
     ImageObject, Inks, Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Swatch, composite, effects, isolated_doc, leaves,
     node_path, planes_cmyk, po, separate, shape_node, shapes, try_outline_strokes_with_retry, unique_key,
 };
-use crate::own_paint::{PAINTED_OVER, PaintScope, before_targets, changes_shapes};
+use crate::own_paint::{PAINTED_OVER, PaintScope, before_targets, changes_shapes_in, outlines_add_shapes};
 use crate::spots::{self, FlattenedSpots};
 use crate::wraps::{carry_wrap, clear_wraps, holds_objects, is_wrap_object, on_copy, pieces_keep, shared_by_wrap_objects, wrapped_units};
 
@@ -712,6 +712,14 @@ fn drawn_document(src: &Document, plate: bool) -> Cow<'_, Document> {
     if plate { Cow::Owned(darkened_plate(&drawn)) } else { drawn }
 }
 
+/// Counts the effects left incomplete in `d` when its symbols have effects to bake: the bake of `d` leaves
+/// its instances as they are, and the images made of them draw those effects.
+fn count_effects_in_symbols(d: &Document) {
+    if d.symbols.iter().any(|s| effects::needs_bake(&s.art)) {
+        effects::count_effects_left_incomplete(d);
+    }
+}
+
 /// [`plan_noting`] with `o`'s [`FlattenOptions::overprinting_colorize`] as it is. → the plan, and
 /// the objects flattened groups are composited over, each with the area the group's output covers.
 fn plan_keeping(
@@ -739,7 +747,12 @@ fn plan_keeping(
     // the placed documents that stay and bakes their art itself. The groups and layers around
     // each root, which `tmp` leaves out, choose between the image and the faces of rendered 3D effects.
     let faces: Vec<bool> = roots.iter().filter_map(|id| src.node(*id)).map(|n| effects::has_paths_only_effects_around(src, n)).collect();
-    let (baked, failed) = noting_incomplete(o, || effects::bake_isolated_document(&tmp, &faces));
+    if render && !o.whole_effects {
+        count_effects_in_symbols(&tmp);
+    }
+    // Where only an export reports it, an effect left incomplete is counted: a writer gets the baked art.
+    let bake = || effects::counting_incomplete_bakes(|| effects::bake_isolated_document(&tmp, &faces));
+    let (baked, failed) = noting_incomplete(o, bake);
     // Stop here when canceled: a bake that stopped early is not an effect that failed.
     vectorcraft_doc::cancel::check()?;
     let mut incomplete = vec![false; roots.len()];
@@ -1693,6 +1706,8 @@ struct At {
     shown: bool,
     /// Only groups and layers hold the node.
     leaf: bool,
+    /// The node is in a compound shape, which draws no stroke of its members.
+    compound: bool,
     /// The type or leaf shape holding the node that a step replaces.
     holder: Option<NodeId>,
     /// The outer Repeat holding this node, when one is part of the kept object.
@@ -1722,7 +1737,8 @@ impl Kept {
             live: vec![],
         };
         if let Some(n) = d.node(root) {
-            k.visit(d, n, o, At { shown: true, leaf: true, holder: None, repeat: None, clipping: false, file: None }, files);
+            let compound = crate::expand::only_shapes(d, n);
+            k.visit(d, n, o, At { shown: true, leaf: true, compound, holder: None, repeat: None, clipping: false, file: None }, files);
         }
         k.only_overprints = !k.changes && !k.overprinted.is_empty();
         k.changes |= k.only_overprints;
@@ -1808,29 +1824,31 @@ impl Kept {
             let next: Vec<NodeId> = if self.outline_repeats.is_empty() {
                 self.linked.iter().map(|(id, _)| *id).collect()
             } else {
-                self.outline_repeats.iter().copied().filter(|id| d.node(*id).is_some_and(changes_shapes)).collect()
+                self.outline_repeats.iter().copied().filter(|id| changes_shapes_in(d, *id)).collect()
             };
             applied.painted_over |= !before_targets(d, &next, vectorcraft_doc::live::max_generated())?.is_empty();
-            for repeat in &self.outline_repeats {
-                // Keep nested repeats live until their own placement is needed. In particular a
-                // clipping Repeat must remain a clipping holder for the outline step.
-                expansion.replace(d, *repeat, false)?;
-            }
+            // Keep nested repeats live until their own placement is needed. In particular a
+            // clipping Repeat must remain a clipping holder for the outline step.
+            d.keep_envelope_sources_each(&self.outline_repeats, |d, repeat| expansion.replace(d, repeat, false))?;
             // Placing copies gives the placed documents in them new IDs: they are found again.
             if self.outline_repeats.is_empty() {
-                for (id, file) in std::mem::take(&mut self.linked) {
-                    match d.node(id).map(|n| &n.kind) {
-                        Some(NodeKind::PlacedDocument(_)) => files.open(d, id, file)?,
-                        Some(NodeKind::SymbolInstance { .. }) => files.open_symbol(d, id, o)?,
-                        _ => {}
+                let linked = std::mem::take(&mut self.linked);
+                d.keep_envelope_sources(&next, |d| -> Result<()> {
+                    for (id, file) in linked {
+                        match d.node(id).map(|n| &n.kind) {
+                            Some(NodeKind::PlacedDocument(_)) => files.open(d, id, file)?,
+                            Some(NodeKind::SymbolInstance { .. }) => files.open_symbol(d, id, o)?,
+                            _ => {}
+                        }
                     }
-                }
+                    Ok(())
+                })?;
             }
             self = Self::of(d, self.id, o, files);
         }
+        let _fonts = lend_opened_fonts(d, files);
         let painted = self.painted_outlines(d, o);
         if !painted.is_empty() {
-            let _fonts = lend_opened_fonts(d, files);
             applied.painted_over |= !before_targets(d, &painted, vectorcraft_doc::live::max_generated())?.is_empty();
             // The strokes of the groups are paths to outline now.
             self = Self::of(d, self.id, o, files);
@@ -1840,8 +1858,9 @@ impl Kept {
     }
 
     /// The shapes and type that the options give other shapes, in a group or layer that paints those with its
-    /// own fills or strokes: the ones whose strokes become outlines, and type with inline graphics, which
-    /// become art.
+    /// own fills or strokes: the ones whose strokes become outlines, type with inline graphics, which
+    /// become art, and type whose outlines have more than its letters ([`outlines_add_shapes`]), unless it is in
+    /// a clipping path, which clips by the letters alone.
     fn painted_outlines(&self, d: &Document, o: &FlattenOptions) -> Vec<NodeId> {
         let strokes = o.strokes_to_outlines;
         let changes = |step: &Step| match *step {
@@ -1849,13 +1868,15 @@ impl Kept {
                 let NodeKind::Text(t) = &n.kind else { return false };
                 t.runs.iter().any(|r| r.inline.is_some() || (strokes && leaf && r.style.has_stroke()))
                     || (strokes && leaf && (paints_stroke(&n.appearance) || t.type_path_appearance().is_some_and(paints_stroke)))
+                    || (!super::in_clipping_path(d, id) && outlines_add_shapes(n))
             }),
             Step::Leaf(id) => strokes && d.node(id).is_some_and(stroked),
         };
-        let ids = self.steps.iter().filter(|step| changes(step)).map(|step| match *step {
+        let id_of = |step: &Step| match *step {
             Step::Text { id, .. } | Step::Leaf(id) => id,
-        });
-        ids.filter(|id| PaintScope::of(d, *id).is_painted()).collect()
+        };
+        // Finding what the outlines of type have lays it out, so only the painted type is looked at.
+        self.steps.iter().filter(|step| PaintScope::of(d, id_of(step)).is_painted() && changes(step)).map(id_of).collect()
     }
 
     /// Note placed document `n`, or symbol instance `n` in the art of an opened file, when what it
@@ -1874,13 +1895,14 @@ impl Kept {
             return;
         }
         self.unread = self.unread.saturating_add(holds.unread);
-        let live_strokes = at.leaf && holds.live_strokes || o.text_to_outlines && holds.live_strokes_with_text;
+        let stroked = at.leaf && !at.compound;
+        let live_strokes = stroked && holds.live_strokes || o.text_to_outlines && holds.live_strokes_with_text;
         let live = LiveArt { id: n.id, text: o.text_to_outlines && holds.live_text, strokes: o.strokes_to_outlines && live_strokes };
         if shown && (live.text || live.strokes) {
             self.live.push(live);
         }
         let text = o.text_to_outlines && holds.text;
-        let strokes = o.strokes_to_outlines && at.leaf && holds.strokes;
+        let strokes = o.strokes_to_outlines && stroked && holds.strokes;
         if !text && !strokes {
             return;
         }
@@ -1921,7 +1943,7 @@ impl Kept {
                 if shown {
                     self.shown_text.push(n.id);
                 }
-                self.steps.push(Step::Text { id: n.id, leaf: at.leaf });
+                self.steps.push(Step::Text { id: n.id, leaf: at.leaf && !at.compound });
                 self.changes_repeat_source |= !clipping;
                 if let Some(repeat) = repeat
                     && self.outline_repeats.last() != Some(&repeat)
@@ -1931,14 +1953,14 @@ impl Kept {
                 holder = Some(n.id);
             }
         } else {
-            if o.strokes_to_outlines && stroked(n) {
+            let strokes = o.strokes_to_outlines && !at.compound;
+            if strokes && stroked(n) {
                 self.changes = true;
                 if shown {
                     self.shown_strokes.push(n.id);
                 }
             }
-            if o.strokes_to_outlines && at.leaf && matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
-            {
+            if strokes && at.leaf && matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }) {
                 self.steps.push(Step::Leaf(n.id));
                 holder = Some(n.id);
             }
@@ -1957,6 +1979,7 @@ impl Kept {
         let inside = At {
             shown: shown && !matches!(n.kind, NodeKind::Compound { .. }),
             leaf: at.leaf && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }),
+            compound: at.compound || n.is_compound_shape(),
             holder,
             repeat,
             clipping,
@@ -2031,15 +2054,18 @@ pub fn place_selected_repeat_sources(
                 remaining.push(id);
             }
         }
-        let changed: Vec<_> = by_repeat.keys().copied().filter(|id| d.node(*id).is_some_and(changes_shapes)).collect();
+        let changed: Vec<_> = by_repeat.keys().copied().filter(|id| changes_shapes_in(d, *id)).collect();
         expansion.painted_over |= !before_targets(d, &changed, vectorcraft_doc::live::max_generated())?.is_empty();
-        for (repeat, group) in by_repeat {
+        let ids: Vec<_> = by_repeat.keys().copied().collect();
+        d.keep_envelope_sources_each(&ids, |d, repeat| -> Result<()> {
+            let group = by_repeat.remove(&repeat).unwrap_or_default();
             let mut tracked: HashMap<NodeId, Vec<NodeId>> = group.iter().map(|id| (*id, vec![])).collect();
             expansion.replace_tracking(d, repeat, false, &mut tracked)?;
             for id in group {
                 remaining.extend(tracked.remove(&id).unwrap_or_default());
             }
-        }
+            Ok(())
+        })?;
         roots = remaining;
     }
 }
@@ -7312,8 +7338,23 @@ fn joined(d: &mut Document, pieces: [Pieces; 2], covered: Vec<PathData>, wrap: O
     Node::group(d.alloc_id(), children)
 }
 
-/// Put `plan` in `d`. `applied` takes what is left to report ([`Applied`]).
+/// Put `plan` in `d`. `applied` takes what is left to report ([`Applied`]). The envelopes around the art
+/// that changes keep the boxes they map from: flat art and outlined strokes and type have other bounds.
 pub fn apply_with_repeat_placement(
+    d: &mut Document,
+    sel: &mut vectorcraft_doc::Selection,
+    plan: Plan,
+    o: &FlattenOptions,
+    expansion: &mut crate::repeats::RepeatExpansion<'_>,
+    applied: &mut Applied,
+) -> Result<(Vec<NodeId>, usize, usize)> {
+    let outlined = plan.work.iter().filter(|k| k.changes).map(|k| k.id);
+    let changed: Vec<NodeId> = plan.flat.iter().flat_map(|f| f.roots.iter().copied()).chain(outlined).collect();
+    d.keep_envelope_sources(&changed, |d| put_plan(d, sel, plan, o, expansion, applied))
+}
+
+/// [`apply_with_repeat_placement`] without keeping the boxes of the envelopes around the art.
+fn put_plan(
     d: &mut Document,
     sel: &mut vectorcraft_doc::Selection,
     plan: Plan,

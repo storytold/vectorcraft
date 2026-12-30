@@ -2628,7 +2628,8 @@ impl BeforePolicies {
     /// `doc`, the document read again with its linked files (`links`), shows those that are gone, or can't
     /// be read, as they were read before, and the modified ones it doesn't update. A substitute for a
     /// missing file is reported as missing before it can be installed. One that was missing
-    /// before stays missing. Adds the color settings of what it shows so to `inks` → the notes to give:
+    /// before stays missing. The files left unread that a placed document kept so links to are named again.
+    /// Adds the color settings of what it shows so to `inks` → the notes to give:
     /// [`KEPT_LINKS`] when files are gone, and [`OLD_INK_COLORS`] when the inks of an image would become
     /// other colors now.
     fn keep_links(&self, doc: &mut Document, links: &mut Resolved, inks: &mut Option<InkSource>) -> Vec<&'static str> {
@@ -2644,6 +2645,10 @@ impl BeforePolicies {
         let through = crate::cmd::links::own_colors(doc);
         let mut old_inks = false;
         for path in given {
+            // The files it links to that were left unread then still are.
+            if let Some(left) = self.links.nested_left.get(&path) {
+                links.warn_of_file(&path, left.clone());
+            }
             let Some(source) = self.links.inks.get(&path).cloned() else { continue };
             if source.changed(&through) {
                 old_inks = true;

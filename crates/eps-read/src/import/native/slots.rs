@@ -39,11 +39,12 @@ pub(super) const SHOWN_NOT_ON_PAGE: &str =
 
 /// Does this import note say that the file has something the document doesn't (hidden text, art or
 /// layers that could not be read, opacity masks left out of objects that are painted, effects left out of
-/// single paths of compound paths, the look of type
-/// whose art style wasn't read, an effect that isn't read and has no drawing, glyphs of a font it
-/// carries that aren't drawn, characters in a CMap VectorCraft doesn't have, which can be other ones
-/// in the document, characters left out of the document, brushes left out or without some of their
-/// settings, or the page's type that no text object takes or may not take)?
+/// single paths of compound paths, symbols, patterns and brush art past the limits, the ends of long font
+/// names, graphic styles or parts of them, the look of type whose art style wasn't read, an effect that
+/// isn't read and has no drawing, glyphs of a font it carries that aren't drawn, characters in a CMap
+/// VectorCraft doesn't have, which can be other ones in the document, characters left out of the document,
+/// brushes left out or without some of their settings, or the page's type that no text object takes or may
+/// not take)?
 /// Writing the document over the file would lose it for good.
 pub fn is_loss(note: &str) -> bool {
     note.ends_with(TEXT_LEFT_OUT)
@@ -53,6 +54,7 @@ pub fn is_loss(note: &str) -> bool {
         || note.starts_with(ai::WARPED_TYPE_KEPT)
         || crate::import::is_graphic_style_tile_loss(note)
         || ai::is_brush_loss(note)
+        || [crate::import::GRAPHIC_STYLES_IN_PART, crate::import::GRAPHIC_STYLES_LEFT_OUT].iter().any(|n| note.starts_with(n))
         || note.contains(SYMBOLS_LEFT_OUT)
         || note.ends_with(ai::TYPE_STYLE_UNREAD)
         || [ai::NESTED_MASK_LEFT_OUT, ai::PATHS_MASK_LEFT_OUT, ai::TYPE_MASK_LEFT_OUT, ai::PATH_EFFECTS_LEFT_OUT].iter().any(|n| note.ends_with(n))
@@ -62,6 +64,8 @@ pub fn is_loss(note: &str) -> bool {
         || note == PAGE_TYPE_UNCHECKED
         || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
         || note.ends_with(ai::APPEARANCE_LEFT_OUT)
+        || note.ends_with(ai::DEFINITIONS_LEFT_OUT)
+        || note.ends_with(ai::FONT_NAMES_CUT)
         || crate::import::text::LOSSES.iter().any(|n| note.ends_with(n))
         || [ART_LEFT_OUT, SHOWN_ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, graphics::TOO_MUCH, graphics::NO_MEMORY_FOR_ART, graphics::FAR_AWAY]
             .iter()

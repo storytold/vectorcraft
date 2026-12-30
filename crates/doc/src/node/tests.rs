@@ -144,6 +144,32 @@ fn a_copied_node_keeps_every_field() {
     }
 }
 
+/// What the Transform effects around a placed document do to its art is saved with it, and not with
+/// other objects.
+#[test]
+fn what_is_done_around_a_placed_document_is_saved_and_read_back() {
+    let placed = crate::PlacedDocument {
+        link: crate::LinkInfo::new("/art/badge.vectorcraft"),
+        key: "badge".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 10.0,
+        height: 10.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let mut n = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(placed)));
+    assert!(serde_json::to_value(&n).unwrap().get("placed_around").is_none(), "not written unset");
+    let around = [Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]), Affine::scale_non_uniform(4.0, 1.0), Affine::scale_non_uniform(1.0, 4.0)];
+    n.extras_mut().placed_around = Some(Box::new(around));
+    let saved = serde_json::to_value(&n).unwrap();
+    let back: Node = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(back.extras().placed_around.as_deref(), Some(&around));
+    let mut group = serde_json::to_value(Node::group(NodeId(2), vec![])).unwrap();
+    group["placed_around"] = saved["placed_around"].clone();
+    assert!(serde_json::from_value::<Node>(group).unwrap().extras().placed_around.is_none(), "a group has no such field");
+}
+
 /// An image that shows its inks through the profile its file embeds is saved and read back that
 /// way; an image saved without the field, or with it false, shows them through the working
 /// profile, and the field is not read for other objects.
@@ -549,6 +575,7 @@ const KEEP_CORNERS: Scaling = Scaling {
     stroke_scale: None,
     keep_box_angle: false,
     start_corner_axes: false,
+    keep_brush_spaces: false,
 };
 
 #[test]
@@ -1968,6 +1995,44 @@ fn a_marked_group_keeps_path_paint_in_its_own_pass() {
     assert!(!stroke_members[1].appearance.has_drawn_fill(), "a paintless stroke row does not bring a fill into the stroke pass");
 }
 
+/// The hidden stroke of a piece goes with its fill, for the effects around the pieces that take its width, but
+/// not under a plug-in effect alone, which is given hidden rows as it is given those that show. A hidden fill
+/// beside a stroke stays out under any plug-in effect.
+#[test]
+fn hidden_rows_of_a_piece_stay_out_of_the_other_pass_under_a_plug_in_effect() {
+    use vectorcraft_color::{Color, Paint};
+
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+    let mut filled = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), look);
+    let mut stroked = filled.clone();
+    stroked.id = NodeId(3);
+    filled.appearance.stroke_mut().unwrap().visible = false;
+    stroked.appearance.fill_mut().unwrap().visible = false;
+    let nested = Node::group(NodeId(4), vec![Arc::new(filled), Arc::new(stroked)]);
+    let mut pieces = Node::group(NodeId(1), vec![Arc::new(nested)]);
+    pieces.extras_mut().clip_pieces = true;
+    // How many rows each piece of a part has.
+    let rows = |part: Option<Node>| {
+        let mut found = vec![];
+        part.unwrap().walk(&mut |n| {
+            if n.path_data().is_some() {
+                found.push((n.id.0, n.appearance.items.len()));
+            }
+        });
+        found
+    };
+    let effect = |id: &str| crate::Effect { id: id.into(), params: serde_json::json!({}), visible: true };
+    let (plugin, outline) = (effect("plugin.test.pieces"), effect("path.outlineStroke"));
+    // The effects, and how many rows the filled piece has in the fills and the stroked one in the strokes.
+    for (effects, filled, stroked) in [(vec![], 2, 2), (vec![plugin.clone()], 1, 1), (vec![plugin, outline], 2, 1)] {
+        let ids: Vec<String> = effects.iter().map(|e| e.id.clone()).collect();
+        pieces.appearance.effects = effects;
+        let paint = pieces.clip_paint();
+        assert_eq!(rows(paint.fill), [(2, filled), (3, 1)], "{ids:?}");
+        assert_eq!(rows(paint.stroke), [(3, stroked)], "{ids:?}");
+    }
+}
+
 /// In a document separated for one plate, an overprinting row without a paint counts as one that
 /// draws, so a path in a marked group has it in the part for its own kind of row only.
 #[test]
@@ -2864,7 +2929,10 @@ fn the_fills_of_a_clipping_object_keep_the_strokes_that_outline_stroke_takes() {
     let mut unmeasured = plain.clone();
     unmeasured.appearance.effects.push(warp(false));
     assert!(!unmeasured.clip_paint().fill.unwrap().extras().hidden_text_strokes, "a Warp without stroke bounds");
-    for (what, effect) in [("Outline Stroke", outline()), ("a Warp with stroke bounds", warp(true))] {
+    let mut numeric = warp(true);
+    numeric.params = serde_json::json!({"strokeBounds": 1});
+    let effects = [("Outline Stroke", outline()), ("a Warp with stroke bounds", warp(true)), ("stroke bounds as a number", numeric)];
+    for (what, effect) in effects {
         let mut text = plain.clone();
         text.appearance.effects.push(effect);
         let fill = text.clip_paint().fill.unwrap();
@@ -3585,4 +3653,30 @@ fn a_clipping_path_keeps_a_stroke_of_no_weight_that_its_effect_paints() {
         path.set_clipping_path(true);
         assert_eq!(path.clip_paint().stroke.is_some(), kept, "{what} on a path");
     }
+}
+
+/// Groups that clip to where their two squares overlap, beside a path with many points: the area holds
+/// each shape once, and it ends at the overlap of the squares and at the path.
+#[test]
+fn the_area_of_a_clipping_path_holds_each_shape_once() {
+    let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default()));
+    let overlap = |id| {
+        let mut group = Node::group(NodeId(id), vec![square(1, 0.0), square(2, 10.0)]);
+        group.extras_mut().clip_intersect = true;
+        Arc::new(group)
+    };
+    let mut outline: Vec<Point> = (0..100_000).map(|i| Point::new(200.0 + f64::from(i) / 1000.0, 0.0)).collect();
+    outline.extend([Point::new(300.0, 0.0), Point::new(300.0, 20.0), Point::new(200.0, 20.0)]);
+    let path = Node::path(NodeId(3), PathData::single(craft_geom::SubPath::polyline(&outline, true)), Appearance::default());
+    let members = std::iter::once(Arc::new(path)).chain((10..30).map(overlap)).collect();
+    let area = Node::group(NodeId(4), members).clip_area(None);
+    let (mut shapes, mut elements) = (0, 0);
+    area.each_shapes(&mut |part| {
+        shapes += part.len();
+        elements += part.iter().map(|(path, _)| path.elements().len()).sum::<usize>();
+    });
+    assert_eq!(shapes, 41);
+    assert!((100_000..101_000).contains(&elements), "{elements} elements");
+    let shown = |x: f64| area.holds(&|part| part.iter().any(|(shape, _)| shape.contains(Point::new(x, 10.0))));
+    assert_eq!([5.0, 15.0, 25.0, 100.0, 250.0].map(shown), [false, true, false, false, true]);
 }

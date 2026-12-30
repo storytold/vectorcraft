@@ -168,6 +168,24 @@ fn place_of(id: NodeId, e: &Effect) -> Option<Place> {
     })
 }
 
+/// The result of `attempt`. When it fails, the places are what they were before it.
+pub(crate) fn undoing_places<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let before = PLACES.with_borrow(|places| places.as_ref().map(|p| (p.list.len(), p.counted.len(), p.type_objects, p.refused)));
+    let out = attempt();
+    if out.is_err()
+        && let Some((entries, counted, type_objects, refused)) = before
+    {
+        uncount_places(counted);
+        PLACES.with_borrow_mut(|places| {
+            if let Some(places) = places {
+                places.list.truncate(entries);
+                (places.type_objects, places.refused) = (type_objects, refused);
+            }
+        });
+    }
+    out
+}
+
 /// Run `f` without keeping places: what it makes is not drawn as the paths it is made of.
 pub(crate) fn without_places<T>(f: impl FnOnce() -> T) -> T {
     let _off = Places::enter(None);
@@ -1232,6 +1250,38 @@ mod tests {
         assert_eq!(cleanup, Err(()));
     }
 
+    /// An attempt that fails leaves the places, their counts and the refusal as they were before it, and one
+    /// that succeeds keeps what it adds. The places before it are not copied for the attempt.
+    #[test]
+    fn a_failed_attempt_takes_back_only_its_own_places() {
+        let look = Rc::new(Look::default());
+        let _places = Places::enter(Some(Placement::default()));
+        let place = || {
+            assert!(named(NodeId(1), Rc::clone(&look), Affine::IDENTITY).is_some());
+            count_places([(NodeId(1), 2)]);
+            PLACES.with_borrow_mut(|places| places.as_mut().unwrap().type_objects += 5);
+        };
+        let state = || {
+            PLACES.with_borrow(|places| {
+                let places = places.as_ref().unwrap();
+                (places.list.len(), places.counts[&NodeId(1)], places.counted.len(), places.type_objects, places.refused)
+            })
+        };
+        place();
+        let failed = undoing_places(|| {
+            assert_eq!(Rc::strong_count(&look), 2, "one here and one in the list");
+            place();
+            refuse_placement();
+            Err::<(), ()>(())
+        });
+        assert_eq!((failed, state()), (Err(()), (1, 2, 1, 5, false)));
+        let made = undoing_places(|| {
+            place();
+            Ok::<(), ()>(())
+        });
+        assert_eq!((made, state()), (Ok(()), (2, 4, 2, 10, false)));
+    }
+
     /// The path or compound path that `art` draws of the member of [`group`] when its image is made of its
     /// reshaped shape: the one member of a group with the id of that member and the Rasterize effect.
     fn reshaped_member(art: &Node) -> &Node {
@@ -1539,6 +1589,29 @@ mod tests {
             assert!(!made.is_empty());
             let turned = made.into_iter().filter(|p| ids(p).contains(&"distort.transform")).count();
             assert_eq!(turned, images, "{copies} group copies");
+        }
+    }
+
+    /// A path beside type in a group with a fill of its own keeps the place of its image in each copy that a
+    /// Transform effect makes of a group around that one, also when the copies carry a raster effect.
+    #[test]
+    fn copies_of_a_painted_group_of_type_turn_the_images_beside_the_type() {
+        let list = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))];
+        let copies = || transform(json!({"moveH": 300, "copies": 1}));
+        let shadow = fx("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 2}));
+        for (what, effects) in [("plain copies", vec![copies()]), ("copies with a shadow", vec![shadow, copies()])] {
+            let mut painted = group(json!({}), list(), fill(), vec![]);
+            painted.appearance.effects = vec![];
+            painted.appearance.items = vec![fill()];
+            let mut text = typed(&[("HI", Paint::solid(Color::rgb(0.0, 0.0, 1.0)))], vec![]);
+            text.id = NodeId(4);
+            painted.children_mut().unwrap().push(Arc::new(text));
+            let mut around = Node::group(NodeId(3), vec![Arc::new(painted)]);
+            around.appearance.effects = effects;
+            let art = drawn_container(None, &around).unwrap();
+            let images: Vec<_> = carrying(&art, crate::RASTERIZE).into_iter().map(|p| (p.id, ids(p))).collect();
+            let image = (NodeId(1), vec![crate::RASTERIZE, "distort.transform"]);
+            assert_eq!(images, [image.clone(), image], "{what}");
         }
     }
 

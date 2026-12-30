@@ -2083,6 +2083,60 @@ fn an_instances_pathfinder_effect_does_not_combine_the_faces_of_its_three_d_art(
     }
 }
 
+/// A visible Pathfinder effect on a gradient mesh, an Intertwine or a placed document, before or after
+/// its 3D effect, leaves the faces of its 3D art apart: the art is the one without that effect. On an
+/// envelope and a repeat the effect stays on the art, whose faces it combines.
+#[test]
+fn a_pathfinder_effect_combines_the_faces_of_an_envelope_or_repeat_only() {
+    let mut d = document();
+    let mut seen = [0, 0];
+    for (what, live) in live_sources(&mut d, "solid-idle-pathfinder") {
+        let combines = matches!(live.kind, NodeKind::Envelope { .. } | NodeKind::Repeat(_));
+        seen[usize::from(combines)] += 1;
+        for id in TYPES {
+            let plain = art(&d, &with(live.clone(), id, json!({})), id).unwrap();
+            let before = with(with(live.clone(), "pathfinder.add", json!({})), id, json!({}));
+            let after = with(with(live.clone(), id, json!({})), "pathfinder.add", json!({}));
+            for (order, n) in [("before", before), ("after", after)] {
+                let made = art(&d, &n, id).unwrap();
+                assert_eq!(crate::has_pathfinder(&made), combines, "{what}, {order} {id}");
+                assert!(combines || made == plain, "{what}, {order} {id}: the art without the Pathfinder effect");
+            }
+        }
+    }
+    assert_eq!(seen, [3, 7]);
+}
+
+/// A visible Pathfinder effect on a clip group, before or after its 3D effect, leaves the faces of its
+/// 3D art apart: the art is the one without that effect. On a clipping layer the effect stays on the
+/// art, whose faces it combines.
+#[test]
+fn a_clip_groups_pathfinder_effect_does_not_combine_the_faces_of_its_three_d_art() {
+    let d = document();
+    let clip = || clip_group(10, Rect::new(0.0, 0.0, 80.0, 80.0), rect(12, 20.0, 20.0, 120.0, 120.0, 0.0));
+    let mut layer = Node::layer(NodeId(10), "Clip", vectorcraft_doc::LayerColor::Preset(0));
+    *layer.children_mut().unwrap() = clip().children().unwrap().clone();
+    layer.set_clips(true);
+    for (what, source, combines) in [("clip group", clip(), false), ("clipping layer", layer, true)] {
+        for id in TYPES {
+            let plain = art(&d, &with(source.clone(), id, json!({})), id).unwrap();
+            let before = with(with(source.clone(), "pathfinder.add", json!({})), id, json!({}));
+            let after = with(with(source.clone(), id, json!({})), "pathfinder.add", json!({}));
+            for (order, n) in [("before", before), ("after", after)] {
+                let made = art(&d, &n, id).unwrap();
+                assert_eq!(crate::has_pathfinder(&made), combines, "{what}, {order} {id}");
+                assert!(combines || made == plain, "{what}, {order} {id}: the art without the Pathfinder effect");
+            }
+        }
+    }
+    // The effect does not keep a rendered image from being made.
+    for id in [EXTRUDE, crate::REVOLVE] {
+        let rendered = with(clip(), id, json!({"render": {"mode": "rendered", "quality": "low"}}));
+        let warning = |n: &Node| rendered::rendered_warning(&d, n);
+        assert_eq!(warning(&with(rendered.clone(), "pathfinder.add", json!({}))), warning(&rendered), "{id}");
+    }
+}
+
 #[test]
 fn a_blends_solid_is_built_from_its_keys_and_steps() {
     let d = document();

@@ -1035,6 +1035,7 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         source_inks: _,
         plate_source: _,
         brush_placement: _,
+        brush_space: _,
         measure_in_clip_fill: _,
         measure_for_marks: _,
         darkened: _,
@@ -1592,10 +1593,35 @@ pub(crate) fn propagate(
         super::object::keep_compound_aligned(d, *id, Scaling::default());
     }
     keep_series_changes(before, d, &result.edited);
-    if matches!(mesh_effect, MeshEffect::Expand(_)) && !result.edited.is_empty() {
-        super::live::check_mesh_document_budget(d)?;
-    }
     Ok(result)
+}
+
+/// Fit the text wraps of the art that an edit made of the selected objects and that Global Edit gave to
+/// the members `spread` ([`super::textwrap_results::fit_spread_wraps`]). After Expand Gradient Mesh, fit
+/// those of the selected meshes and their Global Edit peers to the work limit, make the pieces of the
+/// meshes that lost theirs overlap, then check the saved size of the result.
+pub(crate) fn settle_expanded_art(
+    before: &Document,
+    d: &mut Arc<Document>,
+    mesh_effect: MeshEffect<'_>,
+    selected: &[NodeId],
+    spread: &[NodeId],
+) -> Result<()> {
+    let MeshEffect::Expand(expansion) = mesh_effect else {
+        if spread.is_empty() {
+            return Ok(());
+        }
+        return super::textwrap_results::fit_spread_wraps(before, Arc::make_mut(d), selected, spread);
+    };
+    let doc = Arc::make_mut(d);
+    super::intertwine::fit_freed_wraps(before, doc, selected.iter().chain(spread).copied())?;
+    super::live::overlap_unwrapped_pieces(before, doc, selected, expansion);
+    for id in super::live::overlap_unwrapped_pieces(before, doc, spread, expansion) {
+        if let Some(n) = doc.node_mut(id) {
+            super::object::keep_pixel_aligned(n, Scaling::default());
+        }
+    }
+    super::live::check_mesh_document_budget(d)
 }
 
 /// Store on their graphs what the members `edited`, and the objects in them, took on the paths directly in a graph

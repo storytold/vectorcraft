@@ -185,6 +185,11 @@ pub struct StrokeLayer {
     /// Transient owner of a linked brush. Its name stays local to that file.
     #[serde(skip)]
     pub brush_placement: Option<std::sync::Arc<str>>,
+    /// The transform from the coordinates of the placed file named by [`Self::brush_placement`] to
+    /// those of the path: the brush art is made in the file's coordinates, as the canvas draws the
+    /// file, and then transformed. It does nothing without a placement, and is never saved.
+    #[serde(skip)]
+    pub brush_space: Option<Box<craft_geom::Affine>>,
     /// Hidden in the fills of a clipping path, or in the region that clipping type gives, but still
     /// used for stroke bounds.
     #[serde(skip)]
@@ -344,6 +349,7 @@ impl StrokeLayer {
             source_inks: None,
             plate_source: None,
             brush_placement: None,
+            brush_space: None,
             measure_in_clip_fill: false,
             measure_for_marks: false,
             width,

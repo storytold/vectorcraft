@@ -1389,8 +1389,10 @@ fn draws_result(n: &Node) -> bool {
 /// ([`effects::clipping_type`]), without the raster effects of its fills, which the clip hides
 /// ([`effects::without_clipped_raster`]).
 fn clipping_letters_box(symbols: &SymbolBoxes, clip: &Node) -> Option<Rect> {
-    // The visual bounds of a group that clips by its members' overlap measure that overlap.
-    if matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || clip.extras().clip_intersect {
+    // The visual bounds measure the region that a group clips to by its members' overlap, or by that of a
+    // group in it where no member has effects. The pieces of a clipping path can also paint past that region.
+    let overlap = clip.extras().clip_intersect || (!clip.extras().clip_pieces && vectorcraft_doc::hit::measures_clip_overlap(clip));
+    if overlap || matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return None;
     }
     letters_box_in(symbols, &effects::without_clipped_raster(&effects::clipping_type(clip)))

@@ -2489,3 +2489,95 @@ fn an_instance_written_without_its_style_leaves_the_room_of_its_symbols_name() {
         assert!(seen > 0, "{}: the copy fits where the instance has no style", effect.id);
     }
 }
+
+/// Type in the art of an instance that a Transform moves is written as its outlines, with the limit's
+/// warning, where the long name of its graphic style doesn't fit and they do. Without room for the
+/// outlines, the copy goes.
+#[test]
+fn type_in_an_instances_art_is_its_outlines_without_room_for_its_styles_name() {
+    let mut doc = Document::new(400.0, 100.0);
+    let mut ring = label(&mut doc, 20.0, 50.0, "Ring");
+    let offset = fx("path.offsetPath", serde_json::json!({"offset": 3.0}));
+    let fill = FillLayer { effects: vec![offset], ..FillLayer::new(solid(SKY)) };
+    let look = Appearance { items: vec![AppearanceItem::Fill(fill)], effects: vec![], contents_index: Some(1) };
+    ring.appearance = look.clone().into();
+    let mut style = vectorcraft_doc::GraphicStyle::new("S".repeat(1000), look);
+    style.id = 40;
+    doc.graphic_styles.push(style);
+    ring.extras_mut().graphic_style = Some(40);
+    let art = group(&mut doc, vec![ring], false);
+    add_symbol(&mut doc, "Leaf", art);
+    let moved = fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 10.0}));
+    let n = with_effects(instance(&mut doc, "Leaf", Affine::translate((50.0, 0.0))), &[moved]);
+    put(&mut doc, n);
+    // The type objects written, whether there are paths, and whether the limit's warning is given.
+    let written = |limit: usize| {
+        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let found = leaves(&out);
+        let typed = found.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count();
+        (typed, found.iter().any(|n| n.path_data().is_some()), out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    };
+    assert_eq!(written(writer::MAX_COPIED_ANCHORS), (1, false, false));
+    assert_eq!(written(900), (0, true, true));
+    assert_eq!(written(1), (0, false, true));
+}
+
+/// Baking copies short names in place of long ones, each of which stands for the name of the object it
+/// was copied from. An object can't have such a name of its own.
+#[test]
+fn effects_copy_short_names_in_place_of_long_ones() {
+    let name = "N".repeat(1000);
+    let doc = named_copies("effect", &name);
+    let (short, stand_ins) = writer::without_long_names(&doc);
+    let mut copies = vec![];
+    paths(&baked(&short).unwrap().layers, &mut copies);
+    let names: Vec<String> = copies.into_iter().filter_map(|n| n.name).collect();
+    assert!(names.len() >= 4, "{} named objects", names.len());
+    for short in &names {
+        assert!(short.len() <= writer::SHORT_TEXT, "{} bytes", short.len());
+        assert_eq!(stand_ins.long(short).map(|long| &**long), Some(name.as_str()));
+    }
+    assert!(stand_ins.long("\u{1}0").is_none());
+}
+
+/// Two symbols with art of the same long name still have the same art with short names, so that a copy of
+/// a symbol made for a save is told to be alike.
+#[test]
+fn one_short_name_stands_for_a_long_name_everywhere() {
+    let mut doc = Document::new(400.0, 100.0);
+    let leaf = named(polygon(&mut doc, 4), &"N".repeat(1000));
+    let other = named(polygon(&mut doc, 4), &"M".repeat(1000));
+    add_symbol(&mut doc, "Leaf", leaf.clone());
+    add_symbol(&mut doc, "Leaf read", leaf);
+    add_symbol(&mut doc, "Tree", other);
+    let (short, _) = writer::without_long_names(&doc);
+    let [leaf, copy, tree] = [0, 1, 2].map(|i| short.symbols[i].art.name.clone());
+    assert!(leaf.as_ref().is_some_and(|name| name.len() <= writer::SHORT_TEXT), "{leaf:?}");
+    assert_eq!(leaf, copy);
+    assert_ne!(leaf, tree);
+}
+
+/// The source of a Repeater with a template keeps its long name, which its areas are found by. Without
+/// one, a short name stands for it.
+#[test]
+fn a_source_of_a_repeater_with_a_template_keeps_its_long_name() {
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    let name = "N".repeat(1000);
+    for with_template in [false, true] {
+        let mut doc = Document::new(400.0, 300.0);
+        let leaf = named(square(&mut doc, Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK), &name);
+        let boundary = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
+        let mut n = distorted_repeater(&mut doc, leaf, boundary);
+        let area = TemplateArea { name: name.clone(), bounds: Rect::new(0.0, 0.0, 20.0, 20.0) };
+        let NodeKind::Repeat(repeat) = &mut n.kind else { panic!("a repeat") };
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+        grid.template = RepeaterTemplate::new(vec![area]).filter(|_| with_template).map(Box::new);
+        assert_eq!(grid.template.is_some(), with_template);
+        put(&mut doc, n);
+        let (short, stand_ins) = writer::without_long_names(&doc);
+        let source = &short.layers[0].children().unwrap()[0].children().unwrap()[0];
+        let held = source.name.as_deref().unwrap();
+        assert_eq!(held == name, with_template);
+        assert_eq!(stand_ins.long(held).is_some(), !with_template);
+    }
+}

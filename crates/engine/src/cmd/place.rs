@@ -55,7 +55,7 @@ mod pictures;
 mod text_options;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -69,7 +69,7 @@ use vectorcraft_doc::{Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node
 pub(crate) use vectorcraft_engine_art::placed;
 pub(crate) use vectorcraft_flatten::placed::{adopt, symbols};
 use vectorcraft_flatten::placed::{clip_paints, clip_path, limit_placed};
-pub(super) use vectorcraft_flatten::placed::{copies, holds_art};
+pub(super) use vectorcraft_flatten::placed::{copies, holds_art, settle_random};
 use vectorcraft_import::psdsource::PsdSource;
 use vectorcraft_pdf::CropTo;
 use vectorcraft_render::effects::ClipRoom;
@@ -79,6 +79,7 @@ use super::clipboard::{layer_has_look, layer_looks};
 use super::fileio::dxfimport::KeptXrefs;
 pub(crate) use super::fileio::ppi::pt_per_px;
 use super::fileio::{self, Format, LoadOptions, RasterImage, Read, Reader, Reading};
+use super::library::layers::{FLOWS_BETWEEN_LAYERS, join_layers};
 use super::{
     CommandSpec, Result, Session, always, bad, bool_or, check_numbers, check_switches, cmd, finite_numbers, has_doc, object_param, str_param,
     switch_or,
@@ -167,6 +168,16 @@ enum Art {
     },
 }
 
+impl Art {
+    /// Settles the vector nodes' random effects and returns whether a blend's random keys stayed live.
+    fn settle_random(&mut self) -> bool {
+        match self {
+            Self::Vector { nodes, .. } => settle_random(nodes),
+            _ => false,
+        }
+    }
+}
+
 struct Loaded {
     /// The file name (the placed object's name).
     name: String,
@@ -189,6 +200,8 @@ struct LaidOut {
     images: Vec<(NodeId, String)>,
     /// The color settings each linked image's inks go through when they become RGB.
     inks: BTreeMap<String, InkSource>,
+    /// The paths of the linked images left unread past the size limit they share.
+    left: BTreeSet<String>,
 }
 
 /// A PSD or PSB file's slices, embedded with `importSlices`: their rectangles over the natural box
@@ -237,8 +250,8 @@ pub const KEPT_FILES: &str = "files of the placed art couldn't be read again, so
 
 /// Gives the art of `loaded`, a drawing read from `path`, the linked images that `first`, the same file read
 /// before, shows and `loaded` has only placeholders of, or another file of the same name in the place of one
-/// that is gone. Removes their missing-image notes and warns if `through` would give their inks other colors →
-/// whether it gives any images back.
+/// that is gone. Removes their missing-image notes and their names from the warning of files left unread, and
+/// warns if `through` would give their inks other colors → whether it gives any images back.
 fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms, path: Option<&str>) -> bool {
     let (Some(board), Some(first_board)) = (&loaded.board, &first.board) else { return false };
     let (Art::Vector { src, nodes, .. }, Art::Vector { src: mut was, nodes: shown, .. }) = (&mut loaded.art, first.art) else { return false };
@@ -250,9 +263,20 @@ fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms, path: Option<&
     src.layers = std::mem::take(nodes).into_iter().map(Arc::new).collect();
     was.layers = shown.into_iter().map(Arc::new).collect();
     let mut links = super::links::unread(src);
-    let notes = fileio::dxfimport::missing_image_notes(&links.missing);
+    // An image left unread past the size limit has no missing-image note of its own.
+    let mut unread = BTreeSet::new();
+    src.visit_images(|n, im| unread.extend(im.link.as_ref().filter(|link| board.left.contains(&link.path)).map(|_| n.id.0)));
+    let missing_notes = |rows: &[Value]| {
+        let is_unread = |row: &Value| row["ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).any(|id| unread.contains(&id));
+        let missing: Vec<Value> = rows.iter().filter(|row| !is_unread(row)).cloned().collect();
+        fileio::dxfimport::missing_image_notes(&missing)
+    };
+    let notes = missing_notes(&links.missing);
     let source = |id: NodeId| paths.get(&id).and_then(|path| named.get(path)).into_iter().flatten().copied();
     let restored = super::links::give_back(src, &was, source, &mut links, true, path);
+    if !restored.is_empty() {
+        super::links::name_still_left(src, &board.left, &mut loaded.warnings);
+    }
     let layers = std::mem::take(&mut src.layers);
     let natural = (!restored.is_empty()).then(|| restored_image_bounds(src, &layers));
     *nodes = layers.into_iter().map(Arc::unwrap_or_clone).collect();
@@ -269,7 +293,7 @@ fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms, path: Option<&
     for note in notes {
         *dropped.entry(note).or_default() += 1;
     }
-    for left in fileio::dxfimport::missing_image_notes(&links.missing) {
+    for left in missing_notes(&links.missing) {
         dropped.entry(left).and_modify(|n| *n = n.saturating_sub(1));
     }
     loaded.warnings.retain(|w| match dropped.get_mut(w) {
@@ -462,7 +486,7 @@ pub(super) fn read_doc(file: FileSource<'_>, reading: &Reading<'_>) -> Result<Re
 /// frame 36 pt inside the artboard, as File › Place sets it.
 fn read_text_file(kind: TextFile, file: FileSource<'_>, reading: &Reading<'_>) -> Result<Read> {
     let name = fileio::file_name(reading.name);
-    let (story, warnings) = kind.story(file, reading.options.text, OPEN)?;
+    let (story, mut warnings) = kind.story(file, reading.options.text, OPEN)?;
     // The RTF reader places what it reads of a file cut short; File › Open refuses it as damaged.
     if matches!(kind, TextFile::Rtf) && !rtf::is_complete(rtf::bytes(file, OPEN)?) {
         return Err(bad(OPEN, format!("`{name}` is damaged: it ends inside an RTF group")));
@@ -472,7 +496,8 @@ fn read_text_file(kind: TextFile, file: FileSource<'_>, reading: &Reading<'_>) -
     }
     let mut doc = Document::new(TEXT_DOCUMENT.0, TEXT_DOCUMENT.1);
     let frame = text_frame(doc.artboards.first().map(|a| a.rect));
-    let node = story_node(&mut doc, story, frame)?;
+    let (node, random_blend_refused) = story_node(&mut doc, story, frame)?;
+    vectorcraft_flatten::placed::note_random_blend_refused(&mut warnings, random_blend_refused);
     let node = placed(node, Affine::translate(frame.origin().to_vec2()));
     let layer = doc.layers.first().map(|l| l.id);
     doc.insert(layer, usize::MAX, node)?;
@@ -686,7 +711,7 @@ fn read_placed_vector(
         vectorcraft_cad::hpgl::ReadError::Source(e) => e.into(),
         vectorcraft_cad::hpgl::ReadError::Plot(why) => bad(cmd, why),
     })?;
-    Ok(VectorRead { doc: i.document, warnings: i.warnings, format: of.format, images: None, inks: BTreeMap::new() })
+    Ok(VectorRead { doc: i.document, warnings: i.warnings, format: of.format, images: None, inks: BTreeMap::new(), left: BTreeSet::new() })
 }
 
 /// The options that `file.place`'s params `p` give the reader of a file. A drawing is fitted to the
@@ -771,9 +796,10 @@ fn check_crop(crop: CropTo, cmd: &str) -> Result<()> {
 }
 
 /// The art `a` of the VectorCraft document or the PDF page `name`, placed without a link.
-fn editable_copy(name: String, format: &'static Format, a: document::DocumentArt) -> Loaded {
+fn editable_copy(name: String, format: &'static Format, mut a: document::DocumentArt) -> Loaded {
+    let warnings = a.take_warnings();
     let art = Art::Vector { src: Box::new(a.doc), nodes: a.nodes, clip: a.clip };
-    Loaded { name, format, art, natural: a.frame, warnings: a.warnings, link: None, board: None }
+    Loaded { name, format, art, natural: a.frame, warnings, link: None, board: None }
 }
 
 /// Whether the file `name`, which starts with `head`, is placed by `file.place`'s params `p` as a linked
@@ -1008,6 +1034,7 @@ struct VectorRead {
     /// For a drawing that lands where the artboard it was laid out on does, the images of [`LaidOut`].
     images: Option<Vec<(NodeId, String)>>,
     inks: BTreeMap<String, InkSource>,
+    left: BTreeSet<String>,
 }
 
 /// Reads the vector art of `of` for command `cmd`. Of the open options, only those of a DXF or DWG drawing
@@ -1045,13 +1072,13 @@ fn read_vector(of: &VectorFile<'_>, dxf: vectorcraft_cad::ImportOptions, anchore
         l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
         super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(path));
     }
-    Ok(VectorRead { doc: l.doc, warnings: l.warnings, format: l.format, images, inks: links.inks })
+    Ok(VectorRead { doc: l.doc, warnings: l.warnings, format: l.format, images, inks: links.inks, left: links.left })
 }
 
 /// The objects of `read` that placing the file `name` puts on the canvas: with `crop`, those of `page`
 /// within its artboard.
 fn place_vector(p: &Value, cmd: &str, name: String, read: VectorRead, page: usize, crop: bool) -> Result<Loaded> {
-    let VectorRead { mut doc, mut warnings, format, images, inks } = read;
+    let VectorRead { mut doc, mut warnings, format, images, inks, left } = read;
     let drawing = fileio::importer::is_drawing(format.id);
     doc.drop_edit_modes();
     // Native editing data stores the page fill as metadata, rather than a layer object.
@@ -1061,7 +1088,7 @@ fn place_vector(p: &Value, cmd: &str, name: String, read: VectorRead, page: usiz
     {
         doc = filled;
     }
-    let board = doc.artboards.first().zip(images).map(|(a, images)| LaidOut { rect: a.rect, images, inks });
+    let board = doc.artboards.first().zip(images).map(|(a, images)| LaidOut { rect: a.rect, images, inks, left });
     if matches!(format.id, "svg" | "svgz") {
         group_styled_layers(&mut doc, true, &mut warnings);
     }
@@ -1093,6 +1120,10 @@ fn place_vector(p: &Value, cmd: &str, name: String, read: VectorRead, page: usiz
         (nodes, crop.then_some(board), bounds)
     };
     let natural = clip.or(bounds).filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| no_art(cmd, &format!("`{name}`"), &warnings))?;
+    let (nodes, flows_between_layers) = join_layers(&doc, &layers, nodes);
+    if flows_between_layers {
+        warnings.push(FLOWS_BETWEEN_LAYERS.to_owned());
+    }
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip }, natural, warnings, link: None, board })
 }
 
@@ -1159,9 +1190,13 @@ fn svg_measurement_art(node: &Node, painted: bool) -> Option<Cow<'_, Node>> {
 /// `params`, as art to place: its objects in paint order, guides left out, in a group whose natural
 /// box is the bounds of what they draw. The placed group is embedded and its image links are kept.
 fn plugin_art(name: String, src: PlacedFile<'_>, plugin: &vectorcraft_plugins::Plugin, p: &Value, cmd: &str) -> Result<Loaded> {
-    let (format, mut doc, warnings) = fileio::importer::read_for_place(src, plugin, p, cmd)?;
+    let (format, mut doc, mut warnings) = fileio::importer::read_for_place(src, plugin, p, cmd)?;
     let layers = std::mem::take(&mut doc.layers);
     let nodes: Vec<Node> = layers.iter().flat_map(|l| layer_objects(l, false)).collect();
+    let (nodes, flows_between_layers) = join_layers(&doc, &layers, nodes);
+    if flows_between_layers {
+        warnings.push(FLOWS_BETWEEN_LAYERS.to_owned());
+    }
     let natural = shown_bounds(&doc.without_template_sublayers().symbol_boxes(), &nodes)
         .filter(|r| r.width() > 0.0 || r.height() > 0.0)
         .ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
@@ -1192,11 +1227,12 @@ pub(crate) fn document_group(st: &crate::DocState, name: &str, warnings: &[Strin
             *node = kept;
         }
     }
+    let (nodes, flows_between_layers) = join_layers(&doc, &layers, nodes);
     let svg = matches!(fileio::extension(name).as_str(), "svg" | "svgz");
     let natural = placed_bounds(&doc.without_template_sublayers().symbol_boxes(), &nodes, svg)
         .filter(|r| r.width() > 0.0 || r.height() > 0.0)
         .ok_or_else(|| no_art(cmd, &format!("`{name}`"), warnings))?;
-    Ok(DocumentGroup { name: name.to_string(), src: Box::new(doc), nodes, natural })
+    Ok(DocumentGroup { name: name.to_string(), src: Box::new(doc), nodes, natural, flows_between_layers })
 }
 
 /// An open document's art, ready to join another document ([`document_group`]).
@@ -1207,29 +1243,37 @@ pub(crate) struct DocumentGroup {
     src: Box<Document>,
     nodes: Vec<Node>,
     natural: Rect,
+    /// Whether its type can flow around a wrap object that was on another layer ([`join_layers`]).
+    flows_between_layers: bool,
 }
 
 /// Add `group` to the active document at the top of the layer new art goes to, centered on the first
 /// artboard as File › Place centers art without `at`, as an undo step named `label`. The group and
-/// the objects `placed_before` are selected.
+/// the objects `placed_before` are selected. Returns the group's id and the warnings of placing it: type
+/// that can flow around an object of another layer, and a blend whose random keys stayed live.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, placed_before: &[NodeId], cmd: &str) -> Result<NodeId> {
-    let DocumentGroup { name, mut src, mut nodes, natural } = group;
+pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, placed_before: &[NodeId], cmd: &str) -> Result<(NodeId, Vec<String>)> {
+    let DocumentGroup { name, mut src, mut nodes, natural, flows_between_layers } = group;
     let st = s.doc()?;
     let parent = st.target_parent()?;
     let center = st.doc.artboards.first().map(|a| a.rect.center()).unwrap_or_default();
     let m = Affine::translate(center - natural.center());
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
+    let random_blend_refused = settle_random(&mut nodes);
     if !crate::sanity::rect_in_range(m.transform_rect_bbox(retained_bounds(&src, &nodes, natural))) {
         return Err(bad(cmd, "placed art lies outside the canvas"));
     }
     symbols::fit(&mut src, &mut nodes, m, cmd)?;
-    s.edit(label, |d, sel| {
-        let node = placed(vector_group(d, *src, nodes, None, name, cmd)?, m);
+    let (id, random_blend_refused) = s.edit(label, |d, sel| {
+        let (group, definition_blend_refused) = vector_group(d, *src, nodes, None, name, cmd)?;
+        let node = placed(group, m);
         let id = d.insert(parent, usize::MAX, node)?;
         sel.set(placed_before.iter().copied().filter(|id| d.node(*id).is_some()).chain([id]));
-        Ok(id)
-    })
+        Ok((id, random_blend_refused || definition_blend_refused))
+    })?;
+    let mut warnings: Vec<String> = flows_between_layers.then(|| FLOWS_BETWEEN_LAYERS.to_owned()).into_iter().collect();
+    vectorcraft_flatten::placed::note_random_blend_refused(&mut warnings, random_blend_refused);
+    Ok((id, warnings))
 }
 
 /// `natural` grown to the geometric bounds of every object in `nodes`, art of `src`, and in their
@@ -1391,11 +1435,12 @@ pub(crate) fn pdf_art(
     if approximated {
         warnings.push(OPENED_CLIP_BOUNDS.into());
     }
+    let (nodes, flows_between_layers) = join_layers(&doc, pages, nodes);
     let clip = (!bounding).then_some(board);
     let frame = clip.or(bounds);
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
     let source_layers = if alone && base.is_none() { layers } else { vec![] };
-    Ok(document::DocumentArt { doc, nodes, clip, frame, warnings, editing_data: alone, source_layers })
+    Ok(document::DocumentArt { doc, nodes, clip, frame, warnings, editing_data: alone, source_layers, flows_between_layers })
 }
 
 /// A thumbnail document of the requested zero-based page, with the same artwork and frame as File Place.
@@ -1826,8 +1871,11 @@ fn without_left_out(n: &Node, keep_guides: bool) -> Option<Node> {
     Some(n)
 }
 
-/// The art as one object of `d` (its resources added), at its natural size and position.
-fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
+/// The art as one object of `d` (its resources added), at its natural size and position, and whether a
+/// blend's random keys stayed live in a copied definition or in a picture of a story. The caller settles
+/// the vector nodes' random effects before building. Fits vector symbols to the placement when given.
+fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>, placement: Option<Affine>) -> Result<(Node, bool)> {
+    let mut picture_blend_refused = false;
     let mut node = match l.art {
         Art::Image(img, clip) => {
             let (sx, sy) = pt_per_px(img.ppi);
@@ -1864,19 +1912,26 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
                 None => image,
             }
         }
-        Art::Text(t) => story_node(d, t, l.natural)?,
+        Art::Text(t) => {
+            let (story, refused) = story_node(d, t, l.natural)?;
+            picture_blend_refused = refused;
+            story
+        }
         Art::Document(s, link, bounding) => document::node(d, &s, link, bounding),
-        Art::Vector { src, nodes, clip } => {
-            let mut node = vector_group(d, *src, nodes, clip, l.name, PLACE)?;
+        Art::Vector { mut src, mut nodes, clip } => {
+            if let Some(m) = placement {
+                symbols::fit(&mut src, &mut nodes, m, PLACE)?;
+            }
+            let (mut node, definition_blend_refused) = vector_group(d, *src, nodes, clip, l.name, PLACE)?;
             // The transfer modes of a QuickDraw picture mix its own drawings, not the art it is placed over.
             node.isolate = l.format.id == "pict" && blends(&node);
-            return Ok(node);
+            return Ok((node, definition_blend_refused));
         }
     };
     // Clipping paths go on top of the art they clip, as in an opened document.
     node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     node.name = Some(l.name);
-    Ok(node)
+    Ok((node, picture_blend_refused))
 }
 
 /// Whether `node` or an object in it has a blending mode other than Normal.
@@ -1887,10 +1942,11 @@ fn blends(node: &Node) -> bool {
 }
 
 /// `nodes`, art of `src`, as one group of `d` named `name` (its resources added), clipped to `clip`
-/// when given. Its threaded frames are threads of `d` ([`copies`]).
-fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip: Option<Rect>, name: String, cmd: &str) -> Result<Node> {
+/// when given. The caller settles the nodes' random effects before grouping. Its threaded frames are threads of `d`
+/// ([`copies`]). Also returns whether a blend's random keys stayed live in a copied definition.
+fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip: Option<Rect>, name: String, cmd: &str) -> Result<(Node, bool)> {
     super::colormgmt::place_colors(d, &mut src, &mut nodes);
-    adopt::adopt(d, &src, &mut nodes, cmd)?;
+    let (_, definition_blend_refused) = adopt::adopt(d, &src, &mut nodes, cmd)?;
     let (mut children, threads) = copies(d, &nodes, &src.text_threads);
     d.text_threads.extend(threads);
     if let Some(r) = clip {
@@ -1900,15 +1956,17 @@ fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip:
     // Clipping paths go on top of the art they clip, as in an opened document.
     node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     node.name = Some(name);
-    Ok(node)
+    Ok((node, definition_blend_refused))
 }
 
-/// `story` as area type of `d` filling `frame`, its pictures' symbols added to `d`. An error, with `d` as
-/// it was, when a long story needs more memory than is free.
-fn story_node(d: &mut Document, mut story: text::Story, frame: Rect) -> Result<Node> {
+/// `story` as area type of `d` filling `frame`, its pictures' symbols added to `d`, and whether a blend's
+/// random keys stayed live in a picture. An error, with `d` as it was, when a long story needs more memory
+/// than is free.
+fn story_node(d: &mut Document, mut story: text::Story, frame: Rect) -> Result<(Node, bool)> {
     story.check_memory()?;
-    pictures::place(std::mem::take(&mut story.pictures), d, &mut story.runs, &story.paras, frame)?;
-    Ok(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup)))))
+    let random_blend_refused = pictures::place(std::mem::take(&mut story.pictures), d, &mut story.runs, &story.paras, frame)?;
+    let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup))));
+    Ok((node, random_blend_refused))
 }
 
 // ---------- file.place ----------
@@ -2694,6 +2752,25 @@ impl ParentState {
     }
 }
 
+/// `node`, the art of a file, placed by `m` for `parent` of `d`, where it becomes the clipping path when
+/// `clips`. `vector` is the format of a file whose objects it has. Those of a document that Link can place
+/// look as the placed document would, with a warning for strokes that can't.
+fn placed_in(
+    d: &mut Document,
+    node: Node,
+    m: Affine,
+    (parent, clips): (Option<NodeId>, bool),
+    vector: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<Node> {
+    if !matches!(vector, Some("vectorcraft" | "template" | "pdf" | "ai" | "ait" | "eps" | "ps")) {
+        return Ok(placed(node, m));
+    }
+    let (node, strokes_kept) = vectorcraft_flatten::placed::place_new_art(d, (parent, clips), node, m)?;
+    vectorcraft_flatten::placed::note_strokes_kept(warnings, strokes_kept);
+    Ok(node)
+}
+
 /// Place the file `read` holds in the active document.
 fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     let PlaceRead { job, mut loaded, slices: read_slices, .. } = read;
@@ -2762,6 +2839,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         (None, None) if let (Some(src), Some(to)) = (&loaded.board, target) => Affine::translate((to.x0 - src.rect.x0, to.y1 - src.rect.y1)),
         (None, None) => Affine::translate(place_center(&st.doc, at) - natural.center()),
     };
+    let random_blend_refused = loaded.art.settle_random();
     let mut retained = natural;
     match &loaded.art {
         Art::Vector { src, nodes, .. } => retained = retained_bounds(src, nodes, natural),
@@ -2822,9 +2900,6 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         n => warnings.push(format!("{n} slices would lie outside the canvas and were left out")),
     }
     let measure_svg_art = matches!(format, "svg" | "svgz") && matches!(&loaded.art, Art::Vector { clip: None, .. });
-    if let Art::Vector { src, nodes, .. } = &mut loaded.art {
-        symbols::fit(src, nodes, m, PLACE)?;
-    }
     let vector = matches!(loaded.art, Art::Vector { .. });
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
         // Read before the replaced object goes: whether it is the clipping path of its clip.
@@ -2838,15 +2913,17 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             }
             None => None,
         };
-        let mut node = placed(build(d, loaded, link)?, m);
-        if let Some((old_image, (_, q, _))) = distorted {
-            node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
-        }
+        let (node, definition_blend_refused) = build(d, loaded, link, Some(m))?;
+        vectorcraft_flatten::placed::note_random_blend_refused(&mut warnings, random_blend_refused || definition_blend_refused);
         let (into, index) = match replaced {
             Some(at) => at,
             None if template => (Some(template_layer(d, below, &name)?), usize::MAX),
             None => (parent, usize::MAX),
         };
+        let mut node = placed_in(d, node, m, (into, clipped_by.is_some()), vector.then_some(format), &mut warnings)?;
+        if let Some((old_image, (_, q, _))) = distorted {
+            node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
+        }
         if let Some(what) = super::intertwine::refused_in(d, into, &node) {
             return Err(bad(PLACE, format!("{what} can't be intertwined")));
         }
@@ -3176,15 +3253,17 @@ pub(crate) fn plate_names(blob: &vectorcraft_doc::ImageBlob, warnings: &mut Vec<
 
 /// `l` rendered as a PNG at most `px` (≤ [`MAX_THUMBNAIL`]) pixels on its longer side, base64; an
 /// image that can't be decoded is missing from it, with the note added to `warnings`.
-fn thumbnail_png(l: Loaded, px: f64, warnings: &mut Vec<String>) -> Result<String> {
+fn thumbnail_png(mut l: Loaded, px: f64, warnings: &mut Vec<String>) -> Result<String> {
     let natural = l.natural;
     let mut d = Document::new(natural.width().max(1.0), natural.height().max(1.0));
     let layer = d.layers.first().map(|l| l.id);
-    let node = build(&mut d, l, None)?;
+    let random_blend_refused = l.art.settle_random();
+    let (node, definition_blend_refused) = build(&mut d, l, None, None)?;
     d.insert(layer, 0, node)?;
     let k = px.clamp(1.0, MAX_THUMBNAIL) / natural.width().max(natural.height()).max(1e-9);
     let failed = vectorcraft_render::decode_failures();
     let png = vectorcraft_render::Renderer::new().render_region(&d, natural, k, false).to_png().map_err(EngineError::Other)?;
+    vectorcraft_flatten::placed::note_random_blend_refused(warnings, random_blend_refused || definition_blend_refused);
     warnings.extend(super::rasterfx::undecoded_warning(failed).map(String::from));
     Ok(vectorcraft_format::base64_encode(&png))
 }

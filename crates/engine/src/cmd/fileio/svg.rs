@@ -467,6 +467,8 @@ fn encode_flattening(
     }
     let uncut = written_strokes_warning(source, regions.as_deref().unwrap_or_default(), &opts, uncut_before);
     enc.warnings.extend(uncut.map(str::to_owned));
+    enc.areas = regions;
+    enc.held = super::HeldArt { hidden, masks: opts.profile != vectorcraft_svg::Profile::Tiny12, tiles: true, non_printing: true };
     Ok(enc)
 }
 

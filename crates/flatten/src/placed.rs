@@ -5,15 +5,17 @@ use std::sync::Arc;
 
 use craft_geom::{Rect, shapes};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, random_transform};
 use vectorcraft_engine_base::{EngineError, Result};
 
 pub mod adopt;
 mod art;
 pub(crate) mod live_art;
+mod strokes;
 pub mod symbols;
 
 pub use art::{box_nodes, expand_read, group};
+pub use strokes::{note_strokes_kept, place_art, place_new_art};
 
 /// A clipping path of rectangle `r`, with id `id`.
 pub fn clip_path(id: NodeId, r: Rect) -> Node {
@@ -64,6 +66,8 @@ pub fn limit_placed(d: &Document, group: &mut Node, depth: usize, warnings: &mut
 ///
 /// A connector among the copies is attached to the copies of its objects, and to nothing at an end
 /// whose object `nodes` lacks. It has the path of the file ([`Node::keep_connector_routes`]).
+///
+/// The copies take other random values than `nodes`: call [`settle_random`] on those first.
 pub fn copies(d: &mut Document, nodes: &[Node], threads: &[Vec<NodeId>]) -> (Vec<Arc<Node>>, Vec<Vec<NodeId>>) {
     let parts: Vec<Arc<Node>> = nodes.iter().cloned().map(Arc::new).collect();
     let mut children = d.reid_connector_parts(&parts);
@@ -85,6 +89,30 @@ pub fn copies(d: &mut Document, nodes: &[Node], threads: &[Vec<NodeId>]) -> (Vec
     let runs = runs.filter(|run| run.len() >= 2 && !run.iter().any(|id| in_file_fonts.contains(id)));
     let copied = runs.map(|run| run.iter().filter_map(|id| frames.get(id).copied()).collect()).collect();
     (children, copied)
+}
+
+/// Gives the Transform effects with Random on in `nodes`, the art of a file, the values that the objects take
+/// there, with Random off ([`random_transform::settle_before_new_ids`]). It goes before [`symbols::fit`] and
+/// [`copies`]: a blend that becomes a group for this can show more symbol instances. Returns whether
+/// a blend's random keys stayed live.
+pub fn settle_random(nodes: &mut Vec<Node>) -> bool {
+    let mut parts: Vec<Arc<Node>> = std::mem::take(nodes).into_iter().map(Arc::new).collect();
+    let refused = settle_random_parts(&mut parts, &mut vectorcraft_doc::live::max_generated());
+    *nodes = parts.into_iter().map(Arc::unwrap_or_clone).collect();
+    refused
+}
+
+/// Settles random effects, leaving blends with color adjustments live so they still adjust their steps.
+fn settle_random_parts(parts: &mut [Arc<Node>], remaining: &mut usize) -> bool {
+    random_transform::settle_before_new_ids(parts, remaining, &vectorcraft_render::effects::has_adjustment)
+}
+
+/// Adds a warning once when a blend's random keys stayed live.
+pub fn note_random_blend_refused(notes: &mut Vec<String>, refused: bool) {
+    const WARNING: &str = "a blend in a placed document could not keep the random values of its Transform effects";
+    if refused && !notes.iter().any(|n| n == WARNING) {
+        notes.push(WARNING.into());
+    }
 }
 
 /// Pair source and pasted area text frames before placement changes their parent.

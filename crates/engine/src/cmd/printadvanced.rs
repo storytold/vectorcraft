@@ -127,6 +127,7 @@ pub(crate) fn prepare_noting(
     let (mut printed, losses) = vectorcraft_pdf::printed_document_noting(doc, set);
     output.losses.extend(losses);
     if bitmap {
+        effects::count_effects_left_incomplete(&printed);
         let failed = vectorcraft_render::decode_failures();
         let (out, resolutions) = bitmap_document(cmd, &printed, set, rich_black)?;
         let lowest = lowest_printed_resolution(&printed, &out, set, resolutions);

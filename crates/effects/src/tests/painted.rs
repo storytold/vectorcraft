@@ -483,8 +483,8 @@ fn a_compound_shape_its_own_pathfinder_effect_leaves_nothing_of_takes_part_witho
 
 /// A compound shape whose members leave no area adds nothing to a Pathfinder operation, whatever its
 /// own effects make of an empty path: the pieces of a painting plug-in or a rectangle. Intersect with
-/// one that has such an effect leaves nothing, and with one that has none it leaves the other square,
-/// as a member itself and in a group with an effect.
+/// one leaves nothing, with such an effect and without one, as a member itself and in a group with an
+/// effect.
 #[test]
 fn a_compound_shape_without_an_area_adds_nothing_with_effects_of_its_own() {
     let id = "test.effects.compoundempty";
@@ -497,14 +497,14 @@ fn a_compound_shape_without_an_area_adds_nothing_with_effects_of_its_own() {
         let made = crate::pathfinder_children(None, &grouped(vec![shape], visible("pathfinder.add", json!({}))), None).unwrap();
         assert_eq!(made.len(), 0, "{own:?}");
     }
-    for (own, left) in [(None, 1), (Some(two_squares(id)), 0), (Some(visible("convertToShape.rectangle", json!({}))), 0)] {
+    for own in [None, Some(two_squares(id)), Some(visible("convertToShape.rectangle", json!({})))] {
         let mut shape = empty.clone();
         shape.appearance.effects.extend(own.clone());
         let group = grouped(vec![shape.clone()], visible("distort.transform", json!({"moveH": 5})));
         for (what, n) in [("a member itself", shape), ("in a group", group)] {
             let square = Node::path(NodeId(5), square_at(0.0), green());
             let made = crate::pathfinder_children(None, &grouped(vec![square, n], visible("pathfinder.intersect", json!({}))), None).unwrap();
-            assert_eq!(made.len(), left, "{own:?}, {what}");
+            assert_eq!(made.len(), 0, "{own:?}, {what}");
         }
     }
     vectorcraft_plugins::registry::remove(id);

@@ -27,7 +27,7 @@ mod source;
 pub use source::{any_placed_document, shows_placed_document, three_d_document};
 pub(crate) use source::{
     placing_work, resolve, resolve_for, resolves, resolves_live, spend_art_anchors, spend_sliced_anchors, spend_symbol_anchors,
-    without_instance_pathfinder,
+    without_idle_pathfinder,
 };
 
 pub(crate) mod graphics;
@@ -86,6 +86,11 @@ pub fn is_three_d(id: &str) -> bool {
 /// (Classic)?
 pub fn is_classic_three_d(id: &str) -> bool {
     id == CLASSIC_EXTRUDE || id == crate::CLASSIC_REVOLVE || id == CLASSIC_ROTATE
+}
+
+/// Does 3D effect `id` build solids or surfaces: is it one other than Rotate and Rotate (Classic)?
+pub fn is_solid_effect(id: &str) -> bool {
+    is_three_d(id) && !is_plane(id)
 }
 
 /// Does 3D effect `id` turn the art as a flat plane: Rotate or Rotate (Classic)?
@@ -3234,7 +3239,7 @@ fn solid_art_from_source(doc: Option<&Document>, n: &Node, build: Build, warning
     let object = n;
     let n = &*resolve(doc, n, "").ok()?;
     if is_container(n) {
-        return group_solid_art(doc, n, build, warning).map(|art| without_instance_pathfinder(object, art));
+        return group_solid_art(doc, n, build, warning).map(|art| without_idle_pathfinder(object, art));
     }
     let (path, rule) = profile(n)?;
     let (sources, paints) = solid_paint_sources(n);

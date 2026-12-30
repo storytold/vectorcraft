@@ -14,6 +14,7 @@ use vectorcraft_text::{FontDb, FontFace, edit};
 use super::fonts::font_unavailable;
 use super::menucmds::whole_or;
 use super::stroke::StrokeChange;
+use super::textwrap_results::{warn_dropped, with_dropped};
 use super::typecmd::{BASELINE_SHIFTS, CHAR_SCALES, CHAR_SPACINGS, area_text, refresh_bounds};
 use super::typemenu::has_selected_text;
 use super::{
@@ -2503,9 +2504,9 @@ fn type_out_of_path(d: &mut Document, sel: &mut Selection, pid: NodeId, parent: 
     if is_tracing(d) && !was_tracing {
         return Err(bad(C, "Only Image Trace can make a tracing: rename the group the path is in first"));
     }
-    super::intertwine::settle_members(d, &[], &left, before.as_ref())?;
+    let wraps = super::intertwine::settle_members(d, &[], &left)?;
     live_paint.finish(d, sel, &[id])?;
-    Ok(())
+    wraps.fit(before.as_ref(), d)
 }
 
 fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2602,7 +2603,7 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         refresh_bounds(&mut t);
     }
-    let id = s.edit(if on_path { "Type on a Path" } else { "Area Type" }, |d, sel| {
+    let replace_path = |d: &mut Document, sel: &mut Selection| {
         let id = d.alloc_id();
         let mut n = Node::new(id, NodeKind::Text(Box::new(t)));
         n.appearance = Appearance::default().into();
@@ -2619,8 +2620,11 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         }
         sel.set([id]);
         Ok(id)
-    })?;
-    let made = super::typecmd::with_bounds(s, Some(id), json!({"id": id.0}));
+    };
+    let label = if on_path { "Type on a Path" } else { "Area Type" };
+    let (id, wrap_dropped) = with_dropped(|| s.edit(label, replace_path))?;
+    let mut made = super::typecmd::with_bounds(s, Some(id), json!({"id": id.0}));
+    warn_dropped(&mut made, wrap_dropped);
     Ok(super::typecmd::with_overflow(s, &[id], made))
 }
 

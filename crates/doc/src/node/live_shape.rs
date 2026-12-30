@@ -678,6 +678,9 @@ pub struct Scaling {
     /// before top objects had them ([`crate::live::CornerAxes`]), turns with it from here on. Set for
     /// edits ([`Self::for_edit`]): art placed to be drawn, as a symbol's, keeps the look it had.
     pub start_corner_axes: bool,
+    /// The brushed strokes of placed files keep their [`crate::StrokeLayer::brush_space`]: a Transform
+    /// effect reshapes the paths, and the brush art is made along them afterwards.
+    pub keep_brush_spaces: bool,
 }
 
 impl Scaling {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::limits::MAX_NEXT_ID;
 use super::placed_document::RESOURCE_PREFIX;
-use super::random_transform::{is_random_here, settle_own};
+use super::random_transform::{settle_own, takes_own_shares};
 use super::{Document, Node, NodeId, NodeKind, OpacityMask, VariantLookup};
 
 /// The art a stored object belongs to.
@@ -120,6 +120,40 @@ fn find(n: &Node, id: NodeId, steps: &mut Vec<Step>, mask_of: &mut Option<NodeId
         steps.pop();
     }
     false
+}
+
+/// Add the envelopes around the nodes `ids` in `n` to `out` with their depths, each once. `around` has the
+/// envelopes around `n` that `out` lacks. The art of an opacity mask adds nothing to the box of an envelope
+/// around the object it masks, so only the envelopes in that art count for the nodes in it. A node that is
+/// found leaves `ids`, and the envelopes in it are not looked at, but for those in its own mask.
+fn add_envelopes_around<'a>(
+    n: &'a Arc<Node>,
+    depth: usize,
+    ids: &mut HashSet<NodeId>,
+    around: &mut Vec<(usize, &'a Arc<Node>)>,
+    out: &mut Vec<(usize, &'a Arc<Node>)>,
+) {
+    if ids.is_empty() {
+        return;
+    }
+    let found = ids.remove(&n.id);
+    if found {
+        out.append(around);
+    }
+    if let Some(m) = &n.extras().mask {
+        add_envelopes_around(&m.art, depth + 1, ids, &mut vec![], out);
+    }
+    if found {
+        return;
+    }
+    let outer = around.len();
+    if matches!(n.kind, NodeKind::Envelope { .. }) {
+        around.push((depth, n));
+    }
+    for c in n.children().into_iter().flatten() {
+        add_envelopes_around(c, depth + 1, ids, around, out);
+    }
+    around.truncate(outer);
 }
 
 /// The node `steps` below `n`.
@@ -609,7 +643,7 @@ struct Picked {
     places: HashSet<usize>,
     /// Their ids, in that order.
     ids: Vec<NodeId>,
-    /// The places of those that take random shares by their ids ([`is_random_here`]).
+    /// The places of those that take random shares by their ids ([`takes_own_shares`]).
     random: HashSet<usize>,
     /// How many objects were looked at.
     seen: usize,
@@ -633,7 +667,7 @@ impl Picked {
         if seed != Seed::Both && borrowed(n.id) {
             self.places.insert(self.seen);
             self.ids.push(n.id);
-            if seed == Seed::Own && is_random_here(n) {
+            if seed == Seed::Own && takes_own_shares(n) {
                 self.random.insert(self.seen);
             }
         }
@@ -653,9 +687,9 @@ impl Picked {
 }
 
 /// Whether `n`, an object in it or one in their opacity masks takes random shares by its own id
-/// ([`is_random_here`]). What a repeat copies takes them by the id 0.
+/// ([`takes_own_shares`]). What a repeat copies takes them by the id 0.
 fn holds_random(n: &Node) -> bool {
-    is_random_here(n)
+    takes_own_shares(n)
         || n.extras().mask.as_ref().is_some_and(|m| holds_random(&m.art))
         || !matches!(n.kind, NodeKind::Repeat(_)) && n.children().into_iter().flatten().any(|c| holds_random(c))
 }
@@ -862,6 +896,22 @@ impl Document {
         self.stored_path(id).map(|(_, steps)| steps.len() + 1)
     }
 
+    /// The envelopes around the stored objects `ids` that are not in the layer tree, in the mask or definition
+    /// art that holds each object, with their depths there. Those in the objects `ids` are left out.
+    pub(crate) fn stored_envelopes_around(&self, mut ids: HashSet<NodeId>) -> Vec<(usize, &Arc<Node>)> {
+        let mut out = vec![];
+        let variants = VariantLookup::default();
+        for (root, r) in self.stored_roots() {
+            if ids.is_empty() {
+                break;
+            }
+            if !variants.is_variant_art(self, r) {
+                add_envelopes_around(root, 0, &mut ids, &mut vec![], &mut out);
+            }
+        }
+        out
+    }
+
     /// Stored object `id` (see [`Self::visit_stored`]) with its place: one in the layer tree as
     /// [`Self::node`] finds it, else the first in visiting order. The objects of a symbol variant's art
     /// are not found ([`Self::is_variant_art`]).
@@ -928,6 +978,23 @@ impl Document {
             n = next;
         }
         enclosing
+    }
+
+    /// The objects around stored object `id` ([`Self::stored_node`]) in its art, outermost first. For one
+    /// in opacity-mask art, those in the mask art alone.
+    pub fn stored_ancestors(&self, id: NodeId) -> Vec<&Node> {
+        let mut around: Vec<&Node> = vec![];
+        let Some((place, steps)) = self.stored_path(id) else { return around };
+        let Some((mut n, _)) = self.stored_roots().find(|(_, r)| *r == place.root) else { return around };
+        for step in &steps {
+            match step {
+                Step::Mask => around.clear(),
+                Step::Child(_) => around.push(n),
+            }
+            let Some(next) = at(n, std::slice::from_ref(step)) else { break };
+            n = next;
+        }
+        around
     }
 
     /// Gives the stored objects whose id is 0 or already taken by an object before them a new id, so

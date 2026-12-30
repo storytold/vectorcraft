@@ -203,14 +203,14 @@ impl Node {
     }
 
     /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
-    /// place? On a group or layer that is no clip group it combines the members. A clip group gives it
-    /// faces to combine only with a visible 3D effect of its own, and any other object when it has 3D
-    /// faces ([`Node::has_faces`]). The letters of type are combined before that group is made
+    /// place? On a group or layer that is no clip group it combines the members. On a clip group it does
+    /// nothing, on its 3D art either. Any other object gives it faces to combine when it has 3D faces
+    /// ([`Node::has_faces`]). The letters of type are combined before that group is made
     /// ([`Node::combines_letters`]).
     pub(crate) fn runs_pathfinder(&self) -> bool {
         match self.kind {
-            NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } => true,
-            NodeKind::Group { clip: true, .. } => three_d(&self.appearance.effects),
+            NodeKind::Group { clip, .. } => !clip,
+            NodeKind::Layer { .. } => true,
             _ => self.has_faces(),
         }
     }
@@ -917,32 +917,30 @@ impl Node {
         Some(appearance.stroked_bounds(b, || self.stroke_path().unwrap_or_default()))
     }
 
-    /// The geometric box of the art this object clips as the clipping path of a clip group: the
-    /// union of the geometric boxes of the objects that shape the region ([`Node::clip_shapes`]),
-    /// or for a group that clips by its members' overlap
-    /// ([`crate::NodeExtras::clip_intersect`]) the box of the region where its visible members
-    /// overlap, measured when the engine has registered how ([`crate::hit::set_clip_region`]), else
-    /// the box all of its visible members' boxes share. Symbol instances, guides and the hidden
-    /// members of a group add nothing, also in a blend, envelope, Repeat or Intertwine group, unless
-    /// it is too large to evaluate for its box. `None` when no object shapes the region or the
-    /// members share no box: the clipped art is then hidden.
+    /// The geometric box of the region this object clips to as a clipping path. A clip group uses
+    /// its clipping path's box. A group that clips by its members' overlap, or a group or layer
+    /// that holds one ([`Node::holds_clip_overlap`]), uses the measured region when available
+    /// ([`crate::hit::set_clip_region`]). Otherwise an overlap group uses the box shared by all
+    /// its clipping members, and an enclosing group or layer uses the union of its clipping
+    /// members' boxes ([`Node::clip_members`]). Other objects use the union of their clipping
+    /// shapes' geometric boxes ([`Node::clip_shapes`]). Symbol instances, guides and hidden
+    /// members add nothing, including in a blend, envelope, Repeat or Intertwine group unless
+    /// it is too large to evaluate for its box. `None` means the clipped art is hidden.
     pub fn clip_box(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
-        let measure = |n: &Node| n.geometric(symbols);
         match &self.kind {
             NodeKind::Group { clip: true, .. } => return self.clipping_path()?.clip_box(symbols),
-            NodeKind::Group { clip: false, .. } if self.extras().clip_intersect => {}
-            _ => return self.clip_geometric_box(&measure),
+            _ if self.holds_clip_overlap() => {}
+            _ => return self.clip_geometric_box(&|n| n.geometric(symbols)),
         }
         if let Some(measured) = crate::hit::overlap_clip_box(self) {
             return measured;
         }
-        let mut boxes = self.children()?.iter().filter(|c| c.visible).map(|c| c.clip_geometric_box(&measure));
+        let mut boxes = self.clip_members().map(|c| c.clip_box(symbols));
+        if !self.clips_by_overlap() {
+            return boxes.fold(None, craft_geom::union_opt);
+        }
         let first = boxes.next()??;
-        boxes.try_fold(first, |acc, b| {
-            let b = b?;
-            let shared = Rect::new(acc.x0.max(b.x0), acc.y0.max(b.y0), acc.x1.min(b.x1), acc.y1.min(b.y1));
-            (shared.x0 <= shared.x1 && shared.y0 <= shared.y1).then_some(shared)
-        })
+        boxes.try_fold(first, |acc, b| shared_box(acc, b?))
     }
 
     /// Whether this object, as the clipping path of a clip group, can paint strokes past the region
@@ -1245,6 +1243,7 @@ impl Node {
         if self.appearance.drawing_gradients().next().is_some() {
             self.appearance.transform_gradients(a);
         }
+        crate::placed_document::move_brush_spaces(self, a, sc);
         if self.appearance.has_svg_filter() {
             self.appearance.transform_svg_filters(a);
         }
@@ -1288,7 +1287,8 @@ impl Node {
             NodeKind::PlacedDocument(p) => p.xf = a * p.xf,
             NodeKind::SymbolInstance { xf, .. } => *xf = a * *xf,
             NodeKind::Blend { children, spec } => Self::transform_blend(children, spec, a, sc, placed),
-            NodeKind::Envelope { content, kind, frame, .. } => {
+            NodeKind::Envelope { content, kind, frame, options, .. } => {
+                *options = options.moved(a * **frame, content, **frame);
                 for c in content.iter_mut() {
                     Arc::make_mut(c).transform_scaled(a, sc, placed);
                 }
@@ -1742,7 +1742,8 @@ impl Node {
     /// [`crate::NodeExtras::raised_copy`] off one that is not a clip group,
     /// [`crate::NodeExtras::clip_paint_bounds`] off a node that has no matching direct clipping child,
     /// [`crate::NodeExtras::image_quad`] and [`crate::NodeExtras::embedded_profile`] off one that is
-    /// not an image, [`crate::NodeExtras::instance_art`] off one that is not a group, and
+    /// not an image, [`crate::NodeExtras::instance_art`] off one that is not a group,
+    /// [`crate::NodeExtras::placed_around`] off one that is not a placed document, and
     /// [`crate::NodeExtras::art_stroke_scale`] off one that is not a symbol instance. The native reader clears the same marks by kind, and also
     /// checks an image's corners against its pixels. Call it after changing a node's kind in place.
     pub fn drop_marks_of_other_kinds(&mut self) {
@@ -1750,6 +1751,7 @@ impl Node {
         let clip_group = matches!(self.kind, NodeKind::Group { clip: true, .. });
         let image = matches!(self.kind, NodeKind::Image(_));
         let instance = matches!(self.kind, NodeKind::SymbolInstance { .. });
+        let placed = matches!(self.kind, NodeKind::PlacedDocument(_));
         let e = self.extras();
         let valid_clip_bounds = self.clip_paint_bounds().is_some();
         let stray = (e.clip_intersect && !plain_group)
@@ -1757,6 +1759,7 @@ impl Node {
             || (e.clip_paint_bounds.is_some() && !valid_clip_bounds)
             || (!image && (e.image_quad.is_some() || e.embedded_profile))
             || (e.instance_art && !(plain_group || clip_group))
+            || (!placed && e.placed_around.is_some())
             || (!instance && e.art_stroke_scale.is_some());
         if stray {
             let mut e = self.extras_mut();
@@ -1770,6 +1773,9 @@ impl Node {
             if !image {
                 e.image_quad = None;
                 e.embedded_profile = false;
+            }
+            if !placed {
+                e.placed_around = None;
             }
             if !instance {
                 e.art_stroke_scale = None;
@@ -1808,6 +1814,12 @@ impl Node {
     pub fn children_blend(children: &[Arc<Node>], inner: &mut dyn FnMut(&Arc<Node>) -> bool) -> bool {
         children.iter().any(|c| c.visible && (c.blend != BlendMode::Normal || (!c.isolate && inner(c))))
     }
+}
+
+/// The box that `a` and `b` share, without an area where they only touch. None when they lie apart.
+pub(crate) fn shared_box(a: Rect, b: Rect) -> Option<Rect> {
+    let shared = Rect::new(a.x0.max(b.x0), a.y0.max(b.y0), a.x1.min(b.x1), a.y1.min(b.y1));
+    (shared.x0 <= shared.x1 && shared.y0 <= shared.y1).then_some(shared)
 }
 
 /// The index of the clipping path among `children`, the members of a clip group or clipping layer:

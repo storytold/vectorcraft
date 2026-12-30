@@ -2217,13 +2217,28 @@ fn clipping_type_gives_an_outline_stroke_the_outside_of_its_letters() {
     assert_eq!(region.winding((98.0, 65.0).into()), 0, "the crossbar's end inside the stem");
 }
 
-/// An Outline Stroke effect on a clip group takes the 6 pt stroke of a path in a group that clips by
-/// the overlap of its members, also around the path's fill, which an effect of its own makes larger.
-/// The members overlap only once the effect has outlined the line, which encloses nothing.
+/// The type in an overlap group takes the outside of its letters for an Outline Stroke effect on the
+/// clip group around it, also where that clip group is a clipping path itself.
 #[test]
-fn a_clip_groups_outline_stroke_takes_the_strokes_of_paths_in_an_overlap_group() {
-    // The overlap is then measured by its region, as in the app, and not by the boxes of the members.
-    vectorcraft_doc::hit::set_clip_region(crate::reshaped_clip_outline);
+fn clipping_type_in_a_clip_group_that_clips_gives_an_outline_stroke_the_outside_of_its_letters() {
+    let clip = crossed_clip(vec![]);
+    let mut overlap = Node::group(NodeId(11), vec![Arc::new(clip.clone())]);
+    overlap.extras_mut().clip_intersect = true;
+    let mut inner = clip_group(10, overlap);
+    inner.appearance.effects = vec![fx("path.outlineStroke", json!({}))];
+    let mut d = Document::new(400.0, 400.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, clip_group(14, inner)).unwrap();
+    let runs = crate::outlining_clip_in(&d, d.parent_of(clip.id), || crate::clipping_text_outline(&clip)).expect("the type has outlines");
+    let mut contours = vec![];
+    runs.walk(&mut |n| contours.extend(n.path_data().map(|p| p.subpaths.len())));
+    assert_eq!(contours, [2]);
+}
+
+/// A group that clips by the overlap of a square with a 6 pt stroke, whose fill an effect of its own
+/// makes larger, and a line. The members overlap only once an Outline Stroke effect has outlined the
+/// line, which encloses nothing.
+fn stroked_overlap() -> Node {
     let mut square = clipping_path(3, vec![]);
     square.set_clipping_path(false);
     square.appearance = Appearance::basic(blue(), green(), 6.0).into();
@@ -2235,14 +2250,106 @@ fn a_clip_groups_outline_stroke_takes_the_strokes_of_paths_in_an_overlap_group()
     let wide = Node::path(NodeId(4), PathData::from_bezpath(&line), Appearance::basic(Paint::None, green(), 200.0));
     let mut overlap = Node::group(NodeId(2), vec![Arc::new(square), Arc::new(wide)]);
     overlap.extras_mut().clip_intersect = true;
-    let mut group = clip_group(1, overlap);
-    group.appearance.effects = vec![fx("path.outlineStroke", json!({}))];
-    let art = crate::evaluate_container(None, &group).expect("the effect reshapes the clip group");
-    let (region, _) = clip_outline(&art.children().unwrap()[0]).expect("a region");
-    // The larger fill's left edge is at 40, so a stroke 6 pt wide covers 37 to 43.
-    for (x, inside) in [(36.0, false), (38.0, true), (42.0, true), (44.0, false)] {
-        assert_eq!(region.winding((x, 100.0).into()) != 0, inside, "at {x}");
+    overlap
+}
+
+/// The region that clip group `n` shows its art in once its own effects ran, as the canvas draws it.
+fn drawn_region(n: &Node) -> Option<(craft_geom::BezPath, craft_geom::FillRule)> {
+    let art = crate::evaluate_container(None, n).expect("the effects reshape the clip group");
+    clip_outline(art.clipping_path().expect("a clipping path"))
+}
+
+/// An Outline Stroke effect on a clip group takes the 6 pt stroke of a path in a group that clips by
+/// the overlap of its members, also around the path's fill, which an effect of its own makes larger,
+/// where the clip group is drawn and where it is the clipping path of another one, on the canvas, in
+/// an export and expanded. So it does after a Transform effect that copies the members.
+#[test]
+fn a_clip_groups_outline_stroke_takes_the_strokes_of_paths_in_an_overlap_group() {
+    // The overlap is then measured by its region, as in the app, and not by the boxes of the members.
+    vectorcraft_doc::hit::set_clip_region(crate::reshaped_clip_outline);
+    let outline = || fx("path.outlineStroke", json!({}));
+    let copied = vec![fx("distort.transform", json!({"moveH": 200, "copies": 1})), outline()];
+    for (what, effects, dx) in [("Outline Stroke", vec![outline()], 0.0), ("Outline Stroke of a copy", copied, 200.0)] {
+        let mut group = clip_group(10, stroked_overlap());
+        group.appearance.effects = effects;
+        let regions = [
+            ("drawn", drawn_region(&group)),
+            ("as a clipping path", clip_outline(&group)),
+            ("as an exported clipping path", clip_outline(&exported_clip(&group).1)),
+            ("as an expanded clipping path", clip_outline(&expanded_clip(&group).expect("it has an effect"))),
+        ];
+        for (place, region) in regions {
+            let (region, _) = region.expect("a region");
+            // The larger fill's left edge is at 40, so a stroke 6 pt wide covers 37 to 43.
+            let inside = [36.0, 38.0, 42.0, 44.0].map(|x| region.winding((x + dx, 100.0).into()) != 0);
+            assert_eq!(inside, [false, true, true, false], "{what}, {place}");
+        }
     }
+}
+
+/// A clip group that clips by the overlap of its members adds that overlap, not each of them, to the
+/// region of a group or layer it is a member of, and to the overlap of a group that clips by one.
+#[test]
+fn a_member_that_clips_by_an_overlap_adds_its_overlap() {
+    vectorcraft_doc::hit::set_clip_region(crate::reshaped_clip_outline);
+    let mut overlap = overlapping_squares();
+    overlap.extras_mut().clip_intersect = true;
+    let member = Arc::new(clip_group(10, overlap));
+    // The squares overlap from 100 to 150, and this square lies right of both.
+    let part = |x: f64| Arc::new(Node::path(NodeId(21), shapes::rectangle(Rect::new(x, 50.0, x + 100.0, 150.0)), Appearance::default()));
+    let union = Node::group(NodeId(20), vec![member.clone(), part(250.0)]);
+    let want = Rect::new(100.0, 50.0, 350.0, 150.0);
+    assert_extent(extent(&union), (want, 15_000.0), "with a square beside it");
+    assert_eq!(union.clip_box(None).map(|b| b.round()), Some(want), "its box");
+    // Its plain shapes, which Outline mode clicks by, and what text wraps around.
+    let area = union.clip_area(None);
+    let shown = |x: f64| area.holds(&|shapes| shapes.iter().any(|(shape, _)| shape.contains((x, 100.0).into())));
+    assert_eq!([75.0, 125.0, 175.0, 300.0].map(shown), [false, true, false, true], "the plain shapes");
+    let wrapping = Node::new(NodeId(30), NodeKind::Group { children: vec![Arc::new(union.clone()), part(0.0)], clip: true });
+    let boxes = |members: Vec<PathData>| members.iter().filter_map(|m| m.bounds()).map(|b| b.round()).collect::<Vec<_>>();
+    let around = [Rect::new(100.0, 50.0, 150.0, 150.0), Rect::new(250.0, 50.0, 350.0, 150.0)];
+    assert_eq!(boxes(vectorcraft_doc::text::wrap_members(&wrapping)), around, "text around the clip group");
+    assert_eq!(boxes(vectorcraft_doc::text::clipping_wrap_members(&Arc::new(union.clone()))), around, "text around the clipping path");
+    let mut both = Node::group(NodeId(20), vec![member, part(120.0)]);
+    both.extras_mut().clip_intersect = true;
+    assert_extent(extent(&both), (Rect::new(120.0, 50.0, 150.0, 150.0), 3_000.0), "in the overlap with a square");
+    let members = vectorcraft_doc::text::clipping_wrap_members(&Arc::new(both));
+    assert_eq!(members.len(), 1, "one text wrap member for the overlap");
+    assert_eq!(boxes(members), [Rect::new(120.0, 50.0, 150.0, 150.0)], "text around the overlap");
+}
+
+/// The copies that a Transform effect makes of a clip group show where the members of its clipping
+/// path overlapped, and a copy of one member does not clip the other member: where the clip group is
+/// drawn, where it or a group around it is a clipping path, and where each copy carries a feather.
+#[test]
+fn copies_of_a_clip_group_that_clips_by_an_overlap_do_not_clip_each_other() {
+    vectorcraft_doc::hit::set_clip_region(crate::reshaped_clip_outline);
+    let copies = |by: f64| fx("distort.transform", json!({"moveH": by, "copies": 1}));
+    let mut overlap = overlapping_squares();
+    overlap.extras_mut().clip_intersect = true;
+    let mut group = clip_group(10, overlap);
+    let mut around = Node::group(NodeId(20), vec![Arc::new(group.clone())]);
+    around.appearance.effects = vec![copies(80.0)];
+    let mut feathered = group.clone();
+    feathered.appearance.effects = vec![fx("stylize.feather", json!({"radius": 5})), copies(80.0)];
+    group.appearance.effects = vec![copies(80.0)];
+    // The squares overlap from 100 to 150, and the copy of the overlap runs from 180 to 230.
+    let want = (Rect::new(100.0, 50.0, 230.0, 150.0), 10_000.0);
+    let (drawn, _) = drawn_region(&group).expect("a region");
+    assert_extent((drawn.bounding_box(), drawn.area().abs()), want, "drawn");
+    for (what, clip) in [("the clip group", &group), ("a group around it", &around), ("with a feather", &feathered)] {
+        assert_extent(extent(clip), want, &format!("{what} as a clipping path"));
+    }
+    assert_extent(extent(&exported_clip(&group).1), want, "as an exported clipping path");
+
+    // Squares that lie apart show nothing, although the copy of the first one lands on the second.
+    let part = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 50.0, x + 20.0, 70.0)), Appearance::default()));
+    let mut apart = Node::group(NodeId(2), vec![part(3, 50.0), part(4, 100.0)]);
+    apart.extras_mut().clip_intersect = true;
+    let mut group = clip_group(10, apart);
+    group.appearance.effects = vec![copies(50.0)];
+    assert!(drawn_region(&group).is_none(), "drawn");
+    assert!(clip_outline(&group).is_none(), "as a clipping path");
 }
 
 /// Two overlapping squares, (50, 50) to (150, 150) and (100, 50) to (200, 150), as a group.

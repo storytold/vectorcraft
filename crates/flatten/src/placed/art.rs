@@ -18,18 +18,28 @@ pub fn group(nodes: Vec<Node>, clip: Option<Rect>) -> Node {
     Node::new(NodeId(0), NodeKind::Group { children, clip: clip.is_some() })
 }
 
-/// `nodes` (art of `src`) as one group of `d`, placed by `m`, the resources they use joining `d`;
-/// with `clip`, a clip group that clips to that box of the file. Threaded frames stay apart, each with
-/// the text it shows.
-fn editable_art(d: &mut Document, src: &mut Document, mut nodes: Vec<Node>, clip: Option<Rect>, m: Affine, cmd: &str) -> Result<EditableArt> {
+/// `nodes` (art of `src`, which placed document `id` shows) as one group of `d`, placed by `m`
+/// ([`crate::placed::place_art`]), the resources they use joining `d`; with `clip`, a clip group that clips
+/// to that box of the file. Threaded frames stay apart, each with the text it shows.
+fn editable_art(
+    d: &mut Document,
+    id: NodeId,
+    src: &mut Document,
+    mut nodes: Vec<Node>,
+    clip: Option<Rect>,
+    m: Affine,
+    cmd: &str,
+) -> Result<EditableArt> {
+    let random_blend_refused = crate::placed::settle_random(&mut nodes);
     crate::placed::symbols::fit(src, &mut nodes, m, cmd)?;
-    let renamed = crate::placed::adopt::adopt(d, src, &mut nodes, cmd)?;
+    let (renamed, definition_blend_refused) = crate::placed::adopt::adopt(d, src, &mut nodes, cmd)?;
     let (mut children, _) = crate::placed::copies(d, &nodes, &[]);
     if let Some(r) = clip {
         children.insert(0, Arc::new(crate::placed::clip_path(d.alloc_id(), r)));
     }
-    let art = vectorcraft_engine_art::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), m);
-    Ok(EditableArt { art, renamed })
+    let art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() });
+    let (art, strokes_kept) = crate::placed::place_art(d, id, art, m)?;
+    Ok(EditableArt { art, renamed, strokes_kept, random_blend_refused: random_blend_refused || definition_blend_refused })
 }
 
 /// A placed document's art as a group of another document ([`editable_art`]).
@@ -38,6 +48,10 @@ struct EditableArt {
     art: Node,
     /// The keys of placed documents and images that changed ([`crate::placed::adopt::adopt`]).
     renamed: BTreeMap<String, String>,
+    /// Whether a stretched stroke could not become an outline ([`crate::placed::place_art`]).
+    strokes_kept: bool,
+    /// Whether a blend's random keys stayed live ([`crate::placed::settle_random`]).
+    random_blend_refused: bool,
 }
 
 /// How many objects [`expand_read`] adds with `boxed` to give the art of `p`, read as `read`, the box
@@ -70,7 +84,10 @@ pub fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocument, boxed: boo
     let clips = read.art.clips();
     let nodes: Vec<Node> = read.art.children_over_clipping_path().skip(usize::from(clips)).map(|n| Node::clone(n)).collect();
     // Threaded frames stay apart: a thread would flow again.
-    let EditableArt { mut art, renamed } = editable_art(d, &mut Document::clone(&read.doc), nodes, clips.then_some(read.frame), m, cmd)?;
+    let EditableArt { mut art, renamed, strokes_kept, random_blend_refused } =
+        editable_art(d, id, &mut Document::clone(&read.doc), nodes, clips.then_some(read.frame), m, cmd)?;
+    crate::placed::note_strokes_kept(notes, strokes_kept);
+    crate::placed::note_random_blend_refused(notes, random_blend_refused);
     d.keep_placed_reads_of(read, &renamed);
     if boxed && box_nodes(p, read) > 0 {
         let around = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(p.bounds()), Appearance::basic(Paint::None, Paint::None, 0.0));
@@ -85,6 +102,7 @@ pub fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocument, boxed: boo
     out.appearance.items.clear();
     out.appearance.contents_index = None;
     out.kind = art.kind;
+    out.drop_marks_of_other_kinds();
     out.appearance.effects = n.effects_as_group();
     // The parts of a placed document never knock each other out.
     out.knockout = vectorcraft_doc::live::group_knockout(&n, crate::envelope::in_knockout_group(d, id));

@@ -187,14 +187,13 @@ pub(super) struct Brushes {
 }
 
 impl Brushes {
-    /// The reader's work comparing the colors of the paths checked so far
-    /// ([`crate::import::BrushesRead::compared`]).
-    pub fn compared(&self) -> usize {
-        self.read.as_ref().map_or(0, crate::import::BrushesRead::compared)
+    /// What the reader spends on the paths checked so far ([`crate::import::BrushesRead::compared`]).
+    pub fn compared(&self) -> crate::import::BrushWork {
+        self.read.as_ref().map(crate::import::BrushesRead::compared).unwrap_or_default()
     }
 
     /// Give back that work past `compared` ([`crate::import::BrushesRead::compare_back`]).
-    pub fn compare_back(&mut self, compared: usize) {
+    pub fn compare_back(&mut self, compared: crate::import::BrushWork) {
         if let Some(read) = &mut self.read {
             read.compare_back(compared);
         }
@@ -681,7 +680,7 @@ impl Writer<'_> {
             self.replaced_since(before);
             self.brush_set.lacked_objects |= self.left_out_objects() > before.left_out - before.left_out_anchors;
             if self.left_out_since(before) {
-                self.warn(super::OBJECT_LIMIT);
+                self.warn_of_limit();
             }
             return None;
         }

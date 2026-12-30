@@ -32,7 +32,7 @@ thread_local! {
 /// or a group or layer with a Pathfinder effect, clips by the shapes the operation leaves. The
 /// effects that draw other art in place of an object or beside it (Crop Marks, Vector Halftone, the
 /// 3D effects and Trap) leave the region as it is ([`clip_draws_art`]). A group made a clipping path
-/// by Make Clipping Mask clips by where its visible members overlap ([`Node::clip_parts`]). `None`
+/// by Make Clipping Mask clips by where its visible members overlap ([`Node::clip_area`]). `None`
 /// when there is nothing to clip by (the clipped art is then hidden).
 pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
     clip_outline_reserving(clip, None)
@@ -56,6 +56,22 @@ pub fn clips_partly(clip: &Node) -> bool {
     let _restore = Restore(PARTIAL_OVERLAP.replace(false));
     let _ = crate::stroke::without_lobe_fallback(|| crate::measuring_effects(|| clip_outline(clip)));
     PARTIAL_OVERLAP.get()
+}
+
+/// [`clip_outline`] as a stroke of a group or layer goes along it: around the outside of the letters of
+/// clipping type whose contours overlap ([`crate::type_outline`]). Under an effect or a projection it
+/// goes along the region, which has those letters where they cover the same area.
+pub(crate) fn clip_stroke_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
+    let _stroked = crate::TypeOnOnePath::stroked();
+    let plain = !crate::has_geometry(&clip.appearance.effects) && !clip.combines_letters() && clip.projection().is_none();
+    let NodeKind::Text(t) = &clip.kind else { return clip_outline(clip) };
+    if !plain {
+        return clip_outline(clip);
+    }
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let mut letters = crate::reshape::outline_of_all(&layout, &[], true).into_stroke();
+    letters.apply_affine(t.xf);
+    (!letters.elements().is_empty()).then_some((letters, FillRule::NonZero))
 }
 
 /// [`clip_outline`] with the live art it generates charged to `reserve`: `None` after a refusal.
@@ -112,7 +128,7 @@ pub fn clip_outline_for_output(clip: &Node) -> Option<(BezPath, FillRule)> {
 }
 
 /// [`clip_outline`] of a clipping path that a live geometry effect or a Pathfinder operation
-/// reshapes, or that clips by its members' overlap ([`Node::clips_by_overlap`]), which needs
+/// reshapes, or that clips by an overlap of members ([`Node::holds_clip_overlap`]), which needs
 /// booleans to measure; `None` when neither: nothing `clip` clips by has a geometry effect of its
 /// own or on a fill or stroke, a Pathfinder effect or a compound shape's area, no live object it
 /// clips by can hold one ([`Node::live_clip_has_effects`]), and it does not clip by an overlap. A
@@ -128,7 +144,7 @@ fn reshaped_clip_outline_reserving(clip: &Node, reserve: Option<&dyn Fn(usize) -
     if reserve.is_some_and(|charge| !charge(0)) {
         return Some(None);
     }
-    if applied.is_none() && !clip.clips_by_overlap() && !live_member_has(clip, &|n| n.live_clip_has_effects(&has_clip_geometry)) {
+    if applied.is_none() && !clip.holds_clip_overlap() && !live_member_has(clip, &|n| n.live_clip_has_effects(&has_clip_geometry)) {
         return None;
     }
     let live_effects = |n: &Node| live_effects_applied(n, reserve);
@@ -781,8 +797,8 @@ fn reads_strokes(e: &vectorcraft_doc::Effect) -> bool {
 /// its geometry as it was. A Transform effect that makes copies leaves those of the original as they
 /// are.
 fn restyle(shape: &mut Node, mut effects: Vec<vectorcraft_doc::Effect>) {
-    let copies = |e: &vectorcraft_doc::Effect| e.params.get("copies").and_then(serde_json::Value::as_f64).is_some_and(|c| c > 0.0);
-    effects.retain(|e| e.visible && crate::is_geometry(&e.id) && !(e.id == "distort.transform" && copies(e)));
+    let copies = |e: &vectorcraft_doc::Effect| e.id == "distort.transform" && vectorcraft_doc::random_transform::copies(&e.params) > 0;
+    effects.retain(|e| e.visible && crate::is_geometry(&e.id) && !copies(e));
     let mut around = Node::group(shape.id, vec![std::sync::Arc::new(shape.clone())]);
     around.appearance.effects = effects;
     let art = crate::group::evaluate_container(None, &around);
@@ -1210,7 +1226,7 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
         }
     }
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    let reshaped = reshaped || (container && !n.clips_by_overlap() && crate::has_geometry(&n.appearance.effects));
+    let reshaped = reshaped || (container && !crate::reshape::reshapes_overlap(n) && crate::has_geometry(&n.appearance.effects));
     if let Some(charge) = reserve
         && reshaped
         && crate::has_pathfinder(n)
@@ -1311,13 +1327,13 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     // Strokes do not clip: an envelope in it clips by its paths.
     let _paths = crate::reshape::PathShapes::enter();
     // A group's or layer's effects reshape each of its members (a clip group's its clipping
-    // path), as an export evaluates them; otherwise they reshape its region, below. A group that
-    // clips by its members' overlap has its effects reshape that overlap, below, so copies an
+    // path), as an export evaluates them; otherwise they reshape its region, below. A plain group
+    // that clips by its members' overlap has its effects reshape that overlap, below, so copies an
     // effect makes of its members are not intersected with each other. The evaluation gives a
     // placed document as its art, so those among the members are given as their frames first, and
     // type without the bars that it does not clip by. What the clipping type of a clip group in it
     // paints would become art beside that clip group, so it is left out.
-    if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !cur.clips_by_overlap() {
+    if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !crate::reshape::reshapes_overlap(cur) {
         let letters = crate::without_bars(cur);
         let regions = crate::reshape::clipping_by_type_regions(&letters);
         let framed = regions.with_placed_frames(Some(&crate::reshape::clipping_glyph_region));
@@ -2381,7 +2397,12 @@ pub fn outline_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Op
 fn flat_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let t = inline_bounds.map_or(std::borrow::Cow::Borrowed(t.as_ref()), |bounds| bounds.resolve(t));
-    let mut bp = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).to_bezpath();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let mut bp = if crate::TypeOnOnePath::is_stroked() {
+        crate::reshape::outline_of_all(&layout, &[], true).into_region().into_stroke()
+    } else {
+        layout.to_bezpath()
+    };
     bp.apply_affine(t.xf);
     Some(Node::path(n.id, PathData::from_bezpath(&bp), Appearance::default()))
 }
@@ -2481,6 +2502,32 @@ mod tests {
             let mut refusals = limit;
             let overlap = overlap_of(&regions, &mut refusals);
             assert_eq!((refusals, overlap.is_some()), (left, found), "a limit of {limit}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod restyle_tests {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Effect, NodeId};
+
+    use super::*;
+
+    /// A shape keeps the stroke of the original when a Transform effect with Scale Strokes & Effects on makes
+    /// copies, whether the effect holds their number as a number or as text. Without copies, or with only a
+    /// part of one, the stroke is scaled.
+    #[test]
+    fn a_transform_scales_the_stroke_unless_it_makes_copies() {
+        let width = |copies: serde_json::Value| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 2.0);
+            let mut shape = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look);
+            let params = serde_json::json!({"scaleH": 200, "scaleV": 200, "strokes": true, "copies": copies});
+            restyle(&mut shape, vec![Effect { id: "distort.transform".into(), params, visible: true }]);
+            shape.appearance.stroke().unwrap().width
+        };
+        for (copies, want) in [(serde_json::json!(1), 2.0), ("1".into(), 2.0), (serde_json::json!(0), 4.0), (serde_json::json!(0.5), 4.0)] {
+            let found = width(copies.clone());
+            assert!((found - want).abs() < 1e-6, "{copies}: {found}");
         }
     }
 }

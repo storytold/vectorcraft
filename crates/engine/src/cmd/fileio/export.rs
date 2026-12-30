@@ -970,6 +970,80 @@ pub(crate) fn shows_blend_left_out(doc: &Document, regions: &[craft_geom::Rect],
         || artwork.patterns.iter().flat_map(|p| &p.art).any(|n| holds_one(n))
 }
 
+/// The art of a document that an exported file can hold besides its shown objects.
+#[derive(Clone, Copy)]
+pub(crate) struct HeldArt {
+    /// The hidden objects.
+    pub(crate) hidden: HiddenArtwork,
+    /// The art of opacity masks.
+    pub(crate) masks: bool,
+    /// The art of pattern tiles.
+    pub(crate) tiles: bool,
+    /// Layers that do not print.
+    pub(crate) non_printing: bool,
+}
+
+impl Default for HeldArt {
+    fn default() -> Self {
+        Self::with_hidden(HiddenArtwork::Omitted)
+    }
+}
+
+impl HeldArt {
+    /// Opacity masks, pattern tiles, non-printing layers and the objects that `hidden` says.
+    pub(crate) fn with_hidden(hidden: HiddenArtwork) -> Self {
+        Self { hidden, masks: true, tiles: true, non_printing: true }
+    }
+}
+
+/// The objects of `nodes` whose ids are not in `ids`, in their plain groups and layers. A group or layer
+/// with an appearance of its own, or another object, that is in `ids` is left out whole.
+fn objects_besides(nodes: &[Arc<Node>], ids: &HashSet<NodeId>) -> Vec<Arc<Node>> {
+    let besides = |n: &Arc<Node>| {
+        if !ids.contains(&n.id) {
+            return Some(n.clone());
+        }
+        let look = &n.appearance;
+        if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || !look.items.is_empty() || !look.effects.is_empty() {
+            return None;
+        }
+        let mut rest = Node::clone(n);
+        rest.extras_mut().mask = None;
+        let children = rest.children_mut()?;
+        *children = objects_besides(children, ids);
+        Some(Arc::new(rest))
+    };
+    nodes.iter().filter_map(besides).collect()
+}
+
+/// Whether an effect that baking all of `doc` left incomplete
+/// ([`vectorcraft_render::effects::incomplete_bakes`]) can be in the art over `regions` that `held` lets the
+/// file hold, including sources whose raster padding reaches a region. It is when baking that art alone
+/// leaves one incomplete, or when baking the other art alone leaves none because the two share a limit.
+/// Template layers are excluded. An empty region list checks the whole document.
+pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
+    use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
+    use vectorcraft_render::effects::{WrittenLayers, leaves_effect_incomplete};
+
+    let count = uncut_strokes();
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    // Each document baked has only the art to check, so all of it is baked.
+    let written = WrittenLayers { hidden: true, non_printing: true, hidden_objects: true, masks: held.masks, tiles: held.tiles };
+    let incomplete = |d: &Document| vectorcraft_render::without_rasterize_band_fallbacks(|| leaves_effect_incomplete(d, written));
+    let over = raster_art_over_any(&scoped, regions);
+    let mut shown = shown_art(&over, &[], held.hidden);
+    if let Some(layers) = super::pdf::without_left_out(&shown.layers, held.non_printing) {
+        shown.layers = layers;
+    }
+    let shows = incomplete(&shown) || {
+        let mut others = Document::clone(&scoped);
+        others.layers = objects_besides(&scoped.layers, &ids_with_masks(&shown));
+        !incomplete(&others)
+    };
+    restore_uncut_strokes(count);
+    shows
+}
+
 /// Whether preparing the raster effects of the artwork that reaches any of `regions`, with only
 /// the symbols and patterns that artwork uses, makes an image over `regions` that holds a
 /// Rasterize image drawn at the resolution of the drawing around it ([`band_fallback_over`]). An

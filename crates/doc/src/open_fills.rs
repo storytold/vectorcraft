@@ -17,8 +17,7 @@
 //!   fills: what draws is the closed area the operation makes of them. A symbol instance among them
 //!   shows its symbol's art, which follows the rule. On a blend, an envelope, a repeat, an
 //!   Intertwine group or a clip group, a Pathfinder effect joins nothing and the members follow the
-//!   rule, but on a blend, an envelope, a repeat or a clip group with a visible 3D effect it joins
-//!   the faces.
+//!   rule, but on a blend, an envelope or a repeat with a visible 3D effect it joins the faces.
 //! - Type keeps its fills, its type path's included. A placed document follows its own setting.
 //!
 //! An open path left with no stroke to draw is marked [`OpenFill::Outline`], so that a vector file
@@ -1614,8 +1613,8 @@ mod tests {
             for id in ["pathfinder.add", "pathfinder.divide"] {
                 assert_eq!(drawn_members(&kind, &[effect(id)]), plain, "{what} with {id}");
             }
-            // A 3D effect builds no faces from an Intertwine group.
-            if matches!(kind, NodeKind::Intertwine { .. }) {
+            // A 3D effect builds no faces from an Intertwine group, and those of a clip group stay apart.
+            if matches!(kind, NodeKind::Intertwine { .. } | NodeKind::Group { .. }) {
                 let solid = [effect("threeD.extrude"), effect("pathfinder.add")];
                 assert_eq!(drawn_members(&kind, &solid), plain, "{what} with a 3D effect too");
             }
@@ -1633,18 +1632,12 @@ mod tests {
         let (add, extrude) = (effect("pathfinder.add"), effect("threeD.extrude"));
         let mut layer = Node::layer(NodeId(10), "Layer", crate::LayerColor::Preset(0));
         layer.children_mut().unwrap().extend(closed_and_open());
-        let group = |clip: bool| NodeKind::Group { children: closed_and_open(), clip };
+        let group = NodeKind::Group { children: closed_and_open(), clip: false };
         let blend = NodeKind::Blend { children: closed_and_open(), spec: Default::default() };
         // Whether the Pathfinder effect joins something only when a 3D effect gives the object faces.
         let repeat = NodeKind::Repeat(crate::RepeatSpec::grid(closed_and_open(), 2.0, 2.0));
-        let kinds = [
-            ("group", group(false), false),
-            ("layer", layer.kind, false),
-            ("blend", blend, true),
-            ("envelope", envelope(), true),
-            ("repeat", repeat, true),
-            ("clip group", group(true), true),
-        ];
+        let kinds =
+            [("group", group, false), ("layer", layer.kind, false), ("blend", blend, true), ("envelope", envelope(), true), ("repeat", repeat, true)];
         for (what, kind, solid) in kinds {
             let open_keeps = |effects: &[Effect]| {
                 let members = drawn_members(&kind, effects);

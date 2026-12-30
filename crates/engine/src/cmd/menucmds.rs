@@ -22,7 +22,7 @@ use super::newdoc::{side_error, side_in_range};
 use super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps, pieces_keep};
 use super::{
     CommandSpec, EngineError, MaskPixels, Result, Session, at_least, bad, bool_or, check_numbers, check_switches, cmd, f64_or, f64_req, fileio,
-    find_command, has_doc, has_selected_member, has_selection, in_range, number_at_least, number_or, param_in, switch_or,
+    has_doc, has_selected_member, has_selection, in_range, number_at_least, number_or, param_in, switch_or,
 };
 
 /// Session-level (not saved) state owned by the menu commands.
@@ -223,8 +223,9 @@ pub(crate) fn whole_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<
 
 /// Run a command's implementation without the enablement check or journaling. A command with a
 /// parameter schema runs with its params checked ([`super::run_checked`]).
+#[cfg(test)]
 pub(crate) fn run_raw(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
-    let c = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
+    let c = super::find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
     super::run_checked(s, c, p)
 }
 
@@ -1357,6 +1358,18 @@ fn rasterize_whole_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Va
     rasterize_art(doc, nodes, p, cmd, true, false, false)
 }
 
+/// The child of the innermost object or layer around all of `roots` that is, or holds, the first of them.
+fn under_common_holder(d: &vectorcraft_doc::Document, roots: &[NodeId]) -> Option<NodeId> {
+    let first = d.ancestry(*roots.first()?)?;
+    let mut shared = first.len().saturating_sub(1);
+    for id in roots {
+        let mut around = d.ancestry(*id)?;
+        around.pop();
+        shared = first.iter().zip(&around).take(shared).take_while(|(a, b)| a == b).count();
+    }
+    first.get(shared).copied()
+}
+
 /// Replace the source objects with their rendered image in the document.
 fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.rasterize";
@@ -1390,7 +1403,10 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
         // The image takes the place of the objects in text wrap when they share their options.
         let wrap_dropped = super::textwrap::share_wrap(d, &mut node, &roots);
         let image_id = image_in(&node);
-        let id = d.wrap(&roots, |_| node)?;
+        // The image holds the strokes and effects of the objects too. An envelope around only some of them
+        // maps from the box of what it holds then.
+        let held = under_common_holder(d, &roots);
+        let id = d.keep_envelope_sources(held.as_slice(), |d| d.wrap(&roots, |_| node))?;
         // Rasterized frames of threaded text leave their threads with the text they show.
         super::threads::leave_threads(d, &threaded);
         if given {

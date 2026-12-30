@@ -38,6 +38,7 @@ use vectorcraft_render::placed_document::{note_preview_colors, preview_shows};
 
 use super::super::expand::{PaintScope, clear_own_paint, discard_own_paint};
 use super::super::fileio;
+use super::super::library::layers::{FLOWS_BETWEEN_LAYERS, join_layers};
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
 use crate::file_access::ScopeHandle;
@@ -145,6 +146,18 @@ pub(crate) struct DocumentArt {
     pub editing_data: bool,
     /// Uncropped layers used as alternate link sources during output recovery.
     pub source_layers: Vec<Arc<Node>>,
+    /// Whether, once the art is on one layer, its type can flow around a wrap object that was on another
+    /// layer ([`join_layers`]).
+    pub flows_between_layers: bool,
+}
+
+impl DocumentArt {
+    /// The warnings of the read, and the one of type that can flow around an object of another layer.
+    pub(super) fn take_warnings(&mut self) -> Vec<String> {
+        let mut warnings = std::mem::take(&mut self.warnings);
+        warnings.extend(self.flows_between_layers.then(|| FLOWS_BETWEEN_LAYERS.to_owned()));
+        warnings
+    }
 }
 
 /// Artboard `page` (1-based) of the VectorCraft document `name` (`bytes`, read from `path` when
@@ -315,10 +328,12 @@ fn loaded_art(
     if approximated {
         l.warnings.push(super::OPENED_CLIP_BOUNDS.into());
     }
+    let (nodes, flows_between_layers) = join_layers(&l.doc, &layers, nodes);
     let frame = if bounding { bounds } else { Some(board) };
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{file}` has no art to place")))?;
     let source_layers = if keeps_layers { layers } else { vec![] };
-    Ok(DocumentArt { doc: l.doc, nodes, clip: (!bounding).then_some(board), frame, warnings: l.warnings, editing_data: false, source_layers })
+    let clip = (!bounding).then_some(board);
+    Ok(DocumentArt { doc: l.doc, nodes, clip, frame, warnings: l.warnings, editing_data: false, source_layers, flows_between_layers })
 }
 
 /// The most placed documents read inside one another while their links are resolved.
@@ -626,11 +641,12 @@ fn read_source(
     let (read, inks) = watch_inks(|| -> Result<(Source, usize)> {
         // Primed reads are the same as reads through the loader.
         let (art, inks) = watch_inks(|| -> Result<_> {
-            let a = opened_document_art(name, (file, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
+            let mut a = opened_document_art(name, (file, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
+            let warnings = a.take_warnings();
             let spots = a.doc.images.values().any(ImageBlob::is_psd_separated);
             let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
             let (doc, art) = doc.read_with_open_fills_hidden(art);
-            Ok((doc, art, a.frame, a.warnings, a.editing_data, spots))
+            Ok((doc, art, a.frame, warnings, a.editing_data, spots))
         });
         let (doc, art, frame, mut warnings, editing_data, spots) = art?;
         let spot_psd_settings = spots.then(|| active.settings().clone());
@@ -687,9 +703,9 @@ fn read_source(
     let (s, unread) = read?;
     // When a file that this one links to can't be read any more, the read that shows it stays
     // remembered.
-    // A file with a placed file read without a preview isn't remembered either: the warning would
-    // come back with every later read, when there is memory again.
-    let lacks_preview = s.warnings.iter().any(|w| says_no_preview(w));
+    // A file with a placed file read without a preview, or with linked files left unread for want of room,
+    // isn't remembered either: the warning would come back with every later read, when there is memory again.
+    let lacks_preview = s.warnings.iter().any(|w| says_no_preview(w) || super::super::links::says_left_unread(w));
     if !confined && !lacks_preview && kept_unread.is_none_or(|kept| unread <= kept) {
         let mut m = lock_memo();
         vectorcraft_doc::cancel::check()?;
@@ -1550,8 +1566,8 @@ fn verified_placed_file(
 /// the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored. Art that nests too deep there is merged or left out, as placing
-/// does, and `warnings` get the notes of that, each once. Random effects follow the new ids of their
-/// objects.
+/// does, and `warnings` get the notes of that, each once. Random Transform
+/// effects keep the results they have on the canvas ([`vectorcraft_flatten::placed::settle_random`]).
 pub(crate) fn expand(d: &mut Document, id: NodeId, warnings: &mut Vec<String>, cmd: &str) -> Result<()> {
     let mut passes = Passes { warnings: std::mem::take(warnings), ..Default::default() };
     let done = expand_all(d, &[id], &mut passes, cmd, |_, _| Ok(()));
@@ -1565,22 +1581,18 @@ pub(crate) struct Passes {
     /// What they have taken of the limits on fitting the symbols of each file, by the file's
     /// [`file_id`].
     spent: BTreeMap<(String, String), super::symbols::Spent>,
-    /// The notes of art that nested too deep, each once.
+    /// The notes of art that nested too deep, and of type that can flow around art of another layer, each once.
     pub(crate) warnings: Vec<String>,
     /// Refuse a placed document that shows and whose own paint the faces of a 3D effect can follow,
     /// instead of dropping that paint, and a change to what the groups around the documents paint.
     pub(crate) discard_paint: bool,
     /// The placed documents and blends that Object › Expand leaves as they are.
     pub(crate) kept: HashSet<NodeId>,
-    /// Fix random effects at the results they have on the canvas
-    /// ([`settle_random`](vectorcraft_render::effects::settle_random)), as Object › Expand does.
-    pub(crate) settle: bool,
 }
 
 impl Passes {
-    /// What Object › Expand starts with.
     pub(crate) fn new(discard_paint: bool) -> Self {
-        Self { discard_paint, settle: true, ..Self::default() }
+        Self { discard_paint, ..Self::default() }
     }
 }
 
@@ -1588,7 +1600,8 @@ impl Passes {
 /// its copies together ([`super::symbols::fit_all`]), and its resources join `d` once. The limits
 /// on fitting the symbols of a file include what the earlier calls with `passes` fitted. Before the
 /// symbols of a file are fitted and its copies are made, `charge` gets each object that shows the
-/// file and the number of objects its copy adds, and an error it returns ends the command.
+/// file and the number of objects its copy adds, and an error it returns ends the command. It gets the
+/// object again with the objects that the art of effects adds to the copy when it is placed.
 pub(crate) fn expand_all(
     d: &mut Document,
     ids: &[NodeId],
@@ -1606,7 +1619,7 @@ pub(crate) fn expand_all(
         }
         files[file].push(id);
     }
-    files.iter().try_for_each(|copies| expand_copies(d, copies, passes, cmd, &mut charge))
+    d.keep_envelope_sources(ids, |d| files.iter().try_for_each(|copies| expand_copies(d, copies, passes, cmd, &mut charge)))
 }
 
 fn placed_document<'d>(d: &'d Document, id: NodeId, cmd: &str) -> Result<&'d PlacedDocument> {
@@ -1635,13 +1648,13 @@ fn expand_copies(
     let blob = d.images.get(&p.key).ok_or_else(|| bad(cmd, format!("object {} has lost its file's contents: relink it", first.0)))?;
     let bytes = vectorcraft_doc::placed_document::full_bytes(p, blob)
         .ok_or_else(|| bad(cmd, format!("{} can't be read, or changed since it was read: relink or update it first", p.link.path)))?;
-    let DocumentArt { doc: mut src, mut nodes, clip, frame, .. } =
+    let DocumentArt { doc: mut src, mut nodes, clip, frame, flows_between_layers, .. } =
         document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     drop(bytes);
-    if passes.settle {
-        vectorcraft_flatten::settle_resources(&mut src);
-        nodes.iter_mut().for_each(vectorcraft_render::effects::settle_random);
+    if flows_between_layers && !passes.warnings.iter().any(|w| w == FLOWS_BETWEEN_LAYERS) {
+        passes.warnings.push(FLOWS_BETWEEN_LAYERS.to_owned());
     }
+    let random_blend_refused = vectorcraft_flatten::placed::settle_random(&mut nodes);
     let spent = passes.spent.entry(file_id(p)).or_default();
     // The transforms the copies are placed by, and the one of each copy.
     let mut placements: Vec<Affine> = vec![];
@@ -1660,11 +1673,13 @@ fn expand_copies(
         copies.push((id, at, clip));
     }
     let mut fitted = super::symbols::fit_all(&mut src, &mut nodes, &placements, spent, cmd)?;
-    fitted.adopt(d, &src, &mut nodes, cmd)?;
+    let definition_blend_refused = fitted.adopt(d, &src, &mut nodes, cmd)?;
+    vectorcraft_flatten::placed::note_random_blend_refused(&mut passes.warnings, random_blend_refused || definition_blend_refused);
     let mut dimensions = false;
     for node in &nodes {
         node.walk(&mut |n| dimensions |= n.extras().dimension.is_some());
     }
+    let fitted_objects: usize = nodes.iter().map(Node::count_with_masks).sum();
     // The depths at which the art is within the nesting caps.
     let mut fits = BTreeSet::new();
     for (id, at, clip) in copies {
@@ -1676,7 +1691,14 @@ fn expand_copies(
         if let Some(r) = clip {
             children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));
         }
-        let mut art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), placements[at]);
+        let art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() });
+        // The group, its clipping path and the art as read.
+        let planned = 1 + usize::from(clip.is_some()) + fitted_objects;
+        let (mut art, strokes_kept) = vectorcraft_flatten::placed::place_art(d, id, art, placements[at])?;
+        vectorcraft_flatten::placed::note_strokes_kept(&mut passes.warnings, strokes_kept);
+        // Stretched strokes are outlines now, and paths whose effects can't follow the placement are the
+        // art of the effects.
+        charge(id, art.count_with_masks().saturating_sub(planned))?;
         art.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
         if passes.discard_paint {
@@ -1688,6 +1710,7 @@ fn expand_copies(
         // The parts of a placed document never knock each other out.
         out.knockout = vectorcraft_doc::live::group_knockout(&out, d.stored_in_knockout_group(id));
         out.kind = art.kind;
+        out.drop_marks_of_other_kinds();
         if let Some(depth) = d.stored_depth(id)
             && !fits.contains(&depth)
             && !super::limit_placed(d, &mut out, depth, &mut passes.warnings)?

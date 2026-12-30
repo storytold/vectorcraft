@@ -370,6 +370,44 @@ fn leaving_edit_contents_measures_the_margins_again() {
     assert_eq!(options(&s, e).0.bounds_margin, [0.0; 4]);
 }
 
+/// Break Link in Edit Contents gives the content another box, which the same stroke is another share of.
+/// Leaving Edit Contents keeps the margins all the same, and measures them past the kept box once the stroke
+/// changes.
+#[test]
+fn leaving_edit_contents_keeps_the_margins_after_break_link() {
+    for stroke_changes in [false, true] {
+        let mut s = session();
+        let (a, e) = enveloped(&mut s, "object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1}));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let art = Node::path(NodeId(900), craft_geom::shapes::rectangle(Rect::new(-30.0, -30.0, 30.0, 30.0)), vectorcraft_doc::Appearance::default());
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Plate".into(), art: art.into() });
+        let instance = NodeKind::SymbolInstance { symbol: "Plate".into(), xf: craft_geom::Affine::translate((320.0, 150.0)) };
+        let margin = [0.5; 4];
+        if let Some(NodeKind::Envelope { content, options, .. }) = doc.node_mut(e).map(|n| &mut n.kind) {
+            content.push(Node::new(NodeId(901), instance).into());
+            options.bounds_margin = margin;
+        }
+        doc.fix_next_id();
+        sel(&mut s, &[a]);
+        s.execute("stroke.set", &json!({"weight": 10})).unwrap();
+        sel(&mut s, &[e]);
+        s.execute("object.envelope.editContents", &json!({"editing": true})).unwrap();
+        s.execute("symbol.breakLink", &json!({"ids": [901]})).unwrap();
+        assert_ne!(options(&s, e).0.bounds_shift, [0.0; 4], "the art is larger than the square of the instance");
+        if stroke_changes {
+            sel(&mut s, &[a]);
+            s.execute("stroke.set", &json!({"weight": 20})).unwrap();
+        }
+        sel(&mut s, &[e]);
+        s.execute("object.envelope.editContents", &json!({"editing": false})).unwrap();
+        // The box is 230 pt wide and 100 pt high, and the wider stroke reaches 10 pt past three of its sides.
+        let want = if stroke_changes { [0.1, 0.1, 10.0 / 230.0, 0.0] } else { margin };
+        let got = options(&s, e).0.bounds_margin;
+        let off = got.into_iter().zip(want).fold(0.0_f32, |most, (g, w)| most.max((g - w).abs()));
+        assert!(off < 1e-5, "stroke changed {stroke_changes}: {got:?}, not {want:?}");
+    }
+}
+
 /// After an uneven scale, Edit Contents without a stroke change leaves the margins and the box the
 /// content maps from, and a stroke change measures them.
 #[test]

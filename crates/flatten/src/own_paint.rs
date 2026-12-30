@@ -25,7 +25,7 @@ use vectorcraft_render::effects;
 use crate::analysis::in_clipping_path;
 use crate::envelope::fix_ids;
 use crate::expand::{may_read_own_paint, seeded_here};
-use crate::symbols::sampling_makes_art;
+use crate::symbols::{InstanceClip, sampling_makes_art};
 
 /// Whether a command, or a step of Expand, replaces an object with other art.
 pub type Replaced<'a> = dyn Fn(&Node) -> bool + 'a;
@@ -39,15 +39,22 @@ struct Change<'a> {
     all_live: bool,
     /// Whether the objects in the Repeats change too.
     in_repeats: bool,
+    /// Objects that stay as they are, whatever `replaced` picks.
+    stays: Option<&'a HashSet<NodeId>>,
 }
 
 impl<'a> Change<'a> {
     fn expand(replaced: &'a Replaced<'a>) -> Self {
-        Self { replaced, all_live: true, in_repeats: true }
+        Self { replaced, all_live: true, in_repeats: true, stays: None }
     }
 
     fn only(replaced: &'a Replaced<'a>) -> Self {
-        Self { replaced, all_live: false, in_repeats: true }
+        Self { replaced, all_live: false, in_repeats: true, stays: None }
+    }
+
+    /// This change without the objects in `stays`.
+    fn leaving(self, stays: &'a HashSet<NodeId>) -> Self {
+        Self { stays: Some(stays), ..self }
     }
 
     /// Whether the members of `n` stay as they are.
@@ -91,6 +98,17 @@ impl PaintScope {
     /// Whether the own fills or strokes of a group or layer around the object paint its shapes.
     pub fn is_painted(self) -> bool {
         self.painted
+    }
+
+    /// Whether the object is drawn with the shape that it has, and not clipped by: no effect around it
+    /// reshapes it or builds a solid of it.
+    pub(crate) fn keeps_shapes(self) -> bool {
+        !(self.reshaped || self.solid || self.clipping)
+    }
+
+    /// Whether a group, layer or compound shape around the object takes its shapes.
+    pub(crate) fn takes_shapes(self) -> bool {
+        self.painted || self.shaped
     }
 
     /// The scope of child `index` of `n`, which has this scope.
@@ -160,12 +178,12 @@ pub fn holds_live_effect(n: &Node) -> bool {
     (is_live(n) && n.appearance.effects.iter().any(shapes)) || n.children().into_iter().flatten().any(|c| holds_live_effect(c))
 }
 
-fn three_d(n: &Node) -> bool {
+pub(crate) fn three_d(n: &Node) -> bool {
     effects::has_solid(n) || effects::has_revolve(n)
 }
 
 /// Has `n` a geometry, 3D or Pathfinder effect? The operation of a compound shape is none.
-fn reshapes(n: &Node) -> bool {
+pub(crate) fn reshapes(n: &Node) -> bool {
     effects::has_geometry(&n.appearance.effects) || three_d(n) || (!n.is_compound_shape() && effects::has_pathfinder(n))
 }
 
@@ -177,14 +195,54 @@ fn loses_effects(n: &Node) -> bool {
 
 /// Do the shapes that a group around `n`, a symbol instance or a live object, paints change when `n` becomes
 /// art?
-pub fn changes_shapes(n: &Node) -> bool {
+fn changes_shapes(n: &Node) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)) || samples_outside_repeats(n) || loses_effects(n)
 }
 
-/// Does expanding this Repeat make art of sampled symbols outside its nested Repeats?
+/// [`changes_shapes`] for object `id` of `d`. The instances in the copies of a Repeat in an envelope stay
+/// linked, so only the effects in such a Repeat count.
+pub fn changes_shapes_in(d: &Document, id: NodeId) -> bool {
+    let bent = |n: &Node| matches!(n.kind, NodeKind::Repeat(_)) && InstanceClip::of(d, id).bends_art();
+    d.node(id).is_some_and(|n| if bent(n) { loses_effects(n) } else { changes_shapes(n) })
+}
+
+/// The symbol instances in `n`, which is at `clip`, that stay linked when `n` expands, because an envelope
+/// bends them ([`InstanceClip::bends_art`]). With `expands` the envelopes in `n` expand as well, and what they
+/// hold becomes art with them.
+pub fn linked_in_envelopes(n: &Node, clip: InstanceClip, expands: bool) -> HashSet<NodeId> {
+    fn add(n: &Node, clip: InstanceClip, expands: bool, linked: &mut HashSet<NodeId>) {
+        if expands && matches!(n.kind, NodeKind::Envelope { .. }) {
+            return;
+        }
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) && clip.bends_art() {
+            linked.insert(n.id);
+        }
+        let clip_at = n.clipping_path_index();
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            add(c, clip.member(n, clip_at == Some(i)), expands, linked);
+        }
+    }
+    let mut linked = HashSet::new();
+    add(n, clip, expands, &mut linked);
+    linked
+}
+
+/// Do the outlines of type `n` add shapes to what a group around it paints, beside its letters, which it
+/// paints before and after? The outlines have a path for the paint of the type's frame or path, paths of the
+/// areas of the character strokes that an uneven transform stretches, and the art of color glyphs.
+pub fn outlines_add_shapes(n: &Node) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    let layout = || vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    n.type_path_shape().is_some()
+        || (!effects::is_similarity(t.xf) && effects::has_stroked_letters(t))
+        || layout().glyphs.iter().any(|g| g.colour.is_some())
+}
+
+/// Does expanding this Repeat make art of sampled symbols outside its nested Repeats? Those in an envelope
+/// stay linked.
 fn samples_outside_repeats(n: &Node) -> bool {
     fn makes_art(n: &Node, samples: bool) -> bool {
-        !matches!(n.kind, NodeKind::Repeat(_))
+        !matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Envelope { .. })
             && (sampling_makes_art(n, samples) || n.children().into_iter().flatten().any(|c| makes_art(c, samples)))
     }
     matches!(&n.kind, NodeKind::Repeat(spec) if spec.source.iter().any(|c| makes_art(c, spec.samples_colors())))
@@ -193,7 +251,7 @@ fn samples_outside_repeats(n: &Node) -> bool {
 /// Does what is around `n` take its shapes, and would they change with `change`? `scope` is the scope of
 /// `n`.
 fn reached(n: &Node, scope: PaintScope, change: Change<'_>) -> bool {
-    if !n.visible || clips_copies(n) {
+    if !n.visible || clips_copies(n) || change.stays.is_some_and(|stays| stays.contains(&n.id)) {
         return false;
     }
     if !change.all_live {
@@ -235,7 +293,7 @@ fn makes_members(n: &Node) -> bool {
 /// hidden effects stay on it. `None` under an effect that reshapes the members, with a random Transform
 /// effect on a fill or stroke, whose shares follow the id, or when the art would be incomplete.
 fn painted_art(d: &Document, n: &Node, scope: PaintScope) -> Option<Node> {
-    if scope.reshaped || reshapes(n) || seeded_here(n) {
+    if stays_live(n, scope) {
         return None;
     }
     let refusals = live::generation_refusals();
@@ -271,12 +329,15 @@ fn paint_reaching(d: &Document, n: &mut Node, scope: PaintScope, change: Change<
     }
     let clip_at = n.clipping_path_index();
     let (clip, rest) = (scope.member(n, true), scope.member(n, false));
+    // A stroke that becomes a path counts in the box an envelope maps from.
+    let source = live::envelope_source(n);
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         let scope = if clip_at == Some(i) { clip } else { rest };
         if finds(c, scope, true, change) {
             changed |= paint_reaching(d, Arc::make_mut(c), scope, change);
         }
     }
+    live::keep_envelope_source(n, source);
     changed
 }
 
@@ -301,6 +362,11 @@ pub fn is_replaced_live(n: &Node) -> bool {
 /// Add the objects in `n` that have to stay as they are to `kept`: those [`reached`], and for Expand each
 /// [`reader`] too, with the live objects in them.
 fn add_kept(n: &Node, scope: PaintScope, change: Change<'_>, kept: &mut HashSet<NodeId>) {
+    add_kept_once(n, scope, false, change, kept);
+}
+
+/// [`add_kept`]. With `painted`, the own fills and strokes that [`paint_reaching`] makes art of count as none.
+fn add_kept_once(n: &Node, scope: PaintScope, painted: bool, change: Change<'_>, kept: &mut HashSet<NodeId>) {
     if reached(n, scope, change) || (change.all_live && reader(n, scope)) {
         kept.insert(n.id);
         n.walk(&mut |c| {
@@ -312,9 +378,11 @@ fn add_kept(n: &Node, scope: PaintScope, change: Change<'_>, kept: &mut HashSet<
     if change.passes_over(n) {
         return;
     }
+    let can_be_art = (change.all_live || !makes_members(n)) && !(n.visible && scope.shaped) && !stays_live(n, scope);
+    let becomes_art = painted && can_be_art && reaches(n, scope.clipping, change);
     let clip_at = n.clipping_path_index();
     for (i, c) in n.children().into_iter().flatten().enumerate() {
-        add_kept(c, scope.member(n, clip_at == Some(i)), change, kept);
+        add_kept_once(c, scope.through(n, clip_at == Some(i), !becomes_art), painted, change, kept);
     }
 }
 
@@ -342,19 +410,74 @@ fn with_paint_budget<T>(limit: usize, run: impl FnOnce() -> T) -> T {
 /// Adds to `out` the own fills and strokes of the groups in `n`, itself included, that Expand turns into
 /// paths because they reach an object that `replaced` picks. `scope` is the scope of `n`.
 pub fn collect_reaching_paint<'n>(n: &'n Node, scope: PaintScope, replaced: &Replaced<'_>, out: &mut Vec<&'n AppearanceItem>) {
-    if !(n.visible && scope.shaped) && !scope.reshaped && !reshapes(n) && reaches(n, scope.clipping, Change::expand(replaced)) {
-        out.extend(n.appearance.items.iter().filter(|i| effects::paints(i)));
+    fn collect<'n>(n: &'n Node, scope: PaintScope, change: Change<'_>, out: &mut Vec<&'n AppearanceItem>) {
+        if !(n.visible && scope.shaped) && !stays_live(n, scope) && reaches(n, scope.clipping, change) {
+            out.extend(n.appearance.items.iter().filter(|i| effects::paints(i)));
+        }
+        let clip_at = n.clipping_path_index();
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            collect(c, scope.member(n, clip_at == Some(i)), change, out);
+        }
     }
+    let change = Change::expand(replaced);
+    let mut stays = HashSet::new();
+    add_painted_over(n, scope, change, &mut stays);
+    leave_out_keys(n, change, &mut stays);
+    collect(n, scope, change.leaving(&stays), out);
+}
+
+/// Can the own fills and strokes of `n`, a group with `scope`, not become art among its members, whatever they
+/// are ([`painted_art`])?
+fn stays_live(n: &Node, scope: PaintScope) -> bool {
+    scope.reshaped || reshapes(n) || seeded_here(n)
+}
+
+/// Add the objects that the paint which [`stays_live`] on the groups in `n` reaches to `stays`.
+fn add_painted_over(n: &Node, scope: PaintScope, change: Change<'_>, stays: &mut HashSet<NodeId>) {
     let clip_at = n.clipping_path_index();
+    let paint_stays = stays_live(n, scope) && reaches(n, scope.clipping, change);
+    let bare = PaintScope { clipping: scope.clipping, ..PaintScope::default() };
     for (i, c) in n.children().into_iter().flatten().enumerate() {
-        collect_reaching_paint(c, scope.member(n, clip_at == Some(i)), replaced, out);
+        let is_clip = clip_at == Some(i);
+        if paint_stays {
+            add_kept(c, bare.member(n, is_clip), change, stays);
+        }
+        add_painted_over(c, scope.member(n, is_clip), change, stays);
     }
 }
 
 /// The objects `roots` of `d` that change when their groups' paint becomes art ([`paint_reaching`]),
-/// which makes at most `limit` objects.
+/// which makes at most `limit` objects. The paint that reaches only objects that stay
+/// ([`kept_under`]) stays too.
 pub fn painted_roots(d: &Document, roots: &[NodeId], limit: usize, replaced: &Replaced<'_>) -> Vec<(NodeId, Node)> {
-    roots_with_painted(d, roots, limit, Change::expand(replaced))
+    roots_leaving(d, (roots, roots), limit, Change::expand(replaced))
+}
+
+/// [`roots_with_painted`] for the first of the two lists, without the paint that reaches only objects that
+/// stay as they are. The second list has the objects to look for those in.
+fn roots_leaving(d: &Document, (roots, around): (&[NodeId], &[NodeId]), limit: usize, change: Change<'_>) -> Vec<(NodeId, Node)> {
+    let painted = roots_with_painted(d, roots, limit, change);
+    if painted.is_empty() {
+        return painted;
+    }
+    let stays = kept_with(d, around, &painted, change);
+    if stays.is_empty() { painted } else { roots_with_painted(d, roots, limit, change.leaving(&stays)) }
+}
+
+/// `n` with the paint of the groups in it as art ([`paint_reaching`]), at most `limit` objects, without the
+/// paint that reaches only objects that stay. `None` when no paint becomes art.
+fn art_leaving(d: &Document, n: &Node, scope: PaintScope, change: Change<'_>, limit: usize) -> Option<Node> {
+    fn paint(d: &Document, n: &Node, scope: PaintScope, change: Change<'_>, limit: usize) -> Option<Node> {
+        if !finds(n, scope, true, change) {
+            return None;
+        }
+        let mut art = n.clone();
+        with_paint_budget(limit, || paint_reaching(d, &mut art, scope, change)).then_some(art)
+    }
+    let art = paint(d, n, scope, change, limit)?;
+    let mut stays = HashSet::new();
+    add_staying(&art, scope, change, &mut stays);
+    if stays.is_empty() { Some(art) } else { paint(d, n, scope, change.leaving(&stays), limit) }
 }
 
 fn roots_with_painted(d: &Document, roots: &[NodeId], limit: usize, change: Change<'_>) -> Vec<(NodeId, Node)> {
@@ -391,8 +514,9 @@ fn outer_painted(d: &Document, path: &[usize]) -> Option<(NodeId, bool)> {
 pub const PAINTED_OVER: &str =
     "A fill or stroke of a group around replaced objects can't become paths, so it paints the new shapes too and the art can look different";
 
-/// The editing layer of a dynamic symbol whose instances have appearance changes.
-fn edited_layer_with_overrides(d: &Document) -> Option<NodeId> {
+/// The editing layer of a dynamic symbol whose instances have appearance changes. The groups on it keep
+/// their own paint ([`before_targets`]).
+pub fn edited_layer_with_overrides(d: &Document) -> Option<NodeId> {
     let edit = d.symbol_edit.as_ref()?;
     if !d.symbols.iter().any(|s| s.name == edit.symbol && s.dynamic) {
         return None;
@@ -436,10 +560,31 @@ fn kept_with(d: &Document, roots: &[NodeId], painted: &[(NodeId, Node)], change:
     let mut kept = HashSet::new();
     for id in roots {
         if let Some(n) = painted.get(id).copied().or_else(|| d.node(*id)) {
-            add_kept(n, PaintScope::of(d, *id), change, &mut kept);
+            add_staying(n, PaintScope::of(d, *id), change, &mut kept);
         }
     }
     kept
+}
+
+/// [`add_kept`] without the objects in the keys of a blend that expands: its steps take the places of those
+/// and are prepared by themselves ([`before_steps`]).
+fn add_staying(n: &Node, scope: PaintScope, change: Change<'_>, kept: &mut HashSet<NodeId>) {
+    add_kept(n, scope, change, kept);
+    leave_out_keys(n, change, kept);
+}
+
+/// Take the objects in the keys of the blends in `n` that expand out of `kept`.
+fn leave_out_keys(n: &Node, change: Change<'_>, kept: &mut HashSet<NodeId>) {
+    if !change.all_live || kept.is_empty() {
+        return;
+    }
+    n.walk(&mut |blend| {
+        if matches!(blend.kind, NodeKind::Blend { .. }) && !kept.contains(&blend.id) {
+            blend.walk(&mut |c| {
+                kept.remove(&c.id);
+            });
+        }
+    });
 }
 
 /// [`before_targets_with_budget`], and with `leaves` [`before_leaving`].
@@ -464,14 +609,7 @@ fn prepare_targets(d: &mut Document, ids: &[NodeId], left: &mut usize, leaves: b
     let targets: HashSet<NodeId> = ids.iter().copied().collect();
     let replaced = |n: &Node| targets.contains(&n.id);
     let change = Change::only(&replaced);
-    let mut painted = roots_with_painted(d, &to_paint, *left, change);
-    if leaves && !painted.is_empty() {
-        let stays = kept_with(d, &around, &painted, change);
-        if !stays.is_empty() {
-            let changes = |n: &Node| targets.contains(&n.id) && !stays.contains(&n.id);
-            painted = roots_with_painted(d, &to_paint, *left, Change::only(&changes));
-        }
-    }
+    let painted = if leaves { roots_leaving(d, (&to_paint, &around), *left, change) } else { roots_with_painted(d, &to_paint, *left, change) };
     let counts: Vec<_> = painted.iter().map(|(id, _)| (*id, d.node(*id).map_or(0, Node::count_with_masks))).collect();
     put_painted(d, painted)?;
     for (id, before) in counts {
@@ -541,12 +679,15 @@ pub fn before_stored_targets(d: &mut Document, ids: &[NodeId], limit: usize) -> 
 
 /// Put `painted`, the objects that [`painted_roots`] changed, in their places in `d`.
 pub fn put_painted(d: &mut Document, painted: Vec<(NodeId, Node)>) -> Result<()> {
-    for (id, mut n) in painted {
-        adopt(d, &mut n);
-        effects::settle_object_pieces(d, &mut n, in_clipping_path(d, id));
-        *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
-    }
-    Ok(())
+    let ids: Vec<NodeId> = painted.iter().map(|(id, _)| *id).collect();
+    d.keep_envelope_sources(&ids, |d| -> Result<()> {
+        for (id, mut n) in painted {
+            adopt(d, &mut n);
+            effects::settle_object_pieces(d, &mut n, in_clipping_path(d, id));
+            *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
+        }
+        Ok(())
+    })
 }
 
 /// The objects under `roots` of `d` that have to stay as they are when a step replaces what `replaced`
@@ -557,6 +698,39 @@ pub fn kept_under(d: &Document, roots: &[NodeId], replaced: &Replaced<'_>) -> Ha
         if let Some(n) = d.node(*id) {
             add_kept(n, PaintScope::of(d, *id), Change::expand(replaced), &mut kept);
         }
+    }
+    kept
+}
+
+/// [`kept_under`] once the paint of the groups in `roots` that can become art is art ([`painted_roots`]),
+/// found without making that art. Paint that makes too many objects or incomplete art stays too, and what it
+/// reaches is not found here.
+pub fn kept_beside_art(d: &Document, roots: &[NodeId], replaced: &Replaced<'_>) -> HashSet<NodeId> {
+    let mut kept = HashSet::new();
+    for id in roots {
+        if let Some(n) = d.node(*id) {
+            add_kept_once(n, PaintScope::of(d, *id), true, Change::expand(replaced), &mut kept);
+        }
+    }
+    kept
+}
+
+/// Those of the objects `ids` that [`before_leaving`] returns, found without making the art of any paint. Paint
+/// that makes too many objects or incomplete art stays too, and what it reaches is not found here. The keys of a
+/// blend count as members of a group, which its steps become in Expand.
+pub fn left_beside_art(d: &Document, ids: &[NodeId]) -> HashSet<NodeId> {
+    let paths = d.index_paths(ids.iter().copied());
+    let around: HashSet<NodeId> = ids.iter().filter_map(|id| outer_painted(d, paths.get(id)?)).map(|(id, _)| id).collect();
+    let mut kept = HashSet::new();
+    if around.is_empty() {
+        return kept;
+    }
+    let edited = edited_layer_with_overrides(d);
+    let targets: HashSet<NodeId> = ids.iter().copied().collect();
+    let replaced = |n: &Node| targets.contains(&n.id);
+    for n in around.iter().filter_map(|id| d.node(*id)) {
+        let paint_stays = edited.is_some_and(|layer| d.ancestry(n.id).is_some_and(|a| a.contains(&layer)));
+        add_kept_once(n, PaintScope::of(d, n.id), !paint_stays, Change::only(&replaced), &mut kept);
     }
     kept
 }
@@ -589,25 +763,37 @@ pub fn before_steps(d: &mut Document, n: &mut Node, scope: PaintScope) -> HashSe
     // The paint becomes art in the room that the steps leave, which the caller takes from its budget
     // with the art.
     let room = live::generation_left().unwrap_or_else(live::max_generated).saturating_sub(n.count_with_masks());
-    with_paint_budget(room, || before_replacing(d, n, scope, change))
+    if let Some(art) = art_leaving(d, n, scope, change, room) {
+        *n = art;
+        adopt(d, n);
+    }
+    let mut kept = HashSet::new();
+    add_kept(n, scope, change, &mut kept);
+    kept
 }
 
 /// Prepare `n`, art with `scope` that a Repeat placed, for expanding the sampled symbol instances in it, and
-/// with `nested` the Repeats too. Without it what is in a Repeat stays as it is. The objects this adds are
-/// taken from `left`. Returns the objects that stay.
-pub fn before_samples(d: &mut Document, n: &mut Node, scope: PaintScope, nested: bool, left: &mut usize) -> HashSet<NodeId> {
-    let sampled = |n: &Node| sampling_makes_art(n, false);
-    let change = if nested { Change::expand(&makes_sampled_art) } else { Change { in_repeats: false, ..Change::only(&sampled) } };
-    if finds(n, scope, true, change) {
+/// with `nested` the Repeats too. Without it what is in a Repeat stays as it is. The instances in `linked` stay
+/// linked ([`linked_in_envelopes`]). The objects this adds are taken from `left`. Returns the objects that stay.
+pub fn before_samples(
+    d: &mut Document,
+    n: &mut Node,
+    scope: PaintScope,
+    nested: bool,
+    linked: &HashSet<NodeId>,
+    left: &mut usize,
+) -> HashSet<NodeId> {
+    let sampled = |n: &Node| sampling_makes_art(n, false) && !linked.contains(&n.id);
+    // A placed document that is still live here has to stay, and is found in each copy.
+    let makes_art = |n: &Node| sampled(n) || is_placed(n) || repeats_sampled_but(n, linked);
+    let change = if nested { Change::expand(&makes_art) } else { Change { in_repeats: false, ..Change::only(&sampled) } };
+    if let Some(mut art) = art_leaving(d, n, scope, change, *left) {
         // Check how many nodes the finished art adds before adopting it.
-        let mut art = n.clone();
-        if with_paint_budget(*left, || paint_reaching(d, &mut art, scope, change)) {
-            let added = art.count_with_masks().saturating_sub(n.count_with_masks());
-            if added <= *left {
-                *left -= added;
-                adopt(d, &mut art);
-                *n = art;
-            }
+        let added = art.count_with_masks().saturating_sub(n.count_with_masks());
+        if added <= *left {
+            *left -= added;
+            adopt(d, &mut art);
+            *n = art;
         }
     }
     let mut kept = HashSet::new();
@@ -624,20 +810,19 @@ fn before_replacing(d: &mut Document, n: &mut Node, scope: PaintScope, change: C
     kept
 }
 
-/// Does expanding `n`, a copy that a Repeat placed, make art of a symbol instance with sampled colors?
-/// Also for a placed document: one that is still live here has to stay, and is found in each copy.
-fn makes_sampled_art(n: &Node) -> bool {
-    sampling_makes_art(n, false) || is_placed(n) || repeats_sampled(n)
-}
-
 /// Is `n` a Repeat whose copies can hold symbol instances with sampled colors, which become art?
 pub fn repeats_sampled(n: &Node) -> bool {
+    repeats_sampled_but(n, &HashSet::new())
+}
+
+/// [`repeats_sampled`] without counting the instances in `linked`.
+pub fn repeats_sampled_but(n: &Node, linked: &HashSet<NodeId>) -> bool {
     /// `samples`: a Repeat around `n` samples colors.
-    fn makes_art(n: &Node, samples: bool) -> bool {
+    fn makes_art(n: &Node, samples: bool, linked: &HashSet<NodeId>) -> bool {
         let samples = samples || matches!(&n.kind, NodeKind::Repeat(spec) if spec.samples_colors());
-        sampling_makes_art(n, samples) || n.children().into_iter().flatten().any(|c| makes_art(c, samples))
+        (sampling_makes_art(n, samples) && !linked.contains(&n.id)) || n.children().into_iter().flatten().any(|c| makes_art(c, samples, linked))
     }
-    matches!(n.kind, NodeKind::Repeat(_)) && makes_art(n, false)
+    matches!(n.kind, NodeKind::Repeat(_)) && makes_art(n, false, linked)
 }
 
 #[cfg(test)]
@@ -702,6 +887,126 @@ mod tests {
             let stays: Vec<NodeId> = before_targets(&mut d, &[NodeId(12)], limit).unwrap().into_iter().collect();
             assert_eq!(stays, kept, "limit {limit}");
             assert_eq!(d.node(NodeId(10)).unwrap().appearance.stroke().is_some(), limit == 0, "limit {limit}: the group's stroke");
+        }
+    }
+
+    /// A group with a stroke of its own that holds a square and `member`.
+    fn painted(id: u64, member: Node) -> Node {
+        let paint = Paint::solid(Color::rgb8(0, 0, 0));
+        let square =
+            Node::path(NodeId(id + 1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(paint.clone(), Paint::None, 0.0));
+        let mut group = Node::group(NodeId(id), vec![Arc::new(square), Arc::new(member)]);
+        group.appearance = Appearance::basic(Paint::None, paint, 1.0).into();
+        group
+    }
+
+    fn offset() -> Effect {
+        Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 2}), visible: true }
+    }
+
+    /// An object that stays because the paint of the group next to it does leaves the paint of the groups
+    /// further out alone. An object that this paint reaches too makes art of it.
+    #[test]
+    fn expand_leaves_the_paint_that_reaches_only_objects_that_stay() {
+        let instance = |id| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: craft_geom::Affine::IDENTITY });
+        let replaced = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. });
+        for (beside, changed) in [(None, vec![]), (Some(instance(40)), vec![NodeId(10)])] {
+            let mut inner = painted(20, instance(30));
+            inner.appearance.effects.push(offset());
+            let mut outer = painted(10, inner);
+            outer.children_mut().unwrap().extend(beside.map(Arc::new));
+            let mut paint = vec![];
+            collect_reaching_paint(&outer, PaintScope::default(), &replaced, &mut paint);
+            assert_eq!(paint.len(), changed.len(), "the strokes that Expand reports");
+            let mut d = Document::new(100.0, 100.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, outer).unwrap();
+            d.fix_next_id();
+            assert_eq!(kept_beside_art(&d, &[NodeId(10)], &replaced), HashSet::from([NodeId(30)]), "found before the paint becomes art");
+            let roots = painted_roots(&d, &[NodeId(10)], 1_024, &replaced);
+            assert_eq!(roots.iter().map(|(id, _)| *id).collect::<Vec<_>>(), changed);
+            put_painted(&mut d, roots).unwrap();
+            assert_eq!(kept_under(&d, &[NodeId(10)], &replaced), HashSet::from([NodeId(30)]));
+        }
+    }
+
+    /// A compound shape draws its area, so the stroke of a group around the shape does not reach the instance in it.
+    #[test]
+    fn an_instance_stays_only_where_paint_that_stays_reaches_it() {
+        let instance = || Node::new(NodeId(30), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: craft_geom::Affine::IDENTITY });
+        let replaced = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. });
+        let mut shape = Node::group(NodeId(20), vec![Arc::new(instance())]);
+        shape.extras_mut().compound_shape = true;
+        let cases = [
+            ("a stroke that becomes art", painted(10, instance()), false, vec![]),
+            ("a stroke that stays", painted(10, instance()), true, vec![NodeId(30)]),
+            ("a compound shape in the group", painted(10, shape), true, vec![]),
+        ];
+        for (what, mut group, reshaped, kept) in cases {
+            group.appearance.effects.extend(reshaped.then(offset));
+            let mut d = Document::new(100.0, 100.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group).unwrap();
+            d.fix_next_id();
+            let found: Vec<NodeId> = kept_beside_art(&d, &[NodeId(10)], &replaced).into_iter().collect();
+            assert_eq!(found, kept, "{what}");
+        }
+    }
+
+    /// [`left_beside_art`] finds the objects that [`before_leaving`] returns, and the document stays as it is.
+    #[test]
+    fn the_objects_left_are_found_without_making_art_of_paint() {
+        let member = || {
+            let paint = Paint::solid(Color::rgb8(0, 0, 0));
+            Node::path(NodeId(30), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), Appearance::basic(paint.clone(), paint, 2.0))
+        };
+        let mut hidden = member();
+        hidden.visible = false;
+        let mut inner = painted(20, member());
+        inner.appearance.effects.push(offset());
+        let cases = [
+            ("a stroke that becomes art", painted(10, member()), false, vec![]),
+            ("a stroke that stays", painted(10, member()), true, vec![NodeId(30)]),
+            ("a hidden member", painted(10, hidden), true, vec![]),
+            ("a stroke that stays, in a group with another", painted(10, inner), false, vec![NodeId(30)]),
+        ];
+        for (what, mut group, reshaped, left) in cases {
+            group.appearance.effects.extend(reshaped.then(offset));
+            let mut d = Document::new(100.0, 100.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group).unwrap();
+            d.fix_next_id();
+            let found: Vec<NodeId> = left_beside_art(&d, &[NodeId(30)]).into_iter().collect();
+            assert_eq!(found, left, "{what}");
+            let returned: Vec<NodeId> = before_leaving(&mut d, &[NodeId(30)], 1_024).unwrap().into_iter().collect();
+            assert_eq!(returned, left, "{what}: the command");
+        }
+    }
+
+    /// The same for the art of a blend's steps and of a Repeat's copies.
+    #[test]
+    fn steps_and_copies_keep_the_paint_that_reaches_only_objects_that_stay() {
+        let square = |id| {
+            let paint = Paint::solid(Color::rgb8(0, 0, 0));
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), Appearance::basic(paint, Paint::None, 0.0)))
+        };
+        // The effect of the live object inside shapes what the one around it draws.
+        let mut nested = Node::new(NodeId(31), NodeKind::Intertwine { children: vec![square(32), square(33)] });
+        nested.appearance.effects.push(offset());
+        let live = Node::new(NodeId(30), NodeKind::Intertwine { children: vec![Arc::new(nested), square(34)] });
+        let mut inner = painted(20, live);
+        inner.appearance.effects.push(offset());
+        let mut d = Document::new(100.0, 100.0);
+        d.raise_next_id(100);
+        let outer = painted(10, inner);
+        let (mut steps, mut copy) = (outer.clone(), outer.clone());
+        let kept = [
+            before_steps(&mut d, &mut steps, PaintScope::default()),
+            before_samples(&mut d, &mut copy, PaintScope::default(), true, &HashSet::new(), &mut 1_024),
+        ];
+        for (n, kept) in [steps, copy].iter().zip(kept) {
+            assert_eq!(n.appearance.items, outer.appearance.items, "the outer group keeps its stroke");
+            assert_eq!(kept.len(), 2, "the two live objects stay: {kept:?}");
         }
     }
 

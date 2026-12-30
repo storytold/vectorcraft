@@ -1807,6 +1807,55 @@ fn vector_exports_draw_a_reshaped_placed_file_with_its_own_brushes() {
     }
 }
 
+/// The canvas, an SVG export and Expand Appearance draw the brush art of a Repeat in a placed file alike:
+/// the flat nib is 10 pt wide on the upright copies, in the file as it is and in the file turned by 90°.
+#[test]
+fn exports_draw_the_copies_of_a_placed_files_repeat_as_the_canvas_does() {
+    use std::sync::Arc;
+
+    let dir = Folder::new("placed-nib-repeat");
+    let src = dir.file("repeat.vectorcraft");
+    let mut d = Document::new(200.0, 200.0);
+    let flat = vectorcraft_brush::Calligraphic { size: 10.0, roundness: 20.0, ..Default::default() };
+    let kind = vectorcraft_brush::BrushKind::Calligraphic(flat);
+    vectorcraft_brush::store(&mut d, &[vectorcraft_brush::Brush { name: "Nib".into(), kind }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Nib".into());
+    // Four lines 60 pt from the middle of the page.
+    let line = Node::path(d.alloc_id(), shapes::line((60.0, 40.0).into(), (140.0, 40.0).into()), look);
+    let repeat = vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(line)], 4, Some(60.0));
+    let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(repeat));
+    d.insert(Some(d.layers[0].id), 0, repeat).unwrap();
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let size = |doc: &Document| {
+        let art = doc.art_bounds().unwrap();
+        let ink = ink(doc, art.inflate(10.0, 10.0));
+        (ink.width(), ink.height())
+    };
+    for (angle, (width, height)) in [(0, (130.0, 122.0)), (90, (122.0, 130.0))] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        if angle != 0 {
+            s.execute("object.rotate", &json!({"ids": [id.0], "angle": angle})).unwrap();
+        }
+        let canvas = size(&s.doc().unwrap().doc);
+        let out = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
+        let file = json!({"name": "art.svg", "dataBase64": vectorcraft_format::base64_encode(out["text"].as_str().unwrap().as_bytes())});
+        let mut opened = Session::new();
+        opened.execute("document.open", &file).unwrap();
+        let exported = size(&opened.doc().unwrap().doc);
+
+        let params = json!({"moveH": 10});
+        s.execute("effect.apply", &json!({"ids": [id.0], "item": null, "effect": "distort.transform", "params": params})).unwrap();
+        s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+        let expanded = size(&s.doc().unwrap().doc);
+        for (what, (w, h)) in [("canvas", canvas), ("SVG", exported), ("expanded", expanded)] {
+            assert!((w - width).abs() < 2.0 && (h - height).abs() < 2.0, "{what} at {angle}°: {w} by {h}");
+        }
+    }
+}
+
 /// A Rasterize effect that a Transform effect after it moves makes an image of the art as the canvas
 /// draws it: a pattern whose tile is a placed file with an effect of its own keeps the symbol, the
 /// pattern or the linked image that the file is drawn with.
@@ -4276,6 +4325,85 @@ fn expanding_a_placed_document_keeps_the_results_of_random_effects() {
     }
 }
 
+/// The art of a placed file is smaller than its page, which the envelope around it maps from. Selected in the
+/// envelope and replaced by its art, it keeps its place and size, and the envelope stays.
+#[test]
+fn replacing_a_placed_document_in_an_envelope_keeps_its_look() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-in-envelope");
+    let mut d = Document::new(100.0, 50.0);
+    d.insert(Some(d.layers[0].id), 0, rect(502, 40.0, 60.0, look(RED))).unwrap();
+    d.raise_next_id(1000);
+    let src = dir.file("bar.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&d));
+    for command in ["object.expand", "links.embed"] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        // The placement covers x from 150 to 250.
+        let red = |s: &Session| {
+            let shown = picture(s);
+            (0..400).filter(|x| near(picture_at(&shown, *x, 150), RED)).collect::<Vec<_>>()
+        };
+        let before = red(&s);
+        assert_eq!((before.first(), before.last()), (Some(&190), Some(&209)), "{command}");
+        s.execute(command, &json!({"ids": [id.0]})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let mut envelopes = 0;
+        doc.walk(|n| envelopes += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
+        assert_eq!((doc.has_placed(), envelopes), (false, 1), "{command}");
+        assert_eq!(red(&s), before, "{command}");
+    }
+}
+
+/// Break Link on a placed document in an envelope that is in the art of a symbol, a pattern or an opacity mask
+/// leaves the box that the envelope maps from: the frame of a file placed at the bounds of its art, which
+/// has the stroke of that art in it.
+#[test]
+fn embedding_a_placed_document_in_a_stored_envelope_keeps_the_box_of_the_envelope() {
+    use std::sync::Arc;
+    use vectorcraft_doc::live::envelope_source;
+    let dir = Folder::new("placed-in-stored-envelope");
+    let mut d = Document::new(100.0, 50.0);
+    let paint = |c: [u8; 3]| Paint::solid(Color::rgb8(c[0], c[1], c[2]));
+    d.insert(Some(d.layers[0].id), 0, rect(502, 40.0, 60.0, Appearance::basic(paint(RED), paint(BLUE), 10.0))).unwrap();
+    d.raise_next_id(1000);
+    let src = dir.file("bar.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&d));
+    for stored in ["symbol", "pattern", "opacity mask"] {
+        let mut s = session();
+        let r = s.execute("file.place", &json!({"path": src, "crop": "bounding", "at": [200, 150]})).unwrap();
+        let id = NodeId(r["ids"][0].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let envelope = d.parent_of(id).unwrap();
+        let art = d.node(envelope).unwrap().clone();
+        let before = envelope_source(&art).unwrap().bounds;
+        d.remove(envelope).unwrap();
+        match stored {
+            "symbol" => d.symbols.push(vectorcraft_doc::Symbol { name: "Stored".into(), art: Arc::new(art), dynamic: false }),
+            "pattern" => d.patterns.push(vectorcraft_doc::PatternDef::new("Stored", vec![Arc::new(art)])),
+            _ => {
+                let mut owner = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+                owner.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                d.insert(Some(d.layers[0].id), 0, owner).unwrap();
+            }
+        }
+        let r = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["embedded"], json!([id.0]), "{stored}: {r}");
+        let doc = &s.doc().unwrap().doc;
+        let art = doc.stored_node(id).unwrap().0.geometric_bounds().unwrap();
+        assert!(art.width() < before.width() - 5.0, "{stored}: the art without its stroke is narrower than the frame: {art:?}");
+        let after = envelope_source(doc.stored_node(envelope).unwrap().0).unwrap().bounds;
+        for (got, had) in [(after.x0, before.x0), (after.y0, before.y0), (after.x1, before.x1), (after.y1, before.y1)] {
+            assert!((got - had).abs() < 1e-6, "{stored}: {before:?} became {after:?}");
+        }
+    }
+}
+
 /// New values for a Transform effect whose random results an expansion kept make it a plain one, also
 /// when the values it had, `randomSettled` included, are given with them. Hiding it, or giving it the
 /// values it has, does not.
@@ -4529,6 +4657,43 @@ fn replacing_a_placed_graph_frees_the_name_of_the_design_it_lacks() {
     s.execute("file.place", &json!({"path": complete, "link": false, "replace": true})).unwrap();
     let designs: Vec<_> = s.doc().unwrap().doc.graph_designs.iter().map(|g| g.name.as_str()).collect();
     assert_eq!(designs, ["Coin"]);
+}
+
+/// The art of a pattern and of a graph design keeps the values that random Transform effects take in the
+/// file when the file is placed without a link.
+#[test]
+fn random_transforms_in_patterns_and_graph_designs_keep_their_values_as_objects() {
+    use vectorcraft_doc::random_transform::{flag, num, share};
+
+    let dir = Folder::new("placed-random-definitions");
+    let [_, complete] = coin_graphs(&dir);
+    let mut d = vectorcraft_format::load(&std::fs::read(&complete).unwrap()).unwrap();
+    d.title = "placed-random-definitions".into();
+    let random = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 40, "random": true}), visible: true };
+    let mut tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), look(BLUE));
+    tile.appearance.effects.push(random.clone());
+    let design = Arc::make_mut(&mut d.graph_designs[0].art);
+    design.appearance.effects.push(random);
+    let in_file = [design.id, tile.id].map(|id| 40.0 * share(id.0, 2));
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Random tile", vec![Arc::new(tile)]));
+    let paint = Appearance::basic(Paint::Pattern { pattern: "Random tile".into(), xf: Default::default() }, Paint::None, 0.0);
+    let tiled = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 40.0)), paint);
+    d.insert(Some(d.layers[0].id), 0, tiled).unwrap();
+    let path = dir.file("random.vectorcraft");
+    write(&path, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    s.execute("file.place", &json!({"path": path, "link": false})).unwrap();
+    let mut moves = vec![];
+    s.doc().unwrap().doc.visit_stored(|n, _| {
+        for e in n.appearance.effects.iter().filter(|e| e.id == "distort.transform") {
+            assert!(!flag(&e.params, "random", false), "{} is still random", e.params);
+            moves.push(num(&e.params, "moveH", 0.0));
+        }
+    });
+    for want in in_file {
+        assert!(moves.iter().any(|got| (got - want).abs() < 1e-6), "{want} is not in {moves:?}");
+    }
 }
 
 /// A graph in the art of a brush names a design that the document lacks. A save for an older
@@ -5180,6 +5345,84 @@ fn transform_moves_in_nested_placed_documents_follow_the_transforms_around_them(
         assert!(whole.len() == 1 && stepped.len() == 1, "{kind}: {whole:?}, {stepped:?}");
         assert!(gap(&whole[0], &stepped[0]) < 1e-6, "{kind}, one level at a time: {stepped:?}, expected {whole:?}");
     }
+}
+
+/// A stretched document that shows another one in a turned group becomes objects. The document in it still
+/// follows the turn, as before, and also once the objects are saved and read back.
+#[test]
+fn a_nested_placed_document_follows_the_transforms_around_it_after_the_outer_one_becomes_objects() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-nested-saved");
+    let effect = |params| vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+    let mut d = Document::new(100.0, 50.0);
+    d.title = "placed-nested-saved-badge".into();
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look(RED));
+    art.appearance.effects.push(effect(json!({"moveH": 5, "moveV": 0})));
+    let badge = dir.file("badge.vectorcraft");
+    write_with_effect(&badge, d, art, "path");
+
+    let mut s = session();
+    let id = place(&mut s, &badge);
+    let mut d = Document::clone(&s.doc().unwrap().doc);
+    d.title = "placed-nested-saved-card".into();
+    let mut n = d.node(id).unwrap().clone();
+    let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+    p.xf = craft_geom::Affine::translate((60.0, 40.0));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+    group.appearance.effects.push(effect(json!({"rotate": 45})));
+    *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(group)];
+    let card = dir.file("card.vectorcraft");
+    write(&card, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let id = place(&mut s, &card);
+    s.edit("Stretch", |d, _| {
+        let NodeKind::PlacedDocument(p) = &mut d.node_mut(id).unwrap().kind else { panic!("a placed document") };
+        p.xf = craft_geom::Affine::scale_non_uniform(4.0, 1.0);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+    // The moves of the badge's art, and what the turn around the badge does.
+    let shown = |doc: &Document| {
+        let mut around = vec![];
+        doc.walk(|n| around.extend(matches!(n.kind, NodeKind::PlacedDocument(_)).then(|| n.extras().placed_around.as_deref().copied())));
+        let doc = doc.with_placed_art();
+        let mut moves: Vec<[f64; 2]> = vec![];
+        vectorcraft_render::effects::expand_live_deep(Some(&doc), doc.node(id).unwrap()).walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                moves.extend(n.appearance.effects.iter().map(|e| ["moveH", "moveV"].map(|k| e.params[k].as_f64().unwrap())));
+            }
+        });
+        (around, moves)
+    };
+    let objects = s.doc().unwrap().doc.clone();
+    let read = vectorcraft_format::load(&vectorcraft_format::save_file(&objects)).unwrap();
+    for (case, doc) in [("made", &*objects), ("read back", &read)] {
+        let (around, moves) = shown(doc);
+        assert!(matches!(around.as_slice(), [Some(_)]), "{case}: {around:?}");
+        let [[h, v]] = moves.as_slice() else { panic!("{case}: one move: {moves:?}") };
+        // The turn that stays on the group takes this move to where the file has it, stretched.
+        assert!((h - 12.5).abs() < 1e-6 && (v - 7.5).abs() < 1e-6, "{case}: {moves:?}");
+    }
+
+    // Without the turn around it, the badge is drawn as any placed document that is stretched.
+    let mut turned = None;
+    objects.walk(|n| {
+        let holds_badge = n.children().into_iter().flatten().any(|c| matches!(c.kind, NodeKind::PlacedDocument(_)));
+        if holds_badge && !n.appearance.effects.is_empty() {
+            turned = Some(n.id);
+        }
+    });
+    s.edit("Remove the turn", |d, _| {
+        d.node_mut(turned.unwrap()).unwrap().appearance.effects.clear();
+        Ok(())
+    })
+    .unwrap();
+    let (around, moves) = shown(&s.doc().unwrap().doc);
+    assert!(matches!(around.as_slice(), [None]), "{around:?}");
+    let [[h, v]] = moves.as_slice() else { panic!("one move: {moves:?}") };
+    assert!((h - 20.0).abs() < 1e-6 && v.abs() < 1e-6, "{moves:?}");
 }
 
 /// Live evaluation gives a symbol of a placed document as its art when the art has a pattern fill

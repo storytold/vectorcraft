@@ -17,6 +17,7 @@ use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeId, NodeKin
 use vectorcraft_flatten::symbols::SIZES_KEY;
 
 use super::edit::{editable_roots, outermost, roots_in_paint_order, selected_roots};
+use super::library::layers::FLOWS_BETWEEN_LAYERS;
 use super::object::check_shared_masks;
 use super::pathops::{remove_each, separate};
 use super::swatch::{anchor, names_param};
@@ -63,8 +64,8 @@ pub(super) use symbols::delete_unused_symbols;
 use symbols::selected_instances;
 pub(crate) use symbols::{
     DEFAULT_SPRAY_DENSITY, InstanceClip, Placement, SYMBOL_SET, art_symbols, expand_instances_under, expandable_instances, instance_in_place,
-    instances_fit, natural_size, normalize, place_xf, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, set_symbol, store_symbol,
-    unreferenced_symbol_name,
+    instances_fit, instances_outside_envelopes, natural_size, normalize, place_xf, sampled_instance_stays_linked, sampling_makes_art,
+    set_natural_size, set_symbol, store_symbol, unreferenced_symbol_name,
 };
 use symbols::{
     symbol_adjust, symbol_break_link, symbol_delete, symbol_duplicate, symbol_duplicate_linked, symbol_instance_reset_transform, symbol_list,
@@ -85,7 +86,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Brush Art",
             [],
             None,
-            "{ids?|id?} → {art: the object brush.new takes as a new scatter or art brush's art and as a new pattern brush's side tile (several objects become one group, in their stacking order), or null when nothing is selected or ids is empty; an id that names no object is an error}",
+            "{ids?|id?} → {art: the object brush.new takes as a new scatter or art brush's art and as a new pattern brush's side tile (several objects become one group, in their stacking order), or null when nothing is selected or ids is empty; an id that names no object is an error, warning?: area type in the art can flow around an object that was on another layer}",
             has_doc,
             brush_selection_art
         ),
@@ -202,7 +203,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Brush Strokes",
             [],
             None,
-            "{ids?|id?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace brushed paths, compound paths and compound shapes (in the selection; an object in a compound stands for it, as in brush.apply) with groups of the brush art; a compound shape's art follows the outline of the area its members make, and the shape stays editable in the group when it has a fill or a stroke without a brush, unless each copy of its Transform effect carries the raster effects listed before that effect, or those of the shape's fills and strokes, and a brushed stroke draws brush art: then each copy is a group with those effects, holding its paths (hidden fills and strokes without a brush as hidden paths) and brush art, where a painted row with a random Transform effect becomes the art it draws (refused when that row's effects cannot be applied in full); a brushed stroke that draws brush art on copies that carry no raster effects is refused before any edit when Transform Patterns or Scale Strokes & Effects is on in the Transform effect (hide or delete that effect first), and so is one that draws brush art when a geometry effect on the compound shape or its members can't be applied in full, as without its plug-in or past the effects budget (turn that effect off or make fewer copies first); visible Appearance effects on a visible, painted brushed stroke of a compound shape must be turned off or expanded with Expand Appearance first; visible painted brush rows must all be above or all below the other painting rows, preserving that order around one editable compound; interleaved paint is refused before any edit because it would require splitting that compound (hidden and unpainted rows do not affect order); a target naming a missing brush is refused before editing; replacements keep object visibility and composite each stroke row once → {ids, warning?: a stroke outline was too complex to trim}",
+            "{ids?|id?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace brushed paths, compound paths and compound shapes (in the selection; an object in a compound stands for it, as in brush.apply) with groups of the brush art; a compound shape's art follows the outline of the area its members make, and the shape stays editable in the group when it has a fill or a stroke without a brush, unless each copy of its Transform effect carries the raster effects listed before that effect, or those of the shape's fills and strokes, and a brushed stroke draws brush art: then each copy is a group with those effects, holding its paths (hidden fills and strokes without a brush as hidden paths) and brush art, where a painted row with a random Transform effect becomes the art it draws (refused when that row's effects cannot be applied in full); a brushed stroke that draws brush art on copies that carry no raster effects is refused before any edit when Transform Patterns or Scale Strokes & Effects is on in the Transform effect (hide or delete that effect first), and so is one that draws brush art when a geometry effect on the compound shape or its members can't be applied in full, as without its plug-in or past the effects budget (turn that effect off or make fewer copies first); visible Appearance effects on a visible, painted brushed stroke of a compound shape must be turned off or expanded with Expand Appearance first; visible painted brush rows must all be above or all below the other painting rows, preserving that order around one editable compound; interleaved paint is refused before any edit because it would require splitting that compound (hidden and unpainted rows do not affect order); a target naming a missing brush is refused before editing; replacements keep object visibility and composite each stroke row once, and take the object's text wrap options unless type would take too much work to wrap around the brush art, its outline has more than 20,000 anchors and subpaths and is larger than the object's, or a negative offset or inverted wrap has pieces with more than 800 anchors and subpaths together → {ids, warning?: a stroke outline was too complex to trim, or text wrap options were removed, warningDetails?}",
             has_selection,
             expand_brush
         ),
@@ -302,7 +303,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Symbol",
             [],
             None,
-            "{name | names: [name…], expandInstances?: true} delete a symbol (or several, in one undo step); its instances are expanded (or deleted with false), with the own fills and strokes of a group around one made paths as symbol.breakLink makes them; where they can't be, they paint the art too → nothing, or {warning, warningDetails: [the warnings]} when they do, or when expanded art lost the text wrap options of its instance because wrapping text around it would take too much work",
+            "{name | names: [name…], expandInstances?: true} delete a symbol (or several, in one undo step); its instances are expanded (or deleted with false), with the own fills and strokes of a group around one made paths as symbol.breakLink makes them; where they can't be, they paint the art too → nothing, or {warning, warningDetails: [the warnings]} when they do, or when expanded art lost the text wrap options of its instance, or area type in the art of a symbol, pattern, brush, graph design or opacity mask kept its line breaks, because wrapping text around it would take too much work",
             has_doc,
             symbol_delete
         ),
@@ -470,14 +471,26 @@ fn symbol_art_roots(s: &Session, p: &Value, keep_art: bool, cmd: &str) -> Result
     art_roots(s, p, cmd)
 }
 
-/// The objects `cmd` takes ([`art_roots`]) as one art node (a group for several objects), ids kept. What
-/// is made of the art holds a copy of an opacity mask for each object that shares it, so too many of them
-/// are an error ([`check_shared_masks`]).
-pub(crate) fn selection_art(s: &Session, p: &Value, cmd: &str) -> Result<Option<Node>> {
-    let d = &s.doc()?.doc;
+/// The objects `cmd` takes ([`art_roots`]) as one art node (a group for several objects), ids kept, joined
+/// as [`joined_art`] joins them. What is made of the art holds a copy of an opacity mask for each object
+/// that shares it, so too many of them are an error ([`check_shared_masks`]).
+pub(crate) fn selection_art(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Node>> {
     let roots = art_roots(s, p, cmd)?;
+    let d = &s.doc()?.doc;
     check_shared_masks(roots.iter().filter_map(|id| d.node(*id)))?;
-    Ok(as_one_art(roots.iter().filter_map(|id| d.node(*id).cloned()).collect()))
+    let (art, flows_between_layers) = joined_art(d, roots.iter().filter_map(|id| d.node(*id).cloned()).collect());
+    if flows_between_layers {
+        s.note_settled_warning(FLOWS_BETWEEN_LAYERS);
+    }
+    Ok(art)
+}
+
+/// The objects `nodes` of `d` as one art node ([`as_one_art`]), without the text wrap options that would
+/// make type flow around an object that was on another layer, and whether some still can
+/// ([`super::library::layers::join`]).
+fn joined_art(d: &Document, nodes: Vec<Node>) -> (Option<Node>, bool) {
+    let (nodes, flows_between_layers) = super::library::layers::join(d, nodes);
+    (as_one_art(nodes), flows_between_layers)
 }
 
 /// `nodes` as one art node (a group for several, in their order), ids kept.

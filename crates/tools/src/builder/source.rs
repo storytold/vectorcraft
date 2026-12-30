@@ -165,8 +165,9 @@ impl ArtSource {
         let shared = a.layers.len() == b.layers.len() && a.layers.iter().zip(&b.layers).all(|(a, b)| Arc::ptr_eq(a, b));
         // Which objects are on a locked artboard depends on the art around them too.
         if a.artboards.iter().chain(&b.artboards).any(|x| x.locked) {
-            // So does which of them are new there, which changes in place with the selection.
-            return shared && a.artboards == b.artboards && a.new_art.get() == b.new_art.get();
+            // So does which of them are new there, which changes in place with the selection. A symbol
+            // instance is on the artboards that the art of its symbol reaches.
+            return shared && a.artboards == b.artboards && a.new_art.get() == b.new_art.get() && a.same_symbol_art(b);
         }
         let mut around = HashMap::new();
         shared || self.roots.iter().all(|id| same_place(a, b, *id, &mut around))

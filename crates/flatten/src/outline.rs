@@ -15,7 +15,7 @@ use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::is_id_seeded as seeded;
 
 use crate::expand::{ItemImage, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, unexpanded_copy};
-use crate::wraps::note_dropped;
+use crate::wraps::{note_dropped, take_joinable_wrap};
 
 /// Paint identity carried through a Pathfinder operation.
 #[derive(Clone, Debug, PartialEq)]
@@ -239,8 +239,8 @@ pub fn outlined_stroke(
         }
         return Ok(Some(art));
     }
-    let outline =
-        vectorcraft_render::effects::stroke::try_outline_region(path, rule, st).map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))?;
+    // As close to the stroke as other outlines are where the art is placed.
+    let outline = vectorcraft_render::effects::try_live_outline_region(path, rule, st).map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))?;
     if outline.is_empty() {
         return Ok(None);
     }
@@ -707,7 +707,7 @@ pub fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node
 }
 
 /// Replace each leaf shape under `root` ([`leaves`]) by what `f` makes of it (`Ok(None)` keeps it),
-/// which takes the leaf's text wrap options ([`Node::take_text_wrap`]), or notes their loss
+/// which takes the leaf's text wrap options ([`take_joinable_wrap`]), or notes their loss
 /// ([`note_dropped`]).
 /// Returns the id now standing for `root` and how many leaves changed, or the first error.
 /// On error, earlier replacements stay in place. Call this inside an edit that rolls back.
@@ -729,14 +729,17 @@ pub fn replace_objects(
     let (mut replacement, mut changed) = (root, 0);
     for l in objects {
         let Some(mut new) = f(d, &l)? else { continue };
-        note_dropped(new.take_text_wrap(&l));
+        note_dropped(take_joinable_wrap(&mut new, &l));
         let nid = new.id;
-        let parent = d.parent_of(l.id);
+        let around = d.ancestry(l.id).unwrap_or_default();
         *d.node_mut(l.id).ok_or(EngineError::NoNode(l.id))? = new;
-        if let Some(bounds) = parent.and_then(|id| d.node_mut(id)).and_then(Node::extras_if_any).and_then(|extras| extras.clip_paint_bounds.as_mut())
-            && let Some(paint) = bounds.paint.iter_mut().find(|id| **id == l.id)
-        {
-            *paint = nid;
+        // Separated clipping paint stays out of the effect bounds of each group and layer that lists it.
+        for id in around.into_iter().filter(|id| *id != l.id) {
+            if d.node(id).and_then(Node::clip_paint_bounds).is_some_and(|bounds| bounds.paint.contains(&l.id))
+                && let Some(bounds) = d.node_mut(id).and_then(Node::extras_if_any).and_then(|extras| extras.clip_paint_bounds.as_mut())
+            {
+                bounds.paint.iter_mut().filter(|paint| **paint == l.id).for_each(|paint| *paint = nid);
+            }
         }
         changed += 1;
         if l.id == root {

@@ -1,11 +1,12 @@
 //! Helpers that make, place and paint art, for the engine's commands and the feature crates.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData};
 use vectorcraft_color::cms;
 use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, CharPosition, ColorMode, DocSetup, Document, Node, NodeKind, Scaling, StrokeLayer, TextObject};
+use vectorcraft_doc::{Appearance, CharPosition, ColorMode, DocSetup, Document, Effect, Node, NodeId, NodeKind, Scaling, StrokeLayer, TextObject};
 
 /// A superscript or subscript in `setup`'s proportions.
 pub fn position_in(setup: &DocSetup, p: CharPosition) -> CharPosition {
@@ -100,13 +101,29 @@ pub fn doc_cms(d: &vectorcraft_doc::Document) -> Arc<cms::Cms> {
 /// opacity masks go along, and so do the strokes in the art of its symbol instances and the pattern
 /// tiles the instances put on that art. The caller places the rest of the symbols' art.
 pub fn placed(mut node: Node, m: Affine) -> Node {
-    let scaling = Scaling { strokes: true, effects: Some(vectorcraft_effects::scale_effect), symbol_art_strokes: true, ..Default::default() };
-    vectorcraft_doc::pattern::place_art(&mut node, m, scaling);
-    each_mut(&mut node, &mut |n| {
+    place(&mut node, m, vectorcraft_effects::scale_effect);
+    node
+}
+
+/// [`placed`] for `node`, the art of a placed document that becomes objects of `d`: its effects follow a
+/// placement that turns the art or scales it unevenly, as the canvas draws them
+/// ([`vectorcraft_effects::place_as_objects`]). `within` is the placed document, when effects reshape its
+/// art.
+pub fn placed_as_objects(d: &mut Document, mut node: Node, m: Affine, within: Option<&Node>) -> Node {
+    if vectorcraft_effects::place_as_objects(&mut node, d, m, within, |n, scale| place(n, m, scale)) {
+        vectorcraft_effects::fresh_ids(d, &mut node, &mut HashSet::from([NodeId(0)]));
+    }
+    node
+}
+
+/// Move and scale `node` by `m` ([`placed`]), with the distances of its effects scaled by `effects`.
+fn place(node: &mut Node, m: Affine, effects: fn(&mut Effect, f64)) {
+    let scaling = Scaling { strokes: true, effects: Some(effects), symbol_art_strokes: true, ..Default::default() };
+    vectorcraft_doc::pattern::place_art(node, m, scaling);
+    each_mut(node, &mut |n| {
         vectorcraft_doc::pattern::transform_pattern_paints(n, m);
         place_override_tiles(n, m);
     });
-    node
 }
 
 /// Visit `n` and every descendant (children and opacity-mask art) mutably.

@@ -1,0 +1,7 @@
+# The Shape Builder follows changed symbols, and copies of a clip group keep its region
+
+While an artboard is locked, the Shape Builder reads the selected art again after any edit of the art or of a symbol, and after such an edit when the fonts, plug-ins or placed files changed. A symbol instance whose art grew onto the locked artboard locks the group around it, so that group gives no shapes any more.
+
+When a new shape comes between the members of a clip group in a Live Paint or Shaper group, both copies of the clip group clip to the same region under a plug-in effect of the clipping path, as the effect is given all the path's fills and strokes in each. The same goes for a plug-in or geometry effect of the clip group, or of a group around it, that takes the strokes. Under a plug-in effect of the clipping path or of a group of its pieces, the fills that the lower copy paints leave the hidden stroke out, as those of the clipping path do. There is one exception: with an Outline Stroke effect on the group of pieces, the hidden stroke stays with the fills of the lower copy, so they can have another shape than in the clip group before the split.
+
+Clipping type is not covered: under a plug-in effect, or in a clip group with a plug-in or geometry effect that takes the strokes on it or on a group around it, each copy of clipping type loses the fills or strokes that it hides, and its region can change.

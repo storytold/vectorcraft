@@ -294,17 +294,18 @@ impl SlicedArt {
     }
 }
 
-/// A clipping path in symbol art that clips by the overlap of its members
-/// ([`Node::clips_by_overlap`]).
+/// A clipping path in symbol art that clips by the overlap of members, its own or those of a group in it
+/// ([`Node::holds_clip_overlap`]), or such a group in one.
 #[derive(Debug)]
 struct SlicedOverlap {
-    /// A clip group of the clipping path alone.
-    mask: Node,
+    /// The clipping path, or the group in it.
+    clip: Arc<Node>,
     /// The box that decides which cells it reaches ([`SymbolBoxes::slicing_box`]).
     slicing: Rect,
-    /// The quick box of `mask`.
-    drawn: Rect,
-    /// Its visible members.
+    /// The box of the region it clips to in the art. `None` when its members do not overlap there.
+    drawn: Option<Rect>,
+    /// What it clips to where all of these overlap: the visible members of a group that clips by
+    /// their overlap, or the one region of a clipping path.
     members: Vec<SlicedArt>,
 }
 
@@ -315,7 +316,7 @@ impl SlicedOverlap {
     /// when the boxes share nothing.
     fn estimate(&self, cells: &NineSliceMap, sides: &dyn Fn(Rect) -> Rect, piece: &dyn Fn(&SlicedPiece) -> Rect) -> Option<Rect> {
         if let [cell] = cells.cells_reached(self.slicing)[..] {
-            return Some(cell.transform_rect_bbox(self.drawn));
+            return self.drawn.map(|drawn| cell.transform_rect_bbox(drawn));
         }
         let mut boxes = self.members.iter().map(|m| m.placed(sides, piece, &|o| o.estimate(cells, sides, piece)));
         let first = boxes.next()??;
@@ -1075,6 +1076,14 @@ impl Document {
     /// Measurements for the last [`KEPT_SETS`] sets of symbols are kept.
     pub(crate) fn kept_symbol_boxes(&self) -> KeptBoxes<'_> {
         self.kept_boxes(false)
+    }
+
+    /// Do this document and `other` measure the instances of a symbol by the same art? Compares what
+    /// the measurements of [`Self::kept_symbol_boxes`] depend on, the art by identity, and measures
+    /// nothing.
+    pub fn same_symbol_art(&self, other: &Self) -> bool {
+        let inputs = outside_inputs();
+        KeptKey::of(self, inputs).is_of(other, inputs)
     }
 
     /// The boxes to measure `art` by when it shows a symbol instance, its opacity masks left out, and
@@ -3656,7 +3665,8 @@ impl<'a> SymbolBoxes<'a> {
             measured.filter(|_| !self.geometric_work_limit_hit() && !self.copy_limited.get()).unwrap_or_else(|| quick(piece))
         };
         let measured_overlap = |overlap: &SlicedOverlap| {
-            let measured = self.measure_in_cells(&overlap.mask, Nesting::default(), page, to_axes);
+            let mask = Node::new(crate::NodeId(0), NodeKind::Group { children: vec![Arc::clone(&overlap.clip)], clip: true });
+            let measured = self.measure_in_cells(&mask, Nesting::default(), page, to_axes);
             if self.geometric_work_limit_hit() || self.copy_limited.get() { quick_overlap(overlap) } else { measured }
         };
         let placed = parts.placed(&sides, &measured_piece, &measured_overlap).unwrap_or_else(|| sides(art));
@@ -3766,28 +3776,17 @@ impl<'a> SymbolBoxes<'a> {
     fn sort_sliced(&self, n: &Node, painted: bool, depth: u32, parts: &mut SlicedArt) {
         match &n.kind {
             NodeKind::Group { .. } | NodeKind::Layer { .. } if depth < MAX_SLICE_DEPTH && n.clips() => {
-                let Some(mut clip) = n.clipping_path() else { return };
-                while let Some(nested) = clip.clipping_path() {
-                    clip = nested;
-                }
-                let sort = |clip: &Arc<Node>, parts: &mut SlicedArt| {
-                    let sources = clip.clip_sources().unwrap_or_else(|| if clip.has_clip_shapes() { vec![clip] } else { vec![] });
-                    sources.into_iter().for_each(|c| self.sort_sliced_object(c, true, true, depth + 1, parts));
-                };
-                if !clip.clips_by_overlap() {
-                    return sort(clip, parts);
-                }
-                let members = clip.children().into_iter().flatten().filter(|c| c.visible).map(|c| {
-                    let mut member = SlicedArt::default();
-                    sort(c, &mut member);
-                    member
-                });
-                let members: Vec<SlicedArt> = members.collect();
-                if members.iter().all(|m| m.pieces.is_empty()) {
-                    parts.cut = craft_geom::union_opt(parts.cut, n.geometric(Some(self)));
-                } else if let (Some(slicing), Some(drawn), Some(mask)) = (self.slicing_box(n), n.geometric(Some(self)), n.clipping_path()) {
-                    let mask = Node::new(crate::NodeId(0), NodeKind::Group { children: vec![Arc::clone(mask)], clip: true });
-                    parts.overlaps.push(SlicedOverlap { mask, slicing, drawn, members });
+                let Some(clip) = n.clipping_path() else { return };
+                let mut region = SlicedArt::default();
+                self.sort_sliced_clip(clip, depth, &mut region);
+                if region.overlaps.is_empty() {
+                    parts.cut = craft_geom::union_opt(parts.cut, region.cut);
+                    parts.pieces.append(&mut region.pieces);
+                } else if let Some(slicing) = self.slicing_box(n) {
+                    // The guides place the whole region when it lies in one cell, and else the members of the
+                    // clipping path one by one.
+                    let drawn = n.geometric(Some(self));
+                    parts.overlaps.push(SlicedOverlap { clip: Arc::clone(clip), slicing, drawn, members: vec![region] });
                 }
             }
             NodeKind::Group { .. } | NodeKind::Layer { .. } if depth < MAX_SLICE_DEPTH => {
@@ -3800,6 +3799,36 @@ impl<'a> SymbolBoxes<'a> {
                 children.iter().for_each(|c| self.sort_sliced(c, painted, depth + 1, parts));
             }
             _ => self.sort_sliced_object(n, false, painted, depth, parts),
+        }
+    }
+
+    /// Add the objects that shape the region of `clip`, a clipping path or a member of one, at nesting
+    /// depth `depth`, to `parts` ([`Self::sort_sliced`]). A group that clips to where its members overlap
+    /// adds that overlap, also as a member of another group ([`Node::holds_clip_overlap`]).
+    fn sort_sliced_clip(&self, clip: &Arc<Node>, depth: u32, parts: &mut SlicedArt) {
+        let mut shape = clip;
+        while let Some(nested) = shape.clipping_path() {
+            shape = nested;
+        }
+        if depth >= MAX_SLICE_DEPTH || !shape.holds_clip_overlap() {
+            let sources = shape.clip_sources().unwrap_or_else(|| if shape.has_clip_shapes() { vec![shape] } else { vec![] });
+            return sources.into_iter().for_each(|c| self.sort_sliced_object(c, true, true, depth + 1, parts));
+        }
+        if !shape.clips_by_overlap() {
+            return shape.clip_members().for_each(|c| self.sort_sliced_clip(c, depth + 1, parts));
+        }
+        let members = shape.clip_members().map(|c| {
+            let mut member = SlicedArt::default();
+            self.sort_sliced_clip(c, depth + 1, &mut member);
+            member
+        });
+        let members: Vec<SlicedArt> = members.collect();
+        let drawn = clip.clip_box(Some(self));
+        if members.iter().all(|m| m.pieces.is_empty() && m.overlaps.is_empty()) {
+            parts.cut = craft_geom::union_opt(parts.cut, drawn);
+        } else if let Some(slicing) = self.slicing_box(clip) {
+            // Members that do not overlap in the art can do so once the guides place them apart.
+            parts.overlaps.push(SlicedOverlap { clip: Arc::clone(clip), slicing, drawn, members });
         }
     }
 
@@ -8947,14 +8976,18 @@ mod tests {
         let frame = hidden(wide.clone());
         let mut mask = Node::group(d.alloc_id(), vec![Arc::new(wide.clone()), Arc::new(patterned)]);
         mask.extras_mut().clip_intersect = true;
-        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(wide)], clip: true });
-        symbol(&mut d, "Masked", vec![clipped, frame]);
-        d.set_symbol_nine_slice("Masked", Some(crate::SymbolNineSlice::default()));
-        // The wide path is cut from x 0 to 120, and the patterned one from 5 to 85, as a clipping path
-        // keeps its shape whatever its paint.
-        let n = instance(&mut d, "Masked", Affine::scale_non_uniform(3.0, 1.0));
-        for got in corner_boxes(&d, &n) {
-            assert!(near(got, Rect::new(5.0, 0.0, 85.0, 10.0)), "{got:?}");
+        // The same region comes from a group that holds the group of the two.
+        let holder = Node::group(d.alloc_id(), vec![Arc::new(mask.clone())]);
+        for (name, mask) in [("Masked", mask), ("Held", holder)] {
+            let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(wide.clone())], clip: true });
+            symbol(&mut d, name, vec![clipped, frame.clone()]);
+            d.set_symbol_nine_slice(name, Some(crate::SymbolNineSlice::default()));
+            // The wide path is cut from x 0 to 120, and the patterned one from 5 to 85, as a clipping path
+            // keeps its shape whatever its paint.
+            let n = instance(&mut d, name, Affine::scale_non_uniform(3.0, 1.0));
+            for got in corner_boxes(&d, &n) {
+                assert!(near(got, Rect::new(5.0, 0.0, 85.0, 10.0)), "{name}: {got:?}");
+            }
         }
     }
 

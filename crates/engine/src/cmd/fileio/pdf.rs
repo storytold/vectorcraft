@@ -1374,6 +1374,8 @@ fn encode_carrying_at(
     for warning in drawn.into_iter().chain(prepared) {
         super::encode::add_note(&mut notes, Note::loss(warning));
     }
+    // The editing copy tells of its own effects left incomplete.
+    let left_out = left_out.incomplete_effects_over(&art, Some(&shown), super::HeldArt::with_hidden(hidden));
     let left_out = if blend_steps_in_copy { left_out } else { left_out.blend_steps_over(&art, &shown, hidden) };
     let lost = super::super::rasterfx::left_out_warnings(left_out, notes.iter().map(|n| n.text.as_str()));
     notes.extend(lost.into_iter().map(Note::loss));
@@ -1520,7 +1522,7 @@ pub(crate) fn pdf_art<'a>(doc: &'a Document, set: &PdfSettings) -> Cow<'a, Docum
 /// print, at any depth, hidden and emptied, without their appearance and opacity mask, so the
 /// symbols and patterns that only they or their art name count as unused. The clipping path of a clip
 /// group stays as it is. `None` when it holds none.
-fn without_left_out(nodes: &[Arc<Node>], non_printing: bool) -> Option<Vec<Arc<Node>>> {
+pub(super) fn without_left_out(nodes: &[Arc<Node>], non_printing: bool) -> Option<Vec<Arc<Node>>> {
     let mut out: Option<Vec<Arc<Node>>> = None;
     for (i, n) in nodes.iter().enumerate() {
         let left_out = matches!(n.kind, NodeKind::Layer { template, printable, .. } if template || !(printable || non_printing));
