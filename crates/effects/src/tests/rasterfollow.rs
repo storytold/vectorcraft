@@ -4726,8 +4726,9 @@ fn crop_marks_on_copies_of_area_type_go_around_its_frame() {
 }
 
 /// The crop marks on copies of area type go around its painted frame where the frame's own Transform
-/// effect draws it, on the type alone, in a group and as the frame and the characters apart. The
-/// effect of a hidden frame does not move them.
+/// effect draws it, on the type alone and in a group. With the frame and the type apart, they go around
+/// the area of the type too, as the marks of the group without copies do. The effect of a hidden frame
+/// does not move them.
 #[test]
 fn crop_marks_on_copies_of_area_type_go_around_its_moved_frame() {
     if !fonts() {
@@ -4750,18 +4751,24 @@ fn crop_marks_on_copies_of_area_type_go_around_its_moved_frame() {
     let marks = marks_in(&evaluated(&area(true, copied())));
     assert_eq!(marks.len(), 2);
     assert!(marks.iter().all(|m| m.x1 >= 500.0), "around the moved frame: {marks:?}");
-    let apart = area(true, copied()).separate_type_path().unwrap();
-    let grouped = group(388, vec![area(true, vec![])], copied());
-    for (what, n) in [("apart", apart), ("in a group", grouped)] {
-        let other = marks_in(&evaluated(&n));
-        assert!(rects_near(&other, &marks), "{what}: {other:?}, not {marks:?}");
-    }
-    // A turned and scaled copy has the frame where its marks are, as the frame and characters apart do.
+    let other = marks_in(&evaluated(&group(388, vec![area(true, vec![])], copied())));
+    assert!(rects_near(&other, &marks), "in a group: {other:?}, not {marks:?}");
+    let apart = |effects: Vec<Effect>| area(true, effects).separate_type_path().unwrap();
+    let other = marks_in(&evaluated(&apart(copied())));
+    // The area starts at 5 and the first character at 8.6.
+    let wider = marks[1].x0 - other[1].x0;
+    assert!((wider - 3.6).abs() < 0.01, "apart: {other:?}, beside {marks:?}");
+    let around: Vec<Rect> = marks.iter().map(|m| Rect { x0: m.x0 - wider, ..*m }).collect();
+    assert!(rects_near(&other, &around), "apart: {other:?}, not {around:?}");
+    // A turned and scaled copy has the frame where its marks are, as the frame and the type apart do. The
+    // wider side of those is below it, twice as wide.
     let turned = || vec![crop_marks(), transform(json!({"rotate": 90, "scaleH": 200, "scaleV": 200, "moveV": 2000, "copies": 1}))];
     let art = evaluated(&area(true, turned()));
     let marks = marks_in(&art);
-    let apart = marks_in(&evaluated(&area(true, turned()).separate_type_path().unwrap()));
-    assert!(marks.len() == 2 && rects_near(&apart, &marks), "turned: {apart:?}, not {marks:?}");
+    let apart = marks_in(&evaluated(&apart(turned())));
+    let [turned, one] = marks[..] else { panic!("two sets of marks: {marks:?}") };
+    let around = [Rect { y1: turned.y1 + 2.0 * wider, ..turned }, Rect { x0: one.x0 - wider, ..one }];
+    assert!(rects_near(&apart, &around), "turned: {apart:?}, not {around:?}");
     let mut moves = 0;
     art.walk(&mut |c| moves += usize::from(crate::has_geometry(&c.appearance.effects)));
     assert_eq!(moves, 0, "no frame in the copies has its move still to run");
@@ -5571,7 +5578,9 @@ fn clipped_symbol_copies_keep_their_crop_marks_at_the_horizon() {
 fn a_hidden_3d_object_in_a_symbol_leaves_each_copy_in_perspective_its_crop_marks() {
     let mut d = Document::new(800.0, 800.0);
     let (n, shown) = instance(401, vec![crop_marks(), transform(json!({"moveH": 300, "copies": 1}))]);
-    let solid = square(902, vec![fx(crate::EXTRUDE, json!({"depth": 60, "rotationY": 30, "render": {"mode": "shaded"}}))]);
+    // Hidden members count in the box of a group, so the object is inside the shown square.
+    let mut solid = square(902, vec![fx(crate::EXTRUDE, json!({"depth": 60, "rotationY": 30, "render": {"mode": "shaded"}}))]);
+    solid.transform(Affine::scale(0.1), false);
     let mut hidden = group(903, vec![solid], vec![]);
     hidden.visible = false;
     d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(group(904, vec![shown, hidden], vec![])) });

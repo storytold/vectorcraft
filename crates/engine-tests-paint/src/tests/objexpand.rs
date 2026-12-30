@@ -689,18 +689,18 @@ fn an_adjustment_of_shaded_and_reshaped_art_keeps_its_colors_when_expanded() {
 }
 
 /// A group with Transform and Invert Colors holds two red symbol instances. The first one (20..40 across)
-/// turns its Rasterize image: it stays an instance on the canvas and keeps the red of its symbol. The second
-/// one (100..120 across) has Offset Path and becomes cyan. Expand Appearance keeps both colors, also when the
-/// Transform effect makes copies that each have a shadow.
+/// turns its Rasterize image and stays an instance on the canvas. The second one (100..120 across) has Offset
+/// Path. Both become cyan, and Expand Appearance keeps that color, also when the Transform effect makes
+/// copies that each have a shadow.
 #[test]
-fn a_placed_image_of_an_instance_keeps_its_colors_beside_a_recolored_one_when_expanded() {
+fn a_placed_image_of_an_instance_takes_the_adjustment_beside_a_reshaped_one_when_expanded() {
     let invert = ("adjust.curves", json!({"points": "0,255 255,0"}));
     let shadow = ("stylize.dropShadow", json!({"x": 60, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
     let moved = ("distort.transform", json!({"moveV": 100}));
     let copied = ("distort.transform", json!({"moveV": 100, "copies": 1}));
     let image = [("rasterize", json!({"useDocumentResolution": false, "resolution": 72})), ("distort.transform", json!({"rotate": 90}))];
     let offset = [("path.offsetPath", json!({"offset": 6}))];
-    let (red, cyan) = ([255, 0, 0, 255], [0, 255, 255, 255]);
+    let cyan = [0, 255, 255, 255];
     for (what, effects, rows) in
         [("moved", vec![moved, invert.clone()], vec![130]), ("copies with shadows", vec![shadow, copied, invert], vec![30, 130])]
     {
@@ -724,7 +724,7 @@ fn a_placed_image_of_an_instance_keeps_its_colors_beside_a_recolored_one_when_ex
         let after = render(&s);
         for (state, image) in [("drawn", &before), ("expanded", &after)] {
             for y in &rows {
-                assert_eq!([30, 110].map(|x| image.pixel(x, *y)), [red, cyan], "{what}, {state}, at {y}");
+                assert_eq!([30, 110].map(|x| image.pixel(x, *y)), [cyan; 2], "{what}, {state}, at {y}");
             }
         }
         assert!(node(&s, NodeId(group)).appearance.effects.is_empty(), "{what}: no effects are left on the group");

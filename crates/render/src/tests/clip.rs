@@ -3161,11 +3161,20 @@ fn artboard_bounds_clipping_add_uses_the_results_transform_reference_box() {
 
 #[test]
 fn artboard_bounds_empty_clipping_intersect_keeps_crop_marks() {
+    let marks = || vectorcraft_doc::Effect { id: "cropMarks".into(), params: serde_json::json!({}), visible: true };
+    // Marks after the effects go around what those leave, which is nothing here.
     let mut d = clipping_layer_with("pathfinder.intersect");
-    Arc::make_mut(&mut d.layers[0]).appearance.effects.extend([
-        vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveV": 200}), visible: true },
-        vectorcraft_doc::Effect { id: "cropMarks".into(), params: serde_json::json!({}), visible: true },
-    ]);
+    let down = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveV": 200}), visible: true };
+    Arc::make_mut(&mut d.layers[0]).appearance.effects.extend([down, marks()]);
+    let image = Renderer::new().render(&d, 700, 400, Affine::translate((50.0, 50.0)), &RenderOptions::default());
+    assert_eq!(drawn_pixels(&image, 0..700, 0..400), 0, "no marks around an empty result");
+    let page = Rect::new(-50.0, -50.0, 650.0, 350.0);
+    let on = crate::encode::art_bounds_on(&d, page);
+    assert_eq!((on, Renderer::new().art_bounds_on(&d, page)), (None, None), "both entry points find nothing drawn");
+
+    // Marks before Intersect go around the members, and still draw.
+    let mut d = clipping_layer_with("pathfinder.intersect");
+    Arc::make_mut(&mut d.layers[0]).appearance.effects.insert(0, marks());
     let art = crate::effects::evaluate_container(Some(&d), &d.layers[0]).unwrap();
     assert!(art.children().unwrap().is_empty(), "Intersect leaves no evaluated members");
     let image = Renderer::new().render(&d, 700, 400, Affine::translate((50.0, 50.0)), &RenderOptions::default());

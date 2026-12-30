@@ -227,14 +227,15 @@ fn a_solid_member_keeps_its_path_whole_and_only_keeps_needed_fill_parts() {
     for (member, needs_part) in [(closed, true), (moved, false)] {
         let mut art = Node::group(NodeId(8), vec![Arc::new(member)]);
         crate::group::members_before_plane(None, &mut art, false, true);
+        // An effect makes a compound path of a path with several subpaths. Its members have no paint.
         let mut paths = vec![];
         art.walk(&mut |c| {
-            if c.path_data().is_some() {
+            if crate::reshape::leaf_geometry(c).is_some() && !c.appearance.items.is_empty() {
                 paths.push(c.clone());
             }
         });
-        let [path] = paths.as_slice() else { panic!("one path supplies the solid") };
-        let geometry = path.path_data().unwrap();
+        let [path] = paths.as_slice() else { panic!("one path supplies the solid, not {paths:?}") };
+        let (geometry, _) = crate::reshape::leaf_geometry(path).unwrap();
         assert_eq!(geometry.subpaths.len(), 2);
         assert_eq!(geometry.subpaths.iter().all(|sp| sp.closed), needs_part);
         let AppearanceItem::Fill(fill) = &path.appearance.items[0] else { panic!("the fill comes first") };
@@ -271,7 +272,7 @@ fn the_copies_of_a_group_with_a_shadow_each_keep_its_stroke_in_a_solid() {
     let (mut squares, mut strokes) = (0, 0);
     art.walk(&mut |c| {
         squares += usize::from(c.path_data().is_some());
-        strokes += usize::from(c.appearance.stroke().is_some());
+        strokes += usize::from(c.appearance.has_drawn_stroke());
     });
     assert_eq!((squares, strokes), (3, 3));
     let copies = art.children().unwrap()[0].as_ref();

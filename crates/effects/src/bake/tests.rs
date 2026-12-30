@@ -260,10 +260,10 @@ fn a_moving_groups_adjustment_recolors_the_instance_reshaped_in_it() {
 }
 
 /// Beside a reshaped instance, whose art takes the group's adjustment, an instance whose Transform effect
-/// places its Rasterize image keeps the colors of its symbol, as on the canvas, where it stays an instance.
-/// The export makes paths of both, moved by the group, also when the first is in a group of its own.
+/// places its Rasterize image takes it too, as on the canvas, where it stays an instance. The export makes
+/// paths of both, moved by the group, also when the first is in a group of its own.
 #[test]
-fn a_placed_image_of_an_instance_keeps_its_colors_beside_a_recolored_one() {
+fn a_placed_image_of_an_instance_takes_the_adjustment_beside_a_reshaped_one() {
     let image = [(crate::RASTERIZE, json!({})), ("distort.transform", json!({"rotate": 90}))];
     let effects = [("distort.transform", json!({"moveH": 30.0})), (crate::addons::color::INVERT, json!({}))];
     let placed = with_effects(instance(51, "Mark", craft_geom::Affine::IDENTITY), &image);
@@ -274,7 +274,7 @@ fn a_placed_image_of_an_instance_keeps_its_colors_beside_a_recolored_one() {
         add_symbol(&mut d, "Mark", blue_square(2, 10.0));
         let baked = bake_document(&d).unwrap();
         let fills: Vec<String> = path_fills(&baked).iter().map(Color::to_hex).collect();
-        assert_eq!(fills, ["#0000ff", "#ffff00"], "{what}");
+        assert_eq!(fills, ["#ffff00", "#ffff00"], "{what}");
         let (mut instances, mut lefts) = (0, vec![]);
         baked.walk(|n| match n.kind {
             NodeKind::SymbolInstance { .. } => instances += 1,
@@ -464,15 +464,16 @@ fn a_vector_bevel_on_an_instance_or_an_image_makes_no_facets_of_its_art() {
     }
 }
 
-/// The canvas makes a group of a symbol instance that Offset Path reshapes in a Repeat. That group takes no
-/// Vector Bevel, as the instance alone has no facets.
+/// The canvas makes a group of a symbol instance that Offset Path reshapes in a Repeat that a Transform
+/// effect moves. That group takes no Vector Bevel, as the instance alone has no facets.
 #[test]
 fn a_repeated_instance_with_a_vector_bevel_has_no_facets_on_the_canvas() {
     let effects = [("path.offsetPath", json!({"offset": 8.0})), (crate::VECTOR_BEVEL, json!({}))];
     let repeat = grid(with_effects(instance(52, "Mark", craft_geom::Affine::IDENTITY), &effects));
-    let mut d = doc_with(repeat.clone());
+    let moved = with_effects(Node::group(NodeId(50), vec![Arc::new(repeat)]), &[("distort.transform", json!({"moveH": 30.0}))]);
+    let mut d = doc_with(moved.clone());
     add_symbol(&mut d, "Mark", blue_square(2, 10.0));
-    let art = crate::canvas_art(Some(&d), &repeat, None).unwrap();
+    let art = crate::drawn_container(Some(&d), &moved).unwrap();
     let (mut paths, mut beveled) = (0, 0);
     art.walk(&mut |n| {
         paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
@@ -698,8 +699,18 @@ fn an_adjustment_recolors_the_fallback_faces_of_rendered_revolve() {
         let adjusted = with_effects(plain.clone(), &[(crate::addons::color::INVERT, json!({}))]);
         let d = doc_with(adjusted.clone());
         assert!(adjusts_evaluated_art(Some(&d), &adjusted));
-        let inverted = path_fills(&bake_document(&d).unwrap());
-        let plain = path_fills(&bake_document(&doc_with(plain)).unwrap());
+        // Smooth shading gives a lit face a gradient.
+        let face_colors = |d: &Document| {
+            let mut out = vec![];
+            bake_document(d).unwrap().walk(|n| match n.appearance.fill_paint() {
+                Paint::Solid { color, .. } => out.push(color),
+                Paint::Gradient(g) => out.extend(g.gradient.stops.iter().map(|s| s.color)),
+                _ => {}
+            });
+            out
+        };
+        let inverted = face_colors(&d);
+        let plain = face_colors(&doc_with(plain));
         let shades: std::collections::BTreeSet<_> = plain.iter().map(Color::to_hex).collect();
         assert!(shades.len() > 1, "{shades:?}");
         assert_eq!(inverted.len(), plain.len());
@@ -4132,7 +4143,8 @@ fn placed_with_small_art(key: &str, id: u64, x: f64) -> Node {
     };
     let art = Node::path(NodeId(1), shapes::rectangle(Rect::new(10.0, 5.0, 20.0, 10.0)), Appearance::default_art());
     let read = (Document::new(40.0, 20.0), Node::group(NodeId(0), vec![Arc::new(art)]), Rect::new(0.0, 0.0, 40.0, 20.0));
-    vectorcraft_doc::placed_document::prime(&p, Default::default(), read);
+    // An export finds the read by the buffer that `doc_with` stores.
+    vectorcraft_doc::placed_document::prime(&p, crate::tests::empty_file().bytes, read);
     Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p)))
 }
 

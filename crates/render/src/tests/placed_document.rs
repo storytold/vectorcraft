@@ -1374,7 +1374,11 @@ fn invert_colors_recolors_the_exported_rendered_solid_of_a_placed_file() {
         let art = Node::group(NodeId(0), vec![Arc::new(page)]);
         let mut d = Document::new(100.0, 100.0);
         let mut placed = placed_node(50, key, 40.0, 20.0, Affine::IDENTITY);
-        keep_file(&mut d, key, &placed, (Document::new(40.0, 20.0), art, frame));
+        // The 3D effect takes the art from the read kept for the file, as an export does.
+        let NodeKind::PlacedDocument(p) = &placed.kind else { panic!("a placed file") };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        vectorcraft_doc::placed_document::prime(p, blob.bytes.clone(), (Document::new(40.0, 20.0), art, frame));
+        d.images.insert(key.into(), blob);
         let params = serde_json::json!({"depth": 10, "render": {"mode": "rendered", "quality": "low"}});
         placed.appearance.effects.push(effects::new_effect(effects::EXTRUDE, &params).unwrap());
         if invert {

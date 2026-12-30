@@ -3203,8 +3203,8 @@ fn flat_art_in_a_knockout_group_leaves_art_beside_it_on_a_fill() {
     assert_same_colors(&before, &picture(&s), &[(90.0, 90.0), (120.0, 90.0), (120.0, 120.0)], "on the blue art and the fill");
 }
 
-/// Art at 0% opacity in a filled clip group leaves nothing when it flattens, also as an image, and art
-/// under it that is not selected still shows.
+/// Art at 0% opacity in a filled clip group makes no flat art, also not as an image. It stays as it is, and
+/// art under it that is not selected still shows.
 #[test]
 fn flattened_clear_art_on_a_fill_covers_nothing() {
     let _settings = settings_lock();
@@ -3223,7 +3223,7 @@ fn flattened_clear_art_on_a_fill_covers_nothing() {
         let params = json!({"ids": [clear], "preserveAlpha": false, "balance": balance, "clipComplexRegions": false});
         let (_, vector, rasterized) = flatten(&mut s, params);
         assert_eq!((vector, rasterized), (0, 0), "balance {balance}: no flat art");
-        assert!(!exists(&s, clear), "balance {balance}: the clear art is removed");
+        assert!(exists(&s, clear), "balance {balance}: art that draws nothing stays as it is");
         let points = [(60.0, 60.0), (100.0, 100.0), (150.0, 150.0)];
         assert_same_colors(&before, &picture(&s), &points, &format!("balance {balance}"));
     }

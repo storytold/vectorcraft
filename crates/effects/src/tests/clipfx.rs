@@ -3461,10 +3461,12 @@ fn effects_after_limited_copies_of_clipping_pieces_use_what_is_drawn() {
     for (room, expected) in [(1000, vec![265.0, 415.0, 565.0]), (0, vec![115.0]), (4, vec![220.0, 370.0])] {
         let mut art = strokes.clone();
         vectorcraft_doc::live::with_copy_room(room, || crate::reshape::reshape_leaves(&mut art, &listed, &effects, None));
-        let mut found = vec![];
+        // The copies of a painted path are the members of a compound path.
+        let mut found: Vec<Rect> = vec![];
         art.walk(&mut |c| {
-            if matches!(c.kind, NodeKind::Path { .. }) && (c.appearance.has_drawn_fill() || c.appearance.has_drawn_stroke()) {
-                found.extend(c.geometric_bounds());
+            if c.appearance.has_drawn_fill() || c.appearance.has_drawn_stroke() {
+                let shape = crate::reshape::leaf_geometry(c).map(|(path, _)| path).unwrap_or_default();
+                found.extend(shape.subpaths.into_iter().filter_map(|sp| PathData::single(sp).bounds()));
             }
         });
         found.sort_by(|a, b| a.x0.total_cmp(&b.x0));

@@ -1291,9 +1291,10 @@ fn shaper_face_uses_the_chord_despite_handles_past_the_ends() {
         Ok(())
     })
     .unwrap();
-    let other = rectangle(&mut s, 300.0, "#ff0000");
-    let v = s.execute("shaper.scribble", &json!({"points": [[325, 40], [325, 60]], "ids": [triangle.0, other.0]})).unwrap();
-    let g = NodeId(v["id"].as_u64().unwrap());
+    // The rectangle covers the tip of the triangle, so the group takes both. The scribble is on the rectangle alone.
+    let other = rectangle(&mut s, 150.0, "#ff0000");
+    let g = scribble(&mut s, &[[225.0, 40.0], [225.0, 60.0]]);
+    assert_eq!(source_ids(&s, g), [triangle, other]);
     let check = |s: &Session, dx: f64| {
         assert_eq!(fill(s, g, dx + 2.0, 50.0).as_deref(), Some("#000000"));
         assert_eq!(fill(s, g, dx - 2.0, 50.0), None);

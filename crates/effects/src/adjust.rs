@@ -742,8 +742,8 @@ pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
 }
 
 /// Does group or layer `n` move symbol instances whose Transform effects place their Rasterize images
-/// ([`crate::member_images::may_place_own_images`])? The canvas keeps those instances, and with them the
-/// colors of their symbols, so when the color adjustments of `n` recolor its evaluated art
+/// ([`crate::member_images::may_place_own_images`])? The canvas keeps those instances and recolors what
+/// they draw, so when the color adjustments of `n` recolor its evaluated art
 /// ([`adjusts_evaluated_art`]), the art to recolor is that of [`crate::drawn_container`].
 pub(crate) fn moves_placed_instances(n: &Node) -> bool {
     /// Does `n`, with the places `around` that the objects around it give it, hold such an instance outside
@@ -762,7 +762,7 @@ pub(crate) fn moves_placed_instances(n: &Node) -> bool {
 /// The art that the effects of group or layer `n` make of it ([`crate::evaluate_container`]), for
 /// [`adjust_evaluated_art`] when [`adjusts_evaluated_art`] is true. A symbol instance whose Transform
 /// effects place its Rasterize image then stays an instance in the art, as on the canvas
-/// ([`crate::drawn_container`]), so the color adjustments leave the colors of its symbol.
+/// ([`crate::drawn_container`]), and takes the color adjustments with the rest of the art.
 pub fn evaluate_to_adjust(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let placing = moves_placed_instances(n) && adjusts_evaluated_art(doc, n);
     if placing { crate::drawn_container(doc, n) } else { crate::evaluate_container(doc, n) }
