@@ -104,9 +104,9 @@ pub struct ContourField {
     /// Depth ranges where cells need exact distances, sorted and joined where they touch.
     exact_depths: Vec<(f64, f64)>,
     dither: bool,
-    /// The value of a color channel without ink, for a gradient whose channels are ink amounts. Dither's
+    /// The value of a color channel without ink: 1, or 0 for channels that are ink amounts. Dither's
     /// noise leaves such a channel as it is.
-    paper: Option<f32>,
+    paper: f32,
     has_translucent_stops: bool,
 }
 
@@ -173,7 +173,7 @@ impl ContourField {
         }
         let has_translucent_stops = g.gradient.stops.iter().any(|stop| stop.opacity < 1.0);
         let dither = fill && g.gradient.dither;
-        Ok(Some(Self { bounds, region, large, edges, corners, ramp, contour, exact_depths, dither, paper: None, has_translucent_stops }))
+        Ok(Some(Self { bounds, region, large, edges, corners, ramp, contour, exact_depths, dither, paper: 1.0, has_translucent_stops }))
     }
 
     /// The box around what the gradient paints.
@@ -370,9 +370,7 @@ impl ContourField {
             }
             let [r, g, b, opacity] = last.1;
             let q = |v: f32, noise: f32| (v * 255.0 + noise).round().clamp(0.0, 255.0) as u8;
-            // Converted colors can miss the paper value by a rounding error.
-            let bare = |v: f32| self.paper.is_some_and(|paper| (v - paper).abs() < 1e-4);
-            let channel = |v, id| q(v, if self.dither && !bare(v) { dither_noise(x as u32, y as u32, id) } else { 0.0 });
+            let channel = |v, id| q(v, if self.dither { dither_noise(v, self.paper, (x as u32, y as u32), id) } else { 0.0 });
             let coverage = if soft {
                 let footprint = normal.dot(across).abs() + normal.dot(down).abs();
                 (0.5 + inside / footprint).clamp(0.0, 1.0) as f32
@@ -739,8 +737,8 @@ impl ContourRaster {
         field.image_within(pixels_per_point, max_side, page)
     }
 
-    /// [`Self::within_on_page`] of a fill whose channels are ink amounts, as `inks` gives them. A channel
-    /// without ink is `paper`: 0, or 1 for amounts that are complemented. Dither's noise adds no ink to it.
+    /// [`Self::within_on_page`] of a fill whose channels are as `inks` gives them. A channel without ink is
+    /// `paper`: 0 for ink amounts, and 1 for colors and complemented amounts. Dither's noise adds no ink to it.
     pub fn of_inks(
         g: &GradientPaint,
         path: &BezPath,
@@ -753,7 +751,7 @@ impl ContourRaster {
         let Some(mut field) = ContourField::new(g, path, even_odd, pixels_per_point, true, inks)? else {
             return Ok(None);
         };
-        field.paper = Some(paper);
+        field.paper = paper;
         field.image_within(pixels_per_point, max_side, page)
     }
 
@@ -1221,6 +1219,21 @@ mod tests {
             let pixels = dithered.as_chunks::<4>().0;
             assert_eq!(pixels.iter().filter(|p| [p[0], p[2]] != [level; 2]).count(), 0, "cyan and yellow stay without ink");
         }
+    }
+
+    /// Dither leaves the full channels of colors as they are, white ones and those of a magenta tint.
+    #[test]
+    fn dither_leaves_the_full_channels_of_colors() {
+        let square = Rect::new(0.0, 0.0, 64.0, 64.0).to_path(0.1);
+        let image = |dither: bool| {
+            let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::rgb(1.0, 0.5, 1.0))];
+            let g = GradientPaint::new(Gradient { dither, ..Gradient::new(GradientKind::Contour, stops) });
+            ContourRaster::new(&g, &square, false, 1.0, true, &Color::to_rgb).unwrap().expect("the square is sampled").rgba
+        };
+        let (plain, dithered) = (image(false), image(true));
+        assert_ne!(plain, dithered, "the green has noise");
+        let pixels = dithered.as_chunks::<4>().0;
+        assert_eq!(pixels.iter().filter(|p| [p[0], p[2]] != [255; 2]).count(), 0, "red and blue stay full");
     }
 
     fn paint(distance: f64, direction: ContourDirection) -> GradientPaint {

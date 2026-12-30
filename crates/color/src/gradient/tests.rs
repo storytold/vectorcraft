@@ -2359,6 +2359,21 @@ fn ink_pixels_dither_only_the_inks_the_ramp_has() {
     assert!(noisy.iter().zip(&plain).any(|(n, p)| (n[0] != p[0]) != (n[3] != p[3])), "the noise differs from channel to channel");
 }
 
+/// White, and a channel that is full from end to end, get no noise in an RGB image, so an image that is
+/// converted to inks puts none of them where the gradient has none.
+#[test]
+fn rgb_pixels_have_no_noise_in_a_full_channel() {
+    let b = Rect::new(0.0, 0.0, 64.0, 4.0);
+    let stops = [(0.0, 1.0), (0.5, 1.0), (1.0, 0.5)].map(|(offset, green)| GradientStop::new(offset, Color::rgb(1.0, green, 1.0)));
+    let g = GradientPaint::new(Gradient { dither: true, ..Gradient::new(GradientKind::Linear, stops.to_vec()) });
+    let [noisy, plain] = [true, false].map(|fill| g.pixels(b, b, 64, 4, fill, &Color::to_rgb).collect::<Vec<_>>());
+    assert_eq!((noisy.len(), plain.len()), (256, 256));
+    assert_ne!(noisy, plain, "the green has noise");
+    assert_eq!(noisy.iter().filter(|p| [p[0], p[2]] != [255; 2]).count(), 0, "red and blue stay full");
+    let white = noisy.iter().zip(0..).filter(|(_, i)| i % 64 < 32);
+    assert_eq!(white.filter(|(p, _)| p[1] != 255).count(), 0, "the white half stays white");
+}
+
 #[test]
 fn ink_pixels_follow_the_perceptual_curve_as_ink_mixes() {
     let mut g = Gradient::new(GradientKind::Linear, vec![cmyk_stop(0.0, 0.0, 0.0, 0.0, 0.0), cmyk_stop(1.0, 1.0, 0.0, 0.0, 0.0)]);
