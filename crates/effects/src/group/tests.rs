@@ -13499,6 +13499,22 @@ fn check_empty_type_clip_guides(outline: bool) {
         assert!(!result.clips());
         assert!(result.appearance.items.is_empty() && result.appearance.contents_index.is_none(), "the layer's fill does not paint the frame");
         assert_eq!(result.knockout, vectorcraft_doc::Knockout::Off, "the frame and the stroke do not knock each other out");
+
+        // A clip group loses its own Pathfinder effect, which a clipping layer keeps.
+        let group = Node::new(NodeId(73), NodeKind::Group { children: layer.children().unwrap().clone(), clip: true });
+        for (mut n, pathfinder) in [(layer, true), (group, false)] {
+            n.appearance.effects = vec![effect("pathfinder.subtract", serde_json::json!({})), offset_10()];
+            let parted = if outline {
+                crate::reshape::paint_type_clip(None, &mut n);
+                n
+            } else {
+                crate::reshape::separate_type_clip(&n).unwrap()
+            };
+            assert!(!parted.clips());
+            let ids: Vec<&str> = parted.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids.contains(&"pathfinder.subtract"), pathfinder);
+            assert!(ids.contains(&"path.offsetPath"), "the other effect stays");
+        }
     }
 }
 

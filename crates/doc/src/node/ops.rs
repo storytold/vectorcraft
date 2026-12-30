@@ -203,14 +203,14 @@ impl Node {
     }
 
     /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
-    /// place? On a group or layer that is no clip group it combines the members. A clip group gives it
-    /// faces to combine only with a visible 3D effect of its own, and any other object when it has 3D
-    /// faces ([`Node::has_faces`]). The letters of type are combined before that group is made
+    /// place? On a group or layer that is no clip group it combines the members. On a clip group it does
+    /// nothing, on its 3D art either. Any other object gives it faces to combine when it has 3D faces
+    /// ([`Node::has_faces`]). The letters of type are combined before that group is made
     /// ([`Node::combines_letters`]).
     pub(crate) fn runs_pathfinder(&self) -> bool {
         match self.kind {
-            NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } => true,
-            NodeKind::Group { clip: true, .. } => three_d(&self.appearance.effects),
+            NodeKind::Group { clip, .. } => !clip,
+            NodeKind::Layer { .. } => true,
             _ => self.has_faces(),
         }
     }

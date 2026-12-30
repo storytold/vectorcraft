@@ -1014,9 +1014,6 @@ fn outline_printed_type(n: &mut Node, transfer: RowTransfer<'_>) -> bool {
         let Ok(separated) = try_separate_type_clip_reserving(n, charge, outline) else { return false };
         if let Some(separated) = separated {
             *n = separated;
-            if !n.clips() {
-                drop_clip_group_pathfinder(n);
-            }
         }
         return true;
     }
@@ -5976,7 +5973,8 @@ pub(crate) fn clip_region_path_reserving(clip: &Node, reserve: Option<ReserveArt
 /// Separate a group's or layer's clipping type into its glyph region and painted artwork.
 /// Frame artwork stays behind the glyph clip; character fills stay inside it and strokes paint
 /// above it. The fills and strokes of the group or layer itself move with the glyph clip, as they
-/// paint inside it. Effects remain live for the caller to evaluate, and source ids are retained.
+/// paint inside it. Effects remain live for the caller to evaluate, except the Pathfinder effects of a
+/// clip group that becomes a plain group, which are removed. Source ids are retained.
 pub fn separate_type_clip(n: &Node) -> Option<Node> {
     try_separate_type_clip(n, |_| Ok::<_, std::convert::Infallible>(())).ok().flatten()
 }
@@ -6093,9 +6091,7 @@ fn separate_clip_with<E>(
         if let Some(stroke) = &mut stroke {
             visit(stroke)?;
         }
-        let mut m = without_clip_region(m, background, stroke);
-        drop_clip_group_pathfinder(&mut m);
-        return Ok(Some(m));
+        return Ok(Some(without_clip_region(m, background, stroke)));
     };
     if matches!(first.kind, NodeKind::Group { .. }) {
         paint.keep_shared_stroke_links();
@@ -6118,15 +6114,14 @@ fn separate_clip_with<E>(
         return Ok(Some(m));
     }
     reserve(1)?;
-    let mut m = wrap_clip(n, m, members, background, stroke);
-    drop_clip_group_pathfinder(&mut m);
-    Ok(Some(m))
+    Ok(Some(wrap_clip(n, m, members, background, stroke)))
 }
 
 /// Clip group or clipping layer `n`, whose clipping path reveals nothing, as the art it still draws:
 /// that path's `background` and `stroke`, which paint outside the clip, and the ruler guides. The
 /// fills and strokes of `n` itself paint inside the clip, so they go with the art it hides. Its
-/// Knockout Group is set as [`knockout_inside`] sets that of the group around a clip group.
+/// Knockout Group is set as [`knockout_inside`] sets that of the group around a clip group, and the
+/// Pathfinder effects of a clip group are removed ([`drop_clip_group_pathfinder`]).
 fn without_clip_region(mut n: Node, background: Option<Arc<Node>>, stroke: Option<Arc<Node>>) -> Node {
     if let Some(children) = n.children_mut() {
         let guides = children.split_off(Node::guide_run_start(children));
@@ -6138,6 +6133,7 @@ fn without_clip_region(mut n: Node, background: Option<Arc<Node>>, stroke: Optio
         n.knockout = vectorcraft_doc::Knockout::Off;
     }
     n.set_clips(false);
+    drop_clip_group_pathfinder(&mut n);
     n
 }
 
@@ -6300,10 +6296,12 @@ pub(crate) fn wrap_clip(n: &Node, mut m: Node, mut members: Vec<Arc<Node>>, back
     m
 }
 
-/// Move the original clip group's appearance and release behavior to the inner clip group.
-/// `clip_wrapper`: the original's [`vectorcraft_doc::NodeExtras::clip_wrapper`], which `m` no longer
-/// has when nothing is left to clip by.
+/// Move the original clip group's fills, strokes, Knockout Group and release behavior to the inner
+/// clip group. `clip_wrapper`: the original's [`vectorcraft_doc::NodeExtras::clip_wrapper`], which `m`
+/// no longer has when nothing is left to clip by. The effects stay on `m`, but for the Pathfinder
+/// effects of a clip group, which are removed ([`drop_clip_group_pathfinder`]).
 pub(crate) fn move_clip_appearance(clip_wrapper: bool, m: &mut Node, inner: &mut Node) {
+    drop_clip_group_pathfinder(m);
     knockout_inside(m, inner);
     if !m.appearance.items.is_empty() {
         inner.appearance.items = std::mem::take(&mut m.appearance.items);
@@ -6577,7 +6575,6 @@ fn paint_type_clip_with(doc: Option<&Document>, n: &mut Node, frames: MarkedFram
         let marks = art(text.clip_crop_marks().filter(|_| frames != MarkedFrames::LeftOut));
         let id = text.id;
         *n = without_clip_region(n.clone(), background, marks);
-        drop_clip_group_pathfinder(n);
         if frames == MarkedFrames::Carried {
             carry_marks(n, id);
         }
@@ -6604,7 +6601,6 @@ fn paint_type_clip_with(doc: Option<&Document>, n: &mut Node, frames: MarkedFram
         *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();
         *clip = false;
     }
-    drop_clip_group_pathfinder(n);
 }
 
 /// Make the members of `n` that paint nothing, the boxes of Crop Marks in what is left of a clip group
@@ -6649,9 +6645,8 @@ fn pieces_art(mut n: Node, art: &dyn Fn(&Node) -> Option<Node>) -> Node {
     art(&n).unwrap_or(n)
 }
 
-/// Remove the Pathfinder effects of `n`, a clip group that became a plain group when its clipping
-/// path's paint was taken apart ([`paint_type_clip`], [`separate_clip`], [`separate_type_clip`]):
-/// they do not run on a clip group ([`crate::has_pathfinder`]), so they must not run over its parts.
+/// Remove the Pathfinder effects of `n`, a clip group that becomes a plain group when its clipping
+/// path's paint is taken apart ([`move_clip_appearance`], [`without_clip_region`]): they do not run on a clip group ([`crate::has_pathfinder`]), so they must not run over its parts.
 /// Those of a clipping layer stay, since they run on the layer.
 fn drop_clip_group_pathfinder(n: &mut Node) {
     if matches!(n.kind, NodeKind::Group { .. }) && n.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id)) {
