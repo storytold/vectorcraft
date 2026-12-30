@@ -10031,6 +10031,14 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
         group.knockout = Knockout::On;
         group
     };
+    // An effect on the deepest object, so the export bakes it and places every symbol before it writes.
+    let around_an_effect = |doc: &mut Document, mut inner: Node| {
+        if matches!(inner.kind, NodeKind::Path { .. }) {
+            let offset = vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 1.0}), visible: true };
+            inner.appearance.effects.push(offset);
+        }
+        plain(doc, inner)
+    };
     // As many patterns in one another's tiles as are drawn, each one's art 29 groups around a square.
     let mut patterns = nested_document(1);
     for i in 1..=vectorcraft_doc::pattern::MAX_TILE_DEPTH {
@@ -10046,6 +10054,7 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
         ("instances", nested(0, &plain)),
         // Six symbols, each one's art 21 deep, under the layer and an instance: all 128 levels.
         ("groups", nested(20, &plain)),
+        ("groups around an effect", nested(20, &around_an_effect)),
         ("clipping groups", nested(20, &clipped)),
         ("knockout groups", nested(20, &knockout)),
         ("patterns", patterns),
