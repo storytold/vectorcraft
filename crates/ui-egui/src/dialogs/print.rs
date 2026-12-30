@@ -489,16 +489,21 @@ fn choice_of_size(papers: &[Paper], size: (f64, f64)) -> String {
 }
 
 /// Sets the Size and Orientation rows to `sheet`, the paper and orientation changed in the printer's settings
-/// (`print.printerSetup`'s answer). Size stays while a PPD supplies the sizes (`ppd`). An orientation turns Auto-Rotate
+/// (`print.printerSetup`'s answer). Size stays while a PPD supplies the sizes (`ppd`), and for a size too small or too
+/// large for Custom. An orientation turns Auto-Rotate
 /// off, and one the rows already have stays, flipped or not.
 fn set_sheet(fields: &mut DialogFields, papers: &[Paper], ppd: bool, sheet: &Value) {
     if !ppd && let Some(size) = sheet["width"].as_f64().zip(sheet["height"].as_f64()) {
         let choice = choice_of_size(papers, size);
-        if choice == Media::Custom.id() {
-            fields.set("width", round2(size.0));
-            fields.set("height", round2(size.1));
+        let custom = choice == Media::Custom.id();
+        let sides = vectorcraft_pdf::MIN_PAPER_SIDE..=vectorcraft_pdf::MAX_PAPER_SIDE;
+        if !custom || (sides.contains(&size.0) && sides.contains(&size.1)) {
+            if custom {
+                fields.set("width", round2(size.0));
+                fields.set("height", round2(size.1));
+            }
+            fields.set("media", choice);
         }
-        fields.set("media", choice);
     }
     if let Some(landscape) = sheet["landscape"].as_bool() {
         fields.set("autoRotate", false);
@@ -2754,6 +2759,10 @@ mod plate_cache_tests {
         assert_eq!(shown(false, a4.clone()), own(Media::A4, Orientation::LandscapeFlipped));
         assert_eq!(shown(true, a4), own(Media::A5, Orientation::LandscapeFlipped), "a PPD supplies the sizes");
         assert_eq!(shown(false, json!({"landscape": false})), own(Media::A5, Orientation::Portrait));
+        for side in [2.0, 14_500.0] {
+            let sheet = json!({"width": 300.0, "height": side});
+            assert_eq!(shown(false, sheet), own(Media::A5, Orientation::LandscapeFlipped), "Custom can't be {side} pt high");
+        }
         let mut turning = fields_of(&PrintSettings { auto_rotate: true, ..kept.clone() }).unwrap();
         set_sheet(&mut turning, &[], false, &json!({"landscape": true}));
         assert_eq!((turning.bool("autoRotate"), turning.text("orientation")), (Some(false), Some(Orientation::LandscapeFlipped.id())));
