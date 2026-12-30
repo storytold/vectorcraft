@@ -2670,9 +2670,10 @@ fn simulated_character_outlines_keep_random_transforms_in_masks_of_hidden_blend_
 }
 
 /// Print makes a group of the keys and steps of a blend that has a Transform effect with Random on in a
-/// key. In a filled group, the type of the keys keeps its marked frame and that of the steps has none.
+/// key. The marks of the type of the keys stay apart from its shapes, those of the steps do not, and the
+/// fill of a group around the blend does not paint the frames.
 #[test]
-fn simulated_character_outlines_give_steps_of_converted_blends_no_marks_in_filled_groups() {
+fn simulated_character_outlines_keep_the_marks_of_steps_of_converted_blends_untold() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec};
 
     let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
@@ -2691,10 +2692,16 @@ fn simulated_character_outlines_give_steps_of_converted_blends_no_marks_in_fille
     let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
     insert(&mut doc, placed);
 
-    let (marked, fills) = printed_marks_and_fills(&mut doc, &blue);
-    let mut blends = 0;
-    doc.layers[0].walk(&mut |n| blends += usize::from(matches!(n.kind, NodeKind::Blend { .. })));
-    assert_eq!((blends, marked), (0, 2), "the blend is a group, and the keys alone have marked frames");
+    let (_, fills) = printed_marks_and_fills(&mut doc, &blue);
+    let (mut blends, mut told_apart) = (0, vec![]);
+    doc.layers[0].walk(&mut |n| {
+        blends += usize::from(matches!(n.kind, NodeKind::Blend { .. }));
+        // The type of the blend prints no simulated ink, so it is not outlined.
+        if matches!(n.kind, NodeKind::Text(_)) {
+            told_apart.push(!n.extras().untold_marks);
+        }
+    });
+    assert_eq!((blends, told_apart), (0, vec![true, false, false, false, true]), "the blend is a group, and its steps are marked");
     assert!(!fills.is_empty(), "the fill paints the letters");
     for fill in fills {
         assert!(fill.width() < CROP_MARKED_FRAME.width() / 2.0, "the fill does not paint the frame: {fill:?}");
