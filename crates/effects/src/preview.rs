@@ -393,6 +393,30 @@ pub fn drawn_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     crate::group::measuring_beside_members(|| Drawn::without_3d(symbols).drawn_art(n))
 }
 
+/// Like [`drawn_art`], with the art that each 3D effect in `n`, or in the art of its symbol instances,
+/// draws in place of the object that has it, for bounds: a rendered image has its size and no pixels.
+pub(crate) fn drawn_solids_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
+    crate::group::measuring_three_d_members(|| Drawn { rendered: true, trim: false, ..Drawn::new(symbols) }.drawn_art(n))
+}
+
+/// Whether `n` holds type with a reshaped painted path, including in nested symbol art.
+pub(crate) fn holds_reshaped_type_path(symbols: &SymbolBoxes, n: &Node) -> bool {
+    Drawn::new(symbols).holds_reshaped_type_path(n)
+}
+
+/// Does an instance in `n` show a symbol whose art a geometry or 3D effect in it changes, one on the
+/// painted type path of its type included?
+pub(crate) fn shows_reshaped_symbol(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let drawn = Drawn::new(symbols);
+    let mut found = false;
+    n.walk(&mut |c| {
+        found = found
+            || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. }
+                if drawn.symbol_draws(symbol, false) || drawn.holds_reshaped_type_path(c));
+    });
+    found
+}
+
 /// Like [`drawn_art`], evaluating members when needed for a container's own effects, live objects
 /// or symbols. Other member evaluation and clipping regions are left to the caller.
 pub fn drawn_own_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
@@ -1121,6 +1145,8 @@ enum SymbolCheck {
     /// Whether an object in the art, or a fill or stroke of one, has an effect whose reach can
     /// follow the size of the art ([`has_proportional_effect`]).
     ProportionalEffects,
+    /// Whether type in the art has a painted type path that its own effects reshape.
+    ReshapedTypePath,
 }
 
 /// What is measured of the art that a symbol instance places ([`Drawn::measure_symbol_art`]).
@@ -1249,7 +1275,7 @@ impl PlacedNode {
 struct Drawn<'s, 'd> {
     symbols: &'s SymbolBoxes<'d>,
     /// Results indexed by `SymbolCheck` for each symbol name.
-    symbol_checks: RefCell<HashMap<String, [Option<bool>; 11]>>,
+    symbol_checks: RefCell<HashMap<String, [Option<bool>; 12]>>,
     /// What the art of a symbol paints, with the instance and the frame at the origin
     /// ([`Self::measure_symbol_art`]).
     symbol_paint: RefCell<HashMap<SymbolPaintKey, SymbolPaint>>,
@@ -1285,6 +1311,8 @@ struct Drawn<'s, 'd> {
     /// effects as the plain group it makes of it.
     bent: Cell<bool>,
     three_d: bool,
+    /// Whether a 3D effect whose art is a rendered image is measured by that image, not by its shaded faces.
+    rendered: bool,
     /// Whether to measure strokes that lose lobes by their outlines.
     trim: bool,
 }
@@ -1309,6 +1337,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             outlined_type: Cell::new(false),
             bent: Cell::new(false),
             three_d: true,
+            rendered: false,
             trim: stroke::trims_inner_lobes(),
         }
     }
@@ -1359,7 +1388,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let shown = crate::shows_placed_document(self.symbols, n);
         let placed = shown.then(|| self.symbols.placed_resources()).flatten();
         let doc = placed.as_deref().or(Some(self.symbols.document()));
-        let art = crate::marks::solids_without_marks(revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n))?);
+        let built = if self.rendered { crate::three_d_bounds_art_in(doc, n) } else { revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n)) };
+        let art = crate::marks::solids_without_marks(built?);
         if copies_carry_raster(&art) {
             let (art, around) = finish_solids(doc, art);
             return Some(Projected { art, around });
@@ -2933,6 +2963,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// Whether `n` is or holds an Intertwine group with effects, in nested symbol art too.
     fn holds_effected_intertwine(&self, n: &Node) -> bool {
         self.art_holds(n, SymbolCheck::EffectedIntertwine, is_effected_intertwine)
+    }
+
+    fn holds_reshaped_type_path(&self, n: &Node) -> bool {
+        self.art_holds(n, SymbolCheck::ReshapedTypePath, crate::marks::reshapes_type_path)
     }
 
     /// Whether `test`, which only an object with effects passes, accepts `n` or an object in it, in

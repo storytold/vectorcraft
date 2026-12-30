@@ -3225,7 +3225,7 @@ fn solid_art_from_source(doc: Option<&Document>, n: &Node, build: Build, warning
         remaining = past_effect(&n.appearance.effects, index, n.id.0);
     } else {
         let own_art = own_shape(n, path, rule, paints)?;
-        remaining = crate::without_geometry(&own_art.ran, n.id.0);
+        remaining = without_shown_three_d(crate::without_geometry(&own_art.ran, n.id.0));
         // The object's Transform effects, applied to the shape above, transform the items' raster
         // effects too.
         let mut paints = own_art.shape.items.clone();
@@ -3842,7 +3842,8 @@ pub fn graphic_bounds(doc: &Document, name: &str) -> Option<Rect> {
 /// `effects`, those of the object `seed` names, without the 3D effect at `index` and the geometry
 /// effects before it, which shape the art it projects. Each raster effect before it follows the
 /// Transform effects among those ([`crate::without_geometry`]), unless a Transform effect after it
-/// makes copies ([`crate::raster::holds_back`]); the effects after it stay as they are.
+/// makes copies ([`crate::raster::holds_back`]); the effects after it stay as they are. The other visible
+/// 3D effects are left out ([`without_shown_three_d`]).
 pub(crate) fn past_effect(effects: &[Effect], index: usize, seed: u64) -> Vec<Effect> {
     let (before, after) = effects.split_at(index.min(effects.len()));
     let after = after.get(1..).unwrap_or_default();
@@ -3851,7 +3852,14 @@ pub(crate) fn past_effect(effects: &[Effect], index: usize, seed: u64) -> Vec<Ef
     } else {
         crate::without_geometry(before, seed)
     };
-    kept.into_iter().chain(after.iter().cloned()).collect()
+    without_shown_three_d(kept.into_iter().chain(after.iter().cloned()).collect())
+}
+
+/// `effects`, those left on the art that a 3D effect builds, without the visible 3D effects among them:
+/// an object draws one of its 3D effects, and another one left there would project that art again.
+pub(crate) fn without_shown_three_d(mut effects: Vec<Effect>) -> Vec<Effect> {
+    effects.retain(|e| !(e.visible && is_three_d(&e.id)));
+    effects
 }
 
 /// One solid of a 3D object as a mesh, with the color it is painted.

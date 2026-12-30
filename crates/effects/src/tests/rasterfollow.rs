@@ -5041,11 +5041,15 @@ fn crop_marks_follow_the_moved_frame_of_masked_area_type() {
 /// Crop Marks on `n`, on a group that holds it and on a group in which another group holds it go around
 /// `want`.
 fn assert_marks_at_each_depth(n: &Node, want: Rect) {
-    let d = Document::new(800.0, 800.0);
+    assert_marks_at_each_depth_in(&Document::new(800.0, 800.0), n, want);
+}
+
+/// [`assert_marks_at_each_depth`] with the symbols of `d`.
+fn assert_marks_at_each_depth_in(d: &Document, n: &Node, want: Rect) {
     let around = |id: u64, n: Node| group(id, vec![n], vec![]);
     for (depth, mut marked) in [n.clone(), around(390, n.clone()), around(391, around(390, n.clone()))].into_iter().enumerate() {
         marked.appearance.effects.push(crop_marks());
-        let marks = marks_in(&crate::crop_marks_art(Some(&d), &marked).unwrap());
+        let marks = marks_in(&crate::crop_marks_art(Some(d), &marked).unwrap());
         assert!(rects_near(&marks, &[framed(want, 1.0)]), "in {depth} groups: {marks:?}, expected marks around {want:?}");
     }
 }
@@ -5058,7 +5062,12 @@ fn crop_marks_follow_a_moved_unpainted_clipping_path() {
     let mut clip = Node::path(NodeId(342), shapes::rectangle(outline), Appearance::default());
     clip.set_clipping_path(true);
     clip.appearance.effects = vec![transform(json!({"moveH": 15}))];
-    let n = Node::new(NodeId(341), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(343, vec![]))], clip: true });
+    let mut n = Node::new(NodeId(341), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(343, vec![]))], clip: true });
+    assert_marks_at_each_depth(&n, outline + Vec2::new(15.0, 0.0));
+    // A 3D effect on a fill of the group builds nothing.
+    let mut fill = FillLayer::new(Paint::None);
+    fill.effects.push(fx("threeD.extrude", json!({"depth": 60})));
+    n.appearance.items.push(AppearanceItem::Fill(fill));
     assert_marks_at_each_depth(&n, outline + Vec2::new(15.0, 0.0));
 }
 
@@ -5116,6 +5125,309 @@ fn crop_marks_leave_out_unpainted_characters_beside_a_moved_frame() {
     let mut filled = group(392, vec![n], vec![]);
     filled.appearance.items = square(393, vec![]).appearance.items.clone();
     assert_marks_at_each_depth(&filled, moved.union(letters));
+}
+
+/// Crop Marks leave out the characters without a paint beside a moved frame fill also where a Transform
+/// effect moves the type, or a group that holds it, and where copies of either carry the marks.
+#[test]
+fn crop_marks_leave_out_unpainted_characters_that_a_transform_moves() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let d = Document::new(800.0, 800.0);
+    let frame = Rect::new(0.0, 0.0, 200.0, 150.0);
+    let letters = crate::outline_text(&area_node(384, frame, vec![])).unwrap().geometric_bounds().unwrap();
+    let area = |painted: bool, effects: Vec<Effect>| {
+        let mut n = area_node(384, frame, effects);
+        let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+        fill.effects.push(transform(json!({"moveH": 300})));
+        let NodeKind::Text(t) = &mut n.kind else { panic!("expected area type") };
+        t.type_path_paint = Some(Box::new(Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }));
+        if !painted {
+            t.runs[0].style.fill = Paint::None;
+        }
+        n
+    };
+    let drawn = frame + Vec2::new(300.0, 0.0);
+    let moved = || vec![transform(json!({"moveH": 40}))];
+    let by = Vec2::new(40.0, 0.0);
+    for (painted, bounds) in [(false, drawn), (true, drawn.union(letters))] {
+        assert_marks_at_each_depth(&area(painted, moved()), bounds + by);
+        assert_marks_at_each_depth(&group(394, vec![area(painted, vec![])], moved()), bounds + by);
+        let copied = || vec![crop_marks(), transform(json!({"moveV": 400, "copies": 1}))];
+        let want = [framed(bounds + Vec2::new(0.0, 400.0), 1.0), framed(bounds, 1.0)];
+        let type_art = crate::reshape(Some(&d), &area(painted, copied()), None).unwrap();
+        let group_art = crate::evaluate_container(Some(&d), &group(395, vec![area(painted, vec![])], copied())).unwrap();
+        for (what, art) in [("type", type_art), ("group", group_art)] {
+            let marks = marks_in(&art);
+            assert!(rects_near(&marks, &want), "copies of the {what}, painted {painted}: {marks:?}, not {want:?}");
+        }
+        // Marks before the copies of a group with a linked mask go around the moved original.
+        let mut masked = group(396, vec![area(painted, vec![])], [copied(), moved()].concat());
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(397, vec![]), true)));
+        let marks = marks_in(&crate::crop_marks_art(Some(&d), &masked).unwrap());
+        assert!(rects_near(&marks, &[framed(bounds + by, 1.0)]), "masked, painted {painted}: {marks:?}, not around {bounds:?} moved by 40");
+    }
+}
+
+/// Makes an object with the given effects.
+type Make<'a> = &'a dyn Fn(Vec<Effect>) -> Node;
+
+/// Crop Marks on an object with a 3D effect, on either side of that effect, go around the art that the
+/// effect builds, as later effects move it: around the original without the copies that a later effect
+/// makes, and around all the copies that an earlier one makes. So do those on a group that holds it.
+#[test]
+fn crop_marks_go_around_the_art_of_a_3d_effect() {
+    let d = Document::new(800.0, 800.0);
+    let moved = || transform(json!({"moveH": 40}));
+    let copies = || transform(json!({"moveH": 300, "copies": 1}));
+    let path = |effects: Vec<Effect>| square(398, effects);
+    let holder = |effects: Vec<Effect>| group(399, vec![square(398, vec![])], effects);
+    let objects: [(&str, &str, Make); _] =
+        [("path", "shaded", &path), ("group", "shaded", &holder), ("path", "rendered", &path), ("group", "rendered", &holder)];
+    // Turned about the vertical axis, the box shows its front and one side and keeps its height.
+    let turn = 30f64.to_radians();
+    let width = 50.0 * turn.cos() + 60.0 * turn.sin();
+    for (kind, mode, object) in objects {
+        let render = json!({"mode": mode, "quality": "low"});
+        let solid = || fx("threeD.extrude", json!({"depth": 60, "rotationX": 0, "rotationY": 30, "rotationZ": 0, "render": render}));
+        let built = crate::three_d_bounds_art_in(Some(&d), &object(vec![solid()])).unwrap().visual_bounds().unwrap();
+        // Seam strokes and whole pixels reach a little past the faces.
+        let near = (built.width() - width).abs() < 2.0 && (built.height() - 50.0).abs() < 2.0;
+        assert!(near, "the {mode} solid of the {kind} is {built:?}, not {width} by 50 pt");
+        let by = |x: f64| built + Vec2::new(x, 0.0);
+        for (what, effects, want) in [
+            ("after the 3D effect", vec![solid(), crop_marks()], built),
+            ("before the 3D effect", vec![crop_marks(), solid()], built),
+            ("before a move", vec![solid(), crop_marks(), moved()], by(40.0)),
+            ("before the 3D effect and a move", vec![crop_marks(), solid(), moved()], by(40.0)),
+            ("before the copies", vec![solid(), crop_marks(), copies()], built),
+            ("before the copies and a move", vec![solid(), crop_marks(), copies(), moved()], by(40.0)),
+            ("after the copies", vec![solid(), copies(), crop_marks()], built.union(by(300.0))),
+        ] {
+            let marks = marks_in(&crate::crop_marks_art(Some(&d), &object(effects)).unwrap());
+            assert!(rects_near(&marks, &[framed(want, 1.0)]), "{mode} {kind}, {what}: {marks:?}, not around {want:?}");
+        }
+        assert_marks_at_each_depth(&object(vec![solid(), moved()]), by(40.0));
+    }
+}
+
+/// Crop Marks on an object with two 3D effects go around the art of the one that is drawn: Revolve, or else
+/// the first one. The other one does not project that art again.
+#[test]
+fn crop_marks_go_around_the_one_3d_effect_that_an_object_draws() {
+    let d = Document::new(800.0, 800.0);
+    let revolve = || fx(crate::REVOLVE, json!({"render": {"mode": "shaded"}}));
+    let extrude = |depth: f64| fx("threeD.extrude", json!({"depth": depth, "rotationX": 0, "rotationY": 30, "rotationZ": 0}));
+    let path = |effects: Vec<Effect>| square(398, effects);
+    let holder = |effects: Vec<Effect>| group(399, vec![square(398, vec![])], effects);
+    let objects: [(&str, Make); _] = [("path", &path), ("group", &holder)];
+    for (kind, object) in objects {
+        for (what, first, second, drawn) in [
+            ("Revolve and Extrude", revolve(), extrude(200.0), revolve()),
+            ("Extrude and Revolve", extrude(200.0), revolve(), revolve()),
+            ("two Extrude effects", extrude(60.0), extrude(200.0), extrude(60.0)),
+        ] {
+            let built = crate::three_d_bounds_art_in(Some(&d), &object(vec![drawn])).unwrap().visual_bounds().unwrap();
+            let both = || vec![first.clone(), second.clone()];
+            let moved = vec![transform(json!({"moveH": 40}))];
+            for (effects, by) in [
+                ([vec![crop_marks()], both()].concat(), 0.0),
+                ([both(), vec![crop_marks()]].concat(), 0.0),
+                ([vec![crop_marks()], both(), moved].concat(), 40.0),
+            ] {
+                let marks = marks_in(&crate::crop_marks_art(Some(&d), &object(effects)).unwrap());
+                let want = framed(built + Vec2::new(by, 0.0), 1.0);
+                assert!(rects_near(&marks, &[want]), "{kind} with {what}, moved by {by}: {marks:?}, not {want:?}");
+            }
+        }
+    }
+}
+
+/// Crop Marks listed before copies stay around the original of an object that a fill's Revolve draws, with
+/// or without an Extrude & Bevel effect on the object or after the Revolve on the fill, which that Revolve
+/// replaces.
+#[test]
+fn crop_marks_follow_a_fill_revolve_before_object_copies() {
+    let d = Document::new(800.0, 800.0);
+    let mut n = square(398, vec![]);
+    let AppearanceItem::Fill(fill) = &mut n.appearance.items[0] else { panic!("expected a fill") };
+    fill.effects.push(fx(crate::REVOLVE, json!({"render": {"mode": "shaded"}})));
+    let built = crate::three_d_bounds_art_in(Some(&d), &n).unwrap().visual_bounds().unwrap();
+    n.appearance.effects = vec![crop_marks(), transform(json!({"moveH": 300, "copies": 1})), fx("threeD.extrude", json!({"depth": 60}))];
+    let visible = marks_in(&crate::crop_marks_art(Some(&d), &n).unwrap());
+    n.appearance.effects[2].visible = false;
+    let hidden = marks_in(&crate::crop_marks_art(Some(&d), &n).unwrap());
+    let want = [framed(built, 1.0)];
+    assert!(rects_near(&visible, &hidden), "marks with visible Extrude {visible:?} differ from marks with hidden Extrude {hidden:?}");
+    assert!(rects_near(&visible, &want), "marks {visible:?} should surround the original at {want:?}");
+    let AppearanceItem::Fill(fill) = &mut n.appearance.items[0] else { panic!("expected a fill") };
+    fill.effects.push(fx("threeD.extrude", json!({"depth": 60})));
+    let on_fill = marks_in(&crate::crop_marks_art(Some(&d), &n).unwrap());
+    assert!(rects_near(&on_fill, &want), "marks {on_fill:?} with Extrude on the fill should surround the original at {want:?}");
+}
+
+/// Crop Marks on a symbol instance, and on a group that holds it, go around the symbol's clip group as the
+/// moved clipping path in it clips, around the moved path of a symbol without a clip and around the moved
+/// frame fill of area type. They include projected text beside a moved clip group in a symbol and
+/// the reshaped symbol beside a type box when a later Transform moves the original and its copy.
+#[test]
+fn crop_marks_follow_the_effects_in_the_art_of_a_symbol_instance() {
+    let outline = Rect::new(10.0, 10.0, 30.0, 30.0);
+    let mut clip = Node::path(NodeId(901), shapes::rectangle(outline), Appearance::default());
+    clip.set_clipping_path(true);
+    clip.appearance.effects = vec![transform(json!({"moveH": 15}))];
+    let clipped = Node::new(NodeId(900), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(902, vec![]))], clip: true });
+    let path = |x: f64| path_node(904, shapes::rectangle(outline + Vec2::new(x, 0.0)), vec![transform(json!({"moveH": 15}))]);
+    let moved = outline + Vec2::new(15.0, 0.0);
+    let mut cases = vec![
+        (clipped.clone(), moved),
+        (group(903, vec![clipped.clone()], vec![]), moved),
+        (path(0.0), moved),
+        (group(903, vec![clipped.clone(), path(50.0)], vec![]), moved.union(moved + Vec2::new(50.0, 0.0))),
+    ];
+    if fonts() {
+        // Area type whose characters have no paint, with a frame fill that is moved.
+        let frame = Rect::new(0.0, 0.0, 200.0, 150.0);
+        let mut area = area_node(905, frame, vec![]);
+        let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+        fill.effects.push(transform(json!({"moveH": 300})));
+        let NodeKind::Text(t) = &mut area.kind else { panic!("expected area type") };
+        t.type_path_paint = Some(Box::new(Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }));
+        t.runs[0].style.fill = Paint::None;
+        cases.push((area, frame + Vec2::new(300.0, 0.0)));
+
+        let mut text = type_node(906, vec![]);
+        text.transform(Affine::translate((230.0, 100.0)), false);
+        let mut letters = crate::outline_text(&text).unwrap();
+        letters.transform(Affine::translate((50.0, 50.0)), false);
+        let (n, _) = instance(400, vec![]);
+        let n = in_perspective(n);
+        crate::reshape::project_leaves(&mut letters, &n.projection().unwrap(), None);
+        let want = on_plane(moved + Vec2::new(50.0, 50.0)).union(letters.visual_bounds().unwrap());
+        let mut d = Document::new(800.0, 800.0);
+        let art = group(907, vec![clipped, text], vec![]);
+        d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+        assert_marks_at_each_depth_in(&d, &n, want);
+    } else {
+        eprintln!("type skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+    }
+    for (art, bounds) in cases {
+        let want = bounds + Vec2::new(50.0, 50.0);
+        let mut d = Document::new(800.0, 800.0);
+        d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+        let (n, _) = instance(400, vec![]);
+        assert_marks_at_each_depth_in(&d, &n, want);
+        assert_marks_at_each_depth_in(&d, &in_perspective(n.clone()), on_plane(want));
+        let copied = || vec![crop_marks(), transform(json!({"moveV": 400, "copies": 1}))];
+        let below = Vec2::new(0.0, 400.0);
+        let copies = marks_in(&crate::evaluate_container(Some(&d), &group(404, vec![n.clone()], copied())).unwrap());
+        assert!(rects_near(&copies, &[framed(want + below, 1.0), framed(want, 1.0)]), "{copies:?}, not around {want:?} and its copy");
+        if fonts() {
+            // The marks go around the frame of the type beside the instance and around the instance.
+            let frame = Rect::new(0.0, 0.0, 60.0, 65.0);
+            let beside = vec![n, area_node(405, frame, vec![])];
+            assert_marks_at_each_depth_in(&d, &group(406, beside.clone(), vec![]), want.union(frame));
+            let copies = marks_in(&crate::evaluate_container(Some(&d), &group(407, beside.clone(), copied())).unwrap());
+            let both = want.union(frame);
+            assert!(rects_near(&copies, &[framed(both + below, 1.0), framed(both, 1.0)]), "{copies:?}, not around {both:?} and its copy");
+
+            let mut effects = copied();
+            effects.push(transform(json!({"moveH": 35})));
+            let mut marked = group(408, beside, effects);
+            // The copies of a group with a linked mask carry no marks.
+            marked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(409, vec![]), true)));
+            let marks = marks_in(&crate::crop_marks_art(Some(&d), &marked).unwrap());
+            let want = both + Vec2::new(35.0, 0.0);
+            assert!(rects_near(&marks, &[framed(want, 1.0)]), "{marks:?}, expected marks around {want:?}");
+        }
+    }
+}
+
+/// A group's stroke does not extend the marks around a symbol's moved clip.
+#[test]
+fn crop_marks_follow_a_symbols_moved_clip_inside_a_stroked_group() {
+    let outline = Rect::new(10.0, 10.0, 30.0, 30.0);
+    let mut clip = Node::path(NodeId(901), shapes::rectangle(outline), Appearance::default());
+    clip.set_clipping_path(true);
+    clip.appearance.effects.push(transform(json!({"moveH": 15})));
+    let art = Node::new(NodeId(900), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(902, vec![]))], clip: true });
+    let mut d = Document::new(800.0, 800.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    let (n, _) = instance(400, vec![]);
+    let mut marked = group(404, vec![n], vec![crop_marks()]);
+    marked.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 80.0)));
+
+    let want = outline + Vec2::new(65.0, 50.0);
+    let marks = marks_in(&crate::crop_marks_art(Some(&d), &marked).unwrap());
+    assert!(rects_near(&marks, &[framed(want, 1.0)]), "{marks:?}, expected marks around {want:?}");
+}
+
+/// Unpainted characters in a symbol affect the rotation center after copying. The marks surround
+/// the original's moved frame fill.
+#[test]
+fn crop_marks_turn_about_copied_unpainted_characters_in_a_symbol() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let mut d = Document::new(800.0, 800.0);
+    let frame = Rect::new(0.0, 0.0, 200.0, 150.0);
+    let mut area = area_node(905, frame, vec![]);
+    let letters = crate::outline_text(&area).unwrap().geometric_bounds().unwrap();
+    let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+    fill.effects.push(transform(json!({"scaleH": 25, "scaleV": 25, "moveH": 300})));
+    let NodeKind::Text(t) = &mut area.kind else { panic!("expected area type") };
+    t.runs[0].style.fill = Paint::None;
+    t.type_path_paint = Some(Box::new(Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }));
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(area) });
+
+    let (n, _) = instance(400, vec![]);
+    let effects = vec![crop_marks(), transform(json!({"moveH": 400, "copies": 1})), transform(json!({"rotate": 180}))];
+    let mut marked = group(404, vec![n], effects);
+    marked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(405, vec![]), true)));
+
+    let placed = Vec2::new(50.0, 50.0);
+    let fill = frame.inflate(-75.0, -56.25) + Vec2::new(300.0, 0.0) + placed;
+    let full = fill.union(letters + placed);
+    let center = full.union(full + Vec2::new(400.0, 0.0)).center();
+    let want = Rect::new(2.0 * center.x - fill.x1, 2.0 * center.y - fill.y1, 2.0 * center.x - fill.x0, 2.0 * center.y - fill.y0);
+    let marks = marks_in(&crate::crop_marks_art(Some(&d), &marked).unwrap());
+    assert!(rects_near(&marks, &[framed(want, 1.0)]), "{marks:?}, expected marks around {want:?}");
+}
+
+/// The bounds of `r`, whose coordinates are positive, on the plane of [`in_perspective`].
+fn on_plane(r: Rect) -> Rect {
+    let scale = |x: f64| 1.0 / (1.0 + 0.001 * x);
+    Rect::new(r.x0 * scale(r.x0), r.y0 * scale(r.x1), r.x1 * scale(r.x1), r.y1 * scale(r.x0))
+}
+
+/// Crop Marks on type and symbol instances in perspective go around what later Transform effects move and
+/// copy on the plane: around the area frame of the type and the original of the instance without its copies.
+#[test]
+fn crop_marks_follow_transforms_of_objects_in_perspective() {
+    let moved = || transform(json!({"moveH": 40}));
+    let copies = || transform(json!({"moveH": 200, "copies": 1}));
+    let mut d = Document::new(800.0, 800.0);
+    let (mut inst, art) = instance(401, vec![crop_marks(), copies(), moved()]);
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    inst = in_perspective(inst);
+    let mut cases = vec![("instance", inst, Rect::new(80.0, 40.0, 100.0, 60.0))];
+    if fonts() {
+        let frame = Rect::new(20.0, 10.0, 220.0, 160.0);
+        let by = |x: f64| frame + Vec2::new(x, 0.0);
+        cases.push(("type moved", in_perspective(area_node(402, frame, vec![moved(), crop_marks()])), by(40.0)));
+        cases.push(("type copied", in_perspective(area_node(402, frame, vec![copies(), crop_marks()])), frame.union(by(200.0))));
+        cases.push(("type before its copies", in_perspective(area_node(402, frame, vec![crop_marks(), copies(), moved()])), by(40.0)));
+    } else {
+        eprintln!("type skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+    }
+    for (what, n, flat) in cases {
+        let want = on_plane(flat);
+        let marks = marks_in(&crate::crop_marks_art(Some(&d), &n).unwrap());
+        assert!(rects_near(&marks, &[framed(want, 1.0)]), "{what}: {marks:?}, not around {want:?}");
+    }
 }
 
 /// Crop Marks after Transform effects on area type go around its frame as those effects place it, on the

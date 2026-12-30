@@ -54,8 +54,8 @@ pub fn without_outer_crop_marks(n: &Node) -> Node {
 }
 
 /// `solids`, the art that the 3D effect of an object builds, without its visible Crop Marks effects:
-/// an object with a 3D effect has its marks around itself ([`crop_marks_art`]), wherever they are
-/// listed, and the copies of its solids carry none.
+/// an object with a 3D effect has one set of marks around the art that it draws ([`crop_marks_art`]),
+/// wherever they are listed, and the copies of its solids carry none.
 pub(crate) fn solids_without_marks(mut solids: Node) -> Node {
     if has_crop_marks(&solids) {
         solids.appearance.effects.retain(|e| !draws_marks(e));
@@ -117,6 +117,21 @@ fn art_bounds(doc: Option<&Document>, art: &Node) -> Option<Rect> {
     }
 }
 
+/// [`art_bounds`] of `art`, evaluated art, with its symbol instances as the effects in their symbols draw
+/// them.
+fn symbol_art_bounds(doc: Option<&Document>, art: &Node) -> Option<Rect> {
+    let drawn = doc.and_then(|d| drawn_reshaped_symbols(&d.symbol_boxes(), art));
+    art_bounds(doc, drawn.as_ref().unwrap_or(art))
+}
+
+/// The drawn art when `art` contains a symbol instance with reshaped members.
+fn drawn_reshaped_symbols(symbols: &SymbolBoxes, art: &Node) -> Option<Node> {
+    if !crate::preview::shows_reshaped_symbol(symbols, art) {
+        return None;
+    }
+    outside_copy_room(|| drawn_marks_art(symbols, art, false))
+}
+
 /// Does `n` have bounds in `doc` that Crop Marks can go around?
 pub(crate) fn has_marked_bounds(doc: &Document, n: &Node) -> bool {
     let Some(at) = outer_marks(n) else { return art_bounds(Some(doc), n).is_some() };
@@ -130,21 +145,26 @@ pub(crate) fn has_marked_bounds(doc: &Document, n: &Node) -> bool {
 /// type, and of a group or layer holding type, whose shapes no effect changes go around the type's
 /// own box, such as its area frame, as they do when it has no copies, and where only Transform
 /// effects change them, around that box as they place it ([`type_box_bounds`]). A painted type path whose own
-/// effects change its shape is in `piece` as they draw it ([`draw_type_paths`]). The marks
+/// effects change its shape is in `piece` as they draw it ([`draw_type_paths`]), and the marks leave out the
+/// characters without paint beside it ([`reshaped_type_bounds`]). The marks
 /// have the id of `source`, and `piece` is left without Crop Marks effects. They go around `measured`
 /// in place of `piece` when it is given ([`measured_art`]). `None` when there are no such marks or
 /// nothing to go around.
 pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut Node, measured: Option<&Node>) -> Option<Node> {
     let (at, _) = outer_marks(source)?;
     piece.appearance.effects.retain(|e| e.id != CROP_MARKS);
-    let bounds = if holds_type(source) && keeps_shape(source) {
-        art_bounds(doc, &with_measured_paint(&with_inline_boxes(doc, source)))
-    } else if let Some(boxes) = type_box_bounds(doc, &with_measured_paint(&with_inline_boxes(doc, source))) {
+    let shown = || with_measured_paint(&with_inline_boxes(doc, source)).into_owned();
+    let reshaped_symbols = doc.is_some_and(|d| crate::preview::shows_reshaped_symbol(&d.symbol_boxes(), source));
+    let bounds = if holds_type(source) && keeps_shape(source) && !reshaped_symbols && !draws_three_d(doc, source) {
+        art_bounds(doc, &shown())
+    } else if let Some(boxes) = type_box_bounds(doc, &shown()) {
         Some(boxes)
+    } else if let Some(bounds) = doc.filter(|_| holds_reshaped_type_path(source)).and_then(|d| reshaped_type_bounds(d, &shown())) {
+        Some(bounds)
     } else {
         // The piece as each copy draws it.
         let piece = without_carried_marks(measured.unwrap_or(piece));
-        art_bounds(doc, &with_measured_paint(&with_inline_boxes(doc, &piece)))
+        symbol_art_bounds(doc, &with_measured_paint(&with_inline_boxes(doc, &piece)))
     };
     Some(marks_around(source, at, bounds?))
 }
@@ -176,7 +196,7 @@ pub(crate) fn draw_type_paths(doc: Option<&Document>, source: &Node, piece: &mut
 
 /// Is `n` type whose painted type path ([`Node::type_path_shape`]) has effects of its own, or of its
 /// fills and strokes, that change the shape it draws?
-fn reshapes_type_path(n: &Node) -> bool {
+pub(crate) fn reshapes_type_path(n: &Node) -> bool {
     reshaped_type_path_source(n).is_some()
 }
 
@@ -188,6 +208,31 @@ fn reshaped_type_path_source(n: &Node) -> Option<Node> {
 /// Does `n` hold visible type that [`reshapes_type_path`], or is it such type?
 fn holds_reshaped_type_path(n: &Node) -> bool {
     reshapes_type_path(n) || n.children().into_iter().flatten().any(|c| c.visible && holds_reshaped_type_path(c))
+}
+
+/// Is `n` a group or layer that holds such type ([`holds_reshaped_type_path`]) and that only Transform
+/// effects of its own change as a whole? Not one that clips or takes the shapes of its members.
+pub(crate) fn places_reshaped_type(n: &Node) -> bool {
+    let x = n.extras();
+    let plain = x.shaper.is_none() && !x.compound_shape && x.measured_as.is_none();
+    plain
+        && matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. })
+        && !n.appearance.effects.iter().any(|e| e.visible && crate::is_geometry(&e.id) && !places(e))
+        && holds_reshaped_type_path(n)
+}
+
+/// Does `n`, or a visible member of it at any depth, have a 3D effect that takes its art
+/// ([`crate::takes_three_d_art`])? The symbols come from `doc`.
+fn draws_three_d(doc: Option<&Document>, n: &Node) -> bool {
+    crate::takes_three_d_art(doc, n) || n.children().into_iter().flatten().any(|c| c.visible && draws_three_d(doc, c))
+}
+
+/// The index of the object-level 3D effect that sets the cutoff for crop marks. A visible Revolve
+/// on the object or on a visible fill or stroke limits the search to object-level Revolve, even
+/// when the item has no paint. `None` if no matching effect takes the art.
+fn three_d_index(d: &Document, n: &Node) -> Option<usize> {
+    let found: fn(&str) -> bool = if crate::has_revolve(n) { crate::is_revolve } else { crate::is_three_d };
+    n.appearance.effects.iter().position(|e| e.visible && found(&e.id)).filter(|_| crate::takes_three_d_art(Some(d), n))
 }
 
 /// Is `n` type, or does it hold some?
@@ -579,13 +624,13 @@ pub fn remove_measured_groups(n: &mut Node) {
 /// Transform effect without copies does, as it moves the object, and so do those listed before such an
 /// effect, which places the object about what they draw. A Pathfinder effect combines the members before
 /// any Transform effect runs, so with such an effect after the marks it counts wherever it is listed. Type
-/// whose letters keep their shapes counts with its own box ([`type_box_bounds`]). `None` where no effect
-/// changes a shape, and for an object with a 3D effect: the marks then go around the object as it is
-/// stored. An evaluated result without bounds is `Some(None)`.
+/// whose letters keep their shapes counts with its own box ([`type_box_bounds`]). A 3D effect of `n` counts
+/// wherever it is listed ([`three_d_index`]), with the effects before it, which shape what it builds.
+/// `None` where no effect in `n`, or in the symbols it shows, changes a shape: the marks then go around the
+/// object as it is stored. An evaluated result without bounds is `Some(None)`.
 fn drawn_bounds(d: &Document, n: &Node, (at, from): (usize, usize)) -> Option<Option<Rect>> {
-    if crate::has_solid(n) || crate::has_revolve(n) {
-        return None;
-    }
+    let at = three_d_index(d, n).map_or(at, |three_d| at.max(three_d));
+    let symbols = d.symbol_boxes();
     let mut source = n.clone();
     source.visible = true;
     let effects = &n.appearance.effects;
@@ -600,19 +645,27 @@ fn drawn_bounds(d: &Document, n: &Node, (at, from): (usize, usize)) -> Option<Op
         // Later transforms use the raster effects from the full list for their reference points.
         crate::raster::pin_list(&mut source.appearance.effects);
         let source = with_measured_paint(&source);
-        return Some(outside_copy_room(|| original_art(d, &source, (at, from), end)).visual_bounds_with(&d.symbol_boxes()));
+        // Type and symbol instances in perspective are copied and moved flat, and projected afterward.
+        let flat = crate::reshape::unprojected(&source).filter(|_| !draws_three_d(Some(d), &source));
+        let art = outside_copy_room(|| {
+            let mut art = original_art(d, flat.as_ref().unwrap_or(&source), (at, from), end);
+            if flat.is_some() {
+                crate::reshape::project_onto_plane(&mut art, &source, Some(d));
+            }
+            art
+        });
+        return Some(art.visual_bounds_with(&symbols));
     }
     let mut listed = 0..;
     source.appearance.effects.retain(|e| listed.next().is_some_and(|i| counts(i, e)));
     let source = with_measured_paint(&source);
-    if keeps_shape(&source) {
+    if keeps_shape(&source) && !draws_three_d(Some(d), &source) && !crate::preview::shows_reshaped_symbol(&symbols, &source) {
         return None;
     }
     if let Some(boxes) = type_box_bounds(Some(d), &source) {
         return Some(Some(boxes));
     }
-    let symbols = d.symbol_boxes();
-    let art = || drawn_marks_art(&symbols, &source);
+    let art = || drawn_marks_art(&symbols, &source, false);
     // Outlines of type that is drawn as type take no room for copies.
     let outlines = crate::bake::holds_type(&source) && draws_copies();
     let art = uncounted(|| if outlines { vectorcraft_doc::live::without_copy_room(art) } else { art() });
@@ -620,23 +673,58 @@ fn drawn_bounds(d: &Document, n: &Node, (at, from): (usize, usize)) -> Option<Op
 }
 
 /// Preview art of `n` with its clipping paths, and the type whose painted type path has effects that
-/// reshape it, as those effects draw them, at every depth of its groups and layers.
-fn drawn_marks_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
-    match crate::group::with_clips_and_type_drawn(n, false, &|text, painted| reshaped_type_art(symbols, text, painted)) {
-        Some(art) => Some(crate::preview::drawn_art(symbols, &art).unwrap_or(art)),
-        None => crate::preview::drawn_art(symbols, n),
+/// reshape it, as those effects draw them, at every depth of its groups and layers and of the symbol art
+/// in it, and with the art that 3D effects build. The characters of such type that paint nothing are left
+/// out unless `whole` includes all characters or an enclosing group or layer paints them.
+fn drawn_marks_art(symbols: &SymbolBoxes, n: &Node, whole: bool) -> Option<Node> {
+    let solids = draws_three_d(Some(symbols.document()), n) || crate::preview::shows_reshaped_symbol(symbols, n);
+    let draw = if solids { crate::preview::drawn_solids_art } else { crate::preview::drawn_art };
+    let type_art = |text: &Node, painted: bool| reshaped_type_art(symbols, text, whole || painted);
+    match crate::group::with_clips_and_type_drawn(symbols, n, false, &type_art) {
+        Some(art) => Some(draw(symbols, &art).unwrap_or(art)),
+        None => draw(symbols, n),
+    }
+}
+
+/// The bounds of `n`, which [`holds_reshaped_type_path`], as [`drawn_marks_art`] draws it, without the marks
+/// that copies in it carry.
+fn reshaped_type_bounds(d: &Document, n: &Node) -> Option<Rect> {
+    let symbols = d.symbol_boxes();
+    let art = outside_copy_room(|| drawn_marks_art(&symbols, &without_outer_crop_marks(n), false))?;
+    without_carried_marks(&art).visual_bounds_with(&symbols)
+}
+
+/// Remove the paths in `art`, the outlines of type, that paint nothing. Inline graphics and clip groups in
+/// it stay as they are.
+fn remove_unpainted(art: &mut Node) {
+    if art.extras().inline_art || art.clips() {
+        return;
+    }
+    let Some(pieces) = art.children_mut() else { return };
+    pieces.retain(|c| !crate::is_unpainted_path(c));
+    for c in pieces.iter_mut().filter(|c| c.children().is_some()) {
+        remove_unpainted(Arc::make_mut(c));
     }
 }
 
 /// Type `n` as a group of its painted type path, as the effects of that path's fills and strokes draw it,
 /// and the outlines of its characters that paint, or of them all where a group around it paints them
-/// (`painted`). `None` where no effect reshapes the path, and for type with geometry effects of its own,
-/// whose art holds the path as they draw it.
+/// (`painted`). Type with geometry effects of its own gives the art that they make of both, in which the
+/// path keeps the effects of its fills and strokes. `None` where no effect reshapes the path, and for type
+/// with a 3D effect.
 fn reshaped_type_art(symbols: &SymbolBoxes, n: &Node, painted: bool) -> Option<Node> {
-    if crate::preview::reshapes(n) {
+    let doc = symbols.document();
+    if draws_three_d(Some(doc), n) {
         return None;
     }
-    let doc = symbols.document();
+    if crate::preview::reshapes(n) {
+        let art = reshaped_type_path_source(n).and_then(|_| crate::reshape(Some(doc), n, None))?;
+        let mut art = without_carried_marks(&art).into_owned();
+        if !painted {
+            remove_unpainted(&mut art);
+        }
+        return Some(art);
+    }
     let path = crate::reshape::own_effects_art(Some(doc), &reshaped_type_path_source(n)?)?;
     let mut text = n.clone();
     if let NodeKind::Text(t) = &mut text.kind {
@@ -674,16 +762,24 @@ fn original_art(d: &Document, n: &Node, (at, from): (usize, usize), end: usize) 
             source.appearance.effects.push(e.clone());
         }
     }
-    let full = drawn_marks_art(&symbols, &source);
-    let Some(copying) = copying else { return full.unwrap_or(source) };
+    let shown = drawn_marks_art(&symbols, &source, false);
+    let Some(copying) = copying else { return shown.unwrap_or(source) };
+    // The characters without paint beside a reshaped type path get no marks, and effects still use them.
+    let (shown, full) =
+        if crate::preview::holds_reshaped_type_path(&symbols, &source) { (shown, drawn_marks_art(&symbols, &source, true)) } else { (None, shown) };
     let later: Vec<Effect> = listed.filter(|(_, e)| e.id != CROP_MARKS && !crate::is_pathfinder(&e.id)).map(|(_, e)| e.clone()).collect();
-    let boxes = if holds_type(&source) && later.iter().all(|e| !e.visible || places(e) || !crate::is_geometry(&e.id)) {
-        box_type(Some(&symbols), &source).map(|boxes| without_carried_marks(&draw_type_boxes(Some(d), &boxes)).into_owned())
-    } else {
-        None
-    };
+    let boxes =
+        if holds_type(&source) && !draws_three_d(Some(d), &source) && later.iter().all(|e| !e.visible || places(e) || !crate::is_geometry(&e.id)) {
+            box_type(Some(&symbols), &source).map(|boxes| {
+                let art = draw_type_boxes(Some(d), &boxes);
+                let art = drawn_reshaped_symbols(&symbols, &art).unwrap_or(art);
+                without_carried_marks(&art).into_owned()
+            })
+        } else {
+            None
+        };
     let full = Arc::new(full.unwrap_or(source));
-    let mut original = Node::group(n.id, vec![boxes.map_or_else(|| Arc::clone(&full), Arc::new)]);
+    let mut original = Node::group(n.id, vec![boxes.or(shown).map_or_else(|| Arc::clone(&full), Arc::new)]);
     let mut reference = Node::group(n.id, vec![full]);
     let mut copying = Some(copying);
     // Copy only the reference. Between copies, apply the same effects to both sets of art.
@@ -736,12 +832,7 @@ fn draw_type_boxes(doc: Option<&Document>, boxes: &Node) -> Node {
 /// Transform effects reshape the type and its enclosing groups or layers ([`box_type`]). `None` for other objects, and
 /// where a limit leaves out copies of the art: the boxes, which cost less, can have more of them.
 fn type_box_bounds(doc: Option<&Document>, n: &Node) -> Option<Rect> {
-    if !holds_type(n) {
-        return None;
-    }
-    let mut three_d = false;
-    n.walk(&mut |c| three_d = three_d || crate::has_solid(c) || crate::has_revolve(c));
-    if three_d {
+    if !holds_type(n) || draws_three_d(doc, n) {
         return None;
     }
     let symbols = doc.map(Document::symbol_boxes);
@@ -757,7 +848,7 @@ fn type_box_bounds(doc: Option<&Document>, n: &Node) -> Option<Rect> {
         return None;
     }
     let art = outside_copy_room(|| draw(&boxes))?;
-    art_bounds(doc, &without_carried_marks(&art))
+    symbol_art_bounds(doc, &without_carried_marks(&art))
 }
 
 /// The box of type `n` that holds `t`, as a filled path: its area frame, its path or the box of its lines,
@@ -794,8 +885,9 @@ fn type_area(symbols: Option<&SymbolBoxes>, n: &Node, t: &TextObject) -> Node {
 /// `n`, type or a group or layer holding some, with a filled box in place of each type ([`type_area`]).
 /// The Transform effects of `n` and of the objects in it place the boxes about the reference box of the
 /// letters ([`vectorcraft_doc::NodeExtras::measured_as`]). Members without type keep their effects.
-/// `None` where another effect reshapes the type or an enclosing group or layer, for
-/// type that has a Transform effect and is in perspective, clips or holds inline graphics, and for type in
+/// Type in perspective with a Transform effect gives its box as that effect places it, projected
+/// afterward. `None` where another effect reshapes the type or an enclosing group or layer, for
+/// type that has a Transform effect and clips or holds inline graphics, and for type in
 /// a Shaper group, a compound shape or a live object.
 fn box_type(symbols: Option<&SymbolBoxes>, n: &Node) -> Option<Node> {
     if !only_places(n) {
@@ -805,8 +897,15 @@ fn box_type(symbols: Option<&SymbolBoxes>, n: &Node) -> Option<Node> {
     let mut still = n.clone();
     still.appearance.effects.clear();
     if let NodeKind::Text(t) = &n.kind {
-        if moves && (n.projection().is_some() || n.is_clipping_path() || t.runs.iter().any(|r| r.inline.is_some())) {
+        if moves && (n.is_clipping_path() || t.runs.iter().any(|r| r.inline.is_some())) {
             return None;
+        }
+        if let Some(flat) = crate::reshape::unprojected(n).filter(|_| moves) {
+            let doc = symbols.map(SymbolBoxes::document);
+            let boxes = box_type(symbols, &flat)?;
+            let mut art = outside_copy_room(|| draw_type_boxes(doc, &boxes));
+            crate::reshape::project_onto_plane(&mut art, n, doc);
+            return Some(art);
         }
         let mut area = type_area(symbols, n, t);
         if !moves {
@@ -846,11 +945,11 @@ fn marked_bounds(doc: Option<&Document>, n: &Node, at: (usize, usize)) -> Option
 /// The art of an object with Crop Marks: a group (with the object's id, name and transparency) of
 /// the object itself, without the effect, and the marks around its visual bounds (the last Crop
 /// Marks effect's style). The marks go around what the effects listed before them draw, all the copies
-/// of a Transform effect included ([`drawn_bounds`]), except with a 3D effect. Marks that each of those
-/// copies carries stay among the object's effects, and the marks here go around the copies without
-/// them. The symbols of instances are found in `doc`; without it, the marks go around the object itself.
-/// The marks group is empty when the evaluated art has no bounds. `None` without a visible Crop Marks
-/// effect around the whole object ([`has_outer_crop_marks`]) or when the stored art has no bounds to mark.
+/// of a Transform effect included, and the art of a 3D effect wherever it is listed ([`drawn_bounds`]).
+/// Marks that each of those copies carries stay among the object's effects, and the marks here go around
+/// the copies without them. The symbols of instances are found in `doc`; without it, the marks go around
+/// the object itself. The marks group is empty when the evaluated art has no bounds. `None` without a
+/// visible Crop Marks effect around the whole object ([`has_outer_crop_marks`]) or when the stored art has no bounds to mark.
 pub fn crop_marks_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let (at, from) = outer_marks(n)?;
     let resolved = with_inline_boxes(doc, n);

@@ -1205,7 +1205,7 @@ fn printed_graphics_as_drawn(art: &mut Node, id: NodeId, transfer: RowTransfer<'
 
 /// `n` as Edit Text shows it, flat, when it is type or a symbol instance in perspective. The attachment
 /// stays, since it hides type's own frame.
-fn unprojected(n: &Node) -> Option<Node> {
+pub(crate) fn unprojected(n: &Node) -> Option<Node> {
     n.projection().map(|_| {
         let mut flat = n.clone();
         if let Some(plane) = flat.extras_mut().perspective.as_mut() {

@@ -18344,9 +18344,12 @@ copies together with the marks they carry. The object's color adjustments recolo
 Registration. An object with a linked opacity mask, Vector Halftone, a perspective, a live-effect plug-in that paints what
 it returns, a fill or stroke with geometry effects of its own, or a Rasterize effect before its copies has
 one set of marks: around the object without its copies when Crop Marks is listed before the Transform effect, and around
-all the copies when it is listed after it. An object with a 3D effect has them around the object itself.
+all the copies when it is listed after it. An object with a 3D effect has one set of marks too, which goes around the
+art that the 3D effect draws, on whichever side of that effect Crop Marks is listed.
 One set of marks goes around what the geometry effects listed before Crop Marks draw, those of the object's fills, strokes
-and members included. A Transform effect without copies listed after Crop Marks moves the marks with the object. The
+and members, and those in the art of its symbol instances, included. Marks leave out characters without a paint beside a
+type path whose own effects change its shape, except those in a symbol whose instance has a geometry effect of its own.
+A Transform effect without copies listed after Crop Marks moves the marks with the object. The
 geometry effects listed between the two, such as Offset Path or Pathfinder, then count too. The marks
 of type whose letters keep their shapes go around the type's own box, such as its area frame, where Transform effects put it.
 `object.rasterize` makes its image large enough for the marks around each copy.
