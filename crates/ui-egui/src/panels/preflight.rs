@@ -9,7 +9,9 @@ use craft::behavior::{DisplayOrder, ItemSource};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _};
+use craft::ui::contract::{
+    Bind, CollectionEvent, Entry, Politeness, Props as _, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _, announce,
+};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::list::{Finding, FindingsList, FindingsWords, ListRow, Severity};
@@ -33,6 +35,8 @@ pub(crate) struct PreflightPanel {
     pub(crate) cache: Cache,
     /// The document and finding for the open row menu. Report positions can change on recheck.
     menu: Option<(u64, Value)>,
+    /// The document whose panel last showed that it was waiting for fonts.
+    loading_fonts_for: Option<u64>,
 }
 
 /// What the user chose to check.
@@ -349,6 +353,9 @@ fn options(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(document) = app.session.active().map(|st| st.uid) else {
         app.ui.preflight_panel.menu = None;
+        if !ui.is_sizing_pass() {
+            app.ui.preflight_panel.loading_fonts_for = None;
+        }
         Notice::new(Tone::Neutral, tl!("Open a document to check it before delivery.").to_owned())
             .title(tl!("Production Preflight").to_owned())
             .layout(NoticeLayout::Centred)
@@ -357,24 +364,41 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let force = options(app, ui);
     Divider::horizontal().show(ui);
+    if !ui.is_sizing_pass() && app.ui.preflight_panel.loading_fonts_for != Some(document) {
+        app.ui.preflight_panel.loading_fonts_for = None;
+    }
     if app.session.active().is_some_and(|st| st.interaction.is_some()) || app.session.tool_busy() {
         app.ui.preflight_panel.menu = None;
         Notice::new(Tone::Neutral, tl!("Preflight updates when the edit finishes.").to_owned()).layout(NoticeLayout::Centred).show(ui);
         return;
     }
-    // Until the installed fonts are read, every font would be reported missing.
-    if app.session.awaits_fonts() {
+    // Keep the loading notice until the installed fonts are read and the document has reflowed.
+    let fonts_loading = app.session.awaits_fonts();
+    let needs_reflow = app.ui.preflight_panel.loading_fonts_for == Some(document) && app.session.type_out_of_date();
+    if fonts_loading || needs_reflow {
         app.ui.preflight_panel.menu = None;
+        if !ui.is_sizing_pass() {
+            app.ui.preflight_panel.loading_fonts_for = Some(document);
+        }
         Notice::new(Tone::Neutral, tl!("Loading fonts…").to_owned()).layout(NoticeLayout::Centred).show(ui);
         return;
     }
     let cache = cached(app, ui, force);
+    let fonts_finished = !ui.is_sizing_pass() && app.ui.preflight_panel.loading_fonts_for.take() == Some(document);
     if let Some(error) = cache.error {
         app.ui.preflight_panel.menu = None;
-        Notice::new(Tone::Bad, crate::i18n::msg(&error)).title(tl!("Preflight could not complete").to_owned()).layout(NoticeLayout::Centred).show(ui);
+        let title = tl!("Preflight could not complete");
+        let detail = crate::i18n::msg(&error);
+        if fonts_finished {
+            announce(ui.ctx(), format!("{title}. {detail}"), Politeness::Polite);
+        }
+        Notice::new(Tone::Bad, detail).title(title.to_owned()).layout(NoticeLayout::Centred).show(ui);
         return;
     }
     results(app, ui, document, &cache.report, &cache.entries);
+    if fonts_finished {
+        announce(ui.ctx(), tl!("Preflight results updated."), Politeness::Polite);
+    }
 }
 
 fn results(app: &mut VectorcraftApp, ui: &mut Ui, document: u64, report: &Value, entries: &[Entry_]) {
