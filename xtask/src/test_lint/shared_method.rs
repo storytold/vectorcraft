@@ -415,6 +415,64 @@ const ROWS: &[Row] = &[
         ],
         older: &[],
     },
+    Row {
+        calls: &[".reid(_)"],
+        within: &["crates/addons/src/", "crates/effects/src/", "crates/engine/src/cmd/", "crates/flatten/src/", "crates/graph/src/"],
+        tests: false,
+        instead: "`Document::reid_with_connectors` for one object, `Document::reid_connector_parts` for objects copied together or `Document::reid_drawn` for art that is drawn",
+        reason: "it detaches the connectors in the copy from the objects copied with them",
+        keeps: REID_KEEPS,
+        older: &[],
+    },
+];
+
+/// The functions that copy with `Document::reid`: what each copies holds no connector whose objects are
+/// copied with it.
+const REID_KEEPS: &[Keep] = &[
+    Keep { file: "crates/addons/src/cleanup/release.rs", function: "Release::split", why: "it copies one path for each subpath" },
+    Keep { file: "crates/engine/src/cmd/addons/cleanup/text.rs", function: "replace_with_pieces", why: "it copies one type object" },
+    Keep { file: "crates/engine/src/cmd/addons/pathtools.rs", function: "expand_dashes", why: "it copies one path" },
+    Keep { file: "crates/engine/src/cmd/addons/pathtools/bridge.rs", function: "bridge", why: "it copies one path" },
+    Keep { file: "crates/engine/src/cmd/arrowheads.rs", function: "starter", why: "it copies a built-in arrowhead" },
+    Keep { file: "crates/engine/src/cmd/bevels.rs", function: "starter", why: "it copies a built-in bevel" },
+    Keep { file: "crates/engine/src/cmd/expand.rs", function: "baked_open_fill", why: "it copies the fill of one path" },
+    Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "separate_changed_clip", why: "it copies one clipping path" },
+    Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "clip_around_templates", why: "it copies one clipping path" },
+    Keep {
+        file: "crates/engine/src/cmd/fileio/legacy_ai/symbols.rs",
+        function: "Placer::art_of",
+        why: "the older file that it writes has no connectors",
+    },
+    Keep {
+        file: "crates/engine/src/cmd/fileio/outlines.rs",
+        function: "TypeOutliner::brush",
+        why: "it copies brush art into the document of a written file, which is not edited",
+    },
+    Keep { file: "crates/engine/src/cmd/object/compound.rs", function: "compound_release", why: "it copies one path for each subpath" },
+    Keep { file: "crates/engine/src/cmd/place.rs", function: "build", why: "it copies the clipping path of a placed image" },
+    Keep { file: "crates/engine/src/cmd/place/pictures.rs", function: "drawn", why: "it copies a picture of a placed file, which has no connectors" },
+    Keep {
+        file: "crates/engine/src/cmd/printadvanced.rs",
+        function: "CharacterOutlines::replace",
+        why: "it copies art into the document of a print, which is not edited",
+    },
+    Keep { file: "crates/engine/src/cmd/rasterfx.rs", function: "rasterize_effect_image", why: "it copies one image" },
+    Keep { file: "crates/engine/src/cmd/rasterfx.rs", function: "shared_raster", why: "it copies one image" },
+    Keep { file: "crates/engine/src/cmd/typecmd.rs", function: "outline_runs_in_place", why: "it copies the outlines of type" },
+    Keep { file: "crates/engine/src/cmd/typecmd.rs", function: "outline_reshaped_clip_in_place", why: "it copies the outlines of type" },
+    Keep { file: "crates/engine/src/cmd/typecmd.rs", function: "outline_children", why: "it copies the art of a character" },
+    Keep { file: "crates/flatten/src/analysis.rs", function: "Scratch::tiles_expanded", why: "it copies one object to measure it" },
+    Keep { file: "crates/flatten/src/apply.rs", function: "take_hidden", why: "it copies a layer without its members" },
+    Keep { file: "crates/flatten/src/apply.rs", function: "take_unflattened", why: "it copies a layer without its members" },
+    Keep { file: "crates/flatten/src/expand.rs", function: "expand_pieces", why: "it copies the art of one path" },
+    Keep {
+        file: "crates/flatten/src/outline.rs",
+        function: "outline_beside_images",
+        why: "it copies the art of one path whose strokes stay strokes",
+    },
+    Keep { file: "crates/flatten/src/outline.rs", function: "styled_copy", why: "it copies one path" },
+    Keep { file: "crates/graph/src/columns.rs", function: "column_art", why: "it copies the type of a total" },
+    Keep { file: "crates/graph/src/labels.rs", function: "shadow_of", why: "it copies one shape that a graph draws" },
 ];
 
 /// The keys that have only the color settings, because no plug-in changes what is kept under them or because the
@@ -1220,6 +1278,31 @@ mod tests {
         assert_eq!(lines("crates/doc/src/read.rs", src), [3, 3, 3]);
         assert_eq!(lines("crates/doc/src/pixels.rs", "const MAX: usize = 1;\nfn f(n: usize) -> bool {\n    n > MAX\n}\n"), [3]);
         assert_eq!(lines("crates/svg/src/read.rs", src), [0; 0], "another crate has a module of that name");
+    }
+
+    /// Copied art keeps its connectors attached, and the copies of one path are in `keeps`.
+    #[test]
+    fn copied_art_goes_through_the_methods_that_keep_connectors() {
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        let copy = "fn stepped(d: &mut Document, n: &Node) -> Node {\n    d.reid(n)\n}\n";
+        let copying = [
+            "crates/engine/src/cmd/edit.rs",
+            "crates/effects/src/placed_image.rs",
+            "crates/flatten/src/expand.rs",
+            "crates/graph/src/markers.rs",
+            "crates/addons/src/lib.rs",
+        ];
+        for path in copying {
+            assert_eq!(told(path, copy), [(2, ".reid(_)")], "{path}");
+        }
+        assert_eq!(told("crates/doc/src/document_guides.rs", copy), [(0, ""); 0], "the shared methods are in this crate");
+        let attached = "fn stepped(d: &mut Document, n: &Node) -> Node {\n    d.reid_with_connectors(n)\n}\n";
+        assert_eq!(told("crates/engine/src/cmd/edit.rs", attached), [(0, ""); 0]);
+        let dashes = "fn expand_dashes(d: &mut Document, n: &Node) -> Node {\n    d.reid(n)\n}\n";
+        assert_eq!(told("crates/engine/src/cmd/addons/pathtools.rs", dashes), [(0, ""); 0]);
     }
 
     /// A file of some objects is written from a copy that leaves out the resources of the others.

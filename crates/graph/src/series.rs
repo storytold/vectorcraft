@@ -10,7 +10,7 @@ pub(super) use vectorcraft_doc::{default_gray, default_series_color};
 
 use super::axis::radar_axis;
 use super::generate::is_dark;
-use super::labels::{Line, Role, filled_lines_on, kept_line_angle, kept_line_rows, label_para, label_size, label_style, line_slot, type_stretch};
+use super::labels::{Line, Role, kept_line_angle, kept_line_rows, label_para, label_size, label_style, line_slot, type_stretch};
 use super::{
     Affine, Arc, CharStyle, Color, ColorMode, Document, GraphKind, GraphSpec, HashMap, Node, NodeId, NodeKind, Paint, Rect, Result, default_black,
     default_white, refresh_bounds,
@@ -507,8 +507,7 @@ fn may_be_band(n: &Node, width: f64) -> bool {
 /// between blank cells, and it is a band when two neighboring points of it are in different places. A radar series draws
 /// one line around two or more categories, a band when a value is plotted away from the center.
 fn lines_filled(g: &GraphSpec, i: usize) -> Vec<bool> {
-    let series = g.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, vectorcraft_doc::MAX_GRAPH_SERIES);
-    if !g.connect_points || !filled_lines_on(g, series) {
+    if !g.connect_points || !g.draws_filled_lines() {
         return Vec::new();
     }
     let cells = g.cells();
@@ -1555,7 +1554,7 @@ fn converted_black_and_white() -> Vec<[f32; 3]> {
 }
 
 /// The legend labels of graph `n`: the type in its Legend group, as [`own_labels`] finds them.
-fn legend_labels(n: &Node) -> Vec<&Node> {
+pub(super) fn legend_labels(n: &Node) -> Vec<&Node> {
     legend_in(n.children().map_or(&[], |c| c.as_slice()))
 }
 
@@ -2090,15 +2089,15 @@ pub fn update_kept_labels(g: &mut GraphSpec, mode: ColorMode, given: Option<&Pai
 
 /// The object rows graph label `n` shows ([`vectorcraft_doc::LabelRows`]): the paint, weight, opacity, blend mode and
 /// overprint of its topmost visible fill and stroke row, its object opacity and blend mode, and where those rows paint. A
-/// placed gradient is kept without its placement, so it fits each label it lands on. `None`: no visible row, opaque and
-/// Normal.
+/// placed gradient is kept without its placement, so it fits each label it lands on, with its aspect ratio and focal
+/// point. `None`: no visible row, opaque and Normal.
 pub fn label_rows(n: &Node) -> Option<vectorcraft_doc::LabelRows> {
     use vectorcraft_doc::AppearanceItem;
     let items = &n.appearance.items;
     let top = |fill: bool| items.iter().rposition(|it| it.is_fill() == fill && it.visible());
     let opacity = |o: f32| (o != 1.0).then_some(o);
     let blend = |b: BlendMode| (b != BlendMode::Normal).then_some(b);
-    let unplaced = super::unplaced;
+    let unplaced = super::unplaced_in_shape;
     let mut rows = vectorcraft_doc::SeriesPaint { opacity: opacity(n.opacity), blend: blend(n.blend), ..Default::default() };
     let (fill, stroke) = (top(true), top(false));
     if let Some(f) = fill.and_then(|i| items.get(i)) {
@@ -2578,11 +2577,13 @@ pub fn capture_label_overprint(doc: &mut Document, edited: &[(NodeId, bool)]) ->
 }
 
 /// Whether `shown`, a paint on graph art, is the paint `kept` that its graph keeps for it, gradients without their
-/// placement, which follows the art's box. Document Color Mode and Convert to Grayscale convert the default black and grays
-/// that the art shows like any color, and those a graph keeps in black ink not at all or to the other color mode's: the
-/// RGB default converted ([`is_converted`]) counts as the same paint as the default in either mode ([`rgb_default`]), and
-/// so does the gray that Convert to Grayscale makes of the kept ink itself. Beside a kept solid black ink, another black
-/// counts only when it is what the color settings of `doc` make of RGB black.
+/// placement, aspect ratio and focal point, which the overprint does not depend on.
+///
+/// Document Color Mode and Convert to Grayscale convert the default black and grays that the art shows like any color,
+/// and those a graph keeps in black ink not at all or to the other color mode's: the RGB default converted
+/// ([`is_converted`]) counts as the same paint as the default in either mode ([`rgb_default`]), and so does the gray that
+/// Convert to Grayscale makes of the kept ink itself. Beside a kept solid black ink, another black counts only when it is
+/// what the color settings of `doc` make of RGB black.
 fn is_kept_paint(doc: &Document, kept: &Paint, shown: &Paint) -> bool {
     if super::unplaced(kept) == super::unplaced(shown) {
         return true;
@@ -2965,7 +2966,7 @@ fn run_paint_change(was: &Node, now: &Node, fill: bool) -> Option<(CharStyle, Ve
     if changed.is_empty() {
         return None;
     }
-    let unplaced = super::unplaced;
+    let unplaced = super::unplaced_in_shape;
     let mut style = first_now.clone();
     (style.fill, style.stroke) = (unplaced(&style.fill), unplaced(&style.stroke));
     // Character strokes are drawn in text space, scaled by the type's transform.

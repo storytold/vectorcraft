@@ -2499,7 +2499,7 @@ fn outline_text_as(
             (art, text, dropped)
         }
     };
-    let mut outlines = Node { visible: from.visible, locked: from.locked, ..d.reid(&outlines) };
+    let mut outlines = Node { visible: from.visible, locked: from.locked, ..d.reid_drawn(outlines) };
     // A clip finds the object that replaces its clipping path by the mark.
     if d.parent_of(from.id).and_then(|parent| d.node(parent)).is_some_and(|parent| parent.clips_by(&from)) {
         outlines.set_clipping_path(true);
@@ -2795,7 +2795,7 @@ pub struct SeparatedPieces {
 pub enum SeparateClippingPiecesError {
     /// The paint of other type in the group would look different.
     KeepLinkedPaint,
-    /// A seeded mask could not be baked in full.
+    /// A seeded mask could not be baked in full, or a blend with random keys makes too many objects.
     IncompleteEffect,
 }
 
@@ -2996,14 +2996,15 @@ fn keep_clip_paint(region: &mut Node, source: &Node, outlined: &dyn Fn(NodeId) -
 }
 
 /// Give what is in `n` with a random Transform effect the values it draws with under its own id, so
-/// that a copy under another id draws the same.
+/// that a copy under another id draws the same. A blend whose keys take random values becomes the group
+/// of its keys and steps ([`settle_for_new_ids`](vectorcraft_doc::random_transform::settle_for_new_ids)).
+/// An error when that makes too many objects, or when a seeded mask cannot be baked in full.
 fn settle_random(d: &mut Document, n: &mut Node) -> Result<(), effects::IncompleteEffect> {
-    fn settle(n: &mut Node) {
-        vectorcraft_doc::random_transform::settle_own(n);
-        n.children_mut().into_iter().flatten().for_each(|c| settle(Arc::make_mut(c)));
+    // The steps of a blend that becomes a group have masks of their own to bake.
+    if !vectorcraft_doc::random_transform::settle_for_new_ids(n) {
+        return Err(effects::IncompleteEffect);
     }
     bake_seeded_masks(d, n)?;
-    settle(n);
     Ok(())
 }
 
@@ -3063,7 +3064,7 @@ fn settle_piece(
             sources.push((c.id, t.first_para_continues));
         }
     });
-    *piece = d.reid(piece);
+    *piece = d.reid_drawn(piece.clone());
     pair(piece, &mut sources.into_iter(), &mut out.copies);
     out.art.push(piece.id);
     Ok(())
@@ -3169,7 +3170,8 @@ fn outline_parts(
         } else if c.id == text.id {
             let region = clip_at == Some(i);
             let outlines = if region { None } else { outline(d, c) };
-            let mut piece = Node { visible: text.visible, locked: text.locked, ..d.reid(outlines.as_ref().unwrap_or(c)) };
+            let outlines = outlines.unwrap_or_else(|| Node::clone(c));
+            let mut piece = Node { visible: text.visible, locked: text.locked, ..d.reid_drawn(outlines) };
             // Lay out the text piece as part of the original paragraph.
             if let (NodeKind::Text(source), NodeKind::Text(t)) = (&c.kind, &mut piece.kind) {
                 t.first_para_continues = source.first_para_continues;
@@ -4051,6 +4053,72 @@ mod tests {
             n.opacity = opacity;
             drop_hidden_art(&mut n, ClearShape { knockout: false, painted, effects });
             assert_eq!(n.children().unwrap().len(), kept, "{opacity} {painted} {effects}");
+        }
+    }
+
+    /// The copy of a piece draws each key of a blend in it with the random move of the key's own id, and
+    /// each step with that of id 0. A blend without Random stays live.
+    #[test]
+    fn a_copied_piece_keeps_the_random_moves_of_a_blend() {
+        use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+        let moves = |art: &[Node]| -> Vec<f64> {
+            let settled = art.iter().cloned().map(|mut n| {
+                vectorcraft_doc::random_transform::settle_own(&mut n);
+                n.appearance.effects[0].params["moveH"].as_f64().unwrap()
+            });
+            settled.collect()
+        };
+        for random in [true, false] {
+            let key = |id, x: f64| {
+                let path = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+                let mut n = Node::path(NodeId(id), path, Appearance::default_art());
+                let params = serde_json::json!({"moveH": 30, "random": random});
+                n.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+                Arc::new(n)
+            };
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() };
+            let blend = Node::new(NodeId(903), NodeKind::Blend { children: vec![key(904, 0.0), key(905, 90.0)], spec: Box::new(spec) });
+            let drawn = moves(&vectorcraft_doc::live::expand_live(&blend));
+            assert_eq!(drawn.len(), 4);
+            let mut piece = Node::group(NodeId(901), vec![Arc::new(blend)]);
+            let mut out = SeparatedPieces { copies: vec![], art: vec![], moved: None };
+            settle_piece(&mut Document::new(100.0, 100.0), &mut piece, false, (true, false), &HashSet::new(), &mut out).unwrap();
+            assert_eq!(out.art, [piece.id]);
+            let copy = &piece.children().unwrap()[0];
+            assert!(copy.children().unwrap().iter().all(|c| ![0, 904, 905].contains(&c.id.0)), "ids of their own");
+            assert_eq!(matches!(copy.kind, NodeKind::Blend { .. }), !random);
+            let shown: Vec<Node> = match &copy.kind {
+                NodeKind::Blend { .. } => vectorcraft_doc::live::expand_live(copy),
+                _ => copy.children().unwrap().iter().map(|c| Node::clone(c)).collect(),
+            };
+            assert_eq!(moves(&shown), drawn, "random: {random}");
+        }
+    }
+
+    /// The members of a group and of an Intertwine group take the values of their ids, as do the keys of
+    /// a blend, which becomes a group. The copies of a repeat draw with id 0, so its sources keep Random on.
+    #[test]
+    fn random_values_are_set_on_all_objects_but_the_sources_of_a_repeat() {
+        let square = |id| {
+            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            let params = serde_json::json!({"moveH": 30, "random": true});
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+            Arc::new(n)
+        };
+        let children = vec![square(4), square(5)];
+        for (kind, stays) in [
+            (NodeKind::Group { children: children.clone(), clip: false }, false),
+            (NodeKind::Blend { children: children.clone(), spec: Default::default() }, false),
+            (NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(children.clone(), 5.0, 5.0)), true),
+            (NodeKind::Intertwine { children }, false),
+        ] {
+            let mut n = Node::group(NodeId(1), vec![Arc::new(Node::new(NodeId(3), kind))]);
+            settle_random(&mut Document::new(40.0, 40.0), &mut n).unwrap();
+            let holder = &n.children().unwrap()[0];
+            let members = holder.children().unwrap();
+            assert!(members.len() >= 2);
+            assert!(members.iter().all(|c| c.appearance.effects[0].params["random"] == stays), "{:?}", holder.kind);
         }
     }
 

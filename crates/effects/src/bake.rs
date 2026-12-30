@@ -4094,7 +4094,8 @@ pub fn preserving_shared_mask_ids<T>(f: impl FnOnce() -> T) -> T {
 /// Give duplicated nodes new IDs and report each reassignment. With `masks`, the nodes in opacity
 /// mask art whose IDs it lists get new IDs too. Other mask art keeps its IDs, which seed its random
 /// Transform effects, but for the pieces that an object's own effects drew there
-/// ([`vectorcraft_doc::NodeExtras::drawn_object`]).
+/// ([`vectorcraft_doc::NodeExtras::drawn_object`]). A connector stays attached to the duplicate next to
+/// it ([`Document::with_connectors_kept`]).
 pub fn fresh_ids_with(
     d: &mut Document,
     n: &mut Node,
@@ -4102,7 +4103,7 @@ pub fn fresh_ids_with(
     masks: Option<&std::collections::HashSet<vectorcraft_doc::NodeId>>,
     renamed: &mut impl FnMut(vectorcraft_doc::NodeId, vectorcraft_doc::NodeId),
 ) {
-    fresh_ids_in(d, n, seen, &HashSet::new(), masks, false, renamed);
+    d.with_connectors_kept(n, |d, n| fresh_ids_in(d, n, seen, &HashSet::new(), masks, false, renamed));
 }
 
 /// While [`bake_document_placing_symbols`] bakes, gives the pieces of `art`, baked from an object
@@ -4177,7 +4178,7 @@ fn fresh_ids_in(
     if masks.is_some()
         && let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
     {
-        fresh_ids_in(d, Arc::make_mut(&mut mask.art), seen, kept, masks, true, renamed);
+        d.with_connectors_kept(Arc::make_mut(&mut mask.art), |d, art| fresh_ids_in(d, art, seen, kept, masks, true, renamed));
     }
 }
 

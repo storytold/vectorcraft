@@ -3087,10 +3087,10 @@ something that holds it,
 these commands, `paint.swap` and `paint.default` store what they change for every label of its kind: the label's object
 rows, as the `appearance.*` commands store them, and the fill, stroke, stroke weight, caps, joins, miter limit, dashes,
 stroke alignment and overprint of its characters when all of its characters show them alike. A gradient on the characters is
-stored without its placement (its vector, aspect ratio, focal point and freeform points), and each label fits it to its
-own box when the graph is drawn again, so `paint.setGradientGeom` and the `paint.freeform.*` edits do not store the
-placement they set there. A stroke weight and dashes are stored as the label shows them, also on a label that was
-scaled. When the characters of labels of one kind change differently, the frontmost label sets what the kind keeps. On
+stored without its placement (its vector and freeform points), and each label fits it to its own box when the graph is
+drawn again, a radial, conic or diamond one with its aspect ratio and focal point. `paint.setGradientGeom` stores no
+vector there, and the `paint.freeform.*` edits store no points. A stroke weight and dashes are stored as the label shows
+them, also on a label that was scaled. When the characters of labels of one kind change differently, the frontmost label sets what the kind keeps. On
 a pie with Legends in Wedges, a fill a command sets on the legend labels is drawn on every wedge, black included, until
 that command is undone; a size, font or stroke change does not set one. A fill that an applied character or paragraph
 style gives is drawn on every wedge too. When the labels then lose it, to a style without a fill, an edit of the style or
@@ -3177,7 +3177,8 @@ equal to a kind's default stroke (0.5 pt black for axis lines and tick marks, 0.
 an edit of a hidden row that leaves the topmost visible rows as they were stores nothing. When one command reaches
 several lines of one kind, the frontmost line in
 paint order sets what the kind keeps, whatever order the `ids` are in. A gradient is stored without its placement, and
-each line fits it when the graph is drawn again. The graph saves the rows as `axisRows` and `ringRows` in its label
+each line fits it when the graph is drawn again, a radial, conic or diamond one with its aspect ratio and focal point.
+The graph saves the rows as `axisRows` and `ringRows` in its label
 styles. Other stroke options (caps, joins, miter limit, alignment, dashes and arrowheads), rows below the topmost one of
 each kind, and effects are not stored, so a dash set on a line is drawn solid again.
 
@@ -3474,6 +3475,12 @@ When an effect that the file holds as an image (Radial Blur, for example) was dr
 or whose pixels the document doesn't hold, or when an image has neither pixels nor a linked file to name,
 `warnings` carries "an image couldn't be decoded and is missing from the picture" once for all such images. An effect
 that reaches the artboard only with the padding around its image gives no such note.
+
+SVG writes pattern fills and strokes as repeating `<pattern>` definitions, or warns and uses one color from the
+tile art (gray when it cannot pick a color) when nesting goes too deep, finding the copies for one period needs
+more tiles than a fill places, or writing the tiles would take the file past 10,000,000 objects and points in them.
+A period with at most 36 copies of the art doesn't count toward that number unless other tiles hold the pattern.
+Such a pattern whose art paints nothing is written as `none`, with the warning only when hidden layers are kept.
 
 Symbols export as one `<symbol>` with a `<use>` per instance. An instance the def can't stand for is written as its
 own art: one stained by its fill; one scaled while the symbol has strokes (their weight doesn't scale), or rotated or
@@ -3967,7 +3974,12 @@ choosing a standard without giving `compatibility` sets its version (PDF 1.3 for
 A `security` password encrypts the file (RC4 40-bit at PDF 1.3, RC4 128-bit at 1.4–1.5, AES-128 at 1.6, AES-256 at
 1.7 and 2.0) with its permissions; either password opens it (`document.open {password}`), and a password with PDF/A or PDF/X is refused.
 Pattern fills and strokes are written as their tiles clipped to the area they paint (a stroke's outline, with its
-dashes, caps, profile, arrowheads and alignment). Strokes in the tiles scale with the pattern. Tile art whose
+dashes, caps, profile, arrowheads and alignment). PDF export warns and uses one color from the tile art (gray
+when it cannot pick a color) when patterns are nested past the limit, need more tiles than a fill places, or
+would take the page past 10,000,000 objects and points in the tiles. A pattern written as a PDF tiling pattern whose
+period holds at most 36 copies of the art doesn't count toward that number unless other tiles hold it.
+Other fills on the page that repeat the same tiling pattern in the same place take from as much room again before they
+count too. On a separation plate, it leaves out a pattern whose fallback supplies no color. Strokes in the tiles scale with the pattern. Tile art whose
 coordinates PDF cannot hold until the pattern shrinks it is written at its place on the page: when the pattern is
 stretched more in one direction, its strokes have an even width there, scaled by the geometric mean of the two scales,
 with a warning. Freeform gradients are written as an image of their colour field at the
@@ -4709,6 +4721,17 @@ radial shadings:
 {"name":"run_command","arguments":{"command":"paint.setGradientGeom","params":{"aspect":60,"focal":[130,140]}}}
 ```
 
+A radial `gradient` given to `paint.setFill`, `paint.setStroke` or another command that takes a paint, without `start` and
+`end`, fits each object. Its `focalOffset`, `[along, across]`, places the focal point there: `along` is a fraction of the
+radius along the vector and `across` a fraction of the radius across it, 90 degrees clockwise from the vector. A point
+outside the ellipse is pulled inside. `focalOffset` is an error with `start` and `end`, with `focal` and for the
+other kinds. New art takes the gradient without the aspect ratio and focal point, unless a swatch gives them. A radial
+gradient dragged from the Gradient panel or a Fill/Stroke proxy onto art keeps its focal point and aspect ratio this way:
+
+```json
+{"name":"run_command","arguments":{"command":"paint.setFill","params":{"gradient":{"kind":"radial","aspect":60,"focalOffset":[0.4,-0.2]}}}}
+```
+
 A conic gradient (`kind: "conic"`, also accepted as `angle` or `conical`) sweeps its stops once around the center
 (the start), clockwise on the page from the vector, with a seam where the last stop meets the first. Its annotator
 draws the extent ellipse, aspect dot and center ring of a radial gradient, without a focal point; a `focal` given
@@ -4816,8 +4839,8 @@ a gradient:
 ```
 
 Dither (the Gradient panel's box) draws a linear, radial, conic or diamond gradient fill with fine noise that hides
-banding; SVG and PDF exports write such a fill as an image at the Document Raster Effects resolution. It applies to
-fills (`stroke: true` is refused):
+banding; SVG and PDF exports write such a fill as an image at the Document Raster Effects resolution. The noise leaves
+white, and any ink the gradient has none of at a pixel, as they are. It applies to fills (`stroke: true` is refused):
 
 ```json
 {"name":"run_command","arguments":{"command":"paint.editGradient","params":{"dither":true}}}
@@ -5381,7 +5404,11 @@ other objects and in an effect saved without the option, it is off. When `params
 `defaultOnArt` (true or false, default true): `false` leaves the option off on a path too. The journal records the
 `defaultOnArt` used, and a step that `ui.action.insertMenuItem` inserts holds `defaultOnArt: true`. An action or journal
 step saved without either plays with `onArt` off, as does a call from a filter plug-in. In the Appearance panel, the
-option is the Apply to Fills and Strokes checkbox of the effect's row. `effect.move` leaves it out
+option is the Apply to Fills and Strokes checkbox of the effect's row. The effect's dialog has the same checkbox (field
+`onArt`) when every object the dialog applies to or edits accepts the option and the edited effects agree in it. For a
+new effect it opens on. Last Effect opens it off when it was turned off in the dialog that last applied the effect, and
+on otherwise. The dialog of an action's step opens it as the step plays. Action Studio's Effect Settings dialog
+omits the checkbox and keeps the recorded option. `effect.move` leaves it out
 of an effect that it moves or copies to a fill or stroke. An aligned edit matches two effects that differ only in
 `onArt`. A number written as
 text (`"10 pt"`), `true` for a number, `1` for a switch and `null` for either are refused; a key left out keeps its
@@ -6887,7 +6914,8 @@ through `$`:
   compound path takes the paint the first path that goes in was drawn with: the path's own, or the paint of the
   compound path it leaves. Other objects are refused. A path that `move` takes out of a compound path into a layer or
   a group takes the compound path's paint, fill rule, transparency and pixel alignment, as Release Compound Path gives
-  them to its paths. It keeps its own opacity mask when the compound path has none.
+  them to its paths. It is linked to the compound path's graphic style while it has that style's look, and otherwise to
+  no style. It keeps its own opacity mask when the compound path has none.
   `artboards.add` and `insert` stop at 100 artboards in a document, the limit `Documents.add` uses. An artboard's rectangle is
   `[left, top, right, bottom]` in script coordinates, with its right side right of its left side, its bottom below
   its top, each side from 1 to 3,999,856 points and every edge at most 4,000,000 points from the document origin
@@ -8001,7 +8029,7 @@ through `$`:
   document, among them. The `matrix` of a style's `PatternColor` places the pattern in the type that uses the style, with
   Y up from the type's own origin (where point type starts), and the pattern moves, turns and scales with that type. The
   `matrix` of the text's own color gives the place on the page. A gradient given to a style fits each type object that
-  uses the style, without the aspect ratio its swatch was saved with. A style that sets no color
+  uses the style, with the aspect ratio and focal point its swatch was saved with. A style that sets no color
   leaves the color the text has when `clearingOverrides` is false; when it is true, the text takes the Normal style's
   color, or the default color where that style sets none. A style set to a `NoColor` takes the paint away. A
   `strokeColor` that gives the style another color also gives a style whose `strokeWeight` is not set, or is 0, the
@@ -9780,12 +9808,23 @@ isolated, the group gets the blend mode of the only fill or stroke that a path o
 object nor that fill or stroke has a visible effect. For a group, it gets the one of the only member that the group paints, or the one found
 in that member the same way, if the group has no fill, stroke or visible effect of its own and its clipping path is not
 painted. Hidden members, guides, and paths without a visible effect whose fills and strokes paint nothing (a stroke of
-zero width) don't count as members there. Other such groups stay isolated in SVG, and the export reports a warning for
-blend modes in knockout groups and in objects with an opacity mask. It reports none for hidden art, for guides, for
+zero width) don't count as members there. A translucent or clipped group and a translucent path, compound path or
+clipping layer without an opacity mask get the blend mode found by the same rule on their own element. A clipping layer
+at full opacity keeps its blend modes inside, so that it opens as a layer. Other such groups stay isolated in SVG, and
+the export reports a warning for blend modes in knockout groups, in objects with an opacity mask, and in translucent,
+clipped or filtered objects, type included. It reports none for hidden art, for guides, for
 fills and strokes that paint nothing, for inline graphics that their type's frame has no room for, or for art with
 nothing below it to blend with, such as the only member of an isolated group or the art of an isolated symbol instance.
 A blend mode that was written on the group of a mask opens on the object with the opacity mask, or on the element of
-the knockout group, and no longer on the fill, stroke or member that had it.
+the knockout group, and no longer on the fill, stroke or member that had it. One that was written on a translucent or
+clipped object opens on that object in the same way.
+
+A fill or stroke with a blur or Feather of its own has its blend mode written on the group of that effect's SVG filter,
+so that it blends with the art below. The blend mode stays inside the filter's group, and the export reports a warning,
+when the fill or stroke has a shadow or glow of its own, which the canvas draws in a mode of its own, when it has an SVG
+filter or a transparent Bitmap Rasterize beside the blur or Feather, or when it is drawn as overprinting. The export can
+report this warning for paint with nothing below it, such as that of the lowest of several members of an isolated group.
+
 SVG import turns Isolate Blending on for a group that SVG isolates (translucent, clipped, masked, filtered or with a
 blend mode of its own) when something in it blends. SVG export marks the groups that the canvas doesn't isolate
 (`data-vc-blend-through`), and import opens those as they were.
@@ -12852,7 +12891,9 @@ not for brushed strokes, pattern paints, colorized images, placed files, live bl
 colors and objects with effects such as shadows or 3D, nor for what is below the paint in the same isolated group, nor
 for a symbol that is also drawn in type, in an isolated group or by an instance that repaints it, nor for the art of a
 symbol whose blend mode comes from the overrides of an instance. Several plates together and Overprint Preview show it
-for Multiply and Color Burn on paths, type and groups of them without effects or brushes, but with several plates not in a symbol that is also drawn in an isolated group. The faces
+for Multiply and Color Burn on paths, type and groups of them without effects or brushes, but with several plates not in a symbol that is also drawn in an isolated group. In a
+see-through group, or in type or a symbol instance with an opacity below 100%, overprinting fills, strokes and
+characters leave the ink below the group as solid as it is, unless the group isolates its blending. The faces
 that a 3D effect makes from an overprinting fill or stroke, and overprinting art in a symbol mapped onto them, knock
 out in both previews, as they do in exported and printed art; this rule is VectorCraft's own. A colorized
 image overprints as a whole: when one of its fills or strokes with an opacity above 0 draws a shape (Convert to Shape
@@ -12867,11 +12908,13 @@ there when the graph is drawn again; this rule is VectorCraft's own. With `item`
 topmost visible one of its kind, the graph stores nothing, and neither does it for a row without paint, such as the fill
 of a line. `edit.colors.overprintBlack` and `addon.color.printFixes` store the overprint they change on a mark's,
 line's or label's fill or stroke, and only when that fill or stroke shows the paint the graph stores for it or draws by
-default, whatever the other one shows. The legend labels a pie paints white on its dark wedges (`pieLegend: "wedges"`)
+default, whatever the other one shows. A gradient with the stored stops counts as the stored paint, whatever its vector,
+aspect ratio and focal point. The legend labels a pie paints white on its dark wedges (`pieLegend: "wedges"`)
 have a fill that knocks out.
 PDF export writes them with `advanced.overprint: "preserve"` (the default): each overprinting fill and stroke sets a
 graphics state with `/OP true /op true /OPM 1` (`/OPM 0` in PDF/A). With `discardWhiteOverprint` (`document.setup`, on by
-default) paper white ones knock out instead; `"discard"` writes none. Paper white is solid white that is not a spot
+default) paper white ones knock out instead; `"discard"` writes none. The setting of the document being shown or written
+also decides for the art of files placed in it, on the canvas and in output. Paper white is solid white that is not a spot
 white. Spot white objects keep overprinting
 ([white overprint](https://helpx.adobe.com/illustrator/desktop/manage-colors/apply-transparency-and-blending/white-overprint.html),
 [reference, White Overprint](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=650)).
@@ -12892,24 +12935,39 @@ mesh, except those only in patches at 0% opacity: in a cyan mesh, such a yellow 
 mix into other inks than those of its points (cyan and gray, for example), the pieces name those too, with a warning.
 A mesh inside an envelope is written as such pieces too, also when it is opaque. Inside a blend, a repeat, or an envelope
 with other objects, the pieces of a mesh name every process ink, with a warning if that knocks out an ink.
-A fill or stroke with a blend mode other than Normal blends and does not overprint. Gradients
-with colors that are written in RGB or Lab, gradients in grays alone in an RGB document, contour gradients, ones mixed
-around the hue wheel, ones that print a spot ink (more than a 0% tint of it) and are exported as images or without that
-ink, Perceptual ones along or across a stroke, and gradients in a fill or stroke below 100% opacity that are drawn as
-images or slices or in a clipped area still knock out, with a warning. So do process gradients and meshes in the art of
-an overprinting brush stroke, or in pattern tiles too large for a PDF pattern, when the stroke or fill is below 100%
-opacity. When one of them covers other art of the same stroke or tiles, every one there that is not set to overprint
-itself knocks out. Gradients and meshes with a spot color that is not set to overprint itself knock out there too: they set
+A fill or stroke with a blend mode other than Normal blends and does not overprint. The file does not mark it to
+overprint, nor a colorized image with such a mode, except in Difference, Exclusion, Hue, Saturation, Color and
+Luminosity: spot inks take these as Normal, so the paint still overprints them. The tiles of a pattern fill or stroke in
+one of these six modes knock out, unless their own art overprints. The overprinting fills, strokes and characters of an object
+with a blend mode are marked, because they overprint before the object blends, and their grays and gradients are written in only
+the inks they put down. An object with a blend mode in the art of an overprinting brush stroke or in overprinting
+pattern tiles blends in all its inks. Gradients with colors that are written in RGB or Lab, gradients in grays alone in
+an RGB document (unless its colors are converted to a CMYK destination and written as DeviceCMYK), contour gradients,
+ones mixed around the hue wheel, ones that print a spot ink (more than a 0% tint of it) and are exported as images or without that ink, Perceptual ones along or across a stroke, ones without ink that have
+see-through stops in an object with a blend mode, and gradients in a fill or stroke below 100% opacity that are drawn as
+images or slices or in a clipped area still knock out, with a warning. So do process gradients and meshes in the art of an overprinting brush stroke, or in
+pattern tiles too large for a PDF pattern, when the stroke or fill is below 100% opacity. When one of them covers other
+art of the same stroke or tiles, every one there that is not set to overprint itself knocks out. Gradients and meshes with a spot color that is not set to overprint itself knock out there too: they set
 every process plate beside their spot inks, with a warning, or are written in process colors where one DeviceN color space
 can't hold those inks and in a PDF/A file. Where the covered art prints spot inks, every one there also sets the
 plates of those inks, at 0%, and its RGB and Lab colors are written in CMYK. The spot inks below still print, with a
 warning, through a contour gradient, an image in RGB colors, and any gradient or mesh in a PDF/A file. The same applies
 to RGB colors along or across a stroke and in a composite print job, and to the covered inks past the most that one
 color space (8 inks up to PDF 1.4, with the four process inks) or image holds.
+After conversion to a CMYK destination, PDF export uses DeviceCMYK when colors are written without profile tags or
+when PDF/X carries the destination's CMYK profile as its output intent.
 A gradient with a spot color along a stroke is written in process colors where the stroke has no
 spot ink of its own, between two stops or around a process stop, and knocks out the process inks below it there, with a
-warning. Process color fills, strokes and gradients in a PDF/A file also knock out, with a warning unless their CMYK
-colors use all four process inks. These are VectorCraft's own rules.
+warning. The parts in other inks than the ones they overlap knock out those parts instead of adding their inks to them.
+Process color fills, strokes and gradients in a PDF/A file also knock out, with a warning unless their CMYK
+colors use all four process inks. In other files, solid colors that are written in RGB or Lab, grays in an RGB document,
+and CMYK colors and grays that are written with a color profile (`output.profiles: "all"`) knock out the process inks
+below them, with a warning unless a CMYK color uses all four process inks. An object, group or layer below 100% opacity,
+or with a blend mode, lets the overprinting paint in it keep the inks below the object. With Isolate Blending
+(`isolate`) it does not, and the paint overprints only inside it. Brush art below 100% opacity on an overprinting stroke
+keeps the inks below too, or knocks out with a warning when the art isolates blending. Where opaque pieces of the brush
+art of one overprinting stroke overlap, each keeps the inks of the ones below it, so their inks add up. Fills and strokes
+at 0% opacity do not overprint. These are VectorCraft's own rules.
 In a PDF/A file every image colored with a spot color or [Registration] is written in process
 colors without the spot inks, whether or not it overprints, and an overprinting spot, gray or CMYK color knocks out the
 art below it, each with a warning. The previews and printed separations show a colorized image knocking out when it has
@@ -13507,6 +13565,7 @@ back where the press found it, leaves the maps as they were stored and the dialo
 the image; linked images are left alone) and the tiles of pattern fills and strokes (a recolored copy saved as a new
 pattern swatch, e.g. "Dots 2"; the original pattern is untouched). Colorized image fills are recolored when fills are in
 scope, but their pixels are never recolored. `includeImages: false` leaves other images' pixels unchanged.
+A gradient stop that gets another color or another swatch drops the process plates printed beside its old ink.
 For `edit.colors.*`, `fill: false` leaves colorized image fills unchanged. `recolor.apply` always includes fills.
 `edit.colors.toGrayscale` and `edit.colors.adjustBalance` with `mode: "gray"` and `convert: true` store an embedded image
 with one gray channel, so a PDF writes it in gray. They and `edit.colors.toIndexed` convert the colors an image shows: a
@@ -14324,27 +14383,40 @@ With `place: "copy"` (the default) `library.use` places a graphic as a copy; any
 document linked to a file instead (→ `{kind, ids, linked: true, warning?}`), one undo step. The file is written to
 `Linked Graphics` in the library folder the first time and is the graphic's from then on: a save of the graphic writes it
 again, and the Links panel shows the link as modified or updates it in its bounds, as Preferences › File Handling › Update Links says.
-When the graphic is saved but the file can't be written, `document.save` replies with a warning and the link keeps the
-art from before; the next save tries again, also when nothing changed since or after a restart.
+When the folder refuses the replacement file, the save tries to overwrite the linked file in place. If a failed write
+leaves the file intact, the link keeps showing the previous art and `document.save` reports a warning. If the overwrite
+is cut short, the file stays damaged until the next save. The warning names the copy kept of the new content and,
+unless the file was missing or empty, the copy kept of the previous file.
+A save without changes, also after a restart, tries again only while the library's file
+can be read and has the same art as this window.
 `links.*`, exports and Package treat the link as any other. It follows the graphic when the graphic or its library is
 renamed (the Links panel goes on showing the file's name, which starts with the graphic's first name) and when the graphic
 is moved to another library, also when that library has the same art already: the graphic there then has both files. A
-copy, an export or an import of the graphic has no linked file. A library file with linked graphics says which library their
-files belong to (`linksOwner`, that library's id), so a copy of it in the folder, whatever its name, leaves the links with the original. Deleting the graphic or its library deletes the file, and
+copy, an export or an import of the graphic has no linked file. Only library files whose `linksOwner` matches their own
+id can claim the link, and copies can keep it only when no library claims it. A move records its source library and
+a count greater than every existing claim (`linksMoved: {file: {from, count}}`), and its claim gives way if the source
+still claims the link with a lower count, with an absent entry counting as zero. The highest remaining count wins,
+with ties going to the first library when finding an owner or to the library that already had the link when rereading it in the same window.
+After an older copy of the source library's file is put back, the link belongs to that library again, also in a window that was open meanwhile.
+While the folder or a library file in it can't be read, moving a graphic with a linked file is an error that moves nothing.
+Deleting the graphic or its library deletes the file, and
 the link is then missing; the file stays while another library file in the folder names it, or the folder or any of them can't be read.
 `library.removeItem` and `library.delete`, which reply null, reply `{warnings: [text]}` when the file stays because a
 library file can't be read or the file can't be deleted: the links go on showing the art.
 `links.editOriginal` opens the library's graphic, as `library.editGraphic` does. When it isn't open already, its library is
 first read again from its file, so the graphic has the art that another window saved, in the library that window moved it to;
 a document open for another item that was changed or deleted there counts as not saved and has no item any more, which the
-reply says: `{path, warnings: [text]}`, with the warnings of opening the graphic, and `{path}` when there are none. A library
+reply says: `{path, warnings: [text]}`, with the warnings of opening the graphic, and `{path}` when there are none. When the
+library's file is present but can't be read, Edit Original warns and opens the graphic as this window has it or brings its open
+document to the front. Saving a change to it is an error. If the library file is gone, Edit Original brings an already open graphic
+to the front without a warning. A library
 file made since the libraries were read is found and added too; a linked file that no library names is an error. A linked file changed in another way is
 written from the library again by the next save of the graphic; placing the graphic linked writes only the file it places.
 When another window of the app saved the graphic since the library was read, its art from there is placed; when that
 window changed or deleted an item open for editing here, placing the graphic linked is an error, that item's document
 counts as not saved and has no item any more, and the next try places the graphic if the library still has it. When it deleted the graphic and another one has the id now,
 placing it linked is an error too that asks to pick the graphic again. The first linked placement of a graphic
-saves its library with everything another window changed in it. A placement that fails leaves no new file. Any change of a library that would drop
+saves its library with everything another window changed in it. A placement that fails deletes the file it made, and the error says so when it can't. Any change of a library that would drop
 the link of a graphic another window added or changed, or put a linked graphic's old art or name back, is an error instead: the library is read again, and the next try works on what it has now. Without a library folder (the web
 app, sessions without a window), when the library's file is gone (another window deleted the library), and where the automation roots do not let the file be read, it is an error that places nothing.
 `library.removeItem {library?, kind, item}` removes
@@ -16302,7 +16374,10 @@ applied in full: the result passes VectorCraft's own limits (2 million anchors o
 Pathfinder, Trap, Dashes and Simplify), a Transform effect can't make all the copies it asks for, a live-effect plug-in
 fails, is missing or is turned off, or a linked opacity mask can't take the effect. Effects that space their points
 further apart to stay within the limits, such as Roughen and Zig Zag, count as applied in full. A group with such an
-effect of its own stays whole. If other objects expand, the
+effect of its own stays whole. An object also stays as it is, for the same reported reason, when it has a blend or a repeat, or
+shows a symbol's or placed document's art, and the document has too few IDs left for the objects of its expanded art, or
+when expanding the art of a symbol or placed document that it shows would make more objects than are left of the number that all the objects of one command share (VectorCraft's own rule). If
+other objects expand, the
 result includes "Expand Appearance left some objects as they were because a geometry effect could not be applied in
 full". If nothing expands and no other reason above applies except the raster limit, the command fails with
 "Expand Appearance: a geometry effect could not be applied in full".
@@ -23086,7 +23161,7 @@ are the same for a file of any length. For a `.docx` document, the text limits a
 parts unpacked, the file and picture limits are for each 4 MiB of the package, and the unpacked part sizes are for
 each 64 KiB of the package. A file that needs more memory than is free is refused with an error that says so, and a
 picture that does is left out with a warning. So are a `.docx` document's headers, footers, notes and lists past what a
-package of 64 KiB may unpack to, and list definitions past one part's in a `.docx` or RTF file. When the memory for more than one 4 MiB part's worth isn't free, a
+package of 64 KiB may unpack to, and list definitions past one part's in a `.docx`, `.doc` or RTF file. When the memory for more than one 4 MiB part's worth isn't free, a
 `.doc` file's list of more than 100,000 sections is not read, the properties of its sections are left out if they take its
 formatting properties past 16 MiB, no more than one part's records of its drawings are read, and the merged cells
 of the tables past one part's properties or paragraphs keep their text. In the web app the limits are for the whole file, and a text or RTF
@@ -23116,7 +23191,7 @@ The number or bullet of a paragraph in a list places as a Word document's does (
 file's list tables (`\ls`), else from the paragraph's `\pn`, counted on from the number in `\pntext`, else from the text in
 `\listtext` or `\pntext`, which places whole, without its hidden characters and line-end codes, and with the tab after it
 going to a hanging paragraph's left indent; `warnings` names what was changed in list markers and says when list
-definitions past 16 MiB of them were not read. The lists of the text, of the footnotes and of the endnotes count apart.
+definitions past 16 MiB of them were not read. A list starts again in each footnote and endnote.
 The list tables are not used in headers and footers, so a marker there comes from the paragraph's `\pn`, `\listtext` or
 `\pntext`. A file whose list markers take more than 4 MB is refused.
 The footnotes and then the endnotes follow the text, each from a new paragraph. A note's automatic number is
@@ -23354,8 +23429,11 @@ and one without a preview is left out.
 
 A Word 97-2003 document (a compound file named `.doc`, or one that holds a `WordDocument` stream; an RTF file named
 `.doc` is placed as RTF) is placed the same way and keeps the same formatting, taken from the style sheet's default
-font, the paragraph style and the character style (and the styles each is based on) and direct formatting, but its list
-numbers and bullets are left out. Its main
+font, the paragraph style and the character style (and the styles each is based on) and direct formatting. The number or
+bullet of a paragraph in a list places as a `.docx` document's does, from the file's list tables, and the lists start
+again in each text box, note, header and footer. The indents of the list level replace the paragraph's own unless the file
+says to keep those. A picture bullet places as the character the level has for it, with a warning. A paragraph whose
+list or level can't be read places without a marker, with a warning. Its main
 text is read, then the text of its text boxes, each from a new paragraph after the main text, in the order of their
 anchors (text boxes in a group have none of their own and come last), then its footnotes and then its endnotes, each
 from a new paragraph in the order of their references. The reference of an automatically numbered note, and the place of
@@ -23396,7 +23474,8 @@ position that holds no anchor; the text boxes of headers and footers have a list
 that no text box takes are those of floating pictures and shapes. A text box, note, header or footer with only blank text places nothing, and no
 warning says that it was placed; an automatic number that shows in a note's own text is not blank.
 A paragraph whose formatting is stored apart from the text and can't be read there places in the default paragraph style.
-`warnings` names the kinds of content left out or changed (drawn shapes, floating pictures and shapes that can't be read, paragraph formatting that can't be read, symbols that can't be read, text that names
+`warnings` names the kinds of content left out or changed (drawn shapes, floating pictures and shapes that can't be read, paragraph formatting that can't be read, changes of the type size by font levels, list
+markers that were changed or can't be read, symbols that can't be read, text that names
 a symbol but isn't marked as one, fields, tracked changes, tables, text boxes, footnotes, endnotes, note numbers that
 differ from the document's, headers and footers, and comments), each warning once; content of one kind
 that was partly placed and partly left out has a warning for each, except the text boxes left out with a header or
@@ -23538,8 +23617,7 @@ The objects of a file's layer with a look of its own, such as an opacity, an eff
 group with that look. A layer that directly contains paths made into guides and nothing else makes no group, and its
 guides come in loose. The group adds a level, and a layer whose art is all left out for being nested or drawn too deep
 in it makes no group either: its guides come in loose, and the import is refused when nothing else is left. The objects
-of other layers come in loose, as described below. The art of a hidden layer comes in hidden, its group too, except with
-`clipboard.importSvg`, which brings both in visible.
+of other layers come in loose, as described below. The art of a hidden layer comes in hidden, its group too.
 Opacity masks move with the art wherever it is centered or pasted, unlinked ones too.
 
 What other apps copied goes into the clipboard with `clipboard.importSvg`, `clipboard.importPdf {dataBase64, page?,
@@ -24520,8 +24598,9 @@ documents every field:
   request's entries other than `Separations` are from LanguageLevel 3 and a Level 2 device can lack them, so at Level 2 a
   note says that the device might separate the inks set not to print too. PDF output has no such request: it prints the
   composite page, with a note, and converts brush art as it does the other art. The images of an opacity mask keep their
-  colors. A freeform or contour gradient set to overprint knocks out the process inks
-  below it, with a warning. An image with spot plates, such as a placed DCS file, is one image in the process inks and the spot inks of its plates (a DeviceN
+  colors. A freeform or contour gradient set to overprint is one image for each process
+  ink it puts down, and leaves the inks below where it does not put them down. An image with spot plates, such as a
+  placed DCS file, is one image in the process inks and the spot inks of its plates (a DeviceN
   color space, section 4.8.4), so each plate prints on its own ink. A spot plate whose ink is converted, or that the
   document has no spot swatch of, prints in process colors, without a warning. When at least one plate has a spot swatch
   whose ink is not converted, every spot plate of the image prints in process colors, with a warning, in these cases: at
@@ -24629,7 +24708,9 @@ so see-through spot art stays on the plate of its ink. A preset with `preserveOv
 the art, that of brushes included; `output.overprintBlack` still makes solid black overprint.
 
 With Preserve Overprints, EPS export and composite PostScript printing apply a brush stroke's overprint to the
-paints and colorized images in its brush art. PostScript separations warn when
+paints and colorized images in its brush art. PostScript separations do too, also in the art of a placed file that the
+brush stamps; other placements of that file keep their own settings. They warn when symbols in such a file, or symbol
+instances with a pattern of their own, hold too many objects to overprint, and when
 the symbol expansion limit leaves artwork out of an overprinting stamp. Print separations preserve source pixels
 for colorized brush tips and brush opacity masks when the same image also prints as artwork.
 
@@ -33799,8 +33880,8 @@ The Control bar sets Straight, Curved, or Elbow routing
 and an optional arrowhead. A bound end follows its shape when it moves, scales, or rotates. Moving an end with
 Direct Selection detaches that end. Deleting a target leaves its endpoint where it was. Leaving Edit Contents
 on an envelope keeps existing attachments to its source artwork. Inserting an anchor along a flattened straight
-line keeps its attachments. Releasing an opacity mask keeps the connector's drawn route and links within the
-released artwork. The connector reroutes when a retained port moves. The ports of a compound path, a line, a
+line keeps its attachments. Editing or releasing an opacity mask keeps the connector's drawn route and links within
+the mask's artwork. The connector reroutes when a retained port moves. The ports of a compound path, a line, a
 parametric shape or any other path that is not a live rectangle, ellipse, polygon or star turn with its box under
 Rotate Bounding Box until the path is scaled, rotated, reflected, sheared or resized. After that they stay where they
 are on the art, also when a later edit gives the path its first size again. A drag that resizes the path and puts it
@@ -33809,6 +33890,14 @@ length starts over: its ports turn with its box again.
 Placing a file as editable art and Break Link keep a connector attached to the placed copies of its shapes,
 with the drawn route it has in the file. An end whose shape was not placed stays where it is, attached to nothing.
 Break Link to Symbol and expanding an instance keep the drawn route that the instance shows.
+A connector in the art of a pattern, a brush or a graph design is attached to the shapes in that art. Making, editing,
+recoloring and placing that art, and bringing it in from a library, keep the attachments between its copies.
+Pasting, duplicating rows, Step and Repeat, Replace with Top Object, Release to Layers (Build) and graph designs attach
+a copied connector to the shapes copied with it, and so do Expand and Expand Appearance in each pattern tile, brush
+copy, repeat copy and symbol instance. An end whose shape was not copied stays where it is, attached to nothing.
+Expand and Expand Appearance also detach an end when the port of its shape is no longer there in the expanded art, for
+example because an effect moved the shape.
+A connector whose stroke is expanded to an outline is no connector anymore.
 
 `connector.create` takes `start` and `end`, each either `{object, port}` or `[x, y]` in document points. `route` defaults
 to `straight`, and `arrow` defaults to `false`. `connector.get {id}` reports the bindings and current positions.
@@ -34442,9 +34531,11 @@ and the print is a raster whose longest side is 2,048 pixels, rendered again whe
 perspective?, inside?, showFoldLines?, base?}`) sets the window, shows it and draws it again. A second run leaves the
 window open. `rotateX` (-180 to 180) tips the top toward the viewer and `rotateY` (-180 to 180) turns the right side
 toward the viewer, in degrees; `zoom` is 0.1 to 8, where 1 fits the folded blank; `perspective` is the field of view, 0 to
-160 degrees, 0 for none; `inside` is the name of a swatch with a plain color, or else `#rrggbb`, or `""` for white; `base` is a point in a panel
-of the document's blanks, or null for the largest panel. With perspective, the zoom of 1 keeps the eye at least twice
-the folded blank's radius from its middle. A value of the wrong kind or out of range is an error and sets nothing.
+160 degrees, 0 for none. For `inside`, a swatch's name comes first when the swatch has a plain color. Otherwise the
+command reads a hex color without an alpha part (`#rrggbb` or `#rgb`). It refuses `#rrggbbaa` and `#rgba` as hex
+colors. Use `""` for white. `base` is a point in a panel of the document's blanks, or null for the largest panel.
+With perspective, the zoom of 1 keeps the eye at least twice the folded blank's radius from its middle. A value of the
+wrong kind or out of range is an error and sets nothing.
 VectorCraft's own defaults are a Three-Quarter view (`rotateX` 25, `rotateY` 35), no perspective, a white inside and the
 fold lines hidden. Saved settings out of range are brought into range when the window is drawn. Result: the window's
 settings, and `frame`: the last frame's `{width, height}` in pixels and how long the fold and the drawing took (`foldMs`,

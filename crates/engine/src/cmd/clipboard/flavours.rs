@@ -1341,6 +1341,16 @@ fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Load
     Ok(json!({ "count": count, "warnings": loaded.warnings }))
 }
 
+/// Hides the objects directly in each hidden layer of `doc`, for the clipboard, which leaves the layers
+/// out.
+pub(super) fn hide_objects_of_hidden_layers(doc: &mut Document) {
+    for layer in doc.layers.iter_mut().filter(|l| !l.visible) {
+        for object in Arc::make_mut(layer).children_mut().into_iter().flatten() {
+            Arc::make_mut(object).visible = false;
+        }
+    }
+}
+
 /// Every object of `loaded`, a file read as `document.open` reads it (command `cmd`) when the fonts
 /// had count `fonts`. The layers and the perspective grid are left out: the objects of a layer with
 /// a look of its own come in one group with that look ([`group_styled_layers`]), those of a hidden
@@ -1353,11 +1363,7 @@ fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clip
             loaded.warnings.push(note);
         }
     }
-    for layer in loaded.doc.layers.iter_mut().filter(|l| !l.visible) {
-        for object in std::sync::Arc::make_mut(layer).children_mut().into_iter().flatten() {
-            std::sync::Arc::make_mut(object).visible = false;
-        }
-    }
+    hide_objects_of_hidden_layers(&mut loaded.doc);
     let mut clip = Clipboard::from_document(&loaded.doc);
     leave_planes(&mut clip.nodes);
     if clip.is_empty() {

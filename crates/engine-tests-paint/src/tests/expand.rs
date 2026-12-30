@@ -55,6 +55,70 @@ fn symbol_instance_tint_survives_expanding_an_object_effect() {
     assert!(differing(&before, &after, 8) < 200, "expanding changed {} pixels", differing(&before, &after, 8));
 }
 
+/// Two expanded instances of one symbol share no object with each other or with the symbol, in their
+/// opacity masks either.
+#[test]
+fn expanded_instances_of_one_symbol_have_objects_of_their_own() {
+    let mut s = session();
+    let square = square(&mut s);
+    s.edit("Mask", |d, _| {
+        let art = Node { id: d.alloc_id(), ..d.node(square).unwrap().clone() };
+        d.node_mut(square).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)));
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "select.set", json!({"ids": [square.0]}));
+    let first = run(&mut s, "symbol.new", json!({"name": "Masked"}))["id"].as_u64().unwrap();
+    let second = run(&mut s, "symbol.place", json!({"name": "Masked", "x": 120, "y": 120}))["id"].as_u64().unwrap();
+    let placed = [first, second];
+    run(&mut s, "effect.apply", json!({"ids": placed, "effect": "distort.transform", "params": {"moveH": 10}}));
+    run(&mut s, "select.set", json!({"ids": placed}));
+    let listed = run(&mut s, "effect.expandAppearance", json!({}))["ids"].clone();
+
+    let d = &s.doc().unwrap().doc;
+    let (mut ids, mut masks) = (vec![], 0);
+    let art = d.symbols.iter().find(|x| x.name == "Masked").unwrap().art.clone();
+    for root in d.layers.iter().chain([&art]) {
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+            ids.push(n.id);
+            masks += usize::from(n.extras().mask.is_some());
+        });
+    }
+    assert!(masks >= 3, "each instance and the symbol have a mask: {masks}");
+    let distinct: std::collections::HashSet<_> = ids.iter().copied().collect();
+    assert_eq!(distinct.len(), ids.len(), "{ids:?}");
+    let listed: Vec<u64> = listed.as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    assert!(placed.iter().all(|id| listed.contains(id)), "{listed:?}");
+    assert_eq!(listed.iter().filter(|id| d.node(NodeId(**id)).is_none()).count(), 0, "{listed:?}");
+}
+
+/// The reply of Expand Appearance names each object that it expanded in two instances of one symbol
+/// in a group once.
+#[test]
+fn the_expanded_objects_of_grouped_instances_are_each_listed_once() {
+    let mut s = session();
+    let squares = [square(&mut s), square(&mut s)].map(|id| id.0);
+    run(&mut s, "select.set", json!({"ids": squares}));
+    let first = run(&mut s, "symbol.new", json!({"name": "Pair"}))["id"].as_u64().unwrap();
+    let second = run(&mut s, "symbol.place", json!({"name": "Pair", "x": 120, "y": 120}))["id"].as_u64().unwrap();
+    let placed = [first, second];
+    run(&mut s, "effect.apply", json!({"ids": placed, "effect": "adjust.hueSaturation", "params": {"hue": 120}}));
+    run(&mut s, "select.set", json!({"ids": placed}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [group]}));
+    let reply = run(&mut s, "effect.expandAppearance", json!({}));
+
+    let listed: Vec<u64> = reply["ids"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    assert!(placed.iter().all(|id| listed.contains(id)), "{listed:?}");
+    let distinct: std::collections::HashSet<_> = listed.iter().copied().collect();
+    assert_eq!(distinct.len(), listed.len(), "{listed:?}");
+    let mut inside = std::collections::HashSet::new();
+    node(&s, NodeId(group)).walk(&mut |n| {
+        assert!(inside.insert(n.id.0), "two objects have the id {:?}", n.id);
+    });
+    assert!(distinct.is_subset(&inside), "{listed:?}");
+}
+
 /// The canvas tints a symbol's art with the instance fill before the instance's color adjustment,
 /// and expanding gives the same colors.
 #[test]

@@ -329,6 +329,42 @@ impl Session {
         let cmd = if index.is_some() { "effect.setParams" } else { "effect.apply" };
         effect_targets(self, p, item_target(self, p, cmd)?, index, cmd)
     }
+
+    /// Can the effects of `node`, an object of the active document, those of its fill or stroke `item`
+    /// when given, have `onArt` on?
+    pub fn accepts_on_art(&self, node: &Node, item: Option<usize>) -> bool {
+        self.active().is_some_and(|st| accepts_on_art(&st.doc, node, item))
+    }
+
+    /// Returns the `onArt` default (on) for a new effect without reading `onArt` or `defaultOnArt` in `p`.
+    /// With `index`, returns the shared setting for the edited effects, with an absent option treated as off.
+    /// Returns `None` if the targets can't be resolved, there are no targets, the option is unsupported,
+    /// or the edited effects disagree.
+    pub fn effect_on_art(&self, id: &str, p: &Value, index: Option<usize>) -> Option<bool> {
+        if !effects::takes_on_art(id) {
+            return None;
+        }
+        let targets = self.effect_dialog_targets(p, index).ok()?;
+        let d = &self.doc().ok()?.doc;
+        let mut shared = None;
+        for (node, at, k) in targets {
+            let n = d.node(node)?;
+            let on = if index.is_some() {
+                // An edit leaves a target with no effect at the index as it is.
+                let Some(e) = n.appearance.effects_at(at).and_then(|fx| fx.get(k)) else { continue };
+                if e.id != id {
+                    return None;
+                }
+                e.params.get(ON_ART) == Some(&Value::Bool(true))
+            } else {
+                true
+            };
+            if !accepts_on_art(d, n, at) || *shared.get_or_insert(on) != on {
+                return None;
+            }
+        }
+        shared
+    }
 }
 
 pub(crate) fn effect_targets(s: &Session, p: &Value, item: ItemTarget, index: Option<usize>, cmd: &str) -> Result<Vec<EffectTarget>> {
@@ -2727,6 +2763,10 @@ fn expand_node_except(
     // An operation around the object takes the shapes from its art that it took from it live.
     let _marks = super::intertwine::marks_around(d, id);
     let _shapes = effects::TypeOnOnePath::under_ancestors_of(d, id);
+    let next = d.peek_next_id();
+    let document_before = can_be_refused(d, &n).then(|| d.clone());
+    let budget = (raster.images, raster.pixels, raster.blends_lost, raster.wrap_dropped);
+    let left = raster.left_counts();
     let mut listed = vec![];
     let (at, m) = match clip_place(d, id) {
         Some(ClipPlace::Clips(group)) => (group, expanded_clip_alone(d, group, brushes, skip, &mut listed, raster)),
@@ -2769,7 +2809,6 @@ fn expand_node_except(
             (id, m)
         }
     };
-    out.extend(listed.into_iter().map(|(id, _)| id));
     if let Some(mut m) = m {
         // Art made from type takes its emoji's pixels into the document.
         d.adopt_pixels(&mut m);
@@ -2779,10 +2818,134 @@ fn expand_node_except(
         }
         // The Pathfinder effects that are left tell where the copies of raised members stay marked.
         effects::settle_raised_copies(&mut m);
+        let refusals = raster.refusals;
+        if !settle_expanded_ids(d, &mut m, (at, next), &mut listed, skip, raster) {
+            if let Some(before) = document_before {
+                // The ids given out since stay used: `skip` can list them.
+                let next = d.peek_next_id();
+                *d = before;
+                d.raise_next_id(next);
+            }
+            (raster.images, raster.pixels, raster.blends_lost, raster.wrap_dropped) = budget;
+            raster.effects_left += 1;
+            raster.leave_parent(left);
+            // The blend's own limit or a shortage of ids can also leave the object whole.
+            raster.refusals += usize::from(raster.refusals == refusals);
+            raster.note_refused(at, refusals);
+            return;
+        }
+        // A layer that this copy shares copies its members when one of them changes.
+        drop(document_before);
         if let Some(slot) = d.node_mut(at) {
             *slot = m;
         }
     }
+    out.extend(listed.into_iter().map(|(id, _)| id));
+}
+
+/// Can [`settle_expanded_ids`] refuse the art that object `n` of `d` expands to? It can refuse any art when
+/// few ids are left, and otherwise only art with a blend that becomes a group. Such a blend is in `n`, in a
+/// symbol that `n` shows as an instance or as an inline graphic of type, or in a placed document, which
+/// counts as holding one. Opacity masks and the symbols that a symbol shows are looked through as well.
+fn can_be_refused(d: &Document, n: &Node) -> bool {
+    /// More ids than the objects of one expansion can take.
+    const ENOUGH_IDS: u64 = 1 << 32;
+    if d.ids_left() < ENOUGH_IDS {
+        return true;
+    }
+    let mut found = false;
+    let mut seen = HashSet::new();
+    let mut parts = vec![n];
+    while let Some(part) = parts.pop() {
+        let mut names: Vec<&str> = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(part, &mut |n| match &n.kind {
+            NodeKind::Blend { .. } | NodeKind::PlacedDocument(_) => found = true,
+            NodeKind::SymbolInstance { symbol, .. } => names.push(symbol),
+            NodeKind::Text(t) => names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| art.symbol.as_str())),
+            _ => {}
+        });
+        if found {
+            return true;
+        }
+        for name in names {
+            if seen.insert(name)
+                && let Some(symbol) = d.symbol(name)
+            {
+                parts.push(&symbol.art);
+            }
+        }
+    }
+    false
+}
+
+/// Give the objects in `m`, art that takes the place of object `at` of `d`, ids that no other object has.
+/// Art of a symbol instance has the ids of the symbol's own art, which every other instance expands with
+/// too: here its objects, those in opacity masks included, get ids of their own, in `listed`, `skip` and
+/// `raster` as well ([`Document::renumber_borrowed`]). `next` is the next id of `d` from before `m` was
+/// made. The objects of `at` and those made since keep theirs. The connector ends whose ports the art has
+/// moved are detached ([`Document::release_moved_connector_ends`]). A blend from a symbol whose keys take
+/// random values becomes the group of its keys and steps ([`Node::group_random_blends`]). False when that
+/// makes more objects than are left, or when too few ids are left.
+fn settle_expanded_ids(
+    d: &mut Document,
+    m: &mut Node,
+    (at, next): (NodeId, u64),
+    listed: &mut [Listed],
+    skip: &mut AppearanceSkip,
+    raster: &mut RasterBudget,
+) -> bool {
+    fn ids_of(m: &Node) -> Vec<NodeId> {
+        let mut ids = vec![];
+        m.walk(&mut |n| ids.push(n.id));
+        ids
+    }
+    let mut own = HashSet::from([at]);
+    if let Some(n) = d.node(at) {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            own.insert(n.id);
+        });
+    }
+    let made = next..d.peek_next_id();
+    let before = (!listed.is_empty()).then(|| ids_of(m));
+    let borrowed = |id: NodeId| !made.contains(&id.0) && !own.contains(&id);
+    let mut pairs = d.renumber_borrowed(m, borrowed);
+    if let Some(before) = before.filter(|_| !pairs.is_empty()) {
+        let after = ids_of(m);
+        let mut renamed = HashMap::new();
+        for &(old, new) in &pairs {
+            renamed.entry(old).or_insert(new);
+        }
+        // Two instances in one group have the same ids until now: the place tells which object is listed.
+        for (id, at) in listed.iter_mut() {
+            let old = *id;
+            let placed = after.get(*at).filter(|_| before.get(*at) == Some(&old));
+            *id = placed.or_else(|| renamed.get(&old)).copied().unwrap_or(old);
+        }
+    }
+    let made = next..d.peek_next_id();
+    let borrowed = |id: NodeId| !made.contains(&id.0) && !own.contains(&id);
+    if m.holds_random_blend(&borrowed) {
+        if raster.within_object_limit(|_| m.group_random_blends(&borrowed)) != Some(true) {
+            return false;
+        }
+        pairs.extend(d.renumber_borrowed(m, borrowed));
+    }
+    let made = next..d.peek_next_id();
+    let mut left = false;
+    vectorcraft_doc::swatches::walk_with_masks(m, &mut |n| left |= !made.contains(&n.id.0) && !own.contains(&n.id));
+    if left {
+        return false;
+    }
+    let expanded: HashSet<NodeId> = listed.iter().map(|(id, _)| *id).collect();
+    for (old, new) in pairs {
+        skip.copied(old, new);
+        if raster.refused.contains(&old) && !expanded.contains(&new) {
+            raster.refused.insert(new);
+        }
+    }
+    d.release_moved_connector_ends(m);
+    d.note_links(m);
+    true
 }
 
 /// Clip group `group` of `d` with only its clipping path expanded ([`expanded_node`]): the art it

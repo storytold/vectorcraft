@@ -7862,6 +7862,7 @@ impl Lerp {
             }
         };
         n.id = if keep_ids { base.id } else { NodeId(0) };
+        keep_connector(&mut n, base, keep_ids);
         self.combine_members(&mut n, t);
         let mut appearance = made.unwrap_or_else(|| {
             self.appearance_on(t, tc, || n.flat_geometric_bounds(), |hull| n.path_data().map_or(0.0, |path| ring_width(path, hull)), None)
@@ -7918,6 +7919,17 @@ fn copies_blend_paint(a: &Node, b: &Node) -> bool {
     let kinds = |k: &&Node| matches!(k.kind, NodeKind::Group { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. });
     let paired = [a, b].iter().all(kinds);
     paired && a.is_compound_shape() != b.is_compound_shape()
+}
+
+/// Gives path step `n` the connector of the key object `base` it is made from, when it keeps the ids of the
+/// key's objects (`keep_ids`), which the connector names.
+fn keep_connector(n: &mut Node, base: &Node, keep_ids: bool) {
+    if keep_ids
+        && n.path_data().is_some()
+        && let Some(connector) = base.extras().connector
+    {
+        n.extras_mut().connector = Some(connector);
+    }
 }
 
 /// `n` and its descendants with id 0 (generated objects).

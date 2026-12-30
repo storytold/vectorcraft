@@ -2235,10 +2235,137 @@ pub(crate) struct PlacedProof {
     source_art: Option<crate::proof::Prepared>,
 }
 
+#[derive(Clone)]
 pub(crate) struct CompositeProof {
     read: Weak<ReadDocument>,
-    /// None when preparation uses the original art unchanged.
+    /// Discard White Overprint of the document that shows the file.
+    discard_white: bool,
+    /// None when preparation uses the original art unchanged and the file has that setting too.
     doc: Option<Arc<Document>>,
+}
+
+impl CompositeProof {
+    /// A weak reference keeps the read's allocation, even after its contents have been dropped.
+    const OVERHEAD: usize = size_of::<ReadDocument>() + size_of::<Self>() + size_of::<usize>();
+
+    /// Whether this is the proof of `read` in a document whose Discard White Overprint is `discard_white`.
+    fn is_of(&self, read: &Weak<ReadDocument>, discard_white: bool) -> bool {
+        Weak::ptr_eq(&self.read, read) && self.discard_white == discard_white
+    }
+
+    /// About how many bytes the proof keeps once its read is dropped. `None` when the estimate cannot
+    /// follow every document it keeps.
+    fn bytes(&self) -> Option<usize> {
+        let Some(doc) = &self.doc else { return Some(Self::OVERHEAD) };
+        if doc.retains_unmeasured_proof_art() {
+            return None;
+        }
+        let mut empty = Document::new(1.0, 1.0);
+        empty.layers.clear();
+        Some(Self::bytes_besides(doc, &empty))
+    }
+
+    /// About how many bytes the proof adds while its read is kept, whose art and resources are those of
+    /// `file`. `None` when the estimate cannot follow every document it adds.
+    fn added_bytes(&self, file: &Document) -> Option<usize> {
+        let Some(doc) = &self.doc else { return Some(Self::OVERHEAD) };
+        doc.shares_unmeasured_proof_art(file).then(|| Self::bytes_besides(doc, file))
+    }
+
+    /// The bytes of `doc` that `other` does not share.
+    fn bytes_besides(doc: &Document, other: &Document) -> usize {
+        // retained_bytes counts the image records. Count each pixel or source buffer once.
+        let mut seen: HashSet<_> = image_buffers(other).map(Arc::as_ptr).collect();
+        image_buffers(doc)
+            .filter(|buffer| seen.insert(Arc::as_ptr(buffer)))
+            .map(|buffer| buffer.capacity())
+            .fold(Self::OVERHEAD.saturating_add(doc.retained_bytes(other)), usize::saturating_add)
+    }
+}
+
+/// The pixel and source buffers of the images in `doc`.
+fn image_buffers(doc: &Document) -> impl Iterator<Item = &Arc<Vec<u8>>> {
+    doc.images.values().flat_map(|blob| blob.proxy.iter().chain([&blob.bytes]))
+}
+
+/// The maximum number of proofs in the frame's retained map.
+const MAX_FRAME_PROOFS: usize = 1024;
+
+/// The composite proofs that [`Renderer::placed_composite_proof`] does not take, kept until the frame
+/// ends. The frame's reads hold the art and images that a proof shares with its file, so a proof counts
+/// with what it adds to them.
+pub(crate) struct FrameProofs {
+    kept: HashMap<usize, (CompositeProof, usize)>,
+    bytes: usize,
+    budget: usize,
+    most: usize,
+    /// The most recent proof that exceeds the count or byte limit of `kept`, or cannot be measured.
+    last: Option<CompositeProof>,
+}
+
+impl Default for FrameProofs {
+    fn default() -> Self {
+        Self { kept: HashMap::new(), bytes: 0, budget: crate::lru::FRAME_COMPOSITE_PROOF_BUDGET, most: MAX_FRAME_PROOFS, last: None }
+    }
+}
+
+impl FrameProofs {
+    pub(crate) fn clear(&mut self) {
+        self.kept.clear();
+        self.bytes = 0;
+        self.last = None;
+    }
+
+    /// Drop proofs whose reads are gone. Those proofs can still hold art and images excluded from
+    /// their byte counts. This checks at most `most` entries in `kept` and one in `last`.
+    fn drop_unread(&mut self) {
+        let is_live = |proof: &CompositeProof| proof.read.strong_count() > 0;
+        self.kept.retain(|_, (proof, bytes)| {
+            let keep = is_live(proof);
+            if !keep {
+                self.bytes -= *bytes;
+            }
+            keep
+        });
+        self.last = self.last.take().filter(is_live);
+    }
+
+    /// Let go of the proof of `read`, whose drawing ends, when nothing else holds the read: the kept
+    /// reads can let it go while it is drawn, for a file that it shows.
+    fn drawn(&mut self, read: &Arc<ReadDocument>) {
+        if Arc::strong_count(read) > 1 {
+            return;
+        }
+        let key = Arc::as_ptr(read);
+        if let Some((_, bytes)) = self.kept.remove(&(key as usize)) {
+            self.bytes -= bytes;
+        }
+        self.last = self.last.take().filter(|proof| proof.read.as_ptr() != key);
+    }
+
+    /// The proof kept of `read` in a document whose Discard White Overprint is `discard_white`.
+    fn get(&self, read: &Weak<ReadDocument>, discard_white: bool) -> Option<&CompositeProof> {
+        let same = |kept: &CompositeProof| kept.is_of(read, discard_white);
+        if self.last.as_ref().is_some_and(same) {
+            return self.last.as_ref();
+        }
+        self.kept.get(&(read.as_ptr() as usize)).map(|(proof, _)| proof).filter(|proof| same(proof))
+    }
+
+    /// Keep `proof`, prepared from `file`.
+    fn insert(&mut self, proof: CompositeProof, file: &Document) {
+        if self.kept.len() < self.most
+            && let Some(bytes) = proof.added_bytes(file).filter(|&bytes| self.bytes.saturating_add(bytes) <= self.budget)
+        {
+            let key = proof.read.as_ptr() as usize;
+            if let Some((_, previous_bytes)) = self.kept.insert(key, (proof, bytes)) {
+                self.bytes -= previous_bytes;
+            }
+            self.bytes += bytes;
+        } else {
+            self.last = Some(proof);
+        }
+    }
 }
 
 /// What the art an effect or a live object makes of `a` is drawn with when `a` shows a placed
@@ -2453,7 +2580,10 @@ impl Renderer {
             child_plates = crate::proof::plate_lut_kept(f.opts, source.as_deref().unwrap_or(&e.doc), kept.plates.as_ref());
             kept.plates.clone_from(&child_plates);
         } else if overprints {
-            proof_doc = self.composite_placed_proof(&e, f.opts);
+            proof_doc = self.composite_placed_proof(&e, f.doc.setup.discard_white_overprint, f.opts);
+        } else if crate::proof::overprints(f.opts) {
+            // The art of an opacity mask is not prepared, but reading its files can let other reads go.
+            self.frame_placed_composite_proofs.drop_unread();
         }
         let doc = proof_doc.as_deref().unwrap_or(&e.doc);
         let art = proof_doc.as_ref().map_or(&e.art, |d| &d.layers[0]);
@@ -2497,53 +2627,39 @@ impl Renderer {
         if !separates && proof_doc.is_some() {
             // The cache can evict this document, or its size may have kept it out of the cache.
             self.brushes.forget_document();
+            self.frame_placed_composite_proofs.drawn(&e);
         }
     }
 
-    /// Prepare composite overprints with the file's own swatches, reusing unchanged node identities.
-    fn composite_placed_proof(&mut self, read: &Arc<ReadDocument>, opts: &RenderOptions) -> Option<Arc<Document>> {
+    /// Prepare composite overprints with the file's own swatches and the Discard White Overprint
+    /// `discard_white` of the document that shows the file, reusing unchanged node identities.
+    fn composite_placed_proof(&mut self, read: &Arc<ReadDocument>, discard_white: bool, opts: &RenderOptions) -> Option<Arc<Document>> {
         let key = Arc::as_ptr(read) as usize;
         let weak = Arc::downgrade(read);
-        if let Some(kept) = self.frame_placed_composite_proof.as_ref().filter(|kept| Weak::ptr_eq(&kept.read, &weak)) {
+        if let Some(kept) = self.frame_placed_composite_proofs.get(&weak, discard_white) {
             return kept.doc.clone();
         }
-        if let Some(kept) = self.placed_composite_proof.get_if(&key, self.stamp, |kept| Weak::ptr_eq(&kept.read, &weak)) {
+        if let Some(kept) = self.placed_composite_proof.get_if(&key, self.stamp, |kept| kept.is_of(&weak, discard_white)) {
             return kept.doc.clone();
         }
 
+        self.frame_placed_composite_proofs.drop_unread();
         let mut file = (*read.doc).clone();
         file.drop_editable_read();
+        file.setup.discard_white_overprint = discard_white;
         file.layers = vec![read.art.clone()];
-        let doc = match crate::proof::prepare(&file, opts, &mut None) {
-            std::borrow::Cow::Owned(prepared) => Some(Arc::new(prepared)),
+        let prepared = match crate::proof::prepare(&file, opts, &mut None) {
+            std::borrow::Cow::Owned(prepared) => Some(prepared),
             std::borrow::Cow::Borrowed(_) => None,
         };
-        // A weak reference keeps the read's allocation, even after its contents have been dropped.
-        let overhead = size_of::<ReadDocument>() + size_of::<CompositeProof>() + size_of::<usize>();
-        let bytes = doc.as_ref().map_or(Some(overhead), |doc| {
-            // The estimate cannot follow every document kept by the proof.
-            if doc.retains_unmeasured_proof_art() {
-                return None;
-            }
-            let mut empty = Document::new(1.0, 1.0);
-            empty.layers.clear();
-            // retained_bytes counts the image records. Count each shared pixel or source buffer once.
-            let mut seen = HashSet::new();
-            let buffers = doc.images.values().flat_map(|blob| blob.proxy.iter().chain([&blob.bytes]));
-            Some(
-                buffers
-                    .filter(|buffer| seen.insert(Arc::as_ptr(buffer)))
-                    .map(|buffer| buffer.capacity())
-                    .fold(overhead.saturating_add(doc.retained_bytes(&empty)), usize::saturating_add),
-            )
-        });
-        if let Some(bytes) = bytes.filter(|&bytes| bytes <= crate::lru::PLACED_COMPOSITE_PROOF_BUDGET)
-            && self.placed_composite_proof.insert(key, CompositeProof { read: weak.clone(), doc: doc.clone() }, bytes, self.stamp)
-        {
-            return doc;
+        // Characters and the files placed in this one read the setting as they are drawn.
+        let doc = prepared.or_else(|| (read.doc.setup.discard_white_overprint != discard_white).then(|| file.clone())).map(Arc::new);
+        let proof = CompositeProof { read: weak, discard_white, doc: doc.clone() };
+        let bytes = proof.bytes().filter(|&bytes| bytes <= crate::lru::PLACED_COMPOSITE_PROOF_BUDGET);
+        let cached = bytes.is_some_and(|bytes| self.placed_composite_proof.insert(key, proof.clone(), bytes, self.stamp));
+        if !cached {
+            self.frame_placed_composite_proofs.insert(proof, &file);
         }
-        // Keep at most one proof outside the byte budget, even when this frame fills the cache.
-        self.frame_placed_composite_proof = Some(CompositeProof { read: weak, doc: doc.clone() });
         doc
     }
 
@@ -2927,5 +3043,219 @@ mod tests {
         let (pm, inputs) = b.get(&k).expect("kept");
         assert_eq!((pm.width(), inputs), (4, preview), "a preview used on purpose replaces the bitmap drawn from the file");
         assert_eq!(b.bytes, 64);
+    }
+
+    /// A placed document showing file `key`.
+    fn placed_file(key: &str) -> PlacedDocument {
+        PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/overprint.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        }
+    }
+
+    /// The read of `file` showing one square that overprints, held by nothing else.
+    fn overprinting_read(key: &str, file: Document) -> Arc<ReadDocument> {
+        use vectorcraft_color::{Color, Paint};
+        let mut look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0);
+        look.fill_mut().expect("a fill").overprint = true;
+        let square = Node::path(vectorcraft_doc::NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        let placed = placed_file(key);
+        let mut host = Document::new(100.0, 100.0);
+        host.keep_placed_read(&placed, Arc::new(key.as_bytes().to_vec()), (file, square, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        let _reads = host.use_prepared_placed_reads();
+        placed.art_read(Some(&host)).0.expect("the read kept by the host")
+    }
+
+    /// A file that holds more image bytes than the proofs kept between frames may.
+    fn large_file() -> Document {
+        let mut file = Document::new(40.0, 20.0);
+        let bytes = Vec::with_capacity(crate::lru::PLACED_COMPOSITE_PROOF_BUDGET + 1);
+        file.images.insert("photo".into(), ImageBlob::new("image/png", bytes));
+        file
+    }
+
+    /// The proof of `read` that `renderer` draws in Overprint Preview.
+    fn overprint_proof(renderer: &mut Renderer, read: &Arc<ReadDocument>) -> Arc<Document> {
+        let opts = RenderOptions { overprint_preview: true, ..Default::default() };
+        renderer.composite_placed_proof(read, false, &opts).expect("overprinting art is prepared")
+    }
+
+    /// How many proofs drawing `reads` in turn, three times in one frame, prepares.
+    fn proofs_prepared(renderer: &mut Renderer, reads: &[Arc<ReadDocument>]) -> usize {
+        // The proofs stay alive, so that each one prepared has an address of its own.
+        let drawn: Vec<_> = (0..3).flat_map(|_| reads).map(|read| overprint_proof(renderer, read)).collect();
+        drawn.iter().map(Arc::as_ptr).collect::<HashSet<_>>().len()
+    }
+
+    /// Files that alternate in a frame are each prepared once, whether their proofs are past the budget
+    /// between frames or hold files placed in them. What the proofs keep is let go as the frame ends.
+    #[test]
+    fn alternating_files_reuse_their_overprint_proofs_in_a_frame() {
+        let nesting_file = || {
+            let mut file = Document::new(40.0, 20.0);
+            let inner = (Document::new(40.0, 20.0), Node::group(vectorcraft_doc::NodeId(2), vec![]), Rect::new(0.0, 0.0, 40.0, 20.0));
+            file.keep_placed_read(&placed_file("overprint-inner"), Arc::new(b"inner".to_vec()), inner);
+            file
+        };
+        let cases: [(&str, &dyn Fn() -> Document); 2] = [("large files", &large_file), ("files with files placed in them", &nesting_file)];
+        for (case, file) in cases {
+            let reads = ["overprint-a", "overprint-b", "overprint-c"].map(|key| overprinting_read(key, file()));
+            let mut renderer = Renderer::new();
+            renderer.begin_frame();
+            assert_eq!(proofs_prepared(&mut renderer, &reads), 3, "{case}: one for each file");
+            assert_eq!(renderer.placed_composite_proof.len(), 0, "{case}: none is kept between frames");
+
+            let kept = reads.each_ref().map(|read| Arc::downgrade(&overprint_proof(&mut renderer, read)));
+            assert_eq!(kept.each_ref().map(Weak::strong_count), [1; 3], "{case}: kept in the frame");
+            renderer.begin_frame();
+            assert_eq!(kept.each_ref().map(Weak::strong_count), [0; 3], "{case}: let go for the next one");
+        }
+    }
+
+    /// Past the budget of a frame, its earlier proofs stay and one more is kept at a time.
+    #[test]
+    fn overprint_proofs_past_the_budget_of_a_frame_are_prepared_again() {
+        let [first, second, third] = ["overprint-first", "overprint-second", "overprint-third"].map(|key| overprinting_read(key, large_file()));
+        let mut renderer = Renderer::new();
+        renderer.begin_frame();
+        let kept = overprint_proof(&mut renderer, &first);
+        let budget = renderer.frame_placed_composite_proofs.bytes;
+        assert!((1..crate::lru::FRAME_COMPOSITE_PROOF_BUDGET).contains(&budget), "the image of the file is not counted: {budget}");
+
+        renderer.begin_frame();
+        assert_eq!(renderer.frame_placed_composite_proofs.bytes, 0);
+        renderer.frame_placed_composite_proofs.budget = budget + budget / 2;
+        let again = overprint_proof(&mut renderer, &first);
+        assert!(!Arc::ptr_eq(&kept, &again), "a frame does not take the proofs of the one before");
+        let dropped = Arc::downgrade(&overprint_proof(&mut renderer, &second));
+        assert_eq!(dropped.strong_count(), 1, "the last proof is kept past the budget");
+        let last = overprint_proof(&mut renderer, &third);
+        assert_eq!(dropped.strong_count(), 0, "until the next one past the budget");
+        assert!(Arc::ptr_eq(&last, &overprint_proof(&mut renderer, &third)));
+        assert!(Arc::ptr_eq(&again, &overprint_proof(&mut renderer, &first)));
+        assert_eq!(renderer.frame_placed_composite_proofs.bytes, budget);
+
+        drop(first);
+        let second_proof = overprint_proof(&mut renderer, &second);
+        assert!(Arc::ptr_eq(&last, &overprint_proof(&mut renderer, &third)));
+        assert!(Arc::ptr_eq(&second_proof, &overprint_proof(&mut renderer, &second)), "the second proof uses the freed room");
+        assert_eq!(renderer.frame_placed_composite_proofs.bytes, budget);
+    }
+
+    /// Past the number of proofs that a frame keeps, one more is kept at a time.
+    #[test]
+    fn overprint_proofs_past_the_most_of_a_frame_are_kept_one_at_a_time() {
+        let file = large_file();
+        let first = overprinting_read("overprint-first", file.clone());
+        let second = overprinting_read("overprint-second", file);
+        let mut renderer = Renderer::new();
+        renderer.begin_frame();
+        renderer.frame_placed_composite_proofs.most = 1;
+        let kept = overprint_proof(&mut renderer, &first);
+        let last = overprint_proof(&mut renderer, &second);
+
+        let proofs = &renderer.frame_placed_composite_proofs;
+        assert_eq!(proofs.kept.len(), 1);
+        let last_doc = proofs.last.as_ref().and_then(|proof| proof.doc.as_ref()).expect("the overflow proof is kept in last");
+        assert!(Arc::ptr_eq(&last, last_doc));
+        assert!(Arc::ptr_eq(&kept, &overprint_proof(&mut renderer, &first)));
+    }
+
+    /// A cache miss releases the images held by a proof whose read is gone, even when the new proof
+    /// fits in the cache between frames.
+    #[test]
+    fn an_overprint_proof_goes_with_its_read_on_a_cache_miss() {
+        let gone = overprinting_read("overprint-gone", large_file());
+        let next = overprinting_read("overprint-next", Document::new(40.0, 20.0));
+        let mut renderer = Renderer::new();
+        renderer.begin_frame();
+        let photo = Arc::downgrade(&gone.doc.images["photo"].bytes);
+        overprint_proof(&mut renderer, &gone);
+        drop(gone);
+        assert_eq!(photo.strong_count(), 1, "the proof keeps the image");
+        overprint_proof(&mut renderer, &next);
+        assert_eq!(photo.strong_count(), 0);
+        assert_eq!(renderer.frame_placed_composite_proofs.bytes, 0);
+        assert_eq!(renderer.placed_composite_proof.len(), 1, "the other proof is kept between frames");
+    }
+
+    /// The proof of a read that only its drawing still holds goes as the drawing ends.
+    #[test]
+    fn an_overprint_proof_goes_as_the_last_drawing_of_its_read_ends() {
+        let read = overprinting_read("overprint-evicted", large_file());
+        let mut renderer = Renderer::new();
+        renderer.begin_frame();
+        let proof = Arc::downgrade(&overprint_proof(&mut renderer, &read));
+        let elsewhere = read.clone();
+        renderer.frame_placed_composite_proofs.drawn(&read);
+        assert_eq!(proof.strong_count(), 1, "the read is held elsewhere");
+        drop(elsewhere);
+        renderer.frame_placed_composite_proofs.drawn(&read);
+        assert_eq!(proof.strong_count(), 0);
+        assert_eq!(renderer.frame_placed_composite_proofs.bytes, 0);
+    }
+
+    /// A file drawn in the art of an opacity mask is not prepared, but reading it can let earlier reads go.
+    #[test]
+    fn drawing_a_placed_file_in_an_opacity_mask_drops_a_proof_without_its_read() {
+        use vectorcraft_color::{Color, Paint};
+
+        let mut doc = Document::new(40.0, 20.0);
+        let visible = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let placed = placed_file("overprint-mask");
+        let blob = ImageBlob::new("application/json", b"mask file".to_vec());
+        let white = vectorcraft_doc::Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        let art = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(visible), white);
+        doc.keep_placed_read(&placed, blob.bytes.clone(), (Document::new(40.0, 20.0), art, visible));
+        doc.images.insert(placed.key.clone(), blob);
+        let shown = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed.clone())));
+
+        let opts = RenderOptions { overprint_preview: true, ..Default::default() };
+        let symbols = doc.symbol_boxes().quick();
+        let frame = Frame {
+            mt: false,
+            exact_pans: true,
+            patch: None,
+            doc: &doc,
+            brush_plate: None,
+            unseparated: None,
+            bitmap_source: None,
+            mask_source: None,
+            symbols: &symbols,
+            view: Affine::IDENTITY,
+            visible,
+            px: 1.0,
+            coarser: 1.0,
+            opts: &opts,
+            hidden_inputs: Frame::hidden_inputs(&opts),
+            ink: Ink::Display,
+            output: Affine::IDENTITY,
+            plates: None,
+            neutral_editor_marks: false,
+            editor_reference: 255,
+            unseparated_art: None,
+            editor_marks: None,
+            blended_editor_marks: None,
+            blending_editor_marks: false,
+            editor_probe: None,
+        };
+        let mut renderer = Renderer::new();
+        renderer.begin_frame();
+        let read = overprinting_read("overprint-before-mask", large_file());
+        let proof = Arc::downgrade(&overprint_proof(&mut renderer, &read));
+        drop(read);
+        assert_eq!(proof.strong_count(), 1);
+
+        let _reads = doc.use_prepared_placed_reads();
+        let mut ctx = frame.offscreen_context(40, 20);
+        renderer.mask_art_depth = 1;
+        renderer.draw_placed(&mut ctx, &frame, &shown, &placed);
+        assert_eq!(proof.strong_count(), 0);
     }
 }

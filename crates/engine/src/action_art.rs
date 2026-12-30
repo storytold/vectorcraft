@@ -580,6 +580,13 @@ impl StepArt {
 }
 
 impl ActionArt {
+    /// Clones the step params and resolves art references for this run. Returns `None` if preparation fails.
+    pub fn step_params(&self, s: &Session, command: &str, params: &Value) -> Option<Value> {
+        let mut params = params.clone();
+        self.prepare(s, command, &mut params).ok()?;
+        Some(params)
+    }
+
     /// Drops art from documents whose history changed between batches.
     fn begin_batch(&mut self, docs: &[DocState]) {
         self.in_batch.clear();

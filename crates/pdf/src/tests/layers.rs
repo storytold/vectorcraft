@@ -5,7 +5,7 @@
 use craft::pdf::syntax::object::{Array, Dict, Name, ObjectIdentifier};
 use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Knockout, LayerColor, Node, NodeKind, TextObject};
 
 use crate::*;
@@ -422,14 +422,16 @@ fn overprinting(fill: Color) -> Document {
 }
 
 /// The uncompressed export of `d` with `v`: the overprinting graphics states it defines, and the
-/// forms that set one.
+/// forms that set one. The only warning about them is that their RGB colors knock out.
 fn overprints(d: &Document, v: Value) -> (usize, usize) {
     let mut v = v;
     v["compression"] = json!({"compressText": false});
     let r = export(d, v);
-    assert!(r.warnings.iter().all(|w| !w.contains("overprint")), "{:?}", r.warnings);
     let text = String::from_utf8_lossy(&r.bytes).into_owned();
-    (text.matches("/Type/ExtGState/OP true/op true/OPM 1").count(), text.matches("stream\n/VCop gs\n").count())
+    let states = text.matches("/Type/ExtGState/OP true/op true/OPM 1").count();
+    let warnings: Vec<_> = r.warnings.iter().filter(|w| w.contains("overprint")).collect();
+    assert_eq!(warnings, vec![crate::export::SOLIDS_KNOCK_OUT; states]);
+    (states, text.matches("stream\n/VCop gs\n").count())
 }
 
 #[test]
@@ -440,6 +442,38 @@ fn overprint_preserve_writes_an_overprinting_graphics_state() {
     assert_eq!(overprints(&overprinting(RED), json!({"createLayers": true})), (1, 3), "with PDF layers too");
     // Nothing overprints: no graphics state.
     assert_eq!(overprints(&layered(), json!({})), (0, 0));
+}
+
+/// The canvas draws a fill or stroke with a blend mode of its own in that mode only. Spot inks take some
+/// modes as Normal, so paint in those still overprints them. Paint in an object with a blend mode
+/// overprints, and the result blends.
+#[test]
+fn a_fill_or_stroke_in_a_blend_mode_overprints_only_where_spot_inks_take_the_mode_as_normal() {
+    let [rectangle, line, text] = [0, 1, 3];
+    let marked = |object: usize, blend: &dyn Fn(&mut Node)| {
+        let mut d = overprinting(RED);
+        let id = d.layers[0].children().unwrap()[object].id;
+        blend(d.node_mut(id).unwrap());
+        overprints(&d, json!({})).1
+    };
+    for mode in BlendMode::ALL {
+        let normal_on_spots = matches!(
+            mode,
+            BlendMode::Normal
+                | BlendMode::Difference
+                | BlendMode::Exclusion
+                | BlendMode::Hue
+                | BlendMode::Saturation
+                | BlendMode::Color
+                | BlendMode::Luminosity
+        );
+        let forms = if normal_on_spots { 3 } else { 2 };
+        assert_eq!(marked(rectangle, &|n| n.appearance.fill_mut().unwrap().blend = mode), forms, "the fill in {mode:?}");
+        assert_eq!(marked(line, &|n| n.appearance.stroke_mut().unwrap().blend = mode), forms, "the stroke in {mode:?}");
+        for object in [rectangle, line, text] {
+            assert_eq!(marked(object, &|n| n.blend = mode), 3, "object {object} in {mode:?}");
+        }
+    }
 }
 
 #[test]

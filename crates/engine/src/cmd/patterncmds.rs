@@ -385,7 +385,10 @@ pub(crate) fn set_pattern(
     if [options.h_spacing, options.v_spacing].into_iter().flatten().any(|v| !v.is_finite()) {
         return Err("spacings must be finite".into());
     }
-    let mut art: Option<Vec<Arc<Node>>> = art.map(|art| art.iter().filter(|n| !n.is_ruler_guide()).map(|n| Arc::new(d.reid(n))).collect());
+    let mut art: Option<Vec<Arc<Node>>> = art.map(|art| {
+        let parts: Vec<Arc<Node>> = art.iter().filter(|n| !n.is_ruler_guide()).cloned().map(Arc::new).collect();
+        vectorcraft_flatten::repeats::copies(d, &parts).into_iter().map(Arc::new).collect()
+    });
     for n in art.iter_mut().flatten() {
         Document::drop_ruler_guides(n);
         super::mockup::lay_stored(n)?;
@@ -457,7 +460,9 @@ fn enter_edit(d: &mut Document, sel: &mut Selection, name: &str, original: Optio
     let layer = d.add_layer(Some(PATTERN_EDIT_LAYER));
     let nodes = copies(d, &art)?;
     let mut ids = vec![];
-    for n in nodes {
+    for mut n in nodes {
+        // The connectors stay as the tile draws them until an object they are attached to moves.
+        n.keep_connector_routes();
         ids.push(n.id);
         d.insert(Some(layer), usize::MAX, n)?;
     }
@@ -713,7 +718,8 @@ fn pattern_place_art(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let parent = s.doc()?.target_parent()?;
     let id = s.edit("Place Pattern Art", |d, sel| {
-        let art = d.reid(&art);
+        let mut art = d.reid_with_connectors(&art);
+        art.keep_connector_routes();
         let id = art.id;
         d.insert(parent, usize::MAX, art)?;
         super::intertwine::check_placed(d, &[id], C)?;

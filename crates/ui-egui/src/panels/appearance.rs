@@ -35,7 +35,7 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, RowDragSpot, RowEvent, RowInk, ThumbAspect, ThumbSize, ThumbTarget, ToggleCell, TreeLeaves};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
-use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamKind, ParamRows};
+use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamRows};
 use craft::ui::patterns::presets::{
     PresetBrowser, PresetEvent, PresetFns, PresetRow, PresetRowMenu, PresetSource, PresetState, PresetTiles, PresetView,
 };
@@ -56,7 +56,7 @@ use super::color::{indicator_paint, printable_paint};
 use super::stroke::{self, WeightTarget};
 // PLAN: hub-w2 declares `mod effect_params` private to `dialogs`; Appearance's inline editor (ef.C3: "built one way for the dialog, the gallery catalog and Appearance A3") needs `pub(crate) mod effect_params`.
 use crate::dialogs::effect::{keep_chosen_stack_order, params_of_rows, take_warp_style};
-use crate::dialogs::effect_params::{EffectCx, effect_params, stored_params};
+use crate::dialogs::effect_params::{EffectCx, effect_params, on_art_row, stored_params};
 use crate::dialogs::form::fields_of;
 use crate::dialogs::raster_effects;
 use crate::panel_drag::PanelDrag;
@@ -1163,7 +1163,7 @@ fn row_values(app: &VectorcraftApp, mix: Option<&Mixed>, item: Option<usize>, k:
                 other.is_some_and(|other| on_art(other) == on_art(e))
             })
         };
-        if app.session.appearance_selection().enumerate().all(|(i, n)| n.accepts_on_art(item) && same(i, n)) {
+        if app.session.appearance_selection().enumerate().all(|(i, n)| app.session.accepts_on_art(n, item) && same(i, n)) {
             values.insert(ON_ART.into(), on_art(e).into());
         } else {
             values.remove(ON_ART);
@@ -1248,12 +1248,12 @@ fn editor_rows(app: &VectorcraftApp, e: &Effect, values: &serde_json::Map<String
     if rows.is_empty() {
         rows = stored_params(&effect, values);
     }
-    // The effect dialogs have no row for `onArt`.
+    // `effect` has no `on_art`, so that an effect with only that row still shows its stored values.
     if vectorcraft_effects::takes_on_art(&e.id)
         && let Some(on) = values.get(ON_ART).and_then(Value::as_bool)
     {
         rows.retain(|row| row.key != ON_ART);
-        rows.push(Param::new(ON_ART, tl!("Apply to Fills and Strokes"), ParamKind::bool(on)));
+        rows.push(on_art_row(on));
     }
     rows
 }

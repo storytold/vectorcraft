@@ -193,7 +193,7 @@ fn an_inkless_gradient_covers_earlier_art_in_an_isolated_group() {
         gradient.stops.last_mut().unwrap().opacity = end_opacity;
         let mut n = square(20.0, 60.0, paint(gradient));
         n.appearance.fill_mut().unwrap().overprint = true;
-        n.opacity = 0.5;
+        (n.opacity, n.isolate) = (0.5, true);
         add(&mut d, n);
 
         let pdf = text(&export_with_report(&d, &options()).unwrap());
@@ -1768,6 +1768,28 @@ fn a_gray_gradient_image_converted_to_rgb_keeps_its_grays() {
     assert!(plain == overprinting, "the pixels are the same");
 }
 
+/// The image of a dithered gradient has no noise in its white pixels, so that they stay free of ink when
+/// the file is printed or converted to CMYK.
+#[test]
+fn a_dithered_gradient_image_keeps_its_whites_clear() {
+    // A linear or conic gradient without dither is an image only with the Perceptual method.
+    let perceptual = GradientMethod::Perceptual;
+    for (kind, method) in [(GradientKind::Contour, GradientMethod::Classic), (GradientKind::Linear, perceptual), (GradientKind::Conic, perceptual)] {
+        // Whether the file is the same with and without dither.
+        let same = |to| {
+            let [noisy, plain] = [true, false].map(|dither| {
+                let mut d = Document::new(100.0, 100.0);
+                d.color_mode = ColorMode::Rgb;
+                add(&mut d, square(20.0, 60.0, paint(Gradient { kind, method, dither, ..ramp(Color::WHITE, to) })));
+                export_with_report(&d, &options()).unwrap()
+            });
+            assert!(text(&noisy).contains("/Subtype/Image") && text(&plain).contains("/Subtype/Image"), "{kind:?}: images");
+            noisy.bytes == plain.bytes
+        };
+        assert_eq!([Color::WHITE, Color::BLACK].map(same), [true, false], "{kind:?}");
+    }
+}
+
 /// PDF/A files hold no DeviceN space and overprint in mode 0, so process colors set every plate there.
 #[test]
 fn overprinting_process_colors_warn_once_in_pdf_a() {
@@ -1791,6 +1813,52 @@ fn overprinting_process_colors_warn_once_in_pdf_a() {
     }
 }
 
+/// The one color of a pattern with more tiles than a fill places blends as the art of the tiles does, so
+/// it knocks out no inks in PDF/A. Art that overprints before its object blends does there. In other files
+/// the color overprints with the fill, and is marked again when its art overprints.
+#[test]
+fn the_one_color_of_blending_tiles_does_not_knock_out() {
+    for (blend, overprint, warnings) in [(BlendMode::Normal, false, 1), (BlendMode::Multiply, false, 0), (BlendMode::Multiply, true, 1)] {
+        let mut art = square(0.0, 10.0, Paint::solid(CYAN));
+        art.blend = blend;
+        art.appearance.fill_mut().unwrap().overprint = overprint;
+        let mut d = magenta(ColorMode::Cmyk);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", vec![Arc::new(art)]) });
+        add_overprinting(&mut d, Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::scale(1e-7) });
+        let r = export_with_report(&d, &pdf_a()).unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("written as one color")), "{blend:?}: {:?}", r.warnings);
+        assert_eq!(count(&r, PDFA_KNOCKS_OUT), warnings, "{blend:?}, the art overprints: {overprint}: {:?}", r.warnings);
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        assert!(pdf.contains("/VCop"), "{blend:?}, the art overprints: {overprint}: the fill overprints");
+        assert!(!pdf.contains("/VCko"), "{blend:?}, the art overprints: {overprint}");
+    }
+}
+
+/// In a fill that knocks out, the one color of a pattern overprints as the art of the tiles does: not when
+/// its fill is in Multiply, and when only its object is.
+#[test]
+fn the_one_color_of_tiles_in_a_fill_that_knocks_out_overprints_as_their_art_does() {
+    let (normal, multiply) = (BlendMode::Normal, BlendMode::Multiply);
+    let cases = [(normal, normal, 1.0), (normal, multiply, 1.0), (multiply, normal, 1.0), (normal, multiply, 0.5), (multiply, normal, 0.5)];
+    let marked = cases.map(|(fill, object, opacity)| {
+        let mut art = square(0.0, 10.0, Paint::solid(CYAN));
+        art.blend = object;
+        let row = art.appearance.fill_mut().unwrap();
+        (row.blend, row.overprint) = (fill, true);
+        let mut d = magenta(ColorMode::Cmyk);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", vec![Arc::new(art)]) });
+        let mut n = square(20.0, 60.0, Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::scale(1e-7) });
+        n.appearance.fill_mut().unwrap().opacity = opacity;
+        add(&mut d, n);
+        let r = export_with_report(&d, &options()).unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("written as one color")), "{:?}", r.warnings);
+        text(&r).contains("/VCop")
+    });
+    assert_eq!(marked, [true, true, false, true, false]);
+}
+
 #[test]
 fn an_overprinting_gradient_opens_with_its_cmyk_colors() {
     let bytes = export_with_report(&over_magenta(paint(ramp(CYAN, YELLOW))), &options()).unwrap().bytes;
@@ -1805,25 +1873,144 @@ fn an_overprinting_gradient_opens_with_its_cmyk_colors() {
     assert_eq!(ends, [[CYAN, YELLOW]]);
 }
 
+/// An overprinting fill or stroke of an object with a blend mode sets only the inks it puts down, and the
+/// object blends the result (ISO 32000-1, 11.7.4.3). One without ink sets no ink in DeviceCMYK, where mode 1
+/// keeps the inks below: a Separation of None would leave them out of the blending.
 #[test]
-fn a_screen_object_keeps_its_overprinting_gradient_in_cmyk() {
-    for stroke in [false, true] {
-        let mut d = magenta(ColorMode::Cmyk);
-        let mut n = square(20.0, 60.0, paint(ramp(NONE, NONE)));
-        n.blend = BlendMode::Screen;
-        if stroke {
-            n.appearance = Appearance::basic(Paint::None, paint(ramp(NONE, NONE)), 8.0).into();
-            n.appearance.stroke_mut().unwrap().overprint = true;
-        } else {
-            n.appearance.fill_mut().unwrap().overprint = true;
-        }
-        add(&mut d, n);
-        let r = export_with_report(&d, &options()).unwrap();
-        let pdf = text(&r);
-        assert!(pdf.contains("/ShadingType") && pdf.contains("/ColorSpace/DeviceCMYK"), "stroke: {stroke}: {pdf}");
-        assert!(!pdf.contains("[/Separation/None") && !pdf.contains("/DeviceN"), "{pdf}");
-        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{:?}", r.warnings);
+fn an_overprinting_paint_of_a_blending_object_sets_only_its_own_inks() {
+    let [cyan, gray, none] = [paint(ramp(CYAN, TINT)), Paint::solid(Color::gray(0.5)), paint(ramp(NONE, NONE))];
+    for (mode, stroke) in [(BlendMode::Screen, false), (BlendMode::Screen, true), (BlendMode::Multiply, false)] {
+        let written = |own: &Paint, overprint: bool| {
+            let mut n = square(20.0, 60.0, own.clone());
+            if stroke {
+                n.appearance = Appearance::basic(Paint::None, own.clone(), 8.0).into();
+                n.appearance.stroke_mut().unwrap().overprint = overprint;
+            } else {
+                n.appearance.fill_mut().unwrap().overprint = overprint;
+            }
+            n.blend = mode;
+            let mut d = magenta(ColorMode::Cmyk);
+            add(&mut d, n);
+            let r = export_with_report(&d, &options()).unwrap();
+            assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{mode:?}, stroke: {stroke}: {:?}", r.warnings);
+            text(&r)
+        };
+        let case = format!("{mode:?}, stroke: {stroke}");
+        let sets = |pdf: &str, color: &str| pdf.contains(&format!("{color} {}", if stroke { "K" } else { "k" }));
+
+        let pdf = written(&cyan, true);
+        assert!(pdf.contains(CYAN_ALONE) && !pdf.contains("/ColorSpace/DeviceCMYK"), "{case}: {pdf}");
+        let pdf = written(&cyan, false);
+        assert!(!pdf.contains(CYAN_ALONE) && pdf.contains("/ColorSpace/DeviceCMYK"), "{case}, knocks out: {pdf}");
+        assert!(sets(&written(&gray, true), "0 0 0 0.5"), "{case}: the gray is black ink");
+        assert!(!sets(&written(&gray, false), "0 0 0 0.5"), "{case}: a gray that knocks out sets every ink");
+        let pdf = written(&none, true);
+        assert!(sets(&pdf, "0 0 0 0") && !pdf.contains("/ShadingType") && !pdf.contains("/Separation/None"), "{case}: {pdf}");
     }
+}
+
+/// An opaque gradient without ink is written as an image where it is dithered or freeform. In an overprinting
+/// fill of an object with a blend mode it is a solid color instead, because an image would knock out the inks
+/// below. One that fades knocks them out, with a warning.
+#[test]
+fn an_inkless_gradient_drawn_as_an_image_keeps_the_inks_below_in_a_blending_object() {
+    let kind = |kind| paint(Gradient { kind, dither: true, ..ramp(NONE, NONE) });
+    let points = [30.0, 70.0].map(|at| FreeformPoint::new(Point::new(at, at), NONE));
+    let mut freeform = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..ramp(NONE, NONE) });
+    freeform.freeform = Some(Freeform { points: points.to_vec(), ..Default::default() });
+    let written = |own: &Paint, overprint: bool| {
+        let mut n = square(20.0, 60.0, own.clone());
+        n.appearance.fill_mut().unwrap().overprint = overprint;
+        n.blend = BlendMode::Screen;
+        let mut d = magenta(ColorMode::Cmyk);
+        add(&mut d, n);
+        export_with_report(&d, &options()).unwrap()
+    };
+    for (case, own) in [
+        ("linear", kind(GradientKind::Linear)),
+        ("radial", kind(GradientKind::Radial)),
+        ("conic", kind(GradientKind::Conic)),
+        ("diamond", kind(GradientKind::Diamond)),
+        ("freeform", Paint::Gradient(Box::new(freeform))),
+    ] {
+        let r = written(&own, true);
+        let pdf = text(&r);
+        assert!(pdf.contains("0 0 0 0 k") && !pdf.contains("/Subtype/Image"), "{case}: {pdf}");
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{case}: {:?}", r.warnings);
+        let pdf = text(&written(&own, false));
+        assert!(!pdf.contains("0 0 0 0 k") && pdf.contains("/Subtype/Image"), "{case}, knocks out: {pdf}");
+    }
+    for dither in [false, true] {
+        let mut fading = Gradient { dither, ..ramp(NONE, NONE) };
+        fading.stops[1].opacity = 0.0;
+        let r = written(&paint(fading), true);
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "dither: {dither}: {:?}", r.warnings);
+    }
+}
+
+/// In an RGB document, a CMYK stop that colors nothing leaves a white gradient in RGB. The second stop is at
+/// a lower offset than the first, so the ramp never reaches it.
+#[test]
+fn an_undrawn_cmyk_stop_leaves_an_inkless_gradient_of_a_blending_object_in_rgb() {
+    let written = |first: Color| {
+        let stops = [(0.8, first), (0.2, CYAN), (0.6, Color::WHITE), (1.0, Color::WHITE)];
+        let stops = stops.map(|(at, color)| GradientStop::new(at, color)).to_vec();
+        let mut n = square(20.0, 60.0, paint(Gradient { dither: true, ..Gradient::new(GradientKind::Linear, stops) }));
+        n.appearance.fill_mut().unwrap().overprint = true;
+        n.blend = BlendMode::Screen;
+        let mut d = magenta(ColorMode::Rgb);
+        add(&mut d, n);
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        [pdf.contains("0 0 0 0 k"), pdf.contains("/Subtype/Image")]
+    };
+    assert_eq!(written(Color::WHITE), [false, true], "no drawn stop is in CMYK");
+    assert_eq!(written(NONE), [true, false], "the first stop is in CMYK and drawn");
+}
+
+/// The tiles of an overprinting fill take part in the blending of its object where they have no ink too.
+#[test]
+fn an_inkless_gradient_in_overprinting_tiles_takes_part_in_the_blending_of_the_object() {
+    let written = |blend: BlendMode| {
+        let mut d = magenta(ColorMode::Cmyk);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let art = vec![Arc::new(square(0.0, 5.0, Paint::solid(CYAN))), Arc::new(square(5.0, 4.0, paint(ramp(NONE, NONE))))];
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", art) });
+        let mut n = square(20.0, 60.0, pattern_paint("Tile"));
+        n.appearance.fill_mut().unwrap().overprint = true;
+        n.blend = blend;
+        add(&mut d, n);
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        [pdf.contains("0 0 0 0 k"), pdf.contains("[/Separation/None")]
+    };
+    assert_eq!([BlendMode::Normal, BlendMode::Screen].map(written), [[false, true], [true, false]]);
+}
+
+/// The overprinting characters of an object with a blend mode set only the inks they put down.
+#[test]
+fn overprinting_type_of_a_blending_object_sets_only_its_own_inks() {
+    let written = |fill: Paint, overprint_fill: bool| {
+        let style = CharStyle { size: 40.0, fill, overprint_fill, ..Default::default() };
+        let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), "M", style))));
+        n.blend = BlendMode::Screen;
+        let mut d = magenta(ColorMode::Cmyk);
+        add(&mut d, n);
+        text(&export_with_report(&d, &options()).unwrap())
+    };
+    let cyan_alone = [true, false].map(|overprint| written(paint(ramp(CYAN, TINT)), overprint).contains(CYAN_ALONE));
+    let black_ink = [true, false].map(|overprint| written(Paint::solid(Color::gray(0.5)), overprint).contains("0 0 0 0.5 k"));
+    assert_eq!([cyan_alone, black_ink], [[true, false]; 2]);
+}
+
+/// An object with a blend mode in the art of an overprinting brush stroke blends in all its inks.
+#[test]
+fn a_gray_in_overprinting_brush_art_sets_every_ink_only_in_an_object_that_blends() {
+    let written = |blend: BlendMode| {
+        let mut art = square(0.0, 10.0, Paint::solid(Color::gray(0.5)));
+        art.blend = blend;
+        text(&export_with_report(&brushed(art, |st| st.overprint = true), &options()).unwrap())
+    };
+    let in_black = [BlendMode::Normal, BlendMode::Screen].map(|blend| written(blend).contains("0 0 0 0.5 k"));
+    assert_eq!(in_black, [true, false]);
 }
 
 /// The blend mode of a stroke or fill applies to its brush art, or its tiles written one by one, as a group:
@@ -1927,6 +2114,96 @@ fn gray_stroke_ramps_keep_only_black_when_converted_to_another_cmyk_profile() {
         let pdf = text(&export_with_report(&d, &o).unwrap());
         assert!(pdf.contains("[/DeviceN[/Black]/DeviceCMYK"), "{mode:?}: {pdf}");
         assert!(!pdf.contains("/DeviceN[/Cyan") && !pdf.contains("/DeviceN[/Magenta") && !pdf.contains("/DeviceN[/Yellow"), "{pdf}");
+    }
+}
+
+/// The image of a gradient of Gray colors keeps black ink alone in another CMYK profile, as a gray fill
+/// does. Black in the CMYK model is converted.
+#[test]
+fn gradient_images_of_grays_keep_only_black_when_converted_to_another_cmyk_profile() {
+    let mut o = options();
+    o.settings = serde_json::from_value(serde_json::json!({
+        "output": {"conversion": "destination", "destination": vectorcraft_color::cms::FOGRA51_CMYK}
+    }))
+    .unwrap();
+    o.settings.compression.compress_text = false;
+    let freeform = |from: Color, to: Color| {
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..ramp(from, to) });
+        let points = vec![FreeformPoint::new(Point::new(30.0, 30.0), from), FreeformPoint::new(Point::new(70.0, 70.0), to)];
+        g.freeform = Some(Freeform { points, ..Default::default() });
+        Paint::Gradient(Box::new(g))
+    };
+    let (dark, light) = (Color::gray(0.9), Color::gray(0.25));
+    let black = |k| Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k };
+    let mut dithered_black = GradientPaint::new(Gradient { dither: true, ..ramp(black(0.9), black(0.25)) });
+    let points = vec![FreeformPoint::new(Point::new(30.0, 30.0), dark), FreeformPoint::new(Point::new(70.0, 70.0), light)];
+    dithered_black.freeform = Some(Freeform { points, ..Default::default() });
+    let cases = [
+        ("points", freeform(dark, light), true),
+        ("seeded points", paint(Gradient { kind: GradientKind::Freeform, ..ramp(dark, light) }), true),
+        ("dithered", paint(Gradient { dither: true, ..ramp(dark, light) }), true),
+        ("dithered CMYK black with leftover Gray points", Paint::Gradient(Box::new(dithered_black)), false),
+        ("black in CMYK", freeform(black(0.9), black(0.25)), false),
+        ("a gray and black in CMYK", freeform(dark, black(0.25)), false),
+    ];
+    for (case, fill, alone) in cases {
+        let mut d = magenta(ColorMode::Cmyk);
+        d.color_profiles.cmyk = Some(vectorcraft_color::cms::FOGRA52_CMYK.into());
+        add_overprinting(&mut d, fill);
+        let pdf = text(&export_with_report(&d, &o).unwrap());
+        assert!(pdf.contains("/Subtype/Image"), "{case}: {pdf}");
+        assert_eq!(pdf.contains("[/DeviceN[/Black]/DeviceCMYK"), alone, "{case}: {pdf}");
+    }
+}
+
+/// In an RGB document, overprinting gradients of grays keep the inks below them where a solid gray does:
+/// with a CMYK destination, not where the file keeps RGB colors.
+#[test]
+fn gradients_of_grays_in_an_rgb_document_overprint_with_a_cmyk_destination() {
+    let (dark, light) = (Color::gray(0.9), Color::gray(0.25));
+    let mut points = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..ramp(dark, light) });
+    let placed = vec![FreeformPoint::new(Point::new(30.0, 30.0), dark), FreeformPoint::new(Point::new(70.0, 70.0), light)];
+    points.freeform = Some(Freeform { points: placed, ..Default::default() });
+    let pink = Color::rgb(1.0, 0.2, 0.6);
+    let mut to_spot = Gradient { dither: true, ..ramp(dark, pink) };
+    (to_spot.stops[1].swatch, to_spot.stops[1].tint) = (Some("Spot".into()), 0.0);
+    let cases = [
+        ("shading", paint(ramp(dark, light)), None),
+        ("dithered", paint(Gradient { dither: true, ..ramp(dark, light) }), None),
+        ("dithered to a spot without tint", paint(to_spot), None),
+        ("dithered to an RGB white", paint(Gradient { dither: true, ..ramp(dark, Color::WHITE) }), None),
+        ("points", Paint::Gradient(Box::new(points)), None),
+        ("seeded points", paint(Gradient { kind: GradientKind::Freeform, ..ramp(dark, light) }), None),
+        ("along a stroke", paint(ramp(dark, light)), Some(StrokeGradientMode::Along)),
+        ("along a stroke to an RGB white", paint(ramp(dark, Color::WHITE)), Some(StrokeGradientMode::Along)),
+    ];
+    for (case, gradient, along) in cases {
+        for to_cmyk in [true, false] {
+            let mut d = magenta(ColorMode::Rgb);
+            d.color_profiles.cmyk = Some(vectorcraft_color::cms::FOGRA52_CMYK.into());
+            d.swatches.push(Swatch { name: "Spot".into(), paint: Paint::solid(pink), global: true, spot: true });
+            if let Some(mode) = along {
+                let mut n = square(20.0, 60.0, Paint::None);
+                n.appearance = Appearance::basic(Paint::None, gradient.clone(), 8.0).into();
+                let stroke = n.appearance.stroke_mut().unwrap();
+                (stroke.gradient_mode, stroke.overprint) = (mode, true);
+                add(&mut d, n);
+            } else {
+                add_overprinting(&mut d, gradient.clone());
+            }
+            let mut o = options();
+            if to_cmyk {
+                o.settings = serde_json::from_value(serde_json::json!({
+                    "output": {"conversion": "destination", "destination": vectorcraft_color::cms::FOGRA51_CMYK}
+                }))
+                .unwrap();
+                o.settings.compression.compress_text = false;
+            }
+            let r = export_with_report(&d, &o).unwrap();
+            let pdf = text(&r);
+            assert_eq!(pdf.contains("[/DeviceN[/Black]/DeviceCMYK"), to_cmyk, "{case}, to CMYK {to_cmyk}: {pdf}");
+            assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), usize::from(!to_cmyk), "{case}, to CMYK {to_cmyk}: {:?}", r.warnings);
+        }
     }
 }
 

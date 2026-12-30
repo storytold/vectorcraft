@@ -236,6 +236,8 @@
 //! - `unpainted-stroke`: an edit of the stroke of an object that has no stroke ([`unpainted_stroke`]).
 //! - `unpainted-bounds`: a list of the bounds of every path in some art, with the paths that draw
 //!   nothing ([`unpainted_bounds`]).
+//! - `moved-frame`: a test that turns point type into area type, whose origin then moves the frame, and
+//!   compares with the frame where it was ([`moved_frame`]).
 //! - `thread-limit`: a test lowers a limit of its own thread, or reads a counter of it, around a call
 //!   that does its work on another thread ([`thread_limit`]).
 //! - `private-guides`: a test of a tool that checks the guides its snapping keeps, and not what the tool
@@ -275,13 +277,19 @@
 //! `joined-values` reads code that ships for a message that stays in English: its text has two values side
 //! by side, and no row of a catalog can match it ([`joined_values`]).
 //!
-//! Three read code that ships for a wrong answer:
+//! Six read code that ships for a wrong answer:
 //! - `default-extras`: the rarely set parts of an object compared with their default, which a path that was
 //!   scaled or turned never equals ([`default_extras`]).
 //! - `refused-boolean`: the area of a boolean operation that gives an empty path when it refuses its
 //!   input, so shapes too complex to combine count as shapes that do not overlap ([`refused_boolean`]).
 //! - `uncut-outline`: a tool or a command that takes the outline of a path without the clipping masks
 //!   around it ([`uncut_outline`]).
+//! - `clip-by-place`: the clipping path of a clip group taken as the first member, though an open
+//!   document keeps it on top ([`clip_by_place`]).
+//! - `settled-copies`: code that settles the random values of every object in some art, also of the keys and
+//!   the sources that a blend or a repeat draws again ([`settled_copies`]).
+//! - `nested-mask`: art that takes the place of an object without its opacity mask when one object in the art
+//!   has a mask ([`nested_mask`]).
 //!
 //! `clamped-param` also reads code that ships: a command param outside its range that is moved into it,
 //! so the command does something other than it was asked and gives no error ([`clamped_param`]).
@@ -309,6 +317,9 @@
 //!
 //! `ignored-type` also reads code that ships: a command param of another type that counts as left out,
 //! so the command runs with its default and gives no error ([`ignored_type`]).
+//!
+//! `hex-alpha` also reads code that ships: a hex color from a param or a dialog field that loses its alpha part
+//! without an error ([`hex_alpha`]).
 //!
 //! `random-source` also reads code that ships: a key, a salt, a token or a hash made from the time or the
 //! process id, and a read of the system's random numbers whose error is dropped ([`random_source`]).
@@ -349,6 +360,8 @@
 //!   ([`fixed_chunks`]).
 //! - `test-only-fn`: a `pub(crate)` function that only test code still uses, which is dead code in the build
 //!   without the tests ([`test_only_fn`]).
+//! - `dev-dependency`: code that ships uses a crate that only the tests of its package have
+//!   ([`dev_dependency`]).
 //! - `missing-param`: a command run in a test without a parameter that it needs ([`missing_param`]).
 //!   `cargo xtask command-params` reports each hit of the workspace.
 //! - `missing-field`: a struct or a variant written without a field that the change or the main branch adds
@@ -400,6 +413,7 @@ mod cache_key;
 pub mod catalog_rows;
 mod clamped_param;
 mod cleared_cache;
+mod clip_by_place;
 mod clock_step;
 mod color_presence;
 mod command_params;
@@ -414,6 +428,7 @@ mod deep_stack;
 mod default_brush;
 mod default_extras;
 mod default_swatch;
+mod dev_dependency;
 mod direct_files;
 mod document_date;
 mod double_borrow;
@@ -438,6 +453,7 @@ mod font_version;
 mod foreign_href;
 mod hand_caption;
 mod held_wait;
+mod hex_alpha;
 pub mod icons;
 mod idle_frame;
 mod ignored_type;
@@ -455,8 +471,10 @@ mod message_borrow;
 mod missing_field;
 mod missing_param;
 mod moved_code;
+mod moved_frame;
 mod name_scan;
 mod name_scopes;
+mod nested_mask;
 mod os_paths;
 mod paired_search;
 mod panel_dialog;
@@ -475,6 +493,7 @@ mod replaced_window;
 mod section_name;
 mod session_fonts;
 mod set_compare;
+mod settled_copies;
 mod shared_method;
 mod shared_process;
 mod shared_state;
@@ -636,12 +655,16 @@ pub enum Rule {
     ReplacedWindow,
     UnmadeFolder,
     SplitCanvas,
+    ClipByPlace,
+    SettledCopies,
+    NestedMask,
     UnseededRandom,
     CopiedFile,
     KeptRenderer,
     ThreadSpawn,
     DroppedRefusal,
     IgnoredType,
+    HexAlpha,
     RandomSource,
     UncheckedRow,
     DroppedRange,
@@ -660,6 +683,8 @@ pub enum Rule {
     ComplexType,
     FixedChunks,
     TestOnlyFn,
+    DevDependency,
+    MovedFrame,
     MissingParam,
     MissingField,
     UnloadedFile,
@@ -752,12 +777,16 @@ impl Rule {
         Rule::ReplacedWindow,
         Rule::UnmadeFolder,
         Rule::SplitCanvas,
+        Rule::ClipByPlace,
+        Rule::SettledCopies,
+        Rule::NestedMask,
         Rule::UnseededRandom,
         Rule::CopiedFile,
         Rule::KeptRenderer,
         Rule::ThreadSpawn,
         Rule::DroppedRefusal,
         Rule::IgnoredType,
+        Rule::HexAlpha,
         Rule::RandomSource,
         Rule::UncheckedRow,
         Rule::DroppedRange,
@@ -776,6 +805,8 @@ impl Rule {
         Rule::ComplexType,
         Rule::FixedChunks,
         Rule::TestOnlyFn,
+        Rule::DevDependency,
+        Rule::MovedFrame,
         Rule::MissingParam,
         Rule::MissingField,
         Rule::UnloadedFile,
@@ -868,12 +899,16 @@ impl Rule {
             Rule::ReplacedWindow => "replaced-window",
             Rule::UnmadeFolder => "unmade-folder",
             Rule::SplitCanvas => "split-canvas",
+            Rule::ClipByPlace => "clip-by-place",
+            Rule::SettledCopies => "settled-copies",
+            Rule::NestedMask => "nested-mask",
             Rule::UnseededRandom => "unseeded-random",
             Rule::CopiedFile => "copied-file",
             Rule::KeptRenderer => "kept-renderer",
             Rule::ThreadSpawn => "thread-spawn",
             Rule::DroppedRefusal => "dropped-refusal",
             Rule::IgnoredType => "ignored-type",
+            Rule::HexAlpha => "hex-alpha",
             Rule::RandomSource => "random-source",
             Rule::UncheckedRow => "unchecked-row",
             Rule::DroppedRange => "dropped-range",
@@ -892,6 +927,8 @@ impl Rule {
             Rule::ComplexType => "complex-type",
             Rule::FixedChunks => "fixed-chunks",
             Rule::TestOnlyFn => "test-only-fn",
+            Rule::DevDependency => "dev-dependency",
+            Rule::MovedFrame => "moved-frame",
             Rule::MissingParam => "missing-param",
             Rule::MissingField => "missing-field",
             Rule::UnloadedFile => "unloaded-file",
@@ -1085,8 +1122,17 @@ impl Rule {
             Rule::RepeatScanInLoop => {
                 "keep the entries in a `HashSet` next to the list and add one when `seen.insert(…)` is true: each pass reads all earlier entries, so the loop takes the square of their number. If the list stays short, say what limits it in an allow comment"
             }
+            Rule::SettledCopies => {
+                "call `random_transform::settle_for_new_ids` when the objects get other ids, or leave out what is in a blend or a repeat, as `effects::settle_random` in crates/effects/src/placed.rs does: the steps and the copies are drawn with id 0, so they move when their keys and sources get the values of their own ids. If the art can hold neither, say so in an allow comment"
+            }
+            Rule::NestedMask => {
+                "take the mask from the function that the importer has for drawn looks, or check that the masks in the art cover all of its pieces: the mask of one object in the art hides only that object. If the art is always one object, say so in an allow comment"
+            }
             Rule::UncutOutline => {
                 "take the path from `shape_builder_shapes` in crates/tools/src/builder, which cuts it to every clipping mask around it, or give the outermost clip group to `shown_paths`, which cuts to the masks inside that group: a click must not find a part that a clip group hides. If no mask can be around the path, or the tool changes hidden parts on purpose, say so in an allow comment"
+            }
+            Rule::ClipByPlace => {
+                "take the clipping path with `Node::clipping_path` or `Node::clipping_path_index`, or from a list of members with `vectorcraft_doc::split_clipping_path`: an open document keeps it on top of the art, so the first member is art that it clips. If the code has just built the group, say so in an allow comment"
             }
             Rule::PairedSearch => {
                 "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
@@ -1125,6 +1171,9 @@ impl Rule {
             }
             Rule::IgnoredType => {
                 "read the param with `text_param`, `trimmed_param`, `number_or`, `switch_or`, `index_opt` or `choice` in the engine, or `opt_text` and `opt_bool` in the interface: they give an error for a value of another type. If the value was checked before, say where in an allow comment"
+            }
+            Rule::HexAlpha => {
+                "refuse the text when `vectorcraft_color::value::hex_with_alpha` holds, or read the param with `color_value`, which does. If another function refused it before, or the text is not from outside, say so in an allow comment"
             }
             Rule::DroppedRefusal => {
                 "run the command with `crate::panels::run_or_report(app, id, params)`, or show the error with `if let Err(e) = … { app.status(e); }`: otherwise the click does nothing and nothing says why"
@@ -1178,6 +1227,12 @@ impl Rule {
             }
             Rule::TestOnlyFn => {
                 "remove the function and test the code that ships in its place, or put `#[cfg(test)]` on it: the build without the tests fails on dead code"
+            }
+            Rule::DevDependency => {
+                "take the item through a crate in `[dependencies]` that has it too, such as `vectorcraft_doc::color`, or move the crate from `[dev-dependencies]` to `[dependencies]`: the build without the tests does not find it"
+            }
+            Rule::MovedFrame => {
+                "set `t.xf = Affine::IDENTITY` with the frame, make the point type at `Point::ZERO`, or compare with the frame that `t.xf` moves: the origin of point type stays in `xf`, which also moves the frame"
             }
             Rule::MissingParam => "give the command the parameter, or check the refusal with `unwrap_err()`",
             Rule::MissingField => "write the field, after a merge of the main branch when the field is only there",
@@ -1286,10 +1341,12 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `uncut-outline`, `kept-renderer`, `random-source`, `path-slash`, `data-link`, `lost-setting`, `param-in-edit`,
-/// `dropped-notes`, `foreign-href`, `spliced-plural`, `english-label` and `link-on-ui`, and of `cleared-cache` when the
-/// function starts to make textures, which read the code that ships too, and of `unchecked-row` and
-/// `dropped-range`, whose hit is on the row or the field while a later call or statement can lead to it.
+/// `uncut-outline`, `clip-by-place`, `settled-copies`, `nested-mask`, `kept-renderer`, `random-source`,
+/// `path-slash`, `data-link`, `lost-setting`, `param-in-edit`, `dropped-notes`, `foreign-href`, `spliced-plural`,
+/// `english-label` and `link-on-ui`, and of `cleared-cache` when the function starts to make textures, which
+/// read the code that ships too, of `hex-alpha`, whose check or caller can be on another line, and of
+/// `unchecked-row` and `dropped-range`, whose hit is on the row or the field while a later call or statement
+/// can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
 /// hit if the field lost its target.
 /// An `unmade-folder` hit also counts if the test lost the line that made the folder.
@@ -1304,9 +1361,13 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::UncutOutline
             | Rule::JoinedValues
             | Rule::DefaultExtras
+            | Rule::ClipByPlace
+            | Rule::SettledCopies
+            | Rule::NestedMask
             | Rule::CopiedFile
             | Rule::KeptRenderer
             | Rule::ThreadSpawn
+            | Rule::HexAlpha
             | Rule::RandomSource
             | Rule::UncheckedRow
             | Rule::DroppedRange
@@ -1400,6 +1461,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, lints_off };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
+        hits.extend(dev_dependency::all(&sources, &ctx.module_cfgs, &read_work));
         hits.extend(unloaded);
         hits.sort();
         print!("{}", report(&hits, sources.len()));
@@ -1423,6 +1485,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let mut found = hits_since(root, &base, &files, ci_env, &lints_off)?;
     // These also read files that the change does not have.
     found.counted.extend(test_only_fn::since(root, &base, &files, &lints_off)?);
+    found.counted.extend(dev_dependency::since(root, &base, &files)?);
     found.counted.extend(missing_field::since(root, &base)?);
     found.counted.extend(unloaded);
     found.counted.sort();
@@ -4051,6 +4114,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(color_presence::hits(&file));
     hits.extend(unpainted_stroke::hits(&file));
     hits.extend(unpainted_bounds::hits(&file));
+    hits.extend(moved_frame::hits(&file));
     hits.extend(thread_limit::hits(&file, &ctx.threads));
     hits.extend(private_guides::hits(&file));
     hits.extend(counted_rows::hits(&file, inherited_cfgs));
@@ -4069,12 +4133,16 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(replaced_window::hits(&file));
     hits.extend(unmade_folder::hits(&file));
     hits.extend(split_canvas::hits(&file));
+    hits.extend(clip_by_place::hits(&file, inherited_cfgs));
+    hits.extend(settled_copies::hits(&file, inherited_cfgs));
+    hits.extend(nested_mask::hits(&file, inherited_cfgs));
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     hits.extend(copied_file::hits(&file, inherited_cfgs));
     hits.extend(kept_renderer::hits(&file, inherited_cfgs));
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
     hits.extend(ignored_type::hits(&file, inherited_cfgs));
+    hits.extend(hex_alpha::hits(&file, inherited_cfgs));
     hits.extend(random_source::hits(&file, inherited_cfgs));
     hits.extend(unchecked_row::hits(&file, inherited_cfgs));
     hits.extend(dropped_range::hits(&file, inherited_cfgs));
@@ -6118,13 +6186,11 @@ fn closure_call_sites(b: &[u8], name: &str, bound: usize, after: usize, to: usiz
 
 fn closure_mentions(b: &[u8], name: &str, bound: usize, after: usize, to: usize) -> Vec<usize> {
     let to = to.min(block_close(b, bound));
+    let binders = name_scopes::binders(b);
     let rebinds = |l: usize, at: usize| {
-        let head = b[..l].trim_ascii_end();
-        if [b"if".as_slice(), b"while"]
-            .iter()
-            .any(|word| head.ends_with(word) && !head[..head.len() - word.len()].last().copied().is_some_and(is_ident))
-        {
-            return let_body(b, l + 3).is_some_and(|(eq, open, close)| {
+        if conditional_let(b, l) {
+            let eq = let_pattern_end(b, l + 3);
+            return binders.condition_scope(l).is_some_and(|(open, close)| {
                 (at < eq || open < at && at < close) && pattern_names(&String::from_utf8_lossy(&b[l + 3..eq])).any(|n| n == name)
             });
         }
@@ -15776,24 +15842,30 @@ fn arm_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
     name_scopes::binders(body).arm_at(name.as_bytes(), before)
 }
 
+/// Whether the `let` at `at` is a condition: after `if` or `while`, or after the `&&` of a chain as in
+/// `if ready && let Some(n) = next()`.
+fn conditional_let(body: &[u8], at: usize) -> bool {
+    let head = body[..at].trim_ascii_end();
+    let after = |word: &[u8]| head.strip_suffix(word).is_some_and(|before| !before.last().copied().is_some_and(is_ident));
+    head.ends_with(b"&&") || after(b"if") || after(b"while")
+}
+
 /// [`reaching_init`] over `let` bindings alone, with the position of the binding that decides it.
 fn let_init(body: &[u8], name: &str, before: usize) -> Option<(Option<(String, usize)>, usize)> {
     let mut found = None;
+    let binders = name_scopes::binders(body);
     for at in words(body, b"let", 0, before) {
         let start = skip_ws(body, at + 3);
         let is_mut = body[start..].starts_with(b"mut") && body.get(start + 3).is_some_and(u8::is_ascii_whitespace);
         let n0 = if is_mut { skip_ws(body, start + 3) } else { start };
         let n1 = n0 + body[n0..].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
-        let head = body[..at].trim_ascii_end();
-        let keyword =
-            [&b"if"[..], b"while"].into_iter().find(|k| head.ends_with(k) && !head[..head.len() - k.len()].last().copied().is_some_and(is_ident));
-        if keyword.is_some() {
-            // `if let` and `while let` bind the pattern's names inside their body only.
-            if let Some((eq, open, close)) = let_body(body, n0) {
-                let pattern = norm_words(&body[n0..eq]);
-                if open < before && before < close && !words(pattern.as_bytes(), name.as_bytes(), 0, pattern.len()).is_empty() {
-                    found = Some((None, at));
-                }
+        if conditional_let(body, at) {
+            // `if let` and `while let` bind the pattern's names inside their body only, and a `let` in
+            // the guard of a match arm inside the body of the arm.
+            if binders.condition_scope(at).is_some_and(|(open, close)| open < before && before < close)
+                && !words(body, name.as_bytes(), n0, let_pattern_end(body, n0)).is_empty()
+            {
+                found = Some((None, at));
             }
             continue;
         }
@@ -23202,6 +23274,27 @@ mod tests {
                 let new = newly_shipped(&repo, &tree, path, &hits, &ctx());
                 assert_eq!(new.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{base}");
             }
+        }
+    }
+
+    #[test]
+    fn a_hex_color_whose_check_goes_away_counts_on_its_unchanged_line() {
+        let path = "crates/ui-dialogs/src/duotone.rs";
+        let src = "fn color(p: &Value) -> Option<Color> {\n    let s = p.as_str()?;\n    Color::from_hex(s)\n}\n";
+        let checked = src.replace("?;\n", "?;\n    if hex_with_alpha(s) { return None; }\n");
+        assert_ne!(src, checked);
+        let hits = lint_file(path, src, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(Rule::HexAlpha, 3)]);
+        let repo = TempRepo::new("hex-alpha");
+        std::fs::create_dir_all(repo.join("crates/ui-dialogs/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        for (base, lines, case) in [(&checked[..], vec![3], "the base checked the color"), (src, vec![], "the base already had the hit")] {
+            std::fs::write(repo.join(path), base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), src).unwrap();
+            let new = newly_shipped(&repo, &tree, path, &hits, &ctx());
+            assert_eq!(new.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{case}");
         }
     }
 

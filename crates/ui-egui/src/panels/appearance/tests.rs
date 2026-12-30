@@ -44,6 +44,33 @@ fn check_on_art_row(effect: &str) {
     }
 }
 
+/// The row leaves `onArt` out for a compound clipping path without its mark, as read from a file: the first member of
+/// its clip group.
+#[test]
+fn the_on_art_row_is_left_out_for_an_unmarked_compound_clipping_path() {
+    let mut app = app_with_a_selected_rectangle();
+    let first = node(&app).id.0;
+    let rect =
+        |app: &mut VectorcraftApp, x: i32| app.run("shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let second = rect(&mut app, 30);
+    app.run("select.set", json!({"ids": [first, second]})).unwrap();
+    let compound = app.run("object.compoundPath.make", json!({})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"ids": [compound], "effect": "path.outlineStroke", "item": null})).unwrap();
+    let above = rect(&mut app, 10);
+    let group = NodeId(app.run("object.group", json!({"ids": [compound, above]})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [compound]})).unwrap();
+    let option = |app: &VectorcraftApp| {
+        let n = node(app);
+        assert_eq!(n.id.0, compound);
+        row_values(app, None, None, 0, &n.appearance.effects[0]).get("onArt").cloned()
+    };
+    assert_eq!(option(&app), Some(json!(true)));
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let vectorcraft_doc::NodeKind::Group { clip, .. } = &mut doc.node_mut(group).unwrap().kind else { panic!("a group") };
+    *clip = true;
+    assert_eq!(option(&app), None);
+}
+
 /// The checkbox shows off for an effect that stores no `onArt`, and turns the option on and off again.
 /// Two paths, one without the option and one with it off, share the row.
 #[test]

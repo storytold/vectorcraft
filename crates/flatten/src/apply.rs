@@ -3708,7 +3708,7 @@ fn ramp_fill(
     };
     let stops = stops.into_iter().map(stop).collect();
     let gradient = Gradient { stops, spread: g.gradient.spread, repeats: g.gradient.repeats, ..Gradient::new(g.gradient.kind, vec![]) };
-    let paint = GradientPaint { geom: g.geom, angle: g.angle, ..GradientPaint::new(gradient) };
+    let paint = GradientPaint { geom: g.geom, angle: g.angle, shape: g.shape, ..GradientPaint::new(gradient) };
     if paint.gradient.is_spread() && !path.bounds().is_some_and(|b| spread_fits(&paint, b)) {
         return Filled::Complex;
     }

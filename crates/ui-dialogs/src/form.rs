@@ -200,6 +200,7 @@ pub fn grid_params(kind: &str, fields: &Map<String, Value>, units: LengthUnits) 
 /// Read other values with the command color reader first, then use the plugin manifest color reader.
 fn color_in(value: &Value) -> Option<[f32; 3]> {
     let color = match value {
+        // test-lint: allow hex-alpha a row shows the color that the effect draws, which leaves out the alpha of its text
         Value::String(hex) => vectorcraft_color::Color::from_hex(hex).or_else(|| color_value(value)),
         _ => color_value(value).or_else(|| vectorcraft_plugins::manifest::color_value(value)),
     }?;

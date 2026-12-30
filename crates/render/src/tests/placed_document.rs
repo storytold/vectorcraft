@@ -1419,6 +1419,80 @@ fn a_file_on_a_template_layer_in_a_symbol_defines_an_ink_as_in_print() {
     }
 }
 
+/// Overprinting white in a placed file knocks out what is below the file while Discard White Overprint is
+/// on in the document that shows it, and leaves it while the setting is off there, whatever the file's own
+/// setting. So does the white in a file placed in the placed one. A renderer that drew it one way draws it
+/// the other way after a change.
+#[test]
+fn a_placed_files_white_overprint_follows_the_document_that_shows_it() {
+    let _serial = serial();
+    let mut renderer = Renderer::new();
+    for (in_file, nested) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut read = spot_page("Unused Ink");
+        read.0.setup.discard_white_overprint = in_file;
+        let mut look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), Paint::None, 0.0);
+        look.fill_mut().unwrap().overprint = true;
+        let page = Node::path(NodeId(1), shapes::rectangle(read.2), look);
+        read.1 = Node::group(NodeId(0), vec![Arc::new(page)]);
+        if nested {
+            let mut outer = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+            outer.layers.clear();
+            outer.setup.discard_white_overprint = in_file;
+            let key = format!("white-overprint-inner-{in_file}");
+            let inner = placed_node(2, &key, 40.0, 20.0, Affine::IDENTITY);
+            keep_file(&mut outer, &key, &inner, read);
+            read = (outer, Node::group(NodeId(3), vec![Arc::new(inner)]), Rect::new(0.0, 0.0, 40.0, 20.0));
+        }
+        let mut d = cmyk_host(&format!("white-overprint-{in_file}-{nested}"), read);
+        let cyan = Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0);
+        let below = Node::path(NodeId(60), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), cyan);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, below).unwrap();
+        let preview = RenderOptions { background: Some([255; 4]), overprint_preview: true, smooth_images: false, ..Default::default() };
+        for discards in [true, false, true] {
+            d.setup.discard_white_overprint = discards;
+            let shown = {
+                let _reads = d.use_prepared_placed_reads();
+                renderer.render(&d, 100, 100, Affine::IDENTITY, &preview).pixel(30, 30)
+            };
+            assert_eq!(shown[0] > 250, discards, "Overprint Preview, file {in_file}, nested {nested}, document {discards}: {shown:?}");
+            let plate = on_plates(&mut renderer, &d, &["Cyan"]);
+            assert_eq!(plate[0] > 250, discards, "the Cyan plate, file {in_file}, nested {nested}, document {discards}: {plate:?}");
+        }
+    }
+}
+
+/// The picture kept for a blurred group with a placed file in it is made again when Discard White
+/// Overprint of the document changes.
+#[test]
+fn a_blurred_group_with_a_placed_white_overprint_follows_discard_white_overprint() {
+    let _serial = serial();
+    let mut read = spot_page("Unused Ink");
+    let mut look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), Paint::None, 0.0);
+    look.fill_mut().unwrap().overprint = true;
+    let page = Node::path(NodeId(1), shapes::rectangle(read.2), look);
+    read.1 = Node::group(NodeId(0), vec![Arc::new(page)]);
+    let mut d = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    let key = "white-overprint-blurred";
+    let placed = placed_node(50, key, 40.0, 20.0, Affine::translate((10.0, 10.0)) * Affine::scale(2.0));
+    keep_file(&mut d, key, &placed, read);
+    let cyan = Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0);
+    let below = Node::path(NodeId(60), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), cyan);
+    let mut group = Node::group(NodeId(61), vec![Arc::new(below), Arc::new(placed)]);
+    let blur = vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true };
+    group.appearance.effects = vec![blur];
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, group).unwrap();
+    let mut renderer = Renderer::new();
+    let preview = RenderOptions { background: Some([255; 4]), overprint_preview: true, smooth_images: false, ..Default::default() };
+    for discards in [true, false, true] {
+        d.setup.discard_white_overprint = discards;
+        let _reads = d.use_prepared_placed_reads();
+        let shown = renderer.render(&d, 100, 100, Affine::IDENTITY, &preview).pixel(30, 30);
+        assert_eq!(shown[0] > 250, discards, "document {discards}: {shown:?}");
+    }
+}
+
 /// Removing the placed file that defines an ink draws the whole preview again, since the other file
 /// that uses the ink takes its color from its own swatch now; removing the other one does not.
 #[test]
@@ -1465,8 +1539,48 @@ fn removing_an_unread_placed_file_changes_placed_inks_without_swatches() {
 
     let proof = proof::ProofSetup { separations: Some(vec![]), ..Default::default() };
     let opts = RenderOptions { proof: Some(proof), ..Default::default() };
-    assert!(proof::placed_inks_changed(&both, &one, &opts));
-    assert!(!proof::placed_inks_changed(&both, &both, &opts));
+    assert!(proof::placed_inks_changed(&both, &one, &opts, &mut None));
+    assert!(!proof::placed_inks_changed(&both, &both, &opts, &mut None));
+}
+
+/// In Separations Preview, the canvas looks through the document once for the inks of its placed files
+/// after each edit: the comparison with the version before the edit and the next frame share the answer.
+#[test]
+fn an_edit_in_separations_preview_scans_for_placed_inks_once() {
+    let _serial = serial();
+    let first = cmyk_host("ink-scans", spot_page("Scanned Ink"));
+    let _reads = first.use_prepared_placed_reads();
+    assert!(first.placed_swatches(proof::PlacedFiles::Held).complete);
+    let faded = |opacity: f32| {
+        let mut d = first.clone();
+        d.node_mut(NodeId(50)).unwrap().opacity = opacity;
+        d
+    };
+    let proof = proof::ProofSetup { separations: Some(vec!["Scanned Ink".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), smooth_images: false, ..exact_canvas_opts() };
+    let mut r = Renderer::new();
+    let start = proof::PLACED_INK_SCANS.get();
+    r.render(&first, 100, 100, Affine::IDENTITY, &opts);
+    let versions = [first.clone(), faded(0.5), faded(0.25)];
+    let mut reds = Vec::new();
+    for pair in versions.windows(2) {
+        let changed = r.changed(&pair[0], &pair[1], &opts);
+        assert!(matches!(changed, Changed::Area(_)), "{changed:?}");
+        reds.push(r.render(&pair[1], 100, 100, Affine::IDENTITY, &opts).pixel(30, 30)[0]);
+    }
+    assert_eq!(proof::PLACED_INK_SCANS.get() - start, 3, "one for the first frame and one for each edit");
+    assert!(reds[0] > 20 && reds[1] > reds[0] + 20, "the ink of the file fades on its plate: {reds:?}");
+
+    // A version with another placed file still counts as a change of inks.
+    let mut more = versions[2].clone();
+    let last = placed_node(51, "ink-scans-more", 40.0, 20.0, Affine::translate((10.0, 70.0)));
+    keep_file(&mut more, "ink-scans-more", &last, spot_page("Another Ink"));
+    let layer = more.layers[0].id;
+    more.insert(Some(layer), 1, last).unwrap();
+    let mut kept = None;
+    assert!(proof::placed_inks_changed(&versions[2], &more, &opts, &mut kept));
+    assert!(proof::placed_inks_changed(&more, &versions[2], &opts, &mut kept));
+    assert!(!proof::placed_inks_changed(&versions[2], &versions[1], &opts, &mut kept));
 }
 
 /// The spot plate of an image in a placed file marks no process plate, also when an effect on the

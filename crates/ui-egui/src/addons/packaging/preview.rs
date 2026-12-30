@@ -39,6 +39,7 @@ use craft::ui::value_drag::SliderScale;
 use craft_geom::{Point, Rect as DRect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 use vectorcraft_three_d::fold::raster::{self, Camera, Image, MAX_PIXELS, MAX_SIDE, Print};
 use vectorcraft_three_d::fold::{Blank, Folded, fold, pick};
@@ -273,14 +274,22 @@ pub(crate) struct View {
 }
 
 /// The board's inside color (straight RGBA) for `inside`: white when it is empty, a swatch of `d`
-/// with a plain color, or else `#rrggbb`; `None` for anything else.
+/// with a plain color, or else `#rrggbb`; `None` for anything else. A saved `#rrggbbaa`, which `ui.foldPreview` refuses,
+/// gives its color without the alpha.
 fn inside_color(d: &vectorcraft_engine::doc::Document, inside: &str) -> Option<[u8; 4]> {
     if inside.is_empty() {
         return Some([255; 4]);
     }
-    match d.swatch(inside).map(|s| &s.paint) {
-        Some(vectorcraft_color::Paint::Solid { color, .. }) => Some(color.to_rgba8(1.0)),
-        _ if inside.starts_with('#') => vectorcraft_color::Color::from_hex(inside).map(|c| c.to_rgba8(1.0)),
+    swatch_color(d, inside).or_else(|| {
+        let hex = Some(inside).filter(|inside| inside.starts_with('#'))?;
+        vectorcraft_color::Color::from_hex(hex).map(|c| c.to_rgba8(1.0))
+    })
+}
+
+/// The color (straight RGBA) of the swatch of `d` named `name`; `None` when no swatch with a plain color has the name.
+fn swatch_color(d: &vectorcraft_engine::doc::Document, name: &str) -> Option<[u8; 4]> {
+    match &d.swatch(name)?.paint {
+        vectorcraft_color::Paint::Solid { color, .. } => Some(color.to_rgba8(1.0)),
         _ => None,
     }
 }
@@ -507,8 +516,8 @@ pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Stri
         Some(v) => {
             let inside = v.as_str().filter(|inside| {
                 inside.is_empty()
-                    || app.session.active().and_then(|st| inside_color(&st.doc, inside)).is_some()
-                    || (inside.starts_with('#') && vectorcraft_color::Color::from_hex(inside).is_some())
+                    || app.session.active().and_then(|st| swatch_color(&st.doc, inside)).is_some()
+                    || (inside.starts_with('#') && !hex_with_alpha(inside) && vectorcraft_color::Color::from_hex(inside).is_some())
             });
             let Some(inside) = inside else {
                 return Err(format!("`inside` must be #rrggbb, the name of a swatch with a plain color, or empty for white, not {v}"));

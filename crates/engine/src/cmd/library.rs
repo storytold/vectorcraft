@@ -31,7 +31,7 @@ mod text;
 pub use linked::LinkedGraphic;
 pub use text::TEXT_ITEM_LOSSES;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -108,6 +108,19 @@ pub struct Library {
     /// written. Another one in a library file says that the file is a copy ([`linked`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links_owner: Option<String>,
+    /// The last move that brought each linked file here ([`linked`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links_moved: BTreeMap<String, LinkMove>,
+}
+
+/// The source and count recorded when a linked file moves to another library.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkMove {
+    /// The ID of the library the linked file came from.
+    pub from: String,
+    /// One more than the highest count of any claim to the linked file at the time of the move.
+    pub count: u32,
 }
 
 /// A user-named group of a library's items.
@@ -290,6 +303,8 @@ pub struct Libraries {
     saves: u64,
     /// The value of `saves` after the last save of each item.
     saved_at: HashMap<EditedItem, u64>,
+    /// What the libraries that linked files were moved from claim in their files.
+    sources: linked::SourceClaims,
 }
 
 impl Libraries {
@@ -667,6 +682,7 @@ impl Library {
             name: String::new(),
             groups: vec![],
             links_owner: None,
+            links_moved: BTreeMap::new(),
             colors: self.colors.iter().filter(|c| has(ItemKind::Color, &c.name)).cloned().collect(),
             color_themes: self.color_themes.iter().filter(|t| has(ItemKind::ColorTheme, &t.name)).cloned().collect(),
             gradients: self.gradients.iter().filter(|g| has(ItemKind::Gradient, &g.name)).cloned().collect(),
@@ -1017,6 +1033,7 @@ fn clean_gradient(g: &mut GradientPaint) -> bool {
     }
     g.angle = g.geom.map_or(g.angle, |geom| geom.angle_deg());
     g.geom = None;
+    g.shape = None;
     g.freeform = None;
     g.swatch = None;
     if !g.angle.is_finite() {
@@ -1215,14 +1232,20 @@ fn read_library(path: &str) -> Option<Library> {
     Some(lib)
 }
 
-/// The library files in folder `dir`. Of a file and the symbolic links to it only one is listed, the
-/// file itself when it is there: two libraries kept in one file would undo each other's changes. With an
-/// error some may be missing, as in [`library_entries`].
+/// The library files in folder `dir`, without folders and devices that have a library's extension. Of a
+/// file and the symbolic links to it only one is listed, the file itself when it is there: two libraries
+/// kept in one file would undo each other's changes. With an error some may be missing, as in
+/// [`library_entries`].
 #[cfg(not(target_arch = "wasm32"))]
 fn library_paths(dir: &str) -> (Vec<String>, std::io::Result<()>) {
     let (mut v, listed) = library_entries(std::path::Path::new(dir));
     let mut files = HashSet::new();
-    v.retain(|(_, path)| std::fs::canonicalize(path).map_or(true, |file| files.insert(file)));
+    v.retain(|(_, path)| {
+        std::fs::canonicalize(path).map_or(true, |file| {
+            // One whose kind can't be read is listed: it may be a library.
+            crate::file_access::unconfined(|| std::fs::metadata(&file)).map_or(true, |m| m.is_file()) && files.insert(file)
+        })
+    });
     (v.into_iter().map(|(_, path)| path).collect(), listed)
 }
 
@@ -1468,7 +1491,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Library Items",
             [],
             None,
-            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} move items to another library: they are added there as library.copyItems adds them, then, once its file is known to be flushed, removed from the library they were in and from its groups; a document open to edit one of them keeps saving to it, or has no file from then on when `to` had the item already; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} move items to another library: they are added there as library.copyItems adds them, then, once its file is known to be flushed, removed from the library they were in and from its groups; a document open to edit one of them keeps saving to it, or has no file from then on when `to` had the item already; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); a graphic that is placed linked can't be moved while the library folder or a library file in it can't be read; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
             always,
             move_items
         ),
@@ -2118,9 +2141,7 @@ pub(crate) fn save_item(s: &mut Session, at: &EditedItem, doc: &Document, change
     }
     // The library has the art by now: a file that can't be written leaves only the links behind, until the
     // next save, which tries again also when nothing changed since.
-    if let Err(e) = s.libraries.write_links_of(at, changed) {
-        warnings.push(format!("the graphic was saved, but its linked copies still show the art from before: {e}"));
-    }
+    warnings.extend(s.libraries.write_links_of(at, changed));
     Ok(json!({ "library": at.library, "kind": at.item.kind, "item": at.item.item, "name": name, "warnings": warnings }))
 }
 
@@ -2791,11 +2812,12 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
     // The file is written also when `to` has every item already: another program may have changed it.
     let links: Vec<Vec<String>> = items.graphics.iter().map(|g| g.linked_files.clone()).collect();
     let moved_links = links.concat();
+    let moves = s.libraries.next_link_moves(&from, lib, &moved_links)?;
     let ((got, handed), unflushed) = s
         .libraries
         .change_noting(&to, |lib| {
             let got = lib.receive(items, cmd)?;
-            let handed = lib.take_over_links(&got, links);
+            let handed = lib.take_over_links(&got, links, moves);
             Ok((got, handed))
         })
         .map_err(|e| e.error)?;

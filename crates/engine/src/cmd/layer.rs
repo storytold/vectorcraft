@@ -331,9 +331,7 @@ pub(super) fn layer_color_param(v: &Value) -> std::result::Result<LayerColor, St
                 return Ok(LayerColor::Preset(i as u8));
             }
             let refused = || format!("`{s}` is not a colour (#rrggbb or a preset name)");
-            // `Color::from_hex` reads `#rrggbbaa` as `#rrggbb`, dropping the alpha.
-            let digits = s.trim();
-            if digits.strip_prefix('#').unwrap_or(digits).len() == 8 {
+            if super::hex_with_alpha(s) {
                 return Err(refused());
             }
             let c = vectorcraft_color::Color::from_hex(s).ok_or_else(refused)?;
@@ -1201,18 +1199,21 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
         let taken: &[NodeId] = if copy { &[] } else { &ids };
         let out = d.keep_template_sources(taken, |d| -> Result<Vec<NodeId>> {
             let nodes = if copy {
-                let mut nodes = vec![];
+                let mut rows = vec![];
                 for id in &ids {
-                    let n = row_to_copy(d, *id)?;
-                    // A copied layer's ruler guides are copied with it.
-                    let mut n = d.reid(&n);
+                    rows.push(Arc::new(row_to_copy(d, *id)?));
+                }
+                let mut nodes = vec![];
+                // A copied layer's ruler guides are copied with it, and a copied connector is attached to
+                // the objects copied with it.
+                for (id, mut n) in ids.iter().zip(d.reid_connector_parts(&rows)) {
                     // A copy outside the live object or compound path the row is in has its text wrap.
                     if let Some(wrap) = d.parent_of(*id).and_then(|from| super::textwrap::wrap_to_take_along(d, *id, from, parent)) {
                         n.extras_mut().wrap = Some(wrap);
                     }
                     // A copy of a path of a compound path has the compound path's look.
                     if let Some(look) = d.parent_of(*id).and_then(|from| super::object::compound_look(d, from)) {
-                        super::object::give_compound_look(&mut n, &look);
+                        super::object::give_compound_look(d, &mut n, &look);
                     }
                     nodes.push(Arc::new(n));
                 }

@@ -23,7 +23,7 @@ use vectorcraft_doc::color_mask::ColorMask;
 use vectorcraft_doc::live::lerp_color;
 use vectorcraft_doc::pattern::PatternDef;
 pub(crate) use vectorcraft_doc::recolor::map_paint;
-use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node};
+use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node, replace_links};
 use vectorcraft_doc::{Appearance, Document, ImageBlob, MAX_RASTER_ALLOC, Node, NodeId, NodeKind, NotCmyk, source_icc};
 use vectorcraft_render::effects;
 use vectorcraft_render::encode::png::{PngOptions, encode_indexed};
@@ -549,7 +549,7 @@ impl<'a> Recolor<'a> {
             d.images.entry(k).or_insert(b);
         }
         for mut def in self.new_patterns {
-            def.art = def.art.iter().map(|n| Arc::new(d.reid(n))).collect();
+            def.art = d.reid_connector_parts(&def.art).into_iter().map(Arc::new).collect();
             super::patterncmds::add_pattern(d, def);
         }
         Ok(self.changed)
@@ -595,11 +595,8 @@ impl<'a> Recolor<'a> {
             Paint::Pattern { pattern, .. } if self.scope.patterns => self.pattern(d, pattern).map(|new| *pattern = new).is_some(),
             _ => match self.links {
                 Some(f) => {
-                    if self.source_stops {
-                        shift_tints(d, p, f)
-                    } else {
-                        map_links(p, f)
-                    }
+                    // A new tint of a stop's own ink leaves its process plates, and another color takes them off.
+                    if self.source_stops { shift_tints(d, p, f) } else { replace_links(p, f) }
                 }
                 None => map_paint(p, self.f),
             },

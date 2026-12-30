@@ -2,12 +2,14 @@
 //! over the inks below instead of knocking them out ([`crate::FillLayer::overprint`]).
 //! Edit → Edit Colors → Overprint Black sets it on black fills and strokes ([`OverprintBlack`]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
 
-use crate::{Document, ImageBlob, Node, NodeId, NodeKind};
+use crate::{Document, ImageBlob, Node, NodeId, NodeKind, StrokeLayer};
 
 /// `Document.unknown` key of files from before per-fill/stroke overprint: the ids of objects
 /// marked Overprint Black ([`Document::migrate_overprint_black`]).
@@ -209,6 +211,14 @@ pub fn image_row_draws(i: &crate::AppearanceItem) -> bool {
 /// Normal blend, and not a white that `discard_white` knocks out ([`DiscardWhite::discards`]).
 fn darkens(overprint: bool, blend: BlendMode, paint: &Paint, discard_white: &DiscardWhite) -> bool {
     overprint && blend == BlendMode::Normal && !discard_white.discards(paint)
+}
+
+/// Whether a file that keeps overprints marks an overprinting fill or stroke of blend mode `mode`, or the
+/// overprinting color of an image in it. The canvas draws one in another mode than Normal in that mode
+/// only. Spot inks take some modes as Normal ([`BlendMode::on_spot_ink`]), and there the paint
+/// still overprints them.
+pub fn mode_overprints(mode: BlendMode) -> bool {
+    mode.on_spot_ink() == BlendMode::Normal
 }
 
 /// The effects that only move or reshape what an object draws, keeping its own colors, besides
@@ -505,6 +515,12 @@ impl DiscardWhite {
         Self { on: doc.setup.discard_white_overprint, spot_inks: doc.spot_ink_names().into_iter().filter(|n| spot(n)).collect() }
     }
 
+    /// The setting `on`, that of the document which shows or prints placed file `file`, with the file's
+    /// spot inks.
+    pub fn in_file(on: bool, file: &Document) -> Self {
+        Self { on, ..Self::of(file) }
+    }
+
     /// The setting `on`, with no spot inks.
     pub fn new(on: bool) -> Self {
         Self { on, spot_inks: BTreeSet::new() }
@@ -541,56 +557,89 @@ impl Document {
     /// documents counts once it is read ([`Document::with_placed_art`]); that of brushes and
     /// opacity masks isn't looked at.
     pub fn has_overprint(&self) -> bool {
+        self.any_used_art(false, |_, _, _| vec![], |n| has_own_overprint_flags(n, true, true, false))
+    }
+
+    /// As [`Self::has_overprint`], for what a file that keeps overprints marks. It leaves out the fills,
+    /// strokes and image colors that only blend ([`mode_overprints`]) or paint nothing, and the whites that
+    /// Discard White Overprint knocks out ([`DiscardWhite::discards`]). It looks at the art of the brushes
+    /// that strokes draw with too. Hidden art counts only where drawing can use it. `brush_art` gives the tiles that a
+    /// stroke draws with its brush, from the file placed under the first argument, if any, with any
+    /// omitted symbol instances and pattern paints removed. A tile in colors of the stroke is an owned
+    /// copy, and `brush_art` gives each such copy once.
+    pub fn has_marked_overprint<'a>(&'a self, brush_art: impl Fn(Option<&str>, &Node, &StrokeLayer) -> Vec<Cow<'a, Node>>) -> bool {
+        let white = DiscardWhite::of(self);
+        self.any_used_art(true, brush_art, |n| marks_overprint(n, &white))
+    }
+
+    /// Whether `test` holds for the art of a layer, or of a symbol, pattern, placed file or brush (in
+    /// `brush_art`) it uses.
+    fn any_used_art<'a>(
+        &'a self,
+        visible_only: bool,
+        brush_art: impl Fn(Option<&str>, &Node, &StrokeLayer) -> Vec<Cow<'a, Node>>,
+        test: impl Fn(&Node) -> bool,
+    ) -> bool {
         let mut found = false;
         let stop = |art: &Node| {
-            found = overprints_anywhere(art, true, true) || art.has_overprint();
+            found = test(art);
             found
         };
-        self.used_placements(|_, _| vec![], stop);
+        self.used_placements(visible_only, brush_art, stop);
         found
     }
 
     /// Calls `stop` with the art of the layers, of the symbols and patterns it uses and of the files
-    /// placed in it, each once, until it returns true. Gives the keys of the placed files found.
+    /// placed in it, one node at a time until it returns true. Gives the keys of the placed files found.
     ///
-    /// `brush_art` gives the art of the brush a stroke names, with names as this document has them,
-    /// to look at too: the first name is the key of the placed file whose brush it is, if any.
+    /// `brush_art` gives the art that a stroke of an object draws with its brush, with names as this
+    /// document has them, to look at too: the first argument is the key of the placed file whose brush
+    /// it is, if any. Borrowed art is looked at once, and owned art each time it is given. With
+    /// `visible_only`, hidden objects and what only they use are left out, except where the steps of a blend
+    /// can show them, and so are the members of a compound path, which paints them with its own fills and
+    /// strokes.
     pub(crate) fn used_placements<'a>(
         &'a self,
-        brush_art: impl Fn(Option<&str>, &str) -> Vec<&'a Node>,
+        visible_only: bool,
+        brush_art: impl Fn(Option<&str>, &Node, &StrokeLayer) -> Vec<Cow<'a, Node>>,
         mut stop: impl FnMut(&Node) -> bool,
     ) -> BTreeSet<String> {
-        // Art, with what comes before the names it uses in this document and the key of the file whose
-        // names it has: the art of a placed document has the names its own file gives them, unless
-        // this document replaced it.
-        let mut waiting: Vec<(&Node, String, Option<String>)> = self.layers.iter().map(|l| (l.as_ref(), String::new(), None)).collect();
-        let (mut used, mut read, mut brushes) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        while let Some((art, prefix, file)) = waiting.pop() {
-            if stop(art) {
-                break;
+        let mut waiting: Vec<_> = self.layers.iter().map(|l| PendingArt::new(l)).collect();
+        // Brush art is known by its address: strokes can draw with other tiles of one brush.
+        let (mut used, mut read, mut tiles) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::<*const Node>::new());
+        while let Some(PendingArt { art, prefix, file, force, strips_brushes }) = waiting.pop() {
+            if visible_only && !force && !art.visible {
+                continue;
             }
-            art.walk(&mut |n| {
+            let result = walk_used_art(&art, visible_only, false, &mut |n| {
+                if stop(n) {
+                    return ControlFlow::Break(());
+                }
                 if let NodeKind::PlacedDocument(p) = &n.kind {
                     let key = format!("{prefix}{}", p.key);
                     if let Some((art, prefix)) = self.mounted_art(&key).filter(|_| read.insert(key.clone())) {
                         let file = (!prefix.is_empty()).then_some(key);
-                        waiting.push((art.as_ref(), prefix, file));
+                        waiting.push(PendingArt { prefix, file, ..PendingArt::new(art) });
                     }
                 }
                 let (runs, type_path) = match &n.kind {
                     NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_appearance()),
                     _ => (&[][..], None),
                 };
-                for row in n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
-                    let stroke = match row {
-                        crate::AppearanceItem::Stroke(stroke) if stroke.visible && stroke.width > 0.0 => stroke,
-                        _ => continue,
-                    };
-                    let Some(name) = stroke.brush.as_deref() else { continue };
+                let rows = n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items));
+                for stroke in rows.filter(|_| !strips_brushes).filter_map(brushed_stroke) {
                     let owner = stroke.brush_placement.as_deref().or(file.as_deref());
-                    if brushes.insert((owner.map(str::to_owned), name.to_owned())) {
-                        waiting.extend(brush_art(owner, name).into_iter().map(|art| (art, String::new(), None)));
-                    }
+                    let unseen = brush_art(owner, n, stroke).into_iter().filter(|art| match art {
+                        Cow::Borrowed(art) => tiles.insert(std::ptr::from_ref(*art)),
+                        Cow::Owned(_) => true,
+                    });
+                    waiting.extend(unseen.map(|art| PendingArt {
+                        art,
+                        prefix: String::new(),
+                        file: None,
+                        force: false,
+                        strips_brushes: visible_only,
+                    }));
                 }
                 let inline = runs.iter().filter_map(|r| r.inline.as_ref()).map(|a| (false, a.symbol.as_str()));
                 let overrides = crate::swatches::override_paints(n).filter_map(crate::depth::pattern_used);
@@ -598,13 +647,18 @@ impl Document {
                     let name = format!("{prefix}{name}");
                     if pattern {
                         let def = self.pattern(&name).filter(|_| used.insert((pattern, name.clone())));
-                        waiting.extend(def.into_iter().flat_map(|p| &p.art).map(|a| (a.as_ref(), String::new(), None)));
+                        waiting.extend(def.into_iter().flat_map(|p| &p.art).map(|a| PendingArt::new(a)));
                     } else {
                         let def = self.symbol(&name).filter(|_| used.insert((pattern, name.clone())));
-                        waiting.extend(def.map(|s| (s.art.as_ref(), String::new(), None)));
+                        // A symbol instance draws its definition's root even when that root is hidden.
+                        waiting.extend(def.map(|s| PendingArt { force: true, ..PendingArt::new(&s.art) }));
                     }
                 }
+                ControlFlow::Continue(())
             });
+            if result.is_break() {
+                break;
+            }
         }
         read
     }
@@ -626,6 +680,49 @@ impl Document {
     }
 }
 
+/// Art that [`Document::used_placements`] has yet to look at.
+struct PendingArt<'a> {
+    art: Cow<'a, Node>,
+    /// What comes before the names the art uses in this document: the art of a placed document has the
+    /// names its own file gives them, unless this document replaced it.
+    prefix: String,
+    /// The key of the placed file whose names the art has.
+    file: Option<String>,
+    /// Whether the art is drawn when its root is hidden.
+    force: bool,
+    /// Whether its own strokes draw without the brushes they name, as in the tile of a brush. Resources
+    /// that it names draw with theirs.
+    strips_brushes: bool,
+}
+
+impl<'a> PendingArt<'a> {
+    fn new(art: &'a Node) -> Self {
+        Self { art: Cow::Borrowed(art), prefix: String::new(), file: None, force: false, strips_brushes: false }
+    }
+}
+
+/// The stroke of `row`, when it is shown, has a width and names a brush.
+fn brushed_stroke(row: &crate::AppearanceItem) -> Option<&StrokeLayer> {
+    match row {
+        crate::AppearanceItem::Stroke(stroke) if stroke.visible && stroke.width > 0.0 && stroke.brush.is_some() => Some(stroke),
+        _ => None,
+    }
+}
+
+/// Visits a root and its descendants, following hidden blend keys when they can supply drawn steps. With
+/// `visible_only`, the members of a compound path are not visited: their own fills and strokes don't paint.
+fn walk_used_art<'a>(n: &'a Node, visible_only: bool, in_blend: bool, visit: &mut impl FnMut(&'a Node) -> ControlFlow<()>) -> ControlFlow<()> {
+    visit(n)?;
+    if visible_only && matches!(n.kind, NodeKind::Compound { .. }) {
+        return ControlFlow::Continue(());
+    }
+    let in_blend = visible_only && crate::live::shows_hidden_members(n, in_blend);
+    for child in n.children().into_iter().flatten().filter(|c| !visible_only || c.visible || in_blend) {
+        walk_used_art(child, visible_only, in_blend, visit)?;
+    }
+    ControlFlow::Continue(())
+}
+
 /// Whether any fill, stroke, character or image color within `n`'s subtree is set to overprint.
 pub fn any_overprints(n: &Node) -> bool {
     overprints_anywhere(n, true, true)
@@ -637,6 +734,11 @@ fn overprints_anywhere(n: &Node, images: bool, characters: bool) -> bool {
 }
 
 fn has_overprint_flags(n: &Node, images: bool, characters: bool, stored_type_paths: bool) -> bool {
+    has_own_overprint_flags(n, images, characters, stored_type_paths)
+        || n.children().is_some_and(|c| c.iter().any(|c| has_overprint_flags(c, images, characters, stored_type_paths)))
+}
+
+fn has_own_overprint_flags(n: &Node, images: bool, characters: bool, stored_type_paths: bool) -> bool {
     n.appearance.items.iter().any(|i| i.overprint())
         || (images && n.extras().colorize_overprint)
         || matches!(&n.kind, NodeKind::Text(t) if {
@@ -644,7 +746,23 @@ fn has_overprint_flags(n: &Node, images: bool, characters: bool, stored_type_pat
             appearance.is_some_and(|a| a.items.iter().any(|i| i.overprint()))
                 || (characters && t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
         })
-        || n.children().is_some_and(|c| c.iter().any(|c| has_overprint_flags(c, images, characters, stored_type_paths)))
+}
+
+/// Whether a file that keeps overprints marks any paint of `n` itself ([`mode_overprints`]). Characters
+/// have no blend mode of their own. A paint of None, a fill or stroke at 0%, a stroke without a width and a
+/// white that `white` discards are not marked, nor is the paper white of an image, which puts no ink down.
+fn marks_overprint(n: &Node, white: &DiscardWhite) -> bool {
+    let paints = |p: &Paint| !p.is_none() && !white.discards(p);
+    let row = |i: &crate::AppearanceItem| {
+        let drawn = !matches!(i, crate::AppearanceItem::Stroke(s) if s.width <= 0.0);
+        drawn && i.visible() && i.opacity() > 0.0 && i.overprint() && mode_overprints(i.blend()) && paints(i.paint())
+    };
+    let image = || n.extras().colorize.as_deref().is_some_and(|p| !white.paper_white(p));
+    n.appearance.items.iter().any(row)
+        || (n.colorize_overprints() && mode_overprints(n.blend) && image())
+        || matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(|a| a.items.iter().any(row))
+            || t.runs.iter().map(|r| &r.style).any(|c| (c.overprint_fill && paints(&c.fill))
+                || (c.overprint_stroke && c.has_stroke() && paints(&c.stroke))))
 }
 
 /// Stop every fill and stroke of `a`'s subtree overprinting (characters' too), copying only the

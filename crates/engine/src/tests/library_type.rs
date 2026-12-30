@@ -1034,6 +1034,57 @@ fn a_tile_with_a_graph_is_reused_when_its_design_is_the_same_here() {
     }
 }
 
+/// A tile sized to its art that came in before is found again after the document made its design anew, which
+/// drew the tile's graph again and fitted the tile to it.
+#[test]
+fn a_tile_fitted_to_its_redrawn_graph_is_reused() {
+    let mut source = chart_tile_document();
+    let mut tile = source.patterns[0].clone();
+    tile.size_tile_to_art = true;
+    tile.fit_tile_to_art(&source);
+    source.patterns[0] = tile;
+    for route in ["paste", "library"] {
+        let mut s = session();
+        bring_chart_tile(&mut s, &source, route);
+        run(&mut s, "graph.design", json!({"delete": "Bar"}));
+        // The rectangle at the back takes the size of a column, and the ellipse is 40 times as wide.
+        let r = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 10, "height": 10}))["id"].clone();
+        let e = run(&mut s, "shape.ellipse", json!({"x": -95, "y": 100, "width": 400, "height": 10}))["id"].clone();
+        run(&mut s, "select.set", json!({"ids": [r, e]}));
+        // The document's fill is the tile now, and a design painted with the tile that draws it is refused.
+        run(&mut s, "paint.setFill", json!({"color": "#000000"}));
+        run(&mut s, "graph.design", json!({"new": "Bar"}));
+        let own = doc(&s).patterns[0].clone();
+        assert!(own.tile.width() > source.patterns[0].tile.width() * 2.0, "{route}: {:?}", own.tile);
+        bring_chart_tile(&mut s, &source, route);
+        assert_eq!(doc(&s).patterns, [own], "{route}");
+    }
+}
+
+/// A tile sized to its art that came in keeps the rectangle it was copied with, so the same art with another
+/// rectangle comes in as a tile of its own.
+#[test]
+fn a_tile_that_does_not_fit_its_redrawn_graph_is_reused_only_with_its_rectangle() {
+    let [near, wide] = [5.0, 10.0].map(|margin| {
+        let mut source = chart_tile_document();
+        let mut tile = source.patterns[0].clone();
+        tile.size_tile_to_art = true;
+        tile.fit_tile_to_art(&source);
+        tile.tile = tile.tile.inflate(margin, margin);
+        source.patterns[0] = tile;
+        source
+    });
+    for route in ["paste", "library"] {
+        let mut s = session();
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.push(bar_design(2));
+        for source in [&near, &wide, &near, &wide] {
+            bring_chart_tile(&mut s, source, route);
+        }
+        let tiles: Vec<_> = doc(&s).patterns.iter().map(|p| (p.name.as_str(), p.tile)).collect();
+        assert_eq!(tiles, [("Chart tile", near.patterns[0].tile), ("Chart tile 2", wide.patterns[0].tile)], "{route}");
+    }
+}
+
 /// A paste within one document paints with its tile, also after the design of the tile's graph changed.
 #[test]
 fn a_paste_within_one_document_reuses_a_tile_with_a_graph() {
@@ -1102,6 +1153,38 @@ fn an_added_symbols_type_wraps_around_its_graph_drawn_with_the_documents_design(
         vectorcraft_doc::text::resolve_wrap(None, &mut expected);
         assert!(!text_of(&art[0]).wrap.is_empty(), "{route}");
         assert_eq!(text_of(&art[0]).wrap, text_of(&expected.layers[0].children().unwrap()[0]).wrap, "{route}");
+    }
+}
+
+/// Type in the art of the document's own symbols and pattern tiles wraps around a graph there as a new design draws it.
+#[test]
+fn stored_type_wraps_around_a_graph_that_a_new_design_draws_again() {
+    let mut s = session();
+    let (mut source, mut graph) = bar_graph();
+    Arc::make_mut(&mut graph).extras_mut().wrap = Some(TextWrap::default());
+    let art = Arc::new(Node::group(NodeId(9300), vec![wrapped_art(9200).remove(0), graph]));
+    let art = vectorcraft_doc::text::resolve_symbol_wrap(&art, true, |_| {}).unwrap();
+    source.graph_designs.clear();
+    source.patterns.push(PatternDef::new("Chart tile", art.children().unwrap().clone()));
+    source.symbols.push(Symbol { name: "Chart".into(), art, dynamic: false });
+    *Arc::make_mut(&mut s.doc_mut().unwrap().doc) = source;
+    let stored = |s: &Session| [doc(s).symbols[0].art.children().unwrap().clone(), doc(s).patterns[0].art.clone()];
+    let was = stored(&s);
+
+    // The second rectangle reaches past the column to its right.
+    let mut ids = vec![];
+    for x in [0, 6] {
+        ids.push(run(&mut s, "shape.rectangle", json!({"x": x, "y": 0, "width": 4, "height": 20}))["id"].clone());
+    }
+    run(&mut s, "select.set", json!({"ids": ids}));
+    run(&mut s, "graph.design", json!({"new": "Bar"}));
+    for (was, art) in was.iter().zip(&stored(&s)) {
+        assert_eq!(column_parts(&art[1]), 2);
+        let mut expected = Document::new(200.0, 200.0);
+        expected.layers = vec![Arc::new(Node::group(NodeId(9999), art.clone()))];
+        vectorcraft_doc::text::resolve_wrap(None, &mut expected);
+        assert_ne!(text_of(&art[0]).wrap, text_of(&was[0]).wrap);
+        assert_eq!(text_of(&art[0]).wrap, text_of(&expected.layers[0].children().unwrap()[0]).wrap);
     }
 }
 
