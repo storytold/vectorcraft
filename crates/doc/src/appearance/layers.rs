@@ -138,6 +138,10 @@ pub struct FillLayer {
     /// The subpaths that this fill paints, where its path no longer tells them. Never saved.
     #[serde(skip)]
     pub part: Option<std::sync::Arc<crate::open_fills::FillPart>>,
+    /// Hidden where a clipping path or its pieces draw Crop Marks without this fill, but still used to
+    /// place the marks, so that they go around what the fill's own effects make it paint. Never saved.
+    #[serde(skip)]
+    pub measure_for_marks: bool,
 }
 
 impl FillLayer {
@@ -163,6 +167,7 @@ impl FillLayer {
             darkened: false,
             open: Default::default(),
             part: None,
+            measure_for_marks: false,
         }
     }
 }
@@ -184,8 +189,8 @@ pub struct StrokeLayer {
     /// used for stroke bounds.
     #[serde(skip)]
     pub measure_in_clip_fill: bool,
-    /// Hidden on a piece of a clipping path that is there for its Crop Marks alone, but still used for
-    /// visual bounds, so that the marks go around what the stroke paints.
+    /// Hidden on a piece of a clipping path, or a group of its pieces, that is there for Crop Marks alone,
+    /// but still used for visual bounds, so that the marks go around what the stroke paints.
     #[serde(skip)]
     pub measure_for_marks: bool,
     /// Weight in points.

@@ -68,6 +68,14 @@ impl AppearanceItem {
             AppearanceItem::Stroke(s) => s.visible,
         }
     }
+    /// Is this a hidden fill or stroke that is there for Crop Marks to go around
+    /// ([`FillLayer::measure_for_marks`], [`StrokeLayer::measure_for_marks`])?
+    pub fn measure_for_marks(&self) -> bool {
+        match self {
+            AppearanceItem::Fill(f) => f.measure_for_marks,
+            AppearanceItem::Stroke(s) => s.measure_for_marks,
+        }
+    }
     pub fn opacity(&self) -> f32 {
         match self {
             AppearanceItem::Fill(f) => f.opacity,
@@ -467,10 +475,11 @@ impl Appearance {
     pub(crate) fn fill_outset(&self) -> f64 {
         self.contour_fills().map(ContourGradient::outset).fold(0.0, f64::max)
     }
-    /// The contour gradients of the fills that draw.
+    /// The contour gradients of the fills that draw, and of the hidden ones that Crop Marks go around
+    /// ([`FillLayer::measure_for_marks`]).
     pub(crate) fn contour_fills(&self) -> impl Iterator<Item = ContourGradient> {
         self.items.iter().filter_map(|it| match it {
-            AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 => f.paint.contour(),
+            AppearanceItem::Fill(f) if (f.visible || f.measure_for_marks) && f.opacity > 0.0 => f.paint.contour(),
             _ => None,
         })
     }

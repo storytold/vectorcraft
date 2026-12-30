@@ -266,7 +266,7 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
         || has_painted_effects(n)
         || (n.projection().is_some() && before.iter().any(crate::marks::draws_marks))
         || (live && (paints_pieces(effects) || crate::has_crop_marks(n) || before.iter().any(|e| e.visible && crate::is_adjustment(&e.id))))
-        || n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()));
+        || n.appearance.items.iter().any(|i| crate::marks::draws_or_measured(i) && crate::has_geometry(i.effects()));
     (carried && !excluded).then_some(t)
 }
 
@@ -343,7 +343,7 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
     let marks = crate::has_crop_marks(n);
     let excluded = n.extras().mask.as_ref().is_some_and(|m| m.linked)
         || (later && n.extras().shaper.is_some() && crate::group::has_own_paint(n))
-        || (marks && n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects())))
+        || (marks && n.appearance.items.iter().any(|i| crate::marks::draws_or_measured(i) && crate::has_geometry(i.effects())))
         || crate::has_solid(n)
         || crate::has_revolve(n)
         || crate::has_vector_bevel(n)
@@ -7308,7 +7308,7 @@ fn copied_raster_art(
     // the Transform effects that ran left them.
     let mut ran = n.appearance.effects.clone();
     left.hide_skipped(&mut ran);
-    let marks = crate::marks::carried_marks(doc, &source, &mut piece);
+    let marks = crate::marks::carried_marks(doc, &source, &mut piece, None);
     piece.appearance.effects.retain(|e| !crate::is_adjustment(&e.id));
     // Each copy is the piece with its marks.
     let piece = crate::marks::with_marks(piece, marks);

@@ -701,6 +701,7 @@ impl From<NodeWire> for Node {
             type_rows_below: 0..0,
             inline_art: false,
             operand_instance: false,
+            measured_piece: false,
             outlined_text_stroke: false,
             clip_type_paint: false,
             shape_source: None,

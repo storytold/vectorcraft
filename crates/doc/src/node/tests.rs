@@ -2511,6 +2511,10 @@ fn crop_marks_of_a_group_of_clipping_pieces_go_around_all_of_them() {
     let stroke = framed.clip_paint().stroke.unwrap();
     assert!(matches!(stroke.children().unwrap()[2].kind, NodeKind::Path { .. }), "the image is not drawn over the art");
     assert_eq!(stroke.geometric_bounds(), Some(Rect::new(0.0, 0.0, 60.0, 20.0)));
+    // A stroke of the group paints around the pieces, and not around the frame.
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let painted: Vec<_> = stroke.children().unwrap().iter().map(|c| c.painted_by_container(&look, None)).collect();
+    assert_eq!(painted, [Some(Rect::new(-2.0, -2.0, 12.0, 12.0)), Some(Rect::new(28.0, -2.0, 42.0, 12.0)), None]);
 
     pieces.appearance.effects[3].visible = false;
     assert!(pieces.clip_crop_marks().is_none(), "hidden Crop Marks draw nothing");
@@ -2644,8 +2648,8 @@ fn group_paint_leaves_out_unstroked_members_of_whole_nested_clipping_pieces() {
 }
 
 /// The marks of a stroked square without its stroke have the path of the square, for its effects to
-/// change, and the visual bounds of the square with its stroke, which paints nothing. A square in
-/// perspective or with a contour fill that reaches past it has its visual box as the path.
+/// change, and the visual bounds of the square with its stroke, which paints nothing, and with a contour
+/// fill that reaches past it. A square in perspective has its visual box as the path.
 #[test]
 fn crop_marks_without_strokes_keep_the_path_and_the_reach_of_the_stroke() {
     use crate::color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
@@ -2672,7 +2676,7 @@ fn crop_marks_without_strokes_keep_the_path_and_the_reach_of_the_stroke() {
         ("centered", aligned(crate::StrokeAlign::Center), true),
         ("outside", aligned(crate::StrokeAlign::Outside), true),
         ("in perspective", projected, false),
-        ("contour fill", filled, false),
+        ("contour fill", filled, true),
     ];
     let mut reaches = vec![];
     for (what, piece, keeps_path) in cases {

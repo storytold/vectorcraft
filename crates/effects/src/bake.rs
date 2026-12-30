@@ -4074,8 +4074,10 @@ fn clip_paints_copies(clip: &Node) -> bool {
 /// beside the clip ([`clip_group_with_type_clip`]). Other clipping paths that draw art outside their
 /// region are separated from that art ([`region_and_paint`]). Non-type clipping paths take their
 /// geometry effects as the canvas clips by them ([`bake_clip`]). Symbol instances in a clipping path
-/// stay as they are.
+/// stay as they are. The hidden fills and strokes that were in the art to place its Crop Marks are left
+/// out.
 fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
+    crate::remove_measured_paint(&mut m);
     if m.clips()
         && m.clipping_path().and_then(|clip| clip.type_path_shape()).is_some_and(|frame| needs_bake(&frame))
         && let Some(mut baked) = clip_group_with_type_clip(d, &m)

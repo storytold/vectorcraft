@@ -4794,40 +4794,14 @@ pub fn each_own_paint_art(n: &Node, art: &Node, f: &mut dyn FnMut(usize, &Node))
 /// Its ruler guides, those in its sublayers and groups included, go once above the copies, hidden
 /// and locked as their containers were. `keep` picks the fills and strokes of `n` that become art
 /// ([`evaluate_container_rows`]). The [`crate::Carry`] with the art lists the Transform effects of
-/// `n` left out of it ([`crate::Carry::hide_skipped`]).
+/// `n` left out of it ([`crate::Carry::hide_skipped`]). The copies are placed, and their crop marks
+/// drawn, about the art with the hidden fills and strokes that the marks go around
+/// ([`crate::marks::measured_art`]).
 fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool) -> (Node, crate::Carry) {
-    let before = Charged::now();
     // The effects from the Transform effect on reshape the members of the source too.
     let _instances = crate::reshape::ReshapedInstances::enter(&n.appearance.effects);
-    let (mut m, guides, source) = copied_container_source(doc, n, t, keep);
-    let closed = if crate::reshape::geometry_effects(&source).is_empty() {
-        let mut undrawn = n.clone();
-        undrawn.appearance.effects.truncate(t);
-        before.again(|| without_places(|| closed_member_shapes(doc, &undrawn, n, keep)))
-    } else {
-        None
-    };
-    // An Outline Stroke effect after the Transform effect is not among the effects of the source.
-    let outlined = crate::reshape::OutlinedMembers::enter(&n.appearance.effects);
-    let (mut piece, mut left) = evaluate_container_carrying(doc, &source, closed.as_deref(), keep, false).unwrap_or_else(|| {
-        let mut p = source.clone();
-        p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects, n.id.0);
-        (p, crate::Carry::default())
-    });
-    drop(outlined);
-    crate::marks::draw_type_paths(doc, &source, &mut piece);
-    // The copies are recolored once, together.
-    piece.appearance.effects.retain(|e| !is_pathfinder(&e.id) && !crate::is_adjustment(&e.id));
-    // The piece is one copy: the transparency, opacity mask and guides stay on the art.
-    piece.name = None;
-    piece.visible = true;
-    piece.locked = false;
-    (piece.opacity, piece.blend, piece.isolate) = (1.0, Default::default(), false);
-    piece.extras_mut().mask = None;
-    // So do the text wrap options, for type to wrap around all the copies as one object.
-    piece.extras_mut().wrap = None;
-    // And the attributes (SVG id, data, events, URL) and slice options, which are of the whole art.
-    (piece.extras_mut().attrs, piece.extras_mut().slice) = (None, None);
+    let CopiedPiece { mut m, guides, source, mut piece, mut left } = copied_piece(doc, n, t, keep);
+    let measured = crate::marks::measured_art(n, |shown| copied_piece(doc, shown, t, keep).piece);
     // The copies are made about the piece's bounds, measured first: a layer leaves its hidden
     // members out of them, and a group does not. A Shaper group's are those of the shapes it draws,
     // without the art of its own fills and strokes, which paint its original shapes too. The crop
@@ -4840,7 +4814,8 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     // Its reference point counts the raster effects before it as the Transform effects that ran left them.
     let mut ran = n.appearance.effects.clone();
     left.hide_skipped(&mut ran);
-    let about = measure(&piece).zip(ran.get(t).map(|e| crate::reshape::params_on(&ran, e, &piece, n.id.0, measure)));
+    let placed = measured.as_ref().unwrap_or(&piece);
+    let about = measure(placed).zip(ran.get(t).map(|e| crate::reshape::params_on(&ran, e, placed, n.id.0, measure)));
     // An effect after the copies runs on the art of the own fills, and can close an open subpath.
     if n.appearance.effects.iter().skip(t + 1).any(|e| e.visible && crate::is_geometry(&e.id) && !open_fills::keeps_ends(&e.id)) {
         settle_closed_parts(n.id, &mut piece);
@@ -4848,7 +4823,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     // The source can hold its type as outlines already, whose marks go around the type itself.
     let mut listed = m.clone();
     listed.appearance.effects.clone_from(&source.appearance.effects);
-    let marks = crate::marks::carried_marks(doc, &listed, &mut piece);
+    let marks = crate::marks::carried_marks(doc, &listed, &mut piece, measured.as_ref());
     // A layer's copies are groups in it.
     if let NodeKind::Layer { children, clip, .. } = &mut piece.kind {
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };
@@ -4870,6 +4845,55 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
         ch.extend(guides);
     }
     (m, left)
+}
+
+/// What the Transform effect of a group or layer copies ([`copied_piece`]).
+struct CopiedPiece {
+    /// The group or layer, its ruler guides, and the group or layer with the effects before the
+    /// Transform effect ([`copied_container_source`]).
+    m: Node,
+    guides: Vec<Arc<Node>>,
+    source: Node,
+    /// The art of `source`, one copy.
+    piece: Node,
+    /// The Transform effects left out of `piece`.
+    left: crate::Carry,
+}
+
+/// The art that the effects of `n` before the Transform effect at `t` make, for [`copied_container`] to
+/// copy.
+fn copied_piece(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool) -> CopiedPiece {
+    let before = Charged::now();
+    let (m, guides, source) = copied_container_source(doc, n, t, keep);
+    let closed = if crate::reshape::geometry_effects(&source).is_empty() {
+        let mut undrawn = n.clone();
+        undrawn.appearance.effects.truncate(t);
+        before.again(|| without_places(|| closed_member_shapes(doc, &undrawn, n, keep)))
+    } else {
+        None
+    };
+    // An Outline Stroke effect after the Transform effect is not among the effects of the source.
+    let outlined = crate::reshape::OutlinedMembers::enter(&n.appearance.effects);
+    let (mut piece, left) = evaluate_container_carrying(doc, &source, closed.as_deref(), keep, false).unwrap_or_else(|| {
+        let mut p = source.clone();
+        p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects, n.id.0);
+        (p, crate::Carry::default())
+    });
+    drop(outlined);
+    crate::marks::draw_type_paths(doc, &source, &mut piece);
+    // The copies are recolored once, together.
+    piece.appearance.effects.retain(|e| !is_pathfinder(&e.id) && !crate::is_adjustment(&e.id));
+    // The piece is one copy: the transparency, opacity mask and guides stay on the art.
+    piece.name = None;
+    piece.visible = true;
+    piece.locked = false;
+    (piece.opacity, piece.blend, piece.isolate) = (1.0, Default::default(), false);
+    piece.extras_mut().mask = None;
+    // So do the text wrap options, for type to wrap around all the copies as one object.
+    piece.extras_mut().wrap = None;
+    // And the attributes (SVG id, data, events, URL) and slice options, which are of the whole art.
+    (piece.extras_mut().attrs, piece.extras_mut().slice) = (None, None);
+    CopiedPiece { m, guides, source, piece, left }
 }
 
 /// Freeze representable fitted own paints to the box the container pass gives them, retaining
