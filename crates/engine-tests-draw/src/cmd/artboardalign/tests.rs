@@ -359,3 +359,32 @@ fn distribute_spacing_between_locked_artboards() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(corners(&s), before);
 }
+
+#[test]
+fn between_locked_preserves_start_order_even_when_artboards_overlap() {
+    for (width, fits) in [(100, true), (200, false)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+        for (x, w) in [(32, 20), (100, 20), (132, width), (200, 20)] {
+            s.execute("artboard.new", &json!({"x": x, "y": 0, "width": w, "height": 20})).unwrap();
+        }
+        for i in [0, 2, 4] {
+            s.execute("artboard.setProps", &json!({"index": i, "locked": true})).unwrap();
+        }
+        let before = corners(&s);
+        let steps = undo_steps(&s);
+        let result = s.execute("artboard.distributeSpacing", &json!({"indices": [0, 1, 2, 3, 4], "betweenLocked": true}));
+        if fits {
+            assert!(result.is_ok());
+            let after = corners(&s);
+            assert_eq!([after[0], after[2], after[4]], [before[0], before[2], before[4]], "locked anchors stay");
+            assert!(after[2].0 < after[3].0 && after[3].0 < after[4].0, "negative gap preserves start order");
+            assert!(after[3].0 + f64::from(width) > after[4].0, "overlap is allowed");
+            assert_eq!(undo_steps(&s), steps + 1);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("would change their order"));
+            assert_eq!(corners(&s), before, "even the earlier, valid segment must stay unchanged");
+            assert_eq!(undo_steps(&s), steps);
+        }
+    }
+}

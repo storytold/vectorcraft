@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Distribute Spacing",
             [],
             None,
-            "{index? | indices?, selectedArtboards? (as artboard.align), axis?: \"horizontal\"|\"vertical\" (default horizontal), to?: \"selection\"|\"artboard\", artboard?: n, activeArtboard?: n (as artboard.distribute), spacing?: pt (used with to: \"artboard\"), betweenLocked?: bool (default false; equalize gaps separately between fixed locked and outermost artboards; incompatible with to: \"artboard\" or spacing), moveArt?, patterns?, lockedAndHidden? (as artboard.align)} (Align panel › Distribute Spacing with the Artboard tool chosen) the gaps between the artboards along the axis become equal, the first and the last staying where they are (three or more artboards); with to: \"artboard\", the gaps become equal the same way and the artboards then move together so that artboard `artboard`, when it is one of them, stays where it is; with to: \"artboard\" and `spacing`, that artboard stays and the others are placed with a gap of `spacing` between neighbors (two or more; a negative spacing overlaps them); a locked artboard stays where it is and keeps its place in the order, and the call fails with `the artboard is locked` when every artboard it names is locked; a spacing that would move an artboard past the canvas is an error; with fewer artboards, or when none moves, no undo step is recorded → {moved: [index…]}",
+            "{index? | indices?, selectedArtboards? (as artboard.align), axis?: \"horizontal\"|\"vertical\" (default horizontal), to?: \"selection\"|\"artboard\", artboard?: n, activeArtboard?: n (as artboard.distribute), spacing?: pt (used with to: \"artboard\"), betweenLocked?: bool (default false; equalize gaps separately between fixed locked and outermost artboards; incompatible with to: \"artboard\" or spacing), moveArt?, patterns?, lockedAndHidden? (as artboard.align)} (Align panel › Distribute Spacing with the Artboard tool chosen) the gaps between the artboards along the axis become equal, the first and the last staying where they are (three or more artboards); with to: \"artboard\", the gaps become equal the same way and the artboards then move together so that artboard `artboard`, when it is one of them, stays where it is; with to: \"artboard\" and `spacing`, that artboard stays and the others are placed with a gap of `spacing` between neighbors (two or more; a negative spacing overlaps them); a locked artboard stays where it is and keeps its place in the order, and the call fails with `the artboard is locked` when every artboard it names is locked; in betweenLocked mode, overlap is allowed but spacing that would change the order of artboard starts is an error; a spacing that would move an artboard past the canvas is an error; with fewer artboards, or when none moves, no undo step is recorded → {moved: [index…]}",
             has_doc,
             distribute_spacing
         ),
@@ -246,9 +246,14 @@ fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
             let mut pos = start(first) + size(first);
             let occupied = interior.iter().map(|(_, r)| size(r)).sum::<f64>();
             let gap = (start(end) - pos - occupied) / (right - left) as f64;
+            let mut previous = start(first);
             for (i, r) in interior {
                 pos += gap;
+                if pos < previous - 1e-9 || pos > start(end) + 1e-9 {
+                    return Err(bad(C, "equal spacing between locked artboards would change their order"));
+                }
                 moves.push((*i, along(horiz, pos - start(r))));
+                previous = pos;
                 pos += size(r);
             }
             left = right;
