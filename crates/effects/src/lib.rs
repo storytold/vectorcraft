@@ -142,8 +142,8 @@ pub use live::{
     expanded_live_group_for_drawing, files_shown_unbaked, outline_object, paint_groups_charged, paint_groups_charged_where, text_outliner,
 };
 pub use marks::{
-    CROP_MARKS, crop_marks_art, has_crop_marks, has_outer_crop_marks, is_marked_copy, remove_measured_paint, without_carried_marks,
-    without_outer_crop_marks,
+    CROP_MARKS, crop_marks_art, has_crop_marks, has_outer_crop_marks, is_marked_copy, remove_measured_groups, remove_measured_paint,
+    without_carried_marks, without_outer_crop_marks,
 };
 pub use member_images::drawn_container;
 pub use offset::offset_filled;

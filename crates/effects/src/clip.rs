@@ -1051,6 +1051,13 @@ fn charge_expansion(n: &Node, reserve: &dyn Fn(usize) -> bool) -> bool {
     charge_levels(n, false, reserve)
 }
 
+/// Charge to `reserve` the art of the pieces that is made once more to measure the groups of clipping
+/// pieces in `n` ([`vectorcraft_doc::NodeExtras::measured_as`]). `false` after a refusal.
+fn charge_whole_pieces(n: &Node, reserve: &dyn Fn(usize) -> bool) -> bool {
+    n.extras().measured_as.as_ref().is_none_or(|whole| charge_expansion(whole, reserve))
+        && n.children().into_iter().flatten().all(|c| charge_whole_pieces(c, reserve))
+}
+
 /// [`charge_expansion`], in which a placed document counts as its frame with `frames`.
 fn charge_levels(n: &Node, frames: bool, reserve: &dyn Fn(usize) -> bool) -> bool {
     if frames && matches!(n.kind, NodeKind::PlacedDocument(_)) {
@@ -1120,9 +1127,17 @@ fn expand_clip_members(n: &Node, reserve: &dyn Fn(usize) -> bool) -> Option<Node
 
 /// [`effects_applied`], where what takes the place of `n`, a clipping path, stays its clip's
 /// clipping path ([`Node::is_clipping_path`]): the group of the pieces its fills and strokes draw,
-/// or the path its effects make of it, clips as `n` did wherever it lies among the clip's members.
+/// or the path its effects make of it, clips as `n` did wherever it lies among the clip's members. The
+/// effects of a group of such pieces have the reference box that they have for its fills and strokes
+/// ([`Node::with_whole_pieces`]).
 fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
-    let mut m = effects_applied(n, items, take, reshaped, reserve)?;
+    let whole = if n.extras().clip_pieces { n.with_whole_pieces() } else { None };
+    if let (Some(whole), Some(charge)) = (&whole, reserve)
+        && !charge_whole_pieces(whole, charge)
+    {
+        return None;
+    }
+    let mut m = effects_applied(whole.as_ref().unwrap_or(n), items, take, reshaped, reserve)?;
     if n.is_clipping_path() && !m.is_clipping_path() {
         m.set_clipping_path(true);
     }
@@ -1330,11 +1345,14 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     let bent_effects = |n: &Node| crate::live::bake_clip_appearance_reserving(n, reserve);
     let hooks = ClipHooks { text: Some(&outline), live_effects: Some(&live_effects), bent_effects: Some(&bent_effects), reserve };
     let (bp, rule) = cur.clip_outline_with(hooks, &unite, &intersect)?;
-    let (g, _) = crate::bake::apply(&n.appearance.effects, &PathData::from_bezpath(&bp), &crate::GeomContext::of(n));
-    let mut p = Node::path(n.id, g, Appearance::default());
-    if let NodeKind::Path { rule: r, .. } = &mut p.kind {
-        *r = rule;
-    }
+    let g = PathData::from_bezpath(&bp);
+    let mut p = if let Some(whole) = n.extras().measured_as.as_deref().filter(|_| cur.clips_by_overlap()) {
+        let mut p = region_path(n.id, g, rule);
+        reshape_overlap(&mut p, n, whole);
+        p
+    } else {
+        region_path(n.id, crate::bake::apply(&n.appearance.effects, &g, &crate::GeomContext::of(n)).0, rule)
+    };
     p.visible = n.visible;
     p.set_clipping_path(n.is_clipping_path());
     if let Some(h) = cur.projection() {
@@ -1342,6 +1360,35 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     }
     let _ = p.take_text_wrap(n);
     Some(p)
+}
+
+/// `path` as an object with the id `id` that fills by `rule` and paints nothing.
+fn region_path(id: vectorcraft_doc::NodeId, path: PathData, rule: FillRule) -> Node {
+    let mut p = Node::path(id, path, Appearance::default());
+    if let NodeKind::Path { rule: r, .. } = &mut p.kind {
+        *r = rule;
+    }
+    p
+}
+
+/// Apply the geometry effects of `n`, a group that clips by the overlap of its pieces, to `p`, that
+/// overlap, with the reference boxes that they have for `whole`, the group with all its pieces. The group
+/// of copies that a Transform effect makes of `p` clips by their union.
+fn reshape_overlap(p: &mut Node, n: &Node, whole: &Node) {
+    p.extras_mut().measured_as = Some(crate::group::measured_members_as_drawn(None, whole));
+    // Geometry effects read the group's stroke settings from a temporary hidden stroke.
+    if crate::reshape::keeps_strokes(&n.appearance.effects)
+        && let Some(stroke) = crate::GeomContext::of(n).stroke
+    {
+        p.appearance.items.push(crate::reshape::hidden_stroke(stroke));
+    }
+    crate::reshape::reshape_leaves(p, &crate::reshape::geometry_effects(n), &n.appearance.effects, None);
+    // It is still there when no effect ran.
+    crate::reshape::MeasuredArt::take(p);
+    crate::reshape::for_each_leaf(p, &mut |piece| {
+        piece.appearance.items.clear();
+        piece.appearance.contents_index = None;
+    });
 }
 
 /// Clipping type `cur`, `n` with the effects of its members applied, as the glyphs it clips by after the
