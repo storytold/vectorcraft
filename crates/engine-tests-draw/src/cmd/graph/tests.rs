@@ -6594,6 +6594,93 @@ fn a_design_only_a_graph_in_a_symbol_or_a_mask_draws_with_is_not_unused() {
     assert_eq!(s.execute("graph.design", &json!({})).unwrap()["unused"], json!([]));
 }
 
+/// Lay out the type of the documents again, as after a change of the fonts.
+fn measure_in_fonts_now(s: &mut Session) {
+    s.doc().unwrap().doc.type_measured.set(u64::MAX);
+    s.poll_fonts();
+}
+
+/// The width of the frame of the document's first graph design.
+fn design_width(s: &Session) -> f64 {
+    s.doc().unwrap().doc.graph_designs[0].art.geometric_bounds().unwrap().width()
+}
+
+/// Columns and markers keep their places when their design's type is measured in other fonts, in the layers, in a symbol
+/// and in a pattern tile, and keep their ids.
+#[test]
+fn marks_fit_a_design_whose_type_is_measured_in_other_fonts() {
+    for ty in ["column", "line"] {
+        for place in ["layer", "symbol", "pattern"] {
+            let (mut s, id) = graph_of_narrow_tags(ty);
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            match place {
+                "symbol" => s.execute("symbol.new", &json!({"name": "Chart"})).unwrap(),
+                "pattern" => s.execute("object.pattern.make", &json!({"ids": [id.0], "name": "Chart", "edit": false})).unwrap(),
+                _ => json!(null),
+            };
+            let copies = |s: &Session| {
+                let d = &s.doc().unwrap().doc;
+                design_copies(match place {
+                    "symbol" => &d.symbols.iter().find(|x| x.name == "Chart").unwrap().art,
+                    "pattern" => &d.pattern("Chart").unwrap().art[0],
+                    _ => d.node(id).unwrap(),
+                })
+            };
+            let (was, narrow) = (copies(&s), design_width(&s));
+            measure_in_fonts_now(&mut s);
+            assert!((design_width(&s) - 2.0 * narrow).abs() < 1e-6, "CONTROL: the design is twice as wide");
+            assert_same_copies(&was, &copies(&s), &format!("{ty} graph in a {place}"));
+        }
+    }
+}
+
+/// A column changed by hand keeps its change and stays as it is when the design's type is measured in other fonts, and the
+/// other columns fit the design.
+#[test]
+fn a_column_changed_by_hand_is_not_drawn_again_when_its_design_is_measured() {
+    let (mut s, id) = graph_of_narrow_tags("column");
+    let copies = |s: &Session| design_copies(s.doc().unwrap().doc.node(id).unwrap());
+    let was = copies(&s);
+    let edited = was[0].0;
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(edited).unwrap().opacity = 0.5;
+    measure_in_fonts_now(&mut s);
+    let now = copies(&s);
+    assert_eq!(s.doc().unwrap().doc.node(edited).unwrap().opacity, 0.5);
+    assert!((now[0].1.width() - 2.0 * was[0].1.width()).abs() < 1e-6, "{:?} became {:?}", was[0].1, now[0].1);
+    assert_same_copies(&was[1..], &now[1..], "the other columns");
+    assert_eq!(now.len(), was.len());
+    assert!(now.len() > 1);
+}
+
+/// A legend swatch fits its design where it is, also when a redraw of the graph would put it elsewhere.
+#[test]
+fn a_moved_legend_swatch_fits_its_design_in_its_place() {
+    let (mut s, id) = graph_of_narrow_tags("column");
+    let copies = |s: &Session| design_copies(s.doc().unwrap().doc.node(id).unwrap());
+    let swatch = series(s.doc().unwrap().doc.node(id).unwrap(), 0).children().unwrap().last().unwrap().id;
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.node_mut(swatch).unwrap().transform(craft_geom::Affine::translate((5.0, 0.0)), false);
+    let was = copies(&s);
+    assert!(was.iter().any(|(id, _)| *id == swatch), "the swatch draws the design");
+    measure_in_fonts_now(&mut s);
+    assert_same_copies(&was, &copies(&s), "the swatch and the columns");
+}
+
+/// The graphs on the clipboard fit the clipboard's designs when its type is measured in other fonts.
+#[test]
+fn copied_marks_fit_a_design_whose_type_is_measured_in_other_fonts() {
+    let (mut s, id) = graph_of_narrow_tags("column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let width = |s: &Session| s.clipboard.graph_designs[0].art.geometric_bounds().unwrap().width();
+    let (was, narrow) = (design_copies(&s.clipboard.nodes[0]), width(&s));
+    s.clipboard.type_measured.set(u64::MAX);
+    s.poll_fonts();
+    assert!((width(&s) - 2.0 * narrow).abs() < 1e-6, "CONTROL: the design is twice as wide");
+    let boxes = |copies: &[(NodeId, craft_geom::Rect)]| copies.iter().map(|(_, b)| (was[0].0, *b)).collect::<Vec<_>>();
+    assert_same_copies(&boxes(&was), &boxes(&design_copies(&s.clipboard.nodes[0])), "copied");
+}
+
 /// A new document with the design "Coin" and the pattern "Chart tile", whose tile is a column graph drawn with it, the
 /// graph in the layers deleted.
 fn chart_tile() -> Session {

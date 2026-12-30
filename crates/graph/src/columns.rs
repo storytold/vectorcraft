@@ -170,7 +170,7 @@ fn fill_in_place(n: &mut Node, v: f64) {
 }
 
 /// `art` without the paths made into guides, at any depth.
-fn without_guides(art: &Node) -> Node {
+pub(super) fn without_guides(art: &Node) -> Node {
     let mut n = art.clone();
     if let Some(ch) = n.children_mut() {
         let old = std::mem::take(ch);

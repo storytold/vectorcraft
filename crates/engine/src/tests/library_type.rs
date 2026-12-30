@@ -1130,6 +1130,38 @@ fn an_added_symbols_type_wraps_around_its_graph_drawn_with_the_documents_design(
     }
 }
 
+/// Type in the art of the document's own symbols and pattern tiles wraps around a graph there as a new design draws it.
+#[test]
+fn stored_type_wraps_around_a_graph_that_a_new_design_draws_again() {
+    let mut s = session();
+    let (mut source, mut graph) = bar_graph();
+    Arc::make_mut(&mut graph).extras_mut().wrap = Some(TextWrap::default());
+    let art = Arc::new(Node::group(NodeId(9300), vec![wrapped_art(9200).remove(0), graph]));
+    let art = vectorcraft_doc::text::resolve_symbol_wrap(&art, true, |_| {}).unwrap();
+    source.graph_designs.clear();
+    source.patterns.push(PatternDef::new("Chart tile", art.children().unwrap().clone()));
+    source.symbols.push(Symbol { name: "Chart".into(), art, dynamic: false });
+    *Arc::make_mut(&mut s.doc_mut().unwrap().doc) = source;
+    let stored = |s: &Session| [doc(s).symbols[0].art.children().unwrap().clone(), doc(s).patterns[0].art.clone()];
+    let was = stored(&s);
+
+    // The second rectangle reaches past the column to its right.
+    let mut ids = vec![];
+    for x in [0, 6] {
+        ids.push(run(&mut s, "shape.rectangle", json!({"x": x, "y": 0, "width": 4, "height": 20}))["id"].clone());
+    }
+    run(&mut s, "select.set", json!({"ids": ids}));
+    run(&mut s, "graph.design", json!({"new": "Bar"}));
+    for (was, art) in was.iter().zip(&stored(&s)) {
+        assert_eq!(column_parts(&art[1]), 2);
+        let mut expected = Document::new(200.0, 200.0);
+        expected.layers = vec![Arc::new(Node::group(NodeId(9999), art.clone()))];
+        vectorcraft_doc::text::resolve_wrap(None, &mut expected);
+        assert_ne!(text_of(&art[0]).wrap, text_of(&was[0]).wrap);
+        assert_eq!(text_of(&art[0]).wrap, text_of(&expected.layers[0].children().unwrap()[0]).wrap);
+    }
+}
+
 /// A radar graph with no category names and no legend is made only of paths, whose outline the document's
 /// design changes.
 #[test]

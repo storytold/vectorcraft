@@ -787,7 +787,7 @@ impl Session {
         // The document can be in the back, or no command can be under way.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
         st.change_unsaved(|doc| {
-            let before = cmd::repeater::stored_art_has_wrap(doc).then(|| doc.clone());
+            let before = (cmd::repeater::stored_art_has_wrap(doc) || !doc.graph_designs.is_empty()).then(|| doc.clone());
             let doc = Arc::make_mut(doc);
             for tree in text_trees_mut(doc) {
                 each_text_where(tree, &mut stale, &mut cmd::typecmd::refresh_bounds_for_first_frame);
@@ -798,6 +798,9 @@ impl Session {
             doc.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
             if let Some(warning) = cmd::textwrap::refresh_all_after_measurement(before.as_deref(), doc) {
                 log::warn!("{warning}");
+            }
+            if let Some(before) = &before {
+                refit_graphs(before, doc);
             }
         });
         if st.interaction.is_none() {
@@ -1385,8 +1388,10 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
     // Inline graphics take their size from their symbols' art, measured above.
     d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
     // Area type in the art of symbols, graph designs and patterns and in opacity masks follows the
-    // wrap objects measured in that art.
-    if let Some(warning) = cmd::textwrap::refresh_stored_after_measurement(&before, d) {
+    // wrap objects measured in that art. Then the graphs fit their designs at the size these have now.
+    let stored = cmd::textwrap::refresh_stored_after_measurement(&before, d);
+    let (_, fitted) = cmd::graph::refit_measured_designs(&before, d, cmd::textwrap::refresh_stored_after_measurement);
+    if let Some(warning) = stored.or(fitted) {
         log::warn!("{warning}");
     }
     // As after an edit: area type follows its wrap objects within the limit on the wrap work, threads
@@ -1555,6 +1560,27 @@ fn resolve_fonts(doc: &mut Document) {
     NamedFonts::of(&names).resolve_in(doc);
 }
 
+/// Fit the graphs of `doc` to the size that measuring the type of `before` gave their designs
+/// ([`cmd::graph::refit_measured_designs`]), wrap the type in the layers around those that changed, and
+/// flow the threads again whose frames that changes.
+fn refit_graphs(before: &Document, doc: &mut Document) {
+    if doc.graph_designs.is_empty() {
+        return;
+    }
+    let measured = doc.clone();
+    let (changed, stored) = cmd::graph::refit_measured_designs(before, doc, cmd::textwrap::refresh_stored_after_measurement);
+    if !changed {
+        return;
+    }
+    let layers = cmd::textwrap::refresh_layers_after_measurement(&measured, doc);
+    if let Some(warning) = stored.or(layers) {
+        log::warn!("{warning}");
+    }
+    if !doc.text_threads.is_empty() {
+        cmd::fileio::reflow_threads_keeping_file_fonts(&measured, doc);
+    }
+}
+
 /// Whether `clip` holds no type measured before the fonts changed to those of count `now`
 /// ([`cmd::fonts::generation`]).
 fn type_is_measured(clip: &Clipboard, now: u64) -> bool {
@@ -1582,10 +1608,17 @@ fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
     // then it keeps its shapes until it is pasted.
     let mut rewrapped_designs = clip.rewrapped_designs.clone();
     let (stored, objects) = cmd::textwrap::track_rewrapped_designs(&mut d, &mut rewrapped_designs, |d| {
+        // The copied graphs draw their designs in the size these have now.
+        let mut wrap_stored = |wrap: fn(&Document, &mut Document) -> Option<&'static str>| {
+            let stored = wrap(&before, d);
+            let (_, fitted) = cmd::graph::refit_measured_designs(&before, d, wrap);
+            stored.or(fitted)
+        };
         if cmd::textwrap::wrapped_as_stored(&before) {
-            (cmd::textwrap::refresh_stored_after_measurement(&before, d), cmd::textwrap::refresh_after_measurement(d))
+            let stored = wrap_stored(cmd::textwrap::refresh_stored_after_measurement);
+            (stored, cmd::textwrap::refresh_after_measurement(d))
         } else {
-            (cmd::textwrap::refresh_stored_alone_after_measurement(&before, d), None)
+            (wrap_stored(cmd::textwrap::refresh_stored_alone_after_measurement), None)
         }
     });
     let warning = stored.or(objects);

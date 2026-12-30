@@ -6,12 +6,16 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, GraphDesign, GraphSpec, Node, PatternDef};
-use vectorcraft_graph::{design_names, draws_with, holds, names_design, names_in, redraw_in, regenerate, rename_in, rename_series, unused_designs};
+use vectorcraft_graph::{
+    design_names, draws_with, holds, names_design, names_in, redraw_in, refit_designs, regenerate, rename_in, rename_series, unused_designs,
+};
 
 use crate::cmd::clipboard::resources::{Imported, import_graph_designs};
 use crate::cmd::inline::symbols_sized;
+use crate::cmd::repeater::refresh_stored_inline_wrap;
 use crate::cmd::swatchlib::{concealed_library_id, shown_library_id};
-use crate::cmd::typecmd::refresh_bounds;
+use crate::cmd::textwrap::{KEPT_SHAPES, WrapRefreshBudget};
+use crate::cmd::typecmd::{refresh_bounds, refresh_bounds_for_first_frame};
 use crate::cmd::{bad, ok, str_param};
 use crate::{NodeId, Result, Session};
 
@@ -93,7 +97,9 @@ fn refresh_graphs_using(d: &mut Document, name: &str) -> Result<()> {
 
 /// Regenerate the graphs that draw a series with one of the designs `names`, in the layers, in
 /// opacity-mask art, in symbols' art and in pattern tiles, except those in the subtrees of `skip`,
-/// in the art of symbols `skip_symbols` and in the tiles of patterns `skip_patterns`.
+/// in the art of symbols `skip_symbols` and in the tiles of patterns `skip_patterns`. Area type in the
+/// masks, symbols and tiles wraps around the graphs drawn again there. The end of the edit wraps the
+/// type in the layers.
 pub(crate) fn refresh_graphs(
     d: &mut Document,
     names: &BTreeSet<String>,
@@ -101,6 +107,7 @@ pub(crate) fn refresh_graphs(
     skip_symbols: &BTreeSet<String>,
     skip_patterns: &BTreeSet<String>,
 ) -> Result<()> {
+    let before = d.clone();
     let mut skipped = std::collections::HashSet::new();
     for n in skip.iter().filter_map(|id| d.node(*id)) {
         n.walk(&mut |m| {
@@ -137,19 +144,59 @@ pub(crate) fn refresh_graphs(
     redraw_symbols_with_designs(d, &symbols, names);
     // And those in pattern tiles, and in the tile that canceling pattern editing brings back.
     let redrawn = redraw_patterns_with_designs(d, names, |p| !skip_patterns.contains(&p.name));
-    fit_tiles(d, &redrawn);
-    let original = d.pattern_edit.as_ref().and_then(|e| e.original.clone());
-    if let Some(mut def) = original
-        && redraw_tile(d, &mut def, names)
-    {
-        if def.size_tile_to_art {
-            def.tile = fitted_tile(&symbols_sized(d), &def);
-        }
+    let original = |d: &Document| d.pattern_edit.as_ref().and_then(|e| e.original.clone());
+    let put_original = |d: &mut Document, def: PatternDef| {
         if let Some(p) = d.pattern_edit.as_mut().and_then(|e| e.original.as_mut()) {
             *p = def;
         }
+    };
+    let mut original_redrawn = false;
+    if let Some(mut def) = original(d)
+        && redraw_tile(d, &mut def, names)
+    {
+        put_original(d, def);
+        original_redrawn = true;
+    }
+    if refresh_stored_inline_wrap(&before, d, &mut WrapRefreshBudget::new()).is_err() {
+        log::warn!("{KEPT_SHAPES}");
+    }
+    fit_tiles(d, &redrawn);
+    if let Some(mut def) = original(d).filter(|def| original_redrawn && def.size_tile_to_art) {
+        def.tile = fitted_tile(&symbols_sized(d), &def);
+        put_original(d, def);
     }
     Ok(())
+}
+
+/// Fit the columns and markers of the graphs of `d` to their designs again, once the type of `before` was measured
+/// again to give `d` and the type in the designs is wrapped ([`refit_designs`]). Area type in stored art wraps around
+/// the graphs that changed, and inline graphics take the sizes of the symbols that did, which can change another
+/// design. `wrap` wraps the type in the stored art of its second document that changed since its first and gives a
+/// warning when type keeps the shapes it had. The caller wraps the type in the layers. → whether `d` changed, and the
+/// first warning.
+pub(crate) fn refit_measured_designs(
+    before: &Document,
+    d: &mut Document,
+    wrap: fn(&Document, &mut Document) -> Option<&'static str>,
+) -> (bool, Option<&'static str>) {
+    let (mut changed, mut warning) = (false, None);
+    if d.graph_designs.is_empty() {
+        return (changed, warning);
+    }
+    let mut fitted: Option<Document> = None;
+    for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        let measured = d.clone();
+        let Some(symbols) = refit_designs(fitted.as_ref().unwrap_or(before), d) else { break };
+        changed = true;
+        for (name, old) in symbols {
+            crate::cmd::symboledit::follow_art_change(d, &name, &old);
+        }
+        fitted = Some(d.clone());
+        d.resolve_inline_art_with(&mut refresh_bounds_for_first_frame);
+        let kept = wrap(&measured, d);
+        warning = warning.or(kept);
+    }
+    (changed, warning)
 }
 
 /// Draw the graphs in the tiles of the patterns that `which` picks again that draw a series with one of
