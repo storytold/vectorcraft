@@ -294,7 +294,7 @@ pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Op
 }
 
 /// How deep symbols may sit in one another's art (deeper instances are left out).
-const MAX_SYMBOL_NEST: u32 = 8;
+pub(super) const MAX_SYMBOL_NEST: u32 = 8;
 
 /// How many symbol defs an export writes for a size or turn of their own because the symbol holds a
 /// bent image ([`holds_warp_pieces`]). Further sizes and turns use the symbol's regular def.
@@ -1053,9 +1053,9 @@ pub(super) struct DrawnRuns {
     pub(super) characters: HashSet<usize>,
 }
 
-/// The members of `n` as the file draws them: in place of the clipping path of a clip group or clipping
-/// layer, the parts that it paints ([`Node::clip_paint`]), if any. Those parts alone when its outline
-/// encloses no area, which hides what it clips.
+/// The members of `n` as the file draws them, in that order: in place of the clipping path of a clip group
+/// or clipping layer, the parts that it paints ([`Node::clip_paint`]), if any. Those parts alone when its
+/// outline encloses no area, which hides what it clips.
 pub(super) fn drawn_members(n: &Node) -> Vec<Arc<Node>> {
     let clip = n.clipping_path_index();
     let shows = |clip: &Arc<Node>| {
@@ -1063,16 +1063,17 @@ pub(super) fn drawn_members(n: &Node) -> Vec<Arc<Node>> {
         outline.is_some_and(|(path, rule)| vectorcraft_effects::preview::encloses_area(&path, rule))
     };
     let hides = n.children().is_some_and(|members| members.len() > 1) && n.clipping_path().is_some_and(|clip| !shows(clip));
-    let mut members = vec![];
+    let (mut below, mut members, mut above) = (vec![], vec![], None);
     for (i, c) in n.children().into_iter().flatten().enumerate() {
         if Some(i) == clip {
             let paint = c.clip_paint();
-            members.extend([paint.background, paint.fill, paint.stroke].into_iter().flatten().map(Arc::new));
+            below.extend([paint.background, paint.fill].into_iter().flatten().map(Arc::new));
+            above = paint.stroke.map(Arc::new);
         } else if !hides {
             members.push(c.clone());
         }
     }
-    members
+    below.into_iter().chain(members).chain(above).collect()
 }
 
 /// The one member that group or layer `n` paints, when it paints nothing else.
@@ -2408,8 +2409,9 @@ impl Writer<'_> {
     /// of compound paths, which only give them their shape, are left out, a clipping path counts with what
     /// it paints ([`drawn_members`]), and the inline graphics that type draws are looked at too.
     /// An instance with overrides is looked at in the art it is written as
-    /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
-    /// shared symbol appearance at its shallowest visited depth.
+    /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, goes in the
+    /// order the objects are written in, and looks at each shared symbol appearance at its shallowest
+    /// visited depth.
     fn holds_in(
         &self,
         nodes: &[&Node],
@@ -2484,10 +2486,13 @@ impl Writer<'_> {
             if visit(n, self.symbol_nest, &mut stack) {
                 return true;
             }
+            stack.reverse();
             while let Some((c, nesting)) = stack.pop() {
+                let others = stack.len();
                 if visit(&c, nesting, &mut stack) {
                     return true;
                 }
+                stack[others..].reverse();
             }
         }
         false
@@ -5895,6 +5900,27 @@ mod stroke_placement_tests {
             assert!(!nested.ordinary && !nested.inline);
             assert_eq!(NESTED_STROKE_VISITS.get(), symbols.len());
         });
+    }
+}
+
+#[cfg(test)]
+mod drawn_member_tests {
+    use super::*;
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Appearance, NodeId};
+
+    /// The fill of a clipping path is below the clipped art and its stroke above, wherever the path is in
+    /// the group.
+    #[test]
+    fn the_stroke_of_a_clipping_path_is_drawn_over_the_art() {
+        let square = |id| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::WHITE), 2.0);
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), look)
+        };
+        let mut n = Node::group(NodeId(3), vec![Arc::new(square(1)), Arc::new(square(2))]);
+        n.set_clips(true);
+        let members = drawn_members(&n);
+        assert_eq!((members.len(), members.iter().position(|m| m.id == NodeId(2))), (3, Some(1)));
     }
 }
 

@@ -188,6 +188,22 @@ fn a_cell_with_a_blending_paint_for_a_pattern_nested_too_deep_knocks_out() {
     }
 }
 
+/// A pattern whose art crosses many of its tiles may be written as one paint in the cell that holds it. In
+/// a blend mode, that paint would reach the art below the fill, so the cell knocks out.
+#[test]
+fn a_cell_with_a_blending_pattern_that_may_be_one_paint_knocks_out() {
+    for (reach, blend, overprints) in [(5.0, BlendMode::Screen, true), (500.0, BlendMode::Screen, false), (500.0, BlendMode::Normal, true)] {
+        let mut holder = square(0.0, 8.0, CYAN);
+        holder.appearance.fill_mut().unwrap().paint = pattern_paint("Inner");
+        let mut d = overprinting(vec![holder]);
+        let mut inner = square(0.0, reach, CYAN);
+        inner.appearance.fill_mut().unwrap().blend = blend;
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Inner", vec![Arc::new(inner)]) });
+        assert_eq!(cell_states(&d, &options()).contains(&Some(SET)), overprints, "{reach}, {blend:?}");
+    }
+}
+
 #[test]
 fn a_cell_overprints_in_mode_0_in_pdf_a() {
     let mut o = options();

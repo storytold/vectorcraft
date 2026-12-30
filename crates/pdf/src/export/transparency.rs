@@ -1258,8 +1258,12 @@ impl<'s, 'a> Search<'s, 'a> {
             PaintTransforms::Rebased => (rebased(), rebased()),
         };
         let at = At { in_brush: false, ..at };
-        if (tiling || rebased_tiling) && self.tiles(def, Tiles::Cell, at) {
-            return true;
+        if tiling || rebased_tiling {
+            // A cell whose copies aren't looked for is never written.
+            let cell = !self.ex.period_copies.refused(def) && self.tiles(def, Tiles::Cell, at);
+            if cell || (self.ex.may_be_one_paint(def) && self.stand_in(def, opacity)) {
+                return true;
+            }
         }
         let blending = self.sought != Sought::Transparency;
         // Search tile instances if neither transform writes a tiling pattern, or if only one does
@@ -1586,6 +1590,39 @@ mod tests {
         }
     }
 
+    /// The overprint of an isolated object stays in the cell of a tiling pattern, and is that of the one
+    /// paint that a pattern across many tiles may be written as.
+    #[test]
+    fn a_tiling_patterns_stand_in_can_overprint_when_its_cell_cannot() {
+        let mut doc = Document::new(100.0, 100.0);
+        for (name, width) in [("Near", 10.0), ("Wide", 500.0)] {
+            let mut art = Node::path(
+                NodeId(0),
+                shapes::rectangle(Rect::new(0.0, 0.0, width, 4.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            );
+            art.isolate = true;
+            art.appearance.fill_mut().unwrap().overprint = true;
+            let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+            doc.patterns.push(PatternDef { tile, ..PatternDef::new(name, vec![Arc::new(art)]) });
+        }
+        // The cell of the last one is never written: only the color of its first object is.
+        let art = [false, true].map(|overprint| {
+            let area = shapes::rectangle(Rect::new(0.0, 0.0, 6_000.0, 6_000.0));
+            let mut art = Node::path(NodeId(0), area, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            art.appearance.fill_mut().unwrap().overprint = overprint;
+            Arc::new(art)
+        });
+        doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Refused", art.to_vec()) });
+        let settings = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&doc, &settings);
+        ex.overprint = true;
+        let mut search = Search::new(&ex, Sought::Mixing, vectorcraft_doc::MAX_SYMBOL_NODES);
+        let mixes =
+            ["Near", "Wide", "Refused"].map(|name| search.paint(&Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY }, 1.0, At::default()));
+        assert_eq!(mixes, [false, true, false]);
+    }
+
     /// Art past the PDF number limits in the cell of a tiling pattern may be drawn already placed, so
     /// a pattern placed past them in it, or in a symbol or type in its group, may be written as a
     /// tiling pattern. That doesn't count for the objects beside it, which are drawn where they are stored, or for
@@ -1624,11 +1661,14 @@ mod tests {
                 _ => vec![wide(Appearance::default()), Arc::new(instance)],
             };
             let mut cell = PatternDef::new("Cell", art);
-            cell.tile = Rect::new(0.0, 0.0, 50.0, 20.0);
+            // The widest art crosses 20,000 tiles in a row. Across too many, its copies wouldn't be looked
+            // for and the cell never written.
+            cell.tile = Rect::new(0.0, 0.0, 100_000.0, 20.0);
             d.patterns.push(cell);
             let cell = Paint::Pattern { pattern: "Cell".into(), xf: Affine::IDENTITY };
             let set = crate::PdfSettings::default();
             let ex = Exporter::new(&d, &set);
+            assert!(!ex.period_copies.refused(d.pattern("Cell").unwrap()), "{how}, {width} pt");
             let mut search = Search::new(&ex, Sought::Blending, vectorcraft_doc::MAX_SYMBOL_NODES);
             assert_eq!(search.paint(&cell, 1.0, At { paints: PaintTransforms::Stored, ..At::default() }), blends, "{how}, {width} pt");
         }

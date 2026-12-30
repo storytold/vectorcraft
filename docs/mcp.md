@@ -3475,6 +3475,12 @@ or whose pixels the document doesn't hold, or when an image has neither pixels n
 `warnings` carries "an image couldn't be decoded and is missing from the picture" once for all such images. An effect
 that reaches the artboard only with the padding around its image gives no such note.
 
+SVG writes pattern fills and strokes as repeating `<pattern>` definitions, or warns and uses one color from the
+tile art (gray when it cannot pick a color) when nesting goes too deep, finding the copies for one period needs
+more tiles than a fill places, or writing the tiles would take the file past 10,000,000 objects and points in them.
+A period with at most 36 copies of the art doesn't count toward that number unless other tiles hold the pattern.
+Such a pattern whose art paints nothing is written as `none`, with the warning only when hidden layers are kept.
+
 Symbols export as one `<symbol>` with a `<use>` per instance. An instance the def can't stand for is written as its
 own art: one stained by its fill; one scaled while the symbol has strokes (their weight doesn't scale), or rotated or
 scaled while it has effects, brushes or live objects; and every instance of a symbol with pattern paints or unlinked
@@ -3964,7 +3970,12 @@ choosing a standard without giving `compatibility` sets its version (PDF 1.3 for
 A `security` password encrypts the file (RC4 40-bit at PDF 1.3, RC4 128-bit at 1.4–1.5, AES-128 at 1.6, AES-256 at
 1.7 and 2.0) with its permissions; either password opens it (`document.open {password}`), and a password with PDF/A or PDF/X is refused.
 Pattern fills and strokes are written as their tiles clipped to the area they paint (a stroke's outline, with its
-dashes, caps, profile, arrowheads and alignment). Strokes in the tiles scale with the pattern. Tile art whose
+dashes, caps, profile, arrowheads and alignment). PDF export warns and uses one color from the tile art (gray
+when it cannot pick a color) when patterns are nested past the limit, need more tiles than a fill places, or
+would take the page past 10,000,000 objects and points in the tiles. A pattern written as a PDF tiling pattern whose
+period holds at most 36 copies of the art doesn't count toward that number unless other tiles hold it.
+Other fills on the page that repeat the same tiling pattern in the same place take from as much room again before they
+count too. On a separation plate, it leaves out a pattern whose fallback supplies no color. Strokes in the tiles scale with the pattern. Tile art whose
 coordinates PDF cannot hold until the pattern shrinks it is written at its place on the page: when the pattern is
 stretched more in one direction, its strokes have an even width there, scaled by the geometric mean of the two scales,
 with a warning. Freeform gradients are written as an image of their colour field at the

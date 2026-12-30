@@ -248,6 +248,8 @@ fn write(
         names: HashMap::new(),
         depth: 1,
         patterns: HashMap::new(),
+        period_room: Default::default(),
+        period_copies: Default::default(),
         gradients: HashMap::new(),
         pattern_nest: 0,
         pattern_reach: 0,
@@ -766,6 +768,10 @@ struct Writer<'a> {
     depth: usize,
     /// `<pattern>` defs by pattern name + placement.
     patterns: HashMap<String, Vec<WrittenPattern>>,
+    /// What the `<pattern>` defs that count ([`Self::period_copies`]) may still hold.
+    period_room: std::cell::RefCell<paint::PeriodRoom>,
+    /// How many copies of its art the def of each pattern holds.
+    period_copies: vectorcraft_effects::PeriodCopies,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
     /// Pattern tiles being written inside one another.
