@@ -240,10 +240,16 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
     // Sunflower does not read Mode.
     let by_nodes = (mode != "distance" && !sunflower).then(|| tl!("Set Mode to Distance to use this option."));
     let counted = (value("fixedCount") != 0.0).then(|| tl!("Set Fixed Count to 0 to use this option."));
+    // A fixed number of guides sets the distance between them.
+    let fitted = if layout == "offsetPath" && value("fixedStripes") != 0.0 {
+        Some(tl!("Set Fixed Stripes to 0 to use this option."))
+    } else {
+        (wave && value("fixedSegments") != 0.0).then(|| tl!("Set Fixed Segments to 0 to use this option."))
+    };
     let distance_fields = [
         ("shift", tl!("Shift:"), !sunflower, by_nodes, -1e6..=1e6),
         ("spacing", tl!("Spacing:"), true, by_nodes.or(counted), 0.001..=1e6),
-        ("gap", tl!("Gap:"), !along && !radial, None, min_gap..=1e6),
+        ("gap", tl!("Gap:"), !along && !radial, fitted, min_gap..=1e6),
         ("amplitude", tl!("Amplitude:"), wave, None, 0.0..=1e6),
     ];
     // A Gap typed in the same pass as a Fixed Segment Gap click is committed first.
