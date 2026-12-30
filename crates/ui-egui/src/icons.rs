@@ -298,7 +298,8 @@ mod tests {
     fn the_gaps_in_an_icon_are_lighter_than_its_lines() {
         let arrow = icon_coverage("dc-arrow-extend");
         let (dash, gap, head) = (arrow(14.15, 4.5), arrow(14.15, 7.0), arrow(15.0, 12.0));
-        assert!(dash >= gap + STANDS_OUT && head >= gap + STANDS_OUT, "the arrow ({head}) and the dashed line ({dash}) run together ({gap})");
+        assert_eq!(gap, 0, "the arrow and the dashed line it reaches run together");
+        assert!(dash >= STANDS_OUT && head >= STANDS_OUT, "the arrow ({head}) and the dashed line ({dash}) are drawn");
         let net = icon_coverage("dc-check-fold-lines");
         let (dash, between) = (net(7.56, 6.03), net(9.2, 6.03));
         assert!(dash >= between + STANDS_OUT, "the fold line's dashes ({dash}) stand out from the tint between them ({between})");
@@ -360,7 +361,10 @@ mod tests {
     fn every_icon_id_literal_and_panel_icon_resolves() {
         register();
         let cursors: std::collections::HashSet<&str> = crate::cursors::CURSOR_ICONS.icons.iter().map(|(name, _)| *name).collect();
-        let resolves = |id: &str| has_icon(&IconId::from(std::borrow::Cow::Owned(id.to_owned())));
+        // The set of the custom toolbars' buttons is registered only when a toolbar holds one of them, so its icons do not
+        // count here, whether or not another test has registered it.
+        let commands: std::collections::HashSet<&str> = crate::custom_toolbars::icons::COMMAND_ICONS.icons.iter().map(|(name, _)| *name).collect();
+        let resolves = |id: &str| !commands.contains(id) && has_icon(&IconId::from(std::borrow::Cow::Owned(id.to_owned())));
         let (mut seen, mut unknown) = (0, Vec::new());
         let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut stack = vec![here.join("src"), here.join("../ui-dialogs/src")];
