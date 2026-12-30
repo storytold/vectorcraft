@@ -1200,12 +1200,21 @@ impl<'a> Reader<'a> {
     }
 
     /// A copy of `read`, art of this document, with ids of its own, those of the art of its opacity masks
-    /// included ([`Self::copy_from`]).
+    /// included ([`Self::copy_from`]). The symbol instances in it have the fills for type of those in `read`
+    /// ([`Reader::type_fills`]).
     pub(super) fn copy_of(&mut self, read: &Node) -> Node {
         let foreign = std::mem::take(&mut self.foreign_groups);
         let copy = self.copy_from(read, &foreign);
         let copied = std::mem::replace(&mut self.foreign_groups, foreign);
         self.foreign_groups.extend(copied);
+        if !self.type_fills.is_empty() {
+            let mut ids = HashMap::new();
+            pair_ids(read, &copy, &mut ids, 0);
+            for (id, copies) in ids {
+                let Some(filled) = self.type_fills.get(&id).cloned() else { continue };
+                self.type_fills.extend(copies.into_iter().map(|copy| (copy, filled.clone())));
+            }
+        }
         copy
     }
 
@@ -1858,6 +1867,8 @@ pub(super) fn symbol_registration(v: f64) -> Option<SymbolRegistration> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::super::types::MAX_NODES;
     use super::*;
 
@@ -2004,6 +2015,29 @@ mod tests {
         let mut both = [places(&copy), places(&again)].concat();
         both.sort_unstable();
         assert_eq!(known(&reader), both);
+    }
+
+    /// A copy of a symbol instance has the fills for type that the instance has, also in opacity mask art that has no
+    /// type of its own. One read as a document of its own takes none from an object here with the same id.
+    #[test]
+    fn copies_of_a_symbol_instance_keep_its_fills_for_type() {
+        let placed = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Label".into(), xf: Affine::IDENTITY });
+        let mut read = Node::group(NodeId(902), vec![Arc::new(Node::group(NodeId(903), vec![]))]);
+        read.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(placed.clone(), true)));
+        let mut reader = Reader::new(b"");
+        let filled = HashSet::from([vec![1, 0], vec![2]]);
+        reader.type_fills.insert(placed.id, filled.clone());
+        let mut in_place = read.clone();
+        reader.reid(&mut in_place);
+        for copy in [reader.copy_of(&read), in_place] {
+            let id = copy.extras().mask.as_ref().unwrap().art.id;
+            assert_ne!(id, placed.id);
+            assert_eq!(reader.type_fills.get(&id), Some(&filled));
+        }
+        assert_eq!(reader.type_fills.len(), 3);
+        let mut imported = [read];
+        reader.reid_imported(&mut imported);
+        assert_eq!(reader.type_fills.len(), 3);
     }
 
     /// An object linked to a graphic style in opacity mask art that two objects of a symbol share stays

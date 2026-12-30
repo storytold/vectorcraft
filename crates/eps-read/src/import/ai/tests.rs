@@ -11265,6 +11265,24 @@ fn legacy_wraparound_type_used_as_a_mask_warns_when_painted_types_blend_separate
         r.doc.walk(|n| faded.extend((matches!(n.kind, NodeKind::Text(_)) && n.opacity == 0.5).then_some(n.visible)));
         assert_eq!([faded.contains(&true), faded.contains(&false)], [shown, true], "{other}");
     }
+    // Objects that show no paint beside visible type don't blend with it. They stay in the group of that text.
+    let unpainted = format!("{}n\n", rect_path(30.0, 30.0, 50.0, 50.0));
+    for (other, warns) in [
+        (object.clone(), true),
+        (format!("1 Xw\n{object}0 Xw\n"), false),
+        (format!("u\n1 Xw\n{object}0 Xw\nU\n"), false),
+        (format!("1 Xw\n{object}0 Xw\n{object}"), true),
+        (on_hidden_lines(&object), true),
+        (unpainted, false),
+    ] {
+        let r = legacy_read(&format!("q\n*w\n{area}{other}*W\n0 0.5 0 0 0 Xy\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (text, clipped) = clip_and_art(&a[0]);
+        assert!(run_paint(text).0.is_some());
+        assert_eq!([text.opacity, clipped[0].opacity], [0.5; 2], "{other}");
+        assert!(clipped[0].children().is_some_and(|c| !c.is_empty()), "{other}: {clipped:?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("blend separately")), warns, "{other}: {:?}", r.warnings);
+    }
 
     // A single compound mask can paint several separate objects.
     for (mode, painted) in [("4", 2), ("7", 1)] {
@@ -11286,9 +11304,11 @@ fn legacy_wraparound_type_used_as_a_mask_takes_the_isolated_groups_blend() {
     let object = format!("{}f\n", rect_path(30.0, 30.0, 50.0, 50.0));
     let area = wrapped_area("4");
     let blending = format!("*w\n{area}*W\n1 1 0 0 0 Xy\n");
+    let hidden = format!("1 Xw\n{object}0 Xw\n");
     for (rest, isolate, blend, warns) in [
         ("", false, BlendMode::Multiply, false),
         ("", true, BlendMode::Normal, false),
+        (hidden.as_str(), true, BlendMode::Normal, false),
         (object.as_str(), true, BlendMode::Normal, true),
         (area.as_str(), true, BlendMode::Normal, true),
     ] {
@@ -11313,6 +11333,16 @@ fn legacy_wraparound_type_used_as_a_mask_takes_the_isolated_groups_blend() {
         assert_eq!(clipped[0].blend, blend, "{clipped:?}");
         assert_eq!(r.warnings.iter().any(|w| w.contains("blend separately")), warns, "{rest}: {:?}", r.warnings);
     }
+    // A hidden mask's path keeps its blend beside other type, which it blends with when it is shown.
+    let r = legacy_read(&format!("q\n*w\n{area}1 Xw\n*u\n{mask}{path}*U\n0 Xw\n*W\n0 1 1 0 0 Xy\n{square}Q\n"));
+    let mut blends = vec![];
+    r.doc.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !n.visible && n.appearance.has_drawn_fill() {
+            blends.push(n.blend);
+        }
+    });
+    assert!(blends.contains(&BlendMode::Multiply), "{blends:?}");
+    assert!(!r.warnings.iter().any(|w| w.contains("blend separately")), "{:?}", r.warnings);
 }
 
 /// A disabled opacity mask stays with its objects, or goes on painted type alone that has no mask of its own.
@@ -15129,7 +15159,8 @@ fn an_instance_keeps_its_changes_to_type_and_to_an_object_after_it() {
         };
         assert!(r.unread.is_empty() && r.warnings.is_empty(), "{what}: {:?} {:?}", r.unread, r.warnings);
         let id = art(&r.doc)[0].id;
-        let fills: Vec<(vectorcraft_doc::NodeId, Vec<u32>)> = (what == "a fill for the characters").then(|| (id, vec![1])).into_iter().collect();
+        let filled = || (id, [vec![1]].into_iter().collect());
+        let fills: TypeFills = (what == "a fill for the characters").then(filled).into_iter().collect();
         assert_eq!(r.type_fills, fills, "{what}");
         assert_eq!(art(&r.doc)[0].extras().symbol_overrides, kept, "{what}");
     }
@@ -15142,6 +15173,21 @@ fn an_instance_keeps_its_changes_to_type_and_to_an_object_after_it() {
     assert!(r.unread.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.unread, r.warnings);
     assert!(r.type_fills.is_empty());
     assert_eq!(art(&r.doc)[0].extras().symbol_overrides, change(1, none(), none(), None, None));
+
+    // The later change takes the place of the first one also when an instance in an opacity mask, which has the
+    // fill, is read between them.
+    let label_at = |changes: &str| instance("Label", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + changes;
+    let green_type = instance_changes(&[("T", 1)]);
+    let in_mask = label_at(&green_type).replace("%_", "");
+    let mask = art_dictionary(&format!("/Mask :\nX=\n{in_mask}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,"));
+    let placed = label_at(&green_type) + &mask + &instance_changes(&[("T", 2)]);
+    let r = read_ok(&format!("{template}{}{filled}{unfilled}{}", symbols(&label), layer(&placed)));
+    let object = art(&r.doc)[0].clone();
+    assert_eq!(object.extras().symbol_overrides, change(1, none(), none(), None, None));
+    let mut masked = vec![];
+    object.extras().mask.as_ref().unwrap().art.walk(&mut |n| masked.extend(matches!(n.kind, NodeKind::SymbolInstance { .. }).then_some(n.id)));
+    assert_eq!(masked.len(), 1);
+    assert_eq!(r.type_fills, TypeFills::from([(masked[0], [vec![1]].into_iter().collect())]));
 }
 
 /// An instance leaves out, with a note, a change to type whose opaque drawn look shows beside it, as the look is an
@@ -15166,7 +15212,7 @@ fn an_instance_leaves_out_a_change_to_type_with_its_drawn_look_beside_it() {
         let r = read_ok(&format!("{template}{}{styles}{}", symbols(&label), layer(&placed)));
         assert_eq!(r.doc.symbols.len(), 1, "{what}: {:?}", r.warnings);
         let changes: Vec<_> = art(&r.doc)[0].extras().symbol_overrides.iter().map(|c| (c.path.clone(), c.opacity)).collect();
-        assert_eq!(changes, Vec::from_iter(kept.clone().map(|path| (path, Some(0.0)))), "{what}");
+        assert_eq!(changes, Vec::from_iter(kept.clone().map(|path| (path, Some(0.0)))), "{what}: {:?}", r.warnings);
         assert_eq!(r.warnings.iter().any(|w| w == INSTANCE_CHANGES_LEFT_OUT), kept.is_none(), "{what}: {:?}", r.warnings);
     }
 }
@@ -33854,7 +33900,7 @@ fn masked(x: f64) -> String {
     format!("0.5 0 0 0 k\n{}f\n", rect_path(x, x, x + 140.0, x + 140.0))
 }
 
-/// A layer's objects as a tree: `p` a path, `c` a clipping path, `o` a compound path, `g[…]` a
+/// A layer's objects as a tree: `p` a path, `c` a clipping path, `o` a compound path, `t` type, `g[…]` a
 /// group, `k[…]` a clipping group, `l[…]` a sublayer.
 fn mask_tree(nodes: &[Arc<Node>]) -> String {
     let one = |n: &Arc<Node>| match &n.kind {
@@ -33864,6 +33910,7 @@ fn mask_tree(nodes: &[Arc<Node>]) -> String {
         NodeKind::Path { clipping: true, .. } => "c".into(),
         NodeKind::Path { .. } => "p".into(),
         NodeKind::Compound { .. } => "o".into(),
+        NodeKind::Text(_) => "t".into(),
         k => format!("{k:?}"),
     };
     nodes.iter().map(one).collect::<Vec<_>>().join(" ")
@@ -33930,6 +33977,10 @@ fn a_multi_layer_mask_of_type_that_does_not_clip_leaves_its_objects_whole() {
         ("in a group with art after a path", "", format!("{path}*w\nu\n{some}{}U\n*W\n", masked(15.0)), Some(UNREAD_CMAP), true),
         ("in hidden wraparound text after a path", "", format!("{path}1 Xw\n*w\n{some}*W\n0 Xw\n"), Some(UNREAD_CMAP), true),
         ("in a group in a compound path", "", format!("*u\nu\n{some}U\n*U\n"), Some(UNREAD_CMAP), false),
+        // Type that stays in its wraparound text leaves a path before it as the mask, and is the mask without one.
+        ("around earlier wrap objects after a path", &wraps, format!("{path}*w\n{}*W\n", wrapped_area("7")), Some(MASK_NOT_CLIPPED), true),
+        ("in hidden wraparound text", "", format!("1 Xw\n*w\n{some}*W\n0 Xw\n"), Some(UNREAD_CMAP), false),
+        ("in a clipping group in wraparound text", "", format!("*w\nq\n{some}Q\n*W\n"), Some(UNREAD_CMAP), false),
     ] {
         let body =
             format!("{}{before}Mb\n{mask}Md\n{}{END7}{}{}MB\n{}{END7}", begin7("A", 1), masked(20.0), begin7("B", 1), masked(30.0), masked(150.0));
@@ -34233,6 +34284,67 @@ fn other_multi_layer_mask_operators() {
     assert_eq!(format!("{:?}", read7(&with_mi).doc.layers), plain);
 }
 
+/// Point type `chars` used as a mask, in a font with the CMap `cmap`.
+fn unread_mask_type(cmap: &str, chars: &str) -> String {
+    point_type("7 Tr", chars).replace("/_Helvetica", &format!("/_Test-W3-{cmap}"))
+}
+
+/// A multi-layer mask that is type with characters in a CMap that can't be read masks nothing in any layer, with a
+/// warning, and the file opens. The path or type painted last is the mask, whichever of them clips.
+#[test]
+fn a_multi_layer_mask_of_type_without_all_of_its_characters_masks_nothing() {
+    use super::super::text::UNREAD_CMAP;
+    use read::{PER_LAYER, UNREAD_MASK_NOT_CLIPPED};
+    let (part, none) = (unread_mask_type("GBT-EUC-H", "A\\326\\320"), unread_mask_type("GBT-H", "AB"));
+    let (path, whole) = (clip_rect([40.0, 40.0, 120.0, 120.0], false), unread_mask_type("GBT-EUC-H", "AB"));
+    for (what, mask, first, second, clips) in [
+        ("type with a character left", part.clone(), "t p", "p p", false),
+        ("type without characters", none.clone(), "p", "p p", false),
+        ("type in a compound path", format!("*u\n{part}*U\n"), "g[t] p", "p p", false),
+        ("type in wraparound text", format!("*w\n{part}*W\n"), "g[t] p", "p p", false),
+        ("type after type that clips in wraparound text", format!("*w\n{whole}{none}*W\n"), "t p", "p p", true),
+        ("type that clips after it in wraparound text", format!("*w\n{none}{whole}*W\n"), "k[t p]", "k[t p] p", false),
+        ("type in hidden wraparound text after a path", format!("{path}1 Xw\n*w\n{part}*W\n0 Xw\n"), "k[c g[t] p]", "k[c p] p", false),
+        ("type after a path", format!("{path}{none}"), "c p", "p p", true),
+        ("a path after type", format!("{part}{path}"), "k[c t p]", "k[c p] p", false),
+        ("type and a path in a compound path", format!("*u\n{none}{path}*U\n"), "k[o p]", "k[o p] p", false),
+        ("type in a group in wraparound text", format!("*w\nu\n{part}U\n*W\n"), "g[g[t]] p", "p p", false),
+    ] {
+        let body = format!("{}Mb\n{mask}Md\n{}{END7}{}{}MB\n{}{END7}", begin7("A", 1), masked(15.0), begin7("B", 1), masked(30.0), masked(150.0));
+        let r = read7(&body);
+        let expected = [("A".to_string(), first.to_string(), clips), ("B".to_string(), second.to_string(), false)];
+        assert_eq!(layer_trees(&r.doc), expected, "{what}");
+        let mut warnings = vec![UNREAD_CMAP, UNREAD_MASK_NOT_CLIPPED];
+        warnings.extend(second.contains('k').then_some(PER_LAYER));
+        assert_eq!(r.warnings, warnings, "{what}");
+    }
+}
+
+/// In a clipping group, type that doesn't clip is the multi-layer mask where type that clips would be: in a group that
+/// its clipping paths go out of, and after a path in the same wraparound text, whose copy clips the clipping group. Area
+/// type that stays in its wraparound text, after wrap objects, leaves the path before it as the mask. So does type in a
+/// clipping group of its own in a compound path.
+#[test]
+fn a_multi_layer_mask_of_unread_type_in_a_clipping_group_masks_nothing() {
+    let part = unread_mask_type("GBT-EUC-H", "A\\326\\320");
+    let area = wrapped_area("7").replace("/_Helvetica", "/_Test-W3-GBT-EUC-H").replace("(Around)", "(A\\326\\320)");
+    // Area type without a frame is point type, which goes out of its wraparound text after wrap objects too.
+    let (frameless, none) = (part.replace("0 To", "1 To"), unread_mask_type("GBT-H", "AB").replace("0 To", "1 To"));
+    let path = clip_rect([40.0, 40.0, 120.0, 120.0], false);
+    let square = masked(15.0);
+    for (what, before, mask, tree) in [
+        ("type in a group", "", format!("u\n{part}U\n"), "g[g[t] p p]"),
+        ("type after a path in wraparound text", "", format!("*w\n{path}{part}*W\n"), "k[c k[c t] p p]"),
+        ("area type after wrap objects", &format!("*w\n{square}*W\n"), format!("{path}*w\n{area}*W\n"), "g[g[p] k[c g[t] p] p]"),
+        ("frameless type after wrap objects", &format!("*w\n{square}*W\n"), format!("*w\n{frameless}*W\n"), "g[g[p] g[t] p p]"),
+        ("frameless type without characters", &format!("*w\n{square}*W\n"), format!("{path}*w\n{none}*W\n"), "k[c g[p] g[] p p]"),
+        ("type in a group in a compound path", "", format!("{path}*u\n{square}q\n{part}Q\n*U\n"), "g[k[c g[o g[t]] p] p]"),
+    ] {
+        let r = read7(&format!("{}q\n{before}Mb\n{mask}Md\n{square}MB\n{square}Q\n{END7}", begin7("A", 1)));
+        assert_eq!(layer_trees(&r.doc), [("A".to_string(), tree.to_string(), false)], "{what}: {:?}", r.warnings);
+    }
+}
+
 #[test]
 fn a_malformed_multi_layer_mask_is_an_error() {
     let path = format!("{}h\nW\nn\n", rect_path(40.0, 40.0, 120.0, 120.0));
@@ -34259,6 +34371,17 @@ fn a_malformed_multi_layer_mask_is_an_error() {
     ];
     for (why, body) in layered {
         let e = read(mask_stream7(&body).as_bytes()).unwrap_err();
+        assert!(e.contains("mask"), "{why}: {e}");
+    }
+    // Type that doesn't clip is a mask only where a clipping path would be one, and the operators keep their order.
+    let unread = unread_mask_type("GBT-EUC-H", "A\\326\\320");
+    for (why, art) in [
+        ("unread type that clips a group of its own", format!("Mb\nq\n{unread}{sq}Q\nMd\n{sq}MB\n")),
+        ("a second definition", format!("Mb\n{unread}Md\nMd\n{sq}MB\n")),
+        ("an end before the unread mask's definition", format!("Mb\n{unread}MB\n")),
+        ("a group crossing the unread mask's end", format!("Mb\n{unread}Md\nu\n{sq}MB\nU\n")),
+    ] {
+        let e = read(mask_stream7(&format!("{}{art}{END7}", begin7("A", 1))).as_bytes()).unwrap_err();
         assert!(e.contains("mask"), "{why}: {e}");
     }
     // Outside the layers, `Md` has nowhere to take its path from.

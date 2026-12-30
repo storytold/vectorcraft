@@ -657,7 +657,7 @@ fn fill_symbol_type(
 /// Clears instance fill and stroke overrides for type named by `fills` ([`ai::Structure::type_fills`])
 /// when any run overprints its fill, in the layers of `doc` and in the art `beside` them. Preserves other
 /// override fields, removes overrides that become empty, and records the omission in `notes`.
-pub(super) fn leave_out_overprinted_fills(doc: &mut Document, beside: Vec<&mut Node>, fills: &[(NodeId, Vec<u32>)], notes: &mut Vec<String>) {
+pub(super) fn leave_out_overprinted_fills(doc: &mut Document, beside: Vec<&mut Node>, fills: &ai::TypeFills, notes: &mut Vec<String>) {
     /// Clears fill and stroke on overrides that `dropped` identifies by instance ID and part path,
     /// removing those that become empty. Visits descendants and opacity masks in `n`.
     fn drop_changes(n: &mut Node, dropped: &HashMap<NodeId, HashSet<&[u32]>>) {
@@ -683,10 +683,6 @@ pub(super) fn leave_out_overprinted_fills(doc: &mut Document, beside: Vec<&mut N
     if fills.is_empty() {
         return;
     }
-    let mut parts: HashMap<NodeId, HashSet<&[u32]>> = HashMap::new();
-    for (id, at) in fills {
-        parts.entry(*id).or_default().insert(at);
-    }
     let mut symbols: HashMap<&str, &Node> = HashMap::new();
     for s in &doc.symbols {
         symbols.entry(&s.name).or_insert(&s.art);
@@ -695,11 +691,11 @@ pub(super) fn leave_out_overprinted_fills(doc: &mut Document, beside: Vec<&mut N
     for art in doc.layers.iter().map(|layer| &**layer).chain(beside.iter().map(|art| &**art)) {
         walk_with_masks(art, &mut |n| {
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-                && let Some(filled) = parts.get(&n.id)
+                && let Some(filled) = fills.get(&n.id)
                 && let Some(art) = symbols.get(symbol.as_str())
             {
                 let overprints = |n: &Node| matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill));
-                let over: HashSet<&[u32]> = filled.iter().copied().filter(|at| part(art, at).is_some_and(overprints)).collect();
+                let over: HashSet<&[u32]> = filled.iter().map(Vec::as_slice).filter(|at| part(art, at).is_some_and(overprints)).collect();
                 if !over.is_empty() {
                     dropped.insert(n.id, over);
                 }
@@ -1520,7 +1516,8 @@ mod tests {
                 layer.children_mut().unwrap().push(Arc::new(group));
             }
             let mut notes = vec![];
-            leave_out_overprinted_fills(&mut doc, beside.iter_mut().collect(), &[(id, vec![0])], &mut notes);
+            let fills = HashMap::from([(id, HashSet::from([vec![0]]))]);
+            leave_out_overprinted_fills(&mut doc, beside.iter_mut().collect(), &fills, &mut notes);
             let mut left = None;
             walk_with_masks(beside.first().unwrap_or(&doc.layers[0]), &mut |n| {
                 if n.id == id {

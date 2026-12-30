@@ -154,13 +154,12 @@ impl Reader<'_> {
                     kept.extend(list);
                 }
                 let id = n.id;
-                if !named.is_empty() {
-                    // Only the trailing entries belong to the instance just read.
-                    let start = self.type_fills.iter().rposition(|(owner, _)| *owner != id).map_or(0, |i| i + 1);
-                    let given = self.type_fills.split_off(start);
-                    self.type_fills.extend(given.into_iter().filter(|(_, path)| !named.contains(path)));
+                let mut filled = self.type_fills.remove(&id).unwrap_or_default();
+                filled.retain(|path| !named.contains(path));
+                filled.extend(type_fills);
+                if !filled.is_empty() {
+                    self.type_fills.insert(id, filled);
                 }
-                self.type_fills.extend(type_fills.into_iter().map(|path| (id, path)));
             }
         }
         if !all {

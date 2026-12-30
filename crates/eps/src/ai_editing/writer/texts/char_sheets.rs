@@ -258,7 +258,8 @@ impl TextDoc {
         };
         let paints = [color(&style.fill), color(&style.stroke)];
         // Without a stroke, its attributes draw nothing, but the style gives them to type it doesn't
-        // take the stroke from. A weight beside a stroke turned off says nothing: files give 0.
+        // take the stroke from. Beside a stroke turned off only the weight 0 is written: the reader
+        // takes any other for 0.
         let beside_none = style.stroke.is_none() && attrs.contains_key("stroke");
         if style.stroke.is_none() && !beside_none && !(0.0..MAX_WEIGHT).contains(&(style.stroke_width / scale)) {
             // One the reader takes for another weight.
@@ -306,7 +307,7 @@ impl TextDoc {
         kept.font_axes = style.font_axes.clone();
         let V::Dict(mut own) = self.char_features(&kept, false, scale) else { return (kept, vec![], false) };
         own.extend(unset(&own));
-        own.retain(|(k, _)| sets(&attrs, *k) && (*k != 63 || !beside_none));
+        own.retain(|(k, _)| sets(&attrs, *k) && (*k != 63 || !beside_none || style.stroke_width == 0.0));
         own.sort_by_key(|(k, _)| *k);
         (kept, own, held)
     }

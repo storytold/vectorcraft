@@ -490,11 +490,17 @@ impl Interp<'_> {
                         self.group_glyphs(start, &name);
                     }
                     None => {
-                        let ch = (&*name != ".notdef").then(|| any_char(&name).unwrap_or('\u{2022}'));
+                        let ch = if &*name == ".notdef" { None } else { any_char(&name) };
                         // In a CIDFont only named, the character is set as it is, not read through
                         // the CMap: one code, in a copy of the composite font.
                         let named = self.holding_codes(&[0], |it| {
                             let Some(mut named) = it.named_cid_font()? else { return Ok(false) };
+                            if ch.is_none() && &*name != ".notdef" {
+                                // A glyph that is left out doesn't move the point, also down a column.
+                                it.user_point()?;
+                                it.note_unnamed(&name, ch);
+                                return Ok(true);
+                            }
                             named.codes.push(0, ch.filter(|c| !c.is_control()));
                             it.show_named_cid(&named, &Spacing::Plain, Draw::Fill)?;
                             Ok(true)
@@ -1072,14 +1078,19 @@ impl Interp<'_> {
     }
 
     /// `glyphshow` of glyph `name`, which says character `ch`, in a font that isn't a Type 3 font:
-    /// the glyph of that name in the font program the file carries, else `ch` as it is.
+    /// the glyph of that name in the font program the file carries, else `ch` as it is. A name that says no
+    /// character is left out there, with a warning.
     fn show_glyph(&mut self, name: &str, ch: Option<char>) -> Res {
         self.spend(16)?;
         let carried = match self.g.font.clone() {
             Some(font) => self.embedded(&font)?.map(|data| (font, data)),
             None => None,
         };
-        let Some((font, data)) = carried else { return self.show_chars(None, vec![ch], &[0], &Spacing::Plain) };
+        let Some((font, data)) = carried else {
+            self.show_chars(None, vec![ch], &[0], &Spacing::Plain)?;
+            self.note_unnamed(name, ch);
+            return Ok(());
+        };
         let said = named_char(0, name);
         let gid = {
             let f = font.borrow();
@@ -1089,6 +1100,14 @@ impl Interp<'_> {
         self.spend(data.take_work())?;
         let ch = glyph.ch;
         self.show_chars(Some((data, vec![glyph])), vec![ch], &[0], &Spacing::Plain)
+    }
+
+    /// Glyph `name`, shown by name in a font that the file only names, is left out when it says no character
+    /// (`ch`). `.notdef` gives no warning.
+    fn note_unnamed(&mut self, name: &str, ch: Option<char>) {
+        if ch.is_none() && name != ".notdef" {
+            self.note_left_out(Unsure { no_glyph: true, ..Unsure::default() }, Draw::Fill);
+        }
     }
 
     /// [`Self::show_plain`] for codes `s` that stand for `chars`, with the glyphs of the font
