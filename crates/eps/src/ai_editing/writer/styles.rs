@@ -1980,9 +1980,9 @@ impl Writer<'_> {
 
     /// A stroke's basic filter: a color or a pattern, its line style, whether its dashes are aligned to
     /// corners and path ends (`BSDashAdj`), and its width profile as the arrays
-    /// `BSVariableWidthTValuesArray`, `BSLeftWidthsArray` and `BSRightWidthsArray`; a stroke
-    /// with a brush, the brush's filter ([`Self::brush_filter`]), and one inside or outside its path, a
-    /// Stroke Offset filter ([`stroke_start`]). A gradient within the stroke is an
+    /// `BSVariableWidthTValuesArray`, `BSLeftWidthsArray` and `BSRightWidthsArray`. A stroke
+    /// inside or outside its path gets a Stroke Offset filter ([`stroke_start`]) only without a brush.
+    /// A brushed stroke gets its brush's filter ([`Self::brush_filter`]). A gradient within the stroke is an
     /// instance on the stroke (`1 Bb`), placed on its outline or written at the style's angle.
     /// A graphic style's pattern keeps the transform stored in the style.
     /// `None` for other paint, a shifted profile that cannot be expressed in path

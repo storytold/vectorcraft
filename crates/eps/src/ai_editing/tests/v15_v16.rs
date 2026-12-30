@@ -121,6 +121,28 @@ fn aligned_strokes_with_newer_settings_stay_live_from_their_version_on() {
     }
 }
 
+/// An unlinked panel style with an inside stroke and a width profile is kept from version 15 on.
+#[test]
+fn an_unlinked_graphic_style_keeps_an_inside_stroke_with_a_profile_from_version_15_on() {
+    use vectorcraft_doc::StrokeAlign;
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 0.5), (0.5, 0.25, 0.75), (1.0, 0.0, 1.0)] });
+    let inside = StrokeLayer { align: StrokeAlign::Inside, profile, ..StrokeLayer::new(solid(SKY), 4.0) };
+    let ap = Appearance { items: vec![AppearanceItem::Stroke(inside)], ..Appearance::default() };
+    let mut style = vectorcraft_doc::GraphicStyle::new("Profiled Inside Stroke", ap.clone());
+    style.id = 7;
+    doc.graphic_styles.push(style);
+
+    let (_, back, warnings) = written_as(&doc, AiVersion::V14);
+    assert!(back.graphic_style("Profiled Inside Stroke").is_none());
+    assert!(warnings.iter().any(|w| w == writer::PANEL_STYLES), "{warnings:?}");
+
+    let (_, back, warnings) = written_as(&doc, AiVersion::V15);
+    let style = back.graphic_style("Profiled Inside Stroke").expect("the panel's style");
+    assert!(writer::same_appearance(&style.appearance, &ap), "{:?}", style.appearance);
+    assert!(!warnings.iter().any(|w| w == writer::PANEL_STYLES), "{warnings:?}");
+}
+
 /// An instance of a dynamic symbol that changes the fill of a part with a gradient stroke stays live
 /// in version 16. Version 15 writes the stroke as its filled outline, and the instance as its art.
 #[test]
