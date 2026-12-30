@@ -1167,6 +1167,7 @@ pub(crate) mod testutil {
             snap_to_glyph: false,
             glyph_snap: GlyphSnap::default(),
             corner_widgets: true,
+            edges: true,
             shape_widgets: true,
             radial_repeat_center: false,
             fill_active: true,
