@@ -12801,7 +12801,9 @@ not for brushed strokes, pattern paints, colorized images, placed files, live bl
 colors and objects with effects such as shadows or 3D, nor for what is below the paint in the same isolated group, nor
 for a symbol that is also drawn in type, in an isolated group or by an instance that repaints it, nor for the art of a
 symbol whose blend mode comes from the overrides of an instance. Several plates together and Overprint Preview show it
-for Multiply and Color Burn on paths, type and groups of them without effects or brushes, but with several plates not in a symbol that is also drawn in an isolated group. The faces
+for Multiply and Color Burn on paths, type and groups of them without effects or brushes, but with several plates not in a symbol that is also drawn in an isolated group. In a
+see-through group, or in type or a symbol instance with an opacity below 100%, overprinting fills, strokes and
+characters leave the ink below the group as solid as it is, unless the group isolates its blending. The faces
 that a 3D effect makes from an overprinting fill or stroke, and overprinting art in a symbol mapped onto them, knock
 out in both previews, as they do in exported and printed art; this rule is VectorCraft's own. A colorized
 image overprints as a whole: when one of its fills or strokes with an opacity above 0 draws a shape (Convert to Shape

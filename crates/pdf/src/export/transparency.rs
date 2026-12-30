@@ -1404,6 +1404,27 @@ mod tests {
         Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY })
     }
 
+    /// A writer that draws overprinting characters with Darken does not isolate a see-through group that
+    /// holds some, nor see-through type of its own, so that they meet the ink below.
+    #[test]
+    fn darkened_characters_keep_a_see_through_group_open() {
+        let d = Document::new(100.0, 100.0);
+        let set = crate::PdfSettings::default();
+        for overprint_fill in [false, true] {
+            let style = vectorcraft_doc::CharStyle { fill: Paint::solid(Color::BLACK), overprint_fill, ..Default::default() };
+            let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 40.0), "A", style);
+            let text = Node { opacity: 0.5, ..Node::new(NodeId(1), NodeKind::Text(Box::new(text))) };
+            let inside = Node { opacity: 1.0, ..text.clone() };
+            let group = Node { opacity: 0.5, ..Node::group(NodeId(2), vec![Arc::new(inside)]) };
+            for darken in [false, true] {
+                let mut ex = Exporter::new(&d, &set);
+                ex.set_darken_overprints(darken);
+                let found = [&text, &group].map(|n| isolates(&ex.symbols, n));
+                assert_eq!(found, [!(overprint_fill && darken); 2], "overprint {overprint_fill}, darken {darken}");
+            }
+        }
+    }
+
     /// Moving a placed file's art to its own origin can bring a pattern paint in a symbol within the
     /// PDF number limits, which writes the pattern as a tiling pattern.
     #[test]

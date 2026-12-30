@@ -203,11 +203,51 @@ pub(crate) struct PlacedInks {
     reads: u64,
     complete: bool,
     sources: PlacedSources,
-    /// `None` when the placed files bring no swatch.
+    /// The files that were not read in full ([`vectorcraft_doc::placed_document::PlacedSwatches::unread`]).
+    unread: Vec<u64>,
+    /// The swatches of the document, then those of the placed files; `None` when these bring none.
     joined: Option<Shared<Vec<Swatch>>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`PlacedInks::scan`] looked through a document on this thread.
+    pub(crate) static PLACED_INK_SCANS: Cell<usize> = const { Cell::new(0) };
+}
+
 impl PlacedInks {
+    /// Look in the placed `files` of `doc` for swatches. The same swatches as those of `was` keep their
+    /// allocation, which the art and tables made from them are compared by.
+    fn scan(doc: &Document, files: PlacedFiles, was: Option<&Self>) -> Self {
+        #[cfg(test)]
+        PLACED_INK_SCANS.set(PLACED_INK_SCANS.get() + 1);
+        let reads = reads_revision();
+        let found = vectorcraft_brush::with_placed_brushes(doc).placed_swatches(files);
+        let joined = (!found.swatches.is_empty()).then(|| {
+            let mut all = doc.swatches.clone();
+            all.extend(found.swatches);
+            was.and_then(|k| k.joined.clone()).filter(|was| *was == all).unwrap_or(all)
+        });
+        Self {
+            roots: doc.art_roots().cloned().collect(),
+            library: doc.unknown.clone(),
+            own: doc.swatches.clone(),
+            groups: doc.swatch_groups.clone(),
+            files,
+            inputs: doc.placed_inputs(),
+            reads,
+            complete: found.complete,
+            sources: found.sources,
+            unread: found.unread,
+            joined,
+        }
+    }
+
+    /// The files that were not read in full, and the swatches of the placed files.
+    fn brought(&self) -> (&[u64], &[Swatch]) {
+        (&self.unread, self.joined.as_ref().map_or(&[][..], |all| &all[self.own.len()..]))
+    }
+
     fn is_of(&self, doc: &Document, files: PlacedFiles) -> bool {
         self.files == files
             && Shared::ptr_eq(&self.own, &doc.swatches)
@@ -230,27 +270,7 @@ pub(crate) fn with_placed_inks(doc: &Document, opts: &RenderOptions, kept: &mut 
     }
     let files = if opts.progressive_placed && !cfg!(target_arch = "wasm32") { PlacedFiles::Held } else { PlacedFiles::Drawn };
     if kept.as_ref().is_none_or(|k| !k.is_of(doc, files)) {
-        let reads = reads_revision();
-        let found = vectorcraft_brush::with_placed_brushes(doc).placed_swatches(files);
-        let joined = (!found.swatches.is_empty()).then(|| {
-            let mut all = doc.swatches.clone();
-            all.extend(found.swatches);
-            // The same swatches as before keep their allocation, which the art and tables made from
-            // them are compared by.
-            kept.as_ref().and_then(|k| k.joined.clone()).filter(|was| *was == all).unwrap_or(all)
-        });
-        *kept = Some(PlacedInks {
-            roots: doc.art_roots().cloned().collect(),
-            library: doc.unknown.clone(),
-            own: doc.swatches.clone(),
-            groups: doc.swatch_groups.clone(),
-            files,
-            inputs: doc.placed_inputs(),
-            reads,
-            complete: found.complete,
-            sources: found.sources,
-            joined,
-        });
+        *kept = Some(PlacedInks::scan(doc, files, kept.as_ref()));
     }
     let swatches = kept.as_ref()?.joined.clone()?;
     let mut joined = doc.clone();
@@ -261,14 +281,27 @@ pub(crate) fn with_placed_inks(doc: &Document, opts: &RenderOptions, kept: &mut 
 /// Whether `new` and `old` differ in placed-file swatches or in the list of files that have not
 /// been read in full, in scan order. Adding, removing, or reordering an unread file counts as a
 /// change even when no swatch is known. The comparison reads no files and runs only in Separations Preview.
-pub(crate) fn placed_inks_changed(old: &Document, new: &Document, opts: &RenderOptions) -> bool {
-    let swatches = |doc: &Document| {
-        let found = vectorcraft_brush::with_placed_brushes(doc).placed_swatches(PlacedFiles::Held);
-        (found.unread, found.swatches)
+/// `kept` is what a canvas frame kept ([`with_placed_inks`]): it answers for `old` when it was made from
+/// it, and is then that of `new` for the next frame. The inks of files that a frame read stay as they are.
+pub(crate) fn placed_inks_changed(old: &Document, new: &Document, opts: &RenderOptions, kept: &mut Option<PlacedInks>) -> bool {
+    if !separates(opts) || (old.images.is_empty() && new.images.is_empty()) {
+        return false;
+    }
+    let files = PlacedFiles::Held;
+    let mut own = None;
+    let kept = if kept.as_ref().is_none_or(|k| k.files == files) { kept } else { &mut own };
+    let before = match kept.take() {
+        Some(k) if k.is_of(old, files) => k,
+        was => PlacedInks::scan(old, files, was.as_ref()),
     };
-    opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some())
-        && (!old.images.is_empty() || !new.images.is_empty())
-        && swatches(old) != swatches(new)
+    if before.is_of(new, files) {
+        *kept = Some(before);
+        return false;
+    }
+    let after = PlacedInks::scan(new, files, Some(&before));
+    let changed = before.brought() != after.brought();
+    *kept = Some(after);
+    changed
 }
 
 /// The swatches a placed file is separated with in the document that shows it.

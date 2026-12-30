@@ -1806,6 +1806,27 @@ fn composite_simulation_keeps_the_overprint_of_isolating_type_in_a_group() {
     assert_eq!(groups(true), groups(false) + 1);
 }
 
+/// Characters that overprint in a half-opaque group leave the ink below the group solid on a plate
+/// their color has no ink on. Those that knock out lighten it.
+#[test]
+fn overprinting_characters_in_a_half_opaque_group_keep_the_ink_below_on_separations() {
+    let lightened = |overprint_fill: bool| {
+        let fill = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+        let style = vectorcraft_doc::CharStyle { size: 48.0, fill, overprint_fill, ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), "Hi", style);
+        let text = Node::new(vectorcraft_doc::NodeId(902), NodeKind::Text(Box::new(text)));
+        let mut around = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(text)]);
+        around.opacity = 0.5;
+        let opts = PrintOptions { settings: settings(json!({"output": {"mode": "separations"}})), ..Default::default() };
+        let d = over_cyan(vec![around]);
+        let p = plan(&d, &opts).unwrap();
+        let cyan = render_region(&p.plates[0], Rect::new(0.0, 0.0, 200.0, 100.0), 1.0);
+        (0..200).filter(|x| cyan.over_white(*x, 50)[0] > 40).count()
+    };
+    assert_eq!(lightened(true), 0);
+    assert!(lightened(false) > 0);
+}
+
 /// A brushed stroke that overprints in a path that isolates blending covers the ink below the path
 /// on a plate its color has no ink on, where its gray is paper white.
 #[test]

@@ -1377,8 +1377,9 @@ fn print_inner(
         // Composite output keeps overprints as the Advanced option says (plates darken them).
         ex.overprint = !separations && pdf.advanced.overprint == Overprint::Preserve;
         // Draw overprinting characters with the same blend as their appearance rows.
-        ex.darken_overprints =
-            separations || (opts.settings.output.mode == OutputMode::Composite && opts.settings.advanced.overprints == PrintOverprints::Simulate);
+        ex.set_darken_overprints(
+            separations || (opts.settings.output.mode == OutputMode::Composite && opts.settings.advanced.overprints == PrintOverprints::Simulate),
+        );
         // Composite output shows the RGB and Lab stops of a spot gradient as they are. A file that the
         // output device separates keeps the inks.
         ex.shown_colors = opts.settings.output.mode == OutputMode::Composite;

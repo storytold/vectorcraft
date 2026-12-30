@@ -96,6 +96,12 @@ impl SymbolOverride {
         alone.appearance.items.iter().any(|i| blends(i) && !i.paint().is_none())
     }
 
+    /// Whether this override paints a character fill or stroke of type `n` that overprints.
+    fn paints_overprinting_characters(&self, n: &Node) -> bool {
+        let [fills, strokes] = [&self.fill, &self.stroke].map(|p| p.as_ref().is_some_and(|p| !p.is_none()));
+        matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| fills && r.style.overprint_fill || strokes && r.style.overprint_stroke))
+    }
+
     /// Whether this override's paints can paint object `n` farther past its shape than its own do: a
     /// stroke on one without a stroke, or a contour gradient that grows farther. `false` for symbol
     /// instances and images, which draw no stroke that an override gives them.
@@ -1273,8 +1279,9 @@ pub fn art_effects(n: &Node) -> Vec<Effect> {
 
 /// Whether one of `overrides` makes an object of symbol art `art` blend with the art below the
 /// instance: it gives the object a blend mode other than Normal, or it gives a paint to a fill or
-/// stroke that has one. Not for an object that is hidden or in one that is, or in one that isolates.
-pub(crate) fn adds_blend(art: &Node, overrides: &[SymbolOverride]) -> bool {
+/// stroke that has one, or to characters that overprint when these are drawn with Darken
+/// (`darkens_characters`). Not for an object that is hidden or in one that is, or in one that isolates.
+pub(crate) fn adds_blend(art: &Node, overrides: &[SymbolOverride], darkens_characters: bool) -> bool {
     overrides.iter().any(|o| {
         let blends = o.blend.is_some_and(|b| b != BlendMode::Normal);
         let paints = o.paints() && [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none());
@@ -1287,7 +1294,7 @@ pub(crate) fn adds_blend(art: &Node, overrides: &[SymbolOverride]) -> bool {
             let Some(member) = member.filter(|c| c.visible) else { return false };
             n = member;
         }
-        blends || (!n.isolate && o.paints_a_blend(n))
+        blends || (!n.isolate && (o.paints_a_blend(n) || (darkens_characters && o.paints_overprinting_characters(n))))
     })
 }
 
