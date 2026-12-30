@@ -514,7 +514,6 @@ impl VectorcraftApp {
             screen: self.screen_frame(),
             artboard: self.view().map_or(0, |v| v.artboard),
             ruler_ticks: crate::canvas::rulers::video_ticks(self, zoom),
-            precise: self.precise_cursors(),
             // The handle side the canvas draws the bounding box's handles from, so that a press takes the whole drawn
             // handle.
             theme_handle_side: self.canvas.theme_handle_side.map_or(vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE, f64::from),
@@ -523,7 +522,7 @@ impl VectorcraftApp {
 
     /// Whether the drawing tools show precise cursors: General › Use Precise Cursors is on, or Caps Lock is
     /// (`Session::caps_lock`, which the canvas keeps at the host's state and `view.capsLock` sets). The canvas's pointer
-    /// and the tools' brush tips both follow it.
+    /// follows it.
     pub(crate) fn precise_cursors(&self) -> bool {
         self.session.prefs.use_precise_cursors || self.session.caps_lock
     }

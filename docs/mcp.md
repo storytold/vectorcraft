@@ -20606,7 +20606,7 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   keeps them; a value that is not true or false is refused. The value used joins the command's journal entry; a saved
   step without `includeClipGroups` takes clip groups apart, as it did when it was recorded. An Ungroup step that
   `ui.action.insertMenuItem` inserts holds `includeClipGroups` as the preference sets it at insertion.
-- `usePreciseCursors`: the drawing tools' pointers (the Pen, Pencil, Paintbrush, Lasso, Eyedropper, Slice, Blend, Objects on Path and other tools with a pointer of their own) are a crosshair.
+- `usePreciseCursors`: the drawing tools' pointers (the Pen, Pencil, Paintbrush, Lasso, Eyedropper, Slice, Blend, Objects on Path and other tools with a pointer of their own) are a crosshair. The outline of the brush tip that the Blob Brush, the Eraser and the liquify tools show at the pointer stays round it.
 - `snapToPointTolerance` (1–8 px, 2 by default): with View › Snap to Point on and Smart Guides off (desktop app), the
   point a selection is dragged by, a drawn point and a transform tool's reference point land on an anchor or a ruler
   guide that near. A dragged selection, a drawn point and a dragged reference point show none of the Smart Guides labels
