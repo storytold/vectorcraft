@@ -3379,8 +3379,9 @@ fn leave_out_instance_art(nested: Option<u64>) {
 struct InstanceArtRefused;
 
 /// Recolors the object and bakes its effects. A symbol instance's own effects are charged before
-/// baking the effects in its recolored art. `steps_refused`: `n` is a blend whose steps
-/// [`bake_blend_steps`] refused.
+/// baking the effects in its recolored art. An instance inside the art of another stays as it is at the
+/// depth limit and once the nested art of the export passes [`crate::SYMBOL_ART_MAX_NODES`].
+/// `steps_refused`: `n` is a blend whose steps [`bake_blend_steps`] refused.
 fn bake_adjustment(
     d: &mut Document,
     n: &Node,
@@ -3393,10 +3394,31 @@ fn bake_adjustment(
         leave_out_instance_art(None);
         return Err(InstanceArtRefused);
     }
+    // Inside the art of another instance, the count from before the art, which counts as it does in
+    // [`bake_through_outlines`]. An instance without room costs no copy of its symbol's art.
+    let nested = (instance && INSTANCE_DEPTH.get() > 0).then(|| NESTED_NODES.get());
+    if let Some(before) = nested {
+        let placed = match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => d.symbols.iter().find(|s| s.name == *symbol).map_or(0, |s| s.art.count() as u64),
+            _ => 0,
+        };
+        let spent = before.saturating_add(placed);
+        let full = spent.saturating_add(NESTED_DROPPED.get()) > crate::SYMBOL_ART_MAX_NODES;
+        if full || INSTANCE_DEPTH.get() >= vectorcraft_doc::depth::MAX_DEPTH {
+            leave_out_instance_art(None);
+            return Err(InstanceArtRefused);
+        }
+        NESTED_NODES.set(spent);
+    }
     let symbol = symbol_art_for_bake(d, n);
-    let Some(m) = copies::adjusted(d, n, symbol.clone()) else { return Ok(None) };
+    let Some(m) = copies::adjusted(d, n, symbol.clone()) else {
+        if let Some(before) = nested {
+            NESTED_NODES.set(before);
+        }
+        return Ok(None);
+    };
     if instance && !charge_instance_art(&m, symbol.as_ref()) {
-        leave_out_instance_art(None);
+        leave_out_instance_art(nested);
         return Err(InstanceArtRefused);
     }
     if steps_refused {
@@ -3415,6 +3437,9 @@ fn bake_adjustment(
         leave_out_instance_art(None);
         // Keep the adjusted colors and leave the effects in the symbol's art live.
         baked = m;
+    }
+    if nested.is_some() && !instance_art_fits(&baked, nested, false) {
+        return Err(InstanceArtRefused);
     }
     own_piece_ids(d, &mut baked);
     Ok(Some(baked))

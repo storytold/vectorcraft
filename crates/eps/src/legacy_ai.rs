@@ -1366,7 +1366,7 @@ fn loses_hidden_symbol_art<'a>(doc: &'a Document, source: &Document, roots: Vec<
     }
     let (mut cut, mut reshaped) = (vec![], vec![]);
     for root in roots {
-        expanding_instances(root, omit, false, &mut cut, &mut reshaped);
+        expanding_instances(root, omit, (false, false), &mut cut, &mut reshaped);
     }
     let cut = symbols_shown(doc, cut, Some(true));
     let reshaped = if own_geometry { symbols_shown(doc, reshaped, Some(omit)) } else { HashSet::new() };
@@ -1401,18 +1401,27 @@ fn instance_expands_as_art(n: &Node) -> bool {
                 .all(|fx| fx.is_below()))
 }
 
-/// Collect instances replaced by Pathfinder and instances expanded by their own appearance.
-fn expanding_instances<'a>(n: &'a Arc<Node>, omit: bool, replacing: bool, cut: &mut Vec<&'a Arc<Node>>, reshaped: &mut Vec<&'a Arc<Node>>) {
+/// Collect instances replaced by Pathfinder and instances expanded by their own appearance or by the
+/// effects of a layer or group around them (`reached`).
+fn expanding_instances<'a>(
+    n: &'a Arc<Node>,
+    omit: bool,
+    (replacing, reached): (bool, bool),
+    cut: &mut Vec<&'a Arc<Node>>,
+    reshaped: &mut Vec<&'a Arc<Node>>,
+) {
     if !is_written(n, omit) {
         return;
     }
     match &n.kind {
         NodeKind::SymbolInstance { .. } if replacing && n.visible => cut.push(n),
-        NodeKind::SymbolInstance { .. } if instance_expands_as_art(n) => reshaped.push(n),
+        NodeKind::SymbolInstance { .. } if reached || instance_expands_as_art(n) => reshaped.push(n),
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
             let replacing = (replacing && n.visible) || vectorcraft_effects::cuts_members(n);
+            let effects = &n.appearance.effects;
+            let reached = reached || vectorcraft_effects::reaches_instances(effects) || vectorcraft_effects::color_map(effects).is_some();
             for child in art_children(n) {
-                expanding_instances(child, omit, replacing, cut, reshaped);
+                expanding_instances(child, omit, (replacing, reached), cut, reshaped);
             }
         }
         _ => {}

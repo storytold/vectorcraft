@@ -2343,6 +2343,8 @@ struct AppearanceSkip {
     clip_reservations: HashMap<NodeId, Room>,
     /// IDs of each separated clipping region being checked for wrap loss.
     clip_regions: Vec<HashSet<NodeId>>,
+    /// The symbols whose instances with color adjustments are being expanded, the outermost first.
+    adjusted_symbols: Vec<String>,
 }
 
 impl AppearanceSkip {
@@ -3490,8 +3492,37 @@ fn without_idle_pathfinder(n: &Node) -> Option<Node> {
     Some(n)
 }
 
-/// Expand an ordinary node after separating any expandable type-path appearance.
+/// Expand an ordinary node after separating any expandable type-path appearance. The art of a symbol
+/// instance with a color adjustment holds instances with that adjustment too, which expand in turn. One
+/// inside the art of its own symbol, where the canvas draws nothing, stays an instance. So does one
+/// [`vectorcraft_doc::depth::MAX_DEPTH`] such instances deep, which counts as an effect left.
 fn expanded_art(
+    d: &mut Document,
+    n: Node,
+    brushes: &[vectorcraft_brush::Brush],
+    skip: &mut AppearanceSkip,
+    out: &mut Vec<Listed>,
+    raster: &mut RasterBudget,
+) -> Option<Node> {
+    let symbol = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } if effects::has_adjustment(&n) => symbol.clone(),
+        _ => return expanded_effects(d, n, brushes, skip, out, raster),
+    };
+    if skip.adjusted_symbols.contains(&symbol) {
+        return None;
+    }
+    if skip.adjusted_symbols.len() >= vectorcraft_doc::depth::MAX_DEPTH {
+        raster.effects_left += 1;
+        return None;
+    }
+    skip.adjusted_symbols.push(symbol);
+    let art = expanded_effects(d, n, brushes, skip, out, raster);
+    skip.adjusted_symbols.pop();
+    art
+}
+
+/// [`expanded_art`] of `n` whatever symbols it is in the art of.
+fn expanded_effects(
     d: &mut Document,
     mut n: Node,
     brushes: &[vectorcraft_brush::Brush],
@@ -3846,12 +3877,33 @@ fn holds_plugin_effect(d: &Document, n: &Node, in_art: bool, seen: &mut HashSet<
         if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
             symbols.push(symbol.clone());
         }
+        // The effects of a group or layer make art of the instances in it that have no effects: a color
+        // adjustment reaches all of them, and geometry effects reach the ones that contribute visible art.
+        if !in_art && c.children().is_some_and(|children| !children.is_empty()) {
+            let around = &c.appearance.effects;
+            let hidden = effects::color_map(around).is_some();
+            if hidden || effects::reaches_instances(around) {
+                note_member_symbols(c, hidden, false, keep, &mut symbols);
+            }
+        }
     });
     holds
         || (!in_art && rasterizes_plugin_effect(d, n, &mut std::collections::HashSet::new()))
         || symbols.into_iter().any(|name| {
             seen.insert(name.clone()) && d.symbols.iter().find(|s| s.name == name).is_some_and(|s| holds_plugin_effect(d, &s.art, true, seen, keep))
         })
+}
+
+/// Add to `symbols` the names of the symbols whose instances `n` holds at any depth, those of `keep` and
+/// their members aside. Hidden members count with `hidden` or when they contribute to blend steps.
+fn note_member_symbols(n: &Node, hidden: bool, in_blend: bool, keep: &HashSet<NodeId>, symbols: &mut Vec<String>) {
+    let blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+    for c in n.children().into_iter().flatten().filter(|c| (hidden || blend || c.visible) && !keep.contains(&c.id)) {
+        if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
+            symbols.push(symbol.clone());
+        }
+        note_member_symbols(c, hidden, blend, keep, symbols);
+    }
 }
 
 /// [`holds_plugin_effect`] of target `id` of `d` where it is: one that is a clipping path, or in

@@ -4652,7 +4652,7 @@ fn a_color_adjustment_keeps_the_crop_marks_on_copies_in_registration() {
         [(vec![crop_marks(), invert(), copies("moveH")], 2, 2), (vec![crop_marks(), invert(), copies("moveH"), crop_marks(), copies("moveV")], 6, 4)];
     for (effects, sets, squares) in cases {
         for n in [square(386, effects.clone()), group(386, vec![square(387, vec![])], effects)] {
-            let art = crate::adjust(&evaluated(&n), None, &|_| None, &mut |_, _| None, &|_| true).unwrap();
+            let art = crate::adjust(&evaluated(&n), &[], &|_| None, &mut |_, _| None, &|_| true).unwrap();
             let (mut marks, mut lines, mut fills) = (0, 0, vec![]);
             art.walk(&mut |c| {
                 if c.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME) {

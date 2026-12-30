@@ -1339,10 +1339,10 @@ fn only_drawn_row(ap: &Appearance) -> Option<usize> {
 
 /// The side of the key whose only drawn row is a fill when the other key's only drawn row is a
 /// stroke, as [`Lerp::with_rings`] takes them: solid or non-contour gradient source paints, no row
-/// or object-level effects on either key, and a stroke with no brush, dashes, or width profile.
-/// A stroke gradient laid along or across the path is refused.
+/// effects and no object-level effects but color adjustments on either key, and a stroke with no
+/// brush, dashes, or width profile. A stroke gradient laid along or across the path is refused.
 fn ring_fill_side(a: &Appearance, b: &Appearance) -> Option<Side> {
-    if !a.effects.is_empty() || !b.effects.is_empty() {
+    if has_shape_effects(a) || has_shape_effects(b) {
         return None;
     }
     let paints = |p: &Paint| match p {
@@ -1492,11 +1492,22 @@ fn blends_edges(x: &StrokeLayer, y: &StrokeLayer) -> bool {
 }
 
 /// Whether `ap` or a fill or stroke of it has effects. Those of an object or a fill can read the
-/// object's top stroke, which would be only part of a stroke that a step draws as two. The ones that
-/// Don't Fill Open Paths gives a fill ([`crate::open_fills::is_part_effect`]) read no stroke.
+/// object's top stroke, which would be only part of a stroke that a step draws as two. The color
+/// adjustments of an object ([`only_recolors`]) read no stroke, and neither do the effects that
+/// Don't Fill Open Paths gives a fill ([`crate::open_fills::is_part_effect`]).
 fn has_effects(ap: &Appearance) -> bool {
     let reads = |e: &crate::Effect| !crate::open_fills::is_part_effect(&e.id);
-    !ap.effects.is_empty() || ap.items.iter().any(|item| item.effects().iter().any(reads))
+    has_shape_effects(ap) || ap.items.iter().any(|item| item.effects().iter().any(reads))
+}
+
+/// Whether `ap` has object-level effects other than color adjustments.
+fn has_shape_effects(ap: &Appearance) -> bool {
+    ap.effects.iter().any(|e| !only_recolors(&e.id))
+}
+
+/// Is effect `id` a color adjustment, which changes the paints of an object one by one and nothing else?
+pub fn only_recolors(id: &str) -> bool {
+    id.starts_with("adjust.") || matches!(id, "addon.color.desaturate" | "addon.color.duotone" | "addon.color.exposure" | "addon.color.invert")
 }
 
 /// Whether the steps between two paths drawn as `a` and `b`, whose strokes run as `closure` says, can blend
@@ -7534,9 +7545,10 @@ impl Lerp {
     /// ([`split_reaches`] draws it, and [`blends_edges`] lists what the two strokes need). Strokes
     /// pair as in [`lerp_appearance`]. Other strokes, and every stroke with `on` false, take the
     /// nearer key's alignment. So do the strokes of a pair with an open contour, of a pair with
-    /// effects on a key or on one of its rows, of a pair whose width profiles are long enough to
-    /// count toward the step limit ([`profile_weight`]), and of a pair that steps as rings
-    /// ([`Self::with_rings`]). Members of groups follow the same rule pair by pair.
+    /// effects on a key, other than its color adjustments, or on one of its rows, of a pair whose
+    /// width profiles are long enough to count toward the step limit ([`profile_weight`]), and of a
+    /// pair that steps as rings ([`Self::with_rings`]). Members of groups follow the same rule pair
+    /// by pair.
     pub fn with_stroke_edges(mut self, on: bool) -> Self {
         self.set_stroke_edges(on);
         self
@@ -12545,6 +12557,25 @@ mod tests {
                 assert_eq!(r.appearance.stroke().map(|s| s.align), Some(StrokeAlign::Inside));
             }
         }
+    }
+
+    /// A color adjustment of a key reads neither its fill nor its stroke, so the steps are the rings, and
+    /// have the stroke edges, that they have without it.
+    #[test]
+    fn a_color_adjustment_keeps_rings_and_stroke_edges() {
+        let adjusted = |mut n: Node| {
+            n.appearance.effects.push(crate::Effect { id: "adjust.levels".into(), params: serde_json::Value::Null, visible: true });
+            n
+        };
+        let filled = smooth_key((0.0, 0.0), (40.0, 40.0), Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 1.0);
+        let stroked = smooth_key((200.0, 0.0), (40.0, 40.0), Paint::None, Paint::solid(Color::BLACK), 4.0);
+        let ring = Lerp::new(&adjusted(filled), &adjusted(stroked), (None, None)).with_rings(true).at(0.5);
+        assert!(ring.appearance.fill_paint().is_none(), "{:?}", ring.appearance);
+        assert_eq!(ring.appearance.stroke().map(|s| s.align), Some(StrokeAlign::Inside));
+
+        let (inside, outside) = (aligned_key(0.0, 4.0, StrokeAlign::Inside), aligned_key(200.0, 8.0, StrokeAlign::Outside));
+        let step = Lerp::new(&adjusted(inside), &adjusted(outside), (None, None)).with_stroke_edges(true).at(0.25);
+        assert_eq!(stroke_rows(&step), [(StrokeAlign::Inside, 3.0), (StrokeAlign::Center, 4.0)]);
     }
 
     /// A black stroke of `width` with `align` on a square of side 40 centered at `x`, with no fill.

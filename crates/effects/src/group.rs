@@ -46,8 +46,9 @@ use crate::reshape::{MarkedCharacterStrokes, SymbolNodes};
 mod clipped;
 mod three_d;
 pub(crate) use three_d::{
-    art_members, drawn_mask_follows, draws_as_member, ends_paths_only, keeping_three_d_members, limiting_dropped_work, mask_shows_faces,
-    measured_bounds, measuring_beside_members, source_member, stays, take_measured_art, taken_from_around, with_three_d_members_drawn,
+    art_members, draw_placed_three_d, drawn_mask_follows, draws_as_member, ends_paths_only, keeping_three_d_members, limiting_dropped_work,
+    mask_shows_faces, measured_bounds, measuring_beside_members, source_member, stays, take_measured_art, taken_from_around,
+    with_three_d_members_drawn,
 };
 pub use three_d::{
     counting_three_d_members, drawing_three_d_members, evaluate_container_unprojected, has_paths_only_effects_around, keeps_members_three_d,
@@ -4919,8 +4920,9 @@ fn pinned_own_appearance(doc: &Document, n: &Node) -> Option<Appearance> {
 /// compound path count toward the limit below. A group or layer in a clipping path that has
 /// geometry effects of its own is walked twice, once for its members' effects and once for its
 /// own, and its members count each time. A symbol instance without geometry effects of its own becomes
-/// the art it places under an effect other than Transform ([`draw_plain_instance`]) and otherwise stays as
-/// it is, as do the other objects that `own_effects_art` leaves alone, and so do an object, and a group
+/// the art it places under an effect that reshapes that art ([`reaches_instances`],
+/// [`draw_plain_instance`]) and otherwise stays as it is, as do
+/// the other objects that `own_effects_art` leaves alone, and so do an object, and a group
 /// or layer with everything in it, that still have a 3D effect: [`with_three_d_members_drawn`] made the
 /// art of the others before. Without `doc`, which evaluates only the region that
 /// clipping art covers, images and all symbol instances stay too. Calls nested in one another,
@@ -5195,9 +5197,12 @@ fn takes_placed_copies(is_image: bool, nodes: u64) -> bool {
 fn draw_plain_instance(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) -> bool {
     let n: &Node = c;
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
-    let Some(doc) = doc.filter(|_| crate::reshape::ReshapedInstances::on()) else { return false };
-    let stays = || instances_stay() || DrawnPlaced::stays(n) || !DrawnPlaced::has_room(1);
-    if crate::reshape::has_own_effects_art(n) || crate::has_solid(n) || crate::has_revolve(n) || stays() {
+    let Some(doc) = doc.filter(|_| is_reached(n)) else { return false };
+    if instances_stay() || DrawnPlaced::stays(n) {
+        return false;
+    }
+    if !DrawnPlaced::has_room(1) {
+        crate::reshape::note_inline_art_left(|| true);
         return false;
     }
     if doc.symbols.iter().find(|s| s.name == *symbol).is_some_and(|s| keeps_plain_instances(doc, s)) {
@@ -5209,12 +5214,25 @@ fn draw_plain_instance(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) -
     true
 }
 
+/// Is `n` a symbol instance without geometry effects of its own whose art an effect around it reshapes
+/// ([`crate::reshape::ReshapedInstances`])?
+fn is_reached(n: &Node) -> bool {
+    let instance = crate::reshape::ReshapedInstances::on() && matches!(n.kind, NodeKind::SymbolInstance { .. });
+    instance && !crate::reshape::has_own_effects_art(n) && !crate::has_solid(n) && !crate::has_revolve(n)
+}
+
+/// Do visible `effects` reshape the art of the symbol instances under them, so that each becomes that art
+/// first? A Transform effect moves an instance as one object, and the effects that keep only the open or
+/// closed subpaths of a path leave it as it is.
+pub fn reaches_instances(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible && crate::is_geometry(&e.id) && e.id != "distort.transform" && !open_fills::is_part_effect(&e.id))
+}
+
 /// Do the instances of `symbol`, one of `doc`, that have no geometry effects of their own stay instances
 /// under an effect that reshapes the art of others ([`draw_plain_instance`])? They do when the symbol shows
-/// an object with a 3D effect ([`symbol_holds_three_d`]), which keeps them live
-/// ([`three_d::keeps_members_three_d`]), and when it shows itself ([`symbol_shows_itself`]).
+/// itself ([`symbol_shows_itself`]).
 pub(crate) fn keeps_plain_instances(doc: &Document, symbol: &vectorcraft_doc::Symbol) -> bool {
-    symbol_holds_three_d(doc, &symbol.art) || symbol_shows_itself(doc, symbol)
+    symbol_shows_itself(doc, symbol)
 }
 
 /// Does the art of `symbol`, one of `doc`, show that symbol again, itself or through other symbols, those in
@@ -5287,67 +5305,6 @@ fn symbol_shows_itself(doc: &Document, symbol: &vectorcraft_doc::Symbol) -> bool
     themselves.first().is_some_and(|found| *found)
 }
 
-/// Does `art`, that of a symbol in `doc`, hold an object with a 3D effect, itself or in the symbols of the
-/// instances with geometry effects of their own in it, at any depth? An instance without such effects is
-/// asked about when it is reached itself ([`draw_plain_instance`]). While a [`members_as_drawn`] call
-/// runs, what is found of each symbol is kept.
-fn symbol_holds_three_d(doc: &Document, art: &Arc<Node>) -> bool {
-    /// Does `n` hold such an object itself? The symbols of those instances go in `shown`.
-    fn holds<'a>(n: &'a Node, shown: &mut Vec<&'a str>) -> bool {
-        if crate::has_solid(n) || crate::has_revolve(n) {
-            return true;
-        }
-        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-            && crate::reshape::has_own_effects_art(n)
-        {
-            shown.push(symbol);
-        }
-        n.children().into_iter().flatten().any(|c| holds(c, shown))
-    }
-    let keep = DRAWN.get().0 > 0;
-    let known = |art: &Arc<Node>| {
-        let key = Arc::as_ptr(art) as usize;
-        THREE_D_SYMBOLS.with_borrow(|known| known.get(&key).filter(|_| keep).map(|(_, found)| *found))
-    };
-    // The art of each symbol reached, once, with the place in this list of the art that shows it.
-    let mut reached: Vec<(&Arc<Node>, Option<usize>)> = vec![(art, None)];
-    let mut names: HashSet<&str> = HashSet::new();
-    let mut holder = None;
-    let mut at = 0;
-    while let Some(&(art, _)) = reached.get(at) {
-        let mut shown = vec![];
-        if known(art).unwrap_or_else(|| holds(art, &mut shown)) {
-            holder = Some(at);
-            break;
-        }
-        for name in shown {
-            if names.insert(name)
-                && let Some(s) = doc.symbols.iter().find(|s| s.name == name)
-            {
-                reached.push((&s.art, Some(at)));
-            }
-        }
-        at += 1;
-    }
-    if keep {
-        THREE_D_SYMBOLS.with_borrow_mut(|known| {
-            let mut learn = |art: &Arc<Node>, found| known.insert(Arc::as_ptr(art) as usize, (art.clone(), found));
-            if holder.is_none() {
-                for (art, _) in &reached {
-                    learn(art, false);
-                }
-            }
-            // The art that shows the holder, directly or through others, holds the object too.
-            let mut next = holder;
-            while let Some(&(art, around)) = next.and_then(|at| reached.get(at)) {
-                learn(art, true);
-                next = around;
-            }
-        });
-    }
-    holder.is_some()
-}
-
 /// What `probe` finds from art that it makes and drops. That art names no places, and the enclosing
 /// evaluation keeps its work allowances and its loss reports.
 pub(crate) fn probing_art<T>(probe: impl FnOnce() -> T) -> T {
@@ -5399,7 +5356,7 @@ fn source_nodes(doc: &Document, symbol: &str) -> usize {
 }
 
 /// The art of symbol instance `n` with its own geometry effects, if it has any, applied
-/// ([`crate::reshape::drawn_object_art`]), its linked opacity mask drawn as those of other members are
+/// ([`crate::reshape::instance_effects_art`]), its linked opacity mask drawn as those of other members are
 /// ([`has_undrawn_mask`]). The art that its symbol places counts toward the total of
 /// [`DrawnPlaced`] before it is made, and what the instance's effects make of it after, with the
 /// instances nested in the symbol counting their own art. Both checks include any raster-effect
@@ -5464,7 +5421,7 @@ fn drawn_instance(doc: &Document, n: &Node, masks: bool, wrapper_nodes: u64) -> 
         crate::bake::nested_back_to(nested);
         return None;
     }
-    let art = crate::reshape::drawn_object_art(Some(doc), &source);
+    let art = crate::reshape::instance_effects_art(doc, &source);
     // The images in the art are part of what the symbol draws.
     DRAWN_IMAGES.set(images);
     let art = art?;
@@ -5544,6 +5501,8 @@ pub(crate) fn has_placed_mask(n: &Node) -> bool {
 /// first ([`DrawnPlaced::stays`]).
 pub(crate) fn has_undrawn_mask(n: &Node) -> bool {
     let Some(mask) = n.extras().mask.as_deref().filter(|m| m.linked) else { return false };
+    // As [`drawn_mask`] draws it.
+    let _instances = crate::reshape::ReshapedInstances::leave();
     let keeps = crate::has_solid(n)
         || crate::has_revolve(n)
         || (!is_container(n)
@@ -5607,7 +5566,7 @@ fn is_undrawn_shown(n: &Node) -> bool {
         return true;
     }
     if !is_container(n) {
-        return crate::reshape::has_own_effects_art(n);
+        return crate::reshape::has_own_effects_art(n) || is_reached(n);
     }
     !crate::has_solid(n) && !crate::has_revolve(n) && (has_pathfinder(n) || !crate::reshape::geometry_effects(n).is_empty() || holds_undrawn(n))
 }
@@ -5633,10 +5592,6 @@ thread_local! {
     /// How many [`members_as_drawn`] calls are running, one inside another, and how many members
     /// they have visited since the outermost one started.
     static DRAWN: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };
-
-    /// Whether the art of each symbol that those calls looked at shows an object with a 3D effect, by the
-    /// address of that art, which the entry keeps ([`symbol_holds_three_d`]).
-    static THREE_D_SYMBOLS: RefCell<HashMap<usize, (Arc<Node>, bool)>> = RefCell::new(HashMap::new());
 
     /// Whether each symbol that those calls looked at shows itself, by the address of its art, which the
     /// entry keeps, and its name ([`symbol_shows_itself`]).
@@ -5909,7 +5864,6 @@ impl Drop for DrawnFrame {
             d.set((frames.saturating_sub(1), members));
         });
         if DRAWN.get().0 == 0 {
-            THREE_D_SYMBOLS.take();
             SHOW_THEMSELVES.take();
         }
     }

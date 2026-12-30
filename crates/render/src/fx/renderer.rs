@@ -1390,7 +1390,7 @@ impl Renderer {
         let original = f.unseparated.and_then(|symbols| {
             let doc = symbols.document();
             let source = f.unseparated_node(a.id)?;
-            let outer = matches!(source.kind, NodeKind::SymbolInstance { .. }).then(|| effects::color_map(&source.appearance.effects)).flatten();
+            let outer = if matches!(source.kind, NodeKind::SymbolInstance { .. }) { source.appearance.effects.clone() } else { vec![] };
             let source = match &source.kind {
                 NodeKind::SymbolInstance { symbol, .. } => {
                     let definition = f.source_symbol(symbol)?;
@@ -1398,7 +1398,7 @@ impl Renderer {
                 }
                 _ => source.clone(),
             };
-            effects::adjust(&source, outer.as_ref(), &|name| effects::addons::duotone::swatch_kind(doc, name), &mut |_, _| None, &|key| {
+            effects::adjust(&source, &outer, &|name| effects::addons::duotone::swatch_kind(doc, name), &mut |_, _| None, &|key| {
                 doc.images.contains_key(key)
             })
         });
@@ -2007,8 +2007,8 @@ impl Renderer {
             art
         } else {
             // Vector Halftone samples the object with its colour adjustments: its dots keep their inks.
-            let outer = if effects::addons::halftone::has_halftone(a) { None } else { effects::color_map(&a.appearance.effects) };
-            self.adjusted_art(doc, art, outer.as_ref())
+            let outer: &[vectorcraft_doc::Effect] = if effects::addons::halftone::has_halftone(a) { &[] } else { &a.appearance.effects };
+            self.adjusted_art(doc, art, outer)
         };
         // A path's geometry effects still apply when it is drawn, its Transform effects about the
         // reference points they have with the raster effects.
@@ -2111,10 +2111,10 @@ impl Renderer {
         self.fx_owner = outer;
     }
 
-    /// `art` with the colour adjustments inside it applied, then `outer` (its object's own) on
-    /// everything ([`effects::adjust`]), with `doc`'s swatches. Embedded images become recoloured
-    /// copies, cached with the decoded images under a key naming the adjustment.
-    fn adjusted_art(&mut self, doc: &vectorcraft_doc::Document, mut art: Node, outer: Option<&effects::ColorMap>) -> Node {
+    /// `art` with the colour adjustments inside it applied, then those in `outer` (its object's own
+    /// effects) on everything ([`effects::adjust`]), with `doc`'s swatches. Embedded images become
+    /// recoloured copies, cached with the decoded images under a key naming the adjustment.
+    fn adjusted_art(&mut self, doc: &vectorcraft_doc::Document, mut art: Node, outer: &[vectorcraft_doc::Effect]) -> Node {
         art.appearance.effects.retain(|e| !effects::is_adjustment(&e.id));
         let mut wanted: Vec<(String, String, u64, effects::ColorMap)> = vec![];
         // shortcut: art kept by `fx_arts` isn't made again when only a swatch's kind (spot or

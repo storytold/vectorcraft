@@ -507,9 +507,8 @@ impl Scratch {
     /// [`Self::plain_in`] for `root` of `source`, with the opacity, knockout, effects and paint of the
     /// groups and layers around it that isolation leaves out, and with their effects' use of 3D art
     /// ([`Faces`]). `n` is baked, with the 3D art those groups and layers ask for
-    /// ([`effects::bake_isolated_document`]). They do not reshape the 3D art of what is still live in it,
-    /// such as a symbol instance without geometry effects whose symbol shows an object with a 3D effect, so
-    /// that draws its 3D art as on its own.
+    /// ([`effects::bake_isolated_document`]). What is still live in it, such as a symbol instance without
+    /// geometry effects, draws its 3D art as [`Faces`] gives it.
     pub fn plain_root(&mut self, n: &Node, source: &Document, root: NodeId, output: Option<OutlineOutput<'_>>) -> Node {
         let previous = (self.ancestor_opacity, self.parent_knockout, self.in_shapes, self.faces);
         (self.ancestor_opacity, self.parent_knockout) = enclosing_transparency(source, root);
@@ -1700,6 +1699,9 @@ pub struct Faces {
     /// The art is in a group or layer that keeps its members' 3D effects past the geometry effects on it
     /// or around it. They run after those of the groups inside it too.
     kept: bool,
+    /// The effects of an object around the art make art of the symbol instances in it
+    /// ([`effects::reaches_instances`]).
+    art: bool,
 }
 
 impl Faces {
@@ -1709,10 +1711,17 @@ impl Faces {
         around.filter_map(|a| d.node(a)).fold(Self::default(), Self::inside)
     }
 
-    /// Without the effects of groups and layers that stop at `n` ([`effects::keeps_members_three_d`]). An
-    /// instance that they leave live draws its art as if they were not there.
+    /// Do the effects around `n` stop at it ([`effects::keeps_members_three_d`])? Those that make art of
+    /// symbol instances go on into it.
+    fn stop_at(self, n: &Node) -> bool {
+        let art = self.art && matches!(n.kind, NodeKind::SymbolInstance { .. }) && !effects::has_solid(n) && !effects::has_revolve(n);
+        effects::keeps_members_three_d(n) && !art
+    }
+
+    /// Without the effects of groups and layers that stop at `n` ([`Self::stop_at`]). An instance that
+    /// they leave live draws its art as if they were not there.
     fn past(self, n: &Node) -> Self {
-        if !effects::keeps_members_three_d(n) {
+        if !self.stop_at(n) {
             self
         } else if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             Self { taken: self.taken, ..Self::default() }
@@ -1728,8 +1737,9 @@ impl Faces {
         let instance = matches!(n.kind, NodeKind::SymbolInstance { .. }) && !effects::has_solid(n) && !effects::has_revolve(n);
         let by_effects = instance || effects::reshapes_three_d_members(n);
         let reshaped = outer.reshaped || effects::has_geometry(&n.appearance.effects);
-        let kept = outer.kept || reshaped && effects::keeps_members_three_d(n);
-        Self { taken: outer.taken || faces && !by_effects, reached: outer.reached || faces && by_effects && !kept, reshaped, kept }
+        let kept = outer.kept || reshaped && outer.stop_at(n);
+        let art = outer.art || effects::reaches_instances(&n.appearance.effects);
+        Self { taken: outer.taken || faces && !by_effects, reached: outer.reached || faces && by_effects && !kept, reshaped, kept, art }
     }
 
     /// [`Self::inside`] for `made`, `n` itself or the art made of it. The effects of a live object take
@@ -5411,9 +5421,9 @@ mod tests {
     }
 
     /// A root converted without its layer gives the image of a rendered member in its symbol's art,
-    /// or its shaded faces when the layer has an effect that reshapes paths only. That effect does not
-    /// reach the 3D art that an instance without a geometry effect of its own shows, nor art in a painted
-    /// group or layer.
+    /// or its shaded faces when the layer has an effect that reshapes paths only. That effect reaches the
+    /// art of an instance without a geometry effect of its own too, and not art in a painted group or
+    /// layer.
     #[test]
     fn rendered_members_in_a_root_follow_the_effects_of_its_layer() {
         use serde_json::json;
@@ -5421,7 +5431,8 @@ mod tests {
         for (what, layer_effect, image) in [
             ("instance", None, true),
             ("instance", Some("path.offsetPath"), false),
-            ("instance in a plain instance", Some("path.offsetPath"), true),
+            ("instance in a plain instance", Some("path.offsetPath"), false),
+            ("instance in a plain instance", Some("distort.transform"), true),
             ("instance in a painted group", Some("path.offsetPath"), true),
             ("instance on a painted layer", Some("path.offsetPath"), true),
         ] {

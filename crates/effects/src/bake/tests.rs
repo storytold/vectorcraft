@@ -2997,6 +2997,102 @@ fn instances_drawn_inside_the_art_of_others_count_toward_the_exports_limit() {
     }
 }
 
+/// `n` with a color adjustment that makes its colors red.
+fn shifted_to_red(n: Node) -> Node {
+    with_effects(n, &[("adjust.shiftToColor", json!({"color": "#ff0000", "amount": 100, "preserveLightness": false}))])
+}
+
+/// `n` with a color adjustment that turns red to green.
+fn hue_turned(n: Node) -> Node {
+    with_effects(n, &[("adjust.hueSaturation", json!({"hue": 120}))])
+}
+
+/// The color adjustment of an instance or a group is baked into the art of the symbols nested in it, at
+/// any depth, after the adjustment that a nested instance has itself: blue shifted to red is green once
+/// the hue around it turns by 120 degrees.
+#[test]
+fn a_color_adjustment_is_baked_into_the_art_of_nested_instances() {
+    let place = |id: u64, symbol: &str| instance(id, symbol, Affine::IDENTITY);
+    let grouped = |n: Node| Node::group(NodeId(900), vec![Arc::new(n)]);
+    for (what, n) in [
+        ("an instance", hue_turned(place(900, "Outer"))),
+        ("an instance around it", hue_turned(place(900, "Outermost"))),
+        ("a group", hue_turned(grouped(shifted_to_red(place(901, "Square"))))),
+        ("a group of a nested one", hue_turned(grouped(place(901, "Outermost")))),
+    ] {
+        let mut d = doc_with(n);
+        add_symbol(&mut d, "Square", blue_square(800, 10.0));
+        add_symbol(&mut d, "Outer", Node::group(NodeId(810), vec![Arc::new(shifted_to_red(place(811, "Square")))]));
+        add_symbol(&mut d, "Outermost", Node::group(NodeId(820), vec![Arc::new(place(821, "Outer"))]));
+        let out = bake_document(&d).unwrap();
+        let mut found = vec![];
+        out.node(NodeId(900)).unwrap().walk(&mut |c| match &c.kind {
+            NodeKind::Path { .. } => found.push(c.appearance.fill_paint().color().unwrap().to_hex()),
+            NodeKind::SymbolInstance { symbol, .. } => found.push(symbol.clone()),
+            _ => {}
+        });
+        assert_eq!(found, ["#00ff00"], "{what}");
+    }
+}
+
+/// The steps between a symbol instance and a path mix the paints that their keys have and are then
+/// adjusted once, whichever key is nearer: by the group around the blend, after the keys' own adjustments.
+#[test]
+fn the_steps_between_an_instance_and_a_path_are_adjusted_once() {
+    let red = || Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let plain = instance(901, "Square", Affine::IDENTITY);
+    let stained = Node { appearance: red().into(), ..plain.clone() };
+    let path = Node::path(NodeId(902), shapes::rectangle(Rect::new(200.0, 10.0, 220.0, 30.0)), red());
+    let grouped = |id: u64, n: &Node| Node::group(NodeId(id), vec![Arc::new(n.clone())]);
+    let (green, blue) = ("#00ff00", "#0000ff");
+    for (what, blend, want) in [
+        // The blue art of the instance without a fill turns red.
+        ("an instance without a fill", three_steps(&plain, &path), ["#ff0000", green, green, green, green]),
+        ("a red instance", three_steps(&stained, &path), [green; 5]),
+        ("a red instance in a group", three_steps(&grouped(903, &stained), &grouped(904, &path)), [green; 5]),
+        ("a group and a path", three_steps(&grouped(903, &stained), &path), [green; 5]),
+        ("adjusted keys", three_steps(&hue_turned(stained.clone()), &hue_turned(path.clone())), [blue; 5]),
+    ] {
+        let mut d = doc_with(hue_turned(Node::group(NodeId(900), vec![Arc::new(blend)])));
+        add_symbol(&mut d, "Square", blue_square(800, 10.0));
+        let out = bake_document(&d).unwrap();
+        let mut found = vec![];
+        out.node(NodeId(900)).unwrap().walk(&mut |c| {
+            if matches!(c.kind, NodeKind::Path { .. }) {
+                found.push(c.appearance.fill_paint().color().unwrap().to_hex());
+            }
+        });
+        assert_eq!(found, want, "{what}");
+    }
+}
+
+/// A recolored instance inside the art of another counts toward the nested symbol art of the export, and
+/// stays an instance once that is full. One in the art of its own symbol is left as an instance at the
+/// depth limit.
+#[test]
+fn recolored_nested_instances_keep_to_the_limits_on_nested_art() {
+    let mut d = Document::new(400.0, 400.0);
+    add_symbol(&mut d, "Square", Node::group(NodeId(801), vec![Arc::new(blue_square(800, 10.0))]));
+    let n = hue_turned(instance(811, "Square", Affine::IDENTITY));
+    let max = crate::SYMBOL_ART_MAX_NODES;
+    let (out, spent) = bake_nested(&mut d, &n, 0);
+    assert!(baked(out.as_ref()) && spent >= 2, "{spent} objects count: {out:?}");
+    assert!(baked(bake_nested(&mut d, &n, max - spent).0.as_ref()), "room for all of it");
+    assert!(!baked(bake_nested(&mut d, &n, max).0.as_ref()), "no room");
+
+    let mut d = doc_with(hue_turned(instance(900, "Cycle", Affine::IDENTITY)));
+    let members = vec![Arc::new(blue_square(800, 10.0)), Arc::new(instance(802, "Cycle", Affine::IDENTITY))];
+    add_symbol(&mut d, "Cycle", Node::group(NodeId(801), members));
+    let out = bake_document(&d).unwrap();
+    let (mut squares, mut instances) = (0, 0);
+    out.node(NodeId(900)).unwrap().walk(&mut |c| {
+        squares += usize::from(matches!(c.kind, NodeKind::Path { .. }));
+        instances += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. }));
+    });
+    assert_eq!(instances, 1, "the innermost one stays");
+    assert!((1..=vectorcraft_doc::depth::MAX_DEPTH + 1).contains(&squares), "{squares} squares");
+}
+
 /// An instance inside the art of another whose art either limit refuses before it is made takes nothing
 /// from the other limit: one the group's total has no room for leaves the export's count as it was, and
 /// one the export has no room for leaves the group's total to the next instance. One whose mask is not
