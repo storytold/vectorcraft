@@ -410,6 +410,120 @@ fn a_layer_is_empty_when_the_clip_path_it_links_to_shows_nothing() {
     }
 }
 
+/// A clip path shows nothing where an empty clip path with a clip path of its own clips it, where each of
+/// its shapes is clipped away, where it or each of its shapes is scaled to nothing, and where its `<use>`s
+/// show no shape. One shape is enough to show the art. An empty clip path in a circle of links is empty as
+/// well. A shape clipped by a circle through a group shows the art, as usvg cuts the link of that shape.
+#[test]
+fn a_layer_is_empty_when_nothing_shows_through_chains_of_clip_paths_and_uses() {
+    let shape = r#"<rect width="50" height="50"/>"#;
+    let away = r##"<rect width="50" height="50" clip-path="url(#Mid)"/>"##;
+    let both = format!("{away}{shape}");
+    let art = format!(
+        r##"<clipPath id="Mid" clip-path="url(#End)"/><clipPath id="End">{shape}</clipPath><rect id="Shape" width="50" height="50"/>
+            <g id="Group">{shape}</g><symbol id="Symbol">{shape}</symbol><use id="Again" href="#Group"/>
+            <clipPath id="Loop"><use href="#Ring"/></clipPath><g id="Ring"><rect width="50" height="50" clip-path="url(#Clip)"/></g>"##
+    );
+    for (attributes, inside, expected) in [
+        (r##"clip-path="url(#Mid)""##, shape, "L[]"),
+        ("", away, "L[]"),
+        ("", r##"<use href="#Gone"/>"##, "L[]"),
+        ("", r##"<use href="#Group"/>"##, "L[]"),
+        ("", r##"<use href="#Symbol"/>"##, "L[]"),
+        ("", r##"<use href="#Again"/>"##, "L[]"),
+        ("", r##"<use href="#Shape" clip-path="url(#Mid)"/>"##, "L[]"),
+        ("", r#"<rect width="50" height="50" requiredExtensions="urn:none"/>"#, "L[]"),
+        (r#"transform="scale(0)""#, shape, "L[]"),
+        ("", r#"<rect width="50" height="50" transform="scale(0 1)"/>"#, "L[]"),
+        ("", r#"<rect width="50" height="50" style="transform:scale(0)"/>"#, "L[]"),
+        ("", r#"<rect width="50" height="50" style="transform:scaleX(0)"/>"#, "L[]"),
+        ("", r#"<rect width="50" height="50" style="transform:rotate(45deg) scale(0)"/>"#, "L[]"),
+        (r#"transform="scale(2)""#, shape, "L[o o]"),
+        ("", r##"<rect width="50" height="50" clip-path="url(#Loop)"/>"##, "L[o o]"),
+        (r##"clip-path="url(#Clip)""##, "", "L[]"),
+        (r##"clip-path="url(#End)""##, r##"<rect clip-path="url(#Clip)"/>"##, "L[]"),
+        ("", r##"<use href="#Shape"/>"##, "L[o o]"),
+        ("", both.as_str(), "L[o o]"),
+    ] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs>{art}<clipPath id="Clip" {attributes}>{inside}</clipPath></defs>
+                <g id="Art" clip-path="url(#Clip)"><rect width="90" height="90"/></g></svg>"##
+        );
+        let doc = import(&svg).unwrap();
+        assert_eq!(outline(&doc), expected, "{attributes} {inside}");
+        assert_eq!(doc.layers[0].name.as_deref(), Some("Art"), "{attributes} {inside}");
+    }
+}
+
+/// Art that isn't drawn beside a layer that shows nothing leaves the layer in its place: another child of
+/// a `<switch>`, art whose conditions don't hold, a `<use>` that links to nothing and art clipped or scaled
+/// to nothing.
+#[test]
+fn a_layer_that_shows_nothing_stays_beside_art_that_is_not_drawn() {
+    let layers = r##"<g id="First"><rect width="10" height="10"/></g><g id="Art" clip-path="url(#Open)"><rect width="10" height="10"/></g>"##;
+    let shape = r#"<rect x="50" width="10" height="10"/>"#;
+    for body in [
+        format!("<switch><g>{layers}</g>{shape}</switch>"),
+        format!(r#"<switch><g requiredExtensions="urn:none">{shape}</g><g>{layers}</g><g>{shape}</g></switch>"#),
+        format!(r#"{layers}<rect width="10" height="10" requiredExtensions="urn:none"/>"#),
+        format!(r##"{layers}<use href="#Gone"/>"##),
+        format!(r#"{layers}<rect width="10" height="10" transform="scale(0)"/>"#),
+        format!(r#"{layers}<rect width="10" height="10" style="transform:scaleX(0)"/>"#),
+        format!(
+            r##"{layers}<clipPath id="Flat"><path d="" transform="translate(0 0)"/></clipPath><rect width="10" height="10" clip-path="url(#Flat)"/>"##
+        ),
+    ] {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="Open"/></defs>{body}</svg>"#);
+        let doc = import(&svg).unwrap();
+        assert_eq!(outline(&doc), "L[o] L[]", "{body}");
+        let named: Vec<Option<&str>> = doc.layers.iter().map(|l| l.name.as_deref()).collect();
+        assert_eq!(named, [Some("First"), Some("Art")], "{body}");
+    }
+}
+
+/// An undisplayed `<switch>` clipped or scaled to nothing is loose art, and so is text clipped by a path
+/// without a size: a layer with opacity that is clipped to nothing is left out beside them, and the others
+/// stay layers.
+#[test]
+fn a_faded_layer_clipped_to_nothing_is_left_out_beside_loose_art_that_shows_nothing() {
+    for loose in [
+        r##"<switch style="display:none" clip-path="url(#Open)"><rect width="9" height="9"/></switch>"##,
+        r#"<switch style="display:none" transform="scale(0)"><rect width="9" height="9"/></switch>"#,
+        r##"<text x="10" y="50" clip-path="url(#Dot)">Label</text>"##,
+    ] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="Open"/>
+                <clipPath id="Dot"><path d="M0 0Z"/></clipPath></defs><g id="First"><rect width="10" height="10"/></g>
+                <g id="Faded" data-vc-layer="layer" opacity="0.5" clip-path="url(#Open)"><rect width="10" height="10"/></g>
+                <g id="Last"><rect width="10" height="10"/></g>{loose}</svg>"##
+        );
+        let doc = import(&svg).unwrap();
+        let named: Vec<Option<&str>> = doc.layers.iter().map(|l| l.name.as_deref()).collect();
+        assert_eq!(named, [Some("First"), Some("Last")], "{loose}");
+    }
+}
+
+/// A layer in a filter stays, empty, when none of the art in it is drawn.
+#[test]
+fn a_filtered_layer_stays_when_its_art_is_not_drawn() {
+    for art in [
+        r##"<rect width="10" height="10" clip-path="url(#Open)"/>"##,
+        r#"<rect width="10" height="10" requiredExtensions="urn:none"/>"#,
+        r#"<rect width="10" height="10" transform="scale(0)"/>"#,
+        r##"<use href="#Gone"/>"##,
+        r#"<switch><path d=""/><rect width="10" height="10"/></switch>"#,
+    ] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="Open"/>
+                <filter id="Blur"><feGaussianBlur stdDeviation="2"/></filter></defs><g id="First"><rect width="10" height="10"/></g>
+                <g filter="url(#Blur)"><g id="Empty" data-vc-layer="layer">{art}</g></g></svg>"##
+        );
+        let doc = import(&svg).unwrap();
+        assert_eq!(outline(&doc), "L[o] L[]", "{art}");
+        assert_eq!(doc.layers[1].name.as_deref(), Some("Empty"), "{art}");
+    }
+}
+
 /// Beside a group that only wraps the layers, or in such a group beside a layer, a layer that shows
 /// nothing is left out: with it, import would find no layers there. The others stay layers.
 #[test]
