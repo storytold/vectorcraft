@@ -7972,6 +7972,7 @@ mod tests {
             copies: None,
             space: Affine::IDENTITY,
             turn: 0.0,
+            framed: false,
         };
         let placements = LookPlacements { placed: HashMap::new(), moved: HashMap::new(), drawn: HashMap::new() };
         let paint = GradientPaint { swatch: Some("G".into()), ..GradientPaint::new(Gradient::default()) };

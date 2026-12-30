@@ -1207,7 +1207,7 @@ mod tests {
     /// that succeeds keeps what it adds. The places before it are not copied for the attempt.
     #[test]
     fn a_failed_attempt_takes_back_only_its_own_places() {
-        let look = Rc::new(Look { inner: vec![], effects: vec![], items: vec![] });
+        let look = Rc::new(Look::default());
         let _places = Places::enter(Some(Placement::default()));
         let place = || {
             assert!(named(NodeId(1), Rc::clone(&look), Affine::IDENTITY).is_some());

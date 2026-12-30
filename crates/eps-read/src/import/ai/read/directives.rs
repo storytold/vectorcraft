@@ -1,5 +1,4 @@
-use std::collections::{HashMap, HashSet};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::super::brush;
 use super::art::{MESH_LINKS_LIMIT, four, sane, two};

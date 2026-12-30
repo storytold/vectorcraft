@@ -17,8 +17,7 @@ use vectorcraft_doc::live::{
     without_copies,
 };
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
-use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind};
 
 use super::{
     ART_LOST, BLEND_STEPS_LOST, DROPPED_NODES, Flag, FreshMasks, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, KEYS_ALONE, NESTED_DROPPED, NESTED_NODES,

@@ -3259,7 +3259,9 @@ impl<'a> Reader<'a> {
             kids.extend(paint.behind.into_iter().chain(paint.under));
             let mut types = None;
             if mixed.contains(&i) {
-                types = take_deep_type(&mut n, false, (&self.linked_clips, &self.masked_looks), &mut self.legacy_slot_ids, &mut copies);
+                let mut ids = std::mem::take(&mut self.legacy_slot_ids);
+                types = take_deep_type(&mut n, false, (&self.linked_clips, &|id| self.slot_weight(id, true)), &mut ids, &mut copies);
+                self.legacy_slot_ids = ids;
                 self.spare_clips.insert(n.id);
             }
             if clips.contains(&i) || types.is_some() {

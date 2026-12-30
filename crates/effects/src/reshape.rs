@@ -2213,7 +2213,7 @@ pub(crate) fn glyph_outlines_by_run(t: &vectorcraft_doc::TextObject, hidden: boo
 /// Does a character stroke of `t` go around a glyph, an underline or a strikethrough? Spaces have none.
 pub fn has_stroked_letters(t: &vectorcraft_doc::TextObject) -> bool {
     t.runs.iter().any(|r| r.style.has_stroke())
-        && glyph_outlines_by_run(t).iter().zip(&t.runs).any(|(outline, r)| r.style.has_stroke() && !outline.elements().is_empty())
+        && glyph_outlines_by_run(t, false).iter().zip(&t.runs).any(|(outline, r)| r.style.has_stroke() && !outline.elements().is_empty())
 }
 
 /// Same-direction contours can overlap inside the ink. Ignore ordinary counters and separated

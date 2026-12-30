@@ -863,6 +863,7 @@ fn row_of_overlaps(count: u64) -> Node {
 /// beside each other: for points, for the pieces of a line and for a marquee.
 #[test]
 fn every_overlap_in_a_clipping_path_counts_by_itself_in_outline() {
+    let d = Document::new(100.0, 100.0);
     let mask = row_of_overlaps(12);
     let prepared = PreparedClip::new(&mask, true);
     for i in 0..12 {
@@ -874,7 +875,7 @@ fn every_overlap_in_a_clipping_path_counts_by_itself_in_outline() {
             let probe = Probe::Rect(Rect::new(x + from, 5.0, x + to, 15.0));
             // A path across the whole mask, as the art it clips.
             let art = shapes::rectangle(Rect::new(-10.0, 8.0, 500.0, 12.0));
-            probe_in_clip(&mask, &probe, true).is_some_and(|p| p.touches_outline_path(&art))
+            probe_in_clip(&d.symbol_boxes(), &mask, &probe, true).is_some_and(|p| p.touches_outline_path(&art))
         };
         assert_eq!([touches(2.0, 8.0), touches(8.0, 12.0), touches(22.0, 28.0)], [false, true, false], "marquee over overlap {i}");
     }
@@ -897,7 +898,8 @@ fn a_drag_path_keeps_the_pieces_in_nested_overlaps() {
     touching.extras_mut().clip_intersect = true;
     let mask = Node::group(NodeId(6), vec![Arc::new(row_of_overlaps(2)), square(3, 100.0), Arc::new(touching)]);
     let probe = Probe::from_path(&[Point::new(0.0, 10.0), Point::new(300.0, 10.0)]).unwrap();
-    let Some(Probe::Path { segs, .. }) = probe_in_clip(&mask, &probe, true) else { panic!("the path meets the mask") };
+    let d = Document::new(100.0, 100.0);
+    let Some(Probe::Path { segs, .. }) = probe_in_clip(&d.symbol_boxes(), &mask, &probe, true) else { panic!("the path meets the mask") };
     let pieces: Vec<_> = segs.iter().map(|(a, b)| (a.x.round(), b.x.round())).collect();
     assert_eq!(pieces, [(10.0, 20.0), (50.0, 60.0), (100.0, 120.0), (220.0, 220.0)]);
 }
@@ -906,12 +908,13 @@ fn a_drag_path_keeps_the_pieces_in_nested_overlaps() {
 /// is a tiny part of it. Members that touch share the point there.
 #[test]
 fn a_long_drag_path_shows_nothing_in_a_gap_between_members() {
+    let d = Document::new(100.0, 100.0);
     let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default()));
     let shows = |reach: f64, gap: f64| {
         let mut members = Node::group(NodeId(3), vec![square(1, 0.0), square(2, 20.0 + gap)]);
         members.extras_mut().clip_intersect = true;
         let probe = Probe::from_path(&[Point::new(-reach, 10.0), Point::new(reach, 10.0)]).unwrap();
-        probe_in_clip(&members, &probe, true).is_some()
+        probe_in_clip(&d.symbol_boxes(), &members, &probe, true).is_some()
     };
     for (reach, gap) in [(1_000_000.0, 0.0005), (512.0, 5e-7), (100_000_000.0, 0.00005)] {
         assert!(!shows(reach, gap), "a gap of {gap} on a path that reaches {reach}");

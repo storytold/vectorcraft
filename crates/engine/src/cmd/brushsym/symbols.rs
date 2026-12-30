@@ -1340,6 +1340,7 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bo
         if take.in_dynamic {
             art = with_own_look_inside(art, &n);
         }
+        take.wraps.settled.solid = take.solid;
         take_nested_instance_wrap(&mut art, &n, |art| take.wraps.settled.of(d, art, take.names, !take.in_dynamic));
         art.visible &= n.visible;
         art.locked |= n.locked;
@@ -1360,6 +1361,7 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bo
     }
     vectorcraft_doc::live::keep_envelope_source(&mut n, source);
     let clips_overlap = is_clip && n.clips_by_overlap();
+    take.wraps.settled.solid = solid;
     if !clips_overlap && wrapped.is_some_and(|from| stops_joining(&from, &n)) && !take.wraps.settled.joins(d, &n, take.names, !take.in_dynamic) {
         n.extras_mut().wrap = None;
         note_dropped(true);
@@ -1378,11 +1380,14 @@ struct Settled {
     scratch: Option<Document>,
     /// The layer whose groups keep their own paint ([`edited_layer_with_overrides`]).
     painted: Option<NodeId>,
+    /// A 3D effect around the art that is copied builds faces from it, so that the art of an instance keeps
+    /// the instance's own paint ([`expanded_instance`]).
+    solid: bool,
 }
 
 impl Settled {
     fn new() -> Self {
-        Self { left: MAX_EXPAND_NODES as u64, scratch: None, painted: None }
+        Self { left: MAX_EXPAND_NODES as u64, scratch: None, painted: None, solid: false }
     }
 
     /// A copy of `n` with its instances of `names` expanded at every level. The objects keep their ids, and
@@ -1409,7 +1414,7 @@ impl Settled {
                     before_stored(scratch, &mut n, &|c| instance_of(c, names), true, limit);
                     *left = left.saturating_sub(n.count_with_masks().saturating_sub(before) as u64);
                 }
-                if !expand_level(scratch, &mut n, names, left)? {
+                if !expand_level(scratch, &mut n, names, left, self.solid)? {
                     return Some(n);
                 }
             }
@@ -1422,22 +1427,25 @@ impl Settled {
         self.of(d, n, names, convert).is_some_and(|n| pieces_join(&n))
     }
 
-    /// Whether the own paint of the groups around object `id` on the layers of `d` becomes paths.
-    fn converts(&self, d: &Document, id: NodeId) -> bool {
+    /// Whether the own paint of the groups around object `id` on the layers of `d` becomes paths. The next
+    /// copies are of art in the place of `id`: [`Self::solid`] is set for it.
+    fn converts(&mut self, d: &Document, id: NodeId) -> bool {
+        self.solid = vectorcraft_render::effects::in_faces(d, id);
         self.painted.is_none_or(|layer| !d.ancestry(id).is_some_and(|around| around.contains(&layer)))
     }
 }
 
 /// Expand one level of the instances of `names` in `n` for [`Settled::of`], but not those in opacity masks.
-/// Returns whether it expanded any, or `None` when they would make more than `left` objects.
-fn expand_level(d: &mut Document, n: &mut Node, names: &[String], left: &mut u64) -> Option<bool> {
+/// Returns whether it expanded any, or `None` when they would make more than `left` objects. `solid`: a 3D
+/// effect around `n` builds faces from it.
+fn expand_level(d: &mut Document, n: &mut Node, names: &[String], left: &mut u64, solid: bool) -> Option<bool> {
     if instance_of(n, names) {
         let Some(rest) = left.checked_sub(expanded_bound(d, n)) else {
             *left = 0;
             return None;
         };
         *left = rest;
-        let Some(mut art) = expanded_instance(d, n) else { return Some(false) };
+        let Some(mut art) = expanded_instance(d, n, solid) else { return Some(false) };
         // `d` has no layers to find the role of the instance in.
         art.set_clipping_path(n.is_clipping_path());
         set_wrap_alone(&mut art, n.extras().wrap);
@@ -1447,8 +1455,9 @@ fn expand_level(d: &mut Document, n: &mut Node, names: &[String], left: &mut u64
         return Some(true);
     }
     let mut any = false;
+    let solid = solid || vectorcraft_render::effects::builds_faces(d, n);
     for c in n.children_mut().into_iter().flatten().filter(|c| places_any(c, names)) {
-        any |= expand_level(d, Arc::make_mut(c), names, left)?;
+        any |= expand_level(d, Arc::make_mut(c), names, left, solid)?;
     }
     Some(any)
 }

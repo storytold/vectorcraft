@@ -18,8 +18,7 @@ use vectorcraft_doc::hit::drawn_transform;
 use vectorcraft_doc::live::{self, EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::mockup::{MockupSpec, Placement, RELIEF_GRID, Relief, corners_under, parts};
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{CanvasKind, ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, StoredRoot, changed_nodes};
-use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, Selection, changed_nodes};
+use vectorcraft_doc::{CanvasKind, ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, Selection, StoredRoot, changed_nodes};
 
 use super::oncanvas::holding;
 use super::pathops::{Beside, as_one_key};
