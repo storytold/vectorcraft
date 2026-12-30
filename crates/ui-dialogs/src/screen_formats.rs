@@ -457,7 +457,7 @@ pub fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<Forma
     let (mut platform, mut remove) = (None, None);
     let one = rows.len() == 1;
     let first = settings_format(&rows);
-    let added = ui.id().with("efs-added");
+    let added = ui.scope_id().with("efs-added");
     let shown = Stack::new().show(ui, |ui, _| {
         // The label stands on the buttons' line; the buttons end at the right edge, and a column too narrow for them puts
         // them on more lines.
