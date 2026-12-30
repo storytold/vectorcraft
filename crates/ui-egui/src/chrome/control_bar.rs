@@ -813,7 +813,7 @@ fn group_label(group: &str) -> &'static str {
         "graphicStyle" => tl!("Graphic Style"),
         "character" => tl!("Character"),
         "paragraph" => tl!("Paragraph"),
-        "verticalAlignment" => tl!("Vertical Alignment"),
+        "verticalAlignment" => tl!("Vertical Text Alignment"),
         "alignDistribute" => tl!("Align and Distribute"),
         "transform" => tl!("Transform"),
         "artboardOptions" => tl!("Artboard Options"),
