@@ -24,7 +24,7 @@ use super::symbols_left_out::{TYPE_AS_OUTLINES, Waiting, why};
 use super::{
     Affine, Arc, BTreeSet, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
-use crate::import::ate::{area_length_fits, box_center, linked_own_scales, tidy_style_lengths, type_center};
+use crate::import::ate::{NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, area_length_fits, box_center, linked_own_scales, tidy_style_lengths, type_center};
 use crate::import::file_fonts::{PageFontBindings, PageFonts, keep_copied_page_fonts};
 use std::collections::{HashMap, HashSet};
 use vectorcraft_color::swatch::{REGISTRATION, registration};
@@ -1120,12 +1120,13 @@ pub(super) fn build_weighing(
         let as_read: Vec<_> = as_read.into_iter().map(|(_, own, t)| (own, t)).chain(unscaled).collect();
         let large: Vec<_> = large.into_iter().map(|(_, own, t)| (own, t)).collect();
         let [character_scales, own_scales] = [true, false].map(|character| scales_of_styles(&as_read, &large, unit, character));
+        let kept = [true, false].map(|character| styles_as_read(&as_read, &large, character));
         let unlinked = unlinked_scale(visible, small.as_deref(), unit);
         doc.char_styles = texts.character_style_defs(scale, &character_scales, unlinked, symbols_own_size, &mut notes).into();
         // A style's swatch link takes the room that the type left.
         texts.note_paints_left_out(&mut notes);
         doc.para_styles = texts.paragraph_style_defs(scale, &own_scales, unlinked, symbols_own_size, &mut notes).into();
-        tidy_scaled_styles(&mut doc, unlinked);
+        tidy_scaled_styles(&mut doc, unlinked, &kept);
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
     // assets follow the live envelopes left, and their type. Other steps take objects out (a blank
@@ -1151,14 +1152,27 @@ fn scales_of_styles(as_read: &[(f64, &TextObject)], large: &[(f64, &TextObject)]
     scales
 }
 
+/// The names of the text styles (`character` or paragraph) that only type of `as_read` has, whose
+/// lengths are not rounded, and no type of `large` ([`scales_of_styles`]). The Normal styles aren't
+/// among them: they are at the document's size, whatever type is in them.
+fn styles_as_read(as_read: &[(f64, &TextObject)], large: &[(f64, &TextObject)], character: bool) -> HashSet<String> {
+    let names = |type_of: &[(f64, &TextObject)]| linked_own_scales(type_of.iter().copied(), character).into_keys().collect::<HashSet<_>>();
+    let (mut kept, rounded) = (names(as_read), names(large));
+    kept.retain(|name| !rounded.contains(name) && ![NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE].contains(&name.as_str()));
+    kept
+}
+
 /// The text styles of `doc`, defined at `scale` ([`unlinked_scale`]), without the noise of the
 /// multiplication in their lengths ([`tidy_style_lengths`]). Styles at the data's own size stay as
-/// they were read.
-fn tidy_scaled_styles(doc: &mut Document, scale: f64) {
+/// they were read, and so do the character and the paragraph styles named in `kept`
+/// ([`styles_as_read`]), which match the lengths of their type.
+fn tidy_scaled_styles(doc: &mut Document, scale: f64, [characters, paragraphs]: &[HashSet<String>; 2]) {
     if scale == 1.0 {
         return;
     }
-    for style in doc.char_styles.iter_mut().chain(doc.para_styles.iter_mut()) {
+    let char_styles = doc.char_styles.iter_mut().filter(|style| !characters.contains(&style.name));
+    let para_styles = doc.para_styles.iter_mut().filter(|style| !paragraphs.contains(&style.name));
+    for style in char_styles.chain(para_styles) {
         tidy_style_lengths(&mut style.attrs);
         tidy_style_lengths(&mut style.char_attrs);
     }
@@ -7755,11 +7769,33 @@ mod candidate_tests {
             let mut doc = Document::new(100.0, 100.0);
             doc.char_styles = vec![vectorcraft_doc::TextStyleDef::new("Large", attrs("size"))].into();
             doc.para_styles = vec![body].into();
-            tidy_scaled_styles(&mut doc, scale);
-            let (large, body) = (&doc.char_styles[0], &doc.para_styles[0]);
-            let lengths = [&large.attrs["size"], &body.attrs["left_indent"], &body.char_attrs["size"]].map(|v| v.as_f64());
-            assert_eq!(lengths, [Some(want); 3], "{scale}");
+            let lengths = |doc: &Document| {
+                let (large, body) = (&doc.char_styles[0], &doc.para_styles[0]);
+                [&large.attrs["size"], &body.attrs["left_indent"], &body.char_attrs["size"]].map(|v| v.as_f64())
+            };
+            // Styles whose type keeps the lengths of the data keep them too.
+            let kept = ["Large", "Body"].map(|name| HashSet::from([name.to_string()]));
+            tidy_scaled_styles(&mut doc, scale, &kept);
+            assert_eq!(lengths(&doc), [Some(noisy); 3], "{scale}, as read");
+            tidy_scaled_styles(&mut doc, scale, &[HashSet::new(), HashSet::new()]);
+            assert_eq!(lengths(&doc), [Some(want); 3], "{scale}");
         }
+    }
+
+    /// The styles that only type with the lengths of the data has are kept as read: not one that type
+    /// with rounded lengths has too, nor the Normal styles.
+    #[test]
+    fn styles_of_type_that_keeps_its_lengths_are_kept_as_read() {
+        let linked = |character: &str, paragraph: &str| {
+            let style = vectorcraft_doc::CharStyle { style_name: Some(character.into()), ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "Type", style);
+            text.para.style_name = Some(paragraph.into());
+            text
+        };
+        let [own, shared, normal] =
+            [linked("Own letters", "Own lines"), linked("Shared letters", "Shared lines"), linked(NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE)];
+        let kept = [true, false].map(|character| styles_as_read(&[(1.0, &own), (1.0, &shared), (1.0, &normal)], &[(1.0, &shared)], character));
+        assert_eq!(kept, ["Own letters", "Own lines"].map(|name| HashSet::from([name.to_string()])));
     }
 
     /// All type of a thread gets the same distance between its implicit tab stops when one of its

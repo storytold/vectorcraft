@@ -221,7 +221,7 @@ use graph::Graph;
 pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
 pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, kept_looks, legacy_data_lines};
-pub(crate) use legacy_text::{FONT_NAMES_CUT, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, font_name};
+pub(crate) use legacy_text::{FONT_NAMES_CUT, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_CUT, TYPE_MASK_LEFT_OUT, font_name};
 #[cfg(test)]
 pub(crate) use masks::PER_LAYER;
 #[cfg(test)]
@@ -1529,7 +1529,8 @@ struct Reader<'a> {
     type_paints: HashMap<NodeId, containers::TypePaint>,
     /// The paths of each compound path that is a group with type that doesn't clip, and the type painted
     /// with their transparency, by the group's id, while no transparency was written after it
-    /// ([`Self::replace_paths_transparency`]).
+    /// ([`Self::replace_paths_transparency`]). The parts of one that is a group with drawn looks of some
+    /// ([`Self::keep_part_states`]) as well.
     paths_beside_type: HashMap<NodeId, containers::PathStates>,
     /// The entry of `paths_beside_type` that the transparency written last took out, with its group.
     paths_undo: Option<(NodeId, containers::PathStates)>,

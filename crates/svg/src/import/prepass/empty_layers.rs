@@ -17,7 +17,7 @@ use crate::import::{
 use craft_svg::tree::usvg;
 
 /// The declarations of a shape that paints nothing.
-const UNPAINTED: &str = "fill:none;stroke:none;marker-start:none;marker-mid:none;marker-end:none";
+const UNPAINTED: &str = "fill:none;stroke:none;marker-start:none;marker-mid:none;marker-end:none;filter:none";
 
 /// The clip paths of an SVG that show nothing, by id. Export writes one for a layer whose clipping path
 /// has no outline.

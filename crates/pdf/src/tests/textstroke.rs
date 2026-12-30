@@ -1127,6 +1127,41 @@ fn type_without_paint_makes_no_knockout_group() {
     assert_eq!(sizes(&[(20.0, red_fill(), 1.0), (25.0, bare(), 0.5), (30.0, red_fill(), 0.5)]), [3], "between filled lines");
 }
 
+/// Two lines of a text object that paint over each other are in one knockout group also after a line of another
+/// text object that the first of them follows as in a paragraph. Lines that paint apart join as before.
+#[test]
+fn a_line_of_another_text_object_leaves_the_knockout_group_of_the_lines_after_it() {
+    let sizes = |x: f64| {
+        let mut d = Document::new(300.0, 200.0);
+        let mut lines = vec![];
+        for (object, x, down) in [(0, 20.0, 0.0), (1, 20.0, 48.0), (1, x, 48.0)] {
+            let (mut n, facts) = typed_line(&mut d, "H", x, red_fill(), 0.5);
+            if let NodeKind::Text(t) = &mut n.kind {
+                t.xf = kurbo::Affine::translate((0.0, down)) * t.xf;
+            }
+            let ink = facts.ink.iter().map(|ink| *ink + kurbo::Vec2::new(0.0, down)).collect();
+            lines.push((n, crate::import_text::LineFacts { ink, knockout_object: Some(object), ..facts }));
+        }
+        rebuilt(&mut d, lines, |_| {}).iter().map(|n| n.children().map_or(1, Vec::len)).collect::<Vec<_>>()
+    };
+    assert_eq!(sizes(30.0), [1, 2], "the last two overlap");
+    assert_eq!(sizes(80.0), [1, 1], "the last is apart, and the first two are one object");
+}
+
+/// Replacement text (`ActualText`) that is wider than the glyph the file draws for it counts with the ink it is
+/// laid out with: type of its text object over that alone is in one knockout group with it.
+#[test]
+fn type_over_wide_replacement_text_alone_is_in_a_knockout_group_with_it() {
+    let font = b"<< /Type /Font /Subtype /TrueType /BaseFont /SourceSans3-Regular /Encoding /WinAnsiEncoding /FirstChar 65 /LastChar 66 /Widths [544 588] >>";
+    for (first, want) in [("/Span << /ActualText (W) >> BDC (A) Tj EMC", vec![vec!["type"; 2]]), ("(A) Tj", vec![])] {
+        // The ink of the A ends before that of the B starts, on a line whose letters reach into the first one.
+        // The W is wider than both the A and the gap.
+        let content = format!("/G gs 1 0 0 rg /F 30 Tf {first} 19 -16 Td (B) Tj");
+        let d = import(&super::actual_text::custom_pdf(&content, font, "/ExtGState << /G << /ca 0.5 >> >>", &[])).unwrap();
+        assert_eq!(knocked_out(&d), want, "{first}: {:?}", type_looks(&d));
+    }
+}
+
 /// A line that only a mitered corner of a stroke of its text object reaches is in one group with it, whether
 /// the line is see-through and drawn after the stroke, or the stroke is see-through and drawn after the line.
 /// A line past the corner is not.

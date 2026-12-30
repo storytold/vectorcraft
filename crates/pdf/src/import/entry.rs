@@ -919,6 +919,7 @@ fn read_pages(
     let in_profile = opts.placed || any_picked(crate::pages::has_editing_data);
     b.colors.rgb_apart = in_profile;
     b.colors.picked = Some(picked.clone());
+    b.colors.all_layers = all_on;
     let cache = InterpreterCache::new();
     let mut x = 0.0;
     // Where the next page's art may begin (a `.ai` page's art reaches past its artboard).
@@ -1439,7 +1440,7 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
         // What the page's lines of type were is told where their glyphs are (the outlines
         // stroked on them are looked for there), so that moves with them.
         for (_, facts) in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id) {
-            for ink in &mut facts.ink {
+            for ink in facts.ink.iter_mut().chain(&mut facts.undrawn_ink) {
                 *ink = *ink + kurbo::Vec2::new(dx, 0.0);
             }
             for ink in &mut facts.ink_turned {
