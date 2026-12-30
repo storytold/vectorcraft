@@ -1709,6 +1709,37 @@ struct StoryStart {
     pending: Option<(Para, Chars)>,
 }
 
+/// The runs of character and of paragraph properties of the text, and what each one gives, worked out the
+/// first time the text reaches it.
+struct Formats<'r> {
+    chpx: &'r [Run<'r>],
+    papx: &'r [Run<'r>],
+    /// The formatting of the paragraphs of each of `papx`, and of their text before any of its own.
+    paragraphs: Vec<Option<(Para, Chars)>>,
+    /// The direct formatting of each of `chpx`.
+    directs: Vec<Option<Direct>>,
+}
+
+impl Formats<'_> {
+    /// What the formatting of the character `ch` depends on: its run of `chpx` and its piece's properties
+    /// (Prm).
+    fn key(&self, ch: &Char) -> (Option<usize>, u16) {
+        (run_at(self.chpx, ch.1), ch.3)
+    }
+
+    /// Does the character end a paragraph? A paragraph or cell mark does, and so does a page or section break
+    /// at the end of its paragraph properties.
+    fn ends(&self, &(c, fc, width, _): &Char) -> bool {
+        matches!(c, '\r' | '\u{7}')
+            || (c == '\u{C}' && run_at(self.papx, fc).and_then(|i| self.papx.get(i)).is_some_and(|r| r.end == fc + u32::from(width)))
+    }
+
+    /// Where the paragraph that starts at `start` of the story `text` ends, after its mark.
+    fn paragraph_end(&self, text: &[Char], start: usize) -> usize {
+        text.get(start..).and_then(|rest| rest.iter().position(|ch| self.ends(ch))).map_or(text.len(), |at| start + at + 1)
+    }
+}
+
 struct Reader<'a> {
     sheet: &'a Sheet,
     fonts: &'a [Font],
@@ -1793,9 +1824,7 @@ impl<'a> Reader<'a> {
     /// `papx`; the properties of its pieces that are applied one by one are taken from `prl_left`
     /// each time.
     fn read(&mut self, text: &[Char], chpx: &[Run], papx: &[Run], prl_left: &mut usize, cmd: &str) -> Result<()> {
-        // Each property run's formatting, worked out the first time the text reaches it.
-        let mut paragraphs: Vec<Option<(Para, Chars)>> = vec![None; papx.len()];
-        let mut directs: Vec<Option<Direct>> = vec![None; chpx.len()];
+        let mut formats = Formats { chpx, papx, paragraphs: vec![None; papx.len()], directs: vec![None; chpx.len()] };
         // The paragraphs read, shown or not: each paragraph's segment and each line break.
         let mut paragraphs_read = 0usize;
         // The stories after the main text whose start has been reached.
@@ -1818,17 +1847,12 @@ impl<'a> Reader<'a> {
                 }
             }
             let story_end = self.part_after(parts_read).map_or(text.len(), |(at, ..)| at);
-            // A paragraph runs to its mark: a paragraph or cell mark, or a page or section break at
-            // the end of its paragraph properties.
-            let ends = |&(c, fc, width, _): &Char| {
-                matches!(c, '\r' | '\u{7}')
-                    || (c == '\u{C}' && run_at(papx, fc).and_then(|i| papx.get(i)).is_some_and(|r| r.end == fc + u32::from(width)))
-            };
             if !left_out {
-                self.find_covered_cells(text, start..story_end, chpx, papx, ends);
-                self.find_fields(text, start..story_end, chpx, papx, ends);
+                self.find_covered_cells(text, start..story_end, chpx, papx, |ch| formats.ends(ch));
+                self.find_fields(text, start..story_end, chpx, papx, |ch| formats.ends(ch));
             }
-            let end = text.get(start..story_end).and_then(|rest| rest.iter().position(ends)).map_or(story_end, |at| start + at + 1);
+            let story = text.get(..story_end).unwrap_or_default();
+            let end = formats.paragraph_end(story, start);
             let segment = text.get(start..end).unwrap_or_default();
             // The mark that guards a header or footer, after the mark of its last paragraph.
             if matches!(self.part, Part::Header) && end == story_end && matches!(segment, [('\r', ..)]) {
@@ -1846,37 +1870,33 @@ impl<'a> Reader<'a> {
                 self.at = start;
                 continue;
             }
-            let (mark_fc, mark_prm) = segment.last().map(|&(_, fc, _, prm)| (fc, prm)).unwrap_or_default();
-            let run = run_at(papx, mark_fc).and_then(|i| Some((papx.get(i)?, paragraphs.get_mut(i)?)));
-            let own = run.as_ref().map(|&(r, _)| r);
-            let (mut para, mut base) = match run {
-                Some((r, slot)) => *slot.get_or_insert_with(|| self.paragraph(Some(r))),
-                None => self.paragraph(None),
+            // A story can have no text.
+            let Some(end_mark) = segment.last() else {
+                start = end;
+                continue;
             };
-            if let Some(m) = self.modifier(mark_prm).filter(|m| !m.para.is_empty()) {
-                spend(prl_left, m.para.len(), cmd)?;
-                spend(prl_left, own.map_or(0, |r| r.reapplied(&m.para)), cmd)?;
-                (para, base) = self.modified(own, para, base, &m.para);
-            }
+            let (para, base) = self.paragraph_with(end_mark, &mut formats, prl_left, cmd)?;
             // The formatting of the last character read, and of the mark of a list paragraph.
             let (mut last, mut last_mark) = (None::<((Option<usize>, u16), Chars)>, None);
-            if self.begin_paragraph(para, base)
-                && let Some(ch) = segment.last()
-            {
-                let key = (run_at(chpx, ch.1), ch.3);
-                let mark = self.chars(key, &base, (chpx, &mut directs), prl_left, cmd)?;
-                self.set_mark(ch.0, mark);
+            if self.begin_paragraph(para, base) {
+                let key = formats.key(end_mark);
+                let mark = self.chars(key, &base, &mut formats, prl_left, cmd)?;
+                // The properties applied to look ahead count only once the text they are in is read. When they are
+                // more than are left, that refuses the document.
+                let mut ahead = *prl_left;
+                let in_cell = self.line_in_cell(story, start..end, (para, base, mark), &mut formats, &mut ahead, cmd).unwrap_or(false);
+                self.set_mark(mark, in_cell);
                 last_mark = Some((key, mark));
             }
             for (k, ch) in segment.iter().enumerate() {
-                let key = (run_at(chpx, ch.1), ch.3);
+                let key = formats.key(ch);
                 let chars = match last.iter().chain(&last_mark).find(|(of, _)| *of == key) {
                     Some(&(_, chars)) => chars,
-                    None => self.chars(key, &base, (chpx, &mut directs), prl_left, cmd)?,
+                    None => self.chars(key, &base, &mut formats, prl_left, cmd)?,
                 };
                 last = Some((key, chars));
                 if !self.covered(ch.0, &chars) {
-                    self.character(ch.0, chars, k + 1 == segment.len() && ends(ch));
+                    self.character(ch.0, chars, k + 1 == segment.len() && formats.ends(ch));
                 }
                 self.at += 1;
             }
@@ -1888,18 +1908,26 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// The formatting of text whose run of `chpx` and whose piece's properties (Prm) are those of `key`, in a
-    /// paragraph whose text is formatted as `base`. `directs` has the direct formatting of the runs worked out
-    /// so far. The piece's properties that are applied one by one are taken from `prl_left`.
-    fn chars(
-        &self,
-        (run, prm): (Option<usize>, u16),
-        base: &Chars,
-        (chpx, directs): (&[Run], &mut [Option<Direct>]),
-        prl_left: &mut usize,
-        cmd: &str,
-    ) -> Result<Chars> {
-        let own = match run.and_then(|i| Some((chpx.get(i)?, directs.get_mut(i)?))) {
+    /// The formatting of the paragraph that ends with the character `mark`, and of its text before any of its
+    /// own. The properties of the mark's piece are taken from `prl_left`.
+    fn paragraph_with(&self, mark: &Char, formats: &mut Formats, prl_left: &mut usize, cmd: &str) -> Result<(Para, Chars)> {
+        let papx = formats.papx;
+        let at = run_at(papx, mark.1);
+        let own = at.and_then(|i| papx.get(i));
+        let (para, base) = match at.and_then(|i| formats.paragraphs.get_mut(i)) {
+            Some(slot) => *slot.get_or_insert_with(|| self.paragraph(own)),
+            None => self.paragraph(None),
+        };
+        let Some(m) = self.modifier(mark.3).filter(|m| !m.para.is_empty()) else { return Ok((para, base)) };
+        spend(prl_left, m.para.len(), cmd)?;
+        spend(prl_left, own.map_or(0, |r| r.reapplied(&m.para)), cmd)?;
+        Ok(self.modified(own, para, base, &m.para))
+    }
+
+    /// The formatting of text whose [`Formats::key`] is `key`, in a paragraph whose text is formatted as
+    /// `base`. The piece's properties that are applied one by one are taken from `prl_left`.
+    fn chars(&self, (run, prm): (Option<usize>, u16), base: &Chars, formats: &mut Formats, prl_left: &mut usize, cmd: &str) -> Result<Chars> {
+        let own = match run.and_then(|i| Some((formats.chpx.get(i)?, formats.directs.get_mut(i)?))) {
             Some((r, slot)) => *slot.get_or_insert_with(|| Direct::of(&r.grpprl, self.sheet)),
             None => Direct::default(),
         };

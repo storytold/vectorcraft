@@ -9,6 +9,7 @@ use super::{Word97, list_markers, prls, prm1, session};
 const UNREAD: &str = "the Word document's list numbers, bullets and list indents that can't be read were left out";
 const PICTURE_BULLETS: &str = "the Word document's picture bullets were left out, and the characters it has for them were placed";
 const TABLES: &str = "the Word document's tables were placed as paragraphs with their cells separated by tabs";
+const FIELDS: &str = "the Word document's fields were placed as the text of their results";
 const NOTES: &str = "the Word document's footnotes were placed after its text, numbered from 1";
 const FONT_LEVELS: &str = "the Word document's changes of the type size by font levels were left out";
 
@@ -230,6 +231,72 @@ fn doc_list_marker_of_a_cell_that_only_its_mark_puts_in_the_table_is_text() {
     let (t, warnings) = place(&mut session(), &hidden);
     assert_eq!(shown(&t), ["1.|ab"]);
     assert_eq!(indents(&t), [(36.0, -18.0)]);
+    assert_eq!(warnings, [""; 0]);
+}
+
+/// A cell mark in the instructions of a field is left out with them, so the paragraph is in no table.
+#[test]
+fn doc_list_marker_before_a_cell_mark_in_field_instructions_is_that_of_a_list() {
+    let doc = document("a\u{13}x\u{7}y\u{14}b\u{15}\rc\r", &[item(1, 0), item(1, 0), item(1, 0)], &[nested()], &[(0, vec![])]);
+    let (t, warnings) = place(&mut session(), &doc);
+    assert_eq!(shown(&t), ["1.|ab", "2.|c"]);
+    assert_eq!(indents(&t), [(36.0, -18.0), (36.0, -18.0)]);
+    assert_eq!(warnings, [FIELDS]);
+}
+
+/// A line that goes on after a hidden paragraph mark is in a table when a later mark ends a cell, and its
+/// marker is text there. The mark can be in a field or a covered cell too.
+#[test]
+fn doc_list_marker_of_a_line_that_a_later_mark_puts_in_a_table_is_text() {
+    let in_table = |props: Vec<u8>| [props, prls(&[(0x2416, &[1])])].concat();
+    let row = || in_table(prls(&[(0x2417, &[1])]));
+    // A row of two cells, the second merged into the first.
+    let merged = || [row(), prls(&[(0x7621, &[0, 2, 0xE8, 3]), (0x5624, &[0, 2])])].concat();
+    let rows = [
+        ("one hidden mark", "a\rb\u{7}\u{7}c\r", vec![item(1, 0), item(1, 0), row(), item(1, 0)], vec![1], "|1. ab", vec![TABLES]),
+        ("two", "a\r\rb\u{7}\u{7}c\r", vec![item(1, 0), item(1, 0), vec![], row(), item(1, 0)], vec![1, 2], "|1. ab", vec![TABLES]),
+        (
+            "a mark in a field",
+            "a\u{13}x\ry\u{14}b\u{15}\u{7}\u{7}c\r",
+            vec![item(1, 0), vec![], row(), item(1, 0)],
+            vec![],
+            "|1. ab",
+            vec![FIELDS, TABLES],
+        ),
+        (
+            "a covered cell",
+            "a\u{7}x\ry\u{7}\u{7}c\r",
+            vec![item(1, 0), in_table(vec![]), in_table(vec![]), merged(), item(1, 0)],
+            vec![1],
+            "|1. a",
+            vec![TABLES],
+        ),
+    ];
+    for (what, text, paras, hidden, line, warned) in rows {
+        let mut doc = document(text, &paras, &[nested()], &[(0, vec![])]);
+        doc.chpx = hidden.into_iter().map(|at| (at, at + 1, prls(&[(0x083C, &[1])]))).collect();
+        let (t, warnings) = place(&mut session(), &doc);
+        assert_eq!(shown(&t), [line, "2.|c"], "{what}");
+        assert_eq!(indents(&t), [(0.0, 0.0), (36.0, -18.0)], "{what}");
+        assert_eq!(warnings, warned, "{what}");
+    }
+}
+
+/// The properties of a line that goes on over many hidden marks count once toward the limit of 16 MB.
+#[test]
+fn doc_list_line_over_many_hidden_marks_counts_its_properties_once() {
+    let marks = 700;
+    // The first paragraph's text and mark, and a mark in a piece of its own for each other one.
+    let mut pieces = vec![("\r", true); marks];
+    pieces[0] = ("a\r", true);
+    let mut doc = document("", &[], &[nested()], &[(0, vec![])]);
+    doc.pieces = pieces;
+    doc.prms = vec![prm1(0); marks];
+    doc.prcs = vec![[item(1, 0), prls(&[(0x2416, &[0])]).repeat(5000)].concat()];
+    // All but the last mark are hidden.
+    doc.chpx = vec![(1, marks as u32, prls(&[(0x083C, &[1])]))];
+    let (t, warnings) = place(&mut session(), &doc);
+    assert_eq!(shown(&t), ["1.|a"]);
     assert_eq!(warnings, [""; 0]);
 }
 
