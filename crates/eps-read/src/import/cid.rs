@@ -145,8 +145,8 @@ pub(super) enum Known {
     Not,
 }
 
-/// Which characters among some may differ from the file's, as VectorCraft doesn't have the
-/// predefined CMap they are in or can't draw their outlines.
+/// Which characters among some may differ from the file's or are left out, as VectorCraft doesn't have
+/// the predefined CMap they are in, or has no outline to draw them with.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Unsure {
     /// Some are read by a stand-in for the CMap ([`Known::Nearly`]).
@@ -155,6 +155,14 @@ pub(crate) struct Unsure {
     pub unmapped: bool,
     /// Some have outlines that can't be drawn, added to a path ([`super::text::OTHER_OUTLINES`]).
     pub undrawn: bool,
+    /// Some are in a CMap that can't be read and are left out ([`super::text::UNREAD_CMAP`]).
+    pub unread: bool,
+    /// Some are left out because the file doesn't carry their CIDFont and their CIDs stand for no known
+    /// characters ([`super::text::MISSING_CID_FONT`]).
+    pub no_font: bool,
+    /// Some are left out because their font has no glyph for them or for missing characters
+    /// ([`super::text::NO_NOTDEF`]).
+    pub no_glyph: bool,
 }
 
 impl Unsure {
@@ -163,6 +171,14 @@ impl Unsure {
         self.near |= other.near;
         self.unmapped |= other.unmapped;
         self.undrawn |= other.undrawn;
+        self.unread |= other.unread;
+        self.no_font |= other.no_font;
+        self.no_glyph |= other.no_glyph;
+    }
+
+    /// Those whose outlines a path of these characters doesn't have.
+    pub fn without_outlines(self) -> Self {
+        Self { near: false, unmapped: false, ..self }
     }
 
     /// The characters of `each` counted together.

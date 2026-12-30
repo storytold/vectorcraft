@@ -690,9 +690,11 @@ private editing data. VectorCraft:
   `-UTF16` and `-UTF32` are read as Unicode. VectorCraft reads the predefined CMaps that craft-pdf does not carry
   (`RKSJ`, `78-RKSJ`, `78ms-RKSJ`, `78-EUC`, `78`, `Add`, `Ext`, `NWP`, `GB`, `CNS1`, `KSC`, `B5` and the Hong Kong
   `-B5` sets other than `HKscs-B5`) with its own choice of the nearest carried CMap, which can give a different
-  character for some codes, and decodes `GBT`, `GBT-EUC`, `GBTpc-EUC`, `CNS2` and `KSC-Johab` type byte by byte with
-  the CMap removed from the font name. A font whose name ends in `-H` or `-V` without a `TZ` that gives encoding pairs
-  is read with the `H` or `V` CMap.
+  character for some codes. It has no near CMap for `GBT`, `GBT-EUC`, `GBTpc-EUC`, `CNS2` and `KSC-Johab`. Type in
+  `GBT-EUC`, `GBTpc-EUC` and `KSC-Johab` keeps its one-byte ASCII characters except `$`, `\` and `~`, in the font named
+  without the CMap. Their other characters, and all characters in `GBT` and `CNS2`, are left out with a warning where
+  they would show, and saving over the file then asks. A font whose name ends in `-H` or `-V` without a `TZ` that gives
+  encoding pairs is read with the `H` or `V` CMap.
   Its type in a plain Chinese system font (SimSun, SimHei, Microsoft YaHei and their kin in GBK; MingLiU, DFKaiShu,
   Microsoft JhengHei, LiGothic and their kin in Big5) is read in that font's own encoding when the font's `TZ` gives no
   encoding pairs and turns off the default encoding (#9375). A string with bytes that aren't valid in that encoding and
