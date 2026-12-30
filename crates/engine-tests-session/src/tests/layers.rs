@@ -925,6 +925,23 @@ fn moves_are_validated() {
     assert_eq!(parent(&s, sub), None);
 }
 
+/// A move to the place the object has already, also by an index past the top, changes nothing and
+/// leaves no undo step.
+#[test]
+fn a_move_to_the_place_it_has_is_no_undo_step() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 0.0), rect(&mut s, 30.0));
+    let layer = parent(&s, a).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    run(&mut s, "node.move", json!({"id": a.0, "parent": layer.0, "index": 0}));
+    run(&mut s, "node.move", json!({"id": b.0, "parent": layer.0, "index": 99}));
+    assert_eq!(children(&s, layer), [a, b]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    run(&mut s, "node.move", json!({"id": b.0, "parent": layer.0, "index": 0}));
+    assert_eq!(children(&s, layer), [b, a]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+}
+
 /// Moving ordinary art or the mask by index keeps the mask until it leaves the group.
 #[test]
 fn node_move_keeps_mask_identity_until_it_leaves_the_group() {
