@@ -17,7 +17,7 @@
 //! or takes it from. Calls in different branches of the same `if` or arms of the same `match` are skipped, unless a
 //! loop around them runs both for one app. A function whose name starts with `close` and that gets the app between the
 //! two calls closes the dialog, so the rule reports nothing then. In an `if` or `else` whose condition does not mention
-//! the app, that call may not run, and counts only when there is a second one. The rule does not find a dialog that a
+//! the app, that call may not run, and counts only with one in another block. The rule does not find a dialog that a
 //! command (`app.run(…)`) or a function of another file opens. Another `threaded` or `with_jobs`, one that the file
 //! does not take from a `background` module, is not reported.
 
@@ -107,13 +107,14 @@ fn has_app(m: &[u8], open: usize, at: usize, app: &str) -> bool {
 }
 
 /// Whether a function closes the dialog of `app` between the calls at `opener` and `at`. Two calls that may each not
-/// run can be in the branches of one `if`.
+/// run can be in the branches of one `if`, when they are in different blocks.
 fn is_closed(m: &[u8], calls: &[(usize, String, bool)], open: usize, (opener, at): (usize, usize), app: &str) -> bool {
     let closers = calls
         .iter()
         .filter(|(closer, name, method)| (opener..at).contains(closer) && !method && name.starts_with("close") && has_app(m, open, *closer, app));
     let closers: Vec<usize> = closers.map(|&(closer, ..)| closer).collect();
-    closers.len() > 1 || closers.iter().any(|&closer| !can_be_skipped(m, closer, (opener, at), app))
+    let blocks: HashSet<_> = closers.iter().map(|&closer| enclosing_block(m, closer).map(|(open, _)| open)).collect();
+    blocks.len() > 1 || closers.iter().any(|&closer| !can_be_skipped(m, closer, (opener, at), app))
 }
 
 /// Whether the call at `closer` is in an `if` or `else` that may not run after `opener` and before `at`. A condition
@@ -188,6 +189,7 @@ mod tests {
             "let mut app = app_for(&root);\nfor first in [true, false] {\n    match first { true => show_question(&mut app), false => crate::tests_background::threaded(&mut app), };\n}",
             // The dialog may stay open.
             "let mut app = app_for(&root);\nlet id = show_question(&mut app);\nif should_close { close_shown(&mut app, id); }\ncrate::tests_background::threaded(&mut app);",
+            "let mut app = app_for(&root);\nlet id = show_question(&mut app);\nif should_close { close_shown(&mut app, id); close_now(&mut app); }\ncrate::tests_background::threaded(&mut app);",
             "let mut app = app_for(&root);\nlet id = show_question(&mut app);\nif kept { other(); } else { close_shown(&mut app, id); }\ncrate::tests_background::threaded(&mut app);",
         ] {
             assert_eq!(in_test(body), 1, "{body}");

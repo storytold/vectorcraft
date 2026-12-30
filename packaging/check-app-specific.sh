@@ -43,7 +43,8 @@ def never_on_pull_requests(condition):
     if condition == "github.event_name == 'schedule'":
         return True
     depth, outside = 0, ""
-    for char in condition:
+    # Without the texts in quotes.
+    for char in "".join(condition.split("'")[::2]):
         depth += (char == "(") - (char == ")")
         outside += char if depth == 0 else ""
     return condition.startswith(PUSH) and "||" not in outside
@@ -55,6 +56,8 @@ for condition, never in (
     (PUSH + "(needs.rest.result == 'success' || needs.rest.result == 'failure') }}", True),
     (PUSH + "github.ref_name == 'main' || github.event_name == 'pull_request' }}", False),
     (PUSH + "(a || b) || c }}", False),
+    (PUSH + "a != '(' || b != ')' }}", False),
+    (PUSH + "a != '||' }}", True),
 ):
     assert never_on_pull_requests(condition) is never, f"the check reads this condition wrongly: {condition}"
 found = 0

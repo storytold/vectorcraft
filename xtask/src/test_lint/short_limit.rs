@@ -884,14 +884,19 @@ fn is_negated(condition: &[u8]) -> bool {
 }
 
 /// What the first arm for the error that says that the time ran out does: whether it fails the test. `None` without
-/// such an arm. A guard with `!=` is for the other errors.
+/// such an arm. A guard with `!=` is for the other errors, and one with `&&` can leave the time to a later arm.
 fn decided(m: &[u8], arms: &[(Span, Span)]) -> Option<bool> {
-    let of_time = arms.iter().find(|&&((from, to), _)| says_ended(&m[from..to]) && !is_negated(&m[from..to]));
-    if of_time.is_none() && arms.iter().any(|&((from, to), _)| says_ended(&m[from..to])) {
-        let rest: Vec<_> = arms.iter().filter(|&&((from, to), _)| !says_ended(&m[from..to])).collect();
-        return Some(rest.iter().any(|&&(_, body)| fails_in_time(m, body)));
+    let (of_time, rest): (Vec<_>, Vec<_>) = arms.iter().partition(|&&((from, to), _)| says_ended(&m[from..to]));
+    if of_time.is_empty() {
+        return None;
     }
-    of_time.map(|&(_, body)| fails_in_time(m, body))
+    for &((from, to), body) in of_time.into_iter().filter(|&&((from, to), _)| !is_negated(&m[from..to])) {
+        let fails = fails_in_time(m, body);
+        if fails || !super::contains(&m[from..to], b"&&") {
+            return Some(fails);
+        }
+    }
+    Some(rest.into_iter().any(|&((from, to), body)| !names_one_error(&m[from..to]) && fails_in_time(m, body)))
 }
 
 /// Whether the code that an error runs fails the test when that error says that the time ran out. It can tell the
@@ -1029,6 +1034,7 @@ fn confirmed_by_the_final_status_read(images: u32) {
             "match replies.recv_timeout(Duration::from_secs(2)) {\n    Ok(reply) => check(reply),\n    Err(e) => panic!(\"no reply: {e}\"),\n}",
             "if let Err(e) = replies.recv_timeout(Duration::from_secs(2)) {\n    panic!(\"no reply: {e}\");\n}",
             "match replies.recv_timeout(Duration::from_secs(2)) {\n    Ok(reply) => check(reply),\n    Err(RecvTimeoutError::Timeout) => panic!(\"no reply\"),\n    Err(RecvTimeoutError::Disconnected) => {}\n}",
+            "match replies.recv_timeout(Duration::from_secs(2)) {\n    Ok(reply) => check(reply),\n    Err(e) if e == RecvTimeoutError::Timeout && retry => {}\n    Err(e) => panic!(\"no reply: {e}\"),\n}",
             "match fetch_within(url, Duration::from_secs(2)) {\n    Ok(reply) => check(reply),\n    Err(Error::Io(e)) => panic!(\"no reply: {e}\"),\n    Err(_) => {}\n}",
             "let reply = replies.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|e| match e {\n    RecvTimeoutError::Timeout => panic!(\"no reply\"),\n    RecvTimeoutError::Disconnected => 0,\n});",
             "let reply = replies.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|e| {\n    if e == RecvTimeoutError::Timeout { panic!(\"no reply\") }\n    0\n});",

@@ -439,6 +439,8 @@ struct Shadow {
     end: usize,
     name: String,
     known: Known,
+    /// What it was before the branch.
+    before: Option<Known>,
 }
 
 /// The locals that are known at a place of a function.
@@ -492,11 +494,14 @@ impl Followed<'_> {
         }
         // After the branch, the local can have either value.
         if let Some(end) = branch {
+            // A second assignment in the branch replaces the value of the first one, not the value before the branch.
+            let first = self.shadows.iter().position(|shadow| shadow.end == end && shadow.name == name && shadow.before.is_some());
+            let before = first.and_then(|first| self.shadows.remove(first).before).unwrap_or(before);
             let known =
                 Known { rect: before.rect || known.rect, holder: before.holder || known.holder, difference: before.difference || known.difference };
             // The binding of the name can end with the branch, and comes after it then.
             let place = self.shadows.partition_point(|shadow| shadow.end >= end);
-            self.shadows.insert(place, Shadow { end, name: name.to_owned(), known });
+            self.shadows.insert(place, Shadow { end, name: name.to_owned(), known, before: Some(before) });
         }
     }
 
@@ -771,7 +776,7 @@ impl Followed<'_> {
         let known = self.of_name(name);
         self.set(name, Known::default());
         if end < self.reach.to {
-            self.shadows.push(Shadow { end, name: name.to_owned(), known });
+            self.shadows.push(Shadow { end, name: name.to_owned(), known, before: None });
         }
     }
 
@@ -1114,6 +1119,7 @@ mod tests {
             "assert!((n.geometric_bounds().is_some() && drawn(&n) == frame));",
             "let mut want = other;\nwant = frame;\nassert_eq!(drawn(&n), want);",
             "let mut want = frame;\nif ready { want = other; }\nassert_eq!(drawn(&n), want);",
+            "let mut want = other;\nif ready { want = third; want = frame; }\nassert_eq!(drawn(&n), want);",
             "let mut want = frame;\n{ let mut want = frame; want = other; }\nassert_eq!(drawn(&n), want);",
             "let mut bounds = other;\nbounds = n.geometric_bounds().unwrap();\nassert_eq!(bounds, frame);",
             "let y = frame.y0;\nassert_eq!(drawn(&n).y0, y);",
@@ -1220,6 +1226,7 @@ mod tests {
             "assert!((n.geometric_bounds().is_some() && frame.x0 == 0.0));",
             "assert!(((n.geometric_bounds().is_some() && frame.x0 == 0.0) || ready));",
             "let mut want = frame;\nwant = n.geometric_bounds().unwrap();\nassert_eq!(n.geometric_bounds(), Some(want));",
+            "let mut want = other;\nif ready { want = frame; want = third; }\nassert_eq!(drawn(&n), want);",
             "let mut bounds = drawn(&n);\nbounds = other;\nassert_eq!(bounds, frame);",
             "for want in [frame].map(|_| n.geometric_bounds().unwrap()) {\n    assert_eq!(n.geometric_bounds(), Some(want));\n}",
             "for (i, want) in [frame].iter().map(moved).enumerate() {\n    assert_eq!(drawn(&n, i), want);\n}",

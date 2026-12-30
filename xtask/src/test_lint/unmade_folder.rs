@@ -57,12 +57,11 @@ fn test_hits(file: &File, t: &TestFn, own_save_makes: bool) -> Vec<Hit> {
             let Some(own) = named_at(&fresh, base, *at) else { continue };
             let [(text, text_end)] = arguments(m, part)[..] else { continue };
             let Some(path) = literal(file, text, text_end).filter(|path| !path.starts_with('/')) else { continue };
-            let Some((folder, _)) = path.rsplit_once('/').map(|(folder, file)| (plain_path(folder), file)) else { continue };
-            // The test folder itself is there, and `..` can lead to another one.
-            if folder.is_empty() || folder.split('/').any(|part| part == "..") {
-                continue;
-            }
-            if !can_be_made(file, &calls, &fresh, own, *at, &folder) {
+            // The way to `doc/../art.txt` goes through `doc`. After the `..` it can be in another folder.
+            let folders = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+            let folder = plain_path(&folders.split('/').take_while(|part| *part != "..").collect::<Vec<_>>().join("/"));
+            // The test folder itself is there.
+            if !folder.is_empty() && !can_be_made(file, &calls, &fresh, own, *at, &folder) {
                 hits.push(file.hit(part, Rule::UnmadeFolder, &t.name, format!("nothing makes the folder `{folder}` in the test folder `{base}`")));
             }
         }
@@ -114,7 +113,9 @@ fn fresh_folders(file: &File, t: &TestFn) -> Vec<Fresh> {
             .filter(|(at, name, method)| !method && (name != "temp_dir" || !arguments(m, *at).is_empty()))
             .map(|(at, name, _)| (*at, norm(&m[path_start(m, *at)..*at]) + name));
         if let Some((call, made)) = paths.find(|(_, path)| FRESH.iter().any(|fresh| path.ends_with(fresh))) {
-            let tag = arguments(m, call).first().filter(|_| made.ends_with("temp_dir")).map(|&(from, to)| norm(&file.src[from..to]));
+            let tag = arguments(m, call).first().copied().filter(|_| made.ends_with("temp_dir"));
+            // As written, with the spaces in a text.
+            let tag = tag.map(|(from, to)| String::from_utf8_lossy(file.src[from..to].trim_ascii()).into_owned());
             found.push(Fresh { name, made, scope: (to, block_close(m, at)), tag });
         }
     }
@@ -286,7 +287,7 @@ mod tests {
     /// The `temp_dir` of the testkit gives one folder for one tag.
     #[test]
     fn a_folder_with_the_same_tag_keeps_what_is_in_it() {
-        for (first, second, count) in [("\"a\"", "\"a\"", 0), ("TAG", "TAG", 0), ("\"a\"", "\"b\"", 1)] {
+        for (first, second, count) in [("\"a\"", "\"a\"", 0), ("TAG", "TAG", 0), ("\"a\"", "\"b\"", 1), ("\"a b\"", "\"ab\"", 1)] {
             for name in ["dir", "again"] {
                 let body = format!(
                     "let dir = temp_dir({first});\nstd::fs::create_dir(dir.join(\"doc\")).unwrap();\nlet {name} = temp_dir({second});\n\
@@ -305,6 +306,7 @@ mod tests {
             ("/doc/art.txt", "", 0),
             ("../doc/art.txt", "", 0),
             ("./doc/art.txt", "", 1),
+            ("doc/../art.txt", "", 1),
             ("doc/./art.txt", "std::fs::create_dir(dir.join(\"doc\")).unwrap();\n", 0),
             ("doc/art.txt", "std::fs::create_dir(dir.join(\"./doc\")).unwrap();\n", 0),
         ] {

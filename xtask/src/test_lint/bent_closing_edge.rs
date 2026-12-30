@@ -21,12 +21,12 @@
 //! block alone. It does not check which anchors get the handles, or whether an assignment puts a subpath of
 //! another path into the one from `from_bezpath`.
 
-use super::flow::{Callable, Source, Span, arguments, bare, callables, receiver, source, unborrowed, whole_call};
+use super::flow::{Callable, Source, Span, arguments, bare, callables, plain_let, receiver, source, unborrowed, whole_call};
 use super::loops::{loops, shipped};
 use super::os_paths::grouping_paren;
 use super::{
     File, Hit, Rule, arm_end, calls_at, closure_body_end, closure_body_start, closure_param_patterns, closure_params_end, contains, enclosing_block,
-    enclosing_open, is_assignment, is_ident, matching, name_byte, norm, skip_ws, split_args, words,
+    enclosing_open, is_assignment, is_ident, matching, name_at, name_byte, norm, skip_ws, split_args, words,
 };
 
 /// What tells whether a fill covers anything.
@@ -198,9 +198,23 @@ fn copies_closed(m: &[u8], all: &[Callable], at: usize) -> bool {
     let base = fields.iter().find(|&&(from, to)| m[from..to].strip_prefix(b"..").is_some_and(|base| !base.trim_ascii().is_empty()));
     let copies = base.is_some_and(|&(from, to)| !is_from_bezpath(m, all, (from + "..".len(), to)));
     let closed = named(b"closed").is_some_and(|value| m[value.0..value.1].trim_ascii() == b"true" || measures(m, value));
-    // The handles of the subpath that is copied, or those of the copy.
-    let straight = || enclosing_block(m, at).is_some_and(|(open, _)| sets_handles(m, (open + 1, matching(m, open).unwrap_or(m.len()))));
-    closed && copies && named(b"anchors").is_none() && !straight()
+    closed && copies && named(b"anchors").is_none() && !base.is_some_and(|&(from, _)| straightens(m, at, from + "..".len()))
+}
+
+/// Whether the block around the `SubPath` at `at` sets the handles of the subpath that it copies, which starts at
+/// `base`, or those of the copy.
+fn straightens(m: &[u8], at: usize, base: usize) -> bool {
+    let Some((open, _)) = enclosing_block(m, at) else { return false };
+    let block = (open + 1, matching(m, open).unwrap_or(m.len()));
+    let copy = words(m, b"let", block.0, at).pop().and_then(|bound| plain_let(m, bound)).filter(|(_, value)| value.0 <= at && at < value.1);
+    let base = skip_ws(m, base);
+    let copied = String::from_utf8_lossy(&m[base..name_at(m, base).1]).into_owned();
+    let of_either = |anchors: usize| {
+        let place = receiver(m, anchors).0;
+        let root = &m[place..name_at(m, place).1];
+        root == copied.as_bytes() || copy.as_ref().is_some_and(|(copy, _)| root == copy.as_bytes())
+    };
+    sets_handles(m, block) && words(m, b"anchors", block.0, block.1).into_iter().any(of_either)
 }
 
 #[cfg(test)]
@@ -269,6 +283,10 @@ mod tests {
         assert_eq!(lines(&straight.replace("HOUT", "")), [2], "the last handle still bends the edge");
         let both = straight.replace("HOUT", "if let Some(a) = s.anchors.last_mut() { a.h_out = a.p; }");
         assert_eq!(lines(&both), [0; 0], "both handles are on their anchors");
+        assert_eq!(lines(&both.replace("..s }", "..other.clone() }")), [2], "the handles of another subpath");
+        let copy = "let mut shut = SubPath { closed: true, ..s.clone() };\nlet last = shut.anchors.len() - 1;\n\
+                    shut.anchors[0].h_in = shut.anchors[0].p;\nshut.anchors[last].h_out = shut.anchors[last].p;";
+        assert_eq!(lines(copy), [0; 0], "the handles of the copy");
         assert_eq!(lines(&format!("{both}\nlet other = || {{ SubPath {{ closed: true, ..path.subpaths[1].clone() }} }};")), [3], "another block");
     }
 
