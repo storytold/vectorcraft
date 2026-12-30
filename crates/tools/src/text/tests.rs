@@ -885,7 +885,9 @@ fn an_overset_caret_hides_at_the_offset_after_a_soft_return() {
 
     let (sel, p) = (Selection::default(), paint());
     let c = cx(&d, &sel, &p);
-    tool.start_editing(id, before);
+    tool.start_editing(id, before - 1);
+    tool.key(&c, ToolKey::End, Mods::default());
+    assert_eq!(tool.sel(), (before, before), "End stops before the soft return on the visible line");
     assert!(shows_text_caret(&tool, &c), "the caret before the soft return is visible");
     tool.key(&c, ToolKey::Right, Mods::default());
     assert_eq!(tool.sel(), (after, after));
@@ -921,6 +923,10 @@ fn the_caret_after_a_soft_return_stays_visible_before_the_next_frame() {
     d.text_threads.push(vec![id, next]);
     assert_eq!(d.story_of(id), vec![id, next]);
     let c = cx(&d, &sel, &p);
+    tool.start_editing(id, "Visible".len() - 1);
+    tool.key(&c, ToolKey::End, Mods::default());
+    assert_eq!(tool.sel(), ("Visible".len(), "Visible".len()), "End stays before the soft return");
+    assert!(shows_text_caret(&tool, &c));
     tool.start_editing(id, "Visible".len());
     tool.key(&c, ToolKey::Right, Mods::default());
     assert_eq!(tool.sel(), (after, after));
@@ -949,6 +955,8 @@ fn a_placed_empty_soft_return_continuation_keeps_its_caret() {
     let (sel, p) = (Selection::default(), paint());
     let c = cx(&d, &sel, &p);
     tool.start_editing(id, at);
+    tool.key(&c, ToolKey::End, Mods::default());
+    assert_eq!(tool.sel(), (at, at), "End stays on the placed empty continuation");
     assert!(shows_text_caret(&tool, &c), "the empty line is still visible");
     tool.key(&c, ToolKey::Right, Mods::default());
     assert_eq!(tool.sel(), (at + 1, at + 1));

@@ -412,7 +412,17 @@ impl Tool for TypeTool {
                 self.move_to(to, mods.shift)
             }
             ToolKey::End => {
-                let to = if mods.cmd { len } else { vectorcraft_text::line_end_of(&lay, self.caret) };
+                let mut to = if mods.cmd { len } else { vectorcraft_text::line_end_of(&lay, self.caret) };
+                // End stays on a visible line, even if a soft return's continuation has no line.
+                if !mods.cmd
+                    && matches!(&t.kind, TextKind::Area { .. })
+                    && lay.overflow
+                    && lay.line_of(self.caret) + 1 == lay.lines.len()
+                    && lay.lines.last().is_some_and(|line| line.start < line.end && to == line.end)
+                    && let Some(before) = text.get(..to).and_then(|s| s.strip_suffix('\u{2028}'))
+                {
+                    to = before.len();
+                }
                 self.move_to(to, mods.shift)
             }
             _ => {
