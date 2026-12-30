@@ -156,3 +156,20 @@ fn continued_spans_only_count_once_against_the_slice_limit() {
     assert_eq!(split.len(), 9991);
     assert!(split.contains(&Rect::new(1996.0, 19.0, 1996.5, 20.0)));
 }
+
+#[test]
+fn a_grid_covers_the_region_until_the_band_that_fills_the_slice_limit() {
+    let region = Rect::new(0.0, 0.0, 201.0, 201.0);
+    let mut cuts: Vec<_> = (0..100).map(|i| Rect::new(f64::from(2 * i + 1), 0.0, f64::from(2 * i + 2), 201.0)).collect();
+    cuts.extend((0..98).map(|i| Rect::new(0.0, f64::from(2 * i + 1), 201.0, f64::from(2 * i + 2))));
+    cuts.push(Rect::new(1.25, 197.0, 1.75, 198.0));
+    let slices = auto_slices(region, &cuts);
+    assert_eq!(slices.len(), 9999);
+    assert_eq!(slices.iter().map(|r| r.area()).sum::<f64>(), (201.0 - 100.0) * (201.0 - 98.0));
+
+    // The shorter last column starts the final slice in the band that ends at 198.
+    cuts.push(Rect::new(200.5, 197.0, 201.0, 198.0));
+    let slices = auto_slices(region, &cuts);
+    assert_eq!(slices.len(), 10_000);
+    assert!(slices.iter().all(|r| r.y1 <= 198.0));
+}

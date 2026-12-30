@@ -327,7 +327,7 @@ pub fn auto_slices(region: Rect, cut: &[Rect]) -> Vec<Rect> {
         done.extend(open.iter().zip(&continued).filter(|(_, c)| !**c).map(|(r, _)| *r));
         open = next;
         // Crossing strips make a cell of every crossing: the layout stops, short, past a bound.
-        if done.len() >= MAX_AUTO_SLICES {
+        if count >= MAX_AUTO_SLICES {
             break;
         }
     }
