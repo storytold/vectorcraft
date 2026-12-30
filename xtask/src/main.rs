@@ -87,13 +87,15 @@ commands:
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci's tests (xtask/src/shards.rs): from the
                   nextest archive in $NEXTEST_ARCHIVE_FILE when set, otherwise it builds them and
                   also runs the doctests of its crates
-  ci archive      build the tests of shard $GATE_SHARD of $GATE_SHARDS and write them to the nextest
-                  archive $NEXTEST_ARCHIVE_FILE, with the features `cargo test --workspace` gives them
+  ci archive      build the tests of shard $GATE_SHARD of $GATE_SHARDS for x86_64-pc-windows-msvc and
+                  write them to the nextest archive $NEXTEST_ARCHIVE_FILE, with the features
+                  `cargo test --workspace` gives them. The compiler and the linker for that target
+                  must be set up
   ci libraries <minutes>
-                  build the desktop app's tests, and with them the libraries that the shards share.
-                  After <minutes> no further compile of a crate starts (build scripts still run).
-                  The command succeeds with what is built, and the same command in a later job
-                  builds the rest
+                  build the desktop app's tests for x86_64-pc-windows-msvc, as `ci archive` does, and
+                  with them the libraries that the shards share. After <minutes> no further compile
+                  of a crate starts (build scripts still run). The command succeeds with what is
+                  built, and the same command in a later job builds the rest
   ci font-tests   the tests built without the bundled fonts (no-bundled-fonts-tests) and the text
                   library, CLI and PDF tests for the font folder (font-folder-tests); skips both
                   when $GATE_TESTS is none, or is some and the pull request touches no fonts code
@@ -174,7 +176,7 @@ fn main() -> ExitCode {
         Some("wasm") => cmd_wasm(),
         Some("test") => cmd_test().and_then(|()| cmd_doctests()),
         Some("ci") => ci_subcommand(&rest),
-        Some("shards") => shards::run().and_then(|_| gate_groups::run()),
+        Some("shards") => shards::run(Some(shards::WINDOWS_TARGET)).and_then(|_| gate_groups::run()),
         Some("corpus") => cmd_corpus_args(&rest),
         Some("reader-growth") => reader_growth::run(&rest),
         Some("scripts") => script_corpus::scripts(&rest),
@@ -209,8 +211,9 @@ pub fn root() -> PathBuf {
 }
 
 /// The folder that holds `manifest`, xtask's own, as a clean path (`join("..")` would print as `…/xtask/..`).
+/// Panics when `manifest` names no folder in another one, as an empty CARGO_MANIFEST_DIR does.
 fn root_of(mut manifest: PathBuf) -> PathBuf {
-    manifest.pop();
+    assert!(manifest.pop(), "CARGO_MANIFEST_DIR must be the path of the xtask folder, not {manifest:?}");
     manifest
 }
 
@@ -531,7 +534,7 @@ fn archive_file() -> Option<PathBuf> {
 fn cmd_ci_shard() -> Result<(), String> {
     let (shard, count) = gate_shard("shard")?;
     let archive = archive_file();
-    let shards::Shard { runs, part } = if archive.is_some() { shards::assigned()? } else { shards::run()? }.swap_remove(shard - 1);
+    let shards::Shard { runs, part } = if archive.is_some() { shards::assigned()? } else { shards::run(None)? }.swap_remove(shard - 1);
     let share = part.map(|p| format!(" (part {} of {})", p.index, p.split.parts())).unwrap_or_default();
     eprintln!("ci shard {shard}/{count}: the tests of {}{share}", shards::describe(&runs));
     let first = part.is_none_or(|p| p.is_first());
@@ -585,7 +588,7 @@ fn cmd_ci_archive() -> Result<(), String> {
     if !has_nextest() {
         return Err("ci archive: cargo-nextest is not installed".into());
     }
-    let selection = archive_selection(shards::run()?, shard, &metadata()?)?;
+    let selection = archive_selection(shards::run(Some(shards::WINDOWS_TARGET))?, shard, &metadata()?)?;
     eprintln!("ci archive {shard}/{count}: the tests of {}", shards::names(selection.crates()));
     let lock = rustc_lock::lock_folder()?;
     let (build, what) = for_windows(group_build(&selection, lock.path())?);
@@ -1260,6 +1263,12 @@ mod tests {
     fn the_root_is_the_folder_around_xtask_s_own() {
         assert_eq!(root_of(Path::new("checkout").join("xtask")), Path::new("checkout"));
         assert!(root().join("xtask").join("Cargo.toml").is_file(), "{}", root().display());
+    }
+
+    #[test]
+    #[should_panic(expected = "CARGO_MANIFEST_DIR must be the path of the xtask folder")]
+    fn an_empty_manifest_folder_names_no_root() {
+        root_of(PathBuf::new());
     }
 
     #[test]

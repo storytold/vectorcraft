@@ -453,9 +453,10 @@ pub fn feature_differences(
         .collect()
 }
 
-/// The [`tree`] of `selection` on `target`.
-fn tree_on(target: &str, selection: &[String], edge_kinds: &str) -> Result<String, String> {
-    tree(&[selection, &["--target".to_owned(), target.to_owned()]].concat(), edge_kinds)
+/// The [`tree`] of `selection` on `target`, or on this system without one.
+fn tree_on(target: Option<&str>, selection: &[String], edge_kinds: &str) -> Result<String, String> {
+    let target: Vec<String> = target.into_iter().flat_map(|t| ["--target".to_owned(), t.to_owned()]).collect();
+    tree(&[selection, &target].concat(), edge_kinds)
 }
 
 /// Package features from `cargo tree` for the given selection and edge kinds.
@@ -531,22 +532,24 @@ pub fn assigned() -> Result<Vec<Shard>, String> {
     assign(GROUPS, &members(&crate::metadata()?)?)
 }
 
-/// The shards of this workspace, after the checks in [`workflow`], [`assign`] and [`check_features`].
-pub fn check() -> Result<Vec<Shard>, String> {
+/// The shards of this workspace, after the checks in [`workflow`], [`assign`] and [`check_features`],
+/// the last for builds on `target` (without one, for this system).
+pub fn check(target: Option<&str>) -> Result<Vec<Shard>, String> {
     let members = members(&crate::metadata()?)?;
     let shards = assign(GROUPS, &members)?;
     workflow(include_str!("../../.github/workflows/windows-tests.yml"), GROUPS)?;
     // Each run is its own cargo command, so cargo resolves features over that run's crates.
     let runs =
         shards.iter().enumerate().flat_map(|(i, s)| s.runs.iter().map(move |r| (format!("shard {}", i + 1), select(&r.crates), &r.crates[..])));
-    check_features(WINDOWS_TARGET, &members, &runs.collect::<Vec<_>>())?;
+    check_features(target, &members, &runs.collect::<Vec<_>>())?;
     Ok(shards)
 }
 
 /// Checks the features of each cargo command in `selections` (its name for messages, its `-p`
 /// arguments and the crates it tests) with [`feature_differences`] on `target`, the one the commands
-/// build for, and those of the desktop app alone with [`check_narrowed`]. `members` are the workspace's.
-pub fn check_features(target: &str, members: &[Member], selections: &[(String, Vec<String>, &[Member])]) -> Result<(), String> {
+/// build for (without one, this system), and those of the desktop app alone with [`check_narrowed`].
+/// `members` are the workspace's.
+pub fn check_features(target: Option<&str>, members: &[Member], selections: &[(String, Vec<String>, &[Member])]) -> Result<(), String> {
     let workspace = tree_features(&tree_on(target, &["--workspace".to_owned()], "normal,dev,build")?, members);
     let mut differences = Vec::new();
     for (name, packages, crates) in selections {
@@ -567,7 +570,7 @@ pub fn check_features(target: &str, members: &[Member], selections: &[(String, V
         .find(|m| m.name == NARROWEST)
         .ok_or_else(|| format!("no workspace member is named `{NARROWEST}` (xtask/src/shards.rs › NARROWEST)"))?;
     for target in [CI_TARGET, WINDOWS_TARGET] {
-        let built = |selection: &[String]| tree_on(target, selection, "no-build,no-proc-macro");
+        let built = |selection: &[String]| tree_on(Some(target), selection, "no-build,no-proc-macro");
         check_narrowed(target, &built(&["--workspace".to_owned()])?, &built(&select(std::slice::from_ref(narrowest)))?)?;
     }
     Ok(())
@@ -590,9 +593,9 @@ pub fn members_line(group: &Group) -> String {
     }
 }
 
-/// Prints each shard's crates after [`check`], and returns the shards.
-pub fn run() -> Result<Vec<Shard>, String> {
-    let shards = check()?;
+/// Prints each shard's crates after [`check`] for `target`, and returns the shards.
+pub fn run(target: Option<&str>) -> Result<Vec<Shard>, String> {
+    let shards = check(target)?;
     for (i, shard) in shards.iter().enumerate() {
         let share = shard.part.map(|p| format!(", part {} of {}", p.index, p.split.parts())).unwrap_or_default();
         println!("shard {}/{}: tests of {}{share}", i + 1, shards.len(), describe(&shard.runs))

@@ -136,7 +136,7 @@ fn checked(names: &[&str]) -> Result<(), String> {
         }
     }
     let selections = selections.iter().map(|(name, s)| (format!("group {name}"), s.packages(), s.crates())).collect::<Vec<_>>();
-    shards::check_features(shards::CI_TARGET, &members, &selections)
+    shards::check_features(None, &members, &selections)
 }
 
 /// The workspace member [`APP`]; `meta` is `cargo metadata`'s output.
