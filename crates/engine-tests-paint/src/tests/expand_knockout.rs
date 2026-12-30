@@ -62,8 +62,12 @@ fn set_knockout(s: &mut Session, id: NodeId) {
 }
 
 fn render(s: &Session) -> Rendered {
+    render_document(&s.doc().unwrap().doc)
+}
+
+fn render_document(d: &vectorcraft_doc::Document) -> Rendered {
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts)
+    vectorcraft_render::Renderer::new().render(d, 200, 200, craft_geom::Affine::IDENTITY, &opts)
 }
 
 /// Pixels whose color differs by more than 16 in a channel.
@@ -328,6 +332,86 @@ fn an_expanded_neutral_object_in_a_knockout_group_keeps_its_shadow() {
             assert!(diff < 150, "{what}: {diff} pixels differ");
         }
     }
+}
+
+/// The document with its blurs as images. None stays an effect in the layers, the opacity masks or the
+/// symbols.
+fn with_blurs_as_images(s: &Session, what: &str) -> vectorcraft_doc::Document {
+    let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).expect("the blur becomes an image");
+    let (mut blurs, mut images) = (0, 0);
+    for art in flat.layers.iter().chain(flat.symbols.iter().map(|symbol| &symbol.art)) {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            blurs += n.appearance.effects.iter().filter(|e| e.id == "blur.gaussian").count();
+            images += usize::from(matches!(n.kind, NodeKind::Image(_)));
+        });
+    }
+    assert_eq!((blurs, images > 0), (0, true), "{what}: {images} images");
+    flat
+}
+
+/// For an output that has no raster effects, the image of an effect is made with the knockout of the place
+/// where its object is drawn: that of the page or of the group around the object. A symbol instance is one
+/// element there, whose art takes none.
+#[test]
+fn an_effect_image_takes_the_knockout_of_the_place_it_is_drawn_in() {
+    // Whether the page is a knockout group, the setting of the group around the object, and whether the
+    // members of a group there knock each other out.
+    let places = [(false, None, false), (true, None, true), (true, Some("off"), false), (false, Some("on"), true)];
+    for symbol in [false, true] {
+        for (page, around, knocked_out) in places {
+            let what = format!("in a symbol: {symbol}, on a knockout page: {page}, in a group: {around:?}");
+            let mut s = session();
+            let (pair, _) = translucent_pair(&mut s);
+            run(&mut s, "effect.apply", json!({"ids": [pair.0], "item": null, "effect": "blur.gaussian", "params": {"radius": 2}}));
+            let mut id = pair;
+            if symbol {
+                let art = Arc::new(node(&s, pair));
+                select(&mut s, &[pair]);
+                id = made(&mut s, "symbol.new", json!({"name": "Pair"}));
+                // At full size, the instance does not enlarge the image of the blur.
+                s.edit("Full Size", |d, _| {
+                    d.symbols.iter_mut().find(|symbol| symbol.name == "Pair").unwrap().art = art;
+                    let NodeKind::SymbolInstance { xf, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("the instance") };
+                    *xf = Default::default();
+                    Ok(())
+                })
+                .unwrap();
+            }
+            if let Some(knockout) = around {
+                let around = group(&mut s, &[id]);
+                run(&mut s, "transparency.set", json!({"ids": [around.0], "knockout": knockout}));
+            }
+            if page {
+                run(&mut s, "transparency.togglePageKnockoutGroup", json!({"value": true}));
+            }
+            // The blue square lies on the red one here, or on the white page alone.
+            let drawn = render(&s);
+            assert_eq!(drawn.pixel(85, 85)[1] > 96, knocked_out && !symbol, "{what}: {:?}", drawn.pixel(85, 85));
+            let diff = differing(&drawn, &render_document(&with_blurs_as_images(&s, &what)));
+            assert!(diff < 150, "{what}: {diff} pixels differ");
+        }
+    }
+}
+
+/// The image of an effect in the art of an opacity mask takes no knockout from the page.
+#[test]
+fn an_effect_image_in_an_opacity_mask_takes_no_knockout_from_the_page() {
+    let mut s = session();
+    let masked = square(&mut s, 0, 200, Color::BLACK);
+    // A mask shows its art's luminance, so the two squares are white and black.
+    let squares = [square(&mut s, 10, 100, Color::WHITE), square(&mut s, 60, 100, Color::BLACK)];
+    run(&mut s, "transparency.set", json!({"ids": squares.map(|id| id.0), "opacity": 50}));
+    let pair = group(&mut s, &squares);
+    run(&mut s, "effect.apply", json!({"ids": [pair.0], "item": null, "effect": "blur.gaussian", "params": {"radius": 2}}));
+    select(&mut s, &[masked, pair]);
+    run(&mut s, "transparency.makeOpacityMask", json!({}));
+    let normal = render(&s);
+    let (both, black) = (normal.pixel(85, 85)[0], normal.pixel(140, 140)[0]);
+    assert!(black.saturating_sub(both) > 16, "the white square shows through the black one: {both}, {black}");
+    run(&mut s, "transparency.togglePageKnockoutGroup", json!({"value": true}));
+    assert_eq!(differing(&normal, &render(&s)), 0, "the page does not change the mask on the canvas");
+    let diff = differing(&normal, &render_document(&with_blurs_as_images(&s, "in an opacity mask")));
+    assert!(diff < 150, "{diff} pixels differ");
 }
 
 /// The art of an opacity mask or a pattern that is being edited takes no part in a page that is a knockout

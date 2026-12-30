@@ -153,6 +153,13 @@ impl Document {
         self.page_knockout && !self.is_edited_apart(id)
     }
 
+    /// [`Self::in_knockout_page`] for the top-level layers of this document. It finds the edited layers
+    /// once, for a caller that asks about each layer.
+    pub fn layers_in_knockout_page(&self) -> impl Fn(NodeId) -> bool + use<> {
+        let (knockout, edited) = (self.page_knockout, self.layers_edited_apart());
+        move |layer| knockout && !edited.contains(&Some(layer))
+    }
+
     /// Leave opacity-mask editing and symbol editing: drop the temporary editing layer, a working
     /// copy of art the mask or the symbol already holds (the engine syncs it after every edit). The
     /// layer is removed wherever it is, also as a sublayer of another layer; an id that names

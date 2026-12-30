@@ -424,6 +424,7 @@ const ROWS: &[Row] = &[
         reason: "the art of an opacity mask or a pattern that is being edited is drawn apart from the page, so it is in no knockout page",
         keeps: &[
             Keep { file: "crates/doc/src/document_ext.rs", function: "Document::in_knockout_page", why: "it is the shared method" },
+            Keep { file: "crates/doc/src/document_ext.rs", function: "Document::layers_in_knockout_page", why: "it is the shared method for layers" },
             Keep { file: "crates/doc/src/document.rs", function: "Document::same_outside_layers", why: "it compares the setting of two documents" },
             Keep {
                 file: "crates/engine/src/cmd/effectcmd.rs",
@@ -448,6 +449,11 @@ const ROWS: &[Row] = &[
                 file: "crates/engine/src/cmd/rasterfx.rs",
                 function: "rasterize_effect_image",
                 why: "it turns the setting off while it draws a copy that is in no layer, and puts it back",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/rasterfx.rs",
+                function: "render_with",
+                why: "it turns the setting off while it draws an object that is in no layer, and puts it back",
             },
             Keep {
                 file: "crates/engine/src/cmd/rasterfx.rs",
@@ -477,12 +483,12 @@ const ROWS: &[Row] = &[
             Keep {
                 file: "crates/flatten/src/art.rs",
                 function: "shared_knockout",
-                why: "it gives a copy the setting of the page when nothing around the objects changes it",
+                why: "it gives the setting of the page where the objects share no layer or group that changes it",
             },
             Keep {
                 file: "crates/flatten/src/art.rs",
                 function: "knockout_changes",
-                why: "it compares the setting with what the shared method says for the object",
+                why: "it compares the setting with what the shared method says of the object",
             },
             Keep {
                 file: "crates/flatten/src/place.rs",

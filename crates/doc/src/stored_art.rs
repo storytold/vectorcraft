@@ -758,12 +758,14 @@ impl Document {
     /// Instances of one symbol can be inside and outside such a group, so a symbol's art may be, and
     /// so may a graph design's and mounted art. A pattern's tile is a picture of its own.
     pub(crate) fn roots_in_knockout_groups(&self) -> Vec<bool> {
-        self.stored_roots().map(|(_, root)| self.root_in_knockout_group(root)).collect()
+        let on_page = self.layers_in_knockout_page();
+        self.stored_roots().map(|(_, root)| self.root_in_knockout_group(root, &on_page)).collect()
     }
 
-    fn root_in_knockout_group(&self, root: StoredRoot) -> bool {
+    /// `on_page` tells whether a layer is in a knockout page ([`Self::layers_in_knockout_page`]).
+    fn root_in_knockout_group(&self, root: StoredRoot, on_page: &impl Fn(NodeId) -> bool) -> bool {
         match root {
-            StoredRoot::Layer(i) => self.layers.get(i).is_some_and(|l| self.in_knockout_page(l.id)),
+            StoredRoot::Layer(i) => self.layers.get(i).is_some_and(|l| on_page(l.id)),
             StoredRoot::Symbol(_) | StoredRoot::GraphDesign(_) | StoredRoot::Mounted(_) => true,
             StoredRoot::Pattern { .. } => false,
         }
@@ -776,7 +778,7 @@ impl Document {
     pub fn stored_in_knockout_group(&self, id: NodeId) -> bool {
         let Some((place, steps)) = self.stored_path(id) else { return false };
         let Some((mut n, root)) = self.stored_roots().find(|(_, r)| *r == place.root) else { return false };
-        let mut enclosing = self.root_in_knockout_group(root);
+        let mut enclosing = self.root_in_knockout_group(root, &self.layers_in_knockout_page());
         for step in &steps {
             enclosing = match step {
                 Step::Mask => false,
@@ -1049,6 +1051,26 @@ mod tests {
         d.mask_edit = Some(crate::MaskEdit { object: NodeId(10), layer: d.layers[0].id });
         assert_eq!(may_be(&d), [false, false, true, true, false, true, false, false, true, false], "the layer is opacity-mask art that is edited");
         assert_eq!(d.roots_in_knockout_groups(), [false, true, true, true, false, false], "an edited layer");
+    }
+
+    /// The layers of a knockout page are elements of its group, but not the layer of an opacity mask or of
+    /// a pattern that is being edited. The layer of a pattern that the document no longer has is one again.
+    #[test]
+    fn the_layers_of_a_knockout_page_leave_out_the_edited_ones() {
+        let mut d = Document::new(100.0, 100.0);
+        let art = d.layers[0].id;
+        let [mask, tile] = ["Mask", "Tile"].map(|name| d.add_layer(Some(name)));
+        d.mask_edit = Some(crate::MaskEdit { object: NodeId(99), layer: mask });
+        d.pattern_edit = Some(crate::PatternEdit { pattern: "Dots".into(), layer: tile, original: None });
+        d.patterns.push(PatternDef::new("Dots", vec![]));
+        let on_page = |d: &Document| [art, mask, tile].map(d.layers_in_knockout_page());
+        assert_eq!(on_page(&d), [false; 3], "a page that is no knockout group");
+        d.page_knockout = true;
+        assert_eq!(on_page(&d), [true, false, false]);
+        d.patterns.clear();
+        assert_eq!(on_page(&d), [true, false, true], "a pattern without its definition");
+        d.mask_edit = None;
+        assert_eq!(on_page(&d), [true; 3], "no mask is edited");
     }
 
     /// The objects of a symbol variant's art are visited, but not found by their ids, which name
