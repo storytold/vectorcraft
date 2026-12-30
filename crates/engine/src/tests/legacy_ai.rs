@@ -124,6 +124,62 @@ fn two_transparent_image_pattern_fills_expand_within_the_budget() {
     assert_eq!(expand(made - 1).1, 25);
 }
 
+fn with_refused_placed_pattern_fill(fills: usize, refused_at: usize) -> (Session, vectorcraft_color::Paint) {
+    use vectorcraft_color::Paint;
+    use vectorcraft_flatten::expand::{image_at, item_images};
+    use vectorcraft_render::effects::new_effect;
+
+    let mut s = pattern_over_blue(&checker([0, 200, 0, 255], [255, 255, 255, 0]), 1.0);
+    let square = pattern_square(&s);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let n = d.node_mut(square).unwrap();
+    assert_eq!(n.appearance.items.len(), 1);
+    let fill = n.appearance.items[0].clone();
+    n.appearance.items.resize(fills, fill);
+    let refused = &mut n.appearance.items[refused_at];
+    let Paint::Pattern { xf, .. } = refused.paint_mut() else { panic!("expected a pattern fill") };
+    *xf = craft_geom::Affine::scale(0.001);
+    refused.effects_mut().push(new_effect("rasterize", &json!({})).unwrap());
+    refused.effects_mut().push(new_effect("distort.transform", &json!({"moveH": 10})).unwrap());
+    let paint = refused.paint().clone();
+    assert!(image_at(&item_images(n, |i| i.is_fill()), refused_at).is_some());
+    (s, paint)
+}
+
+#[test]
+fn a_placed_pattern_fill_over_the_tile_limit_leaves_room_for_the_fill_above() {
+    use vectorcraft_color::Paint;
+
+    let (mut s, lower_paint) = with_refused_placed_pattern_fill(2, 0);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let keys = crate::cmd::flatten::see_through_images(d);
+    let layer = d.layers[0].id;
+    assert_eq!(crate::cmd::expand::expand_transparent_image_patterns_within(d, layer, &keys, &|_, _| true, 1000).unwrap(), 1);
+    assert!(images(d).0 > 0);
+    let mut fills = vec![];
+    d.walk(|n| {
+        fills.extend(n.appearance.items.iter().map(|i| i.paint()).filter(|paint| matches!(paint, Paint::Pattern { .. })).cloned());
+    });
+    assert_eq!(fills, vec![lower_paint]);
+}
+
+#[test]
+fn a_refused_placed_pattern_fill_between_two_expanded_fills_counts_toward_the_budget() {
+    let expand = |budget: usize| {
+        let (mut s, _) = with_refused_placed_pattern_fill(3, 1);
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let keys = crate::cmd::flatten::see_through_images(d);
+        let layer = d.layers[0].id;
+        let before = d.layers[0].count_with_masks();
+        let n = crate::cmd::expand::expand_transparent_image_patterns_within(d, layer, &keys, &|_, _| true, budget).unwrap();
+        (n, images(d).0, d.layers[0].count_with_masks() + 1 - before)
+    };
+    let (n, tiles, made) = expand(usize::MAX);
+    assert_eq!((n, tiles), (1, 50));
+    assert_eq!(expand(made), (1, 50, made));
+    assert_eq!(expand(made - 1).1, 25);
+}
+
 #[test]
 fn flattening_that_keeps_colorize_leaves_colorized_pattern_tile_images_alone() {
     let s = colorized_pattern_over_blue();
