@@ -2391,14 +2391,15 @@ fn fill_points(s: &mut Session, p: &Value, ids: &[NodeId], takes: bool, note: bo
 }
 
 /// The gradient mesh points that take the opacity of `transparency.set` instead of its targets `ids`, `None` when the
-/// targets take it: those `p` lists ([`listed_mesh_points`]), which must be on every target, else the picked ones
-/// ([`picked_mesh_points_of`]), noted for a replay ([`note_mesh_points`]).
+/// targets take it: those `p` lists ([`listed_mesh_points`]), which must be on every target except in a replay, else
+/// the picked ones ([`picked_mesh_points_of`]), noted for a replay ([`note_mesh_points`]).
 fn opacity_points(s: &mut Session, p: &Value, ids: &[NodeId], takes: bool, cmd: &str) -> Result<Option<MeshPoints>> {
     if let Some(points) = listed_mesh_points(s, p, ids, takes, cmd)? {
-        if points.is_empty() || ids.iter().all(|id| points.iter().any(|(mesh, _)| mesh == id)) {
-            return Ok(Some(points).filter(|points| !points.is_empty()));
+        let on_every_target = || ids.iter().all(|id| points.iter().any(|(mesh, _)| mesh == id));
+        if !points.is_empty() && !s.replaying() && !on_every_target() {
+            return Err(bad(cmd, "`meshPoints` must list points of every object"));
         }
-        return if s.replaying() { Ok(None) } else { Err(bad(cmd, "`meshPoints` must list points of every object")) };
+        return Ok(Some(points).filter(|points| !points.is_empty()));
     }
     if !takes {
         return Ok(None);

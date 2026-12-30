@@ -455,6 +455,14 @@ fn a_journaled_paint_of_mesh_points_changes_the_same_points() {
         assert_eq!(green, [8], "{listed}");
         s.execute("edit.undo", &json!({})).unwrap();
     }
+    // An opacity goes to the listed points that are left, and to none of the objects.
+    let listed = json!([{"id": m.0, "points": [1]}, {"id": path.0, "points": [1]}]);
+    s.replay("transparency.set", &json!({"ids": [m.0, path.0], "opacity": 40, "meshPoints": listed})).unwrap();
+    let (_, opacities, opacity) = state(&s);
+    let faded: Vec<usize> = (0..opacities.len()).filter(|i| opacities[*i] != plain.1[*i]).collect();
+    assert_eq!((faded, opacity), (vec![1], plain.2));
+    assert_eq!(s.doc().unwrap().doc.node(path).unwrap().opacity, 1.0);
+    s.execute("edit.undo", &json!({})).unwrap();
     // Outside a played step, the list names points of the targets.
     for (command, params) in [
         ("paint.setFill", json!({"ids": [path.0], "color": "#0000ff", "meshPoints": [{"id": m.0, "points": [1]}]})),
