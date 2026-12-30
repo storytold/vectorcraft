@@ -27,6 +27,7 @@ use craft_svg::write::SvgWriter;
 use crate::css::{self, Props, blend_css, css_string};
 
 mod drawn;
+mod filter_box;
 mod glow;
 mod images;
 mod nodes;
