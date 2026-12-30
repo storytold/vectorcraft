@@ -13,7 +13,7 @@ use vectorcraft_render::effects;
 
 use super::report::{Definition, FlattenReport};
 use super::{
-    BLENDS_LOST, LostImages, Which, document_needs, holds_shown_stage, is_container, keep_shown_reductions, keep_written_losses,
+    BLENDS_LOST, LostImages, Which, holds_shown_stage, is_container, keep_shown_reductions, keep_written_losses, scoped_for_images,
     staged_before_effects, symbol_roots_shown,
 };
 use crate::cmd::fileio::{HiddenArtwork, shown_art, writes_blend_loss};
@@ -276,15 +276,15 @@ impl MovedImages {
     /// placed by them, as the canvas draws it. `None` when it holds no such image, or when the
     /// operation is canceled: the caller has to check for that afterwards.
     pub fn of(doc: &Document) -> Option<Self> {
-        if vectorcraft_doc::cancel::is_cancelled() || !document_needs(doc, Which::All) {
+        if vectorcraft_doc::cancel::is_cancelled() {
             return None;
         }
         let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+        let scoped = scoped_for_images(doc, Which::All)?;
         let mut report = FlattenReport::new(Which::All, doc);
         // The flattener and the writers decode these temporary PNGs.
         report.stored.png = PngCompression::Fast;
         let before = vectorcraft_render::decode_failures();
-        let scoped = vectorcraft_brush::with_placed_brushes(doc);
         let shown = symbol_roots_shown(&scoped);
         let mut doc = staged_before_effects(&shown, &mut report)?;
         keep_recolored_symbols(&shown, &mut doc, &mut report);
@@ -293,8 +293,8 @@ impl MovedImages {
     }
 
     /// Add the notes on images that couldn't be decoded, on lost blend modes and on objects with too many
-    /// turned images to `warnings`, each once, for a file of `source`, the document the images were made of, that shows `regions` of it.
-    /// `hidden` names the hidden objects the file holds.
+    /// turned images to `warnings`, each once, for a file of `source`, the document the images were made
+    /// of, that shows `regions` of it. `hidden` names the hidden objects the file holds.
     pub fn note_losses(&self, source: &Document, regions: &[Rect], hidden: HiddenArtwork, warnings: &mut Vec<String>) {
         self.lost.note_over(source, Some(regions), hidden, false, warnings);
         self.lost.note_unturned(source, Some(regions), hidden, false, warnings);

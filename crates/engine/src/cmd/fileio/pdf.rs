@@ -668,7 +668,7 @@ fn painted_along(paint: &Appearance, closed: bool, n: &Node, symbols: &vectorcra
     if matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. }) {
         return painted_along_clip(paint, closed, n, symbols);
     }
-    let joined = open_fills::joins_members(n);
+    let joined = open_fills::joins_members(Some(symbols.document()), n);
     if matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) && !joined {
         // The original shapes of a Shaper group, which draw nothing themselves, are painted too.
         return n.children().into_iter().flatten().fold(Drawn::Nothing, |acc, c| acc.join(painted_along(paint, closed, c, symbols)));

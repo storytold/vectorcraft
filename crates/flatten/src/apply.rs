@@ -2579,8 +2579,7 @@ fn removes(src: &Document, id: NodeId, top: Option<NodeId>, over: &[(NodeId, &No
     let shared = &all[..all.len().saturating_sub(own)];
     let page = src.in_knockout_page(id);
     *known.entry((shared.last().map(|a| a.id), page)).or_insert_with(|| {
-        shared.iter().fold(page, |knockout, a| a.knocks_out(knockout))
-            && !over.iter().any(|&(id, art)| hides_by_alpha(src, id, shared.len(), art).0)
+        shared.iter().fold(page, |knockout, a| a.knocks_out(knockout)) && !over.iter().any(|&(id, art)| hides_by_alpha(src, id, shared.len(), art).0)
     })
 }
 

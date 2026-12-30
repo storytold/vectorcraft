@@ -1184,8 +1184,7 @@ fn expand_piece_patterns(
         let image = image_at(&images, at).filter(|_| !full);
         let definitions = Definitions::of(d);
         let mut image_kept = PatternsKept::default();
-        let placed =
-            image.and_then(|image| expanded_image(d, image, room, |d, art, room| expand_or_restore(d, art, which, room, &mut image_kept)));
+        let placed = image.and_then(|image| expanded_image(d, image, room, |d, art, room| expand_or_restore(d, art, which, room, &mut image_kept)));
         *kept = kept.union(image_kept);
         // A tile limit or unplaced tile art leaves the budget available for later fills.
         full |= image.is_some() && placed.is_none() && budget < usize::MAX && !image_kept.has_reason();

@@ -2346,14 +2346,13 @@ fn needs_reinsert(d: &Document, parent: Option<NodeId>, index: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashSet};
     use std::sync::Arc;
 
     use craft_geom::{Affine, Rect};
     use vectorcraft_brush::{Brush, BrushKind, Scatter};
-    use vectorcraft_doc::placed_document::{OutputReads, prime_with_inks, read, unread_links};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::placed_document::{MAX_DEPTH, prime_with_inks, read, unread_links};
+    use vectorcraft_doc::placed_document::{MAX_DEPTH, OutputReads, prime_with_inks, read, unread_links};
     use vectorcraft_doc::{
         Appearance, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, OpacityMask, PageBox, PlacedDocument, PlacementOptions,
     };
@@ -2457,13 +2456,22 @@ mod tests {
         let dir = Folder::new("differing-copy");
         let path = dir.file("copy.pdf");
         std::fs::write(&path, b"other").unwrap();
-        let link = LinkInfo::new(path.as_str());
-        let links = [&link];
+        let copy = PlacedDocument {
+            link: LinkInfo::new(path.as_str()),
+            key: "differing-copy".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: PlacementOptions::default(),
+        };
         // How many copies have the bytes `wanted`, and how often the copy was read.
         let search = |wanted: &[u8]| {
             LINKED_TRIES.take();
             let (remaining, limited) = (Cell::new(100), Cell::new(false));
-            let found = verified_copy_paths(&links, "", wanted, LinkBase::file(None), &remaining, &limited).count();
+            let copies = std::iter::once(&copy);
+            let found = verified_copy_paths(copies, HashSet::new(), wanted, LinkBase::file(None), &remaining, &limited).count();
             (found, LINKED_TRIES.take().iter().filter(|tried| std::path::Path::new(tried).is_file()).count())
         };
 

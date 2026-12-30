@@ -62,8 +62,8 @@ mod symbols;
 pub(super) use hidden::WrittenHidden;
 pub(super) use lost::{LostImages, any_undecodable};
 pub(crate) use members::members_lose_blend;
-pub(super) use report::MembersLeft;
 pub(super) use moved::MovedImages;
+pub(super) use report::MembersLeft;
 #[cfg(test)]
 pub(crate) use report::UNSIZED_SYMBOLS;
 use report::{FlattenReport, LiveRasterBudget};
@@ -1955,7 +1955,7 @@ pub(in crate::cmd) fn holds_member_effects(doc: &Document, filters: bool, left: 
         return true;
     }
     let _resources = WrittenHidden::in_resources();
- doc.symbols.iter().any(|s| holds(&s.art, which, left)) || doc.patterns.iter().any(|p| shown(&p.art))
+    doc.symbols.iter().any(|s| holds(&s.art, which, left)) || doc.patterns.iter().any(|p| shown(&p.art))
 }
 
 /// Is `n` a blend, an envelope, a repeat or an Intertwine group, which draws the art it makes of its
@@ -2845,21 +2845,21 @@ fn drawn_before_images(d: &Document, n: &Node, report: &mut FlattenReport) -> Op
 /// Those of `n` itself count where they already do: in the art of a symbol, blend, repeat or Intertwine group.
 fn reserve_added_images(d: &Document, n: &Node, drawn: &Node, report: &mut FlattenReport) -> Option<()> {
     let before = report.live_raster;
-    let all = LiveRasterBudget { images: usize::MAX, pixels: u64::MAX, placements: usize::MAX, inks: before.inks };
+    let all = LiveRasterBudget { images: usize::MAX, pixels: u64::MAX, placements: usize::MAX, ..before };
     let mut left = all;
     reserve_stage_images(d, n, 1, Some(&report.spot_plates), &mut left)?;
     let mut budget = LiveRasterBudget {
         images: before.images.saturating_add(all.images - left.images),
         pixels: before.pixels.saturating_add(all.pixels - left.pixels),
         placements: before.placements.saturating_add(all.placements - left.placements),
-        inks: before.inks,
+        ..before
     };
     reserve_stage_images(d, drawn, 1, Some(&report.spot_plates), &mut budget)?;
     report.live_raster = LiveRasterBudget {
         images: budget.images.min(before.images),
         pixels: budget.pixels.min(before.pixels),
         placements: budget.placements.min(before.placements),
-        inks: before.inks,
+        ..before
     };
     Some(())
 }
@@ -3148,14 +3148,16 @@ fn reserve_stage_members(
 /// ([`raster_images`]), pixels per image including earlier stages, and placements per image.
 fn stage_raster_work(out: &Document, n: &Node, spot_plates: Option<&BTreeSet<String>>) -> (u32, bool, u64, usize) {
     const MAX_NESTED_STAGES: usize = 8;
-    let images = |art: &Node, masked: bool, pixels: u64| {
-        spots::Spots::for_plates(out, art, spot_plates).map_or((1, masked), |s| (s.images(|| pixels), false))
-    };
+    let images =
+        |art: &Node, masked: bool, pixels: u64| spots::Spots::for_plates(out, art, spot_plates).map_or((1, masked), |s| (s.images(|| pixels), false));
     if let Some((mut art, r, maps)) = rasterize_effect_art(out, n)
         && let Some(pixels) = rasterize_pixels(out, &mut art, r)
     {
-        let (count, masked) =
-            if r.color_model == RasterColorModel::Document { images(&art, out.color_mode == ColorMode::Cmyk && !r.white, pixels) } else { (1, false) };
+        let (count, masked) = if r.color_model == RasterColorModel::Document {
+            images(&art, out.color_mode == ColorMode::Cmyk && !r.white, pixels)
+        } else {
+            (1, false)
+        };
         return (count, masked, pixels.saturating_add(nested_stage_pixels(out, &art, MAX_NESTED_STAGES)), maps.as_ref().map_or(1, Vec::len));
     }
     let art = effect_art(out, n, false, false);

@@ -1196,7 +1196,7 @@ pub(crate) fn writes_blend_loss(
     let users = OnceCell::new();
     let may_use_lost = |node: &Node| users.get_or_init(|| ArtUsers::of(prepared, holds_lost)).includes(node);
     let mut left = MAX_GENERATED;
-    let shows_lost = |art: &Node| holds_lost(art) || names_art_resources(art);
+    let shows_lost = |art: &Node| holds_lost(art) || may_use_lost(art);
     let mut instances = (!regions.is_empty()).then(|| PlacedInstances::new(prepared, &shows_lost));
     let mut expand = |node: &Node, depth: usize| {
         if let NodeKind::SymbolInstance { symbol, xf } = &node.kind {

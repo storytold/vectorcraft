@@ -467,11 +467,7 @@ impl Form {
     /// Takes `baked` and the `images` that its bake added out of `d`, which then has the next id and
     /// what was spent from before that bake. A bake only takes ids of the document and adds recolored
     /// images and inline symbols to it, those symbols from place `first_symbol` on.
-    fn take_out(
-        d: &mut Document,
-        (baked, images): (Option<Node>, HashSet<String>),
-        (first_id, first_symbol, spent): (u64, usize, &Spent),
-    ) -> Self {
+    fn take_out(d: &mut Document, (baked, images): (Option<Node>, HashSet<String>), (first_id, first_symbol, spent): (u64, usize, &Spent)) -> Self {
         let (next_id, after) = (d.peek_next_id(), Spent::since(spent));
         let images = images.iter().filter_map(|key| d.images.remove_entry(key)).collect();
         d.take_back_ids(first_id);

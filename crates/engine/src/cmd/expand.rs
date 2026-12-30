@@ -29,21 +29,8 @@ use vectorcraft_doc::random_transform::settle_own;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, TextObject};
 use vectorcraft_flatten::expand::{
-    Definitions,
-    PatternsKept,
-    drop_live,
-    expand_patterns_where,
-    expanded_image,
-    fill_effects,
-    image_at,
-    item_images,
-    only_shapes,
-    pattern_fill,
-    placing_images,
-    unexpanded_copy,
-    with_path,
-    draws_pieces,
-    expand_drawn,
+    Definitions, PatternsKept, draws_pieces, drop_live, expand_drawn, expand_patterns_where, expanded_image, fill_effects, image_at, item_images,
+    only_shapes, pattern_fill, placing_images, unexpanded_copy, with_path,
 };
 pub(super) use vectorcraft_flatten::expand::{bake_seeded, clear_own_paint, discard_own_paint, drop_unused_paint, refuse_painted};
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, fill_shape, has_seeded, reshaped};

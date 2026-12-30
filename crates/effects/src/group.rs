@@ -4684,7 +4684,7 @@ fn unpainted_faces(doc: Option<&Document>, source: &Node) -> Option<Node> {
     bare.appearance.items.clear();
     bare.appearance.contents_index = None;
     drop_shaper_sources(&mut bare);
-    let art = evaluate_container_carrying(doc, &bare, None, draws, false).map(|(art, _)| art);
+    let art = evaluate_container_carrying(doc, &bare, None, draws, false, false).map(|(art, _)| art);
     Some(art.unwrap_or(bare))
 }
 

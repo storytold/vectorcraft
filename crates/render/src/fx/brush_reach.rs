@@ -17,8 +17,8 @@ use vectorcraft_text::TextLayout;
 
 use super::bounds::{
     any_shown_symbol, apply, dots_reach, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art,
-    painted_reach, paints, places, ran, rasterize_stage, repeat_brush_room, shown_symbol_art_holds, spread, staged_reach, symbol_art_holds,
-    symbol_art_holds_beside, symbol_counts_images, with_own_raster_reach, with_raster_reach,
+    painted_reach, paints, places, ran, rasterize_stage, repeat_brush_room, shown_symbol_art_holds, spread, staged_reach, stages_art,
+    symbol_art_holds, symbol_art_holds_beside, symbol_counts_images, with_own_raster_reach, with_raster_reach,
 };
 use super::predicates::{has_fx, has_object_fx, keeps_undrawn};
 use super::{Affine, AppearanceItem, GeomContext, Node, NodeId, NodeKind, Rect, Shape, SymbolBoxes, effects};
