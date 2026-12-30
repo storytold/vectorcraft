@@ -287,7 +287,6 @@ fn a_script_that_shares_names_between_engines_is_a_script() {
         "export let;",
         "export let, a;",
         "export let",
-        "#engine library\nexport random;",
         "import library.random, library.libVersion;",
         "import library.*",
         "import library.random\nrandom(2);",
@@ -306,6 +305,10 @@ fn a_script_that_shares_names_between_engines_is_a_script() {
         assert_eq!(r.kind, Kind::Script, "{src}");
         assert!(r.problems.is_empty() && r.features.is_empty() && r.needs.is_empty(), "{src}: {r:?}");
     }
+    // The engine line counts by itself, and the statement after it adds nothing.
+    let (named, plain) = (report("#engine library\nexport random;"), report("#engine library\nvar a = 1;"));
+    assert_eq!((named.kind, named.problems.len()), (Kind::Script, 0), "{named:?}");
+    assert_eq!((named.features, named.needs), (plain.features, plain.needs));
     // An unfinished statement in a function makes no module, so the bracket is reported.
     for src in ["function f(){ import", "function f(){ import Acme", "function f(){ export"] {
         let r = report(src);

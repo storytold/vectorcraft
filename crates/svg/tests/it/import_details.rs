@@ -1890,7 +1890,7 @@ fn a_filter_keeps_a_large_embedded_picture() {
     let most = (64 << 20) / url.len();
     let (d, w) = import_with_report(&svg(&filtered_by_image(&fe, most + 2))).unwrap();
     assert_eq!(kept_filters(&d).len(), most);
-    assert_eq!(w, ["filters were left out: the pictures in the filters of all objects take more than 64 MB"]);
+    assert_eq!(w, ["filters were left out: the pictures in the filters of all objects take too much memory together"]);
 }
 
 /// The uses of a symbol whose art passes the limit of the filters' files stay instances of it: each has the

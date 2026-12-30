@@ -256,9 +256,10 @@ fn flatten_transparency_outlines_the_strokes_of_a_group_without_its_zero_opacity
     assert!(s.doc().unwrap().doc.node(stroke).is_none(), "the member is not in the flat art");
 }
 
-/// Selected alone, a 0% opacity member of a knockout group reports the failure as when its group is selected.
+/// Selected alone, a 0% opacity member of a knockout group stays as it is, as it keeps the art below it
+/// knocked out. Its stroke, which cannot be outlined, is no failure then.
 #[test]
-fn flatten_transparency_reports_outline_failure_for_a_selected_zero_opacity_knockout_member() {
+fn flatten_transparency_leaves_a_selected_zero_opacity_knockout_member_as_it_is() {
     let (mut s, _) = filled_path_with_complex_stroke();
     let inner = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
     s.execute("transparency.set", &json!({"ids": [inner], "opacity": 0, "knockout": "off"})).unwrap();
@@ -269,7 +270,12 @@ fn flatten_transparency_reports_outline_failure_for_a_selected_zero_opacity_knoc
     let outer = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
     s.execute("transparency.set", &json!({"ids": [outer], "knockout": "on"})).unwrap();
 
-    assert_flatten_reports_outline_failure(&mut s, json!({"ids": [inner]}));
+    let doc = s.doc().unwrap().doc.clone();
+
+    let out = s.execute("object.flattenTransparency", &json!({"ids": [inner]})).unwrap();
+
+    assert_eq!([&out["ids"], &out["vector"], &out["rasterized"]], [&json!([inner]), &json!(0), &json!(0)]);
+    assert_eq!(s.doc().unwrap().doc, doc);
 }
 
 fn assert_flatten_reports_outline_failure(s: &mut Session, params: Value) {

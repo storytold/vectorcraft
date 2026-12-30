@@ -102,9 +102,12 @@ fn a_script_reads_the_user_material_library_but_does_not_change_it() {
 #[test]
 fn a_script_sends_no_request_to_the_material_catalog() {
     let mut s = set_up();
-    for refused in ["material.source.search", "material.source.preview", "material.source.install"] {
+    for (refused, params) in [
+        ("material.source.search", json!({"query": "clay", "consent": false})),
+        ("material.source.preview", json!({"assetId": "Clay005", "consent": false})),
+        ("material.source.install", json!({"assetId": "Clay005", "variant": "1K-JPG", "consent": false})),
+    ] {
         let want = format!("a script cannot run `{refused}`");
-        let params = json!({"query": "clay", "assetId": "Clay005", "variant": "1K-JPG", "consent": false});
         let step = json!({"command": refused, "params": params});
         let batch = json!({"commands": [step]});
         for call in [format!("vc.run('{refused}', {params})"), format!("vc.run('command.batch', {batch})")] {

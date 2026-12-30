@@ -37,6 +37,14 @@ fn a_script_imports_the_values_and_functions_another_engine_exports() {
     assert_eq!(first(&mut s, "vc.log((function () { import library.version; return version; })() + typeof version);"), json!("1.2undefined"));
 }
 
+/// Script text reads `const` statements beside `export` and `import`: the constant stays read-only in its own
+/// engine, and the importer has a variable of its own with the value.
+#[test]
+fn an_exported_constant_is_a_variable_where_it_is_imported() {
+    let mut s = with_library("const scale = 3;\nexport scale, times;\nfunction times(n) { scale = 9; return n * scale; }");
+    assert_eq!(first(&mut s, "import library.scale, library.times;\nscale = scale + 1;\nvc.log([scale, times(2)]);"), json!([4, 6]));
+}
+
 #[test]
 fn an_import_copies_the_value_the_name_has_when_it_runs() {
     let mut s = with_library("export version, set;\nfunction set(v) { version = v; }");

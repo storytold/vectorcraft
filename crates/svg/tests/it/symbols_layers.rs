@@ -2546,17 +2546,19 @@ fn art_an_entity_hides_in_one_place_only_stays_visible_in_the_other() {
     let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<g><rect width='9' height='9'/></g>">]>{}"#, beside_art(body));
     let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
     assert_eq!((outline(&d).join("\n"), w.len()), ("Layer Layer 1\n  Path\n  Path".to_string(), 1), "{w:?}");
-    // An unreferenced definition does not count as a visible copy.
-    for defs in [
-        "<defs>&u;</defs>",
-        "<defs id=\"assets\"><g id=\"mark\">&u;</g></defs>",
-        "<symbol id=\"mark\">&u;</symbol>",
-        "<symbol id=\"mark\">&u;</symbol><a href=\"#mark\"/>",
+    // An unreferenced definition does not count as a visible copy. A symbol among them is left out with its own
+    // warning.
+    let unused = "1 unused symbol was left out";
+    for (defs, warnings) in [
+        ("<defs>&u;</defs>", vec![]),
+        ("<defs id=\"assets\"><g id=\"mark\">&u;</g></defs>", vec![]),
+        ("<symbol id=\"mark\">&u;</symbol>", vec![unused.to_string()]),
+        ("<symbol id=\"mark\">&u;</symbol><a href=\"#mark\"/>", vec![unused.to_string()]),
     ] {
         let defined = svg.replace("</g>&u;", &format!("</g>{defs}"));
         assert_ne!(defined, svg);
         let (d, w) = vectorcraft_svg::import_with_report(&defined).unwrap();
-        assert_eq!((outline(&d).join("\n"), w), ("Layer Layer 1\n  Path (hidden)\n  Path".to_string(), vec![]), "{defs}");
+        assert_eq!((outline(&d).join("\n"), w), ("Layer Layer 1\n  Path (hidden)\n  Path".to_string(), warnings), "{defs}");
     }
 }
 

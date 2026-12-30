@@ -103,6 +103,7 @@ fn transparency_set_and_set_props_refuse_an_unknown_key() {
         "ids" => json!([7]),
         "item" => json!(0),
         "knockout" => json!("on"),
+        "meshPoints" => json!([{"id": 7, "index": 0}]),
         "name" => json!("A"),
         "opacity" => json!(50),
         "target" => json!("contents"),
