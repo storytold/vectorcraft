@@ -281,7 +281,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
             }
         }
         let o = vectorcraft_eps::LegacyAiOptions { title: doc.info_title().to_owned(), created, hidden, outline_text };
-        let out = vectorcraft_eps::export_legacy_ai(&d, &o).map_err(|e| bad(cmd, e))?;
+        let (out, opened_clips) = super::super::rasterfx::with_opened_clip_warning(|| vectorcraft_eps::export_legacy_ai(&d, &o));
+        let out = out.map_err(|e| bad(cmd, e))?;
+        enc.add_warnings(opened_clips);
         let previews = if placed.is_empty() { vec![] } else { written_preview_warnings(&placed, source.clone(), hidden, &omitted) };
         for w in previews.iter().chain(&out.warnings) {
             note(&mut enc.warnings, w);

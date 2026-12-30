@@ -745,6 +745,8 @@ pub struct WebRender {
     pub scale: f64,
     /// The art as measured for `region`, when it follows the art.
     art: Option<Rect>,
+    /// The warning for measuring the image region with clipping paths open.
+    region_warning: Option<&'static str>,
 }
 
 /// Draw what `s` exports of `doc` (template layers left out; on white when the document's
@@ -754,10 +756,10 @@ pub struct WebRender {
 pub fn render(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result::Result<WebRender, String> {
     let doc = doc.without_edit_modes();
     let drawn = doc.without_template_sublayers();
-    let art = art_measured(&drawn, s);
+    let (art, region_warning) = super::rasterfx::with_opened_clip_warning(|| art_measured(&drawn, s));
     let (region, scale) = region_of(&doc, s, art)?;
     let img = draw_area(&drawn, s, rich_black, (region, scale));
-    Ok(WebRender { rgba: img.to_straight(), width: img.width, height: img.height, region, scale, art })
+    Ok(WebRender { rgba: img.to_straight(), width: img.width, height: img.height, region, scale, art, region_warning })
 }
 
 /// Draw `doc`, which has no template sublayers, as [`render`] does, over a region at a scale ([`region`]).
@@ -1298,7 +1300,7 @@ pub struct WebFiles {
     pub drawn: (Rect, f64),
     /// The areas of the document that the images show.
     pub shown: Vec<Rect>,
-    /// What the page could not write as the settings say.
+    /// Approximate bounds and parts of the page that could not be written as requested.
     pub warnings: Vec<String>,
 }
 
@@ -1324,7 +1326,7 @@ pub fn export_files(
     // Read first: a background file that cannot be used stops the export before the drawing.
     let background = if html { s.output_settings.read_background().map_err(|e| e.to_string())? } else { None };
     let r = render(doc, s, rich_black)?;
-    let areas = slice_areas(doc, s, &r);
+    let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(|| slice_areas(doc, s, &r));
     let cells = cells(&areas, selected, s, &r)?;
     let mut names = Names::new(doc, s, when);
     let mut images = vec![];
@@ -1357,7 +1359,8 @@ pub fn export_files(
         return Err(NO_IMAGE_SLICE.into());
     }
     let mut files = vec![];
-    let mut warnings = vec![];
+    let slice_warning = slice_warning.filter(|_| cells.iter().any(|c| c.area.id.is_none()));
+    let mut warnings: Vec<String> = r.region_warning.or(slice_warning).into_iter().map(str::to_owned).collect();
     if html {
         let copied = background.map(|(name, bytes)| {
             let name = names.background(&name);
@@ -1615,7 +1618,8 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     let contours = super::rasterfx::contour_counts();
     let (r, mut warnings) = render_with_warnings(|| render(doc, settings, rich)).map_err(|e| bad(cmd, e))?;
     let look_up = count_images || slice.is_some();
-    let areas = if look_up { slice_areas(doc, settings, &r) } else { vec![] };
+    let measured = || if look_up { slice_areas(doc, settings, &r) } else { vec![] };
+    let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(measured);
     let cells = if look_up {
         let selected = super::slices::selected_slices(doc, &st.selection);
         cells(&areas, &selected, settings, &r).map_err(|e| bad(cmd, e))?
@@ -1628,6 +1632,8 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
         (true, true) => 1,
         (true, false) => cells.iter().filter(|c| holds_image(doc, c)).count(),
     };
+    let automatic = slice.is_some_and(|n| cells.iter().any(|c| c.area.number as u64 == n && c.area.id.is_none()));
+    warnings.extend(r.region_warning.or(slice_warning.filter(|_| automatic)));
     let mut written = r.region;
     let o = match slice {
         Some(n) => {
@@ -2056,7 +2062,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let uncut_before = uncut_strokes();
     let contours = super::rasterfx::contour_counts();
     let (r, mut warnings) = render_with_warnings(|| render(doc, &settings, rich)).map_err(|e| bad(O, e))?;
-    let areas = slice_areas(doc, &settings, &r);
+    let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(|| slice_areas(doc, &settings, &r));
     let selected = super::slices::selected_slices(doc, &st.selection);
     let cells = cells(&areas, &selected, &settings, &r).map_err(|e| bad(O, e))?;
     let image_cells: Vec<&Cell> = cells.iter().filter(|c| holds_image(doc, c)).collect();
@@ -2070,6 +2076,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => image_cells,
     };
+    warnings.extend(r.region_warning.or(slice_warning.filter(|_| picked.iter().any(|c| c.area.id.is_none()))));
     let written: Vec<Rect> = if cells.is_empty() { vec![r.region] } else { picked.iter().map(|c| c.area.rect.intersect(r.region)).collect() };
     warnings.extend(written_contour_warnings(doc, &settings, rich, (r.region, r.scale), &written, contours));
     warnings.extend(written_strokes_warning(doc, &written, uncut_before));

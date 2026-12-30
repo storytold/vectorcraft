@@ -117,6 +117,10 @@ type KeptByName = HashMap<(&'static str, String), Rc<dyn Any>>;
 /// Each symbol name of a document → the index of the first symbol of that name.
 pub(crate) type SymbolNames = HashMap<String, usize>;
 
+/// Where each symbol of a document is, by name ([`SymbolBoxes::index`]). It can be kept with the document.
+#[derive(Clone)]
+pub struct SymbolIndex(Arc<SymbolNames>);
+
 /// A symbol's art measured in symbol space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ArtBox {
@@ -969,6 +973,12 @@ impl Drop for KeptBoxes<'_> {
 }
 
 impl Document {
+    /// [`Self::symbol_boxes`] that find symbols by `index`, made from this document's symbols while they had
+    /// the names and order they have now.
+    pub fn symbol_boxes_by(&self, index: &SymbolIndex) -> SymbolBoxes<'_> {
+        self.symbol_boxes().with_names(&index.0)
+    }
+
     /// [`SymbolBoxes`] for this document's symbols, none measured yet.
     pub fn symbol_boxes(&self) -> SymbolBoxes<'_> {
         SymbolBoxes {
@@ -1226,6 +1236,11 @@ impl<'a> SymbolBoxes<'a> {
         let doc: &'a Document = self.doc;
         let names = self.names.get_or_init(|| Arc::new(doc.symbol_names()));
         SymbolBoxes { kept: Rc::clone(&self.kept), ..doc.symbol_boxes().with_names(names) }
+    }
+
+    /// The index that these boxes find symbols by, for [`Document::symbol_boxes_by`].
+    pub fn index(&self) -> SymbolIndex {
+        SymbolIndex(Arc::clone(self.names.get_or_init(|| Arc::new(self.doc.symbol_names()))))
     }
 
     /// [`Self::unmeasured`], without making the symbol index when these boxes have not made it.

@@ -106,8 +106,9 @@ pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, PlacedImages, PlacedRe
 #[cfg(test)]
 pub(crate) use pixels::SHADOWS_UNSWEPT;
 pub(crate) use pixels::{DrawWork, paint_names};
+pub use predicates::keeps_undrawn;
 pub(crate) use predicates::{
-    draws_type_rows, has_drawn_fx, has_fx, has_object_fx, has_own_effects, keeps_undrawn, plain_in_outline, snaps_type_rows, without_member_effects,
+    draws_type_rows, has_drawn_fx, has_fx, has_object_fx, has_own_effects, plain_in_outline, snaps_type_rows, without_member_effects,
     without_own_effects,
 };
 pub(crate) use raster::{

@@ -23,11 +23,11 @@ use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSt
 use vectorcraft_doc::live::{MAX_GENERATED, max_generated, with_max_generated};
 use vectorcraft_doc::repeater::BoundaryDistortion;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, BlendSpacing, BlendSpec, Document, Effect, FillLayer, Node, NodeKind, PatternDef, RepeatKind, RepeatSpec,
-    StrokeLayer, Symbol,
+    Appearance, AppearanceItem, BlendSpacing, BlendSpec, Document, Effect, FillLayer, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PatternDef,
+    PlacedDocument, PlacementOptions, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
 };
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::{APPEARANCE_INCOMPLETE, fileio};
+use vectorcraft_engine::cmd::{APPEARANCE_INCOMPLETE, OPENED_CLIP_FIT, fileio};
 use vectorcraft_flatten::testing::EFFECT_INCOMPLETE;
 use vectorcraft_render::effects::TILES_TOO_DETAILED;
 
@@ -187,12 +187,18 @@ fn copies_of_copies_are_written_within_the_limit() {
     check(copies_of_copies, &["eps"]);
 }
 
-/// An export that leaves the copies of clipping paths out does not make them again for the regions. The
-/// formats named here first measure what each clip group shows, with the effects of its clipping path,
-/// and the editing data of `ai` holds the region with them too. No limit counts either.
+/// An export that leaves the copies of clipping paths out does not make them again for the regions, nor
+/// to measure what each clip group shows.
 #[test]
 fn copied_clipping_paths_are_written_within_the_limit() {
-    check(copied_clips, &["vectorcraft", "svg", "pdf", "ai", "eps", "emf", "wmf", "hpgl", "cmx", "pict", "document.save"]);
+    check(copied_clips, &[]);
+}
+
+/// The same holds for the clipping paths in the art of a linked file, which the document places twice.
+/// Flattening, also before EPS export, makes their copies, which are not counted.
+#[test]
+fn copied_clipping_paths_of_a_linked_file_are_written_within_the_limit() {
+    check(linked_copied_clips, &["eps", "object.flattenTransparency"]);
 }
 
 #[test]
@@ -361,6 +367,278 @@ fn a_panic_restores_the_limit() {
     });
     assert_eq!(panicked.unwrap_err().downcast_ref::<usize>(), Some(&LIMIT));
     assert_eq!(max_generated(), MAX_GENERATED);
+}
+
+/// A PDF that keeps editing data adds an editing copy when clipping path copies exceed the limit,
+/// even when the art fits on the page.
+#[test]
+fn copied_clipping_paths_past_the_limit_keep_the_editing_copy() {
+    let _one = measuring();
+    set_up();
+    let d = holding(|d| {
+        let shape = shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0));
+        let mut clip = Node::path(d.alloc_id(), shape.clone(), Appearance::default());
+        clip.set_clipping_path(true);
+        clip.appearance.effects.push(copying(2));
+        let member = Node::path(d.alloc_id(), shape, Appearance::default_art());
+        let mut clipped = group(d, vec![clip, member]);
+        clipped.set_clips(true);
+        clipped
+    });
+    let clipped = &d.layers[0].children().unwrap()[0];
+    let clip = clipped.clipping_path().unwrap().clone();
+    let id = clipped.id;
+    let mut s = Session::new();
+    s.add_document(d, None);
+    let export = |s: &mut Session, preserve_editing| {
+        let out = s.execute("document.exportPdf", &json!({"preserveEditing": preserve_editing})).unwrap();
+        vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap()
+    };
+    let normal = export(&mut s, true);
+    let past = with_max_generated(2, || export(&mut s, true));
+    let plain = with_max_generated(2, || export(&mut s, false));
+    assert!(!vectorcraft_pdf::has_illustrator_data(&normal, None));
+    assert!(vectorcraft_pdf::has_illustrator_data(&past, None));
+    assert!(!vectorcraft_pdf::has_illustrator_data(&plain, None));
+    for pdf in [normal, past] {
+        let mut reader = Session::new();
+        let params = json!({"name": "copied-clip.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)});
+        let opened = reader.execute("document.open", &params).unwrap();
+        assert_eq!(opened["restored"], true);
+        let restored = reader.doc().unwrap().doc.node(id).unwrap().clipping_path().unwrap();
+        assert_eq!(restored, &clip);
+    }
+}
+
+/// Placement opens over-limit clipping paths for measurement and keeps them in the placed art.
+#[test]
+fn copied_clipping_paths_past_the_limit_open_for_placing() {
+    let _one = measuring();
+    set_up();
+    let effect = Effect { id: "distort.transform".into(), params: json!({"moveH": 15, "copies": 2}), visible: true };
+    let d = holding(|d| {
+        let clip_shape = shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0));
+        let mut clip = Node::path(d.alloc_id(), clip_shape, Appearance::default());
+        clip.set_clipping_path(true);
+        clip.appearance.effects.push(effect.clone());
+        let art_shape = shapes::rectangle(Rect::new(20.0, 20.0, 100.0, 30.0));
+        let member = Node::path(d.alloc_id(), art_shape, Appearance::default_art());
+        let mut clipped = group(d, vec![clip, member]);
+        clipped.set_clips(true);
+        clipped
+    });
+    let bytes = vectorcraft_format::save_file(&d);
+    let params = json!({"name": "copied-clip.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes), "crop": "bounding"});
+    for past in [false, true] {
+        let mut s = Session::new();
+        s.add_document(Document::new(200.0, 200.0), None);
+        let placed = if past { with_max_generated(2, || s.execute("file.place", &params)) } else { s.execute("file.place", &params) }.unwrap();
+        let warning = "Placement bounds were approximated with clipping paths open because their copies exceeded the object limit";
+        assert_eq!(placed["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(warning)), past);
+
+        let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+        let art = s.doc().unwrap().doc.node(id).unwrap();
+        let clipped = &art.children().unwrap()[0];
+        assert!(clipped.clips());
+        let clip = clipped.clipping_path().unwrap();
+        let [copying] = clip.appearance.effects.as_slice() else { panic!("expected one clipping path effect") };
+        assert_eq!((&copying.id, copying.visible, &copying.params["copies"]), (&effect.id, true, &effect.params["copies"]));
+    }
+}
+
+/// The page and the crops of an export hold all the clipped art when the copies of the clipping path do not
+/// fit, and a clipping path exported itself keeps the box of its copies.
+#[test]
+fn copied_clipping_paths_past_the_limit_open_for_page_and_crop_sizes() {
+    let _one = measuring();
+    set_up();
+    let effect = Effect { id: "distort.transform".into(), params: json!({"moveH": 15, "copies": 2}), visible: true };
+    let mut ids = vec![];
+    let d = holding(|d| {
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), Appearance::default());
+        clip.set_clipping_path(true);
+        clip.appearance.effects.push(effect);
+        let member = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 100.0, 30.0)), Appearance::default());
+        let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+        let member = Node { appearance: Appearance { items: vec![fill], ..Appearance::default() }.into(), ..member };
+        ids.extend([clip.id, member.id]);
+        let mut clipped = group(d, vec![clip, member]);
+        clipped.set_clips(true);
+        ids.push(clipped.id);
+        clipped
+    });
+    let [clip, member, clipped] = ids[..] else { panic!("three objects") };
+    let (shown, whole) = (Rect::new(20.0, 20.0, 60.0, 30.0), Rect::new(20.0, 20.0, 100.0, 30.0));
+    let page = || fileio::export_art_bounds(&d, "svg");
+    assert_eq!((page(), with_max_generated(2, page)), (Some(shown), Some(whole)));
+
+    let mut s = Session::new();
+    s.add_document(d.clone(), None);
+    for (id, past) in [(clip, shown), (member, whole), (clipped, whole)] {
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let crop = || fileio::selection_doc(s.doc().unwrap(), "document.exportSelection", "svg").unwrap().1;
+        assert_eq!((crop(), with_max_generated(2, crop)), (shown, past), "object {}", id.0);
+    }
+    // The picture in a CSS rule is as wide as the crop.
+    let mut rule = || s.execute("css.selection", &json!({"ids": [clipped.0], "rasterize": true})).unwrap()["css"].to_string();
+    let (fits, past) = (rule(), with_max_generated(2, &mut rule));
+    assert!(fits.contains("width: 40px"), "{fits}");
+    assert!(past.contains("width: 80px"), "{past}");
+
+    // The reply says that the size is approximate, and only for a file the size of its art.
+    let asset = s.execute("assets.add", &json!({"ids": [clipped.0]})).unwrap()["assets"][0].as_u64().unwrap();
+    let sized = [
+        ("document.exportPdf", json!({"useArtboards": false})),
+        ("document.export", json!({"format": "pdf", "useArtboards": false})),
+        ("document.exportEps", json!({"useArtboards": false})),
+        ("file.saveCopy", json!({"format": "eps", "useArtboards": false})),
+        ("document.exportSelection", json!({"format": "png"})),
+        ("document.exportSelection", json!({"format": "vectorcraft"})),
+        ("document.exportForScreens", json!({"selection": "one", "formats": [{"format": "png"}]})),
+        ("assets.export", json!({"assets": [asset], "formats": [{"format": "png"}]})),
+        ("css.selection", json!({"ids": [clipped.0], "rasterize": true})),
+    ];
+    s.execute("select.set", &json!({"ids": [clipped.0]})).unwrap();
+    for (command, params) in &sized {
+        let mut warned = || {
+            let reply = s.execute(command, params).unwrap();
+            reply["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(OPENED_CLIP_FIT)).count()
+        };
+        assert_eq!((warned(), with_max_generated(2, &mut warned)), (0, 1), "{command} {params}");
+    }
+
+    // The user slice has its own rectangle. Only the automatic slice uses the measured art.
+    let mut sliced = d.clone();
+    sliced.slices_clip_to_artboard = false;
+    let id = sliced.alloc_id();
+    sliced.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(20.0, 20.0, 30.0, 30.0), options: Default::default() });
+    let mut web = Session::new();
+    web.add_document(sliced, None);
+    for (clip_to_artboard, slices, expected) in [(false, "user", 1), (true, "user", 0), (true, "all", 1)] {
+        let params = json!({"format": "png24", "clipToArtboard": clip_to_artboard, "slices": slices});
+        let mut warned = || {
+            let reply = web.execute("document.exportForWeb", &params).unwrap();
+            reply["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(OPENED_CLIP_FIT)).count()
+        };
+        assert_eq!((warned(), with_max_generated(2, &mut warned)), (0, expected), "{params}");
+    }
+    // The preview of the whole image, of the user slice and of the automatic slice beside it.
+    for (slice, expected) in [(json!(null), 0), (json!(1), 0), (json!(2), 1)] {
+        let params = json!({"format": "png24", "clipToArtboard": true, "slices": "all", "slice": slice});
+        let reply = with_max_generated(2, || web.execute("document.exportForWeb.preview", &params)).unwrap();
+        let warned = reply["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(OPENED_CLIP_FIT)).count();
+        assert_eq!(warned, expected, "{params}");
+    }
+
+    // An EPS file saved from art that shows nothing has the page of the artboard. A path without paint would
+    // still count toward the size.
+    let mut blank = d.clone();
+    blank.node_mut(member).unwrap().visible = false;
+    let mut unpainted = Session::new();
+    unpainted.add_document(blank, None);
+    let params = json!({"format": "eps", "useArtboards": false});
+    let reply = with_max_generated(2, || unpainted.execute("file.saveCopy", &params)).unwrap();
+    assert!(!reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(OPENED_CLIP_FIT)), "{}", reply["warnings"]);
+    for format in ["png", "psd", "pdf", "eps"] {
+        for use_artboards in [false, true] {
+            let export = || fileio::encode_with_warnings(&d, format, &json!({"useArtboards": use_artboards})).unwrap().1;
+            let warned = with_max_generated(2, export).iter().filter(|w| *w == OPENED_CLIP_FIT).count();
+            assert_eq!(warned, usize::from(!use_artboards), "{format}, artboards: {use_artboards}");
+        }
+    }
+}
+
+/// A size is approximate only when the art shows a clipping path that was opened: not when an opacity mask
+/// holds the copies past the limit and only a symbol that nothing uses has such a path.
+#[test]
+fn clips_in_unused_symbols_do_not_make_a_size_approximate() {
+    use vectorcraft_render::encode::{opened_for_size, opened_sizes};
+
+    let _one = measuring();
+    set_up();
+    let clipped = |d: &mut Document| {
+        let members = vec![square(d, 2), square(d, 0)];
+        let mut n = group(d, members);
+        n.set_clips(true);
+        n
+    };
+    let mut d = holding(|d| {
+        let mask = vectorcraft_doc::OpacityMask::new(clipped(d), false);
+        let mut masked = square(d, 0);
+        masked.extras_mut().mask = Some(Box::new(mask));
+        masked
+    });
+    let art = Arc::new(clipped(&mut d));
+    d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art });
+    let opened = |d: &Document| {
+        let before = opened_sizes();
+        let past = with_max_generated(2, || opened_for_size(d, &d.layers, &|_| false)).is_some();
+        (past, opened_sizes() - before)
+    };
+    assert_eq!(opened(&d), (true, 0));
+
+    let shown = node(&mut d, NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+    let layer = d.default_layer().unwrap();
+    d.insert(Some(layer), 1, shown).unwrap();
+    assert_eq!(opened(&d), (true, 1));
+}
+
+/// The layer records of a PSD draw the art of the layers again. A document whose clipping path copies fit
+/// still lists the missing font of type that shows only in such a copy.
+#[test]
+fn a_psd_lists_the_missing_fonts_that_clipping_path_copies_show() {
+    let _one = measuring();
+    set_up();
+    let family = "No Such Family";
+    let d = holding(|d| {
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), Appearance::default());
+        clip.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 100, "copies": 1}), visible: true });
+        let style = vectorcraft_doc::CharStyle { font_family: family.into(), ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(110.0, 40.0), "Type", style);
+        let text = node(d, NodeKind::Text(Box::new(text)));
+        let mut clipped = group(d, vec![clip, text]);
+        clipped.set_clips(true);
+        clipped
+    });
+    let listed = || -> Vec<String> {
+        let warnings = fileio::encode_with_warnings(&d, "psd", &json!({})).unwrap().1;
+        warnings.into_iter().filter(|w| w.contains(family)).collect()
+    };
+    let within = listed();
+    assert_eq!(within.len(), 1, "{within:?}");
+    // The path and its copy are two objects, and twice as many with those of the layer records.
+    assert_eq!(with_max_generated(3, listed), within);
+}
+
+#[test]
+fn fit_to_art_opens_copying_clips_for_all_requested_artboards() {
+    let _one = measuring();
+    set_up();
+    let whole = Rect::new(20.0, 20.0, 100.0, 30.0);
+    let d = holding(|d| {
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), Appearance::default());
+        clip.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5, "copies": 2}), visible: true });
+        let paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let member = Node::path(d.alloc_id(), shapes::rectangle(whole), paint);
+        let mut clipped = group(d, vec![clip, member]);
+        clipped.set_clips(true);
+        clipped
+    });
+    let side = Rect::new(75.0, 10.0, 125.0, 60.0);
+    for (limit, expected) in [(MAX_GENERATED, [Rect::new(20.0, 20.0, 40.0, 30.0), side]), (2, [whole; 2])] {
+        let mut s = Session::new();
+        s.add_document(d.clone(), None);
+        s.execute("artboard.new", &json!({"x": 75, "y": 10, "width": 50, "height": 50})).unwrap();
+        with_max_generated(limit, || {
+            assert_eq!(s.doc().unwrap().any_art_to_fit(&[1]), limit == 2);
+            for again in [false, true] {
+                let reply = s.execute("artboard.fitToArt", &json!({"indices": [0, 1]})).unwrap();
+                assert_eq!(reply["warning"].is_string(), limit == 2, "limit {limit}, again: {again}");
+            }
+        });
+        let artboards = &s.doc().unwrap().doc.artboards;
+        assert_eq!([artboards[0].rect, artboards[1].rect], expected, "limit {limit}");
+    }
 }
 
 /// EPS and EMF export write the art of each tile again. A fill whose tiles hold too much is written as
@@ -552,6 +830,30 @@ fn copied_clips(copies: usize) -> Document {
         };
         let groups = (0..64).map(|_| clipped(d)).collect();
         group(d, groups)
+    })
+}
+
+/// Two placements of a linked file whose art is that of [`copied_clips`].
+fn linked_copied_clips(copies: usize) -> Document {
+    let file = fileio::encode(&copied_clips(copies), "vectorcraft", &json!({"preview": false})).unwrap();
+    let placed = PlacedDocument {
+        link: LinkInfo { page: Some(1), ..LinkInfo::new("clips.vectorcraft") },
+        key: format!("clips-{copies}"),
+        bounding: false,
+        page_box: PageBox::Crop,
+        width: 200.0,
+        height: 200.0,
+        xf: Affine::IDENTITY,
+        placement: PlacementOptions::default(),
+    };
+    let blob = ImageBlob::new("application/json", file);
+    holding(|d| {
+        d.images.insert(placed.key.clone(), blob);
+        let twice = [0.0, 20.0].map(|x| {
+            let placed = PlacedDocument { xf: Affine::translate((x, 0.0)), ..placed.clone() };
+            node(d, NodeKind::PlacedDocument(Box::new(placed)))
+        });
+        group(d, twice.into())
     })
 }
 

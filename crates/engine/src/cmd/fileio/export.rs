@@ -1829,7 +1829,8 @@ pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::
 /// template sublayers once the objects are in their layers. An instance whose art an appearance reads is
 /// measured by the copy of its symbol that the file draws ([`Document::with_read_symbols_apart`]). The
 /// file holds only the objects [`alone`], so the objects that are left out decide nothing about the
-/// symbols that the exported ones show.
+/// symbols that the exported ones show. When the copies that their clipping paths make do not fit in the
+/// limit on generated objects, those paths are open ([`opened_crop`]).
 pub(super) fn crop_by(doc: &Document, ids: &[NodeId], kind: CropKind) -> Option<craft_geom::Rect> {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let alone = alone(doc, ids);
@@ -1838,10 +1839,24 @@ pub(super) fn crop_by(doc: &Document, ids: &[NodeId], kind: CropKind) -> Option<
     let filtered = apart.without_template_sublayers();
     // The file draws brush art without the fills that Don't Fill Open Paths leaves out.
     let filtered = filtered.with_open_fills_hidden();
-    let symbols = filtered.symbol_boxes();
+    let opened = opened_crop(&filtered, &drawn, &keep);
+    let (measured, drawn) = opened.as_ref().map_or((&*filtered, &drawn), |d| (d, &d.layers));
+    let symbols = measured.symbol_boxes();
     let bounds = drawn.iter().filter_map(|l| kind.bounds(&symbols, l, &keep)).reduce(|a, b| a.union(b));
     let layout = || drawn.iter().filter_map(|l| kind.layout(&symbols, l, &keep)).reduce(|a, b| a.union(b));
     bounds.or_else(layout)
+}
+
+/// `doc` with `layers`, which hold the exported objects `keep`, to measure their crop in when the copies in
+/// the clipping paths do not fit ([`vectorcraft_render::encode::opened_for_size`]). A clipping path in
+/// `keep`, or with one of those objects in it, contributes to the crop. `None` when the copies fit.
+fn opened_crop(doc: &Document, layers: &[Arc<Node>], keep: &HashSet<NodeId>) -> Option<Document> {
+    let picked = |clip: &Node| {
+        let mut found = false;
+        clip.walk(&mut |n| found |= keep.contains(&n.id));
+        found
+    };
+    vectorcraft_render::encode::opened_for_size(doc, layers, &picked)
 }
 
 /// The layers of `apart`, the objects `keep` [`alone`] with the symbols that appearances read apart
@@ -1975,6 +1990,9 @@ pub(crate) struct ObjectCrops<'a> {
     symbols: SymbolBoxes<'a>,
     /// The layers, groups and compound paths met, without the members a crop leaves out ([`holder_part`]).
     holders: RefCell<HashMap<NodeId, Node>>,
+    /// Whether the copies that all the clipping paths of the document make pass the limit. When they do
+    /// not, those of one object do not either.
+    copies_pass: OnceCell<bool>,
 }
 
 impl<'a> ObjectCrops<'a> {
@@ -1983,7 +2001,7 @@ impl<'a> ObjectCrops<'a> {
     /// ([`Document::without_template_sublayers`]) and with the open fills hidden that it does not
     /// draw ([`Document::with_open_fills_hidden`]).
     pub(crate) fn new(doc: &'a Document, drawn: &'a Document) -> Self {
-        Self { doc, symbols: drawn.symbol_boxes(), holders: RefCell::new(HashMap::new()) }
+        Self { doc, symbols: drawn.symbol_boxes(), holders: RefCell::new(HashMap::new()), copies_pass: OnceCell::new() }
     }
 
     /// The [`export_crop`] of object `id` alone, and with `art` the same bounds without brush art,
@@ -2002,12 +2020,25 @@ impl<'a> ObjectCrops<'a> {
         Document::empty_template_sublayers(std::slice::from_mut(&mut part));
         // Each crop has its own measurement limits, as in `isolated`.
         let keep = HashSet::from([id]);
-        let crop = CropKind::Art
-            .bounds(&self.symbols.unmeasured(), &part, &keep)
-            .or_else(|| CropKind::Art.layout(&self.symbols.unmeasured(), &part, &keep))?;
-        let without_brush_art = |n: &Node| vectorcraft_render::effect_bounds_without_brush_art(&self.symbols, n);
-        let plain = if art { crop_of(&part, &keep, &without_brush_art) } else { None };
+        let opened = self.opened(&part, &keep);
+        let boxes = opened.as_ref().map(Document::symbol_boxes);
+        let symbols = boxes.as_ref().unwrap_or(&self.symbols);
+        let part = opened.as_ref().and_then(|d| d.layers.first()).unwrap_or(&part);
+        let crop = CropKind::Art.bounds(&symbols.unmeasured(), part, &keep).or_else(|| CropKind::Art.layout(&symbols.unmeasured(), part, &keep))?;
+        let without_brush_art = |n: &Node| vectorcraft_render::effect_bounds_without_brush_art(symbols, n);
+        let plain = if art { crop_of(part, &keep, &without_brush_art) } else { None };
         Some((crop, plain.unwrap_or(crop)))
+    }
+
+    /// The document to measure `part` in, the layer around the exported object `keep`, when the copies in
+    /// its clipping paths do not fit ([`opened_crop`]).
+    fn opened(&self, part: &Arc<Node>, keep: &HashSet<NodeId>) -> Option<Document> {
+        let doc = self.symbols.document();
+        let pass = || vectorcraft_render::effects::clip_copies_pass_limit(doc, &self.doc.layers);
+        if !*self.copies_pass.get_or_init(pass) {
+            return None;
+        }
+        opened_crop(doc, std::slice::from_ref(part), keep)
     }
 }
 
@@ -2233,6 +2264,8 @@ struct Selected {
     bounds: craft_geom::Rect,
     /// Whether measuring the selection used an outline that kept its inner lobes.
     lobe_fallback: bool,
+    /// The warning when the crop was measured with clipping paths open.
+    opened_clips: Option<&'static str>,
     /// The notes on options that the format doesn't read.
     unused: Vec<String>,
 }
@@ -2240,7 +2273,8 @@ struct Selected {
 impl Selected {
     /// `warnings`, the encoder's, with the notes from before it ran.
     fn notes(&self, mut warnings: Vec<String>) -> Vec<String> {
-        for note in self.lobe_fallback.then_some(STROKE_OUTLINE_LOBES).into_iter().chain(self.unused.iter().map(String::as_str)) {
+        let measured = self.lobe_fallback.then_some(STROKE_OUTLINE_LOBES).into_iter().chain(self.opened_clips);
+        for note in measured.chain(self.unused.iter().map(String::as_str)) {
             if !warnings.iter().any(|w| w == note) {
                 warnings.push(note.to_owned());
             }
@@ -2271,13 +2305,14 @@ fn selected(s: &Session, p: &Value, path: Option<&str>) -> Result<Selected> {
     let p = selection_page_params(C, f, &p)?;
     check_linked_scripts(C, f.id, s.doc()?, &p)?;
     let st = s.doc()?;
-    let (selection, lobe_fallback) = with_lobe_fallback(|| selection_doc(st, C, f.id));
+    let ((selection, lobe_fallback), opened_clips) =
+        crate::cmd::rasterfx::with_opened_clip_warning(|| with_lobe_fallback(|| selection_doc(st, C, f.id)));
     let (d, bounds) = selection?;
     // The selected objects' links are looked for from the document they are in.
     let links = LinkPaths::of(st);
     check_images_in(C, f.id, &d, links.base(), &p)?;
     let doc = for_format(C, f, &p, &d).unwrap_or(d);
-    Ok(Selected { f, params: p, doc, links, bounds, lobe_fallback, unused })
+    Ok(Selected { f, params: p, doc, links, bounds, lobe_fallback, opened_clips, unused })
 }
 
 impl Session {

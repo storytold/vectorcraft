@@ -23,6 +23,11 @@ mod left_clips;
 mod made;
 pub(crate) use copies::Spent;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
+pub use left_clips::{
+    ClipRoom, HiddenClips, MeasuredClips, OpenedClip, clip_copies, clip_copies_pass_limit, clip_region, clip_without_copies, clips_by_copies,
+    drawn_clip, layers_with_open_clips, measured_layers_without_clip_copies, measured_without_clip_copies, open_copied_clips,
+    sized_clip_copies_pass_limit,
+};
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -1720,6 +1725,11 @@ fn left_out(n: &Node) -> Option<bool> {
     PLACING.with(|p| p.borrow().as_ref().map(|p| p.layers.get().leave_out(n)))
 }
 
+/// What the export writes of the top-level layer that baking is in. `None` in a bake that places no symbols.
+fn written_layers() -> Option<WrittenLayers> {
+    PLACING.with_borrow(|p| p.as_ref().map(|p| p.layers.get()))
+}
+
 /// Does the export leave `n` and everything in it out ([`left_out`])? A hidden object in a blend does
 /// not count ([`IN_BLEND`]): the export writes the blend's steps, which can show it.
 fn unwritten(n: &Node) -> bool {
@@ -1788,6 +1798,11 @@ fn draws_within_depth(d: &Document, baked: &Node) -> bool {
 /// Counts one more instance, or a blend whose steps draw too deep, in [`LEFT_OUT`].
 fn note_left_out() {
     left_clips::note_left();
+    count_left_out();
+}
+
+/// Counts one more omission in [`LEFT_OUT`].
+fn count_left_out() {
     LEFT_OUT.set(LEFT_OUT.get().wrapping_add(1));
 }
 
@@ -2362,7 +2377,6 @@ fn tiles_to_bake(d: &Document) -> Vec<(usize, usize)> {
 fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), usize> {
     use vectorcraft_doc::depth::{MAX_DEPTH, MAX_DRAWN_DEPTH};
     use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
-    use vectorcraft_doc::swatches::{node_paints, override_paints};
     /// Whether an object is drawn when it is hidden.
     #[derive(Clone, Copy, PartialEq)]
     enum Hidden {
@@ -2442,18 +2456,7 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
         }
         let in_blend = hidden == Hidden::InBlend;
         let members = if shows_hidden_members(n, in_blend) { Hidden::InBlend } else { Hidden::LeftOut };
-        // Hidden fills and strokes and strokes without a width are not written, except that the steps
-        // of a blend can show them. In the order of `node_paints`: the object's own, those of the
-        // characters and those of a type path.
-        let any = in_blend || members == Hidden::InBlend;
-        let (runs, type_path) = match &n.kind {
-            NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
-            _ => (&[][..], &[][..]),
-        };
-        let characters = runs.iter().flat_map(|r| [true, r.style.has_stroke()]);
-        let written = n.appearance.items.iter().map(paints).chain(characters).chain(type_path.iter().map(paints)).chain(std::iter::repeat(true));
-        let own = node_paints(n).zip(written).filter(|(_, written)| any || *written).map(|(paint, _)| paint);
-        for paint in own.chain(override_paints(n)) {
+        for paint in drawn_paints(n, in_blend, false) {
             if let Paint::Pattern { pattern, .. } = paint {
                 drawn(&mut stack, true, pattern.as_str(), at.deeper(1));
             }
@@ -2476,6 +2479,24 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
         }
     }
     levels.into_iter().filter_map(|(art, places)| Some((art, places.iter().map(|at| at.level).max()?))).collect()
+}
+
+/// The paints of `n` that draw, including its symbol overrides.
+fn drawn_paints(n: &Node, in_blend: bool, all: bool) -> impl Iterator<Item = &Paint> {
+    use vectorcraft_doc::swatches::{node_paints, override_paints};
+
+    // Hidden fills and strokes and strokes without a width are not written, except that the steps
+    // of a blend can show them. In the order of `node_paints`: the object's own, those of the
+    // characters and those of a type path.
+    let any = all || in_blend || shows_hidden_members(n, in_blend);
+    let (runs, type_path) = match &n.kind {
+        NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
+        _ => (&[][..], &[][..]),
+    };
+    let characters = runs.iter().flat_map(|r| [true, r.style.has_stroke()]);
+    let written = n.appearance.items.iter().map(paints).chain(characters).chain(type_path.iter().map(paints)).chain(std::iter::repeat(true));
+    let own = node_paints(n).zip(written).filter(move |(_, written)| any || *written).map(|(paint, _)| paint);
+    own.chain(override_paints(n))
 }
 
 /// The names of the patterns that the art of `d` paints with, hidden objects included, by way of the
@@ -3067,7 +3088,7 @@ fn starts_hidden(n: &Node) -> bool {
 /// `n` with its geometry effects evaluated (`None` = unchanged); its opacity mask is left to
 /// [`bake_node`]. What does not fit in a hidden object leaves the shown art around it as it is made.
 fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
-    if starts_hidden(n) { made::omitted(|| bake_shown_or_hidden(d, n)) } else { bake_shown_or_hidden(d, n) }
+    if starts_hidden(n) { made::omitted(n, || bake_shown_or_hidden(d, n)) } else { bake_shown_or_hidden(d, n) }
 }
 
 /// [`bake_object`] once a hidden `n` is counted apart.
@@ -3083,7 +3104,7 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
     // Inside an object the export leaves out, effects are baked but no instance is placed.
     if !UNWRITTEN.with(|c| c.get()) && unwritten(n) {
         UNWRITTEN.with(|c| c.set(true));
-        let out = made::omitted(|| bake_node(d, n));
+        let out = made::omitted(n, || bake_node(d, n));
         UNWRITTEN.with(|c| c.set(false));
         return out;
     }
@@ -5262,7 +5283,7 @@ pub fn bake_art_within(doc: &mut Document, n: &Node, left: &mut ArtAllowance) ->
 /// Bakes art for export and drops live copies from its clipping paths after a refusal.
 pub fn bake_art_for_export_within(doc: &mut Document, n: &Node, left: &mut ArtAllowance) -> Option<Node> {
     let (baked, refused) = left_clips::noting_left(|| bake_art_within(doc, n, left));
-    if refused && let Some(cleaned) = left_clips::drop_art_clip_copies(baked.as_ref().unwrap_or(n)) {
+    if refused && let Some(cleaned) = left_clips::drop_art_clip_copies(baked.as_ref().unwrap_or(n), false) {
         return Some(cleaned);
     }
     baked
@@ -5475,6 +5496,28 @@ fn bake_all(
     let _repeaters = RepeaterBudget::enter();
     NESTED_NODES.with(|c| c.set(0));
     NESTED_DROPPED.with(|c| c.set(0));
+    // Before anything is baked, as the art of a file is taken in by what is baked around it. A caller that
+    // takes the files' art itself draws none from here.
+    if files.is_some() || written.is_some() {
+        let masks = files.unwrap_or_default();
+        // Baking leaves a Repeat without effects live, and a writer makes its instances for each clip group.
+        let repeats = left_clips::repeats_pass_limit(&placed, masks, &enter_layer);
+        let file_resources = if matches!(placed, Cow::Owned(_)) { left_clips::file_clips_over_limit(&placed, masks, &enter_layer) } else { None };
+        if let Some(first) = placed.layers.first() {
+            enter_layer(first);
+        }
+        if repeats {
+            left_clips::drop_clip_repeats(placed.to_mut());
+        }
+        if let Some(resources) = &file_resources {
+            left_clips::drop_file_clip_copies(placed.to_mut(), resources);
+        }
+        if repeats || file_resources.is_some() {
+            crate::note_incomplete_effect();
+            count_left_out();
+            count_left_out_art();
+        }
+    }
     // A document without placed files is borrowed here.
     let mut files = match &placed {
         Cow::Owned(d) => files.map(|masks| PlacedFiles::of(d, masks)),

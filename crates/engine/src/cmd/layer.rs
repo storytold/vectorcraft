@@ -177,7 +177,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fit to Artwork Bounds",
             ["Object", "Artboards"],
             None,
-            "{index?: n | indices?: [n…] (0-based; the app passes the selected artboards: the Artboard tool's, else the active one; default: the first)} each artboard fits the art on it that shows (with its strokes, brush art and effects; hidden objects and layers, guides and template layers don't count), in one undo step (none when every artboard already fits): an object counts for every artboard its bounds overlap, and a group or clipping layer counts as one object; an artboard with no art, or a locked one, stays as it is, and the command fails when every artboard it names is locked, none has art, or a fit would move an artboard that lies on the drawing area outside it",
+            "{index?: n | indices?: [n…] (0-based; the app passes the selected artboards: the Artboard tool's, else the active one; default: the first)} each artboard fits the art on it that shows (with its strokes, brush art and effects; hidden objects and layers, guides and template layers don't count), in one undo step (none when every artboard already fits): an object counts for every artboard its bounds overlap, and a group or clipping layer counts as one object; an artboard with no art, or a locked one, stays as it is, and the command fails when every artboard it names is locked, none has art, or a fit would move an artboard that lies on the drawing area outside it; → {warning} when the art is measured with clipping paths open because their copies exceed the object limit",
             has_doc,
             artboard_fit_art
         ),
@@ -1847,7 +1847,9 @@ fn rect_map(from: Rect, to: Rect) -> Option<Affine> {
 /// hidden objects and layers, guides and template layers don't count, nor do template sublayers in
 /// the Pathfinder effect of the layer that holds them or in the effects of a clipping one. An
 /// artboard with no art on it, or a locked one, stays as it is, and the command fails when every one
-/// it names is locked or none has art. The fits are one undo step named Artboard Options.
+/// it names is locked or none has art. The fits are one undo step named Artboard Options. The reply has a
+/// warning when the art is measured with clipping paths open
+/// ([`vectorcraft_render::encode::opened_for_size`]).
 fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let indices =
@@ -1859,22 +1861,28 @@ fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     let mut fits = vec![];
     // One renderer measures every artboard: each 3D solid is built once.
     let mut renderer = vectorcraft_render::Renderer::new();
-    let art = d.without_template_sublayers();
+    let without_templates = d.without_template_sublayers();
+    let shown = without_templates.with_open_fills_hidden();
+    let open = || vectorcraft_render::encode::opened_for_size(&shown, &shown.layers, &|_| false);
+    let (opened, warning) = super::rasterfx::with_opened_clip_warning(open);
+    let done = warning.map_or(Value::Null, |warning| json!({ "warning": warning }));
+    let art: &Document = opened.as_ref().unwrap_or(&*shown);
     for i in unlocked {
         let was = art.artboards.get(i).map(|a| a.rect).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
-        if let Some(b) = renderer.art_bounds_on(&art, was) {
+        if let Some(b) = renderer.art_bounds_on(art, was) {
             // At least 1 pt a side, as `rect_from` makes Artboard Options' sizes.
             fits.push((i, was, Rect::new(b.x0, b.y0, b.x0 + b.width().max(1.0), b.y0 + b.height().max(1.0))));
         }
     }
-    drop(art);
+    drop(shown);
+    drop(without_templates);
     if fits.is_empty() {
         return Err(EngineError::Other("no artwork".into()));
     }
     // An artboard that already fits its art changes nothing, and no undo step is recorded for it.
     fits.retain(|(_, was, now)| [now.x0 - was.x0, now.y0 - was.y0, now.x1 - was.x1, now.y1 - was.y1].iter().any(|d| d.abs() > 1e-6));
     if fits.is_empty() {
-        return ok();
+        return Ok(done);
     }
     let rects: Vec<(usize, Rect)> = fits.iter().map(|(i, _, now)| (*i, *now)).collect();
     super::panelcmds::refuse_off_drawing_area(d, &rects, "artboard.fitToArt")?;
@@ -1890,7 +1898,7 @@ fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
-    ok()
+    Ok(done)
 }
 
 /// Artboard `index` (default: the first) fits the selected art ([`crate::DocState::selected_art_bounds`]). It is at

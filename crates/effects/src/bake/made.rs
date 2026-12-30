@@ -271,17 +271,26 @@ pub(super) fn in_instance<T>(bake: impl FnOnce() -> T) -> (T, bool) {
     (out, REFUSED.get())
 }
 
-/// What `bake` makes of an object that the export omits. `None` when that did not fit, which does not
-/// refuse the written art around the object.
-pub(super) fn omitted<T>(bake: impl FnOnce() -> Option<T>) -> Option<T> {
+/// What `bake` makes of `n`, an object that the export omits. When that does not fit, `n` stays as it is,
+/// which does not refuse the written art around it. Art that a limit leaves live in `n` loses the copies in
+/// its own clipping paths only: those of the written art stay. A hidden object in a clipping path can shape
+/// what written art shows, so there the art around it loses its copies as well.
+pub(super) fn omitted(n: &Node, bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
+    use super::left_clips::{drop_art_clip_copies, note_left, noting_left};
+
     let _scope = Scope::enter();
-    let out = bake();
+    let (out, left) = noting_left(bake);
+    let out = out.filter(|_| !REFUSED.get());
     if REFUSED.get() {
         crate::note_incomplete_effect();
-        super::left_clips::note_left();
-        return None;
+    } else if !left {
+        return out;
     }
-    out
+    if super::baking_clipping_path() {
+        note_left();
+        return out;
+    }
+    drop_art_clip_copies(out.as_ref().unwrap_or(n), true).or(out)
 }
 
 /// Does an object baked here start a limit of its own ([`in_object`])? Not in one that has one already,

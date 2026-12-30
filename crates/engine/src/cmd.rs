@@ -44,6 +44,9 @@ pub(crate) mod effectcmd;
 #[doc(hidden)]
 pub use effectcmd::EFFECT_INCOMPLETE as APPEARANCE_INCOMPLETE;
 pub use effectcmd::read_texture_image;
+/// The warning for bounds measured with clipping paths open, for integration tests.
+#[doc(hidden)]
+pub use rasterfx::OPENED_CLIP_FIT;
 pub mod expand;
 pub(crate) mod fileinfo;
 pub mod fileio;

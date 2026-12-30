@@ -15353,7 +15353,39 @@ opacity masks and pattern tiles prepared after that, each have limits of their o
 objects share counts for each of them. An object that does not fit, such as a
 symbol instance, an envelope, a blend, a repeat or a group with effects, is written without the effects and copies that
 it and the objects in it have, and so are the later objects whose copies count toward the same limit. The clipping
-paths in it then clip without the copies too, and so do those in symbols that are drawn inline in type. The steps of a
+paths in it then clip without the copies too, and so do those in symbols that are drawn inline in type. The clipping
+paths in placed files share a limit of the same size and count at each place that shows the file. When their copies do
+not fit, those clipping paths clip without the copies. The count includes Repeat instances within clipping paths and
+the copies that each step of a blend draws of the nearer key, and counts each written pattern tile once per
+document that defines it. An instance of a symbol counts the art that its overrides show, and with 9-slice scaling an
+object once in each cell that draws it. The count can be higher than what is written for hidden and fully transparent
+objects in a blend key, which count once in the key; for a blend step whose shape and color are nearer to different
+keys, which counts the effects that make more copies; for a pattern whose place an instance's fill override takes; and
+for a symbol whose art is fully transparent as a whole. It can be lower for a blend spaced by distance or smooth color
+in a symbol instance, placed file or blend key that is drawn larger or smaller, because its steps count at the blend's
+own size. The objects that the export makes still have their limit then. The limit also applies to the symbols and
+pattern tiles that placed files draw. When the copies in a whole document's clipping paths exceed the limit, export
+warnings use measurements without those copies, except those that a clipping path or its group or layer paints,
+and editing data for other apps in AI and PDF files omits them. This case adds editing data for other apps to the PDF
+only when the PDF keeps editing data. The document stored in the PDF keeps its effects.
+Page and crop sizing opens copying clips when their copies exceed the size limit, so those sizes can be larger than
+the art that shows. Below an effect that turns, scales or bends art by its box, such as Transform about a center,
+a clip group keeps clipping by the outline of its path while those outlines fit in the limit, so that the art stays in place. Past that, and in blends, envelopes and Repeats, sizes are approximate.
+The replies of `document.export`, `document.exportPdf`,
+`document.exportEps`, `document.exportSelection`, `document.exportForScreens`, `document.exportForWeb`, `assets.export`,
+`css.selection` and `css.export` warn when they use approximate bounds, as do `document.save`, `file.saveAs`
+and `file.saveCopy` when sizing output from the art. Top-level template layers and pattern tiles are left out of this
+count. A clipping path keeps its painted copies, including when a group or layer that holds it paints its shape.
+An unpainted clipping path selected for a crop, or a retained path that clips by overlap, is measured by its clipping
+outline. The outlines of all the selected unpainted paths share one limit of the same size: after the first, a path whose
+copies do not fit in it is measured without them, unless a group or layer that holds it paints its shape. The instances
+of the Repeats in all other clipping
+paths of the document have a limit of the same size, those in a symbol counted at each instance. When they do not fit,
+each of those Repeats clips by its first instance only, and the reply has a warning. When the copies in the
+clipping paths of a placed file exceed the limit, File Place measures the art with copying clips open and with the
+copies that those paths or the groups or layers that hold them paint. It keeps the original clipping paths in the placed
+art, and warns when it uses the approximate bounds for the placement frame. Within the limit, it measures the art with its
+clipping paths as they are. The steps of a
 blend can differ from the canvas. An HP-GL plot instead leaves out a blend, an envelope, a repeat, an Intertwine group or a
 placed document whose art does not fit, its own objects included, and the later ones too. The reply has a warning for each of these. The images that Transform effects place of
 rasterized objects may add another 4,000,000 objects; an object whose placements do not fit is written as one image that
@@ -19548,6 +19580,8 @@ tool then has active becomes the active one.
 the art on that artboard, in one undo step. The art is what an export draws, measured with its strokes, with the brush
 art of brushed strokes and with the effects on paths, compound paths and symbol instances. The Pathfinder effect of a
 layer, and every effect of a clipping layer, is measured without the layer's template sublayers, as an export draws it.
+When copying clips exceed the page sizing limit, all requested artboards are measured with those clips open and the
+reply is `{warning}`, which says that the bounds are approximate.
 An object counts for every artboard its bounds overlap, also when it reaches past the artboard's edge or only its brush
 art is on the artboard. A group counts whole, and so does a clipping layer without a Pathfinder effect. Each piece that
 a layer's Pathfinder effect makes counts on its own, and each contour of a path it makes counts alone, unless the path
