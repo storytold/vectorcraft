@@ -272,10 +272,10 @@ pub struct Clipboard {
     /// source document its resources of the same names are compared with them, as another
     /// document's are, while its layers are still found by id.
     pub colors_converted: bool,
-    /// The objects' type was reset to the default character style for this paste (Paste without
-    /// Formatting): its family is that of the document it is pasted into, not one of
+    /// The objects' type was reset for this paste to these attributes of the document it is pasted
+    /// into (Paste without Formatting): its family is that document's, not one of
     /// [`Self::composite_fonts`].
-    pub unformatted: bool,
+    pub(crate) unformatted: Option<Arc<super::textstyles::PlainType>>,
     /// The objects were read from another app's data (`clipboard.importEmf` and the like): the
     /// tiles of their patterns move with them when they are pasted.
     pub foreign: bool,
@@ -1162,7 +1162,7 @@ impl Clipboard {
             set_densities: self.set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
-            unformatted: self.unformatted,
+            unformatted: self.unformatted.clone(),
             foreign: self.foreign,
             units: self.units,
             dont_fill_open_paths: self.dont_fill_open_paths,

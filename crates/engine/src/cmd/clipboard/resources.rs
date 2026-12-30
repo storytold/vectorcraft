@@ -43,7 +43,7 @@ use vectorcraft_render::effects::addons::duotone::DUOTONE;
 use super::super::compositefonts::{CompositeImport, node_families, plan_import};
 use super::super::inline::symbols_sized;
 use super::super::swatchlib::taken_names;
-use super::super::textstyles::same_def;
+use super::super::textstyles::{PlainType, same_def};
 use super::super::textwrap::AddedWrap;
 use super::super::typecmd::{inline_sizes, refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in_with, same_once_fitted, without_fit};
 
@@ -182,20 +182,21 @@ fn attrs_refs(attrs: &Map<String, Value>, f: Visit) {
     }
 }
 
-/// Take the default family out of the type of `n` and its children (`out`), or put it back: type
-/// that Paste without Formatting reset is set in the default family of the document it is pasted
-/// into, whatever that name is where it was copied. The art of symbols, patterns and opacity masks
-/// is not reset, and keeps its families.
-fn swap_reset_family(n: &mut Node, out: bool) {
+/// Take the family of `plain` and the default family, which graph labels have, out of the type of `n`
+/// and its children (`out`), or put them back: type that Paste without Formatting reset is set in the
+/// families of the document it is pasted into, whatever those names are where it was copied. The art
+/// of symbols, patterns and opacity masks is not reset, and keeps its families.
+fn swap_reset_family(n: &mut Node, plain: &PlainType, out: bool) {
     let default = vectorcraft_doc::CharStyle::default().font_family;
-    let (from, to) = if out { (default.as_str(), "") } else { ("", default.as_str()) };
+    // No font has either placeholder as its name.
+    let swaps = [(default.as_str(), ""), (plain.font_family(), "\u{1}")].map(|(name, hidden)| if out { (name, hidden) } else { (hidden, name) });
     node_families(n, &mut |family| {
-        if family == from {
-            *family = to.to_string();
+        if let Some((_, to)) = swaps.iter().find(|(from, _)| family.as_str() == *from) {
+            *family = (*to).to_string();
         }
     });
     for child in n.children_mut().into_iter().flatten() {
-        swap_reset_family(Arc::make_mut(child), out);
+        swap_reset_family(Arc::make_mut(child), plain, out);
     }
 }
 
@@ -1866,8 +1867,8 @@ pub(crate) struct Imported {
     /// Whether relinking can change a pasted copy: a resource has another name or color in the
     /// document, the objects link a graphic style, or [`Relink::template_names`] holds a name.
     relinks: bool,
-    /// [`Clipboard::unformatted`]: the objects' own type keeps the default family.
-    unformatted: bool,
+    /// [`Clipboard::unformatted`]: the objects' own type keeps that family and takes its paints.
+    unformatted: Option<Arc<PlainType>>,
     /// Resources added to the document (renamed ones included).
     pub added: usize,
     /// Swatch conflicts resolved by merging.
@@ -2116,7 +2117,8 @@ impl Imported {
 
     /// Point a pasted copy at the document's resources. A pie's legend labels in wedges that now show a color of the
     /// other darkness take the contrast a redraw sets there. Graph labels pasted without formatting take the default black
-    /// or white of `d`'s color mode. Fonts the copy carries are bound to the faces `d` holds.
+    /// or white of `d`'s color mode, and other type the paints of `d`'s Normal styles. Fonts the copy carries are bound to
+    /// the faces `d` holds.
     pub(crate) fn apply(&mut self, n: &mut Node, d: &Document) {
         self.apply_with(n, d, &mut RelinkedMasks::default());
     }
@@ -2124,17 +2126,18 @@ impl Imported {
     /// [`Self::apply`] for one of several copies, with `masks` for all of them: the copies go on sharing the opacity
     /// masks they share.
     pub(super) fn apply_with(&mut self, n: &mut Node, d: &Document, masks: &mut RelinkedMasks) {
+        let plain = self.unformatted.as_deref();
         if self.relinks {
-            if self.unformatted {
-                swap_reset_family(n, true);
+            if let Some(plain) = plain {
+                swap_reset_family(n, plain, true);
             }
             self.relink.node(n, masks);
-            if self.unformatted {
-                swap_reset_family(n, false);
+            if let Some(plain) = plain {
+                swap_reset_family(n, plain, false);
             }
         }
-        if self.unformatted {
-            crate::cmd::graph::plain_label_colors(n, d.color_mode);
+        if let Some(plain) = plain {
+            crate::cmd::graph::plain_type_colors(n, d.color_mode, &|t| plain.paint(t));
         }
         for note in vectorcraft_text::FontDb::global().bind_node_file_fonts(n, &|key| d.images.get(key)) {
             if !self.warnings.contains(&note) {
@@ -2261,11 +2264,9 @@ impl Clipboard {
     /// `d` keeps its own design.
     pub(super) fn used(&self, d: &Document) -> Used {
         let designs: Vec<GraphDesign> = self.graph_designs.iter().filter(|g| !d.graph_designs.iter().any(|x| x.name == g.name)).cloned().collect();
-        if !self.unformatted {
-            return Used::of(&self.defs(&designs), &self.nodes);
-        }
+        let Some(plain) = self.unformatted.as_deref() else { return Used::of(&self.defs(&designs), &self.nodes) };
         let mut nodes = self.nodes.clone();
-        nodes.iter_mut().for_each(|n| swap_reset_family(n, true));
+        nodes.iter_mut().for_each(|n| swap_reset_family(n, plain, true));
         Used::of(&self.defs(&designs), &nodes)
     }
 
@@ -2410,7 +2411,7 @@ impl Clipboard {
         same_doc_images: bool,
     ) -> Result<Imported> {
         self.check_added_masks(d, same_doc)?;
-        let mut out = Imported { unformatted: self.unformatted, ..Imported::default() };
+        let mut out = Imported { unformatted: self.unformatted.clone(), ..Imported::default() };
         out.relink.color_mode = d.color_mode;
         out.relink.filters = self.filter_links(d, same_doc)?;
         out.relink.template_names = self.symbol_variants.iter().map(|(name, v)| (name.clone(), v.of.clone())).collect();

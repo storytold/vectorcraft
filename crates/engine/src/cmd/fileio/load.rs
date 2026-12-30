@@ -661,6 +661,8 @@ pub(crate) fn reflow_threads_keeping_file_fonts(before: &Document, doc: &mut Doc
 /// substitutes, and each frame whose text changes draws it in those; a frame that comes out with the
 /// text it had keeps its fonts, and so does type in the other fonts the file carries. A story
 /// restyled in characters its fonts lack flows in the substitute too ([`settle_measuring_fonts`]).
+/// A story in an installed font flows in that font, and a frame whose text changes keeps a copy of the
+/// font that the file carries for the thread when the copy draws all of the frame's type in it.
 /// Each frame whose text object is unchanged by reflow keeps its shared node. A document whose
 /// changed threads hold no such fonts takes [`crate::cmd::threads::reflow`] alone.
 pub(crate) fn reflow_edited_threads(before: &Document, doc: &mut Document) {
@@ -937,6 +939,15 @@ fn choose_thread_measuring_fonts(texts: &[&TextObject], edited: &[&TextObject], 
     }
 }
 
+/// Leave in `fonts` what a native thread's frames are bound to: the subsets chosen to measure it and,
+/// after an edit, those of installed faces, which stay with the text as its fallbacks. A frame has one
+/// hash for all its references, so beside a missing font that measures nothing the saved references
+/// stay for the text they were made for.
+fn retain_bound_fonts(fonts: &mut Vec<ThreadFont>, source: ThreadSource) {
+    let fallbacks = source == ThreadSource::Edit && fonts.iter().all(|f| f.available || f.measure.is_some());
+    fonts.retain(|f| f.measure.is_some() || (fallbacks && f.available));
+}
+
 /// The frames of `thread` whose text an edit changed or cleared, as `before` has them. A frame that
 /// the edit bound to fonts for its new text ([`in_story_fonts`]) is left out. None when the story reads
 /// as it did, also in fewer frames than its thread had: a command that puts the text a story has back
@@ -1014,7 +1025,7 @@ fn carry_file_fonts_through_threads(
         let edited = if source == ThreadSource::Edit { edited_frames(before, doc, &thread) } else { vec![] };
         choose_thread_measuring_fonts(&texts, &edited, &mut fonts, source, most);
         if !imported {
-            fonts.retain(|f| f.measure.is_some());
+            retain_bound_fonts(&mut fonts, source);
             if fonts.is_empty() {
                 continue;
             }
@@ -1055,12 +1066,12 @@ fn name_deleted_frames(before: &Document, doc: &Document, thread: &[NodeId], fon
 }
 
 /// After flow, clear the runs' temporary face IDs and bind the chosen subsets for the text each
-/// frame now holds. Imports also bind fallbacks for installed faces. A native frame whose text is
-/// unchanged keeps its other active references, also those to fonts it sets no type in; the fonts of
-/// its runs come first within [`MAX_FILE_FONTS`]. Without a chosen subset, the remaining saved
-/// bindings of a frame whose text changes keep their old hash. A frame that neither the edit nor the
-/// flow changed ([`same_flowed_frame`]) is put back whole when a subset it is bound to was given up,
-/// and after an edit also when its measuring faces are still bound.
+/// frame now holds. Imports and edits also bind fallbacks for installed faces. A native frame whose
+/// text is unchanged keeps its other active references, also those to fonts it sets no type in and
+/// its own fallbacks; the fonts of its runs come first within [`MAX_FILE_FONTS`]. Without a chosen
+/// subset, the remaining saved bindings of a frame whose text changes keep their old hash. A frame
+/// that neither the edit nor the flow changed ([`same_flowed_frame`]) is put back whole when a subset
+/// it is bound to was given up, and after an edit also when its measuring faces are still bound.
 fn rebind_threaded_file_fonts(doc: &mut Document, carried: Vec<ThreadFonts>, source: ThreadSource) {
     if carried.is_empty() {
         return;
@@ -1127,10 +1138,12 @@ fn rebind_frame(
         let text = t.plain_text();
         let unchanged = original_text == Some(text.as_str());
         if unchanged {
+            let same_name = |a: &FileFont, b: &FileFont| a.family == b.family && a.style == b.style;
+            let measured = |font: &FileFont| fonts.iter().any(|f| !f.available && same_name(&f.reference, font));
+            // Its own fallback for an installed face is still in its bindings.
+            kept.retain(|font| measured(font) || !active.iter().any(|own| same_name(own, font)));
             // Put back the unused references that [`drop_bindings_named_as`] removed.
-            let unused = active
-                .iter()
-                .filter(|font| !uses_face(t, font) && fonts.iter().any(|f| f.reference.family == font.family && f.reference.style == font.style));
+            let unused = active.iter().filter(|font| !uses_face(t, font) && measured(font));
             kept.extend(unused.cloned());
         }
         if !kept.is_empty() {
@@ -1140,10 +1153,11 @@ fn rebind_frame(
             }
             if unchanged {
                 kept.sort_by_key(|font| !uses_face(t, font));
-                kept.truncate(MAX_FILE_FONTS);
-                if kept.len() == active.len() && kept.iter().all(|font| active.contains(font)) {
-                    kept.sort_by_key(|font| active.iter().position(|f| f == font));
-                }
+            }
+            // The chosen subsets come before the fallbacks.
+            kept.truncate(MAX_FILE_FONTS);
+            if unchanged && kept.len() == active.len() && kept.iter().all(|font| active.contains(font)) {
+                kept.sort_by_key(|font| active.iter().position(|f| f == font));
             }
             let mut file_fonts = FileFonts::new(kept, &text);
             if source == ThreadSource::Edit {
@@ -1184,10 +1198,11 @@ fn faces_in_use(t: &TextObject, kept: &[FileFont], fonts: &[ThreadFont], saved: 
 }
 
 /// The frames that `fit` makes of a story whose frames hold `texts` after an edit, and the fonts `doc`
-/// carries that measure it, as in [`reflow_edited_threads`]: none when the story is set in the fonts
-/// it names or substitutes. `fit` names the fonts it gets on the story's runs ([`name_story_fonts`])
-/// and lists the frames that change. When one needs more than [`MAX_FILE_FONTS`], it fits the story
-/// again in at most that many.
+/// carries that measure it, as in [`reflow_edited_threads`], or that stand behind its installed fonts:
+/// none when the story is set in the fonts it names or substitutes and the file carries no copy of
+/// them. `fit` names the fonts it gets on the story's runs ([`name_story_fonts`]) and lists the frames
+/// that change. When one needs more than [`MAX_FILE_FONTS`], it fits the story again in at most that
+/// many.
 pub(crate) fn fit_in_edited_fonts(
     doc: &Document,
     texts: &[&TextObject],
@@ -1197,7 +1212,7 @@ pub(crate) fn fit_in_edited_fonts(
         let mut fonts = thread_file_fonts(doc, texts);
         if !fonts.is_empty() {
             choose_thread_measuring_fonts(texts, &[], &mut fonts, ThreadSource::Edit, most);
-            fonts.retain(|f| f.measure.is_some());
+            retain_bound_fonts(&mut fonts, ThreadSource::Edit);
         }
         fonts
     };
@@ -1226,10 +1241,11 @@ pub(crate) fn fitted_in_story_fonts(doc: &Document, frame: &TextObject, mut next
     (next != *frame).then_some(next)
 }
 
-/// Take the references to the families and styles of `fonts` out of the fonts `t` is bound to.
+/// Take the references to the families and styles that `fonts` measures out of the fonts `t` is bound
+/// to. Those to installed ones stay.
 fn drop_bindings_named_as(t: &mut TextObject, fonts: &[ThreadFont]) {
     let Some(saved) = &mut t.file_fonts else { return };
-    saved.fonts.retain(|font| !fonts.iter().any(|f| f.reference.family == font.family && f.reference.style == font.style));
+    saved.fonts.retain(|font| !fonts.iter().any(|f| !f.available && f.reference.family == font.family && f.reference.style == font.style));
     if saved.fonts.is_empty() {
         t.file_fonts = None;
     }

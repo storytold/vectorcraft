@@ -60,8 +60,8 @@ pub use series::{
     capture_line_rows, capture_series_object_opacity, capture_series_opacity, capture_series_overprint, capture_series_top_paints,
     drop_label_contrast, drop_wedge_contrast, follow_wedge_shades, graph_labels_among, graph_line, graph_part_members, in_graph, is_design_art,
     is_graph_axes, is_graph_line, is_graph_mark, is_series_group, kept_graph_fold_angle, kept_graph_stroke, kept_label_characters,
-    kept_label_para_styles, label_object_opacity_differs, label_rows, labels_in, labels_of, legend_label_graphs, paint_targets, plain_label_colors,
-    plain_labels, recolor_with_wedge_labels, rows_showing_series_paint, series_group_marks, series_group_marks_where, series_groups_among,
+    kept_label_para_styles, label_object_opacity_differs, label_rows, labels_in, labels_of, legend_label_graphs, paint_targets, plain_labels,
+    plain_type_colors, recolor_with_wedge_labels, rows_showing_series_paint, series_group_marks, series_group_marks_where, series_groups_among,
     series_marks_in, series_members, series_object_opacity_differs, set_label_contrast, set_wedge_contrast, shown_paint, shown_stroke_style,
     switch_xy, top_overprint_changed, transpose, update_kept_labels, wedge_shades, without_bands,
 };

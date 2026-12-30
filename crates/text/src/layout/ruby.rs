@@ -543,6 +543,7 @@ fn ruby_glyph(g: &PositionedGlyph, m: Affine, run: usize, byte: usize, line: usi
         bend: None,
         unturned: Affine::IDENTITY,
         pivot: m * g.origin,
+        pair_rise: 0.0,
         turn_center: m * g.origin,
         carets: Vec::new(),
         width: 0.0,
