@@ -20228,23 +20228,51 @@ fn a_large_canvas_path_keeps_its_drawn_look_when_its_feather_scales_past_the_lim
     let own = format!("{}n", rect_path(10.0, 20.0, 70.0, 80.0));
     let object = stacked_object(&raster, &own);
     let fill = fill_filter("0 1 1 0 1 0 0 Xa");
-    for (radius, scaled) in [(90, Some(900.0)), (110, None)] {
-        let feather = format!(
-            "/BasicFilter :\n(Adobe Fuzzy Mask) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{radius} /Real (Radius) ,\n; /Dict ;\n /Part ,\n"
-        );
-        let row = format!("/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{fill}{feather};\n /Part ,\n");
-        let data = native_large_canvas(100.0, 10.0, &format!("{}{object}", stacked_style(&[row])));
+    // The Feather on the fill, and on the whole object.
+    for (radius, scaled, whole) in [(90, Some(900.0), false), (110, None, false), (90, Some(900.0), true), (110, None, true)] {
+        let keys = format!("{radius} /Real (Radius) ,\n");
+        let name = "Adobe Fuzzy Mask"; // brand-ok: the filter's name in the files
+        let style = if whole {
+            distort_styles(name, &keys, BLUE_FILL).replace("(Bent)", "(Stacked)")
+        } else {
+            let feather = format!("/BasicFilter :\n({name}) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{keys}; /Dict ;\n /Part ,\n");
+            stacked_style(&[format!("/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{fill}{feather};\n /Part ,\n")])
+        };
+        let data = native_large_canvas(100.0, 10.0, &format!("{style}{object}"));
         // Read at the document's scale, and at the file's size, as a `.ai` is before it is scaled.
         for (applied, size) in [(true, 1.0), (false, 10.0)] {
             let r = super::read(data.as_bytes(), applied).unwrap();
             let a = art(&r.doc);
             assert_eq!(a.len(), 1, "{radius}: {a:#?}");
-            let effects = a[0].appearance.items.iter().flat_map(|i| i.effects());
-            let radii: Vec<_> = effects.map(|e| (e.id.as_str(), e.params["radius"].as_f64().map(|v| v * size))).collect();
-            let live: Vec<_> = scaled.map(|v| ("stylize.feather", Some(v))).into_iter().collect();
-            assert_eq!(radii, live, "{radius}, scale applied: {applied}");
+            let on_rows = a[0].appearance.items.iter().flat_map(|i| i.effects()).map(|e| (false, e));
+            let effects = a[0].appearance.effects.iter().map(|e| (true, e)).chain(on_rows);
+            let radii: Vec<_> = effects.map(|(on, e)| (on, e.id.as_str(), e.params["radius"].as_f64().map(|v| v * size))).collect();
+            let live: Vec<_> = scaled.map(|v| (whole, "stylize.feather", Some(v))).into_iter().collect();
+            assert_eq!(radii, live, "{radius}, on the object: {whole}, scale applied: {applied}");
             assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), scaled.is_some(), "{radius}: {a:#?}");
             assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), scaled.is_none(), "{radius}: {:?}", r.warnings);
+        }
+    }
+}
+
+#[test]
+fn a_large_canvas_rasterize_is_checked_at_the_size_the_document_draws() {
+    // GUARDS: the image's pixels were counted at the file's size, and the room around it stopped at 1000 pt.
+    use crate::import::tests_native::native_large_canvas;
+    let look = format!("{RED}{}f\n", copied_square(0.0));
+    let object = layer(&bent_object(&look, &format!("{}f\n", copied_square(0.0))));
+    // The resolution and the room around the 40 × 30 pt object, which is drawn 10 times as large.
+    for (dpi, around, live) in [(72, 90, true), (2400, 0, false), (72, 110, false)] {
+        let keys = format!("16 /Int (optn) ,\n{around} /Real (padd) ,\n{dpi} /Int (dpi.) ,\n4 /Int (colr) ,\n1 /Bool (alis) ,\n0 /Bool (mask) ,\n");
+        let styles = distort_styles("Adobe Rasterize", &keys, BLUE_FILL); // brand-ok: the filter's name in the files
+        let data = native_large_canvas(100.0, 10.0, &format!("{styles}{object}"));
+        for applied in [true, false] {
+            let r = super::read(data.as_bytes(), applied).unwrap();
+            let a = art(&r.doc);
+            assert_eq!(a.len(), 1, "{dpi} {around}: {a:#?}");
+            let rasterized = a[0].appearance.effects.iter().any(|e| e.id == vectorcraft_effects::RASTERIZE);
+            assert_eq!(rasterized, live, "{dpi} ppi, {around} pt around, scale applied: {applied}");
+            assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{dpi} {around}: {:?}", r.warnings);
         }
     }
 }

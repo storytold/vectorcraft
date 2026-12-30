@@ -619,6 +619,23 @@ impl Default for Filter {
 }
 
 impl Filter {
+    /// Has its dictionary an entry `key` already: a value, an array or the settings block?
+    fn holds(&self, key: &str) -> bool {
+        self.kinds.contains_key(key) || self.arrays.contains_key(key) || (key == "data" && self.data.is_some())
+    }
+
+    /// Keeps that its dictionary holds `key` written as `kind`.
+    fn hold(&mut self, key: String, kind: Kind) {
+        self.repeated |= self.holds(&key);
+        self.kinds.insert(key, kind);
+    }
+
+    /// Keeps the array `values` that its dictionary holds under `key`.
+    fn hold_array(&mut self, key: String, values: Vec<f64>) {
+        self.repeated |= self.holds(&key);
+        self.arrays.insert(key, values);
+    }
+
     /// Does a fill or stroke it turns on overprint?
     fn overprints(&self) -> bool {
         (self.paints.0 && self.overprint.0) || (self.paints.1 && self.overprint.1)
@@ -936,7 +953,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64, writer: St
                     && let Some(values) = dict_array.take()
                 {
                     if let (Some(key), Some(f)) = (entry_key(&mut lex), filters.last_mut()) {
-                        f.arrays.insert(key, values);
+                        f.hold_array(key, values);
                     }
                     operands.clear();
                     continue;
@@ -950,7 +967,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64, writer: St
                         None => entry.map(|k| (k, Kind::Other)),
                     };
                     if let (Some((key, kind)), Some(f)) = (key, filters.last_mut()) {
-                        f.repeated |= f.kinds.insert(key, kind).is_some();
+                        f.hold(key, kind);
                     }
                 }
                 keep_open_matrix(op, &mut array, &mut operands);
@@ -1075,7 +1092,7 @@ fn keep_number(lex: &mut Lexer, value: Option<f64>, kind: Kind, filter: Option<&
             Some(value) => f.params.insert(key.clone(), value),
             None => f.params.remove(&key),
         };
-        f.repeated |= f.kinds.insert(key, kind).is_some();
+        f.hold(key, kind);
     }
 }
 
@@ -1084,6 +1101,7 @@ fn keep_number(lex: &mut Lexer, value: Option<f64>, kind: Kind, filter: Option<&
 fn keep_block(lex: &mut Lexer, data_len: usize, filter: Option<&mut Filter>) {
     let block = binary_block(lex, data_len).ok_or(());
     if let Some(f) = filter {
+        f.repeated |= f.holds("data");
         f.data = Some(if f.data.is_some() { Err(()) } else { block });
     }
 }
@@ -1523,10 +1541,10 @@ fn given_profile(arrays: &HashMap<String, Vec<f64>>) -> Option<WidthProfile> {
 }
 
 /// Entry `key` of `f`'s dictionary, written as `kind`: `Ok(None)` when the dictionary doesn't hold
-/// it, `Err` when it holds it as another kind, without a finite number, or as an `/Int` that isn't
-/// whole or a `/Bool` other than 0 and 1.
+/// it, `Err` when it holds it as another kind or an array, without a finite number, or as an `/Int`
+/// that isn't whole or a `/Bool` other than 0 and 1.
 fn entry(f: &Filter, key: &str, kind: Kind) -> Result<Option<f64>, ()> {
-    let Some(k) = f.kinds.get(key) else { return Ok(None) };
+    let Some(k) = f.kinds.get(key) else { return if f.arrays.contains_key(key) { Err(()) } else { Ok(None) } };
     match f.params.get(key) {
         Some(v)
             if *k == kind
@@ -1947,8 +1965,12 @@ fn path_effect(f: &Filter) -> Option<Effect> {
 }
 
 /// The live effect filter `f` is, when it is one read here; `under` is what it could change the
-/// paint of.
+/// paint of. `None` as well when its dictionary holds a key twice, whichever the key is: which entry
+/// counts isn't known, so the drawn look stays.
 fn effect(f: &Filter, under: Under) -> Option<Effect> {
+    if f.repeated {
+        return None;
+    }
     if let Some(stylized) = stylize(f) {
         let (id, params) = stylized?;
         return Some(Effect { id: id.into(), params, visible: f.visible });
@@ -2071,22 +2093,14 @@ fn descriptor(f: &Filter, data: &Result<Vec<u8>, ()>) -> Option<Vec<(adapter::Ke
 /// The Effect › Pathfinder effect of [`PATHFINDER_COMMANDS`] that an integer `Command` names, when
 /// every key of [`PATHFINDER_OPTIONS`] is there with its kind and value (Soft Mix's `Mix` from 0.01
 /// to 1, as its Mixing Rate in percent, and the Pathfinder Options as [`pathfinder_options`] reads
-/// them) and the only other key is the `DisplayString` text, each written once. `None` for anything
-/// else, which keeps the drawn look.
+/// them) and the only other key is the `DisplayString` text. `None` for anything else, which
+/// keeps the drawn look, as [`effect`] does for a key written twice.
 fn pathfinder_effect(f: &Filter) -> Option<Effect> {
     let known = f
         .kinds
         .iter()
         .all(|(key, kind)| (key == "DisplayString" && *kind == Kind::Other) || key == "Command" || PATHFINDER_OPTIONS.iter().any(|(k, ..)| k == key));
-    if !known
-        || f.repeated
-        || !f.arrays.is_empty()
-        || f.fill.is_some()
-        || f.stroke.is_some()
-        || f.stroke_pattern.is_some()
-        || f.gradient
-        || f.pattern.is_some()
-    {
+    if !known || !f.arrays.is_empty() || f.fill.is_some() || f.stroke.is_some() || f.stroke_pattern.is_some() || f.gradient || f.pattern.is_some() {
         return None;
     }
     if f.kinds.get("Command") != Some(&Kind::Int) {
@@ -2132,11 +2146,11 @@ fn pathfinder_options(f: &Filter, id: &str) -> Option<Map<String, Value>> {
 }
 
 /// The fill or stroke basic filter `f` paints, `Ok(None)` when it paints nothing, `Err` when it
-/// paints in a way this doesn't read.
+/// paints in a way this doesn't read or its dictionary holds a key twice.
 fn paint_item(f: &Filter) -> Result<Option<StyleItem>, ()> {
     match f.name.as_str() {
         FILL if !f.paints.1 => Ok(None),
-        FILL if f.fill_last == LastPaint::Pattern && f.pattern.is_none() => Err(()),
+        FILL if f.repeated || (f.fill_last == LastPaint::Pattern && f.pattern.is_none()) => Err(()),
         FILL => match (&f.pattern, &f.gradient_of, &f.fill) {
             (.., Some(p)) if f.fill_last == LastPaint::Color => Ok(Some(StyleItem::Fill(p.clone()))),
             (_, Some((name, angle)), _) if f.fill_last == LastPaint::Gradient => Ok(Some(StyleItem::Gradient { name: name.clone(), angle: *angle })),
@@ -2213,10 +2227,13 @@ fn stroke_gradient(item: &StyleItem) -> Option<&str> {
 }
 
 /// A stroke filter `f`'s stroke, painting on side `align` of its path: `Ok(None)` when it paints
-/// nothing, `Err` when it paints in a way this doesn't read.
+/// nothing, `Err` when it paints in a way this doesn't read or its dictionary holds a key twice.
 fn stroke_item(f: &Filter, align: StrokeAlign) -> Result<Option<StyleItem>, ()> {
     if !f.paints.0 {
         return Ok(None);
+    }
+    if f.repeated {
+        return Err(());
     }
     // Dashes aligned to corners and path ends (the switch in the stroke's dictionary): the look
     // draws them fitted between solid ends, which the reader checks the stroke against before it
@@ -2338,7 +2355,7 @@ fn symbol_entry(lex: &mut Lexer, operands: &mut Vec<V>, other_entry: &mut Option
             return;
         }
     };
-    f.repeated |= f.kinds.insert(key.clone(), Kind::Other).is_some();
+    f.hold(key.clone(), Kind::Other);
     if let Some(symbol) = symbol {
         f.symbols.insert(key, symbol);
     }

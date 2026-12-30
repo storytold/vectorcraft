@@ -2726,6 +2726,35 @@ mod tests {
         assert_eq!((left, live), (OutlineWork::default(), vec![true, false]));
     }
 
+    /// A Feather in a Large Canvas file's symbol is scaled with the symbol's art, so one past 1000 pt
+    /// then keeps its drawn look. One in a pattern keeps the length it has in the file, and so does
+    /// one in a symbol of data VectorCraft wrote.
+    #[test]
+    fn effect_lengths_in_a_large_canvas_files_definitions_are_checked_at_the_size_they_draw() {
+        fn feathers(n: &Node) -> bool {
+            n.appearance.effects.iter().any(|e| e.id == "stylize.feather") || n.children().is_some_and(|c| c.iter().any(|k| feathers(k)))
+        }
+        let name = "Adobe Fuzzy Mask"; // brand-ok: the filter's name in the files
+        let art = "0 Ae\nu\n0 0 1 0 0 0 1 Xa\n20 20 m\n60 20 L\n60 50 L\nF\nU\n%_0 Ae\n%_20 20 m\n%_60 20 L\n%_60 50 L\n%_F\n1 (Bent) XW\n";
+        // Whether the Feather is live in a symbol and in a pattern.
+        let live = |radius: u32, own: bool| {
+            let mut reader = Reader::new(b"");
+            let keys = format!("{radius} /Real (Radius) ,\n");
+            let styles = crate::import::ai::tests::distort_styles(name, &keys, Some("0 0 0 0 0 0 1 Xa\n"));
+            reader.styles = crate::import::ai::style::art_styles(styles.as_bytes());
+            (reader.canvas_scale, reader.large_canvas, reader.symbols_own_size) = (10.0, Some(10.0), own);
+            reader.define_symbol(symbol_section("One", art).as_bytes());
+            reader.define_pattern(format!("(P) 0 0 200 100\n0 A\n0 Xw\n0 Ae\n{art}E\n").as_bytes());
+            let ([symbol], [pattern]) = (reader.doc.symbols.as_slice(), reader.doc.patterns.as_slice()) else {
+                panic!("a symbol and a pattern: {:?} {:?}", reader.doc.symbols, reader.doc.patterns)
+            };
+            (feathers(&symbol.art), pattern.art.iter().any(|n| feathers(n)))
+        };
+        assert_eq!(live(90, false), (true, true), "900 pt in the document");
+        assert_eq!(live(110, false), (false, true), "1100 pt in the document");
+        assert_eq!(live(110, true), (true, true), "a symbol drawn at the file's size");
+    }
+
     /// Outlines in the definitions of a Large Canvas file, which are read at the file's size, are
     /// compared at the size the document draws them: a look 0.1 pt from what its Zig Zag draws is
     /// 1 pt away in a file at 1/10 scale, so it stays, and the exact look is live there. The
