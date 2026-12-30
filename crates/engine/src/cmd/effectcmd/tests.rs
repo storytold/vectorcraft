@@ -387,7 +387,8 @@ fn square_masked_by_a_random_blend(d: &mut vectorcraft_doc::Document) -> vectorc
 
 /// A document with one object, listed with it, that casts a shadow: a blend of two squares, or a symbol
 /// instance, type with an inline graphic or a placed document that shows a square masked by a random blend.
-fn document_with_shadowed_art(what: &str) -> (vectorcraft_doc::Document, NodeId) {
+/// The placed file is in the process's cache under `key`, so each test has a key of its own.
+fn document_with_shadowed_art(what: &str, key: &str) -> (vectorcraft_doc::Document, NodeId) {
     use craft_geom::{Affine, Point, Rect};
     use std::sync::Arc;
     use vectorcraft_doc::text::{InlineArt, TextRun};
@@ -408,7 +409,7 @@ fn document_with_shadowed_art(what: &str) -> (vectorcraft_doc::Document, NodeId)
         let art = Node::group(file.alloc_id(), vec![Arc::new(square)]);
         let p = PlacedDocument {
             link: LinkInfo::new("expand-stored-art.vectorcraft"),
-            key: "engine-expand-stored-art".into(),
+            key: key.into(),
             bounding: false,
             page_box: Default::default(),
             width: 400.0,
@@ -447,7 +448,7 @@ fn document_with_shadowed_art(what: &str) -> (vectorcraft_doc::Document, NodeId)
 #[test]
 fn an_object_left_whole_leaves_no_image_of_its_art() {
     for what in ["blend", "symbol instance", "inline graphic", "placed document"] {
-        let (d, id) = document_with_shadowed_art(what);
+        let (d, id) = document_with_shadowed_art(what, "engine-expand-object-left-whole");
         let expand = |objects_left, next_id| {
             let mut d = d.clone();
             d.raise_next_id(next_id);
@@ -525,7 +526,7 @@ fn a_group_left_whole_without_ids_counts_once_for_each_reason() {
     use std::sync::Arc;
     use vectorcraft_doc::Node;
 
-    let (mut d, instance) = document_with_shadowed_art("symbol instance");
+    let (mut d, instance) = document_with_shadowed_art("symbol instance", "engine-expand-group-left-whole");
     d.node_mut(instance).unwrap().appearance.effects.retain(|e| e.id == "distort.transform");
     let shadowed = [200.0, 300.0].map(|x| {
         let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 100.0, x + 20.0, 120.0));

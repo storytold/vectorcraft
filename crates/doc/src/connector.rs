@@ -316,8 +316,9 @@ pub const PLACED_ROUNDING: f64 = 1e-6;
 
 impl Document {
     /// Checks each connector end in `art` against its target in `art` or, if absent there, in the
-    /// document. For a group target in `art`, attaches the end to the first descendant in paint order
-    /// whose port of the same kind is within [`PLACED_ROUNDING`]. Detaches ends with no matching port.
+    /// document. For a group target in `art`, attaches the end to the first descendant in paint order,
+    /// clipping paths left out, whose port of the same kind is within [`PLACED_ROUNDING`]. Detaches ends
+    /// with no matching port.
     /// The connectors keep their paths. `art` is outside the document, and this skips opacity masks.
     pub fn release_moved_connector_ends(&self, art: &mut Node) {
         let mut wires = vec![];
@@ -364,14 +365,26 @@ impl Document {
     }
 }
 
-/// Measures the port frames of a group's descendants in paint order.
+/// Measures the port frames of a group's descendants in paint order, without those of clipping paths.
 fn group_port_frames(group: &Node, boxes: &SymbolBoxes) -> Option<(NodeId, Vec<(NodeId, PortFrame)>)> {
-    let NodeKind::Group { children, .. } = &group.kind else { return None };
-    let mut frames = vec![];
-    for child in children {
-        child.walk(&mut |n| frames.extend(PortFrame::of(n, boxes).map(|frame| (n.id, frame))));
+    if !matches!(group.kind, NodeKind::Group { .. }) {
+        return None;
     }
+    let mut frames = vec![];
+    add_port_frames_inside(group, boxes, &mut frames);
     Some((group.id, frames))
+}
+
+/// Adds the port frames of the descendants of `n` to `frames`. A clipping path, with all in it, has no
+/// ports to attach to, also when it is a compound path or has no mark of its own ([`PortFrame::new`]).
+fn add_port_frames_inside(n: &Node, boxes: &SymbolBoxes, frames: &mut Vec<(NodeId, PortFrame)>) {
+    let clip = n.clipping_path_index();
+    for (i, child) in n.children().into_iter().flatten().enumerate() {
+        if Some(i) != clip {
+            frames.extend(PortFrame::of(child, boxes).map(|frame| (child.id, frame)));
+            add_port_frames_inside(child, boxes, frames);
+        }
+    }
 }
 
 /// Gives the objects of `n` the connectors that `kept` has for their ids.
@@ -636,6 +649,37 @@ mod tests {
         let connector = art.children().unwrap()[2].extras().connector.unwrap();
         assert_eq!(connector.start, Some(Binding { object: first_match, port: Port::Right }));
         assert_eq!((connector.end, connector.keep_copied_route), (None, true));
+    }
+
+    /// An end goes to the painted member of a clip group, not to the compound clipping path below it with
+    /// the same port, so the document still finds the port. The target is the clip group or a group around it.
+    #[test]
+    fn a_group_target_does_not_use_the_port_of_a_clipping_path() {
+        use std::sync::Arc;
+
+        for nested in [false, true] {
+            let mut doc = Document::new(500.0, 500.0);
+            let mut parts = joined(&mut doc, 0.0);
+            let target = parts[0].id;
+            let outline = Arc::new(doc.reid(&parts[0]));
+            let mask = Node::new(doc.alloc_id(), NodeKind::Compound { children: vec![outline], rule: Default::default() });
+            let painted = Arc::new(doc.reid(&parts[0]));
+            let member = painted.id;
+            let clip = |id| Node::new(id, NodeKind::Group { children: vec![Arc::new(mask), painted], clip: true });
+            let group = if nested { Node::group(target, vec![Arc::new(clip(doc.alloc_id()))]) } else { clip(target) };
+            parts[0] = Arc::new(group);
+            let wire = parts[2].id;
+            let mut art = Node::group(doc.alloc_id(), parts);
+
+            doc.release_moved_connector_ends(&mut art);
+
+            let layer = doc.default_layer().unwrap();
+            doc.insert(Some(layer), 0, art).unwrap();
+            let start = doc.node(wire).unwrap().extras().connector.unwrap().start;
+            assert_eq!(start, Some(Binding { object: member, port: Port::Right }), "nested: {nested}");
+            let (port, _) = start.unwrap().resolve_existing(&doc, &doc.symbol_boxes()).unwrap();
+            assert!(port.distance(Point::new(40.0, 10.0)) < PLACED_ROUNDING, "nested: {nested}, {port:?}");
+        }
     }
 
     /// Placed copies of art lose their IDs, and the connector in each goes with its own squares. So does

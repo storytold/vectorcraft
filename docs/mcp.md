@@ -33212,6 +33212,8 @@ recoloring and placing that art, and bringing it in from a library, keep the att
 Pasting, duplicating rows, Step and Repeat, Replace with Top Object, Release to Layers (Build) and graph designs attach
 a copied connector to the shapes copied with it, and so do Expand and Expand Appearance in each pattern tile, brush
 copy, repeat copy and symbol instance. An end whose shape was not copied stays where it is, attached to nothing.
+Expand and Expand Appearance also detach an end when the port of its shape is no longer there in the expanded art, for
+example because an effect moved the shape.
 A connector whose stroke is expanded to an outline is no connector anymore.
 
 `connector.create` takes `start` and `end`, each either `{object, port}` or `[x, y]` in document points. `route` defaults
