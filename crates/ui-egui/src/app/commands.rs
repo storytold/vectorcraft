@@ -39,6 +39,12 @@ fn pastes(id: &str, params: &Value, reply: &Value) -> bool {
 /// holds without some of their stops. Deleting a library or its items warns when the file of a linked graphic stays.
 fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     let mut warnings = panels::primary_warnings(v);
+    // A pending warning about the fonts joins `warning` also when the command lists it itself.
+    let primary = warnings.clone();
+    let added = |list: &'a Value| {
+        let notes = list.as_array().into_iter().flatten().filter_map(Value::as_str);
+        notes.filter(|note| !note.is_empty() && !primary.iter().any(|shown| shown.contains(*note))).collect::<Vec<_>>()
+    };
     if matches!(
         id,
         "cut.export"
@@ -65,10 +71,10 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "swatch.library.save"
     ) || id.starts_with("edit.paste")
     {
-        warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|note| !note.is_empty()));
+        warnings.extend(added(&v["warnings"]));
     }
     if id == "text.useDocumentFonts" {
-        warnings.extend(v["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|note| !note.is_empty()));
+        warnings.extend(added(&v["notes"]));
     }
     (!warnings.is_empty()).then_some(warnings)
 }
@@ -159,6 +165,20 @@ fn command_status_warning_keeps_preview_and_listed_warnings() {
         "edit.pasteOnAllArtboards",
     ] {
         assert_eq!(command_status_warning(id, &Value::Null, &reply), Some((vec!["Preview warning", "Profile warning", "Font warning"], id)));
+    }
+}
+
+/// A warning that the reply has in both places, alone or joined with another one, shows once.
+#[cfg(test)]
+#[test]
+fn command_status_warning_shows_a_warning_listed_twice_once() {
+    let kept = vectorcraft_engine::KEPT_SHAPES;
+    let joined = format!("Preview warning {kept}");
+    for (id, list) in [("edit.paste", "warnings"), ("file.place", "warnings"), ("text.useDocumentFonts", "notes")] {
+        for warning in [kept, joined.as_str()] {
+            let reply = serde_json::json!({"warning": warning, list: [kept, "Font warning"]});
+            assert_eq!(command_status_warning(id, &Value::Null, &reply), Some((vec![warning, "Font warning"], id)));
+        }
     }
 }
 

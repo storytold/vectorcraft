@@ -192,6 +192,39 @@ fn canvas_accessibility_refreshes_preview_bounds_and_keeps_literal_text_labels()
     assert!(text.contains("Type, <Type>"), "the actual text keeps its Layers label: {text}");
 }
 
+/// A stroke with more brush art than one description measures says that its bounds are approximate. The plain
+/// object after it does not.
+#[test]
+fn canvas_accessibility_says_when_brush_bounds_are_approximate() {
+    use craft_geom::{PathData, SubPath};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::Appearance;
+
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    for (count, approximate) in [(10, 0), (vectorcraft_effects::MAX_LOOKED_AT + 1, 1)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+        let plain = app.run("shape.rectangle", json!({"x": 45, "y": 70, "width": 80, "height": 35})).unwrap()["id"].clone();
+        let brushed = {
+            let points: Vec<Point> = (0..count).map(|i| Point::new((i % 100) as f64, (i % 2) as f64)).collect();
+            let mut look = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+            let id = doc.alloc_id();
+            let layer = doc.layers[0].id;
+            let line = Node::path(id, PathData::new(vec![SubPath::polyline(&points, false)]), look);
+            doc.insert(Some(layer), 0, line).unwrap().0
+        };
+        app.session.prefs.use_preview_bounds = true;
+        app.run("select.set", json!({"ids": [brushed, plain]})).unwrap();
+        let win = doc_windows::current(&app).unwrap();
+        let (said, _) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 1.0);
+        assert_eq!(said.matches("height ").count(), 2, "{count} anchors: {said}");
+        assert_eq!(said.matches("Approximate bounds.").count(), approximate, "{count} anchors: {said}");
+    }
+}
+
 #[test]
 fn canvas_accessibility_reports_partial_scope_with_bounded_detail() {
     let ctx = crate::testing::ui_context();

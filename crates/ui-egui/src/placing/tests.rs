@@ -523,6 +523,30 @@ fn pixel_width(app: &VectorcraftApp, id: u64) -> u32 {
     }
 }
 
+/// While the file of a recorded Update Link is read, Stop is refused and the recording goes on. The action gets
+/// the step, and Stop then ends the recording.
+#[test]
+fn a_recording_does_not_stop_before_the_file_of_its_command_is_read() {
+    use crate::panels::actions::{START_RECORDING, STILL_READING, STOP_RECORDING};
+
+    if !crate::testing::in_own_process("placing::tests::a_recording_does_not_stop_before_the_file_of_its_command_is_read") {
+        return;
+    }
+    let (mut app, id, _) = updating_app("update-recorded", true);
+    app.run(START_RECORDING, json!({})).unwrap();
+    crate::menus::invoke(&mut app, "links.update", json!({ "ids": [id] }));
+    assert_eq!(app.placing.pending.len(), 1);
+    assert_eq!(app.run(STOP_RECORDING, json!({})).unwrap_err().to_string(), STILL_READING);
+    assert!(app.ui.recording.is_some(), "the recording goes on");
+    wait(&mut app);
+    placed(&mut app);
+    assert_eq!(pixel_width(&app, id), 30);
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert!(app.ui.recording.is_none());
+    let recorded: Vec<&str> = app.ui.actions.actions().last().unwrap().steps.iter().map(|step| step.command.as_str()).collect();
+    assert_eq!(recorded, ["links.update"]);
+}
+
 /// OK of the question about modified links for image `id`.
 fn ok_update_question(app: &mut VectorcraftApp, id: u64) {
     crate::dialogs::confirm::ask_in_document(app, "Update Modified Links", "", "links.update", json!({ "ids": [id] }));

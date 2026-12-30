@@ -36,6 +36,8 @@ struct RulerKey {
 struct DescribedObject {
     label: String,
     bounds: Option<Rect>,
+    /// The bounds leave out brush art, past the most one description measures.
+    approximate: bool,
     scope: PartialScope,
 }
 
@@ -198,7 +200,8 @@ fn measure_objects(app: &VectorcraftApp, st: &DocState, key: &SelectionKey, scop
                 shown.to_mut().transform(frame, false);
             }
             let bounds = shown_bounds_in_with(&symbols, &brushes, &shown, Affine::IDENTITY, key.measure).filter(|b| b.is_finite());
-            Some(DescribedObject { label, bounds, scope: partial })
+            let approximate = brushes.spent() && vectorcraft_effects::preview::shows_brush_art(&symbols, &shown);
+            Some(DescribedObject { label, bounds, approximate, scope: partial })
         })
         .collect()
 }
@@ -219,6 +222,10 @@ fn describe(count: usize, objects: &[DescribedObject], key: &SelectionKey, ruler
             let template = i18n::tr(key.language, "X {x}, Y {y}, width {width}, height {height}.");
             detail.push_str(", ");
             detail.push_str(&i18n::fmt(template, &[("x", &x), ("y", &y), ("width", &width), ("height", &height)]));
+            if object.approximate {
+                detail.push(' ');
+                detail.push_str(i18n::tr(key.language, "Approximate bounds."));
+            }
         } else {
             detail.push('.');
         }
