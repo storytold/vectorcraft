@@ -31397,7 +31397,7 @@ New envelopes have no margins, and no command sets them.
 
 A command that replaces an object in an envelope by its art keeps the box that the envelope maps from, so the art has the
 place and size that the object had: `symbol.breakLink`, `symbol.delete` when it expands the instances, `links.embed` for placed
-documents, `object.blend.expand`, `object.repeat.expand`, `object.repeater.toSymbolSet`, `object.envelope.expand`,
+documents (also those in the art of a symbol, graph design, pattern or opacity mask), `object.blend.expand`, `object.repeat.expand`, `object.repeater.toSymbolSet`, `object.envelope.expand`,
 `object.mesh.expand`, `object.expand`, `effect.expandAppearance`, `object.path.outlineStroke`, `type.createOutlines`,
 `object.rasterize` and `object.flattenTransparency`. When the art has other bounds than the object, native files hold the difference as `boundsShift`,
 and `object.envelope.info` reports it: `[top, bottom, left, right]`, how far the box, which the margins

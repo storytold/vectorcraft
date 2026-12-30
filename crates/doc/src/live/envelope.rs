@@ -1396,16 +1396,17 @@ impl crate::Document {
     /// with strokes or effects as its shape without them.
     ///
     /// The envelopes in the objects `ids` are left to `edit`, which can move them or make copies of them:
-    /// it calls [`keep_envelope_source`] where it changes what they hold.
+    /// it calls [`keep_envelope_source`] where it changes what they hold. Objects in the art of opacity
+    /// masks, symbols, graph designs and patterns ([`crate::Document::stored_node`]) count too.
     pub fn keep_envelope_sources<T>(&mut self, ids: &[NodeId], edit: impl FnOnce(&mut Self) -> T) -> T {
         let replaced: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
         // One object has its path in the index.
-        let paths: Vec<Vec<usize>> =
-            if let [id] = ids { self.index_path(*id).into_iter().collect() } else { self.index_paths(ids.iter().copied()).into_values().collect() };
+        let paths: std::collections::HashMap<NodeId, Vec<usize>> =
+            if let [id] = ids { self.index_path(*id).map(|path| (*id, path)).into_iter().collect() } else { self.index_paths(ids.iter().copied()) };
         let mut looked_at = std::collections::HashSet::new();
         let mut found = vec![];
-        for path in paths {
-            let around = self.ancestry_at(&path).unwrap_or_default();
+        for path in paths.values() {
+            let around = self.ancestry_at(path).unwrap_or_default();
             for (depth, id) in around.into_iter().take_while(|id| !replaced.contains(id)).enumerate() {
                 if looked_at.insert(id)
                     && let Some(source) = self.node(id).and_then(envelope_source)
@@ -1414,12 +1415,23 @@ impl crate::Document {
                 }
             }
         }
+        let outside: std::collections::HashSet<NodeId> = replaced.into_iter().filter(|id| !paths.contains_key(id)).collect();
+        let around = self.stored_envelopes_around(outside);
+        let mut stored: Vec<_> = around.into_iter().filter_map(|(depth, n)| Some((depth, n.id, envelope_source(n)?))).collect();
         let made = edit(self);
         // The bounds of an envelope follow the box it maps from, so those inside come first.
         found.sort_by_key(|(depth, ..)| std::cmp::Reverse(*depth));
         for (_, id, source) in found {
             if self.node(id).is_some_and(|n| kept_options(n, source).is_some())
                 && let Some(n) = self.node_mut(id)
+            {
+                keep_envelope_source(n, Some(source));
+            }
+        }
+        stored.sort_by_key(|(depth, ..)| std::cmp::Reverse(*depth));
+        for (_, id, source) in stored {
+            if self.stored_node(id).is_some_and(|(n, _)| kept_options(n, source).is_some())
+                && let Some(n) = self.stored_node_mut(id)
             {
                 keep_envelope_source(n, Some(source));
             }

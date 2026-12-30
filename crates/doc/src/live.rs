@@ -1222,6 +1222,49 @@ mod tests {
         assert_eq!(*options, EnvelopeOptions::NEW, "the inner envelope covers what it did");
     }
 
+    /// Replacing objects in the art of opacity masks, symbols, graph designs and patterns keeps the boxes of
+    /// the envelopes around them there. An envelope around the object that has the mask stays as it is.
+    #[test]
+    fn replacing_objects_in_stored_art_keeps_the_boxes_of_the_envelopes_around_them() {
+        let path = |id, r: Rect| Node::path(NodeId(id), craft_geom::shapes::rectangle(r), crate::Appearance::default_art());
+        let (had, art) = (Rect::new(10.0, 20.0, 110.0, 70.0), Rect::new(40.0, 30.0, 60.0, 45.0));
+        // Each object is in two envelopes, whose ids follow its own.
+        let nested = |id: u64| {
+            let inner = flat_envelope(id + 1, path(id, had), Affine::IDENTITY, EnvelopeOptions::NEW);
+            Arc::new(flat_envelope(id + 2, inner, Affine::IDENTITY, EnvelopeOptions::NEW))
+        };
+        let mut doc = crate::Document::new(200.0, 200.0);
+        let mask = Box::new(crate::OpacityMask::new(Node::clone(&nested(20)), true));
+        let masked = path(11, Rect::new(0.0, 0.0, 30.0, 30.0)).with_mask(Some(mask));
+        let owner = flat_envelope(10, masked, Affine::IDENTITY, EnvelopeOptions::NEW);
+        doc.insert(Some(doc.layers[0].id), 0, owner).unwrap();
+        doc.symbols.push(crate::Symbol { name: "S".into(), art: nested(30), dynamic: false });
+        doc.graph_designs.push(crate::GraphDesign { name: "G".into(), art: nested(40) });
+        doc.patterns.push(crate::PatternDef::new("P", vec![nested(50)]));
+        let options = |doc: &crate::Document, id| match &doc.stored_node(NodeId(id)).unwrap().0.kind {
+            NodeKind::Envelope { options, .. } => *options,
+            kind => panic!("{kind:?}"),
+        };
+        let ids = [20, 30, 40, 50].map(NodeId);
+        let replace = |doc: &mut crate::Document| ids.iter().for_each(|id| *doc.stored_node_mut(*id).unwrap() = path(id.0, art));
+        for batch in [true, false] {
+            let mut doc = doc.clone();
+            if batch {
+                doc.keep_envelope_sources(&ids, replace);
+            } else {
+                ids.iter().for_each(|id| doc.keep_envelope_sources(&[*id], |doc| *doc.stored_node_mut(*id).unwrap() = path(id.0, art)));
+            }
+            for id in ids {
+                for envelope in [id.0 + 1, id.0 + 2] {
+                    let got = source_bounds(doc.stored_node(NodeId(envelope)).unwrap().0);
+                    assert!(side_distance(got, had) < 1e-6, "envelope {envelope}, all at once {batch}: {got:?}");
+                }
+                assert_ne!(options(&doc, id.0 + 1).bounds_shift, [0.0; 4], "the art of object {} is smaller", id.0);
+            }
+            assert_eq!(options(&doc, 10), EnvelopeOptions::NEW, "the envelope around the masked object");
+        }
+    }
+
     /// An envelope in a replaced object goes where the edit puts it, with what it holds.
     #[test]
     fn replacing_an_object_leaves_the_envelopes_in_it_to_the_edit() {

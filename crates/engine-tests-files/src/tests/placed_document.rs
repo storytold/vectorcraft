@@ -4358,6 +4358,52 @@ fn replacing_a_placed_document_in_an_envelope_keeps_its_look() {
     }
 }
 
+/// Break Link on a placed document in an envelope that is in the art of a symbol, a pattern or an opacity mask
+/// leaves the box that the envelope maps from: the frame of a file placed at the bounds of its art, which
+/// has the stroke of that art in it.
+#[test]
+fn embedding_a_placed_document_in_a_stored_envelope_keeps_the_box_of_the_envelope() {
+    use std::sync::Arc;
+    use vectorcraft_doc::live::envelope_source;
+    let dir = Folder::new("placed-in-stored-envelope");
+    let mut d = Document::new(100.0, 50.0);
+    let paint = |c: [u8; 3]| Paint::solid(Color::rgb8(c[0], c[1], c[2]));
+    d.insert(Some(d.layers[0].id), 0, rect(502, 40.0, 60.0, Appearance::basic(paint(RED), paint(BLUE), 10.0))).unwrap();
+    d.raise_next_id(1000);
+    let src = dir.file("bar.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&d));
+    for stored in ["symbol", "pattern", "opacity mask"] {
+        let mut s = session();
+        let r = s.execute("file.place", &json!({"path": src, "crop": "bounding", "at": [200, 150]})).unwrap();
+        let id = NodeId(r["ids"][0].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let envelope = d.parent_of(id).unwrap();
+        let art = d.node(envelope).unwrap().clone();
+        let before = envelope_source(&art).unwrap().bounds;
+        d.remove(envelope).unwrap();
+        match stored {
+            "symbol" => d.symbols.push(vectorcraft_doc::Symbol { name: "Stored".into(), art: Arc::new(art), dynamic: false }),
+            "pattern" => d.patterns.push(vectorcraft_doc::PatternDef::new("Stored", vec![Arc::new(art)])),
+            _ => {
+                let mut owner = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+                owner.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                d.insert(Some(d.layers[0].id), 0, owner).unwrap();
+            }
+        }
+        let r = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["embedded"], json!([id.0]), "{stored}: {r}");
+        let doc = &s.doc().unwrap().doc;
+        let art = doc.stored_node(id).unwrap().0.geometric_bounds().unwrap();
+        assert!(art.width() < before.width() - 5.0, "{stored}: the art without its stroke is narrower than the frame: {art:?}");
+        let after = envelope_source(doc.stored_node(envelope).unwrap().0).unwrap().bounds;
+        for (got, had) in [(after.x0, before.x0), (after.y0, before.y0), (after.x1, before.x1), (after.y1, before.y1)] {
+            assert!((got - had).abs() < 1e-6, "{stored}: {before:?} became {after:?}");
+        }
+    }
+}
+
 /// New values for a Transform effect whose random results an expansion kept make it a plain one, also
 /// when the values it had, `randomSettled` included, are given with them. Hiding it, or giving it the
 /// values it has, does not.
