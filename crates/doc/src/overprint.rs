@@ -811,12 +811,13 @@ fn marks_overprint(n: &Node, white: &DiscardWhite) -> bool {
 
 /// Whether `n`, a member of a knockout group or page that is not its clipping path, knocks out the
 /// members below it as one element, by the shape of what it paints. Not a group whose members do
-/// so themselves ([`Node::passes_knockout_through`]), a layer that does not print, a guide or a
-/// piece of a mesh-warped image, which knocks out its outline.
-pub fn knocks_out_as_painted(n: &Node) -> bool {
+/// so themselves ([`Node::passes_knockout_through`]), a template layer, a guide or a piece of a
+/// mesh-warped image, which knocks out its outline. A layer that does not print knocks out only with
+/// `non_printing`, for output that draws such layers too.
+pub fn knocks_out_as_painted(n: &Node, non_printing: bool) -> bool {
     let paints = match n.kind {
         NodeKind::RulerGuide { .. } | NodeKind::Path { guide: true, .. } => false,
-        NodeKind::Layer { template, printable, .. } => printable && !template,
+        NodeKind::Layer { template, printable, .. } => (printable || non_printing) && !template,
         _ => true,
     };
     n.visible && paints && !n.passes_knockout_through() && n.knockout_outline().is_none()
@@ -854,19 +855,22 @@ pub fn leave_out_paint_of(shape: &mut Arc<Node>, drawn: &Node) {
 }
 
 /// Whether one of `effects` draws from the paints of the art, as a shadow or a blur does, and not only
-/// moves or reshapes it ([`reshapes_only`]).
+/// moves or reshapes it ([`reshapes_only`]). Convert to Shape does too with its option `onArt`: the size of its
+/// shape is that of the area that is painted.
 pub fn draws_from_paints(effects: &[crate::Effect]) -> bool {
-    effects.iter().any(|e| e.visible && !reshapes_only(&e.id))
+    let on_art = |e: &crate::Effect| crate::random_transform::flag(&e.params, crate::appearance::ON_ART, false);
+    let sized_by_paint = |e: &crate::Effect| e.id.starts_with("convertToShape.") && on_art(e);
+    effects.iter().any(|e| e.visible && (!reshapes_only(&e.id) || sized_by_paint(e)))
 }
 
 /// Whether the shape of what `look` draws depends on which of its strokes have paint: with an effect that
-/// measures them (`strokeBounds`), or an Outline Stroke effect on the object or on a fill, which outlines
-/// the object's own stroke.
+/// measures them (`strokeBounds`), or an Outline Stroke effect on the object or on a visible fill, which
+/// outlines the object's own stroke.
 pub fn follows_strokes(look: &crate::Appearance) -> bool {
     let outlines = |e: &crate::Effect| e.visible && e.id == "path.outlineStroke";
     let measures = |e: &crate::Effect| e.visible && crate::random_transform::flag(&e.params, "strokeBounds", false);
     look.effects.iter().any(|e| outlines(e) || measures(e))
-        || look.items.iter().any(|item| matches!(item, AppearanceItem::Fill(_)) && item.effects().iter().any(outlines))
+        || look.items.iter().any(|item| item.is_fill() && item.visible() && item.effects().iter().any(outlines))
 }
 
 /// Draw a fill or stroke no more. It loses its paint, except a stroke that an effect follows
@@ -1638,6 +1642,32 @@ mod tests {
                 }
             }
         }
+        // Convert to Shape sizes its shape by the area that is painted, with its option.
+        for (on_art, needs) in [(false, false), (true, true)] {
+            let params = serde_json::json!({"onArt": on_art});
+            let effect = crate::Effect { id: "convertToShape.rectangle".into(), params, visible: true };
+            let [whole, part] = [&both, &without_fill].map(|n| {
+                let mut n = n.clone();
+                n.appearance.effects.push(effect.clone());
+                n
+            });
+            let stroke = if needs { yellow.clone() } else { Paint::None };
+            assert_eq!(paints(&whole, &part), ([black.clone(), stroke], false), "onArt {on_art}");
+        }
+        // An Outline Stroke on a fill that is hidden makes nothing, so the fill needs no stroke.
+        let outline = crate::Effect { id: "path.outlineStroke".into(), params: serde_json::json!({}), visible: true };
+        let [whole, part] = [&both, &without_fill].map(|n| {
+            let mut n = n.clone();
+            let mut hidden = n.appearance.fill().unwrap().clone();
+            hidden.effects.push(outline.clone());
+            hidden.visible = false;
+            n.appearance.items.push(AppearanceItem::Fill(hidden));
+            n
+        });
+        let shape = knockout_shape_of(&Arc::new(whole), &part);
+        let look = &shape.children().unwrap()[0].appearance;
+        let strokes: Vec<&Paint> = look.items.iter().filter(|i| !i.is_fill()).map(|i| i.paint()).collect();
+        assert_eq!(strokes, [&Paint::None]);
         // An effect on a group measures the strokes of its members.
         let twist = crate::Effect { id: "distort.twist".into(), params: serde_json::json!({"strokeBounds": true}), visible: true };
         let [whole, part] = [&both, &without_fill].map(|n| {

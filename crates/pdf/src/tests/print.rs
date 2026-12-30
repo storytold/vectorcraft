@@ -1286,6 +1286,37 @@ fn an_overprinting_object_hides_the_members_below_it_in_a_knockout_group_on_ever
     assert_eq!(black(&d), [[80.0, 0.0]; 2], "a layer is one element, and the group in it keeps its black member");
 }
 
+/// On a page that is a knockout group, a layer is one element that hides what is below it. A layer that does not print
+/// does so too in a job that prints it.
+#[test]
+fn a_layer_that_a_job_prints_against_its_setting_hides_the_page_members_below_it() {
+    use vectorcraft_doc::{Knockout, NodeId};
+    let mut d = doc(200.0, 100.0, &[(Rect::new(0.0, 0.0, 200.0, 100.0), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.5)))]);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    d.page_knockout = true;
+    let fill = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    let left = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut yellow = Node::path(NodeId(901), left, Appearance::basic(fill, Paint::None, 0.0));
+    yellow.appearance.fill_mut().unwrap().overprint = true;
+    let mut layer = Node::layer(NodeId(902), "Notes", vectorcraft_doc::LayerColor::Preset(1));
+    (layer.knockout, layer.blend) = (Knockout::Off, BlendMode::Multiply);
+    layer.children_mut().unwrap().push(Arc::new(yellow));
+    if let NodeKind::Layer { printable, .. } = &mut layer.kind {
+        *printable = false;
+    }
+    d.layers.push(Arc::new(layer));
+    for (layers, over) in [("visiblePrintable", 50.0), ("visible", 0.0), ("all", 0.0)] {
+        for postscript in [false, true] {
+            let set = settings(json!({"output": {"mode": "separations"}, "printLayers": layers}));
+            let plan = plan(&d, &PrintOptions { settings: set, postscript, ..Default::default() }).unwrap();
+            let sheet = plan.sheets.iter().find(|s| s.ink.as_ref().is_some_and(|i| i.name == "Black")).unwrap();
+            let page = render_region(&plan.plates[sheet.plate.unwrap()], Rect::new(0.0, 0.0, 200.0, 100.0), 1.0);
+            let black = [50, 150].map(|x| (f64::from(255 - page.over_white(x, 50)[0]) / 2.55).round());
+            assert_eq!(black, [over, 50.0], "{layers}, PostScript {postscript}");
+        }
+    }
+}
+
 /// A clip group's members get knockout shapes for lost paint, while its clipping path is kept as a path.
 #[test]
 fn an_overprinting_clipping_path_gets_no_knockout_shape() {
