@@ -5127,7 +5127,11 @@ impl Writer<'_> {
     fn may_fit_unstyled(&self, n: &Node, orig: &Node, typed: bool) -> bool {
         let typed_group = matches!(orig.kind, NodeKind::Group { .. }) && holds_type(orig);
         let own_stroke = self.own_strokes.contains(&orig.id);
-        graded_stack(orig) || sided_path(orig) || typed_group || own_stroke || (!typed && room_after(&drawn_look(n, orig), self.object_room()).is_some())
+        graded_stack(orig)
+            || sided_path(orig)
+            || typed_group
+            || own_stroke
+            || (!typed && room_after(&drawn_look(n, orig), self.object_room()).is_some())
     }
 
     /// Object `n` (as baking left it; `orig` before baking) with the style `name`: its lock and
