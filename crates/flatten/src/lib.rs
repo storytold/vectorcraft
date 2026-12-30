@@ -69,6 +69,7 @@ use spots::blends_inks;
 mod analysis;
 mod apply;
 pub mod art;
+mod clear_art;
 pub mod clipping;
 mod compose;
 pub mod envelope;
@@ -110,6 +111,7 @@ pub use apply::{
     needs_selected_repeat_placement, place_selected_repeat_sources, placed_art_shows_transparency, plan, plan_placed_sources, raster_scale,
     see_through_clip_layers, symbol_art_shows_transparency, unexpanded_tiles_show_transparency,
 };
+pub use clear_art::{draws_nothing, without_clear_art};
 pub use files::{live_instance_warning, unread_warning};
 pub use options::{FlattenOptions, OverWhite, can_hold_group_effects};
 pub use placed::live_art::settle_resources;

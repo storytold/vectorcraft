@@ -2,8 +2,10 @@
 //! EPS file whose header names its plates, each plate an EPS program drawing one grayscale image.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use vectorcraft_doc::NodeKind;
+use vectorcraft_color::Paint;
+use vectorcraft_doc::{NodeId, NodeKind};
 
 use super::*;
 
@@ -125,31 +127,53 @@ fn a_plate_program_clipping_its_image_is_an_error() {
     assert!(err.contains("the Cyan plate can't be read") && err.contains("clipping path"), "{err}");
 }
 
+/// The clipping path `outline`, without paint.
+fn clipping(outline: craft_geom::PathData) -> Arc<Node> {
+    let mut p = Node::path(NodeId(1), outline, vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 0.0));
+    if let NodeKind::Path { clipping, .. } = &mut p.kind {
+        *clipping = true;
+    }
+    Arc::new(p)
+}
+
+/// An image of one pixel.
+fn image() -> Arc<Node> {
+    let im = vectorcraft_doc::ImageObject {
+        key: "k".into(),
+        width: 1,
+        height: 1,
+        xf: Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    Arc::new(Node::new(NodeId(2), NodeKind::Image(Box::new(im))))
+}
+
+/// A clipping path that crosses the one around it too often to combine is an error, and one alone is kept.
+#[test]
+fn a_clip_too_complex_to_combine_with_the_one_around_it_is_an_error() {
+    // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+    let bars = (0..1100)
+        .map(|i| f64::from(i) * 0.5)
+        .flat_map(|at| [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)])
+        .flat_map(|r| craft_geom::shapes::rectangle(r).subpaths)
+        .collect();
+    let bars = craft_geom::PathData::new(bars);
+    let group = |children: Vec<Arc<Node>>| Arc::new(Node::new(NodeId(3), NodeKind::Group { children, clip: true }));
+    let around = clipping(craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)));
+    let mut d = Document::new(600.0, 600.0);
+    let inner = group(vec![clipping(bars.clone()), image()]);
+    d.layers = vec![group(vec![around, inner.clone()])];
+    assert_eq!(first_clip(&d).err(), Some(craft_pathops::PathOpsError::TooComplex));
+    d.layers = vec![inner];
+    let Some(NodeKind::Path { path, .. }) = first_clip(&d).unwrap().map(|n| n.kind) else { panic!("a clipping path") };
+    assert!(path == bars, "{} subpaths", path.subpaths.len());
+}
+
 #[test]
 fn only_an_image_inside_a_clipping_group_or_layer_is_clipped() {
-    use std::sync::Arc;
-    use vectorcraft_color::Paint;
-    use vectorcraft_doc::NodeId;
-    let clip_path = || {
-        let rect = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0));
-        let mut p = Node::path(NodeId(1), rect, vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 0.0));
-        if let NodeKind::Path { clipping, .. } = &mut p.kind {
-            *clipping = true;
-        }
-        Arc::new(p)
-    };
-    let image = || {
-        let im = vectorcraft_doc::ImageObject {
-            key: "k".into(),
-            width: 1,
-            height: 1,
-            xf: Affine::IDENTITY,
-            link: None,
-            placement: Default::default(),
-            pixels: None,
-        };
-        Arc::new(Node::new(NodeId(2), NodeKind::Image(Box::new(im))))
-    };
+    let clip_path = || clipping(craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)));
     let group = |children: Vec<Arc<Node>>, clip| Node::new(NodeId(3), NodeKind::Group { children, clip });
     let beside = group(vec![Arc::new(group(vec![clip_path()], true)), image()], false);
     assert!(!clips_an_image(&beside, false), "a clipping group beside the image");
@@ -164,7 +188,7 @@ fn nested_clips_around_the_composite_clip_it_together() {
         gsave newpath 0 0 moveto 13 0 lineto 13 10 lineto 0 10 lineto closepath clip newpath\n\
         gsave newpath 5 0 moveto 20 0 lineto 20 10 lineto 5 10 lineto closepath clip newpath\n\
         20 10 scale 2 2 8 [2 0 0 -2 0 2] <808080808080808080808080> false 3 colorimage grestore grestore showpage\n%%EOF\n";
-    let clip = clip_path(main.as_bytes()).expect("a clipping path");
+    let clip = clip_path(main.as_bytes()).unwrap().expect("a clipping path");
     let b = clip.geometric_bounds().expect("bounds");
     assert!((b.x0 - 5.0).abs() < 1e-6 && (b.x1 - 13.0).abs() < 1e-6, "where both clips overlap: {b:?}");
 }

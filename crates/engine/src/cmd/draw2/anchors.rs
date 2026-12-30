@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::super::path::{Followed, SegmentBend, keeping_shared};
+use super::super::path::{Followed, SegmentBend, SegmentMotion, keeping_shared};
 use super::common::{MAX_INPUT, path_kind, path_mut, point_entry, usize_opt, usize_req, with_anchor_path, within_input_bound};
 use super::{
     Anchor, BTreeSet, Beside, Color, Document, EngineError, Node, NodeId, NodeKind, Paint, PathData, Point, Result, Selection, Session, Value, Vec2,
@@ -509,10 +509,10 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
     let bend = SegmentBend::from_params(s, p, C)?;
     let mut listed = BTreeSet::from([(id, si, seg)]);
     // Each segment once, with where on it the point that moves is and the move as its path is stored.
-    let mut bends = vec![(id, si, seg, t, dv)];
+    let mut bends = vec![(id, si, seg, false, dv)];
     for (id, si, seg, reversed) in listed_segments(s, p, C)? {
         if listed.insert((id, si, seg)) {
-            bends.push((id, si, seg, if reversed { 1.0 - t } else { t }, dv));
+            bends.push((id, si, seg, reversed, dv));
         }
     }
     if drawn {
@@ -526,7 +526,7 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let doc = &s.doc()?.doc;
-    let ends = |&(id, si, seg, ..): &(NodeId, usize, usize, f64, Vec2)| {
+    let ends = |&(id, si, seg, ..): &ReshapeTarget| {
         let count = doc.node(id).and_then(|n| n.anchor_path()?.subpaths.get(si).map(|sp| sp.anchors.len()));
         count.filter(|n| seg < *n).map(|n| [((id, si, seg), true), ((id, si, (seg + 1) % n), false)])
     };
@@ -535,18 +535,7 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
     let edit = |s: &mut Session| {
         s.edit_with_unselected_geometry(
             "Reshape",
-            |d, _| {
-                for &(id, si, seg, t, dv) in &bends {
-                    with_anchor_path(d, id, |path| {
-                        let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-                        if !bend.apply(sp, seg, t, dv) {
-                            return Err(EngineError::Other("no such segment".into()));
-                        }
-                        Ok(())
-                    })?;
-                }
-                Ok(())
-            },
+            |d, _| reshape_segments(d, &bends, bend, t, drawn),
             |()| bends.iter().map(|b| b.0).collect::<Vec<_>>(),
         )
     };
@@ -558,6 +547,40 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
         }
         ok()
     })
+}
+
+/// Segment `.2` of subpath `.1` of a path, whether it runs the other way, and the move as its path is stored.
+type ReshapeTarget = (NodeId, usize, usize, bool, Vec2);
+
+/// Bend each of `bends`, the main segment first, so its point at `t` moves. With Keep Handle Angles, one that nearly
+/// lies on the main segment takes the changes of its handles, so the two stay as near each other.
+fn reshape_segments(d: &mut Document, bends: &[ReshapeTarget], bend: SegmentBend, t: f64, drawn: bool) -> Result<()> {
+    let mut primary: Option<SegmentMotion> = None;
+    let keep = bend == SegmentBend::KeepAngles && bends.len() > 1;
+    for &(id, si, seg, reversed, dv) in bends {
+        let frame = if drawn && keep { drawn_transform(d, id) } else { craft_geom::Affine::IDENTITY };
+        with_anchor_path(d, id, |path| {
+            let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+            if seg >= sp.segment_count() {
+                return Err(EngineError::Other("no such segment".into()));
+            }
+            if let Some(motion) = primary {
+                let motion = if reversed { motion.reversed() } else { motion };
+                if motion.apply(sp, seg, frame, false) {
+                    return Ok(());
+                }
+            }
+            let before = frame * sp.segment(seg);
+            if !bend.apply(sp, seg, if reversed { 1.0 - t } else { t }, dv) {
+                return Err(EngineError::Other("no such segment".into()));
+            }
+            if keep && primary.is_none() {
+                primary = Some(SegmentMotion { before, after: frame * sp.segment(seg) });
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

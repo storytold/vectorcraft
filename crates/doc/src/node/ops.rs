@@ -887,11 +887,12 @@ impl Node {
     /// The box the paints of `appearance`, a container's, paint along this member, whose visual
     /// box is `measured` when known: along the shape of a path or compound path, as it measures its
     /// own paint ([`Appearance::stroked_bounds`]); along the members of a group or layer without
-    /// a clipping path that is not a compound shape; nothing for a hidden member, a guide, an image
-    /// or a symbol instance, which the container paint does not cover; and the member's visual box grown by
-    /// the farthest the paint can reach ([`Appearance::outset`]) for anything else.
+    /// a clipping path that is not a compound shape; nothing for a hidden member, a guide, an image,
+    /// a symbol instance or art that stands for one ([`crate::NodeExtras::operand_instance`]), which the
+    /// container paint does not cover; and the member's visual box grown by the farthest the paint can
+    /// reach ([`Appearance::outset`]) for anything else.
     fn paints_of_container(&self, appearance: &Appearance, measured: Option<Option<Rect>>, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
-        if !self.visible || self.is_guide() {
+        if !self.visible || self.is_guide() || self.extras().operand_instance {
             return None;
         }
         match &self.kind {
@@ -911,7 +912,7 @@ impl Node {
     /// measured along its shape ([`Appearance::stroked_bounds`]).
     fn stroked_by(&self, appearance: &Appearance, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         // A lone anchor is drawn only as the dot of a round or projecting cap on a closed subpath.
-        let dots = appearance.painted_strokes().any(|s| matches!(s.cap, crate::LineCap::Round | crate::LineCap::Square));
+        let dots = appearance.measured_strokes().any(|s| matches!(s.cap, crate::LineCap::Round | crate::LineCap::Square));
         let b = self.drawn(symbols, dots).or_else(|| self.geometric(symbols))?;
         Some(appearance.stroked_bounds(b, || self.stroke_path().unwrap_or_default()))
     }
@@ -1089,7 +1090,8 @@ impl Node {
     /// end point, the place a generator's art is drawn again at, with what `sc` scales, the axes a
     /// graph's art is drawn along (also when the boxes keep their angles, as in a shear), the boxes
     /// a path stands for between 9-slice guides and in a repeat, the box and the art that its
-    /// gradients follow, and the transform an open parametric slice keeps in its object data.
+    /// gradients follow, the group whose bounds its effects use, and the transform an open parametric
+    /// slice keeps in its object data.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
         let Some(e) = self.extras_if_any() else { return };
         if let Some(graph) = &mut e.graph {
@@ -1112,6 +1114,9 @@ impl Node {
         }
         if let Some(art) = &mut e.gradient_art {
             Arc::make_mut(art).transform(a, true);
+        }
+        if let Some(whole) = &mut e.measured_as {
+            Arc::make_mut(whole).transform_scaled(a, sc, &mut PlacedSources::default());
         }
     }
 

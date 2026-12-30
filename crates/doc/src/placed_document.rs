@@ -1856,6 +1856,18 @@ impl Document {
             || !self.placed_reads.brush_art.is_empty()
     }
 
+    /// Whether `source` keeps all the art that [`Self::retains_unmeasured_proof_art`] looks for in this
+    /// document, a proof prepared from `source`: the proof then adds none of it while `source` is kept.
+    pub fn shares_unmeasured_proof_art(&self, source: &Document) -> bool {
+        let (own, theirs) = (&self.placed_reads, &source.placed_reads);
+        self.kept_inline_sizes.is_shared_with(&source.kept_inline_sizes)
+            && Arc::ptr_eq(&self.prepared_placed, &source.prepared_placed)
+            && Arc::ptr_eq(&own.files, &theirs.files)
+            && Arc::ptr_eq(&own.baked, &theirs.baked)
+            && Arc::ptr_eq(&own.named, &theirs.named)
+            && Arc::ptr_eq(&own.brush_art, &theirs.brush_art)
+    }
+
     /// This document of a placed file's read and the art it shows, `art`, as the file's own Don't
     /// Fill Open Paths draws them ([`Self::with_open_fills_hidden`]). When that takes fills away, the
     /// document keeps the art with them for editable copies ([`Self::keep_editable_read`]).
@@ -4999,6 +5011,12 @@ impl Document {
         if let Some(baked) = self.baked_placed_art(key) {
             return Some(baked.clone());
         }
+        // Art that was set has its names already, so it is shared unless its text takes the file's fonts.
+        if let Some(art) = read.replaced_art()
+            && !keeps_placed_composite_fonts(&read.doc)
+        {
+            return Some(art.clone());
+        }
         let scoped = self.placed_reads.brush_dependencies.is_some();
         Some(Arc::new(read.named_art(&self.placed_prefix(key), brush_names(Some(self), key, scoped))))
     }
@@ -5017,7 +5035,11 @@ impl Document {
         if self.placed_reads.files.is_empty() {
             return vec![];
         }
-        let used = self.used_placements(brush_art, |_| false);
+        let named = |file: Option<&str>, _: &Node, stroke: &crate::StrokeLayer| {
+            let art = stroke.brush.as_deref().map_or_else(Vec::new, |name| brush_art(file, name));
+            art.into_iter().map(Cow::Borrowed).collect::<Vec<_>>()
+        };
+        let used = self.used_placements(false, named, |_| false);
         self.placed_art_where(|key| used.contains(key))
     }
 
@@ -5221,13 +5243,14 @@ impl Document {
 
     /// The art of the file this prepared document read under `key`, with the names of this document's
     /// resources in it and its brushed strokes drawing with the file's brushes. With `darkened`, its
-    /// overprints have the blend modes they are drawn with ([`crate::overprint::darken_overprints`]).
-    pub(crate) fn mounted_file_art(&self, key: &str, darkened: bool) -> Option<Arc<Node>> {
+    /// overprints have the blend modes they are drawn with ([`crate::overprint::darken_overprints`])
+    /// when Discard White Overprint is as `darkened` says.
+    pub(crate) fn mounted_file_art(&self, key: &str, darkened: Option<bool>) -> Option<Arc<Node>> {
         let file = self.placed_brush_owner(key)?;
         let (art, prefix) = self.mounted_art(key)?;
         let mut art = art.clone();
-        if darkened {
-            crate::overprint::darken_overprints(&mut art, &crate::overprint::DiscardWhite::of(&file), &file.images);
+        if let Some(discards) = darkened {
+            crate::overprint::darken_overprints(&mut art, &crate::overprint::DiscardWhite::in_file(discards, &file), &file.images);
         }
         // Without a prefix, the art has those names already.
         if !prefix.is_empty() {
@@ -5300,12 +5323,12 @@ impl Document {
 
     /// Whether [`Self::with_placed_art`] added the symbol `name` to this prepared document. One of
     /// the document's own can have such a name too.
-    pub(crate) fn mounted_symbol(&self, name: &str) -> bool {
+    pub fn mounted_symbol(&self, name: &str) -> bool {
         self.placed_reads.mounted.symbols.contains(name)
     }
 
     /// [`Self::mounted_symbol`] for the pattern swatch `name`.
-    pub(crate) fn mounted_pattern(&self, name: &str) -> bool {
+    pub fn mounted_pattern(&self, name: &str) -> bool {
         self.placed_reads.mounted.patterns.contains(name)
     }
 
@@ -7489,6 +7512,35 @@ pub(crate) mod tests {
         assert_eq!(p.mounted_art(&d).unwrap().0, art(35.0));
         let read = d.mounted_placement(&p).unwrap();
         assert_eq!((&**read.shown_art(), &*read.art), (&art(30.0), &art(10.0)));
+    }
+
+    /// Art given in place of a file's is handed out without a copy. Where text in placed files keeps
+    /// the composite fonts of its file, a copy gets them.
+    #[test]
+    fn replaced_placed_art_is_shared_unless_its_text_takes_the_files_fonts() {
+        let (key, frame) = ("shared-replaced-art", Rect::new(0.0, 0.0, 40.0, 40.0));
+        let text = crate::TextObject::point(craft_geom::Point::ZERO, "", Default::default());
+        let art = Node::group(NodeId(0), vec![Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))))]);
+        let p = placed(key);
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        prime(&p, blob.bytes.clone(), (Document::new(40.0, 40.0), art.clone(), frame));
+        let mut host = Document::new(200.0, 200.0);
+        host.images.insert(p.key.clone(), blob);
+        let node = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p)));
+        host.insert(Some(host.layers[0].id), 0, node).unwrap();
+        let mut d = host.with_placed_art().into_owned();
+
+        let replaced = Arc::new(art);
+        d.set_placed_art(key, replaced.clone());
+        assert!(Arc::ptr_eq(&d.placed_art_of(key).unwrap(), &replaced));
+
+        let _fonts = PlacedCompositeFonts::enter(true);
+        let shown = d.placed_art_of(key).unwrap();
+        let has_fonts = |n: &Node| match &n.children().unwrap()[0].kind {
+            NodeKind::Text(text) => text.placed_composite_fonts.is_some(),
+            _ => panic!("a text object"),
+        };
+        assert_eq!((has_fonts(&shown), has_fonts(&replaced)), (true, false));
     }
 
     /// Baked art is what a placed document expands to in place of the art of its file, under the same

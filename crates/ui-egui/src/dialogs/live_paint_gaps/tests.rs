@@ -322,22 +322,24 @@ fn a_preview_past_the_gap_search_limit_says_so() {
 /// its own color, the gaps draw in black, OK refuses the color and Cancel rolls the preview back.
 #[test]
 fn a_color_with_an_alpha_part_is_not_previewed() {
-    let mut app = app();
-    let g = gapped_group(&mut app);
-    let own = options(&app, g).color;
-    app.run("ui.livePaintGapOptions", json!({})).unwrap();
-    set(&app, "preview", json!(true)).unwrap();
-    set(&app, "detect", json!(true)).unwrap();
-    set(&app, "color", json!("#ff000080")).unwrap();
-    let depth = app.session.doc().unwrap().history.undo.len();
-    pump_all(&mut app);
-    assert_eq!((options(&app, g).detect, options(&app, g).color), (true, own), "the group keeps its own color");
-    let shown = overlays(&app);
-    assert!(matches!(&shown[..], [Overlay::Path { color: [0, 0, 0], .. }]), "{shown:?}");
-    assert!(!press_ok(&mut app));
-    assert!(is_open(&app), "the dialog stays open");
-    assert!(matches!(held(&app), Some(HeldOk::Refused(_))), "with the reason");
-    cancel(&mut app);
-    let undo = app.session.doc().unwrap().history.undo.len();
-    assert_eq!((options(&app, g), undo), (GapOptions::default(), depth), "Cancel rolls the preview back");
+    for color in ["#ff000080", "#f008"] {
+        let mut app = app();
+        let g = gapped_group(&mut app);
+        let own = options(&app, g).color;
+        app.run("ui.livePaintGapOptions", json!({})).unwrap();
+        set(&app, "preview", json!(true)).unwrap();
+        set(&app, "detect", json!(true)).unwrap();
+        set(&app, "color", json!(color)).unwrap();
+        let depth = app.session.doc().unwrap().history.undo.len();
+        pump_all(&mut app);
+        assert_eq!((options(&app, g).detect, options(&app, g).color), (true, own), "the group keeps its own color");
+        let shown = overlays(&app);
+        assert!(matches!(&shown[..], [Overlay::Path { color: [0, 0, 0], .. }]), "{color}: {shown:?}");
+        assert!(!press_ok(&mut app), "{color} is refused");
+        assert!(is_open(&app), "the dialog stays open");
+        assert!(matches!(held(&app), Some(HeldOk::Refused(_))), "with the reason");
+        cancel(&mut app);
+        let undo = app.session.doc().unwrap().history.undo.len();
+        assert_eq!((options(&app, g), undo), (GapOptions::default(), depth), "Cancel rolls the preview back");
+    }
 }

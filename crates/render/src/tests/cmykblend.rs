@@ -893,6 +893,66 @@ fn transparent_bitmap_preserves_white_character_overprints_in_source_colors() {
     assert_eq!(draw(true, true), knocked_out, "Black separation also keeps the knockout control");
 }
 
+/// Characters that overprint in see-through art leave the ink below as solid as it is, in Overprint
+/// Preview and on the plate of that ink. With the previews off, and for characters that knock out,
+/// the ink below them gets lighter. The same renderer draws each view in turn.
+#[test]
+fn overprinting_characters_in_see_through_art_keep_the_ink_below() {
+    use vectorcraft_color::cms::ProofSetup;
+    use vectorcraft_doc::{CharStyle, NodeId, Symbol, TextObject};
+
+    let document = |holder: &str, stroke: bool, overprint: bool| {
+        let mut d = Document::new_with_mode(100.0, 80.0, ColorMode::Cmyk);
+        let below = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 80.0), CYAN);
+        add(&mut d, below);
+        let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+        let style = if stroke {
+            CharStyle { size: 50.0, fill: Paint::None, stroke: yellow, stroke_width: 4.0, overprint_stroke: overprint, ..Default::default() }
+        } else {
+            CharStyle { size: 50.0, fill: yellow, overprint_fill: overprint, ..Default::default() }
+        };
+        let text = TextObject::point(craft_geom::Point::new(20.0, 60.0), "H", style);
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        if holder == "a symbol" {
+            n.id = NodeId(0);
+            d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(n) });
+            n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY });
+        }
+        let groups = match holder {
+            "a group" => 1,
+            "a nested group" => 2,
+            _ => 0,
+        };
+        for _ in 0..groups {
+            n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+        }
+        n.opacity = 0.5;
+        add(&mut d, n);
+        d
+    };
+    let plain = RenderOptions { background: Some([255; 4]), artboards: false, ..Default::default() };
+    let overprint = RenderOptions { overprint_preview: true, ..plain.clone() };
+    let cyan = ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let separated = RenderOptions { proof: Some(cyan), ..overprint.clone() };
+    for holder in ["the type", "a group", "a nested group", "a symbol"] {
+        for stroke in [false, true] {
+            let lighter = |renderer: &mut Renderer, d: &Document, opts: &RenderOptions| {
+                let image = renderer.render(d, 100, 80, Affine::IDENTITY, opts);
+                let solid = u16::from(image.pixel(2, 2)[0]);
+                (0..80).flat_map(|y| (0..100).map(move |x| (x, y))).filter(|&(x, y)| u16::from(image.pixel(x, y)[0]) > solid + 40).count()
+            };
+            let (over, out) = (document(holder, stroke, true), document(holder, stroke, false));
+            let mut renderer = Renderer::new();
+            for (view, opts) in [("Overprint Preview", &overprint), ("the cyan plate", &separated)] {
+                let case = format!("{holder}, stroke {stroke}, {view}");
+                assert!(lighter(&mut renderer, &over, &plain) > 100, "{case}: the preview is off");
+                assert_eq!(lighter(&mut renderer, &over, opts), 0, "{case}: the cyan stays solid");
+                assert!(lighter(&mut renderer, &out, opts) > 100, "{case}: characters that knock out");
+            }
+        }
+    }
+}
+
 #[test]
 fn darkness_shadow_uses_the_finished_transparent_bitmap_coverage() {
     let options = RenderOptions { background: None, artboards: false, ..Default::default() };

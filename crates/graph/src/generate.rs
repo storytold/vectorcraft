@@ -6,8 +6,8 @@ use super::axis::{LABEL_SIZE, MAX_CATEGORY_TICKS, MAX_TICK_MARKS, one_line, rada
 use super::columns::{Allowance, ColumnArt, column_art, column_designs};
 use super::data::fmt_value;
 use super::labels::{
-    Gen, Role, SHADOW_BUDGET, SHADOW_OPACITY, blank_label, filled_lines_on, label_extra_height, label_shift, label_size, label_width, polyline, runs,
-    shadow_of, whiten_text,
+    Gen, Role, SHADOW_BUDGET, SHADOW_OPACITY, blank_label, label_extra_height, label_shift, label_size, label_width, polyline, runs, shadow_of,
+    whiten_text,
 };
 use super::markers::{MARKER_BUDGET, marker_cost, marker_designs};
 use super::series::{
@@ -112,7 +112,7 @@ struct Plot<'a> {
     /// Labels drawn over the series: a pie's Legends in Wedges (in the Legend group) and stacked pies' names.
     wedge_labels: Vec<Arc<Node>>,
     on_top: Vec<Arc<Node>>,
-    /// Draw Filled Lines, up to FILLED_LINE_BUDGET data points (the outlines are rebuilt on every change).
+    /// [`GraphSpec::draws_filled_lines`]: the outlines are rebuilt on every change.
     filled: bool,
     /// Where columns and bars reach (past the plot when their widths are over 100%), so the legend keeps clear.
     bars_reach: Option<Rect>,
@@ -328,7 +328,7 @@ impl<'a> Plot<'a> {
             right_edge: g.rect.x1,
             wedge_labels: vec![],
             on_top: vec![],
-            filled: filled_lines_on(g, nser),
+            filled: g.draws_filled_lines(),
             bars_reach: None,
             shadowed: vec![],
             series: vec![vec![]; nser],

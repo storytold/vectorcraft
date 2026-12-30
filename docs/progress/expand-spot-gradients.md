@@ -11,7 +11,7 @@ Object › Expand of a gradient, and Outline Stroke of one along or across a str
 
 Midpoints mix the inks: half of each at the midpoint.
 
-Flatten Transparency with Convert All Strokes to Outlines, and an export that flattens with it, keep one opaque set of meshes in the colors the canvas shows, since nothing flattens the outlines after that. Two inks become process colors there, with a warning, in an export only for a stroke on its pages. Expand Appearance and Flatten Transparency give the same ink warnings as Expand.
+Flatten Transparency with Convert All Strokes to Outlines, and an export that flattens with it, keep one opaque set of meshes in the colors the canvas shows, since nothing flattens the outlines after that. Two inks become process colors there, with a warning, in an export only for a stroke on its pages. Expand Appearance and Flatten Transparency give the same ink warnings as Expand. So do PDF and EPS export and printing for the strokes they outline, and flattening for the strokes of see-through art.
 
 Not yet: Create Gradient Mesh and the live Outline Stroke effect mix the display colors between two inks. In an RGB document, PDF/X-1a and EPS export turn the multiplied parts into process colors, with a warning, because flattening keeps no two spot inks in one area there.
 

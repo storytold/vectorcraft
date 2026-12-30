@@ -40,6 +40,11 @@ impl LoadedText {
         self.press.is_some()
     }
 
+    /// Whether the source type is editable and can thread.
+    pub(crate) fn has_source(self, cx: &ToolContext) -> bool {
+        cx.doc.is_editable(self.from) && cx.doc.node(self.from).is_some_and(is_threadable)
+    }
+
     /// The text as it was before the press that places it.
     pub(crate) fn unpressed(self) -> Self {
         Self { press: None, shown_to: None, ..self }
@@ -58,8 +63,9 @@ impl LoadedText {
 
     /// `ev` with this text loaded: a press starts placing it, and its release threads it
     /// (`text.thread.add`), into a frame put before or after the type it came from → the text still
-    /// loaded after the event, and the actions. No actions (None) when that type can no longer
-    /// thread: the press is an ordinary one, with no text loaded.
+    /// loaded after the event, and the actions. When that type can no longer thread, a press gives
+    /// None for the actions, as it is an ordinary one with no text loaded, and a release threads
+    /// nothing.
     pub(crate) fn pointer(mut self, cx: &ToolContext, ev: &PointerEvent) -> (Option<Self>, Option<Vec<Action>>) {
         let p = ev.pos;
         match (ev.kind, self.press) {
@@ -68,9 +74,11 @@ impl LoadedText {
             (PointerKind::Down, _) if port_at(cx, p) == Some((self.from, if self.before { Port::In } else { Port::Out })) => {
                 return (None, Some(vec![]));
             }
-            (PointerKind::Down, _) if !cx.doc.node(self.from).is_some_and(is_threadable) => return (None, None),
+            (PointerKind::Down, _) if !self.has_source(cx) => return (None, None),
             (PointerKind::Down, _) => (self.press, self.shown_to) = (Some((p, p)), None),
             (PointerKind::Drag, Some((start, _))) => self.press = Some((start, p)),
+            // A command run while the button was down deleted, locked or hid the type.
+            (PointerKind::Up, Some(_)) if !self.has_source(cx) => return (None, Some(vec![])),
             (PointerKind::Up, Some((start, _))) => {
                 let mut params = self.thread_params(cx, start, p);
                 if self.before {

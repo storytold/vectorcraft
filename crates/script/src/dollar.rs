@@ -58,6 +58,11 @@ impl RunState {
     pub fn new(locale: &str) -> RunState {
         RunState { locale: locale.to_string(), env: RefCell::new(process_env()), timer: Cell::new(Duration::ZERO) }
     }
+
+    /// The locale the run starts with.
+    pub fn locale(&self) -> &str {
+        &self.locale
+    }
 }
 
 /// Sets `localization` as a run starts: `locale`, this system's platform and localization off.

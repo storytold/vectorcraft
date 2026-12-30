@@ -261,6 +261,7 @@ pub(crate) struct Frame {
 pub(crate) type ThrowSite = (Rc<Code>, usize);
 
 pub(crate) mod async_function;
+mod engines;
 
 /// What [`crate::Realm::observe_code`] calls with each source evaluated at run time.
 pub(crate) type CodeObserver = Rc<dyn Fn(&[u16])>;
@@ -451,6 +452,16 @@ pub(crate) struct Interp {
     pub(crate) resuming: Vec<Resumption>,
     /// [`Interp::follow`] prepares a call for a built-in that the script's own code called.
     following: bool,
+    /// How the scripts reach the host's other script engines ([`crate::Realm::set_engine_links`]).
+    pub(crate) engine_links: Option<crate::engines::EngineLinks>,
+    /// The names the scripts export to other engines, kept from run to run.
+    pub(crate) exports: std::collections::BTreeSet<Key>,
+    /// What a call to another engine shares with the run ([`crate::host::ArgRead::Exported`]).
+    pub(crate) meter: Rc<crate::engines::CallMeter>,
+    /// The run is a call from another engine, whose nested runs [`Self::reentry`] counts too.
+    pub(crate) called: bool,
+    /// What the function of such a run returned ([`crate::Realm::returned`]).
+    pub(crate) returned: Option<crate::Data>,
     /// ScriptUI's `Window` and its controls, when the host added them.
     pub(crate) script_ui: Option<crate::scriptui::Classes>,
     /// The message of the uncatchable error a host function ended the run with.
@@ -473,11 +484,9 @@ pub(crate) struct Interp {
     /// The mark of the host error ([`crate::HostError::Marked`]) whose exception or limit is
     /// propagating.
     pub(crate) thrown_mark: Option<u32>,
-    /// The marked exceptions `finally` blocks are running for, innermost last, each with its mark,
-    /// which the block's end throws it on with, and the stack slot that holds it while the block
-    /// runs. An entry whose slot no longer holds its exception belongs to a block that `break`,
-    /// `continue` or `return` left, and [`Self::drop_left_finally_marks`] removes it.
-    pub(crate) finally_marks: Vec<(ObjId, u32, usize)>,
+    /// The optional object ID, mark, and stack slot of each marked exception held by a
+    /// `finally` block, innermost last.
+    pub(crate) finally_marks: Vec<(Option<ObjId>, u32, usize)>,
     /// Where the exceptions `finally` blocks are running for were raised, innermost last, each with
     /// the stack slot that holds the exception while the block runs. The block's end throws the
     /// exception on from that site. An entry whose slot is at or above the stack's length belongs to
@@ -853,6 +862,11 @@ impl Interp {
             constructing: false,
             resuming: Vec::new(),
             following: false,
+            engine_links: None,
+            exports: std::collections::BTreeSet::new(),
+            meter: Rc::default(),
+            called: false,
+            returned: None,
             script_ui: None,
             host_abort: None,
             data_limits: crate::DataLimits::default(),
@@ -1091,12 +1105,15 @@ impl Interp {
     /// `return` left: those whose stack slot no longer holds their exception.
     fn drop_left_finally_marks(&mut self) {
         let stack = &self.stack;
-        self.finally_marks.retain(|&(id, _, slot)| matches!(stack.get(slot), Some(Value::Object(o)) if *o == id));
+        self.finally_marks.retain(|&(id, _, slot)| stack.get(slot).is_some_and(|v| v.as_object() == id));
     }
 
-    /// Removes the [`Self::finally_sites`] entries whose stack slot is at or above `len`: those of
+    /// Removes the saved sites and marks whose stack slot is at or above `len`: those of
     /// `finally` blocks that were left. The slots rise along the list, so only its end is looked at.
     pub(crate) fn drop_left_finally_sites(&mut self, len: usize) {
+        while self.finally_marks.last().is_some_and(|&(_, _, slot)| slot >= len) {
+            self.finally_marks.pop();
+        }
         while let Some(&(_, slot)) = self.finally_sites.last() {
             #[cfg(test)]
             SITE_CHECKS.with(|c| c.set(c.get() + 1));
@@ -1119,7 +1136,7 @@ impl Interp {
         roots.values.push(&self.last_thrown);
         roots.values.push(&self.last_error);
         roots.values.push(&self.passing);
-        roots.objects.extend(self.finally_marks.iter().map(|&(id, _, _)| id));
+        roots.objects.extend(self.finally_marks.iter().filter_map(|&(id, _, _)| id));
         roots.codes.extend(self.finally_sites.iter().map(|((code, _), _)| &**code));
         roots.codes.extend(self.temp_codes.iter().map(|code| &**code));
         for f in &self.frames {
@@ -1163,6 +1180,7 @@ impl Interp {
             .saturating_add(self.held_bytes)
             .saturating_add(self.held.now.get())
             .saturating_add(self.symbols.registry_bytes())
+            .saturating_add(self.exports.iter().map(|name| crate::heap::string_bytes(name.len())).sum())
             .saturating_add(self.xmp.as_ref().map_or(0, crate::xmp_classes::Classes::bytes))
             .saturating_add(queued);
     }
@@ -1314,8 +1332,8 @@ impl Interp {
                 self.stack.truncate(target_len);
                 self.drop_left_finally_marks();
                 self.drop_left_finally_sites(target_len);
-                if let (Some(mark), false, Value::Object(id)) = (self.thrown_mark.take(), caught, &v) {
-                    self.finally_marks.push((*id, mark, target_len));
+                if let (Some(mark), false) = (self.thrown_mark.take(), caught) {
+                    self.finally_marks.push((v.as_object(), mark, target_len));
                 }
                 self.stack.push(v);
                 let site = self.throw_site.take();
@@ -1332,10 +1350,9 @@ impl Interp {
             }
             let Some(frame) = self.pop_frame() else { return Err(Abrupt::Throw(v)) };
             self.stack.truncate(frame.base);
+            self.drop_left_finally_sites(frame.base);
             self.end_generator(frame.generator);
             if let Some(p) = promise {
-                self.drop_left_finally_marks();
-                self.drop_left_finally_sites(frame.base);
                 if frame.boundary {
                     return Ok(Some(Value::Object(p)));
                 }
@@ -1389,6 +1406,7 @@ impl Interp {
                 break;
             }
         }
+        self.drop_left_finally_sites(self.stack.len());
         // The run ends with the limit or the fault whatever the built-ins in those frames do.
         while self.resuming.last().is_some_and(|r| r.depth >= self.frames.len()) {
             let Some(r) = self.resuming.pop() else { break };
@@ -1592,6 +1610,9 @@ impl Interp {
             Op::XmlFilterEnd => self.op_xml_filter_end(),
             Op::ForEachValue(n) => self.op_for_each_value(n as usize),
             Op::SetDefaultNamespace => self.op_set_default_namespace(),
+            Op::EngineExport(n) => self.op_engine_export(n),
+            Op::EngineImport { engine, name } => self.op_engine_import(engine, name),
+            Op::EngineImportAll(engine) => self.op_engine_import_all(engine),
             Op::PushBlock(i) => self.op_push_block(i),
             Op::CopyEnv => self.op_copy_env(),
             Op::InitVar(n) => self.op_init_var(n),
@@ -1709,9 +1730,7 @@ impl Interp {
         self.throw_site = None;
         self.thrown_mark = None;
         let slot = self.stack.len();
-        if let Value::Object(o) = v
-            && let Some(i) = self.finally_marks.iter().rposition(|&(id, _, s)| id == o && s == slot)
-        {
+        if let Some(i) = self.finally_marks.iter().rposition(|&(id, _, s)| id == v.as_object() && s == slot) {
             self.thrown_mark = self.finally_marks.get(i).map(|&(_, mark, _)| mark);
             self.finally_marks.truncate(i);
         }
@@ -5482,16 +5501,22 @@ impl Interp {
     /// before it is copied.
     pub(crate) fn describe_prefix(&mut self, v: &Value, max_units: usize) -> String {
         let Value::Object(o) = v else { return self.primitive_to_str(v).prefix_to_rust_string(max_units) };
-        let data = |interp: &Self, k: &str| match interp.find_ordinary_property(*o, &key(k)) {
-            Ok(Some(Prop::Data { value: Value::String(s), .. })) => Some(s.prefix_to_rust_string(max_units)),
-            _ => None,
-        };
-        match (data(self, "name"), data(self, "message")) {
+        match self.name_and_message(*o, max_units) {
             (Some(n), Some(m)) if !m.is_empty() => format!("{n}: {m}"),
             (Some(n), _) => n,
             (None, Some(m)) => m,
             (None, None) => format!("[object {}]", self.heap.object(*o).map_or("Object", |o| o.class.name())),
         }
+    }
+
+    /// The strings the object `o` has as `name` and `message`, each cut to its first `max_units`
+    /// code units. It runs no getter.
+    pub(crate) fn name_and_message(&self, o: ObjId, max_units: usize) -> (Option<String>, Option<String>) {
+        let data = |k: &str| match self.find_ordinary_property(o, &key(k)) {
+            Ok(Some(Prop::Data { value: Value::String(s), .. })) => Some(s.prefix_to_rust_string(max_units)),
+            _ => None,
+        };
+        (data("name"), data("message"))
     }
 
     /// The [`description_hash`] of the text [`Interp::describe`] gives for the object `o`, read

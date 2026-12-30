@@ -147,9 +147,22 @@ fn the_declarations_beside_a_variable_apply() {
     assert_eq!(drawn("", &format!(r#"{RECT} style="--c:url(a(b));fill:red"/>"#)).0, "red");
     assert_eq!(drawn("rect{stroke:var(--no, rgb(1, 2, 3));stroke-width:0;fill:red}", &format!("{RECT}/>")).0, "red");
     assert_eq!(drawn("rect{fill:var(--no);;fill:red;--c:1px;}", &format!("{RECT}/>")).0, "red");
-    // An element that an entity repeats can't be given a `style`: the file still opens.
-    let entity = format!(r#"<!DOCTYPE svg [<!ENTITY r "<path d='M0 0h1v1z'/>">]>{}"#, svg("path{fill:var(--c,red)}", "&r;&r;"));
-    assert_eq!(import_with_report(&entity).unwrap().1, ["CSS variables couldn't be worked out"]);
+    // An element that an entity repeats has one `style` for all its places. Where they need others, the file
+    // still opens.
+    let entity = |body: &str| format!(r#"<!DOCTYPE svg [<!ENTITY r "<path d='M0 0h40v40h-40z'/>">]>{}"#, svg("path{fill:var(--c,red)}", body));
+    let (doc, warnings) = import_with_report(&entity("&r;&r;")).unwrap();
+    assert_eq!((render_artboard(&doc).over_white(20, 20), warnings), ([255, 0, 0], vec![]));
+    let differing = entity(r#"<g style="--c:red">&r;</g><g style="--c:blue">&r;</g>"#);
+    assert_eq!(import_with_report(&differing).unwrap().1, ["CSS variables couldn't be worked out"]);
+    // The style sheet stays where the places take other rules.
+    let sheet = "g path{stroke:red}g g path{stroke:blue}path[style]{opacity:var(--o,1)}";
+    let ruled = entity("<g>&r;</g><g><g>&r;</g></g>").replace("path{fill:var(--c,red)}", sheet);
+    let (doc, warnings) = import_with_report(&ruled).unwrap();
+    let mut strokes = vec![];
+    doc.walk(|n| strokes.extend(n.path_data().and(n.appearance.stroke()).map(|s| s.paint.clone())));
+    assert_eq!(strokes.len(), 2);
+    assert_ne!(strokes[0], strokes[1]);
+    assert_eq!(warnings, ["CSS rules that select by an attribute with a variable may not apply"]);
     let filter = "filter:drop-shadow(0 0 2px rgba(0, 0, 0, .5))";
     assert_eq!(drawn("", &format!(r#"{RECT} style="fill:var(--c, red);{filter}"/>"#)).0, "red");
     // One usvg can't read doesn't override those after it.

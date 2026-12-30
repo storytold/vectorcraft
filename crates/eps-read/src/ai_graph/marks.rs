@@ -2,9 +2,12 @@
 //! alike: a graph is written with its records only where the reader keeps the paint its series are drawn in.
 
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Node, NodeKind, SERIES_LINE_WIDTH, SeriesPaint};
+use vectorcraft_doc::{AppearanceItem, GraphSpec, Node, NodeKind, SERIES_LINE_WIDTH, SeriesPaint};
 
-use super::{Line, band_outline, default_series_fill, default_strokes, drawn_items, drawn_line_style, draws, flat, one_stroke, square};
+use super::{
+    EDGE, Line, band_outline, columns_per_series, default_series_fill, default_strokes, drawn_items, drawn_line_style, draws, draws_lines, flat,
+    one_stroke, square,
+};
 
 /// How a series is drawn.
 #[derive(Clone, Copy, Debug, Default)]
@@ -12,9 +15,50 @@ pub(crate) struct SeriesForm {
     /// As lines or scattered points.
     pub line: bool,
     /// As lines drawn as filled shapes.
-    pub bands: bool,
+    pub bands: Option<BandForm>,
     /// With a graph design.
     pub design: bool,
+}
+
+/// How a graph with filled lines draws the lines of one series.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BandForm {
+    /// How wide the bands are, in points.
+    pub width: f64,
+    /// How many bands there are: one for each run of points between blank cells that aren't all in one place.
+    pub count: usize,
+    /// Whether VectorCraft draws a run as a thin line without a band: two or more points that are all in one place, or
+    /// any run of a graph with too many points for bands ([`GraphSpec::draws_filled_lines`]), which `count` still counts
+    /// for the art of other files.
+    pub thin_line: bool,
+}
+
+impl BandForm {
+    /// The form of the bands of series `s` of graph `g`, whose table has the cells `cells` ([`GraphSpec::cells`]). `None`
+    /// when `g` doesn't fill the lines of the series.
+    pub(crate) fn of(g: &GraphSpec, cells: &[Vec<Option<f64>>], s: usize) -> Option<Self> {
+        (g.filled_lines && draws_lines(g.series_kind(s))).then_some(())?;
+        let mut form = Self { width: g.filled_line_width(), count: 0, thin_line: false };
+        if !g.connect_points {
+            return Some(form);
+        }
+        let step = columns_per_series(g.kind);
+        let points: Vec<Option<[f64; 2]>> = cells
+            .iter()
+            .map(|row| {
+                let cell = |c: usize| row.get(s * step + c).copied().flatten();
+                // The points of a line graph are side by side.
+                Some([cell(0)?, if step == 2 { cell(1)? } else { 0.0 }])
+            })
+            .collect();
+        let thin = !g.draws_filled_lines();
+        for run in points.split(Option::is_none).filter(|run| run.len() > 1) {
+            let band = step == 1 || run.windows(2).any(|pair| matches!(pair, [a, b] if a != b));
+            form.count += usize::from(band);
+            form.thin_line |= thin || !band;
+        }
+        Some(form)
+    }
 }
 
 /// The paths of one series, its bands apart from its marks and lines.
@@ -72,16 +116,23 @@ impl<'a> SeriesMarks<'a> {
     }
 
     /// Add path `p` of the series, painted with `fill` and `outline`. With filled lines a path outlined as
-    /// [`band_outline`] says is a band when it is filled, or closed and no [`square`]. `None` when the graph wouldn't
-    /// draw the path so again: a band with another outline or line style ([`drawn_line_style`]), an open path
-    /// without a fill in a series that isn't drawn as lines, and with a graph design any mark but a [`flat`] column.
-    /// With filled lines a closed path without a fill is a line only when it is [`flat`], as one through points that are
-    /// all in one place is.
+    /// [`band_outline`] says is a band when it is filled, or closed and no [`square`]. A closed [`square`] without a fill is
+    /// one too when it is as wide as the bands, among as many as the graph draws ([`BandForm`]) and before any mark, as the
+    /// graph draws the marks of a series over its bands. `None` when the graph wouldn't draw the path so again: a band with
+    /// another outline or line style ([`drawn_line_style`]), an open path without a fill in a series that isn't drawn as
+    /// lines, and with a graph design any mark but a [`flat`] column. With filled lines a closed path without a fill is a
+    /// line only when it is [`flat`], as one through points that are all in one place is.
     pub(crate) fn add(&mut self, p: &'a Node, fill: Option<Paint>, outline: Option<Line>) -> Option<()> {
-        let SeriesForm { line, bands, design } = self.form;
+        let SeriesForm { line, bands: form, design } = self.form;
+        let bands = form.is_some();
         let closed = closed(p);
         let square = ((bands && fill.is_some()) || (line && closed && fill.is_none())) && square(p);
-        if bands && band_outline(outline.as_ref(), self.cmyk.is_some()) && (fill.is_some() || (closed && !square)) {
+        let outlined = bands && band_outline(outline.as_ref(), self.cmyk.is_some());
+        let square_band = |form: BandForm| {
+            let as_wide = p.geometric_bounds().is_some_and(|b| (b.width() - form.width).abs() <= EDGE);
+            self.marks.is_empty() && self.bands.len() < form.count && as_wide
+        };
+        if outlined && (fill.is_some() || (closed && (!square || form.is_some_and(square_band)))) {
             drawn_line_style(p).then_some(())?;
             self.bands.push(p);
             self.band_fills.push(fill.unwrap_or(Paint::None));
@@ -118,6 +169,11 @@ impl<'a> SeriesMarks<'a> {
     /// Whether the series has paths without a fill beside its bands and marks.
     pub(crate) fn has_lines(&self) -> bool {
         !self.lines.is_empty()
+    }
+
+    /// The stroke paint of those paths, when they all have one stroke.
+    pub(crate) fn line_paint(&self) -> Option<Paint> {
+        one_stroke(&self.lines, &[]).flatten().map(|(paint, ..)| paint)
     }
 
     /// The paint of series `series`, drawn as these paths. `None` when a graph can't draw them all alike again: they need
@@ -215,10 +271,10 @@ mod tests {
     use craft_geom::{PathData, shapes};
     use kurbo::{BezPath, Point};
     use vectorcraft_color::Color;
-    use vectorcraft_doc::{Appearance, ColorMode, FILLED_LINE_OUTLINE_WIDTH, FillLayer, NodeId, StrokeLayer, default_series_color};
+    use vectorcraft_doc::{Appearance, ColorMode, FILLED_LINE_OUTLINE_WIDTH, FillLayer, GraphKind, NodeId, StrokeLayer, default_series_color};
 
-    const LINES: SeriesForm = SeriesForm { line: true, bands: false, design: false };
-    const FILLED: SeriesForm = SeriesForm { line: true, bands: true, design: false };
+    const LINES: SeriesForm = SeriesForm { line: true, bands: None, design: false };
+    const FILLED: SeriesForm = SeriesForm { line: true, bands: Some(BandForm { width: 3.0, count: 3, thin_line: false }), design: false };
 
     /// The color of the paths other than the series' default.
     fn red() -> Paint {
@@ -319,6 +375,53 @@ mod tests {
             assert_eq!(painted(LINES, &[line(color.clone()), hollow(color.clone())]), kept(color.clone()), "beside a line: {color:?}");
             assert_eq!(painted(FILLED, &[band(None), hollow(color.clone())]), kept(color.clone()), "beside an unfilled band: {color:?}");
         }
+    }
+
+    /// A band without a fill that is as long as it is wide is a square, and still a band. A square of another size, one
+    /// drawn after a mark, or one past the bands the graph draws is a mark.
+    #[test]
+    fn a_square_band_without_a_fill_is_a_band() {
+        let outline = || Some((Paint::solid(Color::BLACK), FILLED_LINE_OUTLINE_WIDTH));
+        let square = |side: f64| path(shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, side, side)), None, outline());
+        let bare = || mark(Some(default()), None);
+        let kept = |fill: Option<Paint>, band_fill: Option<Paint>, stroke: SeriesStroke| Some(DrawnPaint { fill, band_fill, stroke });
+        let beside_bands = || kept(None, Some(Paint::None), SeriesStroke::Default);
+        assert_eq!(painted(FILLED, &[square(3.0), bare(), bare()]), beside_bands(), "one square band");
+        assert_eq!(painted(FILLED, &[square(3.0), band(None), square(3.0), bare()]), beside_bands(), "bands of two shapes");
+        let stroked = mark(Some(default()), Some((red(), 2.0)));
+        let stroke = SeriesStroke::All((red(), 2.0, None));
+        assert_eq!(painted(FILLED, &[square(3.0), stroked]), kept(None, Some(Paint::None), stroke), "beside a stroked mark");
+        assert_eq!(painted(FILLED, &[square(6.0), bare()]), None, "a square of another size");
+        assert_eq!(painted(FILLED, &[square(3.0), bare(), square(3.0)]), None, "a square after a mark");
+        let nodes = [square(3.0), square(3.0)];
+        let drawn = |count: usize, design: bool| {
+            let form = SeriesForm { bands: Some(BandForm { width: 3.0, count, thin_line: false }), design, ..FILLED };
+            let marks = marks(form, &nodes).expect("two squares");
+            (marks.has_bands(), marks.has_marks())
+        };
+        assert_eq!([drawn(0, false), drawn(1, false), drawn(2, false)], [(false, true), (true, true), (true, false)], "bands and marks");
+        assert_eq!(drawn(2, true), (true, false), "under a design");
+    }
+
+    /// Each run of points between blank cells is a band, but one whose points are all in one place, which is a thin line.
+    /// A lone point and points that aren't connected have neither. A run of a graph with too many points for bands is a
+    /// thin line.
+    #[test]
+    fn each_run_of_points_in_different_places_is_a_band() {
+        let form = |kind: GraphKind, connect_points: bool, cells: &[[Option<f64>; 2]]| {
+            let mut g = GraphSpec { kind, connect_points, filled_lines: true, line_width: Some(8.0), ..GraphSpec::default() };
+            g.set_cells(cells.iter().map(|row| row.to_vec()).collect());
+            BandForm::of(&g, &g.cells(), 0).map(|form| (form.width, form.count, form.thin_line))
+        };
+        let (five, six, blank) = ([Some(5.0); 2], [Some(6.0); 2], [None; 2]);
+        assert_eq!(form(GraphKind::Line, true, &[five, five, blank, six, five, blank, five]), Some((8.0, 2, false)), "a line graph");
+        assert_eq!(form(GraphKind::Scatter, true, &[five, five, blank, six, five, blank, five]), Some((8.0, 1, true)), "a scatter graph");
+        assert_eq!(form(GraphKind::Line, false, &[five, six]), Some((8.0, 0, false)), "points not connected");
+        assert_eq!(form(GraphKind::Column, true, &[five, six]), None, "columns");
+        let most: Vec<_> = [five, six].into_iter().cycle().take(10_000).collect();
+        let more: Vec<_> = [five, six].into_iter().cycle().take(10_001).collect();
+        assert_eq!(form(GraphKind::Line, true, &most), Some((8.0, 1, false)), "two series of 10,000 points");
+        assert_eq!(form(GraphKind::Line, true, &more), Some((8.0, 1, true)), "too many points for bands");
     }
 
     /// An open line through the corners of a square and back to the first is a line, not a hollow mark.

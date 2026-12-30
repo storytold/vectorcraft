@@ -2385,7 +2385,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.cancelPlace",
         "Cancel Place",
         "",
-        "{} stop placing every file being read in the background (its progress window's Cancel) and every queued paste, waiting for its bitmap or for a dialog or drag to end: the files aren't placed, the pastes aren't pasted, and no undo step is recorded (a paste asking its own Swatch Conflict or Paste Profile Mismatch question waits for that answer) → {cancelled: n}",
+        "{} stop placing every file being read in the background (its progress window's Cancel) and every queued paste, waiting for its bitmap or for a dialog or drag to end: the files aren't placed, the pastes aren't pasted, and no undo step is recorded (a paste asking its own Swatch Conflict or Paste Profile Mismatch question waits for that answer). Linked files read again because they changed on disk are canceled only when nothing else is being read → {cancelled: n}",
     ),
     (
         "ui.dxfOptionsDialog",

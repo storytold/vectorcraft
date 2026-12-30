@@ -1610,6 +1610,25 @@ pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
 /// The largest angle, either way from horizontal, of the axis `object.shear` takes in degrees.
 const SHEAR_AXIS_MAX: f64 = 359.0;
 
+/// The items `with` of a move by stored offset, without the edges and the anchors on edges of paths that are drawn
+/// `turned`: those were found where the canvas shows them, which is not where the paths are stored. Items that list
+/// nothing else are left out.
+fn without_turned_edges(with: Vec<Value>, turned: impl Fn(&NodeId) -> bool) -> Vec<Value> {
+    let is_turned = |id: Option<&Value>| id.and_then(Value::as_u64).is_some_and(|id| turned(&NodeId(id)));
+    let kept = |mut item: Value| {
+        let own = is_turned(item.get("id"));
+        if own && let Some(item) = item.as_object_mut() {
+            item.remove("splits");
+        }
+        if let Some(entries) = item.get_mut("onEdges").and_then(Value::as_array_mut) {
+            entries.retain(|entry| !own && !is_turned(entry.get(2)));
+        }
+        let lists = |key: &str| item.get(key).and_then(Value::as_array).is_some_and(|list| !list.is_empty());
+        ["anchors", "segments", "splits", "onEdges"].into_iter().any(lists).then_some(item)
+    };
+    with.into_iter().filter_map(kept).collect()
+}
+
 /// The last transform on the selection, with the options `last_transform` keeps for it; an option
 /// that `p` sets to true or false (a recorded Transform Again's) takes precedence. A Transform
 /// Each is repeated by running it again (its transform is per object, about each one's bounds).
@@ -1674,6 +1693,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let st = s.doc()?;
             let turned = |id: &NodeId| vectorcraft_doc::hit::drawn_transform(&st.doc, *id) != Affine::IDENTITY;
+            let neighbors = if on_canvas { neighbors } else { without_turned_edges(neighbors, turned) };
             if !neighbors.is_empty() || on_canvas && !st.selection.anchors.is_empty() && st.selection.objects.iter().any(turned) {
                 let neighbor_keys = [crate::history::NEIGHBORS, crate::history::NEIGHBORS_IN_OUTLINE];
                 let mut q = crate::cmd::passed_on(&options, &[&["patterns", "interpolate", "drawn"][..], &neighbor_keys].concat());

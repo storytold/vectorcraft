@@ -1243,6 +1243,12 @@ fn expand_says_what_it_does_to_the_inks_of_a_gradient() {
         let reply = run(&mut s, command, p);
         assert!(reply["warning"].as_str().is_some_and(|w| w.contains(want)), "{command}: {reply}");
     }
+    // The strokes of see-through art are outlined to flatten it.
+    let mut s = two_inks("rgb");
+    let id = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+    run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
+    let reply = run(&mut s, "object.flattenTransparency", json!({}));
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("process colors")), "{reply}");
 }
 
 /// Flatten Transparency leaves an opaque stroke with two inks along it as it is, and makes opaque meshes in
@@ -1321,6 +1327,26 @@ fn the_narrow_steps_of_an_overprinting_gradient_hide_the_art_below_them() {
         let after = postscript(&mut s);
         let off = before.iter().zip(after).map(|(a, b)| (a - b).abs()).max().unwrap();
         assert!(off <= 3, "{mode}, {kind}: {after:?}, not {before:?}");
+    }
+}
+
+/// An export that outlines a stroke tells when it shows other colors than the canvas, as a Lab ink does that fades.
+#[test]
+fn an_export_says_when_an_outlined_stroke_looks_different() {
+    for (command, more) in [("document.exportPdf", json!({"compatibility": "1.3", "preserveEditing": false})), ("document.exportEps", json!({}))] {
+        for (x, opacity, warns) in [(300, 100, false), (0, 100, true), (0, 50, true), (300, 50, false)] {
+            let mut s = two_inks("rgb");
+            run(&mut s, "swatch.new", json!({"name": "Lab Violet", "color": {"l": 50, "a": 50, "b": -80}, "spot": true}));
+            run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+            let id = gradient_stroke(&mut s, "along", json!([{"offset": 0, "swatch": "Lab Violet"}, {"offset": 1, "color": "#ffffff"}]));
+            run(&mut s, "object.move", json!({"ids": [id], "dx": x, "dy": 0}));
+            run(&mut s, "transparency.set", json!({"ids": [id], "opacity": opacity}));
+            let mut p = more.clone();
+            p["artboard"] = json!(0);
+            p["flattener"] = json!({"strokesToOutlines": true});
+            let warnings = run(&mut s, command, p)["warnings"].to_string();
+            assert_eq!(warnings.contains("look a little different"), warns, "{command}, {x}, {opacity}%: {warnings}");
+        }
     }
 }
 

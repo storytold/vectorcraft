@@ -174,6 +174,7 @@ impl VectorcraftApp {
                 hand: None,
                 zoom_tool: None,
                 rotate_view_tool: None,
+                rotate_view_ran: false,
                 selection_box: None,
                 selection_angle: None,
                 selection_page_bounds: None,
@@ -549,6 +550,8 @@ impl VectorcraftApp {
     pub(crate) fn poll_finished_work(&mut self) -> bool {
         if self.session.script_running() {
             plugin_runs::poll(self);
+            #[cfg(not(target_arch = "wasm32"))]
+            placing::note_waiting_updates(self);
             return false;
         }
         background::poll(self);
@@ -885,7 +888,7 @@ impl VectorcraftApp {
             || !self.opening.converting.is_empty()
             || io::save::checks_pending(self)
             || plugin_runs::any_pending(self)
-            || !self.placing.pending.is_empty()
+            || !self.placing.idle()
             || !self.trace_runs.running.is_empty()
             || self.retype_runs.running.is_some()
             || self.concept_runs.busy()

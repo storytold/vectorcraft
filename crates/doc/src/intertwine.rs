@@ -623,7 +623,7 @@ pub fn expand(children: &[Arc<Node>]) -> Vec<Node> {
 /// ([`crate::random_transform`]) taken by `charge`. A blend it refuses stays a blend. What `charge` took
 /// for a blend that stays one is not given back.
 pub fn expand_charging_blends(children: &[Arc<Node>], charge: &dyn Fn(usize) -> bool) -> Vec<Node> {
-    expand_with(children, None, Some(BlendRoom { charge, give_back: &|_| {} }))
+    expand_with(children, None, Some(BlendRoom { charge, give_back: &|_| {}, hidden: false }))
 }
 
 /// [`expand`] with the ids of each member and of the objects in it kept in its raised copies too, so
@@ -665,7 +665,7 @@ pub(crate) fn expand_budgeted(children: &[Arc<Node>], reserve: Option<&dyn Fn(us
         left.set(left.get().map(|rest| rest.saturating_add(count)));
         paid.set(paid.get().saturating_add(count));
     };
-    expand_with(children, reserve, Some(BlendRoom { charge: &charge, give_back: &give_back }))
+    expand_with(children, reserve, Some(BlendRoom { charge: &charge, give_back: &give_back, hidden: false }))
 }
 
 /// [`expand_budgeted`], whose raised copies have id 0 with `blends`, which takes the objects of the

@@ -1096,8 +1096,8 @@ fn first_error<T>(
 /// Whether `e` ends the run, so that a script cannot catch it.
 fn ends_run(e: &HostError) -> bool {
     match e {
-        HostError::Abort(_) => true,
-        HostError::Marked { error, .. } => ends_run(error),
+        HostError::Abort(_) | HostError::Limit(_) => true,
+        HostError::Marked { error, .. } | HostError::Authored(error) => ends_run(error),
         _ => false,
     }
 }
@@ -1819,6 +1819,7 @@ fn hold_preset_bytes(h: &Host, replaced: u64, added: u64) -> std::result::Result
 fn held_bytes(d: &Data) -> u64 {
     let owned = match d {
         Data::String(s) => s.len() as u64,
+        Data::Units(units) => 2 * units.len() as u64,
         Data::Array(a) => a.iter().map(held_bytes).sum(),
         Data::Object(o) => o.iter().map(|(k, v)| (size_of::<String>() + k.len()) as u64 + held_bytes(v)).sum(),
         Data::Undefined | Data::Null | Data::Bool(_) | Data::Number(_) => 0,

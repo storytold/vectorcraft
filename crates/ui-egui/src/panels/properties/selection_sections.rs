@@ -147,7 +147,7 @@ fn align_body(p: &mut SectionProps<'_, Language>, ui: &mut Ui) {
 /// What can change the Pathfinder section from outside it, besides command states.
 #[derive(MemoProps)]
 struct PathfinderInputs {
-    /// How many shapes the Shape Modes combine ([`panels::pathfinder::operands`]).
+    /// The count that the Shape Mode buttons are on by ([`panels::pathfinder::button_operands`]).
     operands: usize,
     /// A generation of the modes of the selected compound-shape members.
     modes: u64,
@@ -161,7 +161,7 @@ struct PathfinderInputs {
 pub(super) fn pathfinder(app: &mut VectorcraftApp, ui: &mut Ui) {
     let modes = vectorcraft_engine::cmd::selected_member_modes(&app.session);
     let inputs = PathfinderInputs {
-        operands: panels::pathfinder::operands(app),
+        operands: panels::pathfinder::button_operands(app, ui),
         modes: inputs::generation(ui.ctx(), "properties-pathfinder", modes),
         compound: app.ui.shape_modes_compound,
         lang: crate::i18n::current(),

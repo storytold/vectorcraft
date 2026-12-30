@@ -1932,8 +1932,10 @@ impl Writer<'_> {
                 (String::new(), format!("Bb\n{}0 BB\n", self.gradient_bg(&placed, path)?))
             }
             // The linear and radial gradients that stand for conic and diamond ones fit an object
-            // another way than those do.
-            (Paint::Gradient(g), PaintOn::Any) if g.geom.is_none() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) => {
+            // another way than those do, and an instance without a placement has no aspect ratio.
+            (Paint::Gradient(g), PaintOn::Any)
+                if g.geom.is_none() && g.shape.is_none() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) =>
+            {
                 (String::new(), self.unplaced_instance(&g.gradient, g.angle, g.swatch.as_deref(), false)?)
             }
             (Paint::Pattern { pattern, xf }, PaintOn::Any) => (self.pattern_line(pattern, *xf, false).ok()?, String::new()),
@@ -1984,7 +1986,7 @@ impl Writer<'_> {
                 (String::new(), format!("1 Bb\n{}0 BB\n", self.gradient_bg(&placed, path)?))
             }
             (Paint::Gradient(g), PaintOn::Any)
-                if graded && g.geom.is_none() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) =>
+                if graded && g.geom.is_none() && g.shape.is_none() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) =>
             {
                 (String::new(), self.unplaced_instance(&g.gradient, g.angle, g.swatch.as_deref(), true)?)
             }
@@ -5993,8 +5995,16 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
         if let Some((before, after)) = chain_order(&ap.effects) {
             ap.effects = before.into_iter().chain(after).cloned().collect();
         }
-        for e in ap.effects.iter_mut().chain(ap.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut())) {
-            e.params = normalized_params(e);
+        let is_brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if st.visible && st.brush.is_some());
+        let any_brushed = ap.items.iter().any(is_brushed);
+        for e in &mut ap.effects {
+            e.params = normalized_params(e, any_brushed);
+        }
+        for i in &mut ap.items {
+            let brushed = is_brushed(i);
+            for e in i.effects_mut() {
+                e.params = normalized_params(e, brushed);
+            }
         }
         serde_json::to_value(&ap).unwrap_or(Value::Null)
     };
@@ -6012,7 +6022,9 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
 /// Unpainted Artwork for an operation that doesn't use it. Its precision is the text of the number
 /// written for it, which [`near`] compares exactly: precisions a few thousandths of a point apart are
 /// different settings, and one scaled and scaled back is the same.
-fn normalized_params(e: &Effect) -> Value {
+/// An explicit Transform `stackOrder: "below"` is left out when no brushed stroke is painted,
+/// since the reader omits it and only brushed strokes paint differently with it set; `"above"` stays.
+fn normalized_params(e: &Effect, brushed: bool) -> Value {
     let mut p = vectorcraft_effects::merged_params(&e.id, &e.params);
     if vectorcraft_effects::takes_pathfinder_options(&e.id) {
         let mut options = vectorcraft_effects::PathfinderEffectOptions::from_params(&p);
@@ -6038,6 +6050,13 @@ fn normalized_params(e: &Effect) -> Value {
         && let Value::Object(m) = &mut p
     {
         m.remove("wide");
+    }
+    if e.id == "distort.transform"
+        && !brushed
+        && let Value::Object(m) = &mut p
+        && m.get("stackOrder").and_then(Value::as_str) == Some("below")
+    {
+        m.remove("stackOrder");
     }
     if let Some(m) = word(&p, "mode") {
         p["mode"] = Value::String(m);

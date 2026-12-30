@@ -2,6 +2,19 @@ use super::*;
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use serde_json::json;
 
+/// The Rotation row is hidden while a hex grid matches the angle of its shape. The other layouts have no hex grid.
+#[test]
+fn rotation_is_hidden_while_the_hex_grid_matches_its_shape() {
+    let points = LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0);
+    for (geometry, hex, shown) in [("grid", "none", true), ("grid", "auto", true), ("grid", "matchShape", false), ("alongPath", "matchShape", true)] {
+        let values = json!({ "geometry": geometry, "hexGrid": hex, "angle": 0.0 });
+        let values = values.as_object().unwrap();
+        let rows = fields(values, points);
+        let row = rows.iter().find(|row| row.key == "angle").unwrap();
+        assert_eq!(row.visible(&opening(&rows, values)), shown, "{geometry} {hex}");
+    }
+}
+
 #[test]
 fn grid_options_are_offered_only_for_the_grid_layout() {
     let mut row = json!({

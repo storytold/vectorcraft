@@ -187,7 +187,7 @@ pub(crate) fn has_object_fx(n: &Node) -> bool {
 /// Pathfinder, Crop Marks or 3D effect, or with a visible effect on one of its own visible fills or
 /// strokes, other than the one by which Document Setup › Don't Fill Open Paths leaves open subpaths
 /// out of a fill ([`vectorcraft_doc::open_fills::CLOSED_PARTS`]).
-pub(crate) fn keeps_undrawn(n: &Node) -> bool {
+pub fn keeps_undrawn(n: &Node) -> bool {
     use vectorcraft_doc::open_fills::is_part_effect;
     n.extras().shaper.is_some()
         || effects::has_geometry(&n.appearance.effects)

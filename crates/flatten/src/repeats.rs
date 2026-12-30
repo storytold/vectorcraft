@@ -11,9 +11,10 @@ use vectorcraft_engine_base::{EngineError, Result};
 use crate::own_paint::{PaintScope, before_samples};
 use crate::symbols::InstanceClip;
 
-/// Fresh-id deep copies of `nodes`.
+/// Fresh-id deep copies of `nodes`. A connector among them is attached to the copies of its objects
+/// ([`Document::reid_connector_parts`]).
 pub fn copies(d: &mut Document, nodes: &[Arc<Node>]) -> Vec<Node> {
-    nodes.iter().map(|n| d.reid(n)).collect()
+    d.reid_connector_parts(nodes)
 }
 
 fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>, tracked: &mut HashMap<NodeId, Vec<NodeId>>) {
@@ -29,7 +30,7 @@ fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>, tracked
         }
     });
     if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-        fix_ids(d, Arc::make_mut(&mut mask.art), placed, tracked);
+        d.with_connectors_kept(Arc::make_mut(&mut mask.art), |d, art| fix_ids(d, art, placed, tracked));
     }
 }
 
@@ -55,8 +56,12 @@ fn past_expansion_limit(label: &str) -> EngineError {
 fn nested_group(d: &mut Document, n: &Node, solid: bool, expanded: Option<(Node, usize)>, label: &str) -> Result<Node> {
     let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
     crate::envelope::keep_own_look(d, n, &mut group, false, solid);
-    for copy in group.children_mut().into_iter().flatten() {
-        *copy = Arc::new(d.reid_with_connectors(copy));
+    // The existing mask keeps the IDs that seed its random effects.
+    let mask = group.extras_if_any().and_then(|extras| extras.mask.take());
+    let id = group.id;
+    let mut group = d.reid_drawn_with_connectors(group, id);
+    if let Some(mask) = mask {
+        group.extras_mut().mask = Some(mask);
     }
     Ok(group)
 }
@@ -171,9 +176,12 @@ impl<'a> RepeatExpansion<'a> {
     ) -> Result<Node> {
         let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
         crate::envelope::keep_own_look(d, n, &mut group, false, false);
-        for child in group.children_mut().into_iter().flatten() {
-            fix_ids(d, Arc::make_mut(child), self.placed, tracked);
-        }
+        d.with_connectors_kept(&mut group, |d, group| {
+            for child in group.children_mut().into_iter().flatten() {
+                fix_ids(d, Arc::make_mut(child), self.placed, tracked);
+            }
+        });
+        d.release_moved_connector_ends(&mut group);
         Ok(group)
     }
 

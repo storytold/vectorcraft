@@ -630,8 +630,9 @@ impl Writer<'_> {
             // members, by id: none of them is the brush's art, which may hold objects with the same ids.
             (std::mem::take(&mut self.styled), std::mem::take(&mut self.hidden_moved)),
             (std::mem::take(&mut self.applied_groups), std::mem::take(&mut self.defined_groups)),
-            // Nor are the gradients in it those of the art being written.
-            (self.gradients_flat, self.gradients_limited),
+            // Nor are the gradients in it those of the art being written, or its overprints those of a
+            // stroke of another brush.
+            (self.gradients_flat, self.gradients_limited, std::mem::take(&mut self.brush_marks)),
         );
         (self.to_art, self.grad_space, self.canvas, self.block_end) = (to_section, to_section, to_section, usize::MAX);
         self.state(false, false);
@@ -672,7 +673,7 @@ impl Writer<'_> {
             (self.hidden, self.in_look, self.in_symbol, self.tile_level),
             (self.styled, self.hidden_moved),
             (self.applied_groups, self.defined_groups),
-            (self.gradients_flat, self.gradients_limited),
+            (self.gradients_flat, self.gradients_limited, self.brush_marks),
         ) = saved;
         let text = std::mem::replace(&mut self.body, body);
         if !std::mem::replace(&mut self.warnings, warnings).is_empty() {

@@ -42,6 +42,7 @@ use crate::edits::{EditPath, apply_event};
 use crate::field_grid::{NARROW_PANEL, controls_line};
 use crate::menus::{Sep, c, cp};
 use crate::panels::empty_state;
+use crate::panels::transform::selection_target;
 use crate::{VectorcraftApp, fields};
 
 /// The Anchor Inspector panel's id (`window.panel {panel: "anchorInspector"}`).
@@ -234,14 +235,17 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
         None => Text::new(tl!("Direct-select anchor points to edit them.")).show(ui),
     };
     let enabled = anchor.is_some();
+    // An anchor field drops an unfinished value when other anchors are selected.
+    let target = selection_target(app);
     // A cleared field sends no params, and its gesture still begins and ends.
     let length = |ui: &mut Ui, salt: &'static str, field: NumberField<'static>, to: &dyn Fn(f64) -> Value| {
-        field.id_salt(salt).enabled(enabled).show(ui).edit.events.map(|v| v.map(to))
+        field.id_salt(salt).enabled(enabled).edit_target(target).show(ui).edit.events.map(|v| v.map(to))
     };
     let mut typed_angles = app.addon_panels.inspector.angles;
     let angle = |ui: &mut Ui, name: String, salt: &'static str, v: Option<f64>| {
         let field = NumberField::new(name, Bind::given(v)).keeps_name(true).unit_kind(UnitKind::Degrees).fixed_decimals(1);
-        field.id_salt(salt).enabled(enabled).show(ui).edit.events
+        // test-lint: allow dropped-range the field has no range
+        field.id_salt(salt).enabled(enabled).edit_target(target).show(ui).edit.events
     };
     // The grid takes the panel's width: sized by its content, it can widen the rows after it past the panel's edge.
     let columns = if ui.available_width() < NARROW_PANEL { 2 } else { 4 };

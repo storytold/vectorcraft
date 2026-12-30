@@ -170,6 +170,31 @@ fn mask_options_act_on_the_masked_object_while_editing() {
     assert_eq!((info["ids"].clone(), info["opacity"].clone(), info["editingMask"].clone()), (json!([obj.0]), json!(40.0), json!(obj.0)));
 }
 
+/// While the mask of a gradient mesh is edited, an opacity for some of the mesh's points goes to them, also with a
+/// type path selected in the mask's art.
+#[test]
+fn an_opacity_for_mesh_points_reaches_the_masked_mesh_past_a_type_path_in_its_mask() {
+    let mut s = session();
+    let mesh = rect(&mut s, 0.0, 200.0);
+    s.execute("object.mesh.create", &json!({"ids": [mesh.0], "rows": 1, "cols": 1})).unwrap();
+    let text = json!({"x": 20, "y": 20, "text": "Hi", "area": {"width": 160, "height": 120}});
+    let text = s.execute("text.create", &text).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [mesh.0, text]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.execute("transparency.editOpacityMask", &json!({})).unwrap();
+    let mask_text = s.doc().unwrap().selection.objects.clone();
+    let [mask_text] = mask_text.as_slice() else { panic!("one object of the mask's art is selected: {mask_text:?}") };
+    s.execute("select.typePath", &json!({"ids": [mask_text.0]})).unwrap();
+    assert!(s.doc().unwrap().selection.is_type_paths());
+    s.execute("transparency.set", &json!({"opacity": 40, "meshPoints": [{"id": mesh.0, "points": [1]}]})).unwrap();
+    let n = doc(&s).node(mesh).unwrap();
+    let vectorcraft_doc::NodeKind::Mesh(m) = &n.kind else { panic!("a gradient mesh") };
+    let percents: Vec<f32> = m.points.iter().map(|p| (p.opacity * 100.0).round()).collect();
+    assert_eq!((percents, n.opacity), (vec![100.0, 40.0, 100.0, 100.0], 1.0));
+    let other = json!({"opacity": 40, "meshPoints": [{"id": mask_text.0, "points": [1]}]});
+    assert!(matches!(s.execute("transparency.set", &other), Err(EngineError::BadParams { .. })), "the mask's art takes no points");
+}
+
 /// Disable, Enable, Unlink and Link Opacity Mask and Opacity Mask Options with the flags the masks
 /// already have record no undo step, on the selection, with ids and while the mask is being edited:
 /// the step to redo stays, the document stays unmodified and the journal still has the command. A

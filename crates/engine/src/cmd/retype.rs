@@ -131,17 +131,41 @@ impl Piece {
     }
 }
 
+/// Whether a shape with the box `bounds` reaches into `area` while its middle lies outside it. Of letters
+/// that touch or are united, the shape they make can lie so when one of them is centered in the area.
+fn lies_across(bounds: Rect, area: Rect) -> bool {
+    !area.contains(bounds.center()) && bounds.overlaps(area)
+}
+
+/// The shapes [`collect_in`] keeps.
+#[derive(Clone, Copy)]
+enum Keep {
+    All,
+    /// Those whose middle lies in the area.
+    In(Rect),
+    /// Those that lie across the edge of the area ([`lies_across`]). A plain shape is no letters.
+    Across(Rect),
+}
+
+impl Keep {
+    fn takes(self, path: &BezPath) -> bool {
+        match self {
+            Keep::All => true,
+            Keep::In(area) => area.contains(path.bounding_box().center()),
+            Keep::Across(area) => lies_across(path.bounding_box(), area) && !vectorcraft_text::retype::is_plain(path),
+        }
+    }
+}
+
 /// The shapes in `n` (held by `parent`), in paint order. `barrier` is set when art that is not a
 /// shape lies before the next one; it starts set for a root that does not follow the last root.
 /// `truncated` is set when shapes past [`MAX_PIECES`] or [`MAX_DEPTH`] were left out.
 fn collect(n: &Node, parent: Option<NodeId>, depth: usize, barrier: &mut bool, truncated: &mut bool, out: &mut Vec<Piece>) {
-    collect_in(n, parent, depth, None, barrier, truncated, out);
+    collect_in(n, parent, depth, Keep::All, barrier, truncated, out);
 }
 
-/// [`collect`], keeping only the shapes whose middle lies in `area` when one is given: the others
-/// take no place of [`MAX_PIECES`].
-fn collect_in(n: &Node, parent: Option<NodeId>, depth: usize, area: Option<Rect>, barrier: &mut bool, truncated: &mut bool, out: &mut Vec<Piece>) {
-    let outside = |path: &BezPath| area.is_some_and(|area| !area.contains(path.bounding_box().center()));
+/// [`collect`], with only the shapes that `keep` takes: the others take no place of [`MAX_PIECES`].
+fn collect_in(n: &Node, parent: Option<NodeId>, depth: usize, keep: Keep, barrier: &mut bool, truncated: &mut bool, out: &mut Vec<Piece>) {
     if depth > MAX_DEPTH {
         *barrier = true;
         *truncated = true;
@@ -175,13 +199,13 @@ fn collect_in(n: &Node, parent: Option<NodeId>, depth: usize, area: Option<Rect>
     match &n.kind {
         NodeKind::Group { children, clip: false } => {
             for c in children {
-                collect_in(c, Some(n.id), depth + 1, area, barrier, truncated, out);
+                collect_in(c, Some(n.id), depth + 1, keep, barrier, truncated, out);
             }
         }
         // Only closed shapes can be glyphs: an open path stroked along a glyph's outline is not one.
         NodeKind::Path { path, rule, clipping: false, guide: false, .. } if path.is_closed() => {
             let path = path.to_bezpath();
-            if outside(&path) {
+            if !keep.takes(&path) {
                 *barrier = true;
                 return;
             }
@@ -203,7 +227,7 @@ fn collect_in(n: &Node, parent: Option<NodeId>, depth: usize, area: Option<Rect>
                     }
                 }
             }
-            if outside(&path) {
+            if !keep.takes(&path) {
                 *barrier = true;
                 return;
             }
@@ -2736,9 +2760,12 @@ fn retype_pieces(d: &Document, roots: &[NodeId], threshold: Option<u8>) -> Resul
 
 /// [`retype_pieces`], with an `area` only the shapes whose middle lies in it: an image's letters are
 /// then traced from the pixels in the area, at a threshold of their own
-/// ([`image::letters_in_area`]), and an area without a shape is no error.
+/// ([`image::letters_in_area`]), and an area without a shape is no error. The shapes that lie across
+/// the edge of the area ([`lies_across`]) come after all of those, while there is room, as they may be
+/// touching or united letters with one centered in the area: [`fonts::rank_pieces`] reads them.
 fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area: Option<Rect>) -> Result<(Vec<Piece>, bool, Vec<NodeId>)> {
     let mut pieces = vec![];
+    let mut across = vec![];
     let mut others = vec![];
     // For each image traced, where its letters in the other ink go in `pieces`, and how many they are.
     let mut places = vec![];
@@ -2780,7 +2807,13 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
                     }
                     (Some(threshold), room) => {
                         let (first, other) = match area {
-                            Some(area) => image::letters_in_area(d, n, img, area, room, &mut next_letter, &mut truncated)?,
+                            Some(area) => {
+                                let read = image::letters_in_area(d, n, img, area, room, &mut next_letter, &mut truncated)?;
+                                across.extend(read.across);
+                                truncated |= across.len() > MAX_PIECES;
+                                across.truncate(MAX_PIECES);
+                                (read.first, read.other)
+                            }
                             None => image::letters(d, n, img, threshold, (room, others.len()), &mut next_letter, &mut truncated)?,
                         };
                         pieces.extend(first);
@@ -2798,7 +2831,12 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
             barrier = true;
             continue;
         }
-        collect_in(n, parent, 0, area, &mut barrier, &mut truncated, &mut pieces);
+        collect_in(n, parent, 0, area.map_or(Keep::All, Keep::In), &mut barrier, &mut truncated, &mut pieces);
+        if let Some(area) = area {
+            let mut cut = false;
+            collect_in(n, parent, 0, Keep::Across(area), &mut true, &mut cut, &mut across);
+            truncated |= cut;
+        }
     }
     if pieces.is_empty() && images == 0 && area.is_none() {
         return Err(EngineError::Other(if not_read.is_empty() {
@@ -2811,6 +2849,9 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
     let (_, removed) = inks::with_room(vec![], pieces.len(), &mut others, &mut places, area);
     truncated |= removed;
     truncated |= inks::add(&mut pieces, others, &places, next_letter);
+    let room = MAX_PIECES.saturating_sub(pieces.len());
+    truncated |= across.len() > room;
+    pieces.extend(across.into_iter().take(room));
     Ok((pieces, truncated, not_read))
 }
 

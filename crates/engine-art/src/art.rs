@@ -37,8 +37,8 @@ pub fn default_white(mode: ColorMode) -> Color {
 /// points are placed afresh, coloured along the stops, which are given the points' colours).
 pub fn unplaced(paint: &Paint) -> Paint {
     match paint {
-        Paint::Gradient(g) if g.geom.is_some() || g.freeform.is_some() => {
-            let mut out = GradientPaint { geom: None, freeform: None, ..(**g).clone() };
+        Paint::Gradient(g) if g.geom.is_some() || g.freeform.is_some() || g.shape.is_some() => {
+            let mut out = GradientPaint { geom: None, freeform: None, shape: None, ..(**g).clone() };
             if let Some(f) = g.freeform.as_ref().filter(|f| g.gradient.kind == GradientKind::Freeform && !f.points.is_empty()) {
                 // A stop with its point's color and opacity keeps its swatch, tint and plates.
                 let mut stops = f.stops();
@@ -53,6 +53,17 @@ pub fn unplaced(paint: &Paint) -> Paint {
         }
         _ => paint.clone(),
     }
+}
+
+/// [`unplaced`] for a paint that many objects share: a radial, conic or diamond gradient also keeps
+/// the aspect ratio and focal point it had, which it has on each object it fits
+/// ([`GradientPaint::shape`]).
+pub fn unplaced_in_shape(paint: &Paint) -> Paint {
+    let mut out = unplaced(paint);
+    if let (Paint::Gradient(out), Paint::Gradient(given)) = (&mut out, paint) {
+        out.shape = given.own_shape();
+    }
+    out
 }
 
 /// Document points per text-space point of `t`'s character strokes, for the commands that read and

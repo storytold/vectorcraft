@@ -18,7 +18,7 @@ use super::slots::{
     Content, Filled, MAX_PAIRS, MAX_TEXT, OUTLINE_REACH, SlotInfo, box_with_line, collect_slots, drawn_box, extent, fill_slots, path_glyph_box,
     private_use, words,
 };
-use super::symbols_left_out::{LeftOut, Look, PaintsSet, Waiting, box_slots, overridden_symbols, shown_symbols, with_users};
+use super::symbols_left_out::{LeftOut, Look, PaintsSet, Waiting, box_slots, overridden_symbols, self_painted_slots, shown_symbols, with_users};
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData, Rect, Story, ai};
 use crate::import::ate::area_length_fits;
 
@@ -215,7 +215,6 @@ impl SymbolSpace<'_> {
     /// symbols' scale.
     fn take_frames(&self, infos: &mut [SlotInfo]) {
         for info in infos {
-            info.in_symbol = true;
             let own = self.frames.get(&info.id).and_then(Option::as_ref);
             info.art_path = own.map(|p| PathData::from_bezpath(&(Affine::scale(self.scale) * p.clone())));
         }
@@ -442,7 +441,7 @@ fn slot_boxes(
     let stories = read.stories(&infos);
     space.take_frames(&mut infos);
     let to = space.placed(template);
-    let made = make_slots(&infos, &stories, Some(template), to, &mut TypeNotes::default(), bind);
+    let made = read.measured(|| make_slots(&infos, &stories, Some(template), to, &mut TypeNotes::default(), bind));
     let mut boxes = HashMap::with_capacity(infos.len());
     for ((info, story), made) in infos.iter().zip(&stories).zip(made) {
         let Some(story) = story else { return Ok(None) };
@@ -478,15 +477,17 @@ fn slot_boxes(
     Ok(Some(boxes))
 }
 
-/// Adds the ids of the text slots in `n` that show with `look`.
-fn shown_slot_ids(n: &Node, look: &Look, ids: &mut HashSet<NodeId>) {
+/// Adds the ids of the text slots in `n` that show with `look`, each with whether `look` gives a paint to
+/// it or to an object around it. `painted` says whether it gives one to an object around `n`.
+fn shown_slot_ids(n: &Node, look: &Look, painted: bool, ids: &mut HashMap<NodeId, bool>) {
     if !look.shows(n) {
         return;
     }
+    let painted = painted || look.gives_paint(n.id);
     if ai::slot_of(n.name.as_deref()).is_some() {
-        ids.insert(n.id);
+        ids.insert(n.id, painted);
     } else if !matches!(n.kind, NodeKind::Compound { .. }) {
-        n.children().into_iter().flatten().for_each(|c| shown_slot_ids(c, look, ids));
+        n.children().into_iter().flatten().for_each(|c| shown_slot_ids(c, look, painted, ids));
     }
 }
 
@@ -495,17 +496,19 @@ fn shown_slot_ids(n: &Node, look: &Look, ids: &mut HashSet<NodeId>) {
 struct SlotPaint {
     /// One paints it whatever its story's paints are.
     any: bool,
-    /// One leaves the story's fills, and takes the strokes.
+    /// One leaves the story's fills.
     fills: bool,
-    /// One leaves the story's strokes, and takes the fills.
+    /// One leaves the story's strokes.
     strokes: bool,
 }
 
 impl SlotPaint {
-    /// Counts a look that sets `paints` on the slot.
-    fn add(&mut self, paints: PaintsSet) {
+    /// Counts a look that sets `paints` on the slot. Where the look sets none, `characters` tells whether
+    /// the type has only the paints of its characters.
+    fn add(&mut self, paints: PaintsSet, characters: bool) {
         match paints {
             [Some(false), Some(false)] => {}
+            [None, None] if characters => (self.fills, self.strokes) = (true, true),
             [None, Some(false)] => self.fills = true,
             [Some(false), None] => self.strokes = true,
             _ => self.any = true,
@@ -521,13 +524,15 @@ impl SlotPaint {
 /// The text slots in `art`, a symbol's, that one of `looks` shows, with which of those looks paint them.
 fn painted_slots(art: &Node, looks: &HashSet<Look>) -> HashMap<NodeId, SlotPaint> {
     let mut slots: HashMap<NodeId, SlotPaint> = HashMap::new();
+    let mut self_painted = HashSet::new();
+    self_painted_slots(art, &mut self_painted);
     for look in looks {
-        let mut ids = HashSet::new();
-        shown_slot_ids(art, look, &mut ids);
-        for id in ids {
+        let mut ids = HashMap::new();
+        shown_slot_ids(art, look, false, &mut ids);
+        for (id, painted) in ids {
             let paints = look.paints(id);
             if paints != [Some(false); 2] {
-                slots.entry(id).or_default().add(paints);
+                slots.entry(id).or_default().add(paints, !painted && self_painted.contains(&id));
             }
         }
     }
@@ -593,9 +598,9 @@ fn leave_out(
             unmeasured.insert(symbol.name.clone());
             continue;
         }
-        let mut ids = HashSet::new();
-        shown_slot_ids(&symbol.art, &Look::default(), &mut ids);
-        infos.retain(|i| ids.contains(&i.id));
+        let mut ids = HashMap::new();
+        shown_slot_ids(&symbol.art, &Look::default(), false, &mut ids);
+        infos.retain(|i| ids.contains_key(&i.id));
         match slot_boxes(infos, read, source.space, charged.contains(&symbol.name), budget, &mut |t| fonts.bind(t, images))? {
             Some(boxes) => box_slots(&mut symbol.art, &boxes),
             None => _ = unmeasured.insert(symbol.name.clone()),
@@ -652,7 +657,7 @@ fn fill_symbol_type(
 /// Clears instance fill and stroke overrides for type named by `fills` ([`ai::Structure::type_fills`])
 /// when any run overprints its fill, in the layers of `doc` and in the art `beside` them. Preserves other
 /// override fields, removes overrides that become empty, and records the omission in `notes`.
-pub(super) fn leave_out_overprinted_fills(doc: &mut Document, beside: Vec<&mut Node>, fills: &[(NodeId, Vec<u32>)], notes: &mut Vec<String>) {
+pub(super) fn leave_out_overprinted_fills(doc: &mut Document, beside: Vec<&mut Node>, fills: &ai::TypeFills, notes: &mut Vec<String>) {
     /// Clears fill and stroke on overrides that `dropped` identifies by instance ID and part path,
     /// removing those that become empty. Visits descendants and opacity masks in `n`.
     fn drop_changes(n: &mut Node, dropped: &HashMap<NodeId, HashSet<&[u32]>>) {
@@ -678,10 +683,6 @@ pub(super) fn leave_out_overprinted_fills(doc: &mut Document, beside: Vec<&mut N
     if fills.is_empty() {
         return;
     }
-    let mut parts: HashMap<NodeId, HashSet<&[u32]>> = HashMap::new();
-    for (id, at) in fills {
-        parts.entry(*id).or_default().insert(at);
-    }
     let mut symbols: HashMap<&str, &Node> = HashMap::new();
     for s in &doc.symbols {
         symbols.entry(&s.name).or_insert(&s.art);
@@ -690,11 +691,11 @@ pub(super) fn leave_out_overprinted_fills(doc: &mut Document, beside: Vec<&mut N
     for art in doc.layers.iter().map(|layer| &**layer).chain(beside.iter().map(|art| &**art)) {
         walk_with_masks(art, &mut |n| {
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-                && let Some(filled) = parts.get(&n.id)
+                && let Some(filled) = fills.get(&n.id)
                 && let Some(art) = symbols.get(symbol.as_str())
             {
                 let overprints = |n: &Node| matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill));
-                let over: HashSet<&[u32]> = filled.iter().copied().filter(|at| part(art, at).is_some_and(overprints)).collect();
+                let over: HashSet<&[u32]> = filled.iter().map(Vec::as_slice).filter(|at| part(art, at).is_some_and(overprints)).collect();
                 if !over.is_empty() {
                     dropped.insert(n.id, over);
                 }
@@ -795,9 +796,18 @@ pub(super) fn take_symbol_type(
     let place = !shown.is_empty() || !hidden.is_empty();
     let mut budget = MAX_TEXT;
     let outlined = if source.outlined { showing_type(doc, &source.waiting, read, source.space.frames) } else { BTreeSet::new() };
+    let room = read.paint_room();
     let Plan { made: mut planned, unmade, charged } =
         plan_symbol_type(&doc.symbols, read, source.space, &outlined, &mut budget, &mut |t| fonts.bind(t, &mut doc.images))?;
     let left = with_users(doc, unmade);
+    if !left.is_empty() && read.paint_room() != room {
+        // The type of the symbols left out may have taken paints from that of the others, which is made
+        // again without it. The stories were counted against the limit above.
+        planned.clear();
+        read.set_paint_room(room);
+        let mut counted = MAX_TEXT;
+        planned = plan_symbol_type(&doc.symbols, read, source.space, &left, &mut counted, &mut |t| fonts.bind(t, &mut doc.images))?.made;
+    }
     planned.retain(|p| doc.symbols.get(p.at).is_some_and(|s| !left.contains(&s.name)));
     planned.iter().for_each(|p| read.notes.merge(&p.notes));
     let (regions, made, filled) = fill_symbol_type(doc, planned, source.names, &source.waiting, place, notes)?;
@@ -1506,7 +1516,8 @@ mod tests {
                 layer.children_mut().unwrap().push(Arc::new(group));
             }
             let mut notes = vec![];
-            leave_out_overprinted_fills(&mut doc, beside.iter_mut().collect(), &[(id, vec![0])], &mut notes);
+            let fills = HashMap::from([(id, HashSet::from([vec![0]]))]);
+            leave_out_overprinted_fills(&mut doc, beside.iter_mut().collect(), &fills, &mut notes);
             let mut left = None;
             walk_with_masks(beside.first().unwrap_or(&doc.layers[0]), &mut |n| {
                 if n.id == id {
@@ -1520,14 +1531,61 @@ mod tests {
         }
     }
 
+    /// The type of a slot has the paints of its characters alone, unless a group around it or an instance
+    /// paints it. An instance that paints other type or a group beside it leaves it as it is.
+    #[test]
+    fn a_slots_type_has_its_characters_paints_unless_something_else_paints_it() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::SymbolOverride;
+        let black = || Paint::solid(Color::BLACK);
+        let on_type = SymbolOverride { path: vec![0], ..SymbolOverride::default() };
+        let filled = SymbolOverride { fill: Some(black()), ..on_type.clone() };
+        let unfilled = SymbolOverride { fill: Some(Paint::None), ..on_type };
+        let stroked = SymbolOverride { stroke: Some(black()), ..unfilled.clone() };
+        let group_filled = SymbolOverride { fill: Some(black()), ..SymbolOverride::default() };
+        let other_filled = |at: u32| SymbolOverride { path: vec![at], ..group_filled.clone() };
+        let (other_type, other_group) = (other_filled(1), other_filled(2));
+        // Whether the type is painted whatever its characters have, by their fills and by their strokes.
+        for (what, painted_group, overrides, want) in [
+            ("no change", false, vec![], (false, true, true)),
+            ("a painted group", true, vec![], (true, false, false)),
+            ("an instance that fills the type", false, vec![filled], (true, false, false)),
+            ("an instance that fills the group", false, vec![group_filled.clone()], (true, false, false)),
+            ("an instance that fills other type", false, vec![other_type], (false, true, true)),
+            ("an instance that fills a group beside the type", false, vec![other_group], (false, true, true)),
+            ("an instance that takes the fill", false, vec![unfilled], (false, false, true)),
+            ("an instance with a stroke for the fill", false, vec![stroked], (true, false, false)),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut slot = Node::group(doc.alloc_id(), vec![]);
+            slot.name = Some("\u{0}text0:0".into());
+            let id = slot.id;
+            let mut other = Node::group(doc.alloc_id(), vec![]);
+            other.name = Some("\u{0}text1:0".into());
+            let beside = Node::group(doc.alloc_id(), vec![]);
+            let mut art = Node::group(doc.alloc_id(), [slot, other, beside].map(Arc::new).to_vec());
+            if painted_group {
+                art.appearance = Appearance::basic(black(), Paint::None, 1.0).into();
+            }
+            doc.symbols.push(Symbol { name: "Label".into(), art: Arc::new(art), dynamic: true });
+            let mut placed = instance(&mut doc, "Label", Affine::IDENTITY);
+            Arc::make_mut(&mut placed).extras_mut().symbol_overrides = overrides;
+            Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(placed);
+            let (warped, blends) = (ai::WarpedType::unchecked(vec![]), ai::TypedBlends::default());
+            let shown = shown_symbols(&doc, &Waiting::new(&[], &warped, &blends, &[], None));
+            let slots = painted_slots(&root_shown(&doc.symbols[0].art), &shown["Label"]);
+            let paint = &slots[&id];
+            assert_eq!((paint.any, paint.fills, paint.strokes), want, "{what}");
+        }
+    }
+
     /// The page's hidden type can be that of a hidden instance that went with its symbol, so a hidden text
     /// object whose type isn't made can't take it.
     #[test]
     fn hidden_page_type_can_be_that_of_a_symbol_left_out() {
         let mut doc = Document::new(100.0, 100.0);
         let made = |doc: &mut Document| -> Made { (Box::new(Node::group(doc.alloc_id(), vec![])), None) };
-        let info =
-            SlotInfo { id: NodeId(1), story: Some(0), frame: 0, shown: false, art_path: None, look: None, group: None, key: false, in_symbol: false };
+        let info = SlotInfo { id: NodeId(1), story: Some(0), frame: 0, shown: false, art_path: None, look: None, group: None, key: false };
         let hidden = [page_text(&mut doc, Rect::new(0.0, 0.0, 40.0, 10.0), (0.0, 8.0), "Sale")];
         let infos = [info];
         for (left_hidden, made, refused) in [(true, None, true), (false, None, false), (true, Some(made(&mut doc)), false)] {

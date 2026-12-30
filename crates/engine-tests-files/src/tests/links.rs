@@ -748,6 +748,24 @@ fn relink_embed_and_unembed_keep_a_distorted_images_corners() {
     assert!(near(centre_colour(&s.doc().unwrap().doc), RED));
 }
 
+#[test]
+fn relink_reports_one_preserve_warning_for_two_distorted_images() {
+    let dir = Folder::new("distorted-relink-pair");
+    let (photo, other) = (dir.file("photo.png"), dir.file("other.png"));
+    write(&photo, &png(20, 10, RED));
+    write(&other, &png(60, 20, BLUE));
+    let mut s = session();
+    let (a, b) = (place(&mut s, &photo), place(&mut s, &photo));
+    for id in [a, b] {
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.distort", &json!({"corners": [[150, 100], [250, 110], [260, 200], [140, 190]]})).unwrap();
+    }
+    let r = s.execute("links.relink", &json!({"ids": [a.0, b.0], "path": other, "preserve": "fileDimensions"})).unwrap();
+    let warning =
+        format!("preserve was not applied to images {}, {}: an image changed by Perspective Distort or Free Distort keeps its corners", a.0, b.0);
+    assert_eq!(r, json!({"relinked": [a.0, b.0], "notFound": [], "warnings": [warning]}));
+}
+
 /// Place with Replace of a distorted image by an image file keeps its corners, in one undo step:
 /// the new file's pixels fill them, the new image is linked to that file, and its transform is the
 /// old image's scaled to the new pixel size. Undo brings the old image back between the same
@@ -3587,6 +3605,55 @@ fn preview_notes(s: &mut Session, p: &Value) -> usize {
     let r = s.execute("document.serialize", p).unwrap_or_else(|e| panic!("{p}: {e}"));
     let notes = r["warnings"].as_array().map_or(&[][..], Vec::as_slice);
     notes.iter().filter(|w| w.as_str().unwrap().contains("1 linked image output as its preview")).count()
+}
+
+/// SVG Tiny 1.2 has no opacity masks, so its export gives no note about a photo that only a mask
+/// shows, unless an effect on a group around the masked object draws it into an image.
+#[test]
+fn svg_tiny_notes_a_photo_in_an_opacity_mask_only_when_an_image_shows_it() {
+    let dir = Folder::new("export-tiny-mask-link");
+    let (photo, saved) = (dir.file("photo.png"), dir.file("art.vectorcraft"));
+    let svg = |profile: &str| json!({"format": "svg", "images": "embed", "profile": profile, "preserveEditing": false});
+    let blur = |s: &mut Session, id: Value| {
+        s.execute("effect.apply", &json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}, "ids": [id]})).unwrap();
+    };
+    for (place_in, tiny_notes) in
+        [("layer", 0), ("blurred group", 1), ("symbol beside a blurred object", 0), ("hidden blurred symbol root", 1), ("unused blurred symbol", 0)]
+    {
+        write(&photo, &png(320, 160, RED));
+        let mut s = session();
+        let shown = super::rect(&mut s, 0.0, 0.0, 400.0, 300.0);
+        let mask = place(&mut s, &photo);
+        s.execute("transparency.makeOpacityMask", &json!({"ids": [shown.0, mask.0]})).unwrap();
+        let beside = super::rect(&mut s, 420.0, 0.0, 40.0, 40.0);
+        if matches!(place_in, "blurred group" | "hidden blurred symbol root") {
+            s.execute("select.set", &json!({"ids": [shown.0, beside.0]})).unwrap();
+            let group = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+            blur(&mut s, group.clone());
+            if place_in == "hidden blurred symbol root" {
+                s.execute("symbol.new", &json!({"name": "Card", "ids": [group]})).unwrap();
+                let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                std::sync::Arc::make_mut(&mut doc.symbols[0].art).visible = false;
+            }
+        } else if place_in != "layer" {
+            let card = s.execute("symbol.new", &json!({"name": "Card", "ids": [shown.0]})).unwrap()["id"].clone();
+            if place_in == "unused blurred symbol" {
+                s.execute("select.set", &json!({"ids": [card, beside.0]})).unwrap();
+                let group = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+                blur(&mut s, group.clone());
+                s.execute("symbol.new", &json!({"name": "Unused", "ids": [group]})).unwrap();
+                s.execute("edit.clear", &json!({})).unwrap();
+                s.execute("symbol.place", &json!({"name": "Card", "x": 200, "y": 150})).unwrap();
+            } else {
+                blur(&mut s, json!(beside.0));
+            }
+        }
+        save(&mut s, &saved);
+        std::fs::remove_file(&photo).unwrap();
+        open(&mut s, &saved);
+        assert_eq!(preview_notes(&mut s, &svg("svg11")), 1, "SVG 1.1, {place_in}");
+        assert_eq!(preview_notes(&mut s, &svg("tiny12")), tiny_notes, "SVG Tiny 1.2, {place_in}");
+    }
 }
 
 /// A document moved to another folder with its linked photo: every export finds the photo by its

@@ -2656,6 +2656,94 @@ fn baking_non_uniform_text_scale_keeps_clear_character_contour_paint() {
     }
 }
 
+/// Taking an even scale out of the matrix of type leaves the turn of the matrix and where the type is,
+/// gives the lengths without the noise of the multiplication, and scales what was measured of it. A
+/// paragraph keeps the standard grid of tab stops where no tab of its story goes to one.
+#[test]
+fn taking_an_even_scale_keeps_the_turn_and_the_measured_box() {
+    use crate::color::{Color, Paint};
+
+    let style = CharStyle { size: 0.7, leading: Some(1.1), stroke: Paint::solid(Color::BLACK), stroke_width: 0.3, ..Default::default() };
+    assert!(TextObject::point(Point::ZERO, "A\ttab", style.clone()).uses_tab_stops());
+    assert!(!TextObject::point(Point::ZERO, "Type", style.clone()).uses_tab_stops());
+    let wider = Some(3.0 * DEFAULT_TAB_INTERVAL);
+    for (words, tabbed, interval) in [("Type", false, None), ("Type", true, wider), ("A\ttab", true, wider)] {
+        let mut text = TextObject::point(Point::ZERO, words, style.clone());
+        text.para.left_indent = 1.1;
+        text.xf = Affine::translate((40.0, 60.0)) * Affine::rotate(0.3) * Affine::scale(3.0);
+        text.cached_bounds = Some(Rect::new(0.0, -1.0, 5.0, 2.0));
+        let corner = text.xf * Point::new(5.0, 2.0);
+        assert!(text.take_scale(3.0, tabbed));
+        let now = &text.runs[0].style;
+        assert_eq!((now.size, now.leading, now.stroke_width, text.para.left_indent), (2.1, Some(3.3), 0.9, 3.3), "{words}");
+        assert_eq!(text.para.default_tab_interval, interval, "{words}");
+        assert_eq!(text.cached_bounds, Some(Rect::new(0.0, -3.0, 15.0, 6.0)), "{words}");
+        assert!((text.xf * Point::new(15.0, 6.0)).distance(corner) < 1e-9, "{words}: {:?}", text.xf);
+        let turn = text.style_scale().unwrap();
+        assert!((turn.points - 1.0).abs() < 1e-9 && (turn.horizontal - 1.0).abs() < 1e-9, "{words}: {turn:?}");
+    }
+}
+
+/// Area type that takes a scale keeps the lines its file laid it out in, with and without tab stops
+/// in its story, and type edited since it was read doesn't get them back.
+#[test]
+fn area_type_that_takes_a_scale_keeps_the_lines_of_its_file() {
+    let frame = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0));
+    let mut text = TextObject::point(Point::ZERO, "Some words", CharStyle { size: 1.2, ..Default::default() });
+    text.kind = TextKind::Area { frame };
+    text.para.space_after = 0.5;
+    text.xf = Affine::scale(10.0);
+    text.keep_source_lines(vec![5, 10], vec![]);
+    for (tabbed, interval) in [(false, None), (true, Some(10.0 * DEFAULT_TAB_INTERVAL))] {
+        let mut large = text.clone();
+        assert!(large.take_scale(10.0, tabbed));
+        assert_eq!((large.para.space_after, large.para.default_tab_interval), (5.0, interval));
+        assert_eq!(large.source_lines_in_use().map(|lines| lines.ends.as_slice()), Some([5, 10].as_slice()), "tabbed: {tabbed}");
+    }
+    text.runs[0].text.push('s');
+    assert!(text.take_scale(10.0, false));
+    assert_eq!(text.source_lines_in_use(), None);
+}
+
+/// Area type of one cell that takes a scale takes it into the gutters it doesn't use, as type with
+/// columns does. The gutter of new area type stays as it is in type of one cell.
+#[test]
+fn area_type_that_takes_a_scale_scales_its_unused_gutters() {
+    for (columns, gutter, row_gutter, want) in [
+        (1, 1.8, None, (18.0, None)),
+        (1, 1.8, Some(2.5), (18.0, Some(25.0))),
+        (1, 18.0, None, (18.0, None)),
+        (2, 1.8, Some(2.5), (18.0, Some(25.0))),
+        (2, 18.0, None, (180.0, None)),
+    ] {
+        let mut text = TextObject::point(Point::ZERO, "Some words", CharStyle::default());
+        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 600.0, 400.0)) };
+        (text.area.columns, text.area.gutter, text.area.row_gutter) = (columns, gutter, row_gutter);
+        text.xf = Affine::scale(10.0);
+        assert!(text.take_scale(10.0, false));
+        assert_eq!((text.area.gutter, text.area.row_gutter), want, "{columns} columns, {gutter}");
+    }
+}
+
+/// Type whose size, stroke weight or tab stop would be past the range of a document keeps its scale in
+/// the matrix.
+#[test]
+fn type_that_cannot_take_a_scale_stays_as_it_is() {
+    let mut large = TextObject::point(Point::ZERO, "Type", CharStyle { size: crate::MAX_COORD / 2.0, ..Default::default() });
+    large.xf = Affine::scale(3.0);
+    let mut stroked = TextObject::point(Point::ZERO, "Type", CharStyle { stroke_width: crate::MAX_COORD / 2.0, ..Default::default() });
+    stroked.xf = Affine::scale(3.0);
+    let mut tabbed = TextObject::point(Point::ZERO, "A\ttab", CharStyle::default());
+    tabbed.para.tabs = vec![TabStop { position: 40_000.0, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+    tabbed.xf = Affine::scale(3.0);
+    for mut text in [large, stroked, tabbed] {
+        let before = text.clone();
+        assert!(!text.take_scale(3.0, true), "{:?}", text.xf);
+        assert!(!text.take_scale(0.0, true), "{:?}", text.xf);
+        assert_eq!(text, before);
+    }
+}
+
 /// A radial gradient far thinner across than along keeps its extent across when type is copied
 /// from or pasted into scaled type, and when Scale Text Attributes bakes the scale.
 #[test]

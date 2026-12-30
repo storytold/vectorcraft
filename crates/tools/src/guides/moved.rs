@@ -166,7 +166,7 @@ fn each_selected<S: Fn(&Node) -> bool, F: FnMut(&Visited)>(
         if selected.contains(&n.id) {
             each_shown(n, holder, shown, f);
         } else if let Some(children) = n.children() {
-            let mask_moves = children.first().is_some_and(|mask| selected.contains(&mask.id));
+            let mask_moves = n.clipping_path().is_some_and(|mask| selected.contains(&mask.id));
             each_selected(children, Some(&Visited::new(n, holder, mask_moves)), selected, shown, f);
         }
     }
@@ -648,36 +648,44 @@ mod tests {
 
     /// What a clipping mask hides of a moved clip group is no part of the moved art, and its edges are cut
     /// where the mask cuts them. Outline view shows all of it. Art moved out from under a mask that stays
-    /// behind counts whole; with the mask selected too, it does not.
+    /// behind counts whole; with the mask selected too, it does not. The mask can be below or above the art.
     #[test]
     fn a_mask_that_moves_along_hides_moved_art() {
         use crate::testutil::{cx, paint};
         use vectorcraft_doc::{Appearance, Document, Selection};
 
-        let mut d = Document::new(500.0, 500.0);
-        let l = d.layers[0].id;
-        let square = |d: &mut Document, r: Rect| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::default_art());
-        let mask = square(&mut d, Rect::new(0.0, 0.0, 50.0, 50.0));
-        let masked = square(&mut d, Rect::new(20.0, 20.0, 80.0, 80.0));
-        let (mask_id, masked_id) = (mask.id, masked.id);
-        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(masked)], clip: true });
-        let id = group.id;
-        d.insert(Some(l), 0, group).unwrap();
-        let p = paint();
-        let (whole, shown) = (Rect::new(0.0, 0.0, 80.0, 80.0), Rect::new(0.0, 0.0, 50.0, 50.0));
-        let hidden = Rect::new(20.0, 20.0, 80.0, 80.0);
-        for (name, ids, outline, anchors, segments, bounds) in [
-            ("the clip group", vec![id], false, 5, 6, shown),
-            ("the clip group in Outline view", vec![id], true, 8, 8, whole),
-            ("the art alone", vec![masked_id], false, 4, 4, hidden),
-            ("the art and its mask", vec![mask_id, masked_id], false, 5, 6, shown),
-        ] {
-            let mut s = Selection::default();
-            ids.into_iter().for_each(|id| s.add(id));
-            let art = MovedArt::of(&ToolContext { outline, ..cx(&d, &s, &p) }, false);
-            assert_eq!((art.points.len(), art.segments.len()), (anchors, segments), "{name}");
-            let b = art.bounds.unwrap();
-            assert!((b.origin() - bounds.origin()).hypot() < 1e-6 && (b.size() - bounds.size()).to_vec2().hypot() < 1e-6, "{name}: {b:?}");
+        for on_top in [false, true] {
+            let mut d = Document::new(500.0, 500.0);
+            let l = d.layers[0].id;
+            let square = |d: &mut Document, r: Rect| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::default_art());
+            let mut mask = square(&mut d, Rect::new(0.0, 0.0, 50.0, 50.0));
+            mask.set_clipping_path(true);
+            let masked = square(&mut d, Rect::new(20.0, 20.0, 80.0, 80.0));
+            let (mask_id, masked_id) = (mask.id, masked.id);
+            let mut children = vec![Arc::new(mask), Arc::new(masked)];
+            if on_top {
+                children.reverse();
+            }
+            let group = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+            let id = group.id;
+            d.insert(Some(l), 0, group).unwrap();
+            let p = paint();
+            let (whole, shown) = (Rect::new(0.0, 0.0, 80.0, 80.0), Rect::new(0.0, 0.0, 50.0, 50.0));
+            let hidden = Rect::new(20.0, 20.0, 80.0, 80.0);
+            for (name, ids, outline, anchors, segments, bounds) in [
+                ("the clip group", vec![id], false, 5, 6, shown),
+                ("the clip group in Outline view", vec![id], true, 8, 8, whole),
+                ("the art alone", vec![masked_id], false, 4, 4, hidden),
+                ("the art and its mask", vec![mask_id, masked_id], false, 5, 6, shown),
+            ] {
+                let name = format!("{name}, the mask on top: {on_top}");
+                let mut s = Selection::default();
+                ids.into_iter().for_each(|id| s.add(id));
+                let art = MovedArt::of(&ToolContext { outline, ..cx(&d, &s, &p) }, false);
+                assert_eq!((art.points.len(), art.segments.len()), (anchors, segments), "{name}");
+                let b = art.bounds.unwrap();
+                assert!((b.origin() - bounds.origin()).hypot() < 1e-6 && (b.size() - bounds.size()).to_vec2().hypot() < 1e-6, "{name}: {b:?}");
+            }
         }
     }
 
