@@ -796,17 +796,17 @@ fn type_in_copies_with_crop_marks_has_the_members_recolored_first() {
 }
 
 /// In a group of type and an instance that is reshaped, the type takes the group's adjustment and stays type,
-/// and the marks keep the Registration color. The paths of the instance keep the colors of the symbol when each
-/// copy carries the Crop Marks. They take the adjustment when the marks go around all the copies.
+/// and the marks keep the Registration color. The paths of the instance take the adjustment too, when each copy
+/// carries the Crop Marks and when the marks go around all the copies.
 #[test]
-fn crop_marks_around_the_copies_let_the_adjustment_reach_the_instance_beside_type() {
+fn a_groups_adjustment_reaches_the_instance_beside_type_and_leaves_the_crop_marks() {
     if skip_without_craft_fonts() {
         return;
     }
     let marks = (crate::CROP_MARKS, json!({}));
     let copies = ("distort.transform", json!({"moveH": 400, "copies": 1}));
     let invert = (crate::addons::color::INVERT, json!({}));
-    for (effects, art) in [([marks.clone(), copies.clone(), invert.clone()], "#0000ff"), ([copies, marks, invert], "#ffff00")] {
+    for effects in [[marks.clone(), copies.clone(), invert.clone()], [copies, marks, invert]] {
         let mut text = type_node(53);
         if let NodeKind::Text(t) = &mut text.kind {
             for run in &mut t.runs {
@@ -828,7 +828,8 @@ fn crop_marks_around_the_copies_let_the_adjustment_reach_the_instance_beside_typ
         path_colors.dedup();
         type_fills.dedup();
         strokes.dedup();
-        assert_eq!((type_fills, path_colors), (vec!["#ffff00".to_string()], vec![art.to_string()]), "{effects:?}");
+        let yellow = vec!["#ffff00".to_string()];
+        assert_eq!((type_fills, path_colors), (yellow.clone(), yellow), "{effects:?}");
         assert_eq!(strokes, [Paint::registration()], "{effects:?}");
     }
 }

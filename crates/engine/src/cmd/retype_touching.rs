@@ -148,6 +148,11 @@ impl Touching {
         Touching { piece, letters: letters.into_iter().map(|(path, matches)| Letter { path, matches }).collect(), conversion_face }
     }
 
+    /// The part's number among the pieces.
+    pub(super) fn piece(&self) -> usize {
+        self.piece
+    }
+
     /// The number of letters whose centers lie in `area`, when one is given.
     pub(super) fn centered_letters(&self, area: Option<Rect>) -> usize {
         self.letters.iter().filter(|letter| letter.is_centered_in(area)).count()
