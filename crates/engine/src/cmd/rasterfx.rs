@@ -4068,8 +4068,9 @@ fn keep_shown_reductions(report: &mut FlattenReport, doc: &Document, written: &D
     report.keep_reductions(shows, |file| drawn_before().1.contains(file) || drawn_after().1.contains(file));
 }
 
-/// Keep in `report` the resolution reductions ([`keep_written_reductions`]) and the lost blend modes of
-/// the images that the pages of a PDF of `doc` with `opts` show. `written` is `doc` with those images.
+/// Keep in `report` the resolution reductions ([`keep_written_reductions`]), the lost blend modes and the
+/// mixed inks of the images that the pages of a PDF of `doc` with `opts` show. `written` is `doc` with
+/// those images.
 fn keep_written_losses(
     report: &mut FlattenReport,
     doc: &Document,
@@ -5587,7 +5588,8 @@ mod tests {
     }
 
     /// Past the image limit, Offset Path still reshapes the image of a direct member, with or without
-    /// Invert Colors. The symbol instance keeps its original mark and uses the symbol's image.
+    /// Invert Colors. The symbol instance keeps its original mark and uses the symbol's image. With Invert
+    /// Colors around it, the recolored art of the symbol takes its place.
     #[test]
     fn a_group_past_the_image_limit_still_reshapes_its_direct_image() {
         use std::sync::Arc;
@@ -5611,17 +5613,26 @@ mod tests {
             report.live_raster.images = 0;
             let mut out = doc.clone();
             let staged = super::staged(&mut out, &group, &mut report).unwrap();
-            assert_eq!(report.checkpoint(), (0, 0, 1));
             let [direct, instance] = staged.children().unwrap().as_slice() else { panic!("expected two members") };
-            assert_eq!(images_and_effects(&staged), (1, vec![]));
             assert!(drawn_width(direct) > drawn_width(&alone) + 10.0);
-            assert!(matches!(&instance.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "S"));
-            assert_eq!(instance.extras().inside_symbols, around);
+            if inverted {
+                // The recolored art of the instance keeps its effects live, which is a fallback of its own.
+                assert_eq!(report.checkpoint(), (0, 0, 2));
+                assert_eq!(images_and_effects(&staged), (1, vec!["rasterize".to_string(), "distort.transform".to_string()]));
+                assert!(matches!(&instance.kind, NodeKind::Group { .. }));
+            } else {
+                assert_eq!(report.checkpoint(), (0, 0, 1));
+                assert_eq!(images_and_effects(&staged), (1, vec![]));
+                assert!(matches!(&instance.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "S"));
+                assert_eq!(instance.extras().inside_symbols, around);
+            }
 
             out.insert(Some(out.layers[0].id), 0, staged).unwrap();
-            let area = craft_geom::Rect::new(20.0, 20.0, 21.0, 21.0);
-            let drawn = vectorcraft_render::Renderer::new().render_region(&out, area, 1.0, false);
-            assert_eq!((drawn.pixels[0] < 128, drawn.pixels[3]), (inverted, 255));
+            for x in [20.0, 70.0] {
+                let area = craft_geom::Rect::new(x, 20.0, x + 1.0, 21.0);
+                let drawn = vectorcraft_render::Renderer::new().render_region(&out, area, 1.0, false);
+                assert_eq!((drawn.pixels[0] < 128, drawn.pixels[3]), (inverted, 255), "at {x}");
+            }
         }
     }
 

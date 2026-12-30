@@ -530,8 +530,8 @@ fn expand_stops_at_the_object_limit_in_the_copies_of_a_rasterize_image() {
     n.appearance.effects = vec![copying(copies), rasterize, place];
     let layer = d.default_layer().unwrap();
     d.insert(Some(layer), usize::MAX, n.clone()).unwrap();
-    let image = PlacedImage::of(&n).expect("the last Transform effect places the image");
-    assert!(images_transform_art(&image.art), "the copies in the image are objects of their own");
+    assert!(images_transform_art(&n), "the copies in the image are objects of their own");
+    assert!(PlacedImage::of(&n).is_none(), "an image of several objects is not placed as the image of one path");
 
     let expand = |limit: usize| {
         let mut s = Session::new();

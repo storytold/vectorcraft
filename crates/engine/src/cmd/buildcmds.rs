@@ -1326,9 +1326,10 @@ mod tests {
 
     /// A clipping path that a plug-in effect reshapes by its fills and strokes, with the effect on the path or
     /// on the group of its pieces, clips to the same region whichever of them its copy shows. What the copy
-    /// paints has the shape that it has in the clipping path, where the fills are drawn without the strokes and
-    /// the strokes without the fills. The plug-in draws `large` when it is given what it looks for, a fill with
-    /// a paint or a stroke, and `small` when not.
+    /// paints has the shape that it has in the clipping path. A plug-in on the path is given the hidden rows
+    /// too, so it draws the shape of the region. One on the group is given the fills without the strokes and the
+    /// strokes without the fills. The plug-in draws `large` when it is given what it looks for, a fill with a
+    /// paint or a stroke, and `small` when not.
     #[test]
     fn a_plug_in_effect_of_a_clipping_path_is_given_the_fills_and_strokes_that_its_copy_hides() {
         use kurbo::Shape as _;
@@ -1338,7 +1339,7 @@ mod tests {
         let output = |side: f64| json!({"objects": [{"path": square(side)}]}).to_string();
         let (large, small) = (output(80.0), output(20.0));
         let region = |n: &Node| vectorcraft_render::effects::clip_outline(n).unwrap().0.bounding_box().width();
-        // The plug-ins, and how wide what the fills and what the strokes paint is.
+        // The plug-ins, and how wide what the fills and what the strokes of the pieces paint is.
         let cases = [("test.engine.clipcopyfills", r#""fills":[{"#, [80.0, 20.0]), ("test.engine.clipcopystrokes", r#""strokes":[{"#, [20.0, 80.0])];
         for (id, needle, [fills, strokes]) in cases {
             let module = tpl::when_given_else(&tpl::manifest(id, "effect", "{}"), tpl::Given::Input, needle, &large, &small);
@@ -1352,7 +1353,7 @@ mod tests {
             let mut pieces = Node::group(NodeId(2), vec![Arc::new(plain)]);
             pieces.extras_mut().clip_pieces = true;
             pieces.appearance.effects.push(effect);
-            for (what, mask) in [("path", &path), ("pieces", &pieces)] {
+            for (what, mask, [fills, strokes]) in [("path", &path, [80.0, 80.0]), ("pieces", &pieces, [fills, strokes])] {
                 assert!((region(mask) - 80.0).abs() < 1e-6, "{id}, {what}: the plug-in is given the paint: {}", region(mask));
                 for shown in SHOWN {
                     let copy = mask_showing(mask, shown, Around::default());
@@ -1454,18 +1455,19 @@ mod tests {
             let copy = mask_showing(&measured, shown, Around::default());
             assert!(apart(&copy) < 1e-6, "{shown:?}: {}", apart(&copy));
         }
-        // The Warp does not measure a stroke without a paint, which is no part of what the fills paint.
+        // The Warp does not measure a stroke without a paint. The plug-in is given it all the same, hidden.
         let mut unpainted = measured.clone();
         unpainted.appearance.stroke_mut().unwrap().paint = Paint::None;
-        let rows = [&measured, &unpainted].map(|mask| {
-            let fill = mask_showing(mask, (true, false), Around::default()).clip_paint().fill;
-            fill.unwrap().appearance.items.len()
+        let strokes = [&measured, &unpainted].map(|mask| {
+            let fill = mask_showing(mask, (true, false), Around::default()).clip_paint().fill.unwrap();
+            fill.appearance.stroke().map(|s| (s.visible, s.measure_in_clip_fill))
         });
-        assert_eq!(rows, [2, 1], "the measured stroke stays with the fill");
+        assert_eq!(strokes, [Some((false, true)), Some((false, false))], "the stroke stays with the fill, measured when it paints");
     }
 
     /// The hidden stroke that a copy keeps for a Warp of the stroke, or of a group of clipping pieces, counts
-    /// for the region only. A plug-in effect is given no stroke for the fills, as in the clipping path.
+    /// for the region only. For the fills, a plug-in effect of the path is given the stroke hidden and not
+    /// measured, and one of the group is given no stroke, as in the clipping path.
     #[test]
     fn a_stroke_measured_for_the_region_stays_out_of_the_fills_under_a_plug_in_effect() {
         let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
@@ -1496,11 +1498,11 @@ mod tests {
             });
             found
         };
-        for (what, mask) in [("path", &path), ("pieces", &pieces)] {
-            assert_eq!(rows(&mask.clip_paint().fill.unwrap()), [1, 0, 0], "{what}: the clipping path");
+        for (what, mask, fills) in [("path", &path, [1, 1, 0]), ("pieces", &pieces, [1, 0, 0])] {
+            assert_eq!(rows(&mask.clip_paint().fill.unwrap()), fills, "{what}: the clipping path");
             let copy = mask_showing(mask, (true, false), Around::default());
             assert_eq!(rows(&copy), [1, 1, 1], "{what}: the region measures the hidden stroke");
-            assert_eq!(rows(&copy.clip_paint().fill.unwrap()), [1, 0, 0], "{what}: the copy");
+            assert_eq!(rows(&copy.clip_paint().fill.unwrap()), fills, "{what}: the copy");
         }
     }
 

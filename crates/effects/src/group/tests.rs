@@ -11627,7 +11627,8 @@ fn with_green_fill(mut n: Node) -> Node {
 /// Divide around the group takes the area it fills in them: that of two squares that share a quarter,
 /// also in a plain group and in one with a Transform effect. A clip group around it leaves the part of
 /// that area that its clipping path shows. The outlines still cut that area. A fill
-/// for closed contours leaves the outlines unpainted. An open path of the group cuts as a line.
+/// for closed contours leaves the outlines unpainted. An open path that the fill paints counts by the area it
+/// encloses, 50 here.
 #[test]
 fn divide_takes_the_fill_of_a_nested_group_in_its_open_outlines() {
     let square = |id: u64, at: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0)), black()));
@@ -11656,7 +11657,7 @@ fn divide_takes_the_fill_of_a_nested_group_in_its_open_outlines() {
         ("alone", outlined(), 175.0),
         ("in a group", Arc::new(Node::group(NodeId(12), vec![outlined()])), 175.0),
         ("in a moved group", Arc::new(moved_group(vec![outlined()], 3.0, 0.0)), 175.0),
-        ("through a plain group in a moved group", Arc::new(moved_group(vec![nested], 3.0, 0.0)), 175.0),
+        ("through a plain group in a moved group", Arc::new(moved_group(vec![nested], 3.0, 0.0)), 225.0),
         ("with a moved fill", shifted.clone(), 175.0),
         ("with a moved fill in a moved group", Arc::new(moved_group(vec![shifted], 3.0, 0.0)), 175.0),
         ("in a clip group", Arc::new(clipped), 95.0),
@@ -11672,7 +11673,7 @@ fn divide_takes_the_fill_of_a_nested_group_in_its_open_outlines() {
     }
     let group = Arc::new(with_green_fill(Node::group(NodeId(11), vec![square(1, 0.0), open])));
     let (got, _) = combined(vec![group], "pathfinder.divide");
-    assert!((got - 100.0).abs() < 0.01, "the square alone: {got}");
+    assert!((got - 150.0).abs() < 0.01, "the square and the open path: {got}");
 }
 
 /// An open outline takes part in Divide as the area its fill paints also when its lobes run in opposite

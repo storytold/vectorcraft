@@ -813,7 +813,10 @@ fn untranslated_report_checks_import_and_export_warnings() {
         ("eps-read", "it has {_1}, which VectorCraft doesn't read from it yet"),
         ("eps-read", "non-native art (a placed PDF's content) that VectorCraft can't read is left out ({e})"),
         ("eps-read", "small kana take the spacing of hiragana"),
-        ("eps-read", "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip"),
+        (
+            "eps-read",
+            "some type used as a mask in linked areas, wraparound text or a compound path, or outside the groups of a symbol or a pattern, doesn't clip",
+        ),
         ("eps-read", "{n} text objects that the file keeps but its page doesn't draw (what is left of type turned to outlines) are left out"),
         ("eps-read", "the RGB images don't carry the document's color profile, which is too large for their number: they were converted to sRGB"),
         ("eps-read", "the file's layers weren't read ({why}): they hold the art of its page"),
