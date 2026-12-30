@@ -7635,7 +7635,12 @@ fn copied_raster_art(
         }
     }
     let rows = has_copied_row_raster(n);
-    let carry = reshape_leaves_checked(&mut art, &later, &ran, budget, (apart, rows, ArtOf::object(n)), doc, check.map(|(_, c)| c));
+    // The copies made here and those of the Transform effects before `t` are groups in one another.
+    let of = match ArtOf::object(n) {
+        ArtOf::Members(_) => ArtOf::Members(copying_splits(n)),
+        of => of,
+    };
+    let carry = reshape_leaves_checked(&mut art, &later, &ran, budget, (apart, rows, of), doc, check.map(|(_, c)| c));
     carry.hide_skipped(&mut ran);
     let outer = crate::raster::on_art(ran.get(t..).unwrap_or_default(), n.id.0);
     art.appearance.effects = with_adjustments(n.appearance.effects.get(..t).unwrap_or_default(), outer);
@@ -9341,8 +9346,9 @@ pub(crate) fn geometry_effects(n: &Node) -> Vec<&Effect> {
 /// whose effect would pass what the others leave of it keeps its shape. The swatches and patterns
 /// that live-effect plug-ins painting their pieces name are looked up in `doc`, and a deferred one
 /// is listed by its index in `owner`, the effect list `fx` was taken from ([`reshape_leaves_apart`]).
-pub(crate) fn reshape_leaves(art: &mut Node, fx: &[&Effect], owner: &[Effect], doc: Option<&Document>) {
-    reshape_leaves_apart(art, fx, owner, Budget::EFFECTS, (false, false, ArtOf::Object), doc);
+/// `of` is what `art` is made of.
+pub(crate) fn reshape_leaves(art: &mut Node, fx: &[&Effect], owner: &[Effect], of: ArtOf, doc: Option<&Document>) {
+    reshape_leaves_apart(art, fx, owner, Budget::EFFECTS, (false, false, of), doc);
 }
 
 /// [`reshape_leaves`] of `art`, plain paths that stand for `drawn`, the art `of` an object: each effect
@@ -10023,7 +10029,7 @@ impl ArtOf {
     pub(crate) const MEMBERS: Self = Self::Members(0);
 
     /// What the art of `n`, which is no group or layer, is made of.
-    fn object(n: &Node) -> Self {
+    pub(crate) fn object(n: &Node) -> Self {
         match n.kind {
             NodeKind::Text(_) => Self::Type,
             NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) => Self::Object,
@@ -10266,19 +10272,8 @@ impl Step<'_> {
 
     /// The reference box of an effect measured with the strokes ([`crate::STROKE_BOUNDS`]) on `art`: a
     /// path or compound path, or the group that holds one while its own effects reshape it, which has
-    /// its id ([`one_piece`]). It is [`Self::bounds`] for a group of other objects. Those can have the
-    /// id 0 as the group can, so what the art is made of ([`ArtOf`]) tells the two apart there.
+    /// its id ([`one_piece`]). It is [`Self::bounds`] for a group of other objects ([`Self::measured_in`]).
     fn stroked_bounds(&self, art: &Node) -> Rect {
-        // `copies`: how many groups of copies `n` is one of, itself and those inside it.
-        let holds_own = |n: &Node, children: &[Arc<Node>], copies: usize| {
-            if art.id != NodeId(0) {
-                return children.iter().any(|c| c.id == art.id);
-            }
-            let ArtOf::Members(_) = self.of.get() else { return !n.extras().inline_art };
-            // A copy and its crop marks are in a group that is no level of copies.
-            let marked = crate::marks::copy_in_marks(n).is_some();
-            copies > 0 || marked || painted_clip_inner_at(n).is_some() || children.iter().any(|c| crate::group::is_own_paint_art(c, art.id))
-        };
         let mut bounds = self.bounds;
         let copies = if let ArtOf::Members(levels) = self.of.get() { levels } else { 0 };
         let mut waiting = vec![(art, copies)];
@@ -10286,14 +10281,41 @@ impl Step<'_> {
             if let Some((path, _)) = leaf_geometry(n) {
                 // The strokes of the art are as the Transform effects before this one left them.
                 bounds = bounds.union(crate::geometry::stroked_box(&self.e.id, self.params, &path, self.bounds, &GeomContext::of(n), 1.0));
-            } else if let NodeKind::Group { children, .. } = &n.kind
-                && holds_own(n, children, copies)
-            {
+            } else if let NodeKind::Group { children, .. } = &n.kind {
+                // A copy and its crop marks are in a group that is no level of copies.
                 let inside = if crate::marks::copy_in_marks(n).is_some() { copies } else { copies.saturating_sub(1) };
-                waiting.extend(children.iter().map(|c| (&**c, inside)));
+                waiting.extend(self.measured_in(art.id, n, children, copies).into_iter().map(|c| (c, inside)));
             }
         }
         bounds
+    }
+
+    /// Where [`Self::stroked_bounds`] looks for strokes among `children`, the members of `n`, a group in
+    /// the art of the object `id`: in all of them when one has that id, else in none. The members of a
+    /// group with the id 0 can have that id too, so what the art is made of ([`ArtOf`]) tells there.
+    /// `copies` is how many groups of copies `n` is one of, itself and those inside it. Beside what the
+    /// group itself paints, only the members that are paths count: a member's group has the id of the
+    /// member. The lines of crop marks take the place of their group.
+    fn measured_in<'n>(&self, id: NodeId, n: &'n Node, children: &'n [Arc<Node>], copies: usize) -> Vec<&'n Node> {
+        let all = |held: bool| -> Vec<&'n Node> { if held { children.iter().map(|c| &**c).collect() } else { vec![] } };
+        if id != NodeId(0) {
+            return all(children.iter().any(|c| c.id == id));
+        }
+        let ArtOf::Members(_) = self.of.get() else { return all(!n.extras().inline_art) };
+        if let Some((copy, marks)) = crate::marks::copy_in_marks(n) {
+            return std::iter::once(copy).chain(marks.children().into_iter().flatten()).map(|c| &**c).collect();
+        }
+        if copies > 0 {
+            return all(true);
+        }
+        let inner = painted_clip_inner_at(n);
+        let own = |i: usize, c: &Node| inner == Some(i) || crate::group::is_own_paint_art(c, id);
+        if !children.iter().enumerate().any(|(i, c)| own(i, c)) {
+            return vec![];
+        }
+        let is_path = |c: &Node| matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let counted = children.iter().enumerate().filter(|(i, c)| own(*i, c) || is_path(c));
+        counted.map(|(_, c)| &**c).collect()
     }
 
     /// [`copy_art`] of `art` with the map `m`, `copies` and `options` of a Transform effect. Where `art`
@@ -17532,7 +17554,7 @@ mod row_effect_transfer_tests {
         let simplify = Effect { id: crate::addons::path::SIMPLIFY.into(), params: serde_json::json!({"tolerance": 200}), visible: true };
         let anchors = || {
             let mut art = group.clone();
-            reshape_leaves(&mut art, &[&simplify], &[], None);
+            reshape_leaves(&mut art, &[&simplify], &[], ArtOf::MEMBERS, None);
             let mut anchors = 0;
             art.walk(&mut |n| anchors += n.path_data().map_or(0, PathData::anchor_count));
             anchors
@@ -17561,7 +17583,7 @@ mod row_effect_transfer_tests {
         let effect = Effect { id: "distort.transform".into(), params, visible: true };
         let left = || {
             let mut art = pair.clone();
-            reshape_leaves(&mut art, &[&effect], &[], None);
+            reshape_leaves(&mut art, &[&effect], &[], ArtOf::MEMBERS, None);
             art.children().unwrap().iter().map(|c| c.path_data().unwrap().bounds().unwrap().x0).collect::<Vec<_>>()
         };
         let before = geometry_work();

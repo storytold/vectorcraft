@@ -1276,7 +1276,7 @@ fn warp_gradients_follow_group_bounds_until_all_painted_outlines_are_marked() {
             .collect();
         let mut art = Node::group(NodeId(39), children);
         art.extras_mut().type_outlines = true;
-        crate::reshape::reshape_leaves(&mut art, &[&warp], std::slice::from_ref(&warp), None);
+        crate::reshape::reshape_leaves(&mut art, &[&warp], std::slice::from_ref(&warp), crate::reshape::ArtOf::Object, None);
 
         let children = art.children().unwrap();
         assert_eq!(children.len(), boxes.len());
@@ -1319,7 +1319,7 @@ fn transform_copies_preserve_converted_type_on_marked_outlines() {
             extras.type_outlines = true;
             extras.converted_type = true;
         }
-        crate::reshape::reshape_leaves(&mut art, &[&transform], std::slice::from_ref(&transform), None);
+        crate::reshape::reshape_leaves(&mut art, &[&transform], std::slice::from_ref(&transform), crate::reshape::ArtOf::Object, None);
 
         let mut marked = 0;
         for child in art.children().unwrap() {

@@ -157,7 +157,7 @@ fn on_art_pieces_keep_one_object_opacity() {
         };
         let mut art = Node::group(NodeId(9), vec![member(0), member(1)]);
         let effect = Effect { id: id.into(), params: json!({"onArt": true}), visible: true };
-        crate::reshape::reshape_leaves(&mut art, &[&effect], std::slice::from_ref(&effect), None);
+        crate::reshape::reshape_leaves(&mut art, &[&effect], std::slice::from_ref(&effect), crate::reshape::ArtOf::MEMBERS, None);
         art
     };
     let art = on_group("path.outlineStroke", [0.5, 1.0]);

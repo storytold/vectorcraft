@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind};
 
+use crate::reshape::ArtOf;
 use crate::util::{num, text};
 
 /// Stable catalog id for the live Vector Bevel effect.
@@ -196,6 +197,11 @@ pub fn profile_points(profile: &str, steps: usize) -> Vec<(f64, f64)> {
 /// ([`Node::combines_letters`]). The facets of an object that is no group or layer do not carry its
 /// Pathfinder effects, except with a 3D effect.
 pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
+    vector_bevel_art_of(d, n, ArtOf::MEMBERS)
+}
+
+/// [`vector_bevel_art`] of `n`, which holds the art `made_of` an object when it is a group or layer.
+fn vector_bevel_art_of(d: &Document, n: &Node, made_of: ArtOf) -> Option<Node> {
     let at = n.appearance.effects.iter().rposition(|e| e.visible && e.id == VECTOR_BEVEL)?;
     let fx = &n.appearance.effects[at];
     let opts = VectorBevel::from_params(&fx.params);
@@ -213,8 +219,7 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     let mut children = Vec::new();
     if matches!(base_node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         if !before_refs.is_empty() {
-            let members = crate::reshape::ArtOf::MEMBERS;
-            crate::reshape::reshape_leaves_carrying(&mut base_node, &before_refs, &n.appearance.effects, members, Some(d));
+            crate::reshape::reshape_leaves(&mut base_node, &before_refs, &n.appearance.effects, made_of, Some(d));
         }
         let clipping = base_node.clipping_path_index();
         if let NodeKind::Group { children: kids, clip } | NodeKind::Layer { children: kids, clip, .. } = &base_node.kind {
@@ -276,7 +281,12 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
                     sub.appearance.effects.extend(before_geom);
                     sub.appearance.effects.push(fx.clone());
                     sub.appearance.effects.extend(after_refs.iter().map(|e| (*e).clone()));
-                    if let Some(mut art) = vector_bevel_art(d, &sub) {
+                    // The effects before the bevel measure the outlines of type with their inline graphics.
+                    let made_of = match ArtOf::object(&base_node) {
+                        ArtOf::Type => ArtOf::Object,
+                        of => of,
+                    };
+                    if let Some(mut art) = vector_bevel_art_of(d, &sub, made_of) {
                         art.id = n.id;
                         art.opacity = n.opacity;
                         art.blend = n.blend;
@@ -309,7 +319,9 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     g.name = n.name.clone();
     g.extras_mut().mask = n.extras().mask.clone();
     if !after_refs.is_empty() {
-        crate::reshape::reshape_leaves(&mut g, &after_refs, &n.appearance.effects, Some(d));
+        // The facets and the strokes over them have the id 0, whatever the id of `n` is, so the strokes are
+        // not measured.
+        crate::reshape::reshape_leaves(&mut g, &after_refs, &n.appearance.effects, ArtOf::MEMBERS, Some(d));
     }
     g.appearance.effects = before_raster.into_iter().chain(after_non_geom).collect();
     Some(g)
@@ -1193,6 +1205,33 @@ mod tests {
         let art = vector_bevel_art(&doc, &group).expect("offset+bevel group");
         let b = art.visual_bounds().expect("bounds");
         assert!(b.x0 <= 29.0 && b.y0 <= 29.0 && b.x1 >= 111.0 && b.y1 >= 111.0, "expected offset path expansion, got {b:?}");
+    }
+
+    /// A Warp after the bevel is measured without the strokes over the facets, for a path and for a
+    /// group, with ids and with the id 0 that the steps of a blend have.
+    #[test]
+    fn an_effect_after_the_bevel_measures_a_blend_step_as_its_source() {
+        let doc = Document::new(400.0, 400.0);
+        let effects = |measured: bool| {
+            let warp = json!({"bend": 50, "version": 1, "strokeBounds": measured});
+            vec![
+                Effect { id: VECTOR_BEVEL.into(), params: json!({"profile": "flat", "direction": "inside", "size": 12.0}), visible: true },
+                Effect { id: "warp.arc".into(), params: warp, visible: true },
+            ]
+        };
+        let path = |id: u64| {
+            let paint = Appearance::basic(Paint::solid(Color::rgb8(60, 120, 200)), Paint::solid(Color::BLACK), 20.0);
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), paint)
+        };
+        let group = |id: u64, member: u64| Node::group(NodeId(id), vec![Arc::new(path(member))]);
+        let bent = |mut n: Node, measured: bool| {
+            n.appearance.effects = effects(measured);
+            vector_bevel_art(&doc, &n).expect("a warped bevel").geometric_bounds().expect("bounds")
+        };
+        for (what, source, step) in [("path", path(1), path(0)), ("group", group(1, 2), group(0, 0))] {
+            let plain = bent(source.clone(), false);
+            assert_eq!([bent(source, true), bent(step, true)], [plain, plain], "{what}");
+        }
     }
 
     #[test]

@@ -3279,13 +3279,14 @@ fn a_stroke_measured_effect_on_a_group_with_the_id_0_leaves_its_members_strokes_
 
         // Divide keeps the ids of the members, and each copying Transform effect after a raster effect
         // puts the copies of the last one in a group. The group's own stroke is measured in all of them.
+        // Without such copies it is painted after the effect.
         let copies = || fx("distort.transform", json!({"moveV": 300, "copies": 1}));
         let shadow = || fx("stylize.dropShadow", json!({}));
         let own_stroke = || vec![vectorcraft_doc::AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(black(), 20.0))];
         let cases = [
             ("Divide", vec![], vec![fx("pathfinder.divide", json!({}))], false),
             ("copies of the members", vec![], vec![shadow(), copies()], false),
-            ("an own stroke", own_stroke(), vec![], true),
+            ("an own stroke", own_stroke(), vec![], false),
             ("copies of an own stroke", own_stroke(), vec![shadow(), copies(), copies()], true),
         ];
         for (what, items, before, strokes_count) in cases {
@@ -3311,6 +3312,45 @@ fn a_stroke_measured_effect_on_a_group_with_the_id_0_leaves_its_members_strokes_
         assert_eq!(of_path(0, true), with_strokes, "{id}: a path");
         assert_ne!(of_path(2, false), with_strokes, "{id}: a path without its strokes");
     }
+}
+
+/// In the copies of a group with a stroke of its own, a Warp with `strokeBounds` measures that stroke and
+/// not those of a member that effects of its own made a group of: a path, or a group with a stroke of
+/// its own. The same holds when all of them have the id 0.
+#[test]
+fn a_stroke_measured_effect_on_copies_leaves_out_members_with_effects_of_their_own() {
+    use vectorcraft_doc::{AppearanceItem, NodeId, StrokeLayer, color::Color, color::Paint};
+    let stroke = |width: f64| AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), width));
+    let grown = || fx("path.offsetPath", json!({"offset": 5}));
+    let path = |id: u64, width: f64| {
+        let paint = vectorcraft_doc::Appearance { items: vec![stroke(width)], ..Default::default() };
+        let mut path = Node::path(NodeId(id), square(), paint);
+        path.appearance.effects = vec![grown()];
+        path
+    };
+    let nested = |[id, inside]: [u64; 2], width: f64| {
+        let mut group = Node::group(NodeId(id), vec![std::sync::Arc::new(path(inside, width))]);
+        group.appearance.items = vec![stroke(width)];
+        group.appearance.effects = vec![grown()];
+        group
+    };
+    let bent = |id: u64, member: Node, own: f64| {
+        let mut group = Node::group(NodeId(id), vec![std::sync::Arc::new(member)]);
+        group.appearance.items = vec![stroke(own)];
+        group.appearance.effects = vec![
+            fx("stylize.dropShadow", json!({})),
+            fx("distort.transform", json!({"moveV": 300, "copies": 1})),
+            fx("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": true})),
+        ];
+        evaluate_container(None, &group).unwrap().geometric_bounds().unwrap()
+    };
+
+    let thin = bent(1, path(2, 1.0), 2.0);
+    assert_eq!([bent(1, path(2, 40.0), 2.0), bent(0, path(0, 40.0), 2.0)], [thin, thin], "a path");
+    assert_ne!(bent(0, path(0, 40.0), 20.0), thin, "the group's own stroke");
+
+    let thin = bent(1, nested([2, 3], 1.0), 2.0);
+    assert_eq!([bent(1, nested([2, 3], 40.0), 2.0), bent(0, nested([0, 0], 40.0), 2.0)], [thin, thin], "a group");
 }
 
 #[test]

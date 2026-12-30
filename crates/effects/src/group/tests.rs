@@ -12279,7 +12279,8 @@ fn a_layers_ruler_guides_stay_last_through_its_effects() {
     assert_eq!(tail(&art), guides);
     assert_eq!(art.children().unwrap().len(), 5, "three groups of the art, then the two guides");
     let mut art = copies.clone();
-    crate::reshape::reshape_leaves(&mut art, &copies.appearance.effects.iter().collect::<Vec<_>>(), &copies.appearance.effects, None);
+    let fx: Vec<_> = copies.appearance.effects.iter().collect();
+    crate::reshape::reshape_leaves(&mut art, &fx, &copies.appearance.effects, crate::reshape::ArtOf::MEMBERS, None);
     assert_eq!(tail(&art), guides);
     assert_eq!(art.children().unwrap().len(), 5, "reshaped as members too");
 

@@ -1250,6 +1250,45 @@ fn a_placed_image_is_told_from_the_members_of_a_blend_step() {
     assert_eq!(told, [false, false]);
 }
 
+/// A Warp with `strokeBounds` after a Transform effect that makes copies measures the lines of the crop
+/// marks of each copy, for a symbol instance and for a group, with an id and with the id 0. It leaves out
+/// the strokes of what the symbol and the group hold.
+#[test]
+fn a_stroke_measured_warp_measures_the_crop_marks_of_copies() {
+    let stroked = |id: u64, width: f64| {
+        let paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), width);
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), paint)
+    };
+    let effects = |measured: bool| {
+        let warp = fx("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": measured}));
+        vec![fx(crate::CROP_MARKS, json!({})), transform(json!({"moveH": 200, "rotate": 45, "copies": 1})), warp]
+    };
+    let bent = |id: u64, grouped: bool, measured: bool| {
+        let art = if grouped {
+            crate::evaluate_container(None, &group(id, vec![stroked(if id == 0 { 0 } else { 900 }, 100.0)], effects(measured)))
+        } else {
+            let mut doc = Document::new(400.0, 400.0);
+            doc.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(stroked(900, 100.0)) });
+            let n = Node { id: NodeId(id), ..instance_of("Mark", &effects(measured)) };
+            crate::reshape::own_effects_art(Some(&doc), &n)
+        };
+        // The two squares, without the marks.
+        let mut squares = vec![];
+        art.unwrap().walk(&mut |n| {
+            if n.path_data().is_some() && n.appearance.has_drawn_fill() {
+                squares.push(n.geometric_bounds().unwrap());
+            }
+        });
+        squares
+    };
+    for (what, grouped) in [("an instance", false), ("a group", true)] {
+        let with_lines = bent(1, grouped, true);
+        assert_eq!(with_lines.len(), 2, "{what}: the original and its copy");
+        assert_eq!(bent(0, grouped, true), with_lines, "{what} with the id 0");
+        assert_ne!(bent(1, grouped, false), with_lines, "{what} without the lines");
+    }
+}
+
 /// A fill's Rasterize image that nothing moves stays with the object, and so does one of several fills
 /// that the object's own Transform effect copies together.
 #[test]
