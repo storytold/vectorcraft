@@ -11768,3 +11768,206 @@ fn shape_builder_regions_of_clip_group_blend_match_expanded() {
     expanded.execute("object.blend.expand", &json!({})).unwrap();
     assert_eq!(live_regions, region_summary(&mut expanded, &[control]));
 }
+
+/// A Blend whose keys are clip groups nested inside a non-clip-input outer clip group: a filled
+/// rectangle clipped by an inner 50x50 mask, the whole inner group clipped by a smaller 40x40
+/// outer mask.
+fn nested_clip_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make nested clip-group blend", |d, _| {
+        let mut mask = |d: &mut Document, x: f64, y: f64, size: f64| {
+            let mut m = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(x, y, x + size, y + size)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            if let NodeKind::Path { clipping, .. } = &mut m.kind {
+                *clipping = true;
+            }
+            m
+        };
+        let mut key = |fx: f64| {
+            let inner = Node::new(
+                d.alloc_id(),
+                NodeKind::Group {
+                    children: vec![
+                        Arc::new(mask(d, fx + 25.0, 25.0, 50.0)),
+                        Arc::new(Node::path(
+                            d.alloc_id(),
+                            craft_geom::shapes::rectangle(Rect::new(fx, 0.0, fx + 100.0, 100.0)),
+                            vectorcraft_doc::Appearance::default_art(),
+                        )),
+                    ],
+                    clip: true,
+                },
+            );
+            Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask(d, fx + 30.0, 30.0, 40.0)), Arc::new(inner)], clip: true })
+        };
+        let children = vec![Arc::new(key(0.0)), Arc::new(key(50.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn shape_builder_regions_of_nested_clip_group_blend_match_expanded() {
+    // The outer mask, smaller than the inner mask, also cuts the evaluated inner clip-group
+    // steps, as it does the expanded steps through their ancestry.
+    let mut live = session();
+    let blend = nested_clip_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[blend]);
+    assert!(!live_regions.is_empty(), "{live_regions:?}");
+
+    let mut expanded = session();
+    let control = nested_clip_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control]));
+}
+
+/// A Blend whose keys are clip groups holding an open filled path, clipped by a 50x50 mask.
+fn open_filled_clip_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make open-filled clip-group blend", |d, _| {
+        let mut key = |fx: f64| {
+            let mut mask = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(fx + 25.0, 25.0, fx + 75.0, 75.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+                *clipping = true;
+            }
+            let open = Node::path(
+                d.alloc_id(),
+                PathData::single(craft_geom::SubPath::polyline(
+                    &[Point::new(fx, 0.0), Point::new(fx + 100.0, 0.0), Point::new(fx + 100.0, 100.0)],
+                    false,
+                )),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(open)], clip: true })
+        };
+        let children = vec![Arc::new(key(0.0)), Arc::new(key(50.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn shape_builder_regions_of_open_filled_clip_group_blend_match_expanded() {
+    // With Don't Fill Open Paths on, the open filled content paints no area, so the clip group
+    // is not one input live either: its member is cut by the mask, as in the expanded control.
+    let mut live = session();
+    let blend = open_filled_clip_blend(&mut live);
+    live.execute("document.setup", &json!({ "dontFillOpenPaths": true })).unwrap();
+    let live_regions = region_summary(&mut live, &[blend]);
+
+    let mut expanded = session();
+    let control = open_filled_clip_blend(&mut expanded);
+    expanded.execute("document.setup", &json!({ "dontFillOpenPaths": true })).unwrap();
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control]));
+}
+
+/// A Blend whose keys are clip groups containing only their clipping path.
+fn mask_only_clip_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make mask-only clip-group blend", |d, _| {
+        let mut key = |mx: f64| {
+            let mut mask = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(mx, 25.0, mx + 50.0, 75.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+                *clipping = true;
+            }
+            Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask)], clip: true })
+        };
+        let children = vec![Arc::new(key(25.0)), Arc::new(key(75.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn shape_builder_regions_of_mask_only_clip_group_blend_match_expanded() {
+    // A clip group with only its mask has no member, so it yields no region live or expanded.
+    let mut live = session();
+    let blend = mask_only_clip_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[blend]);
+    assert!(live_regions.is_empty(), "{live_regions:?}");
+
+    let mut expanded = session();
+    let control = mask_only_clip_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control]));
+}
+
+/// A Blend whose keys are non-clip-input clip groups holding an unfilled compound path: a
+/// 100x100 outer contour with a reversed 20x20 hole, clipped by a 40x40 mask overlapping the hole.
+fn compound_in_clip_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make compound-in-clip-group blend", |d, _| {
+        let mut unfilled = |d: &mut Document, path: PathData| {
+            let mut ap = vectorcraft_doc::Appearance::default_art();
+            ap.set_fill(Paint::None);
+            Node::path(d.alloc_id(), path, ap)
+        };
+        let mut key = |fx: f64| {
+            let mut mask = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(fx + 30.0, 30.0, fx + 70.0, 70.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+                *clipping = true;
+            }
+            let hole = craft_geom::SubPath::polyline(
+                &[Point::new(fx + 60.0, 60.0), Point::new(fx + 60.0, 40.0), Point::new(fx + 40.0, 60.0), Point::new(fx + 40.0, 40.0)],
+                true,
+            );
+            let compound = Node::new(
+                d.alloc_id(),
+                NodeKind::Compound {
+                    children: vec![
+                        Arc::new(unfilled(d, craft_geom::shapes::rectangle(Rect::new(fx, 0.0, fx + 100.0, 100.0)))),
+                        Arc::new(unfilled(d, PathData::single(hole))),
+                    ],
+                    rule: FillRule::NonZero,
+                },
+            );
+            Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(compound)], clip: true })
+        };
+        let children = vec![Arc::new(key(0.0)), Arc::new(key(50.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn shape_builder_regions_of_compound_in_clip_group_blend_match_expanded() {
+    // Cutting the compound as a whole under its fill rule keeps the winding hole where the mask
+    // overlaps it, as in the expanded control.
+    let mut live = session();
+    let blend = compound_in_clip_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[blend]);
+    assert!(!live_regions.is_empty(), "{live_regions:?}");
+
+    let mut expanded = session();
+    let control = compound_in_clip_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control]));
+}

@@ -763,11 +763,9 @@ fn shapes_of<'a>(doc: &'a Document, roots: &[NodeId], take: Take, open_filled_as
             let mut steps = vec![];
             blend_leaves(doc, l, &mut vec![], &mut steps);
             for step in &steps {
-                if let Some((mut p, r)) = if is_clip_input(doc, step) || evaluated_clip_input(doc, step) || mask_only_clip(step) {
-                    clip_area(doc, step)
-                } else {
-                    node_outline(step)
-                } && mappable(&p)
+                if let Some((mut p, r)) =
+                    if is_clip_input(doc, step) || evaluated_clip_input(doc, step) { clip_area(doc, step) } else { node_outline(step) }
+                    && mappable(&p)
                 {
                     if open_filled_as_closed && step.appearance.has_drawn_fill() && !doc.hides_open_fill_of(l.id) {
                         for sp in p.subpaths.iter_mut().filter(|sp| !sp.closed) {
@@ -812,10 +810,12 @@ fn blend_leaves(doc: &Document, n: &Node, masks: &mut Vec<Area>, out: &mut Vec<N
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if n.clips() => {
             // A clip group that paints an area is one input, its clipping path's area, as in the
             // expanded document; other clipping groups give their members cut to the mask.
-            // A generated step of a clip-group key holds only its interpolated clipping path,
-            // which the expanded document still takes as the mask's area.
-            if is_clip_input(doc, n) || evaluated_clip_input(doc, n) || mask_only_clip(n) {
-                out.push(n.clone());
+            if is_clip_input(doc, n) || evaluated_clip_input(doc, n) {
+                if masks.is_empty() {
+                    out.push(n.clone());
+                } else if let Some(cut) = cut_clip_group(doc, n, masks) {
+                    out.push(cut);
+                }
                 return;
             }
             // Evaluated steps share one placeholder id between the group and its children, so
@@ -860,17 +860,28 @@ fn evaluated_paints_area(doc: &Document, n: &Node) -> bool {
             // The canonical evaluated geometry: what the masks inside `n` show of it.
             let mut shown = vec![];
             shown_paths(doc, n, &mut shown);
-            shown.iter().any(|s| s.path.subpaths.iter().any(|sp| sp.closed || po::encloses_area(sp)))
+            shown.iter().any(|s| s.path.subpaths.iter().any(|sp| sp.closed || (po::encloses_area(sp) && fill_closes(doc, n))))
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => !n.clips() && children.iter().any(|c| evaluated_paints_area(doc, c)),
         _ => true,
     }
 }
 
-/// A clip group whose only child is its clipping path: a generated step of a clip-group key,
-/// taken as the mask's area as in the expanded document.
-fn mask_only_clip(n: &Node) -> bool {
-    n.clips() && n.children().is_some_and(|children| children.len() == 1 && n.clipping_path().is_some_and(|mask| mask.id == children[0].id))
+/// Clip group `n` cut to every accumulated outer mask in `masks`, by cutting its clipping
+/// path to each mask in turn, as the expanded document shows it through its full ancestry.
+/// None when a mask hides the clipping path or a cut cannot be made.
+fn cut_clip_group(doc: &Document, n: &Node, masks: &[Area]) -> Option<Node> {
+    let mut cut = n.clone();
+    for mask in masks {
+        let (path, rule) = clip_area(doc, &cut)?;
+        let shape = po::Shape::new(path, rule, 0);
+        let cut_path = clip_to(shape, true, mask, &mut vec![])?.path;
+        let NodeKind::Group { children, .. } = &mut cut.kind else { return None };
+        let child = children.get_mut(n.clipping_path_index()?)?;
+        let child = Arc::make_mut(child);
+        *child.path_data_mut()? = cut_path;
+    }
+    Some(cut)
 }
 
 /// `n` cut to every mask in `masks`, as the expanded document shows it. None when a mask hides
@@ -883,23 +894,14 @@ fn cut_step(n: &Node, masks: &[Area]) -> Option<Node> {
                 let shape = po::Shape::new(path.clone(), *rule, 0);
                 *path = clip_to(shape, true, mask, &mut vec![])?.path;
             }
-            NodeKind::Compound { children, .. } => {
-                let mut kept = vec![];
-                for child in children.iter() {
-                    if let NodeKind::Path { path, rule, .. } = &child.kind {
-                        let shape = po::Shape::new(path.clone(), *rule, 0);
-                        if let Some(shape) = clip_to(shape, true, mask, &mut vec![]) {
-                            let mut child = (**child).clone();
-                            if let NodeKind::Path { path, .. } = &mut child.kind {
-                                *path = shape.path;
-                            }
-                            kept.push(Arc::new(child));
-                        }
-                    } else {
-                        kept.push(Arc::clone(child));
-                    }
-                }
-                *children = kept;
+            NodeKind::Compound { children, rule } => {
+                let subs = children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect();
+                let shape = po::Shape::new(PathData::new(subs), *rule, 0);
+                let cut_path = clip_to(shape, true, mask, &mut vec![])?.path;
+                let template = children.iter().find(|c| c.path_data().is_some())?;
+                let mut child = (**template).clone();
+                *child.path_data_mut()? = cut_path;
+                *children = vec![Arc::new(child)];
             }
             _ => return None,
         }
