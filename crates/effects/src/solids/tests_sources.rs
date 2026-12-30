@@ -2332,6 +2332,83 @@ fn a_member_in_perspective_with_its_own_three_d_effect_builds_from_its_flat_art(
     assert_eq!(left, want, "the member still has its offset to run");
 }
 
+/// The Offset Path of a group in a symbol runs before the plane of an instance in a 3D group: the solid
+/// builds from the 120 pt square that it makes, projected. An object beside it whose fill has an effect does
+/// not change that.
+#[test]
+fn a_solid_builds_from_the_effect_of_a_group_in_a_symbol_as_the_plane_draws_it() {
+    let mut d = document();
+    let grown = with(Node::group(NodeId(30), vec![Arc::new(rect(31, 0.0, 0.0, 100.0, 100.0, 2.0))]), "path.offsetPath", json!({"offset": 10}));
+    let mut rough = rect(32, 40.0, 40.0, 60.0, 60.0, 0.0);
+    rough.appearance.items[0].effects_mut().push(crate::new_effect("path.offsetPath", &json!({"offset": 1})).unwrap());
+    let (near_side, far_side) = (1.0 - 10.0 / 1000.0, 1.0 + 110.0 / 1000.0);
+    let want = Rect::new(-10.0 / near_side, -10.0 / near_side, 110.0 / far_side, 110.0 / near_side);
+    for (name, members) in [("Grown", vec![grown.clone()]), ("Grown beside", vec![grown, rough])] {
+        let symbol = Node::group(NodeId(29), members.into_iter().map(Arc::new).collect());
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(symbol) });
+        let instances = instances_on_planes(name, 1);
+        let art = source::resolve(Some(&d), &instances, "Extrude & Bevel").unwrap();
+        let got = art.geometric_bounds().unwrap();
+        assert!(close(got, want, 1e-3), "{name}: {got:?}, not {want:?}");
+    }
+}
+
+/// Under a 3D effect, the Offset Path of a group with a stroke of its own, and that of a square whose fill
+/// has an effect, run on the page: the plane draws the 100 pt square, and the effect is left on the object.
+#[test]
+fn a_solid_keeps_the_effects_of_objects_that_paint_apart_for_the_page() {
+    let grown = |n: Node| with(n, "path.offsetPath", json!({"offset": 10}));
+    let mut stroked = Node::group(NodeId(30), vec![Arc::new(rect(31, 0.0, 0.0, 100.0, 100.0, 0.0))]);
+    stroked.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+    let mut reshaped = rect(31, 0.0, 0.0, 100.0, 100.0, 0.0);
+    reshaped.appearance.items[0].effects_mut().push(crate::new_effect("path.offsetPath", &json!({"offset": 1})).unwrap());
+    let want = Rect::new(0.0, 0.0, 100.0 / 1.1, 100.0);
+    for (name, member) in [("Stroked group", grown(stroked)), ("Reshaped fill", grown(reshaped))] {
+        let mut d = document();
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(Node::group(NodeId(29), vec![Arc::new(member)])) });
+        let instances = instances_on_planes(name, 1);
+        let art = source::resolve(Some(&d), &instances, "Extrude & Bevel").unwrap();
+        let mut offsets = 0;
+        art.walk(&mut |n| offsets += n.appearance.effects.iter().filter(|e| e.id == "path.offsetPath").count());
+        assert_eq!(offsets, 1, "{name}");
+        let got = art.geometric_bounds().unwrap();
+        assert!(close(got, want, 1e-3), "{name}: {got:?}, not {want:?}");
+    }
+}
+
+/// The clipping path grows before projection when a member inside it has geometry effects on its fill.
+#[test]
+fn a_solid_builds_from_a_clipping_path_reshaped_before_the_plane() {
+    let mut d = document();
+    let clip = with(clipping_path(30, Rect::new(20.0, 20.0, 80.0, 80.0)), "path.offsetPath", json!({"offset": 10}));
+    let mut face = rect(31, 0.0, 0.0, 100.0, 100.0, 0.0);
+    face.appearance.items[0].effects_mut().push(crate::new_effect("path.offsetPath", &json!({"offset": 1})).unwrap());
+    let symbol = Node::new(NodeId(29), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(face)], clip: true });
+    d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(symbol) });
+
+    let instances = instances_on_planes("Clipped", 1);
+    let art = source::resolve(Some(&d), &instances, "Extrude & Bevel").unwrap();
+    let got = art.geometric_bounds().unwrap();
+    let want = Rect::new(10.0 / 1.01, 10.0 / 1.09, 90.0 / 1.09, 90.0 / 1.01);
+    assert!(close(got, want, 1e-3), "{got:?}, expected {want:?}");
+}
+
+/// Revolve is drawn in place of an Extrude & Bevel listed before it, so the errors for the wireframe and the
+/// meshes of an object that can't be built name Revolve. Without the Revolve they name Extrude & Bevel.
+#[test]
+fn errors_name_the_3d_effect_that_builds_the_object() {
+    let d = document();
+    let extruded = with(instance(5, "Missing", Affine::IDENTITY), EXTRUDE, json!({}));
+    let revolved = with(extruded.clone(), crate::REVOLVE, json!({}));
+    for (id, n) in [(EXTRUDE, extruded), (crate::REVOLVE, revolved)] {
+        let errors = [crate::three_d_wireframe_in(Some(&d), &n).unwrap_err(), three_d_meshes_in(Some(&d), &n).unwrap_err()];
+        let label = label_of(id);
+        for error in errors {
+            assert!(error.starts_with(label), "{label}: {error}");
+        }
+    }
+}
+
 /// Symbols that hold several instances of others multiply at each level: the art of one in perspective
 /// is refused at the work limit, not made in full.
 #[test]

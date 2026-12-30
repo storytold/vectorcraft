@@ -1118,11 +1118,26 @@ fn plain_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes
 }
 
 /// [`plain_instance_art`] before the instances left in the art are drawn and the groups inside it pass
-/// on their transparency. A nested instance that `nodes` has no room for is left out of it. `None` when
-/// `nodes` has no room for what the Transform effects of its fills and strokes add on its plane.
+/// on their transparency. The effects of the members of an instance in perspective run before its plane
+/// takes them, except the 3D ones. A nested instance that `nodes` has no room for is left out of it. `None`
+/// when `nodes` has no room for the art added by its members' effects or by the Transform effects of
+/// its fills and strokes on its plane.
 fn placed_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
     let marks = MarkedCharacterStrokes::for_instance(n);
     let mut art = instance_art(doc, n, hook, nodes)?;
+    if n.projection().is_some() {
+        let left = nodes.left();
+        if crate::reshape::shown_copies(&art, false) > left {
+            return None;
+        }
+        let before = art.count_with_masks() as u64;
+        counted_in(nodes, || instance_members_as_drawn(doc, n, &mut art));
+        let counted = left.saturating_sub(nodes.left());
+        let added = (art.count_with_masks() as u64).saturating_sub(before).saturating_sub(counted);
+        if added > 0 && !nodes.charge_count(added) {
+            return None;
+        }
+    }
     let rows = crate::reshape::add_instance_row_effects(doc, n, &mut art);
     crate::reshape::outline_type_with_rows(doc, &mut art, rows);
     MarkedCharacterStrokes::finish(marks, &mut art);
@@ -5310,10 +5325,8 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
     let clip = n.clipping_path_index();
     let Some(ch) = n.children_mut() else { return };
     // The clipping path's own geometry effects shape it before the effects around it do.
-    if let Some(path) = clip.and_then(|k| ch.get_mut(k))
-        && let Some(applied) = replaced(path, || crate::clip::with_clip_effects_applied_while(path, DrawnFrame::take_member))
-    {
-        *path = Arc::new(applied);
+    if let Some(path) = clip.and_then(|k| ch.get_mut(k)) {
+        draw_clip_path(path);
     }
     let mut members = ch.iter_mut().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible).map(|(_, c)| c);
     while let Some(c) = members.next() {
@@ -5360,6 +5373,12 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
         } else {
             draw_member_art(doc, c, masks);
         }
+    }
+}
+
+fn draw_clip_path(path: &mut Arc<Node>) {
+    if let Some(applied) = replaced(path, || crate::clip::with_clip_effects_applied_while(path, DrawnFrame::take_member)) {
+        *path = Arc::new(applied);
     }
 }
 
@@ -5804,16 +5823,113 @@ pub(crate) fn in_symbol_of<T>(n: &Node, f: impl FnOnce() -> T) -> T {
 /// then being plain groups ([`crate::reshape::group_intertwines`]), before the effects of `n`'s
 /// active fill and stroke are added to it ([`crate::reshape::add_instance_row_effects`]). When
 /// those of its fill give the fills of images a shape to paint, an image with a fill that has none of
-/// its own stays as it is: its drawn art would leave that fill out. The same goes for strokes.
+/// its own stays as it is: its drawn art would leave that fill out. The same goes for strokes. The members
+/// of an instance in perspective are drawn for its plane ([`members_before_plane`]).
 pub(crate) fn instance_members_as_drawn(doc: Option<&Document>, n: &Node, art: &mut Node) {
     let (made, outer) = DrawnPlaced::state();
     let (fills, strokes) = crate::reshape::instance_shapes_images(n);
     DRAWN_PLACED.set((made, (outer.0 || fills, outer.1 || strokes)));
     in_symbol_of(n, || {
         crate::reshape::group_intertwines(doc, art);
-        three_d::under_effects(&n.appearance.effects, || members_as_drawn(doc, art));
+        three_d::under_effects(&n.appearance.effects, || {
+            if n.projection().is_some() { members_before_plane(doc, art, true, false) } else { members_as_drawn(doc, art) }
+        });
     });
     DRAWN_PLACED.set((DrawnPlaced::state().0, outer));
+}
+
+/// [`members_as_drawn`] of `art`, flat art that a projection takes next, so that the effects of its
+/// members run before the projection. The Rasterize images of the members get no places
+/// ([`crate::member_images`]), which hold affine maps only. An object with a 3D effect makes its solid from
+/// what the plane draws, so that effect stays, also under the effects of a group around it, and only the
+/// members of a group or layer with one are drawn ([`draw_members_of_solids`]). With `keep_separate_paint`
+/// on, members whose fills and strokes paint apart stay as they are. With `masks` off, the opacity
+/// masks of the members stay as they are ([`members_as_drawn_beside_masks`]).
+pub(crate) fn members_before_plane(doc: Option<&Document>, art: &mut Node, masks: bool, keep_separate_paint: bool) {
+    let draw = || {
+        // The effects of the members of a 3D group run before those of the groups around it.
+        draw_members_of_solids(doc, art, masks);
+        if keep_separate_paint {
+            draw_solid_members(doc, art, masks);
+        } else {
+            draw_members(doc, art, masks);
+            if paints_apart(art) {
+                // The paths made for the fills and strokes of groups carry the effects of those.
+                draw_reshaped_paint(doc, art);
+                draw_members(doc, art, masks);
+            }
+        }
+    };
+    without_places(|| three_d::keeping_three_d_members(draw));
+}
+
+/// Replace each visible group and layer in `n` that has a geometry effect on a fill or stroke of its own by
+/// art in which that fill or stroke is on paths, with its effects ([`evaluate_container`]), and then those
+/// in it. One with a 3D effect stays, with everything in it.
+fn draw_reshaped_paint(doc: Option<&Document>, n: &mut Node) {
+    let clip = n.clipping_path_index();
+    let stays = |c: &Node| !c.visible || !is_container(c) || crate::has_solid(c) || crate::has_revolve(c);
+    for (_, c) in n.children_mut().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != clip && !stays(c)) {
+        let reshaped = c.appearance.items.iter().any(|i| draws(i) && crate::has_geometry(i.effects()));
+        if reshaped && let Some(art) = replaced(c, || evaluate_container(doc, c)) {
+            *c = Arc::new(art);
+        }
+        draw_reshaped_paint(doc, Arc::make_mut(c));
+    }
+}
+
+/// [`draw_solid_members`] of each visible group and layer in `n` that has a 3D effect, at any depth, the
+/// innermost first.
+fn draw_members_of_solids(doc: Option<&Document>, n: &mut Node, masks: bool) {
+    let clip = n.clipping_path_index();
+    let members = n.children_mut().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible && is_container(c));
+    for (_, c) in members {
+        draw_members_of_solids(doc, Arc::make_mut(c), masks);
+        if crate::has_solid(c) || crate::has_revolve(c) {
+            draw_solid_members(doc, Arc::make_mut(c), masks);
+        }
+    }
+}
+
+/// [`draw_members`] of `n`, keeping objects whose fills and strokes paint apart ([`paints_apart`]) as
+/// they are, along with the effects of the groups around them.
+fn draw_solid_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
+    if !paints_apart(n) {
+        draw_members(doc, n, masks);
+        return;
+    }
+    let clip = n.clipping_path_index();
+    let Some(children) = n.children_mut() else { return };
+    if let Some(path) = clip.and_then(|k| children.get_mut(k))
+        && vectorcraft_doc::live::reserve_placement_work(|| 0)
+        && let Some(_frame) = DrawnFrame::enter()
+    {
+        draw_clip_path(path);
+    }
+    for (_, c) in children.iter_mut().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible) {
+        let mut apart = Node::group(c.id, vec![Arc::clone(c)]);
+        if !paints_apart(&apart) {
+            draw_members(doc, &mut apart, masks);
+            if let Some(drawn) = apart.children().and_then(|members| members.first()) {
+                *c = Arc::clone(drawn);
+            }
+        } else if is_container(c) {
+            draw_solid_members(doc, Arc::make_mut(c), masks);
+        }
+    }
+}
+
+/// Does `n` hold a visible group or layer with a fill or stroke of its own that draws, or a visible object
+/// whose fills or strokes have geometry effects? [`members_as_drawn`] makes separate paths of these fills and
+/// strokes, and each path would be a solid of its own under a 3D effect around `n`.
+pub(crate) fn paints_apart(n: &Node) -> bool {
+    n.children().into_iter().flatten().any(|c| c.visible && (own_paint_apart(c) || paints_apart(c)))
+}
+
+/// Is `n`, without the objects in it, one that [`paints_apart`] looks for?
+pub(crate) fn own_paint_apart(n: &Node) -> bool {
+    let reshaped = || n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()));
+    has_own_paint(n) || reshaped() || crate::reshape::has_item_geometry(n)
 }
 
 /// Does the linked opacity mask of `n` hold, at any depth, art other than paths, groups and

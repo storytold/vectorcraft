@@ -565,7 +565,7 @@ impl Resolver<'_> {
         self.nodes.restart_with(left as u64);
         let nodes = &self.nodes;
         let drawn =
-            vectorcraft_doc::live::with_inner_placement_work(&mut left, || (crate::reshape::draw_instance_on_plane(doc, member, h, nodes), 0));
+            vectorcraft_doc::live::with_inner_placement_work(&mut left, || (crate::reshape::draw_instance_on_plane(doc, member, h, nodes, true), 0));
         self.work = MAX_WORK - left;
         if drawn.is_some_and(|(complete, _)| complete) { Ok(()) } else { Err(self.too_much_work()) }
     }
