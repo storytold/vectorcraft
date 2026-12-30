@@ -1,5 +1,6 @@
 use super::align::choice;
 use super::{Arc, Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, json, object_param, ok, selected_roots};
+use crate::cmd::textwrap_results::{warn_dropped, with_dropped};
 
 pub(super) enum Arrange {
     Front,
@@ -89,19 +90,23 @@ pub(super) fn send_to_current_layer(s: &mut Session, _: &Value) -> Result<Value>
     let placed = crate::cmd::intertwine::Placed::leaving(&st.doc, &ids, Some(layer));
     let left = crate::cmd::intertwine::groups_of(&st.doc, &ids);
     let before = (!left.is_empty()).then(|| st.doc.clone());
-    s.edit("Send to Current Layer", |d, sel| {
-        d.keep_template_sources(&ids, |d| -> Result<()> {
-            let moved = d.remove_many(&ids)?;
-            let ch = d.children_mut(Some(layer))?;
-            let at = Node::guide_run_start(ch);
-            ch.splice(at..at, moved);
-            // Members sent out of an Intertwine group leave it as ordinary art.
-            crate::cmd::intertwine::settle_members(d, &placed, &left, before.as_deref())
-        })?;
-        sel.prune(d);
-        Ok(())
+    let ((), wrap_dropped) = with_dropped(|| {
+        s.edit("Send to Current Layer", |d, sel| {
+            d.keep_template_sources(&ids, |d| -> Result<()> {
+                let moved = d.remove_many(&ids)?;
+                let ch = d.children_mut(Some(layer))?;
+                let at = Node::guide_run_start(ch);
+                ch.splice(at..at, moved);
+                // Members sent out of an Intertwine group leave it as ordinary art.
+                crate::cmd::intertwine::settle_members(d, &placed, &left, before.as_deref())
+            })?;
+            sel.prune(d);
+            Ok(())
+        })
     })?;
-    ok()
+    let mut reply = Value::Null;
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 pub(super) fn group(s: &mut Session, _: &Value) -> Result<Value> {

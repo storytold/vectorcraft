@@ -152,6 +152,7 @@ mod retype;
 mod stepandrepeat;
 pub mod textstyles;
 pub(crate) mod textwrap;
+pub use textwrap::{KEPT_SHAPES, NOT_WRAPPED_AGAIN};
 mod textwrap_results;
 pub(crate) mod threads;
 pub mod toast;

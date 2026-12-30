@@ -1550,6 +1550,7 @@ impl<'a> Reader<'a> {
         } else {
             self.drawn_looks += 1;
         }
+        self.note_object_wrap();
         self.leave_type_hidden(object.id);
     }
 
@@ -1775,13 +1776,17 @@ fn shown_type(n: &Node, out: &mut Vec<NodeId>) {
     }
 }
 
-/// `look` stands for `object`: it takes the object's name, visibility, lock and attributes
-/// ([`take_attributes`]).
+/// `look` stands for `object`: it takes the object's name, visibility, lock, attributes
+/// ([`take_attributes`]) and text wrap options, these unless its outline is too large for them
+/// ([`Node::text_wrap_to_give`]).
 pub(super) fn stand_for(look: &mut Node, object: &Node) {
     look.name = object.name.clone().or(look.name.take());
     look.visible = object.visible;
     look.locked = object.locked;
     take_attributes(look, object);
+    if let Some(wrap) = object.text_wrap_to_give([&*look]) {
+        look.extras_mut().wrap = Some(wrap);
+    }
 }
 
 /// A locked fallback group takes the original object's lock. Its members keep only the locks

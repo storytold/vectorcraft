@@ -31,6 +31,7 @@ use super::brushsym::frame_marker;
 use super::clipboard::resources::SwatchChoices;
 use super::edit::{editable_roots, outermost_once, roots_in_paint_order, selected_roots};
 use super::expand::{LEFT_AS_THEY_ARE, before_expanding, report_left_because};
+use super::library::layers::{FLOWS_BETWEEN_LAYERS, join};
 use super::object::{check_shared_masks, transform_character_tiles};
 use super::pathops::Beside;
 use super::textwrap_results::{warn_dropped, with_dropped};
@@ -520,12 +521,12 @@ fn pattern_make(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let edit = switch_or(p, "edit", true, C)?;
     let wanted = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    let (src, flows_between_layers) = joined_objects(&s.doc()?.doc, &roots);
     let name = s.edit("Make Pattern", |d, sel| {
         let name = match &wanted {
             Some(n) => unique_pattern_name(d, n),
             None => next_pattern_name(d),
         };
-        let src: Vec<Arc<Node>> = roots.iter().filter_map(|id| d.node(*id).cloned()).map(Arc::new).collect();
         let art: Vec<Arc<Node>> = copies(d, &src)?.into_iter().map(Arc::new).collect();
         let mut def = PatternDef::sized_to_art(&name, art, d);
         def.tile_type = tt;
@@ -541,7 +542,17 @@ fn pattern_make(s: &mut Session, p: &Value) -> Result<Value> {
         let layer = editing(s).map(|e| e.layer);
         after_edit_mode(s, layer)?;
     }
+    if flows_between_layers {
+        s.note_settled_warning(FLOWS_BETWEEN_LAYERS);
+    }
     Ok(json!({ "name": name }))
+}
+
+/// The objects `ids` of `d`, in paint order, as the art of a tile, without the text wrap options that would
+/// make type flow around an object that was on another layer, and whether some still can ([`join`]).
+fn joined_objects(d: &Document, ids: &[NodeId]) -> (Vec<Arc<Node>>, bool) {
+    let (art, flows_between_layers) = join(d, ids.iter().filter_map(|id| d.node(*id).cloned()).collect());
+    (art.into_iter().map(Arc::new).collect(), flows_between_layers)
 }
 
 /// `pattern.new`: a pattern with no art and its swatch, as one undo step.
@@ -632,7 +643,8 @@ fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = readable_roots(s, p, C)?;
     let d = &s.doc()?.doc;
     let def = d.pattern(&name).ok_or_else(|| bad(C, format!("no pattern `{name}`")))?;
-    let (src, marked) = tile_and_art(roots.iter().filter_map(|id| d.node(*id).cloned()).map(Arc::new).collect());
+    let (src, flows_between_layers) = joined_objects(d, &roots);
+    let (src, marked) = tile_and_art(src);
     if src.is_empty() {
         return Err(bad(C, "select the art for the pattern tile"));
     }
@@ -668,6 +680,9 @@ fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
+    if flows_between_layers {
+        s.note_settled_warning(FLOWS_BETWEEN_LAYERS);
+    }
     Ok(json!({ "name": name }))
 }
 

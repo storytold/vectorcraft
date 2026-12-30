@@ -13,6 +13,31 @@ use crate::command_sets::{find_selects, only_finds};
 use crate::interaction::MeshPickSnapshot;
 use crate::journaled_file_query;
 
+/// Add `warning` to the `warning` of a command's reply `fields`, and to its `warningDetails` when it lists
+/// some, unless it is there. False, changing nothing, when `warning` is no text.
+fn add_warning(fields: &mut serde_json::Map<String, Value>, warning: &str) -> bool {
+    match fields.get_mut("warning") {
+        Some(Value::String(existing)) => {
+            if !existing.contains(warning) {
+                if !existing.is_empty() {
+                    existing.push_str("; ");
+                }
+                existing.push_str(warning);
+            }
+        }
+        None | Some(Value::Null) => {
+            fields.insert("warning".into(), Value::String(warning.into()));
+        }
+        _ => return false,
+    }
+    if let Some(details) = fields.get_mut("warningDetails").and_then(Value::as_array_mut).filter(|list| !list.is_empty())
+        && !details.iter().any(|detail| detail.as_str() == Some(warning))
+    {
+        details.push(Value::String(warning.into()));
+    }
+    true
+}
+
 /// A command's result `r` with the warnings of the edits it made and of the previews that settling
 /// an interaction applied before it ran: `previewWarning` holds them, and `warning` too when the command gives none of its
 /// own, so the status bar shows the command's own warning when there is one. A null result becomes
@@ -271,40 +296,22 @@ impl Session {
             r => r,
         };
         // A top-level command may have noticed a change to the available fonts before the
-        // window's next poll. Report the lost range to automation too, in replies to actual edits
-        // or font refreshes. Hybrid commands' query results may be used as dialog parameters,
-        // so even an object reply to a read must keep its exact schema.
+        // window's next poll. Report the lost range, and area type that kept its wrap shapes, to
+        // automation too, in replies to actual edits or font refreshes. Hybrid commands' query
+        // results may be used as dialog parameters, so even an object reply to a read must keep
+        // its exact schema.
         if self.depth == 0
             && let Some(uid) = self.active().map(|st| st.uid)
-            && self.font_reflow_selection_lost.contains(&uid)
+            && (self.font_reflow_selection_lost.contains(&uid) || self.type_wrap_warnings.contains_key(&uid))
             && (crate::refreshes_fonts(id)
                 || (font_warning_revision != self.active().map(|st| (st.uid, st.revision)) && find_command(id).is_some_and(|spec| spec.journal)))
             && let Ok(Value::Object(fields)) = &mut r
         {
-            let warning = cmd::FONT_REFLOW_SELECTION_WARNING;
-            let reported = match fields.get_mut("warning") {
-                Some(Value::String(existing)) => {
-                    if !existing.contains(warning) {
-                        if !existing.is_empty() {
-                            existing.push_str("; ");
-                        }
-                        existing.push_str(warning);
-                    }
-                    true
-                }
-                None | Some(Value::Null) => {
-                    fields.insert("warning".into(), Value::String(warning.into()));
-                    true
-                }
-                _ => false,
-            };
-            if reported {
-                if let Some(details) = fields.get_mut("warningDetails").and_then(Value::as_array_mut).filter(|list| !list.is_empty())
-                    && !details.iter().any(|detail| detail.as_str() == Some(warning))
-                {
-                    details.push(Value::String(warning.into()));
-                }
+            if self.font_reflow_selection_lost.contains(&uid) && add_warning(fields, cmd::FONT_REFLOW_SELECTION_WARNING) {
                 self.font_reflow_selection_lost.remove(&uid);
+            }
+            if self.type_wrap_warnings.get(&uid).is_some_and(|warning| add_warning(fields, warning)) {
+                self.type_wrap_warnings.remove(&uid);
             }
         }
         r

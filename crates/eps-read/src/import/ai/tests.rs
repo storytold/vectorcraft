@@ -555,6 +555,26 @@ fn a_drawn_look_keeps_its_objects_tags() {
     assert_eq!(tags(&a[0]), ("https://example.com/n".to_string(), vec![tag("own", "L"), tag("sku", "N-1")]));
 }
 
+/// The text wrap options of an object whose drawn look stands for it stay with the look. Later wraparound
+/// type used as a mask flows around the look, so it does not clip, with a warning, as after any other object
+/// with options.
+#[test]
+fn a_drawn_look_keeps_its_objects_text_wrap() {
+    let square = masked(20.0);
+    let styled = |dict: &str| format!("0 Ae\nu\n{square}U\n9 () XW\n{}{dict}1 (Gone style) XW\n", on_hidden_lines(&square));
+    let area = wrapped_area("7");
+    let options = wrap_dictionary(&["12.5 /Real (AI11TextWrapOffset) ,", "1 /Bool (AI11TextWrapInvert) ,"]);
+    for (dict, wrap) in [("", None), (options.as_str(), Some(vectorcraft_doc::TextWrap { offset: 12.5, invert: true }))] {
+        let r = read_ok(&layer(&styled(dict)));
+        let a = art(&r.doc);
+        assert_eq!(a.iter().map(|n| (matches!(n.kind, NodeKind::Group { .. }), wrap_of(n))).collect::<Vec<_>>(), [(true, wrap)]);
+
+        let path = format!("{}h W n\n", rect_path(0.0, 0.0, 80.0, 80.0));
+        let r = legacy_read(&format!("q\n{path}{}*w\n{area}{square}*W\nQ\n", styled(dict)));
+        assert_eq!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), wrap.is_some(), "{:?}", r.warnings);
+    }
+}
+
 /// A clipping subpath on `%_` lines in a drawn look leaves with the fill read apart from it.
 #[test]
 fn a_hidden_clipping_paths_fill_leaves_the_look_with_it() {

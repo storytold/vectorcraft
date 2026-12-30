@@ -912,11 +912,104 @@ mod tests {
                     Ok((d.insert(layer, usize::MAX, group)?.0, member_id, out_id))
                 })
                 .unwrap();
-            run(&mut s, "layer.move", json!({"ids": [out], "target": group, "place": "above"}));
+            let reply = run(&mut s, "layer.move", json!({"ids": [out], "target": group, "place": "above"}));
+            assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), "{reply}");
             assert_eq!((wrap_of(&s, member), wrap_of(&s, out)), (None, Some(WRAP)), "opacity {opacity}");
             let left = s.doc().unwrap().doc.node(NodeId(group)).map(|n| n.extras().wrap);
             assert_eq!(left, (opacity < 1.0).then_some(None), "opacity {opacity}: a group with an opacity stays");
         }
+    }
+
+    /// An Intertwine group counts as its frame for the type below, and the objects that are outside it after
+    /// the move count by their outlines. When the outline of its last member or of the object that left is
+    /// too much work for all the area type below, that object has no text wrap after the move, whether the
+    /// options were its own or the group's. The small object keeps the options it takes.
+    #[test]
+    fn an_object_from_an_intertwine_group_loses_a_text_wrap_past_the_work_limit() {
+        use std::sync::Arc;
+
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::text::{MAX_TAKEN_WRAP, MAX_WRAP_WORK};
+        use vectorcraft_doc::{Appearance, Node};
+
+        // An outline small enough to take the options of the group.
+        let anchors = MAX_TAKEN_WRAP - 1000;
+        let cases = [
+            ("the last member takes the group's", false, Some(WRAP), None, 1.0),
+            ("the last member has its own", false, None, Some(OTHER), 1.0),
+            ("the last member of a group that stays has its own", false, None, Some(OTHER), 0.5),
+            ("the moved object takes the group's", true, Some(WRAP), None, 1.0),
+        ];
+        for (name, large_leaves, of_group, own, opacity) in cases {
+            let (mut s, t, _) = type_page();
+            let (group, large, small) = s
+                .edit("Add", |d, _| {
+                    let layer = d.default_layer();
+                    let text = d.node(NodeId(t)).unwrap().clone();
+                    for _ in 0..=MAX_WRAP_WORK / anchors {
+                        let copy = d.reid(&text);
+                        d.insert(layer, 1, copy)?;
+                    }
+                    let mut large = Node::path(d.alloc_id(), zigzag(anchors), Appearance::default_art());
+                    large.extras_mut().wrap = own;
+                    let small = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 450.0, 10.0, 460.0)), Appearance::default_art());
+                    let (large_id, small_id) = (large.id.0, small.id.0);
+                    let mut group = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(large), Arc::new(small)] });
+                    group.extras_mut().wrap = of_group;
+                    group.opacity = opacity;
+                    Ok((d.insert(layer, usize::MAX, group)?.0, large_id, small_id))
+                })
+                .unwrap();
+            let steps = s.doc().unwrap().history.undo.len();
+            let out = if large_leaves { large } else { small };
+            let reply = run(&mut s, "layer.move", json!({"ids": [out], "target": group, "place": "above"}));
+            assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), "{reply}");
+            assert_eq!((wrap_of(&s, large), wrap_of(&s, small)), (None, of_group), "{name}");
+            let d = &s.doc().unwrap().doc;
+            assert_eq!(d.node(NodeId(group)).is_some(), opacity < 1.0, "{name}: a group with an opacity stays");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{name}: one undo step");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!([group, large, small].map(|id| wrap_of(&s, id)), [of_group, own, None], "{name}: undone");
+        }
+    }
+
+    #[test]
+    fn a_small_wrap_inside_an_intertwine_member_survives_the_work_limit() {
+        use std::sync::Arc;
+
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::text::{MAX_TAKEN_WRAP, MAX_WRAP_WORK};
+        use vectorcraft_doc::{Appearance, Node};
+
+        let (mut s, t, _) = type_page();
+        let (group, member, large, small, out) = s
+            .edit("Add", |d, _| {
+                let layer = d.default_layer();
+                let text = d.node(NodeId(t)).unwrap().clone();
+                for _ in 0..MAX_WRAP_WORK / MAX_TAKEN_WRAP {
+                    let copy = d.reid(&text);
+                    d.insert(layer, 1, copy)?;
+                }
+                let mut large = Node::path(d.alloc_id(), zigzag(MAX_TAKEN_WRAP), Appearance::default_art());
+                let mut small = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(150.0, 100.0, 250.0, 200.0)), Appearance::default_art());
+                large.extras_mut().wrap = Some(WRAP);
+                small.extras_mut().wrap = Some(OTHER);
+                let (large_id, small_id) = (large.id.0, small.id.0);
+                let mut member = Node::group(d.alloc_id(), vec![Arc::new(large), Arc::new(small)]);
+                member.extras_mut().wrap = Some(WRAP);
+                let out = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 450.0, 10.0, 460.0)), Appearance::default_art());
+                let (member_id, out_id) = (member.id.0, out.id.0);
+                let mut group = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(member), Arc::new(out)] });
+                group.extras_mut().wrap = Some(WRAP);
+                Ok((d.insert(layer, usize::MAX, group)?.0, member_id, large_id, small_id, out_id))
+            })
+            .unwrap();
+
+        let reply = run(&mut s, "layer.move", json!({"ids": [out], "target": group, "place": "above"}));
+        assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), "{reply}");
+        assert!(s.doc().unwrap().doc.node(NodeId(group)).is_none());
+        assert_eq!([member, large, small].map(|id| wrap_of(&s, id)), [None, None, Some(OTHER)]);
+        assert_eq!(wrap_of(&s, out), Some(WRAP), "the small object that left keeps the options it takes along");
     }
 
     /// A cross-layer move refreshes both layers within one budget. Only the largest outline

@@ -5107,6 +5107,46 @@ mod tests {
         }
     }
 
+    /// Area type wraps around the wrap objects above it in its top-level layer. Type above such an object or in
+    /// another layer does not, and neither does type above it in a group with options.
+    #[test]
+    fn area_type_wraps_only_around_the_objects_above_it_in_its_layer() {
+        let wrap = |mut n: Node| {
+            n.extras_mut().wrap = Some(Default::default());
+            n
+        };
+        let rect = |side| craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, side, side));
+        let square = || wrap(Node::path(NodeId(41), rect(10.0), Default::default()));
+        let text = || {
+            let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+            t.kind = TextKind::Area { frame: rect(50.0) };
+            Node::new(NodeId(40), NodeKind::Text(Box::new(t)))
+        };
+        let group = |art: Vec<Node>| wrap(Node::group(NodeId(42), art.into_iter().map(Arc::new).collect()));
+        let cases = [
+            ("type below", vec![vec![text(), square()]], vec![NodeId(41)]),
+            ("type above", vec![vec![square(), text()]], vec![]),
+            ("type in the layer below", vec![vec![text()], vec![square()]], vec![]),
+            ("type below a group", vec![vec![text(), group(vec![square()])]], vec![NodeId(41), NodeId(42)]),
+            ("type above in a group", vec![vec![group(vec![square(), text()])]], vec![]),
+        ];
+        for (what, layers, wrapped) in cases {
+            let mut doc = Document::new(200.0, 100.0);
+            doc.layers = (50..)
+                .zip(layers)
+                .map(|(id, art)| {
+                    let mut layer = Node::layer(NodeId(id), "", vectorcraft_doc::LayerColor::Preset(0));
+                    layer.children_mut().unwrap().extend(art.into_iter().map(Arc::new));
+                    Arc::new(layer)
+                })
+                .collect();
+            let sources: HashSet<NodeId> = vectorcraft_doc::text::wrap_ids_with_area_type_below(&doc).collect();
+            let wraps = |id: &NodeId| doc.node(*id).is_some_and(|n| wraps_drawn(&doc, n, &sources));
+            let found: Vec<_> = [NodeId(41), NodeId(42)].into_iter().filter(wraps).collect();
+            assert_eq!(found, wrapped, "{what}");
+        }
+    }
+
     /// A waiting blend takes the text wrap options its drawn steps share. The steps stay where area
     /// type wraps around them or only some of the steps have options.
     #[test]

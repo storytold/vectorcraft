@@ -10247,8 +10247,11 @@ holds. A member moved out of the group (also by
 becomes a plain group of that member when the group has an opacity, blending, appearance, opacity mask, lock or hidden
 state of its own, or a text wrap that the member cannot take because it is hidden or its outline is over the limit
 under "Text Wrap around groups". When the outlines of such plain groups are too much work for the area type
-below them, the largest ones lose their text wrap, and the member replaces a group that has nothing else of its own. A
-group left with none is removed. Each of these happens in the move's undo step.
+below them, the largest ones lose their text wrap, and the member replaces a group that has nothing else of its own. So
+do a last member that replaces its group and an object that is moved out: an Intertwine group counts as its frame
+there, and these count by their own outlines. If removing a group's wrap exposes wraps inside it, the largest of
+those are removed only as needed. When a wrap is removed to fit the work limit, the command reply and status bar
+show a Text Wrap warning. A group left with no members is removed. These changes happen in the move's undo step.
 
 Commands that would put other art in an Intertwine group, or in a group inside it, refuse the same objects with the same
 error, and leave the document and its undo history as they were:
@@ -12600,7 +12603,8 @@ one step. A brush deleted while its dialog is open still gives an error on appro
 or the same selection, takes as a new scatter or art brush's art and as a new pattern brush's side tile. Several
 objects become one group, each taken once and in their stacking order whatever order `ids` lists them in, and a path in
 a compound path stands for the outermost compound path it is in. `art` is `null` when nothing is selected or `ids` is
-empty; an id that names no object is an error. In the app, the
+empty; an id that names no object is an error. The reply also has a `warning` when area type in the art can flow around
+an object that was on another layer. In the app, the
 Brushes panel's New Brush button, its menu's New Brush… and art dropped on the panel open New Brush
 (`ui.newBrush {ids?}`, dialog `newBrush`, field `type`). Scatter, art and pattern need art. OK opens that type's
 Brush Options for the new brush; for a scatter, art or pattern brush they preview the art from `brush.selectionArt`.
@@ -19642,7 +19646,8 @@ VectorCraft's own:
   that was not found. The files placed before it stay, unless a step closed or reverted the document. When the whole
   batch ends in an error, such as the replay memory limit, the placed groups are taken back.
 - The file is closed after it is placed or fails, so its row keeps what `document.open` warned of as `warnings`, with a
-  line for each linked file that was not found. After a batch from the dialog, a message lists the first 10 warnings
+  line for each linked file that was not found. The row also warns when area type can flow around a wrap object
+  that was on another layer before placement. After a batch from the dialog, a message lists the first 10 warnings
   and counts the rest. It leaves out a warning that a listed error already gives.
 
 The row of each placed file gives the group's id as `placed`. A step for a later file that edits the document, such as
@@ -26938,6 +26943,14 @@ the clipping path like the other paths. It drops the options of a hidden group a
 count with their own options, those of a shown compound path or live object they are in, or those of a shown group around
 the hidden one.
 
+Area type wraps only around the wrap objects of its own top-level layer. When art of several layers goes together into one
+layer or one piece of art, a wrap object that would change the lines of type from another layer there loses its text
+wrap options. This applies to `file.place` of a document or page (linked or an editable copy), to breaking the link of a
+placed document, to `action.batch` that places files, to the art of `symbol.new`, `symbol.duplicateLinked`, `symbol.update`,
+`object.pattern.make` and `object.pattern.replaceArt`, and to art taken for a brush, a graph design or a 3D graphic. An
+object that also changes the lines of type of its own layer keeps its options, and so does one that holds area type. The
+result then has a warning that type can flow around an object that was on another layer. The original art does not change.
+
 The image that Rasterize makes of several objects or of a group, and the path that Stencil Bridges makes, have options by
 the same rule as a Pathfinder result. With `clippingMask`, the clip group that Rasterize returns as `id` has them, and
 the image in it (`imageId`) has none. The originals that Stencil Bridges can keep in a hidden layer have their options
@@ -30602,12 +30615,18 @@ and does so by itself when one changed. During ordinary font polling and font re
 previews, the Type tool's caret and selected characters follow their position in a threaded story when it reflows.
 Select All keeps the whole story selected. At a shared frame boundary, the caret can follow an editable neighboring
 frame. Undo and Redo place the caret within the text of the restored frame when editing continues. If a caret or partial
-range can no longer be edited in one frame, the selection ends and `text.rescanFonts` and `text.addFontFiles` return a `warning` asking the user
-to select the text again.
+range can no longer be edited in one frame during a font refresh, the selection ends and the reply's `warning`
+asks the user to select the text again.
 When another command first notices the change, the warning is logged. A drawing edit's object reply can include the
 pending warning; queries and other reply shapes keep their schemas. The warning remains available for the next
 compatible reply or the desktop status bar. A successful batch also shows a font refresh's request to select the text
 again alongside any earlier command warning.
+When area type of the active document keeps the shapes it wraps around, because wrapping it again in the changed fonts
+takes too much work, the reply also warns about the retained wraps. These warnings apply to `text.rescanFonts`,
+`text.addFontFiles`, `text.useDocumentFonts`, `document.installFont` and `document.removeInstalledFont` when they
+refresh the fonts, and to `proof.installPack` and `proof.removePack` when they lay out type before returning.
+When both warnings apply, `warning` joins the reflow messages with `; ` and `warningDetails` lists each separately.
+When another command first notices the change, the next compatible reply or the desktop status bar shows the warning.
 
 `text.similarFonts {family, limit?}` gives the families `text.fontList` lists in the order a font menu's Show Similar
 Fonts lists them (the ≈ button on a family's row; the ≈ chip under the filters clears it): `{family, families}`, with
@@ -30702,7 +30721,7 @@ they are, in VectorCraft only, while a document that needs them is open. It take
 active document uses that aren't installed, copies and installs nothing, adds no undo step and doesn't mark the document
 as modified.
 
-- `text.useDocumentFonts {}` returns `{fonts: [{family, style, file, drawnFrom?}], notes, warning?}`.
+- `text.useDocumentFonts {}` returns `{fonts: [{family, style, file, drawnFrom?}], notes, warning?, warningDetails?}`.
 - `document.open {path, loadDocumentFonts: true}` loads the fonts as the document opens. It adds `documentFonts` to
   the reply only when it loaded fonts and includes search notes in `warnings`. The `loadDocumentFonts` preference
   supplies the option when it is omitted. The command skips a missing folder or one outside the automation read roots.

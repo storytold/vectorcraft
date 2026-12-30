@@ -1233,6 +1233,38 @@ fn clipboard_font_refresh_keeps_the_warning_for_layers_past_the_wrap_limit() {
     assert_new_copy_clears_wrap_warning(&mut s);
 }
 
+/// Area type in the layers that keeps its stored wrap shapes when the fonts change, because wrapping it again
+/// takes too much work, gives a warning once: in the reply of Refresh Font List, or for the status bar when
+/// the document is laid out by itself. Type that is wrapped again gives none.
+#[test]
+fn layers_past_the_wrap_limit_warn_when_the_fonts_change() {
+    if !crate::tests::in_own_process("tests::library_type::layers_past_the_wrap_limit_warn_when_the_fonts_change") {
+        return;
+    }
+    for (art, warning) in [(art_past_the_wrap_limit(), Some(cmd::textwrap::KEPT_SHAPES)), (wrapped_art(1000), None)] {
+        for by_command in [true, false] {
+            let mut s = session();
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().clone_from(&art);
+            d.drop_lookup_cache();
+            d.type_measured.set(0);
+            let mut given = || {
+                if by_command {
+                    let reply = run(&mut s, "text.rescanFonts", json!({}));
+                    assert!(reply.get("warningDetails").is_none(), "{reply}");
+                    reply["warning"].as_str().map(String::from)
+                } else {
+                    assert_eq!(s.poll_fonts_with_warning().1, None, "no selection was lost");
+                    s.take_type_wrap_warning().map(String::from)
+                }
+            };
+            assert_eq!([given(), given()], [warning.map(String::from), None], "by command: {by_command}");
+            let shown = text_of(&doc(&s).layers[0].children().unwrap()[0]).wrap[0].path.bounds().unwrap().width();
+            assert_eq!(shown < STORED - 1.0, warning.is_none(), "by command: {by_command}");
+        }
+    }
+}
+
 #[test]
 fn added_wrap_without_inline_art_leaves_unrelated_symbol_type_unmeasured() {
     let mut d = Document::new(200.0, 200.0);

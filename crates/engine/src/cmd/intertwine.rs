@@ -22,7 +22,7 @@
 //! <https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/create-intertwined-objects.html>).
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Point, SubPath};
@@ -501,10 +501,10 @@ impl Placed {
 /// A group with one member and something of its own, or text wrap options that the member does not take
 /// ([`gives_way`]), becomes a plain group of that member instead, keeping its id and all it has but its
 /// visible Pathfinder effects, which do nothing on an Intertwine group. The other members keep their
-/// areas. `before` is the document before the edit, needed when `left` is not empty: plain groups whose
-/// outlines are too much work for the type below them lose their text wrap options
-/// ([`fit_plain_wraps`]). An error, before anything is settled, when the opacity masks for the paths
-/// that left compound paths would hold too many objects.
+/// areas. `before` is the document before the edit, needed when `left` is not empty: plain groups, last
+/// members and objects that left, whose outlines are too much work for the type below them, lose their
+/// text wrap options ([`fit_plain_wraps`]). An error, before anything is settled, when the opacity masks
+/// for the paths that left compound paths would hold too many objects.
 pub(crate) fn settle_members(d: &mut Document, placed: &[Placed], left: &[NodeId], before: Option<&Document>) -> Result<()> {
     let taken_out = placed.iter().filter_map(|p| p.from.filter(|_| !super::object::in_compound(d, p.id)));
     super::object::check_mask_copies(d, taken_out)?;
@@ -529,17 +529,21 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[Placed], left: &[NodeId
     for g in kept {
         let enclosing = super::live::in_knockout_group(d, g);
         let n = d.node_mut(g).ok_or(EngineError::NoNode(g))?;
-        if n.extras().wrap.is_some() {
+        if n.holds_text_wrap() {
             wrapped.push((g, bare(n)));
         }
         n.knockout = vectorcraft_doc::live::group_knockout(n, enclosing);
         make_plain(n);
     }
+    let last_members: Vec<NodeId> = lone.iter().filter_map(|g| d.node(*g)?.children()?.first().map(|c| c.id)).collect();
     replace_groups(d, &lone)?;
-    if let Some(before) = before
-        && !wrapped.is_empty()
-    {
-        fit_plain_wraps(before, d, wrapped)?;
+    if let Some(before) = before {
+        let moved = placed.iter().filter(|p| p.from.is_some_and(|f| left.contains(&f))).map(|p| p.id);
+        let free = last_members.into_iter().chain(moved);
+        wrapped.extend(free.filter(|id| d.node(*id).is_some_and(Node::holds_text_wrap)).map(|id| (id, false)));
+        if !wrapped.is_empty() {
+            fit_plain_wraps(before, d, &wrapped)?;
+        }
     }
     Ok(())
 }
@@ -582,56 +586,135 @@ fn make_plain(n: &mut Node) {
     }
 }
 
-/// Drop wraps from plain groups in `wrapped` with area type below them in their layer, largest
-/// outlines first, until the refresh from `before` to `d` fits in one budget. Leave all wraps in
-/// place if dropping every eligible wrap still exceeds the budget. A group marked true has nothing
-/// else of its own.
-fn fit_plain_wraps(before: &Document, d: &mut Document, wrapped: Vec<(NodeId, bool)>) -> Result<()> {
+/// Text wrap options that [`fit_plain_wraps`] can take off.
+#[derive(Clone, Copy)]
+struct PlainWrap {
+    /// The size of the object's outline.
+    units: usize,
+    id: NodeId,
+    /// Whether the object is a group that its one member replaces.
+    bare: bool,
+    /// The index of the root that the object is, or is in ([`find_plain_wraps`]).
+    root: usize,
+}
+
+/// Drop the wraps of `roots` in the order of [`plain_wrap_order`] until the refresh fits. Each root
+/// is marked true when it is a group that its member replaces. Keep the original wraps if the
+/// refresh still exceeds the budget after all of them are gone.
+fn fit_plain_wraps(before: &Document, d: &mut Document, roots: &[(NodeId, bool)]) -> Result<()> {
     use super::textwrap::WrapRefreshBudget;
-    use vectorcraft_doc::text::{wrap_ids_with_area_type_below, wrap_outline_units};
 
     if WrapRefreshBudget::fits(before, d) {
         return Ok(());
     }
-    let with_text_below: HashSet<_> = wrap_ids_with_area_type_below(d).collect();
-    let mut ranked: Vec<_> = wrapped
-        .into_iter()
-        .filter(|(g, _)| with_text_below.contains(g))
-        .filter_map(|(g, bare)| {
-            let units = wrap_outline_units(d.node(g)?);
-            (units > 0).then_some((units, g, bare))
-        })
-        .collect();
-    ranked.sort_by_key(|&(units, _, _)| std::cmp::Reverse(units));
-    let fits_without = |count: usize| -> Result<bool> {
-        let mut trial = d.clone();
-        drop_plain_wraps(&mut trial, &ranked[..count])?;
-        Ok(WrapRefreshBudget::fits(before, &trial))
-    };
-    let mut high = ranked.len();
-    if high == 0 || !fits_without(high)? {
+    let order = plain_wrap_order(d, roots)?;
+    if order.is_empty() {
         return Ok(());
     }
-    let mut low = 1usize;
+    let without = |count: usize| -> Result<Option<Document>> {
+        let mut trial = d.clone();
+        drop_plain_wraps(&mut trial, &order[..count])?;
+        Ok(WrapRefreshBudget::fits(before, &trial).then_some(trial))
+    };
+    // A longer prefix can expose costlier wraps. This tries up to 32 prefixes in order, then uses
+    // logarithmically many trials by doubling and narrowing the interval.
+    let (mut low, mut high) = (1usize, 1usize);
+    let mut fitting = loop {
+        if let Some(trial) = without(high)? {
+            break trial;
+        }
+        if high == order.len() {
+            return Ok(());
+        }
+        low = high + 1;
+        high = if high < 32 { low } else { high.saturating_mul(2).min(order.len()) };
+    };
     while low < high {
         let mid = low.midpoint(high);
-        if fits_without(mid)? {
+        if let Some(trial) = without(mid)? {
             high = mid;
+            fitting = trial;
         } else {
             low = mid + 1;
         }
     }
-    drop_plain_wraps(d, &ranked[..low])
+    *d = fitting;
+    super::textwrap_results::note_dropped(true);
+    Ok(())
 }
 
-/// Take the text wrap options off the groups `ranked` (each with the size of its outline). The member
-/// of one marked true goes in its place.
-fn drop_plain_wraps(d: &mut Document, ranked: &[(usize, NodeId, bool)]) -> Result<()> {
+/// The wraps of `roots` with area type below them, largest outlines first. The wraps that an object
+/// hides while it has its own come after it, in the place that their outlines give them among the
+/// ones that are left.
+fn plain_wrap_order(d: &Document, roots: &[(NodeId, bool)]) -> Result<Vec<PlainWrap>> {
+    use std::cmp::Reverse;
+
+    let mut staged = d.clone();
+    let mut found = find_plain_wraps(d, roots);
+    let shown = found.len();
+    // The indexes of the wraps that dropping each one exposes.
+    let mut exposes: Vec<Vec<usize>> = vec![vec![]; shown];
+    let mut from = 0;
+    while from < found.len() {
+        let round = &found[from..];
+        let inside: Vec<(NodeId, bool)> = round
+            .iter()
+            .map(|w| {
+                let member = staged.node(w.id).filter(|_| w.bare).and_then(|n| Some(n.children()?.first()?.id));
+                (member.unwrap_or(w.id), false)
+            })
+            .collect();
+        drop_plain_wraps(&mut staged, round)?;
+        let next = found.len();
+        for wrap in find_plain_wraps(&staged, &inside) {
+            exposes[from + wrap.root].push(found.len());
+            exposes.push(vec![]);
+            found.push(wrap);
+        }
+        from = next;
+    }
+    let ranked = |i: usize| (found[i].units, Reverse(i));
+    let mut ready: BinaryHeap<_> = (0..shown).map(ranked).collect();
+    let mut order = Vec::with_capacity(found.len());
+    while let Some((_, Reverse(i))) = ready.pop() {
+        order.push(found[i]);
+        ready.extend(exposes[i].iter().map(|&inner| ranked(inner)));
+    }
+    Ok(order)
+}
+
+/// The wraps of `roots` with area type below them: a root's own wrap when area type is below it,
+/// otherwise those of the objects inside it that the type sees.
+fn find_plain_wraps(d: &Document, roots: &[(NodeId, bool)]) -> Vec<PlainWrap> {
+    use vectorcraft_doc::text::{wrap_ids_with_area_type_below, wrap_outline_units};
+
+    let with_text_below: HashSet<_> = wrap_ids_with_area_type_below(d).collect();
+    let bare_groups: HashSet<_> = roots.iter().filter_map(|&(id, bare)| bare.then_some(id)).collect();
+    let mut seen = HashSet::new();
+    let mut found = vec![];
+    for (root, &(id, _)) in roots.iter().enumerate() {
+        let Some(n) = d.node(id) else { continue };
+        let own = with_text_below.contains(&id);
+        n.walk(&mut |c| {
+            if (c.id == id || !own) && with_text_below.contains(&c.id) && seen.insert(c.id) {
+                let units = wrap_outline_units(c);
+                if units > 0 {
+                    found.push(PlainWrap { units, id: c.id, bare: bare_groups.contains(&c.id), root });
+                }
+            }
+        });
+    }
+    found
+}
+
+/// Take the objects' own text wrap options off. The member of a `bare` group goes in its place.
+fn drop_plain_wraps(d: &mut Document, wraps: &[PlainWrap]) -> Result<()> {
     let mut replace = Vec::new();
-    for &(_, g, bare) in ranked {
-        d.node_mut(g).ok_or(EngineError::NoNode(g))?.extras_mut().wrap = None;
-        if bare {
-            replace.push(g);
+    for w in wraps {
+        let n = d.node_mut(w.id).ok_or(EngineError::NoNode(w.id))?;
+        n.extras_mut().wrap = None;
+        if w.bare {
+            replace.push(w.id);
         }
     }
     replace_groups(d, &replace)

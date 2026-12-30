@@ -17,6 +17,7 @@ use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeId, NodeKin
 use vectorcraft_flatten::symbols::SIZES_KEY;
 
 use super::edit::{editable_roots, outermost, roots_in_paint_order, selected_roots};
+use super::library::layers::FLOWS_BETWEEN_LAYERS;
 use super::object::check_shared_masks;
 use super::pathops::{remove_each, separate};
 use super::swatch::{anchor, names_param};
@@ -85,7 +86,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Brush Art",
             [],
             None,
-            "{ids?|id?} → {art: the object brush.new takes as a new scatter or art brush's art and as a new pattern brush's side tile (several objects become one group, in their stacking order), or null when nothing is selected or ids is empty; an id that names no object is an error}",
+            "{ids?|id?} → {art: the object brush.new takes as a new scatter or art brush's art and as a new pattern brush's side tile (several objects become one group, in their stacking order), or null when nothing is selected or ids is empty; an id that names no object is an error, warning?: area type in the art can flow around an object that was on another layer}",
             has_doc,
             brush_selection_art
         ),
@@ -470,14 +471,26 @@ fn symbol_art_roots(s: &Session, p: &Value, keep_art: bool, cmd: &str) -> Result
     art_roots(s, p, cmd)
 }
 
-/// The objects `cmd` takes ([`art_roots`]) as one art node (a group for several objects), ids kept. What
-/// is made of the art holds a copy of an opacity mask for each object that shares it, so too many of them
-/// are an error ([`check_shared_masks`]).
-pub(crate) fn selection_art(s: &Session, p: &Value, cmd: &str) -> Result<Option<Node>> {
-    let d = &s.doc()?.doc;
+/// The objects `cmd` takes ([`art_roots`]) as one art node (a group for several objects), ids kept, joined
+/// as [`joined_art`] joins them. What is made of the art holds a copy of an opacity mask for each object
+/// that shares it, so too many of them are an error ([`check_shared_masks`]).
+pub(crate) fn selection_art(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Node>> {
     let roots = art_roots(s, p, cmd)?;
+    let d = &s.doc()?.doc;
     check_shared_masks(roots.iter().filter_map(|id| d.node(*id)))?;
-    Ok(as_one_art(roots.iter().filter_map(|id| d.node(*id).cloned()).collect()))
+    let (art, flows_between_layers) = joined_art(d, roots.iter().filter_map(|id| d.node(*id).cloned()).collect());
+    if flows_between_layers {
+        s.note_settled_warning(FLOWS_BETWEEN_LAYERS);
+    }
+    Ok(art)
+}
+
+/// The objects `nodes` of `d` as one art node ([`as_one_art`]), without the text wrap options that would
+/// make type flow around an object that was on another layer, and whether some still can
+/// ([`super::library::layers::join`]).
+fn joined_art(d: &Document, nodes: Vec<Node>) -> (Option<Node>, bool) {
+    let (nodes, flows_between_layers) = super::library::layers::join(d, nodes);
+    (as_one_art(nodes), flows_between_layers)
 }
 
 /// `nodes` as one art node (a group for several, in their order), ids kept.

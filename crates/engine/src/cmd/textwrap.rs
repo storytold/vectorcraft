@@ -17,7 +17,7 @@ use super::typecmd::{refresh_bounds, refresh_bounds_for_first_frame};
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, cmd, has_selection, number_or, switch_or};
 use crate::session::each_text_where;
 
-pub(super) const NOT_WRAPPED_AGAIN: &str =
+pub const NOT_WRAPPED_AGAIN: &str =
     "Text Wrap: some type may not follow the new size of the type in the groups above it because wrapping it again would take too much work.";
 
 /// Share the copy budget for stored-art writeback and automatic layer reflow
@@ -312,11 +312,12 @@ pub(crate) fn wrap_to_take_along_among(
             return holder.extras().wrap;
         }
     }
+    // An object is no larger than the compound path it was in, so it is not measured.
+    if matches!(holder.kind, NodeKind::Compound { .. }) {
+        return holder.extras().wrap;
+    }
     let units = wrap_outline_units(d.node(id)?);
-    // An object is no larger than the compound path it was in.
-    let fits = matches!(holder.kind, NodeKind::Compound { .. })
-        || units <= MAX_TAKEN_WRAP
-        || units <= *outlines.entry(holder.id).or_insert_with(|| wrap_outline_units(holder));
+    let fits = units <= MAX_TAKEN_WRAP || units <= *outlines.entry(holder.id).or_insert_with(|| wrap_outline_units(holder));
     holder.extras().wrap.filter(|_| fits)
 }
 
@@ -626,7 +627,7 @@ fn keep_shapes_made_elsewhere(art: &Arc<Node>, mut resolved: Arc<Node>) -> Arc<N
 }
 
 /// What a refresh after measuring says when it leaves wrap shapes as they were.
-pub(crate) const KEPT_SHAPES: &str = "Text Wrap kept its saved shapes because rebuilding them would copy too many outlines.";
+pub const KEPT_SHAPES: &str = "Text Wrap kept its saved shapes because rebuilding them would copy too many outlines.";
 
 /// [`refresh_stored_after_measurement`] with `before`, the document before its type was measured
 /// (`None`: its stored art has no wrap object), then [`refresh_after_measurement`]. A thread flows again
