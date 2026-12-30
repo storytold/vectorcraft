@@ -152,6 +152,10 @@ fn main() -> ExitCode {
     if let Some(lock) = std::env::var_os(rustc_lock::LOCK_ENV).filter(|l| !l.is_empty()) {
         return rustc_lock::wrap(Path::new(&lock), &std::env::args_os().skip(1).collect::<Vec<_>>());
     }
+    if let Err(e) = check_manifest_dir(&manifest_dir()) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
     let args: Vec<String> = match std::env::args_os().skip(1).map(std::ffi::OsString::into_string).collect() {
         Ok(args) => args,
         Err(arg) => {
@@ -207,13 +211,26 @@ fn main() -> ExitCode {
 /// windows-tests.yml name xtask's folder in `CARGO_MANIFEST_DIR`. Without the variable it is the folder
 /// xtask was compiled in, which is on another machine for those test jobs.
 pub fn root() -> PathBuf {
-    root_of(std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| env!("CARGO_MANIFEST_DIR").into(), PathBuf::from))
+    root_of(manifest_dir())
 }
 
-/// The folder that holds `manifest`, xtask's own, as a clean path (`join("..")` would print as `…/xtask/..`).
-/// Panics when `manifest` names no folder in another one, as an empty CARGO_MANIFEST_DIR does.
+/// xtask's own folder, as [`root`] takes it from the environment.
+fn manifest_dir() -> PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| env!("CARGO_MANIFEST_DIR").into(), PathBuf::from)
+}
+
+/// Fails unless `manifest` is the full path of a folder named `xtask` that holds a Cargo.toml.
+fn check_manifest_dir(manifest: &Path) -> Result<(), String> {
+    if manifest.is_absolute() && manifest.ends_with("xtask") && manifest.join("Cargo.toml").is_file() {
+        Ok(())
+    } else {
+        Err(format!("CARGO_MANIFEST_DIR must be the full path of a checkout's xtask folder, not {manifest:?}"))
+    }
+}
+
+/// Removes the final component from the path to xtask's folder.
 fn root_of(mut manifest: PathBuf) -> PathBuf {
-    assert!(manifest.pop(), "CARGO_MANIFEST_DIR must be the path of the xtask folder, not {manifest:?}");
+    manifest.pop();
     manifest
 }
 
@@ -1266,9 +1283,15 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "CARGO_MANIFEST_DIR must be the path of the xtask folder")]
-    fn an_empty_manifest_folder_names_no_root() {
-        root_of(PathBuf::new());
+    fn only_an_absolute_xtask_manifest_folder_is_valid() {
+        let checkout = root();
+        for (path, valid) in
+            [(checkout.join("xtask"), true), (PathBuf::new(), false), (PathBuf::from("xtask"), false), (checkout.join("crates/text"), false)]
+        {
+            let expected =
+                if valid { Ok(()) } else { Err(format!("CARGO_MANIFEST_DIR must be the full path of a checkout's xtask folder, not {path:?}")) };
+            assert_eq!(check_manifest_dir(&path), expected, "{path:?}");
+        }
     }
 
     #[test]

@@ -23,12 +23,12 @@ concurrency:
   group: windows-tests-${{ github.event_name == 'schedule' && 'daily' || github.run_id }}
   cancel-in-progress: false
 
-# The tests that ci.yml runs, on windows-latest, in the shards of xtask/src/shards.rs. Everything is
-# compiled on Linux for x86_64-pc-windows-msvc. Several jobs share the build:
+# This workflow runs the same tests as ci.yml on windows-latest, using the shards in
+# xtask/src/shards.rs. Several jobs share the workspace build for x86_64-pc-windows-msvc on Linux.
 #
-#   libraries, more-libraries  build the dependencies and the libraries that every shard needs
-#   build                      a job for each archive: builds a shard's tests on top of those libraries
-#   test                       a job for each shard, on Windows: runs its archive and compiles nothing
+#   libraries, more-libraries  These jobs build the dependencies and libraries that every shard needs.
+#   build                      Each job builds a shard's tests on top of those libraries.
+#   test                       Each job runs its archive on Windows and does not build the workspace.
 #
 # `cargo xtask shards` compares the `build` and `test` jobs with the shards. Formatting, clippy, the
 # doctests and the other checks run in ci.yml on Linux.

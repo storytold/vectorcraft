@@ -613,6 +613,19 @@ mod tests {
     }
 
     #[test]
+    fn tree_on_uses_the_requested_target() {
+        let selection = ["--locked", "-p", "vectorcraft"].map(str::to_owned);
+        let edges = "no-build,no-proc-macro";
+        let has_clipboard_win = |target| {
+            let output = tree_on(Some(target), &selection, edges).unwrap();
+            tree_packages(&output).any(|(package, _)| package.starts_with("clipboard-win v"))
+        };
+        assert!(has_clipboard_win(WINDOWS_TARGET));
+        assert!(!has_clipboard_win(CI_TARGET));
+        assert_eq!(tree_on(None, &selection, edges).unwrap(), tree(&selection, edges).unwrap());
+    }
+
+    #[test]
     fn the_doc_tests_leave_out_only_packages_whose_library_cargo_cannot_doc_test() {
         let package = |kinds: &[&str]| serde_json::json!({ "targets": [{ "kind": kinds }, { "kind": ["bin"] }] });
         assert!(has_doctests(&package(&["lib"])));
