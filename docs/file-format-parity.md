@@ -337,8 +337,8 @@ private editing data. VectorCraft:
   live effects, which take one of those checks with an Art brush (a Feather or an Inner Glow is kept in the path's live
   style, but its drawn look, which VectorCraft opens, leaves both out, with a warning); a path whose own Calligraphic settings vary at random or
   whose stroke is too thin for that check, one with an Art brush whose recorded pen input changes the stroke's width,
-  and other brushed strokes, are
-  written as their brush's art. Strokes with an Art brush in Hue Shift are written as their drawn look with the warning
+  and other brushed strokes, those in the art of symbols and pattern tiles and in the opacity masks there among them, are
+  written as their brush's art with a warning. Strokes with an Art brush in Hue Shift are written as their drawn look with the warning
   for brushed strokes. A document that uses a new document's brushes writes none until a path or type keeps
   one on its stroke; then the brushes are written, and the file opens without the new document's Pattern and Bristle
   brushes. Blends are written live: their key objects, their spine when they have one of their own, their steps
