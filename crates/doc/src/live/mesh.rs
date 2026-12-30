@@ -2232,8 +2232,10 @@ pub(super) fn grid_eval(rows: usize, cols: usize, pts: &[Point], u: f64, v: f64)
     let (su, sv) = (u * cols as f64, v * rows as f64);
     let (ci, ri) = ((su.floor() as i64).clamp(0, cols as i64 - 1), (sv.floor() as i64).clamp(0, rows as i64 - 1));
     let (fu, fv) = (su - ci as f64, sv - ri as f64);
-    let [a, b, c, d] = grid_neighbors(rows, cols, pts, ri, ci).map(|[a, b, c, d]| catmull(a, b, c, d, fu));
-    catmull(a, b, c, d, fv).to_point()
+    // One patch runs straight from side to side. As a cubic it would lose digits far past its ends.
+    let along = |count: usize, [a, b, c, d]: [Vec2; 4], t: f64| if count == 1 { (1.0 - t) * b + t * c } else { catmull(a, b, c, d, t) };
+    let across = grid_neighbors(rows, cols, pts, ri, ci).map(|row| along(cols, row, fu));
+    along(rows, across, fv).to_point()
 }
 
 /// The Bézier net a warp of `kind` draws with over content bounds `src`: `None` for a mesh, a top
