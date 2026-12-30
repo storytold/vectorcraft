@@ -59,6 +59,108 @@ fn print_lengths_show_and_take_the_documents_general_unit() {
     assert!((width - 100.0 * 72.0 / 25.4).abs() < 1e-6, "100 mm is stored as {width} pt");
 }
 
+/// Width and Height show the size of the paper chosen in Size, also when the dialog opens again, and Custom starts from
+/// that size. The settings keep no size beside one of the dialog's own papers, so the preset stays named and Done on
+/// the same paper changes nothing.
+#[test]
+fn width_and_height_follow_the_paper_chosen_in_size() {
+    use vectorcraft_pdf::Media;
+
+    let shows = |app: &VectorcraftApp, media: Media| {
+        let f = fields(app);
+        let (width, height) = media.size().unwrap();
+        assert_eq!((f["media"].as_str(), f["width"].as_f64(), f["height"].as_f64()), (Some(media.id()), Some(width), Some(height)), "{f}");
+    };
+    let (mut app, _) = app();
+    app.run("print.presets.save", json!({"name": "Sheets", "settings": {"media": "a4", "width": 300, "height": 400}})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    shows(&app, Media::Letter);
+    set(&mut app, "__units", json!("Millimeters"));
+    set(&mut app, "media", json!("a4"));
+    pump(&mut app);
+    shows(&app, Media::A4);
+    let texts = window_texts(&mut app);
+    for side in ["210 mm", "297 mm"] {
+        assert!(texts.iter().any(|(t, _)| t == side), "A4 shows {side}: {texts:?}");
+    }
+    set(&mut app, "preset", json!("Sheets"));
+    pump(&mut app);
+    shows(&app, Media::A4);
+    assert_eq!(fields(&app)["preset"], "Sheets", "the size saved beside A4 is not a change");
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert!(!is_open(&app));
+
+    let kept = |app: &VectorcraftApp| {
+        let state = app.session.active().unwrap();
+        (state.revision, state.doc.print_setup.clone().unwrap())
+    };
+    let before = kept(&app);
+    app.run("file.print", json!({})).unwrap();
+    shows(&app, Media::A4);
+    pump(&mut app);
+    assert_eq!(fields(&app)["preset"], "Sheets");
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert_eq!(kept(&app), before, "Done on the same paper changes nothing");
+
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("custom"));
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    let (_, setup) = kept(&app);
+    let (width, height) = Media::A4.size().unwrap();
+    assert_eq!((setup["media"].as_str(), setup["width"].as_f64(), setup["height"].as_f64()), (Some("custom"), Some(width), Some(height)));
+}
+
+/// A document whose saved Width is not a number still prints on one of the dialog's own papers.
+#[test]
+fn done_replaces_a_saved_width_that_is_not_a_number() {
+    let (mut app, _) = app();
+    app.run("print.setup", json!({"settings": {"media": "a4"}})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    doc.print_setup.as_mut().unwrap()["width"] = json!("wide");
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("a3"));
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert!(!is_open(&app), "Done is accepted");
+    let setup = app.session.active().unwrap().doc.print_setup.clone().unwrap();
+    assert_eq!((setup["media"].as_str(), setup["width"].as_f64()), (Some("a3"), Some(612.0)));
+}
+
+/// Under Custom, another Width is another setting: the preset is no longer named.
+#[test]
+fn another_custom_width_leaves_the_preset() {
+    let (mut app, _) = app();
+    app.run("print.presets.save", json!({"name": "Card", "settings": {"media": "custom", "width": 300, "height": 400}})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "preset", json!("Card"));
+    pump(&mut app);
+    assert_eq!(fields(&app)["preset"], "Card");
+    set(&mut app, "width", json!(310.0));
+    pump(&mut app);
+    assert_eq!(fields(&app)["preset"], Value::Null);
+}
+
+/// Two presets on one of the dialog's own papers that differ only in the size saved beside it: Print opens on the one
+/// with the document's exact settings.
+#[test]
+fn print_opens_on_the_preset_with_the_exact_settings_first() {
+    let (mut app, _) = app();
+    for (name, width) in [("First", 300), ("Second", 400)] {
+        app.run("print.presets.save", json!({"name": name, "settings": {"media": "a4", "width": width}})).unwrap();
+    }
+    app.run("print.setup", json!({"preset": "Second"})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    assert_eq!(fields(&app)["preset"], "Second");
+}
+
 /// The Units row beside Size shows every length in the unit chosen there, points included, and a bare number typed
 /// into a length is read in it.
 #[test]
