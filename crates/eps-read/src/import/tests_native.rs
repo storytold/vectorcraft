@@ -17259,16 +17259,91 @@ fn a_page_of_several_that_isnt_the_layers_art_keeps_its_own_layer() {
         crate::put_back_on_layers(|| Some(units_over_two_boards().into_bytes()), &mut page, notes, 1.0, Default::default());
         page
     };
-    assert_eq!(layer_states(&put_back(page, &mut notes)), expected, "{notes:?}");
+    let artboards = |doc: &Document| doc.artboards.iter().map(|board| (board.name.clone(), board.rect)).collect::<Vec<_>>();
+    let retried = put_back(page, &mut notes);
+    assert_eq!(layer_states(&retried), expected, "{notes:?}");
+    assert_eq!(artboards(&retried), artboards(&doc));
     assert_eq!(apart(&notes), 1, "{notes:?}");
     let whole = put_back(page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[big])]), &mut notes);
     assert_eq!(layer_states(&whole), [("Cover", true, false, 1), ("Unit 1", false, false, 0), ("Unit 2", true, true, 2)], "{notes:?}");
+    assert_eq!(artboards(&whole), artboards(&doc));
     assert_eq!(apart(&notes), 0, "{notes:?}");
 
     let (doc, notes, read) = open(page_layers(&[("Cover", true, &[cover]), ("Unit 1", false, &[]), ("Unit 2", true, &[small, big])]));
     assert!(!read, "{notes:?}");
     assert_eq!(layer_states(&doc), [("Cover", true, false, 1), ("Unit 1", false, false, 0), ("Unit 2", true, true, 2)], "{notes:?}");
     assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.ends_with(FROM_PDF_PART)), "{notes:?}");
+}
+
+fn assert_kept_pdf_layers(doc: &Document, page: &Document, notes: &[String]) {
+    assert_eq!(layer_states(doc), layer_states(page), "{notes:?}");
+    assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.ends_with(FROM_PDF_PART)), "{notes:?}");
+    assert!(!notes.iter().any(|n| n == PAGES_APART), "{notes:?}");
+}
+
+/// A different page count or size keeps the PDF layers.
+#[test]
+fn pages_that_arent_the_artboards_keep_their_pdf_layers() {
+    let [cover, small, big] = UNIT_BOXES;
+    let mut resized = page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[big])]);
+    let mut three = resized.clone();
+    let mut third = three.artboards[1].clone();
+    (third.id, third.rect) = (3, craft_geom::Rect::new(240.0, 0.0, 340.0, 100.0));
+    three.artboards.push(third);
+    resized.artboards[1].rect.x1 += 20.0;
+
+    for page in [three, resized] {
+        let (doc, notes, read) = crate::layered_ai(&private(&units_over_two_boards()), page.clone(), vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{notes:?}");
+        assert_kept_pdf_layers(&doc, &page, &notes);
+    }
+}
+
+/// A clip or a hidden sublayer on a drawn layer keeps the PDF layers.
+#[test]
+fn pages_with_a_clip_or_hidden_sublayer_keep_their_pdf_layers() {
+    let [cover, small, big] = UNIT_BOXES;
+    let mut nested = page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[big])]);
+    let mut clipped = nested.clone();
+    let NodeKind::Layer { clip, .. } = &mut Arc::make_mut(&mut clipped.layers[0]).kind else { panic!("a layer") };
+    *clip = true;
+
+    let mut hidden = Node::layer(nested.alloc_id(), "Hidden", LayerColor::Preset(0));
+    hidden.visible = false;
+    let children = Arc::make_mut(&mut nested.layers[0]).children_mut().unwrap();
+    hidden.children_mut().unwrap().push(children.pop().unwrap());
+    children.push(Arc::new(hidden));
+
+    for page in [clipped, nested] {
+        let (doc, notes, read) = crate::layered_ai(&private(&units_over_two_boards()), page.clone(), vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{notes:?}");
+        assert_kept_pdf_layers(&doc, &page, &notes);
+    }
+}
+
+/// With no matching page, the first import and the retry both keep the PDF layers.
+#[test]
+fn when_no_page_matches_the_pdf_layers_stay() {
+    let [cover, small, _] = UNIT_BOXES;
+    let other = craft_geom::Rect::new(5.0, 5.0, 9.0, 9.0);
+    let second = other + craft_geom::Vec2::new(120.0, 0.0);
+    let unmatched = page_layers(&[("Page 1", true, &[other]), ("Page 2", true, &[second])]);
+    let partial = page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[second])]);
+    let open = |page| crate::layered_ai(&private(&units_over_two_boards()), page, vec![], false, false, 1.0).unwrap();
+    let (first, notes, read) = open(unmatched.clone());
+    assert!(!read, "{notes:?}");
+    assert_kept_pdf_layers(&first, &unmatched, &notes);
+
+    let (_, partial_notes, _) = open(partial.clone());
+    assert!(partial_notes.iter().any(|n| n == PAGES_APART), "{partial_notes:?}");
+    for (page, data) in [(partial, None), (unmatched, Some(units_over_two_boards().into_bytes()))] {
+        let expected = if data.is_some() { &first } else { &page };
+        let mut doc = page.clone();
+        let mut notes = partial_notes.clone();
+        crate::put_back_on_layers(|| data, &mut doc, &mut notes, 1.0, Default::default());
+        assert_kept_pdf_layers(&doc, &page, &notes);
+        assert!(doc.artboards.iter().map(|a| (&a.name, a.rect)).eq(expected.artboards.iter().map(|a| (&a.name, a.rect))), "{notes:?}");
+    }
 }
 
 #[test]

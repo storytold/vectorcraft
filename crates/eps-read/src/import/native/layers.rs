@@ -598,7 +598,8 @@ const LEFT_EMPTY: &str = ", and the layers that part doesn't draw come in empty"
 
 /// The note that follows when some pages of the PDF part keep a layer of their own over those
 /// ([`OnLayers::pages_apart`]).
-pub(crate) const PAGES_APART: &str = "the art of some pages isn't the art of the file's layers: each of those pages comes in on a layer of its own";
+pub(crate) const PAGES_APART: &str =
+    "the art of some pages wasn't matched with the file's layers: each of those pages comes in on a layer of its own";
 
 /// The end of the [`LAYERS_UNREAD`] note of an EPS, or of a `.ai` in the legacy format, when its page's art
 /// is on the layers of its editing data ([`put_eps_on_layers`]).
@@ -608,9 +609,9 @@ pub(crate) const HOLD_EPS_ART: &str = "they hold the art of its page";
 pub(crate) const EPS_LEFT_EMPTY: &str = ", and the layers its page doesn't draw come in empty";
 
 /// The PDF part `visible` of a `.ai`, imported again after [`layered_ai_from`] opened the file as that part
-/// with the notes `warnings`: its art goes on the layers of the editing copy that `private` decodes, as it
-/// did then, or the note on them says that they come from the PDF part. `unit` and `names` as there. Does
-/// nothing, and decodes nothing, when the notes don't say that the art went on those layers.
+/// with the notes `warnings`. If the notes say its art went on the editing copy's layers, decode `private`
+/// and try that again. Update the notes and place the pages on the editing copy's artboards whenever
+/// the data is available. `unit` and `names` as in [`layered_ai_from`].
 pub fn put_back_on_layers(
     private: impl FnOnce() -> Option<Vec<u8>>,
     visible: &mut Document,
@@ -620,17 +621,25 @@ pub fn put_back_on_layers(
 ) {
     let on_layers = |note: &str| if note.starts_with(LAYERS_UNREAD) { note.rfind(HOLD_PAGE_ART) } else { None };
     let Some((note, end)) = warnings.iter_mut().find_map(|note| on_layers(note).map(|end| (note, end))) else { return };
-    let put = private().and_then(|data| {
-        let layers = ai::read_locks(&data, names).ok()?;
-        let on_layers = put_on_layers(visible, &layers, Texts::read(&data).as_ref(), unit)?;
-        Some((on_layers, layers.warnings))
-    });
+    let (put, board_notes) = private()
+        .map(|data| {
+            let put = ai::read_locks(&data, names).ok().and_then(|layers| {
+                let on_layers = put_on_layers(visible, &layers, Texts::read(&data).as_ref(), unit)?;
+                Some((on_layers, layers.warnings))
+            });
+            let mut board_names = ai::Names::new(names);
+            let (boards, active) = ai::artboards(&data, &mut board_names);
+            let notes = if place_pages(&boards, active, visible, unit) { board_names.notes() } else { Vec::new() };
+            (put, notes)
+        })
+        .unwrap_or_default();
     note.truncate(end);
     note.push_str(if put.is_some() { HOLD_PAGE_ART } else { FROM_PDF_PART });
     if put.as_ref().is_some_and(|(on_layers, _)| on_layers.left_empty) {
         note.push_str(LEFT_EMPTY);
     }
     warnings.retain(|note| note != PAGES_APART);
+    add_notes(warnings, board_notes);
     if let Some((on_layers, notes)) = put {
         warnings.extend(on_layers.pages_apart.then(|| PAGES_APART.to_string()));
         add_legacy_name_notes(warnings, notes);

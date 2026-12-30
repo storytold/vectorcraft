@@ -66,14 +66,17 @@ impl PagesArt {
         Some(art)
     }
 
-    /// Adds each object of `layer` to the page that it lies on.
+    /// Adds each object of `layer` to the page that it lies on. An object without bounds uses the previous object's page.
     fn add(&mut self, layer: &Node, pages: &[Rect]) -> Option<()> {
         if !is_plain(layer) {
             return None;
         }
+        let mut on = 0;
         for child in layer.children().into_iter().flatten() {
             if !child.is_layer() {
-                let on = child.visual_bounds().and_then(|r| page_with_most(pages, r)).unwrap_or(0);
+                if let Some(page) = child.visual_bounds().and_then(|r| page_with_most(pages, r)) {
+                    on = page;
+                }
                 self.drawn.get_mut(on)?.push(child.clone());
             } else if holds_art(child) {
                 if undrawn(child, false) {
@@ -118,8 +121,9 @@ fn too_many_page_visits(objects: &[Object], pages: usize) -> bool {
 /// `visible`, one for each. `texts`: the text document of that data. The art of a page over a quarter of
 /// which doesn't lie on the objects of the layers there comes in on a layer named for the page, over the
 /// others. Hidden layers may give their art to a hidden layer of `data` with the same name ([`put_undrawn`]).
+/// A page past the pair or text matching budget keeps its own layer without being compared.
 /// `None` leaves the layers of `visible` as they were when no page matches, a layer has no place, or the
-/// work limit is exceeded.
+/// work limit for all pages together is exceeded.
 pub(super) fn put_pages_on_layers(visible: &mut Document, data: &Structure, texts: Option<&Texts>, to_pages: &[Affine]) -> Option<OnLayers> {
     let pages: Vec<Rect> = visible.artboards.iter().map(|a| a.rect).collect();
     let PagesArt { drawn, undrawn_layers } = PagesArt::of(&visible.layers, &pages)?;
@@ -155,8 +159,9 @@ pub(super) fn put_pages_on_layers(visible: &mut Document, data: &Structure, text
     }
     let mut layers = filled(entries, &mut pieces.into_iter(), &mut || visible.alloc_id());
     let own = layers.len();
+    let mut original_children = HashMap::new();
     for layer in undrawn_layers {
-        put_undrawn(&mut layers, own, layer)?;
+        put_undrawn(&mut layers, own, layer, &mut original_children)?;
     }
     let on_layers = OnLayers { left_empty: left_empty(&data.doc.layers, &layers, false), pages_apart: !unmatched.is_empty() };
     layers.extend(unmatched.into_iter().map(|(i, art)| page_layer(visible.alloc_id(), i, art)));
@@ -180,21 +185,37 @@ fn page_layer(id: NodeId, index: usize, art: Vec<Arc<Node>>) -> Arc<Node> {
 /// `None` if `layer` shows, since moving it could change what covers its art. Put a plain hidden layer's
 /// art on the only layer of its name among the first `own` of `layers` if that layer is hidden too.
 /// Otherwise keep the hidden layer itself above the others.
-fn put_undrawn(layers: &mut Vec<Arc<Node>>, own: usize, layer: Arc<Node>) -> Option<()> {
+fn put_undrawn(layers: &mut Vec<Arc<Node>>, own: usize, layer: Arc<Node>, original_children: &mut HashMap<NodeId, usize>) -> Option<()> {
     if layer.visible {
         return None;
     }
-    let mut named = layers.iter_mut().take(own).filter(|l| l.name.is_some() && l.name == layer.name);
+    let mut named = layers.iter_mut().take(own).filter(|l| l.is_layer() && l.name.is_some() && l.name == layer.name);
     if let (Some(own), None) = (named.next(), named.next())
         && !own.visible
         && is_plain(&layer)
-        && let Some(children) = Arc::make_mut(own).children_mut()
     {
-        children.extend(layer.children().into_iter().flatten().cloned());
+        merge_children(Arc::make_mut(own), &layer, original_children);
         return Some(());
     }
     layers.push(layer);
     Some(())
+}
+
+/// Give matching sublayers the PDF layer's art, using only the file's original sublayers.
+fn merge_children(own: &mut Node, pdf: &Node, original_children: &mut HashMap<NodeId, usize>) {
+    let id = own.id;
+    let Some(children) = own.children_mut() else { return };
+    let count = *original_children.entry(id).or_insert(children.len());
+    for child in pdf.children().into_iter().flatten() {
+        let mut named = children[..count].iter_mut().filter(|l| l.is_layer() && l.name.is_some() && l.name == child.name);
+        if let (Some(own), None) = (named.next(), named.next())
+            && is_plain(child)
+        {
+            merge_children(Arc::make_mut(own), child, original_children);
+        } else {
+            children.push(child.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -206,6 +227,19 @@ mod tests {
         let mut layer = Node::layer(NodeId(1), name, LayerColor::Preset(0));
         *layer.children_mut().unwrap() = art;
         Arc::new(layer)
+    }
+
+    /// An object without bounds follows the preceding object onto its page.
+    #[test]
+    fn an_object_without_bounds_stays_on_the_previous_objects_page() {
+        let pages = [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(120.0, 0.0, 220.0, 100.0)];
+        let shape = craft_geom::shapes::rectangle(Rect::new(130.0, 10.0, 140.0, 20.0));
+        let mut layer = layer("Art", 1);
+        let children = Arc::make_mut(&mut layer).children_mut().unwrap();
+        children.insert(0, Arc::new(Node::path(NodeId(2), shape, Default::default())));
+        let art = PagesArt::of(&[layer], &pages).unwrap();
+        assert!(art.drawn[0].is_empty());
+        assert_eq!(art.drawn[1].len(), 2);
     }
 
     /// A page's layer with art, or a second layer of a name that the file has once, scatters the layers. A
@@ -236,6 +270,7 @@ mod tests {
         }));
     }
 
+    /// Hidden art fills a hidden layer or keeps its own layer.
     #[test]
     fn only_hidden_layers_accept_hidden_art() {
         let state = |visible: bool, objects: usize| {
@@ -248,15 +283,39 @@ mod tests {
         };
         let put = |own: bool, art: bool| {
             let mut layers = vec![state(own, 0)];
-            put_undrawn(&mut layers, 1, state(art, 2)).map(|()| layers.iter().map(|l| (l.visible, l.children().map_or(0, Vec::len))).collect())
+            put_undrawn(&mut layers, 1, state(art, 2), &mut HashMap::new())
+                .map(|()| layers.iter().map(|l| (l.visible, l.children().map_or(0, Vec::len))).collect())
         };
         let mut layers = vec![];
-        assert!(put_undrawn(&mut layers, 0, state(false, 1)).is_some() && put_undrawn(&mut layers, 0, state(false, 2)).is_some());
+        let mut original_children = HashMap::new();
+        assert!(put_undrawn(&mut layers, 0, state(false, 1), &mut original_children).is_some());
+        assert!(put_undrawn(&mut layers, 0, state(false, 2), &mut original_children).is_some());
         assert_eq!(layers.len(), 2, "two layers that the file doesn't have stay two");
         assert_eq!(put(false, false), Some(vec![(false, 2)]));
         assert_eq!(put(true, true), None);
         assert_eq!(put(true, false), Some(vec![(true, 0), (false, 2)]));
         assert_eq!(put(false, true), None);
+    }
+
+    /// Hidden art fills a matching sublayer and keeps each PDF-only sublayer.
+    #[test]
+    fn hidden_art_merges_into_the_files_sublayers() {
+        let mut shared = Node::layer(NodeId(2), "Shared", LayerColor::Preset(0));
+        (shared.visible, shared.locked) = (false, true);
+        let hidden = |children| {
+            let mut layer = Node::layer(NodeId(1), "Hidden", LayerColor::Preset(0));
+            layer.visible = false;
+            *layer.children_mut().unwrap() = children;
+            Arc::new(layer)
+        };
+        let mut layers = vec![hidden(vec![Arc::new(shared.clone())])];
+        let art = layer("Shared", 1);
+        let extra = layer("Extra", 1);
+        let other_extra = layer("Extra", 2);
+        let pdf = hidden(vec![art.clone(), extra.clone(), other_extra.clone()]);
+        assert_eq!(put_undrawn(&mut layers, 1, pdf, &mut HashMap::new()), Some(()));
+        shared.children_mut().unwrap().clone_from(art.children().unwrap());
+        assert_eq!(layers, [hidden(vec![Arc::new(shared), extra, other_extra])]);
     }
 
     #[test]
