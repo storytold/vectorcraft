@@ -160,14 +160,48 @@ fn separations_warn_about_a_mesh_that_a_3d_effect_recolors() {
     }
 }
 
-/// An instance's fill stains the fills, strokes and type of its symbol and leaves a mesh as it is, so
-/// the pieces that an effect cuts the mesh into print their inks, without a warning.
+/// A 3D effect on an instance, or on a group that holds it, draws a stained mesh, which has no spot
+/// ink to lose. An unstained instance beside it still loses the ink of its mesh.
 #[test]
-fn a_cut_mesh_in_a_stained_instance_keeps_its_inks_on_the_plates() {
+fn separations_warn_about_a_symbols_mesh_only_where_no_stain_covers_its_ink() {
+    let extrude = Effect { id: "threeD.extrude".into(), params: json!({}), visible: true };
+    let mut plain = mesh_doc(&linked("Gold", ORANGE), &Paint::solid(CYAN), &[("Gold", ORANGE)], None);
+    let art = plain.remove(NodeId(900)).unwrap();
+    plain.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art, dynamic: false });
+    let instance = |id, stain: Option<f32>| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+        n.appearance.items.extend(stain.map(|opacity| {
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(BLACK));
+            fill.opacity = opacity;
+            AppearanceItem::Fill(fill)
+        }));
+        n
+    };
+    let group = |members: Vec<Node>| Node::group(NodeId(910), members.into_iter().map(std::sync::Arc::new).collect());
+    for (what, mut n, expected) in [
+        ("an instance", instance(901, None), 1),
+        ("a half stained instance", instance(901, Some(0.5)), 0),
+        ("a stained instance", instance(901, Some(1.0)), 0),
+        ("a group of an instance", group(vec![instance(901, None)]), 1),
+        ("a group of a half stained instance", group(vec![instance(901, Some(0.5))]), 0),
+        ("a group of a stained instance", group(vec![instance(901, Some(1.0))]), 0),
+        ("a group of a stained and an unstained instance", group(vec![instance(901, Some(1.0)), instance(902, None)]), 1),
+    ] {
+        n.appearance.effects.push(extrude.clone());
+        let mut d = plain.clone();
+        d.insert(d.default_layer(), 0, n).unwrap();
+        assert_eq!(ink_warnings(&d, &separations()), expected, "{what}");
+    }
+}
+
+/// An instance's fill stains the meshes of its symbol as it stains solid fills, so the pieces that an
+/// effect cuts a mesh into print the stained color and not the spot ink of the mesh, without a warning.
+#[test]
+fn a_cut_mesh_in_a_stained_instance_prints_the_stained_color() {
     let set: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations", "overprintBlack": true}})).unwrap();
     let plain = mesh_doc(&linked("Gold", ORANGE), &Paint::solid(CYAN), &[("Gold", ORANGE)], Some(offset()));
-    let want = grays(&plate_document(&plain, &set, "Gold"));
-    assert!(want[0] < 80, "{want:?}");
+    let unstained = grays(&plate_document(&plain, &set, "Gold"));
+    assert!(unstained[0] < 80, "{unstained:?}");
     for opacity in [0.5, 1.0] {
         let mut d = plain.clone();
         let art = d.remove(NodeId(900)).unwrap();
@@ -178,7 +212,11 @@ fn a_cut_mesh_in_a_stained_instance_keeps_its_inks_on_the_plates() {
         instance.appearance.items.push(AppearanceItem::Fill(stain));
         d.insert(d.default_layer(), 0, instance).unwrap();
         let got = grays(&plate_document(&d, &set, "Gold"));
-        assert!(near(got, want), "a stain at {opacity}: {got:?}, not {want:?}");
+        assert!(near(got, [255; 3]), "a stain at {opacity}: {got:?}");
+        if opacity == 1.0 {
+            let black = grays(&plate_document(&d, &set, "Black"));
+            assert!(black.into_iter().max() < Some(128), "{black:?}");
+        }
         assert_eq!(ink_warnings(&d, &set), 0, "a stain at {opacity}");
     }
 }

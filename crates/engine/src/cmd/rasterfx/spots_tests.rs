@@ -186,12 +186,47 @@ fn overprinting_characters_keep_the_colors_below_them_in_separations() {
     }
 }
 
-/// Whether the fill of the art that instance `n` of `d` shows overprints.
+/// Whether the fill of the art that instance `n` of `d` shows overprints: for type, that of its frame.
 fn shown_overprint(d: &Document, n: &Node) -> bool {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { panic!("an instance") };
     let art = vectorcraft_doc::symbol_overrides::instance_art(&d.symbol(symbol).unwrap().art, n);
-    let AppearanceItem::Fill(fill) = &art.appearance.items[0] else { panic!("a fill") };
+    let items = if let NodeKind::Text(t) = &art.kind { &t.type_path_paint.as_deref().unwrap().items } else { &art.appearance.items };
+    let AppearanceItem::Fill(fill) = &items[0] else { panic!("a fill") };
     fill.overprint
+}
+
+/// The frame of area type in a stained instance overprints as the color that the stain gives it does.
+#[test]
+fn a_type_frame_in_a_stained_instance_overprints_as_its_stained_color_does() {
+    let mut d = document();
+    let separate = BTreeSet::from(["Ink".to_owned()]);
+    let (black, white) = (Paint::solid(Color::BLACK), Paint::solid(Color::WHITE));
+    // The stain's opacity, then what the plate and the process colors keep.
+    for (source, paint, opacity, right) in [
+        (black.clone(), white.clone(), 1.0, [false, false]),
+        (white.clone(), black.clone(), 1.0, [true, false]),
+        (black.clone(), white.clone(), 0.5, [true, false]),
+        (black.clone(), ink(), 0.5, [false, false]),
+        (black.clone(), ink(), 1.0, [false, true]),
+    ] {
+        let mut frame = Appearance::basic(source.clone(), Paint::None, 0.0);
+        *frame.items[0].overprint_mut() = true;
+        let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)) };
+        text.type_path_paint = Some(Box::new(frame));
+        let art = Node::new(NodeId(100), NodeKind::Text(Box::new(text)));
+        d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(art), dynamic: false }];
+        let mut stained = Node::new(NodeId(101), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        let mut fill = FillLayer::new(paint.clone());
+        fill.opacity = opacity;
+        stained.appearance.items.push(AppearanceItem::Fill(fill));
+        let art = Node::group(NodeId(103), vec![Arc::new(square(ink())), Arc::new(stained)]);
+        let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+        for (i, (out, art)) in [found.plate(&d, &art, "Ink"), found.process(&d, &art)].into_iter().enumerate() {
+            let shown = shown_overprint(&out, &art.children().unwrap()[1]);
+            assert_eq!(shown, right[i], "{paint:?} on {source:?}, stain {opacity}, image {i}");
+        }
+    }
 }
 
 /// An instance that repaints its symbol's overprinting art, with an override or a stain, overprints

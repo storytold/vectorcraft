@@ -328,8 +328,8 @@ fn stain_sampled(d: &Document, instances: &mut [Arc<Node>]) {
     }
 }
 
-/// Whether a stain in full gives every paint of `art` the color of the stain: art of paths, type and
-/// groups of them, painted with solid colors and without brushes.
+/// Whether a stain in full gives every paint of `art` the color of the stain: art of paths, type,
+/// gradient meshes and groups of them, painted with solid colors and without brushes.
 fn stains_in_full(art: &Node) -> bool {
     let solid = |paint: &Paint| matches!(paint, Paint::Solid { .. } | Paint::None);
     let items = |items: &[AppearanceItem]| {
@@ -340,11 +340,11 @@ fn stains_in_full(art: &Node) -> bool {
     };
     items(&art.appearance.items)
         && match &art.kind {
-            NodeKind::Path { .. } => true,
+            NodeKind::Path { .. } | NodeKind::Mesh(_) => true,
             NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => children.iter().all(|child| stains_in_full(child)),
             NodeKind::Text(text) => {
                 let runs = || text.runs.iter().all(|run| run.inline.is_none() && solid(&run.style.fill) && solid(&run.style.stroke));
-                text.type_path_paint.is_none() && runs()
+                text.type_path_paint.as_deref().is_none_or(|path| items(&path.items)) && runs()
             }
             _ => false,
         }

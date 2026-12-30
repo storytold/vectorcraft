@@ -501,7 +501,7 @@ impl Spots {
         let mut change = |n: &mut Node, stain: Option<&Stain>| {
             if let Some(discard_white) = &self.overprints {
                 keep_overprints(n, &|p, place| {
-                    let shown = Stain::mixed(stain.filter(|_| place == Place::Row), p);
+                    let shown = Stain::mixed(stain.filter(|_| place != Place::Image), p);
                     !shown.iter().all(|p| discard_white.discards(p))
                         && match ink {
                             Some(ink) => place == Place::Image || !shown.iter().any(|p| self.solid_in_ink(p, ink)),
@@ -1061,10 +1061,9 @@ fn leave_knockouts_out(n: &mut Node, prints: &dyn Fn(&str) -> bool, overprinting
 /// Where [`keep_overprints`] finds a paint.
 #[derive(Clone, Copy, PartialEq)]
 enum Place {
-    /// A fill, stroke or character, which a symbol instance's stain changes.
+    /// A fill, stroke or character, which a symbol instance's stain changes, also of an area type
+    /// frame or a type path.
     Row,
-    /// A fill or stroke of an area type frame or a type path.
-    Frame,
     /// The color of an image.
     Image,
 }
@@ -1082,9 +1081,8 @@ fn keep_overprints(n: &mut Node, keeps: &dyn Fn(&Paint, Place) -> bool) {
         }
         _ => None,
     };
-    let rows = n.appearance.items.iter_mut().map(|item| (item, Place::Row));
-    for (item, place) in rows.chain(frame.into_iter().flat_map(|a| &mut a.items).map(|item| (item, Place::Frame))) {
-        let kept = keeps(item.paint(), place);
+    for item in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|a| &mut a.items)) {
+        let kept = keeps(item.paint(), Place::Row);
         *item.overprint_mut() &= kept;
     }
     if n.colorize_overprints() && !n.extras().colorize.as_deref().is_some_and(|p| keeps(p, Place::Image)) {

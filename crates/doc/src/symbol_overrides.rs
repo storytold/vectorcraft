@@ -1082,7 +1082,8 @@ fn mixed_sources(
     Some(Arc::new(result))
 }
 
-/// Mix every solid paint under `n` towards `color` by `amount` (0..1): the Symbol Stainer.
+/// Mix every solid paint under `n`, and each point of its gradient meshes, towards `color` by
+/// `amount` (0..1): the Symbol Stainer.
 pub fn tint_node(n: &mut Node, color: &Color, amount: f32) {
     tint_node_paint(n, &Paint::solid(*color), &None, amount, None, false, &[]);
 }
@@ -1117,28 +1118,43 @@ fn tint_node_paint(
             *p = if amount >= 1.0 { stain.clone() } else { Paint::solid(color.lerp(&to, amount)) };
         }
     };
-    for it in &mut n.appearance.items {
-        match it {
-            AppearanceItem::Fill(f) => {
-                f.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
-                mix(&mut f.paint, &mut f.source_inks);
-                if amount >= 1.0 {
-                    // The stain covers every ink of a mesh piece.
-                    f.mesh_inks = None;
+    let mix_items = |items: &mut [AppearanceItem]| {
+        for it in items {
+            match it {
+                AppearanceItem::Fill(f) => {
+                    f.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
+                    mix(&mut f.paint, &mut f.source_inks);
+                    if amount >= 1.0 {
+                        // The stain covers every ink of a mesh piece.
+                        f.mesh_inks = None;
+                    }
+                }
+                AppearanceItem::Stroke(s) => {
+                    s.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
+                    mix(&mut s.paint, &mut s.source_inks);
                 }
             }
-            AppearanceItem::Stroke(s) => {
-                s.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
-                mix(&mut s.paint, &mut s.source_inks);
+        }
+    };
+    mix_items(&mut n.appearance.items);
+    n.extras_if_any().and_then(|extras| extras.plate_stain.as_deref_mut()).into_iter().for_each(mix_plate);
+    match &mut n.kind {
+        NodeKind::Text(t) => {
+            t.type_path_paint.as_deref_mut().into_iter().for_each(|path| mix_items(&mut path.items));
+            for r in &mut t.runs {
+                mix(&mut r.style.fill, &mut r.style.fill_source_inks);
+                mix(&mut r.style.stroke, &mut r.style.stroke_source_inks);
             }
         }
-    }
-    n.extras_if_any().and_then(|extras| extras.plate_stain.as_deref_mut()).into_iter().for_each(mix_plate);
-    if let NodeKind::Text(t) = &mut n.kind {
-        for r in &mut t.runs {
-            mix(&mut r.style.fill, &mut r.style.fill_source_inks);
-            mix(&mut r.style.stroke, &mut r.style.stroke_source_inks);
+        NodeKind::Mesh(mesh) => {
+            for p in &mut mesh.points {
+                let (mut paint, mut sources) = (p.paint(), source_inks(|| p.inks()));
+                mix(&mut paint, &mut sources);
+                p.set_paint(&paint);
+                p.source_inks = sources;
+            }
         }
+        _ => {}
     }
     if let Some(ch) = n.children_mut() {
         for (i, c) in (0_u32..).zip(ch.iter_mut()) {
@@ -1963,6 +1979,88 @@ mod tests {
         assert_eq!(paints(&[0]), (green.clone(), red.clone()), "its own fill goes over the tint");
         assert_eq!(paints(&[1, 0]), (red.clone(), red));
         assert_eq!(paints(&[1, 1]), (blue, green), "the kept object");
+    }
+
+    /// A symbol's art of a gradient mesh, whose first point is linked to the swatch `Ink`, beside type in
+    /// a frame filled with green.
+    fn mesh_and_framed_type() -> Node {
+        let bounds = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut mesh = crate::live::GradientMesh::for_path(&bounds, 1, 1, Color::WHITE, crate::live::MeshAppearance::Flat, 0.0).unwrap();
+        mesh.points[0].set_paint(&Paint::Solid { color: Color::rgb(1.0, 0.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 });
+        mesh.points[1].opacity = 0.25;
+        let mut t = crate::TextObject::point(craft_geom::Point::ZERO, "Hi", crate::CharStyle::default());
+        t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0)));
+        let mesh = Node::new(NodeId(2), NodeKind::Mesh(mesh));
+        Node::group(NodeId(1), vec![Arc::new(mesh), Arc::new(Node::new(NodeId(3), NodeKind::Text(Box::new(t))))])
+    }
+
+    fn shown_mesh(art: &Node) -> &crate::live::GradientMesh {
+        let NodeKind::Mesh(mesh) = &part(art, &[0]).unwrap().kind else { panic!("a mesh") };
+        mesh
+    }
+
+    /// An instance's fill colors each point of a gradient mesh and the paint of a type frame, as it does
+    /// the solid paints of other art: a mixed color is not the color of the swatch, and the opacity of a
+    /// point stays.
+    #[test]
+    fn a_stain_colors_gradient_meshes_and_type_frames() {
+        let art = mesh_and_framed_type();
+        let frame = |art: &Node| {
+            let NodeKind::Text(t) = &part(art, &[1]).unwrap().kind else { panic!("type") };
+            t.type_path_paint.as_deref().unwrap().fill_paint()
+        };
+        let mut inst = (*square(90)).clone();
+        let blue = Color::rgb(0.0, 0.0, 1.0);
+        for (amount, first, other, framed) in
+            [(0.5, Color::rgb(0.5, 0.0, 0.5), Color::rgb(0.5, 0.5, 1.0), Color::rgb(0.0, 0.5, 0.5)), (1.0, blue, blue, blue)]
+        {
+            let fill = inst.appearance.fill_mut().unwrap();
+            (fill.paint, fill.opacity) = (Paint::solid(blue), amount);
+            let shown = instance_art(&art, &inst);
+            let points = &shown_mesh(&shown).points;
+            let near = |paint: Paint, want: Color| {
+                let Paint::Solid { color, swatch: None, .. } = paint else { return false };
+                color.to_rgb().iter().zip(want.to_rgb()).all(|(a, b)| (a - b).abs() < 0.01)
+            };
+            assert!(near(points[0].paint(), first), "at {amount}: {:?}", points[0]);
+            assert!(near(points[1].paint(), other), "at {amount}: {:?}", points[1]);
+            assert_eq!(points[1].opacity, 0.25);
+            assert!(near(frame(&shown), framed), "at {amount}: {:?}", frame(&shown));
+        }
+        let nested = SymbolOverride { path: vec![0], fill: Some(Paint::None), tint: Some(0.0), ..Default::default() };
+        let tint = SymbolOverride { path: vec![], fill: Some(Paint::solid(blue)), tint: Some(1.0), ..Default::default() };
+        let mut kept = art.clone();
+        apply(&mut kept, &[tint, nested]);
+        assert_eq!(shown_mesh(&kept), shown_mesh(&art), "a mesh with a tint of its own is left out");
+        assert_eq!(frame(&kept), Paint::solid(blue));
+    }
+
+    /// On a separation plate, a full stain gives the points of a mesh its own swatch. Export diagnostics
+    /// know the inks that a stain mixed into the pieces of a mesh.
+    #[test]
+    fn a_stained_mesh_keeps_the_inks_of_its_stain() {
+        let art = mesh_and_framed_type();
+        let spot = Paint::Solid { color: Color::rgb(0.0, 0.0, 1.0), swatch: Some("Stain".into()), tint: 1.0 };
+        let mut inst = Node::new(NodeId(90), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        inst.appearance = Appearance::basic(spot.clone(), Paint::None, 0.0).into();
+        let mut plate = inst.clone();
+        keep_plate_paints(&mut plate, false);
+        assert_eq!(shown_mesh(&instance_art(&art, &plate)).points[2].paint(), spot);
+
+        inst.appearance.fill_mut().unwrap().opacity = 0.5;
+        let pieces = |art: &Node| crate::live::mesh_quad_nodes(shown_mesh(art), 1);
+        let names = |pieces: &[Node]| {
+            let sources = pieces[0].appearance.fill().unwrap().source_inks.clone();
+            sources.map(|inks| inks.iter().filter_map(|(_, name)| name.clone()).collect::<std::collections::BTreeSet<_>>())
+        };
+        let inks = with_source_inks(|| {
+            let stained = pieces(&instance_art(&art, &inst));
+            assert!(!stained.is_empty() && stained.iter().all(|n| n.extras().mesh_ink_sources.is_none()));
+            assert!(pieces(&art).iter().any(|n| n.extras().mesh_ink_sources.is_some()));
+            names(&stained)
+        });
+        assert_eq!(inks, Some(["Ink", "Stain"].map(String::from).into()));
+        assert_eq!(names(&pieces(&instance_art(&art, &inst))), None, "ordinary drawing keeps no sources");
     }
 
     #[test]

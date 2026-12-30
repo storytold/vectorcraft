@@ -571,8 +571,8 @@ fn nested_stains_pass_inner_ink_to_written_leaf_paints() {
 }
 
 #[test]
-fn repeated_mesh_patches_do_not_take_stains_but_solid_paths_do() {
-    for (solid, visible, count) in [(false, true, 0), (true, true, 1), (true, false, 0)] {
+fn repeated_mesh_patches_take_stains_as_solid_paths_do() {
+    for (solid, visible, amount, count) in [(false, true, 0.5, 1), (true, true, 0.5, 1), (true, false, 0.5, 1), (false, true, 0.0, 0)] {
         let mut d = Document::new(200.0, 200.0);
         let mesh =
             GradientMesh::for_path(&shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), 1, 1, Color::WHITE, MeshAppearance::Flat, 0.0).unwrap();
@@ -583,7 +583,7 @@ fn repeated_mesh_patches_do_not_take_stains_but_solid_paths_do() {
             source.push(std::sync::Arc::new(path));
         }
         let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::radial(source, 3, Some(40.0))));
-        let inst = stained_symbol(&mut d, "Repeated", repeat, Paint::solid(Color::cmyk(0.8, 0.1, 0.4, 0.0)), 0.5);
+        let inst = stained_symbol(&mut d, "Repeated", repeat, Paint::solid(Color::cmyk(0.8, 0.1, 0.4, 0.0)), amount);
         insert_ink(&mut d, inst);
         assert_inks(&d, count);
     }
