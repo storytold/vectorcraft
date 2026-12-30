@@ -50,7 +50,13 @@ impl Annotator {
 
     /// Resolve the selected paint regardless of which Fill/Stroke proxy has focus.
     pub(super) fn of_paint(cx: &ToolContext, stroke: bool) -> Option<Self> {
-        let (n, item) = super::gradient::annotatable_gradient_source(cx.doc, cx.selection, stroke, super::gradient::paint_item(cx))?;
+        Self::of_paint_item(cx, stroke, super::gradient::paint_item(cx))
+    }
+
+    /// Resolve a paint row regardless of which Appearance row is active now: a press keeps the row it
+    /// captured across an appearance row change.
+    pub(super) fn of_paint_item(cx: &ToolContext, stroke: bool, item: Option<usize>) -> Option<Self> {
+        let (n, item) = super::gradient::annotatable_gradient_source(cx.doc, cx.selection, stroke, item)?;
         let (freeform, scale) = n.proxy_freeform(stroke, item)?;
         Some(Self { id: n.id, item, freeform, scale })
     }
@@ -198,6 +204,10 @@ impl LineOwner {
     pub(super) fn stroke(self) -> bool {
         self.stroke
     }
+
+    pub(super) fn item(self) -> Option<usize> {
+        self.item
+    }
 }
 
 /// The Gradient tool's freeform state between gestures: the line Lines mode is drawing.
@@ -332,6 +342,9 @@ struct Join {
 /// time on the paint the press was on.
 #[derive(Clone, Debug, PartialEq)]
 struct AddJoin {
+    /// The selected point the press starts the line from; `addPoint line: true` joins the new point
+    /// at the selected point when it runs on release, so an outside selection change drops the press.
+    from: usize,
     /// The line to extend at the selected point (None: the engine picks the line there).
     line: Option<usize>,
     /// The line that continues after the new point joins it.
@@ -380,8 +393,8 @@ pub(super) struct Gesture {
 }
 
 impl Gesture {
-    pub(super) fn stroke(&self) -> bool {
-        self.stroke
+    pub(super) fn owner(&self) -> LineOwner {
+        self.owner
     }
 }
 
@@ -393,9 +406,14 @@ impl Gesture {
 
     /// Is the gradient the press saw still the annotator's: the same object and paint row, draw
     /// mode, points and lines? A command from outside the tool that changed any of them may have
-    /// renumbered the points or lines the press captured, so the press is dropped.
-    pub(super) fn still_matches(&self, a: &Annotator, owner: LineOwner) -> bool {
-        self.owner == owner && self.mode == a.freeform.mode && self.points == a.freeform.points && self.lines == a.freeform.lines
+    /// renumbered the points or lines the press captured, so the press is dropped. A click inside
+    /// the art also joins from the selected point at press, so the selection must still be that one.
+    pub(super) fn still_matches(&self, cx: &ToolContext, a: &Annotator, owner: LineOwner) -> bool {
+        self.owner == owner
+            && self.mode == a.freeform.mode
+            && self.points == a.freeform.points
+            && self.lines == a.freeform.lines
+            && self.add_join.as_ref().is_none_or(|j| a.selected(cx) == Some(j.from))
     }
 }
 
@@ -575,7 +593,7 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, lines: &Lines, p: Point) ->
                 Some((next, points)) => (next, Some(points)),
                 None => (predicted, None),
             };
-            AddJoin { line, next, active }
+            AddJoin { from, line, next, active }
         }),
         _ => None,
     };
@@ -1306,8 +1324,15 @@ mod tests {
             )]
         );
         // A click on a directly joined neighbor selects its point only while the pressed paint
-        // still has the focus: after a focus switch it selects no point of the other paint.
+        // still has the focus: it selects it while the focus stays, and selects no point of the
+        // other paint after a focus switch.
         let mut cx = crate::testutil::cx(&d, &s, &p);
+        cx.fill_active = true;
+        cx.freeform_point = Some(1);
+        t.lines.open = true;
+        t.lines.line = Some(0);
+        assert!(t.pointer(&cx, &ev(PointerKind::Down, 120.0, 120.0)).is_empty());
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 120.0, 120.0)), vec![select(Some(0))], "the neighbor is selected on the pressed paint");
         cx.fill_active = true;
         cx.freeform_point = Some(1);
         t.lines.open = true;
@@ -1315,33 +1340,6 @@ mod tests {
         assert!(t.pointer(&cx, &ev(PointerKind::Down, 120.0, 120.0)).is_empty());
         cx.fill_active = false;
         assert!(t.pointer(&cx, &ev(PointerKind::Up, 120.0, 120.0)).is_empty(), "no selectPoint on the other paint");
-    }
-
-    /// A change of the active Appearance row between press and release does not redirect the
-    /// pending connection: it names the row the press saw.
-    #[test]
-    fn a_row_change_between_press_and_release_keeps_the_press_row() {
-        let (mut d, s) = doc(FreeformMode::Lines);
-        let id = s.objects[0];
-        {
-            let fill = d.node(id).unwrap().appearance.items[0].clone();
-            d.node_mut(id).unwrap().appearance.items.push(fill);
-        }
-        let p = paint();
-        let mut t = GradientTool::default();
-        let mut cx = cx(&d, &s, &p);
-        cx.appearance_item = Some(0);
-        cx.freeform_point = Some(1);
-        t.lines.open = true;
-        t.lines.line = Some(0);
-        assert!(t.pointer(&cx, &ev(PointerKind::Down, 150.0, 180.0)).is_empty());
-        // The active row changes to the second fill before the release.
-        cx.appearance_item = Some(1);
-        cx.freeform_point = Some(2);
-        assert_eq!(
-            t.pointer(&cx, &ev(PointerKind::Up, 150.0, 180.0)),
-            joined(Action::Exec("paint.freeform.connectPoints".into(), json!({"from": 1, "to": 2, "line": 0, "stroke": false, "item": 0})))
-        );
     }
 
     /// Dragging a point outside the active line clears that active line; the next addition extends

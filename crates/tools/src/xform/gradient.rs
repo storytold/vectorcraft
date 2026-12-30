@@ -990,17 +990,15 @@ impl Tool for GradientTool {
     /// point and line indices on: drop the press so its release connects nothing stale. The
     /// active line is checked against the gradient as well.
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
-        // A proxy focus command changes cx.fill_active without changing the paint a held press
-        // captured. Check the original paint so that focus changes do not discard that press.
-        let stroke = self
-            .free
-            .as_ref()
-            .map(freeform::Gesture::stroke)
-            .or_else(|| self.lines.owner().map(freeform::LineOwner::stroke))
-            .unwrap_or(!cx.fill_active);
-        if let Some(a) = FreeformAnnotator::of_paint(cx, stroke) {
+        // A proxy focus or Appearance row command changes cx.fill_active/appearance_item without
+        // changing the paint a held press captured. Check the original paint so that these changes
+        // do not discard that press.
+        let captured = self.free.as_ref().map(freeform::Gesture::owner).or_else(|| self.lines.owner());
+        let stroke = captured.map_or(!cx.fill_active, |owner| owner.stroke());
+        let item = captured.map_or_else(|| paint_item(cx), |owner| owner.item());
+        if let Some(a) = FreeformAnnotator::of_paint_item(cx, stroke, item) {
             let owner = a.owner_on(cx, stroke);
-            if self.free.as_ref().is_some_and(|g| !g.still_matches(&a, owner)) {
+            if self.free.as_ref().is_some_and(|g| !g.still_matches(cx, &a, owner)) {
                 self.free = None;
             }
             self.lines.sync(owner, &a.freeform.lines);
@@ -1019,6 +1017,9 @@ impl Tool for GradientTool {
         if self.busy() || !self.claims_key(cx, key) {
             return vec![];
         }
+        // A key acts on the document after a joined click: commit the held join first as its own
+        // undo step, as outside commands do, instead of folding the key's edit into the join.
+        let commit_click = self.free_click.take().is_some();
         if let Some(a) = FreeformAnnotator::of(cx) {
             self.lines.sync(a.owner(cx), &a.freeform.lines);
             // A held click on a point prepared a join with the point indices it saw. A key that
@@ -1027,9 +1028,11 @@ impl Tool for GradientTool {
             if matches!(key, ToolKey::Delete | ToolKey::Backspace) {
                 self.free = None;
             }
-            return freeform::key(cx, &a, &mut self.lines, key);
+            let mut out: Vec<Action> = commit_click.then(|| Action::Commit).into_iter().collect();
+            out.extend(freeform::key(cx, &a, &mut self.lines, key));
+            return out;
         }
-        let (Some(a), Some(i)) = (Annotator::of(cx), cx.gradient_stop) else { return vec![] };
+        let (Some(a), Some(i)) = (Annotator::of(cx), cx.gradient_stop) else { return commit_click.then_some(Action::Commit).into_iter().collect() };
         let stops = &a.gradient.stops;
         let (new, sel) = match key {
             // Never below two stops: Delete then does nothing.
@@ -1038,14 +1041,16 @@ impl Tool for GradientTool {
                     let sel = i.min(v.len() - 1);
                     (v, sel)
                 }
-                None => return vec![],
+                None => return commit_click.then_some(Action::Commit).into_iter().collect(),
             },
             _ => {
                 let step = if mods.shift { NUDGE_BIG } else { NUDGE };
                 move_stop(stops, i, stops[i].offset + if key == ToolKey::Left { -step } else { step })
             }
         };
-        vec![Action::Exec("paint.editGradient".into(), Self::stops_params(cx, &new)), Self::select_stop(sel)]
+        let mut out: Vec<Action> = commit_click.then(|| Action::Commit).into_iter().collect();
+        out.extend([Action::Exec("paint.editGradient".into(), Self::stops_params(cx, &new)), Self::select_stop(sel)]);
+        out
     }
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
