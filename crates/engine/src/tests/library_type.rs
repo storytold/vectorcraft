@@ -1051,6 +1051,8 @@ fn a_tile_fitted_to_its_redrawn_graph_is_reused() {
         let r = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 10, "height": 10}))["id"].clone();
         let e = run(&mut s, "shape.ellipse", json!({"x": -95, "y": 100, "width": 400, "height": 10}))["id"].clone();
         run(&mut s, "select.set", json!({"ids": [r, e]}));
+        // The document's fill is the tile now, and a design painted with the tile that draws it is refused.
+        run(&mut s, "paint.setFill", json!({"color": "#000000"}));
         run(&mut s, "graph.design", json!({"new": "Bar"}));
         let own = doc(&s).patterns[0].clone();
         assert!(own.tile.width() > source.patterns[0].tile.width() * 2.0, "{route}: {:?}", own.tile);

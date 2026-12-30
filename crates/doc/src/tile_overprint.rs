@@ -417,7 +417,8 @@ mod tests {
         clip.set_clipping_path(true);
         let children = vec![Arc::new(clip), Arc::new(square(6.0, yellow))];
         let mut art = [Node::new(NodeId(0), NodeKind::Group { children, clip: true })];
-        let def = PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 40.0), ..PatternDef::new("Tile", vec![Arc::new(art[0].clone())]) };
+        // The box of the type counts the longest miter that the stroke can have, and must stay in its tile.
+        let def = PatternDef { tile: Rect::new(-20.0, -20.0, 80.0, 80.0), ..PatternDef::new("Tile", vec![Arc::new(art[0].clone())]) };
         overprint_tiles(&mut art, &def);
         let children = art[0].children().unwrap();
         let NodeKind::Text(text) = &children[0].kind else { panic!("expected clipping text") };

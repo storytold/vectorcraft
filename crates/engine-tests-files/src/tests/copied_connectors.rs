@@ -113,7 +113,8 @@ fn stepped_and_replaced_copies_keep_their_connector_attached() {
         assert_follows(&mut s, *cell);
     }
 
-    // The top cell takes the place of the square.
+    // The top cell takes the place of the square. A move selects the object it moves.
+    s.execute("select.set", &json!({"ids": cells})).unwrap();
     let top = s.doc().unwrap().selection.in_paint_order(&s.doc().unwrap().doc).last().copied().unwrap();
     s.execute("select.set", &json!({"ids": [place, top]})).unwrap();
     let replaced = ids_of(&s.execute("addon.arrange.replace", &json!({})).unwrap());
@@ -368,7 +369,8 @@ fn expanded_instances_of_one_symbol_each_have_their_own_attached_connector() {
             let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Joined".into(), xf });
             instance.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
             let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true };
-            instance.appearance.items.first_mut().unwrap().effects_mut().push(moved);
+            // On the object: an effect of the fill would move the squares away from the connector, which has no fill.
+            instance.appearance.effects.push(moved);
             placed.push(d.insert(Some(layer), 0, instance)?);
         }
         sel.set(placed);
@@ -442,7 +444,8 @@ fn a_connector_between_two_matching_keys_is_attached_in_the_step() {
 /// connector stays attached to the squares in its own group.
 #[test]
 fn expanded_blend_connectors_attach_to_the_squares_in_their_own_step_or_key() {
-    for command in ["object.blend.expand", "object.expand"] {
+    let object_only = json!({"object": true, "fill": false, "stroke": false});
+    for (command, params) in [("object.blend.expand", json!({})), ("object.expand", object_only)] {
         let mut s = session();
         let clipped = [square(&mut s, 0.0, 400.0), square(&mut s, 10.0, 410.0)];
         s.execute("select.set", &json!({"ids": clipped})).unwrap();
@@ -452,7 +455,7 @@ fn expanded_blend_connectors_attach_to_the_squares_in_their_own_step_or_key() {
         let key = s.execute("object.group", &json!({})).unwrap()["id"].clone();
         let blend = s.execute("object.blend.make", &json!({"ids": [clip, key], "steps": 1})).unwrap();
         let blend = NodeId(blend["id"].as_u64().unwrap());
-        s.execute(command, &json!({"object": true, "fill": false, "stroke": false})).unwrap();
+        s.execute(command, &params).unwrap();
 
         let doc = &s.doc().unwrap().doc;
         let children = doc.node(blend).unwrap().children().unwrap();
