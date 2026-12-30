@@ -662,8 +662,8 @@ pub struct Renderer {
     placed_proof_art: HashMap<String, placed_document::PlacedProof>,
     /// Composite proof documents keyed by the exact placed-file read.
     placed_composite_proof: FrameCache<usize, placed_document::CompositeProof>,
-    /// The most recent exact-read composite proof that could not be cached, kept during the frame.
-    frame_placed_composite_proof: Option<placed_document::CompositeProof>,
+    /// The composite proofs that could not be cached there, kept during the frame.
+    frame_placed_composite_proofs: placed_document::FrameProofs,
     /// [`Self::proof_art`] for the symbols and patterns of placed files that effects and live
     /// objects draw with ([`Self::with_placed_resources`]).
     mounted_proof_art: Option<proof::Prepared>,

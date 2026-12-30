@@ -1856,6 +1856,18 @@ impl Document {
             || !self.placed_reads.brush_art.is_empty()
     }
 
+    /// Whether `source` keeps all the art that [`Self::retains_unmeasured_proof_art`] looks for in this
+    /// document, a proof prepared from `source`: the proof then adds none of it while `source` is kept.
+    pub fn shares_unmeasured_proof_art(&self, source: &Document) -> bool {
+        let (own, theirs) = (&self.placed_reads, &source.placed_reads);
+        self.kept_inline_sizes.is_shared_with(&source.kept_inline_sizes)
+            && Arc::ptr_eq(&self.prepared_placed, &source.prepared_placed)
+            && Arc::ptr_eq(&own.files, &theirs.files)
+            && Arc::ptr_eq(&own.baked, &theirs.baked)
+            && Arc::ptr_eq(&own.named, &theirs.named)
+            && Arc::ptr_eq(&own.brush_art, &theirs.brush_art)
+    }
+
     /// This document of a placed file's read and the art it shows, `art`, as the file's own Don't
     /// Fill Open Paths draws them ([`Self::with_open_fills_hidden`]). When that takes fills away, the
     /// document keeps the art with them for editable copies ([`Self::keep_editable_read`]).
