@@ -4710,7 +4710,8 @@ fn keep_closed_subpaths(n: &mut Node) -> bool {
 
 /// Calls `f` with the art of each own fill and stroke of `n`, a group or layer, in `art`, what
 /// [`evaluate_container`] makes of `n`, and the place of that fill or stroke among those with art.
-/// Each copy that a Transform effect makes with the raster effects before it gives its own.
+/// Each copy that a Transform effect makes with the raster effects before it gives its own. Members that
+/// share the id of `n` count as that art too ([`each_own_paint_art_in`] leaves them out).
 pub fn each_own_paint_art(n: &Node, art: &Node, f: &mut dyn FnMut(usize, &Node)) {
     let Some(members) = art.children().filter(|_| has_own_paint(n)) else { return };
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
@@ -4721,6 +4722,61 @@ pub fn each_own_paint_art(n: &Node, art: &Node, f: &mut dyn FnMut(usize, &Node))
     // Inside the clip group of clipping type that paints strokes.
     let members = crate::reshape::painted_clip_inner(art).and_then(Node::children).unwrap_or(members);
     members.iter().filter(|c| c.id == n.id).enumerate().for_each(|(row, c)| f(row, c));
+}
+
+/// [`each_own_paint_art`] for `art` evaluated with `doc`, without the members that share the id of `n`.
+/// Objects that no document holds, such as the steps of a blend and what is in them, all have the id 0. The
+/// container is evaluated once more then, with the Overprint of its own fills and strokes switched, so only
+/// their art differs.
+pub fn each_own_paint_art_in(doc: Option<&Document>, n: &Node, art: &Node, f: &mut dyn FnMut(usize, &Node)) {
+    let shares_id = has_own_paint(n) && n.children().is_some_and(|members| members.iter().any(|c| c.id == n.id));
+    if shares_id {
+        let mut marked = n.clone();
+        for item in &mut marked.appearance.items {
+            *item.overprint_mut() ^= true;
+        }
+        // `art` counts toward the budgets already.
+        let told = Charged::now().again(|| evaluate_container(doc, &marked));
+        if let Some(rows) = told.and_then(|told| own_paint_art(n, art, &told)) {
+            return rows.into_iter().for_each(|(row, c)| f(row, c));
+        }
+    }
+    each_own_paint_art(n, art, f);
+}
+
+/// The art of each own fill and stroke of `n` in `art`, with its place among them: what differs in `told`, the
+/// art of `n` with other own fills and strokes. `None` when the two are not made alike.
+fn own_paint_art<'a>(n: &Node, art: &'a Node, told: &Node) -> Option<Vec<(usize, &'a Node)>> {
+    let (members, others) = match (art.children(), told.children()) {
+        (Some(members), Some(others)) if members.len() == others.len() => (members, others),
+        (None, None) => return Some(vec![]),
+        _ => return None,
+    };
+    if let Some(t) = crate::reshape::copied_container_raster_at(n) {
+        let mut before = n.clone();
+        before.appearance.effects.truncate(t);
+        let copies = members.iter().zip(others).map(|(copy, told)| own_paint_art(&before, copy, told));
+        return copies.collect::<Option<Vec<_>>>().map(|copies| copies.into_iter().flatten().collect());
+    }
+    let mut rows = vec![];
+    differing_art(members, others, &mut rows)?;
+    Some(rows.into_iter().enumerate().collect())
+}
+
+/// Adds to `rows` each of `members` that differs from the one at its place in `others`. Own fills and strokes can
+/// paint inside a clip group among the members ([`crate::reshape::painted_clip_inner`]), so a clip group that
+/// differs gives what differs in it. `None` when the two do not have as many members.
+fn differing_art<'a>(members: &'a [Arc<Node>], others: &[Arc<Node>], rows: &mut Vec<&'a Node>) -> Option<()> {
+    if members.len() != others.len() {
+        return None;
+    }
+    for (c, other) in members.iter().zip(others).filter(|(c, other)| c != other) {
+        match (c.children().filter(|_| c.clips()), other.children()) {
+            (Some(inside), Some(others)) => differing_art(inside, others, rows)?,
+            _ => rows.push(c),
+        }
+    }
+    Some(())
 }
 
 /// `n`, a group or layer whose own effects split at `t` ([`crate::reshape::copied_container_raster_at`]),
