@@ -272,6 +272,14 @@ impl TextObject {
     pub fn plain_text(&self) -> String {
         self.runs.iter().map(|r| r.text.as_str()).collect()
     }
+    /// The run that holds byte `at` of the text. None at or past its end.
+    pub fn run_with(&self, at: usize) -> Option<&TextRun> {
+        let mut end = 0;
+        self.runs.iter().find(|r| {
+            end += r.text.len();
+            at < end
+        })
+    }
     /// The styles of runs that hold characters, in text order, or the first insertion style for empty text.
     pub fn proxy_styles(&self) -> impl Iterator<Item = &CharStyle> {
         let shows = self.proxy_run_filter();

@@ -1,7 +1,8 @@
 //! Eyedropper tool (I).
 //!
 //! Click an object: copy its attributes (what Eyedropper Options pick up and apply) to the
-//! selection and the paint defaults (`appearance.copyFrom`); Alt-click: the selection's attributes
+//! selection and the paint defaults (`appearance.copyFrom`). Type gives the attributes of the
+//! character clicked, also to the rest of the same type. Alt-click: the selection's attributes
 //! onto the clicked object (`reverse`); Shift+Alt-click: add the clicked object's appearance to the
 //! selection's (`append`). Shift-click: sample only the colour under the cursor into the active
 //! fill/stroke (`paint.sampleColor`; in a CMYK document an RGB color is stored as CMYK): a
@@ -1121,15 +1122,87 @@ fn symbol_color_at(s: &mut Sampler, levels: &mut [Option<Document>], inst: &Node
     art_color_at(s, levels, [art], p)
 }
 
-/// Whether the source has fill or stroke paint for an attribute sample.
-pub(crate) fn has_sampleable_paint(cx: &ToolContext, id: vectorcraft_doc::NodeId) -> bool {
-    cx.doc.node(id).is_some_and(|n| [false, true].into_iter().any(|stroke| n.proxy_paint_only(stroke, None).is_some_and(|paint| !paint.is_none())))
+/// The `appearance.copyFrom` params that name `source` for a click at `p`: the object, and for type
+/// whose characters or paragraphs differ, the character there (`at`).
+pub(crate) fn source_params(cx: &ToolContext, source: NodeId, p: Point) -> Value {
+    let at = cx.doc.node(source).and_then(|n| match &n.kind {
+        NodeKind::Text(t) if t.runs.len() > 1 || !t.paras.is_empty() => {
+            crate::touchtype::char_byte_at(n, t, crate::direct::to_stored(cx, source) * p)
+        }
+        _ => None,
+    });
+    match at {
+        Some(at) => json!({ "source": source.0, "at": at }),
+        None => json!({ "source": source.0 }),
+    }
+}
+
+/// The style of the character of `n` at `p`, for type whose characters differ in fill or stroke.
+/// None for anything else, which gives the paint behind its proxy wherever it is clicked.
+fn mixed_type_style(n: &Node, p: Point) -> Option<(&vectorcraft_doc::TextObject, &vectorcraft_doc::CharStyle)> {
+    let t: &vectorcraft_doc::TextObject = if let NodeKind::Text(t) = &n.kind { t } else { return None };
+    if n.extras().colorize.is_some() {
+        return None;
+    }
+    let first = t.proxy_styles().next()?;
+    if t.proxy_styles().all(|st| st.fill == first.fill && st.stroke == first.stroke) {
+        return None;
+    }
+    Some((t, &t.run_with(crate::touchtype::char_byte_at(n, t, p)?)?.style))
+}
+
+/// Whether the source, clicked at `p`, has fill or stroke paint for an attribute sample.
+pub(crate) fn has_sampleable_paint(cx: &ToolContext, id: vectorcraft_doc::NodeId, p: Point) -> bool {
+    cx.doc.node(id).is_some_and(|n| match mixed_type_style(n, crate::direct::to_stored(cx, id) * p) {
+        // The type's topmost row of a kind goes before the character's paint of that kind, as in the copy.
+        Some((_, st)) => {
+            let fill = n.appearance.fill().map_or(&st.fill, |f| &f.paint);
+            let stroke = n.appearance.stroke().map_or(&st.stroke, |k| &k.paint);
+            !(fill.is_none() && stroke.is_none())
+        }
+        None => [false, true].into_iter().any(|stroke| n.proxy_paint_only(stroke, None).is_some_and(|paint| !paint.is_none())),
+    })
+}
+
+/// Where `p` is on `n` before its projection, for type in perspective, whose paints are placed on
+/// the flat text. Any other object keeps the point.
+fn flat_point(n: &Node, p: Point) -> Point {
+    match &n.kind {
+        NodeKind::Text(_) => n.projection().and_then(|h| h.inverse()?.apply(p)).unwrap_or(p),
+        _ => p,
+    }
+}
+
+/// The color type `t` shows at `p` ([`flat_point`]), where its character has the style `st`: its
+/// fill, or its stroke when the stroke was hit or there is no fill.
+fn type_color_at(
+    s: &mut Sampler,
+    levels: &mut [Option<Document>],
+    t: &vectorcraft_doc::TextObject,
+    st: &vectorcraft_doc::CharStyle,
+    on_stroke: bool,
+    p: Point,
+) -> Option<Color> {
+    // A failed nested sample must not leave its coverage on the next paint.
+    s.alpha = 1.0;
+    let stroke = on_stroke || st.fill.is_none();
+    let paint = if stroke { &st.stroke } else { &st.fill };
+    if let Paint::Solid { color, .. } = paint {
+        return Some(*color);
+    }
+    let own = t.local_bounds();
+    let bounds = if stroke { vectorcraft_doc::appearance::stroke_paint_bounds(own, st.stroke_width) } else { own };
+    paint_color(s, levels, paint, t.xf, bounds, p)
 }
 
 /// The colour of `n`'s fill (or its stroke, when the stroke was hit or there is no fill) at `p`,
 /// sampled in the paint's own space (text space for type runs) and box. A pattern gives the color
-/// of its tile art at `p` ([`pattern_color_at`]).
+/// of its tile art at `p` ([`pattern_color_at`]). Type with several fills or strokes gives those of
+/// its character there.
 fn paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_stroke: bool, p: Point) -> Option<Color> {
+    if let Some((t, st)) = mixed_type_style(n, p) {
+        return type_color_at(s, levels, t, st, on_stroke, flat_point(n, p));
+    }
     let fill_none = n.proxy_paint_only(false, None).is_none_or(Paint::is_none);
     let stroke = on_stroke || fill_none;
     // Type takes its paint from its characters, and a colorized object from its colorize paint.
@@ -1170,7 +1243,7 @@ fn proxy_color(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, strok
         Paint::Solid { color, .. } => Some(*color),
         _ => {
             let (paint, to_doc, bounds) = n.proxy_paint(stroke, item)?;
-            paint_color(s, levels, paint, to_doc, bounds, p)
+            paint_color(s, levels, paint, to_doc, bounds, flat_point(n, p))
         }
     }
 }
@@ -1472,10 +1545,11 @@ impl Tool for EyedropperTool {
                 vec![Action::Exec("object.mesh.setPointColor".into(), params)]
             }
             Click::CopyFrom(src, how) => {
-                let params = match how {
-                    Some(how) => json!({ "source": src.0, how: true }),
-                    None => json!({ "source": src.0 }),
-                };
+                // Alt-click writes to the clicked object, so it samples no character there.
+                let mut params = if how == Some("reverse") { json!({ "source": src.0 }) } else { source_params(cx, src, ev.pos) };
+                if let Some(how) = how {
+                    params[how] = json!(true);
+                }
                 vec![Action::Exec("appearance.copyFrom".into(), params)]
             }
             Click::Sample { color, meshes, stop, .. } => {
@@ -1883,6 +1957,80 @@ mod tests {
         tool.set_option("brushKeyColor", &json!(false));
         assert_eq!(tool.options()["editing"], 1);
         assert_eq!(tool.options()["brushKeyColor"], false);
+    }
+
+    /// A click on type names the character there, and a Shift-click samples that character's color. Alt-click, which
+    /// writes to the type, names none, and the Live Paint Bucket samples only a character that has paint.
+    #[test]
+    fn clicks_on_type_sample_the_character_there() {
+        use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+
+        let mut d = Document::new(500.0, 500.0);
+        let (layer, id) = (d.layers[0].id, d.alloc_id());
+        let red = Color::rgb8(255, 0, 0);
+        let unpainted = CharStyle { size: 40.0, fill: Paint::None, ..Default::default() };
+        let mut text = TextObject::point(Point::new(100.0, 200.0), "Ty", unpainted.clone());
+        text.runs.push(TextRun::new("pe", CharStyle { fill: Paint::solid(red), ..unpainted }));
+        // A point inside each character, just right of its start on the baseline and above it.
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+        let points: Vec<Point> = layout.glyphs.iter().map(|g| text.xf * (g.xf * Point::ZERO) + craft_geom::Vec2::new(4.0, -5.0)).collect();
+        let [first, .., last] = points[..] else { panic!("{} glyphs", points.len()) };
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        let cx = cx(&d, &s, &p);
+        let press =
+            |at: Point, alt: bool, shift: bool| PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(Mods { alt, shift, ..Default::default() });
+        let copy = |params: Value| vec![Action::Exec("appearance.copyFrom".into(), params)];
+        let mut t = EyedropperTool::default();
+        assert_eq!(t.pointer(&cx, &press(last, false, false)), copy(json!({"source": id.0, "at": 3})));
+        assert_eq!(t.pointer(&cx, &press(first, false, false)), copy(json!({"source": id.0, "at": 0})));
+        assert_eq!(t.pointer(&cx, &press(last, true, true)), copy(json!({"source": id.0, "at": 3, "append": true})));
+        assert_eq!(t.pointer(&cx, &press(last, true, false)), copy(json!({"source": id.0, "reverse": true})));
+        let sampled = vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&red)}))];
+        assert_eq!(t.pointer(&cx, &press(last, false, true)), sampled);
+        assert!(!has_sampleable_paint(&cx, id, first) && has_sampleable_paint(&cx, id, last));
+        let mut bucket = crate::builder::LivePaintBucketTool::default();
+        assert_eq!(bucket.pointer(&cx, &press(last, true, false)), copy(json!({"source": id.0, "at": 3, "defaultsOnly": true})));
+        assert_eq!(bucket.pointer(&cx, &press(first, true, false)), vec![]);
+        // Type in perspective gives the character drawn there.
+        let mut attachment = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
+        attachment.projection = Some([0.5, 0.0, 200.0, 0.0, 0.5, 50.0, 0.0002, 0.0, 1.0]);
+        let projection = attachment.homography().unwrap();
+        let gradient = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())));
+        let mut flat = d.clone();
+        let NodeKind::Text(text) = &mut flat.node_mut(id).unwrap().kind else { panic!("not type") };
+        text.runs[1].style.fill = gradient;
+        let mut turned = flat.clone();
+        turned.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(attachment));
+        let cx = self::cx(&turned, &s, &p);
+        for (at, byte) in [(first, 0), (last, 3)] {
+            assert_eq!(t.pointer(&cx, &press(projection.apply(at).unwrap(), false, false)), copy(json!({"source": id.0, "at": byte})));
+        }
+        // Its gradient gives the color the flat text has there.
+        let color = |d: &Document, at: Point| {
+            let (color, _) = sample_at(&self::cx(d, &s, &p), at, false).unwrap();
+            color.to_rgba8(1.0)
+        };
+        let (plain, drawn) = (color(&flat, last), color(&turned, projection.apply(last).unwrap()));
+        assert!(plain.iter().zip(drawn).all(|(a, b)| a.abs_diff(b) <= 1), "{plain:?} and {drawn:?}");
+    }
+
+    /// The bucket samples a character with paint only when no unpainted row of the type stands in for that paint.
+    #[test]
+    fn an_unpainted_type_row_stands_in_for_the_paint_of_a_character() {
+        use vectorcraft_doc::{AppearanceItem, FillLayer, TextObject, TextRun};
+
+        let mut d = Document::new(500.0, 500.0);
+        let (layer, id) = (d.layers[0].id, d.alloc_id());
+        let mut text = TextObject::point(Point::new(100.0, 200.0), "Ty", Default::default());
+        let red = Paint::solid(Color::rgb8(255, 0, 0));
+        text.runs.push(TextRun::new("pe", vectorcraft_doc::CharStyle { fill: red.clone(), ..Default::default() }));
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        for (row, sampled) in [(Paint::None, false), (red, true)] {
+            d.node_mut(id).unwrap().appearance.items = vec![AppearanceItem::Fill(FillLayer::new(row))];
+            assert_eq!(has_sampleable_paint(&cx(&d, &s, &p), id, Point::new(101.0, 198.0)), sampled);
+        }
     }
 
     #[test]
@@ -4968,7 +5116,7 @@ mod tests {
                         let n = d.node(id).unwrap();
                         let measured =
                             [false, true].into_iter().any(|stroke| n.proxy_paint(stroke, None).is_some_and(|(paint, ..)| !paint.is_none()));
-                        assert_eq!(has_sampleable_paint(&cx, id), measured, "{n:?}");
+                        assert_eq!(has_sampleable_paint(&cx, id, points[0]), measured, "{n:?}");
                         for on_stroke in [false, true] {
                             for p in points {
                                 let mut s = Sampler {

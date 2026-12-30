@@ -45,7 +45,7 @@ use craft_geom::{BezPath, Homography, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::text::TypeStyles;
-use vectorcraft_doc::{CharStyle, NodeId, NodeKind, QuoteContext, Quotes, TextKind, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, QuoteContext, Quotes, TextKind, TextObject, TextRun, TypeFragment};
 use vectorcraft_text::{FontDb, LayoutSharing, TextLayout, edit};
 
 use crate::guides::DrawSnap;
@@ -1246,8 +1246,18 @@ impl TypeTool {
     /// Invert the placement of a blend key and the projection applied to point type before
     /// converting a canvas point to layout space.
     fn layout_point(cx: &ToolContext, id: NodeId, t: &TextObject, p: Point) -> Option<Point> {
-        let p = crate::direct::to_stored(cx, id) * p;
-        let p = match Self::point_type_projection(cx, id, t) {
+        Self::unplaced(t, Self::point_type_projection(cx, id, t), crate::direct::to_stored(cx, id) * p)
+    }
+
+    /// `p`, a point in the document that holds type `n`, in the layout space of its text `t`. Any type in perspective
+    /// is drawn through its projection.
+    pub(crate) fn node_layout_point(n: &Node, t: &TextObject, p: Point) -> Option<Point> {
+        Self::unplaced(t, n.projection(), p)
+    }
+
+    /// Take `p` back through the projection and the transform of `t`.
+    fn unplaced(t: &TextObject, projection: Option<Homography>, p: Point) -> Option<Point> {
+        let p = match projection {
             Some(h) => h.inverse()?.apply(p)?,
             None => p,
         };

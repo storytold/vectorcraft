@@ -1703,6 +1703,179 @@ fn a_reverse_copy_and_the_remembered_type_keep_the_stroke_behind_the_characters(
     }
 }
 
+/// Type "Type" with a blue "Ty" and a red "pe" with wide tracking. `rectangle`: over a yellow fill row with a Rectangle
+/// effect.
+fn mixed_type(s: &mut Session, x: f64, rectangle: bool) -> NodeId {
+    let rows: &[(&str, Option<f64>)] = if rectangle { &[("#ffff00", None)] } else { &[] };
+    let id = type_with_rows(s, x, "#0000ff", rows, &[]);
+    s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 2, "end": 4, "fill": "#ff0000", "tracking": 200})).unwrap();
+    if rectangle {
+        s.execute("effect.apply", &json!({"effect": "convertToShape.rectangle", "ids": [id.0], "item": 0})).unwrap();
+    }
+    id
+}
+
+/// The text, fill and tracking of each run of type `id`.
+fn run_styles(s: &Session, id: NodeId) -> Vec<(String, String, f64)> {
+    let NodeKind::Text(t) = node(s, id).kind else { panic!("not type") };
+    t.runs.iter().map(|r| (r.text.clone(), r.style.fill.color().unwrap().to_hex(), r.style.tracking)).collect()
+}
+
+fn run_style(text: &str, fill: &str, tracking: f64) -> (String, String, f64) {
+    (text.into(), fill.into(), tracking)
+}
+
+/// An Eyedropper click on the last character of type `id`.
+fn click_last_character(s: &mut Session, id: NodeId, mods: Mods) {
+    let b = node(s, id).geometric_bounds().unwrap();
+    click(s, b.x1 - 0.1 * b.width(), b.center().y, mods);
+}
+
+/// A click on a word of the selected type gives the word's style to all of it, also with a Rectangle effect, whose row
+/// stays. The same click again records no undo step (#16816).
+#[test]
+fn a_click_on_a_word_of_the_selected_type_styles_all_of_it() {
+    for rectangle in [false, true] {
+        let mut s = session();
+        let id = mixed_type(&mut s, 10.0, rectangle);
+        s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 50})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let (before, undo) = (node(&s, id), undo_len(&s));
+        click_last_character(&mut s, id, Mods::default());
+        let n = node(&s, id);
+        assert_eq!(run_styles(&s, id), [run_style("Type", "#ff0000", 200.0)], "rectangle: {rectangle}");
+        assert_eq!((&n.appearance, n.opacity), (&before.appearance, before.opacity));
+        assert_eq!(undo_len(&s), undo + 1);
+        click_last_character(&mut s, id, Mods::default());
+        assert_eq!(undo_len(&s), undo + 1, "the same click again changes nothing");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(node(&s, id), before);
+    }
+}
+
+/// A click on a word of other type gives the selected type that word's style and the clicked type's rows, whether one
+/// or both have a Rectangle effect. Alt-click with nothing selected then copies the same word.
+#[test]
+fn a_click_on_a_word_of_other_type_copies_that_word() {
+    for (from, to) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut s = session();
+        let src = mixed_type(&mut s, 300.0, from);
+        let [dst, later] = [10.0, 150.0].map(|x| mixed_type(&mut s, x, to));
+        let before = node(&s, src);
+        s.execute("select.set", &json!({"ids": [dst.0]})).unwrap();
+        click_last_character(&mut s, src, Mods::default());
+        s.execute("select.none", &json!({})).unwrap();
+        click_last_character(&mut s, later, Mods { alt: true, ..Default::default() });
+        for id in [dst, later] {
+            let styles = run_styles(&s, id);
+            assert!(!styles.is_empty() && styles.iter().all(|(_, fill, tracking)| fill == "#ff0000" && *tracking == 200.0), "{styles:?}");
+            assert_eq!(node(&s, id).appearance, before.appearance, "rectangle from {from} to {to}");
+        }
+        assert_eq!(node(&s, src), before);
+    }
+}
+
+/// With characters of the clicked type highlighted, only they take the clicked word's style, also when the type is
+/// translucent.
+#[test]
+fn a_click_on_a_word_styles_the_highlighted_characters_of_its_type() {
+    let mut s = session();
+    let other = rect(&mut s, 300.0);
+    let id = mixed_type(&mut s, 10.0, true);
+    s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 50})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, other.0]})).unwrap();
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": 1}));
+    let other_before = node(&s, other);
+    let undo = undo_len(&s);
+    click_last_character(&mut s, id, Mods::default());
+    let red = [run_style("T", "#ff0000", 200.0), run_style("y", "#0000ff", 0.0), run_style("pe", "#ff0000", 200.0)];
+    assert_eq!(run_styles(&s, id), red);
+    assert_eq!(node(&s, other), other_before);
+    assert!(s.doc().unwrap().selection.contains(other));
+    let after = s.doc().unwrap().doc.clone();
+    click_last_character(&mut s, id, Mods::default());
+    assert_eq!(s.doc().unwrap().doc, after);
+    assert_eq!(undo_len(&s), undo + 1, "the same click again changes nothing");
+}
+
+/// The clicked paragraph's attributes go to the type's other paragraphs, which keep the numbers their lists start at.
+#[test]
+fn a_clicked_paragraph_keeps_the_list_starts_of_its_type() {
+    use vectorcraft_doc::text::{Bullet, ParaList};
+
+    let mut s = session();
+    let id = id_of(s.execute("text.create", &json!({"x": 10, "y": 300, "text": "One\nTwo"})).unwrap());
+    s.edit("Lists", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not type") };
+        t.edit_paras(Some(0..1), |p| p.list = Some(ParaList { start: Some(5), ..ParaList::bulleted(Bullet::Dot) }));
+        t.edit_paras(Some(1..2), |p| {
+            p.list = Some(ParaList::bulleted(Bullet::Dot));
+            p.justify = Justify::Right;
+        });
+        Ok(())
+    })
+    .unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": id.0, "at": 4, "ids": [id.0]})).unwrap();
+    let NodeKind::Text(t) = node(&s, id).kind else { panic!("not type") };
+    let paragraphs: Vec<_> = t.paragraph_styles().iter().map(|p| (p.justify, p.list.unwrap().start)).collect();
+    assert_eq!(paragraphs, [(Justify::Right, Some(5)), (Justify::Right, None)]);
+}
+
+/// `at` picks the paint defaults too, and is refused past the text, for a source without text and with `reverse`.
+#[test]
+fn the_sampled_character_must_be_in_the_source() {
+    let mut s = session();
+    let id = mixed_type(&mut s, 10.0, false);
+    let other = rect(&mut s, 300.0);
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    for params in [
+        json!({"source": id.0, "at": 4}),
+        json!({"source": id.0, "at": "2"}),
+        json!({"source": id.0, "at": 2, "reverse": true}),
+        json!({"source": other.0, "at": 0}),
+    ] {
+        let error = s.execute("appearance.copyFrom", &params).unwrap_err().to_string();
+        assert!(error.contains("`at`"), "{params}: {error}");
+    }
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.execute("appearance.copyFrom", &json!({"source": id.0, "at": 2, "defaultsOnly": true})).unwrap();
+    assert_eq!(s.paint.fill.color().unwrap().to_hex(), "#ff0000");
+    assert_eq!(undo_len(&s), undo);
+}
+
+/// A glyph chosen for one character stays when type takes other attributes in the same face, and goes with the face or
+/// when another glyph form comes with them.
+#[test]
+fn a_copied_style_keeps_the_glyph_chosen_for_a_character() {
+    use vectorcraft_doc::GlyphChoice;
+    use vectorcraft_doc::text::GlyphForm;
+
+    let chosen = GlyphChoice { ch: 'T', gid: 7, font: "Any".into(), version: String::new() };
+    for (same_face, form, kept) in [(true, GlyphForm::Default, true), (false, GlyphForm::Default, false), (true, GlyphForm::Traditional, false)] {
+        let mut s = session();
+        let [src, dst] = [300.0, 10.0].map(|x| type_with_rows(&mut s, x, "#000000", &[], &[]));
+        s.edit("Glyph", |d, _| {
+            for (id, glyph) in [(src, None), (dst, Some(chosen.clone()))] {
+                let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not type") };
+                let style = &mut t.runs[0].style;
+                style.glyph_alternate = glyph;
+                if id == src {
+                    style.tracking = 50.0;
+                    style.glyph_form = form;
+                    style.font_family = if same_face { style.font_family.clone() } else { "Another Family".into() };
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0]})).unwrap();
+        let NodeKind::Text(t) = node(&s, dst).kind else { panic!("not type") };
+        assert_eq!(t.first_style().tracking, 50.0);
+        assert_eq!(t.first_style().glyph_alternate, kept.then(|| chosen.clone()));
+    }
+}
+
 /// Shift+Alt-click adds each row of type on its side of the other type's characters, the characters' fill on top of
 /// them, and the active row stays the same row.
 #[test]
