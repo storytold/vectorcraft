@@ -8,7 +8,7 @@
 //! `#[path]` has to be declared there: craft-common-actions' `select-platforms`, which selects the
 //! tests of the full CI, fails when it is not.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::gate_groups::{GATE_GROUPS, Selection};
 use crate::shards::{self, Group, Member};
+use crate::time_limit::{self, Limit, Seen, Stop};
 
 /// The profile of .config/nextest.toml that runs every test and writes the JUnit report.
 const PROFILE: &str = "changed-crates";
@@ -23,21 +24,78 @@ const PROFILE: &str = "changed-crates";
 /// Names the file that gets the result as one line of text: the commit status of a dispatched run.
 const RESULT_ENV: &str = "LIGHT_TESTS_RESULT";
 
-/// The longest selection that runs, in the minutes of [`minutes`]. With the setup and the time
-/// that a slower runner takes, it stays under the 60 minutes of the job in light-tests.yml.
+/// The longest selection that runs, in the minutes of [`estimate`]. A slower runner has 10 more until
+/// the limit of light-tests.yml.
 const MAX_MINUTES: usize = 40;
 
-/// The groups of ci.yml with the crates that take longest: the engine, the interface and their test
-/// crates.
-const LARGE_GROUPS: [&str; 4] = ["interface", "interface-tests", "engine", "engine-tests"];
+/// The minutes that the crates of a group of ci.yml take on GitHub's runner.
+struct Cost {
+    group: &'static str,
+    /// The build and the tests of one crate, when main's cache entry has the libraries it uses.
+    own: usize,
+    /// The build of those libraries, once for all crates, when a library of [`below_engine`] changed
+    /// and the cache entry's builds of them are of no use.
+    libraries: usize,
+}
 
-/// About how many minutes the build and the tests of `krate` take on GitHub's runner. In CI run
-/// 52672526620 of 2026-12-29 one job took 55 minutes for the engine and its 5 test crates, and one
-/// took 43 for the interface and its 3, so a crate of [`LARGE_GROUPS`] counts as 10. A third job took
-/// 25 for all the other crates together, so any other crate counts as 1.
-fn minutes(krate: &str) -> usize {
+/// The groups with the crates that take longest. The numbers are from the light tests of 2026-12-30,
+/// which all restored main's cache entry, and from main's CI run 52689296537:
+///
+/// - Run 52698288134 changed the libraries of vectorcraft-doc, -engine and -ui-egui. The 23 libraries
+///   below the engine took 8 minutes, the engine and the interface with their tests 42 more.
+/// - Run 52698291579 took 37 minutes to build 7 crates with the engine and 2 of its test crates, and
+///   passed a quarter of their tests in 14.
+/// - Run 52702074104 built the interface in 13 minutes, without a changed library below it, and ran
+///   its tests in 16.
+/// - On main, the engine and its tests took 15 minutes after the libraries, and its tests ran for 23.
+///   The tests of its 5 test crates ran for 15 together, and those of the interface's 3 for 12.
+const COSTS: [Cost; 4] = [
+    Cost { group: "engine", own: 38, libraries: 8 },
+    Cost { group: "engine-tests", own: 10, libraries: 8 },
+    Cost { group: "interface", own: 30, libraries: 22 },
+    Cost { group: "interface-tests", own: 10, libraries: 22 },
+];
+
+/// The entry of [`COSTS`] for `krate`; any other crate takes about a minute.
+fn cost(krate: &str) -> Option<&'static Cost> {
     let names = |g: &Group| matches!(g, Group::Targets(lists) if lists.iter().any(|(_, crates)| crates.contains(&krate)));
-    if GATE_GROUPS.iter().any(|g| LARGE_GROUPS.contains(&g.name) && names(&g.group)) { 10 } else { 1 }
+    COSTS.iter().find(|c| GATE_GROUPS.iter().any(|g| g.name == c.group && names(&g.group)))
+}
+
+/// About how many minutes the build and the tests of `crates` take together; `rebuilt` when a library
+/// of [`below_engine`] changed.
+fn estimate(crates: &[&Place], rebuilt: bool) -> usize {
+    let costs = || crates.iter().map(|p| cost(&p.member.name));
+    let own: usize = costs().map(|c| c.map_or(1, |c| c.own)).sum();
+    let libraries = costs().flatten().map(|c| c.libraries).max().unwrap_or(0);
+    own + if rebuilt { libraries } else { 0 }
+}
+
+/// The names of the workspace crates that the library of vectorcraft-engine is built from, without
+/// itself; `meta` is `cargo metadata`'s output.
+fn below_engine(meta: &Value) -> HashSet<&str> {
+    let packages: HashMap<&str, &Value> = meta["packages"].as_array().into_iter().flatten().filter_map(|p| Some((p["name"].as_str()?, p))).collect();
+    let mut found = HashSet::new();
+    let mut open = vec!["vectorcraft-engine"];
+    while let Some(package) = open.pop().and_then(|name| packages.get(name).copied()) {
+        for dependency in package["dependencies"].as_array().into_iter().flatten().filter(|d| d["kind"] != "dev") {
+            if let Some(name) = dependency["name"].as_str().filter(|name| packages.contains_key(name))
+                && found.insert(name)
+            {
+                open.push(name);
+            }
+        }
+    }
+    found
+}
+
+/// `file` holds only tests, by its name or its folder, so its change leaves the crate's library as it
+/// is in the cache.
+fn only_tests(file: &str) -> bool {
+    file.split('/').any(|part| {
+        let name = part.strip_suffix(".rs").unwrap_or(part);
+        name == "tests" || name == "benches" || name.starts_with("tests_") || name.ends_with("_tests")
+    })
 }
 
 /// What the changes of a pull request need.
@@ -104,20 +162,21 @@ fn plan(files: &[String], meta: &Value) -> Result<Plan, String> {
         let lockfile = files.iter().any(|f| f == "Cargo.lock");
         return Ok(if lockfile { Plan::FullCi("Cargo.lock reaches every crate".into()) } else { Plan::Nothing });
     }
-    let mut total: usize = run.iter().map(|p| minutes(&p.member.name)).sum();
+    let libraries: HashSet<&String> = files.iter().filter(|f| !only_tests(f)).filter_map(owner).collect();
+    let below = below_engine(meta);
+    let rebuilt = run.iter().any(|p| below.contains(p.member.name.as_str()) && libraries.contains(&p.member.id));
+    let total = estimate(&run, rebuilt);
     if total > MAX_MINUTES {
-        return Ok(Plan::FullCi(format!("the change is in {}", counted(run.len(), "crate"))));
+        let crates = counted(run.len(), "changed crate");
+        return Ok(Plan::FullCi(format!("the build and the tests of {crates} take about {total} minutes, over the limit of {MAX_MINUTES}")));
     }
     // The crates with a changed file come first, so a support file that many crates include does not
     // keep the tests of the change itself from running.
     let mut left = Vec::new();
     for reader in readers {
-        let more = minutes(&reader.member.name);
-        if total + more > MAX_MINUTES {
-            left.push(reader);
-        } else {
-            total += more;
-            run.push(reader);
+        run.push(reader);
+        if estimate(&run, rebuilt) > MAX_MINUTES {
+            left.extend(run.pop());
         }
     }
     let members = |places: Vec<&Place>| places.into_iter().map(|p| p.member.clone()).collect();
@@ -125,7 +184,7 @@ fn plan(files: &[String], meta: &Value) -> Result<Plan, String> {
 }
 
 /// `n` with separators for the thousands.
-fn grouped(n: usize) -> String {
+pub fn grouped(n: usize) -> String {
     let digits = n.to_string();
     let mut text = String::new();
     for (at, digit) in digits.char_indices() {
@@ -236,6 +295,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         [base, "list"] => (base, true),
         _ => return Err(format!("`ci changed {}` is not a command: it takes the commit to compare with, then `list` or nothing", args.join(" "))),
     };
+    let limit = Limit::from_env()?;
     let meta = crate::metadata()?;
     let files = changed_files(&crate::root(), base)?;
     let (crates, left) = match plan(&files, &meta)? {
@@ -247,13 +307,23 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     if !left.is_empty() {
         eprintln!("ci changed: left to the full CI, because they only read a changed file and do not fit: {}", shards::names(&left));
     }
-    if list { Ok(()) } else { test(crates, left.len(), &meta) }
+    if list { Ok(()) } else { test(crates, left.len(), &meta, limit) }
+}
+
+/// Tells the result of a build or a test run that reached `limit`, `seen` in its output. It fails
+/// only when something failed before.
+fn stopped(seen: &Seen, limit: Limit) -> Result<(), String> {
+    let result = seen.result(limit.minutes);
+    let (Ok(text) | Err(text)) = &result;
+    tell(text)?;
+    result.map(|_| ())
 }
 
 /// Builds and runs the tests and the doctests of `crates`, as the groups of the full CI do. The
-/// result, which also has the number `left` of crates that did not fit, is written before each step
-/// too, for a step that is stopped.
-fn test(crates: Vec<Member>, left: usize, meta: &Value) -> Result<(), String> {
+/// build and the tests end at `limit`; the doctests take seconds. The result, which also has the
+/// number `left` of crates that did not fit, is written before each step too, for a step that is
+/// stopped from outside.
+fn test(crates: Vec<Member>, left: usize, meta: &Value, limit: Option<Limit>) -> Result<(), String> {
     if !crate::has_nextest() {
         return Err("ci changed: cargo-nextest is not installed".into());
     }
@@ -261,20 +331,25 @@ fn test(crates: Vec<Member>, left: usize, meta: &Value) -> Result<(), String> {
     let selection = Selection::with_app(crates, meta)?;
     tell(&format!("The build of the tests in {} did not finish; its log says why", counted(count, "crate")))?;
     let lock = crate::rustc_lock::lock_folder()?;
-    let built = crate::group_build(&selection, lock.path()).and_then(|(c, what)| crate::run(c, &what));
+    let built = crate::group_build(&selection, lock.path()).and_then(|(c, what)| time_limit::run(c, &what, limit, Stop::Group));
     drop(lock);
-    built?;
+    if let (Some(seen), Some(limit)) = (built?, limit) {
+        return stopped(&seen, limit);
+    }
     tell(&format!("The tests in {} did not finish; their log says why", counted(count, "crate")))?;
     let junit = report_file();
     if junit.exists() {
         std::fs::remove_file(&junit).map_err(|e| format!("{}: {e}", junit.display()))?;
     }
-    let ran = crate::run(nextest(&selection), &format!("cargo nextest run {}", selection.shown()));
+    let ran = time_limit::run(nextest(&selection), &format!("cargo nextest run {}", selection.shown()), limit, Stop::Command);
+    if let (Ok(Some(seen)), Some(limit)) = (&ran, limit) {
+        return stopped(seen, limit);
+    }
     // nextest writes no report when the crates have no test.
     let tests = if junit.exists() { read_report(&junit)? } else { Report::default() };
     let doctests = crate::group_doctests(&selection, &crate::members_without_library(meta)).map_or(Ok(()), |(c, what)| crate::run(c, &what));
     tell(&result_text(&tests, ran.is_ok(), doctests.is_ok(), count, left))?;
-    ran.and(doctests)
+    ran.map(|_| ()).and(doctests)
 }
 
 /// The run of every test of `selection`, to the end; a crate without tests passes.
@@ -370,33 +445,75 @@ mod tests {
         let files: Vec<String> = names.iter().map(|(_, folder)| format!("{folder}/src/lib.rs")).collect();
         let files: Vec<&str> = files.iter().map(String::as_str).collect();
         assert_eq!(chosen(&files[1..], &ws).len(), MAX_MINUTES);
-        assert_eq!(planned(&files, &ws), Plan::FullCi("the change is in 41 crates".into()));
+        assert_eq!(planned(&files, &ws), too_long(41, 41));
         let large = ["vectorcraft-engine", "vectorcraft-engine-tests-draw", "vectorcraft-ui-egui", "vectorcraft-ui-egui-tests-canvas"];
-        assert_eq!(large.map(minutes), [10; 4]);
-        assert_eq!(["vectorcraft-graph", "vectorcraft-pdf"].map(minutes), [1, 1]);
+        assert_eq!(large.map(|krate| cost(krate).unwrap().own), [38, 10, 30, 10]);
+        assert_eq!(["vectorcraft-graph", "vectorcraft-pdf"].map(|krate| cost(krate).is_none()), [true, true]);
+    }
+
+    /// The plan for a change of `crates` crates that takes about `minutes` minutes.
+    fn too_long(crates: usize, minutes: usize) -> Plan {
+        Plan::FullCi(format!("the build and the tests of {crates} changed crates take about {minutes} minutes, over the limit of 40"))
+    }
+
+    /// The changes of three pull requests: the light tests of the first two did not end in 52 minutes,
+    /// and those of the third took 29.
+    #[test]
+    fn the_estimate_agrees_with_three_measured_runs() {
+        let meta = crate::metadata().unwrap();
+        let formats = [
+            "crates/doc/src/graph.rs",
+            "crates/engine/src/cmd/graph.rs",
+            "crates/engine-tests-draw/src/cmd/graph/tests.rs",
+            "crates/engine-tests-session/src/tests/variables.rs",
+            "crates/eps/src/ai_editing/writer.rs",
+            "crates/eps-read/src/lib.rs",
+            "crates/graph/src/columns.rs",
+        ];
+        assert_eq!(planned(&formats, &meta), too_long(7, 70));
+        let panel = ["crates/doc/src/action_studio.rs", "crates/engine/src/lib.rs", "crates/ui-egui/src/lib.rs", "crates/mcp/src/lib.rs"];
+        assert_eq!(planned(&panel, &meta), too_long(4, 92));
+        let device = ["crates/cut/src/device/tests.rs", "crates/ui-egui/src/lib.rs", "xtask/src/test_lint.rs"];
+        assert_eq!(chosen(&device, &meta), ["vectorcraft-cut", "vectorcraft-ui-egui", "xtask"]);
+    }
+
+    /// A changed library below the engine is built again with all that use it; a changed test is not.
+    #[test]
+    fn a_library_below_the_engine_adds_the_build_of_those_above_it() {
+        let meta = crate::metadata().unwrap();
+        assert_eq!(planned(&["crates/cut/src/lib.rs", "crates/ui-egui/src/lib.rs"], &meta), too_long(2, 53));
+        assert_eq!(planned(&["crates/doc/src/lib.rs", "crates/engine/src/lib.rs"], &meta), too_long(2, 47));
+        assert_eq!(chosen(&["crates/doc/src/tests.rs", "crates/engine/src/lib.rs"], &meta), ["vectorcraft-doc", "vectorcraft-engine"]);
+        let draw = ["crates/doc/src/lib.rs", "crates/engine-tests-draw/src/lib.rs"];
+        assert_eq!(chosen(&draw, &meta), ["vectorcraft-doc", "vectorcraft-engine-tests-draw"]);
+        // The engine's library does not use the interface, its own test helpers or this crate.
+        let below = below_engine(&meta);
+        let names = ["vectorcraft-doc", "vectorcraft-color", "vectorcraft-engine", "vectorcraft-testkit", "vectorcraft-ui-egui", "xtask"];
+        assert_eq!(names.map(|name| below.contains(name)), [true, true, false, false, false, false]);
+    }
+
+    #[test]
+    fn a_file_of_tests_is_known_by_its_name_or_folder() {
+        let tests = ["crates/a/tests/b.rs", "crates/a/src/b/tests.rs", "crates/a/src/tests_b.rs", "crates/a/src/b_tests.rs", "crates/a/benches/b.rs"];
+        assert_eq!(tests.map(only_tests), [true; 5]);
+        assert_eq!(["crates/a/src/b.rs", "crates/a/src/contests.rs", "crates/a/Cargo.toml"].map(only_tests), [false; 3]);
     }
 
     #[test]
     fn a_new_test_runs_with_its_own_crate_and_not_with_the_crates_that_do_not_fit() {
         let meta = crate::metadata().unwrap();
         assert_eq!(chosen(&["crates/engine-tests-draw/src/lib.rs"], &meta), ["vectorcraft-engine-tests-draw"]);
-        let ui = chosen(&["crates/ui-egui/src/tests/support/mod.rs"], &meta);
-        assert_eq!(
-            ui,
-            ["vectorcraft-ui-egui", "vectorcraft-ui-egui-tests-canvas", "vectorcraft-ui-egui-tests-dialogs", "vectorcraft-ui-egui-tests-panels"]
-        );
-        // Four test crates include the support files of the engine. The two with a changed file run,
-        // and the other two do not fit beside them.
-        let files = [
-            "crates/engine/src/cmd/graph.rs",
-            "crates/engine/src/tests/support/cmd/graph.rs",
-            "crates/engine-tests-draw/src/cmd/graph/tests.rs",
-            "crates/engine-tests-session/src/tests/variables.rs",
-            "crates/graph/src/lib.rs",
-        ];
-        let (run, left) = split(&files, &meta);
-        assert_eq!(run, ["vectorcraft-engine", "vectorcraft-engine-tests-draw", "vectorcraft-engine-tests-session", "vectorcraft-graph"]);
-        assert_eq!(left, ["vectorcraft-engine-tests-files", "vectorcraft-engine-tests-paint"]);
+        // The test crates of the interface include its support files. The one with a changed file runs,
+        // and the other two do not fit beside it.
+        let (run, left) = split(&["crates/ui-egui/src/tests/support/mod.rs", "crates/ui-egui-tests-canvas/src/lib.rs"], &meta);
+        assert_eq!(run, ["vectorcraft-ui-egui", "vectorcraft-ui-egui-tests-canvas"]);
+        assert_eq!(left, ["vectorcraft-ui-egui-tests-dialogs", "vectorcraft-ui-egui-tests-panels"]);
+        // None of the engine's four fits beside the engine.
+        let (run, left) = split(&["crates/engine/src/tests/support/cmd/graph.rs"], &meta);
+        assert_eq!(run, ["vectorcraft-engine"]);
+        let tests =
+            ["vectorcraft-engine-tests-draw", "vectorcraft-engine-tests-files", "vectorcraft-engine-tests-paint", "vectorcraft-engine-tests-session"];
+        assert_eq!(left, tests);
     }
 
     #[test]
