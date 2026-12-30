@@ -1144,6 +1144,15 @@ mod tests {
         live
     }
 
+    /// The commands of the list, those of a group in brackets.
+    fn outline(live: &ActionStudio) -> String {
+        let node = |node: &LiveNode| match node {
+            LiveNode::Entry(e) => e.command.clone(),
+            LiveNode::Group(g) => format!("({})", g.children.iter().map(|e| e.command.as_str()).collect::<String>()),
+        };
+        live.nodes.iter().map(node).collect()
+    }
+
     fn commands(live: &ActionStudio) -> Vec<String> {
         let mut out = Vec::new();
         for node in &live.nodes {
@@ -1381,14 +1390,15 @@ mod tests {
     #[test]
     fn an_entry_unlocked_in_a_locked_group_can_be_deleted_moved_and_edited() {
         type Change = fn(&mut ActionStudio, u64, u64) -> bool;
-        let changes: [(&str, Change); 4] = [
-            ("delete", |live, id, _| live.delete(id)),
-            ("move out", |live, id, _| live.move_to(id, None, 0)),
-            ("reorder", |live, id, group| live.move_to(id, Some(group), 1)),
-            ("edit", |live, id, _| live.set_params(id, serde_json::json!({ "x": 1 }))),
+        // Each change, and the list it leaves: its commands, those in the group in brackets.
+        let changes: [(&str, Change, &str); 4] = [
+            ("delete", |live, id, _| live.delete(id), "(b)"),
+            ("move out", |live, id, _| live.move_to(id, None, 0), "a(b)"),
+            ("reorder", |live, id, group| live.move_to(id, Some(group), 1), "(ba)"),
+            ("edit", |live, id, _| live.set_params(id, serde_json::json!({ "x": 1 })), "(ab)"),
         ];
         for unlocked in [Lock::None, Lock::History] {
-            for (name, change) in changes {
+            for (name, change, left) in changes {
                 let mut live = recorded(&["a", "b"]);
                 let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
                 let group = live.group_onto(b, a).expect("grouped");
@@ -1397,7 +1407,9 @@ mod tests {
                 assert!(!change(&mut live, b, group), "{name}, {unlocked:?}: the other entry stays locked");
                 assert!(!live.delete(group), "{name}, {unlocked:?}: the group stays locked");
                 assert!(change(&mut live, a, group), "{name}, {unlocked:?}: the unlocked entry is free");
-                assert!(live.find_group(group).is_some_and(|g| g.children.iter().any(|e| e.id == b)), "{name}, {unlocked:?}");
+                assert_eq!(outline(&live), left, "{name}, {unlocked:?}");
+                let edited = live.find_entry(a).is_some_and(|e| e.params["x"] == 1);
+                assert_eq!(edited, name == "edit", "{name}, {unlocked:?}");
             }
         }
     }

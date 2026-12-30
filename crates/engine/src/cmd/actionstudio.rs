@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Action Studio Entry",
             [],
             None,
-            "{id: an entry's or a group's id} delete the item from the Action Studio list. A locked item stays, and so does a group holding a locked entry; a group left with fewer than two entries is disbanded. An unknown id is an error → {deleted: whether the item went}",
+            "{id: an entry's or a group's id} delete the item from the Action Studio list. A locked item stays, and so does a group holding a locked entry; a group left with fewer than two entries is disbanded, unless it is locked. An unknown id is an error → {deleted: whether the item went}",
             has_doc,
             delete
         ),
@@ -81,7 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Action Studio Entry",
             [],
             None,
-            "{id: an entry's or a group's id, parent?: a group's id (omitted: the top level), index: the place among that level's entries} move the item in the Action Studio list. Locked items do not move, and nothing moves into a locked group; a group left with fewer than two entries is disbanded; a group cannot go inside a group. An unknown id is an error → {moved: whether the item moved}",
+            "{id: an entry's or a group's id, parent?: a group's id (omitted: the top level), index: the place among that level's entries} move the item in the Action Studio list. Locked items do not move, and nothing moves into a locked group from outside; a group left with fewer than two entries is disbanded, unless it is locked; a group cannot go inside a group. An unknown id is an error → {moved: whether the item moved}",
             has_doc,
             move_item
         ),
@@ -153,7 +153,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Action Studio Entry Params",
             [],
             None,
-            "{id: an entry's id, params: an object of params} replace what playing the entry replays with `params`. A group id, an unknown id, missing or non-object params, or a locked entry (or one in a locked group) is an error → {id}",
+            "{id: an entry's id, params: an object of params} replace what playing the entry replays with `params`. A group id, an unknown id, missing or non-object params, or a locked entry is an error → {id}",
             has_doc,
             set_params
         ),
