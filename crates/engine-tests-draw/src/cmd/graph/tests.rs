@@ -6749,6 +6749,31 @@ fn masked_marks_in_a_symbol_fit_a_design_whose_type_is_measured_in_other_fonts()
     }
 }
 
+/// The markers of a graph without a legend in a symbol, which is stored scaled, fit a design whose type is measured in other
+/// fonts. A marker that was moved by hand stays as it is.
+#[test]
+fn markers_without_a_legend_in_a_symbol_fit_a_design_whose_type_is_measured_in_other_fonts() {
+    for moved in [false, true] {
+        let (mut s, graph) = graph_of_narrow_tags("line");
+        s.execute("graph.setType", &json!({"id": graph.0, "legend": false})).unwrap();
+        if moved {
+            let marker = design_copies(s.doc().unwrap().doc.node(graph).unwrap())[0].0;
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            d.node_mut(marker).unwrap().transform(craft_geom::Affine::translate((3.0, 2.0)), false);
+        }
+        put_graph_in(&mut s, graph, "symbol");
+        let copies = |s: &Session| design_copies(&s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Chart").unwrap().art);
+        let was = copies(&s);
+        measure_in_fonts_now(&mut s);
+        let now = copies(&s);
+        // Type that was only measured again is wider than its marker was.
+        let wider = now[0].1.width() - was[0].1.width();
+        assert_eq!(wider > 1e-3, moved, "the first marker is {wider} pt wider");
+        let fitted = usize::from(moved);
+        assert_same_copies(&was[fitted..], &now[fitted..], &format!("moved {moved}"));
+    }
+}
+
 /// A column changed by hand keeps its change and stays as it is when the design's type is measured in other fonts, and the
 /// other columns fit the design.
 #[test]
@@ -11450,6 +11475,41 @@ fn a_placed_gradient_of_a_paragraph_style_on_labels_follows_the_style() {
     t.runs.iter_mut().for_each(|r| r.style.stroke = fill.clone());
     s.execute("paraStyle.apply", &json!({"name": "Fade", "id": label.0, "start": 2, "end": 3})).unwrap();
     assert!(fitted(&second(&s)), "{:?}", second(&s));
+}
+
+/// A radial gradient that a character or paragraph style gives graph labels fits each label with the aspect ratio and focal
+/// point it has in the style, also when the graph is drawn again, and the labels follow the style.
+#[test]
+fn a_radial_gradient_of_a_style_on_labels_keeps_its_aspect_ratio_and_focal_point() {
+    for (kind, key) in [("charStyle", "attrs"), ("paraStyle", "charAttrs")] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let source = s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Source"})).unwrap()["id"].as_u64().unwrap();
+        let gradient = json!({"kind": "radial", "start": [600, 600], "end": [650, 600], "aspect": 25, "focal": [620, 603]});
+        s.execute("paint.setFill", &json!({"ids": [source], "gradient": gradient})).unwrap();
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(NodeId(source)).unwrap().kind else { panic!("not text") };
+        let mut style = json!({"name": "Oval", "attrs": {}});
+        style[key] = json!({"fill": t.runs[0].style.fill});
+        s.execute(&format!("{kind}.new"), &style).unwrap();
+        let before = label_run_style(&s, id, "Axes", "4").fill;
+        let label = text_id(&s, id, "Axes", "4");
+        s.execute(&format!("{kind}.apply"), &json!({"name": "Oval", "ids": [label.0]})).unwrap();
+        let oval = |fill: &Paint, what: &str| {
+            let Paint::Gradient(g) = fill else { panic!("{kind}, {what}: {fill:?}") };
+            assert_eq!(g.geom, None, "{kind}, {what}: it fits each label");
+            let on = g.resolve(craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0));
+            let focal = on.focal.unwrap_or_else(|| panic!("{kind}, {what}: no focal point")) - on.start;
+            let off = [on.aspect - 0.25, focal.x - 40.0, focal.y - 6.0];
+            assert!(off.iter().all(|by| by.abs() < 1e-6), "{kind}, {what}: {on:?}");
+        };
+        oval(&label_run_style(&s, id, "Axes", "4").fill, "the label");
+        oval(&spec(&s, id).label_styles.values.unwrap().fill, "what the graph keeps");
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+        oval(&label_run_style(&s, id, "Axes", "0").fill, "drawn again");
+        s.execute(&format!("{kind}.setAttrs"), &json!({"name": "Oval", key: {"fill": before}})).unwrap();
+        assert_eq!(label_run_style(&s, id, "Axes", "0").fill, before, "{kind}: the label follows the style");
+    }
 }
 
 #[test]

@@ -1900,10 +1900,32 @@ impl GradientPaint {
             return None;
         }
         let Some(geom) = self.geom.filter(|geom| geom.aspect.is_finite()) else { return self.shape.map(|shape| shape.drawn_as(kind)) };
-        let geom = geom.drawn_as(kind);
-        let mut shape = GradientGeom { aspect: geom.aspect, ..GradientGeom::fit(kind, Rect::new(0.0, 0.0, 1.0, 1.0), 0.0) };
-        shape.keep_focal_from(&geom);
+        let shape = Self::on_unit_box(kind, Some(geom));
         (shape.aspect != 1.0 || shape.focal.is_some()).then_some(shape)
+    }
+
+    /// The fit of a `kind` gradient to the unit box at 0 degrees, with the aspect ratio and focal point of `shape`.
+    fn on_unit_box(kind: GradientKind, shape: Option<GradientGeom>) -> GradientGeom {
+        let mut geom = GradientGeom::fit(kind, Rect::new(0.0, 0.0, 1.0, 1.0), 0.0);
+        if let Some(shape) = shape.filter(|shape| kind.is_centered() && shape.aspect.is_finite()) {
+            let shape = shape.drawn_as(kind);
+            geom.aspect = shape.aspect;
+            geom.keep_focal_from(&shape);
+        }
+        geom
+    }
+
+    /// The [`Self::shape`] at `t` between this gradient (0) and `other` (1), which is of the same kind and is fitted to its
+    /// box too: the aspect ratio and focal point between theirs, as [`GradientGeom::lerp`] gives them.
+    pub fn shape_between(&self, other: &Self, t: f64) -> Option<GradientGeom> {
+        // A conic gradient sweeps by the sign of its aspect ratio, that of a zero too.
+        let mirrored = |shape: Option<GradientGeom>| shape.is_some_and(|shape| shape.aspect.is_sign_negative());
+        if self.shape == other.shape && mirrored(self.shape) == mirrored(other.shape) {
+            return self.shape;
+        }
+        let kind = self.gradient.kind;
+        let geom = Self::on_unit_box(kind, self.shape).lerp(&Self::on_unit_box(kind, other.shape), kind, t);
+        Self { geom: Some(geom), ..Self::new(Gradient { kind, ..Gradient::default() }) }.own_shape()
     }
 
     /// Does an axial or radial gradient change color within `near` of its start, and of its end,

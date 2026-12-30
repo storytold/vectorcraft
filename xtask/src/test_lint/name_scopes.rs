@@ -6,8 +6,8 @@
 
 use super::memo::Recent;
 use super::{
-    arm_end, block_arm_end, bracket_depth, closure_body_start, conditional_let, enclosing_open, let_body, let_pattern_end, loop_body, matching,
-    pattern_binds, pattern_places, skip_turbofish, skip_ws, split_args, statement_end, words,
+    arm_end, block_arm_end, bracket_depth, closure_body_start, conditional_let, enclosing_open, is_ident, let_body, let_pattern_end, loop_body,
+    matching, pattern_binds, pattern_places, skip_turbofish, skip_ws, split_args, statement_end, words,
 };
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -92,8 +92,16 @@ impl Binders {
         }
     }
 
+    /// Where the names of the condition `let` at `at` are in scope: [`Self::condition_scope`], with the conditions that
+    /// follow its value in the chain, as `ready(n)` in `if let Some(n) = next() && ready(n)`.
+    pub(super) fn condition_names(&self, at: usize) -> Option<(usize, usize)> {
+        let (open, close) = self.condition_scope(at)?;
+        let value = let_pattern_end(&self.body, at + "let".len()) + 1;
+        Some((chain_and(&self.body, value, open).unwrap_or(open), close))
+    }
+
     fn lets(&self) -> &[Bound] {
-        self.lets.get_or_init(|| lets(&self.body, &|at| self.condition_scope(at)))
+        self.lets.get_or_init(|| lets(&self.body, &|at| self.condition_names(at)))
     }
 
     /// The last `let` before `pos` that binds `name`, is in scope there and is `active`.
@@ -167,8 +175,34 @@ fn guards(body: &[u8], arms: &[Arm]) -> Vec<(usize, (usize, usize))> {
     found
 }
 
-/// The `let`s of `body`. `condition_scope` is for [`Binders::condition_scope`].
-fn lets(body: &[u8], condition_scope: &dyn Fn(usize) -> Option<(usize, usize)>) -> Vec<Bound> {
+/// The `&&` that ends the value of a condition `let` in `body[from..to]`: the first one outside brackets with a value
+/// before it, so not that of a `&&x`, also after a comparison (`a > &&x`).
+fn chain_and(body: &[u8], from: usize, to: usize) -> Option<usize> {
+    let mut at = from;
+    while at < to {
+        if matches!(body[at], b'(' | b'[' | b'{') {
+            at = matching(body, at)? + 1;
+            continue;
+        }
+        if !body[at..to].starts_with(b"&&") {
+            at += 1;
+            continue;
+        }
+        let value = body[from..at].trim_ascii_end();
+        // A name can have letters outside ASCII.
+        let in_word = |c: u8| is_ident(c) || !c.is_ascii();
+        let word = value.len() - value.iter().rev().take_while(|&&c| in_word(c)).count();
+        let ends = value.last().is_some_and(|&c| in_word(c) || matches!(c, b')' | b']' | b'}' | b'?' | b'"' | b'\''));
+        if ends && !matches!(&value[word..], b"match" | b"mut") {
+            return Some(at);
+        }
+        at += 2;
+    }
+    None
+}
+
+/// The `let`s of `body`. `condition_names` is for [`Binders::condition_names`].
+fn lets(body: &[u8], condition_names: &dyn Fn(usize) -> Option<(usize, usize)>) -> Vec<Bound> {
     let found = words(body, b"let", 0, body.len());
     let closes = block_closes(body, &found);
     found
@@ -177,7 +211,7 @@ fn lets(body: &[u8], condition_scope: &dyn Fn(usize) -> Option<(usize, usize)>) 
         .filter_map(|(at, close)| {
             count_read();
             let start = at + 3;
-            let scope = if conditional_let(body, at) { condition_scope(at)? } else { (statement_end(body, at), close) };
+            let scope = if conditional_let(body, at) { condition_names(at)? } else { (statement_end(body, at), close) };
             Some(Bound { at, pattern: (start, let_pattern_end(body, start)), scope })
         })
         .collect()
@@ -401,6 +435,32 @@ mod tests {
         assert_eq!([bound(place("use_it(")), bound(place("last("))], [body.find("let Some"), Some(0)]);
         let init = |at: usize| reaching_init(body.as_bytes(), "n", at).flatten().map(|(_, at)| at);
         assert_eq!([init(place("use_it(")), init(place("last("))], [None, Some(0)]);
+    }
+
+    /// A `let` in a condition gives its names to the conditions after its value, and not to the value itself or to the
+    /// `else`.
+    #[test]
+    fn a_let_in_a_chain_reaches_the_conditions_after_it() {
+        for (value, before) in [
+            ("next(n)", "next("),
+            ("&&next(n)", "next("),
+            ("a > &&next(n)", "next("),
+            ("match n { _ if a && b => c }", "match "),
+            ("(a && n)", "(a && "),
+            ("n + entrée", "Some(n) = "),
+        ] {
+            for body in [
+                format!("let n = 1; if let Some(n) = {value} && ready(n) && let Some(m) = n {{ use_it(n); }} else {{ other(n); }}"),
+                format!("let n = 1; match x {{ _ if let Some(n) = {value} && ready(n) => use_it(n), _ => other(n) }}"),
+            ] {
+                let place = |text: &str| body.find(text).unwrap() + text.len();
+                let own = body.find("let Some(n)");
+                let places = [place(before), place("ready("), place("use_it("), place("other(")];
+                assert_eq!(places.map(|at| let_binding(body.as_bytes(), b"n", at)), [Some(0), own, own, Some(0)], "{body}");
+                let init = |at: usize| reaching_init(body.as_bytes(), "n", at).flatten().map(|(_, at)| at);
+                assert_eq!(places.map(init), [Some(0), None, None, Some(0)], "{body}");
+            }
+        }
     }
 
     /// The names of the guard's `let` hide the outer ones in the body of the arm, and not in the next arm or

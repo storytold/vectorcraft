@@ -229,7 +229,8 @@ private editing data. VectorCraft:
   symbols painted with freeform gradients or turn them by other than quarter turns, and instances on the layers of a
   large canvas are written as their art, with a warning that the artwork can look different when 9-slice guides
   cut it after effects reshape it, on a large canvas or when the effects must be applied before placement,
-  such as when opacity mask artwork has effects of its own. Pattern fills in
+  such as when opacity mask artwork has effects of its own. Past the limits on objects, anchors and nesting, the instances
+  in the brush art of overprinting strokes can stay live and knock out what is below them, with a warning. Pattern fills in
   large-canvas symbol art are written as their tiles cut to the shape. On normal canvases, supported pattern
   fills in symbol definitions retain the shared pattern resource and their affine; VectorCraft declares that
   coordinate convention in its own dictionary entry, while unmarked foreign symbol patterns keep the reader's
@@ -849,8 +850,8 @@ private editing data. VectorCraft:
   a gradient, a pattern the file doesn't define or the art doesn't show, a swatch name longer than 255 bytes, a dash pattern too complex to store, or dashes fitted
   to corners. The series' other paint stays in the records, such as the color of connecting lines the graph doesn't draw beside
   markers with a gradient. A stroke without a width that no part of the series is drawn with is left out with the same warning. So
-  are its caps, joins, miter limit and dashes when only its color is used, for the bands of filled lines. Beside marks without a stroke, a fill kept for the bands alone opens as
-  the color of the series' line, so the same warning is given when the line has another color. A design with other art, such as type, gradients, compound paths or transparency, or with a
+  are its caps, joins, miter limit and dashes when only its color is used, for the bands of filled lines. Beside marks without a stroke, the color of a fill kept for the bands alone
+  replaces that of the series' line when the file is opened, so the same warning is given when the line has another color. A design with other art, such as type, gradients, compound paths or transparency, or with a
   name longer than 31 bytes, leaves its graph written as art, and so does any design in the current format on a large
   canvas or beside a pattern of the same name. The reader reads 4,096 pattern definitions (VectorCraft's own limit), so
   a graph whose designs and the document's patterns, used or not, come to more is written as art too. (A legacy `.ai`

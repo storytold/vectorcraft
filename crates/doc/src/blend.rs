@@ -435,6 +435,12 @@ fn lerp_placed_gradient(a: &GradientPaint, b: &GradientPaint, t: f32, place: f64
         (Some(x), Some(y)) => Some(x.lerp(&y, out.gradient.kind, place)),
         (x, y) => x.or(y),
     };
+    // Two gradients that fit their objects keep their shapes, which are relative to those.
+    if out.geom.is_some() {
+        out.shape = None;
+    } else if a.gradient.kind == b.gradient.kind {
+        out.shape = a.shape_between(b, place);
+    }
     if let Some(g) = out.geom.filter(|g| g.length() > 1e-9) {
         out.angle = g.angle_deg();
     }
@@ -17911,6 +17917,41 @@ mod tests {
         let b = shaded_square(350.0, placed_at(350.0, GradientPaint { angle: 180.0, ..red_to_blue(GradientKind::Linear) }));
         let geom = step_geom(&Lerp::new(&a, &b, (None, None)).at(0.5));
         assert!((geom.length() - 100.0).abs() < 1e-6, "{geom:?}");
+    }
+
+    /// The steps between two gradients that fit their objects change the aspect ratio and the focal point evenly, from and to
+    /// a round, centered one too, and fit each step.
+    #[test]
+    fn steps_between_fitted_radial_gradients_change_their_aspect_ratio_and_focal_point() {
+        let oval = |aspect: f64, focal: Point| {
+            let shape = vectorcraft_color::GradientGeom { start: Point::ORIGIN, end: Point::new(1.0, 0.0), aspect, focal: Some(focal) };
+            gradient_fill(GradientPaint { shape: Some(shape), ..red_to_blue(GradientKind::Radial) })
+        };
+        let round = gradient_fill(red_to_blue(GradientKind::Radial));
+        let flat = oval(0.2, Point::new(0.4, 0.0));
+        // The focal point is at -0.4 of the radius along the vector and at half of the one across it.
+        let tall = oval(0.6, Point::new(-0.4, 0.3));
+        let near = |g: &GradientPaint, on: Rect, (aspect, along, across): (f64, f64, f64), what: &str| {
+            assert_eq!(g.geom, None, "{what}");
+            let geom = g.resolve(on);
+            let radius = on.width() / 2.0;
+            let focal = geom.focal.map_or(craft_geom::Vec2::ZERO, |focal| focal - geom.start);
+            let off = [geom.aspect - aspect, focal.x / radius - along, focal.y / (radius * geom.aspect) - across];
+            assert!(off.iter().all(|by| by.abs() < 1e-6), "{what}: {geom:?}");
+        };
+        for (a, b, t, want) in [
+            (&flat, &tall, 0.25, (0.3, 0.2, 0.125)),
+            (&flat, &tall, 0.75, (0.5, -0.2, 0.375)),
+            (&flat, &round, 0.75, (0.8, 0.1, 0.0)),
+            (&round, &flat, 0.25, (0.8, 0.1, 0.0)),
+            (&flat, &flat, 0.5, (0.2, 0.4, 0.0)),
+        ] {
+            let what = format!("{t} from {a:?} to {b:?}");
+            let Paint::Gradient(mixed) = lerp_paint(a, b, t as f32) else { panic!("a gradient") };
+            near(&mixed, Rect::new(0.0, 0.0, 100.0, 100.0), want, &what);
+            let step = Lerp::new(&shaded_square(50.0, a.clone()), &shaded_square(450.0, b.clone()), (None, None)).at(t);
+            near(&step_gradient(&step), step.geometric_bounds().unwrap(), want, &what);
+        }
     }
 
     #[test]

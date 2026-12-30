@@ -356,8 +356,12 @@ impl Painted {
     }
 
     /// Give the outline of the bands of `slot` the overprint of the whole-series style: the series' own, or one apart from
-    /// it when the marks or a thin line (`thin_line`) have a stroke with another.
+    /// it when the marks or a thin line (`thin_line`) have a stroke with another. An overprint that the art shows on the
+    /// outline alone stays.
     fn keep_outline_overprint(&self, thin_line: bool, slot: &mut SeriesPaint) {
+        if slot.band_overprint.is_some() {
+            return;
+        }
         let Some(on) = self.whole.as_deref().filter(|style| style.strokes).map(|style| style.stroke_overprint) else { return };
         let stroked = slot.stroke.as_ref().map_or(thin_line, |paint| !paint.is_none() && (thin_line || slot.stroke_width.is_some()));
         if stroked {
@@ -374,7 +378,7 @@ impl Painted {
         let is_default = |paint: &Paint| default_series_fill(series, paint, cmyk);
         match (parts.band, parts.mark, self.marks.as_deref(), self.whole.as_deref()) {
             (true, false, Some(marks), _) => {
-                let outline = slot.stroke_overprint;
+                let outline = slot.band_overprint.unwrap_or(slot.stroke_overprint);
                 if marks.strokes && slot.stroke.is_none() {
                     marks.keep_stroke(slot, kind, None, inks);
                     slot.band_overprint = (slot.stroke_overprint != outline).then_some(outline);

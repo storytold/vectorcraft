@@ -99,6 +99,25 @@ fn a_shape_gives_a_fitted_gradient_its_aspect_and_focal_point() {
     }
 }
 
+/// Between two fitted conic gradients that sweep opposite ways the sweep turns over halfway, also when both are flat, which
+/// only the sign of their zero aspect ratios tells.
+#[test]
+fn fitted_conic_gradients_turn_their_sweep_over_halfway() {
+    let conic = |aspect| {
+        let shape = GradientGeom { start: Point::ORIGIN, end: Point::new(1.0, 0.0), aspect, focal: None };
+        GradientPaint { shape: Some(shape), ..GradientPaint::new(Gradient { kind: GradientKind::Conic, ..Gradient::default() }) }
+    };
+    for (size, steps) in [(0.0, [0.0, 0.0]), (0.5, [0.5, -0.5])] {
+        let (one, other) = (conic(size), conic(-size));
+        for (t, size) in [(0.25, steps[0]), (0.75, steps[1])] {
+            let aspect = one.shape_between(&other, t).unwrap().aspect;
+            assert!((aspect - size).abs() < 1e-9, "{aspect} at {t}");
+            assert_eq!(aspect.is_sign_negative(), t > 0.5, "{aspect} at {t}");
+        }
+        assert_eq!(one.shape_between(&one, 0.5), one.shape);
+    }
+}
+
 /// A radial or diamond gradient that a file gives a negative aspect ratio is drawn with its size,
 /// and its shape keeps the focal point on the same side of the vector.
 #[test]
