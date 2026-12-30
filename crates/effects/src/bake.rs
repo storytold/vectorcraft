@@ -2117,6 +2117,11 @@ impl PlacedFiles {
             let Some(art) = d.placed_file_art(&key).filter(|art| holds_repeater(d, art, false, written) || shows_repeater_symbol(art, false)) else {
                 continue;
             };
+            // The ids given to pieces are none of those in the file, by which its objects are told apart
+            // in the baked art ([`Document::bake_placed_art`]).
+            let mut last = 0;
+            vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| last = last.max(n.id.0));
+            d.reserve_ids(last.saturating_add(1));
             let (left, placed) = (REPEATER_LEFT.get(), PLACED_NODES.get());
             LEVEL.set(level);
             // Art whose Repeaters do not fit comes back as it was, and the file then keeps showing its own.

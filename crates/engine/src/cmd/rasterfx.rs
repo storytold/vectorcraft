@@ -3400,9 +3400,10 @@ fn placed_file_images(out: &mut Document, report: &mut FlattenReport, holds: imp
 /// The keys of the files reached from drawn layers, symbols, patterns, brush art and other placed files.
 /// Includes enabled opacity masks when `masks` is true.
 fn drawn_files(d: &Document, masks: bool) -> BTreeSet<String> {
-    // The root of a definition or mask and a member of a blend can draw while hidden.
-    fn placed_in(n: &Node, root: bool, masks: bool, keys: &mut Vec<String>) {
-        if !root && !hidden::written(n) || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+    // The root of a definition or mask can draw while hidden (`root`). So can everything in the keys of a
+    // blend (`stepped`): the steps show what the groups in the keys hold.
+    fn placed_in(n: &Node, root: bool, stepped: bool, masks: bool, keys: &mut Vec<String>) {
+        if !(root || stepped || hidden::written(n)) || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
             return;
         }
         if let NodeKind::PlacedDocument(p) = &n.kind {
@@ -3412,28 +3413,28 @@ fn drawn_files(d: &Document, masks: bool) -> BTreeSet<String> {
             && masks
             && !m.disabled
         {
-            placed_in(&m.art, true, masks, keys);
+            placed_in(&m.art, true, false, masks, keys);
         }
-        let blend = matches!(n.kind, NodeKind::Blend { .. });
+        let stepped = stepped || matches!(n.kind, NodeKind::Blend { .. });
         for c in n.children().into_iter().flatten() {
-            placed_in(c, blend || root && !n.visible, masks, keys);
+            placed_in(c, root && !n.visible, stepped, masks, keys);
         }
     }
     let mut left = vec![];
     for n in &d.layers {
-        placed_in(n, false, masks, &mut left);
+        placed_in(n, false, false, masks, &mut left);
     }
     let _resources = WrittenHidden::in_resources();
     for n in d.patterns.iter().flat_map(|p| &p.art) {
-        placed_in(n, false, masks, &mut left);
+        placed_in(n, false, false, masks, &mut left);
     }
     for s in &d.symbols {
-        placed_in(&s.art, true, masks, &mut left);
+        placed_in(&s.art, true, false, masks, &mut left);
     }
     let mounted = vectorcraft_brush::mounted_libraries(d).flat_map(|(_, brushes)| brushes.into_values());
     for brush in vectorcraft_brush::library(d).into_iter().chain(mounted) {
         for art in brush.art() {
-            placed_in(art, true, masks, &mut left);
+            placed_in(art, true, false, masks, &mut left);
         }
     }
     let mut found = BTreeSet::new();
@@ -3441,7 +3442,7 @@ fn drawn_files(d: &Document, masks: bool) -> BTreeSet<String> {
         if found.insert(key.clone())
             && let Some(art) = d.placed_file_art(&key)
         {
-            placed_in(&art, true, masks, &mut left);
+            placed_in(&art, true, false, masks, &mut left);
         }
     }
     found
@@ -3719,17 +3720,32 @@ pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> Flatten
     (flat, report.svg_previews, lost, report.blends_lost)
 }
 
-/// Whether the layers, symbols and pattern tiles of `doc`, or the art, symbols and pattern tiles of its
-/// placed files, hold raster effects that `which` turns into images ([`needs`]).
-fn document_needs(doc: &Document, which: Which) -> bool {
-    let any = |nodes: &[Arc<Node>]| nodes.iter().any(|n| needs(n, which));
-    if any(&doc.layers) {
-        return true;
-    }
+/// Whether the symbols or pattern tiles of `doc` hold raster effects that `which` turns into images
+/// ([`needs`]).
+fn definitions_need(doc: &Document, which: Which) -> bool {
     let _resources = WrittenHidden::in_resources();
-    let definitions = |d: &Document| d.symbols.iter().any(|s| needs_shown(&s.art, which)) || d.patterns.iter().any(|p| any(&p.art));
-    let files = |d: &Document| !d.placed_files_where(|n| needs(n, which)).is_empty();
-    definitions(doc) || matches!(&doc.with_placed_art(), Cow::Owned(mounted) if definitions(mounted) || files(mounted))
+    doc.symbols.iter().any(|s| needs_shown(&s.art, which)) || doc.patterns.iter().any(|p| p.art.iter().any(|n| needs(n, which)))
+}
+
+/// `doc` with the brushes of its placed files as a writer resolves them
+/// ([`vectorcraft_brush::with_placed_brushes`]), when `own` says that the document itself needs images
+/// made, or when it, or a brush that it draws with, places a file. `None` otherwise: no brushes are
+/// resolved then.
+fn scoped_when(own: bool, doc: &Document) -> Option<Cow<'_, Document>> {
+    let needed = own || doc.mounts_placed(vectorcraft_brush::brush_dependencies);
+    needed.then(|| vectorcraft_brush::with_placed_brushes(doc))
+}
+
+/// [`scoped_when`] the layers, symbols or pattern tiles of `doc`, or the art, symbols or pattern tiles
+/// of its placed files, hold raster effects that `which` turns into images ([`needs`]). `None`
+/// otherwise.
+fn scoped_for_images(doc: &Document, which: Which) -> Option<Cow<'_, Document>> {
+    let own = doc.layers.iter().any(|n| needs(n, which)) || definitions_need(doc, which);
+    let scoped = scoped_when(own, doc)?;
+    let _resources = WrittenHidden::in_resources();
+    let in_files = |mounted: &Document| definitions_need(mounted, which) || !mounted.placed_files_where(|n| needs(n, which)).is_empty();
+    let needed = own || matches!(&scoped.with_placed_art(), Cow::Owned(mounted) if in_files(mounted));
+    needed.then_some(scoped)
 }
 
 fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
@@ -3738,10 +3754,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     }
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let which = report.which;
-    let scoped = vectorcraft_brush::with_placed_brushes(doc);
-    if !document_needs(&scoped, which) {
-        return None;
-    }
+    let scoped = scoped_for_images(doc, which)?;
     let shown = symbol_roots_shown(&scoped);
     let sized = sized::sized_symbols(&shown, report);
     let doc = sized.as_ref().unwrap_or(&shown);
@@ -4353,6 +4366,45 @@ mod tests {
         assert!(!draws(&d, true));
     }
 
+    /// The steps of a blend show a placed file that is hidden in a group of the blend's keys, so the file
+    /// gets its images. An opacity mask in the keys draws only what it shows, and without the blend the
+    /// file does not draw.
+    #[test]
+    fn a_file_hidden_in_the_groups_of_blend_keys_draws_in_the_steps() {
+        use std::sync::Arc;
+
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+        use vectorcraft_doc::{Appearance, Document, Node, OpacityMask};
+
+        let key = "engine-file-hidden-in-blend-keys";
+        let (mut d, mut placed) = placing(key, 66, Document::new(100.0, 100.0), vec![]);
+        d.node_mut(placed.id).unwrap().visible = false;
+        placed.visible = false;
+        let mut group_of = |placed: &Node, in_mask: bool| {
+            let member = Node { id: d.alloc_id(), ..placed.clone() };
+            let group = |d: &mut Document, member: Node| Node::group(d.alloc_id(), vec![Arc::new(member)]);
+            if !in_mask {
+                return group(&mut d, member);
+            }
+            let mask = group(&mut d, member);
+            let mut masked = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)), Appearance::default_art());
+            masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            group(&mut d, masked)
+        };
+        let [plain, masked] = [false, true].map(|in_mask| [group_of(&placed, in_mask), group_of(&placed, in_mask)]);
+        for (keys, blended, draws) in [(&plain, true, true), (&plain, false, false), (&masked, true, false)] {
+            let mut doc = d.clone();
+            let children: Vec<_> = keys.iter().cloned().map(Arc::new).collect();
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..BlendSpec::default() });
+            let id = doc.alloc_id();
+            let art = if blended { Node::new(id, NodeKind::Blend { children, spec }) } else { Node::group(id, children) };
+            doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
+            let found = super::drawn_files(&doc.with_placed_art(), true).contains(key);
+            assert_eq!(found, draws, "in a blend: {blended}, in a mask: {}", std::ptr::eq(keys, &masked));
+        }
+    }
+
     #[test]
     fn a_visible_brush_reaches_a_file_also_placed_on_a_hidden_layer() {
         use craft_geom::{Rect, shapes};
@@ -4392,6 +4444,53 @@ mod tests {
         let files = mounted.placed_files_where(|n| super::needs(n, super::Which::All));
         assert_eq!(files, [inner.as_str()]);
         assert!(drawn.contains(&inner), "{drawn:?}");
+    }
+
+    /// Brushes are resolved for a document that has raster effects or draws with a file that has them.
+    #[test]
+    fn brushes_are_resolved_only_for_raster_effects_or_placed_files() {
+        use std::borrow::Cow;
+
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId};
+
+        let shadow = || Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true };
+        let square = || Node::path(NodeId(2), shapes::rectangle(Rect::new(20.0, 30.0, 60.0, 50.0)), Appearance::default_art());
+        // A stroke drawn with a brush of this art.
+        let draw = |d: &mut Document, art: Node| {
+            let brush = Brush { name: "Resolved Dots".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+            let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            appearance.stroke_mut().unwrap().brush = Some(brush.name.clone());
+            vectorcraft_brush::store(d, &[brush]);
+            let stroke = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), appearance);
+            let id = stroke.id;
+            d.insert(Some(d.layers[0].id), 0, stroke).unwrap();
+            id
+        };
+        // Whether a file is mounted, and whether the brushes are resolved for images.
+        let resolved = |d: &Document| {
+            let scoped = super::scoped_for_images(d, super::Which::All);
+            (d.mounts_placed(vectorcraft_brush::brush_dependencies), scoped.map(|scoped| matches!(scoped, Cow::Owned(_))))
+        };
+
+        let mut d = Document::new(100.0, 100.0);
+        let stroke = draw(&mut d, square());
+        assert_eq!(resolved(&d), (false, None));
+        d.node_mut(stroke).unwrap().appearance.effects.push(shadow());
+        assert_eq!(resolved(&d), (false, Some(true)));
+
+        let mut shadowed = square();
+        shadowed.appearance.effects.push(shadow());
+        let files = [("engine-file-brush-plain", 61, square(), None), ("engine-file-brush-shadow", 62, shadowed, Some(true))];
+        for (key, bytes, art, scoped) in files {
+            // Only the brush places the file.
+            let (mut d, placed) = placing(key, bytes, Document::new(100.0, 100.0), vec![art]);
+            d.remove(placed.id).unwrap();
+            draw(&mut d, placed);
+            assert_eq!(resolved(&d), (true, scoped), "{key}");
+        }
     }
 
     #[test]

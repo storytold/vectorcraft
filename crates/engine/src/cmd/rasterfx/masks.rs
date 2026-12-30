@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use vectorcraft_doc::{Document, Node};
 
-use super::{Which, needs, needs_shown};
+use super::{Which, definitions_need, needs, needs_shown, scoped_when};
 
 /// What [`own_definitions`] makes of a document.
 pub(super) struct OwnMaskArt {
@@ -25,10 +25,10 @@ pub(super) struct OwnMaskArt {
 pub(super) fn own_definitions(doc: &Document) -> Option<OwnMaskArt> {
     let tile = |art: &[Arc<Node>]| art.iter().any(|n| needs(n, Which::All));
     let files = |doc: &Document| doc.placed_files_where(|n| needs(n, Which::All));
-    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let scoped = scoped_when(definitions_need(doc, Which::All), doc)?;
     let mounted = scoped.with_placed_art();
     let doc = &*mounted;
-    if !doc.symbols.iter().any(|s| needs_shown(&s.art, Which::All)) && !doc.patterns.iter().any(|p| tile(&p.art)) && files(doc).is_empty() {
+    if !definitions_need(doc, Which::All) && files(doc).is_empty() {
         return None;
     }
     let (out, copied) = vectorcraft_pdf::with_own_mask_art(doc)?;
