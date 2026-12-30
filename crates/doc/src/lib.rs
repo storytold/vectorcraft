@@ -54,12 +54,12 @@ pub mod symbol_overrides;
 mod symbol_pixel_aligned;
 mod symbol_registration;
 mod symbol_variants;
-pub use inline::{InlineBounds, InlineMeasured, InlinePass, InlinePlacement, MAX_INLINE_DEPTH, SYMBOL_HALF, SYMBOL_SIZES};
+pub use inline::{InlineBounds, InlineMeasured, InlinePass, InlinePlacement, MAX_INLINE_DEPTH, SYMBOL_HALF, SYMBOL_SIZES, name_symbol_copy};
 pub use shared::Shared;
 pub use symbol_export_type::{SYMBOL_EXPORT_TYPE, SymbolExportType};
 pub use symbol_nine_slice::{
-    DrawsMappedSymbols, EditedNineSlice, InstancePieces, MAX_GUIDE_FRACTION, MAX_SLICE_GROWTH, MIN_CENTER_BAND, NineSliceGuide, NineSliceMap,
-    PAINTED_EFFECTS, SYMBOL_NINE_SLICE, SymbolNineSlice, charge_symbol_art, keeps_slices, set_draws_mapped_symbols,
+    CornerPieces, DrawsMappedSymbols, EditedNineSlice, InstancePieces, MAX_GUIDE_FRACTION, MAX_SLICE_GROWTH, MIN_CENTER_BAND, NineSliceGuide,
+    NineSliceMap, PAINTED_EFFECTS, SYMBOL_NINE_SLICE, SliceCell, SymbolNineSlice, charge_symbol_art, keeps_slices, set_draws_mapped_symbols,
 };
 pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
@@ -189,8 +189,9 @@ pub use node::Knockout;
 pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
-    BentType, ChangedMasks, ClipPaintBounds, Clipped, Extras, ExtrasMut, ImageMarks, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node,
-    NodeExtras, NodeId, NodeKind, OpacityMask, ShapeSource, SnappedArt, TransformedMasks, WovenPart, clipping_path_in, split_clipping_path,
+    BentType, ChangedMasks, ClipPaintBounds, Clipped, Extras, ExtrasMut, HiddenTextPaint, ImageMarks, ImageObject, LAYER_COLORS, LayerColor,
+    LiveShape, MaskId, Node, NodeExtras, NodeId, NodeKind, OpacityMask, ShapeSource, SnappedArt, TransformedMasks, WovenPart, clipping_path_in,
+    split_clipping_path,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use node::{RepeaterExtent, Scaling};

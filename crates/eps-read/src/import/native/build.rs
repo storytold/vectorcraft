@@ -69,6 +69,7 @@ pub(super) const PAGE_MOVE: Scaling = Scaling {
     keep_type_strokes: false,
     symbol_art_strokes: false,
     keep_corners: false,
+    stretch_corners: false,
     patterns: true,
     pattern_frame: None,
     keep_fit_when_flat: false,
@@ -1081,12 +1082,7 @@ pub(super) fn build_weighing(
     // The bindings of the key objects of a blend that keeps its drawn steps go with those objects.
     let gone = bound.iter().filter(|b| !is_bound(&doc, b)).count();
     notes.extend(ai::bindings_note(skipped + gone));
-    if settle_placed(&mut doc, &placed_elsewhere, &placed_pages, &placed_eps) {
-        *page_inks = true;
-        if !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
-            notes.push(ai::LINKED_PREVIEWS.to_string());
-        }
-    }
+    settle_placed(&mut doc, &placed_elsewhere, &placed_pages, &placed_eps);
     notes.extend(plain_type_note(&doc, &type_left_plain, [&filled, &symbol_filled], &mask_type, &retyped_ids));
     // The graphic styles read from the file are drawn in its units too.
     let enlarged = if small.is_some() || (visible.is_none() && unit != 1.0) {
@@ -1188,8 +1184,7 @@ impl StepsRead<'_> {
     /// The copies `copies` in `doc` ([`ai::StepRoom::copies`]) of the images of placed files are of those
     /// files too. An included EPS file is where its image is: `before` has where the images were
     /// ([`Self::eps_places`]), and Align to Path can have turned a key about its center. A copy whose image
-    /// has no size stays a linked image. An image variable binds one object, the key's: the copies of a
-    /// bound image are placed documents all the same.
+    /// has no size stays a linked image.
     fn follow(&mut self, doc: &Document, before: &std::collections::HashMap<NodeId, Affine>, copies: &[(NodeId, NodeId)]) {
         let pages = ai::for_copies(copies, &self.pages.iter().map(|page| (page.id, *page)).collect());
         self.pages.extend(pages.into_iter().map(|(id, page)| ai::PlacedPage { id, ..page }));
@@ -1626,24 +1621,17 @@ fn assets_follow(doc: &mut Document, retyped: &std::collections::HashMap<NodeId,
 
 /// The linked images of `pages` and included `eps` still in `doc`, opacity-mask art and their copies
 /// ([`placed_image`]) included, as placed documents of their page and box. PDF pages keep their previews,
-/// and EPS files keep their included bytes. An image bound to an image variable, and its copies, stay linked
-/// images, the object an image variable binds. Returns whether an included EPS file stays a linked image that
-/// way, showing its preview.
-pub(in crate::import) fn placed_documents(doc: &mut Document, pages: &[ai::PlacedPage], eps: &[ai::PlacedEps]) -> bool {
+/// and EPS files keep their included bytes. An object keeps its id, so the variables bound to the image
+/// drive the placed document.
+pub(in crate::import) fn placed_documents(doc: &mut Document, pages: &[ai::PlacedPage], eps: &[ai::PlacedEps]) {
     if pages.is_empty() && eps.is_empty() {
-        return false;
+        return;
     }
-    let vars = &doc.variables;
-    let image_bound = |id: &NodeId| {
-        vars.bindings.get(id).is_some_and(|names| names.iter().any(|v| vars.variable(v).is_some_and(|v| v.kind == VariableKind::Image)))
-    };
-    let pages: std::collections::HashMap<NodeId, ai::PlacedPage> = pages.iter().filter(|p| !image_bound(&p.id)).map(|p| (p.id, *p)).collect();
-    let previews = eps.iter().any(|p| image_bound(&p.id));
-    let eps: std::collections::HashMap<NodeId, &ai::PlacedEps> = eps.iter().filter(|p| !image_bound(&p.id)).map(|p| (p.id, p)).collect();
+    let pages: std::collections::HashMap<NodeId, ai::PlacedPage> = pages.iter().map(|p| (p.id, *p)).collect();
+    let eps: std::collections::HashMap<NodeId, &ai::PlacedEps> = eps.iter().map(|p| (p.id, p)).collect();
     for layer in &mut doc.layers {
         to_placed_documents(Arc::make_mut(layer), &pages, &eps, &mut doc.images);
     }
-    previews
 }
 
 /// [`placed_documents`] in `n` and everything in it.
@@ -1700,7 +1688,7 @@ fn to_placed_documents(
 /// second map). The two don't meet on one slot: a slot bound to a visibility variable doesn't open
 /// as a live envelope's type ([`settle_warped_type`]). A visibility variable also binds the look beside
 /// a text object that shares no group with it (the third map, by slot). An object is bound when it is
-/// of the variable's kind: type for a text variable, a linked image for an image variable, a graph that
+/// of the variable's kind: type for a text variable, a linked file for an image variable, a graph that
 /// came in with its data for a graph variable, any object or layer for a visibility variable.
 /// Locked and hidden objects, objects in locked or hidden layers and groups, and objects on locked
 /// artboards keep their bindings. Variables of unknown kind bind nothing. Returns how many bindings
@@ -1768,6 +1756,7 @@ fn variable_binding_targets<'a>(
                 (Some(VariableKind::Visibility), _) => true,
                 (Some(VariableKind::Text), NodeKind::Text(_)) => true,
                 (Some(VariableKind::Image), NodeKind::Image(im)) => im.link.is_some(),
+                (Some(VariableKind::Image), NodeKind::PlacedDocument(_)) => true,
                 (Some(VariableKind::Graph), _) => n.extras().graph.is_some(),
                 _ => false,
             })
@@ -4442,14 +4431,13 @@ fn placed_image<'a, T>(n: &Node, list: &'a std::collections::HashMap<NodeId, T>)
 }
 
 /// [`placed_documents`] of `doc`, whose placed files are where they stay, and then the marks that
-/// [`placed_image`] reads cleared, when a list names a placed file. Returns what [`placed_documents`] does.
-fn settle_placed(doc: &mut Document, placed: &[(NodeId, Affine)], pages: &[ai::PlacedPage], eps: &[ai::PlacedEps]) -> bool {
-    let previews = placed_documents(doc, pages, eps);
+/// [`placed_image`] reads cleared, when a list names a placed file.
+fn settle_placed(doc: &mut Document, placed: &[(NodeId, Affine)], pages: &[ai::PlacedPage], eps: &[ai::PlacedEps]) {
+    placed_documents(doc, pages, eps);
     if !(placed.is_empty() && pages.is_empty() && eps.is_empty()) {
         let layers = PlacedMoves { forget: true, ..PlacedMoves::new(&[]) }.layers_of(doc);
         put_layers(doc, layers);
     }
-    previews
 }
 
 /// `drawn`, the live envelopes with their drawn art (as [`drawn_or_trusted`] takes them), with that art at
@@ -8187,8 +8175,8 @@ mod candidate_tests {
         assert_eq!(wrap_shapes(&doc, text), 0);
     }
 
-    /// An image variable binds the linked image its XML id names, and not an embedded image or a
-    /// path; a text variable binds the type a slot became, and not a slot that became two text
+    /// An image variable binds the linked image or placed document its XML id names, and not an
+    /// embedded image or a path; a text variable binds the type a slot became, and not a slot that became two text
     /// objects; a visibility variable binds every object that took a slot's place and is still in
     /// the document, and a layer; a graph variable binds a graph with its data, and not a path or
     /// a plain group. A locked object, one in a hidden group and objects on a locked artboard are
@@ -8208,6 +8196,18 @@ mod candidate_tests {
             id
         };
         let (linked, embedded) = (image(&mut doc, Some(LinkInfo::new("/a.png"))), image(&mut doc, None));
+        let file = doc.alloc_id();
+        let placed = PlacedDocument {
+            link: LinkInfo::new("/a.eps"),
+            key: "e".into(),
+            bounding: false,
+            page_box: vectorcraft_doc::PageBox::Crop,
+            width: 10.0,
+            height: 10.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        doc.insert(Some(doc.layers[0].id), 0, Node::new(file, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
         doc.node_mut(locked).unwrap().locked = true;
         let hidden = doc.alloc_id();
         let inside = doc.alloc_id();
@@ -8249,6 +8249,7 @@ mod candidate_tests {
         let ids: std::collections::HashMap<String, Option<NodeId>> = [
             ("linked", Some(linked)),
             ("embedded", Some(embedded)),
+            ("file", Some(file)),
             ("path", Some(path)),
             ("locked", Some(locked)),
             ("inside", Some(inside)),
@@ -8269,6 +8270,7 @@ mod candidate_tests {
         let refs = [
             bind("v_image", "linked"),
             bind("v_image", "embedded"),
+            bind("v_image", "file"),
             bind("v_image", "path"),
             bind("v_image", "inside"),
             bind("v_text", "slot"),
@@ -8286,11 +8288,11 @@ mod candidate_tests {
             v.sort();
             v
         };
-        assert_eq!(sorted(doc.variables.objects_of("v_image")), sorted(vec![linked, inside]));
+        assert_eq!(sorted(doc.variables.objects_of("v_image")), sorted(vec![linked, inside, file]));
         assert_eq!(doc.variables.objects_of("v_text"), [made]);
         assert_eq!(sorted(doc.variables.objects_of("v_shown")), sorted(vec![one, two, locked, layer]));
         assert_eq!(doc.variables.objects_of("v_graph"), [graph]);
-        assert_eq!((skipped, held.len()), (5 + 3, 7));
+        assert_eq!((skipped, held.len()), (5 + 3, 8));
         // Of the bindings made, one is lost with its object.
         doc.variables.bindings.remove(&made);
         assert_eq!(held.iter().filter(|b| !is_bound(&doc, b)).map(|(targets, _)| targets.clone()).collect::<Vec<_>>(), [vec![made]]);
@@ -8503,7 +8505,7 @@ mod candidate_tests {
 
         let mut moved = *moved;
         let page = ai::PlacedPage { id: image, page: 2, bounding: false, page_box: vectorcraft_doc::PageBox::Media, size: (10.0, 10.0) };
-        assert!(!settle_placed(&mut moved, &placed, &[page], &[]));
+        settle_placed(&mut moved, &placed, &[page], &[]);
         let documents = files(&moved);
         assert_eq!(documents.len(), COPIES + 2);
         for n in &documents {

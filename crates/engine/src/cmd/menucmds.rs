@@ -13,7 +13,7 @@ use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::text::wrap_outline_units;
 use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, RepeaterExtent, Scaling, TransformedMasks};
-pub(crate) use vectorcraft_flatten::art::{MAX_PIXELS, isolated_doc, unique_key};
+pub(crate) use vectorcraft_flatten::art::{MAX_PIXELS, isolated_doc, isolated_objects, unique_key};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
@@ -1064,13 +1064,14 @@ pub(crate) fn rasterize_art(
     fine_images: bool,
     overprints: bool,
 ) -> Result<Rasterized> {
-    rasterize_art_showing(doc, nodes, None, p, cmd, inks, (fine_images, overprints))
+    rasterize_art_showing(doc, nodes, None, p, cmd, inks, (fine_images, overprints, false))
 }
 
 /// [`rasterize_art`] of `nodes`, using `shown` for the pixels when given. The image still uses `nodes`
 /// for its bounds and clipping outline. With `shown`, measuring the bounds may use incomplete effects
 /// ([`vectorcraft_render::effects::measuring_effects`]). The outline and pixels are still checked in an
-/// evaluation that requires whole effects.
+/// evaluation that requires whole effects. With `in_place`, `nodes` are objects of `doc` and knock each
+/// other out as the layers and groups around them say ([`isolated_objects`]).
 fn rasterize_art_showing(
     doc: &vectorcraft_doc::Document,
     nodes: Vec<Node>,
@@ -1078,7 +1079,7 @@ fn rasterize_art_showing(
     p: &Value,
     cmd: &str,
     inks: bool,
-    (fine_images, overprints): (bool, bool),
+    (fine_images, overprints, in_place): (bool, bool, bool),
 ) -> Result<Rasterized> {
     check_numbers(p, &["ppi"], cmd)?;
     let ppi = f64_or(p, "ppi", doc.raster_effects_ppi);
@@ -1215,7 +1216,7 @@ fn rasterize_art_showing(
         clip => (clip, None),
     };
     let nodes = shown.map_or(nodes, visible);
-    let mut tmp = isolated_doc(doc, nodes);
+    let mut tmp = if in_place { isolated_objects(doc, nodes) } else { isolated_doc(doc, nodes) };
     if let Some(rect) = clip_bounds {
         let children = tmp.layers.first_mut().and_then(|layer| Arc::make_mut(layer).children_mut()).map(std::mem::take).unwrap_or_default();
         let art = Node::group(tmp.alloc_id(), children);
@@ -1350,13 +1351,13 @@ const RASTERIZE_INCOMPLETE: &str = "Rasterize: a geometry effect could not be ap
 fn rasterize_whole_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Value, cmd: &str) -> Result<Rasterized> {
     use vectorcraft_render::effects;
 
-    if let Ok(image) = effects::try_whole_effects(|| rasterize_art(doc, nodes.clone(), p, cmd, true, false, false)) {
+    let draw = |nodes: Vec<Node>, shown: Option<Vec<Node>>| rasterize_art_showing(doc, nodes, shown, p, cmd, true, (false, false, true));
+    if let Ok(image) = effects::try_whole_effects(|| draw(nodes.clone(), None)) {
         return image;
     }
     let shown = super::flatten::shown_art(doc, &nodes);
-    effects::try_whole_effects(|| rasterize_art_showing(doc, nodes.clone(), Some(shown), p, cmd, true, (false, false)))
-        .map_err(|_| EngineError::Other(RASTERIZE_INCOMPLETE.into()))??;
-    rasterize_art(doc, nodes, p, cmd, true, false, false)
+    effects::try_whole_effects(|| draw(nodes.clone(), Some(shown))).map_err(|_| EngineError::Other(RASTERIZE_INCOMPLETE.into()))??;
+    draw(nodes, None)
 }
 
 /// The child of the innermost object or layer around all of `roots` that is, or holds, the first of them.

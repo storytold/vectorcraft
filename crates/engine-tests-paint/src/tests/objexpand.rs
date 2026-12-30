@@ -2173,7 +2173,7 @@ fn a_turned_or_flat_diamond_expands_as_the_canvas_draws_it() {
 }
 
 /// A pattern fill whose tiles would hold more than 10,000,000 objects and points stays a pattern fill,
-/// however few objects the tiles are, and Expand reports that it has nothing to expand.
+/// however few objects the tiles are, and Expand reports why.
 #[test]
 fn a_pattern_fill_with_too_many_points_in_its_tiles_stays() {
     let mut s = session();
@@ -2185,7 +2185,7 @@ fn a_pattern_fill_with_too_many_points_in_its_tiles_stays() {
     d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap().art = vec![std::sync::Arc::new(art)];
     let undo = s.doc().unwrap().history.undo.len();
     let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
-    assert_eq!(error.to_string(), crate::cmd::expand::NOTHING_TO_EXPAND);
+    assert_eq!(error.to_string(), crate::cmd::expand::TILES_OVER_LIMIT);
     assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }));
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
@@ -3054,7 +3054,8 @@ fn a_turned_pattern_whose_tiles_have_effects_it_cannot_bake_stays_live() {
             Ok(())
         })
         .unwrap();
-        assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "group {group}: nothing to expand");
+        let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+        assert_eq!(error.to_string(), crate::cmd::expand::TILE_ART_UNPLACED, "group {group}");
         assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }));
     }
 }
@@ -3808,33 +3809,68 @@ fn roughen_in_the_tile_art_of_a_scaled_pattern_keeps_its_detail() {
     assert!(mean_diff(&before, &after) < 1.0 && differing(&before, &after, 64) < 100, "every tile as on the canvas");
 }
 
+fn make_symbol_pattern(s: &mut Session) {
+    run(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
+    run(s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(s, "paint.setStroke", json!({"color": "#000000"}));
+    run(s, "stroke.set", json!({"weight": 1}));
+    let inst = run(s, "symbol.new", json!({"name": "Box"}))["id"].as_u64().unwrap();
+    run(s, "object.pattern.make", json!({"ids": [inst], "name": "Boxes", "width": 20, "height": 20, "edit": false}));
+    run(s, "select.set", json!({"ids": [inst]}));
+    run(s, "edit.clear", json!({}));
+}
+
 #[test]
 fn a_scaled_pattern_whose_tiles_hold_a_symbol_stays_live() {
     // The canvas draws the tile scaled, the symbol's 1 pt stroke included; a scaled instance keeps
     // its stroke weight. A pattern that only moves expands.
     for scaled in [false, true] {
         let mut s = session();
-        run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
-        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
-        run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
-        run(&mut s, "stroke.set", json!({"weight": 1}));
-        let inst = run(&mut s, "symbol.new", json!({"name": "Box"}))["id"].as_u64().unwrap();
-        run(&mut s, "object.pattern.make", json!({"ids": [inst], "name": "Boxes", "width": 20, "height": 20, "edit": false}));
-        run(&mut s, "select.set", json!({"ids": [inst]}));
-        run(&mut s, "edit.clear", json!({}));
+        make_symbol_pattern(&mut s);
         let id = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 160, "height": 160}))["id"].as_u64().unwrap();
         run(&mut s, "paint.setFill", json!({"swatch": "Boxes"}));
         run(&mut s, "paint.setStroke", json!({"none": true}));
         if scaled {
             run(&mut s, "pattern.transform", json!({"ids": [id], "matrix": [2, 0, 0, 2, 0, 0]}));
-            assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "nothing to expand");
+            let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+            assert_eq!(error.to_string(), crate::cmd::expand::TILE_ART_UNPLACED);
             assert!(matches!(node(&s, NodeId(id)).appearance.fill_paint(), Paint::Pattern { .. }));
+            // At a tiny scale the pattern exceeds the tile limit. At zero scale it draws nothing.
+            for (scale, reason) in [(1e-20_f64, crate::cmd::expand::TILES_OVER_LIMIT), (0.0, crate::cmd::expand::NOTHING_TO_EXPAND)] {
+                run(&mut s, "pattern.transform", json!({"ids": [id], "matrix": [scale, 0, 0, scale, 0, 0]}));
+                let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+                assert_eq!(error.to_string(), reason);
+            }
             continue;
         }
         let before = render(&s);
         expand_to_tiles(&mut s);
         assert_eq!(differing(&before, &render(&s), 2), 0, "looks the same");
     }
+}
+
+#[test]
+fn expanding_symbol_pattern_fills_reports_both_reasons_fills_stay_live() {
+    use crate::cmd::expand::{TILE_ART_LEFT, TILES_LEFT};
+
+    let mut s = session();
+    make_symbol_pattern(&mut s);
+    let ids = [20, 70, 120].map(|x| {
+        let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 40, "height": 40}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.setFill", json!({"swatch": "Boxes"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        id
+    });
+    for (id, scale) in [(ids[0], 1e-20), (ids[1], 2.0)] {
+        run(&mut s, "pattern.transform", json!({"ids": [id], "matrix": [scale, 0, 0, scale, 0, 0]}));
+    }
+    run(&mut s, "select.set", json!({"ids": ids}));
+    let out = run(&mut s, "object.expand", json!({"object": false, "stroke": false}));
+    assert_eq!(out["warningDetails"], json!([TILES_LEFT, TILE_ART_LEFT]));
+    for id in &ids[..2] {
+        assert!(matches!(node(&s, NodeId(*id)).appearance.fill_paint(), Paint::Pattern { .. }));
+    }
+    assert!(s.doc().unwrap().selection.objects.iter().any(|id| node(&s, *id).clips()));
 }
 
 #[test]
@@ -3957,10 +3993,12 @@ fn a_pattern_fill_that_lays_no_tiles_stays_live() {
     let mut s = session();
     let id = pattern_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), false);
     run(&mut s, "pattern.options", json!({"name": "Dots", "width": 0.1, "height": 0.1}));
-    // Fill alone: nothing to expand, and the live rectangle is left as it was.
-    assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err());
+    // Fill alone changes nothing, and the live rectangle is left as it was.
+    let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+    assert_eq!(error.to_string(), crate::cmd::expand::TILES_OVER_LIMIT);
     assert!(matches!(node(&s, id).kind, NodeKind::Path { live: Some(_), .. }));
-    run(&mut s, "object.expand", json!({}));
+    let out = run(&mut s, "object.expand", json!({}));
+    assert_eq!(out["warningDetails"], json!([crate::cmd::expand::TILES_LEFT]));
     let n = selected(&s);
     assert!(matches!(n.kind, NodeKind::Path { live: None, .. }), "Object still expands the rectangle");
     assert!(matches!(n.appearance.fill_paint(), Paint::Pattern { .. }), "the fill is kept");
@@ -3968,8 +4006,49 @@ fn a_pattern_fill_that_lays_no_tiles_stays_live() {
     let mut s = session();
     let id = pattern_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), false);
     run(&mut s, "pattern.transform", json!({"ids": [id.0], "matrix": [1e-20, 0, 0, 1e-20, 0, 0]}));
-    assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err());
+    let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+    assert_eq!(error.to_string(), crate::cmd::expand::TILES_OVER_LIMIT);
     assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }), "the fill is kept");
+}
+
+/// The tiles of a stretched pattern keep the corners of a live rectangle in it as the canvas draws them:
+/// stretched with the pattern.
+#[test]
+fn a_stretched_pattern_expands_with_stretched_corners() {
+    let mut s = session();
+    let id = pattern_rect(&mut s, Rect::new(20.0, 20.0, 140.0, 100.0), false);
+    let shape = vectorcraft_doc::LiveShape::Rectangle {
+        w: 10.0,
+        h: 8.0,
+        radii: [2.0; 4],
+        kinds: Default::default(),
+        radii_relative: false,
+        xf: Default::default(),
+    };
+    let red = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let mut card = Node::path(NodeId(0), shape.to_path(), red);
+    let NodeKind::Path { live, .. } = &mut card.kind else { panic!("not a path") };
+    *live = Some(Box::new(shape));
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap().art = vec![std::sync::Arc::new(card)];
+    run(&mut s, "pattern.transform", json!({"ids": [id.0], "matrix": [3, 0, 0, 1, 0, 0]}));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "object.expand", json!({"object": false, "stroke": false}));
+    let g = selected(&s);
+    let (_, tiles) = clip_parts(&g);
+    let mut corners = vec![];
+    for tile in tiles {
+        tile.walk(&mut |n| {
+            if let Some(path) = n.path_data() {
+                assert!(n.live_shape().is_none(), "the shape would cut circular corners");
+                let anchors = &path.subpaths[0].anchors;
+                let corner = anchors[2].p - anchors[1].p;
+                corners.push((corner.x.abs(), corner.y.abs()));
+            }
+        });
+    }
+    assert!(!corners.is_empty(), "the tiles hold the rectangle");
+    assert!(corners.iter().all(|(w, h)| (w - 6.0).abs() < 1e-6 && (h - 2.0).abs() < 1e-6), "{corners:?}");
 }
 
 #[test]

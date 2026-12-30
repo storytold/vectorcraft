@@ -997,6 +997,7 @@ fn with_open_parts(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, ent
     }
     for (s, new) in d.symbols.iter_mut().zip(arts) {
         if let Some(n) = new {
+            // test-lint: allow lost-symbol-size the paint of an open part does not change the box of the art
             s.art = n;
         }
     }
@@ -1301,6 +1302,7 @@ fn with_used_symbols(doc: &Document, brushes: &vectorcraft_brush::BrushLookup) -
     }
     for (s, new) in d.symbols.iter_mut().zip(arts) {
         if let Some(n) = new {
+            // test-lint: allow lost-symbol-size a copy that an instance shows has the art of its symbol
             s.art = n;
         }
     }
@@ -2159,10 +2161,14 @@ fn drawn_previews(enc: &Encoded, doc: &Document, format: &str, all: Vec<String>)
         // These files hold no images.
         "txt" | "hpgl" | "cmx" => return vec![],
         "dxf" | "dwg" if enc.linked.is_empty() => return vec![],
-        // Hidden layers are written, switched off.
-        "dxf" | "dwg" => HiddenArtwork::PdfLayers,
+        // Hidden layers are written, switched off, also those in symbols. The art of a placed file is
+        // read without its hidden layers.
+        "dxf" | "dwg" => HiddenArtwork::Layers,
         _ => HiddenArtwork::Omitted,
     };
+    if matches!(format, "png" | "jpg" | "webp" | "jxl" | "gif" | "png8" | "tiff" | "bmp" | "tga" | "psd") {
+        return crate::cmd::fonts::drawn_bitmap_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), hidden, None);
+    }
     crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), hidden)
 }
 
@@ -2266,12 +2272,11 @@ fn with_drawing_notes(doc: &Document, f: &Format, base: LinkBase<'_>, encode: im
     {
         enc.warnings.push(w.into());
     }
-    // Formats that draw type: missing fonts come out in the fallback font. PSD, PDF and SVG
-    // check their own layer options (SVG warns only when it outlines or embeds fonts).
-    if ((f.raster && f.id != "psd") || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx"))
-        && let Some(w) = crate::cmd::fonts::substitution_warning(doc, &doc.layers, enc.areas.as_deref(), super::export::HiddenArtwork::Omitted)
-    {
-        enc.warnings.push(w);
+    // Formats that draw type: missing fonts come out in the fallback font. The encoders of PSD, PDF,
+    // SVG, EPS and legacy .ai check the type they write themselves.
+    if (f.raster && f.id != "psd") || matches!(f.id, "emf" | "wmf" | "pict" | "hpgl" | "cmx") {
+        let hidden = super::export::HiddenArtwork::Omitted;
+        enc.warnings.extend(crate::cmd::fonts::export_font_warnings(doc, &doc.layers, enc.areas.as_deref(), hidden));
     }
     Ok(enc)
 }
@@ -2573,7 +2578,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 enc.warnings.push(imagemap::LINKS_LEFT_OUT.into());
             }
             enc.warnings.extend(lost_blends_warning(&lost_blends));
-            enc.warnings.extend(crate::cmd::fonts::substitution_warning_of(psd_fonts));
+            enc.warnings.extend(crate::cmd::fonts::export_font_warnings_of(psd_fonts));
             enc.areas = Some(regions);
             return Ok(enc);
         }

@@ -2319,6 +2319,33 @@ mod tests {
     }
 
     #[test]
+    fn batch_data_set_rows_keep_selection_warnings() {
+        use vectorcraft_engine_test_support::links::{Folder, RED, place, png, session, write};
+
+        let dir = Folder::new("batch-data-set-warnings");
+        let (photo, broken) = (dir.file("photo.png"), dir.file("broken.eps"));
+        write(&photo, &png(40, 30, RED));
+        write(&broken, b"%!PS-Adobe-3.0 EPSF-3.0\n%%EndComments\nnosuchoperator\n%%EOF\n");
+        let mut s = session();
+        let id = place(&mut s, &photo);
+        s.execute("variable.define", &json!({"name": "Photo", "kind": "image"})).unwrap();
+        s.execute("variable.bind", &json!({"variable": "Photo", "ids": [id.0]})).unwrap();
+        s.execute("dataset.new", &json!({"name": "Alpha", "values": {"Photo": broken}})).unwrap();
+        s.execute("select.set", &json!({"ids": []})).unwrap();
+        let selected = s.execute("dataset.select", &json!({"name": "Alpha"})).unwrap();
+        assert_eq!(selected["warnings"].as_array().unwrap().len(), 1, "{selected}");
+
+        for (commands, failed) in [(json!([{"command": "object.unlockAll"}]), 0), (open_then_failing_align(), 1)] {
+            let r = s.execute("action.batch", &json!({"source": "datasets", "commands": commands, "stopOnError": false})).unwrap();
+            assert_eq!(r["count"], 1, "{r}");
+            assert_eq!(r["failed"], failed, "{r}");
+            let row = &r["processed"][0];
+            assert_eq!(row["dataset"], "Alpha", "{r}");
+            assert_eq!(row["warnings"], selected["warnings"], "{r}");
+        }
+    }
+
+    #[test]
     fn batch_data_sets_reserve_the_actual_numbered_export() {
         let dest = vectorcraft_testkit::TempDir::new("batch-data-set-numbered-export");
         let existing = dest.join("A-2-4.svg");
@@ -2487,6 +2514,27 @@ mod tests {
             assert_eq!(std::fs::read(existing).unwrap(), b"keep", "{command}");
             assert_eq!(file_names(&dest), [file("Alpha-2", 1), file("Alpha-2", 2), file("Alpha", 1)], "{command}");
         }
+    }
+
+    /// A step whose command does not write its `format` fails its data set and writes no file.
+    #[test]
+    fn batch_reports_an_export_step_with_a_format_its_command_does_not_write() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-refused-format");
+        let mut s = with_data_sets(&["Alpha"]);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets", "datasetFileNaming": "dataSetName",
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [{"command": "document.exportEps", "params": {"format": "svg"}}]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 1, "{r}");
+        assert!(r["processed"][0]["error"].as_str().unwrap().contains("`format` must be eps here, not `svg`"), "{r}");
+        assert_eq!(file_names(&dest), [""; 0], "{r}");
     }
 
     #[test]

@@ -40,6 +40,48 @@ fn a_flattener_preset_flattens_transparency_before_printing() {
     assert!(s.execute("print.preview", &bad).is_err() && s.execute("file.print", &bad).is_err());
 }
 
+/// In the document that PostScript separations flatten, the group for a placed document inside a placed
+/// file has its Pathfinder effect only with a 3D effect, whose faces it combines.
+#[test]
+fn separations_combine_the_3d_faces_of_a_document_in_a_placed_file() {
+    use crate::cmd::printadvanced::{PreparedNotes, separation_source};
+    use crate::tests_links::{Folder, place, save, session};
+
+    const EXTRUDE: &str = "threeD.extrude";
+    const ADD: &str = "pathfinder.add";
+    let dir = Folder::new("placed-separation-faces");
+    let inner = dir.file("inner.vectorcraft");
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    save(&mut s, &inner);
+    let cases: [(&[&str], &[&str]); _] = [(&[EXTRUDE, ADD], &[EXTRUDE, ADD]), (&[ADD], &[])];
+    for (i, (effects, kept)) in cases.into_iter().enumerate() {
+        let mut s = session();
+        let id = place(&mut s, &inner);
+        s.edit("test", |d, _| {
+            let effect = |id: &&str| vectorcraft_doc::Effect { id: (*id).into(), params: json!({}), visible: true };
+            d.node_mut(id).unwrap().appearance.effects = effects.iter().map(effect).collect();
+            Ok(())
+        })
+        .unwrap();
+        let outer = dir.file(&format!("outer-{i}.vectorcraft"));
+        save(&mut s, &outer);
+        let mut s = session();
+        place(&mut s, &outer);
+        let set = settings(json!({"output": {"mode": "separations"}}));
+        let source = separation_source(doc(&s), &set, &crate::cmd::flatten::FlattenOptions::default(), &mut PreparedNotes::default()).unwrap();
+        assert!(!source.has_placed(), "{effects:?}");
+        let mut found: Vec<Vec<String>> = vec![];
+        source.walk(|n| {
+            if !n.appearance.effects.is_empty() {
+                found.push(n.appearance.effects.iter().map(|e| e.id.clone()).collect());
+            }
+        });
+        let want: Vec<&[&str]> = if kept.is_empty() { vec![] } else { vec![kept] };
+        assert_eq!(found, want, "{effects:?}");
+    }
+}
+
 #[test]
 fn a_flattener_preset_flattens_an_opacity_mask_in_a_symbol_instance() {
     let mut s = Session::new();
@@ -1206,7 +1248,7 @@ fn simulated_character_outlines_budget_row_effect_expansion() {
         define(&mut doc, "Placement", placed);
         let carrier = text(&mut doc, true, &["Placement"]);
         insert(&mut doc, carrier);
-        vectorcraft_pdf::printed_document(&doc, &settings(json!({"advanced": {"overprints": "simulate"}}))).into_owned()
+        doc
     };
 
     for inline in [false, true] {
@@ -1223,6 +1265,9 @@ fn simulated_character_outlines_budget_row_effect_expansion() {
         assert!(preserved, "hidden Repeat stays live with row effects active");
 
         let mut small = fixture(2, true, inline, false);
+        // Print bakes the art of inline graphics before it outlines the characters.
+        let set = settings(json!({"advanced": {"overprints": "simulate"}}));
+        let mut baked = vectorcraft_pdf::printed_document(&small, &set).into_owned();
         let mut combined = small.clone();
         let carrier = combined.layers[0].children().unwrap()[0].clone();
         let copy = combined.reid(&carrier);
@@ -1231,14 +1276,31 @@ fn simulated_character_outlines_budget_row_effect_expansion() {
         assert!(result.is_err_and(|error| error.to_string().contains("print artwork limit")), "both placements share the budget");
 
         outline_simulated_characters("file.print", &mut small, 20).unwrap();
-        let mut painted = 0;
+        let mut lefts = vec![];
         small.layers[0].walk(&mut |node| {
             if node.name.as_deref() == Some("Chip") {
                 assert_eq!(node.appearance.fill().unwrap().effects[0].id, "distort.transform");
-                painted += 1;
+                lefts.push(node.geometric_bounds().unwrap().x0);
             }
         });
-        assert_eq!(painted, 4);
+        assert_eq!(lefts.len(), 4);
+
+        outline_simulated_characters("file.print", &mut baked, 100).unwrap();
+        let mut moved = vec![];
+        baked.layers[0].walk(&mut |node| {
+            if node.name.as_deref() == Some("Chip") {
+                // The chip's outline without paint stays in its place beside the fill.
+                node.walk(&mut |part| {
+                    if part.appearance.fill().is_some_and(|fill| !fill.paint.is_none()) {
+                        moved.push(part.geometric_bounds().unwrap().x0);
+                    }
+                });
+            }
+        });
+        assert_eq!(moved.len(), 4, "inline: {inline}");
+        for (moved, left) in moved.iter().zip(&lefts) {
+            assert!((moved - left - 3.0).abs() < 1e-6, "inline: {inline}: a baked chip is at {moved}, from {left}");
+        }
 
         let mut plain = fixture(500, false, inline, false);
         outline_simulated_characters("file.print", &mut plain, 10).unwrap();
@@ -1852,11 +1914,14 @@ fn simulated_character_outlines_keep_the_stroke_of_warped_clipping_type() {
         let near = |a: f64, b: f64| (a - b).abs() < 0.05;
         assert!(near(printed.x0, drawn.x0) && near(printed.x1, drawn.x1), "{width} pt: {printed:?}, want {drawn:?}");
         assert!(near(printed.y0, drawn.y0) && near(printed.y1, drawn.y1), "{width} pt: {printed:?}, want {drawn:?}");
-        // The effect on the instance's fill moves the letters' fill 3 pt to the right, and that fill
-        // paints the whole region there.
-        let fill = moved_box(&doc, &members(&doc.layers[0])[1]);
-        assert!(near(fill.x0, printed.x0 + 3.0) && near(fill.x1, printed.x1 + 3.0), "{width} pt: the fill {fill:?} covers {printed:?}");
+        // The letters' fill paints the whole region where it is: it takes no effects of the instance's fill.
+        // The art that the letters clip does, which moves it 3 pt to the right.
+        let [_, fill, art] = members(&doc.layers[0]);
+        let fill = moved_box(&doc, &fill);
+        assert!(near(fill.x0, printed.x0) && near(fill.x1, printed.x1), "{width} pt: the fill {fill:?} covers {printed:?}");
         assert!(near(fill.y0, printed.y0) && near(fill.y1, printed.y1), "{width} pt: the fill {fill:?} covers {printed:?}");
+        let (still, moved) = (art.geometric_bounds().unwrap(), moved_box(&doc, &art));
+        assert!(near(moved.x0, still.x0 + 3.0) && near(moved.x1, still.x1 + 3.0), "{width} pt: the art moves from {still:?} to {moved:?}");
         canvas.push(drawn);
     }
     assert!(canvas[1].width() > canvas[0].width() + 3.0, "the region takes the width of the stroke: {canvas:?}");
@@ -2721,9 +2786,9 @@ fn printed_marks_and_fills(doc: &mut Document, fill: &Paint) -> (usize, Vec<Rect
 }
 
 /// The fill of a group in symbol art paints the letters of area type in it, or the region that they clip
-/// to, and not the frame that only Crop Marks draw. The frame keeps its marks, but for clipping type
-/// without characters. The art of a repeat has a frame in each of its nine copies, and a repeat that stays
-/// live holds the one that it copies.
+/// to, and not the frame that only Crop Marks draw. The frame keeps its marks, in clipping pieces that do
+/// not overlap too, but for clipping type without characters. The art of a repeat has a frame in each of
+/// its nine copies, and a repeat that stays live holds the one that it copies.
 #[test]
 fn simulated_character_outlines_leave_marked_type_frames_out_of_group_fills() {
     use vectorcraft_doc::{Effect, RepeatSpec};
@@ -2733,6 +2798,14 @@ fn simulated_character_outlines_leave_marked_type_frames_out_of_group_fills() {
         let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(framed), Arc::new(clipped)]);
         clip.set_clips(true);
         clip
+    }
+    // The type and a square far from it have no region in common to clip to.
+    fn clip_apart(doc: &mut Document, framed: Node) -> Node {
+        let far = patch(doc, "Far piece", Color::BLACK, CROP_MARKED_FRAME.with_origin((900.0, 900.0)));
+        let mut pieces = Node::group(doc.alloc_id(), vec![Arc::new(framed), Arc::new(far)]);
+        pieces.extras_mut().clip_pieces = true;
+        pieces.extras_mut().clip_intersect = true;
+        clip(doc, pieces)
     }
     fn empty_clip(doc: &mut Document, mut framed: Node) -> Node {
         let NodeKind::Text(t) = &mut framed.kind else { panic!("expected text") };
@@ -2776,7 +2849,10 @@ fn simulated_character_outlines_leave_marked_type_frames_out_of_group_fills() {
         ("type", plain, true, false, 1),
         ("type in an instance without effects", plain, false, false, 1),
         ("type in an inline graphic", inline, false, false, 1),
+        ("clipping pieces without a region", clip_apart, true, true, 1),
+        ("clipping pieces without a region in an instance without effects", clip_apart, false, true, 1),
         ("type in a repeat", repeat, true, false, 9),
+        // The repeat copies the one frame in it.
         ("type in a repeat that stays live", repeat, false, false, 1),
     ];
     let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
@@ -2841,9 +2917,9 @@ fn simulated_character_outlines_keep_marked_type_frames_beside_the_letters() {
 }
 
 /// In a filled group in the document, the type of a blend's two keys and three steps keeps its marked frame,
-/// also with a geometry effect of a group around the filled group.
+/// as on the canvas, also with a geometry effect of a group around the filled group.
 #[test]
-fn simulated_character_outlines_keep_marks_of_blend_keys_in_filled_groups() {
+fn simulated_character_outlines_keep_marks_of_blends_in_filled_groups() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
 
     let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));

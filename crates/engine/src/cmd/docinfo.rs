@@ -184,11 +184,10 @@ fn font_use(used: &super::fonts::UsedFont, uses: usize) -> (Value, (String, Stri
     (json!({ "font": label, "type": kind, "uses": uses }), (label, format!("{name}; {count}")))
 }
 
-/// Counts text object `t` once for each font its runs are drawn in, a composite font's parts in
-/// place of its name ([`super::fonts::run_fonts`]).
+/// Counts text object `t` once for each font its runs and Ruby readings are drawn in, a composite
+/// font's parts in place of its name ([`super::fonts::type_fonts`]).
 fn count_fonts(fonts: &mut BTreeMap<super::fonts::UsedFont, usize>, t: &vectorcraft_doc::TextObject) {
-    let own: BTreeSet<super::fonts::UsedFont> = t.runs.iter().flat_map(super::fonts::run_fonts).collect();
-    for font in own {
+    for font in super::fonts::type_fonts(t) {
         *fonts.entry(font).or_default() += 1;
     }
 }

@@ -39,9 +39,9 @@ fn add_warning(fields: &mut serde_json::Map<String, Value>, warning: &str) -> bo
 }
 
 /// A command's result `r` with the warnings of the edits it made and of the previews that settling
-/// an interaction applied before it ran: `previewWarning` holds them, and `warning` too when the command gives none of its
-/// own, so the status bar shows the command's own warning when there is one. A null result becomes
-/// an object holding them; any other result that isn't an object is returned as it is.
+/// an interaction applied before it ran: `previewWarning` holds them joined. When the command gives no warning of its own,
+/// `warning` holds them too and `warningDetails` lists each one, so the status bar shows the command's own warning when
+/// there is one. A null result becomes an object holding them; any other result that isn't an object is returned as it is.
 fn with_settled_warnings(mut r: Value, settled: &[String]) -> Value {
     if settled.is_empty() {
         return r;
@@ -53,6 +53,7 @@ fn with_settled_warnings(mut r: Value, settled: &[String]) -> Value {
         let w = Value::String(settled.join("; "));
         if m.get("warning").is_none_or(Value::is_null) {
             m.insert("warning".into(), w.clone());
+            m.insert("warningDetails".into(), settled.into());
         }
         m.insert("previewWarning".into(), w);
     }
@@ -1380,7 +1381,24 @@ impl Session {
 mod tests {
     use serde_json::json;
 
-    use super::with_settled_warnings;
+    use super::{Session, with_settled_warnings};
+
+    #[test]
+    fn settled_preview_collects_warning_details_and_legacy_warning() {
+        let mut session = Session::new();
+        let (_, settled) = session.collect_settled_warnings(|s| {
+            s.note_settled_preview_warnings(&json!({"warning": "two warnings", "warningDetails": ["first", "second"]}));
+            s.note_settled_preview_warnings(&json!({"warning": "legacy; with punctuation"}));
+        });
+        assert_eq!(
+            with_settled_warnings(json!(null), &settled),
+            json!({
+                "warning": "first; second; legacy; with punctuation",
+                "warningDetails": ["first", "second", "legacy; with punctuation"],
+                "previewWarning": "first; second; legacy; with punctuation"
+            })
+        );
+    }
 
     /// The command's own warning stays the one the status bar shows, and the settled preview's is
     /// kept beside it; a null result holds the preview's; other results are left as they are.
@@ -1391,8 +1409,11 @@ mod tests {
             with_settled_warnings(json!({"ran": 1, "warning": "own"}), &settled),
             json!({"ran": 1, "warning": "own", "previewWarning": "a; b"})
         );
-        assert_eq!(with_settled_warnings(json!({"warning": null}), &settled), json!({"warning": "a; b", "previewWarning": "a; b"}));
-        assert_eq!(with_settled_warnings(json!(null), &settled[..1]), json!({"warning": "a", "previewWarning": "a"}));
+        assert_eq!(
+            with_settled_warnings(json!({"warning": null}), &settled),
+            json!({"warning": "a; b", "warningDetails": ["a", "b"], "previewWarning": "a; b"})
+        );
+        assert_eq!(with_settled_warnings(json!(null), &settled[..1]), json!({"warning": "a", "warningDetails": ["a"], "previewWarning": "a"}));
         assert_eq!(with_settled_warnings(json!([1]), &settled), json!([1]));
         assert_eq!(with_settled_warnings(json!({"ran": 1}), &[]), json!({"ran": 1}));
     }

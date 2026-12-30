@@ -580,6 +580,7 @@ const KEEP_CORNERS: Scaling = Scaling {
     keep_type_strokes: false,
     symbol_art_strokes: false,
     keep_corners: true,
+    stretch_corners: false,
     patterns: false,
     pattern_frame: None,
     keep_fit_when_flat: false,
@@ -713,6 +714,37 @@ fn shears_cut_corners_in_the_document_and_moves_keep_the_transform() {
     assert_live(&n, 400.0, 200.0, 20.0 * 2f64.sqrt() * 2.0);
     assert!(near(live_of(&n).3.determinant(), 1.0));
     assert_round_corners(&n, Affine::IDENTITY, 20.0 * 2f64.sqrt() * 2.0);
+}
+
+/// Art drawn under a placement stretches the cut corners of its live shapes with their outline. The shape
+/// stays live where its corners stay circular, and where it has none.
+#[test]
+fn the_corners_of_a_live_shape_stretch_with_placed_art() {
+    let placed = |n: &Node, a: Affine| {
+        let mut n = n.clone();
+        n.transform(a, Scaling { stretch_corners: true, ..Default::default() });
+        n
+    };
+    let rounded = live_rect(100.0, 60.0, 10.0, Affine::IDENTITY);
+    let shear = Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]);
+    for a in [Affine::scale_non_uniform(4.0, 1.0), Affine::scale_non_uniform(-1.0, 2.0), shear] {
+        let mut want = rounded.path_data().unwrap().clone();
+        want.transform(a);
+        let n = placed(&rounded, a);
+        assert_eq!(n.path_data().unwrap(), &want, "{a:?}");
+        assert!(n.live_shape().is_none(), "{a:?}: the shape cannot have these corners");
+    }
+    let turned = Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::scale(2.0);
+    let n = placed(&rounded, turned);
+    assert_live(&n, 200.0, 120.0, 20.0);
+    assert_round_corners(&n, Affine::rotate(-std::f64::consts::FRAC_PI_2), 20.0);
+    assert_live(&placed(&live_rect(100.0, 60.0, 0.0, Affine::IDENTITY), Affine::scale_non_uniform(4.0, 1.0)), 400.0, 60.0, 0.0);
+
+    // A rectangle with an uneven scale in `xf` has elliptical corners before it is placed.
+    let elliptical = live_rect(50.0, 80.0, 20.0, Affine::scale_non_uniform(4.0, 1.0));
+    let mut want = elliptical.path_data().unwrap().clone();
+    want.transform(Affine::scale(2.0));
+    assert_eq!(placed(&elliptical, Affine::scale(2.0)).path_data().unwrap(), &want);
 }
 
 /// A rectangle saved with an uneven scale in `xf` (before #291) has elliptical corners; Live
@@ -2570,6 +2602,17 @@ fn crop_marks_alone_make_a_type_frame_drawn() {
         assert_eq!(n.clip_paint().background.is_some(), drawn, "{what}, behind clipping type");
         n.visible = false;
         assert!(n.clip_paint().background.is_none(), "{what}, behind hidden clipping type");
+        assert!(n.clip_paint_kept(false).background.is_none(), "{what}, in output without hidden objects");
+        let kept = n.clip_paint_kept(true).background;
+        assert_eq!(kept.map(|frame| frame.visible), drawn.then_some(false), "{what}, in output with hidden objects");
+
+        // A hidden piece of a clipping path gives its frame in the group of the pieces.
+        let mut pieces = Node::group(NodeId(10), vec![std::sync::Arc::new(n)]);
+        pieces.extras_mut().clip_pieces = true;
+        assert!(pieces.clip_paint().background.is_none(), "{what}, behind a hidden piece");
+        let kept = pieces.clip_paint_kept(true).background;
+        let frame = kept.as_ref().and_then(|group| group.children()).map(|members| members[0].visible);
+        assert_eq!(frame, drawn.then_some(false), "{what}, behind a hidden piece in output with hidden objects");
     }
 }
 
@@ -3036,6 +3079,64 @@ fn the_fills_of_a_clipping_object_keep_the_strokes_that_outline_stroke_takes() {
     }
 }
 
+/// The fills and the strokes of a clipping path each hold the other rows hidden for a visible live-effect
+/// plug-in that is given them, and the fills of clipping type hold the weights of its characters' strokes.
+#[test]
+fn the_parts_of_a_clipping_object_keep_the_rows_a_plug_in_is_given() {
+    let plugin = |visible: bool| crate::Effect { id: "plugin.test.shape".into(), params: serde_json::json!({}), visible };
+    let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 8.0);
+    let plain = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+    // Whether each row of the part is a fill, and whether it shows.
+    let rows = |n: &Node| n.appearance.items.iter().map(|i| (i.is_fill(), i.visible())).collect::<Vec<_>>();
+    let parts = |n: &Node| {
+        let paint = n.clip_paint();
+        (paint.fill.unwrap(), paint.stroke.unwrap())
+    };
+    let alone = |n: &Node| {
+        let (fill, stroke) = parts(n);
+        rows(&fill) == [(true, true)] && rows(&stroke) == [(false, true)]
+    };
+    assert!(alone(&plain), "no plug-in");
+    let mut hidden = plain.clone();
+    hidden.appearance.effects.push(plugin(false));
+    assert!(alone(&hidden), "a hidden plug-in");
+
+    let mut on_path = plain.clone();
+    on_path.appearance.effects.push(plugin(true));
+    let (fill, stroke) = parts(&on_path);
+    assert_eq!((rows(&fill), rows(&stroke)), (vec![(true, true), (false, false)], vec![(true, false), (false, true)]), "on the path");
+    assert!(fill.clip_paint().stroke.is_none() && stroke.clip_paint().fill.is_none(), "hidden rows paint nothing");
+    assert_eq!((fill.clip_paint().fill, stroke.clip_paint().stroke), (Some(fill.clone()), Some(stroke.clone())), "the parts of the parts");
+
+    // On one row, only the part with that row holds the other.
+    let on_row = |fill: bool| {
+        let mut n = plain.clone();
+        n.appearance.items.iter_mut().filter(|i| i.is_fill() == fill).for_each(|i| i.effects_mut().push(plugin(true)));
+        let (fill, stroke) = parts(&n);
+        (rows(&fill), rows(&stroke))
+    };
+    assert_eq!(on_row(true), (vec![(true, true), (false, false)], vec![(false, true)]), "on the fill");
+    assert_eq!(on_row(false), (vec![(true, true)], vec![(true, false), (false, true)]), "on the stroke");
+
+    let white = Paint::solid(Color::WHITE);
+    let mut t = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle { fill: white.clone(), ..Default::default() });
+    (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (Paint::solid(Color::BLACK), 4.0);
+    let mut text = Node::new(NodeId(2), NodeKind::Text(Box::new(t)));
+    text.appearance.effects.push(plugin(true));
+    let (fill, stroke) = parts(&text);
+    let NodeKind::Text(t) = &fill.kind else { panic!("expected text") };
+    assert_eq!((fill.extras().hidden_text_strokes, t.runs[0].style.stroke_width), (true, 4.0), "the weight of the characters' stroke");
+    // The paint of the characters that each part does not paint, as (fill, stroke) for each run.
+    let kept = |n: &Node| n.extras().hidden_text_paints.iter().map(|p| (p.fill.clone(), p.stroke.clone())).collect::<Vec<_>>();
+    assert_eq!(kept(&fill), [(Paint::None, Paint::solid(Color::BLACK))], "the fill of type");
+    assert_eq!(kept(&stroke), [(white.clone(), Paint::None)], "the stroke of type");
+    assert_eq!(kept(&fill.clip_paint().fill.unwrap()), kept(&fill), "the fill of the fill");
+    assert_eq!(kept(&text.only_fills().only_strokes()), [(white, Paint::solid(Color::BLACK))], "neither painted");
+    text.appearance.effects[0].visible = false;
+    let (fill, stroke) = parts(&text);
+    assert_eq!([kept(&fill), kept(&stroke)], [vec![], vec![]], "a hidden plug-in");
+}
+
 #[test]
 fn clipping_type_parts_keep_only_their_own_source_paints() {
     let fill = Paint::solid(Color::WHITE);
@@ -3146,9 +3247,9 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
 }
 
 /// The group that takes the place of one object leaves out its visible Pathfinder effects, unless a
-/// visible 3D effect builds faces for them to combine: from a path, a compound path, type, a blend,
-/// an envelope or a repeat, but not from the other live objects. On a visible fill or stroke it does
-/// so only for the first three. The Pathfinder effects of a symbol instance do nothing on its faces either.
+/// visible 3D effect builds faces for them to combine: from a path, a compound path, type or a live
+/// object. On a visible fill or stroke it does so only for the first three. The Pathfinder effects of a
+/// symbol instance do nothing on its faces either.
 #[test]
 fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
     let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
@@ -3165,6 +3266,18 @@ fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
         options: Default::default(),
         frame: Box::new(Affine::IDENTITY),
     };
+    let placed = crate::PlacedDocument {
+        link: crate::LinkInfo::new("a.vectorcraft"),
+        key: "k".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 10.0,
+        height: 10.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let grid = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let mesh = crate::GradientMesh::for_path(&grid, 1, 1, vectorcraft_color::Color::BLACK, crate::live::MeshAppearance::Flat, 0.0).unwrap();
     // Whether a 3D effect on the object, and one on its fill, build faces.
     let kinds = [
         ("path", square().kind.clone(), true, true),
@@ -3174,7 +3287,9 @@ fn effects_as_group_leave_out_pathfinder_effects_without_faces() {
         ("blend", NodeKind::Blend { children: vec![square(), square()], spec: Box::default() }, true, false),
         ("envelope", envelope, true, false),
         ("repeat", NodeKind::Repeat(RepeatSpec::grid(vec![square()], 2.0, 2.0)), true, false),
-        ("Intertwine group", NodeKind::Intertwine { children: vec![square(), square()] }, false, false),
+        ("Intertwine group", NodeKind::Intertwine { children: vec![square(), square()] }, true, false),
+        ("gradient mesh", NodeKind::Mesh(mesh), true, false),
+        ("placed document", NodeKind::PlacedDocument(Box::new(placed)), true, false),
     ];
     for (what, kind, on_object, on_fill) in kinds {
         let mut n = Node::new(NodeId(1), kind);

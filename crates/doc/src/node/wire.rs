@@ -720,6 +720,7 @@ impl From<NodeWire> for Node {
             open_outline: false,
             woven: vec![],
             hidden_text_strokes: false,
+            hidden_text_paints: vec![],
             converted_type: false,
             repeater_copies: false,
             symbol_art: false,

@@ -1507,6 +1507,95 @@ fn an_export_draws_a_clipping_paths_plug_in_paints_as_the_canvas_does() {
     vectorcraft_plugins::registry::remove(id);
 }
 
+/// A live-effect plug-in that takes its shape from a stroke or a fill of the clipping path gives its fill
+/// and its stroke the shape of the region: each part holds the row the plug-in reads.
+#[test]
+fn a_plug_in_on_a_clipping_path_shapes_its_parts_as_its_region() {
+    use vectorcraft_plugins::{registry, wat as tpl};
+    let object = |b: Rect| json!({"objects": [{"path": shapes::rectangle(b)}]}).to_string();
+    let (reads, misses) = (Rect::new(60.0, 60.0, 180.0, 140.0), Rect::new(10.0, 10.0, 20.0, 20.0));
+    // The width of the stroke, and the red component of the fill.
+    for (id, row, needle) in [("test.effects.clip.width", "the stroke", "7.25"), ("test.effects.clip.color", "the fill", "0.375")] {
+        let module = tpl::when_given_else(&tpl::manifest(id, "effect", "{}"), tpl::Given::Input, needle, &object(reads), &object(misses));
+        registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+        let mut clip = clipping_path(3, vec![fx(&format!("plugin.{id}"), json!({}))]);
+        clip.appearance.items = Appearance::basic(Paint::solid(Color::rgb(0.375, 0.0, 0.0)), Paint::solid(Color::BLACK), 7.25).items;
+        let region = bounds(&clip);
+        assert!(same_box(region, reads), "given {row}: the region {region:?}");
+        let paint = clip.clip_paint();
+        for (what, part) in [("fill", paint.fill), ("stroke", paint.stroke)] {
+            let part = part.unwrap();
+            let (path, _) = crate::bake::apply(&part.appearance.effects, part.path_data().unwrap(), &crate::GeomContext::of(&part));
+            let shape = path.bounds().unwrap();
+            assert!(same_box(region, shape), "given {row}: the {what} {shape:?}, the region {region:?}");
+        }
+        registry::remove(id);
+    }
+}
+
+/// A live-effect plug-in that takes its shape from the color of the characters' fill or stroke gives the
+/// fill and the stroke of clipping type the shape of the region, and the outlines that print clips by
+/// hold both paints for it, hidden.
+#[test]
+fn a_plug_in_on_clipping_type_is_given_the_paints_of_the_characters_in_each_part() {
+    use vectorcraft_plugins::{registry, wat as tpl};
+    let object = |b: Rect| json!({"objects": [{"path": shapes::rectangle(b)}]}).to_string();
+    let (reads, misses) = (Rect::new(60.0, 60.0, 180.0, 140.0), Rect::new(10.0, 10.0, 20.0, 20.0));
+    let (filled, stroked) = (Paint::solid(Color::rgb(0.375, 0.0, 0.0)), Paint::solid(Color::rgb(0.625, 0.0, 0.0)));
+    for (id, row, needle) in [("test.effects.type.fill", "the fill", "0.375"), ("test.effects.type.stroke", "the stroke", "0.625")] {
+        let module = tpl::when_given_else(&tpl::manifest(id, "effect", "{}"), tpl::Given::Input, needle, &object(reads), &object(misses));
+        registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+        let mut clip = text(3, vec![fx(&format!("plugin.{id}"), json!({}))]);
+        let NodeKind::Text(t) = &mut clip.kind else { panic!("not type") };
+        for run in &mut t.runs {
+            (run.style.fill, run.style.stroke, run.style.stroke_width) = (filled.clone(), stroked.clone(), 2.0);
+        }
+        let region = bounds(&clip);
+        let paint = clip.clip_paint();
+        let parts = [("fill", paint.fill), ("stroke", paint.stroke)].map(|(what, part)| {
+            let art = crate::reshape::as_art(None, &part.unwrap(), None).unwrap();
+            (what, art.geometric_bounds().unwrap())
+        });
+        // The type as an envelope takes it, with its fill and stroke beside it.
+        let separated = crate::reshape::separate_clipping_text_paint(&clip_group(2, clip.clone()), true).unwrap();
+        let beside: Vec<Rect> = clips_in([&separated]).iter().map(|clip| bounds(clip)).collect();
+        registry::remove(id);
+        assert!(same_box(region, reads), "given {row}: the region {region:?}");
+        assert!(matches!(beside[..], [b] if same_box(b, reads)), "given {row}: the region beside its paint {beside:?}");
+        for (what, shape) in parts {
+            assert!(same_box(region, shape), "given {row}: the {what} {shape:?}, the region {region:?}");
+        }
+
+        let doc = Document::new(400.0, 400.0);
+        let print = crate::clipping_type_art(&clip, &doc.inline_bounds(), |_| Ok::<_, ()>(())).unwrap().unwrap();
+        let outlined = crate::reshape::unpainted_clipping_text_runs(&clip, false).unwrap();
+        let live = crate::reshape::clipping_glyph_region(&clip).unwrap();
+        for (what, art) in [("print", print), ("Create Outlines", outlined), ("live art", live)] {
+            let rows: Vec<_> = art.children().unwrap()[0].appearance.items.iter().map(|i| (i.visible(), i.paint().clone())).collect();
+            assert_eq!(rows, [(false, filled.clone()), (false, stroked.clone())], "{what}");
+        }
+    }
+}
+
+/// The fill that a plug-in on a clipping path is given with the stroke adds no outline to the region
+/// where Transform effects on the fill and on the stroke move both.
+#[test]
+fn the_hidden_fill_beside_a_moved_stroke_is_no_part_of_the_region() {
+    use vectorcraft_plugins::{registry, wat as tpl};
+    let id = "test.effects.clip.moved";
+    let piece = shapes::rectangle(Rect::new(60.0, 60.0, 140.0, 140.0));
+    let object = json!({"objects": [{"path": piece}]}).to_string();
+    let module = tpl::when_given_else(&tpl::manifest(id, "effect", "{}"), tpl::Given::Input, "objects", &object, &object);
+    registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+    let mut clip = clipping_path(3, vec![fx(&format!("plugin.{id}"), json!({}))]);
+    clip.appearance.items = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 2.0).items;
+    clip.appearance.items[0].effects_mut().push(fx("distort.transform", json!({"moveH": 100, "patterns": true})));
+    clip.appearance.items[1].effects_mut().push(fx("distort.transform", json!({"moveH": 100})));
+    let region = bounds(&clip);
+    registry::remove(id);
+    assert!(same_box(region, Rect::new(160.0, 60.0, 240.0, 140.0)), "{region:?}");
+}
+
 /// A thousand overlapping copies, which are too many to unite, still clip by where they lie.
 #[test]
 fn a_clipping_paths_copies_past_the_limit_still_clip() {
@@ -2511,6 +2600,29 @@ fn a_painted_type_frame_takes_no_part_in_a_clipping_groups_pathfinder_effect() {
         let want = (around, 47600.0 - glyph_area);
         assert_extent(extent(&clip), want, "on the canvas");
         assert_extent(extent(&exported_clip(&clip).1), want, "exported");
+    }
+}
+
+/// The painted frame of hidden clipping type becomes hidden art when the clipping path expands, whether
+/// its characters paint or not.
+#[test]
+fn expanding_a_clip_group_keeps_the_frame_of_hidden_type_hidden() {
+    let red = Paint::solid(Color::rgb8(210, 30, 40));
+    for characters in [false, true] {
+        let mut area = painted_type(4, characters, false);
+        if let NodeKind::Text(t) = &mut area.kind {
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 100.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(red.clone(), Paint::None, 0.0)));
+        }
+        area.visible = false;
+        let expanded = crate::expand_clipping(&clip_group(1, area)).expect("the clipping path expands");
+        let mut frames = vec![];
+        expanded.walk(&mut |n| {
+            if n.path_data().is_some() && n.appearance.items.iter().any(|i| i.paint() == &red) {
+                frames.push(n.visible);
+            }
+        });
+        assert_eq!(frames, [false], "characters that paint: {characters}");
     }
 }
 
@@ -3922,8 +4034,8 @@ fn reshaped_and_mask_art_keeps_the_crop_marks_of_an_unpainted_type_frame() {
 }
 
 /// Reshaped live objects draw Crop Marks on unpainted type frames on the canvas and in print.
-/// A repeat makes copies of the type without IDs. In a filled group those copies carry their marks,
-/// and the group still leaves their frames unpainted.
+/// A repeat makes copies of the type without IDs. In a filled group those copies carry their marks too,
+/// and the group leaves their frames unpainted.
 #[test]
 fn print_draws_the_crop_marks_of_unpainted_type_frames_in_reshaped_live_objects() {
     use vectorcraft_doc::{RepeatKind, RepeatSpec, Symbol};
@@ -4010,6 +4122,14 @@ fn print_draws_the_crop_marks_of_unpainted_type_frames_in_reshaped_live_objects(
     for (what, inside, around, (repeat_frames, blend_frames)) in cases {
         check_case(&format!("Repeat, {what}"), inside.as_ref(), around.as_ref(), repeat_frames, repeat);
         check_case(&format!("Blend, {what}"), inside.as_ref(), around.as_ref(), blend_frames, blend);
+    }
+    // The steps have no ids, and keep the marks of the type that they draw.
+    let steps = |member: Node| {
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), ..Default::default() };
+        NodeKind::Blend { children: vec![Arc::new(member.clone()), Arc::new(member)], spec: Box::new(spec) }
+    };
+    for (what, around) in [("the type", None), ("in a filled group", Some(filled()))] {
+        check_case(&format!("Blend with steps, {what}"), None, around.as_ref(), 5, steps);
     }
 }
 

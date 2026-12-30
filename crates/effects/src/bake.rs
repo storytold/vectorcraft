@@ -20,10 +20,12 @@
 //! the caller).
 
 mod copies;
+mod graphics;
 mod left_clips;
 mod made;
 pub(crate) use copies::Spent;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
+pub use graphics::{inline_placement_key, inline_symbols, reserved_symbol_names, with_own_inline_symbols};
 pub use left_clips::{
     ClipRoom, HiddenClips, MeasuredClips, OpenedClip, clip_copies, clip_copies_pass_limit, clip_region, clip_without_copies, clips_by_copies,
     drawn_clip, layers_with_open_clips, measured_layers_without_clip_copies, measured_without_clip_copies, open_copied_clips,
@@ -208,6 +210,9 @@ thread_local! {
     /// symbol instances add nothing to the region ([`Node::clip_shapes`]) and stay as they are, and
     /// live objects supply a region and stay live ([`bake_live_contents`]).
     static CLIPPING_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the clipping path that [`CLIPPING_PATH`] tells of also paints ([`Node::paints_as_clip`]) in
+    /// a clip group that draws: the writers draw the inline graphics of its type with that paint.
+    static PAINTED_CLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Inside [`keeping_failed_outlines`]: a live object with a stroke too complex to outline
     /// completely stays live.
     static KEEP_FAILED_OUTLINES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -530,6 +535,7 @@ impl InRepeater {
         PLACING.with(|p| {
             if let Some(p) = p.borrow().as_ref() {
                 p.masks.borrow_mut().retain(|key, _| !key.in_repeater);
+                p.graphics.borrow_mut().retain(|key, _| !key.at.in_repeater);
             }
         });
         Self(REPEATER_SOURCE.replace(source))
@@ -1132,12 +1138,7 @@ fn bake_blend_steps(d: &mut Document, n: &Node, place: Place, faces: bool) -> Re
     let NodeKind::Blend { children: keys, .. } = &n.kind else { return Ok(None) };
     // Clear art draws nothing. A bake that places no symbols cannot tell which hidden art is written.
     let clear = PLACE.with(std::cell::Cell::get) == Place::Undrawn && !charges_hidden();
-    if keys.len() < 2
-        || clear
-        || UNWRITTEN.with(std::cell::Cell::get)
-        || !changes_steps(n)
-        || (KEEP_SPOT_BLENDS.with(std::cell::Cell::get) && blends_spots(d, n))
-    {
+    if keys.len() < 2 || clear || UNWRITTEN.with(std::cell::Cell::get) || !changes_steps(n) || keeps_spot_blends(d, n) {
         return Ok(None);
     }
     let count_lost = || {
@@ -1340,7 +1341,7 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
         || UNWRITTEN.with(std::cell::Cell::get)
         || baking_clipping_path()
         || !(for_members(n, places) || used_contents_bake(n, bakes))
-        || (KEEP_SPOT_BLENDS.with(std::cell::Cell::get) && blends_spots(d, n))
+        || keeps_spot_blends(d, n)
     {
         return None;
     }
@@ -1357,6 +1358,7 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
         if keep.before { crate::try_live_outlines(|| bake_expanded(d)).ok() } else { Some(bake_expanded(d)) }
     };
     let placed = SymbolCounts::now();
+    let symbols = d.symbols.len();
     let mut no_room = false;
     let mut charged = |d: &mut Document| {
         if in_repeater() {
@@ -1370,6 +1372,7 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
     let (baked, incomplete) = crate::trial_effects(|| charged(d));
     if baked.is_none() {
         placed.drop_since();
+        graphics::discard_since(d, symbols);
     }
     if baked.is_none() || incomplete {
         crate::note_incomplete_effect();
@@ -1576,10 +1579,10 @@ impl RepeaterSymbols {
     }
 }
 
-/// Calls `found` with `n` and its symbol, when it is an instance, and with each instance in it that is
-/// not at 0% opacity and that an export of `layers` writes, a hidden one included. The instances in
-/// the art of those symbols are left out. `in_blend`: `n` is in a blend, whose steps can show members
-/// that are hidden or at 0% opacity.
+/// Calls `found` with `n` and its symbol, when it is an instance, with `n` and each symbol that it shows
+/// inline, when it is type, and with those of each instance and type in it that is not at 0% opacity and
+/// that an export of `layers` writes, a hidden one included. What the art of those symbols shows is left
+/// out. `in_blend`: `n` is in a blend, whose steps can show members that are hidden or at 0% opacity.
 fn shown_instances(n: &Node, in_blend: bool, layers: WrittenLayers, found: &mut dyn FnMut(&Node, &str)) {
     instances_in(n, in_blend, false, layers, found);
 }
@@ -1589,6 +1592,7 @@ fn instances_in(n: &Node, in_blend: bool, clear: bool, layers: WrittenLayers, fo
     if n.opacity <= 0.0 && !in_blend && !clear {
         return;
     }
+    graphics::inline_symbols(n).for_each(|symbol| found(n, symbol));
     let blend = shows_hidden_members(n, in_blend);
     let members = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => return found(n, symbol),
@@ -1640,6 +1644,21 @@ pub(crate) fn with_clipping_path<T>(clipping: bool, f: impl FnOnce() -> T) -> T 
     out
 }
 
+/// `f`, which bakes `clip`, the clipping path of a clip group, run with [`CLIPPING_PATH`] set and with
+/// [`PAINTED_CLIP`] for `clip`. In a clipping path, the clip group only clips, and so does `clip`.
+fn with_clip_of_group<T>(clip: &Node, f: impl FnOnce() -> T) -> T {
+    let paints = !baking_clipping_path() && clip.paints_as_clip();
+    let around = PAINTED_CLIP.replace(paints);
+    let out = with_clipping_path(true, f);
+    PAINTED_CLIP.set(around);
+    out
+}
+
+/// Is the art being baked in a clipping path that only clips?
+fn only_clips() -> bool {
+    baking_clipping_path() && !PAINTED_CLIP.get()
+}
+
 /// The symbols whose instances [`bake_document_placing_symbols`] replaces by their placed art, and
 /// how that art is placed through 9-slice guides.
 struct Placing {
@@ -1663,6 +1682,15 @@ struct Placing {
     layers: std::cell::Cell<WrittenLayers>,
     /// The art of the opacity masks baked so far ([`baked_mask_art`]).
     masks: std::cell::RefCell<HashMap<MaskKey, BakedMask>>,
+    /// The symbols made for the inline graphics of type so far ([`graphics::bake_inline_graphics`]).
+    graphics: std::cell::RefCell<graphics::Baked>,
+    /// Whether each source moves together under inline placement, by address. Keeps the art alive so its address stays unique.
+    inline_moves: std::cell::RefCell<HashMap<usize, (Arc<Node>, bool)>>,
+    /// Names reserved by symbol definitions, instances, and inline graphics, plus names used for generated symbols.
+    symbol_names: std::cell::RefCell<HashSet<String>>,
+    /// The objects in the art of each symbol made for an inline graphic, by its name, those of the graphics
+    /// in it included.
+    graphic_objects: std::cell::RefCell<HashMap<String, u64>>,
     /// Whether the art of each opacity mask looked at so far is baked ([`Placing::bakes_mask`]), by the
     /// address of the art. The art is kept so that its address stays its own.
     live_masks: std::cell::RefCell<HashMap<usize, (Arc<Node>, bool)>>,
@@ -1758,23 +1786,65 @@ struct BakedMask {
     art_lost: u64,
 }
 
-/// Forgets the art of the opacity masks baked so far ([`Placing::masks`]) until it is dropped, for a
+/// Forgets the art of the opacity masks and inline graphics baked so far until it is dropped, for a
 /// bake that can be discarded or that leaves copies out: that art is not for the objects after it.
-struct FreshMasks(HashMap<MaskKey, BakedMask>);
+struct FreshMasks(HashMap<MaskKey, BakedMask>, graphics::Baked);
 
 impl FreshMasks {
     fn enter() -> Self {
-        Self(Self::replace(HashMap::new()))
+        let (masks, graphics) = Self::replace(HashMap::new(), graphics::Baked::new());
+        Self(masks, graphics)
     }
 
-    fn replace(masks: HashMap<MaskKey, BakedMask>) -> HashMap<MaskKey, BakedMask> {
-        PLACING.with(|p| p.borrow().as_ref().map(|p| p.masks.replace(masks))).unwrap_or_default()
+    fn replace(masks: HashMap<MaskKey, BakedMask>, graphics: graphics::Baked) -> (HashMap<MaskKey, BakedMask>, graphics::Baked) {
+        PLACING.with(|p| p.borrow().as_ref().map(|p| (p.masks.replace(masks), p.graphics.replace(graphics)))).unwrap_or_default()
     }
 }
 
 impl Drop for FreshMasks {
     fn drop(&mut self) {
-        Self::replace(std::mem::take(&mut self.0));
+        Self::replace(std::mem::take(&mut self.0), std::mem::take(&mut self.1));
+    }
+}
+
+/// The counts of the limits before art is baked that more objects can use.
+struct Before {
+    placed: u64,
+    nested: u64,
+    left_out: u64,
+    left: usize,
+    effects_lost: u64,
+    art_lost: u64,
+    made: made::Counts,
+}
+
+impl Before {
+    fn now() -> Self {
+        Self {
+            placed: PLACED_NODES.get(),
+            nested: NESTED_NODES.get(),
+            left_out: LEFT_OUT.get(),
+            left: REPEATER_LEFT.get().unwrap_or_default(),
+            effects_lost: GROUP_EFFECTS_LOST.get(),
+            art_lost: ART_LOST.get(),
+            made: made::Counts::now(),
+        }
+    }
+
+    /// `art`, which baking has made of `source` since, with what it took from the limits. `None` when
+    /// something in it was left out, or a limit refused the art around it.
+    fn baked(self, source: &Arc<Node>, art: Option<Arc<Node>>) -> Option<BakedMask> {
+        (LEFT_OUT.get() == self.left_out && !made::instance_refused()).then(|| BakedMask {
+            _source: source.clone(),
+            art,
+            level: LEVEL.get(),
+            placed: PLACED_NODES.get().saturating_sub(self.placed),
+            nested: NESTED_NODES.get().saturating_sub(self.nested),
+            generated: self.left.saturating_sub(REPEATER_LEFT.get().unwrap_or_default()),
+            made: self.made.gained(),
+            effects_lost: GROUP_EFFECTS_LOST.get().saturating_sub(self.effects_lost),
+            art_lost: ART_LOST.get().saturating_sub(self.art_lost),
+        })
     }
 }
 
@@ -1856,7 +1926,7 @@ fn placed_fits(d: &Document, baked: &Node, spent: u64, dropped: u64) -> Option<u
     PLACING.with(|p| {
         let p = p.borrow();
         let p = p.as_ref()?;
-        let spent = spent.saturating_add(baked.count_with_masks() as u64);
+        let spent = spent.saturating_add(p.objects_in(baked));
         let fits = draws_within_depth(d, baked) && spent.saturating_add(dropped) <= p.most_nodes;
         if !fits {
             note_left_out();
@@ -1879,7 +1949,7 @@ fn count_left_out_instance() {
 
 /// Count the object being baked for the export's warning ([`art_left_out`]) when it shows and the export
 /// writes it.
-fn count_left_out_art() {
+pub(crate) fn count_left_out_art() {
     if SHOWS.get() != Shows::Hidden && !UNWRITTEN.get() {
         ART_LOST.set(ART_LOST.get() + 1);
     }
@@ -1925,6 +1995,7 @@ fn drawn_symbols(d: &Document, layers: WrittenLayers) -> HashSet<String> {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             names.push(symbol.clone());
         }
+        names.extend(graphics::inline_symbols(n).map(str::to_owned));
         if let Some(m) = n.extras().mask.as_ref().filter(|m| !m.disabled && seen.insert(Arc::as_ptr(&m.art))) {
             used(&m.art, names, seen);
         }
@@ -2252,11 +2323,20 @@ impl PlacedFiles {
             let Some(art) = d.placed_file_art(&key).filter(|art| holds_repeater(d, art, false, written) || shows_repeater_symbol(art, false)) else {
                 continue;
             };
+            // The ids given to pieces are none of those in the file, by which its objects are told apart
+            // in the baked art ([`Document::bake_placed_art`]).
+            let mut last = 0;
+            vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| last = last.max(n.id.0));
+            d.reserve_ids(last.saturating_add(1));
             let (left, placed) = (REPEATER_LEFT.get(), PLACED_NODES.get());
+            let symbols = d.symbols.len();
             LEVEL.set(level);
             // Art whose Repeaters do not fit comes back as it was, and the file then keeps showing its own.
             let baked = crate::drawing_three_d_members(false, || bake_whole(d, &art));
-            let Some(art) = baked.filter(|baked| *baked != art) else { continue };
+            let Some(art) = baked.filter(|baked| *baked != art) else {
+                graphics::discard_since(d, symbols);
+                continue;
+            };
             if art.count_with_masks() < self.too_many {
                 d.bake_placed_art(&key, art);
                 changed = true;
@@ -2268,6 +2348,7 @@ impl PlacedFiles {
             // The art of the instances in it is dropped with it.
             DROPPED_NODES.set(DROPPED_NODES.get().saturating_add(PLACED_NODES.get().saturating_sub(placed)));
             PLACED_NODES.set(placed);
+            graphics::discard_since(d, symbols);
         }
         self.nodes = (PLACED_NODES.replace(around.0), DROPPED_NODES.replace(around.1));
         LEVEL.set(around.2);
@@ -2306,9 +2387,9 @@ fn symbols_drawing(d: &Document, own: impl Fn(&Node) -> bool, used: impl Fn(&Nod
 }
 
 /// Does `n`'s subtree hold what only [`bake_document_placing_symbols`] bakes: an instance of a symbol
-/// that it replaces by its placed art, in the art of enabled opacity masks too, or, when the export
-/// writes masks, such a mask whose art needs baking? False outside it, and for objects the export
-/// does not write ([`unwritten`]).
+/// that it replaces by its placed art, or type that shows one inline, in the art of enabled opacity
+/// masks too, or, when the export writes masks, such a mask whose art needs baking? False outside it,
+/// and for objects the export does not write ([`unwritten`]).
 fn holds_export_art(n: &Node) -> bool {
     PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| !UNWRITTEN.with(|c| c.get()) && p.bakes_in(n, true)))
 }
@@ -2325,9 +2406,9 @@ fn bakes_own_mask(n: &Node) -> bool {
 }
 
 /// Does `n`'s subtree hold an instance of a symbol that [`bake_document_placing_symbols`] replaces by
-/// its placed art, in the art of its enabled opacity masks too? Masks whose art only needs baking do
-/// not count, unlike in [`holds_export_art`]. False outside it, and for objects the export does not
-/// write ([`unwritten`]).
+/// its placed art, or type that shows one inline, in the art of its enabled opacity masks too? Masks
+/// whose art only needs baking do not count, unlike in [`holds_export_art`]. False outside it, and for
+/// objects the export does not write ([`unwritten`]).
 fn holds_placed_symbol(n: &Node) -> bool {
     placed_symbol_in(n, true)
 }
@@ -2341,13 +2422,33 @@ fn placed_symbol_in(n: &Node, own_mask: bool) -> bool {
 }
 
 impl Placing {
+    /// The objects that baked art `n` takes from [`Self::most_nodes`]: its own, those in the art of its opacity
+    /// masks, and those of the symbols made for the inline graphics in it.
+    fn objects_in(&self, n: &Node) -> u64 {
+        let mut objects = n.count_with_masks() as u64;
+        let graphics = self.graphic_objects.borrow();
+        if !graphics.is_empty() {
+            vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+                let shown = graphics::inline_symbols(c).filter_map(|symbol| graphics.get(symbol));
+                objects = shown.fold(objects, |sum, more| sum.saturating_add(*more));
+            });
+        }
+        objects
+    }
+
+    /// Is `n` an instance of one of [`Self::symbols`], or type that shows one of them inline?
+    fn shows_placed(&self, n: &Node) -> bool {
+        matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.symbols.contains(symbol))
+            || graphics::inline_symbols(n).any(|symbol| self.symbols.contains(symbol))
+    }
+
     /// [`placed_symbol_in`] in a written object. Objects can share a mask: the art of those in
     /// `seen` was looked into before.
     fn places_in(&self, n: &Node, own_mask: bool, seen: &mut HashSet<*const Node>) -> bool {
         if unwritten(n) {
             return false;
         }
-        if matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.symbols.contains(symbol)) {
+        if self.shows_placed(n) {
             return true;
         }
         let mask = n.extras().mask.as_ref().filter(|_| own_mask && self.bakes_mask(n));
@@ -2363,7 +2464,7 @@ impl Placing {
     fn bakes_in(&self, n: &Node, own_mask: bool) -> bool {
         (!self.symbols.is_empty() || self.layers.get().masks)
             && !unwritten(n)
-            && (matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.symbols.contains(symbol))
+            && (self.shows_placed(n)
                 || (own_mask && self.bakes_mask(n))
                 || n.children().is_some_and(|ch| for_members(n, || ch.iter().any(|c| self.bakes_in(c, true)))))
     }
@@ -2395,24 +2496,30 @@ impl Placing {
     fn mask_again(&self, key: MaskKey) -> Option<Option<Arc<Node>>> {
         let masks = self.masks.borrow();
         let m = masks.get(&key)?;
+        self.takes_again(m).then(|| m.art.clone())
+    }
+
+    /// Counts the objects placed and generated for `m` once more. `false`, with nothing counted, when it
+    /// has to be baked again ([`Self::mask_again`]).
+    fn takes_again(&self, m: &BakedMask) -> bool {
         let placed = PLACED_NODES.with(|c| c.get()).saturating_add(m.placed);
         if m.placed > 0 && (m.level < LEVEL.with(|c| c.get()) || placed.saturating_add(DROPPED_NODES.with(|c| c.get())) > self.most_nodes) {
-            return None;
+            return false;
         }
         let nested = NESTED_NODES.get().saturating_add(m.nested);
         if m.nested > 0 && !nested_has_room(nested) {
-            return None;
+            return false;
         }
-        let left = REPEATER_LEFT.with(|c| c.get()).unwrap_or_default().checked_sub(m.generated)?;
+        let Some(left) = REPEATER_LEFT.with(|c| c.get()).unwrap_or_default().checked_sub(m.generated) else { return false };
         if !m.made.take_again() {
-            return None;
+            return false;
         }
         NESTED_NODES.set(nested);
         GROUP_EFFECTS_LOST.with(|c| c.set(c.get() + m.effects_lost));
         ART_LOST.set(ART_LOST.get() + m.art_lost);
         PLACED_NODES.with(|c| c.set(placed));
         REPEATER_LEFT.with(|c| c.set(c.get().map(|_| left)));
-        Some(m.art.clone())
+        true
     }
 }
 
@@ -2430,23 +2537,9 @@ fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
     if !alone && let Some(baked) = placing.mask_again(key) {
         return baked;
     }
-    let left = || REPEATER_LEFT.get().unwrap_or_default();
-    let (placed, nested, left_out) = (PLACED_NODES.get(), NESTED_NODES.get(), LEFT_OUT.get());
-    let (generating, lost, art_lost) = (left(), GROUP_EFFECTS_LOST.get(), ART_LOST.get());
-    let made = made::Counts::now();
+    let before = Before::now();
     let baked = with_blend(false, || bake_node(d, &symbol_overrides::root_shown(art))).map(|baked| Arc::new(Node { visible: art.visible, ..baked }));
-    if !alone && LEFT_OUT.get() == left_out && !made::instance_refused() {
-        let kept = BakedMask {
-            _source: art.clone(),
-            art: baked.clone(),
-            level: LEVEL.get(),
-            placed: PLACED_NODES.get().saturating_sub(placed),
-            nested: NESTED_NODES.get().saturating_sub(nested),
-            generated: generating.saturating_sub(left()),
-            made: made.gained(),
-            effects_lost: GROUP_EFFECTS_LOST.get().saturating_sub(lost),
-            art_lost: ART_LOST.get().saturating_sub(art_lost),
-        };
+    if !alone && let Some(kept) = before.baked(art, baked.clone()) {
         placing.masks.borrow_mut().insert(key, kept);
     }
     baked
@@ -2676,6 +2769,7 @@ fn placed_symbol_art(d: &Document, n: &Node) -> Option<(Node, u64)> {
 fn bake_placed_symbol_art(d: &mut Document, n: &Node, place: Place) -> Option<Node> {
     let (mut m, most) = placed_symbol_art(d, n)?;
     let spent = PLACED_NODES.with(|c| c.get());
+    let symbols = d.symbols.len();
     PLACED_NODES.with(|c| c.set(spent.saturating_add(most)));
     // Art at 0% opacity would bake as art that draws nothing ([`undrawn`]), but a blend's steps can
     // show it when the instance is a key.
@@ -2692,7 +2786,7 @@ fn bake_placed_symbol_art(d: &mut Document, n: &Node, place: Place) -> Option<No
         return Some(baked);
     }
     PLACED_NODES.with(|c| c.set(spent));
-    let count = baked.count_with_masks() as u64;
+    let count = PLACING.with_borrow(|p| p.as_ref().map_or(0, |p| p.objects_in(&baked)));
     if refused {
         crate::note_incomplete_effect();
         count_left_out_instance();
@@ -2701,6 +2795,7 @@ fn bake_placed_symbol_art(d: &mut Document, n: &Node, place: Place) -> Option<No
         count_left_out_art();
     }
     DROPPED_NODES.with(|c| c.set(dropped.saturating_add(count)));
+    graphics::discard_since(d, symbols);
     None
 }
 
@@ -2754,8 +2849,10 @@ fn bake_node(d: &mut Document, n: &Node) -> Option<Node> {
     if !n.extras().drawn_instance {
         return bake(d);
     }
+    let symbols = d.symbols.len();
     let (out, refused) = made::in_instance(|| bake(d));
     if refused {
+        graphics::discard_since(d, symbols);
         leave_out_object(n);
         return None;
     }
@@ -2906,8 +3003,10 @@ fn bake_within_limit(d: &mut Document, n: &Node) -> Option<Node> {
     if !made::starts_object() || !stays_whole(n) {
         return baked_with_lobes(|| bake_node_inner(d, n));
     }
+    let symbols = d.symbols.len();
     let (out, refused) = made::in_object(|| baked_with_lobes(|| bake_node_inner(d, n)));
     if refused {
+        graphics::discard_since(d, symbols);
         leave_out_object(n);
         return None;
     }
@@ -2996,6 +3095,22 @@ pub fn settle_object_pieces_in(doc: &Document, art: &mut Node, clipping: bool, s
     }
     let solid = bent && !clipping && (solid || in_faces(doc, art.id));
     settle(doc, art, clipping, Some(solid))
+}
+
+/// [`settle_object_pieces`] of all the art of `d`: its layers, the art of its symbols, patterns and graph
+/// designs, and the art mounted on it. The groups that
+/// [`Document::placed_as_groups_awaiting_faces`] leaves marked are settled this way.
+pub fn settle_document_pieces(d: &mut Document) {
+    let from = d.clone();
+    let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
+    let designs = d.graph_designs.iter_mut().map(|g| &mut g.art);
+    let tiles = d.patterns.iter_mut().flat_map(|p| &mut p.art);
+    let mounted = d.mounted_art.iter_mut().map(|(art, _)| art);
+    for root in d.layers.iter_mut().chain(symbols).chain(designs).chain(tiles).chain(mounted) {
+        if holds(root, &is_object_pieces) {
+            settle_object_pieces(&from, Arc::make_mut(root), false);
+        }
+    }
 }
 
 /// Is `marked` true of `n`, a member of it or one of their opacity masks?
@@ -3343,10 +3458,9 @@ pub fn take_group_effects(doc: &Document, art: &mut Node, from: &Node, clipping:
     }
 }
 
-/// Give `art`, the art that live object `from` (a blend, an envelope or a repeat) expands to, the
-/// effects of `from` as [`take_group_effects`] does. The effects `art` already has, those of a
-/// distorted Repeater's boundary, run before them, and the 3D effect builds its faces from what
-/// those leave.
+/// Give `art`, the art that live object `from` expands to, the effects of `from` as
+/// [`take_group_effects`] does. The effects `art` already has, those of a distorted Repeater's
+/// boundary, run before them, and the 3D effect builds its faces from what those leave.
 pub fn take_live_effects(doc: &Document, art: &mut Node, from: &Node, clipping: bool) {
     let first = std::mem::take(&mut art.appearance.effects);
     art.take_effects_as_group(from);
@@ -3695,7 +3809,7 @@ fn bake_unevaluated(d: &mut Document, n: &Node, place: Place, (faces, steps_refu
     if n.children().is_some() {
         return bake_kept_members(d, n, faces);
     }
-    bake_leaf(d, n)
+    graphics::bake_inline_graphics(d, n).or_else(|| bake_leaf(d, n))
 }
 
 /// [`bake_members`] for `n`, which stays live when it is a live object. A writer repeats the baked
@@ -4099,7 +4213,7 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
             }
             let clips = Some(i) == clip;
             let baked = if clips {
-                with_clipping_path(true, || baked_with_lobes(|| bake_clip(d, c)))
+                with_clip_of_group(c, || baked_with_lobes(|| bake_clip(d, c)))
             } else {
                 for_members(n, || one_deeper(|| bake_node(d, c)))
             };
@@ -4364,7 +4478,7 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
             return Some(baked);
         }
     };
-    let mut paint = if clipping { Default::default() } else { text.clip_paint() };
+    let mut paint = if clipping { Default::default() } else { text.clip_paint_kept(true) };
     if matches!(text.kind, NodeKind::Group { .. }) {
         paint.keep_shared_stroke_links();
     }
@@ -4513,7 +4627,7 @@ pub fn keep_knockout_element(n: &Node, knocked_out: bool, apart: &mut Node) {
 /// `false` for an object that is not in the layers of `d`.
 fn knocked_out_in(d: &Document, n: &Node) -> bool {
     let Some(around) = d.ancestry(n.id) else { return false };
-    around.iter().filter(|id| **id != n.id).filter_map(|id| d.node(*id)).fold(d.page_knockout, |on, a| a.knocks_out(on))
+    around.iter().filter(|id| **id != n.id).filter_map(|id| d.node(*id)).fold(d.in_knockout_page(n.id), |on, a| a.knocks_out(on))
 }
 
 /// Do the groups around `n` in the art of a symbol, a pattern or an opacity mask of `d` make it an
@@ -4595,8 +4709,8 @@ fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            let clipping = baking_clipping_path() || Some(i) == clip_at;
-            let baked = with_clipping_path(clipping, || if Some(i) == clip { bake_clip(d, &c) } else { one_deeper(|| bake_node(d, &c)) });
+            let mut bake = || if Some(i) == clip { bake_clip(d, &c) } else { one_deeper(|| bake_node(d, &c)) };
+            let baked = if Some(i) == clip_at { with_clip_of_group(&c, bake) } else { bake() };
             let mut c = baked.unwrap_or_else(|| Arc::unwrap_or_clone(c));
             fresh_ids(d, &mut c, &mut seen);
             if Some(i) == clip {
@@ -5824,6 +5938,12 @@ pub fn keeping_spot_blends<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Is `n` a blend between different spot colors, or a live object with one in it, that
+/// [`keeping_spot_blends`] leaves live here?
+pub fn keeps_spot_blends(d: &Document, n: &Node) -> bool {
+    KEEP_SPOT_BLENDS.with(std::cell::Cell::get) && blends_spots(d, n)
+}
+
 /// `n`, art drawn in `doc` with the resources `doc` holds already (a placed document's art in a
 /// [`Document::with_placed_art`] copy), with its live geometry effects baked into plain paths;
 /// `None` when there is nothing to do.
@@ -5936,7 +6056,9 @@ pub fn bake_document_leaving_files_within(doc: &Document, left: &mut ArtAllowanc
 /// the hidden layers, layers that do not print and hidden objects that the exporter writes.
 /// Instances the export does not write (template layers, and the hidden objects and layers
 /// `layers` leaves out, with what is in them) stay as they are, and so do instances in a clipping
-/// path, which add nothing to the region. The symbols' own art is left as it is. When `layers` tells
+/// path, which add nothing to the region. An inline graphic of type that shows such a symbol shows a new
+/// symbol with the art baked at the scale and angle that the type gives it, also in type that paints as a
+/// clipping path ([`graphics::bake_inline_graphics`]). The symbols' own art is left as it is. When `layers` tells
 /// that the exporter writes the art of opacity masks and pattern tiles, that of the enabled masks and
 /// of the patterns that the written art uses is baked too, the tiles after the layers, out of the same
 /// allowances. An effect left incomplete is counted ([`crate::incomplete_bakes`]).
@@ -6102,8 +6224,23 @@ fn bake_all(
         }
         // The placed files are baked before the first layer is entered.
         let layers = std::cell::Cell::new(placed.layers.first().map(|l| layers(l)).unwrap_or_default());
-        let (masks, live_masks, in_tiles, clip_elements) = Default::default();
-        Placing { symbols, repeaters, symbol_ids, clip_slices, most_nodes, layers, masks, live_masks, in_tiles, clip_elements }
+        let (masks, graphics, symbol_names, graphic_objects, live_masks, in_tiles) = Default::default();
+        Placing {
+            symbols,
+            repeaters,
+            symbol_ids,
+            clip_slices,
+            most_nodes,
+            layers,
+            masks,
+            graphics,
+            inline_moves: Default::default(),
+            symbol_names,
+            graphic_objects,
+            live_masks,
+            in_tiles,
+            clip_elements: OnceCell::new(),
+        }
     });
     let enter_layer = |l: &Node| {
         if let Some(written) = written {

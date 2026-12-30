@@ -432,13 +432,17 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   message literals the scan finds, and the phrases a parameter schema's error builds at run time
   (`SCHEMA_PHRASES`), that one of them has no row for. The scan covers the crates in `MESSAGE_CRATES`, the
   effects and the crates whose errors the engine passes on included. It reads `Err("…")`, `Other(…)`,
-  `#[error(…)]` and `status(…)` messages, the tools' `Action::Status(…)` messages, messages given to an error enum's variant (`PsError::Limit(…)`, the reason
+  `#[error(…)]` and `status(…)` or `status_first(…)` messages, the texts of `io::Error::other(…)`, the tools' `Action::Status(…)` messages, messages given to an error enum's variant (`PsError::Limit(…)`, the reason
   in `EngineError::Disabled(id, …)`), to the engine's `bad(cmd, …)`, `err(…)` or `error(…)`, and to the PDF writer's
   `bad(…)` or `failed(…)`, and the messages a `.map_err(|e| …)` closure returns (from each `if` branch,
   `match` arm and statement of a block) or the handler a `.map_err(name)` names returns (a closure bound with `let name = |e| …;` or a
   function `fn name(…)`), and skips calls inside comments. A second scan (`i18n/tests/warnings.rs`) reads the warnings
-  that files and commands report: what is added to a list named `…warnings` or `…notes`, given to `warn(…)` or
-  `note(…)`, or returned by a function whose name ends in `warning`, `warnings`, `note` or `notes`. Two sentences written
+  that files and commands report: what is added to a list named `…warnings` or `…notes`, given to `warn(…)`,
+  `note(…)` or a function's `warning`, `note` or `notice` parameter, set in a `note` field, or returned by a function
+  whose name ends in `warning`, `warnings`, `note` or `notes`. It also reads the text that a function returns for an
+  error (`Err(too_large(n))`). The same scan reads the statuses that `apps/vectorcraft` and `apps/vectorcraft-web` set,
+  the notices that the browser app shows on its page, and the errors of the desktop app's clipboard, file and print services. The kinds of art that messages about `.ai` and EPS files list
+  (`UNREAD_KINDS`) need rows with the context `unread-kind`, and the report lists the missing ones. Two sentences written
   separately in the source are listed separately. A `@msgplural` row that contains both covers them
   (`VECTORCRAFT_I18N_DUMP_MESSAGES=messages.txt cargo test -p vectorcraft-ui-egui dump_source_strings -- --ignored` lists them
   all). A missing row shows the English message. Other languages show messages in English until they add `@msg`
@@ -939,6 +943,26 @@ if n == 1 { format!("{n} page was left out") } else { format!("{n} pages were le
 
 The rule follows locals and, within the same file, only functions and closures whose body is one expression. It skips a value when both forms have at least three words and the format string has no letters outside its placeholders, as in `format!("{path}: {detail}")` with a complete message in `detail`. Doubled braces count as literal text. The rule does not find a form that comes from a tuple, a field or a method, and it does not read a text without a space. When no person reads the text, write `// test-lint: allow spliced-plural <reason>` on the line above.
 
+### Art of a symbol that an instance or a line of type shows
+
+Two rules read the code that ships for art that loses a mark or a size when code takes it apart or copies it.
+
+- `unmarked-clip-paint` reports code in `crates/effects/src` that takes what a clipping path paints from it, with `clip_paint()`, `separate_clip` or one of its variants, and does not name `mark_clip_paint`. The effects on the fill and stroke of a symbol instance leave the paint of clipping type as it is only while that paint has the mark. The rule reads `reshape.rs` and each function that names `RowTransfer`, `MarkedStrokes`, `MarkedCharacterStrokes` or `TypeRows`. A function that gives each part to a `visit` of its caller is not reported. The rule does not check that every part gets the mark.
+- `lost-symbol-size` reports a local copy of a document whose symbols get other art, in a function that does not call `keep_inline_sizes_of` on that copy. The box of that art gives a symbol in a line of type its size, so another box moves the characters after it. Call `copy.keep_inline_sizes_of(source)` with the document as it was. The rule does not follow a document that a function gets as a parameter, art that is changed through a reference to it, or a new list of symbols.
+
+When no instance is around the art, or the new art has the same box, write `// test-lint: allow <rule> <reason>` on the line above.
+
+### Several warnings in one reply
+
+The interface translates the entries of a reply's `warningDetails` one by one. Without that list it looks up the whole text of `warning`, and no catalog has a row for two joined warnings. A command with several warnings joins them in `warning` and lists them in `warningDetails`.
+
+`joined-warning` reads the code of `crates/engine` that ships and reports two things:
+
+- A `warning` made with `join("; ")` or `join(". ")`, also through one local, when neither the same block nor a block around it sets `warningDetails` of that reply.
+- A function that returns such a joined text as `Option<String>`. Return a `Vec<String>`, so the caller can list the warnings.
+
+The rule does not report a list inside a `format!`, which is a part of one sentence. It does not find warnings that `format!` puts together (`format!("{first}; {second}")`), a separator that is not a literal, a joined text that a function returns through a local or as another type, or a `return` that leaves the function after `warning` is set and before `warningDetails` is. When the texts are parts of one sentence, write `// test-lint: allow joined-warning <reason>` on the line above.
+
 ### Methods that code has to go through
 
 `shared-method` reports code that does by itself what a shared method does. `ROWS` in `xtask/src/test_lint/shared_method.rs` lists the methods:
@@ -959,10 +983,12 @@ The rule follows locals and, within the same file, only functions and closures w
 | `LinkBase::default()`, and the encoders of `fileio` without a base: `encode`, `encode_all`, `encode_with_notes`, `encode_with_warnings` and `pdf::encode` | `encode_all_with_base` and the others that take a base, with `LinkBase::of(st)`, or with `LinkBase::file(path)` for a file that is not open. Without a base, a linked file is not looked for beside the document, and the output gets its preview |
 | `craft_pathops::area` in shipped code; tests may use it | `craft_pathops::try_area`, which gives an error for a path it cannot measure, where `area` gives 0. Decide what the error means at the call: a check that must not lose art takes the path to have an area |
 | `n.extras().clip_intersect` and `n.clips_by_overlap()` of a clipping path | `n.holds_clip_overlap()`, which also finds an overlap in a group inside the clipping path, or `n.clip_area(…)` for the area it clips to |
+| A read of `doc.page_knockout` | `doc.in_knockout_page(id)`, or `doc.layers_in_knockout_page()` to ask about each top-level layer. Both leave out the art of an opacity mask or a pattern that is being edited, since it is drawn apart from the page. A setting of the page itself, and a document that has no such layer, are in `keeps` |
+| `vectorcraft_render::encode::held_placed_keys` in the engine | `placed_links(part)`, which also gives the links of equal files placed from other folders. Their keys have a copy number |
 
 The two layout rows cover all shipped code in `crates/ui-egui/src/` and `crates/ui-dialogs/src/`.
 
-To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, `.name(_, _)` for such a call with two arguments, `Type::new(caption) before its control` for a caption, `a.b` for any use of a field, or `a.b =` for an assignment to a field. `.a.b` and `.a.b =`, with a dot at the start, leave out a local named `a`, and `.b =` takes that field of any value. `.a().b` is any use of the field `b` of what a call of `a` gives, and the rule does not follow a local that holds it. List each path that a function has, because the rule does not follow a name that another file exports again. Write the shared item between backticks with its full path in `instead`. The rule then knows that name in a `*` import of its module, and an import around that block does not count.
+To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, `.name(_, _)` for such a call with two arguments, `Type::new(caption) before its control` for a caption, `a.b` for any use of a field, `.b` for a use of that field of any value that is no assignment, or `a.b =` for an assignment to a field. `.a.b` and `.a.b =`, with a dot at the start, leave out a local named `a`, and `.b =` takes that field of any value. `.a().b` is any use of the field `b` of what a call of `a` gives, and the rule does not follow a local that holds it. List each path that a function has, because the rule does not follow a name that another file exports again. Write the shared item between backticks with its full path in `instead`. The rule then knows that name in a `*` import of its module, and an import around that block does not count.
 
 The rule scans the whole repository and the normal run fails on every hit, including hits on unchanged lines. `--all` lists the hits and does not fail on them. A `// test-lint: allow` comment does not exempt a hit. A function that has to keep the direct call goes into `keeps` of the row with the reason. An entry in `keeps` is reported if its function no longer has the call.
 
@@ -972,7 +998,7 @@ A caption counts when the next statement that uses the same `ui` gives the same 
 
 The rule checks shipped code by default. A row with `tests: true` includes test code and looks up names with the imports of all builds together.
 
-A method row matches the name on every type, and so does a field assignment row: `.layers =` reports a field `layers` of another type too. A field row does not find a field whose owner has another name, such as `let host = &mut app.services; host.reveal`, or a field taken out by a pattern, such as `let Services { reveal, .. } = services`. A field assignment row does not find changes through a method, such as `app.ui.status.push_str(…)`, through a reference, such as `std::mem::replace(&mut d.layers, …)`, or fields assigned in a destructuring pattern, such as `(app.ui.status, other) = pair`.
+A method row matches the name on every type, and so does a row with `.b` or `.b =`: `.layers =` reports a field `layers` of another type too. A field row with an owner does not find a field whose owner has another name, such as `let host = &mut app.services; host.reveal`, or a field taken out by a pattern, such as `let Services { reveal, .. } = services`. A field assignment row does not find changes through a method, such as `app.ui.status.push_str(…)`, through a reference, such as `std::mem::replace(&mut d.layers, …)`, or fields assigned in a destructuring pattern, such as `(app.ui.status, other) = pair`. A row with `.b` also reports a field assigned through a struct pattern, such as `Flags(doc.b) = flags`.
 
 ### Clicks that fail without a message
 

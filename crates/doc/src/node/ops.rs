@@ -11,7 +11,7 @@ use crate::pattern::MaskScope;
 use craft_geom::Vec2;
 
 /// Do `effects` hold a visible 3D effect?
-fn three_d(effects: &[crate::Effect]) -> bool {
+pub(crate) fn three_d(effects: &[crate::Effect]) -> bool {
     effects.iter().any(|e| e.visible && e.id.starts_with("threeD."))
 }
 
@@ -341,19 +341,32 @@ impl Node {
     /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
     /// place? On a group or layer that is no clip group it combines the members. On a clip group it does
     /// nothing, on its 3D art either. Any other object gives it faces to combine when it has 3D faces
-    /// ([`Node::has_faces`]). The letters of type are combined before that group is made
-    /// ([`Node::combines_letters`]).
-    pub(crate) fn runs_pathfinder(&self) -> bool {
+    /// ([`Node::has_faces`]) and shows no image, which no 3D effect builds faces from
+    /// ([`Node::shows_image_in`], with the symbols and placed documents of `doc`). The letters of type are
+    /// combined before that group is made ([`Node::combines_letters`]).
+    pub(crate) fn runs_pathfinder(&self, doc: Option<&crate::Document>) -> bool {
+        self.runs_pathfinder_looking(doc).0
+    }
+
+    /// [`Node::runs_pathfinder`], and the art of the symbols and placed documents of `doc` that the
+    /// answer depends on.
+    pub(crate) fn runs_pathfinder_looking(&self, doc: Option<&crate::Document>) -> (bool, Vec<super::shown_image::Looked>) {
         match self.kind {
-            NodeKind::Group { clip, .. } => !clip,
-            NodeKind::Layer { .. } => true,
-            _ => self.has_faces(),
+            NodeKind::Group { clip, .. } => (!clip, Vec::new()),
+            NodeKind::Layer { .. } => (true, Vec::new()),
+            _ if !self.has_faces() => (false, Vec::new()),
+            _ => {
+                let image = self.shows_image_in(doc);
+                (!image.shows, image.looked)
+            }
         }
     }
 
-    /// Does a visible 3D effect build faces from this object, which is no group or layer? That is
+    /// Can a visible 3D effect build faces from this object, which is no group or layer? That is
     /// one on a path, a compound path or type, or on a visible fill or stroke of it, and one on a
-    /// blend, an envelope or a repeat itself. Other objects have no faces. Those of a symbol
+    /// live object itself: a blend, an envelope, a repeat, a gradient mesh, an Intertwine group or a
+    /// placed document, but for the crossed box that Outline mode shows for that
+    /// ([`crate::placed_document::Crossed`]). Other objects have no faces. Those of a symbol
     /// instance are not counted: its Pathfinder effects do nothing, on its 3D art either
     /// ([`crate::symbol_overrides::drop_instance_pathfinder`]).
     pub fn has_faces(&self) -> bool {
@@ -362,7 +375,8 @@ impl Node {
             NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
                 on_object || self.appearance.items.iter().any(|i| i.visible() && three_d(i.effects()))
             }
-            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => on_object,
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Mesh(_) | NodeKind::Intertwine { .. } => on_object,
+            NodeKind::PlacedDocument(_) => on_object && !crate::placed_document::crossed(),
             _ => false,
         }
     }
@@ -1418,17 +1432,7 @@ impl Node {
             crate::pattern::transform_pattern_paints(self, sc.pattern_motion(a));
         }
         match &mut self.kind {
-            NodeKind::Path { path, live, .. } => {
-                path.transform(a);
-                if let Some(l) = live {
-                    // A rectangle scaled unevenly keeps circular corners: its path is regenerated.
-                    let reshaped = l.transform(a);
-                    let kept = sc.keep_corners && k.is_some_and(|k| l.keep_corners(k));
-                    if reshaped || kept {
-                        *path = l.to_path();
-                    }
-                }
-            }
+            NodeKind::Path { path, live, .. } => transform_live_path(path, live, a, sc),
             NodeKind::Layer { children, .. }
             | NodeKind::Group { children, .. }
             | NodeKind::Compound { children, .. }
@@ -2152,6 +2156,22 @@ impl crate::TextObject {
         if ap.has_svg_filter() {
             ap.transform_svg_filters(a);
         }
+    }
+}
+
+/// Transform `path`, the outline of live shape `live` when it is one, by `a`. A shape whose corners the
+/// transform reshapes cuts them again, so they stay circular, unless they stretch with the outline
+/// ([`Scaling::stretch_corners`]).
+fn transform_live_path(path: &mut PathData, live: &mut Option<Box<LiveShape>>, a: Affine, sc: &Scaling) {
+    path.transform(a);
+    if sc.stretch_corners && live.as_deref().is_some_and(|l| l.stretches_corners(a)) {
+        *live = None;
+    }
+    let Some(l) = live else { return };
+    let reshaped = l.transform(a);
+    let kept = sc.keep_corners && Scaling::factor(a).is_some_and(|k| l.keep_corners(k));
+    if reshaped || kept {
+        *path = l.to_path();
     }
 }
 

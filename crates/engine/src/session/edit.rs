@@ -1421,6 +1421,21 @@ impl Session {
         }
     }
 
+    /// Collect a preview's individual warnings, falling back to its warning text.
+    pub(crate) fn note_settled_preview_warnings(&mut self, reply: &Value) {
+        for warning in Self::reply_warnings(reply) {
+            self.note_settled_warning(warning);
+        }
+    }
+
+    /// Read the warnings from `warningDetails`, skipping entries that are empty or are not text.
+    /// Use `warning` when no entry remains.
+    pub(crate) fn reply_warnings(reply: &Value) -> Vec<&str> {
+        let details: Vec<_> =
+            reply["warningDetails"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|warning| !warning.is_empty()).collect();
+        if details.is_empty() { reply["warning"].as_str().into_iter().collect() } else { details }
+    }
+
     /// Run `f`, and → its result with the warnings of the edits and of the previews that settling an
     /// interaction applied while it ran ([`Session::note_settled_warning`]). Warnings an outer `f`
     /// collects are kept for it.
@@ -2116,9 +2131,7 @@ impl Session {
                 if tool_preview {
                     self.mark_pen_endpoint(cmd);
                 }
-                if let Some(w) = v.get("warning").and_then(Value::as_str) {
-                    self.note_settled_warning(w);
-                }
+                self.note_settled_preview_warnings(&v);
             }
             Err(e) => self.note_settled_warning(&e.to_string()),
         }
@@ -4031,6 +4044,15 @@ mod tests {
     use serde_json::json;
 
     use super::Session;
+
+    #[test]
+    fn reply_warnings_skips_empty_and_non_string_details() {
+        let reply = json!({"warning": "Fallback", "warningDetails": ["", 42, "First", null, "Second"]});
+        assert_eq!(Session::reply_warnings(&reply), ["First", "Second"]);
+
+        let reply = json!({"warning": "Fallback", "warningDetails": ["", false]});
+        assert_eq!(Session::reply_warnings(&reply), ["Fallback"]);
+    }
 
     /// A paint chosen again as a swatch, with only its place changed, is taken whole: its place does not go to
     /// the other paint that the target has.

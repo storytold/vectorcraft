@@ -249,9 +249,10 @@ fn note_flattened_contours(doc: &Document, o: &FlattenOptions, pages: Option<&[R
 
 /// The document as it prints that separations of `set` start from when they flatten each plate with
 /// `preset`: placed documents are groups of their art, so that their colors take each plate's ink
-/// where they flatten, and the art's own overprints are gone when `preset` doesn't preserve
-/// overprints ([`FlattenOptions::preserve_overprints`]). A plate shows no overprint that put none of
-/// its ink down, so they can't be dropped once the plates are made. Overprint Black
+/// where they flatten, and keep the Pathfinder effects that combine the faces of their 3D effects. The
+/// art's own overprints are gone when `preset` doesn't preserve overprints
+/// ([`FlattenOptions::preserve_overprints`]). A plate shows no overprint that put none of its ink down,
+/// so they can't be dropped once the plates are made. Overprint Black
 /// ([`vectorcraft_pdf::PrintOutput::overprint_black`]) is a setting of the job and applies when the
 /// plates are made, whatever `preset` says. `None` when that leaves `doc` as it is. `output.losses`
 /// takes what the printed copy lost.
@@ -270,7 +271,8 @@ pub(crate) fn separation_source(doc: &Document, set: &PrintSettings, preset: &Fl
     let (printed, losses) = vectorcraft_pdf::printed_document_noting(doc, set);
     output.losses.extend(losses);
     let mut out = printed.into_owned();
-    out.placed_as_groups();
+    out.placed_as_groups_awaiting_faces();
+    effects::settle_document_pieces(&mut out);
     if !preset.preserve_overprints {
         let symbols = out.symbols.iter_mut().map(|s| &mut s.art);
         let tiles = out.patterns.iter_mut().flat_map(|p| p.art.iter_mut());

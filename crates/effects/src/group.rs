@@ -1339,7 +1339,7 @@ fn share_drawn_art(n: &mut Node, copies: &[(usize, usize)], nodes: &SymbolNodes)
 }
 
 /// The objects and the path anchors that `n` holds, opacity masks included.
-fn objects_and_anchors(n: &Node) -> u64 {
+pub(crate) fn objects_and_anchors(n: &Node) -> u64 {
     let mut size = 0u64;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
         size = size.saturating_add(1).saturating_add(c.path_data().map_or(0, |p| p.anchor_count() as u64));
@@ -4381,17 +4381,18 @@ pub(crate) fn can_close(e: &vectorcraft_doc::Effect) -> bool {
     e.visible && crate::is_geometry(&e.id) && !open_fills::keeps_ends(&e.id)
 }
 
-/// The members of the group or layer `n` whose own effects can close a subpath that its fill leaves
-/// out: not the clipping path of a clip group, nor the members that a Pathfinder operation joins.
-fn parted_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+/// Is `test` true of a member of the group or layer `n` whose own effects can close a subpath that its
+/// fill leaves out? Not of the clipping path of a clip group, nor of the members that a Pathfinder
+/// operation joins. `test` goes first, because to know what an operation joins can take a search through
+/// the art of symbols and placed documents.
+fn any_parted_member(doc: Option<&Document>, n: &Node, test: impl Fn(&Node) -> bool) -> bool {
     let (members, clip_at) = if is_container(n) { (n.children(), n.clipping_path_index()) } else { (None, None) };
-    let parted = move |(i, c): &(usize, &Arc<Node>)| clip_at != Some(*i) && !open_fills::joins_members(c);
-    members.into_iter().flatten().enumerate().filter(parted).map(|(_, c)| c)
+    members.into_iter().flatten().enumerate().any(|(i, c)| clip_at != Some(i) && test(c) && !open_fills::joins_members(doc, c))
 }
 
 /// Has an object in the group or layer `n`, or in a live object there, an effect that can close an
 /// open subpath?
-fn members_close(n: &Node) -> bool {
+fn members_close(doc: Option<&Document>, n: &Node) -> bool {
     let closes = |c: &Node| c.appearance.effects.iter().any(can_close);
     let in_live = |c: &Node| {
         let mut found = false;
@@ -4400,7 +4401,7 @@ fn members_close(n: &Node) -> bool {
         }
         found
     };
-    parted_members(n).any(|c| closes(c) || in_live(c) || members_close(c))
+    any_parted_member(doc, n, |c| closes(c) || in_live(c) || members_close(doc, c))
 }
 
 /// The counts of the art made so far, saved before an evaluation whose work may be discarded, such as
@@ -4448,7 +4449,7 @@ fn closed_member_shapes(doc: Option<&Document>, n: &Node, owner: &Node, keep: fn
     if !n.appearance.items.iter().any(|i| keep(i) && open_fills::fills_only_closed(i)) || has_pathfinder(n) {
         return None;
     }
-    if !n.appearance.effects.iter().any(can_close) && !members_close(n) {
+    if !n.appearance.effects.iter().any(can_close) && !members_close(doc, n) {
         return None;
     }
     let mut art = n.clone();
@@ -4478,10 +4479,10 @@ fn closed_member_shapes(doc: Option<&Document>, n: &Node, owner: &Node, keep: fn
 /// measure all its art, which is there hidden. When other effects follow the one that closes it, `n`
 /// becomes what they make of its closed subpaths ([`closed_art`]).
 fn keep_closed_parts(doc: Option<&Document>, n: &mut Node) {
-    fn within(n: &Node) -> bool {
-        members_close(n) || is_container(n) && (n.clips() || parted_members(n).any(|c| within(c)))
+    fn within(doc: Option<&Document>, n: &Node) -> bool {
+        members_close(doc, n) || is_container(n) && (n.clips() || any_parted_member(doc, n, |c| within(doc, c)))
     }
-    if !within(n) {
+    if !within(doc, n) {
         if let Some(art) = closed_art(doc, n) {
             *n = art;
             return;
@@ -4509,7 +4510,7 @@ fn keep_closed_parts(doc: Option<&Document>, n: &mut Node) {
     // A plug-in's effect can close a clipping path too.
     let area = |c: &Node| open_fills::clips_to_area(c) || c.appearance.effects.iter().any(|e| can_close(e) && !open_fills::keeps_open(&e.id));
     for (i, c) in members.iter_mut().enumerate() {
-        if !open_fills::joins_members(c) && !(clip_at == Some(i) && area(c)) {
+        if !open_fills::joins_members(doc, c) && !(clip_at == Some(i) && area(c)) {
             keep_closed_parts(doc, Arc::make_mut(c));
         }
     }
@@ -5309,7 +5310,7 @@ fn evaluated_container(
         charges.take_back();
         // The members went through the effects once already, and the budgets were charged for it.
         // Objects in `n` can close paths before the effects of `n` do.
-        let closes = given.is_none() && members_close(n) && !crate::reshape::geometry_effects(n).is_empty();
+        let closes = given.is_none() && members_close(doc, n) && !crate::reshape::geometry_effects(n).is_empty();
         let own = if closes { before.again(|| without_places(|| closed_member_shapes(doc, n, n, keep))) } else { None };
         let before_effects = before_effects.filter(|_| given.is_none());
         let own = own.or_else(|| before_effects.map(|(m, refusals)| without_second_charge(refusals, || without_places(|| closed_shapes(doc, n, m)))));
@@ -5995,7 +5996,12 @@ fn draw_member_art(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
         return;
     }
     match art {
-        Some(a) => *c = Arc::new(a),
+        Some(mut a) => {
+            if c.extras().clip_type_paint {
+                crate::reshape::mark_clip_paint(&mut a);
+            }
+            *c = Arc::new(a);
+        }
         None if container && !three_d::reshapes_three_d_members(c) => {
             three_d::keeping_three_d_members(|| draw_members(doc, Arc::make_mut(c), masks));
         }

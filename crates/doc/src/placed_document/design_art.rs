@@ -126,6 +126,11 @@ fn placements_as_symbols(n: &mut Arc<Node>, was: &Arc<Node>, d: &mut Document, n
             // object's id, so its values are set before the group of another id takes it.
             crate::random_transform::settle_own(n);
             art.appearance = std::mem::take(&mut n.appearance);
+            // The art now waits for the faces of the effects it has.
+            if let Some(extras) = n.extras_if_any().filter(|extras| extras.object_pieces) {
+                extras.object_pieces = false;
+                art.extras_mut().object_pieces = true;
+            }
             n.kind = symbol_instance(&art, p.bounds(), d, names.take(name));
         }
         return;
@@ -269,6 +274,27 @@ mod tests {
         let mut again = older.clone();
         again.drop_placed_resources();
         assert!(again.symbols.iter().any(|s| s.name == name));
+    }
+
+    /// The group that waits for the faces of a 3D effect is the one with the effects: the symbol's art,
+    /// where the placed document became an instance.
+    #[test]
+    fn a_symbol_of_a_designs_placed_art_waits_for_the_faces_of_its_effects() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut n = placement(&mut d, 7, GraphDesign::MAX_NODES + 1);
+        let ids = ["threeD.extrude", "pathfinder.add"];
+        n.appearance.effects = ids.map(|id| crate::Effect { id: id.into(), params: json!({}), visible: true }).to_vec();
+        design(&mut d, "Coin", Node::group(NodeId(8), vec![Arc::new(n)]));
+        let _reads = d.use_prepared_placed_reads();
+        let mut older = d.with_placed_art().into_owned();
+        older.placed_as_groups_awaiting_faces();
+        let shown = &older.graph_designs[0].art.children().unwrap()[0];
+        let (name, _) = instance_of(shown);
+        let art = &older.symbols.iter().find(|s| s.name == name).unwrap().art;
+        let effects = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        assert_eq!((effects(shown).len(), shown.extras().object_pieces), (0, false));
+        assert_eq!(effects(art), ids);
+        assert!(art.awaits_faces());
     }
 
     /// The art is kept in a 20 × 20 square, but a save at a precision rounds it at the size the

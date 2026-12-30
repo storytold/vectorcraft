@@ -1951,6 +1951,7 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         let mut d = doc.clone();
         d.layers.clone_from(&made_layers);
         for (s, a) in d.symbols.iter_mut().zip(&made_art) {
+            // test-lint: allow lost-symbol-size other colors and blending do not change the box of the art
             s.art = a.clone();
         }
         for (def, (_, drawn)) in d.patterns.iter_mut().zip(&patterns) {

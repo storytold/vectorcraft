@@ -2584,6 +2584,49 @@ fn masks_surface(paint: &Paint, colored: bool) -> bool {
 /// the index of the surface it is drawn right after, its face and its art.
 type Placement = (usize, usize, PlanarFace, Arc<Node>);
 
+/// What decides whether a solid shares its graphics with the one before it: its member, the opacity and
+/// blending mode of its fill or stroke, and whether its surface carries an opacity mask.
+struct GraphicLook {
+    member: usize,
+    opacity: f32,
+    blend: BlendMode,
+    masked: bool,
+}
+
+/// `solids`, in the order they are drawn, as the runs that share their graphics. Solids whose fills or
+/// strokes differ in opacity or blending mode get graphics of their own, each drawn as its fill or stroke
+/// is. One member's solids share their graphics whether or not their surfaces carry an opacity mask, and
+/// each graphic takes the mask of the surface it is drawn after ([`with_graphics`]). Solids of different
+/// members share them only when neither surface carries a mask, and not with `per_member`. A solid joins
+/// only the run of the solid before it, so a graphic is never drawn past a solid painted between.
+fn graphic_runs<T>(solids: impl IntoIterator<Item = T>, per_member: bool, look: impl Fn(&T) -> GraphicLook) -> Vec<Vec<T>> {
+    let mut solids = solids.into_iter();
+    let Some(first) = solids.next() else { return vec![] };
+    let mut run_look = look(&first);
+    let mut member = Some(run_look.member);
+    let mut run = vec![first];
+    let mut runs = vec![];
+    for solid in solids {
+        let own = look(&solid);
+        // A mask permits sharing only when every solid in the run comes from the same member.
+        let same_member = member == Some(own.member);
+        let shares = same_member || !per_member && !run_look.masked && !own.masked;
+        if shares && own.opacity == run_look.opacity && own.blend == run_look.blend {
+            if !same_member {
+                member = None;
+            }
+            run_look.masked |= own.masked;
+            run.push(solid);
+        } else {
+            runs.push(std::mem::replace(&mut run, vec![solid]));
+            member = Some(own.member);
+            run_look = own;
+        }
+    }
+    runs.push(run);
+    runs
+}
+
 /// The graphics of the solids `filled` ([`graphic_art`]), each with the index of the surface it is
 /// drawn right after (the last of those solids holding its face) and its face. Solids in a run
 /// with the same opacity and blending mode share their graphics, one on each face. With
@@ -2599,23 +2642,8 @@ fn placed_graphics(
     per_member: bool,
     dropped: &mut bool,
 ) -> Vec<Placement> {
-    let mut groups: Vec<Vec<&Filled>> = vec![];
-    for f in filled {
-        // Solids whose fills or strokes differ in opacity or blending mode get graphics of their
-        // own, each drawn as its fill or stroke is. One member's solids share their graphics
-        // whether or not their surfaces carry an opacity mask, and each graphic takes the mask of
-        // the surface it is drawn after ([`with_graphics`]). Solids of different members share them
-        // only when neither surface carries a mask. A solid joins only the group of the solid
-        // before it, so a graphic is never drawn past a solid painted between.
-        let joins = |g: &&Filled| {
-            let member = g.member == f.member;
-            (member || !per_member && !g.masked && !f.masked) && g.opacity == f.opacity && g.blend == f.blend
-        };
-        match groups.last_mut().filter(|g| g.iter().all(joins)) {
-            Some(g) => g.push(f),
-            None => groups.push(vec![f]),
-        }
-    }
+    let look = |f: &&Filled| GraphicLook { member: f.member, opacity: f.opacity, blend: f.blend, masked: f.masked };
+    let groups = graphic_runs(filled, per_member, look);
     let mut out = vec![];
     let mut elements = 0usize;
     for group in groups {
@@ -2677,9 +2705,9 @@ fn seen_ends(f: &[Facet]) -> impl Iterator<Item = &Facet> {
 /// [`art_for`] without the shadow: the solids' surfaces, with the graphics mapped onto their planar
 /// faces drawn right after the last of the solids' surfaces that holds that face. With `cast`, each
 /// solid built also keeps the faces its shadow is cast from, from the same build, in the order the
-/// solids are built ([`cast_built`]); `None` for a stroke's solid left out of the art. Inflate's
-/// graphics are drawn on the pieces of its front and puffed back; when its solids can't be built
-/// with those pieces, or the graphics are past their limits on them, the solids draw without them.
+/// solids are built ([`cast_built`]); `None` for a stroke's solid left out of the art. Inflate draws
+/// graphics on the membrane pieces of each solid, even at zero volume, under that solid's opacity
+/// mask. If that build fails or drops graphics, it falls back to planar placement via [`placed_graphics`].
 fn surfaces_for(doc: Option<&Document>, n: &Node, fx: &Effect, shapes: &[Profile], cast: bool) -> Option<SurfacesAndFaces> {
     let p = crate::merged_params(&fx.id, &fx.params);
     let mut symbols = SymbolArt::new(doc);
@@ -3447,11 +3475,12 @@ pub fn shown_graphic_symbols(doc: &Document, n: &Node) -> Vec<String> {
 /// Does a visible 3D effect of `n`, of its type path or of one of their fills and strokes draw the art
 /// of a symbol of `doc` on a face the viewer sees? As in [`shown_graphic_symbols`], but an effect whose
 /// shapes can't be worked out, whose shapes have only clear paint, or whose symbol has nothing to draw
-/// draws none. The document crate
-/// asks while it places symbol art, and the answer decides how many pieces the placement makes, so it
-/// does not depend on what the limits of that placement have left. Each evaluation keeps its own limits.
-/// A call made while another one resolves the art of `n` looks only at the names, so a symbol that holds
-/// itself ends.
+/// draws none. On a flat face, art in a hole of the face, past its edges or only on clear paint draws none
+/// either. A graphic or map on a curved surface, a wall or a bevel counts wherever its offset puts it.
+/// The document crate asks while it places symbol art, and the answer decides how many pieces the
+/// placement makes, so it does not depend on what the limits of that placement have left. Each evaluation
+/// keeps its own limits. A call made while another one resolves the art of `n` looks only at the names, so
+/// a symbol that holds itself ends.
 pub fn draws_mapped_symbols(doc: &Document, n: &Node) -> bool {
     thread_local! {
         static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3516,24 +3545,36 @@ fn paints_shapes(doc: &Document, n: &Node, (item, index): (Option<usize>, usize)
         return false;
     };
     let p = crate::merged_params(&fx.id, &fx.params);
-    let view = view_options(&p);
-    let revolve = crate::revolve::options_of(&fx.id, &p);
-    let gradient_masks = match fx.id.as_str() {
-        CLASSIC_EXTRUDE | crate::CLASSIC_REVOLVE => true,
-        crate::REVOLVE => revolve.shades_material(),
-        _ => view.has_colored_lights() || view.shades_material(),
-    };
-    // Only gradient coverage masks the mapped art. Pattern tiles paint independently of it.
-    let paints = |i: &AppearanceItem| crate::paints(i) && i.opacity() > 0.0 && (!gradient_masks || vectorcraft_doc::coverage::draws_color(i.paint()));
+    let gradient_masks = gradient_masks_art(&fx.id, &p);
+    let surface_shows = |s: &Profile| crate::revolve::surface_item(&s.items).is_some_and(|i| shows_mapped_art(i, s.opacity, gradient_masks));
     match fx.id.as_str() {
         crate::REVOLVE => union_bounds(&shapes)
-            .and_then(|b| crate::revolve::graphics_member(&shapes, b, revolve))
+            .and_then(|b| crate::revolve::graphics_member(&shapes, b, crate::revolve::options_of(&fx.id, &p)))
             .and_then(|k| shapes.get(k))
-            .and_then(|s| crate::revolve::surface_item(&s.items))
-            .is_some_and(paints),
-        crate::CLASSIC_REVOLVE => shapes.iter().filter_map(|s| crate::revolve::surface_item(&s.items)).any(paints),
-        _ => drawn_items(&fx.id, &shapes).any(paints),
+            .is_some_and(surface_shows),
+        crate::CLASSIC_REVOLVE => shapes.iter().any(surface_shows),
+        _ => shapes.iter().any(|s| drawn_items(&fx.id, std::slice::from_ref(s)).any(|i| shows_mapped_art(i, s.opacity, gradient_masks))),
     }
+}
+
+/// Does the coverage of a gradient mask the art mapped on what it paints, for 3D effect `id` with
+/// parameters `p`?
+fn gradient_masks_art(id: &str, p: &Value) -> bool {
+    match id {
+        CLASSIC_EXTRUDE | crate::CLASSIC_REVOLVE => true,
+        crate::REVOLVE => crate::revolve::options_of(id, p).shades_material(),
+        _ => {
+            let view = view_options(p);
+            view.has_colored_lights() || view.shades_material()
+        }
+    }
+}
+
+/// Does fill or stroke `i` of a shape with opacity `member` ([`Profile::opacity`]) let the art mapped on
+/// what it paints show? A clear one does not, nor one of a clear shape, nor a clear gradient that masks the
+/// art ([`gradient_masks_art`]). Pattern tiles paint independently of the art.
+fn shows_mapped_art(i: &AppearanceItem, member: f32, gradient_masks: bool) -> bool {
+    crate::paints(i) && i.opacity() > 0.0 && member > 0.0 && (!gradient_masks || vectorcraft_doc::coverage::draws_color(i.paint()))
 }
 
 /// The symbols of the graphics that 3D effect `fx`, at `index` of the effects of `n` or its `item`,
@@ -3564,45 +3605,90 @@ fn shown_mapped_graphics(doc: &Document, n: &Node, (item, index): (Option<usize>
     list.into_iter().map(|g| g.symbol).collect()
 }
 
-/// Keep graphics whose placed bounds can reach the flat faces.
+/// Keep graphics whose placed bounds reach a flat face outside its holes. At zero volume, each
+/// Inflate solid clips its own graphics to its area and applies its own opacity mask. Extrude and
+/// Rotate share graphics across runs of solids ([`graphic_runs`]) under the last solid's mask.
 fn retain_graphics_on_flat_faces(doc: &Document, fx: &Effect, shapes: &[Profile], frame: &GraphicFrame, list: &mut Vec<MappedGraphic>) {
     let p = crate::merged_params(&fx.id, &fx.params);
-    if fx.id == INFLATE && inflate_options(&p).volume != 0.0 {
+    let inflate = fx.id == INFLATE;
+    if inflate && inflate_options(&p).volume != 0.0 {
         return;
     }
-    let mut bounds = frame.bounds;
-    if fx.id == ROTATE {
-        // Rotate's center uses the paths' bounds, and its planes also cover the stroke outlines.
-        let mut strokes = shapes.iter().flat_map(|s| s.items.iter().filter(|i| matches!(i, AppearanceItem::Stroke(_))).map(move |i| (s, i)));
-        let Some(with_strokes) = strokes.try_fold(bounds, |b, (s, i)| Some(b.union(region(&s.path, s.rule, i).0.bounds()?))) else {
-            return;
-        };
-        bounds = with_strokes;
-    }
-    // An outward bevel can extend the back cap beyond the frame.
+    // An outward bevel can extend the back cap beyond the outline.
     let extended_back = fx.id == EXTRUDE && extrude_options(&p).bevel.is_some_and(|b| !b.inside);
-    list.retain(|g| {
-        let overlap = || {
-            let art = graphics::art_bounds(doc, &g.symbol)?;
-            bounds_overlap(bounds, g.placement(art, frame.bounds.center()).transform_rect_bbox(art))
+    let anywhere = |g: &MappedGraphic| g.face == PlanarFace::Side || (extended_back && g.face == PlanarFace::Back);
+    if list.iter().all(anywhere) {
+        return;
+    }
+    let gradient_masks = gradient_masks_art(&fx.id, &p);
+    let solids = shapes.iter().enumerate().flat_map(|(member, s)| {
+        let items = drawn_items(&fx.id, std::slice::from_ref(s)).filter(|i| crate::paints(i));
+        items.map(|i| (member, s.opacity, i, region(&s.path, s.rule, i))).collect::<Vec<_>>()
+    });
+    let mut solids: Vec<_> = solids.collect();
+    let fallback;
+    let mut steps = 0;
+    let areas: Vec<&(PathData, FillRule)> = if solids.iter().any(|(.., (area, _))| area.subpaths.is_empty()) {
+        // An empty outline leaves its face unknown. Use the frame bounds and any known Rotate stroke bounds.
+        let bounds = if fx.id == ROTATE {
+            solids
+                .iter()
+                .filter(|(_, _, i, _)| matches!(i, AppearanceItem::Stroke(_)))
+                .filter_map(|(.., (area, _))| area.bounds())
+                .fold(frame.bounds, |bounds, stroke| bounds.union(stroke))
+        } else {
+            frame.bounds
         };
-        g.face == PlanarFace::Side || (extended_back && g.face == PlanarFace::Back) || overlap().unwrap_or(true)
+        fallback = (craft_geom::shapes::rectangle(bounds), FillRule::NonZero);
+        vec![&fallback]
+    } else {
+        // A solid without a face, such as that of the fill of a line, holds no graphics.
+        solids.retain(|(.., (area, rule))| {
+            let bounds = area.bounds();
+            bounds.is_some_and(|b| paths_reach([(area, *rule)], &rect_corners(b), &QUAD, &mut steps))
+        });
+        if inflate {
+            solids.iter().filter(|(_, opacity, i, _)| shows_mapped_art(i, *opacity, gradient_masks)).map(|(.., area)| area).collect()
+        } else {
+            let runs = graphic_runs(&solids, has_masks(shapes), |(member, opacity, i, _)| GraphicLook {
+                member: *member,
+                opacity: i.opacity() * opacity,
+                blend: i.knockout_blend(),
+                masked: masks_surface(i.paint(), gradient_masks),
+            });
+            let shown = runs.into_iter().filter(|run| run.last().is_some_and(|(_, opacity, i, _)| shows_mapped_art(i, *opacity, gradient_masks)));
+            shown.flatten().map(|(.., area)| area).collect()
+        }
+    };
+    list.retain(|g| {
+        let mut reaches = || {
+            let art = graphics::art_bounds(doc, &g.symbol)?;
+            let place = g.placement(art, frame.bounds.center());
+            let corners = rect_corners(art).map(|p| place * p);
+            let on_face = |(area, rule): &(PathData, FillRule), steps: &mut u64| paths_reach([(area, *rule)], &corners, &QUAD, steps);
+            corners.iter().all(|p| p.is_finite()).then(|| areas.iter().any(|area| on_face(area, &mut steps)))
+        };
+        anywhere(g) || reaches().unwrap_or(true)
     });
 }
 
-fn bounds_overlap(a: Rect, b: Rect) -> Option<bool> {
-    (a.is_finite() && b.is_finite()).then(|| a.intersect(b).area() > 0.0)
+/// The corners of `r` in order around it.
+fn rect_corners(r: Rect) -> [Point; 4] {
+    [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)]
 }
 
-/// Does the placed map reach the outline bounds of a flat cap on the page?
-fn map_overlaps_cap(doc: &Document, m: &SurfaceMap, s: &MapSurface, (center, projection): CapPlacement) -> Option<bool> {
+/// The triangles of a shape with four corners in order around it.
+const QUAD: [[u32; 3]; 2] = [[0, 1, 2], [0, 2, 3]];
+
+/// Does the placed map reach a flat cap on the page, outside its holes?
+fn map_overlaps_cap(doc: &Document, m: &SurfaceMap, s: &MapSurface, cap: &CapPlacement) -> Option<bool> {
     let SurfaceKind::End(end) = s.kind else { return None };
     let art = graphics::art_bounds(doc, &m.symbol)?;
-    let place = m.placement(art, center, end == PlanarFace::Back);
-    let corners = [Point::new(art.x0, art.y0), Point::new(art.x1, art.y0), Point::new(art.x1, art.y1), Point::new(art.x0, art.y1)];
-    let [Some(a), Some(b), Some(c), Some(d)] = corners.map(|p| projection.to_page(place * p)) else { return None };
-    let outline = s.outline.iter().flatten().map(|&p| Rect::from_points(p, p)).reduce(|a, b| a.union(b))?;
-    bounds_overlap(outline, graphics::points_bounds(&[a, b, c, d])?)
+    let place = m.placement(art, cap.center, end == PlanarFace::Back);
+    let [Some(a), Some(b), Some(c), Some(d)] = rect_corners(art).map(|p| cap.projection.to_page(place * p)) else { return None };
+    let corners = [a, b, c, d];
+    let faces = cap.faces.iter().map(|face| (face, FillRule::NonZero));
+    corners.iter().all(|p| p.is_finite()).then(|| paths_reach(faces, &corners, &QUAD, &mut 0))
 }
 
 /// The symbols of the maps that 3D (Classic) effect `fx`, at `index` of the effects of `n` or its
@@ -3620,8 +3706,10 @@ fn shown_surface_maps(doc: &Document, n: &Node, (item, index): (Option<usize>, u
         };
         // The viewer sees some of Revolve (Classic)'s whole side from every side.
         maps.retain(|m| {
-            m.surface.checked_sub(1).and_then(|k| surfaces.get(k)).is_some_and(|(s, cap)| {
-                (s.visible || s.kind == SurfaceKind::Side) && cap.and_then(|cap| map_overlaps_cap(doc, m, s, cap)).unwrap_or(true)
+            m.surface.checked_sub(1).and_then(|k| surfaces.get(k)).is_some_and(|NumberedMapSurface { surface: s, cap, shows_art }| {
+                (s.visible || s.kind == SurfaceKind::Side)
+                    && (*shows_art || !drawn)
+                    && cap.as_ref().and_then(|cap| map_overlaps_cap(doc, m, s, cap)).unwrap_or(true)
             })
         });
     }
@@ -3650,11 +3738,25 @@ pub fn map_surfaces_at(doc: Option<&Document>, n: &Node, item: Option<usize>, in
 /// Like [`map_surfaces_at`], returning `Some(Err(why))` when shared Revolve sampling or a sweep
 /// for the surface list fails, including a sweep of the whole side.
 pub fn map_surfaces_at_checked(doc: Option<&Document>, n: &Node, item: Option<usize>, index: usize) -> Option<Result<Vec<MapSurface>, String>> {
-    numbered_map_surfaces(doc, n, item, index, false).map(|out| out.map(|surfaces| surfaces.into_iter().map(|(s, _)| s).collect()))
+    numbered_map_surfaces(doc, n, item, index, false).map(|out| out.map(|surfaces| surfaces.into_iter().map(|s| s.surface).collect()))
 }
 
-type CapPlacement = (Point, FaceMap);
-type NumberedMapSurface = (MapSurface, Option<CapPlacement>);
+/// Where a map goes on a flat cap: the center of the cap, its place on the page, and the outline there of
+/// each face that the map is clipped to.
+struct CapPlacement {
+    center: Point,
+    projection: FaceMap,
+    faces: Vec<PathData>,
+}
+
+/// One surface of [`numbered_map_surfaces`].
+struct NumberedMapSurface {
+    surface: MapSurface,
+    /// Where a map goes on it, for a flat cap the viewer sees.
+    cap: Option<CapPlacement>,
+    /// Do the paint and the opacity of its solid let a map on it show ([`shows_mapped_art`])?
+    shows_art: bool,
+}
 
 fn numbered_map_surfaces(
     doc: Option<&Document>,
@@ -3722,16 +3824,19 @@ fn numbered_map_surfaces(
         }
         edges
     };
-    let cap = |s: &SolidSurface, visible: bool, project: &dyn Fn(PlanarFace) -> Option<FaceMap>| match s.kind {
-        SurfaceKind::End(end) if place_caps && visible => Some((s.center?, project(end)?)),
+    let cap = |s: &SolidSurface, facets: &[Facet], project: &dyn Fn(PlanarFace) -> Option<FaceMap>| match s.kind {
+        SurfaceKind::End(end) if place_caps => {
+            let faces = facets.iter().filter(|f| f.end == Some(end)).map(Facet::path).collect();
+            Some(CapPlacement { center: s.center?, projection: project(end)?, faces })
+        }
         _ => None,
     };
-    let listed = |surfaces: &[SolidSurface], facets: &[Facet], project: &dyn Fn(PlanarFace) -> Option<FaceMap>, out: &mut Vec<NumberedMapSurface>| {
-        for (s, outline) in surfaces.iter().zip(seen(surfaces, facets)) {
-            let visible = !outline.is_empty();
-            out.push((MapSurface { kind: s.kind, width: s.width, height: s.height, visible, outline }, cap(s, visible, project)));
-        }
+    let listed = |s: &SolidSurface, (visible, outline): (bool, Vec<[Point; 2]>), cap: Option<CapPlacement>, shows_art: bool| {
+        let surface = MapSurface { kind: s.kind, width: s.width, height: s.height, visible, outline };
+        NumberedMapSurface { surface, cap: cap.filter(|_| visible), shows_art }
     };
+    let whole = |outline: Vec<[Point; 2]>| (!outline.is_empty(), outline);
+    let gradient_masks = gradient_masks_art(&fx.id, &p);
     let mut out = vec![];
     if fx.id == crate::CLASSIC_REVOLVE {
         let options = match revolve_map_options(&p, &shapes) {
@@ -3750,13 +3855,13 @@ fn numbered_map_surfaces(
                 continue;
             }
             let project = |end| layout.ends.as_ref().and_then(|ends| ends.face_map(end));
-            if numbered.whole.is_some() {
-                listed(&layout.surfaces, &facets, &project, &mut out);
-                continue;
-            }
-            for (s, (visible, outline)) in layout.surfaces.iter().zip(crate::revolve::seen_edges(layout, &facets)) {
-                out.push((MapSurface { kind: s.kind, width: s.width, height: s.height, visible, outline }, cap(s, visible, &project)));
-            }
+            let shows_art = crate::revolve::surface_item(&s.items).is_some_and(|i| shows_mapped_art(i, s.opacity, gradient_masks));
+            let edges = if numbered.whole.is_some() {
+                seen(&layout.surfaces, &facets).into_iter().map(whole).collect()
+            } else {
+                crate::revolve::seen_edges(layout, &facets)
+            };
+            out.extend(layout.surfaces.iter().zip(edges).map(|(s, edges)| listed(s, edges, cap(s, &facets, &project), shows_art)));
         }
         return Some(Ok(out));
     }
@@ -3766,14 +3871,16 @@ fn numbered_map_surfaces(
     let project = |end| vectorcraft_three_d::extrude_face_map(bounds, options, view, end);
     // The faces of the solids count together against the limit the art draws within.
     let mut kept = 0usize;
-    for (_, _, area, rule, _, _) in &parts {
+    for (item, opacity, area, rule, _, _) in &parts {
         let surfaces = vectorcraft_three_d::extrude_surfaces(area, *rule, bounds, options).unwrap_or_default();
         let facets = vectorcraft_three_d::extrude(area, *rule, bounds, options, view).unwrap_or_default();
         kept = kept.saturating_add(facets.len());
         if kept > object_face_limit() {
             return None;
         }
-        listed(&surfaces, &facets, &project, &mut out);
+        let shows_art = shows_mapped_art(item, *opacity, gradient_masks);
+        let edges = seen(&surfaces, &facets).into_iter().map(whole);
+        out.extend(surfaces.iter().zip(edges).map(|(s, edges)| listed(s, edges, cap(s, &facets, &project), shows_art)));
     }
     Some(Ok(out))
 }

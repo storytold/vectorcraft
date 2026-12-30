@@ -462,6 +462,25 @@ fn fonts_that_do_not_load_are_left_out_and_named() {
     assert_eq!(steps(&s), before);
 }
 
+/// A sheet that leaves a font out and keeps one without glyphs for the sample gives each warning by itself beside the
+/// two joined.
+#[test]
+fn a_sheet_lists_each_of_its_warnings() {
+    use vectorcraft_text::test_fonts::named_copy;
+    let dir = vectorcraft_testkit::temp_dir("font-sheet-warnings");
+    let file = dir.join("SheetLost-Regular.ttf");
+    std::fs::write(&file, named_copy(false, ("Sheet Lost", "Regular", "Version 1.000", "SheetLost-Regular")).unwrap()).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    assert!(db.menu_family_list().iter().any(|f| f == "Sheet Lost"));
+    std::fs::write(&file, b"not a font").unwrap();
+    let mut s = session();
+    let r = super::font_sheet_in(&mut s, &json!({"families": ["Sheet Lost", "Inter"], "text": "\u{5d0}\u{5d1}"}), &db).unwrap();
+    assert_eq!((&r["skipped"], &r["fallback"]), (&json!(["Sheet Lost"]), &json!(["Inter"])), "{r}");
+    let details = [super::skipped_warning(&["Sheet Lost".into()]).unwrap(), super::fallback_warning(&["Inter".into()]).unwrap()];
+    assert_eq!(r["warningDetails"], json!(details), "{r}");
+    assert_eq!(r["warning"], details.join("; "));
+}
+
 /// Where the ink of `t` starts and ends down the page.
 fn ink_rows(t: &TextObject) -> (f64, f64) {
     let (_, y) = origin(t);

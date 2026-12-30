@@ -210,31 +210,42 @@ pub(super) fn without_converted_spots(doc: &Document, set: &PrintSettings) -> Do
     d
 }
 
+/// The definitions copied for opacity masks ([`with_own_mask_art`]), each as the name of the source and
+/// that of the copy.
+pub struct MaskCopies {
+    pub symbols: Vec<(String, String)>,
+    pub patterns: Vec<(String, String)>,
+    /// The keys of the placed files mounted once more. Not those of the files placed in them.
+    pub placed_files: Vec<(String, String)>,
+}
+
 /// `doc` with its opacity masks using copies of their own of the images, symbols, patterns, brushes
-/// and placed documents they show, so the rest of the art can change without them. `None` when it
-/// has no opacity masks. The engine calls this before rendering raster effects, so the copies keep
-/// their source IDs for random Transform effects and decode-loss attribution.
-pub fn with_own_mask_art(doc: &Document) -> Option<Document> {
+/// and placed documents they show, so the rest of the art can change without them, and the names of
+/// those copies. `None` when it has no opacity masks. The engine calls this before rendering raster
+/// effects, so the copies keep their source IDs for random Transform effects and decode-loss
+/// attribution.
+pub fn with_own_mask_art(doc: &Document) -> Option<(Document, MaskCopies)> {
     let mask_brushes = MaskBrushes::new(doc);
     let art = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
-    let masked = art.map(Arc::as_ref).chain(mask_brushes.art()).any(|root| {
-        let mut found = false;
-        root.walk(&mut |node| found |= node.extras().mask.is_some());
-        found
-    });
-    if !masked {
+    let mut placed = doc.placed_art();
+    let masked = art.map(Arc::as_ref).chain(mask_brushes.art()).any(holds_mask);
+    if !masked && !placed.iter().any(|(_, art)| holds_mask(art)) {
         return None;
     }
     let mut d = doc.clone();
-    let placed = doc.placed_art();
     let mut masks = MaskArt::new(doc, &mask_brushes, placed.iter().map(|(_, art)| art));
     masks.keep_source_ids = true;
+    placed.retain(|(_, art)| holds_mask(art));
+    for (key, mut art) in placed {
+        keep_mask_pixels(&mut art, &mut masks);
+        d.set_placed_art(&key, art);
+    }
     let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
     for n in d.layers.iter_mut().chain(symbols).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
         keep_mask_pixels(n, &mut masks);
     }
-    masks.finish(&mut d, BTreeMap::new());
-    Some(d)
+    let copies = masks.finish(&mut d, BTreeMap::new());
+    Some((d, copies))
 }
 
 /// The composite page of [`OutputMode::InRip`]: `doc` in CMYK, every color separated as a plate of
@@ -2234,7 +2245,8 @@ impl<'a> MaskArt<'a> {
         }
     }
 
-    fn finish(mut self, d: &mut Document, mut colorized: BTreeMap<String, String>) {
+    /// Put the copies into `d`, and return the names of those that are definitions.
+    fn finish(mut self, d: &mut Document, mut colorized: BTreeMap<String, String>) -> MaskCopies {
         let mut updated_brushes = vec![];
         for &index in &self.brush_resources.prepared {
             let original = &self.brush_resources.definitions[index];
@@ -2292,7 +2304,9 @@ impl<'a> MaskArt<'a> {
         if let Some(ids) = self.copy_ids {
             ids.finish(d);
         }
+        let placed_files = self.placements.iter().map(|(source, copy)| (source.clone(), copy.key.clone())).collect();
         d.mount_placed_aliases(self.doc, self.placements);
+        MaskCopies { symbols: self.symbols.into_iter().collect(), patterns: self.patterns.into_iter().collect(), placed_files }
     }
 
     fn prepare_copy(&mut self, art: &mut Arc<Node>) {

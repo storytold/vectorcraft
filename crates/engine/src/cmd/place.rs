@@ -1280,15 +1280,80 @@ pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, plac
 /// opacity masks.
 fn retained_bounds(src: &Document, nodes: &[Node], natural: Rect) -> Rect {
     let symbols = src.symbol_boxes();
-    let mut retained = natural;
-    for node in nodes {
-        vectorcraft_doc::swatches::walk_with_masks(node, &mut |node| {
-            if let Some(bounds) = node.geometric_bounds_with(&symbols) {
-                retained = retained.union(bounds);
-            }
-        });
-    }
+    nodes.iter().fold(natural, |retained, node| with_bounds_of(&symbols, node, retained))
+}
+
+/// `retained` grown to the geometric bounds of `node`, of every object in it and in their opacity
+/// masks.
+fn with_bounds_of(symbols: &SymbolBoxes, node: &Node, mut retained: Rect) -> Rect {
+    vectorcraft_doc::swatches::walk_with_masks(node, &mut |node| {
+        if let Some(bounds) = node.geometric_bounds_with(symbols) {
+            retained = retained.union(bounds);
+        }
+    });
     retained
+}
+
+/// The [`retained_bounds`] of `nodes`, art of `src` that `m` places clipped to `clip`. When they reach
+/// past the canvas, the objects of a group that lie beside the clip and past the canvas are taken out of
+/// it ([`take_out_far`]), with a warning.
+fn fitted_bounds(src: &Document, nodes: &mut [Node], clip: Option<Rect>, natural: Rect, m: Affine, warnings: &mut Vec<String>) -> Rect {
+    let fits = |bounds: Rect| crate::sanity::rect_in_range(m.transform_rect_bbox(bounds));
+    let retained = retained_bounds(src, nodes, natural);
+    let Some(board) = clip.filter(|_| !fits(retained)) else { return retained };
+    let drawn = src.without_template_sublayers();
+    let placed: Vec<Arc<Node>> = nodes.iter().cloned().map(Arc::new).collect();
+    let past = vectorcraft_render::effects::clip_copies_pass_limit(&drawn, &placed);
+    let measure = PlacementMeasure::new(&drawn, &placed, past);
+    let symbols = measure.symbols().unwrap_or_else(|| drawn.symbol_boxes());
+    let stored = src.symbol_boxes();
+    let on_board = |n: &Arc<Node>| lies_on(&symbols, &measure.art(n, false), board);
+    let within = |n: &Node| fits(with_bounds_of(&stored, n, natural));
+    let groups = nodes.iter_mut().filter(|n| matches!(n.kind, NodeKind::Group { clip: false, .. }));
+    match groups.map(|group| take_out_far(group, &on_board, &within)).sum::<usize>() {
+        0 => return retained,
+        1 => warnings.push("1 object beside the artboard was left out: it would lie outside the canvas".into()),
+        n => warnings.push(format!("{n} objects beside the artboard were left out: they would lie outside the canvas")),
+    }
+    retained_bounds(src, nodes, natural)
+}
+
+/// Takes the objects that are neither `on_board` nor `within` the canvas out of `group`, and out of the
+/// groups and sublayers in it that are on the board, do not clip and have no look that depends on all
+/// their objects ([`paints_as_one`]) → how many. What an object draws, its effects included, decides
+/// whether it is on the board, so any group in `group` that draws nothing there is taken out whole, as
+/// one object. When none of the objects of `group` is on the board, it keeps them all, and so does a
+/// live group, such as a graph or a Live Paint group, whose objects are the parts of one object.
+fn take_out_far(group: &mut Node, on_board: &impl Fn(&Arc<Node>) -> bool, within: &impl Fn(&Node) -> bool) -> usize {
+    if super::flatten::is_live_group(group) {
+        return 0;
+    }
+    let Some(children) = group.children_mut() else { return 0 };
+    let shown: Vec<bool> = children.iter().map(on_board).collect();
+    if !shown.contains(&true) {
+        return 0;
+    }
+    let held = children.len();
+    let mut shown = shown.into_iter();
+    let mut inside = 0;
+    children.retain_mut(|child| {
+        let shown = shown.next() == Some(true);
+        if within(child) {
+            return true;
+        }
+        let plain = matches!(child.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) && !paints_as_one(child);
+        if shown && plain {
+            inside += take_out_far(Arc::make_mut(child), on_board, within);
+        }
+        shown
+    });
+    held - children.len() + inside
+}
+
+/// Whether the fills, strokes or effects of `n` itself, a group or layer, draw: they can fit the bounds of
+/// all its objects, and an effect can draw an object elsewhere than it lies.
+fn paints_as_one(n: &Node) -> bool {
+    n.appearance.paints_members() || n.appearance.effects.iter().any(|e| e.visible)
 }
 
 /// A PSD or PSB file's layers, read as `document.open` reads them into `doc`, as art to place: an
@@ -1494,6 +1559,13 @@ fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
     vectorcraft_render::encode::drawn_layout_bounds(symbols, &n)
 }
 
+/// Whether `n` lies on `board`: its drawn bounds ([`exported_bounds`]) do, or, for an object that draws
+/// nothing, its visual bounds.
+fn lies_on(symbols: &SymbolBoxes, n: &Arc<Node>, board: Rect) -> bool {
+    let b = exported_bounds(symbols, Arc::clone(n)).or_else(|| n.visual_bounds_with(symbols));
+    b.is_some_and(|b| b.intersect(board).area() > 0.0 || board.contains(b.origin()))
+}
+
 /// Opens groups and layers in `n` whose clipping paths make copies so they show all their members.
 /// Keeps each path as an ordinary member in place ([`opened_clip`]), or keeps clipping by its region while
 /// `room` holds the copies where an effect places the art by its box. `painted`: whether a layer around `n`
@@ -1580,14 +1652,13 @@ fn restored_image_bounds(doc: &Document, layers: &[Arc<Node>]) -> (Option<Rect>,
     (bounds, bounds.is_some() && measure.approximates(framed))
 }
 
-/// The placeable art of `layers` that lies on `board`, as [`layer_objects`] gives it, and without
-/// `cropped` the bounds of what its objects draw. An object lies on it when its drawn bounds
-/// ([`exported_bounds`]) do, or, for an object that draws nothing, its visual bounds. A clipping
-/// layer stays whole. With `cropped`, for art clipped to `board`, so does a layer whose own fills,
-/// strokes or effects draw: they can fit the bounds of all its objects and draw on `board` from
-/// beside it. The bounds leave out what those fills, strokes and effects of a layer that doesn't
-/// clip add: the size of a linked file placed at its art's bounds is stored, and other bounds would
-/// scale its art. When the copies in the clipping paths do not fit in the limit on generated objects,
+/// The placeable art of `layers` that lies on `board` ([`lies_on`]), as [`layer_objects`] gives it, and
+/// without `cropped` the bounds of what its objects draw. A clipping layer stays whole. With `cropped`,
+/// for art clipped to `board`, so does a layer whose own fills, strokes or effects draw: they can fit
+/// the bounds of all its objects and draw on `board` from beside it ([`fitted_bounds`] takes out what
+/// reaches past the canvas). The bounds leave out what those fills, strokes and effects of a layer that
+/// doesn't clip add: the size of a linked file placed at its art's bounds is stored, and other bounds
+/// would scale its art. When the copies in the clipping paths do not fit in the limit on generated objects,
 /// objects are measured with those paths open ([`open_copied_clips`]); the last value is whether an
 /// object that the bounds hold shows such a path.
 fn on_artboard(symbols: &SymbolBoxes, layers: &[Arc<Node>], board: Rect, cropped: bool) -> (Vec<Node>, Option<Rect>, bool) {
@@ -1606,18 +1677,13 @@ fn on_artboard_with_clip_limit(
     let measure = PlacementMeasure::new(symbols.document(), layers, past);
     let opened_symbols = measure.symbols();
     let symbols = opened_symbols.as_ref().unwrap_or(symbols);
-    let on_board = |n: &Arc<Node>, painted: bool| {
-        let n = measure.art(n, painted);
-        let b = exported_bounds(symbols, n.clone()).or_else(|| n.visual_bounds_with(symbols));
-        b.is_some_and(|b| b.intersect(board).area() > 0.0 || board.contains(b.origin()))
-    };
+    let on_board = |n: &Arc<Node>, painted: bool| lies_on(symbols, &measure.art(n, painted), board);
     let (mut art, mut bounds, mut framed) = (vec![], None, vec![]);
     for layer in layers.iter().filter(|l| placeable(l)) {
         let clips = matches!(layer.kind, NodeKind::Layer { clip: true, .. });
-        let paints = layer.appearance.paints_members() || layer.appearance.effects.iter().any(|e| e.visible);
         // The copies of a clipping path whose shape the layer paints draw, though nothing else paints them.
         let painted = layer.appearance.items.iter().any(vectorcraft_render::effects::draws);
-        let nodes = if clips || (cropped && paints) {
+        let nodes = if clips || (cropped && paints_as_one(layer)) {
             if !on_board(layer, false) {
                 continue;
             }
@@ -2841,8 +2907,8 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     };
     let random_blend_refused = loaded.art.settle_random();
     let mut retained = natural;
-    match &loaded.art {
-        Art::Vector { src, nodes, .. } => retained = retained_bounds(src, nodes, natural),
+    match &mut loaded.art {
+        Art::Vector { src, nodes, clip } => retained = fitted_bounds(src, nodes, *clip, natural, m, &mut loaded.warnings),
         Art::Image(image, _) => {
             let (sx, sy) = pt_per_px(image.ppi);
             retained = retained.union(Rect::new(0.0, 0.0, f64::from(image.width) * sx, f64::from(image.height) * sy));

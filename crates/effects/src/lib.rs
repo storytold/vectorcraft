@@ -104,10 +104,11 @@ pub use bake::{
     drawn_patterns, draws_members, draws_without_knockout, evaluating_before_raster, expand_art, expand_carrying_solids, expand_finding_undistorted,
     expand_leaf, expand_leaf_rows, expand_leaf_solids, expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_kept,
     group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document,
-    is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, leaves_effect_incomplete, list_face_readers,
-    needs_bake, needs_reshaping, paints_twice, paints_type_in_more_than_one_look, paints_with_a_brush, preserving_shared_mask_ids,
-    raster_staging_losses, raster_staging_work, replay_raster_staging_losses, separate_type_path, settle_object_pieces, settle_object_pieces_in,
-    take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, without_slice_clips, written_anchors,
+    inline_placement_key, inline_symbols, is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends,
+    keeps_spot_blends, leaves_effect_incomplete, list_face_readers, needs_bake, needs_reshaping, paints_twice, paints_type_in_more_than_one_look,
+    paints_with_a_brush, preserving_shared_mask_ids, raster_staging_losses, raster_staging_work, replay_raster_staging_losses,
+    reserved_symbol_names, separate_type_path, settle_document_pieces, settle_object_pieces, settle_object_pieces_in, take_group_effects,
+    take_live_effects, try_bake_appearance, with_copied_anchor_limit, with_own_inline_symbols, without_slice_clips, written_anchors,
 };
 pub use bake::{
     ClipRoom, HiddenClips, MeasuredClips, OpenedClip, bake_art_for_export_within, clip_copies, clip_copies_pass_limit, clip_region,
@@ -119,6 +120,7 @@ pub use clip::{
     ElementSeams, PieceAlpha, WarpSeams, blends_with_its_group, clip_has_effects, clip_members, clip_outline, clip_outline_for_output,
     clip_paint_effects,
     clip_paints,
+    clip_paints_kept,
     clipped_warp_piece,
     clips_partly,
     expand_clipping,
@@ -230,7 +232,8 @@ pub use passes::{beside_pixels, draws_art_again, inner_glow_over_soft_paint, las
 pub use piece_boxes::PieceBoxes;
 pub use pixel::{ArtBounds, PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{
-    TileSlices, draw_mask_art, draw_rendered_mask_art, drop_stale_around, effect_reach, place_as_objects, place_from_file, plain_transforms,
+    TileSlices, draw_mask_art, draw_rendered_mask_art, drop_stale_around, effect_reach, inline_art_moves, place_as_objects, place_from_file,
+    plain_transforms,
 };
 pub use placed_image::PlacedImage;
 pub use placement::pinned_gradient_item;
@@ -303,6 +306,7 @@ pub use reshape::{
     expand_outlined,
     expand_outlined_with_type_row_raster,
     follows_image_pixels,
+    geometry_copies,
     geometry_makes_copies,
     gives_image_shape,
     has_copied_row_raster,
@@ -321,6 +325,7 @@ pub use reshape::{
     instance_as_art,
     instance_as_drawn,
     item_image_group,
+    keeps_canvas_type,
     makes_separate_copies,
     mark_clip_paint,
     needs_outline,

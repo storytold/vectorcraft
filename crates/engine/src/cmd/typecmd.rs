@@ -152,7 +152,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Character",
             [],
             None,
-            "{ids?|id?, font?, style? (font alone: the style is kept when the new family has it, else its closest), size?: pt 0.1..1296 (outside it: an error), leading?: pt 0.1..5000|\"auto\" (any other value, null included, is an error), keepLineGap?: bool = false (true: Dynamic Text (Block) keeps the frame's line gap, as Reset Panel does), tracking?: 1/1000 em -1000..10000 (outside it: an error), justify?: \"auto\" (the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\", keepPosition?: bool = false (with justify, true: point type moves so the longest of all its lines stays where it is, instead of staying on its anchor; the other attributes of the call change the type about its anchor first; area type and type on a path are only aligned; the keepPointTypeInPlace preference is not read here), fill?: colour|\"none\", stroke?: colour|\"none\" (characters without a stroke weight get 1 pt; #rrggbbaa and #rgba are refused in both), keepModel?: bool (fill and stroke, as paint.setFill), strokeWidth?: pt 0..1000 (the character stroke's weight, in document points as stroke.set), features?: [\"dlig\", \"-liga\", \"salt=2\", …] OpenType (swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take the font's alternate number as `tag=N`, N 0–65535: \"salt=2\" draws the second alternate of each glyph that has one, \"salt\" is \"salt=1\", \"-salt\" and \"salt=0\" are off; \"hkna\" is H or V Style, kana in the font's forms for the writing direction, shaped as `vkna` in vertical type, and \"ital\" is Roman Italics, half-width alphanumerics in the font's italic forms, both on or off only), featureChanges?: [\"tnum\", \"-onum\", \"salt=2\", …] (OpenType features turned on, or with - off, on top of each character's own, a value replacing the feature's last one; its other features are kept), start?: byte, end?: byte} (size/leading are document points after object scaling; on area type with Dynamic Text (Block) on, a leading change sets the frame's line gap (text.areaOptions lineGap) to the new leading less the size of the first character changed, within -1296..1296 pt, so every line spreads or tightens by the change, unless keepLineGap is true; with a range: the character attributes style that range and justify the paragraphs it touches; without: all the text; no undo step when no character, paragraph or graph label style changes) → {ids, overflow?: [id…] (area type and type on a path whose text no longer fits; left out when all fits), fontChanged?: bool (with font: whether any characters, or empty text, took that family; false when they had it already, whatever their style, or when Missing Glyph Protection kept some in their earlier font and the new font draws none of the others), warning?: text (the font or style set isn't available: its type is drawn in the fallback font or the family's closest style)}",
+            "{ids?|id?, font?, style? (font alone: the style is kept when the new family has it, else its closest), size?: pt 0.1..1296 (outside it: an error), leading?: pt 0.1..5000|\"auto\" (any other value, null included, is an error), keepLineGap?: bool = false (true: Dynamic Text (Block) keeps the frame's line gap, as Reset Panel does), tracking?: 1/1000 em -1000..10000 (outside it: an error), justify?: \"auto\" (the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\", keepPosition?: bool = false (with justify, true: point type moves so the longest of all its lines stays where it is, instead of staying on its anchor; the other attributes of the call change the type about its anchor first; area type and type on a path are only aligned; the keepPointTypeInPlace preference is not read here), fill?: colour|\"none\", stroke?: colour|\"none\" (characters without a stroke weight get 1 pt; #rrggbbaa and #rgba are refused in both), keepModel?: bool (fill and stroke, as paint.setFill), strokeWidth?: pt 0..1000 (the character stroke's weight, in document points as stroke.set), features?: [\"dlig\", \"-liga\", \"salt=2\", …] OpenType (swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take the font's alternate number as `tag=N`, N 0–65535: \"salt=2\" draws the second alternate of each glyph that has one, \"salt\" is \"salt=1\", \"-salt\" and \"salt=0\" are off; \"hkna\" is H or V Style, kana in the font's forms for the writing direction, shaped as `vkna` in vertical type, and \"ital\" is Roman Italics, half-width alphanumerics in the font's italic forms, both on or off only), featureChanges?: [\"tnum\", \"-onum\", \"salt=2\", …] (OpenType features turned on, or with - off, on top of each character's own, a value replacing the feature's last one; its other features are kept), start?: byte, end?: byte} (size/leading are document points after object scaling; on area type with Dynamic Text (Block) on, a leading change sets the frame's line gap (text.areaOptions lineGap) to the new leading less the size of the first character changed, within -1296..1296 pt, so every line spreads or tightens by the change, unless keepLineGap is true; with a range: the character attributes style that range and justify the paragraphs it touches; without: all the text; no undo step when no character, paragraph or graph label style changes) → {ids, overflow?: [id…] (area type and type on a path whose text no longer fits; left out when all fits), fontChanged?: bool (with font: whether any characters, or empty text, took that family; false when they had it already, whatever their style, or when Missing Glyph Protection kept some in their earlier font and the new font draws none of the others), warning?: text (the font or style set isn't available: its type is drawn in the fallback font or the family's closest style), warningDetails?: [each warning by itself]}",
             has_doc,
             set_style
         ),
@@ -776,7 +776,7 @@ fn type_piece(d: &mut Document, n: &Node, t: &TextObject, bounds: kurbo::Rect, r
         return vec![];
     }
     let mut node = shape_node(d, path, None);
-    let stroke = vectorcraft_render::effects::paint_run_piece(n, &mut node, &st, bounds, t.xf);
+    let stroke = vectorcraft_render::effects::paint_run_piece(n, &mut node, (run, &st), bounds, t.xf);
     let mut out = vec![node];
     if let Some(s) = stroke
         && let Some(path) = s.path_data()
@@ -1399,13 +1399,15 @@ fn clip_unpainted(d: &mut Document, n: &Node, clip: NodeId, reshaped: bool, on_p
     let unpainted = if !reshaped {
         without_paint(n)
     } else if !on_plane && n.projection().is_none() {
-        // An Outline Stroke effect goes on taking the settings of the type's strokes.
-        let mut unstroked = n.only_fills();
-        let mut items = std::mem::take(&mut unstroked.appearance.items);
-        items.retain(|i| !i.is_fill());
-        let mut unpainted = without_paint(&unstroked);
+        // An Outline Stroke effect goes on taking the settings of the type's strokes, and a live-effect
+        // plug-in is still given the type's own fills and strokes.
+        let mut hidden = n.only_fills().only_strokes();
+        let items = std::mem::take(&mut hidden.appearance.items);
+        let mut unpainted = without_paint(&hidden);
         (unpainted.appearance.items, unpainted.appearance.effects) = (items, n.appearance.effects.clone());
         unpainted.appearance.effects.retain(|e| !e.visible || e.id != vectorcraft_render::effects::CROP_MARKS);
+        // A saved document does not have the paints of the characters, so they do not shape the type here.
+        unpainted.extras_mut().hidden_text_paints.clear();
         unpainted
     } else {
         return Ok(());
@@ -2035,6 +2037,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 };
                 set.extend(styled.iter().flat_map(super::fonts::run_fonts));
+                set.extend(super::fonts::changed_ruby_fonts(t, &before.runs));
             }
             if let Some(j) = justify {
                 let span = para_span(range, t);
@@ -2112,9 +2115,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
     if font.is_some() {
         out["fontChanged"] = json!(taken.any());
     }
-    if let Some(w) = super::fonts::set_font_warning(set) {
-        out["warning"] = json!(w);
-    }
+    super::fonts::warn_set_fonts(&mut out, set);
     Ok(out)
 }
 

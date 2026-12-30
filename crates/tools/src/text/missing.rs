@@ -55,7 +55,7 @@ pub(super) fn unavailable_fonts(doc: &Document, id: NodeId) -> (Vec<(String, Str
     let mut more = 0;
     for frame in doc.story_of(id) {
         let Some(NodeKind::Text(t)) = doc.node(frame).map(|n| &n.kind) else { continue };
-        for (family, style) in t.runs.iter().flat_map(|r| run_fonts(db, r)) {
+        for (family, style) in t.runs.iter().flat_map(|r| run_fonts(db, r)).chain(db.composite_ruby_fonts(t)) {
             if family.trim().is_empty() || vectorcraft_text::is_generic_family(&family) || family.len() > MAX_NAME || style.len() > MAX_NAME {
                 continue;
             }

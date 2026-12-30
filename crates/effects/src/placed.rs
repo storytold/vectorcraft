@@ -29,11 +29,12 @@ fn effect_scale(xf: Affine) -> f64 {
 
 /// Places the geometry, strokes, pattern tiles and opacity masks of `n` by `xf` and scales its effect
 /// distances by `effect_scale` so the bounds cover the effects along both document axes. The symbol
-/// instances in `n` scale the strokes in their symbols' art too ([`Node::scale_art_strokes`]).
+/// instances in `n` scale the strokes in their symbols' art too ([`Node::scale_art_strokes`]), and the
+/// cut corners of live shapes stretch as the placement does ([`Scaling::stretch_corners`]).
 pub fn place_from_file(n: &mut Node, xf: Affine, effect_scale: f64) {
     use vectorcraft_doc::pattern::place_art;
 
-    let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, ..Default::default() };
+    let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, stretch_corners: true, ..Default::default() };
     if effect_scale == 0.0 || !effect_scale.is_finite() || !(1.0 / effect_scale).is_finite() {
         place_art(n, xf, scaling);
         return;
@@ -47,12 +48,24 @@ pub fn place_from_file(n: &mut Node, xf: Affine, effect_scale: f64) {
     }
 }
 
+/// What scales with art whose effects stay live where it is placed: its strokes, those in the art of its
+/// symbols, its pattern tiles, the cut corners of its live shapes, and the distances of its effects.
+fn placed_live() -> Scaling {
+    Scaling {
+        strokes: true,
+        symbol_art_strokes: true,
+        patterns: true,
+        stretch_corners: true,
+        effects: Some(scale_for_placement),
+        ..Default::default()
+    }
+}
+
 /// Places `n`, art of the document, by `xf` with everything it draws: its strokes, pattern tiles and
 /// opacity masks, and its effects as those in the art of a placed document follow the placement
 /// ([`follow_effects`]). The distances of the effects that do not follow it take its mean scale.
 pub(crate) fn place_drawn(n: &mut Node, xf: Affine) {
-    let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, effects: Some(scale_for_placement), ..Default::default() };
-    vectorcraft_doc::pattern::place_art(n, xf, scaling);
+    vectorcraft_doc::pattern::place_art(n, xf, placed_live());
     let turn = xf.with_translation(Vec2::ZERO);
     if turn != Affine::IDENTITY {
         follow_placement(n, turn, Later::NONE);
@@ -157,9 +170,8 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
         let [turned] = settled;
         art = Arc::unwrap_or_clone(turned);
     }
-    let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, effects: Some(scale_for_placement), ..Default::default() };
     start_brush_spaces(&mut art);
-    vectorcraft_doc::pattern::place_art(&mut art, file.xf, scaling);
+    vectorcraft_doc::pattern::place_art(&mut art, file.xf, placed_live());
     if resized {
         follow_placement(&mut art, linear, around);
     }
@@ -209,8 +221,10 @@ fn drawn_before_placement(n: &Node, doc: &Document, linear: Affine) -> Option<No
 
 /// Evaluate a simple path's own geometry before placement when moving its effect parameters
 /// cannot reproduce what the file draws. Use the ordinary path evaluator for bounds, paint and
-/// work accounting. Live sources and clipping paths keep their own evaluation order.
-pub(crate) fn materialize_path_effects(n: &Node, doc: &Document, linear: Affine) -> Option<Node> {
+/// work accounting. Live sources and clipping paths keep their own evaluation order. The evaluated
+/// paths of `n` hold at most `left` objects and anchors together. The path that would pass that and
+/// those after it keep their effects live, and an export warns of them ([`crate::ART_LEFT_OUT`]).
+pub(crate) fn materialize_within(n: &Node, doc: &Document, linear: Affine, left: &Cell<u64>) -> Option<Node> {
     if !n.visible || n.opacity <= 0.0 || n.projection().is_some() || n.extras().mask.is_some() {
         return None;
     }
@@ -237,7 +251,18 @@ pub(crate) fn materialize_path_effects(n: &Node, doc: &Document, linear: Affine)
         } else if !matches!(effect.id.as_str(), "distort.freeDistort" | "distort.tweak") && !effect.id.starts_with("warp.") {
             return None;
         }
+        if left.get() == 0 {
+            crate::bake::count_left_out_art();
+            return None;
+        }
         let mut art = crate::try_whole_effects(|| crate::reshape::own_effects_art(Some(doc), n)).ok()??;
+        let size = crate::group::objects_and_anchors(&art);
+        if size > left.get() {
+            left.set(0);
+            crate::bake::count_left_out_art();
+            return None;
+        }
+        left.set(left.get() - size);
         art.stand_in_for(n);
         // The evaluated art has none of the geometry effects, hidden ones included.
         art.appearance.effects.extend(n.appearance.effects.iter().filter(|e| !e.visible && crate::is_geometry(&e.id)).cloned());
@@ -250,7 +275,7 @@ pub(crate) fn materialize_path_effects(n: &Node, doc: &Document, linear: Affine)
     let clip = n.clipping_path_index();
     let mut changed = None;
     for (i, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != clip) {
-        if let Some(art) = materialize_path_effects(c, doc, linear) {
+        if let Some(art) = materialize_within(c, doc, linear, left) {
             changed.get_or_insert_with(|| children.clone())[i] = Arc::new(art);
         }
     }
@@ -259,14 +284,20 @@ pub(crate) fn materialize_path_effects(n: &Node, doc: &Document, linear: Affine)
     Some(out)
 }
 
+/// [`materialize_within`] for the art of a whole file: its evaluated paths hold at most
+/// [`vectorcraft_doc::live::MAX_GENERATED`] objects and anchors together.
+pub(crate) fn materialize_path_effects(n: &Node, doc: &Document, linear: Affine) -> Option<Node> {
+    materialize_within(n, doc, linear, &Cell::new(vectorcraft_doc::live::max_generated() as u64))
+}
+
 /// [`symbols_to_place`] for the art of `file`, by the names the symbols have in that art. Art that
 /// `doc` shows in place of the file's ([`FileArt::made`]) names the symbols of `doc`.
 fn placed_symbols(doc: &Document, file: &FileArt<'_>, resized: bool) -> HashSet<String> {
     if let Some(art) = file.made() {
-        return symbols_to_place(doc, art, resized, file.changes_slices()).into_iter().map(str::to_owned).collect();
+        return symbols_to_place(doc, art, resized, file).into_iter().map(str::to_owned).collect();
     }
     let prefix = file.resource_prefix();
-    let symbols = symbols_to_place(&file.read.doc, &file.read.art, resized, file.changes_slices());
+    let symbols = symbols_to_place(&file.read.doc, &file.read.art, resized, file);
     symbols.into_iter().map(|name| format!("{prefix}{name}")).collect()
 }
 
@@ -277,12 +308,13 @@ fn follows_around(art: &Node) -> bool {
 }
 
 /// The symbols of `doc` that `art` shows, in the art of other symbols too, whose art depends on
-/// more of a placement than its instances carry: their art or that of symbols within them has
-/// pattern paints, unlinked opacity masks, or, when `resized`, effects that have distances or
-/// placed documents, whose files can hold such effects, or, when `changes_slices`
-/// ([`FileArt::changes_slices`]), they have 9-slice guides. So do the symbols with an instance that
+/// more of the placement of `file` than its instances carry: their art or that of symbols within them
+/// has pattern paints, unlinked opacity masks, or, when `resized`, effects that have distances or
+/// placed documents, whose files can hold such effects, or, when the placement stretches the art,
+/// live shapes with cut corners, which an instance cuts again, or, when
+/// [`FileArt::changes_slices`], they have 9-slice guides. So do the symbols with an instance that
 /// puts a pattern paint of its own on their art.
-fn symbols_to_place<'d>(doc: &'d Document, art: &'d Node, resized: bool, changes_slices: bool) -> HashSet<&'d str> {
+fn symbols_to_place<'d>(doc: &'d Document, art: &'d Node, resized: bool, file: &FileArt<'_>) -> HashSet<&'d str> {
     fn shown<'d>(n: &'d Node, out: &mut Vec<&'d str>, found: &mut HashSet<&'d str>) {
         walk_with_masks(n, &mut |n| {
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
@@ -299,15 +331,15 @@ fn symbols_to_place<'d>(doc: &'d Document, art: &'d Node, resized: bool, changes
     if left.is_empty() {
         return HashSet::new();
     }
-    let sliced = if changes_slices { doc.symbols_with_slices() } else { HashSet::new() };
+    let sliced = if file.changes_slices() { doc.symbols_with_slices() } else { HashSet::new() };
+    let stretched = !crate::reshape::is_similarity(file.xf);
     let symbols: HashMap<&str, &Node> = doc.symbols.iter().map(|s| (s.name.as_str(), &*s.art)).collect();
     let mut shows: HashMap<&str, Vec<&str>> = HashMap::new();
     while let Some(name) = left.pop() {
         let Some(art) = symbols.get(name).filter(|_| !shows.contains_key(name)) else { continue };
         let mut depends = sliced.contains(name) || resized && follows_around(art);
         walk_with_masks(art, &mut |n| {
-            depends |= n.extras().mask.as_ref().is_some_and(|m| !m.linked && !m.disabled)
-                || node_paints(n).chain(override_paints(n)).any(|p| matches!(p, Paint::Pattern { .. }));
+            depends |= has_fixed_art(n) || stretched && n.live_shape().is_some_and(vectorcraft_doc::LiveShape::cuts_corners);
         });
         if depends {
             found.insert(name);
@@ -329,6 +361,47 @@ fn symbols_to_place<'d>(doc: &'d Document, art: &'d Node, resized: bool, changes
             return found;
         }
     }
+}
+
+/// Checks whether a node has paint or a mask that inline placement leaves in place.
+fn has_fixed_art(n: &Node) -> bool {
+    n.extras().mask.as_ref().is_some_and(|m| !m.linked && !m.disabled)
+        || node_paints(n).chain(override_paints(n)).any(|p| matches!(p, Paint::Pattern { .. }))
+}
+
+/// Checks whether the art and the definitions it shows draw the same when translated by inline placement.
+pub fn inline_art_moves(d: &Document, art: &Node) -> bool {
+    // Vector Halftone uses the document origin and De-Interlace uses the document's raster lines.
+    let reads_position = |e: &Effect| e.visible && matches!(e.id.as_str(), crate::addons::halftone::HALFTONE | "video.deinterlace");
+    let has_fixed_effect = |look: &Appearance| look_holds(look, reads_position);
+    let mut left = vec![art];
+    let mut nodes = HashSet::new();
+    let mut symbols = HashSet::new();
+    while let Some(n) = left.pop() {
+        if !nodes.insert(std::ptr::from_ref(n)) {
+            continue;
+        }
+        if has_fixed_art(n)
+            || has_fixed_effect(&n.appearance)
+            || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(has_fixed_effect))
+        {
+            return false;
+        }
+        if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
+            left.push(&mask.art);
+        }
+        left.extend(n.children().into_iter().flatten().map(AsRef::as_ref));
+        let instance = match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => Some(symbol.as_str()),
+            _ => None,
+        };
+        for name in instance.into_iter().chain(crate::inline_symbols(n)).filter(|name| symbols.insert(*name)) {
+            if let Some(s) = d.symbols.iter().find(|s| s.name == name) {
+                left.push(&s.art);
+            }
+        }
+    }
+    true
 }
 
 /// Gives the instances of `symbols` as the art of `doc`'s symbols, up to `nodes`.
@@ -463,7 +536,7 @@ impl<'a> LiveInstances<'a> {
             if let Some(tile) = tile {
                 // Patterns and unlinked masks stay in the symbol's coordinates, and move by the frame
                 // from there, as those of other instances do.
-                art.transform(tile.xf, false);
+                art.transform(tile.xf, Scaling { stretch_corners: true, ..Default::default() });
                 vectorcraft_doc::placed_document::place_materialized_art(&mut art, self.frame.get());
             }
             art = crate::reshape::dressed(art, n);
@@ -530,7 +603,8 @@ struct Tile {
 
 /// Cuts the symbol instances in a pattern's tiles that are written or reshaped as objects
 /// ([`PatternDef::instances_in`]) at the size they have in the pattern, as the canvas draws them.
-/// The 9-slice guides of their symbols would otherwise cut the scale of the pattern too.
+/// The 9-slice guides of their symbols would otherwise cut the scale of the pattern too, and live shapes
+/// in their art would cut their corners again under a pattern that is stretched.
 pub struct TileSlices<'d>(Option<LiveInstances<'d>>);
 
 impl<'d> TileSlices<'d> {
@@ -541,14 +615,19 @@ impl<'d> TileSlices<'d> {
         if placed_alike || !def.art.iter().any(|a| holds_instance(a)) {
             return Self(None);
         }
-        let symbols: HashSet<String> = doc.symbols_with_slices().into_iter().map(str::to_owned).collect();
+        let mut symbols = doc.symbols_with_slices();
+        if !crate::reshape::is_similarity(xf) {
+            symbols.extend(doc.symbols_with_cut_corners());
+        }
+        let symbols: HashSet<String> = symbols.into_iter().map(str::to_owned).collect();
         let tile = Some(Tile { xf, inverse });
         Self((!symbols.is_empty()).then(|| LiveInstances { tile, ..LiveInstances::new(doc, symbols) }))
     }
 
-    /// Placed tile art `n` with the instances that 9-slice guides cut given as their art, whose
-    /// patterns and unlinked masks move by `frame` as the writer moves those of the art of other
-    /// instances ([`vectorcraft_doc::placed_document::place_materialized_art`]): the transform that
+    /// Placed tile art `n` with the instances that 9-slice guides cut, or whose corners the pattern
+    /// stretches, given as their art. The patterns and unlinked masks of that art move by `frame` as the
+    /// writer moves those of the art of other instances
+    /// ([`vectorcraft_doc::placed_document::place_materialized_art`]): the transform that
     /// placed the tile ([`PatternDef::instance_xf`]) where its patterns moved with it. The
     /// instances that [`LiveInstances`] leaves alone and the inline symbols of type stay as they
     /// are. So does an instance whose art would take the art given past
@@ -1779,6 +1858,54 @@ mod mask_tests {
             assert_eq!(corner(frame), (width, frame * at));
         }
         assert!(TileSlices::new(&doc, &def, Affine::translate((3.0, 4.0))).cut(&placed, Affine::IDENTITY).is_none(), "a tile that only moves");
+    }
+
+    /// A stretched pattern stretches the corners of a live shape that its tile shows by symbols, one in
+    /// the other, and those in an unlinked opacity mask of the symbol. An even scale leaves the instance.
+    #[test]
+    fn a_stretched_tile_stretches_the_corners_in_its_symbols() {
+        let mut doc = Document::new(100.0, 100.0);
+        let shape = vectorcraft_doc::LiveShape::Rectangle {
+            w: 40.0,
+            h: 30.0,
+            radii: [10.0; 4],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: Affine::IDENTITY,
+        };
+        let card = |id| {
+            let mut n = square(id);
+            let NodeKind::Path { path, live, .. } = &mut n.kind else { panic!("not a path") };
+            (*path, *live) = (shape.to_path(), Some(Box::new(shape.clone())));
+            n
+        };
+        let mut masked = card(20);
+        masked.extras_mut().mask = Some(Box::new(OpacityMask { linked: false, ..OpacityMask::new(card(21), true) }));
+        let instance = |id, symbol: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        for (name, art) in [("Card", masked), ("Outer", Node::group(NodeId(23), vec![Arc::new(instance(22, "Card"))]))] {
+            doc.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let shown = instance(24, "Outer");
+        let def = PatternDef::new("Cards", vec![Arc::new(shown.clone())]);
+        let cut = |xf: Affine| {
+            let mut placed = shown.clone();
+            vectorcraft_doc::pattern::place_art(&mut placed, xf, false);
+            TileSlices::new(&doc, &def, xf).cut(&placed, xf)
+        };
+        assert!(cut(Affine::scale(4.0)).is_none(), "an even scale");
+        let art = cut(Affine::scale_non_uniform(4.0, 1.0)).unwrap();
+        // The width and height of the first corner arc of each rectangle.
+        let mut arcs = vec![];
+        walk_with_masks(&art, &mut |n| {
+            if let Some(path) = n.path_data() {
+                assert!(n.live_shape().is_none(), "the shape would cut its corners again");
+                let anchors = &path.subpaths[0].anchors;
+                let corner = anchors[2].p - anchors[1].p;
+                arcs.push((corner.x.abs(), corner.y.abs()));
+            }
+        });
+        assert_eq!(arcs.len(), 2, "the shape and its mask: {arcs:?}");
+        assert!(arcs.iter().all(|(w, h)| (w - 40.0).abs() < 1e-9 && (h - 10.0).abs() < 1e-9), "{arcs:?}");
     }
 
     /// An instance in a tile whose art is past the symbol art limit stays, and its art does not count

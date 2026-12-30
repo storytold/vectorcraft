@@ -326,6 +326,23 @@ impl LiveShape {
         *xf = Affine::translate((e, f)) * Affine::rotate(b.atan2(a)) * flip;
         *radius = r;
     }
+    /// Whether the shape has a corner radius that cuts its outline.
+    pub fn cuts_corners(&self) -> bool {
+        let radii: &[f64] = match self {
+            LiveShape::Rectangle { radii, .. } => radii,
+            LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } | LiveShape::Path { radii, .. } => radii,
+            LiveShape::Ellipse { .. } | LiveShape::Line { .. } => &[],
+        };
+        radii.iter().any(|r| *r > 0.0)
+    }
+    /// Whether the path of this shape, stretched by `a` as a whole, has corners that the shape cannot
+    /// have, which are not circular: `a` scales unevenly or shears, or the shape is a rectangle whose
+    /// `xf` still has an uneven scale ([`LiveShape::fold_scale`]). A move leaves the shape and its path
+    /// alike.
+    pub fn stretches_corners(&self, a: Affine) -> bool {
+        let uneven = |xf: Affine| keeps_right_angles(xf) && !crate::text::is_similarity(xf);
+        self.cuts_corners() && !moves_only(a) && (!crate::text::is_similarity(a) || matches!(self, LiveShape::Rectangle { xf, .. } if uneven(*xf)))
+    }
     /// Apply `a` to the shape. True when the shape is no longer `a` applied to the old path, so
     /// the caller must regenerate the path with [`LiveShape::to_path`].
     ///
@@ -651,6 +668,10 @@ pub struct Scaling {
     pub symbol_art_strokes: bool,
     /// Live corner radii keep their size.
     pub keep_corners: bool,
+    /// The cut corners of a live shape stretch with its outline, as in art that is drawn under a
+    /// placement: where they are no longer circular, the path stays without the live shape
+    /// ([`LiveShape::stretches_corners`]). Otherwise the shape cuts them again.
+    pub stretch_corners: bool,
     /// Pattern fills and strokes move with the art (Transform Patterns; General › Transform
     /// Pattern Tiles is its default): their tiles transform too, instead of staying put.
     pub patterns: bool,

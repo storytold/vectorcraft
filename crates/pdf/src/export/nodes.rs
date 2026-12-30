@@ -158,6 +158,92 @@ impl PaintOverprint {
 struct Measured {
     bounds: Option<Rect>,
     members: Vec<Measured>,
+    /// For an element of a knockout group, the PDF layers it is in below that group, the outermost one
+    /// first ([`Exporter::knockout_members`]).
+    layers: Vec<usize>,
+}
+
+/// A hidden PDF layer among the elements of a knockout group. It paints nothing until a reader turns it
+/// on, so it is no element of the group and counts toward none of its limits.
+struct HiddenLayer<'a> {
+    node: &'a Node,
+    measured: Measured,
+    /// How many of the elements are below it.
+    at: usize,
+}
+
+/// Those of `hidden`, bottom first, that are right above the first `at` elements of their knockout group.
+fn hidden_at<'h, 'a>(hidden: &'h [HiddenLayer<'a>], at: usize) -> &'h [HiddenLayer<'a>] {
+    let from = hidden.partition_point(|h| h.at < at);
+    let to = hidden.partition_point(|h| h.at <= at);
+    hidden.get(from..to).unwrap_or_default()
+}
+
+/// An element of a knockout group that has hidden layers, or one that a hidden layer holds.
+struct GroupPart<'a> {
+    node: &'a Node,
+    /// The box it paints in.
+    area: Option<Rect>,
+    /// The mesh-warped image of the group that it is a piece of ([`vectorcraft_effects::warp_piece_images`]).
+    image: Option<usize>,
+    /// The index of the lowest part of the hidden layer that holds it, whose art is drawn together. `None`
+    /// for an element.
+    hidden_from: Option<usize>,
+}
+
+/// The boxes of the parts of a knockout group, given in paint order, looked up by place.
+struct PartsBelow<'p, 'a> {
+    parts: &'p [GroupPart<'a>],
+    /// The boxes of all the parts, and of those in hidden layers, topmost first: what
+    /// [`PieceBoxes::above`] finds is below.
+    all: PieceBoxes,
+    hidden: PieceBoxes,
+}
+
+impl<'p, 'a> PartsBelow<'p, 'a> {
+    fn new(parts: &'p [GroupPart<'a>]) -> Self {
+        let all = PieceBoxes::new(parts.iter().rev().map(|part| part.area), 0.0);
+        let hidden = PieceBoxes::new(parts.iter().rev().map(|part| part.area.filter(|_| part.hidden_from.is_some())), 0.0);
+        PartsBelow { parts, all, hidden }
+    }
+
+    /// Whether the box of part `i` meets that of art below it: any art outside its own layer for a part of
+    /// a hidden layer, and the art of hidden layers for an element. The pieces of its own image, which are
+    /// cut to fit each other, don't count. True also when the lookups run out.
+    fn meets(&self, i: usize) -> bool {
+        let part = &self.parts[i];
+        let Some(area) = part.area else { return false };
+        let (boxes, from) = part.hidden_from.map_or((&self.hidden, i), |from| (&self.all, from));
+        let last = self.parts.len() - 1;
+        let other = |image: Option<usize>| image.is_none() || image != part.image;
+        boxes.above(last - from, Some(area)).is_none_or(|below| below.into_iter().any(|j| other(self.parts[last - j].image)))
+    }
+}
+
+/// Sets the image of each of `parts` that is a piece of a mesh-warped image, and returns the pieces of
+/// each image.
+fn find_piece_images<'a>(parts: &mut [GroupPart<'a>]) -> Vec<Vec<&'a Node>> {
+    let pieces: Vec<&mut GroupPart<'a>> = parts.iter_mut().filter(|part| part.node.knockout_outline().is_some()).collect();
+    let copies: Vec<Arc<Node>> = pieces.iter().map(|part| Arc::new(part.node.clone())).collect();
+    let mut images: Vec<Vec<&'a Node>> = vec![];
+    for (part, image) in pieces.into_iter().zip(vectorcraft_effects::warp_piece_images(&copies)) {
+        part.image = image;
+        let Some(i) = image else { continue };
+        if images.len() <= i {
+            images.resize_with(i + 1, Vec::new);
+        }
+        if let Some(of_image) = images.get_mut(i) {
+            of_image.push(part.node);
+        }
+    }
+    images
+}
+
+/// What is left of the PDF layers `layers` without the outermost ones that art in the layers `shared` is
+/// in too.
+fn layers_past<'l>(shared: &[usize], layers: &'l [usize]) -> &'l [usize] {
+    let same = shared.iter().zip(layers).take_while(|(a, b)| a == b).count();
+    layers.get(same..).unwrap_or_default()
 }
 
 /// The outline boxes of mixing and outline-knockout warp pieces, and image alpha for checking overlaps in paint order.
@@ -205,6 +291,8 @@ struct WarpKnockout {
     /// The knockout shape of each piece that lower pieces or a fill may need a mask of. Empty when
     /// nothing is drawn through a mask.
     masks: Vec<Option<PieceMask>>,
+    /// The highest piece that `masks` holds a shape of.
+    last_mask: Option<usize>,
     /// The overlaps to look for masks in, when some piece may need one.
     overlaps: Option<WarpPieceOverlaps>,
     /// Whether the pieces are written as a PDF knockout group.
@@ -263,6 +351,9 @@ struct KnockoutShape<'a> {
     level: u8,
     /// The element's opacity mask, which `level` is drawn through. `None` when `level` is 0.
     mask: Option<&'a OpacityMask>,
+    /// The PDF layers the element is in that the element below is not in, the outermost one first. With
+    /// one of them off, a reader leaves the shape out of the mask.
+    layers: &'a [usize],
 }
 
 impl KnockoutShape<'_> {
@@ -705,36 +796,236 @@ impl Exporter<'_> {
     /// clipping path they are in, as its lowest element.
     #[inline(never)]
     fn knockout_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect, isolated: bool, fill: Option<&mut ClipFill>) {
-        let (elements, off_page): (Vec<(&Node, Measured)>, Vec<_>) =
-            Node::knockout_elements(children).into_iter().map(|c| (&**c, self.measure(c))).partition(|(_, m)| on_page(m, page));
-        // The PDF layers off the page are written for their content. They paint nothing on the page, so
-        // they are no elements of the group and count toward none of its limits.
-        for (c, m) in off_page.iter().filter(|(c, _)| self.carries_layers(c)).collect::<Vec<_>>() {
-            self.measured_node(s, c, page, false, Some(m));
+        let mut members = vec![];
+        self.knockout_members(children, &mut vec![], &mut members);
+        let (mut elements, mut hidden) = (vec![], vec![]);
+        for (node, measured) in members {
+            let shown = on_page(&measured, page);
+            if node.visible && shown {
+                elements.push((node, measured));
+            } else if shown {
+                hidden.push(HiddenLayer { node, measured, at: elements.len() });
+            } else if self.carries_layers(node) {
+                // The PDF layers off the page are written for their content. They paint nothing on the page,
+                // so they are no elements of the group and count toward none of its limits.
+                self.hidden_layers(s, &[HiddenLayer { node, measured, at: 0 }], page, false);
+            }
         }
-        self.knockout_on_page(s, elements, page, isolated, fill);
+        self.knockout_on_page(s, elements, hidden, page, isolated, fill);
+    }
+
+    /// Draw `hidden`, PDF layers of a knockout group that paint nothing on the page as the file opens.
+    /// With `knockout` they are elements of a PDF knockout group, each drawn as one
+    /// ([`Self::shown_elements`]).
+    #[inline(never)]
+    fn hidden_layers(&mut self, s: &mut Surface, hidden: &[HiddenLayer], page: Rect, knockout: bool) {
+        for HiddenLayer { node, measured, .. } in hidden {
+            let unit = knockout && draws_ungrouped(node);
+            if unit {
+                let all = constant_mask(s, page, 1.0);
+                s.push_mask(all);
+            }
+            self.in_pdf_layers(s, node, measured, &mut |ex, s| ex.measured_node(s, node, page, false, Some(measured)));
+            if unit {
+                s.pop();
+            }
+        }
+    }
+
+    /// Add the elements of a knockout group of `children` ([`Node::knockout_elements`]) to `out`, with
+    /// their boxes and the PDF layers they are in: `layers`, and the plain layers among `children` that
+    /// contribute their members. The hidden layers that are written are added too, and layers that aren't
+    /// written ([`super::transparency::Written::writes`]) contribute nothing.
+    fn knockout_members<'c>(&self, children: &'c [std::sync::Arc<Node>], layers: &mut Vec<usize>, out: &mut Vec<(&'c Node, Measured)>) {
+        for c in children {
+            if c.is_ruler_guide() || !self.written().writes(c) {
+                continue;
+            }
+            let layer = self.pdf_layer_of(c);
+            match c.children() {
+                Some(members) if c.visible && c.passes_knockout_through() => {
+                    layers.extend(layer);
+                    self.knockout_members(members, layers, out);
+                    if layer.is_some() {
+                        layers.pop();
+                    }
+                }
+                _ => out.push((&**c, Measured { layers: layers.clone(), ..self.measure(c) })),
+            }
+        }
+    }
+
+    /// The PDF layer that `n` is written as ([`crate::forms::pdf_layers`]), when it is one.
+    fn pdf_layer_of(&self, n: &Node) -> Option<usize> {
+        self.layer_index.get(&address(n)).copied().filter(|_| self.layers)
+    }
+
+    /// Draw `n`, an element of a knockout group with its box in `measured`, with `draw` as the content of
+    /// the PDF layers it is in below the group ([`Measured::layers`]).
+    fn in_pdf_layers(&mut self, s: &mut Surface, n: &Node, measured: &Measured, draw: &mut dyn FnMut(&mut Self, &mut Surface)) {
+        if measured.layers.is_empty() {
+            return draw(self, s);
+        }
+        let area = self.layer_area(s, n, Some(measured));
+        self.in_layer_forms(s, &measured.layers, area, draw);
+    }
+
+    /// Draw with `draw` art that paints in the box `area` as the content of the PDF layers `layers`, each
+    /// one in the one before it.
+    fn in_layer_forms(&mut self, s: &mut Surface, layers: &[usize], area: Rect, draw: &mut dyn FnMut(&mut Self, &mut Surface)) {
+        let Some((&layer, inner)) = layers.split_first() else { return draw(self, s) };
+        crate::forms::layer_form(s, layer, area, |s| self.in_layer_forms(s, inner, area, draw));
     }
 
     /// Draw the `elements` of a knockout group that are on the page ([`Self::knockout_children`]), over
-    /// `fill`.
+    /// `fill`, and the `hidden` layers at their places among them.
+    ///
+    /// Hidden layers below or above all the elements are drawn outside the group unless a hidden layer
+    /// mixes with what is below it and needs the group's isolation.
     #[inline(never)]
-    fn knockout_on_page(&mut self, s: &mut Surface, elements: Vec<(&Node, Measured)>, page: Rect, isolated: bool, fill: Option<&mut ClipFill>) {
+    fn knockout_on_page(
+        &mut self,
+        s: &mut Surface,
+        elements: Vec<(&Node, Measured)>,
+        mut hidden: Vec<HiddenLayer>,
+        page: Rect,
+        isolated: bool,
+        fill: Option<&mut ClipFill>,
+    ) {
         let mut elements: Vec<(&Node, Measured)> = elements;
         let pieces = !elements.is_empty() && elements.iter().all(|(c, _)| c.knockout_outline().is_some());
         let mut fill = fill.filter(|f| f.node.visible);
         if !pieces {
             let lowest = fill.as_deref().map(|f| (f.node, self.measure(f.node))).filter(|(_, m)| on_page(m, page));
             match lowest {
-                Some(element) => elements.insert(0, element),
+                Some(element) => {
+                    elements.insert(0, element);
+                    hidden.iter_mut().for_each(|h| h.at += 1);
+                }
                 None => fill = None,
             }
         }
+        let fill_below = fill.as_deref().filter(|_| pieces).map(|f| f.node);
+        if self.hidden_layers_knock_out(&elements, &hidden, fill_below) {
+            self.warn(KNOCKOUT_HIDDEN);
+        }
+        let around = isolated && hidden.iter().any(|h| self.mixes_below(h.node));
+        if around {
+            // An import puts all the art of the group on one layer, which is right when one layer holds it.
+            let holds_layers = |n: &Node| n.children().is_some_and(|members| members.iter().any(|c| self.carries_layers(c)));
+            let one_layer = elements.is_empty() && matches!(hidden.as_slice(), [only] if !holds_layers(only.node));
+            if !one_layer {
+                self.warn(KNOCKOUT_ONE_LAYER);
+            }
+            s.push_isolated();
+        }
         if elements.is_empty() {
-            return;
+            self.hidden_layers(s, &hidden, page, false);
+        } else {
+            let above = hidden.split_off(hidden.partition_point(|h| h.at < elements.len()));
+            // The fill under the pieces of an image is no element, and the hidden layers go over it.
+            let lowest = if pieces && fill.is_some() { 0 } else { hidden.partition_point(|h| h.at == 0) };
+            let between = hidden.split_off(lowest);
+            self.hidden_layers(s, &hidden, page, false);
+            // An import puts an isolated group on one layer and leaves out the art of the hidden ones in it,
+            // so a group that isolates nothing is not isolated around hidden layers.
+            let isolates = || elements.iter().map(|(c, _)| *c).chain(fill_below).any(|c| self.mixes_below(c));
+            let isolated = isolated && !around && (between.is_empty() || isolates());
+            if isolated && !between.is_empty() && !self.in_knockout_mask {
+                self.warn(KNOCKOUT_ONE_LAYER);
+            }
+            if pieces {
+                self.image_pieces(s, elements, &between, page, isolated, fill);
+            } else {
+                self.shown_elements(s, elements, between, page, isolated, fill);
+            }
+            self.hidden_layers(s, &above, page, false);
         }
-        if pieces {
-            return self.image_pieces(s, elements, page, isolated, fill);
+        if around {
+            s.pop();
         }
+    }
+
+    /// Whether element `c` of a knockout group leaves less of the art below it than it does drawn over it:
+    /// it is less opaque than its knockout shape, or it blends with or overprints what is below it.
+    fn knocks_out_more(&self, c: &Node) -> bool {
+        !paints_as_shape(c) || self.mixes_below(c)
+    }
+
+    /// Whether one of the `hidden` layers of a knockout group, turned on in a reader, would knock out more
+    /// of the art below it than it does drawn over that, or one of the `elements` above would knock out more
+    /// of it. Art is below other art where their boxes meet ([`PartsBelow`]). The visible clipping path fill
+    /// under pieces of a mesh-warped image (`fill_below`) counts as art below all the elements.
+    #[inline(never)]
+    fn hidden_layers_knock_out(&self, elements: &[(&Node, Measured)], hidden: &[HiddenLayer], fill_below: Option<&Node>) -> bool {
+        if hidden.is_empty() {
+            return false;
+        }
+        let mut parts: Vec<GroupPart> = vec![];
+        if let Some(node) = fill_below {
+            parts.push(GroupPart { node, area: self.measure(node).bounds, image: None, hidden_from: None });
+        }
+        for i in 0..=elements.len() {
+            for h in hidden_at(hidden, i) {
+                let from = parts.len();
+                self.hidden_layer_parts(h.node, from, &mut parts);
+            }
+            if let Some((node, m)) = elements.get(i) {
+                parts.push(GroupPart { node, area: m.bounds, image: None, hidden_from: None });
+            }
+        }
+        let images = find_piece_images(&mut parts);
+        // Each image is read once, and only when a piece of it is over other art.
+        let translucent: Vec<std::cell::OnceCell<bool>> = images.iter().map(|_| std::cell::OnceCell::new()).collect();
+        let more = |part: &GroupPart| {
+            if part.node.knocked_out_outline().is_none() {
+                return self.knocks_out_more(part.node);
+            }
+            let image = part.image.and_then(|i| images.get(i).zip(translucent.get(i)));
+            let shows_through = match image {
+                Some((pieces, known)) => *known.get_or_init(|| self.pieces_show_through(pieces)),
+                None => self.pieces_show_through(&[part.node]),
+            };
+            shows_through || self.mixes_below(part.node)
+        };
+        let below = PartsBelow::new(&parts);
+        parts.iter().enumerate().any(|(i, part)| below.meets(i) && more(part))
+    }
+
+    /// Whether a piece of a mesh-warped image among `pieces` can show what is below it inside its outline.
+    #[inline(never)]
+    fn pieces_show_through(&self, pieces: &[&Node]) -> bool {
+        let under = self.piece_image.as_ref().and_then(super::images::PieceImage::piece_alpha);
+        let unread = vectorcraft_effects::unread_warp_pieces(self.doc, pieces, under.as_ref(), false);
+        vectorcraft_effects::warp_pieces_show_through(pieces, unread.as_deref())
+    }
+
+    /// Add the elements of a knockout group that hidden layer `n` holds to `out`: the members of a plain
+    /// layer, those of the hidden layers written in it included, or `n` itself. The lowest of all that the
+    /// layer holds is at `from`.
+    fn hidden_layer_parts<'c>(&self, n: &'c Node, from: usize, out: &mut Vec<GroupPart<'c>>) {
+        match n.children() {
+            Some(members) if n.passes_knockout_through() => {
+                for c in members.iter().filter(|c| !c.is_ruler_guide() && self.written().writes(c)) {
+                    self.hidden_layer_parts(c, from, out);
+                }
+            }
+            _ => out.push(GroupPart { node: n, area: self.measure(n).bounds, image: None, hidden_from: Some(from) }),
+        }
+    }
+
+    /// Draw the `elements` of a knockout group ([`Self::knockout_on_page`]), the lowest one as `fill` when
+    /// it is that one, and the `hidden` layers between them.
+    #[inline(never)]
+    fn shown_elements(
+        &mut self,
+        s: &mut Surface,
+        mut elements: Vec<(&Node, Measured)>,
+        mut hidden: Vec<HiddenLayer>,
+        page: Rect,
+        isolated: bool,
+        mut fill: Option<&mut ClipFill>,
+    ) {
         let areas: Vec<_> =
             elements.iter().map(|(c, m)| KnockoutArea { clear: self.shows_nothing(c), area: m.bounds.filter(|_| !self.brushed(c)) }).collect();
         let several = elements.len() > 1 && !self.stack_in_flat_file(&elements);
@@ -743,43 +1034,56 @@ impl Exporter<'_> {
         // paints translucently), the elements below one that does not paint as its knockout shape
         // are each drawn through one soft mask of the elements above them that overlap them, while
         // those masks hold no more than [`MAX_KNOCKOUT_MASK_OBJECTS`] objects and no brushed stroke.
-        if several && self.needs_element_masks(s, &elements, fill.is_some()) {
+        // Elements with hidden layers between them are drawn so too, where they can, or without masks where
+        // none needs one: an import keeps the art of a transparency group on one layer, and would have to
+        // leave the hidden art out.
+        let plain = !hidden.is_empty() && !elements.iter().skip(1).any(|(c, _)| self.knocks_out_more(c));
+        let needed = several && !plain && self.needs_element_masks(s, &elements, fill.is_some());
+        if needed || (!plain && !hidden.is_empty() && !self.in_knockout_mask) {
             let warned = self.warnings.len();
-            if let Some(masks) = self.element_masks(s, &elements, &areas, page) {
+            if let Some(masks) = self.element_masks(s, (elements.as_slice(), hidden.as_slice()), &areas, page) {
                 if isolated {
                     s.push_isolated();
                 }
-                self.draw_masked(s, &elements, &areas, masks, page, fill);
+                self.draw_masked(s, (elements.as_slice(), hidden.as_slice()), &areas, masks, page, fill);
                 if isolated {
                     s.pop();
                 }
                 return;
             }
-            // A PDF knockout group would hide the fill below all that the elements paint. The fill is
-            // drawn below the group instead, and shows through its elements. In a mask, the objects
-            // counted so far stay counted, so a group that ran out of them makes no masks again.
-            if let Some(fill) = fill {
+            if !needed || fill.is_some() {
                 // Art that is written once warns only the first time, so those warnings stay.
                 let made = self.warnings.split_off(warned);
                 self.warnings.extend(made.into_iter().filter(|w| w != KNOCKOUT_BRUSHES && w != KNOCKOUT_SHAPES));
+            }
+            // A PDF knockout group would hide the fill below all that the elements paint. The fill is
+            // drawn below the group instead, and shows through its elements. In a mask, the objects
+            // counted so far stay counted, so a group that ran out of them makes no masks again.
+            if needed && let Some(fill) = fill {
                 self.warn(KNOCKOUT_FILL);
                 self.clip_fill(s, fill, page, None);
                 // The fill is the lowest element.
                 elements.remove(0);
-                self.knockout_on_page(s, elements, page, isolated, None);
+                hidden.iter_mut().for_each(|h| h.at = h.at.saturating_sub(1));
+                self.knockout_on_page(s, elements, hidden, page, isolated, None);
                 return;
             }
         }
-        let group = several || isolated;
+        let knockout = several && !plain;
+        if knockout && !hidden.is_empty() && !self.in_knockout_mask {
+            self.warn(KNOCKOUT_ONE_LAYER);
+        }
+        let group = knockout || isolated;
         if group {
-            s.push_group(krilla::blend::GroupOptions { isolated, knockout: several });
+            s.push_group(krilla::blend::GroupOptions { isolated, knockout });
         }
         for (i, (c, _)) in elements.iter().enumerate() {
             // In a PDF knockout group each painting operation knocks out the ones before it. An
             // element drawn with several is one non-isolated group (drawn through a full alpha
             // mask), so that its own fills and strokes don't knock each other out; its opacity
             // or opacity mask makes it one already.
-            let unit = several && !one_paint(c) && c.opacity >= 1.0 && c.extras().mask.as_deref().is_none_or(|m| m.disabled);
+            let unit = knockout && !one_paint(c) && draws_ungrouped(c);
+            self.hidden_layers(s, hidden_at(&hidden, i), page, knockout);
             if unit {
                 let all = constant_mask(s, page, 1.0);
                 s.push_mask(all);
@@ -811,10 +1115,12 @@ impl Exporter<'_> {
         /// Keeps the comparisons for a large group from growing with the square of its elements.
         const MAX_BELOW: usize = 1024;
         let (n, measured) = &elements[i];
-        let fill = fill.filter(|f| std::ptr::eq(f.node, *n));
-        let draw = |ex: &mut Self, s: &mut Surface| match fill {
-            Some(fill) => ex.clip_fill(s, fill, page, Some(measured)),
-            None => ex.measured_node(s, n, page, false, Some(measured)),
+        let mut fill = fill.filter(|f| std::ptr::eq(f.node, *n));
+        let mut draw = |ex: &mut Self, s: &mut Surface| {
+            ex.in_pdf_layers(s, n, measured, &mut |ex, s| match fill.as_deref_mut() {
+                Some(fill) => ex.clip_fill(s, fill, page, Some(measured)),
+                None => ex.measured_node(s, n, page, false, Some(measured)),
+            });
         };
         if !areas[i].clear || self.unseen_art || i > MAX_BELOW {
             draw(self, s);
@@ -869,12 +1175,16 @@ impl Exporter<'_> {
     }
 
     /// Draw the elements of a knockout group (with their boxes, and what they show in `areas`) through
-    /// `masks`, the lowest one as `fill` when it is that one.
+    /// `masks`, the lowest one as `fill` when it is that one, and the `hidden` layers between them.
+    ///
+    /// No mask holds the shape of one of the `hidden` layers. A program that draws the file with every
+    /// layer on, or one that does not read optional content in masks, would cut it out of the visible art.
+    /// The shape of an element that holds a hidden layer has that layer's art as content of the layer.
     #[inline(never)]
     fn draw_masked(
         &mut self,
         s: &mut Surface,
-        elements: &[(&Node, Measured)],
+        (elements, hidden): (&[(&Node, Measured)], &[HiddenLayer]),
         areas: &[KnockoutArea],
         masks: ElementMasks,
         page: Rect,
@@ -882,21 +1192,32 @@ impl Exporter<'_> {
     ) {
         let ElementMasks { masks, tiled } = masks;
         for (i, mask) in masks.into_iter().enumerate() {
+            let below = hidden_at(hidden, i);
+            if !below.is_empty() {
+                self.leaving_tiles(tiled.get(i..).unwrap_or_default(), |ex| ex.hidden_layers(s, below, page, false));
+            }
             let masked = mask.is_some();
             if let Some(mask) = mask {
                 s.push_mask(mask);
             }
             // Each element leaves the ones still to be drawn room for the tiles that the masks
             // below them were cut to, and for those of the masks inside them.
-            let [art, inner] = self.tiles_needed(tiled.get(i + 1..).unwrap_or_default());
-            let (art, inner) = (keep_back(&mut self.tile_work, art), keep_back(&mut self.mask_tile_work, inner));
-            self.knockout_element(s, elements, areas, i, page, fill.as_deref_mut());
-            self.tile_work.give_back(self.tile_work.left() + art);
-            self.mask_tile_work.give_back(self.mask_tile_work.left() + inner);
+            self.leaving_tiles(tiled.get(i + 1..).unwrap_or_default(), |ex| {
+                ex.knockout_element(s, elements, areas, i, page, fill.as_deref_mut());
+            });
             if masked {
                 s.pop();
             }
         }
+    }
+
+    /// Draw with `draw`, leaving room for the pattern tiles of elements that hold `tiled`.
+    fn leaving_tiles(&mut self, tiled: &[Tiled], draw: impl FnOnce(&mut Self)) {
+        let [art, inner] = self.tiles_needed(tiled);
+        let (art, inner) = (keep_back(&mut self.tile_work, art), keep_back(&mut self.mask_tile_work, inner));
+        draw(self);
+        self.tile_work.give_back(self.tile_work.left() + art);
+        self.mask_tile_work.give_back(self.mask_tile_work.left() + inner);
     }
 
     /// Draw the fill of a clipping path under the pieces of a mesh-warped image (`elements`), through a
@@ -918,7 +1239,7 @@ impl Exporter<'_> {
         if masking.iter().any(|(i, _)| plan.hides_too_much(*i, elements[*i].0)) {
             self.warn(KNOCKOUT_HIDES);
         }
-        let shapes: Vec<(&Node, Option<&Measured>)> = masking.iter().map(|(_, m)| (&m.shape, None)).collect();
+        let shapes: Vec<(&Node, &[usize])> = masking.iter().map(|(i, m)| (&m.shape, elements[*i].1.layers.as_slice())).collect();
         if !shapes.is_empty() {
             let mask = self.shapes_mask(s, &shapes, page);
             s.push_mask(mask);
@@ -943,10 +1264,20 @@ impl Exporter<'_> {
     /// The pieces of a mesh-warped image (`elements`, each with its box), each reaching past its
     /// triangle by a set distance on the page ([`vectorcraft_effects::page_warp_piece`]), so that a
     /// viewer shows no seams between them. They are drawn over `fill`, the fill of the clipping path
-    /// they are in, as a knockout group that is isolated when `isolated`.
+    /// they are in, as a knockout group that is isolated when `isolated`. The `hidden` layers are drawn at
+    /// their places among them.
     #[inline(never)]
-    fn image_pieces(&mut self, s: &mut Surface, elements: Vec<(&Node, Measured)>, page: Rect, isolated: bool, fill: Option<&mut ClipFill>) {
+    fn image_pieces(
+        &mut self,
+        s: &mut Surface,
+        elements: Vec<(&Node, Measured)>,
+        hidden: &[HiddenLayer],
+        page: Rect,
+        isolated: bool,
+        fill: Option<&mut ClipFill>,
+    ) {
         if fill.is_none()
+            && hidden.is_empty()
             && let Some((mode, plain)) = self.evenly_blended(&elements)
         {
             if isolated {
@@ -955,7 +1286,7 @@ impl Exporter<'_> {
             s.push_blend_mode(blend(mode));
             s.push_isolated();
             let elements = plain.iter().zip(elements).map(|(c, (_, measured))| (c, measured)).collect();
-            self.image_pieces(s, elements, page, false, None);
+            self.image_pieces(s, elements, &[], page, false, None);
             s.pop();
             s.pop();
             if isolated {
@@ -976,11 +1307,14 @@ impl Exporter<'_> {
             .into_iter()
             .zip(&wide)
             .map(|((c, m), w)| match w {
-                Some(w) => (w, self.measure(w)),
+                Some(w) => (w, Measured { layers: m.layers, ..self.measure(w) }),
                 None => (c, m),
             })
             .collect();
         let plan = self.warp_knockout(&cut, &elements, unread.as_deref(), can_show, fill.is_some());
+        if plan.knockout && !hidden.is_empty() && !self.in_knockout_mask {
+            self.warn(KNOCKOUT_ONE_LAYER);
+        }
         // The fill is drawn below the PDF knockout group, in the isolated group around both.
         let around = isolated && (fill.is_some() || !plan.knockout);
         if around {
@@ -992,13 +1326,7 @@ impl Exporter<'_> {
         if plan.knockout {
             s.push_group(krilla::blend::GroupOptions { isolated: isolated && !around, knockout: true });
         }
-        if let Some(overlaps) = &plan.overlaps {
-            self.warp_pieces(s, &elements, &plan, overlaps, page);
-        } else {
-            for (c, m) in &elements {
-                self.warp_piece(s, c, m, page, plan.knockout);
-            }
-        }
+        self.warp_pieces(s, &elements, hidden, &plan, page);
         if plan.knockout {
             s.pop();
         }
@@ -1062,7 +1390,8 @@ impl Exporter<'_> {
             WarpPieceOverlaps { over_opaque: PieceBoxes::new(uncovered, 1.0), outlines: PieceBoxes::new(boxes.iter().copied(), 1.0), seams }
         });
         let knockout = can_knock_out && (unread.is_some() || overlaps.as_ref().is_some_and(|o| o.mixes_over_opaque(elements, &mixes)));
-        WarpKnockout { mixes, masks, overlaps, knockout }
+        let last_mask = masks.iter().rposition(Option::is_some);
+        WarpKnockout { mixes, masks, last_mask, overlaps, knockout }
     }
 
     /// The shape that a mask below piece `c` of a mesh-warped image leaves out. A piece knocks out its
@@ -1121,9 +1450,16 @@ impl Exporter<'_> {
     }
 
     /// The soft mask each element of a knockout group is drawn through (`None` for one that needs
-    /// none), or no masks, with a warning, when the group is written as a PDF knockout group.
+    /// none), or no masks, with a warning, when the group is written as a PDF knockout group. The `hidden`
+    /// layers between the elements are in no mask ([`Self::draw_masked`]).
     #[inline(never)]
-    fn element_masks(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], areas: &[KnockoutArea], page: Rect) -> Option<ElementMasks> {
+    fn element_masks(
+        &mut self,
+        s: &mut Surface,
+        (elements, hidden): (&[(&Node, Measured)], &[HiddenLayer]),
+        areas: &[KnockoutArea],
+        page: Rect,
+    ) -> Option<ElementMasks> {
         let planned = {
             let under = self.piece_image.as_ref().and_then(super::images::PieceImage::piece_alpha);
             knockout_masks(self.brush_search(), elements, under.as_ref(), self.downsampled())
@@ -1142,7 +1478,7 @@ impl Exporter<'_> {
         for &j in above.iter().flatten() {
             let (node, measured) = &elements[j];
             held[j].get_or_insert_with(|| {
-                let whole = KnockoutShape { node, measured, level: 0, mask: None };
+                let whole = KnockoutShape { node, measured, level: 0, mask: None, layers: &[] };
                 let shown = if mixes[j] { None } else { whole.shown(&mut search) };
                 hides |= shown.is_none() && node.opacity > 0.0 && !shape_is_coverage(node, &|_| false);
                 let shape = shown.unwrap_or(whole);
@@ -1170,10 +1506,13 @@ impl Exporter<'_> {
         let undrawn: Vec<MaskId> = self.shared_masks.iter().filter(|(_, mask)| mask.drawn.is_none()).map(|(id, _)| *id).collect();
         // In opacity mask art, what a mask leaves out matters where the element it is for shows.
         let mask_art = self.image_left_out.is_some();
+        // The copy of an element that is a layer has no mark of its own.
+        let layers: Vec<Vec<usize>> = elements.iter().map(|(c, m)| m.layers.iter().copied().chain(self.pdf_layer_of(c)).collect()).collect();
         let mut masks = Vec::with_capacity(above.len());
         let mut tiled = vec![Tiled::default(); elements.len()];
         for (i, above) in above.into_iter().enumerate() {
-            let (at, shapes): (Vec<usize>, Vec<_>) = above.into_iter().filter_map(|j| Some((j, held[j]?))).unzip();
+            let shape = |j: usize| Some((j, KnockoutShape { layers: layers_past(&layers[i], &layers[j]), ..held[j]? }));
+            let (at, shapes): (Vec<usize>, Vec<_>) = above.into_iter().filter_map(shape).unzip();
             let area = areas[i].area.filter(|_| mask_art);
             masks.push((!shapes.is_empty()).then(|| {
                 let (mask, sizes) =
@@ -1191,7 +1530,8 @@ impl Exporter<'_> {
         if left != budget
             && let Some(left) = left
         {
-            let cost = elements.iter().fold(0, |sum: usize, (c, _)| sum.saturating_add(self.placed_art_cost(c, page)));
+            let drawn = elements.iter().map(|(c, _)| *c).chain(hidden.iter().map(|h| h.node));
+            let cost = drawn.fold(0, |sum: usize, c| sum.saturating_add(self.placed_art_cost(c, page)));
             self.mask_art_left_out |= cost > left;
         }
         // They need as much room for their own tiles too, and for those of the masks of the knockout
@@ -1220,8 +1560,7 @@ impl Exporter<'_> {
     /// in the art of its opacity masks included, when their baked art fits.
     fn placed_art_cost(&self, n: &Node, page: Rect) -> usize {
         // What [`Self::measured_node`] leaves out.
-        let layer_out = matches!(n.kind, NodeKind::Layer { template, printable, .. } if template || !(printable || self.non_printing));
-        if !n.visible || layer_out {
+        if !self.written().writes(n) {
             return 0;
         }
         let placed = match &n.kind {
@@ -1247,52 +1586,75 @@ impl Exporter<'_> {
         }
     }
 
-    /// Draws each warp piece through one soft mask for higher pieces whose knockout outlines overlap
-    /// it and can show through. A mixing piece outside a PDF knockout group also contributes to the
-    /// mask over opaque overlaps. The mask holds the shape that the piece knocks out
-    /// ([`Self::piece_mask`]), and the export warns when it hides more than that.
+    /// Draw piece `i` of a mesh-warped image through one soft mask for higher pieces whose knockout
+    /// outlines overlap it and can show through, when there are any. A mixing piece outside a PDF knockout
+    /// group also contributes to the mask over opaque overlaps. The mask holds the shape that the piece
+    /// knocks out ([`Self::piece_mask`]), and the export warns when it hides more than that.
     #[inline(never)]
-    fn warp_pieces(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], plan: &WarpKnockout, overlaps: &WarpPieceOverlaps, page: Rect) {
-        let WarpKnockout { mixes, masks, knockout, .. } = plan;
+    fn masked_warp_piece(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], i: usize, plan: &WarpKnockout, page: Rect) {
+        let WarpKnockout { mixes, masks, last_mask, overlaps, knockout } = plan;
         let knockout = *knockout;
-        let last_mask = masks.iter().rposition(Option::is_some);
-        for (i, (c, measured)) in elements.iter().enumerate() {
-            let near = match measured.bounds {
-                Some(b) if last_mask.is_some_and(|last| i < last) => overlaps.above(i, b),
-                _ => Some(vec![]),
-            };
-            let Some(near) = near else {
-                self.warn(KNOCKOUT_WARP_PIECES);
-                self.warp_piece(s, c, measured, page, knockout);
-                continue;
-            };
-            let mut shapes: Vec<(&Node, Option<&Measured>)> = vec![];
-            let mut hides = false;
-            for j in near {
-                let Some(mask) = &masks[j] else { continue };
-                let shows = overlaps.seams.shows_through(i, j);
-                if shows || mixes[j] && !knockout {
-                    shapes.push((&mask.shape, None));
-                    hides |= shows && plan.hides_too_much(j, elements[j].0);
+        let (c, measured) = &elements[i];
+        let Some(overlaps) = overlaps else { return self.warp_piece(s, c, measured, page, knockout) };
+        let near = match measured.bounds {
+            Some(b) if last_mask.is_some_and(|last| i < last) => overlaps.above(i, b),
+            _ => Some(vec![]),
+        };
+        let Some(near) = near else {
+            self.warn(KNOCKOUT_WARP_PIECES);
+            return self.warp_piece(s, c, measured, page, knockout);
+        };
+        let mut shapes: Vec<(&Node, &[usize])> = vec![];
+        let mut hides = false;
+        for j in near {
+            let Some(mask) = &masks[j] else { continue };
+            let shows = overlaps.seams.shows_through(i, j);
+            if shows || mixes[j] && !knockout {
+                shapes.push((&mask.shape, layers_past(&measured.layers, &elements[j].1.layers)));
+                hides |= shows && plan.hides_too_much(j, elements[j].0);
+            }
+        }
+        if shapes.is_empty() {
+            return self.warp_piece(s, c, measured, page, knockout);
+        }
+        if hides {
+            self.warn(KNOCKOUT_HIDES);
+        }
+        let mask = self.shapes_mask(s, &shapes, page);
+        s.push_mask(mask);
+        self.warp_piece(s, c, measured, page, knockout);
+        s.pop();
+    }
+
+    /// Draw the pieces of a mesh-warped image, each through its mask ([`Self::masked_warp_piece`]), and the
+    /// `hidden` layers between them. The pieces next to each other in the same PDF layers are one run of
+    /// content of these layers: an image can have thousands of pieces.
+    fn warp_pieces(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], hidden: &[HiddenLayer], plan: &WarpKnockout, page: Rect) {
+        let mut from = 0;
+        while let Some((_, Measured { layers, .. })) = elements.get(from) {
+            self.hidden_layers(s, hidden_at(hidden, from), page, plan.knockout);
+            let next = hidden.get(hidden.partition_point(|h| h.at <= from)).map_or(elements.len(), |h| h.at);
+            let to = (from + 1..next).find(|&i| elements[i].1.layers != *layers).unwrap_or(next);
+            let area = if layers.is_empty() { self.paper } else { self.pieces_area(&elements[from..to]) };
+            self.in_layer_forms(s, layers, area, &mut |ex, s| {
+                for i in from..to {
+                    ex.masked_warp_piece(s, elements, i, plan, page);
                 }
-            }
-            if shapes.is_empty() {
-                self.warp_piece(s, c, measured, page, knockout);
-                continue;
-            }
-            if hides {
-                self.warn(KNOCKOUT_HIDES);
-            }
-            let mask = self.shapes_mask(s, &shapes, page);
-            s.push_mask(mask);
-            self.warp_piece(s, c, measured, page, knockout);
-            s.pop();
+            });
+            from = to;
         }
     }
 
-    /// A luminosity mask that is 1 − the coverage of `shapes` (each with its box when measured):
-    /// white, then black through an alpha mask of the shapes drawn one over another.
-    fn shapes_mask(&mut self, s: &mut Surface, shapes: &[(&Node, Option<&Measured>)], page: Rect) -> krilla::mask::Mask {
+    /// The box on the page that `pieces` of an image paint in, or the page when it is not known.
+    fn pieces_area(&self, pieces: &[(&Node, Measured)]) -> Rect {
+        let around = pieces.iter().fold(None, |around, (_, m)| craft_geom::union_opt(around, m.bounds));
+        around.filter(Rect::is_finite).map(|b| rounded_out(b).intersect(self.paper)).filter(|b| has_area(*b)).unwrap_or(self.paper)
+    }
+
+    /// A luminosity mask that is 1 − the coverage of `shapes` (each with the PDF layers it is in that what
+    /// the mask is for is not in): white, then black through an alpha mask of the shapes drawn one over
+    /// another. With one of its layers off, a reader leaves a shape out of the mask.
+    fn shapes_mask(&mut self, s: &mut Surface, shapes: &[(&Node, &[usize])], page: Rect) -> krilla::mask::Mask {
         let transform = s.group_transform();
         let split = s.splits_resources();
         let mut sb = s.stream_builder();
@@ -1306,8 +1668,13 @@ impl Exporter<'_> {
             als.push_transform(&transform);
             let overprint = std::mem::take(&mut self.overprint);
             let tagging = std::mem::take(&mut self.tagging);
-            for (shape, measured) in shapes {
-                self.measured_node(&mut als, shape, page, false, *measured);
+            for run in shapes.chunk_by(|(_, a), (_, b)| a == b) {
+                let layers = run.first().map_or(&[][..], |(_, layers)| *layers);
+                self.in_layer_forms(&mut als, layers, self.paper, &mut |ex, s| {
+                    for (shape, _) in run {
+                        ex.measured_node(s, shape, page, false, None);
+                    }
+                });
             }
             self.tagging = tagging;
             self.overprint = overprint;
@@ -1413,7 +1780,7 @@ impl Exporter<'_> {
                 let overprint = std::mem::take(&mut self.overprint);
                 let tagging = std::mem::take(&mut self.tagging);
                 if let Some(shape) = &shape {
-                    self.measured_node(&mut als, shape, page, false, measured);
+                    self.in_layer_forms(&mut als, element.layers, self.paper, &mut |ex, s| ex.measured_node(s, shape, page, false, measured));
                 }
                 self.tagging = tagging;
                 self.overprint = overprint;
@@ -1490,10 +1857,12 @@ impl Exporter<'_> {
             MEASURES.with(|m| m.set(m.get() + 1));
             let reach = vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
             let painted = grown(n.visual_bounds_with(&self.symbols), reach);
-            return Measured { bounds: craft_geom::union_opt(painted, vectorcraft_effects::knockout_outline_box(n)), members: vec![] };
+            let bounds = craft_geom::union_opt(painted, vectorcraft_effects::knockout_outline_box(n));
+            return Measured { bounds, members: vec![], layers: vec![] };
         }
         let members: Vec<_> = n.editing_children().iter().map(|c| self.measure(c)).collect();
-        Measured { bounds: grown(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(&self.symbols, n)), members }
+        let bounds = grown(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(&self.symbols, n));
+        Measured { bounds, members, layers: vec![] }
     }
 
     /// The box `n` paints in, as the walk measures it.
@@ -3139,6 +3508,7 @@ impl Exporter<'_> {
             effects: Some(vectorcraft_effects::scale_effect),
             symbol_art_strokes: true,
             patterns: true,
+            stretch_corners: true,
             ..Default::default()
         };
         vectorcraft_doc::pattern::place_art(&mut n, placed, scaling);
@@ -4022,6 +4392,16 @@ pub(crate) const KNOCKOUT_FILL: &str = "fills of clipping paths whose knockout g
 pub(crate) const KNOCKOUT_HIDES: &str = "partly transparent elements of knockout groups that blend, overprint or have brushed strokes or too many objects in \
      their opacity masks hide too much of the elements below them";
 
+/// The warning for a hidden sublayer of a knockout layer that, turned on in a reader, does not knock out
+/// what it does in the document, or is not knocked out as it is there
+/// ([`Exporter::hidden_layers_knock_out`]).
+pub(crate) const KNOCKOUT_HIDDEN: &str = "hidden sublayers of knockout layers are written without their knockout: turned on in a PDF reader, \
+     translucent and blending art shows the art below it";
+
+/// The warning for hidden sublayers written inside a PDF transparency group.
+pub(crate) const KNOCKOUT_ONE_LAYER: &str = "some hidden sublayers of knockout layers are written inside a PDF transparency group: opening the PDF \
+     does not keep them as layers of their own";
+
 /// The warning for pieces of a mesh-warped image that are drawn without soft masks because too many
 /// others overlap them ([`PieceBoxes::above`]).
 pub(crate) const KNOCKOUT_WARP_PIECES: &str = "pieces of warped images with too many overlapping neighbors to mask can show the pieces below them";
@@ -4541,6 +4921,11 @@ fn one_paint(n: &Node) -> bool {
         plain && i.effects().is_empty() && matches!(i.paint(), Paint::Solid { .. })
     });
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.effects.is_empty() && simple && items.next().is_none()
+}
+
+/// Whether `n` is drawn without a group of its own: it is opaque and has no opacity mask.
+fn draws_ungrouped(n: &Node) -> bool {
+    n.opacity >= 1.0 && n.extras().mask.as_deref().is_none_or(|m| m.disabled)
 }
 
 /// Whether the clipping path of `piece` paints opaquely wherever it paints outside the clip: its
@@ -6143,7 +6528,7 @@ mod tests {
         let brushes = vectorcraft_brush::BrushLookup::default();
         let periods = PeriodCopies::default();
         let below = &d.symbols[0].art.children().unwrap()[0];
-        let measured = || Measured { bounds: below.geometric_bounds(), members: vec![] };
+        let measured = || Measured { bounds: below.geometric_bounds(), members: vec![], layers: vec![] };
         group.opacity = 0.5;
         let masks = |group: &Node| {
             let search = BrushSearch::new(&symbols, &brushes, &periods);

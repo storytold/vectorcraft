@@ -250,7 +250,9 @@ use types::{
 };
 #[cfg(test)]
 pub use types::{GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
-pub use types::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain};
+pub use types::{
+    LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PLACED_COPIES_LEFT_OUT, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain,
+};
 #[cfg(test)]
 pub(crate) use types::{blend_looks, unread_lookups};
 pub(super) use types::{blend_mode, blend_name};
@@ -508,6 +510,31 @@ pub(crate) fn read_program(data: &[u8], page_art: bool, ai_file: bool, names: Na
 
 fn read_with(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     with_known_black(|mode| Reader::read_as(large_canvas, page_art, || Reader::boxed(data, names, &[], mode)))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_PLACED_DOCUMENT_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with a test limit for the bytes of an included placed file.
+#[cfg(test)]
+pub(crate) fn with_placed_document_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    TEST_PLACED_DOCUMENT_LIMIT.with(|budget| {
+        let previous = budget.replace(Some(limit));
+        let out = f();
+        budget.set(previous);
+        out
+    })
+}
+
+/// The most bytes the reader keeps for an included placed file.
+fn placed_document_limit() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = TEST_PLACED_DOCUMENT_LIMIT.get() {
+        return limit;
+    }
+    MAX_PLACED_DOCUMENT
 }
 
 /// What `read` reads, given the color mode to take for a header that doesn't give one. Without
@@ -2083,7 +2110,11 @@ impl<'a> Reader<'a> {
                     let sep = d.and_then(|d| self.line_end_before(d));
                     if let Some(p) = self.place.as_mut() {
                         p.broken |= d.is_none();
-                        p.document = d.filter(|d| d.len() <= MAX_PLACED_DOCUMENT).map(|d| included_document(d, hidden, sep));
+                        if let Some(body) = d.filter(|d| !d.is_empty()) {
+                            p.broken |= p.included;
+                            p.included = true;
+                            p.document = (body.len() <= placed_document_limit()).then(|| included_document(body, hidden, sep));
+                        }
                     }
                 }
             }

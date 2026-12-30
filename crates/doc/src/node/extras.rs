@@ -86,6 +86,14 @@ pub struct WovenPart {
     pub level: usize,
 }
 
+/// The paints of a text run that a part of clipping type does not paint
+/// ([`NodeExtras::hidden_text_paints`]). `Paint::None` for a paint that the part has or the run lacks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HiddenTextPaint {
+    pub fill: vectorcraft_color::Paint,
+    pub stroke: vectorcraft_color::Paint,
+}
+
 /// How the images that Transform effects place are counted and blended for an object in evaluated
 /// art ([`NodeExtras::image_marks`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,6 +322,10 @@ pub struct NodeExtras {
     /// reach: its glyph outlines get a hidden stroke for each character with a stroke weight above 0.
     /// Documents do not save this flag.
     pub hidden_text_strokes: bool,
+    /// The paints that the fills or the strokes of clipping type ([`Node::clip_paint`]) do not paint, for
+    /// each run, when a live-effect plug-in of the type is given them: its glyph outlines get them as
+    /// hidden fills and strokes. Empty otherwise. Documents do not save them.
+    pub hidden_text_paints: Vec<HiddenTextPaint>,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off,
     /// a coarse image of an EPS). A colorized image drawn reduced is smoothed all the same.
@@ -481,8 +493,9 @@ pub struct NodeExtras {
     pub raised_copy: bool,
     /// The group holds the flat pieces of one object with a visible 3D effect: type as its outlines, a
     /// path with a pattern fill as its tiles, a blend as its keys and steps, an envelope as its bent
-    /// art, a repeat as its copies. The object's Pathfinder effects combine the faces built from the
-    /// pieces, and leave the pieces apart when none can be built. Documents do not save it.
+    /// art, a repeat as its copies, or another live object as its art. The object's Pathfinder effects
+    /// combine the faces built from the pieces, and leave the pieces apart when none can be built.
+    /// Documents do not save it.
     pub object_pieces: bool,
     /// The object is the outlines of type that an envelope bends, or one of them. A 3D effect builds
     /// the faces of the group as those of one object, as it does for the type outside an envelope.
@@ -583,6 +596,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     open_outline: false,
     woven: Vec::new(),
     hidden_text_strokes: false,
+    hidden_text_paints: Vec::new(),
     pixelated: false,
     shaper: None,
     graphic_style: None,

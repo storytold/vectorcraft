@@ -26,6 +26,7 @@ use super::super::flatten::{
     see_through_images,
 };
 use super::super::links::{LinkBase, LinkPaths};
+use super::super::rasterfx::MovedImages;
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, recorded_switch_or, str_param, switch_or, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
 use crate::EngineError;
@@ -931,7 +932,7 @@ fn painted_along(paint: &Appearance, closed: bool, n: &Node, m: &Measure) -> Dra
     if matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. }) {
         return painted_along_clip(paint, closed, n, m);
     }
-    let joined = open_fills::joins_members(n);
+    let joined = open_fills::joins_members(Some(symbols.document()), n);
     if matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) && !joined {
         // The original shapes of a Shaper group, which draw nothing themselves, are painted too.
         return n.children().into_iter().flatten().fold(Drawn::Nothing, |acc, c| acc.join(painted_along(paint, closed, c, m)));
@@ -1182,8 +1183,7 @@ fn page_regions(doc: &Document, opts: &PdfOptions) -> Vec<craft_geom::Rect> {
 
 /// The hidden objects that a PDF of `doc` with `opts` writes.
 fn hidden_artwork(cmd: &str, doc: &Document, opts: &PdfOptions) -> Result<super::export::HiddenArtwork> {
-    let layers = vectorcraft_pdf::writes_hidden_layers(doc, opts).map_err(|e| pdf_error(cmd, e))?;
-    Ok(if layers { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted })
+    super::super::rasterfx::pdf_hidden_artwork(doc, opts).map_err(|e| pdf_error(cmd, e))
 }
 
 /// [`encode`] the pages of `doc`, carrying `native()` as the editing data (a `.ai` file: the
@@ -1297,8 +1297,9 @@ fn encode_carrying_at(
     let regions = page_regions(doc, &opts);
     let art = pdf_art(doc, &set);
     let hidden = hidden_artwork(cmd, doc, &opts)?;
+    let _written = super::super::rasterfx::WrittenHidden::enter(hidden);
     // Count the type the pages draw, leaving out hidden type the file doesn't write.
-    let substituted = crate::cmd::fonts::substitution_warning(&art, &art.layers, Some(&regions), hidden);
+    let substituted = crate::cmd::fonts::export_font_warnings(&art, &art.layers, Some(&regions), hidden);
     // The flattener and the pages prepare the raster effects of more art than the pages show (the
     // other artboards): the warnings cover the art they write.
     // The pages write the objects within 1 pt of their area.
@@ -1309,12 +1310,15 @@ fn encode_carrying_at(
         &shown,
         hidden,
         || write_pages(cmd, &art, opts, p, &regions, hidden),
-        // Count layers at 0% opacity when they knock out art below them.
+        // In a knockout page the layers at 0% opacity are flattened too: they remove the art below them.
         |written| {
             let (_, options, ..) = written.as_ref().ok()?;
-            options.as_ref().map(|o| (o.line_art_ppi.min(o.gradient_ppi), false))
+            let knocks = art.layers_in_knockout_page();
+            options.as_ref().map(|o| (o.line_art_ppi.min(o.gradient_ppi), !art.layers.iter().any(|l| knocks(l.id))))
         },
         |art| {
+            let moved = moved_images(art, &set);
+            let art = moved.as_ref().map_or(art, |m| &m.doc);
             let (flat, ..) = flatten_for(cmd, art, &set, p, &regions).ok()?;
             // As in write_pages, crop the art to the exact page areas before preparing raster effects.
             let prepared = {
@@ -1334,7 +1338,7 @@ fn encode_carrying_at(
                     },
                 }
             };
-            prepared.or(flat)
+            prepared.or(flat).or_else(|| moved.map(|m| m.doc))
         },
     );
     let (r, flattened, flat_notes, fallback) = written?;
@@ -1388,14 +1392,14 @@ fn encode_carrying_at(
         super::encode::add_note(&mut notes, Note::loss(w));
     }
     notes.extend(r.setting_notes.into_iter().map(Note::setting));
-    notes.extend(substituted.map(Note::loss));
+    notes.extend(substituted.into_iter().map(Note::loss));
     Ok((r.bytes, notes))
 }
 
 /// The PDF pages `opts` export of `doc`, the art they draw ([`pdf_art`]), over `regions`: its
-/// transparency flattened when the file needs that ([`flatten_for`]), then its raster effects drawn
-/// and the pages written, with the links of the objects as they are before flattening. → the written
-/// file, the flattener's options when it flattened, what the flattening reports ([`OutputNotes`]),
+/// transparency flattened when the file needs that ([`moved_images`], [`flatten_for`]), then its raster
+/// effects drawn and the pages written, with the links of the objects as they are before flattening. →
+/// the written file, the flattener's options when it flattened, what the flattening reports ([`OutputNotes`]),
 /// and whether the flattening drew a complex stroke without trimming it. `hidden` names the hidden
 /// objects the pages hold.
 fn write_pages(
@@ -1410,18 +1414,38 @@ fn write_pages(
     let doc = &*doc.without_template_sublayers();
     // The transparency flattener can extend an opaque image and its clip past the source art.
     // Select the artwork for raster effects after those edges have been generated.
-    let (flat, fallback) = with_lobe_fallback(|| flatten_for(cmd, doc, &opts.settings, p, regions));
+    let ((moved, flat), fallback) = with_lobe_fallback(|| {
+        let moved = moved_images(doc, &opts.settings);
+        let flat = flatten_for(cmd, moved.as_ref().map_or(doc, |m| &m.doc), &opts.settings, p, regions);
+        (moved, flat)
+    });
     let (flat, flattened, flat_notes) = flat?;
     vectorcraft_doc::cancel::check()?;
-    let artwork = super::export::trim_raster_export_source(flat.as_ref().unwrap_or(doc), regions);
+    let unflattened = moved.as_ref().map_or(doc, |m| &m.doc);
+    let artwork = super::export::trim_raster_export_source(flat.as_ref().unwrap_or(unflattened), regions);
     // PDF 1.3 links use unflattened artwork cropped to the page regions.
-    if flat.is_some() {
+    if flat.is_some() || moved.is_some() {
         opts.links_from = Some(super::export::trim_raster_export_source(doc, regions).into_owned());
     }
     let (mut r, lost) = super::super::rasterfx::export_pdf_noting(&artwork, &opts).map_err(|e| pdf_error(cmd, e))?;
     // The PDF writer finds only the finished pixels of raster effects.
     lost.note_over(&artwork, Some(regions), hidden, false, &mut r.warnings);
+    // The objects that `moved` left with too many turned images are left again here, and it tells of them.
+    if moved.is_none() {
+        lost.note_unturned(&artwork, Some(regions), hidden, false, &mut r.warnings);
+    }
+    drop(artwork);
+    if let Some(moved) = moved {
+        r.warnings.extend(moved.pdf_warnings(doc, regions, hidden, &opts).map_err(|e| pdf_error(cmd, e))?);
+    }
     Ok((r, flattened, flat_notes, fallback))
+}
+
+/// `doc` with the Rasterize images that Transform effects move in their places, for a file with the
+/// settings `set` whose transparency is flattened ([`flatten_for`]). `None` for other files, whose
+/// images are made as the pages are written, and when there is no such image.
+fn moved_images(doc: &Document, set: &PdfSettings) -> Option<MovedImages> {
+    if set.pdf13() { MovedImages::of(doc) } else { None }
 }
 
 /// The flattener preset of PDF 1.3 files whose `flattenerPreset` is empty.
@@ -1547,6 +1571,7 @@ pub(super) fn without_left_out(nodes: &[Arc<Node>], non_printing: bool) -> Optio
 
 fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    super::export::own_format(C, p, "pdf", &[])?;
     if let Some(path) = str_param(p, "path") {
         super::check_not_lossy_overwrite(s.doc()?, path, p, C)?;
     }

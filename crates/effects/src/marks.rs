@@ -1479,20 +1479,14 @@ mod tests {
     }
 
     /// The marks of a copy stay told apart from its shapes when the pieces get ids of their own, but for a
-    /// copy with the id 0 of an object with Crop Marks, whose marks were not told apart before. Characters
-    /// with the id 0 carry the marks of their frame.
+    /// copy with the id 0 that is not marked as carrying them, whose marks were not told apart before.
     #[test]
     fn marks_stay_told_apart_under_ids_of_their_own() {
         let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
-        for (id, framed, told) in [(7, true, true), (0, true, true), (7, false, true), (0, false, false)] {
-            let mut copy = if framed {
-                with_frame_marks(square(id), Arc::new(square(id)))
-            } else {
-                let mut marks = Node::group(NodeId(id), vec![Arc::new(square(id))]);
-                marks.name = Some(TrimMarks::GROUP_NAME.into());
-                with_marks(square(id), Some(marks))
-            };
-            let what = format!("id {id}, marks of a type frame: {framed}");
+        for (id, carries, told) in [(7, true, true), (7, false, true), (0, true, true), (0, false, false)] {
+            let mut copy = with_frame_marks(square(id), Arc::new(square(id)));
+            copy.extras_mut().carries_marks = carries;
+            let what = format!("id {id}, marked as carrying them: {carries}");
             assert_eq!(is_marked_copy(&copy), told, "{what}, the ids that the pieces share");
             assert_eq!(copy_in_marks(&copy).is_some(), told, "{what}, the copy in its marks");
             crate::keep_pieces_told(&mut copy);

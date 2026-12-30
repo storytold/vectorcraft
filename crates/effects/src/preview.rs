@@ -3949,13 +3949,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// symbol instances, also `None` when the art shows symbols with 9-slice guides, and when a place
     /// changes the layout of a Repeat in it or the live corners in a symbol that it shows.
     fn shrunk_image_art(&self, n: &Node) -> Option<Node> {
-        let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-        if !can_paint_stroke(n)
-            || !n.appearance.effects.iter().any(|e| e.visible && e.id == crate::RASTERIZE)
-            || (!path && has_transform_art(n))
-            || has_solid(n)
-            || has_revolve(n)
-        {
+        if !can_paint_stroke(n) || !n.appearance.effects.iter().any(|e| e.visible && e.id == crate::RASTERIZE) || has_solid(n) || has_revolve(n) {
             return None;
         }
         let group;
@@ -3974,6 +3968,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let at = rasterize_stage(placing)?;
         let by_effects = strokes_enlarged_by(at.iter().filter_map(|&i| placing.appearance.effects.get(i)), stage.maps.len());
+        let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
         let mut art = self.art_in_image(&stage.node)?;
         if !path {
             // The image scales as pixels, so live corners scale with their paths.

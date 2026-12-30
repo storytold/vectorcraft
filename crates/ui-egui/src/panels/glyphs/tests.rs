@@ -1832,6 +1832,7 @@ fn type_tool_glyph_insertion_reports_font_substitution() {
         app.ui.glyphs_font = Some(("Unavailable Glyph Family 11735".into(), "Regular".into()));
         let reply = insert(&mut app, 'B').unwrap();
         assert!(reply["warning"].as_str().unwrap().contains("Unavailable Glyph Family 11735"));
+        assert_eq!(reply["warningDetails"], json!([reply["warning"]]));
         assert!(app.ui.status.contains("Unavailable Glyph Family 11735"), "{}", app.ui.status);
         let face = FontDb::global().face(ALIASED_JOINING_FAMILY, "Regular").unwrap();
         insert_character(&mut app, &face, '\u{FE91}', face.glyph_for('\u{FE91}'));

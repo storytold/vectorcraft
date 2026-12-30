@@ -124,6 +124,41 @@ fn transparency_stays_on_rows_that_overprint_or_feed_a_white_rasterize() {
     }
 }
 
+/// The groups that wait for the faces of their 3D effect are settled wherever a document keeps art: a
+/// square's Pathfinder effect stays on, and that of an empty group, whose 3D effect builds nothing, goes.
+#[test]
+fn waiting_groups_are_settled_in_all_the_art_of_a_document() {
+    let mut from = Node::new(NodeId(1), NodeKind::Blend { children: vec![], spec: Default::default() });
+    from.appearance.effects = vec![fx(crate::EXTRUDE, json!({})), fx("pathfinder.add", json!({}))];
+    let waiting = |id: u64, members: Vec<Arc<Node>>| {
+        let mut group = Node::group(NodeId(id), members);
+        group.take_effects_as_group(&from);
+        assert!(group.awaits_faces());
+        Arc::new(group)
+    };
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let art = |id: u64| {
+        let square = Node::path(NodeId(id + 1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look.clone());
+        Arc::new(Node::group(NodeId(id), vec![waiting(id + 2, vec![Arc::new(square)]), waiting(id + 3, vec![])]))
+    };
+    let mut d = doc_with(Arc::unwrap_or_clone(art(100)));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: art(200) });
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Art", vec![art(300)]));
+    d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Art".into(), art: art(400) });
+    settle_document_pieces(&mut d);
+    let layer = d.layers[0].children().unwrap()[0].clone();
+    let roots = [("layer", layer), ("symbol", d.symbols[0].art.clone()), ("pattern", d.patterns[0].art[0].clone())];
+    for (what, root) in roots.into_iter().chain([("graph design", d.graph_designs[0].art.clone())]) {
+        let effects = |i: usize| {
+            let group = &root.children().unwrap()[i];
+            assert!(!group.extras().object_pieces, "{what}");
+            group.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(effects(0), [crate::EXTRUDE, "pathfinder.add"], "{what}: a square");
+        assert_eq!(effects(1), [crate::EXTRUDE], "{what}: an empty group");
+    }
+}
+
 #[test]
 fn plain_documents_are_not_copied() {
     let mut d = Document::new(100.0, 100.0);
@@ -180,6 +215,21 @@ fn path_fills(d: &Document) -> Vec<Color> {
             && let Some(c) = n.appearance.fill_paint().color()
         {
             out.push(c);
+        }
+    });
+    out
+}
+
+/// The fill colors of the paths under the layers of `d`, in paint order, with the color of each stop of
+/// their gradient fills.
+fn fill_and_stop_colors(d: &Document) -> Vec<Color> {
+    let mut out = vec![];
+    d.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            match n.appearance.fill_paint() {
+                Paint::Gradient(paint) => out.extend(paint.gradient.stops.iter().map(|stop| stop.color)),
+                paint => out.extend(paint.color()),
+            }
         }
     });
     out
@@ -529,10 +579,16 @@ fn a_repeated_instance_with_a_vector_bevel_has_no_facets_on_the_canvas() {
     let mut d = doc_with(moved.clone());
     add_symbol(&mut d, "Mark", blue_square(2, 10.0));
     let art = crate::drawn_container(Some(&d), &moved).unwrap();
+    // The canvas reshapes each instance that the Repeat keeps as it draws it.
+    let mark = &d.symbol("Mark").unwrap().art;
     let (mut paths, mut beveled) = (0, 0);
-    art.walk(&mut |n| {
+    let mut count = |n: &Node| {
         paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
         beveled += usize::from(crate::has_vector_bevel(n));
+    };
+    art.walk(&mut |n| match n.kind {
+        NodeKind::SymbolInstance { .. } => crate::reshape(Some(&d), n, Some(&**mark)).expect("the instance is reshaped").walk(&mut count),
+        _ => count(n),
     });
     assert!(paths > 0, "the Repeat draws the square");
     assert_eq!(beveled, 0);
@@ -755,17 +811,8 @@ fn an_adjustment_recolors_the_fallback_faces_of_rendered_revolve() {
         let d = doc_with(adjusted.clone());
         assert!(adjusts_evaluated_art(Some(&d), &adjusted));
         // Smooth shading gives a lit face a gradient.
-        let face_colors = |d: &Document| {
-            let mut out = vec![];
-            bake_document(d).unwrap().walk(|n| match n.appearance.fill_paint() {
-                Paint::Solid { color, .. } => out.push(color),
-                Paint::Gradient(g) => out.extend(g.gradient.stops.iter().map(|s| s.color)),
-                _ => {}
-            });
-            out
-        };
-        let inverted = face_colors(&d);
-        let plain = face_colors(&doc_with(plain));
+        let inverted = fill_and_stop_colors(&bake_document(&d).unwrap());
+        let plain = fill_and_stop_colors(&bake_document(&doc_with(plain)).unwrap());
         let shades: std::collections::BTreeSet<_> = plain.iter().map(Color::to_hex).collect();
         assert!(shades.len() > 1, "{shades:?}");
         assert_eq!(inverted.len(), plain.len());
@@ -3369,6 +3416,10 @@ fn place_symbol_s() -> Restore {
         most_nodes: 1_000,
         layers: ALL.into(),
         masks: Default::default(),
+        graphics: Default::default(),
+        inline_moves: Default::default(),
+        symbol_names: Default::default(),
+        graphic_objects: Default::default(),
         live_masks: Default::default(),
         in_tiles: Default::default(),
         clip_elements: Default::default(),
@@ -3451,6 +3502,10 @@ fn placing_no_symbols(layers: WrittenLayers) -> Placing {
         most_nodes: u64::MAX,
         layers: layers.into(),
         masks: Default::default(),
+        graphics: Default::default(),
+        inline_moves: Default::default(),
+        symbol_names: Default::default(),
+        graphic_objects: Default::default(),
         live_masks: Default::default(),
         in_tiles: Default::default(),
         clip_elements: Default::default(),
@@ -5339,6 +5394,22 @@ fn a_distorted_repeater_in_a_placed_document_is_baked_as_its_file_shows_it() {
             assert!(!found(&out.with_placed_art(), &n), "{what}: prepared again");
         }
     }
+}
+
+/// The pieces that baking makes of a placed file get ids past those of the objects in the file.
+#[test]
+fn baking_a_placed_file_gives_out_no_id_of_the_file() {
+    let mut d = doc_with(Node::group(NodeId(700), vec![]));
+    assert!(d.clone().alloc_id() < NodeId(20_000));
+    let key = "repeater-high-ids";
+    let art = Node::group(NodeId(899), vec![Arc::new(distorted_repeater(20_000))]);
+    let n = placed_in(&mut d, key, 701, Affine::IDENTITY, (Document::new(100.0, 100.0), art));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    let mut out = bake(&d, None).unwrap();
+    assert!(!holds_live(out.baked_placed_art(key).unwrap()));
+    // The square in the Repeater and its boundary have the two ids after its own.
+    assert!(out.alloc_id() > NodeId(20_002));
 }
 
 /// The art of a file placed in a placed file is baked for the name that the document has it under.
@@ -7945,6 +8016,23 @@ fn the_instances_an_object_shows_include_the_hidden_keys_of_a_blend() {
         shown_instances(&group, false, WrittenLayers { hidden_objects, ..Default::default() }, &mut |_, name| names.push(name.to_owned()));
         assert_eq!(names, shown, "hidden objects written: {hidden_objects}");
     }
+}
+
+/// A Pathfinder operation takes in the inline graphics of type as it does instances, so a symbol whose type
+/// shows a distorted Repeater inline counts as one that shows it, and type at 0% opacity shows none.
+#[test]
+fn the_symbols_an_object_shows_include_the_inline_graphics_of_type() {
+    let typed = |id: u64, name: &str| showing_inline(id, vec![vectorcraft_doc::InlineArt::new(name)]);
+    let clear = Node { opacity: 0.0, ..typed(812, "Clear") };
+    let group = Node::group(NodeId(820), vec![Arc::new(typed(811, "Inline")), Arc::new(shows("Member")), Arc::new(clear)]);
+    let mut names = vec![];
+    shown_instances(&group, false, WrittenLayers::default(), &mut |_, name| names.push(name.to_owned()));
+    assert_eq!(names, ["Inline", "Member"]);
+
+    let mut d = doc_with_copies();
+    d.symbols.push(symbol("Typed", typed(813, "Copies")));
+    d.symbols.push(symbol("Clear", Node { opacity: 0.0, ..typed(814, "Copies") }));
+    assert_eq!(repeater_symbols(&d, WrittenLayers::default()).shown, HashSet::from(["Copies", "Outer", "Typed"].map(String::from)));
 }
 
 /// The Repeaters of an instance with an effect in perspective, or with one on its fill or stroke, take from
@@ -11595,6 +11683,270 @@ fn opened_clips_tell_whether_a_group_around_them_paints_their_shape() {
         let placed = placed_in(&mut d, "holds-painted-group", 710, Affine::IDENTITY, (outer, group(726, look, vec![inner])));
         d.insert(Some(d.layers[0].id), 1, placed).unwrap();
         assert_eq!(opened(&d), [painted]);
+    }
+}
+
+/// Type `id` that shows each of `graphics` inline, twice the size of its characters.
+fn showing_inline(id: u64, graphics: Vec<vectorcraft_doc::InlineArt>) -> Node {
+    let mut text = TextObject::point(Point::new(10.0, 40.0), "A", CharStyle::default());
+    text.xf = craft_geom::Affine::scale(2.0);
+    text.runs.extend(graphics.into_iter().map(|art| vectorcraft_doc::TextRun::inline(art, CharStyle::default())));
+    Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
+}
+
+/// The symbols that type `n` shows inline in `d`, each with the box of its art where the type draws it.
+fn inline_art(d: &Document, n: &Node) -> Vec<(String, Rect)> {
+    let NodeKind::Text(t) = &n.kind else { panic!("expected type") };
+    let t = d.inline_resolved(t);
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let shown = laid.inlines.iter().map(|graphic| {
+        let name = t.runs[graphic.run].inline.as_ref().unwrap().symbol.clone();
+        let mut art = Node::clone(&d.symbols.iter().find(|s| s.name == name).unwrap().art);
+        d.inline_placement(&name, t.xf * graphic.xf).place(&mut art);
+        (name, art.geometric_bounds().unwrap())
+    });
+    shown.collect()
+}
+
+/// Type shows the art of an inline graphic with the effects in it applied at the size the type gives it, as
+/// the canvas does: a Transform effect moves the scaled art its 100 pt. Graphics of the same size share one
+/// symbol, and the symbol of the document keeps its art.
+#[test]
+fn placing_symbols_bakes_the_art_of_inline_graphics_at_their_size() {
+    use vectorcraft_doc::InlineArt;
+    let small = InlineArt { scale: 0.5, ..InlineArt::new("S") };
+    let mut d = doc_with(showing_inline(900, vec![InlineArt::new("S"), InlineArt::new("S"), small]));
+    add_symbol(&mut d, "S", moved_square(800));
+
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let unmoved = inline_art(&d, d.node(NodeId(900)).unwrap());
+    let shown = inline_art(&out, out.node(NodeId(900)).unwrap());
+    assert_eq!((unmoved.len(), shown.len()), (3, 3));
+    for ((_, before), (name, after)) in unmoved.iter().zip(&shown) {
+        assert!(near_rect(*after, *before + craft_geom::Vec2::new(100.0, 0.0)), "{name}: {before:?} to {after:?}");
+    }
+    assert_eq!(shown[0].0, shown[1].0);
+    assert_ne!(shown[0].0, shown[2].0);
+    assert_eq!(out.symbols.len(), 3);
+    assert_eq!(out.symbols[0].art.appearance.effects.len(), 1);
+}
+
+/// Inline graphics of symbols with different natural sizes get separate baked art even when they share the source art.
+#[test]
+fn inline_graphics_of_symbols_with_shared_art_bake_separately() {
+    use vectorcraft_doc::{InlineArt, SYMBOL_SIZES, Symbol};
+
+    // Both graphics fit the same cap height, so the type scales the larger symbol half as much.
+    let mut d = doc_with(showing_inline(900, vec![InlineArt::new("Small"), InlineArt::new("Large")]));
+    let art = Arc::new(moved_square(800));
+    d.symbols.push(Symbol { name: "Small".into(), art: art.clone(), dynamic: false });
+    d.symbols.push(Symbol { name: "Large".into(), art, dynamic: false });
+    d.unknown.insert(SYMBOL_SIZES.into(), json!({"Small": [20, 20], "Large": [40, 40]}));
+
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let names: Vec<_> = inline_symbols(out.node(NodeId(900)).unwrap()).collect();
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], names[1]);
+    assert!(names.iter().all(|name| out.symbols.iter().skip(d.symbols.len()).any(|s| s.name == *name)));
+}
+
+/// Generating a symbol for an inline graphic leaves a separate graphic of a missing symbol unresolved.
+#[test]
+fn baking_inline_graphics_keeps_missing_symbols_missing() {
+    use vectorcraft_doc::InlineArt;
+
+    let mut d = doc_with(showing_inline(900, vec![InlineArt::new("S"), InlineArt::new("S 1")]));
+    add_symbol(&mut d, "S", moved_square(800));
+
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let names: Vec<_> = inline_symbols(out.node(NodeId(900)).unwrap()).collect();
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], "S");
+    assert_eq!(names[1], "S 1");
+    assert!(out.symbols.iter().all(|s| s.name != names[1]));
+}
+
+/// Inline graphics at different positions keep separate baked art when a nested mask stays in place.
+#[test]
+fn inline_graphics_with_an_unlinked_mask_bake_at_each_position() {
+    use vectorcraft_doc::{InlineArt, OpacityMask};
+
+    let text = showing_inline(900, vec![InlineArt::new("S"), InlineArt::new("S")]);
+    let mut d = doc_with(text);
+    let mut art = moved_square(800);
+    let mut mask = OpacityMask::new(moved_square(801), false);
+    mask.linked = false;
+    art.extras_mut().mask = Some(Box::new(mask));
+    add_symbol(&mut d, "S", Node::group(NodeId(802), vec![Arc::new(art)]));
+
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let names: Vec<_> = inline_symbols(out.node(NodeId(900)).unwrap()).collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.iter().all(|name| *name != "S"));
+    assert_ne!(names[0], names[1]);
+}
+
+/// Inline graphics share baked art only when their effects move with them.
+#[test]
+fn inline_graphics_with_page_position_effects_bake_at_each_position() {
+    use vectorcraft_doc::InlineArt;
+
+    let cases = [
+        (crate::addons::halftone::HALFTONE, false),
+        ("video.deinterlace", false),
+        ("pixelate.colorHalftone", true),
+        ("sketch.halftonePattern", true),
+    ];
+    for (id, shares) in cases {
+        for layer in ["object", "fill", "stroke"] {
+            let mut art = moved_square(800);
+            let look = &mut art.appearance;
+            let effects = match layer {
+                "fill" => &mut look.fill_mut().unwrap().effects,
+                "stroke" => &mut look.stroke_mut().unwrap().effects,
+                _ => &mut look.effects,
+            };
+            effects.push(fx(id, json!({})));
+            let mut d = doc_with(showing_inline(900, vec![InlineArt::new("S"), InlineArt::new("S")]));
+            add_symbol(&mut d, "S", art);
+
+            let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+            let names: Vec<_> = inline_symbols(out.node(NodeId(900)).unwrap()).collect();
+            assert_eq!(names.len(), 2);
+            assert!(names.iter().all(|name| *name != "S"), "{id} on {layer}");
+            assert_eq!(names[0] == names[1], shares, "{id} on {layer}");
+        }
+    }
+}
+
+/// A collapsed inline graphic leaves the placed and dropped art allowances alone.
+#[test]
+fn a_collapsed_inline_graphic_spends_no_placed_art_allowance() {
+    let mut d = Document::new(100.0, 100.0);
+    add_symbol(&mut d, "S", moved_square(800));
+    let placing = Rc::new(placing_no_symbols(ALL));
+    let counts = (5, 7);
+    let _restore = Restore(
+        PLACING.with(|p| p.replace(Some(placing.clone()))),
+        PLACED_NODES.replace(counts.0),
+        DROPPED_NODES.replace(counts.1),
+        LEVEL.get(),
+        UNWRITTEN.get(),
+        COUNTING.get(),
+        CLIPPING_PATH.get(),
+        DRAWN_HEIGHTS.with(|heights| heights.take()),
+    );
+    let placement = d.inline_placement("S", craft_geom::Affine::scale_non_uniform(1.0, 0.0));
+
+    assert!(graphics::symbol_for(&mut d, &placing, "S", placement).is_none());
+    assert_eq!((PLACED_NODES.get(), DROPPED_NODES.get()), counts);
+}
+
+/// A discarded bake removes the inline symbols it adds and keeps those made before it.
+#[test]
+fn discarding_a_bake_removes_its_inline_symbols_and_sizes() {
+    use vectorcraft_doc::InlineArt;
+
+    let mut d = Document::new(100.0, 100.0);
+    add_symbol(&mut d, "S", moved_square(800));
+    d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), json!({"S": [30, 20]}));
+    let placing = Rc::new(Placing { symbols: HashSet::from(["S".into()]), ..placing_no_symbols(ALL) });
+    let _restore = Restore(PLACING.with(|p| p.replace(Some(placing.clone()))), 0, 0, 0, false, false, false, OnceCell::new());
+    let show = |d: &mut Document, scale| {
+        let text = showing_inline(900, vec![InlineArt { scale, ..InlineArt::new("S") }]);
+        let baked = graphics::bake_inline_graphics(d, &text).unwrap();
+        inline_symbols(&baked).next().unwrap().to_owned()
+    };
+    let kept = show(&mut d, 1.0);
+    let attempt = copies::ImageAdditions::start(&d);
+    let dropped = show(&mut d, 0.5);
+    assert_ne!(dropped, kept);
+    assert!(d.inline_art_bounds(&dropped).is_some());
+    let natural = d.symbol_natural_xf("S");
+    assert_eq!([&kept, &dropped].map(|name| d.symbol_natural_xf(name)), [natural; 2]);
+    attempt.discard(&mut d);
+
+    assert_eq!(d.symbols.len(), 2);
+    assert_eq!(d.inline_art_bounds(&dropped), None);
+    assert_eq!([&kept, &dropped].map(|name| d.symbol_natural_xf(name)), [natural, craft_geom::Affine::IDENTITY]);
+    assert_eq!(placing.graphics.borrow().len(), 1);
+    assert!(!placing.graphic_objects.borrow().contains_key(&dropped));
+    assert_eq!(show(&mut d, 1.0), kept);
+}
+
+/// Type that paints as the clipping path of a clip group draws its inline graphics with that paint, so they
+/// show baked art. Those of type without a paint, or in a clip group that is a clipping path itself, draw
+/// nothing and keep their symbol.
+#[test]
+fn placing_symbols_bakes_the_inline_graphics_of_type_that_paints_as_a_clipping_path() {
+    let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art()));
+    let clipped = |id, mut clip: Node| {
+        clip.set_clipping_path(true);
+        Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(clip), square(id + 1)], clip: true })
+    };
+    for (painted, clips, own) in [(true, false, true), (false, false, false), (true, true, false)] {
+        let mut text = showing_inline(900, vec![vectorcraft_doc::InlineArt::new("S")]);
+        if let NodeKind::Text(t) = &mut text.kind {
+            for run in &mut t.runs {
+                run.style.fill = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+            }
+        }
+        let mut group = clipped(910, text);
+        if clips {
+            group = clipped(920, group);
+        }
+        let mut d = doc_with(group);
+        add_symbol(&mut d, "S", moved_square(800));
+
+        let out = bake_document_placing_symbols(&d, true, ALL).unwrap_or_else(|| d.clone());
+        let text = out.node(NodeId(900)).unwrap();
+        let what = format!("painted: {painted}, in a clipping path: {clips}");
+        assert!(text.is_clipping_path(), "{what}");
+        let name = inline_symbols(text).next().unwrap();
+        assert_eq!(name != "S", own, "{what}");
+        let art = &out.symbols.iter().find(|s| s.name == name).unwrap().art;
+        assert_eq!(art.appearance.effects.is_empty(), own, "{what}");
+    }
+}
+
+/// The type in the art of a symbol that other type shows inline shows its own graphics baked too.
+#[test]
+fn placing_symbols_bakes_inline_graphics_in_inline_graphics() {
+    use vectorcraft_doc::InlineArt;
+    let mut d = doc_with(showing_inline(900, vec![InlineArt::new("Outer")]));
+    add_symbol(&mut d, "Inner", moved_square(800));
+    add_symbol(&mut d, "Outer", showing_inline(801, vec![InlineArt::new("Inner")]));
+
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let shown = |n: &Node| {
+        let name = inline_symbols(n).next().unwrap().to_string();
+        out.symbols.iter().find(|s| s.name == name).unwrap()
+    };
+    let outer = shown(out.node(NodeId(900)).unwrap());
+    assert_ne!(outer.name, "Outer");
+    let inner = shown(&outer.art);
+    assert_ne!(inner.name, "Inner");
+    assert!(inner.art.appearance.effects.is_empty());
+
+    // The type in the art and the square that it shows take two objects from the limit.
+    for (most, own) in [(1, false), (2, true)] {
+        let out = bake(&d, Some((true, most, ALL))).unwrap_or_else(|| d.clone());
+        let name = inline_symbols(out.node(NodeId(900)).unwrap()).next().unwrap();
+        let shown = &out.symbols.iter().find(|s| s.name == name).unwrap().art;
+        assert_eq!(inline_symbols(shown).next().unwrap() != "Inner", own, "room for {most} objects");
+    }
+}
+
+/// Inline graphics take their art from the objects that the art of symbol instances can have, and one that
+/// does not fit keeps the symbol it shows.
+#[test]
+fn inline_graphics_keep_to_the_limit_on_placed_art() {
+    let mut d = doc_with(showing_inline(900, vec![vectorcraft_doc::InlineArt::new("S")]));
+    add_symbol(&mut d, "S", moved_square(800));
+    for (most, own) in [(0, false), (1, true)] {
+        let out = bake(&d, Some((true, most, ALL))).unwrap_or_else(|| d.clone());
+        let name = inline_symbols(out.node(NodeId(900)).unwrap()).next().unwrap();
+        assert_eq!(name != "S", own, "room for {most} objects");
     }
 }
 

@@ -10,8 +10,8 @@ use vectorcraft_doc::{ColorMode, Document, NodeId};
 
 use super::super::{EngineError, Result, Session, fileio, ids_param};
 use super::{
-    EmbedLinks, FileOf, Group, ImageReads, LinkBase, LinkPaths, LinkPlace, Places, Read, ShownInks, Status, groups, groups_apart, is_unread,
-    link_place, places_of, probe, read_image, read_page, stale, with_brush_art, with_other_relatives,
+    EmbedLinks, FileOf, Found, Group, ImageReads, LinkBase, LinkPaths, LinkPlace, Places, Read, ShownInks, Status, groups, groups_apart,
+    groups_to_read, link_place, places_of, probe, read_image, read_page, split_images, stale, with_brush_art, with_other_relatives,
 };
 
 pub(super) const CMD: &str = "links.update";
@@ -46,8 +46,6 @@ impl FilePlaces {
 /// document.
 pub(super) struct FileToUpdate {
     pub(super) group: Group,
-    /// Whether it is a placed document whose file was never read ([`is_unread`]).
-    unread: bool,
     /// Whether the document does not have the file's content ([`stale`]).
     stale: bool,
     inks: ShownInks,
@@ -70,7 +68,6 @@ impl FileToUpdate {
     ) -> Vec<Self> {
         let shows_own = d.color_mode != ColorMode::Cmyk;
         let of = |group: Group| Self {
-            unread: group.document.is_some() && is_unread(d, &group.link, &group.key, true),
             stale: stale(d, &group),
             inks: ShownInks { through: Arc::clone(policies.color_settings()), own: group.own_profile && shows_own },
             group,
@@ -84,22 +81,34 @@ impl FileToUpdate {
 
     /// Whether `other`, with the same [`UpdateOf`] and color settings, reads the same.
     fn reads_as(&self, other: &Self) -> bool {
-        let of = |f: &Self| (f.group.document, f.unread, f.stale, f.inks.own);
+        // An EPS file is read apart for the images that can show it as a document and for those that can't.
+        let image_only = |g: &Group| (g.images_only.is_empty(), g.images_only.len() == g.ids.len());
+        let of = |f: &Self| (f.group.document, image_only(&f.group), f.stale, f.inks.own);
         self.group.link == other.group.link && of(self) == of(other)
     }
 
     /// Finds the file from `base` and reads it. An unchanged file whose content the document has is
-    /// read only when it was `asked` for.
-    pub(super) fn read(&self, base: LinkBase, asked: bool, reads: &mut ImageReads) -> Result<Updated> {
+    /// read only when it was `asked` for. The result is one for all the objects, or one for each of
+    /// their parts ([`Self::parts`]).
+    pub(super) fn read(&self, base: LinkBase, asked: bool, reads: &mut ImageReads) -> Result<Vec<Updated>> {
         vectorcraft_doc::cancel::check()?;
-        let g = &self.group;
-        let mut found = match probe(g, base) {
-            (Status::Missing, _) | (_, None) => return Ok(Updated::Missing),
-            (Status::Ok, Some(_)) if !asked && !self.stale => return Ok(Updated::Unchanged),
+        let mut found = match probe(&self.group, base) {
+            (Status::Missing, _) | (_, None) => return Ok(vec![Updated::Missing]),
+            (Status::Ok, Some(_)) if !asked && !self.stale => return Ok(vec![Updated::Unchanged]),
             (_, Some(found)) => found,
         };
-        let read = match read_page(&mut found, g, self.unread, CMD) {
-            Ok(None) => read_image(&mut found, &g.link, Some(&self.inks), reads).map(Read::Image),
+        let parts = groups_to_read(&mut found, self.group.clone());
+        parts.iter().map(|part| self.read_part(&mut found, part, reads)).collect()
+    }
+
+    /// The objects that each of the `count` results of [`Self::read`] is for.
+    pub(super) fn parts(self, count: usize) -> Vec<Group> {
+        if count == 1 { vec![self.group] } else { split_images(self.group) }
+    }
+
+    fn read_part(&self, found: &mut Found, g: &Group, reads: &mut ImageReads) -> Result<Updated> {
+        let read = match read_page(found, g, CMD) {
+            Ok(None) => read_image(found, &g.link, Some(&self.inks), reads).map(Read::Image),
             Ok(Some(page)) => Ok(page),
             Err(e) => Err(e),
         };
@@ -113,7 +122,7 @@ impl FileToUpdate {
     }
 }
 
-/// What became of a [`FileToUpdate`].
+/// What became of a [`FileToUpdate`], or of a part of its objects.
 pub(super) enum Updated {
     Missing,
     /// The document shows the file as it is.
@@ -189,7 +198,7 @@ impl UpdateJob {
 pub struct UpdateRead {
     links: Option<EmbedLinks>,
     places: FilePlaces,
-    files: BTreeMap<UpdateOf, (FileToUpdate, Updated)>,
+    files: BTreeMap<UpdateOf, (FileToUpdate, Vec<Updated>)>,
     paths: LinkPaths,
     policies: fileio::ImagePolicies,
 }
@@ -222,7 +231,7 @@ impl UpdateRead {
     }
 
     /// What was read of `file`. `None` when its objects had another link or content then.
-    pub(super) fn take(&mut self, file: &FileToUpdate) -> Option<Updated> {
+    pub(super) fn take(&mut self, file: &FileToUpdate) -> Option<Vec<Updated>> {
         if !self.holds(file) {
             return None;
         }

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::graph::csv_gives;
-use super::{Document, LockedArtboards, NodeId, NodeKind, TextKind};
+use super::{Document, LockedArtboards, Node, NodeId, NodeKind, TextKind};
 
 /// What a variable drives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,13 +18,21 @@ pub enum VariableKind {
     Text,
     /// Whether bound objects show.
     Visibility,
-    /// A linked image's file path (the pixels swap; the object's bounds stay).
+    /// The file path of a linked image or a placed document (another file is shown; the object's
+    /// bounds stay).
     Image,
     /// A graph object's data (CSV of categories and series, as Graph Data uses).
     Graph,
     /// A variable a file declares without a kind (or with one VectorCraft doesn't know): it drives
     /// nothing, no value fits it, and nothing can be bound to it.
     Unknown,
+}
+
+impl Node {
+    /// Whether an image variable can drive this object: an image, or a placed document.
+    pub fn takes_image_variable(&self) -> bool {
+        matches!(self.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_))
+    }
 }
 
 impl VariableKind {
@@ -66,7 +74,7 @@ pub struct Variable {
 pub enum DataValue {
     Text(String),
     Visible(bool),
-    /// Absolute path of the image file an image variable should show.
+    /// Path of the file the objects of an image variable should show, absolute or relative to the document's folder.
     Image(String),
     /// CSV of a graph's categories and series (same shape as Graph Data / `graph.setData`).
     Graph(String),
@@ -280,7 +288,7 @@ impl Document {
     }
 
     /// What the object `id` holds for the variable of `kind`: its characters (the whole story
-    /// for a frame of threaded text), whether it shows, or a linked image's path. `None` when the
+    /// for a frame of threaded text), whether it shows, or its linked file's path. `None` when the
     /// object is gone, is not of that kind, has no link path yet (an embedded image), or, unless
     /// `kind` is visibility, is locked or in a locked layer or group, or is on a locked artboard,
     /// or for text when a frame of its story is (the document's value is whatever it was left at).
@@ -298,6 +306,7 @@ impl Document {
             (VariableKind::Text, NodeKind::Text(_)) if self.story_target_with(locks, id) => Some(DataValue::Text(self.story_text(id))),
             (VariableKind::Visibility, _) => Some(DataValue::Visible(node.visible)),
             (VariableKind::Image, NodeKind::Image(im)) => im.link.as_ref().map(|l| DataValue::Image(l.path.clone())),
+            (VariableKind::Image, NodeKind::PlacedDocument(p)) => Some(DataValue::Image(p.link.path.clone())),
             (VariableKind::Graph, _) => node.extras().graph.as_ref().map(|g| DataValue::Graph(g.to_csv())),
             (VariableKind::Text | VariableKind::Image | VariableKind::Unknown, _) => None,
         }
