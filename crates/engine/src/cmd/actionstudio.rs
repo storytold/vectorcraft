@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, LiveEntry, Lock, NodeId, SavedSelection, Selection};
+use vectorcraft_doc::{Document, LiveEntry, Lock, NodeId, OrientedBox, SavedSelection, Selection};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, u64_req};
 
@@ -664,9 +664,42 @@ pub(crate) fn rotate_params_from_transform(params: &Value, origin_rel: Option<[f
 pub(crate) const EFFECT_TARGET_COMMANDS: [&str; 7] =
     ["effect.apply", "appearance.addEffect", "effect.setParams", "effect.remove", "effect.move", "effect.duplicate", "svgFilter.apply"];
 
-/// Convert an effect step's artboard-space `params.origin: [x, y]` into `params.originRel`
-/// normalized to the target object's oriented bounding box.
-pub(crate) fn relativize_effect_origin(s: &Session, params: &Value) -> Option<Value> {
+/// Effect commands whose `params` can hold an SVG filter's `origin`.
+const EFFECT_ORIGIN_COMMANDS: [&str; 3] = ["effect.apply", "appearance.addEffect", "effect.setParams"];
+
+/// The params of `command` with each SVG filter origin relative to the object the filter is on
+/// ([`relativize_effect_origin`]), or `None` when it gives no origin. The steps of a batch are
+/// converted when all of them edit effects: another step can move the objects or select others.
+pub(crate) fn relative_effect_params(s: &Session, command: &str, params: &Value) -> Option<Value> {
+    if EFFECT_ORIGIN_COMMANDS.contains(&command) {
+        return relativize_effect_origin(s, params);
+    }
+    if command != "command.batch" {
+        return None;
+    }
+    let edits_effects = |step: &Value| step["command"].as_str().is_some_and(|id| EFFECT_TARGET_COMMANDS.contains(&id));
+    let steps = params["commands"].as_array().filter(|steps| steps.iter().all(edits_effects))?;
+    let relative: Vec<_> = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, step)| step["command"].as_str().is_some_and(|id| EFFECT_ORIGIN_COMMANDS.contains(&id)))
+        .filter_map(|(i, step)| Some((i, relativize_effect_origin(s, &step["params"])?)))
+        .collect();
+    if relative.is_empty() {
+        return None;
+    }
+    let mut out = params.clone();
+    for (i, step) in relative {
+        out["commands"][i]["params"] = step;
+    }
+    Some(out)
+}
+
+/// Convert an effect step's artboard-space `params.origin: [x, y]` into `params.originRel`, its
+/// place from the center of the target object's oriented bounding box: `[rx, ry]` in parts of the
+/// box's width and height, or `[rx, ry, dx, dy]` with the distance in points along an axis without
+/// a size, such as the height of a horizontal line.
+fn relativize_effect_origin(s: &Session, params: &Value) -> Option<Value> {
     let origin = params.get("params")?.get("origin")?.as_array()?;
     if origin.len() != 2 {
         return None;
@@ -682,21 +715,28 @@ pub(crate) fn relativize_effect_origin(s: &Session, params: &Value) -> Option<Va
     } else {
         s.active()?.selection.objects.clone()
     };
-    let b = s.transform_box(&ids)?;
-    let local_o = b.to_local(craft_geom::Point::new(ox, oy));
-    let local_c = b.rect.center();
-    let (w, h) = (b.rect.width(), b.rect.height());
-    let rx = if w.abs() > 1e-9 { (local_o.x - local_c.x) / w } else { 0.0 };
-    let ry = if h.abs() > 1e-9 { (local_o.y - local_c.y) / h } else { 0.0 };
-    if !rx.is_finite() || !ry.is_finite() {
+    let b = effect_origin_box(s, &ids)?;
+    let from_center = b.to_local(craft_geom::Point::new(ox, oy)) - b.rect.center();
+    // The part of the size, and the distance in points along an axis without a size.
+    let along = |offset: f64, size: f64| if size.abs() > 1e-9 { (offset / size, 0.0) } else { (0.0, offset) };
+    let ((rx, dx), (ry, dy)) = (along(from_center.x, b.rect.width()), along(from_center.y, b.rect.height()));
+    if ![rx, ry, dx, dy].iter().all(|v| v.is_finite()) {
         return None;
     }
+    let relative = if dx == 0.0 && dy == 0.0 { json!([rx, ry]) } else { json!([rx, ry, dx, dy]) };
     let mut out = params.clone();
     if let Some(inner) = out.get_mut("params").and_then(Value::as_object_mut) {
         inner.remove("origin");
-        inner.insert("originRel".to_string(), json!([rx, ry]));
+        inner.insert("originRel".to_string(), relative);
     }
     Some(out)
+}
+
+/// The oriented box an SVG filter's origin is relative to. It leaves out what the effects draw, also
+/// with Use Preview Bounds on, so an edit of the filter does not change it.
+fn effect_origin_box(s: &Session, ids: &[NodeId]) -> Option<OrientedBox> {
+    let measure = vectorcraft_render::effects::preview::Measure { preview: false, ..s.bounds_measure() };
+    vectorcraft_render::effects::preview::oriented_bounds_with(&s.active()?.doc, ids, measure)
 }
 
 /// Resolve an effect step's `params.originRel` back to `params.origin` relative to the currently
@@ -704,16 +744,17 @@ pub(crate) fn relativize_effect_origin(s: &Session, params: &Value) -> Option<Va
 pub(crate) fn resolve_effect_origin(s: &Session, params: &mut Value) {
     let Some(inner) = params.get_mut("params").and_then(Value::as_object_mut) else { return };
     inner.remove("origin");
-    let Some((rx, ry)) = inner.remove("originRel").and_then(|v| {
-        let a = v.as_array()?;
-        if a.len() == 2 { Some((a[0].as_f64()?, a[1].as_f64()?)) } else { None }
-    }) else {
-        return;
+    let Some(relative) = inner.remove("originRel") else { return };
+    let numbers: Option<Vec<f64>> = relative.as_array().and_then(|a| a.iter().map(Value::as_f64).collect());
+    let (rx, ry, dx, dy) = match numbers.as_deref() {
+        Some(&[rx, ry]) => (rx, ry, 0.0, 0.0),
+        Some(&[rx, ry, dx, dy]) => (rx, ry, dx, dy),
+        _ => return,
     };
     let Some(ids) = s.active().map(|st| &st.selection.objects).filter(|ids| !ids.is_empty()) else { return };
-    let Some(b) = s.transform_box(ids) else { return };
+    let Some(b) = effect_origin_box(s, ids) else { return };
     let local_c = b.rect.center();
-    let p = b.to_doc() * craft_geom::Point::new(local_c.x + rx * b.rect.width(), local_c.y + ry * b.rect.height());
+    let p = b.to_doc() * craft_geom::Point::new(local_c.x + rx * b.rect.width() + dx, local_c.y + ry * b.rect.height() + dy);
     if p.x.is_finite() && p.y.is_finite() {
         inner.insert("origin".to_string(), json!([p.x, p.y]));
     }

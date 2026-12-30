@@ -829,6 +829,138 @@ fn canceling_undo_group_restores_action_studio_list() {
     assert_eq!(s.active().unwrap().action_studio.nodes, before.nodes, "canceling undo group restores Action Studio list");
 }
 
+/// Canceling a group takes back every entry it recorded, also when it ran more commands than the
+/// journal keeps take-back info for outside a group.
+#[test]
+fn canceling_a_long_undo_group_restores_the_action_studio_list() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
+    s.execute("actionStudio.setLimit", &json!({ "limit": 20 })).unwrap();
+    let before = s.active().unwrap().action_studio.clone();
+
+    s.execute("edit.undoGroup.begin", &json!({ "label": "Canceled" })).unwrap();
+    for _ in 0..journal::Journal::MIN_ENTRIES + 10 {
+        s.execute("object.move", &json!({ "dx": 1, "dy": 0 })).unwrap();
+    }
+    assert_eq!(commands(&mut s), vec!["object.move"; 20], "the moves took the place of the rectangle");
+    s.execute("edit.undoGroup.end", &json!({ "cancel": true })).unwrap();
+
+    assert_eq!(s.active().unwrap().action_studio.nodes, before.nodes);
+}
+
+/// Once its group is closed, an old entry gives up its take-back info with the next command.
+#[test]
+fn a_closed_undo_group_lets_go_of_old_take_back_info() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    let first = s.journal.len();
+    for _ in 0..journal::Journal::MIN_ENTRIES + 10 {
+        s.execute("object.move", &json!({ "dx": 1, "dy": 0 })).unwrap();
+    }
+    assert!(s.journal.take_live(first).is_some_and(|live| live.recorded.id.is_some()), "the open group can cancel its first entry");
+    s.end_undo_scope(scope, false);
+    s.execute("object.move", &json!({ "dx": 1, "dy": 0 })).unwrap();
+    assert_eq!(s.journal.take_live(first + 1), None);
+    assert!(s.journal.take_live(s.journal.len() - 1).is_some_and(|live| live.recorded.id.is_some()), "the newest entry keeps its own");
+}
+
+/// Adds a 40 pt square at `(x, y)` with an SVG filter on it, and leaves it selected.
+fn filtered_square(s: &mut Session, x: f64, y: f64) -> NodeId {
+    let xml = r##"<filter id="Red"><feFlood flood-color="#ff0000"/></filter>"##;
+    let id = s.execute("shape.rectangle", &json!({ "x": x, "y": y, "width": 40, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({ "ids": [id], "effect": "svg.filter", "item": null, "params": { "xml": xml } })).unwrap();
+    s.execute("select.set", &json!({ "ids": [id] })).unwrap();
+    NodeId(id)
+}
+
+/// The origin of the SVG filter on `id`.
+fn filter_origin(s: &Session, id: NodeId) -> [f64; 2] {
+    let origin = &s.doc().unwrap().doc.node(id).unwrap().appearance.effects[0].params["origin"];
+    [origin[0].as_f64().unwrap(), origin[1].as_f64().unwrap()]
+}
+
+/// An edit of an SVG filter's origin plays back at the same place of the selected object, whether the
+/// command ran alone, in a batch or in a preview.
+#[test]
+fn an_edited_svg_filter_origin_plays_back_on_the_selection() {
+    let edit = json!({ "index": 0, "item": null, "params": { "origin": [15.0, 30.0] } });
+    let batch = json!({ "commands": [{ "command": "effect.setParams", "params": edit.clone() }] });
+    for (way, command) in [("alone", "effect.setParams"), ("batch", "command.batch"), ("preview", "command.batch")] {
+        let mut s = session_with_doc();
+        let first = filtered_square(&mut s, 10.0, 20.0);
+        match way {
+            "alone" => {
+                s.execute(command, &edit).unwrap();
+            }
+            "batch" => {
+                s.execute(command, &batch).unwrap();
+            }
+            _ => {
+                s.begin_interaction("Effect Options").unwrap();
+                s.preview(command, &batch).unwrap();
+                s.commit_interaction().unwrap();
+            }
+        }
+        assert_eq!(filter_origin(&s, first), [15.0, 30.0], "{way}");
+        let entry = entry_id(&mut s, command);
+        let second = filtered_square(&mut s, 110.0, 70.0);
+        s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+        let [x, y] = filter_origin(&s, second);
+        assert!((x - 115.0).abs() < 1e-6 && (y - 80.0).abs() < 1e-6, "{way}: 5 pt and 10 pt from the corner, not [{x}, {y}]");
+        assert_eq!(filter_origin(&s, first), [15.0, 30.0], "{way}: the recorded object is left as it is");
+    }
+}
+
+/// The origin of a filter on a horizontal line, whose box has no height, keeps its distance from the
+/// line, and Use Preview Bounds does not change where the origin plays back.
+#[test]
+fn an_svg_filter_origin_off_a_line_plays_back_at_the_same_distance() {
+    for preview_bounds in [false, true] {
+        let mut s = session_with_doc();
+        s.prefs.use_preview_bounds = preview_bounds;
+        let xml = r##"<filter id="Red"><feFlood flood-color="#ff0000"/></filter>"##;
+        let mut line = |x: f64, y: f64| {
+            let id = s.execute("shape.line", &json!({ "x1": x, "y1": y, "x2": x + 40.0, "y2": y })).unwrap()["id"].as_u64().unwrap();
+            s.execute("effect.apply", &json!({ "ids": [id], "effect": "svg.filter", "item": null, "params": { "xml": xml } })).unwrap();
+            NodeId(id)
+        };
+        let (first, second) = (line(10.0, 50.0), line(110.0, 90.0));
+        let edit = json!({ "ids": [first.0], "index": 0, "item": null, "params": { "origin": [15.0, 30.0] } });
+        s.execute("effect.setParams", &edit).unwrap();
+        let entry = entry_id(&mut s, "effect.setParams");
+        s.execute("select.set", &json!({ "ids": [second.0] })).unwrap();
+        s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+        let [x, y] = filter_origin(&s, second);
+        assert!((x - 115.0).abs() < 1e-6 && (y - 70.0).abs() < 1e-6, "20 pt above the line, not [{x}, {y}] ({preview_bounds})");
+    }
+}
+
+/// Two edits in one undo step that set different parameters of an effect both stay in the list, and a
+/// later value of the same parameter takes the place of the earlier one.
+#[test]
+fn undo_scope_keeps_edits_to_different_effect_parameters() {
+    let mut s = session_with_doc();
+    filtered_square(&mut s, 10.0, 20.0);
+    let before = commands(&mut s).len();
+    let scope = s.begin_undo_scope().unwrap();
+    for params in [json!({ "scale": 2.0 }), json!({ "origin": [15.0, 30.0] }), json!({ "origin": [20.0, 40.0] })] {
+        s.execute("effect.setParams", &json!({ "index": 0, "item": null, "params": params })).unwrap();
+    }
+    s.end_undo_scope(scope, false);
+    assert_eq!(commands(&mut s)[before..], ["effect.setParams", "effect.setParams"]);
+
+    let entries: Vec<_> = s.active().unwrap().action_studio.nodes[before..].iter().map(LiveNode::id).collect();
+    let second = filtered_square(&mut s, 110.0, 70.0);
+    for id in entries {
+        s.execute("actionStudio.play", &json!({ "id": id })).unwrap();
+    }
+    let params = &s.doc().unwrap().doc.node(second).unwrap().appearance.effects[0].params;
+    assert_eq!(params["scale"], json!(2.0));
+    let [x, y] = filter_origin(&s, second);
+    assert!((x - 120.0).abs() < 1e-6 && (y - 90.0).abs() < 1e-6, "the last origin, not [{x}, {y}]");
+}
+
 #[test]
 fn played_corner_scale_keeps_second_objects_fixed_corner_in_place() {
     let mut s = session_with_doc();

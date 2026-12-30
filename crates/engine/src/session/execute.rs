@@ -727,9 +727,7 @@ impl Session {
                 // The Action Studio list records what the journal records, into the document
                 // the command leaves in front, bound to this exact journal entry slot.
                 let live = self.record_action_studio_after(id, &p, stroke_before, cmd::actionstudio::stroke_art(id, &r));
-                if let Some(slot) = self.journal.len().checked_sub(1) {
-                    self.journal.set_live(slot, live);
-                }
+                self.keep_take_back(live);
             }
         }
         if self.depth == 0 {
@@ -898,6 +896,17 @@ impl Session {
         !self.replaying && self.active().is_some_and(|st| !st.action_studio.recording_paused)
     }
 
+    /// Attach `live`, what the newest journal entry recorded in Action Studio, to that entry, and let
+    /// go of the take-back info of old entries that no open undo group can cancel.
+    pub(crate) fn keep_take_back(&mut self, live: Option<crate::journal::LiveTakeBack>) {
+        let Some(slot) = self.journal.len().checked_sub(1) else { return };
+        self.journal.set_live(slot, live);
+        // Both lists of a group are in entry order.
+        let groups = self.docs.iter().filter_map(|st| st.undo_group.as_ref());
+        let open = groups.flat_map(|g| g.journal.first().map(|&(n, _)| n).into_iter().chain(g.steps.first().map(|&(n, _)| n))).min();
+        self.journal.trim_live(open);
+    }
+
     /// Record a journaled command in the active document's Action Studio list, named by its
     /// command's label: what the journal block above and the preview commit both do.
     /// Nothing is recorded while saved steps play, while paused, or for the Action Studio
@@ -1001,9 +1010,7 @@ impl Session {
                         obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
                     }
                 }
-            } else if matches!(id, "effect.apply" | "appearance.addEffect")
-                && let Some(rel) = crate::cmd::actionstudio::relativize_effect_origin(self, &recorded_params)
-            {
+            } else if let Some(rel) = crate::cmd::actionstudio::relative_effect_params(self, id, &recorded_params) {
                 recorded_params = rel;
             }
             (id, recorded_params)
@@ -1023,17 +1030,8 @@ impl Session {
             }
             let (prev_cmd, prev_params) = self.journal.get(prev_slot)?;
             if prev_cmd != rec_id
-                || !Self::same_object_keys(prev_params, &recorded_params)
-                || prev_params.get("id") != recorded_params.get("id")
-                || prev_params.get("ids") != recorded_params.get("ids")
-                || prev_params.get("meshPoints") != recorded_params.get("meshPoints")
-            {
-                return None;
-            }
-            if rec_id == "effect.setParams"
-                && (prev_params.get("effect") != recorded_params.get("effect")
-                    || prev_params.get("index") != recorded_params.get("index")
-                    || prev_params.get("item") != recorded_params.get("item"))
+                || !Self::same_object_keys(prev_params, params)
+                || ["id", "ids", "meshPoints", "item", "index", "target"].iter().any(|key| prev_params.get(key) != params.get(key))
             {
                 return None;
             }
@@ -1178,9 +1176,7 @@ impl Session {
         self.journal_in_undo_groups(doc, &grouped, from);
         // The final accepted command (with its file) is what Action Studio records.
         let live = self.record_action_studio(id, params);
-        if let Some(slot) = self.journal.len().checked_sub(1) {
-            self.journal.set_live(slot, live);
-        }
+        self.keep_take_back(live);
         true
     }
 
@@ -1228,10 +1224,13 @@ impl Session {
         )
     }
 
-    /// Whether two JSON values are objects with the exact same set of top-level keys.
+    /// Whether two JSON values are objects with the exact same set of keys, and so are the objects
+    /// they hold under the same key (an effect's `params`): the later one then sets everything the
+    /// earlier one set.
     fn same_object_keys(a: &Value, b: &Value) -> bool {
         let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else { return false };
-        a.len() == b.len() && a.keys().all(|k| b.contains_key(k))
+        let same = |(k, v): (&String, &Value)| b.get(k).is_some_and(|w| !(v.is_object() || w.is_object()) || Self::same_object_keys(v, w));
+        a.len() == b.len() && a.iter().all(same)
     }
 
     /// `params` with the noted values added (see [`Session::note_journal`]).
