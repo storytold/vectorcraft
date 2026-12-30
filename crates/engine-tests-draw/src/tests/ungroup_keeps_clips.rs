@@ -54,6 +54,30 @@ fn ungroup(s: &mut Session, ids: &[NodeId], p: Value) -> Result<Value> {
 }
 
 #[test]
+fn catalog_offers_ungroup_and_release_only_for_their_selection_targets() {
+    let mut s = session();
+    let path = rect(&mut s, 0.0);
+    let group = plain_group(&mut s, 100.0);
+    let clip = clip_group(&mut s, 400.0);
+    let enabled = |s: &Session, id: &str| {
+        let info = find_command(id).unwrap().info(s);
+        assert_eq!(info.disabled_reason.is_none(), info.enabled, "{id}");
+        info.enabled
+    };
+    keep_clips(&mut s, true);
+    for (ids, can_ungroup, can_release) in
+        [(vec![path.0], false, false), (vec![group.0], true, false), (vec![clip.0], false, true), (vec![group.0, clip.0], true, true)]
+    {
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        assert_eq!(enabled(&s, "object.ungroup"), can_ungroup, "{ids:?}");
+        assert_eq!(enabled(&s, "object.clippingMask.release"), can_release, "{ids:?}");
+    }
+    keep_clips(&mut s, false);
+    s.execute("select.set", &json!({"ids": [clip.0]})).unwrap();
+    assert!(enabled(&s, "object.ungroup"));
+}
+
+#[test]
 fn off_by_default_ungroup_takes_a_clip_group_apart() {
     let mut s = session();
     assert!(!s.prefs.ungroup_keeps_clipping_masks);
