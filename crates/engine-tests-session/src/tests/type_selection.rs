@@ -174,6 +174,22 @@ fn null_character_settings_leave_paragraph_steps_at_the_caret() {
     assert_eq!(unpainted, "One\nTwo");
 }
 
+/// A switch that only says how a character setting is applied is no character setting.
+#[test]
+fn modifiers_leave_paragraph_steps_at_the_caret() {
+    for modifier in ["keepLineGap", "keepModel"] {
+        for on in [false, true] {
+            let mut s = session();
+            let a = text(&mut s, 50.0, "One\nTwo");
+            let before = obj(&s, a).para_at(0).justify;
+            edit(&mut s, a, 5, 5);
+            play(&mut s, "text.setStyle", &json!({"typeSelection": true, "justify": "center", modifier: on}));
+            let t = obj(&s, a);
+            assert_eq!((t.para_at(0).justify, t.para_at(1).justify), (before, Justify::Center), "{modifier} {on}");
+        }
+    }
+}
+
 #[test]
 fn nonnumeric_kerning_before_is_refused_away_from_the_line_start() {
     let mut s = session();
@@ -622,6 +638,106 @@ fn action_studio_plays_a_step_on_the_letters_selected_then() {
     assert_eq!(cmd::actionstudio::play_off_reason(&s, entry), None);
     run(&mut s, "actionStudio.play", json!({"id": entry}));
     assert_eq!((sized(&s, a, 30.0), sized(&s, b, 30.0)), ("First".into(), "line".into()));
+}
+
+/// Runs `steps` while the Action Studio list records, and groups their entries.
+fn studio_group(s: &mut Session, steps: impl FnOnce(&mut Session)) -> u64 {
+    run(s, "actionStudio.setRecording", json!({"paused": false}));
+    steps(s);
+    run(s, "actionStudio.setRecording", json!({"paused": true}));
+    let entries: Vec<u64> = s.doc().unwrap().action_studio.nodes.iter().map(|node| node.id()).collect();
+    for entry in &entries[1..] {
+        run(s, "actionStudio.group", json!({"id": entry, "target": entries[0]}));
+    }
+    let nodes = &s.doc().unwrap().action_studio.nodes;
+    assert_eq!(nodes.len(), 1);
+    nodes[0].id()
+}
+
+/// Plays `group` with the Selection tool and nothing selected → the type it made.
+fn played_type(s: &mut Session, group: u64) -> NodeId {
+    pick(s, &[]);
+    let next = s.doc().unwrap().doc.peek_next_id();
+    run(s, "actionStudio.play", json!({"id": group}));
+    let made = NodeId(next);
+    assert!(matches!(s.doc().unwrap().doc.node(made).map(|node| &node.kind), Some(NodeKind::Text(_))));
+    made
+}
+
+fn first_word_in_30(id: NodeId) -> Value {
+    json!({"id": id.0, "start": 0, "end": 5, "typeSelection": true, "size": 30})
+}
+
+#[test]
+fn an_action_studio_group_formats_the_letters_of_the_type_it_makes() {
+    let mut s = session();
+    let mut first = NodeId(0);
+    let group = studio_group(&mut s, |s| {
+        first = text(s, 50.0, "First words");
+        run(s, "text.setRangeStyle", first_word_in_30(first));
+    });
+    run(&mut s, "text.setRangeStyle", json!({"id": first.0, "size": 12}));
+    let made = played_type(&mut s, group);
+    assert_eq!((sized(&s, made, 30.0), sized(&s, first, 30.0)), ("First".into(), String::new()));
+
+    // The format step alone makes no type: it takes the type that is selected.
+    let Some(vectorcraft_doc::LiveNode::Group(entries)) = s.doc().unwrap().action_studio.nodes.first().cloned() else { panic!("no group") };
+    let b = text(&mut s, 200.0, "Other line");
+    pick(&mut s, &[b]);
+    let format = entries.children.iter().find(|entry| entry.command == "text.setRangeStyle").unwrap().id;
+    run(&mut s, "actionStudio.play", json!({"id": format}));
+    assert_eq!((sized(&s, b, 30.0), sized(&s, first, 30.0)), ("Other line".into(), String::new()));
+}
+
+/// Type from a preview that is kept is the entry's as well.
+#[test]
+fn an_action_studio_group_formats_the_type_a_kept_preview_made() {
+    let mut s = session();
+    let mut first = NodeId(0);
+    let group = studio_group(&mut s, |s| {
+        s.begin_interaction("Type").unwrap();
+        let made = s.preview("text.create", &json!({"x": 20, "y": 50, "text": "First words", "size": 12})).unwrap();
+        s.commit_interaction().unwrap();
+        first = NodeId(made["id"].as_u64().unwrap());
+        run(s, "text.setRangeStyle", first_word_in_30(first));
+    });
+    run(&mut s, "text.setRangeStyle", json!({"id": first.0, "size": 12}));
+    let made = played_type(&mut s, group);
+    assert_eq!((sized(&s, made, 30.0), sized(&s, first, 30.0)), ("First".into(), String::new()));
+}
+
+#[test]
+fn an_action_studio_group_formats_the_type_a_batch_made() {
+    let mut s = session();
+    let mut second = NodeId(0);
+    let group = studio_group(&mut s, |s| {
+        let line = |y: f64, text: &str| json!({"command": "text.create", "params": {"x": 20, "y": y, "text": text, "size": 12}});
+        let made = run(s, "command.batch", json!({"commands": [line(50.0, "Other line"), line(100.0, "First words")]}));
+        second = NodeId(made["results"][1]["id"].as_u64().unwrap());
+        run(s, "text.setRangeStyle", first_word_in_30(second));
+    });
+    run(&mut s, "text.setRangeStyle", json!({"id": second.0, "size": 12}));
+    let other = played_type(&mut s, group);
+    let sizes: Vec<String> = [other.0, other.0 + 1].map(|id| sized(&s, NodeId(id), 30.0)).into();
+    assert_eq!(sizes, ["", "First"]);
+    assert_eq!(sized(&s, second, 30.0), "");
+}
+
+/// After an Undo, other type can get the id of the type an entry made.
+#[test]
+fn an_action_studio_group_does_not_take_undone_type_for_later_type() {
+    let mut s = session();
+    let group = studio_group(&mut s, |s| {
+        let undone = text(s, 50.0, "First words");
+        run(s, "actionStudio.setRecording", json!({"paused": true}));
+        run(s, "edit.undo", json!({}));
+        let later = text(s, 100.0, "Other line");
+        assert_eq!(later, undone);
+        run(s, "actionStudio.setRecording", json!({"paused": false}));
+        run(s, "text.setRangeStyle", first_word_in_30(later));
+    });
+    let steps = run(&mut s, "actionStudio.steps", json!({"id": group}));
+    assert_eq!(steps["steps"][1]["params"], json!({"typeSelection": true, "size": 30}));
 }
 
 #[test]

@@ -807,12 +807,14 @@ impl DocState {
         self.take_freed_svg_source_targets(previous_next_id);
     }
 
-    /// Take stamps for ordinary IDs freed by restoring an earlier document.
+    /// Take stamps for ordinary IDs freed by restoring an earlier document. The Action Studio list
+    /// forgets which entries made the objects that had them.
     pub(crate) fn take_freed_svg_source_targets(&mut self, previous_next_id: u64) -> Vec<(NodeId, u64)> {
         let next_id = self.doc.peek_next_id();
         if next_id >= previous_next_id {
             return Vec::new();
         }
+        vectorcraft_doc::ActionStudio::forget_made(&mut self.action_studio, next_id);
         self.svg_source_targets.extract_if(NodeId(next_id)..NodeId(previous_next_id), |_, _| true).collect()
     }
 
@@ -1217,7 +1219,7 @@ impl DocState {
 
     /// Record `command` with `params` in the Action Studio list under `label`. `ran_on_stroke` is the
     /// entry of the stroke it ran on. `stroke_art` is the art this command drew or changed, when it is
-    /// itself a hand-drawn stroke with Keep Selected off.
+    /// itself a hand-drawn stroke with Keep Selected off. `made` is what it made ([`vectorcraft_doc::LiveEntry::made`]).
     pub(crate) fn record_live_entry(
         &mut self,
         label: &str,
@@ -1225,9 +1227,10 @@ impl DocState {
         params: serde_json::Value,
         ran_on_stroke: Option<u64>,
         stroke_art: Option<NodeId>,
+        made: vectorcraft_doc::MadeArt,
     ) -> Option<crate::journal::LiveTakeBack> {
         let recorded =
-            Arc::make_mut(&mut self.action_studio).record_tracked_on_stroke(label.to_owned(), command.to_owned(), params, ran_on_stroke)?;
+            Arc::make_mut(&mut self.action_studio).record_tracked_with_art(label.to_owned(), command.to_owned(), params, ran_on_stroke, made)?;
         let previous_stroke =
             recorded.id.zip(stroke_art).and_then(|(entry, art)| self.pending_stroke.replace(cmd::actionstudio::PendingStroke { entry, art }));
         Some(crate::journal::LiveTakeBack { doc_uid: self.uid, reverts: self.reverts, recorded, previous_stroke })

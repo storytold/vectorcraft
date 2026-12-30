@@ -732,7 +732,7 @@ impl Session {
                 self.note_entry_art(&art_before, art_from);
                 // The Action Studio list records what the journal records, into the document
                 // the command leaves in front, bound to this exact journal entry slot.
-                let live = self.record_action_studio_after(id, &p, stroke_before, cmd::actionstudio::stroke_art(id, &r));
+                let live = self.record_action_studio_after(id, &p, stroke_before, cmd::actionstudio::stroke_art(id, &r), &art_before);
                 if let Some(slot) = self.journal.len().checked_sub(1) {
                     self.journal.set_live(slot, live);
                 }
@@ -907,7 +907,7 @@ impl Session {
     /// commands, which are not journaled anyway. Returns the take-back target bound to the
     /// journal slot.
     pub(crate) fn record_action_studio(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
-        self.record_action_studio_after(id, params, self.action_studio_stroke_selection(id), None)
+        self.record_action_studio_after(id, params, self.action_studio_stroke_selection(id), None, &[])
     }
 
     /// Capture the newest stroke's selection before the top-level command `id` runs.
@@ -919,13 +919,15 @@ impl Session {
         StrokeSelectionSnapshot::capture(st, &st.doc, &st.selection, id)
     }
 
-    /// Record a command with its starting stroke selection and any art it drew.
+    /// Record a command with its starting stroke selection and any art it drew. `art_before` holds the
+    /// next object ids from before it ran, and is empty when they are not known.
     pub(crate) fn record_action_studio_after(
         &mut self,
         id: &str,
         params: &Value,
         stroke_before: Option<StrokeSelectionSnapshot>,
         stroke_art: Option<NodeId>,
+        art_before: &[crate::action_art::NextId],
     ) -> Option<crate::journal::LiveTakeBack> {
         let is_xform = matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform" | "command.batch");
         if !self.action_studio_recording() || id.starts_with("actionStudio.") || Self::action_studio_silent(id) {
@@ -1050,9 +1052,10 @@ impl Session {
             prev_tb.undo(st);
         }
         let label = crate::cmd::find_command(rec_id).map(|spec| spec.label)?;
+        let made = self.made_with_type(id, params, art_before);
         let st = self.active_mut()?;
         let ran_on_stroke = replaced_link.or_else(|| stroke_before.and_then(|snapshot| snapshot.entry_for(st, rec_id, &recorded_params)));
-        st.record_live_entry(label, rec_id, recorded_params, ran_on_stroke, stroke_art.filter(|_| unselected))
+        st.record_live_entry(label, rec_id, recorded_params, ran_on_stroke, stroke_art.filter(|_| unselected), made)
     }
 
     /// Whether `params` hold a non-empty PDF password anywhere in them (`openPassword`,

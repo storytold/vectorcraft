@@ -35,6 +35,22 @@ impl Lock {
     }
 }
 
+/// The ids of the objects a recorded command made, in the order it made them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MadeArt {
+    /// Those in art that was there before the command.
+    pub roots: Vec<u64>,
+    /// Those inside other objects the command made.
+    pub inner: Vec<u64>,
+}
+
+impl MadeArt {
+    /// Whether an object has an id from `next_id` on.
+    fn reaches(&self, next_id: u64) -> bool {
+        self.roots.iter().chain(&self.inner).any(|&id| id >= next_id)
+    }
+}
+
 /// One recorded command in the list.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,6 +64,9 @@ pub struct LiveEntry {
     /// The entry of the preceding hand-drawn stroke that this command ran on, by selection or by id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_on_stroke: Option<u64>,
+    /// What the command made, when type is among it: a later entry can name that type.
+    #[serde(skip)]
+    pub made: MadeArt,
     #[serde(default)]
     pub lock: Lock,
     /// Pause recording commands of this entry's type while ticked.
@@ -348,23 +367,24 @@ impl ActionStudio {
     /// Record a command and return take-back info for the journal entry that recorded it,
     /// or `None` when nothing was recorded (paused, type-paused, limit 0, or id overflow).
     pub fn record_tracked(&mut self, name: String, command: String, params: serde_json::Value) -> Option<RecordedEntry> {
-        self.record_tracked_on_stroke(name, command, params, None)
+        self.record_tracked_with_art(name, command, params, None, MadeArt::default())
     }
 
-    /// Record a command with the id of the stroke it ran on, if any.
-    pub fn record_tracked_on_stroke(
+    /// Record a command with the id of the stroke it ran on, if any, and the art it made.
+    pub fn record_tracked_with_art(
         &mut self,
         name: String,
         command: String,
         params: serde_json::Value,
         ran_on_stroke: Option<u64>,
+        made: MadeArt,
     ) -> Option<RecordedEntry> {
         if self.recording_paused || self.limit == 0 || self.type_paused(&command) {
             return None;
         }
         let id = self.alloc_id()?;
         self.revision = new_revision();
-        let entry = LiveEntry { id, name, command, params, ran_on_stroke, lock: Lock::None, pause_type: false, hotkey: None };
+        let entry = LiveEntry { id, name, command, params, ran_on_stroke, made, lock: Lock::None, pause_type: false, hotkey: None };
         let size = entry_bytes(&entry);
         self.nodes.push(LiveNode::Entry(entry));
         self.set_size(id, size);
@@ -381,6 +401,33 @@ impl ActionStudio {
         // The new entry itself can go again when everything older is locked.
         let entry = self.find_entry(id).is_some().then_some(id);
         Some(RecordedEntry { id: entry, evicted })
+    }
+
+    /// Forget what the entries made that has an id from `next_id` on: the document took it back, and
+    /// other objects can get those ids.
+    pub fn forget_made(this: &mut std::sync::Arc<Self>, next_id: u64) {
+        let holds = |node: &LiveNode| match node {
+            LiveNode::Entry(e) => e.made.reaches(next_id),
+            LiveNode::Group(g) => g.children.iter().any(|e| e.made.reaches(next_id)),
+        };
+        if !this.nodes.iter().any(holds) {
+            return;
+        }
+        let live = std::sync::Arc::make_mut(this);
+        let mut sizes = Vec::new();
+        for node in &mut live.nodes {
+            let entries = match node {
+                LiveNode::Entry(e) => std::slice::from_mut(e),
+                LiveNode::Group(g) => g.children.as_mut_slice(),
+            };
+            for entry in entries.iter_mut().filter(|e| e.made.reaches(next_id)) {
+                entry.made = MadeArt::default();
+                sizes.push((entry.id, entry_bytes(entry)));
+            }
+        }
+        for (id, size) in sizes {
+            live.set_size(id, size);
+        }
     }
 
     /// Undo a [`ActionStudio::record_tracked`] call: remove the entry it recorded and
@@ -1125,7 +1172,8 @@ fn group_header_bytes(g: &LiveGroup) -> usize {
 }
 
 fn entry_bytes(e: &LiveEntry) -> usize {
-    std::mem::size_of::<LiveEntry>() + e.name.capacity() + e.command.capacity() + json_heap_bytes(&e.params)
+    let made = (e.made.roots.capacity() + e.made.inner.capacity()) * std::mem::size_of::<u64>();
+    std::mem::size_of::<LiveEntry>() + e.name.capacity() + e.command.capacity() + json_heap_bytes(&e.params) + made
 }
 
 fn json_heap_bytes(v: &serde_json::Value) -> usize {
@@ -1150,6 +1198,22 @@ mod tests {
             live.record((*command).into(), (*command).into(), serde_json::json!({}));
         }
         live
+    }
+
+    #[test]
+    fn forgetting_taken_back_art_keeps_the_entries_and_earlier_art() {
+        let mut live = recorded(&[]);
+        for (command, roots, inner) in [("a", vec![4], vec![]), ("b", vec![5], vec![6]), ("c", vec![7], vec![])] {
+            live.record_tracked_with_art(command.into(), command.into(), serde_json::json!({}), None, MadeArt { roots, inner }).unwrap();
+        }
+        let ids: Vec<u64> = live.nodes.iter().map(LiveNode::id).collect();
+        live.group_onto(ids[2], ids[1]).unwrap();
+        let mut live = std::sync::Arc::new(live);
+        ActionStudio::forget_made(&mut live, 6);
+        let made = |id: u64| live.find_entry(id).unwrap().made.clone();
+        assert_eq!(made(ids[0]), MadeArt { roots: vec![4], inner: vec![] });
+        assert_eq!((made(ids[1]), made(ids[2])), (MadeArt::default(), MadeArt::default()));
+        assert_eq!(live.bytes(), live.estimated_bytes());
     }
 
     fn commands(live: &ActionStudio) -> Vec<String> {

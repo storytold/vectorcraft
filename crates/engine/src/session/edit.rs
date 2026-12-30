@@ -2747,7 +2747,7 @@ impl Session {
         // The Action Studio list records the committed edit too: the journal block in
         // `execute` was skipped while the preview's interaction was open.
         let outer = self.set_drawn_by_hand(self.drawn_by_hand | by_tool);
-        let live = self.record_action_studio_after(&entry.0, &entry.1, stroke_before, stroke_art);
+        let live = self.record_action_studio_after(&entry.0, &entry.1, stroke_before, stroke_art, &art_before);
         self.set_drawn_by_hand(outer);
         if let Some(slot) = self.journal.len().checked_sub(1) {
             self.journal.set_live(slot, live);

@@ -2863,7 +2863,8 @@ fn recorded_text_steps_leave_out_the_selected_text() {
         ("case", |app| crate::menus::invoke(app, "type.changeCase", json!({"case": "upper"}))),
     ];
     for whole in [false, true] {
-        for (name, edit) in EDITS {
+        // `range_style` styles only the text that the Type tool edits.
+        for (name, edit) in EDITS.iter().filter(|(name, _)| !(whole && *name == "range")) {
             let mut app = VectorcraftApp::new(Session::new(), Default::default());
             app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
             let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Two words", "size": 12})).unwrap()["id"].clone();

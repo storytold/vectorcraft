@@ -68,7 +68,7 @@ pub use symbol_variants::{
 pub mod action_studio;
 pub mod links;
 pub mod live;
-pub use action_studio::{ActionStudio, LiveEntry, LiveGroup, LiveNode, Lock, RecordedEntry};
+pub use action_studio::{ActionStudio, LiveEntry, LiveGroup, LiveNode, Lock, MadeArt, RecordedEntry};
 pub mod live_paint;
 pub mod lost;
 pub mod marks;

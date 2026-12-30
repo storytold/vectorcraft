@@ -27,6 +27,9 @@ pub const CARET_KERNING: &str = "caretKerning";
 /// The params that name the text a command changes.
 const TARGET_KEYS: [&str; 6] = ["id", "ids", "start", "end", "story", SELECTED_TEXT];
 
+/// The params that say how a character setting is applied and set nothing themselves.
+const MODIFIER_KEYS: [&str; 3] = ["keepLineGap", "keepModel", "keepSame"];
+
 /// The command that styles the Type tool's selection without [`TYPE_SELECTION`] too, when it names no text.
 const RANGE_STYLE: &str = "text.setRangeStyle";
 /// The command that finds the characters the Type tool has selected itself, and keeps them selected.
@@ -314,7 +317,8 @@ fn with_kerning(mut out: Map<String, Value>, p: &Value, (start, end): (usize, us
 
 /// Whether `p` holds a character setting, which a caret gives to all the text of the frame.
 fn sets_characters(p: &Value) -> bool {
-    p.as_object().into_iter().flatten().any(|(key, value)| !value.is_null() && key != TYPE_SELECTION && takes(RANGE_STYLE, key))
+    let sets_nothing = |key: &str| key == TYPE_SELECTION || TARGET_KEYS.contains(&key) || MODIFIER_KEYS.contains(&key);
+    p.as_object().into_iter().flatten().any(|(key, value)| !value.is_null() && !sets_nothing(key) && takes(RANGE_STYLE, key))
 }
 
 /// The selected type objects and those in selected groups, each with every frame of its threaded

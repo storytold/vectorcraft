@@ -441,7 +441,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         }
         s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry.clone()));
-        s.note_entry_art(&crate::action_art::next_ids(&start), s.journal.len() - 1);
+        let art_before = crate::action_art::next_ids(&start);
+        s.note_entry_art(&art_before, s.journal.len() - 1);
         let live = if let Some(live_cmds) = live_cmds {
             let mut e = entry;
             if let Some(o) = e.as_object_mut() {
@@ -450,7 +451,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             let stroke_before = s.active().and_then(|st| start.iter().find(|before| before.uid == st.uid)).and_then(|before| {
                 crate::cmd::actionstudio::StrokeSelectionSnapshot::capture(before, &before.doc, &before.selection, "command.batch")
             });
-            s.record_action_studio_after("command.batch", &e, stroke_before, None)
+            s.record_action_studio_after("command.batch", &e, stroke_before, None, &art_before)
         } else {
             None
         };

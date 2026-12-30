@@ -11,11 +11,12 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{Document, Node};
+use vectorcraft_doc::{Document, LiveEntry, MadeArt, Node, NodeId, NodeKind};
 pub use vectorcraft_script::actions::{MADE_ART, MAX_ART_MARK_BYTES, MAX_ART_MARKS, MAX_STEP_MARKS, share_marks};
 use vectorcraft_script::actions::{add_mark, valid_marks};
 
 use crate::cmd::fileio::can_switch_document;
+use crate::cmd::type_selection::TYPE_SELECTION;
 use crate::journal::Journal;
 use crate::{DocState, Session};
 
@@ -118,6 +119,12 @@ fn moves_history(command: &str) -> bool {
     matches!(command, "edit.undo" | "edit.redo") || command.starts_with("history.")
 }
 
+/// Whether the journaled step `(command, params)`, or a step of it when it is a `command.batch`, moves in the
+/// undo history: that can raise the next object id by restoring old art.
+fn restores_art(command: &str, params: &Value) -> bool {
+    moves_history(command) || batch_commands(command, params).iter().any(|step| moves_history(step["command"].as_str().unwrap_or_default()))
+}
+
 /// Whether another document can be the active one after `command`.
 pub(crate) fn changes_document(command: &str) -> bool {
     can_switch_document(command) || command == "file.recovery.restore"
@@ -183,10 +190,21 @@ impl Session {
         }
     }
 
-    /// The next object id of each open document, for [`Session::note_entry_art`]: none while no action
-    /// records, and none for a command that another one runs.
+    /// The next object id of each open document, for [`Session::note_entry_art`] and
+    /// [`Session::made_with_type`]: none while no action and no Action Studio list records, and none
+    /// for a command that another one runs.
     pub(crate) fn next_art_ids(&self) -> Vec<NextId> {
-        if self.depth > 0 || !self.journal.notes_art() { Vec::new() } else { next_ids(&self.docs) }
+        let notes = self.depth == 0 && (self.journal.notes_art() || self.action_studio_recording());
+        if notes { next_ids(&self.docs) } else { Vec::new() }
+    }
+
+    /// What `command` with `params`, about to go in the active document's Action Studio list, made there,
+    /// `before` being the next object ids from before it ran: nothing when no type is among it.
+    pub(crate) fn made_with_type(&self, command: &str, params: &Value, before: &[NextId]) -> MadeArt {
+        let Some(st) = self.active().filter(|_| !restores_art(command, params)) else { return MadeArt::default() };
+        let art = NewArt::made_in(st, before, &HashSet::new());
+        let is_type = |id: u64| st.doc.node(NodeId(id)).is_some_and(|node| matches!(node.kind, NodeKind::Text(_)));
+        if art.ids().any(is_type) { MadeArt { roots: art.roots, inner: art.inner } } else { MadeArt::default() }
     }
 
     /// Notes what the journal entry just pushed made in the active document, `before` being the next
@@ -199,11 +217,9 @@ impl Session {
         let Some(slot) = self.journal.len().checked_sub(1) else { return };
         let (Some((command, params)), Some(st)) = (self.journal.get(slot), self.active()) else { return };
         let commands = batch_commands(command, params);
-        let restores = commands.iter().any(|step| moves_history(step["command"].as_str().unwrap_or_default()));
         let marks: HashSet<&str> = commands.iter().flat_map(|step| marks_of(&step["params"])).collect();
         let steps = self.step_art.iter().filter(|step| marks.contains(step.mark.as_str())).cloned().collect();
-        // A history step can raise the next id by restoring old art.
-        let art = if restores || moves_history(command) {
+        let art = if restores_art(command, params) {
             NewArt::default()
         } else {
             let skip = (from..slot).filter_map(|n| self.journal.art(n)).flat_map(|entry| entry.art.ids()).collect();
@@ -487,6 +503,50 @@ impl Origins {
         }
         if !references.is_empty() {
             params[PICKED_ART] = Value::Object(references);
+        }
+    }
+}
+
+/// The type that the entries of an Action Studio item make, for the later steps of the item that name
+/// it. All the entries of a list ran in one document, so the origins have one key ([`Self::DOC`]).
+#[derive(Default)]
+pub(crate) struct StudioOrigins {
+    origins: Origins,
+    /// The mark of each entry that made type, and the places of its steps.
+    marks: Vec<(String, std::ops::Range<usize>)>,
+}
+
+impl StudioOrigins {
+    const DOC: DocumentKey = (0, 0);
+
+    /// Gives `params` its references to the type of earlier entries, when it names that type as the
+    /// Type tool's selection.
+    pub(crate) fn refer(&mut self, command: &str, params: &mut Value) {
+        if params[TYPE_SELECTION] == true {
+            self.origins.refer(Self::DOC, command, params);
+        }
+    }
+
+    /// Adds what `entry` made. Its steps are those of `steps` from `from` on.
+    pub(crate) fn add(&mut self, entry: &LiveEntry, steps: &[(Value, bool)], from: usize) {
+        let own = &steps[from..];
+        let fits = |(step, _): &(Value, bool)| has_room_for_mark(step["command"].as_str().unwrap_or_default(), &step["params"]);
+        if entry.made == MadeArt::default() || own.is_empty() || !own.iter().all(fits) {
+            return;
+        }
+        let mark = mark_of(entry.id, &"Action Studio");
+        let art = NewArt { roots: entry.made.roots.clone(), inner: entry.made.inner.clone() };
+        self.origins.add(Self::DOC, &art, &mark);
+        self.marks.push((mark, from..steps.len()));
+    }
+
+    /// Marks the steps whose type a later step names.
+    pub(crate) fn mark(self, steps: &mut [(Value, bool)]) {
+        for (mark, places) in self.marks.into_iter().filter(|(mark, _)| self.origins.named.contains(mark)) {
+            let shared = json!({ (MADE_ART): [mark] });
+            for (at, (step, _)) in steps[places].iter_mut().enumerate() {
+                share_marks(&shared, &mut step["params"], at);
+            }
         }
     }
 }
