@@ -9,6 +9,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::hit::{drawn_transforms, placed_within};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, RepeaterExtent, Scaling, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, Scaling, SymbolBoxes, TransformedMasks};
 use vectorcraft_tools::distort::{affine_of, bounds_by_art, project_node};
 
 use super::edit::{outermost_once, selected_roots};
@@ -890,6 +891,7 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
             return super::panelcmds::copy_artboards(d, &arts, dv, sc);
         }
         let (mut index, mut moved) = (vec![], vec![]);
+        let mut masks = TransformedMasks::default();
         for (i, art) in &arts {
             let a = d.artboards.get_mut(*i).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
             a.rect = a.rect + dv;
@@ -897,8 +899,8 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
             d.move_artboard_guides(id, dv);
             for id in art {
                 if let Some(n) = d.node_mut(*id) {
-                    n.transform(Affine::translate(dv), sc);
-                    super::object::keep_pixel_aligned(n, sc);
+                    n.transform_with(Affine::translate(dv), sc, &mut masks);
+                    super::object::keep_pixel_aligned_with(n, sc, &mut masks);
                 }
             }
             index.push(*i);

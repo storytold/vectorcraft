@@ -11,10 +11,10 @@ use vectorcraft_doc::coverage;
 use vectorcraft_doc::inks::{spot_color, swatch_ink};
 use vectorcraft_doc::open_fills::{OpenFill, fills_only_closed, is_part_effect};
 use vectorcraft_doc::overprint::{image_row_draws, refuses_colorize};
-use vectorcraft_doc::pattern::{MaskScope, row_has_shape};
+use vectorcraft_doc::pattern::{place_unlinked_masks, row_has_shape};
 use vectorcraft_doc::random_transform::settle_appearance;
 use vectorcraft_doc::separated::{InkPlate, MAX_NAME, Separated};
-use vectorcraft_doc::{LineJoin, StrokeLayer, TextRun, TextWrap};
+use vectorcraft_doc::{LineJoin, StrokeLayer, TextRun, TextWrap, TransformedMasks};
 use vectorcraft_engine_art::clip_group;
 use vectorcraft_engine_art::type_layout::drawn_runs;
 use vectorcraft_render::draws_transparent_bitmap;
@@ -4715,22 +4715,9 @@ pub fn mask_drops_on<'a>(
             || !effects::appearance_graphic_symbols(appearance).is_empty()
     }
 
-    // Moves the masks of `n`, in `outer`, that did not move with it.
-    fn place_unlinked_masks(n: &mut Node, xf: Affine, outer: MaskScope) -> Result<()> {
-        vectorcraft_doc::cancel::check()?;
-        let scope = outer.at(n);
-        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-            let moved = scope.moves(mask);
-            let art = Arc::make_mut(&mut mask.art);
-            if moved {
-                place_unlinked_masks(art, xf, scope.mask_art())?;
-            } else {
-                vectorcraft_doc::pattern::place_art(art, xf, true);
-            }
-        }
-        for child in n.children_mut().into_iter().flatten() {
-            place_unlinked_masks(Arc::make_mut(child), xf, scope)?;
-        }
+    // Moves the masks of `n` that did not move with it.
+    fn place_masks(n: &mut Node, xf: Affine) -> Result<()> {
+        place_unlinked_masks(n, xf, true, &mut TransformedMasks::stopping_when_canceled());
         vectorcraft_doc::cancel::check()?;
         Ok(())
     }
@@ -4939,7 +4926,7 @@ pub fn mask_drops_on<'a>(
                 let mut art = (*def.art).clone();
                 doc.inline_placement(&run.symbol, resolved.xf * inline.xf).place(&mut art);
                 if placed_xf != Affine::IDENTITY
-                    && let Err(e) = place_unlinked_masks(&mut art, placed_xf, MaskScope::default())
+                    && let Err(e) = place_masks(&mut art, placed_xf)
                 {
                     return Break(Err(e));
                 }
@@ -5018,7 +5005,7 @@ pub fn mask_drops_on<'a>(
         let Some(mut art) = placed else { return Continue(None) };
         // Inside a placed file, the unlinked masks of the definition are drawn with the placement.
         if placed_xf != Affine::IDENTITY
-            && let Err(e) = place_unlinked_masks(&mut art, placed_xf, MaskScope::default())
+            && let Err(e) = place_masks(&mut art, placed_xf)
         {
             return Break(Err(e));
         }

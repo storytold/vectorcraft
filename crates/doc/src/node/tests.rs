@@ -3121,6 +3121,129 @@ fn nested_plate_source_keys_are_transformed_once() {
     }
 }
 
+/// The 10 by 10 square `id` at the origin.
+fn plain_square(id: u64) -> Node {
+    let art = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 4.0);
+    Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), art)
+}
+
+/// The art of the opacity mask of `n`.
+fn mask_art(n: &Node) -> &Arc<Node> {
+    &n.extras().mask.as_deref().unwrap().art
+}
+
+/// A linked mask shared by graph design art and regular art moves once and stays shared.
+#[test]
+fn graph_design_and_regular_art_share_a_transformed_linked_mask() {
+    let mask = OpacityMask::new(plain_square(3), true);
+    let mut design = plain_square(1).with_mask(Some(Box::new(mask.clone())));
+    design.extras_mut().graph_design_art = true;
+    let regular = plain_square(2).with_mask(Some(Box::new(mask)));
+    let mut graph = Node::group(NodeId(4), vec![Arc::new(design), Arc::new(regular)]);
+    graph.extras_mut().graph = Some(Box::default());
+
+    graph.transform(Affine::translate((5.0, 0.0)), false);
+
+    let children = graph.children().unwrap();
+    let art = mask_art(&children[0]);
+    assert!(Arc::ptr_eq(art, mask_art(&children[1])));
+    assert_eq!(art.geometric_bounds().unwrap().x0, 5.0);
+}
+
+/// Opacity masks nested in one another, each shared by two objects, are transformed once each
+/// however deep they are, and the objects go on sharing them. So are unlinked ones that placed art takes along.
+#[test]
+fn nested_shared_opacity_masks_are_transformed_once() {
+    const DEPTH: u64 = 20;
+    for linked in [true, false] {
+        let mut art = (1..=DEPTH).fold(plain_square(1), |inner, level| {
+            let mask = OpacityMask { linked, ..OpacityMask::new(inner, true) };
+            let masked = |id| Arc::new(plain_square(id).with_mask(Some(Box::new(mask.clone()))));
+            Node::group(NodeId(10 * level), vec![masked(10 * level + 1), masked(10 * level + 2)])
+        });
+        let before = NODES_TRANSFORMED.with(std::cell::Cell::get);
+        crate::pattern::place_art(&mut art, Affine::translate((5.0, 0.0)), false);
+        // A group and its two members at each depth, and the innermost square.
+        assert_eq!(NODES_TRANSFORMED.with(std::cell::Cell::get) - before, 3 * DEPTH as usize + 1, "linked {linked}");
+        for depth in 0..DEPTH {
+            let [a, b] = [0, 1].map(|i| mask_art(&art.children().unwrap()[i]).clone());
+            assert!(Arc::ptr_eq(&a, &b), "linked {linked}, {depth} deep");
+            art = (*a).clone();
+        }
+        assert_eq!(art.geometric_bounds(), Some(Rect::new(5.0, 0.0, 15.0, 10.0)), "linked {linked}");
+    }
+}
+
+/// Placing unlinked masks stops on a canceled thread when its record says so, and only then.
+#[test]
+fn placing_opacity_masks_stops_when_canceled() {
+    let mask = OpacityMask { linked: false, ..OpacityMask::new(plain_square(1), true) };
+    let masked = |id| Arc::new(plain_square(id).with_mask(Some(Box::new(mask.clone()))));
+    let token = crate::cancel::CancelToken::new();
+    token.cancel();
+    let left_edges = [TransformedMasks::stopping_when_canceled(), TransformedMasks::default()].map(|mut masks| {
+        let mut art = Node::group(NodeId(4), vec![masked(2), masked(3)]);
+        crate::cancel::scope(&token, None, || {
+            crate::pattern::place_unlinked_masks(&mut art, Affine::translate((5.0, 0.0)), false, &mut masks);
+        });
+        [0, 1].map(|i| mask_art(&art.children().unwrap()[i]).geometric_bounds().unwrap().x0)
+    });
+    assert_eq!(left_edges, [[0.0, 0.0], [5.0, 5.0]]);
+}
+
+/// Repeats whose source art shares an opacity mask go on sharing it when they are transformed together.
+#[test]
+fn repeats_share_a_transformed_opacity_mask() {
+    let source = Arc::new(plain_square(1).with_mask(Some(Box::new(OpacityMask::new(plain_square(2), true)))));
+    let repeat = |id| Arc::new(Node::new(NodeId(id), NodeKind::Repeat(RepeatSpec::grid(vec![source.clone()], 5.0, 5.0))));
+    let mut art = Node::group(NodeId(3), vec![repeat(4), repeat(5)]);
+    art.transform(Affine::translate((5.0, 0.0)), false);
+    let [a, b] = [0, 1].map(|i| match &art.children().unwrap()[i].kind {
+        NodeKind::Repeat(spec) => mask_art(&spec.source[0]).clone(),
+        kind => panic!("not a Repeat: {kind:?}"),
+    });
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(a.geometric_bounds(), Some(Rect::new(5.0, 0.0, 15.0, 10.0)));
+}
+
+/// Of the objects that one edit transforms, those that take the same transform go on sharing their
+/// opacity mask, and the others get a copy with their own transform and stroke scaling.
+#[test]
+fn an_edit_shares_an_opacity_mask_for_each_transform_of_it() {
+    let masked = plain_square(1).with_mask(Some(Box::new(OpacityMask::new(plain_square(2), true))));
+    let mut masks = TransformedMasks::default();
+    let mut transformed = |by: Affine, strokes: bool| {
+        let mut n = masked.clone();
+        n.transform_with(by, strokes, &mut masks);
+        mask_art(&n).clone()
+    };
+    let [first, other, same] = [5.0, 7.0, 5.0].map(|x| transformed(Affine::translate((x, 0.0)), false));
+    assert_eq!([&same, &other].map(|art| Arc::ptr_eq(&first, art)), [true, false]);
+    assert_eq!([&first, &other].map(|art| art.geometric_bounds().unwrap().x0), [5.0, 7.0]);
+    let [thin, thick, same] = [false, true, false].map(|strokes| transformed(Affine::scale(2.0), strokes));
+    assert_eq!([&same, &thick].map(|art| Arc::ptr_eq(&thin, art)), [true, false]);
+    assert_eq!([&thin, &thick].map(|art| art.appearance.stroke().unwrap().width), [4.0, 8.0]);
+}
+
+/// A linked and an unlinked opacity mask with the same art share the placed one, and so do the masks nested in them.
+#[test]
+fn placed_art_shares_a_mask_that_is_linked_on_one_object_only() {
+    let masked = |id, inner: &Arc<Node>, linked| {
+        let mask = OpacityMask { art: inner.clone(), linked, ..OpacityMask::new(plain_square(1), true) };
+        Arc::new(plain_square(id).with_mask(Some(Box::new(mask))))
+    };
+    let pair = |id, inner: &Arc<Node>| Node::group(NodeId(id), vec![masked(id + 1, inner, true), masked(id + 2, inner, false)]);
+    let inner = Arc::new(pair(20, &Arc::new(plain_square(10))));
+    let mut art = pair(30, &inner);
+    crate::pattern::place_art(&mut art, Affine::translate((5.0, 0.0)), false);
+    let arts = |n: &Node| [0, 1].map(|i| mask_art(&n.children().unwrap()[i]).clone());
+    let [a, b] = arts(&art);
+    assert!(Arc::ptr_eq(&a, &b));
+    let [a, b] = arts(&a);
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(a.geometric_bounds(), Some(Rect::new(5.0, 0.0, 15.0, 10.0)));
+}
+
 /// An envelope that clips bends no live art of hidden members, of what a nested clip group clips or
 /// of opacity masks, and clips to the same region.
 #[test]

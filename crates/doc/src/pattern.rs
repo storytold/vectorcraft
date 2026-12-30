@@ -23,7 +23,7 @@ use vectorcraft_color::freeform::PAGE_PX;
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 
 use crate::appearance::{AppearanceItem, LineCap, StrokeLayer};
-use crate::node::{Node, NodeId, NodeKind, Scaling};
+use crate::node::{MaskChange, Node, NodeId, NodeKind, Scaling, TransformedMasks};
 use crate::repeater::{RepeatInstance, RepeaterGeometry, RepeaterGrid};
 use crate::repeater_sources::SourceSelection;
 use crate::repeater_template::{NamedTile, positive, template_name_in};
@@ -1094,26 +1094,43 @@ pub fn art_size(n: &Node) -> usize {
 /// Transform pattern art `n` by `m` with `scaling`, as a pattern places its art: the opacity masks
 /// in it move with it, unlinked ones included (the canvas draws a tile's art and masks together).
 pub fn place_art(n: &mut Node, m: Affine, scaling: impl Into<crate::node::Scaling>) {
+    place_art_with(n, m, scaling, &mut TransformedMasks::default());
+}
+
+/// [`place_art`] for one object of several that are placed: `masks` is for all of them, and those
+/// that share an opacity mask and take the same transform go on sharing it.
+pub fn place_art_with(n: &mut Node, m: Affine, scaling: impl Into<crate::node::Scaling>, masks: &mut TransformedMasks) {
     let scaling = scaling.into();
-    n.transform(m, scaling);
-    place_unlinked_masks(n, m, scaling, MaskScope::default());
+    n.transform_with(m, scaling, masks);
+    place_unlinked_in(n, m, &scaling, MaskScope::default(), masks);
 }
 
 /// Transform the art of the unlinked opacity masks of `n` and its descendants by `m`, the masks
-/// inside mask art included. `n` is in the scope `outer`. The masks that [`Node::transform`] moves
-/// with `n` stay ([`MaskScope::moves`]): whatever moves `n` moves them.
-pub fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling, outer: MaskScope) {
+/// inside mask art included. The masks that [`Node::transform`] moves with `n` stay
+/// ([`MaskScope::moves`]): whatever moves `n` moves them. `masks` is for all the objects that are
+/// placed together, which go on sharing their masks.
+pub fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: impl Into<crate::node::Scaling>, masks: &mut TransformedMasks) {
+    place_unlinked_in(n, m, &scaling.into(), MaskScope::default(), masks);
+}
+
+/// [`place_unlinked_masks`] for `n` in the scope `outer`.
+fn place_unlinked_in(n: &mut Node, m: Affine, scaling: &Scaling, outer: MaskScope, masks: &mut TransformedMasks) {
+    if masks.is_stopped() {
+        return;
+    }
     let scope = outer.at(n);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        let moved = scope.moves(mask);
-        let art = Arc::make_mut(&mut mask.art);
-        if !moved {
-            art.transform(m, scaling);
+        // Linked and unlinked masks with the same art go on sharing it: both are transformed first.
+        if !scope.moves(mask) {
+            masks.transform(&mut mask.art, m, scaling);
         }
-        place_unlinked_masks(art, m, scaling, scope.mask_art());
+        let scope = scope.mask_art();
+        if masks.has_unlinked_masks(&mask.art, scope) {
+            masks.change(&mut mask.art, MaskChange::Unlinked(scope), m, scaling, |art, masks| place_unlinked_in(art, m, scaling, scope, masks));
+        }
     }
     for c in n.children_mut().into_iter().flatten() {
-        place_unlinked_masks(Arc::make_mut(c), m, scaling, scope);
+        place_unlinked_in(Arc::make_mut(c), m, scaling, scope, masks);
     }
 }
 
@@ -1158,24 +1175,25 @@ impl MaskScope {
     /// Transform `n`, taken from this scope, as a transform of the object the scope starts at
     /// moves it.
     pub fn transform(self, n: &mut Node, a: Affine, scaling: impl Into<crate::node::Scaling>) {
-        let scaling = scaling.into();
-        n.transform(a, scaling);
+        let (scaling, mut masks) = (scaling.into(), TransformedMasks::default());
+        n.transform_with(a, scaling, &mut masks);
         if self.design {
-            place_unlinked_masks(n, a, scaling, Self::default());
+            place_unlinked_in(n, a, &scaling, Self::default(), &mut masks);
         } else if self.graph {
-            place_design_masks(n, a, scaling);
+            place_design_masks(n, a, &scaling, &mut masks);
         }
     }
 }
 
 /// Transform the unlinked masks of the design copies in `n`, art of a graph that
 /// [`Node::transform`] moved by `a` without the graph around it. A graph in `n` moved its own.
-pub(crate) fn place_design_masks(n: &mut Node, a: Affine, scaling: crate::node::Scaling) {
+/// `masks` is that transform's.
+pub(crate) fn place_design_masks(n: &mut Node, a: Affine, scaling: &Scaling, masks: &mut TransformedMasks) {
     if n.extras().graph_design_art {
-        place_unlinked_masks(n, a, scaling, MaskScope::default());
+        place_unlinked_in(n, a, scaling, MaskScope::default(), masks);
     } else if n.extras().graph.is_none() {
         for c in n.children_mut().into_iter().flatten() {
-            place_design_masks(Arc::make_mut(c), a, scaling);
+            place_design_masks(Arc::make_mut(c), a, scaling, masks);
         }
     }
 }
@@ -1382,22 +1400,29 @@ pub fn count_patterned_with_linked_masks(n: &Node) -> usize {
 /// its tiles moved too. The tiles on the characters of type stay on them:
 /// [`transform_character_patterns`] moves those.
 pub fn transform_patterns_only(n: &mut Node, m: Affine) {
-    fn transform(n: &mut Node, m: Affine, outer: MaskScope) {
+    transform_patterns_only_with(n, m, &mut TransformedMasks::default());
+}
+
+/// [`transform_patterns_only`] for one object of an edit that changes several: `masks` is for all of
+/// them, and those that share an opacity mask and take the same transform go on sharing it.
+pub fn transform_patterns_only_with(n: &mut Node, m: Affine, masks: &mut TransformedMasks) {
+    fn transform(n: &mut Node, m: Affine, outer: MaskScope, masks: &mut TransformedMasks) {
         let scope = outer.at(n);
         transform_pattern_paints(n, m);
         if let Some(g) = n.extras_if_any().and_then(|e| e.generated.as_deref_mut()) {
             g.pattern_transform = m * g.pattern_transform;
         }
         for c in n.children_mut().into_iter().flatten() {
-            transform(Arc::make_mut(c), m, scope);
+            transform(Arc::make_mut(c), m, scope, masks);
         }
         if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
             && scope.moves(mask)
         {
-            transform(Arc::make_mut(&mut mask.art), m, scope.mask_art());
+            let scope = scope.mask_art();
+            masks.change(&mut mask.art, MaskChange::Tiles(scope), m, &Scaling::default(), |art, masks| transform(art, m, scope, masks));
         }
     }
-    transform(n, m, MaskScope::default());
+    transform(n, m, MaskScope::default(), masks);
 }
 
 /// Apply `m` to the pattern placement of every pattern paint of `n` (Transform Patterns), those of
@@ -4800,7 +4825,11 @@ impl RepeatSpec {
     /// A Repeater [`Self::is_extent_grid`] accepts that has no choice of its own takes
     /// [`crate::node::Scaling::repeater_choice`] from a stretch that resizes it ([`is_resizing_stretch`]).
     pub fn transform(&mut self, a: Affine, scaling: impl Into<crate::node::Scaling>) {
-        let scaling = scaling.into();
+        self.transform_scaled(a, &scaling.into(), &mut TransformedMasks::default());
+    }
+
+    /// [`Self::transform`] with `masks`, the shared art that the transform around it has reached so far.
+    pub(crate) fn transform_scaled(&mut self, a: Affine, scaling: &Scaling, masks: &mut TransformedMasks) {
         let source_scaling = scaling.with_repeaters_whole();
         if let Some(choice) = scaling.repeater_choice
             && self.is_extent_grid()
@@ -4809,11 +4838,11 @@ impl RepeatSpec {
         {
             grid.resize_changes_count.get_or_insert(choice);
         }
-        if self.resizes_boundary_alone(a, scaling.repeater_extent) && self.resize_repeater_extent(a, source_scaling) {
+        if self.resizes_boundary_alone(a, scaling.repeater_extent) && self.resize_repeater_extent(a, &source_scaling, masks) {
             return;
         }
         for c in self.source.iter_mut() {
-            Arc::make_mut(c).transform(a, source_scaling);
+            Arc::make_mut(c).transform_scaled(a, &source_scaling, masks);
         }
         let s = a.determinant().abs().sqrt();
         match &mut self.kind {
@@ -4836,7 +4865,7 @@ impl RepeatSpec {
 
     /// Resizes the boundary by the stretch `a` and moves the shapes as far as the center of its bounds
     /// moves. False for a Repeat with no boundary.
-    fn resize_repeater_extent(&mut self, a: Affine, source_scaling: crate::node::Scaling) -> bool {
+    fn resize_repeater_extent(&mut self, a: Affine, source_scaling: &Scaling, masks: &mut TransformedMasks) -> bool {
         let RepeatKind::Repeater(grid) = &mut self.kind else { return false };
         let Some((boundary, shapes)) = self.source.split_last_mut() else { return false };
         // The mean of the off-diagonal terms drops the rounding that turning a scale's axes leaves.
@@ -4845,11 +4874,11 @@ impl RepeatSpec {
         let a = Affine::new([m0, off, off, m3, m4, m5]);
         grid.transform_boundary_data(a);
         let before = boundary.geometric_bounds();
-        Arc::make_mut(boundary).transform(a, source_scaling);
+        Arc::make_mut(boundary).transform_scaled(a, source_scaling, masks);
         if let (Some(before), Some(after)) = (before, boundary.geometric_bounds()) {
             let shift = Affine::translate(after.center() - before.center());
             for c in shapes {
-                Arc::make_mut(c).transform(shift, source_scaling);
+                Arc::make_mut(c).transform_scaled(shift, source_scaling, masks);
             }
         }
         true

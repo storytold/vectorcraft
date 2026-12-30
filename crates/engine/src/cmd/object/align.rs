@@ -9,7 +9,7 @@ use super::{optical_center, transform::transform_patterns};
 use crate::cmd::edit::outermost;
 use crate::cmd::oncanvas::{holding, stored_move};
 use vectorcraft_doc::hit::{drawn_document, drawn_key_transforms, drawn_transform};
-use vectorcraft_doc::{NodeKind, TextKind};
+use vectorcraft_doc::{NodeKind, TextKind, TransformedMasks};
 
 impl Session {
     /// The bounds of `ids` square to the page, as the Transform panel measures them: with Use Preview
@@ -118,9 +118,10 @@ impl Measure {
 /// ([`drawn_transform`]): one copy for all of them, and `d` itself when no blend moves any.
 fn with_placed<'a>(d: &'a Document, ids: &[NodeId]) -> Cow<'a, Document> {
     let mut placed = Cow::Borrowed(d);
+    let mut masks = TransformedMasks::default();
     for (id, m) in placements(d, ids) {
         if let Some(n) = placed.to_mut().node_mut(id) {
-            n.transform(m, false);
+            n.transform_with(m, false, &mut masks);
         }
     }
     placed
@@ -290,6 +291,7 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
             for &id in ids {
                 record(id, Affine::IDENTITY, sc);
             }
+            let mut masks = TransformedMasks::default();
             for (id, dv) in moves {
                 let m = placed.get(id).copied().unwrap_or(Affine::IDENTITY);
                 let by = stored_move(m, *dv);
@@ -298,14 +300,14 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
                 // the canvas, then the pixel grid's snap of the stored art as the canvas shows it.
                 let canvas_tiles = sc.patterns && by != *dv;
                 if let Some(n) = d.node_mut(*id) {
-                    n.transform(xf, if canvas_tiles { Scaling { patterns: false, ..sc } } else { sc });
+                    n.transform_with(xf, if canvas_tiles { Scaling { patterns: false, ..sc } } else { sc }, &mut masks);
                     if canvas_tiles {
-                        vectorcraft_doc::pattern::transform_patterns_only(n, Affine::translate(*dv));
+                        vectorcraft_doc::pattern::transform_patterns_only_with(n, Affine::translate(*dv), &mut masks);
                     }
                     record(*id, xf, sc);
-                    super::pixelgrid::keep_pixel_aligned_drawn(n, sc, m);
+                    super::pixelgrid::keep_pixel_aligned_drawn(n, sc, m, &mut masks);
                 }
-                super::pixelgrid::keep_compound_aligned_drawn(d, *id, sc, m);
+                super::pixelgrid::keep_compound_aligned_drawn(d, *id, sc, m, &mut masks);
             }
             super::ensure_stayed_on_drawing_area(d, &on_area_before)?;
             for &(i, pos) in &guides {
@@ -638,6 +640,7 @@ fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], m: Measure, (h, v):
     }
     holding(s, paths.iter().map(|path| path.id), |s| {
         s.edit("Align", |d, _| {
+            let mut masks = TransformedMasks::default();
             for PlacedAnchors { id, m, points } in &paths {
                 let moves: Vec<((usize, usize), Vec2)> =
                     points.iter().map(|&(r, q)| (r, stored_move(*m, target(q) - q))).filter(|(_, dv)| *dv != Vec2::ZERO).collect();
@@ -650,7 +653,7 @@ fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], m: Measure, (h, v):
                         a.translate(dv);
                     }
                 }
-                snap_anchor_path(d, *id);
+                snap_anchor_path(d, *id, &mut masks);
             }
             Ok(())
         })
@@ -828,8 +831,9 @@ fn distribute_anchors(s: &mut Session, label: &str, horiz: bool, gap: Option<f64
                     a.translate(dv);
                 }
             }
+            let mut masks = TransformedMasks::default();
             for (id, _) in &targets {
-                snap_anchor_path(d, *id);
+                snap_anchor_path(d, *id, &mut masks);
             }
             Ok(())
         })
@@ -838,11 +842,11 @@ fn distribute_anchors(s: &mut Session, label: &str, horiz: bool, gap: Option<f64
 }
 
 /// After anchors of path `id` moved: snap the path, or the compound path that holds it, to the
-/// pixel grid again when it is pixel-aligned.
-fn snap_anchor_path(d: &mut Document, id: NodeId) {
+/// pixel grid again when it is pixel-aligned. `masks` is for all the paths of the edit.
+fn snap_anchor_path(d: &mut Document, id: NodeId, masks: &mut TransformedMasks) {
     let top = crate::cmd::path::compound_or_self(d, id);
     if let Some(n) = d.node_mut(top) {
-        super::pixelgrid::snap_if_aligned(n);
+        super::pixelgrid::snap_if_aligned_with(n, masks);
     }
 }
 

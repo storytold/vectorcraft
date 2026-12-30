@@ -25,7 +25,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::Rng;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OrientedBox, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OrientedBox, SymbolBoxes, TransformedMasks};
 use vectorcraft_render::effects;
 
 use super::super::appearance::series_children_in_paint_order;
@@ -207,12 +207,13 @@ fn transform_each(s: &mut Session, label: &str, p: &Value, strokes: bool, corner
     s.edit_with_mesh_transforms(label, |d, _, record| {
         let on_area_before = on_drawing_area(d, &ids);
         let placements = d.corner_placements(ids.iter().copied());
+        let mut masks = TransformedMasks::default();
         for (id, xf) in xfs {
             if let Some(n) = d.node_mut(*id) {
                 if let Some(placement) = placements.get(id) {
                     n.start_corner_axes(*placement, Some((*xf, sc.repeater_extent)));
                 }
-                transform_node(n, *xf, sc, true);
+                transform_node(n, *xf, sc, true, &mut masks);
                 record(*id, *xf, sc);
             }
         }
@@ -359,6 +360,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         let mut changed = false;
         // One copy of the document, made at the first Objects on Path group, to measure the groups on.
         let mut scratch: Option<Document> = None;
+        let (mut masks, mut snapped_masks) = (TransformedMasks::default(), TransformedMasks::default());
         for (i, &(id, start, finish)) in items.iter().enumerate() {
             let shift = end.map_or(0.0, |e| e + gap - start);
             if shift.abs() <= 1e-9 {
@@ -368,10 +370,10 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let xf = Affine::translate(if row { Vec2::new(shift, 0.0) } else { Vec2::new(0.0, shift) });
             if let Some(n) = d.node_mut(id) {
-                transform_node(n, xf, sc, true);
+                transform_node(n, xf, sc, true, &mut masks);
                 placements.push((id, xf));
             }
-            keep_symbol_instances_aligned(d, id, &natural);
+            keep_symbol_instances_aligned(d, id, &natural, &mut snapped_masks);
             changed |= before.node(id) != d.node(id);
             if i < last {
                 // The edge of an Objects on Path group is measured as the edit leaves it, with its
@@ -469,7 +471,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         let mut items = Vec::with_capacity(xfs.len());
         for (id, xf) in &xfs {
             let mut c = d.reid(&n);
-            transform_node(&mut c, *xf, sc, true);
+            transform_node(&mut c, *xf, sc, true, &mut TransformedMasks::default());
             items.push((*id, vec![c]));
         }
         let out: Vec<NodeId> = items.iter().flat_map(|(_, c)| c.iter().map(|n| n.id)).collect();
@@ -688,13 +690,14 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             record(id, Affine::IDENTITY, sc);
         }
         let placements = d.corner_placements(ids.iter().copied());
+        let mut masks = TransformedMasks::default();
         for &(id, xf) in &xfs {
             let mut applied = xf;
             if let Some(n) = d.node_mut(id) {
                 if let Some(placement) = placements.get(&id) {
                     n.start_corner_axes(*placement, Some((xf, sc.repeater_extent)));
                 }
-                transform_node(n, xf, sc, true);
+                transform_node(n, xf, sc, true, &mut masks);
             }
             // A live effect that moves the art in page space (a Transform effect's offset) does
             // not turn with it: the measured reference point is put back where it was.
@@ -707,7 +710,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
                     && let Some(n) = d.node_mut(id)
                 {
                     let shift = Affine::translate(off);
-                    transform_node(n, shift, sc, true);
+                    transform_node(n, shift, sc, true, &mut masks);
                     applied = shift * applied;
                 }
             }
