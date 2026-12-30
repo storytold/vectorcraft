@@ -79,9 +79,10 @@ struct ClipReader<'a, 'i> {
     css: css::Styles,
     /// Of each element in a clip path, and of those they lead to.
     links: HashMap<roxmltree::NodeId, Links<'a, 'i>>,
-    /// Of each of those that leads into no circle of links. usvg cuts a link of a circle, also of one
-    /// that goes through a group. So what links to an element without a look takes it as showing
-    /// something. A clip path that holds no shape is empty in a circle too.
+    /// Of each of those that leads into no circle of links. usvg cuts a link of a circle, so what links to
+    /// an element without a look takes it as showing something. usvg reads no group in a clip path, so the
+    /// links in one make no circle ([`is_read_in_clip`]). A clip path that holds no shape is empty in a
+    /// circle too.
     looks: HashMap<roxmltree::NodeId, Look>,
 }
 
@@ -103,7 +104,8 @@ impl<'a, 'i> ClipReader<'a, 'i> {
             let clip = reader.css.own_as(n, "clip-path", |v| named.get(svgtypes::FuncIRI::from_str(v).ok()?.0).copied());
             let is_use = n.tag_name().name() == "use";
             let shown = if is_use { shown_by_use(n, &ids) } else { None };
-            let needs: Vec<XNode> = n.children().filter(|c| !is_use && is_given(c)).chain(clip).chain(shown).collect();
+            let held = n.children().filter(|c| !is_use && is_given(c)).chain(shown).filter(|c| is_read_in_clip(*c));
+            let needs: Vec<XNode> = held.chain(clip).collect();
             if needs.is_empty() {
                 ready.push(n);
             }
@@ -162,9 +164,7 @@ impl<'a, 'i> ClipReader<'a, 'i> {
         match n.tag_name().name() {
             _ if !is_drawn(n) => Look::LeftOut,
             "use" => self.looks.get(&n.id()).copied().unwrap_or(Look::Shows),
-            "path" | "rect" | "circle" | "ellipse" | "polygon" | "polyline" | "line" | "image" | "text" | "flowRoot" => {
-                self.looks.get(&n.id()).copied().unwrap_or_else(|| self.look(n))
-            }
+            _ if is_read_in_clip(n) => self.looks.get(&n.id()).copied().unwrap_or_else(|| self.look(n)),
             _ => Look::LeftOut,
         }
     }
@@ -188,6 +188,13 @@ fn is_scaled_away(n: XNode, css: &css::Styles) -> bool {
         None => n.attribute("transform").and_then(read),
     };
     transform.is_some_and(|t| !usvg::Transform::from_row(t.a as f32, t.b as f32, t.c as f32, t.d as f32, t.e as f32, t.f as f32).is_valid())
+}
+
+/// Is `n` of a kind that usvg reads as a child of a clip path or as what a `<use>` there shows? Groups are
+/// not. Import gives it a `<flowRoot>` as a text.
+fn is_read_in_clip(n: XNode) -> bool {
+    let shapes = ["path", "rect", "circle", "ellipse", "polygon", "polyline", "line", "image", "text", "flowRoot"];
+    n.tag_name().name() == "use" || shapes.contains(&n.tag_name().name())
 }
 
 /// Does usvg read `n`? Import gives it a `<flowRoot>` as a text.

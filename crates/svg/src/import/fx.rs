@@ -310,14 +310,18 @@ fn source_of<'a>(filter: &Filter, sources: &'a HashMap<String, Source>) -> Optio
     let fits = |s: &Source| s.primitives.len() == names.len() && s.primitives.iter().zip(&names).all(|(own, read)| own == read || read == "feFlood");
     let same: Vec<&Source> = sources.values().filter(|s| fits(s)).collect();
     // A possible CSS function needs a matching form when box units or styles can change it.
+    let may_be_function = |s: &Source| s.names_result && (s.box_units || s.styled) && function_primitive(filter).is_some();
     if let [one] = same.as_slice()
-        && !(one.names_result && (one.box_units || one.styled) && function_primitive(filter).is_some())
+        && !may_be_function(one)
     {
         return Some(one);
     }
     let forms: Vec<String> = filter.primitives().iter().map(|p| format!("{:?}", p.kind())).collect();
     let read_alike: Vec<&Source> = same.iter().copied().filter(|s| s.forms() == Some(&forms)).collect();
     let Some(first) = read_alike.iter().copied().min_by_key(|s| s.order) else {
+        if same.iter().any(|s| may_be_function(s)) {
+            return None;
+        }
         // Lengths that depend on the object's box read differently in each copy.
         let mut named = same.into_iter().filter(|s| match s.forms() {
             Some(forms) => forms.iter().map(|form| element_name(form)).eq(names.iter().map(String::as_str)),
@@ -1112,6 +1116,8 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, art:
         let mode = recorded.and_then(|m| m.blend.as_deref()).unwrap_or("normal");
         let paint = |c: Color, o: f32| (c.to_hex(), num(o as f64 * 100.0));
         let glow_gain = recorded.and_then(|m| m.glow_gain);
+        // Our export wrote the effect from the outline of the art, where the canvas starts it over any paint.
+        let from_outline = recorded.is_some_and(|m| m.from_outline);
         let (id, params) = match eval(f, k, even, blurs, recorded)? {
             V::Graphic => {
                 out.push(None);
@@ -1122,7 +1128,7 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, art:
             V::Blurred(sd, false) => ("blur.gaussian", json!({ "radius": radius(sd)? })),
             // A step with a region of its own can cut the art, which a Feather doesn't.
             V::Feathered(_) | V::RawFeather { .. } | V::WideFeathered(_) if cut => return None,
-            V::RawFeather { clipped, .. } if blurs == Blurs::Exact && !painted.draws_feather(clipped) => return None,
+            V::RawFeather { clipped, .. } if blurs == Blurs::Exact && !from_outline && !painted.draws_feather(clipped) => return None,
             V::Feathered(sd) | V::RawFeather { sd, .. } => ("stylize.feather", json!({ "radius": radius(sd)? })),
             V::WideFeathered(r) => ("stylize.feather", json!({ "radius": radius(r / 2.0)?, "wide": true })),
             V::Stack(layers) => match layers.as_slice() {
@@ -1147,7 +1153,10 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, art:
                 [V::Graphic, V::Paint { shape, color, opacity, clipped: true }]
                     if !shape.moved
                         && !shape.dilated
-                        && (blurs == Blurs::Nearest || *opacity == 0.0 || painted.draws(*shape, shape.normalized || glow_gain == Some(255.0))) =>
+                        && (blurs == Blurs::Nearest
+                            || *opacity == 0.0
+                            || from_outline
+                            || painted.draws(*shape, shape.normalized || glow_gain == Some(255.0))) =>
                 {
                     let (color, opacity) = paint(*color, *opacity);
                     let source = if shape.inverted { "edge" } else { "center" };

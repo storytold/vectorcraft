@@ -413,7 +413,9 @@ fn a_layer_is_empty_when_the_clip_path_it_links_to_shows_nothing() {
 /// A clip path shows nothing where an empty clip path with a clip path of its own clips it, where each of
 /// its shapes is clipped away, where it or each of its shapes is scaled to nothing, and where its `<use>`s
 /// show no shape. One shape is enough to show the art. An empty clip path in a circle of links is empty as
-/// well. A shape clipped by a circle through a group shows the art, as usvg cuts the link of that shape.
+/// well. A shape clipped by a circle of shapes shows the art, as usvg cuts the link of that shape. One
+/// clipped by a clip path that uses a group shows nothing, as a clip path holds no groups, and so the
+/// links in that group make no circle.
 #[test]
 fn a_layer_is_empty_when_nothing_shows_through_chains_of_clip_paths_and_uses() {
     let shape = r#"<rect width="50" height="50"/>"#;
@@ -422,7 +424,8 @@ fn a_layer_is_empty_when_nothing_shows_through_chains_of_clip_paths_and_uses() {
     let art = format!(
         r##"<clipPath id="Mid" clip-path="url(#End)"/><clipPath id="End">{shape}</clipPath><rect id="Shape" width="50" height="50"/>
             <g id="Group">{shape}</g><symbol id="Symbol">{shape}</symbol><use id="Again" href="#Group"/>
-            <clipPath id="Loop"><use href="#Ring"/></clipPath><g id="Ring"><rect width="50" height="50" clip-path="url(#Clip)"/></g>"##
+            <clipPath id="Loop"><use href="#Ring"/></clipPath><g id="Ring"><rect width="50" height="50" clip-path="url(#Clip)"/></g>
+            <clipPath id="Round"><rect width="50" height="50" clip-path="url(#Clip)"/></clipPath>"##
     );
     for (attributes, inside, expected) in [
         (r##"clip-path="url(#Mid)""##, shape, "L[]"),
@@ -439,7 +442,8 @@ fn a_layer_is_empty_when_nothing_shows_through_chains_of_clip_paths_and_uses() {
         ("", r#"<rect width="50" height="50" style="transform:scaleX(0)"/>"#, "L[]"),
         ("", r#"<rect width="50" height="50" style="transform:rotate(45deg) scale(0)"/>"#, "L[]"),
         (r#"transform="scale(2)""#, shape, "L[o o]"),
-        ("", r##"<rect width="50" height="50" clip-path="url(#Loop)"/>"##, "L[o o]"),
+        ("", r##"<rect width="50" height="50" clip-path="url(#Loop)"/>"##, "L[]"),
+        ("", r##"<rect width="50" height="50" clip-path="url(#Round)"/>"##, "L[o o]"),
         (r##"clip-path="url(#Clip)""##, "", "L[]"),
         (r##"clip-path="url(#End)""##, r##"<rect clip-path="url(#Clip)"/>"##, "L[]"),
         ("", r##"<use href="#Shape"/>"##, "L[o o]"),

@@ -2756,6 +2756,28 @@ fn exported_inner_glows_follow_the_shape_of_other_faint_art() {
     assert_eq!(read, ["stylize.feather", "stylize.innerGlow"]);
 }
 
+/// A Feather that export writes from the outline of art with a see-through fill and stroke reopens live.
+#[test]
+fn an_exported_feather_from_the_outline_of_faint_art_reopens_live() {
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let mut d = Document::new(200.0, 120.0);
+    let look = Appearance::basic(Paint::solid(blue), Paint::solid(blue), 2.0);
+    let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 100.0)), look);
+    n.appearance.items.iter_mut().for_each(|item| match item {
+        vectorcraft_doc::AppearanceItem::Fill(fill) => fill.opacity = 0.5,
+        vectorcraft_doc::AppearanceItem::Stroke(stroke) => stroke.opacity = 0.25,
+    });
+    let feather = Effect { id: "stylize.feather".into(), params: json!({"radius": 8.0}), visible: true };
+    n.appearance.effects = vec![feather.clone()];
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let svg = export(&d, &ExportOptions::default());
+    assert!(svg.contains("data-vc-from-outline"), "{svg}");
+    let (back, warnings) = import_with_report(&svg).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let read: Vec<Effect> = art(&back).iter().flat_map(|n| n.appearance.effects.clone()).collect();
+    assert_eq!(vectorcraft_effects::raster_effects(&read), vectorcraft_effects::raster_effects(&[feather]), "{svg}");
+}
+
 /// Exported Inner Glows reopen as live effects and follow the exported silhouette where it can be
 /// recovered from the alpha.
 #[test]
