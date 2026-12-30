@@ -8,6 +8,7 @@ use std::sync::{Arc, Weak};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, MaskId, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_render::DecodeFailures;
 
+use super::instance_images::InstanceImages;
 use super::placed_rasters::PlacedRasters;
 use super::{BlendLosses, ShadowCache, Stored, Which};
 
@@ -48,6 +49,8 @@ pub(super) struct FlattenReport {
     pub staged_images: Vec<ImageBlob>,
     /// The last images that Transform effects place, for copies of the same shape to share.
     pub placed_rasters: PlacedRasters,
+    /// The images made last for symbol instances, for equal instances to share.
+    pub instance_images: InstanceImages,
     /// The objects that the placements of images can still add, of the limit on generated objects that
     /// all the images of the document share.
     pub placements_left: usize,
@@ -200,6 +203,7 @@ impl FlattenReport {
             lost: vec![],
             staged_images: vec![],
             placed_rasters: Default::default(),
+            instance_images: Default::default(),
             placements_left: vectorcraft_doc::live::max_generated(),
             groups_live: false,
             first_new_id: doc.peek_next_id(),
