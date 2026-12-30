@@ -1614,9 +1614,11 @@ mod tests {
         assert_ne!(edit_target(&app, &ctx), target);
 
         let panel = Panel::new(app, |app, ui| {
-            let ctx = ui.ctx().clone();
+            let (ctx, width) = (ui.ctx().clone(), ui.available_width());
             measure::run(&ctx, || {
-                weight_row(app, ui, "Weight", SideLabel::new().scrub(true), Some(7.0), WeightPlace::Panel);
+                craft::ui::layout::measure_slot(ui, width, |unseen| {
+                    weight_row(app, unseen, "Weight", SideLabel::new().scrub(true), Some(7.0), WeightPlace::Panel);
+                })
             });
         });
         let app = panel.app();
