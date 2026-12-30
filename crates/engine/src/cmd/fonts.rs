@@ -4867,6 +4867,18 @@ mod tests {
         Arc::make_mut(&mut doc.layers[0]).visible = false;
         assert_eq!(found(&mut s, "dxf"), [1, 0], "a hidden layer");
 
+        // A hidden layer in a symbol is written switched off too.
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let hidden = std::mem::replace(&mut doc.layers[0], Arc::new(Node::layer(layer, "Layer", vectorcraft_doc::LayerColor::Preset(0))));
+        let art = Node::group(doc.alloc_id(), vec![hidden.clone()]);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: Arc::new(art) });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: craft_geom::Affine::IDENTITY });
+        doc.insert(Some(layer), 0, instance).unwrap();
+        for (format, expected) in [("dxf", [1, 0]), ("wmf", [0, 0])] {
+            assert_eq!(found(&mut s, format), expected, "a hidden layer in a symbol, {format}");
+        }
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).layers[0] = hidden;
+
         // A filled compound shape in a clip group, outside its clipping path: only EMF leaves it out.
         let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let mask = Arc::new(Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(570.0, 570.0, 590.0, 590.0)), Default::default()));

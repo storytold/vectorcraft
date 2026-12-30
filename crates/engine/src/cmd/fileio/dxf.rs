@@ -318,10 +318,10 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, dwg
     let outs = vectorcraft_cad::export_drawings(doc, &opts, &regions).map_err(|e| bad(C, e))?;
     // A drawing that isn't cropped holds all the art.
     let areas = regions.iter().map(|&(region, crop)| crop.then_some(region)).collect();
-    // Hidden layers are written, switched off.
+    // Hidden layers are written, switched off, also those in symbols.
     let mut enc = Encoded {
         areas,
-        held: super::HeldArt { hidden: super::HiddenArtwork::PdfLayers, masks: false, tiles: false, non_printing: true },
+        held: super::HeldArt { hidden: super::HiddenArtwork::Layers, masks: false, tiles: false, non_printing: true },
         ..Encoded::default()
     };
     let mut left_out = vectorcraft_cad::dwg::Unwritten::new();
@@ -355,8 +355,7 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, dwg
     if enc.files.is_empty() {
         return Err(bad(C, "the document has no artboard"));
     }
-    // Hidden layers are written, switched off.
-    enc.warnings.extend(crate::cmd::fonts::members_apart_warning(doc, enc.areas.as_deref(), super::HiddenArtwork::PdfLayers));
+    enc.warnings.extend(crate::cmd::fonts::members_apart_warning(doc, enc.areas.as_deref(), super::HiddenArtwork::Layers));
     enc.warnings.extend(vectorcraft_cad::dwg::left_out_warning(&left_out, enc.files.len()));
     Ok(enc)
 }
