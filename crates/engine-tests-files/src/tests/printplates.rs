@@ -1017,10 +1017,11 @@ fn flattened_registration_prints_once_where_a_placed_ink_converts_to_process() {
     }
 }
 
-/// Where two placed files define a spot ink differently, Registration mixed with another ink has no
-/// plate of that ink to print on, and the job warns. It does not when both define it the same way.
+/// Registration mixed with another ink prints on the plate of a spot ink that only placed files have, also
+/// where two of them define that ink differently: the job has the plate of one of them, so it does not
+/// warn.
 #[test]
-fn flattened_registration_warns_when_placed_files_disagree_on_a_spot_ink() {
+fn flattened_registration_prints_on_the_spot_ink_that_placed_files_disagree_on() {
     let dir = Folder::new("placed-conflicting-inks");
     let write_placed = |file: &str, magenta| {
         let mut linked = Session::new();
@@ -1049,13 +1050,11 @@ fn flattened_registration_warns_when_placed_files_disagree_on_a_spot_ink() {
                 "output": {"mode": "separations"}, "advanced": {"flattenerPreset": preset},
             });
             let v = run(&mut s, "file.print", json!({"format": "pdf", "settings": settings}));
-            assert_eq!(v["warnings"].to_string().contains(SPOTS_IN_PROCESS), conflict, "{preset}: {}", v["warnings"]);
-            if !conflict {
-                // The plate of the ink that only the placed files have follows the process plates.
-                assert_eq!(v["pages"], 5, "{preset}");
-                let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
-                assert_page_ink(&bytes, 4, (90, 90), 50);
-            }
+            assert!(!v["warnings"].to_string().contains(SPOTS_IN_PROCESS), "conflict {conflict}, {preset}: {}", v["warnings"]);
+            // The plate of the ink that only the placed files have follows the process plates.
+            assert_eq!(v["pages"], 5, "conflict {conflict}, {preset}");
+            let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+            assert_page_ink(&bytes, 4, (90, 90), 50);
         }
     }
 }

@@ -1486,10 +1486,12 @@ fn group_rows_counts_the_shadows_in_brush_art() {
             s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": params, "ids": [dot.0]})).unwrap();
         }
         select(&mut s, &[dot]);
-        s.execute("brush.new", &json!({"type": "scatter", "name": "Dots"})).unwrap();
+        // Another name than those of the brushes of a new document.
+        let brush = s.execute("brush.new", &json!({"type": "scatter", "name": "Shaded squares"})).unwrap();
+        assert_eq!(brush["name"], "Shaded squares");
         let line = NodeId(s.execute("path.create", &json!({"d": "M100 100 L200 100"})).unwrap()["id"].as_u64().unwrap());
         select(&mut s, &[line]);
-        s.execute("brush.apply", &json!({"name": "Dots"})).unwrap();
+        s.execute("brush.apply", &json!({"name": "Shaded squares"})).unwrap();
         let square = rect(&mut s, 250.0, 140.0, 20.0, 20.0);
         select(&mut s, &[line, square]);
         let r = s.execute("addon.arrange.groupRows", &json!({"direction": "row"})).unwrap();

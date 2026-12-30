@@ -8970,7 +8970,8 @@ fn a_new_stroke_on_labels_is_kept_with_the_weight_each_graph_shows() {
     assert!((kept[0] - 1.0).abs() < 1e-6 && (kept[1] - 2.0).abs() < 1e-6, "{kept:?}");
 }
 
-/// A graph keeps a leading within the limits the label's own has, and a stroke weight of 0 given with a stroke.
+/// A graph keeps the least leading a label can have, and a stroke weight of 0 given with a stroke. A leading past the
+/// limits of the label is refused and leaves the graph as it is.
 #[test]
 fn a_range_style_on_a_label_is_kept_as_the_label_takes_it() {
     let mut s = Session::new();
@@ -8978,7 +8979,12 @@ fn a_range_style_on_a_label_is_kept_as_the_label_takes_it() {
     let id = graph(&mut s, "column");
     let q2 = text_id(&s, id, "Axes", "Q2");
     let stroke = json!({"gradient": {"start": [30, 60], "end": [90, 60]}});
-    s.execute("text.setRangeStyle", &json!({"id": q2.0, "leading": -1, "stroke": stroke, "strokeWidth": 0})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let mut style = json!({"id": q2.0, "leading": -1, "stroke": stroke, "strokeWidth": 0});
+    s.execute("text.setRangeStyle", &style).unwrap_err();
+    assert_eq!(s.doc().unwrap().doc, before);
+    style["leading"] = json!(0.1);
+    s.execute("text.setRangeStyle", &style).unwrap();
     let kept = spec(&s, id).label_styles.categories.unwrap();
     assert_eq!((kept.leading, kept.stroke_width), (Some(0.1), 0.0));
 }

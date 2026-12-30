@@ -1870,7 +1870,8 @@ fn mesh_create_reports_every_object_it_leaves() {
 }
 
 /// A blend takes the warp's affine approximation whole, so an image inside it does not stop a
-/// distort whose corners an image could not follow.
+/// distort whose corners an image could not follow. The center of the blend is in front of the warp's
+/// horizon.
 #[test]
 fn distort_of_a_blend_holding_an_image_is_not_refused() {
     let mut s = session();
@@ -1879,7 +1880,7 @@ fn distort_of_a_blend_holding_an_image_is_not_refused() {
     let out = s.execute("object.blend.make", &json!({"ids": [img.0, r.0]})).unwrap();
     let blend = NodeId(out["id"].as_u64().unwrap());
     let undo = undo_len(&s);
-    s.execute("object.distort", &json!({"ids": [blend.0], "corners": [[0, 0], [300, 0], [100, 50], [0, 100]]})).unwrap();
+    s.execute("object.distort", &json!({"ids": [blend.0], "corners": [[0, 0], [100, 50], [300, 100], [0, 100]]})).unwrap();
     assert_eq!(undo_len(&s), undo + 1);
     assert!(!s.doc().unwrap().doc.node(img).unwrap().is_distorted_image());
 }

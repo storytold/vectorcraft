@@ -3319,7 +3319,8 @@ fn copies_of_a_gradient_fill_expand_beside_the_placed_image_of_a_stroke() {
     assert_eq!(live_fills(&s), 0);
     let mut kept = vec![];
     selected(&s).walk(&mut |n| {
-        let strokes = n.appearance.items.iter().filter(|i| !i.is_fill());
+        // The pieces of the expanded fill have a stroke that paints nothing.
+        let strokes = n.appearance.items.iter().filter(|i| !i.is_fill() && vectorcraft_render::effects::paints(i));
         kept.extend(strokes.map(|i| i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
     });
     assert_eq!(kept, [["rasterize", "distort.transform"]]);
