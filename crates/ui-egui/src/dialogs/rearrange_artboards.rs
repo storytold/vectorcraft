@@ -255,7 +255,7 @@ struct RangeNotes {
 
 /// The help line of a number field with range note `note`.
 fn range_help(note: Option<&String>) -> Option<Help> {
-    note.map(|note| Help::Status(Tone::Warning, note.clone().into()))
+    note.map(|note| Help::Status(Tone::Warn, note.clone().into()))
 }
 
 pub(crate) struct RearrangeAnswer {

@@ -2292,14 +2292,17 @@ fn a_replayed_panel_keeps_its_pattern_pictures_past_the_limit() {
     assert_eq!(PATTERN_RENDERS.with(std::cell::Cell::get), renders, "with the pictures it had");
 }
 
-/// A Swatches panel shown from its recording keeps the pictures of its tiles when the cache lets go of them all.
+/// A Swatches panel shown from its recording keeps the pictures of its tiles when the pictures of art that no document
+/// holds are dropped, and when the cache is emptied.
 #[test]
 fn a_replayed_panel_keeps_pattern_pictures_the_cache_dropped() {
     let _steady = crate::testing::steady_inputs();
     let mut panel = replayed_patterns();
     let runs = crate::dock::counts::runs();
     let shown = drawn_patterns(&mut panel);
-    PATTERN_IMAGES.with(|c| c.borrow_mut().retain(|_| false));
+    forget_dropped_patterns();
+    assert_eq!(drawn_patterns(&mut panel), shown);
+    PATTERN_IMAGES.with(|c| *c.borrow_mut() = PatternImages::default());
     for _ in 0..3 {
         assert_eq!(drawn_patterns(&mut panel), shown);
     }

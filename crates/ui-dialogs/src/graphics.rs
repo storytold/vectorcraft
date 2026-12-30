@@ -4,8 +4,8 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use craft::ui::runtime::{RecordShift, Shift, journal};
 
@@ -59,17 +59,19 @@ pub fn begin_frame() {
 /// that a frame has drawn must live until that frame is on the screen.
 ///
 /// A view shown again from its recording (a `MemoView`) does not ask for its pictures. The recording holds each picture
-/// its run showed, so a texture it names lives as long as it does, also after the picture is dropped here, and each
-/// replay counts as showing them.
+/// its run showed, so a texture it names lives as long as it does, also after the limit drops the picture here, and each
+/// replay counts as showing them. The framework keeps the recording of a view that is gone, so a picture that
+/// [`ShownPictures::retain`] drops leaves the recordings too.
 pub struct ShownPictures<K, V, const MOST: usize> {
-    pictures: HashMap<K, Arc<Shown<V>>>,
+    pictures: HashMap<K, (V, Arc<Shown<V>>)>,
     /// The last frame that looked for pictures to drop.
     swept: u64,
 }
 
-/// A picture, with the last frame that showed it.
+/// What the recordings that show a picture share: the picture, until it is dropped from them, and the last frame that
+/// showed it.
 struct Shown<V> {
-    picture: V,
+    picture: Mutex<Option<V>>,
     frame: AtomicU64,
 }
 
@@ -119,13 +121,13 @@ impl<K, V, const MOST: usize> Default for ShownPictures<K, V, MOST> {
     }
 }
 
-impl<K: Eq + Hash, V: Send + Sync + 'static, const MOST: usize> ShownPictures<K, V, MOST> {
+impl<K: Eq + Hash, V: Clone + Send + Sync + 'static, const MOST: usize> ShownPictures<K, V, MOST> {
     /// The picture of `key`, which this frame shows, when `current` accepts it. The caller replaces one it refuses.
     pub fn get(&mut self, ctx: &egui::Context, key: &K, current: impl FnOnce(&V) -> bool) -> Option<&V> {
-        if let Some(shown) = self.pictures.get(key).filter(|shown| current(&shown.picture)) {
+        if let Some((_, shown)) = self.pictures.get(key).filter(|(picture, _)| current(picture)) {
             Recorded::show(ctx, shown);
             self.sweep();
-            return self.pictures.get(key).map(|shown| &shown.picture);
+            return self.pictures.get(key).map(|(picture, _)| picture);
         }
         self.sweep();
         None
@@ -134,9 +136,9 @@ impl<K: Eq + Hash, V: Send + Sync + 'static, const MOST: usize> ShownPictures<K,
     /// Keeps the picture of `key`, which this frame shows.
     pub fn insert(&mut self, ctx: &egui::Context, key: K, picture: V) {
         self.sweep();
-        let shown = Arc::new(Shown { picture, frame: AtomicU64::default() });
+        let shown = Arc::new(Shown { picture: Mutex::new(Some(picture.clone())), frame: AtomicU64::default() });
         Recorded::show(ctx, &shown);
-        self.pictures.insert(key, shown);
+        self.pictures.insert(key, (picture, shown));
     }
 
     /// Drops the pictures no longer shown when there are too many, looked for once in a frame.
@@ -144,13 +146,20 @@ impl<K: Eq + Hash, V: Send + Sync + 'static, const MOST: usize> ShownPictures<K,
         let now = FRAME.with(Cell::get);
         if self.pictures.len() > MOST && self.swept != now {
             self.swept = now;
-            self.pictures.retain(|_, shown| now.wrapping_sub(shown.frame.load(Ordering::Relaxed)) <= 1);
+            self.pictures.retain(|_, (_, shown)| now.wrapping_sub(shown.frame.load(Ordering::Relaxed)) <= 1);
         }
     }
 
-    /// Keeps the pictures that `keep` accepts. Called before a frame draws.
+    /// Keeps the pictures that `keep` accepts, and drops the others from the recordings too: no view may show one again.
+    /// Called before a frame draws.
     pub fn retain(&mut self, mut keep: impl FnMut(&V) -> bool) {
-        self.pictures.retain(|_, shown| keep(&shown.picture));
+        self.pictures.retain(|_, (picture, shown)| {
+            let kept = keep(picture);
+            if !kept {
+                drop(shown.picture.lock().unwrap_or_else(PoisonError::into_inner).take());
+            }
+            kept
+        });
     }
 
     /// How many pictures are kept.
