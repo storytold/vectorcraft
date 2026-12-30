@@ -865,13 +865,14 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
 /// digit, a letter, and a modifier on its own ([`lone_modifier`]).
 pub fn hint_strings() -> Vec<&'static str> {
     let mut v = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for tool in
         vectorcraft_tools::catalog::all_tools().map(|t| t.id).chain([ANIMATED_ZOOM_HINT, REPEATER_HANDLES_HINT, REFLECT_AXIS_HINT, ROTATE_DRAG_HINT])
     {
         for &(text, bold) in hint_for(tool).unwrap_or(&[]) {
             let text = if bold { text.rsplit_once('+').map_or(text, |(_, k)| k) } else { text };
             let key = bold && (text.chars().count() == 1 || lone_modifier(text).is_some());
-            if !text.is_empty() && !key && !v.contains(&text) {
+            if !text.is_empty() && !key && seen.insert(text) {
                 v.push(text);
             }
         }

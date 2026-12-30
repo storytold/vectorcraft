@@ -490,13 +490,13 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
     let node_id = vectorcraft_doc::NodeId(id);
     app.select_tool("rotate");
     let ctx = crate::testing::ui_context();
-    let mut time = 0.0;
-    let mut app_step = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
-        time += 0.05;
+    let time = std::cell::Cell::new(0.0);
+    let app_step = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        time.set(time.get() + 0.05);
         let raw = egui::RawInput {
             events,
             focused: true,
-            time: Some(time),
+            time: Some(time.get()),
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
             ..Default::default()
         };
@@ -723,6 +723,65 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
     app_step(&mut app, vec![key_b(true, false, egui::Key::B, egui::Modifiers::NONE)]);
     assert_eq!(node_geom(&app), rotated_bounds, "releasing Ctrl after Ctrl+B must not toggle box-only mode");
     app_step(&mut app, vec![key_b(false, false, egui::Key::B, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![esc.clone(), esc_up.clone()]);
+    app_step(&mut app, vec![btn(moved, false, egui::Modifiers::NONE)]);
+
+    // 3j. Down -> Up -> B in one frame over a floating panel covering the canvas must replay B to Paintbrush.
+    let panel_step = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        time.set(time.get() + 0.05);
+        let raw = egui::RawInput {
+            events,
+            focused: true,
+            time: Some(time.get()),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            ..Default::default()
+        };
+        crate::testing::part_frame(app, &ctx, raw, |app, ui| {
+            app.tick(ui.ctx());
+            app.ui(ui);
+            egui::Area::new(egui::Id::unique("rotate_b_cover_panel"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(start - egui::vec2(24.0, 24.0))
+                .interactable(true)
+                .show(ui.ctx(), |ui| {
+                    ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::click());
+                });
+        });
+    };
+    panel_step(&mut app, vec![]);
+    panel_step(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(start),
+            btn(start, true, egui::Modifiers::NONE),
+            btn(start, false, egui::Modifiers::NONE),
+            key_b(true, false, egui::Key::B, egui::Modifiers::NONE),
+            key_b(false, false, egui::Key::B, egui::Modifiers::NONE),
+        ],
+    );
+    panel_step(&mut app, vec![]);
+    panel_step(&mut app, vec![]);
+    assert_eq!(app.session.tool_id(), "paintbrush", "click over floating panel covering canvas then B must run Paintbrush");
+    app.select_tool("rotate");
+    // Flush one normal frame without the temporary foreground panel so egui drops it before 3k clicks `start`.
+    app_step(&mut app, vec![]);
+
+    // 3k. PointerUp + B down in frame N, then B up in frame N+1 (replay frame): must leave b_held false
+    // so the very first B press in a subsequent Rotate drag toggles box-only mode.
+    app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![egui::Event::PointerMoved(moved)]);
+    app_step(&mut app, vec![btn(moved, false, egui::Modifiers::NONE), key_b(true, false, egui::Key::B, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![key_b(false, false, egui::Key::B, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![]);
+    assert_eq!(app.session.tool_id(), "paintbrush", "Up + B down then next-frame B up must run Paintbrush");
+    app.run("edit.undo", json!({})).unwrap();
+    app.select_tool("rotate");
+    app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![egui::Event::PointerMoved(moved)]);
+    assert_eq!(node_geom(&app), rotated_bounds);
+    app_step(&mut app, tap_b(egui::Key::B, egui::Modifiers::NONE));
+    assert_eq!(node_geom(&app), orig_bounds, "first B in next Rotate drag must toggle box-only mode");
+    assert!((box_angle(&app) - orig_angle).abs() > 1.0);
     app_step(&mut app, vec![esc.clone(), esc_up.clone()]);
     app_step(&mut app, vec![btn(moved, false, egui::Modifiers::NONE)]);
 

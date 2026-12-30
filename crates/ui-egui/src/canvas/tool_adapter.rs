@@ -1611,6 +1611,7 @@ struct PendingRotateB {
 
 #[derive(Clone, Copy)]
 struct ReplayRotateB {
+    press_pos: Option<(egui::ViewportId, egui::Pos2)>,
     modifiers: egui::Modifiers,
     physical_key: Option<egui::Key>,
     released: bool,
@@ -1626,16 +1627,15 @@ fn rotate_b_ids() -> (egui::Id, egui::Id, egui::Id, egui::Id, egui::Id) {
     )
 }
 
-/// Validates a same-batch Rotate `B` toggle inside the canvas viewport's own pass so overlapping
+/// Validates same-batch Rotate `B` state inside the canvas viewport's own pass so overlapping
 /// panels and detached viewports read the right layer stack; if covered, replays `B` through
 /// normal key routing instead of swallowing it.
 fn validate_pending_rotate_b(app: &mut VectorcraftApp, ctx: &egui::Context, on_canvas: impl Fn(egui::Pos2) -> bool) {
-    let (_, b_from_drag_id, pending_id, _, replay_id) = rotate_b_ids();
-    let Some(pending) = ctx.data(|d| d.get_temp::<Option<PendingRotateB>>(pending_id).flatten()) else { return };
-    if pending.viewport != ctx.viewport_id() {
-        return;
-    }
-    if !on_canvas(pending.pos) {
+    let (_, b_from_drag_id, pending_id, after_release_id, replay_id) = rotate_b_ids();
+    if let Some(pending) = ctx.data(|d| d.get_temp::<Option<PendingRotateB>>(pending_id).flatten())
+        && pending.viewport == ctx.viewport_id()
+        && !on_canvas(pending.pos)
+    {
         ctx.data_mut(|d| {
             d.insert_temp::<Option<PendingRotateB>>(pending_id, None);
             if !press_held(app) {
@@ -1643,8 +1643,19 @@ fn validate_pending_rotate_b(app: &mut VectorcraftApp, ctx: &egui::Context, on_c
             }
             d.insert_temp::<Option<ReplayRotateB>>(
                 replay_id,
-                Some(ReplayRotateB { modifiers: pending.modifiers, physical_key: pending.physical_key, released: pending.released }),
+                Some(ReplayRotateB { press_pos: None, modifiers: pending.modifiers, physical_key: pending.physical_key, released: pending.released }),
             );
+        });
+        ctx.request_repaint();
+    }
+    if let Some(ar) = ctx.data(|d| d.get_temp::<Option<ReplayRotateB>>(after_release_id).flatten())
+        && let Some((viewport, pos)) = ar.press_pos
+        && viewport == ctx.viewport_id()
+        && !on_canvas(pos)
+    {
+        ctx.data_mut(|d| {
+            d.insert_temp::<Option<ReplayRotateB>>(after_release_id, None);
+            d.insert_temp::<Option<ReplayRotateB>>(replay_id, Some(ReplayRotateB { press_pos: None, ..ar }));
         });
         ctx.request_repaint();
     }
@@ -1672,9 +1683,18 @@ pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Conte
 
     if app.session.tool_id() != "rotate" {
         // Always update `b_held` on release or focus loss so switching away while B is down never leaves a stale flag.
+        let mut b_ended = false;
         for event in &raw.events {
-            if matches!(event, egui::Event::WindowFocused(false) | egui::Event::Key { key: egui::Key::B, pressed: false, .. }) {
-                b_held = false;
+            match event {
+                egui::Event::WindowFocused(false) | egui::Event::Key { key: egui::Key::B, pressed: false, .. } => {
+                    b_held = false;
+                    b_ended = true;
+                }
+                egui::Event::Key { key: egui::Key::B, pressed: true, .. } => {
+                    b_held = true;
+                    b_ended = false;
+                }
+                _ => {}
             }
         }
         ctx.data_mut(|d| {
@@ -1684,7 +1704,7 @@ pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Conte
             d.insert_temp::<Option<ReplayRotateB>>(after_release_id, None);
         });
         if let Some(ar) = replay.take() {
-            push_replay_rotate_b(raw, ar, &mut b_held);
+            push_replay_rotate_b(raw, ar, &mut b_held, b_ended);
             ctx.data_mut(|d| d.insert_temp(b_held_id, b_held));
             ctx.request_repaint();
         }
@@ -1703,6 +1723,7 @@ pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Conte
     let mut pointer_down_this_frame = false;
     let mut down_pos: Option<egui::Pos2> = None;
     let mut pointer_up_this_frame = false;
+    let mut b_ended = false;
     let mut toggled = false;
     let mut index = 0;
 
@@ -1713,6 +1734,7 @@ pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Conte
             b_held = false;
             b_from_drag = false;
             after_release = None;
+            b_ended = true;
             return true;
         }
         if let egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, pos, .. } = event {
@@ -1738,6 +1760,7 @@ pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Conte
         // Clear latches on every B release regardless of modifiers (e.g. Ctrl/Cmd held while releasing B).
         if !*pressed {
             b_held = false;
+            b_ended = true;
             if let Some(ar) = &mut after_release {
                 ar.released = true;
             }
@@ -1757,6 +1780,7 @@ pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Conte
         // cannot treat the following repeat as a fresh toggle.
         let was_held = b_held;
         b_held = true;
+        b_ended = false;
         let plain_or_shift_alt = !modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd;
         if !plain_or_shift_alt {
             return true;
@@ -1771,7 +1795,12 @@ pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Conte
                 // When PointerUp and KeyB share one frame, the tool host still holds the previous
                 // frame's keyboard claim; defer replaying the key until PointerUp reaches the canvas.
                 if pointer_up_this_frame {
-                    after_release = Some(ReplayRotateB { modifiers: *modifiers, physical_key: *physical_key, released: false });
+                    after_release = Some(ReplayRotateB {
+                        press_pos: down_pos.map(|pos| (raw.viewport_id, pos)),
+                        modifiers: *modifiers,
+                        physical_key: *physical_key,
+                        released: false,
+                    });
                     removed(this_index);
                     return false;
                 }
@@ -1799,7 +1828,7 @@ pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Conte
     });
 
     if let Some(ar) = replay.take() {
-        push_replay_rotate_b(raw, ar, &mut b_held);
+        push_replay_rotate_b(raw, ar, &mut b_held, b_ended);
         toggled = true;
     }
 
@@ -1814,14 +1843,14 @@ pub(crate) fn note_rotate_box_toggle(app: &mut VectorcraftApp, ctx: &egui::Conte
     }
 }
 
-fn push_replay_rotate_b(raw: &mut egui::RawInput, ar: ReplayRotateB, b_held: &mut bool) {
+fn push_replay_rotate_b(raw: &mut egui::RawInput, ar: ReplayRotateB, b_held: &mut bool, b_ended_this_frame: bool) {
     raw.events
         .insert(0, egui::Event::Key { key: egui::Key::B, physical_key: ar.physical_key, pressed: true, repeat: false, modifiers: ar.modifiers });
     if ar.released {
         raw.events
             .insert(1, egui::Event::Key { key: egui::Key::B, physical_key: ar.physical_key, pressed: false, repeat: false, modifiers: ar.modifiers });
         *b_held = false;
-    } else {
+    } else if !b_ended_this_frame {
         *b_held = true;
     }
 }
