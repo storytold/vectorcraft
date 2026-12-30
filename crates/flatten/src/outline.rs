@@ -731,12 +731,15 @@ pub fn replace_objects(
         let Some(mut new) = f(d, &l)? else { continue };
         note_dropped(take_joinable_wrap(&mut new, &l));
         let nid = new.id;
-        let parent = d.parent_of(l.id);
+        let around = d.ancestry(l.id).unwrap_or_default();
         *d.node_mut(l.id).ok_or(EngineError::NoNode(l.id))? = new;
-        if let Some(bounds) = parent.and_then(|id| d.node_mut(id)).and_then(Node::extras_if_any).and_then(|extras| extras.clip_paint_bounds.as_mut())
-            && let Some(paint) = bounds.paint.iter_mut().find(|id| **id == l.id)
-        {
-            *paint = nid;
+        // Separated clipping paint stays out of the effect bounds of each group and layer that lists it.
+        for id in around.into_iter().filter(|id| *id != l.id) {
+            if d.node(id).and_then(Node::clip_paint_bounds).is_some_and(|bounds| bounds.paint.contains(&l.id))
+                && let Some(bounds) = d.node_mut(id).and_then(Node::extras_if_any).and_then(|extras| extras.clip_paint_bounds.as_mut())
+            {
+                bounds.paint.iter_mut().filter(|paint| **paint == l.id).for_each(|paint| *paint = nid);
+            }
         }
         changed += 1;
         if l.id == root {

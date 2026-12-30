@@ -473,6 +473,12 @@ pub(super) fn fitted_frame(
     Some(next)
 }
 
+/// Whether type `t` takes a paragraph ([`TextObject::first_para_continues`]), list numbers or a polytonic
+/// mark ([`holds_thread_state`]) from other frames of its thread. A copy in no thread has none of them.
+pub(super) fn holds_frame_state(t: &TextObject) -> bool {
+    t.first_para_continues || holds_thread_state(t)
+}
+
 /// Whether `t` holds what only a frame of a thread has: numbered list paragraphs counted before it,
 /// or a first or last paragraph marked as polytonic Greek ([`TextObject::polytonic_ends`]).
 fn holds_thread_state(t: &TextObject) -> bool {
@@ -560,7 +566,7 @@ fn start_story(t: &mut TextObject) {
 /// thread and is not in `threaded` starts its own story and is left unmeasured, as a pasted copy of
 /// it does. The type in opacity-mask art, which gives an object no bounds, stays as it is.
 pub(crate) fn start_unthreaded_stories(n: &mut Node, threaded: &std::collections::HashSet<NodeId>) {
-    let mut stale = |t: &TextObject| t.first_para_continues || holds_thread_state(t);
+    let mut stale = holds_frame_state;
     if !has_text_where(n, &mut stale) {
         return;
     }

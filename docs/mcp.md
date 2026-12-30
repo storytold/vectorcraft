@@ -15985,7 +15985,9 @@ and `layerRows`, the rows highlighted in the panel.
   Dragging the selected-art square is `layer.move` with the selected objects. `node.move {id, parent?, index}` is the low-level
   form with the same nesting rules; unlike `layer.move`, it also moves a row into a locked layer or group, and it puts
   a path into a shown, unlocked compound path whose layer and groups are also shown and unlocked and that is not on
-  a locked artboard unless it is new art there that is still selected (see `object.newGroup` for the paint the path keeps or takes). A row that
+  a locked artboard unless it is new art there that is still selected (see `object.newGroup` for the paint the path keeps or takes).
+  The sources group of a Shaper Group stays at the bottom of the group: both commands refuse to move it and put other
+  rows above it. A row that
   either command puts into a Live Paint group from elsewhere (inside it, or above or below one of its rows) joins the
   group's paths as `livePaint.merge` adds them, in one "Merge Live Paint" undo step, and the group is selected and
   listed in `layer.move`'s `ids` in its place; paths, compound paths, groups of them and Live Paint groups can join,
@@ -16046,9 +16048,16 @@ and `layerRows`, the rows highlighted in the panel.
   and is an error when they would hold more than 250,000 objects in all, the art of their opacity masks included;
   a clipping layer keeps its clipping path below the new sublayers; refused for a group that is a clipping path or is
   inside one, or when there are no objects to release; the menu turns both off in those cases. A plain group in a
-  sublayer that is a clipping path is released where `layer.merge` could take its objects out of it),
-  `layer.reverse {ids?}` (two or more rows of one layer or group, or two or more top-level layers; a clipping path
-  keeps its place and does not count as one of them; off in the menu when too few are left), `layer.template {ids?, on?}`, `layer.hideOthers` / `layer.showAll`,
+  sublayer that is a clipping path is released where `layer.merge` could take its objects out of it. In a clipping path,
+  Build is also refused, and off in the menu, when a Pathfinder effect other than Trap combines the objects of that
+  path, or when an object to copy is or holds a threaded text frame that takes a paragraph, list numbers or polytonic
+  Greek from the rest of its story, or area type with an object below it, or in the same group, that has text wrap
+  options. Both commands also refuse, though the menu leaves them on, when area type in a clipping path would wrap
+  around objects in another way: the objects of a layer go below its sublayers, and those of a group in another group go
+  to the top of the layer),
+  `layer.reverse {ids?}` (two or more rows of one layer or group, or two or more top-level layers; a clipping path,
+  the sources group of a Shaper Group and the boundary of a Repeater keep their places and do not count as rows; a
+  layer's ruler guides stay above its art and are reversed apart from it; off in the menu when too few are left), `layer.template {ids?, on?}`, `layer.hideOthers` / `layer.showAll`,
   `layer.outlineOthers` / `layer.previewAll` (Ctrl/Cmd+Alt-clicking an eye runs Outline Others for the row's layer, or
   Preview All Layers when the others are in Outline already), `layer.lockOthers` / `layer.unlockAll` (Alt-clicking an eye or a lock
   runs Hide or Lock Others for the row's layer, or Show or Unlock All when the others already are; in isolation mode

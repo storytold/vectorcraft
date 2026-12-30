@@ -6,7 +6,7 @@
 mod tests;
 
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use vectorcraft_doc::{Document, Node, NodeId, Selection};
 
@@ -65,6 +65,45 @@ fn released_layer_masks(layers: &[Arc<Node>], after: &Document, out: &mut Vec<No
             out.push(clip.id);
         }
         released_layer_masks(layer.children().map_or(&[], Vec::as_slice), after, out);
+    }
+}
+
+/// Has the groups and layers at or above `around` keep the objects `left` in place of others out of the
+/// bounds their effects measure, where they kept those others out ([`clip_paint_holders`]).
+pub(in crate::cmd) fn keep_clip_paint(d: &mut Document, around: &[NodeId], left: &HashMap<NodeId, Vec<NodeId>>) {
+    for holder in clip_paint_holders(d, around.iter().copied()) {
+        if let Some(node) = d.node_mut(holder) {
+            remap_clip_paint(node, left);
+        }
+    }
+}
+
+/// The layers around `id` that keep it out of the bounds their effects measure, as separated clipping
+/// paint or as part of such paint ([`vectorcraft_doc::ClipPaintBounds::excludes_node`]).
+pub(in crate::cmd) fn layers_keeping_out(d: &Document, id: NodeId) -> Vec<NodeId> {
+    let above = d.ancestry(id).unwrap_or_default();
+    let mut holders = clip_paint_holders(d, [id]);
+    holders.retain(|holder| {
+        let Some(n) = d.node(*holder).filter(|n| n.is_layer()) else { return false };
+        let inside = above.iter().skip_while(|a| *a != holder).skip(1);
+        n.clip_paint_bounds().is_some_and(|bounds| inside.filter_map(|a| d.node(*a)).any(|a| bounds.excludes_node(a)))
+    });
+    holders
+}
+
+/// Has the layers `holders` ([`layers_keeping_out`] for `id`) keep the sublayers `new`, made of the art of
+/// `id`, out of those bounds too, in place of `id` when it is gone. A sublayer whose art a holder already
+/// keeps out is not listed, so it counts once other art is in it. One with copies is listed as a whole:
+/// Build makes far too many copies to list each.
+pub(in crate::cmd) fn keep_out(d: &mut Document, holders: &[NodeId], id: NodeId, new: &[NodeId]) {
+    let gone = d.node(id).is_none();
+    for holder in holders {
+        let Some(bounds) = d.node(*holder).and_then(Node::clip_paint_bounds) else { continue };
+        let listed: Vec<NodeId> = new.iter().copied().filter(|l| d.node(*l).is_some_and(|l| !bounds.excludes_node(l))).collect();
+        if let Some(bounds) = d.node_mut(*holder).and_then(|n| n.extras_if_any()).and_then(|extras| extras.clip_paint_bounds.as_mut()) {
+            bounds.paint.retain(|paint| !gone || *paint != id);
+            bounds.paint.extend(listed);
+        }
     }
 }
 
