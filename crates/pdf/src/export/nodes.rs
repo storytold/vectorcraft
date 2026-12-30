@@ -902,10 +902,11 @@ impl Exporter<'_> {
             let lowest = if pieces && fill.is_some() { 0 } else { hidden.partition_point(|h| h.at == 0) };
             let between = hidden.split_off(lowest);
             self.hidden_layers(s, &hidden, page, false);
-            let isolated = isolated && !around;
-            // An import takes a group that isolates nothing apart and keeps its layers.
+            // An import puts an isolated group on one layer and leaves out the art of the hidden ones in it,
+            // so a group that isolates nothing is not isolated around hidden layers.
             let isolates = || elements.iter().map(|(c, _)| *c).chain(fill_below).any(|c| self.mixes_below(c));
-            if isolated && !between.is_empty() && !self.in_knockout_mask && isolates() {
+            let isolated = isolated && !around && (between.is_empty() || isolates());
+            if isolated && !between.is_empty() && !self.in_knockout_mask {
                 self.warn(KNOCKOUT_ONE_LAYER);
             }
             if pieces {
