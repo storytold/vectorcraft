@@ -1680,7 +1680,8 @@ fn stroke_start(align: StrokeAlign, visible: bool) -> Option<String> {
 }
 
 /// The entries of a Stroke Offset filter that say which side of the path the stroke is on: its name,
-/// and `StrokeOffsetInside`, 1 for inside and 0 for outside. None for a centered stroke.
+/// and `StrokeOffsetInside`, 1 for inside and 0 for outside. Empty for a centered stroke, whose filter
+/// has no such entries.
 fn stroke_side(align: StrokeAlign) -> &'static str {
     match align {
         StrokeAlign::Center => "",

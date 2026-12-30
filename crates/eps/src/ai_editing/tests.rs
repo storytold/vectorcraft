@@ -19712,6 +19712,29 @@ fn strokes_inside_and_outside_their_outlines_stay_live_in_art_styles() {
     }
 }
 
+/// An effect of a stroke inside or outside the letters of type stays on that stroke, which keeps its
+/// side and its transparency.
+#[test]
+fn an_effect_on_an_aligned_stroke_of_type_stays_on_it() {
+    for align in [vectorcraft_doc::StrokeAlign::Inside, vectorcraft_doc::StrokeAlign::Outside] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut n = label(&mut doc, 20.0, 60.0, "Sides");
+        let grown = fx("path.offsetPath", serde_json::json!({"offset": 2.0, "joins": "miter", "miterLimit": 4.0}));
+        let stroke = StrokeLayer { align, opacity: 0.5, ..StrokeLayer::new(solid(SKY), 2.0) };
+        let items = vec![AppearanceItem::Fill(FillLayer::new(solid(LEAF))), with_effect(AppearanceItem::Stroke(stroke), grown)];
+        let ap = Appearance { items, ..Appearance::default() };
+        n.appearance = ap.clone().into();
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{align:?}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let got = &back.layers[0].children().unwrap()[0];
+        assert!(matches!(got.kind, NodeKind::Text(_)), "{align:?}: {got:?}");
+        assert!(got.appearance.effects.is_empty(), "{align:?}: {:?}", got.appearance);
+        assert!(writer::same_appearance(&got.appearance, &ap), "{align:?}:\n  got  {:?}\n  want {ap:?}", got.appearance);
+    }
+}
+
 /// A graphic style keeps a stroke inside and one outside the path, with a width profile on one of
 /// them, and an object keeps its link to it.
 #[test]
