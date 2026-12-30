@@ -3071,12 +3071,15 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// See [`holds_three_d`].
     fn holds_three_d(&self, n: &Node) -> bool {
-        if !n.visible {
-            return false;
-        }
+        n.visible && self.holds_three_d_shown(n)
+    }
+
+    /// [`Self::holds_three_d`] for `n` as if it were visible. An instance shows the root of its symbol's art
+    /// also when that is hidden.
+    fn holds_three_d_shown(&self, n: &Node) -> bool {
         let in_symbol = |symbol: &str| {
             self.symbol_check(symbol, SymbolCheck::ThreeD, || {
-                self.symbols.has_effects(symbol) && self.symbols.measure_art(symbol, |art| self.holds_three_d(art)).unwrap_or(false)
+                self.symbols.has_effects(symbol) && self.symbols.measure_art(symbol, |art| self.holds_three_d_shown(art)).unwrap_or(false)
             })
         };
         crate::has_solid(n)
@@ -3790,6 +3793,33 @@ mod tests {
     use vectorcraft_doc::color::Paint;
 
     use super::*;
+
+    /// An instance shows the root of its symbol's art also when that is hidden, so a 3D effect of the root or
+    /// of its members counts. Those of a hidden member and of a hidden instance do not.
+    #[test]
+    fn a_3d_effect_counts_below_the_hidden_root_of_symbol_art() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Symbol};
+
+        let solid = |visible: bool| {
+            let mut n = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            n.appearance.effects.push(Effect { id: "threeD.extrude".into(), params: serde_json::json!({"depth": 10}), visible: true });
+            Node { visible, ..n }
+        };
+        let group = |visible: bool, member: Node| Node { visible, ..Node::group(NodeId(2), vec![Arc::new(member)]) };
+        for (what, art, visible, expected) in [
+            ("a hidden root", solid(false), true, true),
+            ("a member of a hidden root", group(false, solid(true)), true, true),
+            ("a hidden member", group(true, solid(false)), true, false),
+            ("a hidden instance", solid(true), false, false),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.symbols.push(Symbol { dynamic: false, name: "Solid".into(), art: Arc::new(art) });
+            let kind = NodeKind::SymbolInstance { symbol: "Solid".into(), xf: craft_geom::Affine::IDENTITY };
+            let instance = Node { visible, ..Node::new(NodeId(3), kind) };
+            assert_eq!(holds_three_d(&doc.symbol_boxes(), &instance), expected, "{what}");
+        }
+    }
 
     /// The bounds of a 50 pt square with `effects`, given as ids with their params, with Use Preview
     /// Bounds: the box, the placements measured for it, and the subpaths of the outline of its images.

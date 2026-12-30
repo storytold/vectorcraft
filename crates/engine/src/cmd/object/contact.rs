@@ -800,8 +800,9 @@ impl Shapes<'_, '_> {
     }
 }
 
-/// Does visible type in `n` have an inline graphic whose art, or that of a symbol in it, has effects? Type in
-/// a clipping path clips by its letters alone, so it does not count.
+/// Does visible type in `n` have an inline graphic whose art, or that of a symbol in it, has effects that can
+/// change its area ([`has_area_effects`])? Type in a clipping path clips by its letters alone, so it does not
+/// count.
 fn holds_graphics_with_effects(symbols: &SymbolBoxes, n: &Node) -> bool {
     /// Add the symbols of the inline graphics of the visible type in `n` to `out`.
     fn graphics<'a>(n: &'a Node, out: &mut Vec<&'a str>) {
@@ -821,14 +822,29 @@ fn holds_graphics_with_effects(symbols: &SymbolBoxes, n: &Node) -> bool {
         if !seen.insert(name) {
             continue;
         }
-        if symbols.has_effects(name) {
+        let Some(symbol) = symbols.symbol(name) else { continue };
+        if symbols.has_effects(name) && has_area_effects(&symbol.art) {
             return true;
         }
-        if let Some(symbol) = symbols.symbol(name) {
-            left.extend(vectorcraft_doc::art_symbol_references(&symbol.art, true));
-        }
+        left.extend(vectorcraft_doc::art_symbol_references(&symbol.art, true));
     }
     false
+}
+
+/// Does `n` or an object in it have a visible effect that can change its area, its own, one of a fill or stroke,
+/// or one of the frame or path of type? Raster effects, such as a drop shadow, and color adjustments cannot.
+fn has_area_effects(n: &Node) -> bool {
+    let changes = |e: &vectorcraft_doc::Effect| e.visible && !effects::is_raster(&e.id) && !effects::is_adjustment(&e.id);
+    let mut found = false;
+    n.walk(&mut |c| {
+        let type_path = match &c.kind {
+            NodeKind::Text(t) => t.type_path_appearance(),
+            _ => None,
+        };
+        let mut looks = std::iter::once(&*c.appearance).chain(type_path);
+        found = found || looks.any(|a| a.effects.iter().chain(a.items.iter().flat_map(|item| item.effects())).any(changes));
+    });
+    found
 }
 
 /// The path segments of `n` itself.
@@ -1101,13 +1117,14 @@ mod tests {
         assert_eq!((outline.near_edge, outline.far_edge, outline.lo, outline.hi), (-1.0, 1.0, 0.0, 2.0));
     }
 
-    /// Without preview bounds, a compound shape that shows an inline graphic with effects in a clip group is
-    /// measured by its box, so a Transform effect in the art of the graphic does not move its edge. With a
-    /// graphic without effects, or in hidden type, it is measured by its area, which the front square cuts.
+    /// Without preview bounds, a compound shape that shows an inline graphic with effects that can change its
+    /// area in a clip group is measured by its box, so a Transform effect in the art of the graphic does not
+    /// move its edge. With a graphic without effects or with a drop shadow alone, or in hidden type, it is
+    /// measured by its area, which the front square cuts.
     #[test]
     fn a_compound_shape_with_inline_graphics_has_a_geometric_edge_without_their_effects() {
         use std::sync::Arc;
-        use vectorcraft_doc::{Appearance, CharStyle, Effect, InlineArt, NodeId, ShapeMode, Symbol, TextObject, TextRun};
+        use vectorcraft_doc::{Appearance, CharStyle, Effect, InlineArt, NodeId, ShapeMode, Symbol, TextKind, TextObject, TextRun};
 
         let square = |id, x: f64, size: f64| {
             let r = Rect::new(x, 0.0, x + size, size);
@@ -1120,15 +1137,33 @@ mod tests {
             Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
         };
         // The box also has the front square, which ends at 150.
-        let cases = [("Square", true, true, 150.0), ("Outer", true, true, 150.0), ("Outer", false, true, 50.0), ("Square", true, false, 50.0)];
-        for (symbol, moved, visible, far) in cases {
+        let moved = Some(("distort.transform", json!({"moveH": 500.0})));
+        let shadow = Some(("stylize.dropShadow", json!({})));
+        let cases = [
+            ("Square", moved.clone(), true, 150.0),
+            ("Outer", moved.clone(), true, 150.0),
+            ("Frame", moved.clone(), true, 150.0),
+            ("Square", Some(("pathfinder.subtract", json!({}))), true, 150.0),
+            ("Outer", None, true, 50.0),
+            ("Square", moved, false, 50.0),
+            ("Square", shadow.clone(), true, 50.0),
+            ("Outer", shadow, true, 50.0),
+        ];
+        for (symbol, effect, visible, far) in cases {
             let mut art = square(1, 0.0, 10.0);
-            if moved {
-                art.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 500.0}), visible: true });
+            let what = format!("{symbol}, visible: {visible}, effect: {effect:?}");
+            if let Some((id, params)) = effect {
+                art.appearance.effects.push(Effect { id: id.into(), params, visible: true });
             }
+            // Area type whose frame, the square, is painted and has the effect.
+            let mut framed = TextObject::point(Point::ZERO, "", CharStyle::default());
+            framed.kind = TextKind::Area { frame: art.path_data().unwrap().clone() };
+            framed.type_path_paint = Some(Box::new((*art.appearance).clone()));
+            let framed = Node::new(NodeId(9), NodeKind::Text(Box::new(framed)));
             let mut doc = Document::new(100.0, 100.0);
-            doc.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
-            doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(with_graphic(8, "Square")) });
+            for (name, art) in [("Square", art), ("Outer", with_graphic(8, "Square")), ("Frame", framed)] {
+                doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+            }
             let mut text = with_graphic(2, symbol);
             text.visible = visible;
             let children = vec![Arc::new(square(3, 0.0, 20.0)), Arc::new(text)];
@@ -1139,7 +1174,7 @@ mod tests {
             shape.extras_mut().compound_shape = true;
             let outline = Outline::of(&doc, &shape, false, true, &mut Work::new()).unwrap().unwrap();
             let edges = (outline.near_edge, outline.far_edge);
-            assert!(edges.0.abs() < 0.01 && (edges.1 - far).abs() < 0.01, "{edges:?} for {symbol}, moved: {moved}, visible: {visible}");
+            assert!(edges.0.abs() < 0.01 && (edges.1 - far).abs() < 0.01, "{edges:?} for {what}");
         }
     }
 

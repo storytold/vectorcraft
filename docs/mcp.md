@@ -15656,6 +15656,8 @@ letters of type. It leaves out symbol instances, blends and envelopes, except th
 with a Pathfinder effect, whose area takes their art. There type counts as one shape for its letters and one for each of
 its inline graphics, for all operations. For the other operations a live object that a group's Transform
 copies counts as two, and a symbol instance in a group with geometry effects counts as the shapes of its symbol.
+While a click on a Shape Mode button makes a compound shape (with Alt held, or without it when the Compound Shapes
+setting is on), two selected objects turn the buttons on, hidden ones included.
 Hidden objects take no part. The result of a Shape Mode or a Pathfinder operation replaces a group with everything in
 it, so a hidden member goes with the group, as an image in it does; Trap keeps the selected art and adds its traps to
 it. A selected object that is hidden, that is inside a hidden group or layer, or that shows nothing

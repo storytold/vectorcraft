@@ -2574,6 +2574,19 @@ fn object_expand_bakes_a_compound_clipping_fill_effect() {
 /// marks listed before a Transform effect that makes a copy go around both copies of it.
 #[test]
 fn expanding_two_3d_effects_draws_the_first_and_marks_each_copy() {
+    /// Adds the boxes of the crop mark lines in `n` to `marks`, and those of its other paths to `faces`.
+    fn collect(n: &Node, marks: &mut Vec<craft_geom::Rect>, faces: &mut Vec<craft_geom::Rect>) {
+        let is_marks = n.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME);
+        if is_marks {
+            marks.extend(n.children().into_iter().flatten().filter_map(|line| line.geometric_bounds()));
+            return;
+        }
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            faces.extend(n.geometric_bounds());
+        }
+        n.children().into_iter().flatten().for_each(|c| collect(c, marks, faces));
+    }
+
     let expanded = |depths: &[f64]| {
         let mut s = session();
         let id = square(&mut s);
@@ -2594,20 +2607,17 @@ fn expanding_two_3d_effects_draws_the_first_and_marks_each_copy() {
         run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
         let (mut marks, mut faces, mut live) = (vec![], vec![], 0);
         for l in &s.doc().unwrap().doc.layers {
-            l.walk(&mut |n| {
-                live += n.appearance.effects.len();
-                if n.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME) {
-                    marks.extend(n.children().into_iter().flatten().filter_map(|line| line.geometric_bounds()));
-                }
-                if matches!(n.kind, NodeKind::Path { .. }) {
-                    faces.extend(n.geometric_bounds());
-                }
-            });
+            l.walk(&mut |n| live += n.appearance.effects.len());
+            collect(l, &mut marks, &mut faces);
         }
         assert_eq!(live, 0, "{depths:?}: no effect is left");
         (marks, faces)
     };
     let (_, first) = expanded(&[60.0]);
+    // The front of the art, 104 pt wide with its stroke, and its 60 pt deep side, both turned by 30 degrees.
+    let original = first.iter().filter(|r| r.y1 < 250.0).copied().reduce(|a, b| a.union(b)).unwrap();
+    let turned = 30f64.to_radians();
+    assert!((original.width() - 104.0 * turned.cos() - 60.0 * turned.sin()).abs() < 0.01, "the front and the side show: {original:?}");
     let (marks, faces) = expanded(&[60.0, 200.0]);
     assert_eq!(marks.len(), 16, "8 lines around each of the two copies: {marks:?}");
     // The last 8 lines are around the original, and the others are 300 pt below them.

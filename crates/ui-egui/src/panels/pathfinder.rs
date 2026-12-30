@@ -85,6 +85,15 @@ pub(crate) fn operands_for(app: &VectorcraftApp, op: &str) -> usize {
     count_operands(app, if pathfinder { OperandTaker::Pathfinder } else { OperandTaker::ShapeMode })
 }
 
+/// The count that the Shape Mode buttons are on by. A click that makes a compound shape, with Alt held or by
+/// the Compound Shapes setting but not both, takes two selected objects whether they show or not. Another
+/// click takes the [`operands`].
+pub(crate) fn button_operands(app: &VectorcraftApp, ui: &Ui) -> usize {
+    let makes_compound = ui.input(|i| i.modifiers.alt) != app.ui.shape_modes_compound;
+    let selected = if makes_compound { super::selection_len(app).min(2) } else { 0 };
+    operands(app).max(selected)
+}
+
 /// The operands that the selection gives `taker`.
 fn count_operands(app: &VectorcraftApp, taker: OperandTaker) -> usize {
     app.session.active().map_or(0, |d| operand_count(&d.doc, &d.selection.objects, taker))
@@ -151,7 +160,7 @@ pub(crate) fn shape_mode(app: &mut VectorcraftApp, op: &str, mode: ShapeMode, me
 /// The four Shape Mode buttons, in [`SHAPE_MODES`]'s order, each with the icon `icons` names for
 /// it: the Pathfinder panel's and the Properties panel's. A click goes through [`shape_mode`].
 pub(crate) fn shape_mode_buttons(app: &mut VectorcraftApp, ui: &mut Ui, icons: [&'static str; 4]) {
-    let n = operands(app);
+    let n = button_operands(app, ui);
     // The modes of the compound-shape members selected: their Shape Mode button lights when they
     // share one, and every Shape Mode button shows a question mark when they differ.
     let modes = vectorcraft_engine::cmd::selected_member_modes(&app.session);
@@ -312,6 +321,38 @@ mod tests {
         assert_eq!(on(&app), [true, false, true], "the only square of a group and its copy");
         shape_mode(&mut app, "minusFront", ShapeMode::Subtract, false, true);
         assert_eq!(compound_shapes(&app), 0, "one object makes no compound shape");
+    }
+
+    /// With two objects selected, one of them hidden, the Shape Mode buttons of both panels are on while a
+    /// click makes a compound shape, which takes hidden objects too: with Alt held, or without it when the
+    /// Compound Shapes setting is on. They are off for the permanent result, which has only one shape.
+    #[test]
+    fn shape_modes_make_a_compound_shape_with_a_hidden_object() {
+        let section: fn(&mut VectorcraftApp, &mut Ui) = crate::panels::properties::pathfinder_section;
+        for (what, draw) in [("Pathfinder", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", section)] {
+            for by_setting in [false, true] {
+                let mut app = two_squares();
+                app.ui.shape_modes_compound = by_setting;
+                let ids = app.session.active().unwrap().selection.objects.clone();
+                app.session
+                    .edit("Hide", |d, _| {
+                        d.node_mut(ids[1]).unwrap().visible = false;
+                        Ok(())
+                    })
+                    .unwrap();
+                app.run("select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+                let mut p = Panel::new(app, draw);
+                p.frame();
+                let on = ["Minus Front", "Intersect", "Exclude"].map(|name| p.enabled(name));
+                assert_eq!(on, [by_setting; 3], "{what} without Alt, setting {by_setting}");
+                let (permanent, compound) = if by_setting { (Modifiers::ALT, Modifiers::NONE) } else { (Modifiers::NONE, Modifiers::ALT) };
+                let before = objects(&p.app());
+                p.click_with("Minus Front", permanent);
+                assert_eq!(objects(&p.app()), before, "{what}, permanent, setting {by_setting}");
+                p.click_with("Minus Front", compound);
+                assert_eq!(compound_shapes(&p.app()), 1, "{what}, compound, setting {by_setting}");
+            }
+        }
     }
 
     /// The panel menu's Trap… is enabled for two objects and opens the Trap options; OK adds the
