@@ -45,6 +45,7 @@ use vectorcraft_color::Paint;
 
 use crate::coverage::draws_color;
 use crate::node::Looked;
+use crate::symbol_variants::VariantLookup;
 use crate::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId, NodeKind};
 
 /// The geometry effect that keeps the closed subpaths of the art a fill paints. It exists only in
@@ -451,9 +452,9 @@ struct Asked {
 
 impl Asked {
     /// Does the operation still act as it did, given the art of `doc`? The object is searched again
-    /// only when some of that art is other art now.
-    fn holds(&mut self, doc: &Document) -> bool {
-        if self.looked.iter().all(|art| art.is_current(doc)) {
+    /// only when some of that art is other art now. `variants` looks up the symbols of `doc`.
+    fn holds(&mut self, doc: &Document, variants: &VariantLookup) -> bool {
+        if self.looked.iter().all(|art| art.is_current(doc, variants)) {
             return true;
         }
         let Some(n) = self.of.upgrade() else { return false };
@@ -480,6 +481,8 @@ struct Kept {
     prune_at: usize,
     /// What the objects looked at so far in this call add to [`Entry::asked`].
     asked: Vec<Asked>,
+    /// The symbols of the document, looked up once for all the entries of this call.
+    variants: VariantLookup,
 }
 
 /// The least weight at which entries of dropped objects are let go.
@@ -509,6 +512,7 @@ impl Kept {
     fn of(doc: &Document) -> MutexGuard<'_, Self> {
         let mut kept = doc.open_fill_cache.0.lock().unwrap_or_else(PoisonError::into_inner);
         kept.asked.clear();
+        kept.variants = VariantLookup::default();
         kept
     }
 
@@ -516,7 +520,7 @@ impl Kept {
     fn shared(&mut self, doc: &Document, n: &Arc<Node>, at: Within) -> Option<Arc<Node>> {
         let key = (Arc::as_ptr(n) as usize, at);
         if let Some(entry) = self.made.get_mut(&key)
-            && entry.asked.iter_mut().all(|asked| asked.holds(doc))
+            && entry.asked.iter_mut().all(|asked| asked.holds(doc, &self.variants))
         {
             self.asked.extend_from_slice(&entry.asked);
             return entry.made.clone();

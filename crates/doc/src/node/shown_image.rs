@@ -72,17 +72,14 @@ impl Looked {
         Self::Symbol { name: name.to_owned(), art, guides: doc.symbol_nine_slice(name) }
     }
 
-    /// Does `doc` still have this art?
-    pub(crate) fn is_current(&self, doc: &Document) -> bool {
+    /// Does `doc` still have this art? `variants` looks up the symbols of `doc`.
+    pub(crate) fn is_current(&self, doc: &Document, variants: &VariantLookup) -> bool {
         match self {
             Self::Symbol { name, art, guides } => {
                 let now = doc.symbol(name).map(|def| Arc::downgrade(&def.art));
                 same(art.as_ref(), now.as_ref()) && *guides == doc.symbol_nine_slice(name)
             }
-            Self::Sources(names) => {
-                let variants = VariantLookup::default();
-                names.iter().all(|(symbol, base)| variants.base_symbol(doc, symbol) == base)
-            }
+            Self::Sources(names) => names.iter().all(|(symbol, base)| variants.base_symbol(doc, symbol) == base),
             Self::File(file) => {
                 let (p, was) = &**file;
                 let now = FileArt::of(doc, p);
