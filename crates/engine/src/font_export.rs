@@ -6672,6 +6672,27 @@ mod tests {
         Ok(())
     }
 
+    /// The proof at an intermediate weight shows the drawing for that weight and no mix with the next one: at 407 it
+    /// paints what the proof of a font with that drawing alone paints.
+    #[test]
+    fn proof_shows_the_intermediate_drawing_at_its_weight() -> Result<(), String> {
+        let bar = |right| (craft_geom::Rect::new(100., 0., right, 700.).to_path(0.1), 600);
+        // D gives both fonts the same bounds, which the proof is scaled by.
+        let all = || (craft_geom::Rect::new(0., -200., 600., 800.).to_path(0.1), 600);
+        let painted = |first, features: &Features| {
+            let mut letters = Letters::from([('A', first), ('B', bar(120.)), ('C', bar(560.)), ('D', all())]);
+            features.apply(&mut letters)?;
+            let bytes = export(&letters, "Proof", "", "ttf")?;
+            proof(&bytes, "A", &letters, features).map(|image| image.data().to_vec())
+        };
+        let variable =
+            Features { weight_masters: "A=B".into(), intermediate_masters: [(407, "A=C".into())].into(), preview_weight: 407, ..Default::default() };
+        let expected = painted(bar(560.), &Features::default())?;
+        assert!(painted(bar(120.), &variable)? == expected, "the proof at 407 is the drawing for 407");
+        assert!(painted(bar(120.), &Features { preview_weight: 408, ..variable })? != expected, "a weight past it mixes in the heavy drawing");
+        Ok(())
+    }
+
     #[test]
     fn spacing_proof_follows_the_previewed_optical_size() -> Result<(), String> {
         let rect = |left, right| craft_geom::Rect::new(left, 0., right, 600.).to_path(0.1);

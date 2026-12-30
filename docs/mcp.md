@@ -908,6 +908,8 @@ at up to eight weights from 401 to 899. For example, `{"650":"A=C"}`
 sets C as the 650-weight drawing for A. A also needs a heavy master at
 900. TTF, WOFF and WOFF2 require matching converted TrueType points in
 all drawings for A. Variable OTF requires matching cubic commands.
+With the width and slant axes at their endpoints, an export reproduces
+the drawing exactly at its weight.
 
 Enable **Width axis** to condense the base outlines and advances from 100%
 to 75%. Enable **Slant axis** to shear upright base outlines from 0 to
