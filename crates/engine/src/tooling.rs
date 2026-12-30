@@ -2754,6 +2754,12 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.pointer_ring(cx))
     }
 
+    /// The circle of the active tool's brush, drawn round the tool's own cursor (see
+    /// `Tool::pointer_circle`).
+    pub fn tool_pointer_circle(&mut self, view: ViewInfo) -> Option<vectorcraft_tools::BrushCircle> {
+        self.with_tool_cx(view, |t, cx| t.pointer_circle(cx))
+    }
+
     /// The perspective grid's overlays: the grid, and the Plane Switching Widget with its Hide Grid
     /// button while the widget shows (the start of [`Self::overlays`]).
     pub fn grid_overlays(&self, view: ViewInfo) -> Vec<Overlay> {
