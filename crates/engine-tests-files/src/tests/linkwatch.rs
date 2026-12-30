@@ -464,6 +464,61 @@ fn commands_that_read_linked_files_are_noted_while_changed_files_are_read() {
     }
 }
 
+/// An update of a layer's image also reads the image in a symbol that shows the same file, so that one is noted
+/// too. An image that a command read after a look keeps what it shows when the older read of the look reaches the
+/// layer's image.
+#[test]
+fn a_symbols_image_read_by_a_command_is_noted_and_kept_from_an_older_read() {
+    use vectorcraft_doc::{NodeId, NodeKind};
+
+    let dir = Folder::new("watch-newer-symbol");
+    let path = dir.file("art.png");
+    write(&path, &png(40, 40, RED));
+    let mut s = session();
+    s.prefs.update_links = "automatically".into();
+    let nested = place(&mut s, &path);
+    s.execute("symbol.new", &json!({"name": "Mark", "ids": [nested.0]})).unwrap();
+    let in_symbol = |s: &Session| {
+        let mut found = None;
+        s.doc().unwrap().doc.symbols[0].art.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                found = Some((n.id.0, im.key.clone()));
+            }
+        });
+        found.expect("the symbol's image")
+    };
+    let (nested, red) = in_symbol(&s);
+    let id = place(&mut s, &path);
+    let key = |s: &Session, id: NodeId| match &s.doc().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Image(im) => im.key.clone(),
+        _ => panic!("an image"),
+    };
+    assert_eq!(key(&s, id), red, "both show one content");
+    look(&mut s);
+    save(&path, &png(40, 40, BLUE));
+    let changed = files_to_read(&mut s);
+
+    // The call names the layer's image alone.
+    let (job, follow) = s.read_changed_links(&changed).unwrap();
+    let mut read = job.read().unwrap();
+    let followed = follow.find();
+    save(&path, &png(40, 40, RED));
+    s.execute("links.update", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.take_newer_updates(&changed), BTreeSet::from([id.0, nested]));
+
+    // The command read the symbol's image alone: the older read of the look changes the layer's.
+    let mut followed = followed;
+    let newer = BTreeSet::from([nested]);
+    followed.leave_out(&newer);
+    read.leave_out(newer);
+    s.hand_in_update(Some(read));
+    let r = s.update_changed_links(changed, &followed, &Default::default()).unwrap();
+    s.hand_in_update(None);
+    assert_eq!(r["updated"], json!([id.0]));
+    assert_ne!(key(&s, id), red);
+    assert_eq!(in_symbol(&s), (nested, red));
+}
+
 /// While the file found beside the document is read, the file at the link's own path comes back. The image keeps its
 /// link and content, and the found file is not installed.
 #[test]
