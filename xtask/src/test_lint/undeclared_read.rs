@@ -20,7 +20,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::command_params::literal;
-use super::flow::{Span, arguments, unborrowed};
+use super::flow::{Span, arguments};
 use super::plugin_time::{entries, package_of};
 use super::{File, Hit, Rule, contains, crate_of, enclosing_open, macro_calls, matching, skip_ws, split_args, words};
 
@@ -152,16 +152,9 @@ fn paths(file: &File, own: &str) -> Vec<(Span, String)> {
     found
 }
 
-/// The value of `arg` when it is one string, `"…"` or `r"…"`.
+/// The value of `arg` when it is one string.
 fn string(file: &File, arg: Span) -> Option<String> {
-    literal(file.src, &file.m, arg).or_else(|| {
-        let (from, to) = unborrowed(&file.m, arg);
-        let raw = file.m[from..to].strip_prefix(b"r")?;
-        let hashes = raw.iter().take_while(|&&c| c == b'#').count();
-        let inside = raw[hashes..raw.len().checked_sub(hashes)?].strip_prefix(b"\"")?.strip_suffix(b"\"")?;
-        let start = from + "r\"".len() + hashes;
-        (!inside.contains(&b'"')).then(|| String::from_utf8_lossy(&file.src[start..start + inside.len()]).into_owned())
-    })
+    literal(file.src, &file.m, arg)
 }
 
 /// The text that the code puts after the folder of the manifest at `at`, and where it ends:
@@ -189,11 +182,20 @@ fn joined(file: &File, at: usize) -> Option<(String, usize)> {
         }
         let [part] = arguments(m, name)[..] else { break };
         let Some(text) = string(file, part) else { break };
+        // `Path::join` puts an absolute path in the place of the one before it.
+        if is_absolute(&text) {
+            return None;
+        }
         rest.push('/');
         rest.push_str(&text);
         end = matching(m, skip_ws(m, name + "join".len()))? + 1;
     }
     (!rest.is_empty()).then_some((rest, end))
+}
+
+/// Whether the path starts at the root of a file system: `/tmp`, `\\server`, `C:/tmp`.
+fn is_absolute(path: &str) -> bool {
+    path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':')
 }
 
 /// The path that `text` leads to from `folder`. `None` when it leaves the workspace.
@@ -275,6 +277,9 @@ mod tests {
             "let own = Path::new(env!(\"CARGO_MANIFEST_DIR\"));",
             "let font = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../assets/fonts\").join(file);",
             "let root = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
+            // An absolute path takes the place of the folder.
+            "let tmp = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../dialogs\").join(\"/tmp\");",
+            "let tmp = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(r\"C:\\dialogs\").join(\"../../dialogs\");",
             // Another variable, another method, and no code.
             "let out = Path::new(env!(\"OUT_DIR\")).join(\"../../apps\");",
             "let ok = Path::new(env!(\"CARGO_MANIFEST_DIR\")).ends_with(\"../../apps\");",

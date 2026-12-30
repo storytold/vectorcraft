@@ -14,7 +14,7 @@
 //! number that the test calculates, such as `VERSION + 1`.
 
 use super::flow::Span;
-use super::{File, Hit, Rule, contains, enclosing_open, in_regions, is_assert_macro, is_ident, matching, skip_ws, split_args, words};
+use super::{File, Hit, Rule, contains, enclosing_open, in_regions, is_assert_macro, is_ident, mask_parts, matching, skip_ws, split_args, words};
 
 /// The first number that no format is about to reach.
 const FAR: u32 = 20;
@@ -97,6 +97,7 @@ fn rows(file: &File) -> Vec<Hit> {
     if !contains(src, b"version\\\"") && !contains(src, b"\"version\"") {
         return vec![];
     }
+    let code = mask_parts(&String::from_utf8_lossy(src), true, false);
     let mut hits: Vec<Hit> = vec![];
     for word in [&b"newer"[..], b"later version"] {
         let mut from = 0;
@@ -113,7 +114,7 @@ fn rows(file: &File) -> Vec<Hit> {
                 continue;
             }
             let others = parts.into_iter().filter(|&(from, to)| !(from..to).contains(&at));
-            let Some((place, version)) = others.filter_map(|part| last_version(src, m, part)).next_back() else { continue };
+            let Some((place, version)) = others.filter_map(|part| last_version(&code, part)).next_back() else { continue };
             if !hits.iter().any(|hit| hit.line == file.lines.of(place)) {
                 let mut found = hit(file, place, version);
                 (found.first, found.last) = (found.line.min(file.lines.of(at)), found.line.max(file.lines.of(at)));
@@ -133,8 +134,9 @@ fn says_later(file: &File, (from, to): Span, at: usize) -> bool {
     (from..from + part.len()).contains(&at) && is_text && (text == "\"newer\"" || text.contains("newer version") || text.contains("later version"))
 }
 
-/// The last `"version": 7` of the part, also in a string (`\"version\": 7`), when its number is a [`near`] one.
-fn last_version(src: &[u8], m: &[u8], (from, to): Span) -> Option<(usize, u32)> {
+/// The last `"version": 7` of the part, also in a string (`\"version\": 7`), when its number is a [`near`] one and the
+/// whole value. `src` is the source without its comments.
+fn last_version(src: &[u8], (from, to): Span) -> Option<(usize, u32)> {
     let mut last = None;
     let mut next = from;
     while let Some(at) = super::find(&src[..to], b"version", next) {
@@ -143,9 +145,11 @@ fn last_version(src: &[u8], m: &[u8], (from, to): Span) -> Option<(usize, u32)> 
         let rest = &src[next..to];
         let rest = rest.strip_prefix(b"\\\"").or_else(|| rest.strip_prefix(b"\"")).map(<[u8]>::trim_ascii_start);
         let Some(value) = rest.and_then(|rest| rest.strip_prefix(b":")).map(<[u8]>::trim_ascii_start).filter(|_| quoted) else { continue };
-        // In a comment, there is no quote left before it.
-        let in_code = m[at - 1] == b'"' || src[..at].ends_with(b"\\\"") || m[from..at].contains(&b'"');
-        last = in_code.then(|| (to - value.len(), near(&src[..to], to - value.len())));
+        let number = to - value.len();
+        // `2 + VERSION` stays above the version.
+        let after = src[digits_end(src, number)..to].trim_ascii_start();
+        let calculated = after.first().is_some_and(|c| b"+-*/%&|^<>".contains(c));
+        last = Some((number, near(&src[..to], number).filter(|_| !calculated)));
     }
     last.and_then(|(at, version)| Some((at, version?)))
 }
@@ -173,6 +177,8 @@ mod tests {
              \"newer version of VectorCraft (version 2)\")];",
             "assert!(matches!(open(&bytes), Err(QuickLookError::Format(FormatError::TooNew(8)))), \"{bytes:?}\");",
             "assert_eq!(read(&bytes), Err(Error::TooNew(3)));",
+            "let bad = [(json!({\"version\": 2 /* previously \"version\": 99 */}), \"newer\")];",
+            "let bad = [(json!({\"version\": 2 /* the next one */, \"presets\": []}), \"newer\")];",
             "assert_eq!(read(r#\"{\"version\": 3}\"#).unwrap_err(), \"the action set file needs a later version of VectorCraft\");",
         ] {
             assert_eq!(in_test(body), 1, "{body}");
@@ -206,6 +212,9 @@ mod tests {
             "let note = \"Err(FormatError::TooNew(7))\";",
             "// (json!({\"version\": 2}), \"newer\")",
             "let bad = [(read(/* \"version\": 2 */), \"newer\")];",
+            "let bad = [(json!({\"version\": VERSION + 1 /* used to be \"version\": 2 */}), \"newer\")];",
+            "let bad = [(json!({\"version\": 2 + VERSION}), \"newer\")];",
+            "let bad = [(json!({\"version\": 2 /* and the current one */ + VERSION}), \"newer\")];",
         ] {
             assert_eq!(in_test(body), 0, "{body}");
         }
