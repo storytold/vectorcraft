@@ -305,6 +305,9 @@
 //! `path-slash` also reads code that ships: a path of the file system whose `\` becomes `/` on every
 //! system, though only Windows writes `\` between names ([`path_slash`]).
 //!
+//! `data-link` also reads code that ships: a link in SVG that is taken for a `data:` URL only when it
+//! starts with `data:` in that spelling ([`data_link`]).
+//!
 //! Two rules read code that ships, for a part of a file that is left out without a warning:
 //! - `lost-setting`: a reader of the document that drops a value it cannot read and does not count it
 //!   ([`lost_setting`]).
@@ -386,6 +389,7 @@ mod complex_type;
 mod copied_file;
 mod copied_message;
 mod counted_rows;
+mod data_link;
 mod deep_stack;
 mod default_brush;
 mod default_swatch;
@@ -609,6 +613,7 @@ pub enum Rule {
     UncheckedRow,
     DroppedRange,
     PathSlash,
+    DataLink,
     LostSetting,
     ParamInEdit,
     DroppedNotes,
@@ -716,6 +721,7 @@ impl Rule {
         Rule::UncheckedRow,
         Rule::DroppedRange,
         Rule::PathSlash,
+        Rule::DataLink,
         Rule::LostSetting,
         Rule::ParamInEdit,
         Rule::DroppedNotes,
@@ -823,6 +829,7 @@ impl Rule {
             Rule::UncheckedRow => "unchecked-row",
             Rule::DroppedRange => "dropped-range",
             Rule::PathSlash => "path-slash",
+            Rule::DataLink => "data-link",
             Rule::LostSetting => "lost-setting",
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedNotes => "dropped-notes",
@@ -1068,6 +1075,9 @@ impl Rule {
                 "read and check the param before the edit, and use the value inside it: the edit ends typing in progress first, so a param refused inside it leaves the typing as an undo step of its own"
             }
             Rule::PathSlash => "replace the `\\` only where `cfg!(windows)`: on other systems it is a character of a file's name",
+            Rule::DataLink => {
+                "ask `vectorcraft_effects::dataurl::is_data_url`: letter case, spaces before the scheme, tabs and line breaks don't matter in a URL. If the program wrote the URL itself, say so in an allow comment"
+            }
             Rule::LostSetting => {
                 "count the value with `crate::lost::count` when it is dropped, so opening the file warns, or return the error. If leaving it out changes nothing the user can see, say so in an allow comment"
             }
@@ -1200,10 +1210,10 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `uncut-outline`, `kept-renderer`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`,
-/// `dropped-notes`, `foreign-href` and `english-label`, and of `cleared-cache` when the function starts to
-/// make textures, which read the code that ships too, and of `unchecked-row` and `dropped-range`, whose
-/// hit is on the row or the field while a later call or statement can lead to it.
+/// `uncut-outline`, `kept-renderer`, `random-source`, `path-slash`, `data-link`, `lost-setting`,
+/// `param-in-edit`, `dropped-notes`, `foreign-href` and `english-label`, and of `cleared-cache` when the
+/// function starts to make textures, which read the code that ships too, and of `unchecked-row` and
+/// `dropped-range`, whose hit is on the row or the field while a later call or statement can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1220,6 +1230,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::UncheckedRow
             | Rule::DroppedRange
             | Rule::PathSlash
+            | Rule::DataLink
             | Rule::LostSetting
             | Rule::ParamInEdit
             | Rule::DroppedNotes
@@ -3978,6 +3989,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(unchecked_row::hits(&file, inherited_cfgs));
     hits.extend(dropped_range::hits(&file, inherited_cfgs));
     hits.extend(path_slash::hits(&file, inherited_cfgs));
+    hits.extend(data_link::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
     hits.extend(foreign_href::hits(&file, inherited_cfgs));

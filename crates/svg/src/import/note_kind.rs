@@ -1,7 +1,7 @@
 //! What an import warning says about the file: that it holds something the document doesn't, or
 //! only how the document holds it.
 
-use super::{colors, files, variables};
+use super::{colors, files, prepass, variables};
 
 /// A part of the text of each warning that says the file has something the document left out or
 /// changed. Writing the document over the file loses that.
@@ -35,6 +35,7 @@ const LOSSES: &[&str] = &[
     "style rules may not apply beside art of zero size",
     "deep were merged into the group around them",
     variables::UNRESOLVED,
+    prepass::ONE_LOOK,
     colors::UNCHANGED,
 ];
 
