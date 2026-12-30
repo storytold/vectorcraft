@@ -6218,6 +6218,7 @@ schema writes, and a test checks that they are the same.
 In the desktop app, a `view.capsLock` call with `on` outside a preview sets the Caps Lock state until the host's
 Caps Lock state changes, even if the call runs before the first canvas pass. If no such call has set the state
 before that pass, the app takes the host's state on that pass. Omit `on` to read the current state.
+Canceling a preview puts back the state from before it, unless a call outside the preview set the state since.
 
 The `engine.commands` list and the `command_list` and `list_commands` tools also give such a command an `inputSchema`
 field: the same schema in the form of an MCP tool's `inputSchema`

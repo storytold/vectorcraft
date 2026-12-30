@@ -2247,6 +2247,7 @@ impl Session {
             isolation_changes: st.isolation_changes,
             perspective_again: None,
             plane_placed: None,
+            caps_lock: None,
             repeater_last: None,
             copies: None,
             preview_copied: false,
@@ -2941,6 +2942,9 @@ impl Session {
             self.paint = paint;
         } else {
             self.take_back_new_art_weight();
+        }
+        if let Some(on) = self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.caps_lock) {
+            self.caps_lock = on;
         }
         let menu = self.menu.clone();
         let uid = self.doc()?.uid;
