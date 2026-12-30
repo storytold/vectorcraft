@@ -36042,6 +36042,20 @@ fn a_brushed_path_in_a_definitions_mask_is_written_as_art_with_a_warning() {
             }
         }
     }
+    // A hidden brushed stroke has no art to write there, and gives the warning alone.
+    let hidden = |doc: &mut Document| {
+        let mut n = line(doc, None);
+        let brushed = StrokeLayer { visible: false, ..brush_line("Nib", 2.0) };
+        n.appearance.items.push(AppearanceItem::Stroke(brushed));
+        n
+    };
+    for (canvas, doc) in unplaced_on_both_canvases(defined_masks(made(), hidden)) {
+        assert!(warned(&doc), "{canvas}, hidden");
+        for (place, owner) in defined_owners(&read_back(&doc)) {
+            let art = mask_art_in(&owner).expect("an opacity mask");
+            assert_eq!(art.appearance.items.len(), 1, "{canvas}, {place}, hidden");
+        }
+    }
     let mut doc = made();
     let art = line(&mut doc, Some("Nib"));
     let owner = masked_square(&mut doc, art);

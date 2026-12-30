@@ -79,6 +79,16 @@ type PlacedEnvelopes = HashMap<(String, Place), usize>;
 /// was taken for it ([`Writer::outlines_fit`]); `None` for one that didn't fit.
 type FittedWork = Option<(vectorcraft_effects::EffectWork, usize)>;
 
+/// What an object about to be written with its style takes ([`Writer::style_room`]).
+struct StyleRoom {
+    /// What is left of the reader's checks of Transform's copies ([`Writer::copies_after`]).
+    copies_left: crate::import::CopyChecks,
+    /// The comparisons with pages taken for it ([`Writer::take_mask_pages`]).
+    pages: usize,
+    /// What looking at its copies took of the work left for geometry effects.
+    copies_work: vectorcraft_effects::EffectWork,
+}
+
 /// `f` with the envelopes in `n` outside art cut to a clipping object, and with the symbol instances
 /// and the type in it, which may show more.
 fn envelopes(n: &Node, f: &mut dyn FnMut(&Node)) {
@@ -1199,12 +1209,16 @@ fn give_back_work(
     before: vectorcraft_effects::EffectWork,
     refunds: &mut vectorcraft_effects::EffectWork,
 ) -> bool {
-    let spent = vectorcraft_effects::EffectWork::new(before.anchors().saturating_sub(work.anchors()), before.lines().saturating_sub(work.lines()));
-    let given = refunds.take(spent);
+    let given = refunds.take(work_spent(before, *work));
     if given {
         *work = before;
     }
     given
+}
+
+/// What was taken of the work left for geometry effects, `before`, when `left` is left of it.
+fn work_spent(before: vectorcraft_effects::EffectWork, left: vectorcraft_effects::EffectWork) -> vectorcraft_effects::EffectWork {
+    vectorcraft_effects::EffectWork::new(before.anchors().saturating_sub(left.anchors()), before.lines().saturating_sub(left.lines()))
 }
 
 /// What geometry effects may still make for this file's comparisons with drawn looks: what `save`, the
@@ -1235,6 +1249,12 @@ fn warp_map_changes(e: &Effect) -> bool {
 /// leaves out what paints nothing)?
 pub(super) fn brushed(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && !s.paint.is_none()))
+}
+
+/// Does `n`, other than type, have a hidden stroke with a brush, which only an art style keeps?
+fn hides_brush(n: &Node) -> bool {
+    let hidden = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if !s.visible && s.brush.is_some() && !s.paint.is_none());
+    !is_type(n) && n.appearance.items.iter().any(hidden)
 }
 
 /// Are the fills and strokes of path or compound path `n` a stack that an art style holds and the
@@ -2789,6 +2809,32 @@ impl Writer<'_> {
         };
     }
 
+    /// The room for object `orig` with the style found for it: that of the copies of `copied`, the object
+    /// or what is left of it ([`Self::copies_after`]), and that of `orig` on the pages
+    /// ([`Self::take_mask_pages`]). `None` when either doesn't fit, with the work it took given back
+    /// ([`Self::work_back`], which has `fitted`).
+    fn style_room(&mut self, copied: &Node, orig: &Node, fitted: Option<FittedWork>) -> Option<StyleRoom> {
+        let start = *self.work_left();
+        let room = self.copies_after(copied).and_then(|copies_left| {
+            let copies_work = work_spent(start, *self.work_left());
+            self.take_mask_pages(orig).map(|pages| StyleRoom { copies_left, pages, copies_work })
+        });
+        if room.is_none() {
+            self.work_back(orig.id, fitted, start);
+        }
+        room
+    }
+
+    /// Object `id` isn't written with the style that `room` was taken for, as it doesn't fit within the
+    /// object limit: its comparisons and its work go back ([`Self::work_back`], which has `fitted`). What
+    /// the objects in its opacity mask took meanwhile stays taken, once for each of them
+    /// ([`Self::outlines_fit`]).
+    fn style_room_back(&mut self, id: NodeId, fitted: Option<FittedWork>, room: &StyleRoom) {
+        self.mask_comparisons_left += room.pages;
+        let start = self.work_left().plus(room.copies_work);
+        self.work_back(id, fitted, start);
+    }
+
     /// What geometry effects may still make for this file's comparisons with drawn looks.
     fn work_left(&mut self) -> &mut vectorcraft_effects::EffectWork {
         work_in(&mut self.warped_type, &mut self.effect_work)
@@ -3060,8 +3106,11 @@ impl Writer<'_> {
     /// Warns that object `id` is written without its art style, when it is one of the
     /// [`styled_objects`] of a large canvas with live effects or a paint stack. Type has warnings of its
     /// own, and a brushed stroke written as its brush's art has the one it has on any canvas
-    /// ([`super::STROKES`]).
+    /// ([`super::STROKES`]). So does a hidden one in a definition, which nothing is written of.
     fn lost_large_style(&mut self, id: NodeId) {
+        if self.in_definition() && self.styled.get(&id).is_some_and(|n| hides_brush(n)) {
+            self.warn(super::STROKES);
+        }
         // Symbols are live on every other canvas.
         let (large, warning) = match self.in_definition() {
             true => (!self.symbols_live, DEFINITION_STYLES),
@@ -3077,6 +3126,9 @@ impl Writer<'_> {
     pub(super) fn lost_folded_styles(&mut self, name: &str) {
         if self.pattern_styled.get(name).is_some_and(|styled| styled.values().any(|n| loses_look(n))) {
             self.warn(FOLDED_STYLES);
+        }
+        if self.pattern_styled.get(name).is_some_and(|styled| styled.values().any(|n| hides_brush(n))) {
+            self.warn(super::STROKES);
         }
     }
 
@@ -3112,23 +3164,20 @@ impl Writer<'_> {
         // The definitions that the group's masks ask for stay when it is taken out again, so they are
         // written before the marks: the stories of type in those masks go with the group.
         self.define_asked_symbols(n);
-        let start = *self.work_left();
-        let room = self.copies_after(applied).and_then(|copies| self.take_mask_pages(n).map(|pages| (copies, pages)));
-        let Some((copies_left, pages)) = room else {
-            self.work_back(n.id, fitted, start);
+        let Some(room) = self.style_room(applied, n, fitted) else {
             self.leave_applied_style(n.id);
             return false;
         };
         let (charges, body, state, gs) = (self.charges(), self.body.len(), self.state, self.gs);
         let (bound, assets) = (self.bound.len(), self.asset_order.len());
         let (texts, typed) = (self.texts.written(), self.typed_definitions);
-        if self.styled_object(&pieces(n), applied, name, None, copies_left, None) == Styling::Written {
+        if self.styled_object(&pieces(n), applied, name, None, room.copies_left, None) == Styling::Written {
             self.warn(APPLIED_PATHFINDERS);
             return true;
         }
         let lines = self.body.split_off(body);
         self.give_back(charges, &lines);
-        self.mask_comparisons_left += pages;
+        self.style_room_back(n.id, fitted, &room);
         self.forget_left_out(charges);
         self.bound.truncate(bound);
         self.assets_back(assets);
@@ -4192,10 +4241,14 @@ impl Writer<'_> {
         // So does an object with dashes aligned to corners.
         let undashed = aligned && self.dash_checks_left == 0;
         // An object in an opacity mask takes comparisons with pages of those left for masks.
-        let start = *self.work_left();
-        let copies_left = self.copies_after(orig).filter(|_| !unchecked && !undashed);
-        let Some((copies_left, pages)) = copies_left.and_then(|copies| self.take_mask_pages(orig).map(|pages| (copies, pages))) else {
+        let room = if unchecked || undashed {
+            let start = *self.work_left();
             self.work_back(orig.id, fitted, start);
+            None
+        } else {
+            self.style_room(orig, orig, fitted)
+        };
+        let Some(room) = room else {
             self.path_check_back(check, shares);
             self.style_taken_back(mark, &told);
             self.instance_texts_unused(charges);
@@ -4214,11 +4267,11 @@ impl Writer<'_> {
         // Taken first: the object's opacity mask, written with it, may hold objects that take more.
         self.dash_checks_left -= usize::from(aligned);
         let start = self.charges();
-        let mut styling = self.styled_object(n, orig, &name, None, copies_left, None);
+        let mut styling = self.styled_object(n, orig, &name, None, room.copies_left, None);
         if styling != Styling::Written {
             self.path_check_back(check, shares);
             self.dash_checks_left += usize::from(aligned);
-            self.mask_comparisons_left += pages;
+            self.style_room_back(orig.id, fitted, &room);
             self.style_taken_back(mark, &told);
             self.instance_texts_unused(charges);
         }
@@ -4358,14 +4411,11 @@ impl Writer<'_> {
             told = self.warnings.get(warned..).unwrap_or_default().to_vec();
             // As for the other objects of [`Self::with_style`].
             self.define_mask_symbols(orig);
-            let start = *self.work_left();
-            let room = self.copies_after(orig).and_then(|copies| self.take_mask_pages(orig).map(|pages| (copies, pages)));
-            let Some((copies_left, pages)) = room else {
-                self.work_back(orig.id, fitted, start);
-                return None;
-            };
-            let styling = self.styled_object(n, orig, &name, None, copies_left, Some(&mut live));
-            self.mask_comparisons_left += if styling == Styling::Written { 0 } else { pages };
+            let room = self.style_room(orig, orig, fitted)?;
+            let styling = self.styled_object(n, orig, &name, None, room.copies_left, Some(&mut live));
+            if styling != Styling::Written {
+                self.style_room_back(orig.id, fitted, &room);
+            }
             Some(styling)
         });
         if styling == Some(Styling::Written) {
@@ -6628,6 +6678,32 @@ mod tests {
             w.work_back(n.id, fitted, start);
             assert_eq!(w.work_left().anchors(), left, "looked at again: {again}");
             assert_eq!(w.outlines_fit.contains_key(&n.id), again);
+        }
+    }
+
+    /// An object of a mask whose style doesn't fit within the object limit gives back the comparisons and
+    /// the effect work that its pages took.
+    #[test]
+    fn an_object_past_the_object_limit_gives_back_what_its_mask_pages_took() {
+        let doc = Document::new(200.0, 100.0);
+        let square = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0));
+        let look = Node::path(NodeId(1), square, Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0));
+        let mut orig = look.clone();
+        let offset = serde_json::json!({"offset": 8.0, "joins": "miter", "miterLimit": 4.0});
+        orig.appearance.effects.push(vectorcraft_effects::new_effect("path.offsetPath", &offset).unwrap());
+        let left = |max: Option<usize>| {
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            w.max_objects = max.unwrap_or(w.max_objects);
+            w.mask_pages.insert(orig.id, 10);
+            w.with_object_style(&look, &orig);
+            (w.body.contains("XW"), w.effect_work, w.mask_comparisons_left, w.outlines_fit.contains_key(&orig.id))
+        };
+        let full = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        let (written, work, comparisons, known) = left(None);
+        assert_eq!((written, comparisons, known), (true, full.mask_comparisons_left - 10, true));
+        assert!(work.anchors() < full.effect_work.anchors());
+        for max in [0, 1] {
+            assert_eq!(left(Some(max)), (false, full.effect_work, full.mask_comparisons_left, false), "room for {max}");
         }
     }
 
