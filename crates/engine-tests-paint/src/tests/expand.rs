@@ -2607,13 +2607,13 @@ fn expanding_two_3d_effects_draws_the_first_and_marks_each_copy() {
         assert_eq!(live, 0, "{depths:?}: no effect is left");
         (marks, faces)
     };
+    let (_, first) = expanded(&[60.0]);
     let (marks, faces) = expanded(&[60.0, 200.0]);
     assert_eq!(marks.len(), 16, "8 lines around each of the two copies: {marks:?}");
     // The last 8 lines are around the original, and the others are 300 pt below them.
     let (copy, original) = marks.split_at(8);
     let apart = copy.iter().zip(original).map(|(c, o)| c.origin() - o.origin() - craft_geom::Vec2::new(0.0, 300.0));
     assert_eq!(apart.filter(|by| by.hypot() > 1e-6).count(), 0, "{copy:?} {original:?}");
-    let (_, first) = expanded(&[60.0]);
     assert_eq!(faces.len(), first.len(), "as many paths as with the first effect alone");
     let corners = |r: &craft_geom::Rect| [craft_geom::Point::new(r.x0, r.y0), craft_geom::Point::new(r.x1, r.y1)];
     let far = |a: &craft_geom::Rect, b: &craft_geom::Rect| corners(a).iter().zip(corners(b)).any(|(p, q)| (*p - q).hypot() > 1e-6);

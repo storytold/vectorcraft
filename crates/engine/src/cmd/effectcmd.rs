@@ -3754,7 +3754,9 @@ fn expanded_effects(
             let reshaped = container && effects::has_geometry(&v.appearance.effects) && holds_solids(d, &v);
             let mut within = if has_three_d && (!path || adjusts_solids) || reshaped { solids_document(d, &v) } else { None };
             // Objects with deferred adjustments use the result of the expansion itself.
-            let build_solids = adjusts_solids || has_three_d && !path && draws_solids(within.as_ref().unwrap_or(d), &v);
+            // So do paths that a Transform effect copies or changes: it runs on their solids, as on the canvas.
+            let own_shape = path && !effects::has_transform_art(&v) && !effects::has_transform_copies(&v);
+            let build_solids = adjusts_solids || has_three_d && !own_shape && draws_solids(within.as_ref().unwrap_or(d), &v);
             let mut solids = false;
             let m = raster.try_complete(|raster| {
                 if build_solids {
@@ -3792,7 +3794,7 @@ fn expanded_effects(
                             Ok(m)
                         })
                         .transpose()
-                } else if path && !effects::has_transform_art(&v) && !effects::has_transform_copies(&v) {
+                } else if own_shape {
                     let blends = splits && !rasterfx::raster_fx(&n).iter().all(effects::RasterFx::is_below) && rasterfx::splits_for_blends(&n);
                     let split = rasterfx::expand_split_path(d, &v, &mut stroke_art, blends, adjusts_solids);
                     split.map(|m| recolored_art(d, &v, m, raster, recolors)).transpose()
