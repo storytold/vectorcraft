@@ -135,13 +135,17 @@ impl Blue {
 #[cfg(test)]
 mod tests {
     use super::super::lab::srgb_to_lab;
-    use super::super::{Cms, CmykSpace, ColorSettings, FOGRA51_CMYK, FOGRA52_CMYK, GENERIC_CMYK, GenericCmyk, Intent, delta_e76, delta_e2000};
+    use super::super::{Cms, CmykSpace, ColorSettings, GENERIC_CMYK, GenericCmyk, Intent, delta_e76, delta_e2000, measured};
     use super::Lab;
     use crate::libraries::srgb_to_oklab;
 
-    fn presses() -> [(&'static str, Cms); 3] {
-        [GENERIC_CMYK, FOGRA51_CMYK, FOGRA52_CMYK]
-            .map(|cmyk| (cmyk, Cms::new(&ColorSettings { cmyk: cmyk.into(), ..ColorSettings::default() }).unwrap()))
+    /// Every built-in press model: Generic CMYK and the spaces computed from measured data.
+    fn press_names() -> impl Iterator<Item = &'static str> {
+        [GENERIC_CMYK].into_iter().chain(measured::CONDITIONS.map(|c| c.name))
+    }
+
+    fn presses() -> Vec<(&'static str, Cms)> {
+        press_names().map(|cmyk| (cmyk, Cms::new(&ColorSettings { cmyk: cmyk.into(), ..ColorSettings::default() }).unwrap())).collect()
     }
 
     fn rgb(hex: u32) -> [f32; 3] {
@@ -174,7 +178,7 @@ mod tests {
     #[track_caller]
     fn navies_stay_saturated(intent: Intent) {
         let on_paper = intent == Intent::AbsoluteColorimetric;
-        for cmyk in [GENERIC_CMYK, FOGRA51_CMYK, FOGRA52_CMYK] {
+        for cmyk in press_names() {
             let press = format!("{cmyk} {intent:?}");
             let cms = Cms::new(&ColorSettings { cmyk: cmyk.into(), bpc: false, ..ColorSettings::default() }).unwrap();
             let CmykSpace::Generic(g) = &cms.cmyk else { panic!("{press} is a built-in press") };
@@ -260,8 +264,11 @@ mod tests {
     /// evenly and does not turn dark and light again.
     #[test]
     fn ramps_through_violet_have_no_dark_edge() {
-        // The most ΔE2000 over 1/32 of the ramp, and the most L* that it falls by in all.
-        let ramps = [([0x00_00ff, 0xff_00ff], [1.8, 2.1, 2.5], 2.5), ([0xff_00ff, 0x00_ffff], [4.6, 5.6, 4.6], 11.0)];
+        // The most ΔE2000 over 1/32 of the ramp, per press in the order of `presses` (Generic,
+        // FOGRA51, FOGRA52, FOGRA39, FOGRA27, FOGRA28, FOGRA29), and the most L* that it falls by in all.
+        let ramps =
+            [([0x00_00ff, 0xff_00ff], [1.8, 2.1, 2.5, 2.1, 2.4, 2.3, 2.5], 2.5), ([0xff_00ff, 0x00_ffff], [4.6, 5.6, 4.6, 5.3, 5.5, 5.3, 4.6], 11.0)];
+        assert_eq!(presses().len(), ramps[0].1.len());
         for (p, (press, cms)) in presses().into_iter().enumerate() {
             for (ends, fastest, falls) in ramps {
                 let shown = ramp(&cms, ends, 512);

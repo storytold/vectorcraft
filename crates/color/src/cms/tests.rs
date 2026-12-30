@@ -155,7 +155,7 @@ fn intents_differ() {
 /// Light tints of every hue print as light tints, and white prints as the bare paper.
 #[test]
 fn compressing_intents_keep_light_tints() {
-    for press in [GENERIC_CMYK, FOGRA51_CMYK, FOGRA52_CMYK] {
+    for press in [GENERIC_CMYK].into_iter().chain(measured::CONDITIONS.map(|c| c.name)) {
         let c = Cms::new(&ColorSettings { cmyk: press.into(), ..Default::default() }).unwrap();
         for intent in [Intent::Perceptual, Intent::Saturation] {
             assert_eq!(c.srgb_to_cmyk([1.0; 3], intent), [0.0; 4], "{press} {intent:?}");
@@ -179,7 +179,7 @@ fn compressing_intents_keep_light_tints() {
 #[test]
 fn compressing_intents_have_no_steps_on_ramps_to_white_and_black() {
     let strong = [[0.0, 0.0, 1.0], [0.5, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0]];
-    for press in [GENERIC_CMYK, FOGRA51_CMYK, FOGRA52_CMYK] {
+    for press in [GENERIC_CMYK].into_iter().chain(measured::CONDITIONS.map(|c| c.name)) {
         for space in [SRGB, PROPHOTO_RGB] {
             let c = Cms::new(&ColorSettings { rgb: space.into(), cmyk: press.into(), ..Default::default() }).unwrap();
             for intent in [Intent::Perceptual, Intent::Saturation] {

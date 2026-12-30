@@ -5,14 +5,21 @@ fn hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The data files ship exactly as Fogra publishes them in
-/// https://fogra.org/fileadmin/files/7_downloads/Charakterisierungsdaten/F51-52.zip.
+/// The data files ship exactly as Fogra publishes them in the archives of
+/// https://fogra.org/en/downloads/work-tools/characterisation-data: FOGRA51 and FOGRA52 from
+/// `F51-52.zip`, FOGRA39 from `FOGRA39_to_FOGRA60_v2.zip`, and FOGRA27, FOGRA28 and FOGRA29 from
+/// `FOGRA1_38.zip`.
 #[test]
 fn characterization_data_is_the_published_files() {
     let want = [
         ("FOGRA51", "ad472a1c0bdafd558597ff93eeda5175805086565af814cb6346e910e2f25aa5", 57_111),
         ("FOGRA52", "be4f0732328ed62ade63ec7f317d3b9e9dad6bbe2430fefddaf0f901d5ba13d6", 56_781),
+        ("FOGRA39", "5210c4a671895a739e6dbe53a3e9923f990fdce8272da7b31b08d1ffd9fce1e8", 126_678),
+        ("FOGRA27", "309f5227b51276e2459d82eb8cfe60b3d23079eb403a9e18228b94af7007f0f1", 116_431),
+        ("FOGRA28", "95ab414e46de3a99e64ba068b407edbbd1517c2a29b25e2c2e9008469d590b79", 116_484),
+        ("FOGRA29", "47622631fa00b57761dbb21a25413374c31902f60a6fb48b8c5cf594173c7bb4", 116_472),
     ];
+    assert_eq!(measured::CONDITIONS.len(), want.len());
     for (c, (reference, sha, len)) in measured::CONDITIONS.iter().zip(want) {
         assert_eq!(c.reference, reference);
         assert_eq!((c.data.len(), hex(c.data).as_str()), (len, sha), "{reference}");
@@ -21,11 +28,18 @@ fn characterization_data_is_the_published_files() {
 
 #[test]
 fn the_data_parses_into_its_patches() {
-    for c in &measured::CONDITIONS {
+    // The ISO 12642-2 target has 1617 patches; FOGRA27 to FOGRA29 were measured on the 1485 of
+    // the earlier ECI 2002 target.
+    let counts = [1617, 1617, 1617, 1485, 1485, 1485];
+    for (c, count) in measured::CONDITIONS.iter().zip(counts) {
         let patches = measured::parse(c.data).unwrap();
-        assert_eq!(patches.len(), 1617, "{}", c.reference);
+        assert_eq!(patches.len(), count, "{}", c.reference);
         assert_eq!(patches[0].cmyk, [0.0; 4]);
     }
+    let fogra39 = measured::parse(measured::condition(FOGRA39_CMYK).unwrap().data).unwrap();
+    assert_eq!(fogra39[0].lab, Lab::new(95.0, 0.0, -2.0));
+    let fogra29 = measured::parse(measured::condition(FOGRA29_CMYK).unwrap().data).unwrap();
+    assert_eq!((fogra29[8].cmyk, fogra29[8].lab), ([0.0, 1.0, 0.0, 0.0], Lab::new(55.04, 59.46, -4.0)));
     let p = measured::parse(measured::CONDITIONS[0].data).unwrap();
     assert_eq!(p[0].lab, Lab::new(95.0, 1.5, -6.0));
     assert_eq!(p[1].cmyk, [0.0, 0.1, 0.0, 0.0]);
@@ -120,7 +134,10 @@ fn the_fit_predicts_patches_it_left_out() {
 }
 
 /// More of any ink makes a build lighter by less than 0.3 L*, also where the data has few patches
-/// (black above 60%, and builds over the ink limit).
+/// (black above 60%, and builds over the ink limit). The FOGRA27 and FOGRA28 measurements
+/// themselves get lighter with more yellow over solid cyan and black (FOGRA27: L* 12.3 at no
+/// yellow, 13.3 at 40% and 14.21 at 100%; FOGRA28: 13.51, 14.34 and 15.2), and their models
+/// follow them there, by up to 0.5 and 0.4 L* a step.
 #[test]
 fn more_ink_lightens_a_build_by_less_than_0_3_l() {
     let steps: Vec<f32> = (0..=20).map(|i| i as f32 / 20.0).collect();
@@ -151,27 +168,40 @@ fn more_ink_lightens_a_build_by_less_than_0_3_l() {
             }
         }
         println!("{}: largest L* rise with more ink {worst:.3}", c.reference);
-        assert!(worst < 0.3, "{}: {worst}", c.reference);
+        let limit = match c.reference {
+            "FOGRA27" => 0.5,
+            "FOGRA28" => 0.4,
+            _ => 0.3,
+        };
+        assert!(worst < limit, "{}: {worst}", c.reference);
     }
 }
 
 #[test]
 fn the_working_spaces_follow_generic_cmyk_in_the_list() {
     let cmyk: Vec<String> = profiles().into_iter().filter(|p| p.kind == ProfileKind::Cmyk && p.builtin).map(|p| p.name).collect();
-    assert_eq!(cmyk, [GENERIC_CMYK, FOGRA51_CMYK, FOGRA52_CMYK, DEVICE_CMYK]);
+    assert_eq!(cmyk, [GENERIC_CMYK, FOGRA51_CMYK, FOGRA52_CMYK, FOGRA39_CMYK, FOGRA27_CMYK, FOGRA28_CMYK, FOGRA29_CMYK, DEVICE_CMYK]);
     assert_eq!(ColorSettings::default().cmyk, GENERIC_CMYK);
-    assert_eq!(characterization(FOGRA51_CMYK), Some(("FOGRA51", "http://www.color.org")));
-    assert_eq!(characterization(FOGRA52_CMYK), Some(("FOGRA52", "http://www.color.org")));
+    for (name, reference) in [
+        (FOGRA51_CMYK, "FOGRA51"),
+        (FOGRA52_CMYK, "FOGRA52"),
+        (FOGRA39_CMYK, "FOGRA39"),
+        (FOGRA27_CMYK, "FOGRA27"),
+        (FOGRA28_CMYK, "FOGRA28"),
+        (FOGRA29_CMYK, "FOGRA29"),
+    ] {
+        assert_eq!(characterization(name), Some((reference, "http://www.color.org")), "{name}");
+    }
     assert_eq!(characterization(GENERIC_CMYK), None);
     assert!(matches!(register_icc(&icc_bytes(FOGRA51_CMYK).unwrap(), None), Err(CmsError::Unsupported(_))));
 }
 
 #[test]
 fn colors_separate_and_come_back_in_the_measured_spaces() {
-    for name in [FOGRA51_CMYK, FOGRA52_CMYK] {
+    for name in measured::CONDITIONS.map(|c| c.name) {
         let cms = Cms::new(&ColorSettings { cmyk: name.into(), ..ColorSettings::default() }).unwrap();
-        // A 50% gray (L* 53) lies well inside both measured gamuts (the darkest patches measure
-        // L* 11.43 and 26.36), so it comes back whatever the gamut check says.
+        // A 50% gray (L* 53) lies well inside every measured gamut (the darkest patches measure
+        // L* 7.88 to 26.36), so it comes back whatever the gamut check says.
         let gray = [0.5, 0.5, 0.5];
         for srgb in [[0.8, 0.3, 0.2], [0.2, 0.5, 0.7], gray, [0.9, 0.85, 0.6], [0.1, 0.1, 0.1]] {
             let inks = cms.srgb_to_cmyk(srgb, Intent::RelativeColorimetric);
@@ -192,6 +222,9 @@ fn colors_separate_and_come_back_in_the_measured_spaces() {
     let coated = Cms::new(&ColorSettings { cmyk: FOGRA51_CMYK.into(), ..ColorSettings::default() }).unwrap();
     let uncoated = Cms::new(&ColorSettings { cmyk: FOGRA52_CMYK.into(), ..ColorSettings::default() }).unwrap();
     assert!(coated.gamut_error(&blue) < uncoated.gamut_error(&blue));
+    let fogra39 = Cms::new(&ColorSettings { cmyk: FOGRA39_CMYK.into(), ..ColorSettings::default() }).unwrap();
+    let fogra29 = Cms::new(&ColorSettings { cmyk: FOGRA29_CMYK.into(), ..ColorSettings::default() }).unwrap();
+    assert!(fogra39.gamut_error(&blue) < fogra29.gamut_error(&blue));
 }
 
 /// Absolute Lab of `cmyk` in a context whose CMYK space is one of the Generic-type spaces.
@@ -204,7 +237,7 @@ fn absolute_lab(cms: &Cms, cmyk: [f32; 4]) -> Lab {
 
 #[test]
 fn absolute_cmyk_to_rgb_shows_the_paper() {
-    for name in [GENERIC_CMYK, FOGRA51_CMYK, FOGRA52_CMYK] {
+    for name in [GENERIC_CMYK].into_iter().chain(measured::CONDITIONS.map(|c| c.name)) {
         let cms = Cms::new(&ColorSettings { cmyk: name.into(), ..ColorSettings::default() }).unwrap();
         let paper = cms.cmyk_to_rgb([0.0; 4], Intent::AbsoluteColorimetric);
         assert_eq!(paper, cms.srgb_to_rgb(cms.cmyk_to_srgb([0.0; 4], true)), "{name}");
