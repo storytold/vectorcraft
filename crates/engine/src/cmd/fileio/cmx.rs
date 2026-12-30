@@ -154,6 +154,7 @@ fn encode_checked(
     enc.warnings = warnings;
     enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&rects)));
     enc.areas = Some(rects);
+    enc.held = super::HeldArt { hidden: super::HiddenArtwork::Omitted, masks: false, tiles: false, non_printing: true };
     Ok(enc)
 }
 

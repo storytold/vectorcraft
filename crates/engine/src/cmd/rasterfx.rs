@@ -322,6 +322,8 @@ pub(crate) struct LeftOut {
     files: u64,
     /// [`effects::art_left_out`].
     art: u64,
+    /// [`effects::incomplete_bakes`].
+    incomplete: u64,
 }
 
 impl LeftOut {
@@ -331,7 +333,28 @@ impl LeftOut {
             blend_steps: effects::blend_steps_left_out(),
             files: effects::files_shown_unbaked(),
             art: effects::art_left_out(),
+            incomplete: effects::incomplete_bakes(),
         }
+    }
+
+    /// Whether baking has left an effect incomplete since then.
+    pub(crate) fn left_incomplete(self) -> bool {
+        effects::incomplete_bakes() != self.incomplete
+    }
+
+    /// `self`, with the effects left incomplete so far forgotten when the art of `doc` that reaches any of
+    /// `regions` and that `held` lets a file hold has none ([`super::fileio::shows_incomplete_effect`]).
+    /// `None` is all of `doc`, and an empty list none of it. The check bakes that art again, so this comes
+    /// before [`Self::blend_steps_over`].
+    pub(crate) fn incomplete_effects_over(self, doc: &Document, regions: Option<&[Rect]>, held: super::fileio::HeldArt) -> Self {
+        let shown = || match regions {
+            Some([]) => false,
+            regions => super::fileio::shows_incomplete_effect(doc, regions.unwrap_or_default(), held),
+        };
+        if !self.left_incomplete() || shown() {
+            return self;
+        }
+        Self { incomplete: effects::incomplete_bakes(), ..self }
     }
 
     /// Whether baking has left out the steps of a blend since then.
@@ -359,19 +382,27 @@ impl LeftOut {
 /// the distortion of their Repeaters, which no writer sees, or else
 /// [`effects::GROUP_EFFECTS_LEFT_OUT`] when the effects of a group or layer were left out. And
 /// [`effects::BLEND_STEPS_LEFT_OUT`] when a blend was left to be blended from its baked keys, and
-/// [`effects::ART_LEFT_OUT`] when what the effects in other objects make did not fit.
+/// [`effects::ART_LEFT_OUT`] when what the effects in other objects make did not fit. And
+/// [`effects::INCOMPLETE_EFFECTS`] when an effect was left incomplete, also beside the others: which
+/// objects lost what isn't known here.
 pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
     let now = LeftOut::so_far();
     let (mut undistorted, mut group_effects) = (now.files != before.files, now.group_effects != before.group_effects);
     let (mut blend_steps, mut art) = (now.blend_steps != before.blend_steps, now.art != before.art);
+    let mut incomplete = now.incomplete != before.incomplete;
     for w in given {
         undistorted &= w != effects::REPEATER_UNDISTORTED;
         group_effects &= w != effects::REPEATER_UNDISTORTED && w != effects::GROUP_EFFECTS_LEFT_OUT;
         blend_steps &= w != effects::BLEND_STEPS_LEFT_OUT;
         art &= w != effects::ART_LEFT_OUT;
+        incomplete &= w != effects::INCOMPLETE_EFFECTS;
     }
     let left_out = if undistorted { Some(effects::REPEATER_UNDISTORTED) } else { group_effects.then_some(effects::GROUP_EFFECTS_LEFT_OUT) };
-    let others = [blend_steps.then_some(effects::BLEND_STEPS_LEFT_OUT), art.then_some(effects::ART_LEFT_OUT)];
+    let others = [
+        blend_steps.then_some(effects::BLEND_STEPS_LEFT_OUT),
+        art.then_some(effects::ART_LEFT_OUT),
+        incomplete.then_some(effects::INCOMPLETE_EFFECTS),
+    ];
     left_out.into_iter().chain(others.into_iter().flatten()).collect()
 }
 
@@ -2637,9 +2668,14 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     report.staging = false;
     report.placed_rasters.clear();
     report.clear_prepared_masks();
+    if pre.is_some() || doc.symbols.iter().any(|s| effects::needs_bake(&s.art)) {
+        // The images made so far, and those made in symbols, draw effects that the bake below does not see.
+        effects::count_effects_left_incomplete(doc);
+    }
     let doc = pre.as_ref().unwrap_or(doc);
     // Geometry effects first, so the vector objects kept above shadows are final.
-    let baked = effects::bake_document(doc);
+    // The writer gets the baked art, so an effect left incomplete is counted here.
+    let baked = effects::counting_incomplete_bakes(|| effects::bake_document(doc));
     let src = baked.as_ref().unwrap_or(doc);
     let mut out = src.clone();
     // The images can reach past the art of a symbol, or fall short of it. Type that shows the symbol
@@ -2790,8 +2826,9 @@ pub(super) fn export_pdf_noting(
     if fallback && !exported.warnings.iter().any(|w| w == warning) {
         exported.warnings.push(warning.into());
     }
-    // The caller tells of blends, as it knows which of them the pages show.
-    note_left_out(LeftOut { blend_steps: effects::blend_steps_left_out(), ..left_out }, &mut exported.warnings);
+    // The caller tells of blends and incomplete effects, as it knows which of them the pages show.
+    let left_out = LeftOut { blend_steps: effects::blend_steps_left_out(), incomplete: effects::incomplete_bakes(), ..left_out };
+    note_left_out(left_out, &mut exported.warnings);
     Ok((exported, lost))
 }
 
@@ -3056,6 +3093,22 @@ mod tests {
         assert_eq!(warned(before, &[REPEATER_UNDISTORTED]), [ART_LEFT_OUT]);
         assert_eq!(warned(before, &[ART_LEFT_OUT]), [""; 0]);
         assert_eq!(warned(now, &[]), [""; 0]);
+    }
+
+    /// An effect left incomplete is warned of once, also beside the warning of art left out: another
+    /// object can have lost it.
+    #[test]
+    fn an_incomplete_effect_is_warned_of_once() {
+        use vectorcraft_render::effects::{ART_LEFT_OUT, INCOMPLETE_EFFECTS};
+
+        use super::{LeftOut, left_out_warnings};
+
+        let now = LeftOut::so_far();
+        let before = LeftOut { incomplete: now.incomplete.wrapping_sub(1), ..now };
+        let warned = |before, given: &'static str| left_out_warnings(before, std::iter::once(given));
+        assert_eq!(warned(before, ART_LEFT_OUT), [INCOMPLETE_EFFECTS]);
+        assert_eq!(warned(before, INCOMPLETE_EFFECTS), [""; 0]);
+        assert_eq!(warned(now, ART_LEFT_OUT), [""; 0]);
     }
 
     /// The image of a shadow on a wide brushed stroke is as large as its art, so it keeps the

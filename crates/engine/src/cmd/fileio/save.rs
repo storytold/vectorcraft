@@ -1618,7 +1618,7 @@ impl SaveJob {
         }
         // Export gives the other formats this warning itself.
         if matches!(f.id, "ai" | "ait" | "eps") {
-            crate::cmd::rasterfx::note_left_out(left_out, &mut enc.warnings);
+            super::encode::note_left_out_of_files(&mut enc, doc, f.id, base, left_out);
         }
         // A legacy .ai file per artboard, or the files the EPS encoder writes: one, or with Use
         // Artboards and two or more artboards the central file at the path and a file per

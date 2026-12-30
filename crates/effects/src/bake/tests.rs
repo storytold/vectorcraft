@@ -4460,6 +4460,76 @@ fn baked_placed_art_keeps_the_layout_of_a_blend_and_a_repeat() {
     }
 }
 
+/// Art baked for a file with an effect whose plug-in is missing is counted once, and is baked as without
+/// that effect, with the same ids and out of the same allowance. An evaluation that requires whole
+/// effects learns of the effect instead.
+#[test]
+fn art_baked_for_a_file_counts_an_effect_left_incomplete() {
+    fn boxes(n: &Node) -> Vec<(NodeId, Option<Rect>)> {
+        let mut all = vec![];
+        n.walk(&mut |n| all.push((n.id, n.geometric_bounds())));
+        all
+    }
+    type Baked = (Vec<(NodeId, Option<Rect>)>, u64, ArtAllowance);
+    let allowance = || ArtAllowance::new(vectorcraft_doc::live::MAX_GENERATED);
+    let of_document = |d: Option<Document>, left: ArtAllowance| -> Baked {
+        let d = d.unwrap();
+        (d.layers.iter().flat_map(|l| boxes(l)).collect(), d.peek_next_id(), left)
+    };
+    type Bake<'a> = &'a dyn Fn(&Document) -> Baked;
+    let bakes: [(&str, Bake); 5] = [
+        ("placing symbols", &|d| of_document(bake_document_placing_symbols(d, true, WrittenLayers::default()), allowance())),
+        ("by layer", &|d| of_document(bake_document_placing_symbols_by_layer(d, true, &|_| WrittenLayers::default()), allowance())),
+        ("without masks", &|d| of_document(bake_document_without_masks(d), allowance())),
+        ("leaving files", &|d| {
+            let mut left = allowance();
+            of_document(bake_document_leaving_files_within(d, &mut left), left)
+        }),
+        ("an object", &|d| {
+            let (mut d, mut left) = (d.clone(), allowance());
+            let n = d.node(NodeId(700)).unwrap().clone();
+            let baked = bake_art_for_export_within(&mut d, &n, &mut left).unwrap();
+            (boxes(&baked), d.peek_next_id(), left)
+        }),
+    ];
+    let [whole, incomplete] = [false, true].map(|incomplete| {
+        let mut n = moved_square(700);
+        n.appearance.effects = vec![fx("distort.transform", json!({"moveH": 100.0, "copies": 2}))];
+        if incomplete {
+            n.appearance.effects.insert(0, fx("plugin.test.effects.absent", json!({})));
+        }
+        doc_with(n)
+    });
+    for (what, bake) in bakes {
+        let counted = |d: &Document| {
+            let before = crate::incomplete_bakes();
+            let baked = bake(d);
+            (baked, crate::incomplete_bakes() - before)
+        };
+        let (want, none) = counted(&whole);
+        assert_eq!((none, counted(&incomplete)), (0, (want, 1)), "{what}");
+        let before = crate::incomplete_bakes();
+        assert!(crate::noting_incomplete_effects(|| bake(&incomplete)).1, "{what}");
+        assert_eq!(crate::incomplete_bakes(), before, "{what}");
+    }
+}
+
+#[test]
+fn checking_for_an_incomplete_effect_preserves_loss_counts() {
+    let (_, group) = holders()[0];
+    let mut n = group(900);
+    n.appearance.set_fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let doc = doc_with(n);
+    let written = WrittenLayers::default();
+    let before = (group_effects_left_out(), crate::incomplete_bakes());
+
+    assert!(with_repeater_allowance(0, || leaves_effect_incomplete(&doc, written)));
+    assert_eq!((group_effects_left_out(), crate::incomplete_bakes()), before);
+
+    with_repeater_allowance(0, || bake_document_placing_symbols(&doc, true, written)).unwrap();
+    assert!(group_effects_left_out() > before.0);
+}
+
 /// The Repeater in a placed document stays live where its copies do not fit in the allowance, and where
 /// the export leaves the placed document out. A writer that expands it there finds it.
 #[test]

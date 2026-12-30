@@ -5516,6 +5516,32 @@ pub fn bake_document(doc: &Document) -> Option<Document> {
     bake(doc, None)
 }
 
+/// Counts an effect that baking leaves incomplete in `doc` or in the symbols and patterns that its art uses
+/// ([`crate::incomplete_bakes`]), for a caller that makes images of art that [`bake_document`] does not
+/// bake first. The baked art is dropped, and what it left out besides is not counted.
+/// Writers that keep opacity masks count their effects in their own bake.
+pub fn count_effects_left_incomplete(doc: &Document) {
+    let written = WrittenLayers { hidden: true, non_printing: true, hidden_objects: true, masks: false, tiles: true };
+    if leaves_effect_incomplete(doc, written) {
+        crate::geometry::note_incomplete_bake();
+    }
+}
+
+/// Whether baking the written art leaves an effect incomplete. The art and loss counts are discarded.
+pub fn leaves_effect_incomplete(doc: &Document, written: WrittenLayers) -> bool {
+    let (group_effects, art, refusals) = raster_staging_losses();
+    let files = crate::live::files_shown_unbaked();
+    let _blends = BlendLosses::start();
+    let incomplete = crate::geometry::probe_incomplete_effects(|| {
+        drop(crate::stroke::without_lobe_fallback(|| bake_document_placing_symbols(doc, true, written)));
+    });
+    GROUP_EFFECTS_LOST.set(group_effects);
+    ART_LOST.set(art);
+    LEFT_OUT.set(refusals);
+    crate::live::set_files_shown_unbaked(files);
+    incomplete
+}
+
 /// [`bake_document`] for a caller that takes the art of the placed documents that stay from their files
 /// itself. The distorted Repeaters in those take nothing from what the others may generate.
 pub fn bake_document_leaving_files(doc: &Document) -> Option<Document> {
@@ -5523,9 +5549,10 @@ pub fn bake_document_leaving_files(doc: &Document) -> Option<Document> {
 }
 
 /// [`bake_document`] for a writer that leaves opacity masks out: the distorted Repeaters in the placed
-/// files that only masks show take what the other art leaves of what they may generate.
+/// files that only masks show take what the other art leaves of what they may generate. An effect left
+/// incomplete is counted ([`crate::incomplete_bakes`]).
 pub fn bake_document_without_masks(doc: &Document) -> Option<Document> {
-    bake_with(doc, None, Some(false), &[], None)
+    crate::counting_incomplete_bakes(|| bake_with(doc, None, Some(false), &[], None))
 }
 
 /// [`bake_document_leaving_files`] for a `doc` whose layers hold objects taken out of the groups and layers around
@@ -5637,9 +5664,16 @@ pub fn bake_art_within(doc: &mut Document, n: &Node, left: &mut ArtAllowance) ->
     left.spend(|| bake_art(doc, n))
 }
 
-/// Bakes art for export and drops live copies from its clipping paths after a refusal.
+/// Bakes art for export and drops live copies from its clipping paths after a refusal. An effect left
+/// incomplete is counted ([`crate::incomplete_bakes`]).
 pub fn bake_art_for_export_within(doc: &mut Document, n: &Node, left: &mut ArtAllowance) -> Option<Node> {
-    let (baked, refused) = left_clips::noting_left(|| bake_art_within(doc, n, left));
+    let (next_id, allowance) = (doc.peek_next_id(), *left);
+    let (baked, refused) = crate::counting_incomplete_bakes(|| {
+        // A second run gives out the same ids within the same limits.
+        doc.take_back_ids(next_id);
+        *left = allowance;
+        left_clips::noting_left(|| bake_art_within(doc, n, left))
+    });
     if refused && let Some(cleaned) = left_clips::drop_art_clip_copies(baked.as_ref().unwrap_or(n)) {
         return Some(cleaned);
     }
@@ -5647,9 +5681,14 @@ pub fn bake_art_for_export_within(doc: &mut Document, n: &Node, left: &mut ArtAl
 }
 
 /// [`bake_document_leaving_files`] for one of many documents that share the limits on what baking makes,
-/// as [`bake_art_within`] does for art.
+/// as [`bake_art_within`] does for art. An effect left incomplete is counted
+/// ([`crate::incomplete_bakes`]).
 pub fn bake_document_leaving_files_within(doc: &Document, left: &mut ArtAllowance) -> Option<Document> {
-    left.spend(|| bake_document_leaving_files(doc))
+    let allowance = *left;
+    crate::counting_incomplete_bakes(|| {
+        *left = allowance;
+        left.spend(|| bake_document_leaving_files(doc))
+    })
 }
 
 /// [`bake_document`], and every symbol instance whose symbol's art draws something baking changes
@@ -5666,16 +5705,16 @@ pub fn bake_document_leaving_files_within(doc: &Document, left: &mut ArtAllowanc
 /// path, which add nothing to the region. The symbols' own art is left as it is. When `layers` tells
 /// that the exporter writes the art of opacity masks and pattern tiles, that of the enabled masks and
 /// of the patterns that the written art uses is baked too, the tiles after the layers, out of the same
-/// allowances.
+/// allowances. An effect left incomplete is counted ([`crate::incomplete_bakes`]).
 pub fn bake_document_placing_symbols(doc: &Document, clip_slices: bool, layers: WrittenLayers) -> Option<Document> {
-    bake(doc, Some((clip_slices, vectorcraft_doc::MAX_SYMBOL_NODES, layers)))
+    crate::counting_incomplete_bakes(|| bake(doc, Some((clip_slices, vectorcraft_doc::MAX_SYMBOL_NODES, layers))))
 }
 
 /// [`bake_document_placing_symbols`] for an exporter that does not write the same in every layer:
 /// `layers` gives what it writes in each top-level layer. The distorted Repeaters in the art of placed
 /// files stay live, as in [`bake_document_leaving_files`].
 pub fn bake_document_placing_symbols_by_layer(doc: &Document, clip_slices: bool, layers: &dyn Fn(&Node) -> WrittenLayers) -> Option<Document> {
-    bake_with(doc, Some((clip_slices, vectorcraft_doc::MAX_SYMBOL_NODES, layers)), None, &[], None)
+    crate::counting_incomplete_bakes(|| bake_with(doc, Some((clip_slices, vectorcraft_doc::MAX_SYMBOL_NODES, layers)), None, &[], None))
 }
 
 /// Restores what [`bake`] changes in the thread's baking state when it ends.

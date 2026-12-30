@@ -99,6 +99,8 @@ pub struct Encoded {
     /// The areas of the document the files show, for the checks of their type's fonts and of the
     /// linked files they draw from previews; `None`: the whole of it.
     pub(super) areas: Option<Vec<Rect>>,
+    /// The art the files can hold besides shown objects, for the incomplete-effect check.
+    pub(super) held: super::HeldArt,
     /// The art that a PSD's layer records draw ([`psd::LayerReport::art`]), hidden layers included.
     pub(super) layer_art: Vec<Arc<Node>>,
     /// An EMF, WMF or PICT that differs from the art in a way that can be seen
@@ -2170,7 +2172,7 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     if let Some(plugin) = vectorcraft_plugins::export::by_format(f.id) {
         return plugin_file(doc, &plugin, f, p);
     }
-    with_drawing_notes(doc, f, || encode_files(doc, f, p, base))
+    with_drawing_notes(doc, f, base, || encode_files(doc, f, p, base))
 }
 
 /// Returns whether `f` is a native export format supported by [`encode_native_to`].
@@ -2185,7 +2187,7 @@ pub(super) fn encode_native_to(doc: &Document, f: &Format, p: &Value, base: Link
     if !writes_native(f) {
         return Err(bad(C, format!("{} is not a native export format", f.label)));
     }
-    with_drawing_notes(doc, f, || {
+    with_drawing_notes(doc, f, base, || {
         // Only raster formats take a `rect`: this refuses one.
         page_rect(f, p)?;
         let warnings = super::native::encode_to(C, f, doc, p, base, w)?;
@@ -2193,9 +2195,29 @@ pub(super) fn encode_native_to(doc: &Document, f: &Format, p: &Value, base: Link
     })
 }
 
+/// Add to the warnings of `enc`, the files of `doc` in the format `format`, those for what baking its art
+/// left out since `before` ([`crate::cmd::rasterfx::left_out_warnings`]). An effect left incomplete
+/// counts in the art that the files hold: a writer bakes the whole document. The encoders of `.ai` files
+/// give that warning themselves, for the pages and the editing copy they write. The document's links are
+/// looked for from `base`.
+pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: &str, base: LinkBase<'_>, before: crate::cmd::rasterfx::LeftOut) {
+    let before = if matches!(format, "ai" | "ait") {
+        before.incomplete_effects_over(doc, Some(&[]), enc.held)
+    } else if before.left_incomplete() {
+        // The encoders of these formats are given the document without the files it links to.
+        let full = prepares_its_files(format).then(|| crate::cmd::place::document::full_documents(doc, base).0);
+        let full = full.as_deref().unwrap_or(doc);
+        let _reads = full.use_prepared_placed_reads();
+        before.incomplete_effects_over(full, enc.areas.as_deref(), enc.held)
+    } else {
+        before
+    };
+    crate::cmd::rasterfx::note_left_out(before, &mut enc.warnings);
+}
+
 /// What `encode` makes of `doc` in the format `f`, with the warnings about what drawing it left out
-/// or drew another way.
-fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Result<Encoded>) -> Result<Encoded> {
+/// or drew another way. The document's links are looked for from `base`.
+fn with_drawing_notes(doc: &Document, f: &Format, base: LinkBase<'_>, encode: impl FnOnce() -> Result<Encoded>) -> Result<Encoded> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let contours = crate::cmd::rasterfx::contour_counts();
@@ -2230,7 +2252,7 @@ fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Resul
     // A native file keeps the effects: only its PDF copy, whose warnings it does not give, lacks them.
     // The PDF encoder gives these warnings itself, for the pages it writes.
     if !matches!(f.id, "vectorcraft" | "template" | "pdf") {
-        crate::cmd::rasterfx::note_left_out(left_out, &mut enc.warnings);
+        note_left_out_of_files(&mut enc, doc, f.id, base, left_out);
     }
     if let Some(w) = crate::cmd::rasterfx::uncut_strokes_warning(uncut_before)
         && !enc.warnings.iter().any(|note| note == w)
