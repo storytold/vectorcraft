@@ -893,8 +893,8 @@ fn a_legacy_ai_of_live_type_names_the_missing_fonts_of_the_type_it_outlines() {
         warnings(&r).iter().filter(|w| w.contains(FONT)).count()
     };
     assert_eq!(named("none", true), 0, "live type names its font");
-    assert_eq!(named("moved", true), 0, "type that an effect only moves stays live");
-    for outlined in ["vertical", "clip", "warp.arc", "blur.gaussian", "envelope", "blurred instance"] {
+    // Expand Appearance outlines type with any effect, one that only moves it too.
+    for outlined in ["vertical", "clip", "moved", "warp.arc", "blur.gaussian", "envelope", "blurred instance"] {
         for live in [false, true] {
             assert_eq!(named(outlined, live), 1, "{outlined}, beside live type: {live}");
         }

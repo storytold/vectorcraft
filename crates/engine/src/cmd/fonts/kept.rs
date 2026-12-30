@@ -337,7 +337,9 @@ impl<'a> Printed<'a> {
                         lost.pending.push(symbol.clone());
                     }
                 }
-                // A blend, envelope, repeat, compound or intertwined object.
+                // The writers bend the outlines of the type in it, which they do not report as type.
+                NodeKind::Envelope { .. } if same => self.replaced(n, areas, None, lost),
+                // A blend, repeat, compound or intertwined object, or an envelope that became other art.
                 _ => match n.children().filter(|members| !members.is_empty()) {
                     Some(members) if same => self.lost_type_in(members, None, pair, lost),
                     Some(_) => self.replaced(n, areas, pair, lost),
