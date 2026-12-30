@@ -32,6 +32,7 @@ use craft::ui::style::DataColor;
 use egui::{Color32, Rect, Ui, vec2};
 use serde_json::json;
 use vectorcraft_doc::{CharStyle, Digits};
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 use vectorcraft_text::{FontDb, FontFace, drawn_chars};
 
 use crate::VectorcraftApp;
@@ -630,6 +631,7 @@ fn style_command(app: &VectorcraftApp, mut p: serde_json::Value) -> Option<(&'st
     if let Some(first) = crate::panels::character::text_story(app).and_then(|story| story.first().copied()) {
         p["id"] = json!(first.0);
         p["story"] = json!(true);
+        p[TYPE_SELECTION] = json!(true);
         return Some(("text.setRangeStyle", p));
     }
     // The range in the text the command edits: a preview runs on the document the interaction began
@@ -637,6 +639,7 @@ fn style_command(app: &VectorcraftApp, mut p: serde_json::Value) -> Option<(&'st
     match crate::panels::character::text_editing_for_preview(app) {
         Some((id, a, b)) => {
             p["id"] = json!(id.0);
+            p[TYPE_SELECTION] = json!(true);
             if b > a {
                 p["start"] = json!(a);
                 p["end"] = json!(b);

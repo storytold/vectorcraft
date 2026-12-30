@@ -9,8 +9,8 @@ use craft::host::target::Caps;
 use craft::keymap::{Chord, Key};
 use craft::ui::canvas::ToolPath;
 use craft::ui::canvas::{
-    Autoscroll, CanvasTool, Momentary, MomentaryCommands, MomentaryShift, ToolAction, ToolClaims, ToolContext, ToolHost, ToolHostResponse, ToolKey,
-    ToolPass, ToolPointer, pan,
+    Autoscroll, CanvasTool, Momentary, MomentaryCommands, MomentaryShift, RotateViewOverlay, ToolAction, ToolClaims, ToolContext, ToolHost,
+    ToolHostResponse, ToolKey, ToolPass, ToolPointer, pan,
 };
 use craft::ui::primitives::PaintSlot;
 use craft::ui::runtime::drag;
@@ -1080,8 +1080,14 @@ fn fire_arrow_shortcut(app: &VectorcraftApp, mods: craft::keymap::Mods, arrow: K
 /// view (`shortcuts::escape_ends_one_thing`). An arrow key is kept for the app, which runs it after the pass as it runs
 /// an arrow with the other tools ([`canvas_arrow`]). While the canvas has the keys (the last field), a lone Alt is the
 /// canvas's, as with the other tools, so it does not give the menu bar the keys.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct RotateViewCanvasTool(craft::ui::canvas::RotateViewTool, Vec<(egui::Vec2, craft::keymap::Mods, Key, bool)>, bool);
+
+impl Default for RotateViewCanvasTool {
+    fn default() -> Self {
+        Self(craft::ui::canvas::RotateViewTool::default().overlay(RotateViewOverlay::AngleGuide), Vec::new(), false)
+    }
+}
 
 impl CanvasTool for RotateViewCanvasTool {
     fn each_pass(&mut self, cx: &mut ToolContext<'_>) {
@@ -1147,11 +1153,16 @@ impl CanvasTool for RotateViewCanvasTool {
     }
 }
 
+/// Builds the app's momentary tool set with Shift+Hand mapped to Rotate View and the angle-guide overlay.
+fn new_momentary(options: craft::ui::canvas::NavigationOptions) -> Momentary {
+    Momentary::new(options).shift(MomentaryShift::RotateView).rotate_overlay(RotateViewOverlay::AngleGuide)
+}
+
 /// Runs the tool host on `tool` with the app's momentary set, which the app keeps across passes. A finger, once a pen
 /// has been seen, only navigates (palm rejection).
 fn host_run(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, tool: &mut dyn CanvasTool) -> ToolHostResponse {
     let options = crate::app::view::navigation(&app.session.prefs);
-    let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
+    let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| new_momentary(options));
     momentary.set_options(options);
     momentary.hand_selected(app.session.tool_id() == "hand");
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
@@ -1596,7 +1607,7 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     }
     // The host borrows the tool and the app both through the cell, one call at a time.
     let options = crate::app::view::navigation(&app.session.prefs);
-    let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
+    let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| new_momentary(options));
     momentary.set_options(options);
     momentary.hand_selected(app.session.tool_id() == "hand");
     drop(app);

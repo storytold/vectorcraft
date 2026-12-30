@@ -60,6 +60,9 @@ pub const ACTIONS_EXT: &str = "vcactions";
 /// The largest action set file [`read_set`] reads.
 pub(super) const MAX_SET_FILE: usize = 8 << 20;
 
+/// The newest version of an action set file that [`read_set`] reads.
+pub(super) const MAX_SET_VERSION: u32 = 14;
+
 /// The most actions [`read_set`] reads from one file.
 pub(super) const MAX_SET_ACTIONS: usize = 1000;
 
@@ -354,7 +357,7 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
     if f.format != ACTIONS_EXT {
         return Err("not an action set file".into());
     }
-    if !matches!(f.version, 1..=14) {
+    if !matches!(f.version, 1..=MAX_SET_VERSION) {
         return Err("the action set file needs a later version of VectorCraft".into());
     }
     if f.actions.len() > MAX_SET_ACTIONS {

@@ -136,6 +136,7 @@ impl Session {
             stop_pick: None,
             freeform_point_pick: None,
             held_input: Default::default(),
+            hover_left_held: false,
             input_count: 0,
             edit_started_by: None,
             settling_tool_edit: false,

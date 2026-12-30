@@ -1103,11 +1103,12 @@ fn in_assigned_brackets(m: &[u8], at: usize) -> bool {
     let mut inside = at;
     while let Some(open) = enclosing_open(m, inside).filter(|&open| matches!(m[open], b'(' | b'[')) {
         // The arguments of a call and an index are read: `*slot(d.a) = 1;`. A tuple can follow a block.
-        if has_left(m, open) && !m[..open].trim_ascii_end().ends_with(b"}") {
+        let head = m[..open].trim_ascii_end();
+        if has_left(m, open) && !head.ends_with(b"}") || ends_in_angles(m, head.len()) {
             return false;
         }
         let Some(close) = matching(m, open) else { return false };
-        if is_assignment(m, skip_ws(m, close + 1)) {
+        if assigns(m, skip_ws(m, close + 1)) {
             return true;
         }
         inside = open;
@@ -1123,11 +1124,14 @@ fn is_assigned(m: &[u8], fields: &[&str], at: usize) -> bool {
     while m.get(next) == Some(&b')') {
         next = skip_ws(m, next + 1);
     }
-    // `+=`, `|=` and the like; a shift has two characters before the `=`.
-    let operator = m[next..].iter().take(2).take_while(|c| b"+-*/%&|^<>".contains(c)).count();
-    let assigns =
-        is_assignment(m, next) || (operator == 1 && !matches!(m[next], b'<' | b'>') || operator == 2) && m.get(next + operator) == Some(&b'=');
-    assigns && is_of_owners(m, owners, at)
+    assigns(m, next) && is_of_owners(m, owners, at)
+}
+
+/// Whether an assignment starts at `at`: `=`, or `+=`, `|=` and the like.
+fn assigns(m: &[u8], at: usize) -> bool {
+    // A shift has two characters before the `=`.
+    let operator = m[at.min(m.len())..].iter().take(2).take_while(|c| b"+-*/%&|^<>".contains(c)).count();
+    is_assignment(m, at) || (operator == 1 && !matches!(m[at], b'<' | b'>') || operator == 2) && m.get(at + operator) == Some(&b'=')
 }
 
 /// Whether the field at `at` is reached through `owners`, each a field, or a call with `()`, of the one
@@ -1763,6 +1767,10 @@ mod tests {
         let file = "crates/engine/src/cmd/fileio/outlines.rs";
         let reads = "fn document(doc: &mut Document) {\n    let used = Use { knocks_out: doc.page_knockout };\n    let was = std::mem::take(&mut self.doc\n        .page_knockout);\n    if src.page_knockout == was {}\n    *slot(doc.page_knockout) = 2;\n    let (a, b) = (doc.page_knockout, 1);\n}\n";
         assert_eq!(told(file, reads), [(2, READ), (4, READ), (5, READ), (6, READ), (7, READ)]);
+        let calls = "fn f(doc: &mut Document) {\n    *slot::<bool>(doc.page_knockout) = false;\n    *slot::<Vec<u8>>(doc.page_knockout) |= 1;\n    let on = (doc.page_knockout) == was;\n    let on = (doc.page_knockout) <= was;\n}\n";
+        assert_eq!(told(file, calls), [(2, READ), (3, READ), (4, READ), (5, READ)]);
+        let grouped = "fn f(d: &mut Document) {\n    (d.page_knockout) = true;\n    (d.page_knockout) |= true;\n    ((d.page_knockout)) &= on;\n    d.page_knockout |= true;\n}\n";
+        assert_eq!(told(file, grouped), [(0, ""); 0]);
         let others = "fn f(doc: &mut Document, page_knockout: bool) {\n    doc.page_knockout = page_knockout;\n    (doc.page_isolate, doc.page_knockout) = (false, false);\n    (doc.page_knockout, [doc.page_isolate, on]) = flags;\n    [doc.page_knockout, on] = flags;\n    let on = doc.in_knockout_page(id);\n    doc.page_knockout();\n    Self { page_knockout, on }\n}\n";
         assert_eq!(told(file, others), [(0, ""); 0]);
         let kept = "impl TypeOutliner {\n    fn objects(&mut self, doc: &mut Document) {\n        let was = std::mem::take(&mut doc.page_knockout);\n    }\n    fn document(&mut self, doc: &Document) {\n        self.masks(doc.page_knockout);\n    }\n}\n";

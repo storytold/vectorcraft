@@ -30,6 +30,8 @@ pub struct HistoryEntry {
     pub(crate) swatch_edits: Vec<crate::swatch_state::SwatchEdit>,
     /// Identity stamps for SVG Source objects this step restores after Undo frees their numeric IDs.
     pub(crate) svg_source_targets: Vec<(NodeId, u64)>,
+    /// The Action Studio entries that made type this redo step brings back ([`vectorcraft_doc::ActionStudio::note_undone`]).
+    pub(crate) studio_makers: Vec<u64>,
     /// The document as it was. It keeps no lookup cache ([`Document::drop_lookup_cache`]): a
     /// table per step would add up, and undoing builds it again once.
     pub doc: Arc<Document>,
@@ -234,6 +236,7 @@ impl Clone for HistoryEntry {
             label: self.label.clone(),
             swatch_edits: self.swatch_edits.clone(),
             svg_source_targets: self.svg_source_targets.clone(),
+            studio_makers: self.studio_makers.clone(),
             doc: self.doc.clone(),
             selection: self.selection.clone(),
             bytes: self.bytes,
@@ -591,6 +594,7 @@ impl HistoryEntry {
             label,
             swatch_edits: vec![],
             svg_source_targets: vec![],
+            studio_makers: vec![],
             doc,
             selection,
             bytes,
@@ -670,6 +674,7 @@ impl HistoryEntry {
             label,
             swatch_edits: vec![],
             svg_source_targets: vec![],
+            studio_makers: vec![],
             doc,
             selection,
             bytes: costs.next_bytes,
@@ -708,6 +713,7 @@ impl HistoryEntry {
         let bytes = bytes
             + self.swatch_edits.capacity() * std::mem::size_of::<crate::swatch_state::SwatchEdit>()
             + self.svg_source_targets.capacity() * std::mem::size_of::<(NodeId, u64)>()
+            + self.studio_makers.capacity() * std::mem::size_of::<u64>()
             + self.swatch_edits.iter().map(|e| e.heap_bytes()).sum::<usize>();
         self.bytes = self.bytes.saturating_sub(self.metadata_bytes).saturating_add(bytes);
         self.next_bytes = self.next_bytes.saturating_sub(self.metadata_bytes).saturating_add(bytes);

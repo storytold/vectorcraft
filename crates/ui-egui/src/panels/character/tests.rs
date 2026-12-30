@@ -3005,6 +3005,54 @@ fn the_checked_style_previews_only_the_change_its_picker_can_commit() {
     }
 }
 
+/// What the panels and menus do to the text the Type tool has selected, or to selected type, is recorded in an action
+/// without that text, and in the journal with it.
+#[test]
+fn recorded_text_steps_leave_out_the_selected_text() {
+    type Edit = fn(&mut VectorcraftApp);
+    const EDITS: &[(&str, Edit)] = &[
+        ("range", |app| range_style(app, json!({"tracking": 40}))),
+        ("format", |app| format(app, json!({"allCaps": true}))),
+        ("kerning", |app| set_kerning(app, json!(30))),
+        ("underline", |app| drop(toggle_underline(app).unwrap())),
+        ("anti-aliasing", |app| set_anti_alias(app, TypeAntiAlias::Crisp)),
+        ("alignment", |app| drop(crate::panels::paragraph::align(app, "center").unwrap())),
+        ("hyphenation", |app| drop(crate::panels::paragraph::toggle_hyphenate(app).unwrap())),
+        ("tabs", |app| drop(crate::panels::paragraph::run_on_paragraphs(app, "text.tabs.set", json!({"stops": [{"position": 50}]})).unwrap())),
+        ("case", |app| crate::menus::invoke(app, "type.changeCase", json!({"case": "upper"}))),
+    ];
+    for whole in [false, true] {
+        // `range_style` styles only the text that the Type tool edits.
+        for (name, edit) in EDITS.iter().filter(|(name, _)| !(whole && *name == "range")) {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+            let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Two words", "size": 12})).unwrap()["id"].clone();
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            if !whole {
+                app.session.select_tool("type", Default::default()).unwrap();
+                app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+                assert_eq!(text_editing(&app).map(|(_, a, b)| (a, b)), Some((0, 3)));
+            }
+            let start = app.session.journal.len();
+            edit(&mut app);
+            let journal = app.session.journal.since(start);
+            assert_eq!(journal.len(), 1, "{name}: {journal:?}");
+            let steps = app.session.journal_for_action(start);
+            assert_eq!(steps.len(), 1, "{name}");
+            let step = &steps[0].1;
+            for key in ["id", "ids", "start", "end", "story"] {
+                assert_eq!(step.get(key), None, "{name}: {step}");
+            }
+            // Change Case on whole type names nothing, so it needs no mark.
+            if !(whole && *name == "case") {
+                assert_eq!(step["typeSelection"], true, "{name}: {step}");
+                let kept = &journal[0].1;
+                assert!(kept.get("id") == Some(&id) || kept["ids"] == json!([id]), "{name}: {kept}");
+            }
+        }
+    }
+}
+
 /// Types `3+` into the bar's Font Size field without committing it.
 fn unfinished_size(p: &mut crate::tests::panel_harness::Panel) {
     p.focus(tl!("Font Size"));

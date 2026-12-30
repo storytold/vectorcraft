@@ -745,7 +745,8 @@ events of a gesture ([limits](#tools)). A failure, including an `error`, clears 
 failures in a row after which the tool stops. The failure that stops the tool also discards `state` and shows its
 message in the status bar. Other failures keep `state` and show no message. If a `hoverEnd` stops the tool, the message
 shows at the next move or press. Over MCP, a `move` event of [`pointer_gesture`](mcp.md) outside a gesture is a hover,
-also in Presentation Mode or with a popup open. It has no event for the pointer leaving, so it sends no `hoverEnd`.
+even in Presentation Mode or with a popup open. A `leave` event after the `move` sends the `hoverEnd`. In the desktop
+app's Presentation Mode, the next frame clears the guides without a `hoverEnd`.
 
 ## The sandbox
 
