@@ -2257,6 +2257,9 @@ fn replayed_patterns() -> Panel {
         d.patterns.push(PatternDef::new(&name, vec![Arc::new(tile)]));
         d.swatches.push(Swatch { paint: pattern_paint(&name), name, global: false, spot: false });
     }
+    // As `pattern.new` adds one.
+    d.patterns.push(PatternDef::new("No Art", vec![]));
+    d.swatches.push(Swatch { paint: pattern_paint("No Art"), name: "No Art".into(), global: false, spot: false });
     app.ui.swatches_view = View::SmallThumb;
     let mut panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, "swatches"));
     for _ in 0..12 {
@@ -2264,7 +2267,7 @@ fn replayed_patterns() -> Panel {
     }
     let (runs, (patterns, freed)) = (crate::dock::counts::runs(), drawn_patterns(&mut panel));
     assert_eq!(crate::dock::counts::runs(), runs, "the idle panel is shown from its recording");
-    assert!(patterns > PATTERN_IMAGES_KEPT, "{patterns} pattern swatches are in view");
+    assert_eq!(patterns, PATTERN_IMAGES_KEPT + 20, "every pattern swatch is in view, and the one without art has no picture");
     assert_eq!(freed, 0);
     panel
 }

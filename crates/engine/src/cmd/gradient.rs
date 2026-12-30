@@ -504,18 +504,22 @@ impl GradientEditPaints {
             .all(|target| if target.paints.is_empty() { matches(&Paint::None) } else { target.paints.iter().all(|paint| matches(&paint.paint)) })
     }
 
-    /// Whether every edited paint has a freeform point at `index` with this color.
-    pub fn all_freeform_point_colors_match(&self, index: usize, color: Color) -> bool {
+    /// Whether the selected freeform point of every edited paint has this color: the point added with `tag`
+    /// ([`Session::added_freeform_point_tag`]), else the one at `index`.
+    pub fn all_freeform_point_colors_match(&self, index: usize, tag: Option<u64>, color: Color) -> bool {
         self.0.iter().all(|target| {
             !target.paints.is_empty()
                 && target.paints.iter().all(|paint| {
                     let Paint::Gradient(gradient) = &paint.paint else { return false };
-                    gradient.gradient.kind == GradientKind::Freeform
-                        && gradient
-                            .freeform_on(paint.freeform_bounds.unwrap_or(Rect::ZERO))
-                            .points
-                            .get(index)
-                            .is_some_and(|point| point.color == color)
+                    if gradient.gradient.kind != GradientKind::Freeform {
+                        return false;
+                    }
+                    let freeform = gradient.freeform_on(paint.freeform_bounds.unwrap_or(Rect::ZERO));
+                    let point = match tag {
+                        Some(tag) => freeform.points.iter().find(|point| point.selection_tag == tag),
+                        None => freeform.points.get(index),
+                    };
+                    point.is_some_and(|point| point.color == color)
                 })
         })
     }

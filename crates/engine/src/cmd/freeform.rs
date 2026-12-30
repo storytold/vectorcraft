@@ -590,7 +590,8 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
 /// Bind an omitted point index to the displayed frame and row before editing.
 fn implicit_point_params(s: &Session, p: &Value, cmd: &str) -> Result<Value> {
     let mut params = p.clone();
-    if p.get("index").is_none() && p.get("typePath").is_none() && p.get("recordedTypePath").is_none() {
+    let recorded = s.replaying() && p.get("recordedTypePath").is_some();
+    if p.get("index").is_none() && p.get("typePath").is_none() && !recorded {
         let kind = super::paint::tool_gradient_kind(s, p, cmd)?;
         if super::paint::for_tool(s, p, kind) {
             return Ok(params);

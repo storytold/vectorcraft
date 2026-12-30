@@ -1166,9 +1166,13 @@ pub(crate) fn forget_dropped_patterns() {
 }
 
 /// Draws a pattern swatch from the pattern of its name in `doc` (cached by [`pattern_key`], and drawn again while it
-/// lacks a CMYK image for want of memory, [`crate::ink_retry`]); `false` when the pattern renders nothing.
+/// lacks a CMYK image for want of memory, [`crate::ink_retry`]); `false` when the pattern renders nothing. A pattern
+/// without art shows the tile's white face and has no image.
 fn pattern_thumb_in(doc: &Arc<Document>, cx: &ContentPainterCx<'_>, r: Rect, paint: &Paint) -> bool {
     let Paint::Pattern { pattern, .. } = paint else { return false };
+    if doc.pattern(pattern).is_some_and(|def| def.art.is_empty()) {
+        return true;
+    }
     let ctx = cx.painter.ctx();
     let px = (r.width() * ctx.pixels_per_point()).round().max(4.0) as u32;
     let cms = vectorcraft_color::cms::active();

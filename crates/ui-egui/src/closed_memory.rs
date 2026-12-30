@@ -73,7 +73,7 @@ pub(crate) fn release(app: &mut VectorcraftApp, ctx: &egui::Context) {
     panels::transparency::retain_open(ctx, open);
     panels::graphic_styles::retain_open(ctx, open);
     forget_dropped_art(ctx);
-    asset_export::forget_thumbs();
+    asset_export::forget_closed_thumbs(open);
     // The render threads release what they keep later, so the images are looked at again after this.
     forget_images(app);
     app.closed_memory.images = true;

@@ -5,9 +5,9 @@ use craft::theme::variant::Tone;
 use craft::ui::tile_grid::{BadgeKind, BadgeSlot, TileBadge};
 use egui::{Color32, Rect};
 use serde_json::{Map, Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use vectorcraft_doc::{ColorMode, Document, ExportAsset, Node, NodeId};
 
 /// The versions of an asset's objects ([`super::node_version`]), back to front: the identity of its look.
@@ -22,17 +22,35 @@ type Revision = (u64, u64);
 type ThumbKey = (Look, u32, (bool, bool), (u64, u64), u64);
 
 /// The asset thumbnails kept, each with which making of it this is
-/// ([`crate::ink_retry::KeptPicture::tries`]): one made again takes the place of the one before.
-type Thumbs = crate::graphics::ShownPictures<ThumbKey, (u64, egui::TextureHandle), 512>;
+/// ([`crate::ink_retry::KeptPicture::tries`]) and the documents (uid) that showed it: one made again takes the place of
+/// the one before.
+type Thumbs = crate::graphics::ShownPictures<ThumbKey, (u64, egui::TextureHandle, Arc<Mutex<HashSet<u64>>>), 512>;
 
 thread_local! {
     static THUMBS: crate::graphics::TexCache<Thumbs> = crate::graphics::TexCache::default();
+    static DROPS: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Empties the cache of asset thumbnails. The recording of a panel keeps those it shows; a thumbnail asked for after this
-/// is made again.
-pub fn forget_thumbs() {
-    THUMBS.with(|c| *c.borrow_mut() = Thumbs::default());
+/// Drops the asset thumbnails that none of the `open` documents (uids) showed, also from the recordings of panels.
+pub fn forget_closed_thumbs(open: &[u64]) {
+    let mut dropped = false;
+    THUMBS.with(|c| {
+        c.borrow_mut().retain(|(.., shown_by)| {
+            let shown_by = shown_by.lock().unwrap_or_else(PoisonError::into_inner);
+            let kept = open.iter().any(|uid| shown_by.contains(uid));
+            dropped |= !kept;
+            kept
+        });
+    });
+    if dropped {
+        DROPS.with(|n| n.set(n.get() + 1));
+    }
+}
+
+/// How many times [`forget_closed_thumbs`] has dropped thumbnails. A recorded view of thumbnails is drawn again when this
+/// changes: a closed document that reopens has the same uid and revision.
+pub fn thumb_drops() -> u64 {
+    DROPS.with(Cell::get)
 }
 
 /// Asset `a` of `doc` (document uid and revision `revision`) fitted into `r` on white. Rendered once
@@ -66,11 +84,18 @@ pub fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Arc<Docume
     let kept = crate::ink_retry::KeptPicture::new(painter.ctx(), "asset-thumbs", &key);
     let tries = kept.tries();
     let ctx = painter.ctx();
-    let tex = THUMBS.with(|c| c.borrow_mut().get(ctx, &key, |(made, _)| *made == tries).map(|(_, tex)| tex.clone())).or_else(|| {
+    let shown = THUMBS.with(|c| {
+        c.borrow_mut().get(ctx, &key, |(made, ..)| *made == tries).map(|(_, tex, shown_by)| {
+            shown_by.lock().unwrap_or_else(PoisonError::into_inner).insert(revision.0);
+            tex.clone()
+        })
+    });
+    let tex = shown.or_else(|| {
         let art: Vec<&Node> = ids().iter().filter_map(|id| doc.node(*id)).collect();
         let color = kept.draw(|| RENDERER.with(|rr| thumb_image(&mut rr.borrow_mut(), doc, &art, px)))?;
         let tex = ctx.load_texture(format!("asset-thumb-{}", a.id), color, egui::TextureOptions::LINEAR);
-        THUMBS.with(|c| c.borrow_mut().insert(ctx, key, (tries, tex.clone())));
+        let shown_by = Arc::new(Mutex::new(HashSet::from([revision.0])));
+        THUMBS.with(|c| c.borrow_mut().insert(ctx, key, (tries, tex.clone(), shown_by)));
         Some(tex)
     });
     if let Some(t) = tex {

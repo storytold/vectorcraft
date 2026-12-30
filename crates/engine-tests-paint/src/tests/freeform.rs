@@ -696,6 +696,24 @@ fn an_implicit_edit_follows_each_new_point_on_mixed_freeform_gradients() {
     assert_eq!(ramps(&s), added, "Undo restores the new point marks for both ramps");
 }
 
+/// The color of a point added to several gradients is compared at that point's place in each of them.
+#[test]
+fn an_added_points_color_is_compared_at_its_place_in_each_gradient() {
+    let (mut s, square) = freeform_rect();
+    let wide = shape(&mut s, "shape.rectangle", 300.0, 100.0, 150.0, 50.0);
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    run(&mut s, "select.set", json!({"ids": [square.0, wide.0]}));
+    run(&mut s, "paint.freeform.addPoint", json!({"at": [170, 150], "color": "#800080"}));
+    assert_ne!(points(&s, square).points.len(), points(&s, wide).points.len(), "the point has another index in each");
+
+    let index = s.selected_freeform_point().unwrap();
+    let tag = s.added_freeform_point_tag(index);
+    assert!(tag.is_some());
+    let paints = s.gradient_edit_paints(false).unwrap();
+    assert!(paints.all_freeform_point_colors_match(index, tag, Color::rgb8(128, 0, 128)));
+    assert!(!paints.all_freeform_point_colors_match(index, tag, Color::rgb8(0, 255, 0)));
+}
+
 #[test]
 fn lines_join_split_and_follow_the_selection() {
     let (mut s, id) = freeform_rect();

@@ -780,7 +780,7 @@ fn feed(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSwatch>) ->
                     stop.swatch == shown.swatch && stop.tint == shown.tint && stop.color == shown.color
                 })
             }),
-            Target::Point(_, shown, i) => paints.all_freeform_point_colors_match(*i, shown.color),
+            Target::Point(_, shown, i) => paints.all_freeform_point_colors_match(*i, app.session.added_freeform_point_tag(*i), shown.color),
         }),
         values: crate::panels::color::shown_values(app, &shown, &target.color()),
         shown,

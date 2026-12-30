@@ -192,6 +192,19 @@ mod tests {
             };
             assert_eq!(enter("9999999"), (Some(most), 1), "{name}");
             assert_eq!(enter("3"), (Some(3.0), 0), "{name} in its range");
+            assert_eq!(enter("9999999").1, 1, "{name}");
+            for (last, refused, shown) in [("none", true, true), ("moveArtwork", false, false)] {
+                let batch = [(key.to_owned(), json!(3)), (last.to_owned(), json!(true))];
+                let answer = {
+                    let app = panel.app();
+                    let (ctx, id) = (app.ui_ctx().clone().unwrap(), open_id(&app));
+                    app.dialogs().unwrap().with(|host| host.set_json_fields(&ctx, id, &batch))
+                };
+                assert_eq!(answer.is_err(), refused, "{name}");
+                panel.frame();
+                let noted = panel.texts().iter().any(|(text, _)| text.contains(line));
+                assert_eq!(noted, shown, "{name} set from outside the dialog, refused: {refused}");
+            }
         }
     }
 
