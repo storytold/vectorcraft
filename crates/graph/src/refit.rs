@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
+use craft_geom::Vec2;
 use serde_json::Value;
+use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_engine_art::each_mut;
 
 use super::columns::{painted_box, without_guides};
@@ -175,7 +177,12 @@ impl Refit {
         }
         let across = was.extras().graph.as_deref().is_some_and(|g| matches!(g.kind, GraphKind::Bar | GraphKind::StackedBar));
         let to_frame = own_frame(was);
-        let moves: Vec<Option<Affine>> = stored.iter().zip(&drawn).map(|(stored, drawn)| self.as_drawn(stored, drawn, to_frame, across)).collect();
+        let scale = legend_scale(was, &redrawn);
+        let moves: Vec<Option<Affine>> = stored
+            .iter()
+            .zip(&drawn)
+            .map(|(stored, drawn)| self.as_drawn(stored, drawn, to_frame, across).or_else(|| self.as_scaled(stored, drawn, scale?)))
+            .collect();
         if moves.iter().all(Option::is_none) {
             return None;
         }
@@ -211,6 +218,21 @@ impl Refit {
             take_cuts(&self.was, &mut art, &stored.art, to_frame, across);
         }
         self.same(&stored.art, &art).then_some(by)
+    }
+
+    /// The transform from `drawn`, the marker or legend swatch a redraw makes, to `stored`, when that is the mark scaled by
+    /// `scale` about its center, `None` otherwise. Markers and swatches have one size in every redraw, and the art of a
+    /// symbol is stored scaled. A scaled marker is at its value, and a swatch can be elsewhere.
+    fn as_scaled(&mut self, stored: &Mark, drawn: &Mark, scale: Affine) -> Option<Affine> {
+        if stored.column || drawn.column {
+            return None;
+        }
+        let (to, from) = GraphDesign::frame(&stored.art).zip(GraphDesign::frame(&drawn.art)).map(|(to, from)| (to.center(), from.center()))?;
+        if !stored.swatch && !(near(to.x, from.x) && near(to.y, from.y)) {
+            return None;
+        }
+        let by = Affine::translate(to.to_vec2()) * scale * Affine::translate(-from.to_vec2());
+        self.same(&stored.art, &moved(&drawn.art, by)).then_some(by)
     }
 
     /// The mark to put in the place of `now`: `fitted`, with the ids of `now`. `None` when `now` is that mark already.
@@ -300,9 +322,37 @@ fn swatch_move(stored: &Mark, drawn: &Mark) -> Affine {
     }
 }
 
-/// A copy of `art` moved by `by`.
+/// The scale of graph `was`, whose art `redrawn` has as a redraw makes it, read from its first legend label. `None` when
+/// the graph is not scaled or has no legend.
+fn legend_scale(was: &Node, redrawn: &Node) -> Option<Affine> {
+    let linear = |n: &Node| {
+        legend_labels(n).into_iter().find_map(|label| match &label.kind {
+            NodeKind::Text(t) => Some(t.xf.with_translation(Vec2::ZERO)),
+            _ => None,
+        })
+    };
+    let (stored, drawn) = linear(was).zip(linear(redrawn))?;
+    if drawn.determinant() == 0.0 {
+        return None;
+    }
+    let scale = stored * drawn.inverse();
+    let [a, b, c, d, ..] = scale.as_coeffs();
+    let unscaled = near(a, 1.0) && near(b, 0.0) && near(c, 0.0) && near(d, 1.0);
+    (scale.is_finite() && !unscaled).then_some(scale)
+}
+
+/// A copy of `art` moved by `by`, all its opacity masks included. When `by` scales it too, its strokes keep their widths, as
+/// in the art of a symbol.
 fn moved(art: &Node, by: Affine) -> Node {
-    if by == Affine::IDENTITY { art.clone() } else { placed(art.clone(), by) }
+    if by == Affine::IDENTITY {
+        return art.clone();
+    }
+    if by.with_translation(Vec2::ZERO) == Affine::IDENTITY {
+        return placed(art.clone(), by);
+    }
+    let mut art = art.clone();
+    MaskScope::GRAPH.transform(&mut art, by, false);
+    art
 }
 
 /// Give the cut copies in column `mark` the outlines that cut those of `from`, when a graph can have drawn these

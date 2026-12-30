@@ -6717,6 +6717,38 @@ fn marks_fit_a_design_whose_type_is_measured_in_other_fonts() {
     }
 }
 
+/// The columns, markers and legend swatches of a graph in a symbol, which is stored scaled, fit a design that has an
+/// unlinked opacity mask when its type is measured in other fonts.
+#[test]
+fn masked_marks_in_a_symbol_fit_a_design_whose_type_is_measured_in_other_fonts() {
+    for (ty, command) in [("column", "graph.column"), ("line", "graph.marker")] {
+        let (mut s, graph) = graph_of_narrow_tags(ty);
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let art = std::sync::Arc::make_mut(&mut d.graph_designs[0].art);
+        let outline = craft_geom::shapes::rectangle(art.geometric_bounds().unwrap());
+        let mut mask = vectorcraft_doc::OpacityMask::new(vectorcraft_doc::Node::path(NodeId(0), outline, Default::default()), true);
+        mask.linked = false;
+        art.extras_mut().mask = Some(Box::new(mask));
+        s.execute(command, &json!({"id": graph.0, "design": "Tag"})).unwrap();
+        put_graph_in(&mut s, graph, "symbol");
+        let copies = |s: &Session| design_copies(&s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Chart").unwrap().art);
+        let was = copies(&s);
+        measure_in_fonts_now(&mut s);
+        assert_same_copies(&was, &copies(&s), ty);
+        // The mask is as wide as the type was, which is now half the width of the design.
+        let mut masks = vec![];
+        s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Chart").unwrap().art.walk(&mut |n| {
+            masks.extend(n.extras().mask.as_deref().map(|m| (m.linked, m.art.geometric_bounds().unwrap())));
+        });
+        assert_eq!(masks.len(), was.len(), "{ty}");
+        for ((_, copy), (linked, mask)) in was.iter().zip(&masks) {
+            assert!(!linked, "{ty}");
+            let off = [mask.x0 - copy.x0, mask.x1 - copy.center().x, mask.y0 - copy.y0, mask.y1 - copy.y1];
+            assert!(off.iter().all(|by| by.abs() < 1e-6), "{ty}: the mask {mask:?} of {copy:?}");
+        }
+    }
+}
+
 /// A column changed by hand keeps its change and stays as it is when the design's type is measured in other fonts, and the
 /// other columns fit the design.
 #[test]
@@ -6984,6 +7016,8 @@ fn a_tile_sized_to_its_art_fits_a_graph_whose_design_is_measured() {
     for place in ["pattern", "canceled"] {
         let (mut s, id) = graph_of_narrow_tags("column");
         s.execute("graph.column", &json!({"id": id.0, "design": "Tag", "columnType": "uniform"})).unwrap();
+        // The wider columns reach past the plot, which no legend is beside.
+        s.execute("graph.setType", &json!({"id": id.0, "legendAcrossTop": true})).unwrap();
         put_graph_in(&mut s, id, "pattern");
         s.execute("pattern.options", &json!({"name": "Chart", "sizeTileToArt": true})).unwrap();
         if place == "canceled" {
@@ -7012,6 +7046,8 @@ fn a_tile_sized_to_its_art_fits_a_symbol_whose_graph_is_drawn_again() {
         let what = format!("nested {nested}, canceled {canceled}, deleted {deleted}");
         let (mut s, id) = graph_of_narrow_tags("column");
         s.execute("graph.column", &json!({"id": id.0, "design": "Tag", "columnType": "uniform"})).unwrap();
+        // The wider columns reach past the plot, which no legend is beside.
+        s.execute("graph.setType", &json!({"id": id.0, "legendAcrossTop": true})).unwrap();
         let mut shown = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
         if nested {
             shown = s.execute("symbol.new", &json!({"name": "Outer", "ids": [shown]})).unwrap()["id"].as_u64().unwrap();
