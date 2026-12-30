@@ -353,6 +353,54 @@ fn flattening_gets_the_answer_of_a_job_with_brush_art_in_the_color_of_its_stroke
     }
 }
 
+/// An instance can give the overprinting art of its symbol another color: Discard White Overprint goes by the color that
+/// prints, in a symbol inside another one too.
+#[test]
+fn flattening_gets_the_answer_of_a_job_with_symbol_art_in_the_colors_of_its_instance() {
+    use vectorcraft_doc::{NodeId, NodeKind, Symbol, SymbolOverride};
+
+    let [white, cyan] = [0.0, 1.0].map(|c| Paint::solid(Color::cmyk(c, 0.0, 0.0, 0.0)));
+    let instance = |symbol: &str, fill: Option<&Paint>, stain: Option<&Paint>| {
+        let mut n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
+        n.extras_mut().symbol_overrides.extend(fill.map(|fill| SymbolOverride { fill: Some(fill.clone()), ..Default::default() }));
+        if let Some(stain) = stain {
+            n.appearance.set_fill(stain.clone());
+        }
+        n
+    };
+    let symbol_doc = |own: &Paint, instances: Vec<Node>| {
+        let mut art = brush_tile(true, BlendMode::Normal);
+        art.appearance.set_fill(own.clone());
+        let mut d = in_cmyk(doc(&[(Color::cmyk(1.0, 0.0, 0.0, 0.0), false)]));
+        d.symbols.push(Symbol { dynamic: true, name: "Over".into(), art: Arc::new(art) });
+        d.symbols.push(Symbol { dynamic: true, name: "Outer".into(), art: Arc::new(instance("Over", Some(&cyan), None)) });
+        for mut n in instances {
+            n.id = d.alloc_id();
+            d.insert(d.default_layer(), 1, n).unwrap();
+        }
+        d
+    };
+    let printed = |own: &Paint, instances: Vec<Node>| answers(&symbol_doc(own, instances));
+    let plain = || instance("Over", None, None);
+    let painted = |paint: &Paint| instance("Over", Some(paint), None);
+    assert_eq!(printed(&white, vec![plain()]), [false; 2], "white art");
+    assert_eq!(printed(&white, vec![painted(&cyan)]), [true; 2], "white art that the instance paints cyan");
+    assert_eq!(printed(&white, vec![plain(), painted(&cyan)]), [true; 2], "beside a white instance");
+    assert_eq!(printed(&white, vec![painted(&cyan), plain()]), [true; 2], "in either order");
+    assert_eq!(printed(&white, vec![instance("Outer", None, None)]), [true; 2], "in another symbol");
+    assert_eq!(printed(&cyan, vec![plain()]), [true; 2], "cyan art");
+    assert_eq!(printed(&cyan, vec![painted(&white)]), [false; 2], "cyan art that the instance paints white");
+    let mut clear = painted(&cyan);
+    clear.extras_mut().symbol_overrides[0].opacity = Some(0.0);
+    assert_eq!(printed(&white, vec![clear]), [true; 2], "the job marks cyan at 0% opacity too");
+
+    // A stain mixes in RGB, which the job warns about.
+    let stained = symbol_doc(&white, vec![instance("Over", None, Some(&cyan))]);
+    assert!(prints_process_numbers(&stained, &settings(json!({})), Some(DocumentColors::Profile)), "white art with a cyan stain");
+    let opts = PrintOptions { settings: settings(json!({})), uncompressed: true, colors: DocumentColors::Profile, ..Default::default() };
+    assert!(String::from_utf8_lossy(&print(&stained, &opts).unwrap().bytes).contains("/OutputIntents"));
+}
+
 #[test]
 fn flattening_gets_the_answer_of_a_job_with_hidden_rows_and_nested_brush_names() {
     use vectorcraft_doc::{NodeKind, StrokeLayer, TextKind, TextObject};

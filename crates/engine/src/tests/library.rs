@@ -269,6 +269,54 @@ fn a_window_reads_the_library_a_link_came_from_once_until_its_file_changes() {
     std::fs::write(&brand, &before).unwrap();
     assert_eq!(looks(), ("Brand.v2".to_string(), true));
     assert_eq!(owner(&mut open()), "Brand.v2", "after a restart");
+
+    // Alpha's file still has the link, and a library that comes after both is not read again to compare them.
+    run(&mut open(), "library.create", json!({"name": "Zebra"}));
+    let zebra = dir.join("Zebra.vclibrary");
+    let made = std::fs::metadata(&zebra).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let _later = test_clock::at(made + 60_000);
+    let zebra = zebra.to_string_lossy().to_string();
+    let mut window = open();
+    let looks = [(); 2].map(|()| {
+        FILES_READ.with(|r| r.borrow_mut().clear());
+        (owner(&mut window), FILES_READ.with(|r| r.take()).contains(&zebra))
+    });
+    assert_eq!(looks, [("Brand.v2".to_string(), true), ("Brand.v2".to_string(), false)]);
+}
+
+/// A window that had a link in a library gives it up when an older copy of that library's file is put back after later
+/// moves, whether the link went back to the library it was made in or to another one.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_window_gives_a_link_to_the_newest_claim_when_an_older_library_file_is_put_back() {
+    for last in ["Zulu", "Delta"] {
+        let dir = vectorcraft_testkit::TempDir::new("library-linked-older-file");
+        let (mut s, mut g, file) = linked_in_zulu(&dir);
+        for name in ["Client", "Delta"] {
+            run(&mut s, "library.create", json!({"name": name}));
+        }
+        let mut move_on = |from: &str, to: &str| {
+            let moved = run(&mut s, "library.moveItems", json!({"library": from, "items": [{"kind": "graphic", "item": g}], "to": to}));
+            g = moved["items"][0]["item"].as_str().unwrap().to_string();
+        };
+        let open = || {
+            let mut s = session();
+            s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+            s
+        };
+        let owner = |s: &mut Session| s.linked_graphic(&file).unwrap().unwrap().library;
+        move_on("Zulu", "Alpha");
+        let alpha = dir.join("Alpha.vclibrary");
+        let older = std::fs::read(&alpha).unwrap();
+        let mut window = open();
+        assert_eq!(owner(&mut window), "Alpha", "{last}");
+
+        move_on("Alpha", "Client");
+        move_on("Client", last);
+        std::fs::write(&alpha, older).unwrap();
+        assert_eq!(owner(&mut window), last, "the window that had it in Alpha");
+        assert_eq!(owner(&mut open()), last, "after a restart");
+    }
 }
 
 /// A later move wins over the claim left by a failed move without rewriting that library.

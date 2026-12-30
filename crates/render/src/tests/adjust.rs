@@ -244,6 +244,31 @@ fn a_step_between_an_instance_and_a_path_is_adjusted_once() {
     }
 }
 
+/// In a group of type and an instance of a red symbol that Offset Path widens, the group's adjustment recolors
+/// the instance and its copy 45 pt to the right, with Crop Marks on each copy and around all the copies.
+#[test]
+fn a_groups_adjustment_recolors_an_instance_beside_type_with_crop_marks() {
+    let marks = fx("cropMarks", json!({}));
+    let copies = fx("distort.transform", json!({"moveH": 45, "copies": 1}));
+    for effects in [vec![marks.clone(), copies.clone()], vec![copies, marks]] {
+        for (adjusted, want) in [(false, [255, 0, 0, 255]), (true, [0, 255, 0, 255])] {
+            let mut instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Red".into(), xf: Affine::IDENTITY });
+            instance.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2.0})));
+            let style = CharStyle { size: 12.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+            let text = Node::new(NodeId(902), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 80.0), "Type", style))));
+            let mut group = Node::group(NodeId(0), vec![Arc::new(instance), Arc::new(text)]);
+            group.appearance.effects.clone_from(&effects);
+            if adjusted {
+                group.appearance.effects.push(hue());
+            }
+            let mut d = doc_with(vec![group]);
+            d.symbols.push(Symbol { dynamic: false, name: "Red".into(), art: Arc::new(red_square(10.0, 10.0)) });
+            let img = render(&d);
+            assert_eq!((img.pixel(25, 25), img.pixel(70, 25)), (want, want), "{effects:?}, adjusted: {adjusted}");
+        }
+    }
+}
+
 /// Separations Preview shows a symbol instance (35..65 across, 10..40 down) inside its crop marks as
 /// it shows the instance without them: an adjustment recolors its own inks before the plate takes
 /// them, and its copy 45 pt below it is on the plate too.

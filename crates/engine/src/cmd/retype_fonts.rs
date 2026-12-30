@@ -521,7 +521,9 @@ pub(super) fn rank_pieces(
     let mut limited = truncated || spent || across_limited || left;
     // Outlined letters united into one contour are read in the fonts compared, whatever their paint.
     let (united, left) = super::united::read(&super::touching::Search { tolerance: super::united::TOLERANCE, ..search }, &mut room, true, compared)?;
-    limited |= left | outsides.limited_beside(&united.iter().map(|u| u.piece).collect());
+    // An outline across the edge of the area that was read as letters is no glyph's outside either.
+    let read_as_letters = united.iter().map(|u| u.piece).chain(across.iter().map(super::touching::Touching::piece));
+    limited |= left | outsides.limited_beside(&read_as_letters.collect());
     read.extend(united.into_iter().filter_map(super::united::United::into_touching));
     let other_count = others.len();
     read.extend(across.into_iter().filter(|part| {

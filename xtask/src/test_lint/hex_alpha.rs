@@ -349,6 +349,8 @@ mod tests {
             "if let Some(hex) = fields.text(\"hex\").map(str::to_owned) {\n    return Color::from_hex(&hex);\n}\nNone",
             "if let Some(hex) = p.as_str() {\n    return Color::from_hex(hex);\n}\nNone",
             "let raw = p.as_str();\nif let Some(s) = raw {\n    return Color::from_hex(s);\n}\nNone",
+            "if let Some(s) = p.as_str()\n    && let Some(c) = Color::from_hex(s)\n{\n    return Some(c);\n}\nNone",
+            "if let Value::String(s) = p && ready() && Color::from_hex(s).is_some() {\n    return Some(Color::BLACK);\n}\nNone",
             "let Value::String(s) = p else { return None };\nColor::from_hex(s)",
             "let text = str_param(p, \"color\")?;\nSrgba::from_hex(text).map(opaque)",
             // A check of another text.
@@ -368,6 +370,9 @@ mod tests {
             "match p {\n    Value::String(s) if hex_with_alpha(s) => None,\n    Value::String(s) => Color::from_hex(s),\n    _ => None,\n}",
             "let s = p.as_str().filter(|s| !hex_with_alpha(s))?;\nColor::from_hex(s)",
             "p.as_str().filter(|s| !hex_with_alpha(s)).and_then(Color::from_hex)",
+            "if let Some(s) = p.as_str() && !hex_with_alpha(s) && let Some(c) = Color::from_hex(s) {\n    return Some(c);\n}\nNone",
+            // The name in the value of a `let` and in its `else` is the one around it.
+            "let s = \"#fff\";\nif let Some(s) = named(p, Color::from_hex(s)) && let Some(s) = p.as_str() {\n    return name(s);\n} else {\n    return Color::from_hex(s);\n}",
             "if hex_with_alpha(p.as_str()?) {\n    return None;\n}\nlet s = p.as_str()?.trim();\nColor::from_hex(s)",
             "if p.get(\"color\").and_then(Value::as_str).is_some_and(hex_with_alpha) { return None; }\nColor::from_hex(p.get(\"color\")?.as_str()?)",
             "if p.get(key).and_then(Value::as_str).is_some_and(hex_with_alpha) { return None; }\nColor::from_hex(p.get(key)?.as_str()?)",

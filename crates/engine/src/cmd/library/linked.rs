@@ -55,7 +55,8 @@ fn new_file_name(name: &str) -> Result<String> {
 }
 
 /// How a library file names a linked file, including copies that have no claim.
-struct LinkClaim {
+#[derive(Clone, Debug)]
+pub(super) struct LinkClaim {
     library: String,
     owned: bool,
     movement: Option<LinkMove>,
@@ -67,11 +68,11 @@ impl LinkClaim {
     }
 }
 
+/// The claims to each linked file, by its name in lowercase.
 type FileClaims = HashMap<String, Vec<LinkClaim>>;
 
-/// The counts with which library files claim linked files, by library id, each with its file's stamp from before it was
-/// read. A linked file is named in lowercase.
-pub(super) type SourceClaims = HashMap<String, (SourceStamp, HashMap<String, u32>)>;
+/// The linked files that library files name, by library id, each with its file's stamp from before it was read.
+pub(super) type KnownClaims = HashMap<String, (SourceStamp, FileClaims)>;
 
 struct BestClaim {
     index: usize,
@@ -227,29 +228,30 @@ impl Libraries {
         (named, unread)
     }
 
-    /// Bring [`Self::sources`] up to date for the libraries that the linked files of `lib` were moved from. A file is
-    /// read again when its stamp has changed, when it was too new to tell, or when it could not be read.
-    fn refresh_sources(&mut self, lib: &Library) {
-        let from: HashSet<_> = lib.links_moved.values().map(|movement| movement.from.as_str()).collect();
-        for id in from {
-            // A library file can give any id: one with a folder in it is not a library of this folder.
-            let path = self.path(id).filter(|_| std::path::Path::new(id).file_name().is_some_and(|name| name == id));
-            let stamped = path.and_then(|path| Some((crate::file_access::unconfined(|| fileio::source_stamp(&path))?, path)));
-            let Some((stamp, path)) = stamped else {
-                self.sources.remove(id);
-                continue;
-            };
-            if self.sources.get(id).is_some_and(|(kept, _)| kept.link_time.is_some() && *kept == stamp) {
+    /// Bring [`Self::other_claims`] up to date for the library files beside that of library `id`, when `lib`, which its file
+    /// holds, has linked files. A file is read again when its stamp has changed, when it was too new to tell, or when
+    /// it could not be read.
+    fn refresh_other_claims(&mut self, id: &str, lib: &Library) {
+        if lib.linked_files(None).is_empty() {
+            return;
+        }
+        let mut known = std::mem::take(&mut self.other_claims);
+        for path in self.dir.as_deref().map(|dir| library_paths(dir).0).unwrap_or_default() {
+            let other = stem_of(&path);
+            let kept = known.remove(&other);
+            if other == id {
+                self.other_claims.extend(kept.map(|kept| (other, kept)));
                 continue;
             }
-            let Some(source) = read_library(&path) else {
-                self.sources.remove(id);
+            let Some(stamp) = crate::file_access::unconfined(|| fileio::source_stamp(&path)) else { continue };
+            if let Some(kept) = kept.filter(|(at, _)| at.link_time.is_some() && *at == stamp) {
+                self.other_claims.insert(other, kept);
                 continue;
-            };
+            }
+            let Some(library) = read_library(&path) else { continue };
             let mut named = FileClaims::new();
-            source.add_claims(id, &mut named);
-            let counts = named.into_iter().filter_map(|(file, claims)| Some((file, claims.first()?.count()?))).collect();
-            self.sources.insert(id.to_string(), (stamp, counts));
+            library.add_claims(&other, &mut named);
+            self.other_claims.insert(other, (stamp, named));
         }
     }
 
@@ -274,7 +276,7 @@ impl Libraries {
             return None;
         };
         note(&lib);
-        self.refresh_sources(&lib);
+        self.refresh_other_claims(id, &lib);
         let mut staying = self.links_to_keep(id, &lib, self.get(id)?);
         for g in &mut lib.graphics {
             g.linked_files.retain(|file| staying.remove(&file.to_lowercase()));
@@ -292,32 +294,17 @@ impl Libraries {
         Some(lib)
     }
 
-    /// Compare new or changed links with the other files. On a tie, keep a file only if it was here already.
+    /// The linked files of `lib` that no other library file has a better claim to, as [`Self::other_claims`] has them. On a
+    /// tie, keep a file only if it was here already.
     fn links_to_keep(&self, id: &str, lib: &Library, here: &Library) -> HashSet<String> {
         let had: HashSet<_> = here.linked_files(None).into_iter().map(|file| file.to_lowercase()).collect();
-        let files = lib.linked_files(None);
-        // The library a file was moved from claims it again once an older copy of its file is back.
-        let claimed_again = |file: &str| {
-            let Some(movement) = lib.links_moved.get(file) else { return false };
-            let count = self.sources.get(&movement.from).and_then(|(_, counts)| counts.get(&file.to_lowercase()));
-            count.is_some_and(|count| *count < movement.count)
-        };
-        let ask = files.iter().any(|file| {
-            !lib.owns_links(id)
-                || !had.contains(&file.to_lowercase())
-                || lib.links_moved.get(file) != here.links_moved.get(file)
-                || claimed_again(file)
-        });
-        if !ask {
-            return files.into_iter().map(|file| file.to_lowercase()).collect();
-        }
-        let (mut elsewhere, _) = self.files_named(Some(id));
         let mut named = FileClaims::new();
         lib.add_claims(id, &mut named);
         named
             .into_iter()
             .filter_map(|(file, mut claims)| {
-                claims.extend(elsewhere.remove(&file).unwrap_or_default());
+                let others = self.other_claims.iter().filter(|(other, _)| *other != id);
+                claims.extend(others.filter_map(|(_, (_, named))| named.get(&file)).flatten().cloned());
                 let best = best_claim(&claims)?;
                 (best.index == 0 && (!best.tied || had.contains(&file))).then_some(file)
             })
@@ -733,5 +720,16 @@ mod tests {
             assert_eq!(libraries.files_named(None).1, libraries.dir.clone().filter(|_| kept));
             assert_eq!(libraries.discard_linked(vec!["Logo-1.vectorcraft".into()]).len(), usize::from(kept));
         }
+    }
+
+    /// The libraries of another folder can have the ids and file stamps of those before.
+    #[test]
+    fn another_library_folder_starts_without_the_claims_of_the_one_before() {
+        let dir = vectorcraft_testkit::TempDir::new("library-linked-other-folder");
+        let mut libraries = Libraries::default();
+        let stamp = SourceStamp { size: 1, modified: None, link_time: Some(1) };
+        libraries.other_claims.insert("Brand".into(), (stamp, FileClaims::new()));
+        libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+        assert_eq!(libraries.other_claims.len(), 0);
     }
 }

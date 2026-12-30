@@ -15,6 +15,10 @@ use crate::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind, StrokeL
 /// marked Overprint Black ([`Document::migrate_overprint_black`]).
 pub const LEGACY_OVERPRINT_KEY: &str = "overprintBlack";
 
+/// The most objects of symbol art that [`Document::used_placements`] looks at as instances repaint it. Instances in one
+/// another multiply the looks of an art; past this it is looked at as its symbol has it.
+const MAX_CHANGED_OBJECTS: usize = 100_000;
+
 /// Black ink of at least `min_k` (0..1): CMYK with that much K and, unless `rich`, no cyan,
 /// magenta or yellow; or a grey that dark. RGB and Lab colours are never black ink.
 pub fn is_black_ink(c: &Color, min_k: f32, rich: bool) -> bool {
@@ -597,7 +601,8 @@ impl Document {
     /// it is, if any. Borrowed art is looked at once, and owned art each time it is given. With
     /// `visible_only`, hidden objects and what only they use are left out, except where the steps of a blend
     /// can show them, and so are the members of a compound path, which paints them with its own fills and
-    /// strokes.
+    /// strokes. The art of a symbol is then given as each instance paints it, once for the same changes, up
+    /// to [`MAX_CHANGED_OBJECTS`].
     pub(crate) fn used_placements<'a>(
         &'a self,
         visible_only: bool,
@@ -607,6 +612,8 @@ impl Document {
         let mut waiting: Vec<_> = self.layers.iter().map(|l| PendingArt::new(l)).collect();
         // Brush art is known by its address: strokes can draw with other tiles of one brush.
         let (mut used, mut read, mut tiles) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::<*const Node>::new());
+        // Each symbol is counted once, however many instances repaint it.
+        let (mut changed_left, mut sizes) = (MAX_CHANGED_OBJECTS, BTreeMap::new());
         while let Some(PendingArt { art, prefix, file, force, strips_brushes }) = waiting.pop() {
             if visible_only && !force && !art.visible {
                 continue;
@@ -643,15 +650,26 @@ impl Document {
                 }
                 let inline = runs.iter().filter_map(|r| r.inline.as_ref()).map(|a| (false, a.symbol.as_str()));
                 let overrides = crate::swatches::override_paints(n).filter_map(crate::depth::pattern_used);
+                let changes = if visible_only { instance_changes(n) } else { None };
                 for (pattern, name) in crate::depth::uses(n).chain(inline).chain(overrides) {
                     let name = format!("{prefix}{name}");
                     if pattern {
-                        let def = self.pattern(&name).filter(|_| used.insert((pattern, name.clone())));
+                        let def = self.pattern(&name).filter(|_| used.insert((pattern, name.clone(), None)));
                         waiting.extend(def.into_iter().flat_map(|p| &p.art).map(|a| PendingArt::new(a)));
                     } else {
-                        let def = self.symbol(&name).filter(|_| used.insert((pattern, name.clone())));
+                        let Some(def) = self.symbol(&name) else { continue };
+                        let size = changes.as_ref().map(|_| *sizes.entry(std::ptr::from_ref(def)).or_insert_with(|| def.art.count().max(1)));
+                        let size = size.filter(|size| *size <= changed_left);
+                        if !used.insert((pattern, name, changes.clone().filter(|_| size.is_some()))) {
+                            continue;
+                        }
                         // A symbol instance draws its definition's root even when that root is hidden.
-                        waiting.extend(def.map(|s| PendingArt { force: true, ..PendingArt::new(&s.art) }));
+                        let mut pending = PendingArt { force: true, ..PendingArt::new(&def.art) };
+                        if let Some(size) = size {
+                            changed_left -= size;
+                            pending.art = Cow::Owned(changed_art(&def.art, n, &prefix));
+                        }
+                        waiting.push(pending);
                     }
                 }
                 ControlFlow::Continue(())
@@ -699,6 +717,32 @@ impl<'a> PendingArt<'a> {
     fn new(art: &'a Node) -> Self {
         Self { art: Cow::Borrowed(art), prefix: String::new(), file: None, force: false, strips_brushes: false }
     }
+}
+
+/// What tells the art of symbol instance `n` apart from that of other instances of the symbol: its own changes to the
+/// parts, its stain and its Repeater color. `None` for an instance that shows the art as the symbol has it, and for other
+/// objects.
+fn instance_changes(n: &Node) -> Option<String> {
+    let NodeKind::SymbolInstance { .. } = n.kind else { return None };
+    let extras = n.extras();
+    let stain = crate::symbol_overrides::stain(n).and_then(|(_, amount)| Some((&n.appearance.fill()?.paint, amount)));
+    let changed = !extras.symbol_overrides.is_empty() || stain.is_some() || extras.repeater_color.is_some();
+    changed.then(|| format!("{:?}", (&extras.symbol_overrides, stain, &extras.repeater_color)))
+}
+
+/// Symbol art `art` as instance `n` shows it ([`crate::symbol_overrides::instance_art`]). The patterns that the instance
+/// gives it get `prefix` before their names, as the art around the instance is named.
+fn changed_art(art: &Node, n: &Node, prefix: &str) -> Node {
+    if prefix.is_empty() {
+        return crate::symbol_overrides::instance_art(art, n);
+    }
+    let mut n = n.clone();
+    for paint in n.extras_mut().symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten() {
+        if let Paint::Pattern { pattern, .. } = paint {
+            pattern.insert_str(0, prefix);
+        }
+    }
+    crate::symbol_overrides::instance_art(art, &n)
 }
 
 /// The stroke of `row`, when it is shown, has a width and names a brush.
@@ -945,6 +989,40 @@ mod tests {
         assert!(is_black_ink(&Color::cmyk(0.0, 0.0, 0.0, 0.8), 0.75, false) && !is_black_ink(&Color::cmyk(0.0, 0.0, 0.0, 0.8), 0.9, false));
         assert!(is_black_ink(&Color::gray(1.0), 1.0, false));
         assert!(!is_black_ink(&Color::rgb(0.0, 0.0, 0.0), 1.0, true), "RGB black is not ink");
+    }
+
+    /// Two stained instances of a symbol in each of 20 symbols in one another would give the innermost art a million looks.
+    #[test]
+    fn repainted_symbols_in_one_another_are_looked_at_up_to_a_limit() {
+        let stained = |symbol: String, paint: Paint| {
+            let mut n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY });
+            n.appearance.set_fill(paint);
+            n.appearance.fill_mut().unwrap().opacity = 0.5;
+            n
+        };
+        let mut d = Document::new(100.0, 100.0);
+        let leaf = Node::path(NodeId(0), Default::default(), Appearance::basic(cmyk(0.0, 0.0, 0.0, 0.0), Paint::None, 0.0));
+        d.symbols.push(crate::Symbol { dynamic: false, name: "0".into(), art: std::sync::Arc::new(leaf) });
+        for level in 1..=20 {
+            let inner = format!("{}", level - 1);
+            let pair = [cmyk(1.0, 0.0, 0.0, 0.0), cmyk(0.0, 1.0, 0.0, 0.0)].map(|paint| std::sync::Arc::new(stained(inner.clone(), paint)));
+            let art = Node::group(NodeId(0), pair.to_vec());
+            d.symbols.push(crate::Symbol { dynamic: false, name: format!("{level}"), art: std::sync::Arc::new(art) });
+        }
+        let mut top = stained("20".into(), cmyk(0.0, 0.0, 1.0, 0.0));
+        top.id = d.alloc_id();
+        d.insert(d.default_layer(), 0, top).unwrap();
+        let mut looked = 0;
+        d.used_placements(
+            true,
+            |_, _, _| vec![],
+            |_| {
+                looked += 1;
+                false
+            },
+        );
+        // The symbols' own art and one symbol past the limit are looked at too.
+        assert!((MAX_CHANGED_OBJECTS / 2..MAX_CHANGED_OBJECTS + 100).contains(&looked), "{looked}");
     }
 
     #[test]

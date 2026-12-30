@@ -303,8 +303,8 @@ pub struct Libraries {
     saves: u64,
     /// The value of `saves` after the last save of each item.
     saved_at: HashMap<EditedItem, u64>,
-    /// What the libraries that linked files were moved from claim in their files.
-    sources: linked::SourceClaims,
+    /// What the library files of the folder claimed when a library with linked files was last compared with them.
+    other_claims: linked::KnownClaims,
 }
 
 impl Libraries {
@@ -322,6 +322,7 @@ impl Libraries {
     pub fn set_dir(&mut self, dir: Option<String>) {
         self.dir = dir;
         self.libs.clear();
+        self.other_claims.clear();
         if let Some(dir) = self.dir.clone() {
             let (paths, listed) = library_paths(&dir);
             if let Err(e) = listed {

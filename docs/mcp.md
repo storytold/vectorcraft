@@ -4766,11 +4766,12 @@ radial shadings:
 ```
 
 A radial `gradient` given to `paint.setFill`, `paint.setStroke` or another command that takes a paint, without `start` and
-`end`, fits each object. Its `focalOffset`, `[along, across]`, places the focal point there: `along` is a fraction of the
+`end`, fits each object. With `span: "selection"`, `paint.setFill` and `paint.setStroke` place it once across all the
+targets instead. Its `focalOffset`, `[along, across]`, places the focal point there: `along` is a fraction of the
 radius along the vector and `across` a fraction of the radius across it, 90 degrees clockwise from the vector. A point
 outside the ellipse is pulled inside. `focalOffset` is an error with `start` and `end`, with `focal` and for the
-other kinds. New art takes the gradient without the aspect ratio and focal point, unless a swatch gives them. A radial
-gradient dragged from the Gradient panel or a Fill/Stroke proxy onto art keeps its focal point and aspect ratio this way:
+other kinds. New art takes the gradient without the aspect ratio and focal point, unless a swatch gives them or
+`paint.setFill` or `paint.setStroke` has `fitGradient: true`. A radial gradient dragged from the Gradient panel or a Fill/Stroke proxy onto art keeps its focal point and aspect ratio this way:
 
 ```json
 {"name":"run_command","arguments":{"command":"paint.setFill","params":{"gradient":{"kind":"radial","aspect":60,"focalOffset":[0.4,-0.2]}}}}
@@ -14491,6 +14492,7 @@ a count greater than every existing claim (`linksMoved: {file: {from, count}}`),
 still claims the link with a lower count, with an absent entry counting as zero. The highest remaining count wins,
 with ties going to the first library when finding an owner or to the library that already had the link when rereading it in the same window.
 After an older copy of the source library's file is put back, the link belongs to that library again, also in a window that was open meanwhile.
+When later moves gave the link a higher count, it stays with the library that has that count.
 While the folder or a library file in it can't be read, moving a graphic with a linked file is an error that moves nothing.
 Deleting the graphic or its library deletes the file, and
 the link is then missing; the file stays while another library file in the folder names it, or the folder or any of them can't be read.
@@ -17025,8 +17027,8 @@ they keep it: the patterns in the tiles that hold one become copies with swatche
 Patterns used by symbols and brushes in the tiles can draw differently after expansion.
 The tiles of a fill that overprints overprint too, but for a color over another color of its tile that it would mix with.
 Tiles stay isolated and do not overprint when their art
-holds a symbol, a placed document, an image in text, a visible effect, a brush or a blend mode. Letters of different
-colors that overlap inside one type object of a tile mix their inks. The tiles' stroke weights and effect distances scale with the
+holds a symbol, a placed document, an image in text, a visible effect, a brush or a blend mode. Letters that
+would mix with another color earlier in their type object knock out, since letters can overlap. The tiles' stroke weights and effect distances scale with the
 pattern, and opacity masks in the tile art, unlinked ones included, move with each tile. When the pattern is rotated,
 reflected, stretched or sheared, or scaled while its art has geometry effects (Roughen's detail is per inch), the
 strokes (brushed ones included) and geometry effects of the tiles' paths become filled art and their live shapes
