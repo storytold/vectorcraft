@@ -1913,8 +1913,9 @@ fn shape_builder_stroke_options_round_trip_and_pick_the_side_under_the_pointer()
     assert_eq!(t.cursor(&cx, Point::new(-1.0, 25.0), Mods::default()), Cursor::ShapeBuilder);
     t.set_option("clickStrokeSplitsPath", &json!(true));
     t.set_option("highlightColor", &json!("#00ff00"));
-    // A value that is not a color or not a switch is ignored.
+    // A value that is not a color, a color with an alpha part and a value that is not a switch are ignored.
     t.set_option("highlightColor", &json!("nope"));
+    t.set_option("highlightColor", &json!("#ff000080"));
     t.set_option("highlightStroke", &json!("off"));
     let o = t.options();
     assert_eq!((&o["clickStrokeSplitsPath"], &o["highlightStroke"], &o["highlightColor"]), (&json!(true), &json!(true), &json!("#00ff00")));
@@ -3092,6 +3093,8 @@ fn bucket_options_set_the_highlight() {
     t.set_option("color", &json!("light blue"));
     t.set_option("width", &json!("wide"));
     assert_eq!(highlight(&mut t), Some(([0x4f, 0x80, 0xff], 9.0)));
+    t.set_option("color", &json!("#ff000080"));
+    assert_eq!(t.options()["color"], "#4f80ff");
     t.set_option("width", &json!(100));
     assert_eq!(t.options()["width"], json!(LP_BUCKET_WIDTH_RANGE.1));
     t.set_option("width", &json!(0));
@@ -4863,6 +4866,8 @@ fn live_paint_selection_options_set_the_highlight() {
     t.set_option("width", &json!("wide"));
     assert_eq!(highlight(&mut t), ([0x4f, 0x80, 0xff], 9.0));
     t.set_option("color", &json!("nope"));
+    assert_eq!(t.options()["color"], "#4f80ff");
+    t.set_option("color", &json!("#ff000080"));
     assert_eq!(t.options()["color"], "#4f80ff");
     // The width stays within its range.
     t.set_option("width", &json!(100));

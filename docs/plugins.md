@@ -1612,7 +1612,7 @@ or the document's contents.
   `plugin.run` may be a color object as paints hold one or a hex string, and the plug-in always gets a color object, its
   components clamped, such as `{"model": "rgb", "r": 0.23, "g": 0.48, "b": 0.84}`; a hex string and the picker's choice
   are display colors, given as the working RGB color that shows as them, so in a working RGB space other than sRGB the
-  numbers differ from the hex) and, at `api` 8, `file` ([chosen files](#chosen-files-api-level-8)). Hosts from before
+  numbers differ from the hex, and the alpha part of `#rrggbbaa` is left out) and, at `api` 8, `file` ([chosen files](#chosen-files-api-level-8)). Hosts from before
   `color` refuse a manifest that uses it. A plug-in declares up to 256
   parameters in total per parameter list. At most 64 ungrouped parameters may appear in any tab, counting shared
   ungrouped parameters toward each tab's limit. Without tabs the limit is 64 ungrouped parameters in the dialog.

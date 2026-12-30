@@ -8,6 +8,7 @@ use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Map, Value};
 use vectorcraft_color::Color;
+use vectorcraft_color::value::hex_with_alpha;
 
 use super::color_context::OwnerProfiles;
 use super::{duotone, effect_adjust, effect_rows, form, free_distort, halftone, raster_effects, warp_effect};
@@ -310,8 +311,10 @@ fn texture_surface_row(key: &str, label: String, default: f64, track: &RangeIncl
 
 /// The RGB numbers a color row holds for the parameter `value`. A row writes its numbers as `#rrggbb`, so hex text and
 /// RGB objects keep theirs under any working RGB space. Other models give the numbers of the RGB color that shows them.
+/// `None` for hex text with an alpha part, which a row cannot hold.
 pub fn color_numbers(value: &Value) -> Option<[f32; 3]> {
     let color = match value {
+        Value::String(hex) if hex_with_alpha(hex) => return None,
         Value::String(hex) => Color::from_hex(hex)?,
         _ => vectorcraft_plugins::manifest::color_value(value)?,
     };

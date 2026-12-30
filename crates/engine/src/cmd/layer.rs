@@ -331,9 +331,7 @@ pub(super) fn layer_color_param(v: &Value) -> std::result::Result<LayerColor, St
                 return Ok(LayerColor::Preset(i as u8));
             }
             let refused = || format!("`{s}` is not a colour (#rrggbb or a preset name)");
-            // `Color::from_hex` reads `#rrggbbaa` as `#rrggbb`, dropping the alpha.
-            let digits = s.trim();
-            if digits.strip_prefix('#').unwrap_or(digits).len() == 8 {
+            if super::hex_with_alpha(s) {
                 return Err(refused());
             }
             let c = vectorcraft_color::Color::from_hex(s).ok_or_else(refused)?;

@@ -299,6 +299,9 @@
 //! `ignored-type` also reads code that ships: a command param of another type that counts as left out,
 //! so the command runs with its default and gives no error ([`ignored_type`]).
 //!
+//! `hex-alpha` also reads code that ships: a hex color from a param or a dialog field that loses its alpha part
+//! without an error ([`hex_alpha`]).
+//!
 //! `random-source` also reads code that ships: a key, a salt, a token or a hash made from the time or the
 //! process id, and a read of the system's random numbers whose error is dropped ([`random_source`]).
 //!
@@ -413,6 +416,7 @@ mod font_version;
 mod foreign_href;
 mod hand_caption;
 mod held_wait;
+mod hex_alpha;
 pub mod icons;
 mod idle_frame;
 mod ignored_type;
@@ -605,6 +609,7 @@ pub enum Rule {
     ThreadSpawn,
     DroppedRefusal,
     IgnoredType,
+    HexAlpha,
     RandomSource,
     UncheckedRow,
     DroppedRange,
@@ -712,6 +717,7 @@ impl Rule {
         Rule::ThreadSpawn,
         Rule::DroppedRefusal,
         Rule::IgnoredType,
+        Rule::HexAlpha,
         Rule::RandomSource,
         Rule::UncheckedRow,
         Rule::DroppedRange,
@@ -819,6 +825,7 @@ impl Rule {
             Rule::ThreadSpawn => "thread-spawn",
             Rule::DroppedRefusal => "dropped-refusal",
             Rule::IgnoredType => "ignored-type",
+            Rule::HexAlpha => "hex-alpha",
             Rule::RandomSource => "random-source",
             Rule::UncheckedRow => "unchecked-row",
             Rule::DroppedRange => "dropped-range",
@@ -1052,6 +1059,9 @@ impl Rule {
             Rule::IgnoredType => {
                 "read the param with `text_param`, `trimmed_param`, `number_or`, `switch_or`, `index_opt` or `choice` in the engine, or `opt_text` and `opt_bool` in the interface: they give an error for a value of another type. If the value was checked before, say where in an allow comment"
             }
+            Rule::HexAlpha => {
+                "refuse the text when `vectorcraft_color::value::hex_with_alpha` holds, or read the param with `color_value`, which does. If another function refused it before, or the text is not from outside, say so in an allow comment"
+            }
             Rule::DroppedRefusal => {
                 "run the command with `crate::panels::run_or_report(app, id, params)`, or show the error with `if let Err(e) = … { app.status(e); }`: otherwise the click does nothing and nothing says why"
             }
@@ -1202,8 +1212,9 @@ fn route_gate_changed(
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `uncut-outline`, `kept-renderer`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`,
 /// `dropped-notes`, `foreign-href` and `english-label`, and of `cleared-cache` when the function starts to
-/// make textures, which read the code that ships too, and of `unchecked-row` and `dropped-range`, whose
-/// hit is on the row or the field while a later call or statement can lead to it.
+/// make textures, which read the code that ships too, of `hex-alpha`, whose check or caller can be on
+/// another line, and of `unchecked-row` and `dropped-range`, whose hit is on the row or the field while a
+/// later call or statement can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1216,6 +1227,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::CopiedFile
             | Rule::KeptRenderer
             | Rule::ThreadSpawn
+            | Rule::HexAlpha
             | Rule::RandomSource
             | Rule::UncheckedRow
             | Rule::DroppedRange
@@ -3974,6 +3986,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
     hits.extend(ignored_type::hits(&file, inherited_cfgs));
+    hits.extend(hex_alpha::hits(&file, inherited_cfgs));
     hits.extend(random_source::hits(&file, inherited_cfgs));
     hits.extend(unchecked_row::hits(&file, inherited_cfgs));
     hits.extend(dropped_range::hits(&file, inherited_cfgs));
@@ -23097,6 +23110,27 @@ mod tests {
                 let new = newly_shipped(&repo, &tree, path, &hits, &ctx());
                 assert_eq!(new.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{base}");
             }
+        }
+    }
+
+    #[test]
+    fn a_hex_color_whose_check_goes_away_counts_on_its_unchanged_line() {
+        let path = "crates/ui-dialogs/src/duotone.rs";
+        let src = "fn color(p: &Value) -> Option<Color> {\n    let s = p.as_str()?;\n    Color::from_hex(s)\n}\n";
+        let checked = src.replace("?;\n", "?;\n    if hex_with_alpha(s) { return None; }\n");
+        assert_ne!(src, checked);
+        let hits = lint_file(path, src, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(Rule::HexAlpha, 3)]);
+        let repo = TempRepo::new("hex-alpha");
+        std::fs::create_dir_all(repo.join("crates/ui-dialogs/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        for (base, lines, case) in [(&checked[..], vec![3], "the base checked the color"), (src, vec![], "the base already had the hit")] {
+            std::fs::write(repo.join(path), base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), src).unwrap();
+            let new = newly_shipped(&repo, &tree, path, &hits, &ctx());
+            assert_eq!(new.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{case}");
         }
     }
 
