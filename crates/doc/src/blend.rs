@@ -2264,7 +2264,7 @@ fn lerp_anchors(a: &SubPath, b: &SubPath, t: f64) -> SubPath {
 /// keys' arc-length-scaled tangents. It follows the curves rather than the way they were cut into
 /// anchors, which keeps an arc blended to a line from curling. Used when neither key has a true
 /// corner and the keys are not the same curve.
-fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64, len_a: f64, len_b: f64) -> SubPath {
+fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64, len_a: f64, len_b: f64, segs_a: &[SegFacts], segs_b: &[SegFacts]) -> SubPath {
     let n = a.anchors.len();
     let ps: Vec<Point> = a.anchors.iter().zip(&b.anchors).map(|(x, y)| x.p.lerp(y.p, t)).collect();
     let mut outs = vec![Vec2::ZERO; n];
@@ -2276,13 +2276,15 @@ fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64, len_a: f64, len_b: f64) -> Sub
     // fractions already agree this is the same number as before.
     let (la, lb) = (len_a.max(1e-12), len_b.max(1e-12));
     for j in 0..a.segment_count() {
-        let (ca, cb) = (a.segment(j), b.segment(j));
+        let (Some(fa), Some(fb)) = (segs_a.get(j), segs_b.get(j)) else {
+            break;
+        };
         let k = (j + 1) % n;
         let chord = ps[k] - ps[j];
         let scale = chord.hypot().max(1e-9);
-        let du = 0.5 * (segment_length(ca) / la + segment_length(cb) / lb);
-        let start = (seg_start_tangent(ca) * (du * la * wa) + seg_start_tangent(cb) * (du * lb * wb)) / 3.0;
-        let end = (seg_end_tangent(ca) * (du * la * wa) + seg_end_tangent(cb) * (du * lb * wb)) / 3.0;
+        let du = 0.5 * (fa.len / la + fb.len / lb);
+        let start = (fa.start * (du * la * wa) + fb.start * (du * lb * wb)) / 3.0;
+        let end = (fa.end * (du * la * wa) + fb.end * (du * lb * wb)) / 3.0;
         // Where the keys' tangents oppose, the blend's derivative cancels and the cubic would
         // degenerate (zero speed at the anchor); keep the segment's chord as its direction then,
         // which is the same straight geometry with a regular parameterisation.
@@ -2297,6 +2299,27 @@ fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64, len_a: f64, len_b: f64) -> Sub
         anchors.push(Anchor { p, h_in, h_out, kind: if t < 0.5 { x.kind } else { y.kind } });
     }
     SubPath::new(anchors, if t < 0.5 { a.closed } else { b.closed })
+}
+
+/// One segment's length and one-sided unit tangents, measured once for every step of a pair.
+#[derive(Clone, Debug)]
+struct SegFacts {
+    /// The segment's length along the curve.
+    len: f64,
+    /// The unit tangent leaving its start anchor.
+    start: Vec2,
+    /// The unit tangent arriving at its end anchor.
+    end: Vec2,
+}
+
+/// The per-segment measurements [`lerp_hermite`] needs, so a step does not remeasure the keys.
+fn segment_facts(sp: &SubPath) -> Vec<SegFacts> {
+    (0..sp.segment_count())
+        .map(|j| {
+            let c = sp.segment(j);
+            SegFacts { len: segment_length(c), start: seg_start_tangent(c), end: seg_end_tangent(c) }
+        })
+        .collect()
 }
 
 /// What one step needs to know about a prepared contour pair, read from the facts cached on
@@ -2315,6 +2338,10 @@ struct StepFacts<'a> {
     len_a: f64,
     /// Total length of the prepared `b` subpath.
     len_b: f64,
+    /// Per segment of the prepared `a` subpath: its length and one-sided unit tangents.
+    segs_a: &'a [SegFacts],
+    /// Per segment of the prepared `b` subpath.
+    segs_b: &'a [SegFacts],
     /// `turns_at` for each anchor of the prepared `a` subpath.
     turns_a: &'a [bool],
     /// `turns_at` for each anchor of the prepared `b` subpath.
@@ -2338,7 +2365,7 @@ fn lerp_subpath(a: &SubPath, b: &SubPath, t: f64, facts: &StepFacts<'_>) -> SubP
     if facts.linear || !facts.aligned || corner || facts.point || facts.same_curve {
         lerp_anchors(a, b, t)
     } else {
-        lerp_hermite(a, b, t, facts.len_a, facts.len_b)
+        lerp_hermite(a, b, t, facts.len_a, facts.len_b, facts.segs_a, facts.segs_b)
     }
 }
 
@@ -3673,6 +3700,10 @@ pub struct PathPair {
     len_a: Vec<f64>,
     /// Per contour, total length of the prepared `b` subpath.
     len_b: Vec<f64>,
+    /// Per contour, per segment of the prepared `a` subpath: its length and one-sided tangents.
+    segs_a: Vec<Vec<SegFacts>>,
+    /// Per contour, per segment of the prepared `b` subpath.
+    segs_b: Vec<Vec<SegFacts>>,
     /// Per contour, `turns_at` for each anchor of the prepared `a` subpath.
     turns_a: Vec<Vec<bool>>,
     /// Per contour, `turns_at` for each anchor of the prepared `b` subpath.
@@ -3950,6 +3981,8 @@ impl PathPair {
         let mut point_flags = Vec::with_capacity(n);
         let mut len_as = Vec::with_capacity(n);
         let mut len_bs = Vec::with_capacity(n);
+        let mut seg_facts_as = Vec::with_capacity(n);
+        let mut seg_facts_bs = Vec::with_capacity(n);
         let mut turns_as = Vec::with_capacity(n);
         let mut turns_bs = Vec::with_capacity(n);
         let mut same_curves = Vec::with_capacity(n);
@@ -4142,8 +4175,11 @@ impl PathPair {
             linears.push(sa.anchors.len() == drawn[0] && sb.anchors.len() == drawn[1]);
             aligneds.push(aligned);
             point_flags.push(point_of(&sa).is_some() || point_of(&sb).is_some());
-            len_as.push(total_length(&sa));
-            len_bs.push(total_length(&sb));
+            let (la, lb) = (total_length(&sa), total_length(&sb));
+            len_as.push(la);
+            len_bs.push(lb);
+            seg_facts_as.push(segment_facts(&sa));
+            seg_facts_bs.push(segment_facts(&sb));
             turns_as.push((0..sa.anchors.len()).map(|i| turns_at(&sa, i)).collect());
             turns_bs.push((0..sb.anchors.len()).map(|i| turns_at(&sb, i)).collect());
             same_curves.push(same_curve_shifted(&sa, &sb));
@@ -4168,6 +4204,8 @@ impl PathPair {
             point: point_flags,
             len_a: len_as,
             len_b: len_bs,
+            segs_a: seg_facts_as,
+            segs_b: seg_facts_bs,
             turns_a: turns_as,
             turns_b: turns_bs,
             same_curve_shifted: same_curves,
@@ -4518,6 +4556,8 @@ impl PathPair {
                     same_curve: self.same_curve_shifted.get(i).copied().unwrap_or(false),
                     len_a: self.len_a.get(i).copied().unwrap_or(0.0),
                     len_b: self.len_b.get(i).copied().unwrap_or(0.0),
+                    segs_a: self.segs_a.get(i).map(Vec::as_slice).unwrap_or(&[]),
+                    segs_b: self.segs_b.get(i).map(Vec::as_slice).unwrap_or(&[]),
                     turns_a: self.turns_a.get(i).map(|v| v.as_slice()).unwrap_or(&[]),
                     turns_b: self.turns_b.get(i).map(|v| v.as_slice()).unwrap_or(&[]),
                 };
