@@ -251,7 +251,7 @@ pub(super) struct ObjectLoss {
 /// The symbol or pattern that an image was made for.
 #[derive(Clone)]
 pub(super) struct Definition {
-    /// Whether staging made the image ([`FlattenReport::staging`]).
+    /// Whether to look for the definition in the source art, where it can draw into a later image.
     pub staged: bool,
     /// Whether it is one of the document itself and of no placed file.
     own: bool,
@@ -550,6 +550,18 @@ impl FlattenReport {
             Some(file) => shows_file(file),
             None => shows(reduction.instance.unwrap_or(reduction.id), reduction.definition.as_ref()),
         });
+    }
+
+    /// Look for staged symbol copies in the artwork prepared for output.
+    pub(super) fn use_staged_symbol_copies(&mut self, copies: &HashMap<String, String>) {
+        for definition in self.reductions.iter_mut().filter_map(|reduction| reduction.definition.as_mut()) {
+            if !definition.key.0
+                && let Some(copy) = copies.get(&definition.key.1)
+            {
+                definition.key.1.clone_from(copy);
+                definition.staged = false;
+            }
+        }
     }
 
     /// Run `make` on the art of an opacity mask, which no plate separates: its images show it as the

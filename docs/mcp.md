@@ -4059,7 +4059,8 @@ page with hint tables saying where every other page's objects are), which stays 
 `compatibility: "1.3"` writes a PDF 1.3 file, which has no transparency: a copy of the document is flattened first
 with `flattenerPreset` (empty: High Resolution; `high`, `medium`, `low` or a saved preset, `flattener.presets.list`)
 and `flattener` options over it (the preset fields of `object.flattenTransparency`). Export trimming follows the
-General preference. Images with see-through pixels count as
+General preference. The image of a Rasterize effect with a Transform effect after it is placed as in `document.exportEps`.
+Images with see-through pixels count as
 transparency and rasterized areas are clipped to their regions, with no alpha (`clipComplexRegions` and `preserveAlpha`
 given in `flattener` are not used). An opaque image at the bottom of overlapping art stays in the file as it is, with
 the image settings of the export, when one rectangle around all the art over it lies wholly on the image and inside the
@@ -24327,6 +24328,12 @@ nothing under it, an image keeps its own pixels over white, unless it has effect
 opacity mask. A pattern fill whose tile holds such an image is expanded into its tiles first, within the limits of
 `object.expand`. A fill that Expand keeps, such as a scaled one whose tile also holds a symbol instance, stays a pattern
 fill when nothing else in the document needs flattening. A warning reports the flattening. Export trimming follows the General preference. EPS flattens over white and does not use `preserveAlpha`.
+The image of a Rasterize effect with a Transform effect after it is made first, and the Transform effect moves the image,
+as on the canvas. Symbol instances that change colors, parts or stroke widths, that have geometry effects, or whose
+containers use their paths still get the image of the transformed path. So does the art of a symbol, in all its instances,
+when a container in it needs the paths of its rasterized members. Beside such an instance, a plain one shows the turned
+image when it has no effects or opacity mask of its own and it is directly in a layer, in groups or clipping groups without effects, or in the art of a symbol that such a
+plain instance shows.
 Kept linear and radial gradients are smooth shadings at PostScript Level 3 and bands with `compatibleGradients` or
 Level 2. Colors are checked at sample points along each span, and stops are added until the sampled colors are within
 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
