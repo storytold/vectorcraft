@@ -33281,12 +33281,16 @@ fn a_multi_layer_mask_of_type_without_all_of_its_characters_masks_nothing() {
 fn a_multi_layer_mask_of_unread_type_in_a_clipping_group_masks_nothing() {
     let part = unread_mask_type("GBT-EUC-H", "A\\326\\320");
     let area = wrapped_area("7").replace("/_Helvetica", "/_Test-W3-GBT-EUC-H").replace("(Around)", "(A\\326\\320)");
+    // Area type without a frame is point type, which goes out of its wraparound text after wrap objects too.
+    let (frameless, none) = (part.replace("0 To", "1 To"), unread_mask_type("GBT-H", "AB").replace("0 To", "1 To"));
     let path = clip_rect([40.0, 40.0, 120.0, 120.0], false);
     let square = masked(15.0);
     for (what, before, mask, tree) in [
         ("type in a group", "", format!("u\n{part}U\n"), "g[g[t] p p]"),
         ("type after a path in wraparound text", "", format!("*w\n{path}{part}*W\n"), "k[c k[c t] p p]"),
         ("area type after wrap objects", &format!("*w\n{square}*W\n"), format!("{path}*w\n{area}*W\n"), "g[g[p] k[c g[t] p] p]"),
+        ("frameless type after wrap objects", &format!("*w\n{square}*W\n"), format!("*w\n{frameless}*W\n"), "g[g[p] g[t] p p]"),
+        ("frameless type without characters", &format!("*w\n{square}*W\n"), format!("{path}*w\n{none}*W\n"), "k[c g[p] g[] p p]"),
         ("type in a group in a compound path", "", format!("{path}*u\n{square}q\n{part}Q\n*U\n"), "g[k[c g[o g[t]] p] p]"),
     ] {
         let r = read7(&format!("{}q\n{before}Mb\n{mask}Md\n{square}MB\n{square}Q\n{END7}", begin7("A", 1)));

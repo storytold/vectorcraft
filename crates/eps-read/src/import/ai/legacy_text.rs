@@ -304,6 +304,11 @@ impl LegacyText {
         }
     }
 
+    /// Does it come in as area type? Area type without a frame is point type ([`placed`]).
+    fn is_area(&self) -> bool {
+        self.kind == 1 && self.paths.iter().any(|p| p.path.is_some())
+    }
+
     /// Was one of its frames, or its path, painted, with a pattern that isn't read too?
     fn paints_frame(&self) -> bool {
         self.paths.iter().filter(|p| p.path.is_some()).take(self.most_frames()).any(|p| p.paint.is_some() || p.unread_paint)
@@ -1735,7 +1740,7 @@ impl Reader<'_> {
         }
         if !t.paints_frame() {
             if t.unread_clip {
-                self.note_unclipped(true, t.kind == 1);
+                self.note_unclipped(true, t.is_area());
             }
             return false;
         }
@@ -1896,7 +1901,7 @@ impl Reader<'_> {
         let one_clip = frames.len() == 1 || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some());
         let clips = t.clips && !t.unread_clip && one_clip && !areas_left_out && (!in_compound || self.in_plain_compound());
         if (t.clips || t.unread_clip) && !clips {
-            self.note_unclipped(t.unread_clip, t.kind == 1);
+            self.note_unclipped(t.unread_clip, t.is_area());
         }
         if clips && let [first, _, ..] = frames.as_slice() {
             self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));
