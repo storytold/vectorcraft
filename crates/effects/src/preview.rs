@@ -1196,8 +1196,9 @@ impl RasterBounds {
 
     /// These boxes grown by what `fx` paints past them. A Rasterize makes its image on the document's
     /// grid at `ppi`: on white over the whole [`Self::extent`], else over the paint. With Create
-    /// Clipping Mask it paints only inside `clip`. Empty paint stays empty through an effect that
-    /// paints only where its input has pixels.
+    /// Clipping Mask it paints only inside `clip`. An image that is not on white is clear around the
+    /// paint, so in a turned frame it paints no farther than the paint there and the pixels at its edge.
+    /// Empty paint stays empty through an effect that paints only where its input has pixels.
     fn spread(self, fx: &RasterFx, clip: Option<Self>, a: Affine, ppi: f64) -> Self {
         let empty = self.empty && needs_paint(fx);
         let extent = self.grown_extent(fx, ppi);
@@ -1210,7 +1211,11 @@ impl RasterBounds {
             }
             let image = |r| z.at_document_ppi(ppi).image(r, 72.0 / ppi);
             let page = extent.filter(|_| z.white).or_else(|| self.page.map(image));
-            let whole = Self { frame: page.map_or_else(|| image(self.frame), |p| a.transform_rect_bbox(p)), page, extent, empty };
+            let mut frame = page.map_or_else(|| image(self.frame), |p| a.transform_rect_bbox(p));
+            if let (false, Some(paint), Some(made)) = (z.white, self.page, page) {
+                frame = frame.intersect(grown_in(self.frame, farthest_side(made, paint), a));
+            }
+            let whole = Self { frame, page, extent, empty };
             return clip.map_or(whole, |clip| whole.cut(clip));
         }
         if let (RasterFx::Pixel(px), Some(input), Some(area)) = (fx, self.extent, extent) {
@@ -2847,10 +2852,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if let Some((solids, around)) = self.solids_of(n) {
             return Some(with_dot_reach(self.symbols.document(), n, self.grown_extent(self.raster_extent(&solids)?, &around)));
         }
-        // The copies of a live object that carry its raster effects are measured with them in its art.
-        if vectorcraft_doc::live::is_live(n)
+        // The copies of a live object or a symbol instance that carry its raster effects are measured with
+        // them in its art.
+        let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+        if (instance || vectorcraft_doc::live::is_live(n))
             && copies_carry_raster(n)
-            && let Some(art) = self.art_once(n, |p| &p.copied, || reshape(Some(self.symbols.document()), n, None))
+            && (!instance || self.charge_instance().is_some())
+            && let Some(art) = self.art_once(n, |p| &p.copied, || reshape(Some(self.symbols.document()), n, self.shown_symbol_art(n).as_deref()))
         {
             return self.member_extent(&art);
         }

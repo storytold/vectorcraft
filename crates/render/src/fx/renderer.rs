@@ -92,12 +92,18 @@ pub(crate) fn own_image_grid(symbols: &SymbolBoxes, n: &Node) -> Option<(Affine,
     let ppi = doc_raster_ppi(symbols.document());
     let items = ViewItems::EXPORT;
     let bounds = if holds_view_items(symbols, n, items) {
-        shown_image_bounds(symbols, n, items, drawn_bounds_without(&symbols.unmeasured(), n, items))
+        shown_image_bounds(symbols, n, items, bare_bounds_without(symbols, n, items))
     } else {
         rasterize_bounds(symbols, n)
     };
     let (r, rect) = first_image(n, bounds?, ppi)?;
     Some(image_grid(&r, rect, 72.0 / ppi))
+}
+
+/// [`drawn_bounds_without`] of `n` without its brush art, which [`shown_image_bounds`] adds as it is made: the
+/// part of its image that [`rasterize_bounds`] measures the same way.
+fn bare_bounds_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems) -> Option<Rect> {
+    crate::brush_fx::without_brush_art(|| drawn_bounds_without(&symbols.unmeasured(), n, items))
 }
 
 /// The shown bounds with room for visible brush art and letters on the image's grid.
@@ -1930,7 +1936,7 @@ impl Renderer {
     }
 
     /// The bounds of what `a` draws without the view `items` in it, which its frame leaves out
-    /// ([`drawn_bounds_without`]), measured on `art`, the art [`Self::fx_art`] made for it, when that
+    /// ([`bare_bounds_without`]), measured on `art`, the art [`Self::fx_art`] made for it, when that
     /// is a 3D effect's. With `cache`, measured once while `a` is held and what it reads stays the same.
     pub(super) fn shown_bounds(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, art: &Arc<Node>, items: ViewItems, cache: bool) -> Option<Rect> {
         let at = (super::raster::doc_raster_ppi(symbols.document()).to_bits(), self.brushes.library_key(symbols.document(), self.stamp));
@@ -1946,8 +1952,8 @@ impl Renderer {
         let b = if self.holds_three_d_art(art) {
             three_d_art_bounds_without(symbols, art, items)
         } else {
-            // The image is as large as this box: see [`rasterize_bounds`].
-            drawn_bounds_without(&symbols.unmeasured(), a, items)
+            // The image is as large as this box with its brush art: see [`rasterize_bounds`].
+            bare_bounds_without(symbols, a, items)
         };
         if cache && !effects::render_allowance::refused() {
             if self.shown_bounds.len() >= (2 * self.shown_kept).max(1024) {

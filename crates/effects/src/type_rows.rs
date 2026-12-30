@@ -5,10 +5,10 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 
 use craft_geom::{BezPath, Rect};
-use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeKind, SymbolBoxes, TextObject};
+use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeKind, SymbolBoxes, TextKind, TextObject};
 use vectorcraft_text::FontDb;
 
-use crate::type_reach::laid_box;
+use crate::type_reach::{laid_box, paints_beside_letters};
 
 /// Is type `n` drawn as outlines that its geometry effects, those of its fills and strokes, a
 /// perspective, a 3D effect or a Pathfinder effect make? Its fills and strokes are measured as art, with
@@ -26,7 +26,8 @@ pub fn reshapes_letters(n: &Node) -> bool {
 pub struct TypeRows<'a> {
     n: &'a Node,
     text: Cow<'a, TextObject>,
-    /// The box of the laid-out glyphs, bars and lines, `None` when nothing in the type draws.
+    /// The box of the glyphs, bars and lines, laid out but for point type that its art estimates too.
+    /// `None` when nothing in the type draws.
     letters: Option<Rect>,
     outline: OnceCell<BezPath>,
 }
@@ -40,7 +41,11 @@ impl<'a> TypeRows<'a> {
             return None;
         }
         let text = symbols.document().inline_resolved(t);
-        let letters = (text.ink() != Some(None)).then(|| text.xf.transform_rect_bbox(laid_box(&text)));
+        // The art of point type that is not laid out yet is measured by an estimate, so its fills and
+        // strokes are too: an image of the type then has the same pixels with and without their effects.
+        let estimated = matches!(text.kind, TextKind::Point) && text.cached_bounds.is_none() && !paints_beside_letters(n);
+        let laid = || text.bounds().filter(|_| estimated).unwrap_or_else(|| text.xf.transform_rect_bbox(laid_box(&text)));
+        let letters = (text.ink() != Some(None)).then(laid);
         Some(Self { n, text, letters, outline: OnceCell::new() })
     }
 

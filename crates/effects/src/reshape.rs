@@ -5274,15 +5274,30 @@ fn characters(n: &Node) -> usize {
 
 /// The room that the type in `art` takes while the instances in it are drawn on their planes. The effects
 /// of an instance and its plane each reserve the characters of type that is still to be outlined, that in
-/// opacity masks and type that draws nothing included ([`draw_instance_on_plane`]). 0 when there are more
-/// than any limit has room for, so that drawing them is refused.
+/// opacity masks and type that draws nothing included ([`draw_instance_on_plane`]). Type that draws nothing
+/// stays type, so the plane reserves it in each copy that the effects make ([`blank_type_in_copies`]). 0
+/// when there are more than any limit has room for, so that drawing them is refused.
 fn typed_room_on_planes(doc: Option<&Document>, art: &Node) -> usize {
     let symbols = vectorcraft_doc::live::subtree_has_live(art) || combines_instances(art);
     let mut count = TypeCount::new(doc, symbols, true);
     count.masks = Some(MovingMasks { maps: true, effects: true, ..Default::default() });
     let typed = count.count(art);
     let total = typed.art.max(characters(art)).saturating_add(typed.masks);
-    if total == usize::MAX { 0 } else { total.saturating_mul(2) }
+    if total == usize::MAX { 0 } else { total.saturating_mul(2).saturating_add(blank_type_in_copies(art, 1)) }
+}
+
+/// The characters of the type of spaces alone in `n`, opacity masks included, that the copies of the
+/// Transform effects on and around it hold beside the type itself. `placed` is how many times the
+/// effects around `n` place it.
+fn blank_type_in_copies(n: &Node, placed: usize) -> usize {
+    let placed = placed.saturating_mul(usize::try_from(own_transform_copies(n)).unwrap_or(usize::MAX));
+    let own = match &n.kind {
+        NodeKind::Text(t) if texts_in(t).all(|text| text.chars().all(char::is_whitespace)) => characters_in(t).saturating_mul(placed - 1),
+        _ => 0,
+    };
+    let mask = n.extras().mask.as_deref().map_or(0, |m| blank_type_in_copies(&m.art, placed));
+    let members = n.children().into_iter().flatten().map(|c| blank_type_in_copies(c, placed));
+    members.fold(own.saturating_add(mask), usize::saturating_add)
 }
 
 /// The characters of `t` and of its ruby readings, which are outlined with it
@@ -8724,7 +8739,7 @@ impl<'a> ItemPieces<'a> {
         let marked = cuts_to_stroke || !moves_art.is_empty();
         image.extras_mut().image_marks = marked.then(|| Box::new(ImageMarks { moves_art, cuts_to_stroke, ..Default::default() }));
         crate::raster::blend_image(&mut image, blend);
-        ((places_own_image(&image) || images_row_copies(&image)) && self.room.take(&image)).then_some(image)
+        (places_row_image(&image) && self.room.take(&image)).then_some(image)
     }
 
     /// Make a member of the fills and strokes since the last one, when one of them draws anything.
@@ -8768,32 +8783,36 @@ fn fixed_transforms(n: &Node, path: &PathData, before: &[Effect], after: &[Effec
 /// of it as the renderer draws one? Not when `n` without the Transform effects that place it is drawn through
 /// art of several objects ([`has_transform_art`]) that is no image either.
 pub(crate) fn places_own_image(n: &Node) -> bool {
+    placed_stage(n).is_some_and(|stage| !has_transform_art(&stage) || own_image_group(&stage).is_some())
+}
+
+/// `n`, or the image in its [`own_image_group`], without the Transform effects that place its Rasterize
+/// image ([`crate::staged`]). `None` when no image of it is placed.
+fn placed_stage(n: &Node) -> Option<Node> {
     if places_no_image(n) {
-        return false;
+        return None;
     }
     let group = own_image_group(n);
     let image = group.as_ref().and_then(|g| g.children()?.first()).map_or(n, |c| &**c);
-    let Some(at) = crate::rasterize_stage(image) else { return false };
-    let stage = crate::staged(image, &at);
-    !has_transform_art(&stage) || own_image_group(&stage).is_some()
+    let at = crate::rasterize_stage(image)?;
+    Some(crate::staged(image, &at))
 }
 
-/// Do the effects of `image`, a fill or stroke as a path of its own ([`ItemPieces::image_of`]), place an
-/// image of copies that each carry the raster effects listed before them ([`images_transform_art`])? Each
-/// copy is an object of its own in the list of a fill or stroke too then ([`copied_row_raster_at`]).
-/// Copies without such effects are one path there, and so are those that a Transform effect before the
-/// raster effects makes. Not when an effect cuts the image to what a stroke paints ([`cuts_to_stroke`]).
-fn images_row_copies(image: &Node) -> bool {
-    if places_no_image(image) || cuts_to_stroke(image) {
-        return false;
+/// [`places_own_image`] for `image`, a fill or stroke as a path of its own ([`ItemPieces::image_of`]). Copies
+/// that each carry the raster effects listed before them ([`copied_row_raster_at`]) are objects of their own
+/// in the list of a fill or stroke too, and an image of them ([`images_transform_art`]) is placed. Copies
+/// without such effects are one path there, and so are those that a Transform effect before the raster
+/// effects makes: no image is placed where a path would draw them as objects ([`copies_in_image_end`]).
+/// None is placed either of copies when an effect cuts the image to what a stroke paints
+/// ([`cuts_to_stroke`]).
+fn places_row_image(image: &Node) -> bool {
+    let Some(stage) = placed_stage(image) else { return false };
+    if !has_transform_art(&stage) || (own_image_group(&stage).is_some() && copies_in_image_end(&stage).is_none()) {
+        return true;
     }
-    let group = own_image_group(image);
-    let image = group.as_ref().and_then(|g| g.children()?.first()).map_or(image, |c| &**c);
-    let Some(at) = crate::rasterize_stage(image) else { return false };
-    let stage = crate::staged(image, &at);
     let effects = &stage.appearance.effects;
     let carried = copied_row_raster_at(effects).is_some_and(|t| !effects.get(..t).is_some_and(geometry_makes_copies));
-    carried && images_transform_art(&stage)
+    carried && !cuts_to_stroke(image) && images_transform_art(&stage)
 }
 
 /// Does an inline graphic of type `n` show an object whose own effects place an image of it
@@ -17397,6 +17416,7 @@ mod row_effect_transfer_tests {
         masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::group(NodeId(6), vec![Arc::new(words)]), true)));
         let mut flat = with_shadowed_copies(Node::group(NodeId(7), vec![Arc::new(masked)]), 3);
         flat.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        assert_eq!(typed_room_on_planes(None, &flat), 5 * 3000, "the effects reserve the type once and the plane in all four places");
         let (fits, made) = print(1000, &|transfer| draw_printed_flat_art(&mut Node::group(NodeId(5), vec![Arc::new(flat.clone())]), transfer));
         assert!(fits && made >= 3, "print takes three copies with type in a mask, {made} made");
     }
