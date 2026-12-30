@@ -546,6 +546,12 @@ fn layer_z_order(h: &Host, a: &[Data]) -> Answer {
         let last = count.saturating_sub(1);
         // One step passes the next layer beside it, and the art between them.
         let layer_at = |j: &usize| d.children(parent).and_then(|c| c.get(*j)).is_some_and(|n| n.is_layer());
+        // The search is charged by the objects it can look at.
+        match method {
+            "ZOrderMethod.BRINGFORWARD" => h.charge_call(count.saturating_sub(i) as u64)?,
+            "ZOrderMethod.SENDBACKWARD" => h.charge_call(i as u64)?,
+            _ => {}
+        }
         let to = match method {
             "ZOrderMethod.BRINGTOFRONT" => last,
             "ZOrderMethod.BRINGFORWARD" => (i + 1..count).find(layer_at).unwrap_or(i),

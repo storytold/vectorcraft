@@ -3185,12 +3185,15 @@ pub(super) fn release_makes_tracing(d: &Document, released: &[NodeId], removed: 
     })
 }
 
-/// Releases the masks of `released` ([`masks_cleared_by`]), then runs `edit.clear` with `params`.
+/// Releases the masks of `released` ([`masks_cleared_by`]) and runs `edit.clear` with `params`, as
+/// one undo step, so that `app.undo()` takes back both.
 pub(super) fn clear_releasing(h: &Host, released: &[NodeId], params: &Value) -> std::result::Result<Data, HostError> {
-    for g in released {
-        command(h, "layer.clippingMask.toggle", &json!({"id": g.0}))?;
+    if released.is_empty() {
+        return command(h, "edit.clear", params);
     }
-    command(h, "edit.clear", params)
+    let release = |g: &NodeId| json!({"command": "layer.clippingMask.toggle", "params": {"id": g.0}});
+    let steps: Vec<Value> = released.iter().map(release).chain([json!({"command": "edit.clear", "params": params})]).collect();
+    command(h, "command.batch", &json!({"label": "Clear", "commands": steps}))
 }
 
 /// Deletes the objects `ids` of `doc`, which the caller found may be deleted, in one command: a clip

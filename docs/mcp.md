@@ -6760,6 +6760,7 @@ through `$`:
   throws `Cannot edit` and changes nothing, even when the value is the one the object has, and `zOrder()` on such
   an object throws `Cannot edit` too. `zOrder()` that would leave the object where it is runs no command: bringing
   forward the topmost art of a layer whose ruler guides are above it, or sending backward the bottommost art.
+  A layer's `zOrder(ZOrderMethod.BRINGFORWARD)` or `SENDBACKWARD` takes fuel for the rows beside the layer.
   A clipping path can move below adjacent artwork and keeps its clipping role. The one exception is `opacity` or `blendingMode` given the value the object already has, which
   changes nothing and does not throw; on a graph's mark or label whose series or kind keeps another opacity or blend mode, that
   value would still change the graph, so it throws `Cannot edit` as well. Its `name` and `note` still change, and an
@@ -7392,7 +7393,7 @@ through `$`:
   throws `Script file access denied`. After `embed()` the object is stale and `rasterItems` has the image under the
   same id; an image whose file is missing throws `Linked image is missing` and stays linked. `RasterItem.file` is
   `null`, `embedded` is `true` and takes only `true`, and `status` is `RasterLinkState.NODATA`. `transparent` is true
-  for an image with an alpha channel or a transparent palette entry. `matrix` is a record of `mValueA` to `mValueTY`
+  for an image with an alpha channel, a transparent palette entry or, in a PNG file, a color marked transparent. `matrix` is a record of `mValueA` to `mValueTY`
   that maps the image's pixels, row 0 at the top, to script coordinates, and a distorted image has none. Assigning
   `matrix` runs `object.transform`, except that a matrix equal to the one `matrix` reads runs no command; a value
   that is not finite, a matrix with no area, one that puts a corner of the image outside the canvas and one that a
@@ -7533,7 +7534,8 @@ through `$`:
   when `printPreset` is assigned, otherwise from the document's saved settings. When those settings ignore the
   artboards, an assigned `printArea` prints the artboards an assigned `artboardRange` names, or each artboard without
   a range. With one of `horizontalScale` and `verticalScale` assigned, the other keeps its value in the settings
-  `print` starts from. With no scale or tiling assigned, `fitToPage = false` clears a base fit mode and preserves
+  `print` starts from. A scale assigned without `tiling` keeps the tiling of those settings, and otherwise prints at a
+  custom scale. With no scale or tiling assigned, `fitToPage = false` clears a base fit mode and preserves
   other base scaling modes. An assigned `position` places an untiled job even when the base settings hold a placed
   Print Tiling origin; the saved settings keep that origin. `print` throws before anything is written when an assigned `artboardRange` names an
   artboard the document does not have, also with `printAllArtboards` true, when `printPreset` or `flattenerPreset`
@@ -7825,7 +7827,8 @@ through `$`:
   throws `Stale GradientStop`, also when a later command puts the stops back. A spot's `colorType` reads and takes only `ColorModel.SPOT` (`ColorModel.REGISTRATION` for Registration), a gray spot's `spotKind` is
   `SpotColorKind.SPOTCMYK`, and `getInternalColor()` gives the
   components on the color classes' scales. `symbols.add` leaves the source art as it is, and removing a symbol turns
-  its instances into plain art. `applyTo` and `mergeTo` take one page item of the same document that can be edited,
+  its instances into plain art. `applyTo` and `mergeTo` take one page item of the same document that can be edited
+  (one that is hidden, locked or on a locked artboard throws an error),
   and `Brush.applyTo` a path that is not a guide, a clipping path or a path in a compound path or compound shape, at
   any depth. `Brush.applyTo` runs no command only when the path already draws that brush with no brush options and
   that brush is the current one; with another brush current, it runs `brush.apply`, which also makes the brush current.
@@ -8289,7 +8292,7 @@ through `$`:
   2400 pixels per inch. Every option goes to the command at that value when the script leaves it out, so the
   document's raster effects settings do not change the result. The enumerations `AntiAliasingMethod` and
   `RasterizationColorModel` (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/) hold strings such
-  as `"AntiAliasingMethod.TYPEOPTIMIZED"`.
+  as `"AntiAliasingMethod.TYPEOPTIMIZED"`. A property the options class does not have throws an error that names it.
   VectorCraft's own rules: `clipBounds` is `[left, top, right, bottom]` in the run's script coordinates, as
   `geometricBounds` gives them, and bounds whose right edge is not right of the left one, or whose bottom edge is not
   below the top one, throw an error. For bounds that miss all the art, `rasterize` throws an error and `imageCapture`

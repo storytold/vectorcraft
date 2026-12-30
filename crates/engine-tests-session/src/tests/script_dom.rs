@@ -2674,6 +2674,54 @@ fn remove_refuses_hidden_or_locked_art_as_remove_all_does() {
     assert!(s.active().unwrap().doc.node(b).is_none());
 }
 
+/// Deleting a clipping path releases its mask in the same step of the run: one `app.undo()` brings
+/// back the path and the mask, and one `app.redo()` takes both away.
+#[test]
+fn removing_a_clipping_path_and_releasing_its_mask_is_one_step_of_the_run() {
+    for call in ["d.pageItems.getByName('mask').remove();", "d.textFrames.removeAll();"] {
+        let (mut s, art, path) = doc();
+        let text = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+        let (mask, spare) = if call.contains("removeAll") { (text, path) } else { (path, text) };
+        s.execute("edit.clear", &json!({"ids": [spare.0]})).unwrap();
+        s.execute("object.setProps", &json!({"ids": [mask.0], "name": "mask"})).unwrap();
+        s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        let steps = undo_steps(&s);
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument, g = d.groupItems[0], t = [];\
+                 function note() {{ t.push([g.clipped, g.pageItems.length]); }}\
+                 {call} note(); app.undo(); note(); app.redo(); note(); vc.log(t);"
+            ),
+        );
+        assert_eq!(out, [json!([[false, 1], [true, 2], [false, 1]])], "{call}");
+        assert_eq!(undo_steps(&s), steps + 1, "{call}: one undo step for the run");
+    }
+}
+
+/// The search for the next layer beside a layer counts against `maxFuel`, by the objects it can look at.
+#[test]
+fn stepping_a_layer_past_the_art_beside_it_takes_fuel() {
+    let (mut s, ..) = doc();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    let sub = s.execute("layer.new", &json!({"parent": layer.0, "name": "sub"})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Fill", |d, _| {
+        let art = d.node(layer).and_then(|n| n.children()).and_then(|c| c.iter().find(|n| !n.is_layer())).cloned().unwrap();
+        for _ in 0..3000 {
+            let mut n = (*art).clone();
+            n.id = d.alloc_id();
+            d.insert(Some(layer), usize::MAX, n)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("node.move", &json!({"id": sub, "parent": layer.0, "index": 0})).unwrap();
+    let source = "var l = app.activeDocument.layers[0].layers[0]; for (var i = 0; i < 2000; i++) l.zOrder(ZOrderMethod.BRINGFORWARD);";
+    let e = s.execute("script.run", &json!({"source": source, "name": "t.js", "maxFuel": 2_000_000})).unwrap_err().to_string();
+    assert!(e.contains("maxFuel"), "{e}");
+}
+
 /// Art on a locked artboard stays: `remove()` and `removeAll()` throw and delete nothing.
 #[test]
 fn remove_and_remove_all_refuse_art_on_a_locked_artboard() {
