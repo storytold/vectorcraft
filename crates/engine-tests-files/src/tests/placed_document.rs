@@ -1031,6 +1031,30 @@ fn an_artboard_cuts_the_art_of_a_layer_with_a_look() {
     }
 }
 
+/// A layer with a shadow comes in with its objects beside the artboard. When one of them would lie
+/// outside the canvas where the artboard is placed, that one is left out with a warning, and the others stay.
+#[test]
+fn a_layer_with_a_look_is_placed_without_its_objects_past_the_canvas() {
+    let dir = Folder::new("placed-far-layer-look");
+    let src = dir.file("far.vectorcraft");
+    let mut d = layer_look_source(&src, Some("shadow"));
+    let far = Rect::new(vectorcraft_doc::MAX_COORD - 100.0, 10.0, vectorcraft_doc::MAX_COORD - 50.0, 30.0);
+    for r in [Rect::new(300.0, 10.0, 320.0, 30.0), far] {
+        let n = Node::path(d.alloc_id(), shapes::rectangle(r), look(RED));
+        std::sync::Arc::make_mut(&mut d.layers[1]).children_mut().unwrap().push(std::sync::Arc::new(n));
+    }
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    for (x, held, warnings) in
+        [(50.0, 4, json!([])), (1000.0, 3, json!(["1 object beside the artboard was left out: it would lie outside the canvas"]))]
+    {
+        let mut s = page_session();
+        let r = s.execute("file.place", &json!({"path": src, "link": false, "at": [x, 40]})).unwrap();
+        let kept: Vec<usize> = look_groups(&s, &r["ids"][0]).iter().map(|g| g.children().unwrap().len()).collect();
+        assert_eq!((kept, &r["warnings"]), (vec![held], &warnings), "at {x}");
+    }
+}
+
 /// A file placed at its art's bounds has the size of its objects: a shadow of their layer adds
 /// nothing, and the copy Break Link makes keeps the objects at their size.
 #[test]
@@ -1382,6 +1406,152 @@ fn a_native_save_warns_of_images_missing_in_a_placed_file_only_with_include_link
     for (include_linked, want) in [(false, json!([])), (true, json!([IMAGE_AS_PREVIEW]))] {
         let p = json!({"format": "vectorcraft", "version": vectorcraft_format::PLACED_SINCE - 1, "includeLinked": include_linked});
         assert_eq!(s.execute("document.serialize", &p).unwrap()["warnings"], want, "{p}");
+    }
+}
+
+/// The warning of a save with Include Linked Files for one placed document that links to files.
+const LINKS_NOT_INCLUDED: &str =
+    "1 placed document links to files that the saved file does not include: where they can't be found, their saved previews show";
+
+/// How many of the warnings of saving the document of `s` with `params` are `warning`.
+fn warned(s: &mut Session, params: &Value, warning: &str) -> usize {
+    let out = s.execute("document.serialize", params).unwrap();
+    out["warnings"].as_array().unwrap().iter().filter(|w| *w == warning).count()
+}
+
+/// With Include Linked Files, native, `.ai` and EPS files say that an image linked in a placed file is
+/// not in them, also while its file is there.
+#[test]
+fn a_save_with_linked_files_warns_of_a_placed_file_that_links_to_an_image() {
+    let dir = Folder::new("placed-save-nested-link");
+    let (photo, card) = (dir.file("photo.png"), dir.file("card.vectorcraft"));
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let mut inner = session();
+    crate::tests_links::place(&mut inner, &photo);
+    save(&mut inner, &card);
+    let mut s = session();
+    place(&mut s, &card);
+    for (format, option) in [("vectorcraft", "includeLinked"), ("ai", "includeLinked"), ("eps", "includeLinkedFiles")] {
+        let [without, with] = [false, true].map(|include| {
+            let mut p = json!({"format": format});
+            p[option] = json!(include);
+            warned(&mut s, &p, LINKS_NOT_INCLUDED)
+        });
+        assert_eq!([without, with], [0, 1], "{format}");
+    }
+}
+
+/// Saved with a file for each artboard too, the placed files that link to files are counted once, for the
+/// file of the whole document.
+#[test]
+fn artboard_files_repeat_no_warning_of_links_in_placed_files() {
+    let dir = Folder::new("placed-save-nested-link-boards");
+    let photo = dir.file("photo.png");
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let mut s = page_session();
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 100, "height": 80})).unwrap();
+    for (name, x, size) in [("one.vectorcraft", 50, 10), ("two.vectorcraft", 1050, 20)] {
+        let card = dir.file(name);
+        let mut inner = page_session();
+        crate::tests_links::place(&mut inner, &photo);
+        // Each file has a mark of its own size.
+        inner.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": size, "height": 10})).unwrap();
+        save(&mut inner, &card);
+        s.execute("file.place", &json!({"path": card, "at": [x, 40]})).unwrap();
+    }
+    let p = json!({"format": "vectorcraft", "includeLinked": true, "separateArtboards": true});
+    let warnings = s.execute("file.saveCopy", &p).unwrap()["warnings"].clone();
+    let told: Vec<&str> = warnings.as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("does not include")).collect();
+    assert_eq!(told, ["2 placed documents link to files that the saved file does not include: where they can't be found, their saved previews show"]);
+}
+
+/// A file linked in a template sublayer of a placed file is not drawn, so its missing file gives no
+/// warning in output, and a save with Include Linked Files says that it is not included. A placed file
+/// without links gives no warning.
+#[test]
+fn a_save_with_linked_files_warns_of_a_link_in_a_template_sublayer_of_a_placed_file() {
+    use std::sync::Arc;
+
+    let dir = Folder::new("placed-save-template-link");
+    let (child, card, plain) = (dir.file("child.vectorcraft"), dir.file("card.vectorcraft"), dir.file("plain.vectorcraft"));
+    source(&child, 20.0, 20.0, BLUE, 0);
+    source(&plain, 30.0, 20.0, RED, 0);
+    let mut inner = session();
+    let id = place(&mut inner, &child);
+    save(&mut inner, &card);
+    std::fs::remove_file(&child).unwrap();
+    let mut d = vectorcraft_format::load(&std::fs::read(&card).unwrap()).unwrap();
+    let shown = d.remove(id).unwrap();
+    let mut notes = Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+        *template = true;
+        children.push(shown);
+    }
+    let green = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), look([0, 255, 0]));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(green), Arc::new(notes)]);
+    group.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, group).unwrap();
+    write(&card, &vectorcraft_format::save_file(&d));
+
+    let p = json!({"format": "vectorcraft", "includeLinked": true});
+    for (file, want) in [(&card, json!([LINKS_NOT_INCLUDED])), (&plain, json!([]))] {
+        let mut s = session();
+        place(&mut s, file);
+        assert_eq!(s.execute("document.serialize", &p).unwrap()["warnings"], want, "{file}");
+    }
+}
+
+/// A placed file that holds one more placed document than drawing reads: a save for an older version
+/// and vector exports, which lack the art of one, say so. A save that holds the placed file itself and
+/// an export drawn in pixels do not.
+#[test]
+fn output_warns_of_documents_past_the_read_limit_inside_a_placed_file() {
+    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
+    use vectorcraft_doc::{ImageBlob, LinkInfo};
+
+    const PAST_LIMIT: &str = "1 placed document output as its preview: the source search reached its read limit";
+    let dir = Folder::new("placed-past-read-limit");
+    let (leaf, crowd) = (dir.file("leaf.vectorcraft"), dir.file("crowd.vectorcraft"));
+    source(&leaf, 20.0, 20.0, BLUE, 0);
+    let bytes = std::fs::read(&leaf).unwrap();
+    // Only the bytes that the placed file holds are left to read.
+    std::fs::remove_file(&leaf).unwrap();
+    let mut d = Document::new(100.0, 50.0);
+    let layer = d.layers[0].id;
+    for i in 0..=MAX_PLACED_READS {
+        let key = format!("past-limit-leaf-{i}");
+        d.images.insert(key.clone(), ImageBlob::new("application/json", bytes.clone()));
+        let placed = PlacedDocument {
+            key,
+            link: LinkInfo::new(leaf.as_str()),
+            width: 20.0,
+            height: 20.0,
+            xf: craft_geom::Affine::IDENTITY,
+            bounding: false,
+            page_box: Default::default(),
+            placement: Default::default(),
+        };
+        let id = d.alloc_id();
+        d.insert(Some(layer), i, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+    }
+    // The file holds the leaves whole, which leaves out their previews.
+    let options = vectorcraft_format::SaveOptions { include_linked: true, ..Default::default() };
+    write(&crowd, &vectorcraft_format::save_with(&d, &options).unwrap());
+
+    let mut s = session();
+    place(&mut s, &crowd);
+    let older = vectorcraft_format::PLACED_SINCE - 1;
+    for (params, want) in [
+        (json!({"format": "vectorcraft", "version": older, "preview": false, "pdfCompatible": false}), 1),
+        (json!({"format": "pdf", "preserveEditing": false}), 1),
+        (json!({"format": "svg", "images": "embed"}), 1),
+        (json!({"format": "svg", "images": "link"}), 1),
+        // Output drawn in pixels reads them all.
+        (json!({"format": "png", "ppi": 72}), 0),
+        (json!({"format": "vectorcraft", "includeLinked": true, "preview": false, "pdfCompatible": false}), 0),
+    ] {
+        assert_eq!(warned(&mut s, &params, PAST_LIMIT), want, "{params}");
     }
 }
 

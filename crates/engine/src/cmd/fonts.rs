@@ -704,6 +704,8 @@ pub(super) struct PrintedFallbacks {
     pub image_read_limit: BTreeSet<String>,
     pub placed: BTreeSet<String>,
     pub placed_read_limit: BTreeSet<String>,
+    /// Placed documents past the limits of drawing that have no preview, so that nothing of them shows.
+    pub placed_left_out: BTreeSet<String>,
 }
 
 /// Preview pixels used by the source art of an SVG effect image.
@@ -730,12 +732,32 @@ pub(super) fn drawn_preview_warnings(
     areas: Option<&[Rect]>,
     hidden: HiddenArtwork,
 ) -> Vec<String> {
-    drawn_preview_warnings_with_trace_views(all, d, extra, areas, hidden, None)
+    recounted_warnings(all, || drawn_fallbacks(d, (extra, false), areas, hidden, None))
 }
 
-/// Recounts previews in printed art and in the hidden source images the trace views draw.
-/// Keeps the other file warnings.
-pub(super) fn drawn_preview_warnings_with_trace_views(
+/// `all` with its preview warnings replaced by those of what `count` finds. With none, nothing is counted.
+fn recounted_warnings(all: &[String], count: impl FnOnce() -> PrintedFallbacks) -> Vec<String> {
+    if all.is_empty() {
+        return vec![];
+    }
+    let mut warnings = super::print::fallback_warnings(&count());
+    warnings.extend(all.iter().filter(|w| !super::fileio::tells_of_previews(w)).cloned());
+    warnings
+}
+
+/// The placed documents in the art of `d`, an SVG's art as it is written, that are past the limits of
+/// drawing and have no preview.
+pub(super) fn placed_left_out(d: &Document, hidden: HiddenArtwork) -> BTreeSet<String> {
+    if !super::links::with_brush_art(d).has_placed() {
+        return BTreeSet::new();
+    }
+    drawn_fallbacks(d, (&[], false), None, hidden, None).placed_left_out
+}
+
+/// [`drawn_preview_warnings`] of output drawn in pixels, which reads placed files at any count up to
+/// [`vectorcraft_doc::placed_document::MAX_DEPTH`] deep. Also counts the previews in the hidden source
+/// images that the trace views of `trace_options` draw.
+pub(super) fn drawn_bitmap_preview_warnings(
     all: &[String],
     d: &Document,
     extra: &[Arc<Node>],
@@ -743,14 +765,23 @@ pub(super) fn drawn_preview_warnings_with_trace_views(
     hidden: HiddenArtwork,
     trace_options: Option<&vectorcraft_render::RenderOptions>,
 ) -> Vec<String> {
-    if all.is_empty() {
-        return vec![];
-    }
+    recounted_warnings(all, || drawn_fallbacks(d, (extra, true), areas, hidden, trace_options))
+}
+
+/// The previews in the art of `d` and in `extra`, as [`drawn_preview_warnings`] counts them; with
+/// `bitmap`, those of output drawn in pixels.
+fn drawn_fallbacks(
+    d: &Document,
+    (extra, bitmap): (&[Arc<Node>], bool),
+    areas: Option<&[Rect]>,
+    hidden: HiddenArtwork,
+    trace_options: Option<&vectorcraft_render::RenderOptions>,
+) -> PrintedFallbacks {
     let d = d.without_edit_modes();
     let d = d.with_open_fills_hidden();
     let _reads = d.nest_placed_reads();
     let scoped = vectorcraft_brush::with_placed_brushes(&d);
-    let mounted = scoped.with_placed_art();
+    let mounted = if bitmap { scoped.with_bitmap_placed_art().0 } else { scoped.with_placed_art() };
     let mut walk = Printed::new(&mounted);
     walk.fallbacks = Some(PrintedFallbacks::default());
     walk.hidden = hidden;
@@ -758,9 +789,7 @@ pub(super) fn drawn_preview_warnings_with_trace_views(
     let areas = areas.map(PrintAreas::Sheet);
     walk.children(&mounted.layers, areas.as_ref());
     walk.children(extra, areas.as_ref());
-    let mut warnings = super::print::fallback_warnings(&walk.fallbacks.unwrap_or_default());
-    warnings.extend(all.iter().filter(|w| !super::fileio::tells_of_previews(w)).cloned());
-    warnings
+    walk.fallbacks.unwrap_or_default()
 }
 
 /// The warning of an export that draws `layers` of `d` over `areas` (document space; `None`: the
@@ -1587,7 +1616,7 @@ impl<'a> Printed<'a> {
                 let own = std::mem::replace(&mut self.own, false);
                 // The file's objects have ids of its own, which objects around it can have too.
                 let around = std::mem::take(&mut self.objects);
-                for art in p.art_in(n, Some(self.d)) {
+                for art in self.placed_art(n, p) {
                     self.node(&art, areas);
                 }
                 let in_file = std::mem::replace(&mut self.objects, around);
@@ -1965,6 +1994,8 @@ impl<'a> Printed<'a> {
         let (read, saved_preview) = match exact_placed_art(p, blob, depth) {
             Some(ExactPlacedArt::Document { read, saved_preview }) => (read, saved_preview),
             Some(ExactPlacedArt::Preview(_)) => return self.record_rasterized_placed_preview(&p.key, depth),
+            // One too deep to be read and without a preview shows nothing.
+            None if depth >= vectorcraft_doc::placed_document::MAX_DEPTH => return self.record_rasterized_placed_preview(&p.key, depth),
             None => return,
         };
         if p.art_xf(read.frame).is_none_or(|m| {
@@ -1993,6 +2024,20 @@ impl<'a> Printed<'a> {
             out.placed.extend(inside.placed.into_iter().map(qualified));
             out.placed_read_limit.extend(inside.placed_read_limit.into_iter().map(qualified));
         }
+    }
+
+    /// The art that placed document `p`, object `n`, shows. One that shows nothing, because it is past the
+    /// limits of drawing and has no preview, is recorded.
+    fn placed_art(&mut self, n: &Node, p: &vectorcraft_doc::PlacedDocument) -> Vec<Node> {
+        let art = p.art_in(n, Some(self.d));
+        if art.is_empty()
+            && self.painting
+            && self.d.placed_left_out(&p.key)
+            && let Some(out) = &mut self.fallbacks
+        {
+            out.placed_left_out.insert(p.key.clone());
+        }
+        art
     }
 
     fn record_rasterized_placed_preview(&mut self, key: &str, depth: usize) {

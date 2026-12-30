@@ -1232,15 +1232,47 @@ pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, plac
 /// opacity masks.
 fn retained_bounds(src: &Document, nodes: &[Node], natural: Rect) -> Rect {
     let symbols = src.symbol_boxes();
-    let mut retained = natural;
-    for node in nodes {
-        vectorcraft_doc::swatches::walk_with_masks(node, &mut |node| {
-            if let Some(bounds) = node.geometric_bounds_with(&symbols) {
-                retained = retained.union(bounds);
-            }
-        });
-    }
+    nodes.iter().fold(natural, |retained, node| with_bounds_of(&symbols, node, retained))
+}
+
+/// `retained` grown to the geometric bounds of `node`, of every object in it and in their opacity
+/// masks.
+fn with_bounds_of(symbols: &SymbolBoxes, node: &Node, mut retained: Rect) -> Rect {
+    vectorcraft_doc::swatches::walk_with_masks(node, &mut |node| {
+        if let Some(bounds) = node.geometric_bounds_with(symbols) {
+            retained = retained.union(bounds);
+        }
+    });
     retained
+}
+
+/// The [`retained_bounds`] of `nodes`, art of `src` that `m` places clipped to `clip`. When they reach
+/// past the canvas, the objects of a group that lie beside the clip and past the canvas are taken out of
+/// it, with a warning. A group none of whose objects lies on the clip keeps them all.
+fn fitted_bounds(src: &Document, nodes: &mut [Node], clip: Option<Rect>, natural: Rect, m: Affine, warnings: &mut Vec<String>) -> Rect {
+    let fits = |bounds: Rect| crate::sanity::rect_in_range(m.transform_rect_bbox(bounds));
+    let retained = retained_bounds(src, nodes, natural);
+    let Some(board) = clip.filter(|_| !fits(retained)) else { return retained };
+    let drawn = src.without_template_sublayers();
+    let (symbols, stored) = (drawn.symbol_boxes(), src.symbol_boxes());
+    let mut left_out = 0;
+    for node in nodes.iter_mut().filter(|n| matches!(n.kind, NodeKind::Group { clip: false, .. })) {
+        let Some(children) = node.children_mut() else { continue };
+        let on_board: Vec<bool> = children.iter().map(|c| lies_on(&symbols, c, board)).collect();
+        if !on_board.contains(&true) {
+            continue;
+        }
+        let held = children.len();
+        let mut on_board = on_board.into_iter();
+        children.retain(|c| on_board.next() == Some(true) || fits(with_bounds_of(&stored, c, natural)));
+        left_out += held - children.len();
+    }
+    match left_out {
+        0 => return retained,
+        1 => warnings.push("1 object beside the artboard was left out: it would lie outside the canvas".into()),
+        n => warnings.push(format!("{n} objects beside the artboard were left out: they would lie outside the canvas")),
+    }
+    retained_bounds(src, nodes, natural)
 }
 
 /// A PSD or PSB file's layers, read as `document.open` reads them into `doc`, as art to place: an
@@ -1444,19 +1476,22 @@ fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
     vectorcraft_render::encode::drawn_layout_bounds(symbols, &n)
 }
 
-/// The placeable art of `layers` that lies on `board`, as [`layer_objects`] gives it, and without
-/// `cropped` the bounds of what its objects draw. An object lies on it when its drawn bounds
-/// ([`exported_bounds`]) do, or, for an object that draws nothing, its visual bounds. A clipping
-/// layer stays whole. With `cropped`, for art clipped to `board`, so does a layer whose own fills,
-/// strokes or effects draw: they can fit the bounds of all its objects and draw on `board` from
-/// beside it. The bounds leave out what those fills, strokes and effects of a layer that doesn't
-/// clip add: the size of a linked file placed at its art's bounds is stored, and other bounds would
-/// scale its art.
+/// Whether `n` lies on `board`: its drawn bounds ([`exported_bounds`]) do, or, for an object that draws
+/// nothing, its visual bounds.
+fn lies_on(symbols: &SymbolBoxes, n: &Arc<Node>, board: Rect) -> bool {
+    let b = exported_bounds(symbols, Arc::clone(n)).or_else(|| n.visual_bounds_with(symbols));
+    b.is_some_and(|b| b.intersect(board).area() > 0.0 || board.contains(b.origin()))
+}
+
+/// The placeable art of `layers` that lies on `board` ([`lies_on`]), as [`layer_objects`] gives it, and
+/// without `cropped` the bounds of what its objects draw. A clipping layer stays whole. With `cropped`,
+/// for art clipped to `board`, so does a layer whose own fills, strokes or effects draw: they can fit
+/// the bounds of all its objects and draw on `board` from beside it ([`fitted_bounds`] takes out what
+/// reaches past the canvas). The bounds leave out what those fills, strokes and effects of a layer that
+/// doesn't clip add: the size of a linked file placed at its art's bounds is stored, and other bounds
+/// would scale its art.
 fn on_artboard(symbols: &SymbolBoxes, layers: &[Arc<Node>], board: Rect, cropped: bool) -> (Vec<Node>, Option<Rect>) {
-    let on_board = |n: &Arc<Node>| {
-        let b = exported_bounds(symbols, Arc::clone(n)).or_else(|| n.visual_bounds_with(symbols));
-        b.is_some_and(|b| b.intersect(board).area() > 0.0 || board.contains(b.origin()))
-    };
+    let on_board = |n: &Arc<Node>| lies_on(symbols, n, board);
     let (mut art, mut bounds) = (vec![], None);
     for layer in layers.iter().filter(|l| placeable(l)) {
         let clips = matches!(layer.kind, NodeKind::Layer { clip: true, .. });
@@ -2647,8 +2682,8 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         (None, None) => Affine::translate(place_center(&st.doc, at) - natural.center()),
     };
     let mut retained = natural;
-    match &loaded.art {
-        Art::Vector { src, nodes, .. } => retained = retained_bounds(src, nodes, natural),
+    match &mut loaded.art {
+        Art::Vector { src, nodes, clip } => retained = fitted_bounds(src, nodes, *clip, natural, m, &mut loaded.warnings),
         Art::Image(image, _) => {
             let (sx, sy) = pt_per_px(image.ppi);
             retained = retained.union(Rect::new(0.0, 0.0, f64::from(image.width) * sx, f64::from(image.height) * sy));

@@ -725,7 +725,8 @@ pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> V
     super::links::warn_image_previews(fallbacks.images.len(), &mut warnings);
     super::links::warn_image_preview_limit(fallbacks.image_read_limit.len(), &mut warnings);
     super::place::document::warn_placed_previews(fallbacks.placed.len(), &mut warnings);
-    super::place::document::warn_placed_preview_limit(fallbacks.placed_read_limit.len(), &mut warnings);
+    let limited = fallbacks.placed_read_limit.len() + fallbacks.placed_left_out.len();
+    super::place::document::warn_placed_preview_limit(limited, &mut warnings);
     warnings
 }
 
