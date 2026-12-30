@@ -866,6 +866,10 @@ fn artboard_fields_keep_the_reference_point() {
     assert_eq!(artboard_rect(r, 4, None, None, Some(400.0), None, false), Rect::new(-50.0, 0.0, 350.0, 200.0));
     // Top-left: a new W keeps the left edge; linked, H follows.
     assert_eq!(artboard_rect(r, 0, None, None, Some(600.0), None, true), Rect::new(0.0, 0.0, 600.0, 400.0));
+    // A new side is at least 1 pt; one the artboard has already stays.
+    assert_eq!(artboard_rect(r, 0, None, None, Some(0.5), None, false), Rect::new(0.0, 0.0, 1.0, 200.0));
+    let thin = Rect::new(0.0, 0.0, 0.5, 200.0);
+    assert_eq!(artboard_rect(thin, 0, None, None, None, Some(50.0), false), Rect::new(0.0, 0.0, 0.5, 50.0));
     // Bottom-right: a new Y puts the bottom edge there.
     assert_eq!(artboard_rect(r, 8, None, Some(500.0), None, None, false), Rect::new(0.0, 300.0, 300.0, 500.0));
 }

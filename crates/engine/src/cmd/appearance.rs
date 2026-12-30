@@ -202,6 +202,19 @@ impl DocState {
         Some(if self.selection.is_type_paths() { node } else { selected_appearance_owner(self, node) })
     }
 
+    /// Resolves the selected object `id` for Export 3D Object and Expand as Wireframes. A path first stands for its
+    /// compound path. The Layers target circle keeps that object. Otherwise, the outermost compound takes its place
+    /// when its 3D effect draws solids ([`vectorcraft_render::effects::exports_three_d`]).
+    pub fn three_d_subject(&self, id: NodeId) -> Option<&Node> {
+        let whole = |id| super::path::compound_or_self(&self.doc, id);
+        let own = self.doc.node(whole(id))?;
+        if self.selection.target.is_some_and(|target| whole(target) == own.id) {
+            return Some(own);
+        }
+        let owner = super::appearance_owner(&self.doc, own);
+        Some(if vectorcraft_render::effects::exports_three_d(owner) { owner } else { own })
+    }
+
     /// The distinct stacks listed by the Appearance panel, in selection order. A selected
     /// descendant is omitted when its ancestor is also an edit target, unless the ancestor
     /// delegates its row edits to that graph member. Type paths keep their own selected stacks,
@@ -349,6 +362,19 @@ impl Session {
         }
     }
 
+    /// Keep the active row's original position when a preview edit that moved it is dropped.
+    pub(crate) fn remember_preview_appearance_remap(&mut self, before: Option<ActiveItem>) {
+        let after = self.active_appearance_item.clone();
+        if before.is_some()
+            && let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
+        {
+            match &mut it.active_appearance_item {
+                Some(row) if row.after == before => row.after = after,
+                row => *row = Some(crate::interaction::PreviewAppearanceItem { before, after }),
+            }
+        }
+    }
+
     /// Re-point the active item after an edit of `ids` changed its stack (`None` drops it). Edits
     /// of other objects leave it alone.
     fn remap_appearance_item(&mut self, baseline: &std::sync::Arc<Document>, ids: &[NodeId], f: impl FnOnce(usize) -> Option<usize>) {
@@ -372,16 +398,7 @@ impl Session {
                 Some(i) => a.index = i,
                 None => self.active_appearance_item = None,
             }
-            // A command run during a preview is dropped when the preview is canceled or replaced, so the row goes back.
-            let after = self.active_appearance_item.clone();
-            if before.is_some()
-                && let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
-            {
-                match &mut it.active_appearance_item {
-                    Some(row) if row.after == before => row.after = after,
-                    row => *row = Some(crate::interaction::PreviewAppearanceItem { before, after }),
-                }
-            }
+            self.remember_preview_appearance_remap(before);
         }
         if changed && let Some(st) = self.active_mut() {
             if let Some(it) = st.interaction.as_mut() {
@@ -1808,6 +1825,7 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
     super::paint::check_keep_model(p, "appearance.setItem")?;
     check_numbers(p, &["weight", "opacity"], "appearance.setItem")?;
     check_switches(p, &["visible"], "appearance.setItem")?;
+    super::paint::check_tint(p, "appearance.setItem")?;
     let paint = paint_from(s, p)?;
     let type_paths = match super::typepath::recorded_targets(s, p, "appearance.setItem")? {
         Some(ids) => ids,
@@ -2545,13 +2563,16 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         HashMap::new()
     };
     let label_changes = std::cell::RefCell::new(TypeChanges::new(styles.clone(), styles.clone()));
-    let mut changes = TypeChanges::new(styles.clone(), styles);
+    let mut changes = TypeChanges::new(styles.clone(), styles.clone());
     let kept_characters = super::graph::kept_label_characters(&s.doc()?.doc, &characters);
     let kept_text = |id: NodeId, st: &mut CharStyle| {
-        if let (Some(from), Some(para)) = (label_styles.get(&id), kept_para)
-            && let Some(followed) = label_changes.borrow_mut().follow(from.as_deref(), para.style_name.as_deref(), st)
-        {
-            *st = followed;
+        if let (Some(from), Some(para)) = (label_styles.get(&id), kept_para) {
+            let placed = super::textstyles::with_style_placement(&styles, from.as_deref(), st);
+            let followed = label_changes.borrow_mut().follow(from.as_deref(), para.style_name.as_deref(), &placed);
+            if let Some(mut followed) = followed {
+                super::textstyles::without_new_placement(&mut followed, st);
+                *st = followed;
+            }
         }
         if let Some(cs) = kept_characters.get(&id) {
             Picked::characters(st, cs);
@@ -2579,9 +2600,12 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         || k.miter
         || k.dash;
     let kept_text: Option<super::graph::LabelTextChange> = to_characters.then_some(&kept_text);
+    // The labels whose fill follows the picked paragraph style, since the pick gives them no fill itself.
+    let following = |ids: &[NodeId]| -> Vec<NodeId> { ids.iter().copied().filter(|id| !f.color && label_styles.contains_key(id)).collect() };
     if !ranges.is_empty() {
         let ids: Vec<NodeId> = ranges.iter().map(|(f, _)| *f).collect();
         let before = s.doc()?.doc.clone();
+        let labels = super::graph::graph_labels_among(&before, &ids);
         // The labels whose whole text is highlighted.
         let whole: Vec<NodeId> = ranges
             .iter()
@@ -2593,6 +2617,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|(id, _)| *id)
             .collect();
         super::overprint::edit_counted(s, "Eyedropper", |d| {
+            let legends = super::textstyles::LegendFills::before(d, &following(&whole));
             for &(id, range) in &ranges {
                 let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
                 let (start, end) = range.unwrap_or((0, vectorcraft_text::edit::runs_len(&t.runs)));
@@ -2600,7 +2625,8 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
                 let picked_para = picked.text.as_ref().filter(|_| attrs.paragraph).map(|(_, para)| para);
                 let leading_at = picked_para.and_then(|para| {
                     let paras = t.paragraphs_in(start, end);
-                    super::textstyles::follow_paragraph_style(t, &mut changes, paras, &para.style_name)
+                    let label = labels.contains(&id).then_some(&styles);
+                    super::textstyles::follow_paragraph_style(t, &mut changes, paras, &para.style_name, label)
                 });
                 picked.type_attrs(t, Some((start, end)), &attrs, characters.get(&id));
                 let placed = picked.placed(Some(t.local_bounds()));
@@ -2614,6 +2640,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             }
             check_text_bounds(d)?;
             let labels = super::graph::capture_label_text(d, &whole, kept_text, kept_para)?;
+            legends.settle(d, &styles, None);
             Ok(count_changed(d, &before, &ids) + usize::from(labels))
         })?;
         return Ok(finish(s, &ids));
@@ -2623,6 +2650,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     // A graph label takes the paints on its characters, which the graph keeps for its kind of label.
     let labels = super::graph::graph_labels_among(&before, &targets);
     super::overprint::edit_counted(s, "Eyedropper", |d| {
+        let legends = super::textstyles::LegendFills::before(d, &following(&targets));
         for id in &targets {
             if let Some(n) = d.node_mut(*id) {
                 match part_of(id) {
@@ -2631,14 +2659,15 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
                     // own; a row's effects go with the row.
                     Some(_) => {
                         let effects = n.appearance.effects.len();
-                        picked.follow_paragraphs(n, &attrs_for(id), append, &mut changes);
+                        picked.follow_paragraphs(n, &attrs_for(id), append, &mut changes, None);
                         picked.apply(n, &attrs_for(id), append, characters.get(id), Focal::default(), false);
                         n.appearance.effects.truncate(effects);
                     }
                     None => {
                         let focal = focal.get(id).copied().unwrap_or_default();
-                        picked.follow_paragraphs(n, &attrs_for(id), append, &mut changes);
-                        picked.apply(n, &attrs_for(id), append, characters.get(id), focal, !labels.contains(id));
+                        let label = labels.contains(id).then_some(&styles);
+                        picked.follow_paragraphs(n, &attrs_for(id), append, &mut changes, label);
+                        picked.apply(n, &attrs_for(id), append, characters.get(id), focal, label.is_none());
                     }
                 }
             }
@@ -2706,6 +2735,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // `append` adds rows and leaves the characters as they were.
         let text = !append && super::graph::capture_label_text(d, &targets, kept_text, kept_para)?;
+        legends.settle(d, &styles, None);
         // A graph line is a path: a whole pick and `append` write its rows. A pick of some attributes keeps those it
         // changed, and the rest stay as its kind keeps them, which the line may not show yet. Row attributes the graph
         // does not keep for its lines (caps, joins, miter limit, dashes) leave what its kind keeps as it is.
@@ -3056,9 +3086,9 @@ impl Picked {
     /// from their paragraph style to the picked one. Character attributes the pick copies go over that.
     /// With Block on, a leading the picked style gives goes to the frame's line gap, which a pick of
     /// character attributes leaves as it is.
-    fn follow_paragraphs(&self, n: &mut Node, a: &EyedropperAttrs, append: bool, changes: &mut TypeChanges) {
+    fn follow_paragraphs(&self, n: &mut Node, a: &EyedropperAttrs, append: bool, changes: &mut TypeChanges, label: Option<&TypeStyles>) {
         if let (NodeKind::Text(t), Some((_, para))) = (&mut n.kind, self.text.as_ref().filter(|_| a.paragraph && !append))
-            && let Some(at) = super::textstyles::follow_paragraph_style(t, changes, 0..usize::MAX, &para.style_name)
+            && let Some(at) = super::textstyles::follow_paragraph_style(t, changes, 0..usize::MAX, &para.style_name, label)
             && !a.character
         {
             // The lines are fitted with the picked indents.

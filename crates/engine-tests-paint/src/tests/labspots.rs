@@ -114,6 +114,63 @@ fn spot_colors_options_switch_lab_spots_between_lab_and_cmyk() {
     assert!(s.execute("swatch.spotOptions", &json!({"useLab": "yes"})).is_err());
 }
 
+/// The tint, gradient and pattern art of a library come into a document with the color its Spot Colors option shows for
+/// the Lab spot color they link to, whichever way the library stores them. Adding them again adds nothing.
+#[test]
+fn swatches_added_from_a_library_show_a_lab_spot_as_the_document_does() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    const NAMES: [&str; 5] = ["Lab Ink", "Ink Tint", "Ink Ramp", "Ink Weave", "Ink Mix"];
+    for use_lab in [false, true] {
+        let (mut s, id) = lab_ink();
+        run(&mut s, "swatch.new", json!({"name": "Ink Tint", "swatch": "Lab Ink", "tint": 70}));
+        let stops = json!([{"offset": 0, "swatch": "Lab Ink"}, {"offset": 1, "color": "#ffffff"}]);
+        run(&mut s, "swatch.new", json!({"name": "Ink Ramp", "gradient": {"stops": stops}}));
+        s.edit("Pattern", |d, _| {
+            let art = std::sync::Arc::new(d.node(id).unwrap().clone());
+            d.patterns.push(vectorcraft_doc::PatternDef::new("Ink Weave", vec![art]));
+            let paint = Paint::Pattern { pattern: "Ink Weave".into(), xf: Default::default() };
+            d.swatches.push(vectorcraft_color::Swatch { name: "Ink Weave".into(), paint, global: false, spot: false });
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "swatch.spotOptions", json!({ "useLab": !use_lab }));
+        // A gradient whose first stop prints the ink with some black.
+        let mixed = Color::Cmyk { c: 0.1, m: 0.7, y: 0.6, k: 0.5 };
+        s.edit("Mix", |d, _| {
+            let mut mix = d.swatch("Ink Ramp").unwrap().clone();
+            mix.name = "Ink Mix".into();
+            let Paint::Gradient(g) = &mut mix.paint else { panic!("a gradient swatch") };
+            (g.gradient.stops[0].color, g.gradient.stops[0].plates) = (mixed, Some([0.0, 0.0, 0.0, 0.5]));
+            d.swatches.push(mix);
+            Ok(())
+        })
+        .unwrap();
+        let data = run(&mut s, "document.serialize", json!({}))["dataBase64"].clone();
+        let library = run(&mut s, "swatch.library.load", json!({"dataBase64": data, "name": "Inks.vectorcraft"}))["library"].clone();
+
+        run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+        run(&mut s, "swatch.spotOptions", json!({ "useLab": use_lab }));
+        let r = run(&mut s, "swatch.library.add", json!({"library": library, "names": NAMES}));
+        assert_eq!(r["added"], json!(NAMES), "Lab values {use_lab}");
+        let shown = if use_lab { LAB } else { cmyk_of(LAB) };
+        let d = doc(&s);
+        assert_eq!(d.swatch("Lab Ink").unwrap().paint, Paint::solid(LAB), "Lab values {use_lab}: the definition stays Lab");
+        assert_eq!(d.swatch("Ink Tint").unwrap().paint, linked(shown.tinted(0.7), 0.7), "Lab values {use_lab}");
+        let Paint::Gradient(ramp) = &d.swatch("Ink Ramp").unwrap().paint else { panic!("a gradient swatch") };
+        let stop = &ramp.gradient.stops[0];
+        assert_eq!((stop.color, stop.swatch.as_deref()), (shown, Some("Lab Ink")), "Lab values {use_lab}");
+        let Paint::Gradient(mix) = &d.swatch("Ink Mix").unwrap().paint else { panic!("a gradient swatch") };
+        assert_eq!(mix.gradient.stops[0].color, mixed, "Lab values {use_lab}: the ink with black keeps its color");
+        let weave = d.pattern("Ink Weave").unwrap().art[0].appearance.fill_paint();
+        assert_eq!(weave, linked(shown.tinted(0.4), 0.4), "Lab values {use_lab}: the pattern's art");
+
+        let before = d.clone();
+        let r = run(&mut s, "swatch.library.add", json!({"library": library, "names": NAMES}));
+        assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(NAMES)), "Lab values {use_lab}");
+        assert_eq!(*doc(&s), before, "Lab values {use_lab}: nothing added again");
+    }
+}
+
 /// Libraries of colors on screen hold a Lab spot color as the document shows it; the native format
 /// keeps its Lab values.
 #[test]

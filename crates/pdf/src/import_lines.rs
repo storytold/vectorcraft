@@ -4,12 +4,12 @@
 //! - a stroke added to a type object (above or below its characters) comes as the outline of each
 //!   glyph stroked, one path per glyph, right after the type (or right before it): it is the
 //!   type's stroke again, so the type stays one object;
-//! - type filled and stroked (text rendering modes 2 and 6) at less than full opacity comes as the
-//!   type filled and the same type stroked. At one opacity for both it is one type object at that
-//!   opacity, its stroke replacing the fill below it. At two opacities it is one type object with a
-//!   fill and a stroke that keep them where the stroke is opaque or the file lets the fill show
-//!   through it. A see-through stroke that replaces the fill is an object of its own in a knockout
-//!   group with the filled type;
+//! - type filled and stroked (text rendering modes 2 and 6) at less than full opacity, or in a blend
+//!   mode, comes as the type filled and the same type stroked. At one opacity for both it is one
+//!   type object at that opacity, its stroke replacing the fill below it. At two opacities it is one
+//!   type object with a fill and a stroke that keep them where the stroke is opaque or the file lets
+//!   the fill show through it. A see-through stroke that replaces the fill is an object of its own in
+//!   a knockout group with the filled type;
 //! - area type comes as a line of point type per line, each wrapped line ending in a space. Lines
 //!   in a row sharing an edge (left or right) or a center, a font, size and leading (and paragraph
 //!   spacing) are one area type object again, with that alignment or justified, where laying its
@@ -20,15 +20,15 @@
 //! Other lines stay objects of their own.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use craft_geom::shapes;
 use kurbo::{Affine, BezPath, Join, Point, Rect, Shape, Stroke, StrokeOpts};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, FileFont, FileFonts, FillLayer, Justify, Knockout, LineJoin, Node, NodeId, NodeKind, StrokeLayer,
-    TextKind, TextObject, TextRun,
+    Appearance, AppearanceItem, CharStyle, FileFont, FileFonts, FillLayer, Justify, Knockout, LineJoin, Node, NodeId, NodeKind, OrientedBox,
+    StrokeLayer, TextKind, TextObject, TextRun,
 };
 use vectorcraft_text::{PositionedGlyph, TextLayout};
 
@@ -121,26 +121,40 @@ fn rebuild_page(
     // In a knockout group the stroked type hides the fill below it, which a stroke of the same
     // object lets show through.
     let parts = if knockout { HashMap::new() } else { join_fills_and_strokes(nodes, lines, &mut clips, ids) };
-    for node in nodes.iter_mut() {
-        if let NodeKind::Text(text) = &node.kind
-            && pages.round_strokes.contains_key(&node.id)
-            && let Some(stroke) = lines.get(&node.id).and_then(|facts| round_stroke(text, facts))
-            && !has_color_glyphs(text)
-        {
-            let node = Arc::make_mut(node);
-            if let NodeKind::Text(text) = &mut node.kind {
-                let cleared = StrokeLayer::new(Paint::None, 0.0);
-                for run in &mut text.runs {
-                    run.style.set_stroke_layer(&cleared);
-                }
-                let at = node.appearance.contents_at();
-                node.appearance.items.insert(at, AppearanceItem::Stroke(stroke));
+    if !pages.round_strokes.is_empty() {
+        for node in nodes.iter_mut() {
+            // The type in a knockout group made of these lines.
+            if node.knockout == Knockout::On
+                && let Some(elements) = Arc::make_mut(node).children_mut()
+            {
+                elements.iter_mut().for_each(|n| set_round_stroke(n, lines, pages));
             }
+            set_round_stroke(node, lines, pages);
         }
     }
     join_paragraphs(nodes, lines, &mut clips);
     take_strokes_apart(nodes, &parts, &mut clips, ids);
     clips.restore(nodes);
+}
+
+/// Gives type whose characters have a stroke that a round pen draws in the file ([`round_stroke`]) that
+/// stroke as the object's own.
+fn set_round_stroke(node: &mut Arc<Node>, lines: &HashMap<NodeId, LineFacts>, pages: &PageArt) {
+    if let NodeKind::Text(text) = &node.kind
+        && pages.round_strokes.contains_key(&node.id)
+        && let Some(stroke) = lines.get(&node.id).and_then(|facts| round_stroke(text, facts))
+        && !has_color_glyphs(text)
+    {
+        let node = Arc::make_mut(node);
+        if let NodeKind::Text(text) = &mut node.kind {
+            let cleared = StrokeLayer::new(Paint::None, 0.0);
+            for run in &mut text.runs {
+                run.style.set_stroke_layer(&cleared);
+            }
+            let at = node.appearance.contents_at();
+            node.appearance.items.insert(at, AppearanceItem::Stroke(stroke));
+        }
+    }
 }
 
 /// The groups that clip objects to their page, taken off them: each by the object it clips.
@@ -333,12 +347,11 @@ pub(crate) fn pending_round_bounds(node: &Node, round_strokes: &HashMap<NodeId, 
 /// whose kerning starts new lines fills all of them before it strokes the first.
 const MAX_LINES_BETWEEN: usize = 64;
 
-/// Type `n` with nothing set on the object but its opacity: what it looks like is its characters'
-/// paint at that opacity.
+/// Type `n` with nothing set on the object but its opacity and blend mode: what it looks like is its
+/// characters' paint at that opacity in that mode.
 fn bare_type(n: &Node) -> Option<&TextObject> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let bare = n.visible
-        && n.blend == BlendMode::Normal
         && !n.isolate
         && n.knockout == Knockout::Neutral
         && !n.knockout_shape
@@ -405,17 +418,26 @@ fn same_type(a: &TextObject, b: &TextObject) -> bool {
     }
 }
 
+/// Does `n` show nothing of what is below it, as far as its opacity and blend mode tell?
+fn hides(n: &Node) -> bool {
+    n.opacity >= OPAQUE && n.blend == BlendMode::Normal
+}
+
 /// Type `below`, filled in solid colors, and the same type drawn over it with `stroke` alone at
-/// `opacity` ([`same_type`]), as one object that looks as the file draws them one over the other: its
-/// stroke has that opacity, over its characters' fill, or over a fill of its own with the opacity of
-/// `below` where that is less than full ([`with_own_fill`]). A stroke that `replaces` the fill below it
-/// ([`stroke_replaces_fill`]) at the same opacity is opaque over an opaque fill, and the object has
-/// the opacity. The object's stroke has a round pen, also on slanted type, whose characters' stroke
-/// leans with them: a pen that leans in the file is for the caller to leave out
-/// ([`LineFacts::leaning_pen`]). `None` when no one object looks as they do, as where a see-through
-/// stroke replaces a fill at another opacity.
+/// `opacity` in the same blend mode ([`same_type`]), as one object that looks as the file draws them
+/// one over the other: its stroke has that opacity, over its characters' fill, or over a fill of its
+/// own with the opacity of `below` where that is less than full ([`with_own_fill`]). A stroke that
+/// `replaces` the fill below it ([`stroke_replaces_fill`]) at the same opacity is opaque over an opaque
+/// fill, and the object has the opacity. The object's stroke has a round pen, also on slanted type,
+/// whose characters' stroke leans with them: a pen that leans in the file is for the caller to leave
+/// out ([`LineFacts::leaning_pen`]). `None` when no one object looks as they do, as where a see-through
+/// stroke replaces a fill at another opacity, or a blended one doesn't replace the fill: an object's
+/// blend mode applies to its fill and stroke together.
 fn filled_and_stroked(below: &Node, opacity: f32, stroke: &StrokeLayer, replaces: bool) -> Option<Node> {
     let t = bare_type(below)?;
+    if !replaces && below.blend != BlendMode::Normal {
+        return None;
+    }
     // An object's opacity applies to its fill and stroke together, so no fill shows through the stroke.
     let together = replaces && same_opacity(below.opacity, opacity);
     if replaces && !together && opacity < OPAQUE {
@@ -447,26 +469,51 @@ fn same_knockout_object(a: &LineFacts, b: &LineFacts) -> bool {
     a.knockout_object.is_some() && a.knockout_object == b.knockout_object
 }
 
-/// The box round the ink of the glyphs of a line, strokes left out.
-fn ink_box(facts: &LineFacts) -> Option<Rect> {
-    facts.ink.iter().copied().reduce(|a, b| a.union(b))
+/// The box round `b` whose sides are at `angle`, in its own turned frame.
+fn box_at(b: OrientedBox, angle: f64) -> Rect {
+    if b.angle == angle {
+        return b.rect;
+    }
+    let frame = OrientedBox { angle, rect: Rect::ZERO };
+    (frame.to_doc().inverse() * b.to_doc()).transform_rect_bbox(b.rect)
 }
 
-/// Is the ink of the stroked type `t`, which tells `facts`, over the box `ink` of a line? Its strokes
-/// count to half their width.
-fn strokes_over(ink: Option<Rect>, t: &TextObject, facts: &LineFacts) -> bool {
-    let width = t.runs.iter().map(|r| r.style.stroke_width).fold(0.0, f64::max);
+/// The box round both `a` and `b`, at the angle of the one that makes it smaller.
+fn box_round(a: OrientedBox, b: OrientedBox) -> OrientedBox {
+    let at = |angle| OrientedBox { angle, rect: box_at(a, angle).union(box_at(b, angle)) };
+    let (first, second) = (at(a.angle), at(b.angle));
+    if second.rect.area() < first.rect.area() { second } else { first }
+}
+
+/// The box round the ink of the glyphs of a line, strokes left out: along its baseline where the line tells
+/// that ([`LineFacts::ink_turned`]), else upright.
+fn ink_box(facts: &LineFacts) -> Option<OrientedBox> {
+    let upright = || facts.ink.iter().copied().reduce(|a, b| a.union(b)).map(OrientedBox::aligned);
+    facts.ink_turned.iter().copied().reduce(box_round).or_else(upright)
+}
+
+/// The box round what type `t`, which tells `facts`, draws: its ink, with its characters' strokes to half
+/// their width.
+fn drawn_box(t: &TextObject, facts: &LineFacts) -> Option<OrientedBox> {
+    let width = t.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.style.stroke_width).fold(0.0, f64::max);
     let reach = width / 2.0 * t.xf.determinant().abs().sqrt();
-    let strokes = ink_box(facts).map(|r| r.inflate(reach, reach));
-    ink.is_some() && strokes.is_some() && !clear(ink, strokes)
+    ink_box(facts).map(|b| OrientedBox { rect: b.rect.inflate(reach, reach), ..b })
 }
 
-/// Does the see-through stroked type `t`, which tells `above`, replace fills of the line `below`, whose
-/// type is not the same? It does where both are of one text object with text knockout on, and where its
-/// operators filled its glyphs, which are among those of `below`.
-fn replaces_some_fills(below: &LineFacts, above: &LineFacts, t: &TextObject) -> bool {
+/// Is the stroked type `t`, which tells `facts`, over the box `drawn` round what a line draws
+/// ([`drawn_box`])?
+fn strokes_over(drawn: Option<OrientedBox>, t: &TextObject, facts: &LineFacts) -> bool {
+    let strokes = drawn_box(t, facts);
+    drawn.is_some() && strokes.is_some() && !clear(drawn, strokes)
+}
+
+/// Does the see-through stroked type `t`, which tells `above`, replace some of what the type `filled`,
+/// which tells `below` and is not the same type, draws? It does where it is over that line and both are of
+/// one text object with text knockout on, and where its operators filled its glyphs, which are among those
+/// of `below`.
+fn replaces_some_fills(filled: &TextObject, below: &LineFacts, t: &TextObject, above: &LineFacts) -> bool {
     if same_knockout_object(below, above) {
-        return strokes_over(ink_box(below), t, above);
+        return strokes_over(drawn_box(filled, below), t, above);
     }
     let at_one_place = |a: &Rect, b: &Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-3);
     // Both lines have their glyphs in the order drawn.
@@ -492,24 +539,15 @@ enum Pair {
     /// The stroke replaces the fill below it, which no one object does. This object has both until the
     /// lines of type are joined, and is taken apart into a group then ([`take_strokes_apart`]).
     Parts(Arc<Node>),
-    /// The stroke replaces the fill below it: both go in a knockout group with this id as they are.
-    Group(NodeId),
-    /// The stroke goes in the knockout group of the filled type.
-    Element,
+    /// The stroke replaces the fill below it: both go in one knockout group as they are.
+    Group,
 }
 
 /// What the filled type `below` and the type `above`, drawn over it with strokes alone ([`strokes`]),
-/// become, at least one of them see-through. `stroke`: the one stroke of `above`, when an object's own
-/// stroke can draw it. `ids`: the id of a group for them. `None`: they stay apart, as they do without
-/// room for the group.
-fn pair(
-    below: &Node,
-    above: &Node,
-    stroke: Option<&StrokeLayer>,
-    lines: &HashMap<NodeId, LineFacts>,
-    ids: &mut dyn FnMut() -> Option<NodeId>,
-) -> Option<Pair> {
-    if below.opacity >= OPAQUE && above.opacity >= OPAQUE {
+/// become, at least one of them see-through or blended. `stroke`: the one stroke of `above`, when an
+/// object's own stroke can draw it. `None`: they stay apart.
+fn pair(below: &Node, above: &Node, stroke: Option<&StrokeLayer>, lines: &HashMap<NodeId, LineFacts>) -> Option<Pair> {
+    if below.opacity >= OPAQUE && hides(above) {
         return None;
     }
     let (under, over) = (lines.get(&below.id)?, lines.get(&above.id)?);
@@ -517,9 +555,10 @@ fn pair(
     let stroked = bare_type(above)?;
     let whole = same_type(filled, stroked);
     let off_line = over.over == Some(below.id);
-    let replaces = if whole || off_line { stroke_replaces_fill(under, over, off_line) } else { replaces_some_fills(under, over, stroked) };
-    let shows_fill = replaces && above.opacity < OPAQUE;
+    let replaces = if whole || off_line { stroke_replaces_fill(under, over, off_line) } else { replaces_some_fills(filled, under, stroked, over) };
+    let shows_fill = replaces && !hides(above);
     if whole
+        && below.blend == above.blend
         && let Some(stroke) = stroke
         && filled.runs.iter().all(|r| filled_solid(&r.style))
     {
@@ -533,7 +572,7 @@ fn pair(
             return Some(Pair::Parts(Arc::new(both)));
         }
     }
-    if shows_fill { ids().map(Pair::Group) } else { None }
+    shows_fill.then_some(Pair::Group)
 }
 
 /// Does the line `below` take the stroke of the line `above`, drawn right after it, as its own or as its
@@ -542,11 +581,7 @@ pub(crate) fn takes_stroke(below: &Node, above: &Node, lines: &HashMap<NodeId, L
     if lines.get(&above.id).is_none_or(|over| over.leaning_pen) {
         return false;
     }
-    // No group is made here, so any id does.
-    let mut ids = || Some(above.id);
-    stroked_only(above)
-        .and_then(|stroke| pair(below, above, Some(&stroke), lines, &mut ids))
-        .is_some_and(|pair| matches!(pair, Pair::One(_) | Pair::Parts(_)))
+    stroked_only(above).and_then(|stroke| pair(below, above, Some(&stroke), lines)).is_some_and(|pair| matches!(pair, Pair::One(_) | Pair::Parts(_)))
 }
 
 /// Does type `t` draw glyphs that are images or layers of their own, whatever their characters'
@@ -556,87 +591,192 @@ fn has_color_glyphs(t: &TextObject) -> bool {
 }
 
 /// The area type `n` paints, its strokes included (`None`: not known, or not a line).
-fn painted_area(n: &Node, lines: &HashMap<NodeId, LineFacts>) -> Option<Rect> {
+fn painted_area(n: &Node, lines: &HashMap<NodeId, LineFacts>) -> Option<OrientedBox> {
     let NodeKind::Text(t) = &n.kind else { return None };
-    let ink = &lines.get(&n.id)?.ink;
+    let facts = lines.get(&n.id)?;
     // Some glyph drew something its line doesn't tell (a Type 3 glyph's art).
-    if ink.len() < t.runs.iter().flat_map(|r| r.text.chars()).filter(|c| !c.is_whitespace()).count() {
+    if facts.ink.len() < t.runs.iter().flat_map(|r| r.text.chars()).filter(|c| !c.is_whitespace()).count() {
         return None;
     }
     let reach = t.char_paint_reach().max(n.appearance.outset());
-    Some(ink.iter().copied().reduce(|a, b| a.union(b))?.inflate(reach, reach))
+    ink_box(facts).map(|b| OrientedBox { rect: b.rect.inflate(reach, reach), ..b })
 }
 
-/// Are the painted areas `a` and `b` ([`painted_area`]) both known and clear of each other?
-fn clear(a: Option<Rect>, b: Option<Rect>) -> bool {
-    a.zip(b).is_some_and(|(a, b)| a.x1 <= b.x0 || b.x1 <= a.x0 || a.y1 <= b.y0 || b.y1 <= a.y0)
+/// The box round the painted areas `a` and `b` ([`painted_area`]), when both are known.
+fn both_areas(a: Option<OrientedBox>, b: Option<OrientedBox>) -> Option<OrientedBox> {
+    a.zip(b).map(|(a, b)| box_round(a, b))
 }
 
-/// Is `n` type drawn with strokes alone that go in one knockout group with those of the line that tells
-/// `facts`? Both are strokes taken off one line, or of one text object with text knockout on.
-fn strokes_along(n: &Node, facts: &LineFacts, lines: &HashMap<NodeId, LineFacts>) -> bool {
-    bare_type(n).is_some_and(strokes)
-        && lines.get(&n.id).is_some_and(|line| (line.over.is_some() && line.over == facts.over) || same_knockout_object(line, facts))
+/// Are the painted areas `a` and `b` ([`painted_area`]) both known and clear of each other? Two boxes at
+/// different angles are when the whole of one is past a side of the other.
+fn clear(a: Option<OrientedBox>, b: Option<OrientedBox>) -> bool {
+    a.zip(b).is_some_and(|(a, b)| {
+        [a.angle, b.angle].into_iter().any(|angle| {
+            let (a, b) = (box_at(a, angle), box_at(b, angle));
+            a.x1 <= b.x0 || b.x1 <= a.x0 || a.y1 <= b.y0 || b.y1 <= a.y0
+        })
+    })
 }
 
-/// The filled type among `kept`, each with the area it paints ([`painted_area`]), that the stroked type
-/// `n`, which paints `area`, goes over, and what the two become. Type drawn between them has to be clear
-/// of `n`, which would otherwise go below it. Strokes that aren't clear of it and go in one knockout group
-/// with it ([`strokes_along`]) go there before it: the second of the results has their places, the last one
-/// first, for [`Pair::Group`] and [`Pair::Element`] alone. `groups`: the filled type of each knockout group
-/// made, with its [`ink_box`]. `ids`: the id of a new one.
+/// Does type `n` overprint in some of its paint?
+fn overprints(n: &Node) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke) || n.appearance.items.iter().any(AppearanceItem::overprint)
+}
+
+/// A knockout group of lines of type while the lines after it are looked at.
+struct TypeGroup {
+    /// The lowest filled line in it. The others, if any, are of its text object.
+    fill: NodeId,
+    /// The box round what its lines draw ([`drawn_box`]).
+    drawn: Option<OrientedBox>,
+    /// What it holds, bottom first. Its node is empty until all lines are looked at.
+    art: VecDeque<Arc<Node>>,
+}
+
+/// The knockout groups made, by the id of each.
+type TypeGroups = HashMap<NodeId, TypeGroup>;
+
+/// The type that stroked type goes over ([`fill_below`]).
+#[derive(Default)]
+struct Below {
+    /// The place of the same type filled, and the object that has both ([`Pair::One`], [`Pair::Parts`]).
+    own: Option<(usize, Pair)>,
+    /// The places of the lines that go in one knockout group with the stroked type, the last one first.
+    /// `own` is among them if it is known. Empty: there is no such group.
+    group: Vec<usize>,
+}
+
+/// The type among `kept`, each with the area it paints ([`painted_area`]), that the stroked type `n`,
+/// which paints `area`, goes over. Type drawn between them has to be clear of `n`, which would otherwise
+/// go below it. The lowest line of a group is filled type that `n` goes over. Lines above it that aren't
+/// clear of `n` go in the group too when they are strokes taken off the same line, or filled or stroked
+/// type of its text object with text knockout on, which is one such group in the file. `groups`: the
+/// groups made. `stroked`: the box round what each object made that has a stroke of its own draws.
 fn fill_below(
-    kept: &[(Arc<Node>, Option<Rect>)],
+    kept: &[(Arc<Node>, Option<OrientedBox>)],
     n: &Node,
-    area: Option<Rect>,
+    area: Option<OrientedBox>,
     lines: &HashMap<NodeId, LineFacts>,
-    groups: &HashMap<NodeId, (NodeId, Option<Rect>)>,
-    ids: &mut dyn FnMut() -> Option<NodeId>,
-) -> Option<(usize, Vec<usize>, Pair)> {
+    groups: &TypeGroups,
+    stroked: &HashMap<NodeId, Option<OrientedBox>>,
+) -> Option<Below> {
     let facts = lines.get(&n.id)?;
     let t = bare_type(n).filter(|t| strokes(t))?;
     let stroke = if facts.leaning_pen { None } else { stroked_only(n) };
-    // The area of `n` and the strokes that go with it.
+    // The area of `n` and the lines that go with it.
     let mut area = area;
     let mut along = vec![];
+    let mut own = None;
+    // How many of `along` are in the group.
+    let mut grouped = 0;
     for (i, (below, under)) in kept.iter().enumerate().rev().take(MAX_LINES_BETWEEN + 1) {
-        let found = match groups.get(&below.id) {
-            Some((fill, ink)) => {
-                // Each stroke taken off the line replaces its own glyph's fill, and with text knockout on the
-                // strokes before it too. With text knockout off, strokes of different glyphs that overlap
-                // replace each other in the group as well: `Builder::overlaps_note` warns of such overlaps.
-                let replaces = lines.get(fill).is_some_and(|line| {
-                    if facts.over == Some(*fill) {
-                        stroke_replaces_fill(line, facts, true)
-                    } else {
-                        same_knockout_object(line, facts) && strokes_over(*ink, t, facts)
-                    }
-                });
-                if replaces { Some(Pair::Element) } else { None }
-            }
-            // One object with both would be below the strokes that go with `n`.
-            None => pair(below, n, stroke.as_ref().filter(|_| along.is_empty()), lines, ids),
+        let made = groups.get(&below.id);
+        let line = lines.get(made.map_or(&below.id, |made| &made.fill));
+        let one_object = line.is_some_and(|line| same_knockout_object(line, facts));
+        let clear_of_area = clear(*under, area);
+        let found = match made {
+            _ if (own.is_some() || grouped > 0) && (!one_object || clear_of_area) => None,
+            // Each stroke taken off the line replaces its own glyph's fill, and with text knockout on the
+            // strokes before it too. With text knockout off, strokes of different glyphs that overlap
+            // replace each other in the group as well: `Builder::overlaps_note` warns of such overlaps.
+            Some(made) if facts.over == Some(made.fill) => line.is_some_and(|line| stroke_replaces_fill(line, facts, true)).then_some(Pair::Group),
+            Some(made) => (one_object && strokes_over(made.drawn, t, facts)).then_some(Pair::Group),
+            None => match stroked.get(&below.id) {
+                // A line that has its own stroke is one element with `n` in the file all the same.
+                Some(&drawn) => (one_object && !hides(n) && strokes_over(drawn, t, facts)).then_some(Pair::Group),
+                // One object with both would be below the lines that go with `n`.
+                None => pair(below, n, stroke.as_ref().filter(|_| along.is_empty()), lines),
+            },
         };
-        if let Some(found) = found {
-            return Some((i, along, found));
-        }
-        if clear(*under, area) {
-            continue;
-        }
-        if !strokes_along(below, facts, lines) {
-            return None;
+        match found {
+            Some(Pair::Group) => {
+                grouped = along.len() + 1;
+                if !one_object {
+                    along.push(i);
+                    break;
+                }
+            }
+            Some(both) => {
+                own = Some((i, both));
+                if !one_object {
+                    break;
+                }
+            }
+            None if clear_of_area => continue,
+            None => {
+                let off_one_line = line.is_some_and(|line| line.over.is_some() && line.over == facts.over);
+                // In the group an overprinting line would replace the paint below it.
+                if overprints(below) || (!one_object && !off_one_line) {
+                    break;
+                }
+            }
         }
         along.push(i);
-        area = area.zip(*under).map(|(a, b)| a.union(b));
+        area = both_areas(area, *under);
     }
-    None
+    along.truncate(grouped);
+    Some(Below { own, group: along })
 }
 
-/// Type filled and the same type stroked over it among `nodes`, at least one of them see-through,
-/// become one object where the filled one was, or a knockout group where the stroke replaces the fill
-/// and no one object does that ([`Pair`]). So do the strokes taken off a line ([`LineFacts::over`]) and
-/// those that replace the fills of some of its glyphs ([`replaces_some_fills`]). The stroked type's clip to
-/// the page (`clips`) goes to the object or group.
+/// Makes the knockout group `id` in `groups` of the lines `members`, bottom first, in the order they are
+/// drawn. The art of those that are such groups goes in it, and so do the fill and the stroke of an object
+/// that has both until the lines are joined (`parts`, [`Pair::Parts`]). Their clips to the page (`clips`) go
+/// to it. `stroked`: as in [`fill_below`].
+fn group_lines(
+    id: NodeId,
+    members: impl Iterator<Item = Arc<Node>>,
+    lines: &HashMap<NodeId, LineFacts>,
+    stroked: &HashMap<NodeId, Option<OrientedBox>>,
+    groups: &mut TypeGroups,
+    parts: &mut HashMap<NodeId, NodeId>,
+    clips: &mut PageClips,
+) {
+    let mut art = VecDeque::new();
+    let (mut lowest, mut drawn) = (None, None::<OrientedBox>);
+    for member in members {
+        clips.join(member.id, id);
+        let (fill, box_of) = if let Some(mut made) = groups.remove(&member.id) {
+            // The fewer of the two are moved, as a group can take in one line after another.
+            if art.len() < made.art.len() {
+                while let Some(below) = art.pop_back() {
+                    made.art.push_front(below);
+                }
+                art = made.art;
+            } else {
+                art.append(&mut made.art);
+            }
+            (Some(made.fill), made.drawn)
+        } else {
+            let text = bare_type(&member);
+            let own = || {
+                let line = lines.get(&member.id)?;
+                text.map_or_else(|| ink_box(line), |t| drawn_box(t, line))
+            };
+            let box_of = stroked.get(&member.id).copied().unwrap_or_else(own);
+            let fill = (!text.is_some_and(strokes)).then_some(member.id);
+            match parts.remove(&member.id).and_then(|stroke| fill_under_stroke(&member, stroke)) {
+                Some(both) => art.extend(both),
+                None => art.push_back(member),
+            }
+            (fill, box_of)
+        };
+        lowest = lowest.or(fill);
+        drawn = drawn.into_iter().chain(box_of).reduce(box_round);
+    }
+    if let Some(fill) = lowest {
+        groups.insert(id, TypeGroup { fill, drawn, art });
+    }
+}
+
+/// Type filled and the same type stroked over it among `nodes`, at least one of them see-through or
+/// blended, become one object where the filled one was, or a knockout group where the stroke replaces
+/// the fill and no one object does that ([`Pair`]). So do the strokes taken off a line
+/// ([`LineFacts::over`]) and those that replace the fills of some of its glyphs
+/// ([`replaces_some_fills`]). A stroke over several lines of its text object is in one group with them,
+/// in which a line and its stroke stay one object ([`Pair::One`]) where they can. The stroked type's
+/// clip to the page (`clips`) goes to the object or group. `ids`: the id of a new group. Without room
+/// for one the lines stay apart.
 /// → by the id of each object of [`Pair::Parts`], that of the stroked type taken off it later.
 fn join_fills_and_strokes(
     nodes: &mut Vec<Arc<Node>>,
@@ -645,50 +785,60 @@ fn join_fills_and_strokes(
     ids: &mut dyn FnMut() -> Option<NodeId>,
 ) -> HashMap<NodeId, NodeId> {
     let mut parts = HashMap::new();
-    if !nodes.iter().any(|n| n.opacity < OPAQUE && lines.contains_key(&n.id)) {
+    if !nodes.iter().any(|n| !hides(n) && lines.contains_key(&n.id)) {
         return parts;
     }
-    let mut kept: Vec<(Arc<Node>, Option<Rect>)> = Vec::with_capacity(nodes.len());
-    let mut groups = HashMap::new();
+    let mut kept: Vec<(Arc<Node>, Option<OrientedBox>)> = Vec::with_capacity(nodes.len());
+    let mut groups = TypeGroups::new();
+    let mut stroked = HashMap::new();
     for n in nodes.drain(..) {
         let area = painted_area(&n, lines);
-        let Some((i, along, pair)) = fill_below(&kept, &n, area, lines, &groups, ids) else {
-            kept.push((n, area));
-            continue;
-        };
-        let stroke = n.id;
-        // Taken out from the last one on, so that the places of the others stay.
-        let mut strokes: Vec<(Arc<Node>, Option<Rect>)> = along.into_iter().map(|at| kept.remove(at)).collect();
-        strokes.reverse();
-        strokes.push((n, area));
-        let Some((below, under)) = kept.get_mut(i) else { continue };
-        *under = strokes.iter().fold(*under, |all, (_, area)| all.zip(*area).map(|(a, b)| a.union(b)));
-        let stroked: Vec<NodeId> = strokes.iter().map(|(n, _)| n.id).collect();
-        let strokes = strokes.into_iter().map(|(n, _)| n);
-        match pair {
-            Pair::One(both) => *below = both,
-            Pair::Parts(both) => {
-                parts.insert(both.id, stroke);
+        let Below { own, group } = fill_below(&kept, &n, area, lines, &groups, &stroked).unwrap_or_default();
+        // The places of the lines of the group, the last one first.
+        let mut places = vec![];
+        if let Some((i, pair)) = own
+            && let Some((below, under)) = kept.get_mut(i)
+        {
+            if matches!(pair, Pair::Parts(_)) {
+                parts.insert(below.id, n.id);
+            }
+            if let Pair::One(both) | Pair::Parts(both) = pair {
                 *below = both;
             }
-            Pair::Group(group) => {
-                clips.join(below.id, group);
-                groups.insert(group, (below.id, lines.get(&below.id).and_then(ink_box)));
-                let mut both = Node::group(group, std::iter::once(below.clone()).chain(strokes).collect());
-                both.knockout = Knockout::On;
-                *below = Arc::new(both);
-            }
-            Pair::Element => {
-                if let Some(elements) = Arc::make_mut(below).children_mut() {
-                    elements.extend(strokes);
-                }
-            }
+            *under = both_areas(*under, area);
+            clips.join(n.id, below.id);
+            stroked.insert(below.id, bare_type(&n).zip(lines.get(&n.id)).and_then(|(t, line)| drawn_box(t, line)));
+        } else {
+            places.push(kept.len());
+            kept.push((n, area));
         }
-        for stroke in stroked {
-            clips.join(stroke, below.id);
+        if group.is_empty() {
+            continue;
         }
+        places.extend(group);
+        // The lines join a group made before, if one is among them.
+        let made = places.iter().rev().filter_map(|&at| kept.get(at)).map(|(n, _)| n.id).find(|id| groups.contains_key(id));
+        let Some(id) = made.or_else(&mut *ids) else { continue };
+        let Some(lowest) = places.pop() else { continue };
+        // Taken out from the last one on, so that the places of the others stay.
+        let mut above: Vec<(Arc<Node>, Option<OrientedBox>)> = places.into_iter().map(|at| kept.remove(at)).collect();
+        above.reverse();
+        let Some((below, under)) = kept.get_mut(lowest) else { continue };
+        *under = above.iter().fold(*under, |all, (_, area)| both_areas(all, *area));
+        let mut group = Node::group(id, vec![]);
+        group.knockout = Knockout::On;
+        let lowest = std::mem::replace(below, Arc::new(group));
+        let members = std::iter::once(lowest).chain(above.into_iter().map(|(n, _)| n));
+        group_lines(id, members, lines, &stroked, &mut groups, &mut parts, clips);
     }
-    nodes.extend(kept.into_iter().map(|(n, _)| n));
+    nodes.extend(kept.into_iter().map(|(mut n, _)| {
+        if let Some(made) = groups.remove(&n.id)
+            && let Some(children) = Arc::make_mut(&mut n).children_mut()
+        {
+            *children = made.art.into();
+        }
+        n
+    }));
     parts
 }
 
@@ -860,7 +1010,7 @@ fn block(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>) -> Option<Bloc
         if !alike || touches || !(step > size * 0.5 && step < size * 4.0) {
             break;
         }
-        painted = painted.zip(area).map(|(a, b)| a.union(b));
+        painted = both_areas(painted, area);
         let span = (at.x, at.x + f.length);
         let shared: Vec<Edge> = edges.iter().copied().filter(|e| e.shared(first, span, tol)).collect();
         let slot = if wraps { &mut leading } else { &mut para };

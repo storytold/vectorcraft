@@ -141,6 +141,18 @@ impl Default for FlattenerPreviewModel {
     }
 }
 
+impl FlattenerPreviewModel {
+    /// Drops the renderer, and the snapshot and its picture when its document is not in `open`, by uid.
+    pub(crate) fn release_closed(&mut self, open: &[u64]) {
+        self.renderer = None;
+        self.refused.take_if(|r| !open.contains(&r.taken.doc_uid));
+        self.shot.take_if(|s| !open.contains(&s.taken.doc_uid));
+        if self.shot.is_none() {
+            *self.drawn.borrow_mut() = Drawn::default();
+        }
+    }
+}
+
 /// The snapshot and render inputs of the preview texture. The texture covers the whole `fit` rect.
 type Key = (u64, Highlight, bool, u32, egui::Color32, u64, u64);
 
@@ -171,7 +183,10 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
             let error = e.to_string();
             let m = &mut app.flattener_preview;
             m.generation += 1;
-            m.shot = m.shot.take().filter(|s| s.taken.doc_uid == taken.doc_uid);
+            m.shot.take_if(|s| s.taken.doc_uid != taken.doc_uid);
+            if m.shot.is_none() {
+                *m.drawn.borrow_mut() = Drawn::default();
+            }
             m.refused = Some(Refused { taken, error: error.clone() });
             return Err(error);
         }
@@ -191,6 +206,9 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
     };
     let m = &mut app.flattener_preview;
     m.generation += 1;
+    if m.shot.as_ref().is_some_and(|s| s.taken.doc_uid != taken.doc_uid) {
+        *m.drawn.borrow_mut() = Drawn::default();
+    }
     m.shot = Some(Shot { doc, taken, report, fit, generation: m.generation });
     m.refused = None;
     m.view = fitting_view();
@@ -357,7 +375,7 @@ fn preview_area(app: &mut VectorcraftApp, ui: &mut Ui, highlight: egui::Color32,
     let px = ((w * ui.ctx().pixels_per_point() * 4.0).ceil().max(1.0) as u32).next_power_of_two().min(most);
     let mut drawn = drawn.borrow_mut();
     let Drawn { key, tex } = &mut *drawn;
-    let k: Key = (shot.generation, h, overprints == Overprints::Simulate, px, highlight, super::color_key(), vectorcraft_text::layout_inputs());
+    let k: Key = (shot.generation, h, overprints == Overprints::Simulate, px, highlight, super::picture_key(), vectorcraft_text::layout_inputs());
     let kept = crate::ink_retry::KeptPicture::new(ui.ctx(), "flattener-preview", (k.0, h.label(), k.2, k.3, k.4, k.5, k.6));
     let k = (k, kept.tries());
     if *key != Some(k) || tex.is_none() {
@@ -568,6 +586,30 @@ mod tests {
         assert_eq!(state(&app), Some(CommandState::new().title(tl!("Show Options"))));
     }
 
+    /// The art of the snapshot can hold plug-in effects, so the preview is drawn again when a plug-in is installed or
+    /// removed, and not between frames with the same plug-ins.
+    #[test]
+    fn a_plugin_installed_or_removed_draws_the_preview_again() {
+        use vectorcraft_plugins::{registry, steady::steady_plugins, wat as tpl};
+
+        let _steady = steady_plugins();
+        let mut app = app();
+        let mut drawn = || {
+            frame(&mut app);
+            let held = app.flattener_preview.drawn.borrow();
+            held.key.as_ref().map(|(key, _)| key.5).expect("the preview is drawn")
+        };
+        let before = drawn();
+        assert_eq!(drawn(), before, "the same plug-ins keep the preview");
+        let id = "test.ui.flattener.preview";
+        let effect = tpl::module(&tpl::manifest(id, "effect", "{}"), tpl::ECHO, "", 1);
+        registry::install_bytes(&wat::parse_str(effect).unwrap()).unwrap();
+        let installed = drawn();
+        assert!(registry::remove(id));
+        assert_ne!(installed, before, "a plug-in was installed");
+        assert_ne!(drawn(), installed, "the plug-in was removed");
+    }
+
     #[test]
     fn another_drawing_at_the_same_index_and_revision_gets_its_own_preview() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -729,6 +771,26 @@ mod tests {
         });
     }
 
+    /// A preview texture follows its snapshot when the active document changes or closes.
+    #[test]
+    fn preview_textures_stay_with_their_snapshots() {
+        let mut app = app();
+        let first = app.session.active().unwrap().uid;
+        frame(&mut app);
+        assert!(app.flattener_preview.drawn.borrow().tex.is_some());
+
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let second = app.session.active().unwrap().uid;
+        refresh(&mut app).unwrap();
+        assert!(app.flattener_preview.drawn.borrow().tex.is_none(), "the first snapshot's texture is gone");
+
+        frame(&mut app);
+        app.flattener_preview.release_closed(&[second]);
+        assert!(app.flattener_preview.shot.is_some() && app.flattener_preview.drawn.borrow().tex.is_some());
+        app.flattener_preview.release_closed(&[first]);
+        assert!(app.flattener_preview.shot.is_none() && app.flattener_preview.drawn.borrow().tex.is_none());
+    }
+
     /// A drawing that flattening refuses shows why in place of the drawing before it, and is not
     /// tried again before it changes.
     #[test]
@@ -740,7 +802,7 @@ mod tests {
         let mut panel = crate::tests::panel_harness::Panel::new(app(), show);
         let complex = {
             let mut app = panel.app();
-            assert!(app.flattener_preview.shot.is_some());
+            assert!(app.flattener_preview.shot.is_some() && app.flattener_preview.drawn.borrow().tex.is_some());
             app.ui.flattener_preview.options.strokes_to_outlines = true;
             app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
             let mut outline = craft_geom::BezPath::new();
@@ -765,6 +827,7 @@ mod tests {
         let reason = crate::i18n::msg("Outline Stroke: the stroke is too complex to outline");
         assert!(panel.shows_role(&reason, Role::ALERT));
         assert!(panel.app().flattener_preview.shot.is_none(), "the drawing before it is gone");
+        assert!(panel.app().flattener_preview.drawn.borrow().tex.is_none(), "the previous drawing's texture is gone");
         let tries = panel.app().flattener_preview.generation;
         panel.frame();
         assert!(panel.shows_role(&reason, Role::ALERT));

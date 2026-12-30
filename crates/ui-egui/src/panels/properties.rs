@@ -47,6 +47,8 @@ pub struct PropertiesUi {
     pub(super) stroke_popover_open: bool,
     /// The Tool Options value being typed or scrubbed, not committed yet.
     tool_draft: Option<tool_section::ToolDraft>,
+    /// The Control bar option being edited for the active tool.
+    pub(crate) bar_tool_draft: Option<tool_section::ToolDraft>,
     /// The values of the tool's option rows during an edit that has not ended.
     rows_draft: Option<tool_rows::RowsDraft>,
     /// The row edit saved on a canvas press while the field may still commit it.
@@ -680,7 +682,7 @@ fn shows_live_paint_outline(app: &VectorcraftApp, roots: &[NodeId]) -> bool {
     if let Some((_, shows)) = app.canvas.live_paint_outline.get().filter(|(k, _)| *k == key) {
         return shows;
     }
-    let shows = roots.iter().filter_map(|id| st.doc.node(*id)).any(vectorcraft_tools::builder::has_live_paint_outline);
+    let shows = roots.iter().filter_map(|id| st.doc.node(*id)).any(|n| vectorcraft_tools::builder::has_live_paint_outline(&st.doc, n));
     app.canvas.live_paint_outline.set(Some((key, shows)));
     shows
 }
@@ -746,7 +748,7 @@ pub(crate) use tool_section::commit_tool_draft;
 pub use tool_section::install_tool_draft_input;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use tool_section::note_routed_text_input;
-pub(crate) use tool_section::{commit_tool_draft_on_press, drop_unshown_tool_draft};
+pub(crate) use tool_section::{EditTarget, ToolDraft, commit_tool_draft_on_press, drop_unshown_tool_draft, show_number, track_number_draft};
 pub use transform_section::transform_section;
 pub(crate) use type_sections::focus_off_canvas;
 pub use type_sections::type_sections;

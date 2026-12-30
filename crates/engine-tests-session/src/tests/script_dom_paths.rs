@@ -2284,6 +2284,42 @@ fn a_pattern_color_paints_a_path_and_reads_back() {
     }
 }
 
+/// The placement members of a `PatternColor` apply before its matrix, in the order shear, reflection,
+/// rotation, scale and shift, with angles in degrees. The color read back has the whole placement in
+/// its matrix and a new color's value in the other members, and it leaves the paint as it is.
+#[test]
+fn a_pattern_color_applies_its_placement_members_before_its_matrix() {
+    let (mut s, _) = doc_with_paints();
+    for (set, want) in [
+        ("c.reflectAngle = 30; c.shearAxis = 30; c.shiftAngle = 30;", [1, 0, 0, 1, 0, 0]),
+        ("c.rotation = 90;", [0, 1, -1, 0, 0, 0]),
+        ("c.scaleFactor = [200, 300];", [2, 0, 0, 3, 0, 0]),
+        ("c.reflect = true;", [1, 0, 0, -1, 0, 0]),
+        ("c.reflect = true; c.reflectAngle = 90;", [-1, 0, 0, 1, 0, 0]),
+        ("c.shearAngle = 45;", [1, 0, 1, 1, 0, 0]),
+        ("c.shearAngle = 18e15 + 180;", [1, 0, 0, 1, 0, 0]),
+        ("c.shearAngle = 45; c.shearAxis = 90;", [1, -1, 0, 1, 0, 0]),
+        ("c.shiftDistance = 10;", [1, 0, 0, 1, 10, 0]),
+        ("c.shiftDistance = 10; c.shiftAngle = 90;", [1, 0, 0, 1, 0, 10]),
+        ("c.shearAngle = 45; c.reflect = true;", [1, 0, 1, -1, 0, 0]),
+        ("c.reflect = true; c.rotation = 90;", [0, 1, 1, 0, 0, 0]),
+        ("c.rotation = 90; c.scaleFactor = [200, 100];", [0, 1, -2, 0, 0, 0]),
+        ("c.scaleFactor = [200, 200]; c.shiftDistance = 10;", [2, 0, 0, 2, 10, 0]),
+        ("c.scaleFactor = [200, 200]; c.shiftDistance = 10; c.matrix = app.getRotationMatrix(90);", [0, 2, -2, 0, 0, 10]),
+    ] {
+        let source = format!(
+            "var d = app.activeDocument, p = d.pathItems[0], c = new PatternColor(); c.pattern = d.patterns[0]; {set}\
+             p.fillColor = c; var r = p.fillColor, m = r.matrix;\
+             vc.log([m.mValueA, m.mValueB, m.mValueC, m.mValueD, m.mValueTX, m.mValueTY].map(function (v) {{ return Math.round(v * 1e6) / 1e6 + 0; }}));\
+             vc.log([r.reflect, r.reflectAngle, r.rotation, r.scaleFactor[0], r.shearAngle, r.shearAxis, r.shiftAngle, r.shiftDistance]);"
+        );
+        assert_eq!(log(&mut s, &source), vec![json!(want), json!([false, 0, 0, 100, 0, 0, 0, 0])], "{set}");
+        let (before, steps) = (art(&s), undo_steps(&s));
+        log(&mut s, "var p = app.activeDocument.pathItems[0]; p.fillColor = p.fillColor;");
+        assert_eq!((art(&s), undo_steps(&s)), (before, steps), "{set}: the color read back changes nothing");
+    }
+}
+
 /// A turned and skewed pattern placed by other code reads back as a matrix that leaves it in place.
 #[test]
 fn a_pattern_placed_by_other_code_keeps_its_place_when_assigned_back() {
@@ -2311,14 +2347,24 @@ fn bad_pattern_colors_throw_and_change_nothing() {
         ("c.matrix = null;", "PatternColor.matrix must be a Matrix"),
         ("c.matrix.mValueA = 0;", "PatternColor.matrix cannot be undone"),
         ("c.matrix.mValueA = 1e-309; c.matrix.mValueD = 1e308;", "PatternColor.matrix cannot be undone"),
-        ("c.reflect = true;", "PatternColor.reflect is not available yet"),
-        ("c.reflectAngle = 1;", "PatternColor.reflectAngle is not available yet"),
-        ("c.rotation = 0.5;", "PatternColor.rotation is not available yet"),
-        ("c.scaleFactor = [50, 50];", "PatternColor.scaleFactor is not available yet"),
-        ("c.shearAngle = 1;", "PatternColor.shearAngle is not available yet"),
-        ("c.shearAxis = 1;", "PatternColor.shearAxis is not available yet"),
-        ("c.shiftAngle = 1;", "PatternColor.shiftAngle is not available yet"),
-        ("c.shiftDistance = 1;", "PatternColor.shiftDistance is not available yet"),
+        (
+            "c.scaleFactor = [1, 100]; c.matrix.mValueA = 5; c.matrix.mValueB = 15; c.matrix.mValueC = 1; c.matrix.mValueD = 3;",
+            "PatternColor.matrix cannot be undone",
+        ),
+        ("c.reflect = 1;", "PatternColor.reflect must be"),
+        ("c.reflectAngle = '1';", "PatternColor.reflectAngle must be"),
+        ("c.rotation = true;", "PatternColor.rotation must be"),
+        ("c.scaleFactor = 50;", "PatternColor.scaleFactor must be"),
+        ("c.scaleFactor = [50];", "PatternColor.scaleFactor must be"),
+        ("c.scaleFactor = [50, 0];", "PatternColor.scaleFactor cannot hold 0"),
+        ("c.scaleFactor = [5e-324, 100];", "PatternColor.scaleFactor cannot hold 0"),
+        ("c.shearAngle = -270;", "PatternColor.shearAngle cannot be"),
+        ("c.shearAngle = 89.9; c.scaleFactor = [1e308, 100]; c.matrix = app.getScaleMatrix(1e-304, 100);", "PatternColor.scaleFactor is too large"),
+        ("c.shearAxis = null;", "PatternColor.shearAxis must be"),
+        ("c.shiftAngle = [];", "PatternColor.shiftAngle must be"),
+        ("c.shiftDistance = '9';", "PatternColor.shiftDistance must be"),
+        ("c.shiftDistance = Infinity;", "finite"),
+        ("c.shiftDistance = 1e308; c.matrix.mValueA = 100;", "PatternColor.matrix cannot be undone"),
     ] {
         let e = failure(
             &mut s,

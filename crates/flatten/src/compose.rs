@@ -4,7 +4,9 @@ use craft_geom::{Point, SubPath};
 use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+use vectorcraft_doc::MeshInks;
 use vectorcraft_doc::inks::{spot_color, swatch_ink};
+use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::overprint::DiscardWhite;
 
 use crate::spots::stops_need_color_mix;
@@ -51,6 +53,8 @@ pub struct Fill {
     blend: BlendMode,
     pub paint: Paint,
     pub overprint: bool,
+    /// The inks of a piece of a gradient mesh ([`super::FillLayer::mesh_inks`]).
+    pub(super) mesh_inks: Option<Arc<MeshInks>>,
     /// Whether it leaves the inks below it that it has none of ([`Builder::overprints`]).
     leaves_inks: bool,
     /// A gradient fill's colors and opacity in each of [`Self::planes`], mixed as the renderer
@@ -150,6 +154,38 @@ impl SpotInks<'_> {
         let (process, spots, registration) =
             if name == REGISTRATION { (planes_of(color, cmyk), vec![], Some(tint)) } else { ([[1.0; 3]; 2], vec![(self.index(name)?, tint)], None) };
         Some(Box::new(FillPlates { process, process_ramp: None, spots, registration, by_plate: true }))
+    }
+
+    /// [`Self::solid`] of a piece of a gradient mesh painted `paint`, whose patch mixes `inks`. A piece
+    /// with Registration in it only counts as one that can't be made plate by plate, where there is a
+    /// spot plate to print it on.
+    fn mesh(&mut self, inks: &MeshInks, paint: &Paint, cmyk: bool) -> Option<Box<FillPlates>> {
+        let (corners, weights) = inks.of(paint)?;
+        let white = if cmyk { Color::cmyk(0.0, 0.0, 0.0, 0.0) } else { Color::WHITE };
+        let mut colors = corners.each_ref().map(|(color, name, tint)| (*color, name.as_deref(), *tint));
+        let mut spots: Vec<(usize, f32)> = vec![];
+        let mut registration = false;
+        for (corner, weight) in colors.iter_mut().zip(weights) {
+            let (_, Some(name), tint) = *corner else { continue };
+            registration |= name == REGISTRATION && tint > 0.0;
+            let Some(ink) = self.index(name) else { continue };
+            let printed = amount(tint) * weight;
+            match spots.iter_mut().find(|(i, _)| *i == ink) {
+                Some((_, sum)) => *sum += printed,
+                None => spots.push((ink, printed)),
+            }
+            *corner = (white, None, 1.0);
+        }
+        if registration && spots.is_empty() {
+            let names = self.doc.spot_ink_names();
+            spots.push((names.iter().find_map(|name| self.index(name))?, 0.0));
+        }
+        if spots.is_empty() {
+            return None;
+        }
+        let process = planes_of(&GradientMesh::mix_colors(colors, weights.map(f64::from)).0, cmyk);
+        let spots = spots.into_iter().map(|(ink, tint)| (ink, Tint::Flat(tint))).collect();
+        Some(Box::new(FillPlates { process, process_ramp: None, spots, registration: None, by_plate: !registration }))
     }
 
     /// [`Self::solid`] of gradient `g`. The inks of its stops mix evenly from stop to stop, or along
@@ -499,6 +535,12 @@ pub(super) struct Builder<'a> {
     pub(super) counts_wraps: bool,
     /// The wrap object being built, as in [`Self::wrap_object`].
     pub(super) in_wrap: Option<usize>,
+    /// The groups in the art that hold the fill of a clipping path that stays in the document.
+    pub(super) clip_fills: Option<&'a HashSet<*const Node>>,
+    /// Building one of [`Self::clip_fills`].
+    pub(super) in_clip_fill: bool,
+    /// Per shape, whether it is part of one of [`Self::clip_fills`].
+    pub(super) clip_fill: Vec<bool>,
     /// Building a CMYK document's art.
     pub(super) cmyk: bool,
     /// The pixels the art's effects run on.
@@ -533,6 +575,7 @@ impl Builder<'_> {
         self.clip_of.push(self.clip);
         self.wraps.push(self.in_wrap.is_some());
         self.wrap_object.push(self.in_wrap);
+        self.clip_fill.push(self.in_clip_fill);
         Some(self.shapes.len() - 1)
     }
 
@@ -920,10 +963,11 @@ impl Builder<'_> {
     }
 
     pub(super) fn elem(&mut self, n: &Node) -> Option<Elem> {
-        let outer = self.in_wrap;
+        let (outer, in_clip_fill) = (self.in_wrap, self.in_clip_fill);
         self.in_wrap = outer.or((self.counts_wraps && is_wrap_object(n)).then_some(self.shapes.len()));
+        self.in_clip_fill |= self.clip_fills.is_some_and(|fills| fills.contains(&std::ptr::from_ref(n)));
         let elem = self.elem_of(n);
-        self.in_wrap = outer;
+        (self.in_wrap, self.in_clip_fill) = (outer, in_clip_fill);
         elem
     }
 
@@ -976,6 +1020,11 @@ impl Builder<'_> {
                     let mut ramp = None;
                     let mut fills = vec![];
                     for item in shown() {
+                        // A piece in another color than its mesh gave it has the ink of that color.
+                        let mesh_inks = match item {
+                            super::AppearanceItem::Fill(f) => f.mesh_inks.as_ref().filter(|inks| inks.of(&f.paint).is_some()),
+                            super::AppearanceItem::Stroke(_) => None,
+                        };
                         let discard_white = self.overprints.as_ref().filter(|_| item.overprint() && item.blend() == BlendMode::Normal);
                         let leaves_inks = discard_white.is_some_and(|d| !d.discards(item.paint()));
                         let fill = |planes, ramp, plates| Fill {
@@ -984,6 +1033,7 @@ impl Builder<'_> {
                             blend: item.blend(),
                             paint: item.paint().clone(),
                             overprint: item.overprint(),
+                            mesh_inks: mesh_inks.cloned(),
                             leaves_inks,
                             ramp,
                             plates,
@@ -991,7 +1041,10 @@ impl Builder<'_> {
                         let cmyk = self.cmyk;
                         match item.paint() {
                             Paint::Solid { color, swatch, tint } => {
-                                let plates = self.spots.as_mut().and_then(|s| s.solid(color, swatch.as_deref(), *tint, cmyk));
+                                let plates = self.spots.as_mut().and_then(|s| match mesh_inks {
+                                    Some(inks) => s.mesh(inks, item.paint(), cmyk),
+                                    None => s.solid(color, swatch.as_deref(), *tint, cmyk),
+                                });
                                 fills.push(fill(self.planes(color), None, plates));
                             }
                             Paint::Gradient(g) if one_ramp && ramps(g) => {

@@ -189,14 +189,21 @@ impl Uneven {
                 _ => more = true,
             }
         }
-        let what = match count {
-            0 => return None,
-            1 => "a stroke scaled more in one direction than in the other came in with one width, the mean of the two".to_string(),
-            n => format!("{n} strokes scaled more in one direction than in the other came in with one width each, the mean of the two"),
-        };
-        let more = if more { ", …" } else { "" };
-        let names: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
-        Some(if names.is_empty() { what } else { format!("{what}: {}{more}", names.join(", ")) })
+        let named = !names.is_empty();
+        let mut names: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
+        if named && more {
+            names.push("…".to_string());
+        }
+        let names = names.join(", ");
+        Some(match (count, named) {
+            (0, _) => return None,
+            (1, false) => "a stroke scaled more in one direction than in the other came in with one width, the mean of the two".to_string(),
+            (1, true) => format!("a stroke scaled more in one direction than in the other came in with one width, the mean of the two: {names}"),
+            (n, false) => format!("{n} strokes scaled more in one direction than in the other came in with one width each, the mean of the two"),
+            (n, true) => {
+                format!("{n} strokes scaled more in one direction than in the other came in with one width each, the mean of the two: {names}")
+            }
+        })
     }
 }
 

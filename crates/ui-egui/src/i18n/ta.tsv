@@ -629,9 +629,9 @@ arrowhead	Feather	இறகு
 	Black Intensity	கருப்பின் தீவிரம்
 	Black Outline	கருப்பு வெளிரேகை
 	BLANK DOCUMENT PRESETS	வெற்று ஆவண முன்னமைவுகள்
-	Bleed	வெட்டு விளிம்பு
-	Bleed:	வெட்டு விளிம்பு:
-	Bleeds	வெட்டு விளிம்புகள்
+	Bleed	வெட்டுக்கு வெளிப் பகுதி
+	Bleed:	வெட்டுக்கு வெளிப் பகுதி:
+	Bleeds	வெட்டுக்கு வெளிப் பகுதிகள்
 	Blend	கலப்பு
 	Blend Front to Back	முன்னிருந்து பின்னுக்குக் கலக்கு
 	Blend Horizontally	கிடைமட்டமாகக் கலக்கு
@@ -1286,6 +1286,12 @@ arrowhead	Feather	இறகு
 	Remove Color Mask	நிற மறைப்பை அகற்று
 	Apply Color Mask	நிற மறைப்பைப் பயன்படுத்து
 	Crop Marks	வெட்டிச் சுருக்குக் குறிகள்
+page-box	Art	ஓவியம்
+page-box	Bleed	வெட்டுக்கு வெளிப் பகுதி
+page-box	Bounding Box	எல்லைப்பெட்டி
+page-box	Crop	வெட்டிச் சுருக்கல்
+page-box	Media	ஊடகம்
+page-box	Trim	இறுதி அளவு
 	Crop To	இதற்கு வெட்டிச் சுருக்கு
 	Cross	சிலுவை
 	Crosshatch	குறுக்குக்கோடிடல்
@@ -2788,7 +2794,7 @@ arrowhead	Feather	இறகு
 	Include All Subdirectories	அனைத்து துணைக் கோப்புறைகளையும் சேர்
 	Include Artboard Fill	கலைப்பலகை நிரப்பைச் சேர்
 	Include Blacks with CMY:	CMY உடன் கறுப்புகளைச் சேர்:
-	Include Bleed	வெட்டு விளிம்பைச் சேர்
+	Include Bleed	வெட்டுக்கு வெளிப் பகுதியைச் சேர்
 	Include Clip Groups	வெட்டுக் குழுக்களைச் சேர்
 	Include Cmy Blacks	CMY கறுப்புகளைச் சேர்
 	Include CMYK PostScript in RGB Files	RGB கோப்புகளில் CMYK PostScript ஐச் சேர்
@@ -3192,7 +3198,7 @@ arrowhead	Feather	இறகு
 	Maintain Envelope Shape	உறை வடிவத்தைப் பராமரி
 	Make	உருவாக்கு
 	Make a theme on Create and save it.	Create இல் ஒரு கருப்பொருளை உருவாக்கி அதைச் சேமிக்கவும்.
-	Make all bleed settings the same	அனைத்து வெட்டு விளிம்பு அமைப்புகளையும் ஒரே மதிப்பாக்கு
+	Make all bleed settings the same	வெட்டுக்கு வெளிப் பகுதி அமைப்புகள் அனைத்தையும் ஒரே மதிப்பாக்கு
 	Make and Expand	உருவாக்கி விரிவாக்கு
 	Make Blend	கலப்பை உருவாக்கு
 	Make Clipping Mask	வெட்டி எடுத்தல் முகமூடியை உருவாக்கு
@@ -3215,7 +3221,7 @@ arrowhead	Feather	இறகு
 	Make Smooth	மென்மையாக்கு
 	Make Text Dynamic	உரையை இயக்கவியல் ஆக்கு
 	Make Text Wrap	உரை சுற்றலை உருவாக்கு
-	Make the bleed values differ	வெட்டு விளிம்பு மதிப்புகளை வேறுபடுத்து
+	Make the bleed values differ	வெட்டுக்கு வெளிப் பகுதி மதிப்புகளை வேறுபடுத்து
 	Make Visibility Dynamic	தெரிவுநிலையை இயக்கவியல் ஆக்கு
 	Make Visible	தெரியச் செய்
 	Make with Mesh…	வலையுடன் உருவாக்கு…
@@ -3235,8 +3241,8 @@ arrowhead	Feather	இறகு
 	Mark Older Files as [Converted] When Opened	திறக்கும்போது பழைய கோப்புகளை [மாற்றப்பட்டது] எனக் குறி
 	Marker…	குறியீடு…
 	Marks	குறிகள்
-	Marks and Bleed	குறிகளும் வெட்டு விளிம்பும்
-	Marks and Bleeds	குறிகளும் வெட்டு விளிம்புகளும்
+	Marks and Bleed	குறிகளும் வெட்டுக்கு வெளிப் பகுதியும்
+	Marks and Bleeds	குறிகளும் வெட்டுக்கு வெளிப் பகுதிகளும்
 	Mask	மறைப்பு
 	Match	பொருத்தம்
 	Match User Interface Brightness	பயனர் இடைமுகப் பிரகாசத்துடன் பொருத்து
@@ -6173,7 +6179,7 @@ arrowhead	Feather	இறகு
 	Use Black Point Compensation	கருப்புப் புள்ளி ஈடுசெய்தலைப் பயன்படுத்து
 	Use Compression	அழுத்தத்தைப் பயன்படுத்து
 	Use Default	இயல்புநிலையைப் பயன்படுத்து
-	Use document bleed settings	ஆவணத்தின் வெட்டு விளிம்பு அமைப்புகளைப் பயன்படுத்து
+	Use document bleed settings	ஆவணத்தின் வெட்டுக்கு வெளிப் பகுதி அமைப்புகளைப் பயன்படுத்து
 	Use Document Raster Effects Resolution	ஆவணத்தின் ராஸ்டர் விளைவுகளின் தெளிவுத்திறனைப் பயன்படுத்து
 	Use Even-Odd Fill Rule	இரட்டை-ஒற்றை நிரப்பு விதியைப் பயன்படுத்து
 	Use Japanese Crop Marks	ஜப்பானிய வெட்டிச் சுருக்குக் குறிகளைப் பயன்படுத்து
@@ -6747,7 +6753,7 @@ arrowhead	Feather	இறகு
 @msg	{ty} brushes need selected art (or params.{k})	{ty} தூரிகைகளுக்குத் தேர்ந்தெடுக்கப்பட்ட ஓவியம் (அல்லது params.{k}) தேவை
 @msg	{v} is not an asset id	{v} ஒரு சொத்து அடையாளம் அல்ல
 @msg	{what} can't be intertwined	{what} ஐப் பின்னிப்பிணைக்க முடியாது
-@msg	{what} doesn't fit the paper with its bleed and marks	{what} அதன் வெட்டு விளிம்பு மற்றும் குறிகளுடன் காகிதத்தில் பொருந்தவில்லை
+@msg	{what} doesn't fit the paper with its bleed and marks	{what} அதன் வெட்டுக்கு வெளிப் பகுதி மற்றும் குறிகளுடன் காகிதத்தில் பொருந்தவில்லை
 @msg	{what} points outside memory	{what} நினைவகத்திற்கு வெளியே சுட்டுகிறது
 @msg	{what} would print on more than {MAX_TILES} tiles: scale it down	{what} {MAX_TILES}-க்கும் அதிகமான ஓடுகளில் அச்சிடப்படும்: அதன் அளவைக் குறைக்கவும்
 @msg	Alignment must be one of the choices	சீரமைப்பு பட்டியலிலுள்ள விருப்பங்களில் ஒன்றாக இருக்க வேண்டும்
@@ -10156,8 +10162,8 @@ variable-list-end	{0}, {1}	{0}, {1}
 @msgplural	Exported {n} document; {title} wasn't written: {error}|Exported {n} documents; {title} wasn't written: {error}	{n} ஆவணம் ஏற்றுமதி செய்யப்பட்டது; {title} எழுதப்படவில்லை: {error}|{n} ஆவணங்கள் ஏற்றுமதி செய்யப்பட்டன; {title} எழுதப்படவில்லை: {error}
 @msgplural	Exported {n} document|Exported {n} documents	{n} ஆவணம் ஏற்றுமதி செய்யப்பட்டது|{n} ஆவணங்கள் ஏற்றுமதி செய்யப்பட்டன
 @msgplural	Exported {n} file to {folder}|Exported {n} files to {folder}	{n} கோப்பு {folder} இல் ஏற்றுமதி செய்யப்பட்டது|{n} கோப்புகள் {folder} இல் ஏற்றுமதி செய்யப்பட்டன
-@msg	the document sets a bleed that this PDF/X file leaves out: turn on Use document bleed settings	ஆவணம் அமைக்கும் வெட்டு விளிம்பை இந்த PDF/X கோப்பு விட்டுவிடுகிறது: ஆவணத்தின் வெட்டு விளிம்பு அமைப்புகளைப் பயன்படுத்து என்பதை இயக்கவும்
-@msgplural	{n} object reaches the trim edge but stops short of the bleed|{n} objects reach the trim edge but stop short of the bleed	{n} பொருள் வெட்டுக் கோட்டை அடைகிறது, ஆனால் வெட்டு விளிம்பு வரை நீளவில்லை|{n} பொருட்கள் வெட்டுக் கோட்டை அடைகின்றன, ஆனால் வெட்டு விளிம்பு வரை நீளவில்லை
+@msg	the document sets a bleed that this PDF/X file leaves out: turn on Use document bleed settings	ஆவணம் அமைக்கும் வெட்டுக்கு வெளிப் பகுதியை இந்த PDF/X கோப்பு விட்டுவிடுகிறது: ஆவணத்தின் வெட்டுக்கு வெளிப் பகுதி அமைப்புகளைப் பயன்படுத்து என்பதை இயக்கவும்
+@msgplural	{n} object reaches the trim edge but stops short of the bleed|{n} objects reach the trim edge but stop short of the bleed	{n} பொருள் வெட்டுக் கோட்டை அடைகிறது, ஆனால் வெட்டுக்கு வெளிப் பகுதியின் முடிவு வரை நீளவில்லை|{n} பொருட்கள் வெட்டுக் கோட்டை அடைகின்றன, ஆனால் வெட்டுக்கு வெளிப் பகுதியின் முடிவு வரை நீளவில்லை
 @msgplural	Exported {what} with {n} note: {first}|Exported {what} with {n} notes: {first}	{what} ஏற்றுமதி செய்யப்பட்டது, {n} குறிப்புடன்: {first}|{what} ஏற்றுமதி செய்யப்பட்டது, {n} குறிப்புகளுடன்: {first}
 @msgplural	Opened with {n} note: {first}|Opened with {n} notes: {first}	{n} குறிப்புடன் திறக்கப்பட்டது: {first}|{n} குறிப்புகளுடன் திறக்கப்பட்டது: {first}
 @msgplural	Copied with {n} note: {first}|Copied with {n} notes: {first}	{n} குறிப்புடன் நகலெடுக்கப்பட்டது: {first}|{n} குறிப்புகளுடன் நகலெடுக்கப்பட்டது: {first}

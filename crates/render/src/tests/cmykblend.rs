@@ -180,6 +180,7 @@ const BLACK_INK: Color = Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 };
 fn filters_that_redraw_tones_read_all_the_inks_once() {
     let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
     let relief = [("sketch.basRelief", serde_json::json!({}))];
+    let plaster = [("sketch.plaster", serde_json::json!({}))];
     let neon = [("artistic.neonGlow", serde_json::json!({"glowBrightness": 50}))];
     let glowing = [("stylize.glowingEdges", serde_json::json!({"edgeWidth": 1, "edgeBrightness": 3, "smoothness": 1}))];
     let edges = [("blur.smart", serde_json::json!({"radius": 3, "blurMode": "edgeOnly"}))];
@@ -195,6 +196,8 @@ fn filters_that_redraw_tones_read_all_the_inks_once() {
     let light_in_black = vec![(ART, BLACK_INK), (Rect::new(20.0, 20.0, 40.0, 40.0), Color::cmyk(0.0, 0.0, 0.0, 0.3))];
     for (art, effects, at) in [
         (white.clone(), &relief, middle),
+        (white.clone(), &plaster, (30, 18)),
+        (vec![(ART, Color::cmyk(0.0, 1.0, 0.0, 0.5))], &plaster, (30, 18)),
         (vec![(ART, BLACK_INK)], &relief, middle),
         (vec![(ART, Color::cmyk(1.0, 1.0, 0.0, 0.0))], &relief, middle),
         (vec![(ART, Color::cmyk(0.0, 1.0, 0.0, 0.5))], &relief, middle),

@@ -129,9 +129,18 @@ fn lowest_free(taken: impl Fn(u32) -> bool) -> u32 {
     (1..).find(|id| !taken(*id)).unwrap_or(1)
 }
 
-/// The id a toolbar made now gets.
-fn next_id(bars: &[CustomToolbar]) -> u32 {
-    lowest_free(|id| bars.iter().any(|b| b.id == id))
+/// The id a toolbar made now gets: the lowest that no toolbar has and that names no panel of the current workspace's
+/// saved layout, where Reset would open the new toolbar in the place of a deleted one.
+fn next_id(ui: &UiState) -> u32 {
+    let set = &ui.workspaces.set;
+    let saved = set.saved.iter().find(|w| w.id == set.current).map(|w| &w.layout);
+    lowest_free(|id| {
+        ui.custom_toolbars.iter().any(|b| b.id == id)
+            || saved.is_some_and(|ws| {
+                let panel = panel_id(id);
+                ws.layout().contains(&panel) || ws.hidden().iter().any(|(hidden, _)| hidden == &panel)
+            })
+    })
 }
 
 /// `name` as a toolbar's name: trimmed, not empty, at most [`MAX_NAME`] characters and not the name
@@ -178,7 +187,7 @@ pub(crate) fn create(app: &mut VectorcraftApp, name: &str) -> Result<String, Str
     if app.ui.custom_toolbars.len() >= MAX {
         return Err(format!("a workspace keeps at most {MAX} toolbars"));
     }
-    let id = next_id(&app.ui.custom_toolbars);
+    let id = next_id(&app.ui);
     app.ui.custom_toolbars.push(blank(id, name.clone()));
     float_new(app, id, NEW_AT, 0, 0.0)?;
     Ok(name)
@@ -266,7 +275,7 @@ pub(crate) fn duplicate(app: &mut VectorcraftApp, name: Option<&str>) -> Result<
     let ui = &app.ui;
     copy.name = std::iter::once(base.clone()).chain((2..).map(|i| format!("{base} {i}"))).find(|n| find(ui, n).is_none()).unwrap_or_default();
     let source = panel_docking::floating_window(panel_docking::layout_of(&app.ui), &panel_id(copy.id)).map(|w| w.rect);
-    copy.id = next_id(&app.ui.custom_toolbars);
+    copy.id = next_id(&app.ui);
     let (id, name) = (copy.id, copy.name.clone());
     icons::register_for(copy.commands.iter().map(String::as_str));
     app.ui.custom_toolbars.push(copy);

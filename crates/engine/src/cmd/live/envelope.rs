@@ -37,9 +37,11 @@ fn warp_kind(p: &Value, cmd: &str, cur: Option<&EnvelopeKind>) -> Result<Envelop
         }
         style = s.to_string();
     }
-    bend = f64_or(p, "bend", bend).clamp(-100.0, 100.0);
-    h = f64_or(p, "h", f64_or(p, "horizontalDistortion", h)).clamp(-100.0, 100.0);
-    v = f64_or(p, "v", f64_or(p, "verticalDistortion", v)).clamp(-100.0, 100.0);
+    // A percentage that is left out keeps its value, moved into the range when a file gave one outside it.
+    let percent = |key: &str, now: f64| crate::cmd::number_in(p, key, now.clamp(-100.0, 100.0), (-100.0, 100.0), cmd);
+    bend = percent("bend", bend)?;
+    h = percent("h", percent("horizontalDistortion", h)?)?;
+    v = percent("v", percent("verticalDistortion", v)?)?;
     let given = switch_or(p, "horizontal", horizontal, cmd)?;
     horizontal = match choice(p, cmd, "orientation", &["horizontal", "vertical"])? {
         Some(o) => o == "horizontal",

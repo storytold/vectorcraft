@@ -208,7 +208,7 @@ use art::{included_document, preview_png};
 pub(crate) use art::{join_and, linked_content_key};
 pub(crate) use containers::{GROUP_CLIPS_NOT_JOINED, GROUP_FILLS_CUT, PATH_EFFECTS_LEFT_OUT, with_parts};
 #[cfg(test)]
-pub(crate) use containers::{GROUPED_TYPE_TAGS, SHARED_TYPE_ASSET, WRAPAROUND_PAINT_CLIP};
+pub(crate) use containers::{GROUPED_TYPE_TAGS, SHARED_TYPE_ASSET, WRAPAROUND_PAINT_CLIP, WRAPAROUND_PATH_PAINT_CUT};
 pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,
@@ -228,6 +228,7 @@ pub use ops::MAX_OUTLINE_LINES;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
 pub use ops::outlines_countable;
+pub(super) use ops::same_place;
 pub use ops::{
     MAX_FILE_LOOK_PAIRS, ParsedStyle, measure_with_strokes, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient,
     parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style, read_style_list, reshapes_whole,
@@ -293,6 +294,9 @@ pub struct Structure {
     pub unread: Vec<(NodeId, Vec<String>)>,
     /// Other bounds for previewless placed files whose page art uses the file box's corner.
     pub unread_elsewhere: Vec<(NodeId, Rect)>,
+    /// The symbol instances that another app gave a fill for hidden type, with the path of that type's slot
+    /// in the symbol's art. The fill doesn't overprint, which the type may.
+    pub type_fills: Vec<(NodeId, Vec<u32>)>,
     /// The names of text objects, by their slot's id.
     pub slot_names: HashMap<NodeId, String>,
     /// The frames of area type and the paths of type on a path that text objects carry
@@ -998,6 +1002,8 @@ struct Reader<'a> {
     custom_more: Option<bool>,
     /// The last header comment, when its string goes on in a `%%+` line.
     open_comment: Option<directives::OpenComment>,
+    /// How many of the header's custom colors have a name that no line ends.
+    unended_strings: usize,
     /// The header ended (`%%EndComments`).
     header_done: bool,
     /// The `/Document` dictionary's variable library.
@@ -1399,6 +1405,8 @@ struct Reader<'a> {
     /// See [`Structure::placed_eps`].
     placed_eps: Vec<PlacedEps>,
     unread_elsewhere: Vec<(NodeId, Rect)>,
+    /// See [`Structure::type_fills`].
+    type_fills: Vec<(NodeId, Vec<u32>)>,
     /// A `/ForeignObject`'s `/Data`: its PDF as ASCII85 in comment lines, until the object closes.
     foreign_data: Option<Vec<u8>>,
     /// The page ended: what follows isn't art.
@@ -1429,8 +1437,15 @@ struct Reader<'a> {
     /// The type used as a mask that went out of wraparound text ([`Self::end_wraparound`]), each with the group of the
     /// other objects of that text, until the container around them ends.
     wrapped_masks: HashMap<NodeId, NodeId>,
+    /// The clipping paths that stop clipping, with a warning, where there are otherwise too many to nest: paths left of a
+    /// compound clipping path whose type doesn't clip ([`Self::without_type_clips`], [`Self::take_deep_linked_members`]),
+    /// and copies of the clipping paths in wraparound text ([`Self::clips_out_of_wraparound`]).
+    spare_clips: HashSet<NodeId>,
     /// The groups of wraparound text whose references don't reach all the type masks that went out of it.
     shared_type_stand_ins: HashSet<NodeId>,
+    /// The groups of wraparound text that keep other objects and whose type masks that went out of it paint nothing.
+    /// Hiding such a group leaves the masks clipping.
+    unpainted_type_groups: HashSet<NodeId>,
     /// The groups that stand for a masked layer's art or for a sublayer in it ([`Self::layer_mask`]).
     layer_marks: HashMap<NodeId, LayerMark>,
     /// The groups with an XML id, and those that an asset lists or may list: they stay in the document
@@ -1439,6 +1454,9 @@ struct Reader<'a> {
     /// The groups that stand for a layer's art or for a sublayer, as their marks say, while they may be
     /// Objects on Path groups ([`Self::waits_for_records`]).
     waiting_groups: HashMap<NodeId, LayerMark>,
+    /// Has the outermost open layer, or the open opacity mask, had type that can wrap around the objects above it:
+    /// area type, or a text slot, whose kind isn't known yet?
+    type_in_layer: bool,
     /// The transparency that each legacy text object in a compound path was painted with, or was given after the text that
     /// was never updated whose whole art it is, while it has none from a container. Under a second opacity mask that needs a
     /// group, the group's ([`Self::group_masked`]).
@@ -1497,6 +1515,10 @@ struct Reader<'a> {
     xml_ids: HashMap<String, Option<NodeId>>,
     /// The bytes of the ids in `xml_ids`.
     xml_id_bytes: usize,
+    /// The XML ids that the variable library binds.
+    bound_xml_ids: HashSet<String>,
+    /// The objects that an Asset Export asset lists or a variable is bound to.
+    referenced: HashSet<NodeId>,
     /// The story of each first-frame text slot that has a story XML id, by the slot's id: it tells
     /// the story's other copy from another object with that id.
     story_slots: HashMap<NodeId, u32>,
@@ -1735,6 +1757,7 @@ impl<'a> Reader<'a> {
             custom_colors_left_out: false,
             custom_more: None,
             open_comment: None,
+            unended_strings: 0,
             header_done: false,
             variables: VariableRead::default(),
             on_path: on_path::OnPath::default(),
@@ -1892,6 +1915,7 @@ impl<'a> Reader<'a> {
             placed_eps: vec![],
             placed_tails: vec![],
             unread_elsewhere: vec![],
+            type_fills: vec![],
             mesh: None,
             mesh_link_bytes: 0,
             mixed_inks: false,
@@ -1911,10 +1935,13 @@ impl<'a> Reader<'a> {
             type_clips: HashMap::new(),
             linked_clips: HashMap::new(),
             wrapped_masks: HashMap::new(),
+            spare_clips: HashSet::new(),
             shared_type_stand_ins: HashSet::new(),
+            unpainted_type_groups: HashSet::new(),
             layer_marks: HashMap::new(),
             referred_groups: HashSet::new(),
             waiting_groups: HashMap::new(),
+            type_in_layer: false,
             type_looks: HashMap::new(),
             masked_types: HashSet::new(),
             type_compounds: HashSet::new(),
@@ -1935,6 +1962,8 @@ impl<'a> Reader<'a> {
             legacy_xml_ids: Vec::new(),
             xml_ids: HashMap::new(),
             xml_id_bytes: 0,
+            bound_xml_ids: HashSet::new(),
+            referenced: HashSet::new(),
             story_slots: HashMap::new(),
             art_size: None,
             template_center: None,

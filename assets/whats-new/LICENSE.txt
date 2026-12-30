@@ -1,0 +1,13 @@
+What's New pictures (the PNG files in this folder).
+
+Pictures of VectorCraft with artwork drawn for it. reflections-light.png and reflections-dark.png show
+the CC0 materials Wood095 and Marble012 from ambientCG (https://ambientcg.com). These pictures, each
+with a -light.png and a -dark.png file, show text in fonts under the SIL Open Font License 1.1:
+compare-fonts (Lato, Merriweather, Montserrat, Playfair Display and Poppins), fit-text (Poppins) and
+fonts-panel (Merriweather and Montserrat). The pictures are licensed like the rest of VectorCraft, under
+either of
+
+  * Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+  * MIT license (https://opensource.org/licenses/MIT)
+
+at your option.

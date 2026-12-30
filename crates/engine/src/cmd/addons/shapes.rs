@@ -11,7 +11,8 @@ mod tests;
 
 use craft_geom::{Affine, FillRule, Point, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
+use vectorcraft_doc::{LiveShape, NodeKind};
+use vectorcraft_engine_base::bad;
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::super::create::{insert_look, insert_shape};
@@ -83,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Configure Shape",
             [],
             None,
-            "{ids?, radius?: pt in the document (0 or more; a larger one is fitted to what leaves the neighboring corners as much room: half the rectangle's shorter side at a right angle; a corner keeps a radius it already has), corners?: [0 to 3…] (the corners radius sets, tl 0, tr 1, br 2, bl 3; all four when left out; not with radii; the others keep theirs, or become square with reset), radii?: [tl,tr,br,bl] (each as radius), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar? (a star made a polygon keeps its ratio, and true without spokeRatio gives it back), spokeRatio?: 0.01 to 1 (applied after isStar, and makes a polygon a star), rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool (keeps sides, points, an ellipse's anchor count and a star's ratio)} an omitted value keeps each shape's setting; a shape that was moved, turned, scaled, skewed or mirrored is drawn where it is now (one drawn as a single straight line only when it was moved), and one whose anchors or handles were edited is a plain path that stays as it is; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
+            "{ids?, radius?: pt in the document (0 or more; a larger one is fitted to what leaves the neighboring corners as much room: half the rectangle's shorter side at a right angle; a corner keeps a radius it already has), corners?: [0 to 3…] (the corners radius sets, tl 0, tr 1, br 2, bl 3; all four when left out; not with radii; the others keep theirs, or become square with reset), radii?: [tl,tr,br,bl] (each as radius), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, cutWhole?: bool (default false; true cuts each whole shape to a pie unless its resulting angles span a full turn; requires an angle and cannot be combined with arcMode or reset), sides?: a whole number 3 to 1000 (2 only if every polygon or star receiving sides ends up a star), isStar? (a star made a polygon keeps its ratio, and true without spokeRatio gives it back), spokeRatio?: 0.01 to 1 (applied after isStar, and makes a polygon a star), rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool (keeps sides, points, an ellipse's anchor count and a star's ratio)} an omitted value keeps each shape's setting; a shape that was moved, turned, scaled, skewed or mirrored is drawn where it is now (one drawn as a single straight line only when it was moved), and one whose anchors or handles were edited is a plain path that stays as it is; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
             has_selection,
             configure
         ),
@@ -284,24 +285,26 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
     let spiral_hint = p.get("turns").is_some() || p.get("divergence").is_some() || p.get("innerRadius").is_some();
     // The shapes the params change, worked out first so that a call that changes nothing records
     // no undo step.
-    let changes: Vec<(NodeId, CustomShape, bool)> = {
-        let doc = &s.doc()?.doc;
-        ids.into_iter()
-            .filter_map(|id| {
-                let n = doc.node(id)?;
-                let before = CustomShape::read_for_update(n, spiral_hint)?;
-                let mut cs = before.clone();
-                let stored = CustomShape::read(n).is_some();
-                // Radii cut stretched corners again, also at the radii the rectangle has.
-                let recut = rect_radii(p).is_some() && has_stretched_corners(n, &before);
-                let changed = apply_shape_params(&mut cs, p, reset) && (cs != before || !stored || recut);
-                changed.then(|| {
-                    let relaid = relaid(n, &before, &cs);
-                    (id, cs, relaid)
-                })
-            })
-            .collect()
-    };
+    let doc = &s.doc()?.doc;
+    let two_points = p["sides"].as_f64() == Some(2.0);
+    let mut changes = Vec::new();
+    for id in ids {
+        let Some(n) = doc.node(id) else { continue };
+        let Some(before) = CustomShape::read_for_update(n, spiral_hint) else { continue };
+        let mut cs = before.clone();
+        if !apply_shape_params(&mut cs, p, reset) {
+            continue;
+        }
+        if two_points && matches!(&cs, CustomShape::Polygon { spoke_ratio: None, .. }) {
+            return Err(bad(c, "`sides` must be a whole number between 3 and 1000 for polygons (got 2)"));
+        }
+        // Radii cut stretched corners again, also at the radii the rectangle has.
+        let recut = rect_radii(p).is_some() && has_stretched_corners(n, &before);
+        if cs != before || CustomShape::read(n).is_none() || recut {
+            let relaid = relaid(n, &before, &cs);
+            changes.push((id, cs, relaid));
+        }
+    }
     if changes.is_empty() {
         return Ok(json!({ "updated": 0 }));
     }

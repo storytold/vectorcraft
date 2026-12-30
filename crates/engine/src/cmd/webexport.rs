@@ -25,7 +25,7 @@ use vectorcraft_render::encode::web::{self, ColorSort};
 use vectorcraft_render::encode::{gif, jpeg, png};
 
 use super::fileinfo::{JPEG_PACKET_TOO_LONG, fits_jpeg, xmp_packet};
-use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, recorded_switch_or, str_param, switch_or, text_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, recorded_number_or, recorded_switch_or, str_param, switch_or, text_param};
 
 mod markup;
 mod output;
@@ -1241,6 +1241,45 @@ fn crop(r: &WebRender, [x0, y0, x1, y1]: [u32; 4]) -> Vec<u8> {
         .collect()
 }
 
+/// The error of an export without a page whose slices are all No Image or HTML Text.
+pub const NO_IMAGE_SLICE: &str = "none of the slices to save is an image: save an HTML page with them";
+
+/// Whether the slice of `c` is written as an image file, rather than as the text of its page cell.
+fn holds_image(doc: &Document, c: &Cell) -> bool {
+    c.area.id.and_then(|id| doc.slice_options(id)).is_none_or(|o| o.kind == SliceKind::Image)
+}
+
+/// Lists the pixel rectangles (`[x0, y0, x1, y1]`) in `r` of the images encoded from `st`'s document for `s`.
+/// The list contains the whole image when `s` saves without slices, or when the document has no slices and
+/// Selected Slices is not chosen. The list excludes a page's copied background file. It is empty when
+/// the page's slices are all No Image or HTML Text. Returns the same errors as export if no chosen slice is
+/// in the image, or if none of the chosen slices is an image and there is no page.
+pub fn image_files(st: &crate::DocState, s: &WebSettings, r: &WebRender) -> std::result::Result<Vec<[u32; 4]>, String> {
+    let areas = slice_areas(&st.doc, s, r);
+    let cells = cells(&areas, &super::slices::selected_slices(&st.doc, &st.selection), s, r)?;
+    if cells.is_empty() {
+        return Ok(vec![[0, 0, r.width, r.height]]);
+    }
+    let files: Vec<[u32; 4]> = cells.iter().filter(|c| holds_image(&st.doc, c)).map(|c| c.px).collect();
+    if files.is_empty() && s.output != WebOutput::Html {
+        return Err(NO_IMAGE_SLICE.into());
+    }
+    Ok(files)
+}
+
+/// The error for an empty or reversed pixel rectangle, or one outside the rendering.
+pub const INVALID_FILE_RECT: &str = "the file rectangle must be nonempty and within the rendering";
+
+/// The size in bytes of the file an export with `s` writes for the pixels `px` (from [`image_files`]) of `r`.
+/// Returns [`INVALID_FILE_RECT`] if `px` is empty, reversed, or outside `r`.
+pub fn file_size(doc: &Document, r: &WebRender, px: [u32; 4], s: &WebSettings) -> std::result::Result<usize, String> {
+    let [x0, y0, x1, y1] = px;
+    if x0 >= x1 || y0 >= y1 || x1 > r.width || y1 > r.height {
+        return Err(INVALID_FILE_RECT.into());
+    }
+    Ok(optimize(doc, &file_pixels(r, px), x1 - x0, y1 - y0, s)?.bytes.len())
+}
+
 /// What an export writes, by name relative to its folder.
 pub struct WebFile {
     /// The whole image, rather than a slice's, the page or a background.
@@ -1315,7 +1354,7 @@ pub fn export_files(
         }
     }
     if images.is_empty() && !html {
-        return Err("none of the slices to save is an image: save an HTML page with them".into());
+        return Err(NO_IMAGE_SLICE.into());
     }
     let mut files = vec![];
     let mut warnings = vec![];
@@ -1521,7 +1560,7 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     const P: &str = "document.exportForWeb.preview";
     let image = recorded_switch_or(p, "image", false, P)?;
     let settings = s.web_settings(p).map_err(|e| bad(P, e))?;
-    let kbps = f64_or(p, "kbps", 56.6);
+    let kbps = recorded_number_or(p, "kbps", 56.6, P)?;
     if !(kbps.is_finite() && kbps > 0.0) {
         return Err(bad(P, format!("kbps must be a positive number, not {kbps}")));
     }
@@ -1587,7 +1626,7 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
         (false, _) => 0,
         // The whole image.
         (true, true) => 1,
-        (true, false) => cells.iter().filter(|c| c.area.id.and_then(|id| doc.slice_options(id)).is_none_or(|o| o.kind == SliceKind::Image)).count(),
+        (true, false) => cells.iter().filter(|c| holds_image(doc, c)).count(),
     };
     let mut written = r.region;
     let o = match slice {
@@ -1805,7 +1844,7 @@ impl Trials<'_> {
         self.used += 1;
         let mut out = 0usize;
         for &px in self.files {
-            let n = optimize(self.doc, &file_pixels(self.r, px), px[2] - px[0], px[3] - px[1], s)?.bytes.len();
+            let n = file_size(self.doc, self.r, px, s)?;
             out = if self.each { out.max(n) } else { out.saturating_add(n) };
         }
         Ok(Some(out))
@@ -2020,8 +2059,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let areas = slice_areas(doc, &settings, &r);
     let selected = super::slices::selected_slices(doc, &st.selection);
     let cells = cells(&areas, &selected, &settings, &r).map_err(|e| bad(O, e))?;
-    let image_cells: Vec<&Cell> =
-        cells.iter().filter(|c| c.area.id.and_then(|id| doc.slice_options(id)).is_none_or(|o| o.kind == SliceKind::Image)).collect();
+    let image_cells: Vec<&Cell> = cells.iter().filter(|c| holds_image(doc, c)).collect();
     let picked: Vec<&Cell> = match (scope, slice) {
         ("currentSlice", Some(n)) => {
             let c = image_cells.iter().find(|c| c.area.number as u64 == n);

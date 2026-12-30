@@ -367,6 +367,8 @@ pub enum Binding {
 pub struct VarDecl {
     pub target: Binding,
     pub init: Option<ExprId>,
+    /// In a `var` statement: it was written as `const` with [`crate::Options::var_constants`].
+    pub constant: bool,
 }
 
 /// What a `for (… in …)` or `for (… of …)` statement assigns each property name or value to.

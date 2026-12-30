@@ -1097,9 +1097,16 @@ fn a_linked_paint_drag_keeps_its_colors_in_another_document() {
     let source = app.session.active().map(|st| (st.uid, st.reverts));
     let gradient = PanelDrag::paint_from(Paint::Gradient(g), source);
     let solid = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
+    app.run("swatch.new", json!({"name": "Shared Gradient", "gradient": {"stops": stops}})).unwrap();
+    let grad_row = swatch_drop(&app, vec!["Shared Gradient"]);
 
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     app.run("swatch.new", json!({"name": "Ink", "color": "#0000ff", "global": true})).unwrap();
+    app.run(
+        "swatch.new",
+        json!({"name": "Shared Gradient", "gradient": {"stops": [{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#ffffff"}]}}),
+    )
+    .unwrap();
     let target = add_target(&mut app);
     frame(&mut app, &ctx, vec![]);
 
@@ -1107,6 +1114,11 @@ fn a_linked_paint_drag_keeps_its_colors_in_another_document() {
     let Paint::Gradient(dropped) = fill(&app, target) else { panic!("a gradient fill") };
     assert_eq!(dropped.gradient.stops[0].color.to_hex(), red.to_hex(), "the stop keeps the color it showed");
     assert!(dropped.gradient.stops.iter().all(|s| s.swatch.is_none()), "no stop links to this document's Ink");
+
+    drop_at(&mut app, grad_row, at, DropOperation::Move).unwrap();
+    let Paint::Gradient(row) = fill(&app, target) else { panic!("a gradient swatch fill") };
+    assert_eq!(row.gradient.stops[0].color, red);
+    assert!(row.swatch.is_none() && row.gradient.stops[0].swatch.is_none(), "the gradient and its stop carry no foreign link");
 
     drop_at(&mut app, Payload::Panel(solid), at, DropOperation::Move).unwrap();
     assert_eq!(fill(&app, target).color().map(|c| c.to_hex()), Some(red.to_hex()), "the solid keeps its color");

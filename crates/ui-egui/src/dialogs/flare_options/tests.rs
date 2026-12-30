@@ -59,6 +59,20 @@ fn with_a_flare_selected_the_options_show_its_settings_and_ok_draws_it_again() {
     assert!(app.object_dialogs.flare.as_ref().is_some_and(|open| open.edit.is_none()));
 }
 
+/// A diameter of 0 typed for a selected flare draws it 1 pt across, the smallest a flare is.
+#[test]
+fn a_diameter_of_zero_is_the_smallest_flare() {
+    let mut app = app();
+    app.run("shape.flare", json!({"cx": 200, "cy": 200})).unwrap();
+    app.run("tool.options", json!({"tool": "flare"})).unwrap();
+    set(&app, "diameter", json!(0.0));
+    pump(&mut app);
+    press_ok(&mut app);
+    let state = app.session.doc().unwrap();
+    let spec = vectorcraft_engine::flare_settings(&state.doc, state.selection.objects[0]).unwrap();
+    assert_eq!(spec.params["diameter"].as_f64(), Some(1.0));
+}
+
 #[test]
 fn a_pending_flare_does_not_draw_on_restored_art() {
     let mut app = app();

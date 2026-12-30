@@ -584,9 +584,13 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
     let sc = Scaling { patterns: !carried.is_empty() && transform_patterns(s, p, &carried)?, keep_corners: true, ..base };
     s.edit("Live Shape", |d, sel| {
         // Each object once, however often `ids` or `items` names it.
+        let placements = d.corner_placements(reshaped.keys().copied());
         for (id, (old, new)) in &reshaped {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
             if let Some(xf) = carry(old, new) {
+                if let Some(placement) = placements.get(id) {
+                    n.start_corner_axes(*placement, Some((xf, sc.repeater_extent)));
+                }
                 // The bounding box keeps its angle: a shape angle is the shape's own.
                 let bbox_angle = n.bbox_angle;
                 n.transform(xf, sc.for_edit());

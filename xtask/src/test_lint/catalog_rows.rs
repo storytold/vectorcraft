@@ -101,6 +101,14 @@ const LISTS: &[List] = &[
         except: &["CSS", "PostScript"],
     },
     List {
+        test: (I18N_TESTS, "every_complete_catalog_names_the_page_boxes"),
+        file: I18N_TESTS,
+        strings: Strings::Local("boxes", Pick::All),
+        contexts: &["page-box"],
+        needs: Needs::Rows,
+        except: &[],
+    },
+    List {
         test: (PALETTE, "catalogs_translate_the_kind_and_home_words"),
         file: PALETTE,
         strings: Strings::Local("words", Pick::All),

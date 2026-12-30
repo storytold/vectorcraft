@@ -3494,6 +3494,11 @@ fn transform_each_and_addons_reject_moving_off_drawing_area() {
     let undo = undo_len(&s);
     let err = s.execute("object.transformEach", &json!({"moveH": 30_000.0})).unwrap_err().to_string();
     assert_eq!(err, crate::OFF_DRAWING_AREA_ERR);
+    // A move past the limit of `moveH` with an on/off param of another type names that param.
+    for key in ["reflectX", "random", "objects"] {
+        let err = s.execute("object.transformEach", &json!({"moveH": 1e12, key: "yes"})).unwrap_err().to_string();
+        assert!(err.contains(&format!("`{key}` must be true or false")), "{err}");
+    }
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(undo_len(&s), undo);
 

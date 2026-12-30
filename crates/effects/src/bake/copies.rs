@@ -17,11 +17,11 @@ use vectorcraft_doc::live::{
     without_copies,
 };
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind};
 
 use super::{
-    ART_LOST, BLEND_STEPS_LOST, DROPPED_NODES, FreshMasks, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES,
-    REPEATER_LEFT, blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
+    ART_LOST, BLEND_STEPS_LOST, DROPPED_NODES, Flag, FreshMasks, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, KEYS_ALONE, NESTED_DROPPED, NESTED_NODES,
+    PLACED_NODES, REPEATER_LEFT, STEPS_BAKED, blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
 };
 use crate::adjust::{adjust_noting_images, forget_shared_copies};
 use crate::group::{draws, has_plain_group_paint, member_shapes};
@@ -40,6 +40,11 @@ pub struct BakedCopies {
     pub anchors: usize,
     /// Whether an object was baked without its copies, in any of the bakes ([`bake_copies_again`]).
     pub left_out: bool,
+    /// The anchors that there was room for when blend steps were made and then dropped, as the copies in
+    /// the keys fit only without them: the sum over the objects of the last bake. None of them are in
+    /// `anchors`, and they don't set `left_out`. A writer that bakes many objects one at a time takes them
+    /// from what it may still make.
+    pub steps_refused: usize,
 }
 
 /// An object baked with a limit on its copies: its id, and which of the objects with that id it is.
@@ -64,6 +69,9 @@ struct Counting {
     in_instances: usize,
     /// The anchors that copies left out were tried with since the document was last baked again.
     refused: usize,
+    /// The anchors that blend steps were tried with which gave way to the copies in their keys
+    /// ([`KEYS_ALONE`]), since the document was last baked again.
+    steps_refused: usize,
     /// Whether copies were left out in any of the bakes: the template layers in the art of an earlier
     /// one are kept.
     left_out: bool,
@@ -87,6 +95,11 @@ impl Counting {
             None if self.refused >= self.limit.saturating_mul(REFUSED_LIMITS) => 0,
             None => self.limit.saturating_sub(self.anchors),
         }
+    }
+
+    /// Whether so many blend steps gave way to the copies in their keys that no more are tried.
+    fn keys_alone(&self) -> bool {
+        self.steps_refused > 0 && self.steps_refused >= self.limit.saturating_mul(REFUSED_LIMITS)
     }
 
     fn keep(&mut self, baked: Baked, copies: Option<Held>) {
@@ -133,14 +146,17 @@ pub fn with_copied_anchor_limit<T>(limit: usize, bake: impl FnOnce() -> T) -> (T
             COUNTING.with(|c| *c.borrow_mut() = self.0.take());
         }
     }
-    let counting = Counting { limit, held: HashMap::new(), anchors: 0, in_instances: 0, refused: 0, left_out: false, seen: HashMap::new() };
+    let counting =
+        Counting { limit, held: HashMap::new(), anchors: 0, in_instances: 0, refused: 0, steps_refused: 0, left_out: false, seen: HashMap::new() };
     let _outer = Outer(COUNTING.with(|c| c.borrow_mut().replace(counting)));
     let out = bake();
     let copies = COUNTING.with(|c| {
         let counting = c.borrow();
-        counting
-            .as_ref()
-            .map_or_else(BakedCopies::default, |c| BakedCopies { anchors: c.anchors.saturating_sub(c.in_instances), left_out: c.left_out })
+        counting.as_ref().map_or_else(BakedCopies::default, |c| BakedCopies {
+            anchors: c.anchors.saturating_sub(c.in_instances),
+            left_out: c.left_out,
+            steps_refused: c.steps_refused,
+        })
     });
     (out, copies)
 }
@@ -155,7 +171,7 @@ fn counting<T>(f: impl FnOnce(&mut Counting) -> T) -> Option<T> {
 pub fn bake_copies_again() {
     counting(|c| {
         c.seen.retain(|id, _| *id == NodeId(0));
-        c.refused = 0;
+        (c.refused, c.steps_refused) = (0, 0);
     });
 }
 
@@ -435,8 +451,66 @@ pub(super) fn adjusted(d: &mut Document, n: &Node, symbol_art: Option<Node>) -> 
     })
 }
 
-/// `n` baked by `bake` in `d`, with its copies counted, or without them when they don't fit
-/// ([`with_copied_anchor_limit`]).
+/// What one bake of an object made, out of the document it was baked in.
+struct Form {
+    baked: Option<Node>,
+    images: BTreeMap<String, ImageBlob>,
+    next_id: u64,
+    spent: Spent,
+}
+
+impl Form {
+    /// Takes `baked` and the `images` that its bake added out of `d`, which then has the next id and
+    /// what was spent from before that bake. A bake only takes ids of the document and adds recolored
+    /// images to it.
+    fn take_out(d: &mut Document, (baked, images): (Option<Node>, HashSet<String>), (first_id, spent): (u64, &Spent)) -> Self {
+        let (next_id, after) = (d.peek_next_id(), Spent::since(spent));
+        let images = images.iter().filter_map(|key| d.images.remove_entry(key)).collect();
+        d.take_back_ids(first_id);
+        spent.put_back();
+        Self { baked, images, next_id, spent: after }
+    }
+
+    /// Puts it back into `d`, as if no other form had been baked there.
+    fn put_back(self, d: &mut Document) -> Option<Node> {
+        d.images.extend(self.images);
+        d.raise_next_id(self.next_id);
+        self.spent.put_back();
+        self.baked
+    }
+
+    /// The anchors that the copies in it hold: what it holds more than `plain`, `n` baked without copies.
+    /// `None` when they don't fit in `room`.
+    fn copied_anchors(&self, d: &mut Document, n: &Node, plain: &Self, room: usize) -> Option<Held> {
+        // Both are counted with the images of both: a key is made from the content of its image.
+        d.images.extend(self.images.iter().chain(&plain.images).map(|(key, blob)| (key.clone(), blob.clone())));
+        let copied = |instances: &HashSet<NodeId>| {
+            let own = written_anchors(d, plain.baked.as_ref().unwrap_or(n), instances, usize::MAX);
+            // One anchor past the room tells that they don't fit.
+            let most = own.saturating_add(room);
+            written_anchors(d, self.baked.as_ref().unwrap_or(n), instances, most).saturating_sub(own)
+        };
+        let anchors = copied(&HashSet::new());
+        let held = (anchors <= room).then(|| {
+            let mut instances = HashSet::new();
+            walk_with_masks(n, &mut |n| {
+                if matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.id != NodeId(0) {
+                    instances.insert(n.id);
+                }
+            });
+            let in_instances = if instances.is_empty() { 0 } else { anchors.saturating_sub(copied(&instances)) };
+            Held { anchors, in_instances }
+        });
+        for key in self.images.keys().chain(plain.images.keys()) {
+            d.images.remove(key);
+        }
+        held
+    }
+}
+
+/// `n` baked by `bake` in `d`, with its copies counted. When they don't fit with the baked steps of its
+/// blends, those blends keep their baked keys instead ([`KEYS_ALONE`]), so that the copies in the keys can
+/// fit. When they don't fit then either, it is baked without copies ([`with_copied_anchor_limit`]).
 pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -> Option<Node>) -> Option<Node> {
     if INSIDE.get() || COUNTING.with(|c| c.borrow().is_none()) || holds_members(n) {
         return bake(d);
@@ -447,65 +521,47 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
     }
     let _inside = Inside::enter();
     let _masks = FreshMasks::enter();
-    let Some((object, room, limit)) = counting(|c| {
+    let Some((object, room, limit, keys_alone)) = counting(|c| {
         let object = c.next(n.id);
-        (object, c.room(object), c.limit)
+        (object, c.room(object), c.limit, c.keys_alone())
     }) else {
         return bake(d);
     };
     let (first_id, spent) = (d.peek_next_id(), Spent::now());
+    let flags = (Flag::set(&STEPS_BAKED, false), Flag::set(&KEYS_ALONE, keys_alone));
     let ((baked, made), images) = noting_images(d, |d| with_copy_room_of(room, limit, || bake(d)));
+    let steps_baked = STEPS_BAKED.get();
+    drop(flags);
     if !made.copied && !made.cut {
         counting(|c| c.keep(object, Some(Held::default())));
         return baked;
     }
-    // The form without copies is baked in the document as it was, which is put back rather than copied
-    // before: a bake only takes ids of it and adds recolored images to it.
-    let (next_id, whole) = (d.peek_next_id(), Spent::since(&spent));
-    let images: BTreeMap<_, _> = images.iter().filter_map(|key| d.images.remove_entry(key)).collect();
-    d.take_back_ids(first_id);
-    spent.put_back();
-    let (plain, plain_images) = {
+    // Each form is baked in the document as it was.
+    let whole = Form::take_out(d, (baked, images), (first_id, &spent));
+    let plain = {
+        let _keys = Flag::set(&KEYS_ALONE, keys_alone);
         let _masks = FreshMasks::enter();
-        noting_images(d, |d| without_copies(|| bake(d)))
+        let baked = noting_images(d, |d| without_copies(|| bake(d)));
+        Form::take_out(d, baked, (first_id, &spent))
     };
-    // Both are counted with the images of both: a key is made from the content of its image.
-    let whole_images: HashSet<String> = images.keys().cloned().collect();
-    d.images.extend(images);
-    let copied = |instances: &HashSet<NodeId>| {
-        let own = written_anchors(d, plain.as_ref().unwrap_or(n), instances, usize::MAX);
-        // One anchor past the room tells that they don't fit.
-        let most = own.saturating_add(room);
-        written_anchors(d, baked.as_ref().unwrap_or(n), instances, most).saturating_sub(own)
-    };
-    let copies = (!made.cut).then(|| copied(&HashSet::new())).filter(|anchors| *anchors <= room).map(|anchors| {
-        let mut instances = HashSet::new();
-        walk_with_masks(n, &mut |n| {
-            if matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.id != NodeId(0) {
-                instances.insert(n.id);
-            }
-        });
-        let in_instances = if instances.is_empty() { 0 } else { anchors.saturating_sub(copied(&instances)) };
-        Held { anchors, in_instances }
-    });
+    let mut copies = if made.cut { None } else { whole.copied_anchors(d, n, &plain, room) };
+    let mut kept = whole;
+    let give_way = copies.is_none() && steps_baked;
+    if give_way {
+        let _keys = Flag::set(&KEYS_ALONE, true);
+        let _masks = FreshMasks::enter();
+        let ((baked, made), images) = noting_images(d, |d| with_copy_room_of(room, limit, || bake(d)));
+        kept = Form::take_out(d, (baked, images), (first_id, &spent));
+        copies = if made.cut { None } else { kept.copied_anchors(d, n, &plain, room) };
+    }
     counting(|c| {
+        // Copies that fit once the steps gave way leave later objects the room that they don't take.
         if copies.is_none() {
             c.refused = c.refused.saturating_add(room);
+        } else if give_way {
+            c.steps_refused = c.steps_refused.saturating_add(room);
         }
         c.keep(object, copies);
     });
-    // What the form that is dropped added to the document goes with it.
-    if copies.is_none() {
-        for key in whole_images.difference(&plain_images) {
-            d.images.remove(key);
-        }
-        return plain;
-    }
-    for key in plain_images.difference(&whole_images) {
-        d.images.remove(key);
-    }
-    d.take_back_ids(next_id);
-    d.raise_next_id(next_id);
-    whole.put_back();
-    baked
+    if copies.is_some() { kept.put_back(d) } else { plain.put_back(d) }
 }

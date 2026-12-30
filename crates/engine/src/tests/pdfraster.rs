@@ -1695,6 +1695,128 @@ fn pdf_warns_of_blends_that_a_groups_inner_glow_makes_an_image_lose_in_its_membe
     }
 }
 
+/// Does a PDF warn of a lost blend mode when `n`, or a group that holds it, has an Inner Glow of `mode`
+/// in `d`?
+fn glow_loses_blend(mut d: Document, n: Node, mode: &str, in_group: bool) -> bool {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+
+    let glow = Effect { id: "stylize.innerGlow".into(), params: json!({"mode": mode, "color": "#888888", "blur": 4, "opacity": 75}), visible: true };
+    let n = if in_group { Node::group(d.alloc_id(), vec![Arc::new(n)]) } else { n };
+    add(&mut d, with(n, glow));
+    export_pdf_with_report(&d, &Default::default()).unwrap().warnings.iter().any(|w| w == BLENDS_LOST)
+}
+
+/// An Inner Glow with a blend mode blends with the art behind a mesh through its translucent points,
+/// and with the art behind type inside the characters that have a stroke and no fill. Spaces draw no
+/// such characters, and a tab only those of its leader.
+#[test]
+fn pdf_warns_of_blends_that_the_inner_glow_of_a_mesh_or_of_stroked_type_loses() {
+    for in_group in [false, true] {
+        for (opacity, mode, warned) in [(1.0, "multiply", false), (0.5, "multiply", true), (0.5, "normal", false)] {
+            let mut d = over_blue_square(false).0;
+            let mut points: Vec<_> = vectorcraft_doc::live::grid_points(Rect::new(50.0, 50.0, 110.0, 130.0), 1, 1)
+                .into_iter()
+                .map(|p| vectorcraft_doc::MeshPoint::new(p, Color::BLACK, 1.0, Default::default()))
+                .collect();
+            points[0].opacity = opacity;
+            let mesh = Node::new(d.alloc_id(), NodeKind::Mesh(vectorcraft_doc::GradientMesh { rows: 1, cols: 1, points }));
+            assert_eq!(glow_loses_blend(d, mesh, mode, in_group), warned, "a mesh point at {opacity}, {mode} glow, in a group {in_group}");
+        }
+        // Whether the letter is filled, what follows it with a stroke and no fill, the leader of the
+        // tab stop, and the glow.
+        for (filled, after, leader, mode, warned) in [
+            (true, "", "", "multiply", false),
+            (true, " \n", "", "multiply", false),
+            (true, "\t", "", "multiply", false),
+            (true, "\t", ". ", "multiply", true),
+            (true, " \n", ". ", "multiply", false),
+            (true, "H", "", "multiply", true),
+            (false, "", "", "multiply", true),
+            (false, "", "", "normal", false),
+        ] {
+            let (d, mut n) = over_blue_square(true);
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.para.tabs = vec![vectorcraft_doc::TabStop { position: 60.0, align: Default::default(), leader: leader.into(), align_on: '.' }];
+            let style = &mut t.runs[0].style;
+            (style.stroke, style.stroke_width) = (Paint::solid(Color::BLACK), 2.0);
+            let stroked = style.clone();
+            if filled {
+                style.fill = Paint::solid(Color::BLACK);
+            }
+            if !after.is_empty() {
+                t.runs.push(vectorcraft_doc::TextRun::new(after, stroked));
+            }
+            let what = format!("filled type {filled}, stroked {after:?} after it, leader {leader:?}, {mode} glow, in a group {in_group}");
+            assert_eq!(glow_loses_blend(d, n, mode, in_group), warned, "{what}");
+        }
+    }
+}
+
+/// The Inner Glow of a placed document paints in its whole frame. It blends with the art behind the
+/// document unless an opaque background of the file covers the frame, as the blend modes in the file do.
+#[test]
+fn pdf_warns_of_blends_that_the_inner_glow_of_a_placed_document_loses() {
+    use vectorcraft_color::BlendMode::{Multiply, Normal};
+    use vectorcraft_doc::{LinkInfo, PlacedDocument, placed_document};
+
+    let frame = Rect::new(0.0, 0.0, 60.0, 80.0);
+    let corner = Rect::new(10.0, 10.0, 30.0, 30.0);
+    let check = |mut d: Document, source: Document, art: Node, mode: &str, warned: bool, what: &str| {
+        let p = PlacedDocument {
+            link: LinkInfo::new("glowing.vectorcraft"),
+            key: format!("engine-glowing-placed-{what}"),
+            bounding: false,
+            page_box: Default::default(),
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::translate((50.0, 50.0)),
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![48]);
+        placed_document::prime(&p, blob.bytes.clone(), (source, art, frame));
+        d.images.insert(p.key.clone(), blob);
+        let placed = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+        for in_group in [false, true] {
+            assert_eq!(glow_loses_blend(d.clone(), placed.clone(), mode, in_group), warned, "{what}, in a group {in_group}");
+        }
+    };
+    // Whether the lowest object is a clipping path, its box and opacity, and the blend modes of its
+    // fill, the object above it, and the glow.
+    for (clip, lowest, opacity, [fill, blend], mode, warned) in [
+        (false, frame, 1.0, [Normal, Multiply], "multiply", false),
+        (false, frame, 1.0, [Multiply, Normal], "normal", true),
+        (false, frame, 0.5, [Normal, Normal], "multiply", true),
+        (false, frame, 0.5, [Normal, Normal], "normal", false),
+        (false, corner, 1.0, [Normal, Normal], "multiply", true),
+        (false, corner, 1.0, [Normal, Normal], "normal", false),
+        (false, corner, 1.0, [Normal, Multiply], "normal", true),
+        (true, frame, 1.0, [Normal, Normal], "multiply", false),
+        (true, frame, 1.0, [Multiply, Normal], "multiply", true),
+        (true, frame, 0.5, [Normal, Normal], "multiply", true),
+    ] {
+        let mut source = Document::new(60.0, 80.0);
+        let mut back = rect(&mut source, lowest, Color::rgb(1.0, 1.0, 0.0));
+        back.opacity = opacity;
+        back.appearance.fill_mut().unwrap().blend = fill;
+        back.set_clipping_path(clip);
+        let mut over = rect(&mut source, corner, Color::BLACK);
+        over.blend = blend;
+        let art = Node::new(source.alloc_id(), NodeKind::Group { children: vec![Arc::new(back), Arc::new(over)], clip });
+        let what = format!("{lowest:?} at {opacity}, {fill:?} fill, {blend:?} over it, {mode} glow, clipping path {clip}");
+        check(over_blue_square(false).0, source, art, mode, warned, &what);
+    }
+    for (mime, bytes, warned) in [("image/png", png(60, 80), false), ("image/jpeg", vec![0xff, 0xd8], true)] {
+        let mut source = Document::new(60.0, 80.0);
+        source.images.insert("pic".into(), ImageBlob::new(mime, bytes));
+        let image =
+            ImageObject { key: "pic".into(), width: 60, height: 80, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let back = Node::new(source.alloc_id(), NodeKind::Image(Box::new(image)));
+        let over = rect(&mut source, corner, Color::BLACK);
+        let art = Node::group(source.alloc_id(), vec![Arc::new(back), Arc::new(over)]);
+        check(over_blue_square(false).0, source, art, "multiply", warned, mime);
+    }
+}
+
 /// An effect of the object that changes its art draws all its fills and strokes in one image. Their
 /// blend modes are lost in it under an Inner Glow. Under a blur of the object they stay inside the
 /// object on the canvas too.
@@ -1773,6 +1895,67 @@ fn pdf_warns_once_of_blend_modes_an_image_loses() {
         }
         let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
         assert_eq!(r.warnings, vec![crate::cmd::rasterfx::BLENDS_LOST; usize::from(blur_first)], "on the fill: {on_fill}, blur first: {blur_first}");
+    }
+}
+
+/// The export says that images lose a blend mode only when the exported artboard shows one of them. The
+/// image of a blurred symbol instance shows the symbol's live art, and the images in it that Transform
+/// effects move, which are made first.
+#[test]
+fn pdf_warns_of_lost_blend_modes_only_on_the_artboards_that_show_them() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+    use vectorcraft_doc::{Artboard, PatternDef};
+
+    let multiply = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    let rasterize = Effect { id: effects::RASTERIZE.into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true };
+    let moved = |by: f64| Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true };
+    let image = vec![blur(), multiply.clone()];
+    let moved_image = vec![rasterize, multiply.clone(), moved(5.0)];
+    let to_second = Affine::translate((300.0, 0.0));
+    for (what, own, shown) in [
+        ("on the first artboard", image.clone(), [true, false]),
+        ("moved to the second artboard", vec![moved(300.0), blur(), multiply], [false, true]),
+        ("in an unused symbol", image.clone(), [false, false]),
+        ("in a symbol on the second artboard", image.clone(), [false, true]),
+        ("in a pattern on the second artboard", image.clone(), [false, true]),
+        ("in a blurred symbol", image, [false, false]),
+        ("in a blurred symbol", moved_image.clone(), [true, false]),
+        ("in a blurred group", moved_image, [true, false]),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let second = Artboard { id: 2, rect: Rect::new(300.0, 0.0, 500.0, 200.0), ..d.artboards[0].clone() };
+        d.artboards.push(second);
+        let mut n = rect(&mut d, Rect::new(20.0, 20.0, 50.0, 50.0), Color::rgb(0.2, 0.4, 0.9));
+        n.appearance.effects = own.clone();
+        if what.contains("symbol") {
+            d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(n), dynamic: false });
+            let xf = if what.ends_with("second artboard") { to_second } else { Affine::IDENTITY };
+            n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf });
+        } else if what.contains("pattern") {
+            let tile = Rect::new(0.0, 0.0, 70.0, 70.0);
+            d.patterns.push(PatternDef { tile, ..PatternDef::new("Art", vec![Arc::new(n)]) });
+            n = rect(&mut d, Rect::new(310.0, 10.0, 450.0, 150.0), Color::BLACK);
+            let paint = Paint::Pattern { pattern: "Art".into(), xf: Affine::IDENTITY };
+            n.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+        } else if what.contains("group") {
+            n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+        }
+        if what.contains("blurred") {
+            n = with(n, blur());
+        }
+        if !what.contains("unused") {
+            add(&mut d, n);
+        }
+        // Each artboard shows an object of its own.
+        for x in [160.0, 460.0] {
+            let beside = rect(&mut d, Rect::new(x, 160.0, x + 20.0, 180.0), Color::BLACK);
+            add(&mut d, beside);
+        }
+        let warned = [0, 1].map(|artboard| {
+            let opts = vectorcraft_pdf::PdfOptions { artboards: Some(vec![artboard]), ..Default::default() };
+            export_pdf_with_report(&d, &opts).unwrap().warnings.iter().any(|w| w == BLENDS_LOST)
+        });
+        assert_eq!(warned, shown, "{what}: {own:?}");
     }
 }
 

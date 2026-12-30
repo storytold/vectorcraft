@@ -1804,6 +1804,7 @@ impl Reader<'_> {
             }
             // The story of linked areas is all in the first frame, which places its patterns.
             super::ops::place_character_patterns(&mut obj.runs, obj.xf.inverse());
+            self.type_in_layer |= matches!(obj.kind, TextKind::Area { .. });
             let mut node = self.new_node(NodeKind::Text(Box::new(obj)), &t.gs);
             node.opacity = t.gs.opacity;
             node.blend = t.gs.blend;
@@ -1821,16 +1822,13 @@ impl Reader<'_> {
         // of linked areas are one mask: they become one clipping path when the container around them
         // closes ([`Reader::group_linked_type`]). The art of opacity masks, symbols and patterns is
         // outside the layers, where the story isn't laid out through its frames: they don't clip there.
-        // Neither do painted ones that define a mask over several layers, each of which has a copy of
-        // the mask. Type masks can move out of visible
-        // wraparound text when it ends ([`Reader::end_wraparound`]). Type in a compound path, or in groups in one, is
-        // one clipping path with its paths when the compound path ends ([`Reader::type_shape`]), where the
-        // frames of linked areas are one part. The frames up to the clipping group or opacity mask's art
-        // are checked, a group in either included.
+        // Type masks can move out of visible wraparound text when it ends ([`Reader::end_wraparound`]).
+        // Type in a compound path, or in groups in one, is one clipping path with its paths when the
+        // compound path ends ([`Reader::type_shape`]), where the frames of linked areas are one part. The
+        // frames up to the clipping group or opacity mask's art are checked, a group in either included.
         let mut around = self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Clip | Kind::Mask | Kind::Layer(_)));
         let in_compound = around.any(|f| matches!(f.kind, Kind::Compound));
-        let copied = self.defines_multi_mask() && nodes.iter().any(|(n, unread)| *unread || is_painted(n));
-        let one_clip = frames.len() == 1 || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some() || copied);
+        let one_clip = frames.len() == 1 || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some());
         let clips = t.clips && one_clip && !areas_left_out && (!in_compound || self.in_plain_compound());
         if t.clips && !clips {
             self.type_unclipped();

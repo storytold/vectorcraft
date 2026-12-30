@@ -5,6 +5,7 @@ use craft::ui::testing::Fixture;
 use craft::ui::testing::focus::{AccessActionKind, primary_button};
 use egui::{Key, Modifiers};
 use vectorcraft_engine::Session;
+use vectorcraft_plugins::steady::{SteadyPlugins, steady_plugins};
 use vectorcraft_text::test_fonts::{SteadyFonts, steady_fonts};
 
 use super::*;
@@ -13,8 +14,8 @@ use super::*;
 struct Window {
     app: Rc<RefCell<VectorcraftApp>>,
     fx: Fixture,
-    /// Another test's font change would set the copies again between a press and its release.
-    _steady: SteadyFonts,
+    /// Keeps other tests from changing the fonts or picture cache key between frames.
+    _steady: (SteadyFonts, SteadyPlugins),
 }
 
 impl Window {
@@ -27,7 +28,7 @@ impl Window {
 
     /// Opens a comparison before its first frame.
     fn open(mut app: VectorcraftApp, fonts: Value) -> Self {
-        let steady = steady_fonts(FontDb::global());
+        let steady = (steady_fonts(FontDb::global()), steady_plugins());
         app.run("type.compareFonts", json!({"fonts": fonts})).unwrap();
         let app = Rc::new(RefCell::new(app));
         let shown = Rc::clone(&app);
@@ -328,7 +329,6 @@ fn a_font_is_kept_only_once_it_shows() {
 #[test]
 fn opening_and_each_failed_render_are_announced_once() {
     let (app, _) = app("Compare");
-    let _steady = vectorcraft_text::test_fonts::steady_fonts(FontDb::global());
     let mut window = Window::open(app, two());
     {
         let mut app = window.app();
@@ -579,11 +579,14 @@ fn cards_follow_the_room_on_the_artboard() {
     assert!(column[1].top() > column[0].bottom() && column[2].top() > column[1].bottom());
 }
 
-/// A copy's picture is drawn again when the view zooms or turns, and not when it pans.
+/// A copy's picture is drawn again when the view zooms or turns or a plug-in is installed, and not when it pans.
 #[test]
 fn a_pan_keeps_the_pictures() {
+    use vectorcraft_plugins::{registry, wat as tpl};
+
     let (app, _) = app("Compare");
-    let _steady = vectorcraft_text::test_fonts::steady_fonts(FontDb::global());
+    let fonts = steady_fonts(FontDb::global());
+    let _plugins = steady_plugins();
     let mut comparison = FontComparison::new(&app, &json!({"fonts": two()})).unwrap();
     assert!(comparison.set_next() && comparison.set_next() && comparison.ready());
     let key = PictureKey { serial: comparison.serial, copy: 0 };
@@ -592,6 +595,24 @@ fn a_pan_keeps_the_pictures() {
     assert_eq!(revision(Affine::translate((40.0, 7.0))), still);
     assert_ne!(revision(Affine::scale(2.0)), still);
     assert_ne!(revision(Affine::rotate(0.5)), still);
+    let id = "test.ui.compare.picture";
+    let effect = wat::parse_str(tpl::module(&tpl::manifest(id, "effect", "{}"), tpl::ECHO, "", 1)).unwrap();
+    // The install waits for the plug-in guards of the other tests, and one of them may be waiting to
+    // change the fonts. A font change between the two readings would also redraw the picture, so those
+    // readings are taken again.
+    drop(fonts);
+    let (before, installed) = (0..100)
+        .find_map(|_| {
+            let fonts = vectorcraft_text::layout_inputs();
+            let before = revision(Affine::IDENTITY);
+            registry::install_bytes(&effect).unwrap();
+            let installed = revision(Affine::IDENTITY);
+            let same_fonts = vectorcraft_text::layout_inputs() == fonts;
+            assert!(registry::remove(id));
+            same_fonts.then_some((before, installed))
+        })
+        .expect("the fonts settle");
+    assert_ne!(installed, before, "a plug-in was installed");
 }
 
 /// The pictures are converted into the monitor's profile as the canvas is.
@@ -600,7 +621,7 @@ fn the_pictures_follow_the_monitor_profile() {
     // A round letter has edge pixels of every coverage.
     let (mut app, _) = app("O");
     app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
-    let _steady = vectorcraft_text::test_fonts::steady_fonts(FontDb::global());
+    let _steady = (steady_fonts(FontDb::global()), steady_plugins());
     let mut comparison = FontComparison::new(&app, &json!({"fonts": two()})).unwrap();
     assert!(comparison.set_next());
     let key = PictureKey { serial: comparison.serial, copy: 0 };

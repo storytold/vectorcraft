@@ -339,7 +339,7 @@ fn counting_pages_limits_the_combined_decoded_size_of_object_streams() {
     }
     table.bounds.insert(bytes.len() as u64);
     let file = Source::Borrowed(&bytes);
-    let mut objects = PageObjects { file, table: &table, packs: HashMap::new(), room: first.len() + second.len() - 1 };
+    let mut objects = PageObjects { file, table: &table, packs: HashMap::new(), room: first.len() + second.len() - 1, list_room: MAX_DECODED };
     assert!(matches!(objects.packed(5, 3, 0).unwrap().kind, Kind::Page));
     assert!(matches!(objects.packed(5, 3, 0).unwrap().kind, Kind::Page));
     assert_eq!(objects.room, second.len() - 1);
@@ -550,6 +550,43 @@ fn a_canceled_read_is_an_error() {
     token.cancel();
     let read = on_disk(&two_pages(), |file| scope(&token, None, || excerpt(Source::File(file), |_| Some(vec![0]))));
     assert!(matches!(read, Err(SourceError::Cancelled)));
+}
+
+/// Numbers that name one offset of an object stream share one read of it and one list of its references.
+#[test]
+fn objects_at_one_offset_are_read_once() {
+    let pack = Pack { count: 3, first: 12, coding: Coding { flate: false, row: None } };
+    let data = b"1 0 2 0 3 8 [4 0 R] [5 0 R]";
+    let of_file: Vec<Object> = pack.objects(data, &[(1, 0), (2, 1), (3, 2)]).unwrap().into_iter().map(|(_, object)| object).collect();
+    let mut decoded = DecodedPack { pack, data: data.to_vec(), index: pack.index(data).unwrap(), read: AtOffsets::new() };
+    let mut room = MAX_DECODED;
+    let of_pages: Vec<Object> = [(1, 0), (2, 1), (3, 2)].into_iter().map(|(number, at)| decoded.object(number, at, &mut room).unwrap()).collect();
+    for objects in [of_file, of_pages] {
+        let [first, same, other] = &objects[..] else { panic!("three objects are read") };
+        assert_eq!([&first.refs[..], &same.refs[..], &other.refs[..]], [[4], [4], [5]]);
+        assert!(Rc::ptr_eq(&first.refs, &same.refs) && !Rc::ptr_eq(&first.refs, &other.refs));
+        let all = Objects::from([(1, first.clone()), (2, same.clone()), (3, other.clone())]);
+        assert_eq!(reference_lists(&all).count(), 2);
+    }
+}
+
+/// Offsets in the space before an object all lead to it. The lists read at each are held up to a limit, and
+/// past it an object is read each time it is asked for.
+#[test]
+fn the_lists_of_objects_at_many_offsets_are_held_up_to_a_limit() {
+    let pack = Pack { count: 3, first: 12, coding: Coding { flate: false, row: None } };
+    let data = b"1 0 2 1 3 2   <</Type /Pages /Kids [4 0 R 5 0 R]>>";
+    let mut decoded = DecodedPack { pack, data: data.to_vec(), index: pack.index(data).unwrap(), read: AtOffsets::new() };
+    let one = decoded.object(1, 0, &mut 0).unwrap().list_bytes();
+    assert_eq!(one, 4 * size_of::<u32>(), "the kids and the references");
+    assert_eq!(decoded.read.len(), 0);
+    let mut room = 2 * one + 1;
+    for _ in 0..2 {
+        for (number, at) in [(1, 0), (2, 1), (3, 2)] {
+            assert_eq!(decoded.object(number, at, &mut room).unwrap().refs[..], [4, 5]);
+        }
+        assert_eq!((decoded.read.len(), room), (2, 1));
+    }
 }
 
 /// Cancellation stops both reading a pack's index and looking up the wanted objects.

@@ -49,7 +49,9 @@ pages describe it.
   for the type it leaves (keyed by document, object and effect), and switching back seeds them again, but only
   the settings the type left does not take: shared settings such as rotation stay as the conversion left them,
   and lights and mapped graphics stay with the conversion. The memory lasts while the document is open. One
-  click is one undo step, and an object whose effect already has the type does not change.
+  click is one undo step, and an object whose effect already has the type does not change. Selected members of a
+  compound path or compound shape stand for the compound that draws them, here and in the rest of the panel. A member
+  targeted by its circle in the Layers panel keeps its own settings.
 - **Render Settings › Wireframe**, under the object types, draws each selected 3D object as the edges of its
   faces instead of its shaded surface, as the public
   [Render 3D vector artwork](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/render-3d-vector-artwork.html)
@@ -953,6 +955,9 @@ These rules are VectorCraft's own:
   paints in the parts take up to 256 MiB per object, apart from those of the surfaces). Commands refuse a graphic
   past either limit. A loaded file
   draws the object without a graphic past the first limit, and without all of its graphics past the second.
+  When the painted surfaces of Extrude & Bevel or Rotate that carry the graphics are themselves past a limit, such as
+  the 256 MiB that the copies of their paints take together, a loaded file draws the object without the 3D effect and
+  its graphics, and commands refuse the graphics.
 - A hollow Extrude & Bevel has no caps, so the graphics on its caps are not drawn until Cap is turned on again,
   and `threeD.mapGraphic` refuses to map a new one onto a cap; its side takes graphics. With a depth of 0 the object
   is a plane, and `threeD.mapGraphic` maps graphics onto its front only. Changing between Extrude, Plane, Revolve

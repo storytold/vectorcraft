@@ -1052,7 +1052,7 @@ fn set_handle_remove_and_insert_anchor_refuse_a_bad_with() {
         ("path.removeAnchor", remove(json!([{"id": ids[1], "anchors": [[0, 9]]}])), "with[0]: no such anchor"),
         ("path.removeAnchor", remove(json!([{"id": ids[1]}])), "`anchors` must be an array"),
         ("path.removeAnchor", remove(json!([{"id": locked, "anchors": [[0, 0]]}])), "is locked, hidden"),
-        ("path.insertAnchor", bad_t, "`t` must be a number from 0 to 1"),
+        ("path.insertAnchor", bad_t, "`t` must be from 0 to 1, not 1.5"),
         ("path.insertAnchor", insert(json!([{"id": ids[1], "segment": 3, "t": 1.5}])), "with[0]: `t` must be"),
         ("path.insertAnchor", insert(json!([{"id": ids[1], "segment": 3, "t": 0.5, "reversed": true}])), "with[0]: `t` and `reversed`"),
         ("path.insertAnchor", insert(json!([{"id": ids[1]}])), "with[0]: missing segment"),

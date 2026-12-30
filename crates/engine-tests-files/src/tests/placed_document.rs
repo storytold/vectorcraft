@@ -3517,6 +3517,79 @@ fn documents_that_place_each_other_dont_loop() {
     }
 }
 
+/// Two placed pages relinked, one call each, to a file that has only one of them: the file is read
+/// ahead for both calls, and only the call for the page it lacks fails.
+#[test]
+fn a_page_missing_from_a_file_read_ahead_fails_only_its_own_relink() {
+    let dir = Folder::new("placed-relink-ahead-pages");
+    let (two, one) = (dir.file("two.ai"), dir.file("one.ai"));
+    for (path, art) in [(&two, pdf_artwork(&[RED, BLUE], 0)), (&one, pdf_artwork(&[BLUE], 0))] {
+        write(path, &cmd::fileio::encode_all(&art, "ai", &json!({"pdfCompatible": true})).unwrap().files[0].1);
+    }
+    let mut s = session();
+    let ids = [1, 2].map(|page| {
+        let r = s.execute("file.place", &json!({"path": two, "link": true, "page": page, "at": [200, 150]})).unwrap();
+        r["ids"][0].as_u64().unwrap()
+    });
+    let calls = ids.map(|id| json!({"ids": [id], "path": one}));
+    let read = s.prepare_relink(&calls).unwrap().read().unwrap();
+    s.hand_in_relink(Some(read));
+    assert_eq!(s.execute("links.relink", &calls[0]).unwrap()["relinked"], json!([ids[0]]));
+    let e = s.execute("links.relink", &calls[1]).unwrap_err().to_string();
+    assert!(e.contains("page 2"), "{e}");
+}
+
+#[test]
+fn a_relink_uses_the_page_read_ahead_after_the_missing_page_object_is_deleted() {
+    let dir = Folder::new("placed-relink-ahead-page-left");
+    let (two, one) = (dir.file("two.ai"), dir.file("one.ai"));
+    for (path, art) in [(&two, pdf_artwork(&[RED, BLUE], 0)), (&one, pdf_artwork(&[BLUE], 0))] {
+        write(path, &cmd::fileio::encode_all(&art, "ai", &json!({"pdfCompatible": true})).unwrap().files[0].1);
+    }
+    let mut s = session();
+    let ids = [1, 2].map(|page| {
+        let r = s.execute("file.place", &json!({"path": two, "link": true, "page": page, "at": [200, 150]})).unwrap();
+        r["ids"][0].as_u64().unwrap()
+    });
+    let job = s.prepare_relink(&[json!({"ids": ids, "path": one})]).unwrap();
+    let call = job.calls()[0].clone();
+    let read = job.read().unwrap();
+    s.execute("edit.clear", &json!({"ids": [ids[1]]})).unwrap();
+    std::fs::remove_file(&one).unwrap();
+    s.hand_in_relink(Some(read));
+    let left = s.relink_left(&call, &Default::default()).unwrap();
+    assert_eq!(s.execute("links.relink", &left).unwrap()["relinked"], json!([ids[0]]));
+    let p = placed(&s, NodeId(ids[0]));
+    assert_eq!((p.link.path.as_str(), p.link.page), (one.as_str(), Some(1)));
+}
+
+/// A file that could not be opened ahead of a relink is not opened again for the objects that are left,
+/// which show fewer pages than those it was prepared for.
+#[test]
+fn a_file_that_could_not_be_opened_ahead_fails_the_relink_of_the_pages_left() {
+    let dir = Folder::new("placed-relink-ahead-unopened");
+    let (two, one) = (dir.file("two.ai"), dir.file("one.ai"));
+    let ai = |pages: &[[u8; 3]]| cmd::fileio::encode_all(&pdf_artwork(pages, 0), "ai", &json!({"pdfCompatible": true})).unwrap().files.remove(0).1;
+    write(&two, &ai(&[RED, BLUE]));
+    let mut s = session();
+    let ids = [1, 2].map(|page| {
+        let r = s.execute("file.place", &json!({"path": two, "link": true, "page": page, "at": [200, 150]})).unwrap();
+        r["ids"][0].as_u64().unwrap()
+    });
+    let job = s.prepare_relink(&[json!({"ids": ids, "path": one})]).unwrap();
+    let call = job.calls()[0].clone();
+    let read = job.read().unwrap();
+    write(&one, &ai(&[BLUE]));
+    s.execute("edit.clear", &json!({"ids": [ids[1]]})).unwrap();
+    s.hand_in_relink(Some(read));
+    let left = s.relink_left(&call, &Default::default()).unwrap();
+    let e = s.execute("links.relink", &left).unwrap_err().to_string();
+    assert!(e.contains("one.ai"), "{e}");
+    assert_eq!(placed(&s, NodeId(ids[0])).link.path, two);
+    s.hand_in_relink(None);
+    assert_eq!(s.execute("links.relink", &left).unwrap()["relinked"], json!([ids[0]]));
+}
+
 #[test]
 fn what_cant_be_placed_linked_is_an_error() {
     let dir = Folder::new("placed-errors");
@@ -8984,6 +9057,7 @@ fn flattening_regression_freeform_point_coverage_preserves_color_pass() {
                         color: Color::rgb8(200, 30, 30),
                         opacity,
                         spread: 1.0,
+                        selection_tag: 0,
                     }],
                     ..Default::default()
                 });

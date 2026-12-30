@@ -7,6 +7,10 @@ use vello_cpu::peniko::{BlendMode, Compose, Mix};
 
 use crate::images;
 
+mod file;
+pub(crate) use file::{FoundStack, WarpTiles};
+use file::{Look, StackPart, StackShown};
+
 /// Do the inks of an image object with `extras` show through the CMYK profile the image embeds
 /// ([`vectorcraft_doc::NodeExtras::embedded_profile`])? A CMYK document shows every image's inks
 /// through its own profile.
@@ -121,7 +125,10 @@ impl Renderer {
             // The pieces along the edges reach past the corners: the corners clip them.
             ctx.set_transform(f.view);
             ctx.push_layer(Some(edge), Some(BlendMode::new(Mix::Normal, Compose::SrcOver)), None, None, None);
-            for piece in vectorcraft_doc::image_quad::distorted_pieces(&art) {
+            let pieces = vectorcraft_doc::image_quad::distorted_pieces(&art);
+            let read = self.read_warp_tiles(f, pieces, true);
+            let outer = std::mem::replace(&mut self.in_warp_piece, true);
+            for piece in pieces {
                 let Some([clip, image]) = piece.children().map(Vec::as_slice) else { continue };
                 let (NodeKind::Path { path, .. }, NodeKind::Image(im)) = (&clip.kind, &image.kind) else { continue };
                 let region = (path.to_bezpath(), FillRule::NonZero);
@@ -136,6 +143,8 @@ impl Renderer {
                 self.draw_image_in(ctx, f, &shown, Some(&region), None, image.extras());
                 ctx.pop_layer();
             }
+            self.in_warp_piece = outer;
+            self.warp_tiles.truncate(read);
             ctx.pop_layer();
         }
         if let Some(bp) = &frame {
@@ -164,11 +173,12 @@ impl Renderer {
         // isn't marked: a dithered image mask shows its tone, and a stack's images draw alike. The
         // pieces of a warped image, each at its own scale, keep hard pixels throughout.
         let magnified = images::magnified(f.view * im.xf);
-        let hard_scale = magnified || tint.is_none() || self.in_warp_piece || extras.warp_piece;
+        let piece = self.in_warp_piece || extras.warp_piece;
+        let hard_scale = magnified || tint.is_none() || piece;
         let (pixelated, embedded) = (extras.pixelated && f.opts.hard_image_masks && hard_scale, shows_embedded(f.doc, extras));
         // All that shows of the image, when it is known to be less than what is in view.
         let clip = self.piece_clip.clone();
-        let spread = if self.in_warp_piece || extras.warp_piece { self.piece_spread(f) } else { 0.0 };
+        let spread = if piece { self.piece_spread(f) } else { 0.0 };
         let shows = area.map(|(path, _)| path).or(clip.as_ref()).map(|path| Area { path, spread });
         let rect = Rect::new(0.0, 0.0, im.width as f64, im.height as f64);
         // Outline mode draws the image's frame, and with Document Setup → Show Images in Outline
@@ -194,10 +204,10 @@ impl Renderer {
             self.stats.stacks_deferred += 1;
             return;
         }
-        let (stacked, hard) = match (stack, tint.clone()) {
-            (Some(stack), Some(_)) if mip_level(unit, side(im.width), side(im.height)) == 0 => (None, self.stack_bilevel(f, &stack)),
-            (Some(stack), Some(t)) => (self.stacked_pixmap(f, &stack, t, unit), false),
-            _ => (None, false),
+        let at_size = !in_stack || mip_level(unit, side(im.width), side(im.height)) == 0;
+        let StackShown { made: stacked, hard, own } = match (stack, tint.clone()) {
+            (Some(stack), Some(t)) => self.stack_shown(f, &StackPart { stack: &stack, im, area: shows, embedded }, t, unit, at_size),
+            _ => StackShown { own: true, ..Default::default() },
         };
         if self.made_stacks_only && self.stats.stacks_deferred > deferred {
             return;
@@ -226,15 +236,13 @@ impl Renderer {
         let mut full: Option<(images::ImageKey, Option<Arc<Pixmap>>)> = None;
         // Whether an image drawn from tiles of its file is black and white.
         let mut two_tones = false;
+        let look = Look { embedded, grey: outline, tint: tint.as_ref() };
         let shown = if let Some(pm) = stacked {
             Some(pm)
         } else if outline && !self.shows_outline_images(f) {
             None
-        } else if let Some(shown) = (!outline && !in_stack && !self.in_warp_piece && !extras.warp_piece)
-            .then(|| file_tiles(f, (im, shows), embedded, tint.as_ref(), unit, mips, self.threads))
-            .flatten()
-        {
-            two_tones = magnified && shown.is_some() && file_bilevel(f, im, embedded, preserved_stencil);
+        } else if let Some(shown) = own.then(|| self.file_tiles(f, (im, shows), look, (unit, mips), piece)).flatten() {
+            two_tones = magnified && shown.is_some() && self.file_bilevel(f, im, embedded, preserved_stencil);
             shown
         } else if f.opts.kept_images_only {
             let kept = self.nearest_kept(f, (im, shows), embedded, outline, tint.clone(), unit);
@@ -401,10 +409,6 @@ impl Renderer {
     /// A level kept is found by the stack's keys ([`Self::stack_keys`]), worked out once for all
     /// its images. One missing is made for every image of the stack at once, in one pass.
     fn stacked_pixmap(&mut self, f: &Frame, stack: &crate::stacked::Stack, tint: images::Tint, m: Affine) -> Option<Shown> {
-        let key = |keys: &crate::stacked::StackKeys, at: usize, tint: images::Tint, level: u8| {
-            let ((own, _), above) = (keys.own.get(at)?, keys.above.get(at)?);
-            Some(images::ImageKey { tint: Some(tint), mip: level, stack: *above, ..own.clone() })
-        };
         // Kept: found by the keys of the decoded pixels, without decoding or touching them.
         let mut charged = false;
         if let Some(keys) = self.stack_keys(f.doc, stack) {
@@ -415,9 +419,9 @@ impl Renderer {
                 return (1..=level)
                     .rev()
                     .chain(level + 1..=16)
-                    .find_map(|l| s.peek(&key(&keys, stack.at, tint.clone(), l)?).map(|pm| Shown::mip(pm, (w, h), l)));
+                    .find_map(|l| s.peek(&keys.mip_key(stack.at, tint.clone(), l)?).map(|pm| Shown::mip(pm, (w, h), l)));
             }
-            if let Some(pm) = lookup(&key(&keys, stack.at, tint.clone(), level)?, true) {
+            if let Some(pm) = lookup(&keys.mip_key(stack.at, tint.clone(), level)?, true) {
                 return Some(Shown::mip(pm, (w, h), level));
             }
             // Past the budget, nothing is decoded either.
@@ -454,7 +458,7 @@ impl Renderer {
         let keys = crate::stacked::StackKeys::new(own);
         let &(_, (w, h)) = keys.own.get(stack.at)?;
         let level = mip_level(m, w, h).max(1);
-        let wanted = key(&keys, stack.at, tint.clone(), level)?;
+        let wanted = keys.mip_key(stack.at, tint.clone(), level)?;
         if let Some(pm) = lookup(&wanted, true) {
             return Some(Shown::mip(pm, (w, h), level));
         }
@@ -467,7 +471,7 @@ impl Renderer {
         for (at, pm) in images::stacked(&pixels, &tints, level)?.into_iter().enumerate() {
             let Some(mut tint) = tints.get(at).cloned() else { continue };
             tint.direct = false;
-            let Some(k) = key(&keys, at, tint, level) else { continue };
+            let Some(k) = keys.mip_key(at, tint, level) else { continue };
             let pm = images::store().insert(k.clone(), Arc::new(pm));
             if k == wanted {
                 made = Some(Shown::mip(pm, (w, h), level));
@@ -540,27 +544,7 @@ impl Renderer {
                     undecodable.then_some(false)
                 }
                 None if f.opts.kept_images_only => None,
-                None => match self.image_pixmap(f.doc, &shown.key, shown.pixels.as_deref(), embedded, false, false) {
-                    Some((mut k, pm)) if self.charge_stack_work(u64::from(pm.width()) * u64::from(pm.height())) => {
-                        let b = images::bilevel(&pm, n.colorize_opaque());
-                        k.tint = n.colorize_opaque().then_some(images::Tint::OPAQUE);
-                        self.bilevel.insert(k, (b, stamp));
-                        Some(b)
-                    }
-                    Some(_) => {
-                        self.stats.stacks_deferred += 1;
-                        if self.rasterize_band.is_none()
-                            && let Some(memo) = self.stack_memo(stack)
-                        {
-                            memo.deferred = stamp;
-                        }
-                        None
-                    }
-                    // Pixels that can never be had are not black and white; pixels with no room to
-                    // be decoded now may be later, so the answer is not kept.
-                    None if self.noted_undecodable(f.doc, &shown.key, shown.pixels.as_deref()) => Some(false),
-                    None => None,
-                },
+                None => self.member_bilevel(f, stack, (n, &shown)),
             };
             match bilevel {
                 Some(true) => {}
@@ -579,6 +563,36 @@ impl Renderer {
             memo.bilevel = Some(all);
         }
         all
+    }
+
+    /// [`Self::stack_bilevel`] of member `n` of `stack` alone, which shows `shown`, found from its pixels
+    /// and kept: those of its file for an image read in tiles, whose copy of reduced size has shades of
+    /// its own. `None` when they can't be had now, or finding it is past the frame's budget.
+    fn member_bilevel(&mut self, f: &Frame, stack: &crate::stacked::Stack, (n, shown): (&Node, &vectorcraft_doc::ImageObject)) -> Option<bool> {
+        let (stamp, embedded, opaque) = (self.stamp, shows_embedded(f.doc, n.extras()), n.colorize_opaque());
+        let decoded = self.image_pixmap(f.doc, &shown.key, shown.pixels.as_deref(), embedded, false, false);
+        let Some((mut key, pm)) = decoded else {
+            // Pixels that can never be had are not black and white; pixels with no room to be decoded
+            // now may be later, so the answer is not kept.
+            return self.noted_undecodable(f.doc, &shown.key, shown.pixels.as_deref()).then_some(false);
+        };
+        let of_file = self.stack_file_pixels(f.doc, shown, embedded);
+        if !self.charge_stack_work(of_file.unwrap_or(u64::from(pm.width()) * u64::from(pm.height()))) {
+            self.stats.stacks_deferred += 1;
+            if self.rasterize_band.is_none()
+                && let Some(memo) = self.stack_memo(stack)
+            {
+                memo.deferred = stamp;
+            }
+            return None;
+        }
+        let bilevel = match of_file {
+            Some(_) => self.stack_file_bilevel(f.doc, shown, embedded, opaque)?,
+            None => images::bilevel(&pm, opaque),
+        };
+        key.tint = opaque.then_some(images::Tint::OPAQUE);
+        self.bilevel.insert(key, (bilevel, stamp));
+        Some(bilevel)
     }
 
     /// The key of the decoded pixels of `shown`, the image of stack member `n`, and their size
@@ -618,11 +632,17 @@ impl Renderer {
         if self.adjusts.contains_key(&derived) {
             return;
         }
+        let hash = self.adjusts.get(key).map_or(hash, |(_, source_hash, _)| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::hash::DefaultHasher::new();
+            (source_hash, hash).hash(&mut hasher);
+            hasher.finish()
+        });
         if self.adjusts.len() >= 1024 {
             self.adjusts.clear();
             self.fx_arts.clear();
         }
-        self.adjusts.insert(derived, (key.to_string(), hash, map.clone()));
+        self.adjusts.insert(derived, (key.to_string(), hash, Arc::new(map.clone())));
     }
 
     /// The pixels of image `key` (`own`, the pixels an image holds itself, a blob of `doc`, or a
@@ -658,12 +678,8 @@ impl Renderer {
                         let mut pm = (*src).clone();
                         let mut memo: HashMap<[u8; 4], [u8; 3]> = HashMap::new();
                         for px in pm.data_mut().iter_mut().filter(|p| p.a > 0) {
-                            let a = px.a as u32;
-                            let [r, g, b] = *memo.entry([px.r, px.g, px.b, px.a]).or_insert_with(|| {
-                                // Premultiplied to straight, adjusted, then premultiplied again.
-                                let straight = [px.r, px.g, px.b].map(|v| ((v as u32 * 255 + a / 2) / a).min(255) as u8);
-                                map.apply_rgb8(straight).map(|v| ((v as u32 * a + 127) / 255) as u8)
-                            });
+                            let [r, g, b] =
+                                *memo.entry([px.r, px.g, px.b, px.a]).or_insert_with(|| crate::paint::adjust_pixel(&map, [px.r, px.g, px.b], px.a));
                             (px.r, px.g, px.b) = (r, g, b);
                         }
                         let pm = images::store().insert(key.clone(), Arc::new(pm));
@@ -672,21 +688,7 @@ impl Renderer {
                 }
             }
         };
-        if !grey {
-            return Some((key, colour));
-        }
-        let key = images::ImageKey { grey: true, ..key };
-        if let Some(p) = lookup(&key, touch) {
-            return Some((key, p));
-        }
-        let mut pm = (*colour).clone();
-        for px in pm.data_mut() {
-            // The luma of premultiplied components is the premultiplied luma.
-            let l = (0.2126 * px.r as f32 + 0.7152 * px.g as f32 + 0.0722 * px.b as f32 + 0.5) as u8;
-            (px.r, px.g, px.b) = (l, l, l);
-        }
-        let pm = images::store().insert(key.clone(), Arc::new(pm));
-        Some((key, pm))
+        Some(if grey { grey_pixmap(key, &colour, touch) } else { (key, colour) })
     }
 
     /// The key [`Self::image_pixmap`] gives the pixels of image `key` (or `own`, `embedded`) and
@@ -768,6 +770,23 @@ impl Renderer {
             None => self.adjusts.get(key).is_some_and(|(src, ..)| self.noted_undecodable(doc, src, None)),
         }
     }
+}
+
+/// A greyscale copy of image pixels `colour` (kept as `key`), and its key in the shared store; `touch`
+/// marks it used there.
+fn grey_pixmap(key: images::ImageKey, colour: &Pixmap, touch: bool) -> (images::ImageKey, Arc<Pixmap>) {
+    let key = images::ImageKey { grey: true, ..key };
+    if let Some(p) = lookup(&key, touch) {
+        return (key, p);
+    }
+    let mut pm = colour.clone();
+    for px in pm.data_mut() {
+        // The luma of premultiplied components is the premultiplied luma.
+        let l = (0.2126 * px.r as f32 + 0.7152 * px.g as f32 + 0.0722 * px.b as f32 + 0.5) as u8;
+        (px.r, px.g, px.b) = (l, l, l);
+    }
+    let pm = images::store().insert(key.clone(), Arc::new(pm));
+    (key, pm)
 }
 
 /// A mip's size and pixel spacing on the original unit image. Rounding the size up must
@@ -1108,164 +1127,6 @@ fn window_pixmap(
     Shown { pm: Arc::new(out), level: window.level, at: window.at }
 }
 
-/// What shows of image `im`, drawn through `m` (unit square → device pixels), when it is kept at
-/// reduced size ([`crate::paint::drawn_in_tiles`]) and drawn larger than that: the tiles in view of its
-/// file's own pixels, with `mips` halved as [`mip_level`] says, each kept on its own. Those that aren't
-/// kept are read from the file in one pass. `None` to draw the copy of reduced size instead: for any
-/// other image, where that copy is as fine as the device pixels, for a tiny area, when there is no room
-/// for the tiles or they can't be read, and with [`RenderOptions::kept_images_only`] when one of them
-/// isn't kept. `Some(None)` after a cancel or when the preview read finds an undecodable image.
-///
-/// [`RenderOptions::kept_images_only`]: crate::RenderOptions::kept_images_only
-fn file_tiles(
-    f: &Frame,
-    (im, area): (&vectorcraft_doc::ImageObject, Option<Area>),
-    embedded: bool,
-    tint: Option<&images::Tint>,
-    m: Affine,
-    mips: bool,
-    threads: u16,
-) -> Option<Option<Shown>> {
-    let blob = f.doc.image_blob(im)?;
-    let (key, _, size) = blob_key_with(blob, embedded);
-    // Decoded at its own size.
-    if size.is_some_and(|(w, h)| (u32::from(w), u32::from(h)) == (im.width, im.height)) {
-        return None;
-    }
-    let crate::paint::Tiled { size: (w, h), reduced: (rw, rh), copy_bytes } = crate::paint::tiled_sizes(&blob.bytes)?;
-    let level = mip_level(m, w, h);
-    if (u64::from(rw) << level) >= u64::from(w) && (u64::from(rh) << level) >= u64::from(h) {
-        return None;
-    }
-    let mip = if mips { level } else { 0 };
-    let window = visible_tiles(f, im, area, ImageLevel::new((w, h), mip)).filter(|window| !window.tiny)?;
-    let most = u32::from(u16::MAX);
-    if window.size.0 > most || window.size.1 > most || window.cols[1] > most || window.rows[1] > most {
-        return None;
-    }
-    let tiles = Window::of_tiles(window.cols, window.rows, window.level);
-    let bytes = |(w, h)| u64::from(w) * u64::from(h) * 4;
-    let tile_bytes = bytes((tiles.size.0.min(images::TILE), tiles.size.1.min(images::TILE)));
-    let window_bytes = bytes(tiles.size) + bytes(window.size);
-    let room = crate::paint::decode_room();
-    if window_bytes > room || images::store().is_undecodable(&key.content) {
-        return None;
-    }
-    // An opaque tint is applied to the file's pixels before they are averaged, any other to the tiles.
-    let early = tint.filter(|t| t.paper.is_some());
-    let read_key =
-        |(col, row): (u32, u32)| images::ImageKey { tint: early.cloned(), mip, tile: Some((col as u16, row as u16)), own_grid: true, ..key.clone() };
-    let keep = !f.opts.kept_images_only;
-    // Where there is room for it, beside the table of a tint; the tiles are drawn without it too.
-    let previews = keep && f.opts.image_mips && size.is_none() && copy_bytes.saturating_add(256 * 3 * 4) <= crate::paint::decode_room();
-    let preview_failures = previews.then(crate::paint::DecodeMark::now);
-    if previews && preview_blocks_tiles(&key.content, || keep_preview(f, im, blob, embedded, tint, threads)) {
-        return Some(None);
-    }
-    let mut tiles: Vec<_> = window.tiles().map(|tile| (tile, lookup(&shown_key(f, read_key(tile), false, tint.cloned()), keep))).collect();
-    if tiles.iter().any(|(_, shown)| shown.is_none()) {
-        if !keep || tile_bytes * tile_conversion_copies(f, tint) > room - window_bytes {
-            return None;
-        }
-        // Held here until they are drawn, in case the store drops some for the others.
-        let mut read: HashMap<(u32, u32), Arc<Pixmap>> = HashMap::new();
-        let mut missing = Vec::new();
-        for (tile, _) in tiles.iter().filter(|(_, shown)| shown.is_none()) {
-            match lookup(&read_key(*tile), true) {
-                Some(pm) => {
-                    read.insert(*tile, pm);
-                }
-                None => missing.push(*tile),
-            }
-        }
-        if !missing.is_empty() {
-            let Some(made) = crate::paint::decode_tiles(&blob.bytes, mip, &missing, early) else {
-                return vectorcraft_doc::cancel::is_cancelled().then_some(None);
-            };
-            for (tile, pm) in missing.into_iter().zip(made) {
-                read.insert(tile, images::store().insert(read_key(tile), Arc::new(pm)));
-            }
-        }
-        for (tile, shown) in tiles.iter_mut().filter(|(_, shown)| shown.is_none()) {
-            let pm = read.remove(tile)?;
-            *shown = if early.is_some() { Some(pm) } else { shown_pixmap(f, read_key(*tile), pm, false, tint.cloned(), Some(blob)) };
-        }
-    }
-    let mut out = window.pixmap();
-    for (tile, shown) in tiles {
-        window.paste(&mut out, &*shown?, tile);
-    }
-    if let Some(failures) = preview_failures {
-        failures.restore();
-    }
-    let pm = Arc::new(out);
-    images::store().note_window(&pm);
-    Some(Some(Shown { pm, level: window.level, at: window.at }))
-}
-
-/// The extra pixmaps held at once while one file tile is converted.
-fn tile_conversion_copies(f: &Frame, tint: Option<&images::Tint>) -> u64 {
-    if let Some(tint) = tint {
-        return u64::from(tint.paper.is_none());
-    }
-    let ink = f.ink;
-    let copies = match ink {
-        Ink::Display | Ink::RichBlack | Ink::Proofed(_) => 0,
-        Ink::Cmy | Ink::K => 2,
-        _ => 1,
-    };
-    copies.max(u64::from(f.plates.is_some()) + u64::from(copies > 0))
-}
-
-/// A failed preview stops tile reads after a cancel or a permanent decode failure.
-fn preview_blocks_tiles(content: &str, keep: impl FnOnce() -> bool) -> bool {
-    !keep() && (vectorcraft_doc::cancel::is_cancelled() || images::store().is_undecodable(content))
-}
-
-/// Whether all pixels of image `im`, drawn from tiles of its file ([`file_tiles`]), are black and white
-/// once colorized ([`crate::paint::rows_bilevel`]), worked out once and kept as
-/// [`Renderer::image_bilevel`] keeps it. A frame that draws only kept pixels uses a kept answer, else
-/// `false`.
-fn file_bilevel(f: &Frame, im: &vectorcraft_doc::ImageObject, embedded: bool, preserved_stencil: bool) -> bool {
-    let Some(blob) = f.doc.image_blob(im) else { return false };
-    let (key, _, _) = blob_key_with(blob, embedded);
-    let key = images::ImageKey { own_grid: true, tint: preserved_stencil.then_some(images::Tint::OPAQUE), ..key };
-    let kept = images::store().kept_bilevel(&key);
-    if kept.is_some() || f.opts.kept_images_only {
-        return kept.unwrap_or(false);
-    }
-    let Some(bilevel) = crate::paint::rows_bilevel(&blob.bytes, preserved_stencil) else { return false };
-    images::store().keep_bilevel(key, bilevel);
-    bilevel
-}
-
-/// The most pixels of a side of the copy [`keep_preview`] keeps.
-const PREVIEW: f64 = 2048.0;
-
-/// Keep image `im` (`blob`) at reduced size, and a copy of that at most [`PREVIEW`] pixels a side as the
-/// frame shows it, for the frames that draw only kept images ([`Renderer::nearest_kept`]) until the tiles
-/// in their view are read. Whether the image could be decoded.
-fn keep_preview(
-    f: &Frame,
-    im: &vectorcraft_doc::ImageObject,
-    blob: &vectorcraft_doc::ImageBlob,
-    embedded: bool,
-    tint: Option<&images::Tint>,
-    threads: u16,
-) -> bool {
-    let opaque = tint.and_then(|t| reduced_opaque(f.doc, im, embedded, t));
-    let late = tint.filter(|_| opaque.is_none());
-    let Some((key, pm)) = opaque.unwrap_or_else(|| blob_pixmap_with(blob, embedded, true, threads)) else { return false };
-    let (w, h) = (f64::from(pm.width()), f64::from(pm.height()));
-    let scale = PREVIEW / w.max(h);
-    let drawn = key.tint.is_some();
-    let (key, pm) = image_mip(key, pm, Affine::scale_non_uniform(w * scale, h * scale));
-    if !drawn {
-        let _kept = shown_pixmap(f, key, pm, false, late.cloned(), Some(blob));
-    }
-    true
-}
-
 /// The key [`Renderer::draw_image_in`] gives the pixels it draws of image pixels `key`: in
 /// greyscale with `grey` (the outline view's) or colorized with `tint` as they are, else painted
 /// with the frame's ink and shown through its Separations Preview plates.
@@ -1312,7 +1173,7 @@ fn reduced_opaque(doc: &Document, im: &vectorcraft_doc::ImageObject, embedded: b
             crate::paint::add_decode_failures(1);
             return None;
         }
-        let pm = match crate::paint::decode_reduced_tinted(&blob.bytes, tint) {
+        let pm = match crate::paint::decode_reduced_tinted(&blob.bytes, tint, ink::key_lut(&key).as_deref()) {
             Ok(pm) => pm,
             Err(why) => {
                 crate::paint::note_undecoded(&key, why);

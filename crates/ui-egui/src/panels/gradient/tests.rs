@@ -2623,6 +2623,39 @@ fn review_view_sync_keeps_location_restoration_notification() {
     assert!(!app.ui.gradient_panel.location_restored, "later synchronization does not repeat the announcement");
 }
 
+#[test]
+fn fading_a_stop_keeps_the_other_stops_of_each_selected_ramp() {
+    let mut setup = app(json!({"gradient": {"stops": four_stops()}}));
+    let first = setup.session.active().unwrap().selection.objects[0];
+    setup.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    let second = setup.session.active().unwrap().selection.objects[0];
+    let second_stops = json!([
+        {"offset": 0, "color": "#ff0000"},
+        {"offset": 0.2, "color": "#00ff00", "opacity": 0.75},
+        {"offset": 1, "color": "#0000ff"},
+    ]);
+    setup.run("paint.setFill", json!({"gradient": {"stops": second_stops}})).unwrap();
+    setup.run("select.set", json!({"ids": [first.0, second.0]})).unwrap();
+    setup.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let ramps = |app: &VectorcraftApp| {
+        [first, second].map(|id| match app.session.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+            Paint::Gradient(g) => g.gradient.stops.clone(),
+            other => panic!("expected a gradient fill, got {other:?}"),
+        })
+    };
+    let original = ramps(&setup);
+    let mut changed = original.clone();
+    for stops in &mut changed {
+        stops[1].opacity = 0.25;
+    }
+    let mut rig = Rig::new(setup);
+    rig.type_into("Opacity", "25");
+    assert_eq!(ramps(&rig.app()), changed);
+    assert_eq!(rig.app().session.selected_stop(), Some(1));
+    rig.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(ramps(&rig.app()), original);
+}
+
 /// A Color Wheel opacity drag on the stop a Location gesture moved past its neighbor inside another edit's preview
 /// changes that stop on every update, and the panel's passes between the updates keep finding the changed stop.
 #[test]

@@ -1532,6 +1532,12 @@ arrowhead	Feather	पंख
 	Remove Color Mask	रंग मास्क हटाएँ
 	Apply Color Mask	रंग मास्क लागू करें
 	Crop Marks	क्रॉप मार्क
+page-box	Art	आर्टवर्क
+page-box	Bleed	ब्लीड
+page-box	Bounding Box	बाउंडिंग बॉक्स
+page-box	Crop	क्रॉप
+page-box	Media	मीडिया
+page-box	Trim	ट्रिम
 	Crop To	इसके अनुसार क्रॉप करें
 	Cross	क्रॉस
 	Crosshatch	क्रॉसहैच
@@ -7102,7 +7108,7 @@ arrowhead	Feather	पंख
 @msg	{ty} brushes need selected art (or params.{k})	{ty} ब्रश के लिए सिलेक्टेड आर्टवर्क (या params.{k}) चाहिए
 @msg	{v} is not an asset id	{v} एक परिसंपत्ति आईडी नहीं है
 @msg	{what} can't be intertwined	{what} अंतर नहीं किया जा सकता है
-@msg	{what} doesn't fit the paper with its bleed and marks	{what} अपने ब्लेड और मार्क्स के साथ पेपर को फिट नहीं करता है
+@msg	{what} doesn't fit the paper with its bleed and marks	{what} अपने ब्लीड और मार्क्स के साथ पेपर पर फिट नहीं होता है
 @msg	{what} points outside memory	{what} मेमोरी के बाहर इंगित करता है
 @msg	{what} would print on more than {MAX_TILES} tiles: scale it down	{what} {MAX_TILES} टाइल्स से अधिक प्रिंट करेगा: इसे नीचे स्केल करें
 @msg	`{_1}` can't be edited or removed	`{_1}` को संपादित या हटाया नहीं जा सकता है
@@ -8272,7 +8278,7 @@ liquify-list-end	{0}, {1}	{0} और {1}
 @msg	give at least one of clip, invert, disabled, linked	कम से कम एक क्लिप, उलटा, विकलांग, लिंक्ड देना
 @msg	give both `start` and `end` [x, y] (or neither)	`start` और `end` दोनों [x, y] दें (या दोनों न दें)
 @msg	give color, none, swatch or gradient	color, none, swatch या gradient दें
-@msg	give color, none, swatch, gradient or opacity	color, none, swatch, gradient या opacity दें
+@msg	give color, none, swatch, gradient, pattern or opacity	color, none, swatch, gradient, pattern या opacity दें
 @msg	give corners of the path: anchors between two straight sides	पाथ के कोने: दो सीधे पक्षों के बीच एंकर
 @msg	give corners of the path: anchors where its sides meet at an angle	पाथ के कोने: एंकर जहां इसके पक्ष एक कोण पर मिलते हैं
 @msg	give dataBase64	dataBase64 दें

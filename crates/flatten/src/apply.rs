@@ -325,6 +325,8 @@ pub struct RegionFill {
     /// Whether the art of the region shows transparency or blending, or loses a spot ink. The region
     /// of opaque art that keeps its look does not.
     pub(super) changes: bool,
+    /// The inks of the piece of a gradient mesh that shows in it ([`FillLayer::mesh_inks`]).
+    pub(super) mesh_inks: Option<Arc<vectorcraft_doc::MeshInks>>,
 }
 
 /// A rendered image of complex regions, clipped to them or not.
@@ -1049,16 +1051,20 @@ fn plan_keeping(
         let extent = composited.iter().filter_map(|&i| reaches[i]).reduce(|a, b| a.union(b)).unwrap_or_default();
         let knocks_out = composited.iter().any(|&i| knocks_out_around(src, roots[i]));
         let knockout_page = composited.iter().any(|&i| on_page(i));
+        // [`ClipFills::fills`] of the art last made.
+        let clip_fills = std::cell::RefCell::new(vec![]);
         // The art in paint order, and how many of its nodes hold only objects under the group.
         let mut shown = |nodes: &[Node]| -> (Vec<Node>, usize) {
-            let mut seen = HashSet::new();
+            let mut behind = ClipFills { seen: HashSet::new(), area: clip_fill_area(extent, o), fills: vec![] };
             if knocks_out {
                 let contained = composited.iter().enumerate().map(|(k, &i)| {
-                    let fills = backdrop.then_some((&mut seen, extent));
+                    let fills = backdrop.then_some(&mut behind);
                     let (art, _) = clipped_by_ancestors(&as_drawn, roots[i], &nodes[i], fills, &mut clip_outlines, &mut sc.symbol_nodes_left);
                     Contained::new(src, roots[i], top, k < below, art)
                 });
-                return in_containers(contained.collect(), stays > 0);
+                let contained = contained.collect();
+                *clip_fills.borrow_mut() = behind.fills;
+                return in_containers(contained, stays > 0);
             }
             let (mut under, mut out) = (vec![], vec![]);
             for (k, &i) in composited.iter().enumerate() {
@@ -1067,11 +1073,11 @@ fn plan_keeping(
                 // The fills of the clipping paths around such a layer or group are not in it: they go
                 // behind it, in those around it.
                 for (depth, around) in groups.iter().enumerate() {
-                    let before = seen.len();
+                    let before = behind.fills.len();
                     let nothing = Node::group(around.id, vec![]);
-                    let fills = Some((&mut seen, extent));
-                    let (fills, _) = clipped_by_ancestors(&as_drawn, around.id, &nothing, fills, &mut clip_outlines, &mut sc.symbol_nodes_left);
-                    if seen.len() > before {
+                    let (fills, _) =
+                        clipped_by_ancestors(&as_drawn, around.id, &nothing, Some(&mut behind), &mut clip_outlines, &mut sc.symbol_nodes_left);
+                    if behind.fills.len() > before {
                         under.push((groups[..depth].to_vec(), fills));
                     }
                 }
@@ -1079,7 +1085,7 @@ fn plan_keeping(
                     &as_drawn,
                     roots[i],
                     &nodes[i],
-                    backdrop.then_some((&mut seen, extent)),
+                    backdrop.then_some(&mut behind),
                     &mut clip_outlines,
                     &mut sc.symbol_nodes_left,
                 );
@@ -1089,6 +1095,7 @@ fn plan_keeping(
                     out.push(n);
                 }
             }
+            *clip_fills.borrow_mut() = behind.fills;
             let mut all = in_groups(under, 0);
             let first = all.len();
             all.extend(out);
@@ -1110,10 +1117,12 @@ fn plan_keeping(
                 images: cmyk && !o.process_images && (o.makes_ink_images(src) || o.clips_opaque_images()),
                 names: vec![],
             });
-            let stays = usize::from(stays > 0) * first;
+            let own_reach = || g.iter().filter_map(|&i| reaches[i]).reduce(|a, b| a.union(b));
+            let (fills, others) = if o.in_layers { (clip_fills.take(), own_reach()) } else { (vec![], None) };
+            let stays = Staying { nodes: usize::from(stays > 0) * first, fills, others };
             let overprints = o.composited_overprints(&baked);
             let (plain, named) = (plain.iter().collect::<Vec<_>>(), (clip_art, &spot_swatches, overprints));
-            flatten_group((&plain, stays, knockout_page), wraps_from, spots, o, cmyk, grid, named)
+            flatten_group((&plain, &stays, knockout_page), wraps_from, spots, o, cmyk, grid, named)
         });
         vectorcraft_doc::cancel::check()?;
         let Some((flat_regions, mut area, under_opaque, mixed_spots, erased)) = group.flatten() else {
@@ -2132,16 +2141,36 @@ struct ClipOutlines {
     outlines: HashMap<NodeId, std::result::Result<Option<Arc<Node>>, TooManyLiveObjects>>,
 }
 
+/// The fills of the clipping paths around the objects of one group, behind its art.
+struct ClipFills {
+    /// The clipping paths looked at that have a fill.
+    seen: HashSet<NodeId>,
+    /// Where the fills are drawn.
+    area: Rect,
+    /// The clip group made for each fill.
+    fills: Vec<Arc<Node>>,
+}
+
+/// Where the fills of clipping paths are drawn behind art inside `extent`. In the document, where
+/// regions of a fill alone are left out, that takes in the outer pixels of an image of the art.
+fn clip_fill_area(extent: Rect, o: &FlattenOptions) -> Rect {
+    if !o.in_layers {
+        return extent;
+    }
+    let px = 1.0 / raster_scale(extent, o.line_art_ppi.min(o.gradient_ppi).max(1.0));
+    extent.inflate(2.0 * px, 2.0 * px)
+}
+
 /// `plain` (object `id` of `src` as plain art) inside a clip group for each clip group and
 /// clipping layer around `id`, innermost first, each clipped by that group's or layer's clipping
-/// path. `plain` itself when nothing around it clips. With `fills` (clipping paths, and an area),
-/// the fill of each clipping path not in them yet goes behind the art, inside the area, and the
-/// path is added to them. Also return whether any enclosing clipping path exceeds the live budget.
+/// path. `plain` itself when nothing around it clips. With `fills`, the fill of each clipping path
+/// not in them yet goes behind the art, inside their area, and is added to them. Also return whether
+/// any enclosing clipping path exceeds the live budget.
 fn clipped_by_ancestors(
     src: &Document,
     id: NodeId,
     plain: &Node,
-    mut fills: Option<(&mut HashSet<NodeId>, Rect)>,
+    mut fills: Option<&mut ClipFills>,
     outlines: &mut ClipOutlines,
     left: &mut u64,
 ) -> (Node, bool) {
@@ -2177,17 +2206,18 @@ fn clipped_by_ancestors(
         // path keeps that path's mark, and would clip in its place.
         let mut children = vec![path.clone()];
         // The renderer paints the fill behind the clipped art.
-        if let Some((seen, r)) = fills.as_mut()
-            && !seen.contains(&clip.id)
+        if let Some(fills) = &mut fills
+            && !fills.seen.contains(&clip.id)
             && let Some(fill) = clip.clip_paint().fill
         {
-            let r = *r;
-            seen.insert(clip.id);
-            let mut area = Node::path(clip.id, shapes::rectangle(r), Appearance::default());
+            fills.seen.insert(clip.id);
+            let mut area = Node::path(clip.id, shapes::rectangle(fills.area), Appearance::default());
             area.set_clipping_path(true);
             let mut at = Node::group(above.id, vec![Arc::new(area), Arc::new(fill)]);
             at.set_clips(true);
-            children.push(Arc::new(at));
+            let at = Arc::new(at);
+            fills.fills.push(at.clone());
+            children.push(at);
         }
         children.push(Arc::new(out));
         let mut g = Node::group(above.id, children);
@@ -2985,8 +3015,31 @@ fn images_below(g: &[usize], reaches: &[Option<Rect>], opaque: impl Fn(usize) ->
 /// the regions with a spot ink in process inks and the areas where a knockout erases art.
 type FlatGroup = (Regions, Option<Area>, Vec<PathData>, Vec<PathData>, Vec<ReplacedArt>);
 
+/// The art that [`flatten_group`] composites and that stays in the output under what replaces the rest.
+struct Staying {
+    /// How many objects, from the bottom up.
+    nodes: usize,
+    /// The fills of clipping paths behind the other objects ([`ClipFills::fills`]).
+    fills: Vec<Arc<Node>>,
+    /// Where the other objects can paint, when an image of them covers no more than that.
+    others: Option<Rect>,
+}
+
+/// Whether flat art covers the region that shapes `sources` of `b` cover (ascending): one of them
+/// `leaves` something in the output and does not stay (`kept`), or is `erasing` the fill of a clipping
+/// path below it.
+fn replaces(b: &Builder<'_>, (kept, leaves, erasing): (&[bool], &[bool], &[bool]), sources: &[usize]) -> bool {
+    let shown = |i: usize| !(clips_count() && b.hidden(i, sources));
+    let mut over_fill = false;
+    sources.iter().any(|&i| {
+        let replaces = !kept[i] && (leaves[i] || (erasing[i] && over_fill)) && shown(i);
+        over_fill |= b.clip_fill[i] && leaves[i] && shown(i);
+        replaces
+    })
+}
+
 /// The regions and the image area replacing one group of overlapping objects (`plain`: the art as
-/// composited, of which the first `stays` objects stay in the output under what replaces the others;
+/// composited, of which what `stays` holds stays in the output under what replaces the rest;
 /// `page_knockout`: the objects are elements of a knockout page; `cmyk`: in a CMYK document; `grid`: the
 /// pixels it is drawn in; `clip_art`: the image is clipped to the art with Clip Complex Regions off too;
 /// `spot_swatches`: the names of the swatches that print a spot ink); `None` when it paints nothing.
@@ -2996,7 +3049,7 @@ type FlatGroup = (Regions, Option<Area>, Vec<PathData>, Vec<PathData>, Vec<Repla
 /// opaque art covers ([`Builder::leave_out_hidden`]), then the regions where art in a spot ink is in
 /// process inks all the same, and last the areas where a knockout erases art.
 fn flatten_group(
-    (plain, stays, page_knockout): (&[&Node], usize, bool),
+    (plain, stays, page_knockout): (&[&Node], &Staying, bool),
     wraps_from: Option<usize>,
     spots: Option<SpotInks>,
     o: &FlattenOptions,
@@ -3005,13 +3058,15 @@ fn flatten_group(
     (clip_art, spot_swatches, overprints): (bool, &HashSet<String>, Option<vectorcraft_doc::overprint::DiscardWhite>),
 ) -> Option<FlatGroup> {
     let see_through_images = o.no_transparency.as_ref();
+    let clip_fills: HashSet<*const Node> = stays.fills.iter().map(Arc::as_ptr).collect();
     let mut b = Builder { cmyk, grid, see_through_images, spots, spot_swatches: Some(spot_swatches), overprints, ..Default::default() };
+    b.clip_fills = Some(&clip_fills);
     // The shapes of the art that stays come first.
     let mut staying = 0;
     let elems = plain.iter().enumerate().filter_map(|(k, n)| {
         b.counts_wraps = wraps_from.is_some_and(|first| k >= first);
         let elem = b.elem(n);
-        if k < stays {
+        if k < stays.nodes {
             staying = b.shapes.len();
         }
         elem
@@ -3030,7 +3085,10 @@ fn flatten_group(
     // document type still runs around its image.
     let paints = b.painting(&elems);
     let leaves: Vec<bool> = paints.iter().zip(&b.wraps).map(|(paints, wraps)| *paints || (o.in_layers && *wraps)).collect();
-    if !leaves.contains(&true) {
+    let erasing = b.erasing(&elems);
+    let kept: Vec<bool> = b.clip_fill.iter().enumerate().map(|(i, fill)| *fill || i < staying).collect();
+    let changes = (0..kept.len()).any(|i| !kept[i] && (leaves[i] || erasing[i]));
+    if !(changes && leaves.contains(&true)) {
         return Some((vec![], None, covered, vec![], vec![]));
     }
     // An unclipped full raster needs no regions.
@@ -3054,11 +3112,11 @@ fn flatten_group(
     let mut complex: Vec<usize> = vec![];
     let mut mixed: Vec<usize> = vec![];
     // An image has no pixels where a knockout erases its art, so these areas count apart from it.
-    let erasing = b.erasing(&elems);
     let mut erased = if regions.is_empty() { b.erased_areas(&elems, &erasing, silhouette.as_ref()) } else { vec![] };
     let mut gradients_only = !all;
     // Where only art that stays shows, nothing replaces it.
-    let replaced = |sources: &[usize]| staying == 0 || sources.iter().any(|&i| i >= staying && leaves[i] && !(clips_count() && b.hidden(i, sources)));
+    let none_stays = !kept.contains(&true);
+    let replaced = |sources: &[usize]| none_stays || replaces(&b, (&kept, &leaves, &erasing), sources);
     for (k, r) in regions.iter().enumerate().filter(|(_, r)| replaced(&r.sources)) {
         let fill = if !r.sources.iter().any(|&i| leaves[i]) {
             Filled::Nothing
@@ -3106,7 +3164,12 @@ fn flatten_group(
     // Without an arrangement, or with regions to rasterize, a full raster takes in all of the art but
     // what stays.
     let full = all && (regions.is_empty() || !complex.is_empty());
-    let raster_rect = if full { plain.iter().skip(stays).filter_map(|n| reach(n)).reduce(|a, b| a.union(b)) } else { bounds(&complex) };
+    let raster_rect = if full {
+        let all = plain.iter().skip(stays.nodes).filter_map(|n| reach(n)).reduce(|a, b| a.union(b));
+        all.map(|all| stays.others.map_or(all, |others| all.intersect(others)))
+    } else {
+        bounds(&complex)
+    };
     let shown = b.gradients();
     let gradients = if silhouette.is_some() || all {
         shown.into_iter().flatten().collect()
@@ -3135,7 +3198,7 @@ fn flatten_group(
         let replaced = if let Some(outline) = &silhouette {
             filling(outline).into_iter().collect()
         } else if regions.is_empty() {
-            b.replaced(&leaves.iter().enumerate().map(|(i, leaves)| *leaves && i >= staying).collect::<Vec<_>>())
+            b.replaced(&leaves.iter().zip(&kept).map(|(leaves, kept)| *leaves && !*kept).collect::<Vec<_>>())
         } else {
             complex.iter().filter_map(|&k| filling(&regions[k].path)).collect()
         };
@@ -3356,7 +3419,7 @@ fn region_fill(elems: &[Elem], sources: &[usize], spots: Option<&SpotInks>, o: &
 fn flat_fill<'a>(c: &mut Composer<'a>, elems: &'a [Elem], got: &Composited, spots: Option<&SpotInks>, o: &FlattenOptions, cmyk: bool) -> Filled {
     let px = got.px;
     let rgb = [px[0], px[1], px[2]];
-    let fill = |paint, overprint| RegionFill { paint, alpha: px[3], overprint, line: 0, wraps: false, changes: false };
+    let fill = |paint, overprint| RegionFill { paint, alpha: px[3], overprint, line: 0, wraps: false, changes: false, mesh_inks: None };
     let used = spots.and_then(|spots| Some((spots, RegionSpots::of(elems, c.sources)?)));
     let printed = used.as_ref().filter(|(_, used)| used.by_plate).map(|(_, used)| Printed::of(c, elems, used, o, cmyk));
     // A paint showing as it is keeps its colour (spot, process, swatch) and overprint.
@@ -3369,12 +3432,20 @@ fn flat_fill<'a>(c: &mut Composer<'a>, elems: &'a [Elem], got: &Composited, spot
                 near(&f.solid_process(cmyk), &p.process) && p.spots.iter().all(|&(ink, amount)| near(&[f.solid_tint(ink)], &[amount]))
             })
     };
+    // A piece of a gradient mesh keeps the inks it mixes where each plate shows that they print. Those
+    // of a placed file have names of its own there, which only paints are linked by afterward.
+    let mesh_inks = c
+        .top
+        .and_then(|f| f.mesh_inks.as_ref())
+        .filter(|_| used.is_some())
+        .map(|inks| printed.is_some() && !used.as_ref().is_some_and(|(spots, _)| inks.links(|name| spots.placed.contains_key(name))));
     if let Some(f) = c.top
         && matches!(f.paint, Paint::Solid { .. })
-        && o.preserve_overprints
+        && mesh_inks.unwrap_or(o.preserve_overprints)
         && same(f)
     {
-        return Filled::Paint(fill(f.paint.clone(), f.overprint));
+        let mesh_inks = f.mesh_inks.clone().filter(|_| mesh_inks.is_some());
+        return Filled::Paint(RegionFill { mesh_inks, ..fill(f.paint.clone(), o.preserve_overprints && f.overprint) });
     }
     let color = got.inks.map_or_else(|| flat_color(rgb, o), |[c, m, y, k]| Color::cmyk(c, m, y, k));
     let process = fill(Paint::solid(color), false);
@@ -3551,7 +3622,7 @@ fn ramp_fill(
     if paint.gradient.is_spread() && !path.bounds().is_some_and(|b| spread_fits(&paint, b)) {
         return Filled::Complex;
     }
-    let fill = RegionFill { paint: Paint::Gradient(Box::new(paint)), alpha: 1.0, overprint, line: 0, wraps: false, changes: false };
+    let fill = RegionFill { paint: Paint::Gradient(Box::new(paint)), alpha: 1.0, overprint, line: 0, wraps: false, changes: false, mesh_inks: None };
     if mixed { Filled::Mixed(fill) } else { Filled::Paint(fill) }
 }
 
@@ -4464,6 +4535,38 @@ pub fn has_transparent_tile_images(doc: &Document, o: &FlattenOptions) -> bool {
     let keys = o.see_through_keys().unwrap_or(&empty);
     let colorize = |d: &Document, n: &Node| o.counts_colorize(d, n);
     !doc.patterns.is_empty() && crate::expand::has_transparent_image_patterns(doc, keys, &colorize)
+}
+
+/// Whether `doc`, whose pattern fills are expanded already ([`expand_transparent_tile_images`]), still
+/// draws one with transparency that `o` flattens in its tiles
+/// ([`keeps_transparent_tiles`](crate::expand::keeps_transparent_tiles)). The EPS and PostScript writers,
+/// which [`FlattenOptions::over_white`] is for, draw a fill of too many or too detailed tiles in one paint
+/// with a warning, so such a fill does not count for them. They write the tiles of one that is too detailed
+/// as a whole when those on one of `pages` fit.
+pub fn unexpanded_tiles_show_transparency(doc: &Document, o: &FlattenOptions, pages: &[Rect]) -> bool {
+    use crate::expand::{TilesWritten, keeps_transparent_tiles};
+
+    let empty = BTreeSet::new();
+    let keys = o.see_through_keys().unwrap_or(&empty);
+    let colorize = |d: &Document, n: &Node| o.counts_colorize(d, n);
+    let written = if o.over_white.is_some() { TilesWritten::WithinLimits(pages) } else { TilesWritten::All };
+    let keeps = |l: &Arc<Node>| keeps_transparent_tiles(doc, l, keys, &colorize, written);
+    !doc.patterns.is_empty() && doc.layers.iter().any(keeps)
+}
+
+/// Whether the pattern tiles, placed documents, symbols and brushes that `doc` draws show transparency
+/// that `o` flattens. Its pattern fills are expanded already ([`expand_transparent_tile_images`]). The
+/// tiles of a fill that the EPS and PostScript writers draw in one paint do not count, whatever they hold
+/// ([`unexpanded_tiles_show_transparency`]).
+pub fn drawn_art_shows_transparency(doc: &Document, o: &FlattenOptions, pages: &[Rect]) -> bool {
+    let shows = |d: &Document| placed_art_shows_transparency(d, o) || symbol_art_shows_transparency(d, o) || brush_art_shows_transparency(d, o);
+    if unexpanded_tiles_show_transparency(doc, o, pages) {
+        return true;
+    }
+    if o.over_white.is_none() || doc.patterns.is_empty() {
+        return shows(doc);
+    }
+    crate::expand::shows_past_one_paint_fills(doc, pages, &shows)
 }
 
 /// A document whose pattern fills with image tiles that need transparency flattening are expanded.
@@ -5751,9 +5854,7 @@ fn flatten_expanded_with(
         || doc.layers.iter().any(|l| {
             (o.no_transparency.is_some() && has_layer_container_transparency(l)) || o.shows_transparency(doc, l) || o.draws_see_through_image(l)
         })
-        || placed_art_shows_transparency(doc, o)
-        || symbol_art_shows_transparency(doc, o)
-        || brush_art_shows_transparency(doc, o);
+        || drawn_art_shows_transparency(doc, o, note_regions.unwrap_or_default());
     if !needs_flatten {
         note_flattened(notes, changed_art);
         return Ok(None);
@@ -7075,8 +7176,12 @@ pub fn apply_with_repeat_placement(
         for (path, fill) in f.regions {
             let (line, wraps) = (fill.line, fill.wraps);
             let mut n = shape_node(d, path, None);
+            if let Some(inks) = &fill.mesh_inks {
+                // A writer that can't print the inks of the piece warns about them.
+                n.extras_mut().mesh_ink_sources = inks.sources();
+            }
             n.appearance = Appearance {
-                items: vec![AppearanceItem::Fill(FillLayer { overprint: fill.overprint, ..FillLayer::new(fill.paint) })],
+                items: vec![AppearanceItem::Fill(FillLayer { overprint: fill.overprint, mesh_inks: fill.mesh_inks, ..FillLayer::new(fill.paint) })],
                 ..Appearance::default()
             }
             .into();
@@ -8936,8 +9041,20 @@ mod tests {
                                     stop.opacity = 0.0;
                                 }
                                 g.freeform.as_mut().unwrap().points = vec![
-                                    FreeformPoint { at: craft_geom::Point::new(20.0, 50.0), color: Color::BLACK, opacity: 0.0, spread: 1.0 },
-                                    FreeformPoint { at: craft_geom::Point::new(80.0, 50.0), color: Color::BLACK, opacity, spread: 1.0 },
+                                    FreeformPoint {
+                                        at: craft_geom::Point::new(20.0, 50.0),
+                                        color: Color::BLACK,
+                                        opacity: 0.0,
+                                        spread: 1.0,
+                                        selection_tag: 0,
+                                    },
+                                    FreeformPoint {
+                                        at: craft_geom::Point::new(80.0, 50.0),
+                                        color: Color::BLACK,
+                                        opacity,
+                                        spread: 1.0,
+                                        selection_tag: 0,
+                                    },
                                 ];
                             }
                         }
@@ -10707,7 +10824,15 @@ mod tests {
                     n
                 })
                 .collect();
-            let fill = RegionFill { paint: Paint::solid(Color::BLACK), alpha: 1.0, overprint: false, line: 0, wraps: false, changes: false };
+            let fill = RegionFill {
+                paint: Paint::solid(Color::BLACK),
+                alpha: 1.0,
+                overprint: false,
+                line: 0,
+                wraps: false,
+                changes: false,
+                mesh_inks: None,
+            };
             let regions = vec![(right.clone(), fill)];
             // The pixels from x 48 to 51 in the middle row: the image reaches a pixel past its area.
             let row = |edges: Option<SharedEdges>| -> Vec<[u8; 4]> {

@@ -61,6 +61,37 @@ fn outer_marks(n: &Node) -> Option<(usize, usize)> {
     (at >= from).then_some((at, from))
 }
 
+/// Resolve the boxes of clipping type before effects move or copy them. A box that already has
+/// different bounds keeps its shape.
+fn with_inline_boxes<'a>(doc: Option<&Document>, n: &'a Node) -> Cow<'a, Node> {
+    fn has_box(n: &Node) -> bool {
+        n.extras().marks_around.is_some() || n.children().into_iter().flatten().any(|c| has_box(c))
+    }
+    fn resolve(n: &mut Node, symbols: &SymbolBoxes) {
+        let text = n.extras().marks_around.clone();
+        if text.is_some() {
+            n.extras_mut().marks_around = None;
+        }
+        if let Some(text) = text
+            && let Some(path) = n.path_data_mut()
+            && let Some(own) = path.bounds()
+            && text.visual_bounds() == Some(own)
+            && let Some(bounds) = text.visual_bounds_with(symbols)
+        {
+            *path = craft_geom::shapes::rectangle(bounds);
+        }
+        for child in n.children_mut().into_iter().flatten() {
+            if has_box(child) {
+                resolve(Arc::make_mut(child), symbols);
+            }
+        }
+    }
+    let Some(doc) = doc.filter(|_| has_box(n)) else { return Cow::Borrowed(n) };
+    let mut art = n.clone();
+    resolve(&mut art, &doc.symbol_boxes());
+    Cow::Owned(art)
+}
+
 /// The marks that the effect of `n` at `at` draws around `bounds`, with the id of `n`.
 fn marks_around(n: &Node, at: usize, bounds: Rect) -> Node {
     let style = n.appearance.effects.get(at).and_then(|e| e.params.get("style")?.as_str().and_then(MarkStyle::parse)).unwrap_or_default();
@@ -93,10 +124,11 @@ pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut N
     let (at, _) = outer_marks(source)?;
     piece.appearance.effects.retain(|e| e.id != CROP_MARKS);
     let bounds = if holds_type(source) && keeps_shape(source) {
-        art_bounds(doc, source)
+        art_bounds(doc, &with_inline_boxes(doc, source))
     } else {
         // The piece as each copy draws it.
-        art_bounds(doc, &without_carried_marks(piece))
+        let piece = without_carried_marks(piece);
+        art_bounds(doc, &with_inline_boxes(doc, &piece))
     };
     Some(marks_around(source, at, bounds?))
 }
@@ -172,18 +204,32 @@ pub(crate) fn with_marks(piece: Node, marks: Option<Node>) -> Node {
 }
 
 /// `text`, the characters of type, with `frame`, its type path that only Crop Marks draw, as marks that
-/// they carry ([`with_marks`]). `frame` keeps its effects, which draw the marks, and has the id of
-/// `text`.
+/// they carry ([`carrying`]).
 pub(crate) fn with_frame_marks(text: Node, frame: Arc<Node>) -> Node {
-    let mut marks = Node::group(text.id, vec![frame]);
+    carrying(text, vec![frame])
+}
+
+/// `piece` with `boxes`, unpainted art whose own effects draw Crop Marks, as marks that it carries
+/// ([`with_marks`]), also in the art of a live object, whose pieces have the id 0. The boxes keep their
+/// effects and take the id of `piece`.
+pub(crate) fn carrying(piece: Node, mut boxes: Vec<Arc<Node>>) -> Node {
+    for c in &mut boxes {
+        if c.id != piece.id {
+            Arc::make_mut(c).id = piece.id;
+        }
+    }
+    let mut marks = Node::group(piece.id, boxes);
     marks.name = Some(TrimMarks::GROUP_NAME.into());
-    with_marks(text, Some(marks))
+    let mut both = with_marks(piece, Some(marks));
+    both.extras_mut().carries_marks = true;
+    both
 }
 
 /// The copy and its marks when `n` is a group that [`with_marks`] made. The three and the lines of the
 /// marks share an id, which objects of a document never do. The two copies of a path that an effect
 /// makes share one too, so the marks have to be a group. Copies that live objects make have the id 0
-/// and are not told apart. An object and its 3D art in a group that the art measures
+/// and are told apart only where the group is marked ([`vectorcraft_doc::NodeExtras::carries_marks`]).
+/// An object and its 3D art in a group that the art measures
 /// ([`vectorcraft_doc::NodeExtras::measured_by_last`]) share one as well, and are no copy.
 fn marked_copy(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
     if n.extras().measured_by_last {
@@ -191,7 +237,7 @@ fn marked_copy(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
     }
     let NodeKind::Group { children, clip: false } = &n.kind else { return None };
     let [piece, marks] = children.as_slice() else { return None };
-    let shared = n.id != NodeId(0) && piece.id == n.id && marks.id == n.id;
+    let shared = (n.id != NodeId(0) || n.extras().carries_marks) && piece.id == n.id && marks.id == n.id;
     let NodeKind::Group { children: lines, clip: false } = &marks.kind else { return None };
     let named = marks.name.as_deref() == Some(TrimMarks::GROUP_NAME);
     (shared && named && lines.iter().all(|l| l.id == n.id)).then_some((piece, marks))
@@ -395,7 +441,8 @@ pub(crate) fn marks_apart(d: &Document, n: &Node, t: usize, art: impl FnOnce() -
 /// visible Crop Marks effect around the whole object ([`has_outer_crop_marks`]).
 pub fn crop_marks_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let (at, _) = outer_marks(n)?;
-    let mut object = without_outer_crop_marks(n);
+    let resolved = with_inline_boxes(doc, n);
+    let mut object = without_outer_crop_marks(&resolved);
     // The group takes over the object's identity, hidden state, lock, transparency, mask and link:
     // shown or unlocked again, so are the object and its marks. A layer in it keeps its lock, which
     // the exporters read on layers alone.
@@ -411,7 +458,7 @@ pub fn crop_marks_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
         let art = uncounted(|| if outlines { vectorcraft_doc::live::without_copy_room(art) } else { art() });
         art?.visual_bounds_with(&symbols)
     });
-    let marks = marks_around(n, at, drawn.or_else(|| art_bounds(doc, n))?);
+    let marks = marks_around(n, at, drawn.or_else(|| art_bounds(doc, &resolved))?);
     let mut g = Node::group(n.id, vec![]);
     (g.visible, g.locked) = (n.visible, n.locked);
     g.name = object.name.take();

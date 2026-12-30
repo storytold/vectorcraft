@@ -1,10 +1,13 @@
 //! Slice layout: object slices follow their objects, clipping, numbering and auto slices.
 
+use std::sync::Arc;
+
 use craft_geom::{Point, Rect, shapes};
 use proptest::prelude::*;
 
+use crate::marks::TrimMarks;
 use crate::slices::auto_slices;
-use crate::{Appearance, Document, Node, Slice, SliceOptions, SliceSource};
+use crate::{Appearance, Document, Node, NodeKind, Slice, SliceOptions, SliceSource};
 
 fn rect(d: &mut Document, r: Rect) -> crate::NodeId {
     let l = d.layers[0].id;
@@ -18,6 +21,30 @@ fn user(d: &mut Document, r: Rect) -> crate::NodeId {
     let id = d.alloc_id();
     d.slices.push(Slice { id, rect: r, options: SliceOptions::default() });
     id
+}
+
+#[test]
+fn a_slice_group_requires_trim_marks() {
+    let mut d = Document::new(100.0, 100.0);
+    let bounds = Rect::new(20.0, 20.0, 80.0, 80.0);
+    let id = rect(&mut d, bounds);
+    let mut object = d.remove(id).unwrap();
+    Arc::make_mut(&mut object).extras_mut().slice = Some(Box::default());
+    let marks = TrimMarks::default().group(bounds, &mut || d.alloc_id());
+
+    let mut clipping = marks.clone();
+    let NodeKind::Group { clip, .. } = &mut clipping.kind else { panic!("trim marks form a group") };
+    *clip = true;
+    let filled_path = Node::path(d.alloc_id(), shapes::rectangle(bounds), Appearance::default_art());
+    let mut filled = Node::group(d.alloc_id(), vec![Arc::new(filled_path)]);
+    filled.name = Some(TrimMarks::GROUP_NAME.into());
+    let mut empty = Node::group(d.alloc_id(), vec![]);
+    empty.name = Some(TrimMarks::GROUP_NAME.into());
+
+    for (marks, expected) in [(marks, Some(id)), (clipping, None), (filled, None), (empty, None)] {
+        let group = Node::group(d.alloc_id(), vec![object.clone(), Arc::new(marks)]);
+        assert_eq!(group.sliced().map(|node| node.id), expected);
+    }
 }
 
 /// How many of `rects` hold point `p` (strictly inside).

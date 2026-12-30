@@ -1591,6 +1591,12 @@ antiAlias	Sharp	シャープ
 	Create Text	テキストを作成
 	Created	作成日
 	Created:	作成日:
+page-box	Art	アートワーク
+page-box	Bleed	裁ち落とし
+page-box	Bounding Box	バウンディングボックス
+page-box	Crop	切り抜き
+page-box	Media	メディア
+page-box	Trim	仕上がり
 	Crop To	切り抜き範囲
 	Crystallize Tool	結晶ツール
 	Current Brush	現在のブラシ

@@ -633,8 +633,10 @@ fn top_level_placed_file_without_preview_uses_page_art() {
     assert!(notes.iter().any(|n| n.contains("placed files (1)")), "{notes:?}");
 }
 
+/// A group that shows only a placed file without a preview takes the page art in the file's other box when
+/// the page has no art in the group's own box.
 #[test]
-fn nested_previewless_placed_file_at_box_corner_falls_back() {
+fn nested_previewless_placed_file_at_box_corner_uses_page_art() {
     let place = "%AI5_BeginPlace\n[1 0 0 -1 -7970 8070] 8000 8000 8040 8040 4 4 0\n(missing.png)`\n~\n%AI5_EndPlace";
     let art = native(&layer("Placed", true, &os1_group(place))).replace("%AI5_NumLayers", "%AI3_TemplateBox: 100 50 100 50\n%AI5_NumLayers");
     let mut page = Document::new(100.0, 100.0);
@@ -648,8 +650,15 @@ fn nested_previewless_placed_file_at_box_corner_falls_back() {
     )
     .unwrap();
     let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
-    assert!(!read, "a nested placeholder has no group-wide corner alternative: {notes:?}");
-    assert_eq!(names(&doc), ["Layer 1"]);
+    assert!(read, "{notes:?}");
+    assert_eq!(names(&doc), ["Placed"]);
+    assert_eq!(kinds(&doc.layers[0]), ["group[1]"]);
+    let art = &doc.layers[0].children().unwrap()[0].children().unwrap()[0];
+    let b = art.geometric_bounds().unwrap();
+    for (got, want) in [(b.x0, 30.0), (b.y0, 30.0), (b.x1, 70.0), (b.y1, 70.0)] {
+        assert!((got - want).abs() < 1e-6, "{b:?}");
+    }
+    assert!(notes.iter().any(|n| n.contains("placed files (1)")), "{notes:?}");
 }
 
 #[test]
@@ -3432,12 +3441,7 @@ fn a_dynamic_symbol_whose_instances_hide_its_type_stays_with_type_asked_for_as_o
     let outlined = on_type(SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..unfilled.clone() });
     let placed = |x: u32, change: &Option<SymbolOverride>| {
         let instance = placed_symbol("Label", x, 50);
-        let Some(change) = change else { return instance };
-        let hex: String = serde_json::to_vec(&[change]).unwrap().iter().map(|b| format!("{b:02x}")).collect();
-        // An instance's dictionary comes before its state block, as an art state ends what follows an object.
-        let end = "9 () XW\n";
-        let record = instance.strip_suffix(end).expect("the instance's state block");
-        format!("{record}%_/ArtDictionary :\n%_({hex}) /String ({}) ,\n%_;\n%_\n{end}", crate::ai_editing::OVERRIDES_KEY)
+        change.as_ref().map_or_else(|| instance.clone(), |change| with_overrides(&instance, std::slice::from_ref(change)))
     };
     let yellow = symbol_square(-2.0, -2.0, 2.0, 2.0).replace("0 1 1 0 1 0 0 Xa", "0 0 1 0 k");
     let label = symbol_def("Label", &(yellow + &text_object(0)), 5).replace("%_5 /Int", "%_1 /Bool (AI19SymbolAppearanceOverride) ,\n%_5 /Int");
@@ -3477,6 +3481,79 @@ fn a_dynamic_symbol_whose_instances_hide_its_type_stays_with_type_asked_for_as_o
             assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point"], "{what}: {w:?}");
         }
     }
+}
+
+/// Symbol instance `instance` ([`placed_symbol`]) with VectorCraft's own entry of overrides, `changes`.
+/// Its dictionary comes before its state block, as an art state ends what follows an object.
+fn with_overrides(instance: &str, changes: &[vectorcraft_doc::SymbolOverride]) -> String {
+    let hex: String = serde_json::to_vec(changes).unwrap().iter().map(|b| format!("{b:02x}")).collect();
+    let end = "9 () XW\n";
+    let record = instance.strip_suffix(end).expect("the instance's state block");
+    format!("{record}%_/ArtDictionary :\n%_({hex}) /String ({}) ,\n%_;\n%_\n{end}", crate::ai_editing::OVERRIDES_KEY)
+}
+
+/// A static symbol with an instance that has overrides keeps the place of a text object whose story is
+/// blank, on the layers or in another symbol's art, so the change is on the type after it. Without
+/// overrides the blank one leaves.
+#[test]
+fn blank_type_keeps_its_place_in_a_static_symbol_with_overrides() {
+    let frames = ["<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 5 12 ] >> >> >>"; 2].map(String::from);
+    let doc = document_of(&frames, &[story(" \\r", &[0], "/0 0", "/1 8.0"), story("Point\\r", &[1], "/0 0", "/1 8.0")]);
+    let label = symbol_def("Label", &(symbol_square(-2.0, -2.0, 2.0, 2.0) + &text_object(0) + &text_object(1)), 5);
+    let change = vectorcraft_doc::SymbolOverride { path: vec![2], opacity: Some(0.5), ..Default::default() };
+    let (plain, changed) = (placed_symbol("Label", 20, 50), with_overrides(&placed_symbol("Label", 20, 50), &[change]));
+    for (what, holder, body, kept) in [
+        ("no overrides", &plain, &plain, false),
+        ("overrides on the layers", &plain, &changed, true),
+        ("overrides in a symbol", &changed, &plain, true),
+    ] {
+        let defs = format!("%AI5_Begin_NonPrinting\n{label}{}%AI5_End_NonPrinting--\n", symbol_def("Holder", holder, 5));
+        let layers = layer("Art", true, &format!("{}\n{body}", square(10, 10)));
+        let (d, w) = crate::ai_alone(&private(&native_with_text(&format!("{defs}{layers}"), &doc))).unwrap();
+        assert_eq!(symbol_names(&d), ["Label", "Holder"], "{what}: {w:?}");
+        let art = &d.symbols[0].art;
+        assert!(!d.symbols[0].dynamic, "{what}");
+        let children = art.children().unwrap();
+        assert_eq!(children.len(), if kept { 3 } else { 2 }, "{what}: {w:?}");
+        if !kept {
+            continue;
+        }
+        let part = vectorcraft_doc::symbol_overrides::part(art, &[2]).expect("the part");
+        assert!(matches!(&part.kind, NodeKind::Text(t) if t.plain_text() == "Point"), "{what}: {:?}", part.kind);
+    }
+}
+
+/// The changes that another app's instance of a dynamic symbol makes to type and to a path after it are on
+/// those objects of the symbol read, also when a blank text object is before them.
+#[test]
+fn an_instances_changes_to_type_and_to_a_path_after_it_are_on_them() {
+    let frames = ["<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 5 12 ] >> >> >>"; 2].map(String::from);
+    let doc = document_of(&frames, &[story(" \\r", &[0], "/0 0", "/1 8.0"), story("Point\\r", &[1], "/0 0", "/1 8.0")]);
+    let id = |id: &str| format!("%_/ArtDictionary :\n%_({id}) /String (AI19SymbolIDKey) ,\n%_;\n%_\n");
+    let square = symbol_square(-2.0, -2.0, 2.0, 2.0);
+    let art = format!("{}{}{}{square}{}", text_object(0), text_object(1), id("Type"), id("Square"));
+    let label = symbol_def("Label", &art, 5).replace("%_5 /Int", "%_1 /Bool (AI19SymbolAppearanceOverride) ,\n%_5 /Int");
+    let style = |name: &str, ops: &str| format!("/KnownStyle :\n({name}) /Name ,\n/SimpleStyle :\n0 O\n{ops}/Paint ;\n/Def ;\n");
+    let styles = style("(Anon 1)", "0 0 0 2 0 Xy\n0 0 Xd\n") + &style("(Anon 2)", "1 0 1 0 0 1 0 Xa\n0 1 Xd\n");
+    let changes = [("Type", "(Anon 1)"), ("Square", "(Anon 2)")].map(|(id, style)| format!("%_/GObjRef : ({style}) /ArtStyle ; ({id}) ,\n")).concat();
+    let end = "9 () XW\n";
+    let placed = placed_symbol("Label", 20, 50)
+        .replace(end, &format!("%_/ArtDictionary :\n%_/Dictionary :\n{changes}%_; (AI19SymbolAppearanceMap) ,\n%_;\n%_\n{end}"));
+    let defs = format!("%AI9_BeginArtStyles\n{styles}%AI9_EndArtStyles\n%AI5_Begin_NonPrinting\n{label}%AI5_End_NonPrinting--\n");
+    let layers = layer("Art", true, &format!("{}\n{placed}", self::square(10, 10)));
+    let (d, w) = crate::ai_alone(&private(&native_with_text(&format!("{defs}{layers}"), &doc))).unwrap();
+    assert!(!w.iter().any(|w| w == crate::import::ai::INSTANCE_CHANGES_LEFT_OUT), "{w:?}");
+    let instance = d.layers[0].children().unwrap().last().unwrap();
+    let overrides = &instance.extras().symbol_overrides;
+    assert_eq!(overrides.len(), 2, "{w:?}");
+    let mut drawn = Node::clone(&d.symbols[0].art);
+    vectorcraft_doc::symbol_overrides::apply(&mut drawn, overrides);
+    let [blank, text, path] = drawn.children().unwrap().as_slice() else { panic!("three objects: {drawn:?}") };
+    assert_eq!((blank.children().map(|c| c.len()), blank.opacity), (Some(0), 1.0));
+    assert!(matches!(&text.kind, NodeKind::Text(t) if t.plain_text() == "Point") && text.opacity == 0.0, "{text:?}");
+    assert_eq!(path.opacity, 1.0);
+    let fill = |n: &Node| n.appearance.fill().map(|f| f.paint.clone());
+    assert_ne!(fill(path), fill(&d.symbols[0].art.children().unwrap()[2]), "the instance's own fill");
 }
 
 /// A text object of a dynamic symbol whose story is blank leaves an empty group, so the overrides of an

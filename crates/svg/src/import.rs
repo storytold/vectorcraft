@@ -4,7 +4,8 @@ use craft_svg::tree::usvg;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2, shapes};
 use craft_svg::tree::usvg::roxmltree;
@@ -15,7 +16,7 @@ use vectorcraft_doc::{
 };
 
 use crate::export::{KnockoutMark, Reuse};
-use crate::{ImportOptions, ImportSizing, Imported, LinkPlaceholder, SvgError, chunks, fnv1a};
+use crate::{ImportOptions, ImportSizing, Imported, LinkPlaceholder, ReadFile, SvgError, chunks, fnv1a};
 use css::XNode;
 use text::TextSlots;
 
@@ -24,7 +25,7 @@ pub(crate) use depth::xml_too_deep;
 pub use depth::{DocumentType, MAX_ELEMENT_DEPTH, document_type, tag_len};
 pub(crate) use files::percent_decoded;
 pub use files::{MAX_DATA_URL_BYTES, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT};
-pub(crate) use fx::{BLEND, FEATHER_STEPS, GLOW_GAIN, WIDE_FEATHER_STEPS, feather_table};
+pub(crate) use fx::{BLEND, FEATHER_STEPS, FROM_OUTLINE, GLOW_GAIN, WIDE_FEATHER_STEPS, feather_table};
 pub(crate) use text::FACE;
 
 /// Most objects each chunk of an imported SVG ([`crate::chunks`]) may expand to: a guard against `<use>`
@@ -73,6 +74,7 @@ mod linked_uses;
 mod links;
 mod nesting;
 mod note_kind;
+mod outlined;
 mod scan;
 mod server_transform;
 mod symbol_units;
@@ -253,7 +255,7 @@ fn height_as_read(src: &str, differs: bool, height: usize, most: usize) -> Resul
 /// [`import`], also finding the object made of each element whose id `wanted` lists (the first
 /// object named after it), by element id, and the placeholders of the linked images not read. The
 /// art of other files comes in with it when the SVG can be imported with it ([`linked_uses`]). The limits
-/// hold for each chunk of `svg` ([`chunks`]), and so does `max_nodes`.
+/// hold for each chunk of `svg` and the files it links to ([`chunks`]), and so does `max_nodes`.
 pub(crate) fn import_finding(
     svg: &str,
     opts: &ImportOptions,
@@ -261,14 +263,56 @@ pub(crate) fn import_finding(
     wanted: &HashSet<String>,
     sizing: ImportSizing,
 ) -> Result<Imported, SvgError> {
-    chunks::reading(svg, || {
-        let most = chunks::count(max_nodes);
-        let attempt = |before, joined: &str| import_after(before, joined, opts, most, wanted, sizing).ok();
-        if let Some(imported) = linked_uses::imported(svg, opts, max_nodes, attempt) {
-            return Ok(imported);
-        }
-        import_after(linked_uses::Before::default(), svg, opts, most, wanted, sizing)
+    let own = opts.file.map(files::identity);
+    let with_art = chunks::reading_file(svg, own.clone(), || {
+        with_linked_files(opts, |opts| {
+            let attempt = |before: linked_uses::Before, joined: &str| {
+                let shown = before.shown;
+                import_after(before, joined, opts, max_nodes, wanted, sizing).ok().map(|imported| (imported, shown))
+            };
+            linked_uses::imported(svg, opts, max_nodes, attempt).ok_or(())
+        })
+    });
+    if let Ok(imported) = with_art {
+        return Ok(imported);
+    }
+    // The files whose art doesn't come in add no chunks.
+    chunks::reading_file(svg, own, || {
+        with_linked_files(opts, |opts| {
+            import_after(linked_uses::Before::of(svg, opts), svg, opts, max_nodes, wanted, sizing).map(|imported| (imported, 0))
+        })
     })
+}
+
+/// [`chunks::with_room_of_files`] for `import`, which reads the linked files with the options it is given, and
+/// gives how many elements of other files its result shows. A second result stands only when each linked file read
+/// before could be read again, it shows no fewer of those elements and has no more placeholders than the first,
+/// and there was the memory for the images and filters that the first has, none of them nested too deep.
+fn with_linked_files<E>(opts: &ImportOptions, import: impl Fn(&ImportOptions) -> Result<(Imported, usize), E>) -> Result<Imported, E> {
+    let (known, is_gone) = (Mutex::new(HashSet::new()), AtomicBool::new(false));
+    let read = |path: &str| {
+        let file = opts.read.and_then(|read| read(path));
+        // One larger than the caller reads comes without bytes.
+        let is_read = file.as_ref().is_some_and(|(bytes, link)| !bytes.is_empty() || link.size.is_none_or(|size| size == 0));
+        if let Ok(mut known) = known.lock() {
+            if is_read {
+                known.insert(path.to_string());
+            } else if known.contains(path) {
+                is_gone.store(true, Ordering::Relaxed);
+            }
+        }
+        file
+    };
+    let noting: ReadFile = &read;
+    let opts = ImportOptions { folder: opts.folder, file: opts.file, read: opts.read.map(|_| noting) };
+    let losses = [files::NO_MEMORY.to_string(), files::too_deep(), filter_budget::Past::Memory.warning()];
+    let has_lost = |(first, shown): &(Imported, usize), (second, still_shown): &(Imported, usize)| {
+        is_gone.load(Ordering::Relaxed)
+            || still_shown < shown
+            || second.placeholders.len() > first.placeholders.len()
+            || losses.iter().any(|note| second.warnings.contains(note) && !first.warnings.contains(note))
+    };
+    chunks::with_room_of_files(|| import(&opts), has_lost).map(|(imported, _)| imported)
 }
 
 /// [`import_finding`] of SVG text `svg`, whose links to art in other files aren't read: `before` is what
@@ -355,6 +399,7 @@ fn import_after(
     let spent = spent.add(reuse.cost(spent.elements, once)).conversions_within(vectorcraft_render::installed_memory())?;
     let files = found.files;
     files.note_outside(read.input_text(), None, reuse.outside);
+    files.note_stretching(read);
     files.spent_by_svg(spent, reuse.into_images(once));
     let height = height_as_read(&src, rewritten | (src != svg), height, depth::MAX_ELEMENT_DEPTH)?;
     // usvg reads the text into an XML tree of its own beside the one here.
@@ -365,6 +410,7 @@ fn import_after(
             font_size: DEFAULT_FONT_SIZE as f32,
             image_href_resolver: files.resolver(height),
             max_elements: budget::usvg_elements(),
+            max_style_parts: budget::max_style_parts(),
             ..usvg::Options::default()
         };
         usvg::Tree::from_str(&src, &opt).map_err(|e| SvgError::Parse(e.to_string()))?
@@ -423,7 +469,8 @@ fn import_after(
         blending: HashMap::new(),
         screen: k,
         converted_nodes: 1,
-        max_nodes,
+        // Counted here, with the linked files read.
+        max_nodes: chunks::count(max_nodes),
         error: None,
         nested_svg_images: 0,
         checked: 0,
@@ -657,7 +704,7 @@ struct Importer {
     /// Where the suffixes of each symbol and pattern name base go on from (`unique_name`).
     symbol_suffixes: HashMap<String, usize>,
     pattern_suffixes: HashMap<String, usize>,
-    /// Blend modes and Inner Glow silhouette gains our export recorded on the filters ([`fx::filter_metadata`]).
+    /// What our export recorded on the filters ([`fx::filter_metadata`]).
     filter_metadata: Arc<fx::RecordedFilters>,
     /// Each `<filter>` element as written, by id ([`fx::sources`]).
     filter_sources: HashMap<String, fx::Source>,

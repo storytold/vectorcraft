@@ -82,6 +82,10 @@ pub const DISABLED_LOCK: &str = "disabled.lock";
 const GRANTS_FILE: &str = "grants.json";
 /// The error of a `plugin.remove` that can't remove the plug-in's grant from [`GRANTS_FILE`].
 pub(crate) const GRANT_NOT_REMOVED: &str = "the plug-in's grant can't be removed from the plug-in store";
+/// What a `plugin.remove` that failed because the key store can't be used ([`GrantNotStored::KeyStore`])
+/// tells the user to do.
+pub(crate) const START_KEY_STORE: &str =
+    "Start or unlock the system key store and remove the plug-in again, or turn it off for the next launch with plugin.setEnabled";
 /// The error of a change to the plug-in store that can't take its turn ([`StoreTurn`]).
 pub(crate) const STORE_NOT_LOCKED: &str = "the plug-in store can't be locked";
 /// The largest grants file read.
@@ -1647,7 +1651,7 @@ impl Session {
                             // it can't be written back, the module isn't installed: the store doesn't
                             // grant it, so it wouldn't load at the next launch either.
                             if back.is_some() {
-                                if !self.store_grant_in(turn, &m.id, Some(g.clone())) {
+                                if self.store_grant_in(turn, &m.id, Some(g.clone())).is_err() {
                                     skip_stored(path, "couldn't put back its grant");
                                     continue;
                                 }
@@ -1685,7 +1689,7 @@ impl Session {
                             // A grant put back for a module that didn't install is removed again, so the
                             // store doesn't grant those bytes at the next launch.
                             if back.is_some() && !installed {
-                                if self.store_grant_in(turn, &id, None) {
+                                if self.store_grant_in(turn, &id, None).is_ok() {
                                     written.insert(id.clone(), false);
                                     grants.remove(&id);
                                     load.retired.insert(id, g);
@@ -1731,7 +1735,7 @@ impl Session {
                     }
                     if named(&written, &id) {
                         let writes = self.grant_writes();
-                        if self.store_grant_in(turn, &id, None) {
+                        if self.store_grant_in(turn, &id, None).is_ok() {
                             written.insert(id.clone(), false);
                         } else if self.holds_plugin_grant(&id) {
                             self.ignore_stored_grant(&id, writes);
@@ -1973,9 +1977,15 @@ impl Session {
 
     /// [`Session::store_disabled_plugins`] in `turn`; `false` when it isn't held.
     pub(crate) fn store_disabled_plugins_in(&self, turn: &StoreTurn) -> bool {
-        let Some(dir) = self.plugin_dir.as_deref() else { return false };
+        self.write_disabled_plugins_in(turn).is_some_and(|merged| merged.complete())
+    }
+
+    /// Save the disabled plug-ins in `turn` → the list written, also when it had no room for some
+    /// changes ([`safe_mode::Merged::complete`]); `None` when the file wasn't written.
+    pub(crate) fn write_disabled_plugins_in(&self, turn: &StoreTurn) -> Option<safe_mode::Merged> {
+        let dir = self.plugin_dir.as_deref()?;
         if !turn.held() {
-            return false;
+            return None;
         }
         let path = dir.join(DISABLED_FILE);
         let theirs = match read_capped(&path, safe_mode::MAX_DISABLED_FILE_BYTES) {
@@ -1983,21 +1993,21 @@ impl Session {
                 Some(items) => items,
                 None => {
                     log::warn!("can't save {}: it holds another format or version of the list", path.display());
-                    return false;
+                    return None;
                 }
             },
             Err(_) if !path.exists() => Vec::new(),
             Err(e) => {
                 log::warn!("can't save {}: {e}", path.display());
-                return false;
+                return None;
             }
         };
         let merged = safe_mode::merge_saved(Some(theirs));
-        let written = put(dir, DISABLED_FILE, &merged.bytes);
-        if written {
-            safe_mode::saved_written(&merged);
+        if !put(dir, DISABLED_FILE, &merged.bytes) {
+            return None;
         }
-        written && merged.complete()
+        safe_mode::saved_written(&merged);
+        Some(merged)
     }
 
     /// Whether `plugin` installs without asking the user: it lists no permissions, or this very
@@ -2125,7 +2135,7 @@ impl Session {
     /// `false` when it can't be taken.
     #[cfg(test)]
     pub(crate) fn store_grant(&self, id: &str, grant: Option<vectorcraft_plugins::permissions::Grant>) -> bool {
-        self.plugin_store_turn().is_ok_and(|turn| self.store_grant_in(&turn, id, grant))
+        self.plugin_store_turn().is_ok_and(|turn| self.store_grant_in(&turn, id, grant).is_ok())
     }
 
     /// Record in the store what the user granted plug-in `id` (`None`: nothing), leaving the store's
@@ -2144,17 +2154,26 @@ impl Session {
     /// doesn't grant it again. The generation is never read from the file; when it can't be raised,
     /// nothing is recorded. When the key store can't be reached ([`Trust::Unknown`], or
     /// a key can't be made or kept), the file is left as it is and nothing is recorded, and an entry
-    /// for `id` stays; a removal then reports a failure, also when the file doesn't name `id`. A
-    /// grants file that is too large, can't be read or doesn't hold a list is left as it is, with a
+    /// for `id` stays; a removal then reports a failure, also when the file doesn't name `id`. When
+    /// the key store fails only once the file is written, the new file stays and grants nothing
+    /// ([`put_grants`]). A grants file that is too large, can't be read or doesn't hold a list is left as it is, with a
     /// log record, and nothing is recorded; so is one whose new content would be larger than
     /// `MAX_GRANTS_FILE`. A removal still holds for a file that is too large or doesn't hold a list
     /// once the generation is raised ([`retire_signed_copies`]). The file is read and
-    /// written in `turn`. → whether the store now holds what was asked (`false` without a folder,
-    /// and when `turn` isn't held). When it does, the grant kept for `id` counts again, for every
-    /// session in the process attached to the store ([`Session::ignore_stored_grant`]).
-    pub(crate) fn store_grant_in(&self, turn: &StoreTurn, id: &str, grant: Option<vectorcraft_plugins::permissions::Grant>) -> bool {
-        let done = turn.held() && self.write_grant(id, grant);
-        if done && let Some(key) = self.plugin_dir.as_deref().map(plugin_store_key) {
+    /// written in `turn`. → `Ok` when the store now holds what was asked, else why it doesn't
+    /// ([`GrantNotStored::Store`] without a folder, and when `turn` isn't held). When it does, the
+    /// grant kept for `id` counts again, for every session in the process attached to the store
+    /// ([`Session::ignore_stored_grant`]).
+    pub(crate) fn store_grant_in(
+        &self,
+        turn: &StoreTurn,
+        id: &str,
+        grant: Option<vectorcraft_plugins::permissions::Grant>,
+    ) -> Result<(), GrantNotStored> {
+        let done = if turn.held() { self.write_grant(id, grant) } else { Err(GrantNotStored::Store) };
+        if done.is_ok()
+            && let Some(key) = self.plugin_dir.as_deref().map(plugin_store_key)
+        {
             let mut shared = IGNORED_PLUGIN_GRANTS.lock().unwrap_or_else(|e| e.into_inner());
             let entry = (key, id.to_string());
             shared.ignored.remove(&entry);
@@ -2200,8 +2219,9 @@ impl Session {
         }
     }
 
-    fn write_grant(&self, id: &str, grant: Option<vectorcraft_plugins::permissions::Grant>) -> bool {
-        let Some(dir) = &self.plugin_dir else { return false };
+    /// [`Session::store_grant_in`] without the turn and the grants that stopped counting.
+    fn write_grant(&self, id: &str, grant: Option<vectorcraft_plugins::permissions::Grant>) -> Result<(), GrantNotStored> {
+        let Some(dir) = &self.plugin_dir else { return Err(GrantNotStored::Store) };
         let mut file = match read_grants(dir) {
             Ok(file) => file,
             Err(e) => {
@@ -2209,19 +2229,19 @@ impl Session {
                 // A file that is too large or doesn't hold a list grants nothing and is left as it
                 // is, but a signed copy made before it must not grant `id` again once it is put back:
                 // the removal holds once no such copy can.
-                return grant.is_none() && !e.unread && retire_signed_copies(dir);
+                return if grant.is_none() && !e.unread { retire_signed_copies(dir) } else { Err(GrantNotStored::Store) };
             }
         };
         #[cfg(test)]
         if let Some(between) = AFTER_GRANTS_READ.take() {
             between();
         }
-        match (file.trust, &grant) {
+        match (&file.trust, &grant) {
             // Nothing in the file can be checked, so nothing in it is rewritten: a grant holds for
             // the session only, and one the file may still hold for `id` can't be removed. A file
             // that doesn't name `id` may not be the one the kept generation was signed for, so the
             // removal isn't known to hold either.
-            (Trust::Unknown, _) => return false,
+            (Trust::Unknown(e), _) => return Err(GrantNotStored::KeyStore(e.clone())),
             // The file grants nothing. A new grant replaces it with a signed file that holds that
             // grant alone; removing one takes its entry out and leaves the rest unsigned.
             (Trust::Unsigned, Some(_)) => {
@@ -2246,7 +2266,7 @@ impl Session {
             // is the latest, so every copy that does is at an earlier generation already. The new
             // generation is past every one a file was signed at, so the file left in place grants
             // nothing either.
-            return !removing || (file.present && file.trust == Trust::Signed) || retire_signed_copies(dir);
+            return if !removing || (file.present && file.trust == Trust::Signed) { Ok(()) } else { retire_signed_copies(dir) };
         }
         let mut entries: Vec<serde_json::Value> = file.grants.into_values().filter_map(|g| serde_json::to_value(g).ok()).collect();
         entries.extend(file.other);
@@ -2255,10 +2275,8 @@ impl Session {
         }
         // An unsigned file loses an entry: the generation is raised first, so that no signed copy
         // made before brings the entry back, nor the file itself when it can't be rewritten.
-        if raise_generation(dir).is_none() {
-            return false;
-        }
-        if entries.is_empty() { take(dir, GRANTS_FILE) } else { put_grants(dir, entries, false) }
+        raise_generation(dir)?;
+        if entries.is_empty() { GrantNotStored::unless(take(dir, GRANTS_FILE)) } else { put_grants(dir, entries, false) }
     }
 
     /// Whether the store holds, or may hold, an entry for the plug-in `id`, including one this
@@ -2956,7 +2974,7 @@ impl GrantsFile {
 }
 
 /// Whether a grants file was written by VectorCraft for its folder ([`grant_keys`]).
-#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Default, Clone, PartialEq, Eq, Debug)]
 enum Trust {
     /// There is no file, or it is at the generation kept for its folder and carries the MAC of that
     /// generation, its grants and its folder made with the user's key.
@@ -2967,9 +2985,32 @@ enum Trust {
     /// (its generation is not the one the key store keeps), or the key store holds no key. It grants
     /// nothing.
     Unsigned,
-    /// The key store can't be reached, so it is not known which. It grants nothing, and is left as
-    /// it is.
-    Unknown,
+    /// The key store can't be reached (the error says why), so it is not known which. It grants
+    /// nothing, and is left as it is.
+    Unknown(grant_keys::KeyStoreError),
+}
+
+/// Why a plug-in store didn't record a grant or its removal ([`Session::store_grant_in`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum GrantNotStored {
+    /// The key store that signs the grants file couldn't be reached, read or written.
+    KeyStore(grant_keys::KeyStoreError),
+    /// The store has no folder, its turn isn't held, or its grants file can't be read, written or
+    /// removed, or would be too large.
+    Store,
+}
+
+impl GrantNotStored {
+    /// `Ok` when the store's folder took the change (`done`), else [`GrantNotStored::Store`].
+    fn unless(done: bool) -> Result<(), Self> {
+        if done { Ok(()) } else { Err(Self::Store) }
+    }
+}
+
+impl From<grant_keys::KeyStoreError> for GrantNotStored {
+    fn from(e: grant_keys::KeyStoreError) -> Self {
+        Self::KeyStore(e)
+    }
 }
 
 /// The version of the grants file this version writes ([`SignedGrants::version`]).
@@ -3029,13 +3070,13 @@ fn trust_of(dir: &Path, signed: &SignedGrants) -> Trust {
         Ok(_) => Trust::Unsigned,
         Err(e) => {
             log::warn!("can't check the stored plug-in grants {}: {e}", dir.join(GRANTS_FILE).display());
-            Trust::Unknown
+            Trust::Unknown(e)
         }
     }
 }
 
 /// Write `entries` as the grants file of the plug-in store `dir`, pretty-printed, or compact when
-/// that is larger than [`MAX_GRANTS_FILE`] → whether it went there; the file is not written when the
+/// that is larger than [`MAX_GRANTS_FILE`] → `Ok` when it went there; the file is not written when the
 /// key or the generation can't be had or it is too large either way. When `signed`, the generation
 /// is raised first ([`raise_generation`]), the file is written at the generation after the raised one
 /// with its MAC, and the key store keeps that generation once the file is written. Every signed write
@@ -3046,48 +3087,43 @@ fn trust_of(dir: &Path, signed: &SignedGrants) -> Trust {
 /// grants nothing and its plug-ins ask again. When the file's generation can't be kept, the file is
 /// at a generation the key store doesn't hold, so it grants nothing either. Both report a failure.
 /// Call it in the store's turn ([`StoreTurn`]).
-fn put_grants(dir: &Path, entries: Vec<serde_json::Value>, signed: bool) -> bool {
+fn put_grants(dir: &Path, entries: Vec<serde_json::Value>, signed: bool) -> Result<(), GrantNotStored> {
     let path = dir.join(GRANTS_FILE);
     let folder = plugin_store_key(dir);
     if !signed {
         return match grants_bytes(serde_json::to_value(entries).ok()) {
-            Some(bytes) => put(dir, GRANTS_FILE, &bytes),
+            Some(bytes) => GrantNotStored::unless(put(dir, GRANTS_FILE, &bytes)),
             None => {
                 log::warn!("not updating the stored plug-in grants {}: {}", path.display(), too_large(MAX_GRANTS_FILE));
-                false
+                Err(GrantNotStored::Store)
             }
         };
     }
-    let key = match grant_keys::signing_key() {
-        Ok(key) => key,
-        Err(e) => {
-            log::warn!("not updating the stored plug-in grants {}: {e}", path.display());
-            return false;
-        }
-    };
+    let not_updating = |e: &grant_keys::KeyStoreError| log::warn!("not updating the stored plug-in grants {}: {e}", path.display());
+    let key = grant_keys::signing_key().inspect_err(not_updating)?;
     // A file too large to keep is found before the raise, at the generation it would be written at
     // (three past the kept one, [`raise_generation`]) and a MAC of its length, so the file in place
-    // keeps its grants when nothing can be written. When the kept generation can't be read, the raise
-    // fails too.
-    let expected = grant_keys::current_generation(&folder).ok().and_then(|kept| kept.checked_add(3)).unwrap_or(u64::MAX);
+    // keeps its grants when nothing can be written.
+    let kept = grant_keys::current_generation(&folder).inspect_err(not_updating)?;
+    let expected = kept.saturating_add(3);
     let mut file =
         SignedGrants { version: GRANTS_VERSION, generation: Some(expected), grants: entries, mac: Some("0".repeat(2 * grant_keys::KEY_LEN)) };
     if grants_bytes(serde_json::to_value(&file).ok()).is_none() {
         log::warn!("not updating the stored plug-in grants {}: {}", path.display(), too_large(MAX_GRANTS_FILE));
-        return false;
+        return Err(GrantNotStored::Store);
     }
-    let Some(raised) = raise_generation(dir) else { return false };
-    let Some(next) = raised.checked_add(1) else {
+    let Some(next) = raise_generation(dir)?.checked_add(1) else {
         log::warn!("not updating the stored plug-in grants {}: the generation can't be raised", path.display());
-        return false;
+        return Err(GrantNotStored::Store);
     };
     file.generation = Some(next);
     file.mac = serde_json::to_vec(&file.grants).ok().and_then(|grants| grant_keys::sign(&key, &folder, next, &grants));
     let Some(bytes) = file.mac.as_ref().and_then(|_| grants_bytes(serde_json::to_value(&file).ok())) else {
         log::warn!("not updating the stored plug-in grants {}: {}", path.display(), too_large(MAX_GRANTS_FILE));
-        return false;
+        return Err(GrantNotStored::Store);
     };
-    put(dir, GRANTS_FILE, &bytes) && keep_generation(dir, &folder, next)
+    GrantNotStored::unless(put(dir, GRANTS_FILE, &bytes))?;
+    keep_generation(dir, &folder, next)
 }
 
 /// `file` written as the bytes of a grants file: pretty-printed, or compact when that is larger than
@@ -3098,62 +3134,55 @@ fn grants_bytes(file: Option<serde_json::Value>) -> Option<Vec<u8>> {
 }
 
 /// Keep `generation` for the grants file of the plug-in store `dir` (whose folder is `folder`) →
-/// whether the key store kept it; a failure is logged.
-fn keep_generation(dir: &Path, folder: &Path, generation: u64) -> bool {
-    match grant_keys::set_current_generation(folder, generation) {
-        Ok(()) => true,
-        Err(e) => {
-            log::warn!("the stored plug-in grants {} grant nothing: their generation wasn't kept ({e})", dir.join(GRANTS_FILE).display());
-            false
-        }
-    }
+/// `Ok` when the key store kept it; a failure is logged.
+fn keep_generation(dir: &Path, folder: &Path, generation: u64) -> Result<(), GrantNotStored> {
+    grant_keys::set_current_generation(folder, generation).inspect_err(|e| {
+        log::warn!("the stored plug-in grants {} grant nothing: their generation wasn't kept ({e})", dir.join(GRANTS_FILE).display());
+    })?;
+    Ok(())
 }
 
-/// Remove the signed grants file of the plug-in store `dir` → whether it is gone. Its generation is
+/// Remove the signed grants file of the plug-in store `dir` → `Ok` when it is gone. Its generation is
 /// raised first, so that no copy of the file grants anything once it is gone. The generation stays
 /// raised when the file can't be removed: the file left in place then grants nothing, and its
 /// plug-ins ask again. The file holds no grant but the one being removed. Nothing is removed when
 /// the generation can't be raised. Call it in the store's turn ([`StoreTurn`]).
-fn take_signed_grants(dir: &Path) -> bool {
-    raise_generation(dir).is_some() && take(dir, GRANTS_FILE)
+fn take_signed_grants(dir: &Path) -> Result<(), GrantNotStored> {
+    raise_generation(dir)?;
+    GrantNotStored::unless(take(dir, GRANTS_FILE))
 }
 
 /// Keep a generation two past the one kept for the grants file of the plug-in store `dir`, so that
-/// no signed copy of the file made before grants anything → the generation kept now; `None`, with a
-/// log record, when the key store can't read or keep it or the generation is within two of the
-/// largest 64-bit value. A signed write whose generation wasn't kept is at the generation after the
+/// no signed copy of the file made before grants anything → the generation kept now; an error, with
+/// a log record, when the key store can't read or keep it ([`GrantNotStored::KeyStore`]) or the
+/// generation is within two of the largest 64-bit value ([`GrantNotStored::Store`]). A signed write whose generation wasn't kept is at the generation after the
 /// kept one ([`put_grants`]), so the new generation is past it too. The generation comes from the
 /// key store alone, never from a file, which anyone can edit, and it is never lowered again.
-fn raise_generation(dir: &Path) -> Option<u64> {
+fn raise_generation(dir: &Path) -> Result<u64, GrantNotStored> {
     let folder = plugin_store_key(dir);
-    let raised = grant_keys::current_generation(&folder).and_then(|generation| {
-        // A signed write goes one past the raised generation, so that one must fit too.
-        let next = generation.checked_add(3).and(generation.checked_add(2));
-        let next = next.ok_or_else(|| grant_keys::KeyStoreError("the generation can't be raised".into()))?;
-        grant_keys::set_current_generation(&folder, next).map(|()| next)
-    });
-    match raised {
-        Ok(generation) => Some(generation),
-        Err(e) => {
-            log::warn!("not changing the stored plug-in grants {}: {e}", dir.join(GRANTS_FILE).display());
-            None
-        }
-    }
+    let not_changing = |why: &dyn std::fmt::Display| log::warn!("not changing the stored plug-in grants {}: {why}", dir.join(GRANTS_FILE).display());
+    let generation = grant_keys::current_generation(&folder).inspect_err(|e| not_changing(e))?;
+    // A signed write goes one past the raised generation, so that one must fit too.
+    let Some(next) = generation.checked_add(3).and(generation.checked_add(2)) else {
+        not_changing(&"the generation can't be raised");
+        return Err(GrantNotStored::Store);
+    };
+    grant_keys::set_current_generation(&folder, next).inspect_err(|e| not_changing(e))?;
+    Ok(next)
 }
 
 /// Make sure no signed copy of an earlier grants file of the plug-in store `dir` grants anything →
-/// whether none can: the generation is raised ([`raise_generation`]) when the key store holds a key,
-/// and left as it is when it holds none, since no file is then signed. `false`, with a log record,
-/// when the key store can't read or keep it. Call it in the store's turn ([`StoreTurn`]).
-fn retire_signed_copies(dir: &Path) -> bool {
-    match grant_keys::current_key() {
-        Ok(None) => true,
-        Ok(Some(_)) => raise_generation(dir).is_some(),
-        Err(e) => {
-            log::warn!("not changing the stored plug-in grants {}: {e}", dir.join(GRANTS_FILE).display());
-            false
-        }
+/// `Ok` when none can: the generation is raised ([`raise_generation`]) when the key store holds a
+/// key, and left as it is when it holds none, since no file is then signed. An error, with a log
+/// record, when the key store can't read or keep it or it can't be raised. Call it in the store's
+/// turn ([`StoreTurn`]).
+fn retire_signed_copies(dir: &Path) -> Result<(), GrantNotStored> {
+    let key =
+        grant_keys::current_key().inspect_err(|e| log::warn!("not changing the stored plug-in grants {}: {e}", dir.join(GRANTS_FILE).display()))?;
+    if key.is_some() {
+        raise_generation(dir)?;
     }
+    Ok(())
 }
 
 /// Why the grants file of a plug-in store gave no grants.

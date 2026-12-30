@@ -23,7 +23,8 @@ pub const ENVELOPE_EFFECT_INCOMPLETE: &str = "Expand Envelope: a geometry effect
 /// is a clipping path or in one, where outlined type clips by its flat characters. `solid` tells
 /// whether a 3D effect around `n`, a copy that `d` does not hold, builds faces from it: type in the
 /// art is one object there
-/// ([`settle_object_pieces_in`](vectorcraft_render::effects::settle_object_pieces_in)). An error when
+/// ([`settle_object_pieces_in`](vectorcraft_render::effects::settle_object_pieces_in)), and the group
+/// keeps the own fills and strokes that shape the faces. An error when
 /// `expand` gives one, when Distort Appearance needs the outline of a stroke too complex to outline
 /// completely, when a geometry effect that the distorted content replaces could not be applied in
 /// full, or when the resources of a placed document can't join `d`: that one starts with `label`.
@@ -53,7 +54,7 @@ pub fn envelope_art(
             .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))?
     })?;
     drop(lent);
-    keep_own_look(d, n, &mut g, enclosing);
+    keep_own_look(d, n, &mut g, enclosing, solid);
     // Edit Contents keeps this for the envelope only.
     if g.extras().envelope_edit_margin.is_some() {
         g.extras_mut().envelope_edit_margin = None;
@@ -87,12 +88,12 @@ pub fn envelope_art(
 /// group. That of a blend, an envelope or a repeat with a 3D effect stays on for its faces, with the
 /// group marked, so the caller settles it ([`Node::take_effects_as_group`]). A live object draws no
 /// fills or strokes of its own, so the group gets none, unless the faces that a 3D effect builds from
-/// `n`, an object of `d`, follow them ([`reads_own_paint`]). The group's Knockout Group is Off when the
+/// `n` follow them ([`reads_own_paint`], which takes `solid`). The group's Knockout Group is Off when the
 /// parts of `n` never knock each other out but those of the group would, `enclosing` being whether
 /// the objects around `n` do ([`live::group_knockout`]), and with a visible 3D effect of `n`, so its
 /// solids draw as those of `n` ([`builds_solid`]).
-pub fn keep_own_look(d: &Document, n: &Node, g: &mut Node, enclosing: bool) {
-    if reads_own_paint(d, n) {
+pub fn keep_own_look(d: &Document, n: &Node, g: &mut Node, enclosing: bool, solid: bool) {
+    if reads_own_paint(d, n, solid) {
         g.appearance.items = n.appearance.items.clone();
         g.appearance.contents_index = n.appearance.contents_index;
     }

@@ -102,30 +102,44 @@ pub fn document_inks(doc: &Document, set: &PrintSettings) -> (Vec<PrintInk>, Vec
             }
         })
         .collect();
-    let few = |all: Vec<&str>| {
-        let more = all.len().saturating_sub(MAX_NAMED);
-        let shown = all.into_iter().take(MAX_NAMED).map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
-        if more > 0 { format!("{shown} and {more} more") } else { shown }
-    };
     // One warning for all the options naming no ink, each list cut short: the options and the
     // inks both come from the file. A spot ink printing as process is still an ink of the job.
     let names: BTreeSet<&str> = list.iter().map(|p| p.name.as_str()).collect();
     let unknown: Vec<&str> = out.inks.iter().map(|i| i.name.as_str()).filter(|n| !names.contains(n)).collect();
     let mut notes = vec![];
     if !unknown.is_empty() {
-        let inks = few(list.iter().map(|p| p.name.as_str()).collect());
-        notes.push(format!("there is no ink named {} to print (inks: {inks})", few(unknown)));
+        notes.push(unknown_inks_warning(&unknown, &list.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()));
     }
     let process: Vec<&str> =
         list.iter().filter(|p| !p.spot && options.get(p.name.as_str()).is_some_and(|o| o.convert_to_process)).map(|p| p.name.as_str()).collect();
     if !process.is_empty() {
-        notes.push(format!("{} print as process inks already: only spot inks convert to process", few(process)));
+        // A document has four process inks, so the list is never cut short.
+        let (names, _) = few(&process);
+        notes.push(format!("{names} print as process inks already: only spot inks convert to process"));
     }
     (list, notes)
 }
 
 /// The most names a warning of [`print_inks`] lists.
 const MAX_NAMED: usize = 10;
+
+/// The first [`MAX_NAMED`] of `all` for a warning, and how many more there are.
+fn few(all: &[&str]) -> (String, usize) {
+    let shown: Vec<String> = all.iter().take(MAX_NAMED).map(|n| format!("`{n}`")).collect();
+    (shown.join(", "), all.len().saturating_sub(MAX_NAMED))
+}
+
+/// The warning that the options `unknown` name none of `inks`.
+fn unknown_inks_warning(unknown: &[&str], inks: &[&str]) -> String {
+    let (names, n) = few(unknown);
+    let (inks, others) = few(inks);
+    match (n, others) {
+        (0, 0) => format!("there is no ink named {names} to print (inks: {inks})"),
+        (_, 0) => format!("there is no ink named {names} and {n} more to print (inks: {inks})"),
+        (0, _) => format!("there is no ink named {names} to print (inks: {inks} and others)"),
+        _ => format!("there is no ink named {names} and {n} more to print (inks: {inks} and others)"),
+    }
+}
 
 /// The document's colour settings with the CMYK printer profile when one was selected.
 fn separation_cms(own: Arc<Cms>, set: &PrintSettings) -> Arc<Cms> {
@@ -328,8 +342,12 @@ impl PlateColors {
     /// Paint the mesh pieces of `n` that mix a color with a plate of its own
     /// ([`vectorcraft_doc::FillLayer::mesh_inks`]) with the amount of ink `plate` that their corners
     /// mix to, as a tint of Registration, which prints that amount on any plate. `last` holds the
-    /// corners of the last piece.
+    /// corners of the last piece. The notes of lost inks are left out of the plate: the printed
+    /// document has been searched for them ([`super::mesh_losses::loses_mesh_inks`]).
     fn mesh_pieces(&self, doc: &Document, plate: &str, n: &mut Node, last: &mut Option<PatchInks>) {
+        if let Some(extras) = n.extras_if_any() {
+            extras.mesh_ink_sources = None;
+        }
         for item in &mut n.appearance.items {
             let AppearanceItem::Fill(fill) = item else { continue };
             let Some(inks) = fill.mesh_inks.take() else { continue };

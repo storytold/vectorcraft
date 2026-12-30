@@ -1,0 +1,162 @@
+# Runs the light tests (light-tests.yml: the tests of the crates that the pull request changes) on one
+# pull request, for a push whose commit message has `[skip ci]`, and reports them on the pull
+# request's head commit as the commit status `tests`. Start it with
+# `gh workflow run pr-tests.yml -f pr=<number>`. A push without that mark starts the same tests in
+# ci.yml.
+name: Pull request tests
+run-name: "Tests #${{ inputs.pr }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number"
+        type: string
+        required: true
+
+permissions: {}
+
+# A dispatched run on main can write main's cache entries unless this says otherwise, and the `tests`
+# job runs the pull request's code. GitHub's cache service enforces it.
+cache-mode: read
+
+# A newer run for the same pull request cancels the older one, and starts after the older one's
+# `report` job has ended.
+concurrency:
+  group: pr-tests-${{ inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  # Picks the head once: the tests run on it and the status is written to it.
+  resolve:
+    name: resolve pull request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head: ${{ steps.pull.outputs.head }}
+      branch: ${{ steps.pull.outputs.branch }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+      - name: Pick the head
+        id: pull
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR" =~ ^[1-9][0-9]{0,8}$ ]]; then
+            echo "::error::pr must be a pull request number"
+            exit 1
+          fi
+          pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '[.state, .head.sha, .base.ref] | join(" ")')
+          read -r state head branch <<<"$pull"
+          if [ "$state" != open ]; then
+            echo "::error::pull request #$PR is $state"
+            exit 1
+          fi
+          if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::expected a commit SHA, got '$head'"
+            exit 1
+          fi
+          echo "Pull request #$PR: head $head, base branch $branch."
+          {
+            echo "head=$head"
+            echo "branch=$branch"
+          } >> "$GITHUB_OUTPUT"
+
+  # The two jobs that write the commit status never check out or run the pull request's code.
+  pending:
+    name: report start
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+      - name: Set the status to pending
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+        run: |
+          set -euo pipefail
+          gh api --silent --method POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f context=tests -f state=pending -f description="Testing the changed crates, merged with the newest base" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+  tests:
+    needs: resolve
+    permissions:
+      contents: read
+    uses: ./.github/workflows/light-tests.yml
+    with:
+      head: ${{ needs.resolve.outputs.head }}
+      branch: ${{ needs.resolve.outputs.branch }}
+
+  # Runs after a failure and a cancellation too, so no status stays pending.
+  report:
+    name: report result
+    needs: [resolve, pending, tests]
+    if: ${{ always() && needs.resolve.outputs.head != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+      - name: Set the status to the result
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+          RESULT: ${{ needs.tests.result }}
+          TEXT: ${{ needs.tests.outputs.text }}
+          WHAT: ${{ needs.tests.outputs.what }}
+        run: |
+          set -euo pipefail
+          # The state comes from the job's result alone: the pull request's code can write the text.
+          case "$RESULT" in
+            success) state=success text=${TEXT:-Passed} ;;
+            failure) state=failure text=${TEXT:-Failed before the tests started} ;;
+            *) state=error text="Canceled before it finished; start the workflow again" ;;
+          esac
+          text=$(printf '%s' "$text" | tr -d '\000-\037')
+          note=
+          if [ "$WHAT" = alone ]; then note=" (head alone: it conflicts with the base)"; fi
+          # GitHub refuses a description over 140 characters.
+          room=$((140 - ${#note}))
+          if [ "${#text}" -gt "$room" ]; then text="${text:0:room-3}..."; fi
+          for attempt in 1 2 3 4; do
+            if gh api --silent --method POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+              -f context=tests -f state="$state" -f description="$text$note" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; then
+              exit 0
+            fi
+            echo "::warning::Setting the status failed (attempt $attempt)."
+            sleep 5
+          done
+          echo "::error::The tests status could not be set."
+          exit 1

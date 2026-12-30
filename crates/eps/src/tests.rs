@@ -8,6 +8,7 @@ use vectorcraft_color::{
     Color, ContourGradient, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch,
 };
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeKind};
+use vectorcraft_testkit::postscript::checked_page;
 
 use crate::*;
 
@@ -344,70 +345,6 @@ fn dsc(ps: &str, key: &str) -> Option<String> {
     ps.lines().find_map(|l| l.strip_prefix(&prefix)).map(|v| v.trim().to_string())
 }
 
-/// The program, checked for balanced procedures, arrays, dictionaries, strings and graphics
-/// state saves (the syntax a PostScript interpreter would reject first); image data and comments
-/// are skipped.
-fn checked_page(ps: &str) -> String {
-    let mut code = String::new();
-    let mut lines = ps.lines();
-    while let Some(l) = lines.next() {
-        if !l.starts_with('%') {
-            code.push_str(l);
-            code.push('\n');
-        }
-        // Image data follows the procedure that reads it, up to the ASCII85 end marker.
-        if l.ends_with("} exec") {
-            assert!(lines.any(|d| d.contains("~>")), "image data ends");
-        }
-    }
-    let mut stack = vec![];
-    let mut chars = code.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '(' => {
-                let mut depth = 1;
-                while depth > 0 {
-                    match chars.next().expect("string closes") {
-                        '\\' => {
-                            chars.next();
-                        }
-                        '(' => depth += 1,
-                        ')' => depth -= 1,
-                        _ => {}
-                    }
-                }
-            }
-            '{' | '[' => stack.push(c),
-            // An ASCII85 string: its digits are data.
-            '<' if chars.peek() == Some(&'~') => {
-                let mut last = ' ';
-                loop {
-                    let c = chars.next().expect("ASCII85 string closes");
-                    if last == '~' && c == '>' {
-                        break;
-                    }
-                    last = c;
-                }
-            }
-            '<' if chars.peek() == Some(&'<') => {
-                chars.next();
-                stack.push('<');
-            }
-            '>' if chars.peek() == Some(&'>') => {
-                chars.next();
-                assert_eq!(stack.pop(), Some('<'), "dictionary closes");
-            }
-            '}' => assert_eq!(stack.pop(), Some('{'), "procedure closes"),
-            ']' => assert_eq!(stack.pop(), Some('['), "array closes"),
-            _ => {}
-        }
-    }
-    assert!(stack.is_empty(), "unclosed: {stack:?}");
-    let count = |op: &str| code.split_whitespace().filter(|t| *t == op).count();
-    assert_eq!(count("q"), count("Q"), "gsave and grestore pair up");
-    code
-}
-
 #[test]
 fn the_header_follows_dsc_and_the_file_ends_with_eof() {
     let d = doc_with(|d| vec![red_rect(d)]);
@@ -494,6 +431,25 @@ fn gradients_are_smooth_shadings_at_level_3_and_stepped_fills_at_level_2() {
     assert!(page_of(&radial, &EpsOptions { level: Level::Two, ..opts(&radial) }).contains("0 360 newpath arc fill"));
     let ps = text(&export(&linear, &EpsOptions { level: Level::Two, ..opts(&linear) }, None, None).unwrap());
     assert_eq!(dsc(&ps, "LanguageLevel").as_deref(), Some("2"));
+}
+
+#[test]
+fn smooth_axial_shading_encodes_both_hard_padding_colors() {
+    let stops = vec![
+        GradientStop::new(0.0, Color::rgb(1.0, 1.0, 0.0)),
+        GradientStop::new(0.0, Color::BLACK),
+        GradientStop::new(1.0, Color::BLACK),
+        GradientStop::new(1.0, Color::rgb(0.0, 1.0, 0.0)),
+    ];
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    g.geom = Some(vectorcraft_color::GradientGeom { start: Point::new(60.0, 50.0), end: Point::new(140.0, 50.0), aspect: 1.0, focal: None });
+    let d = doc_with(|d| {
+        let area = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0));
+        vec![path(d, area, Paint::Gradient(Box::new(g)), Paint::None, 0.0)]
+    });
+    let page = page_of(&d, &opts(&d));
+    assert!(page.contains("/C0 [1 1 0] /C1 [1 1 0]"), "left padding: {page}");
+    assert!(page.contains("/C0 [0 1 0] /C1 [0 1 0]"), "right padding: {page}");
 }
 
 /// PostScript has no conic shading: a conic is solid wedges about its center at both levels, each
@@ -4882,18 +4838,6 @@ fn level_preview_and_overprint_ids_read_back() {
     assert_eq!(Preview::from_id("tiff"), None);
     assert_eq!(Overprint::from_id("DISCARD"), Some(Overprint::Discard));
     assert_eq!(Overprint::from_id(""), None);
-}
-
-#[test]
-fn a_rich_document_is_well_formed_at_both_levels() {
-    let d = (*vectorcraft_testkit::fixtures::rich_session().doc().unwrap().doc).clone();
-    for level in Level::ALL {
-        for cmyk in [false, true] {
-            let out = export(&d, &EpsOptions { level, cmyk, ..opts(&d) }, None, None).unwrap();
-            let page = checked_page(&text(&out));
-            assert!(page.lines().count() > 50, "{page}");
-        }
-    }
 }
 
 /// A colour bitmap glyph (emoji) is written as an image where it sits; the type's fill doesn't

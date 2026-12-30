@@ -8,7 +8,7 @@
 //! our export writes, so export → import keeps the effects.
 
 use craft_svg::tree::usvg;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Vec2};
@@ -22,12 +22,16 @@ use vectorcraft_doc::{Document, Effect};
 
 use super::filter_budget::{Held, Past};
 
-/// Attribute our export writes on the filter of a shadow or glow whose blend mode isn't normal
-/// (filters composite normally; the mode comes back on import).
+/// Attribute our export writes on the filter of a shadow or glow whose blend mode isn't normal. The mode
+/// comes back on import. A shadow or an Outer Glow lies under the art, and its filter composites normally.
 pub(crate) const BLEND: &str = "data-vc-blend";
 
 /// Attribute our export writes on an Inner Glow filter to record its silhouette's alpha gain.
 pub(crate) const GLOW_GAIN: &str = "data-vc-glow-gain";
+
+/// Attribute our export writes on the filters of an Inner Glow or a Feather that starts at the outline of
+/// its art, whatever the effects of that art paint.
+pub(crate) const FROM_OUTLINE: &str = "data-vc-from-outline";
 
 /// How our export's Feather fades an object in from its outline. Each step blurs the object's
 /// silhouette by a share of the feather's σ (the first number) and maps the blurred alpha to how
@@ -60,6 +64,7 @@ pub(crate) const WIDE_FEATHER_STEPS: [(f64, f64, f64); 2] = {
 pub(super) struct FilterMetadata {
     blend: Option<String>,
     glow_gain: Option<f32>,
+    from_outline: bool,
 }
 
 /// What our export recorded on the filters of a document ([`filter_metadata`]).
@@ -90,6 +95,11 @@ impl RecordedFilters {
         self.by_id.get(self.by_forms.get_or_init(|| self.ids_by_forms()).get(&forms)?.as_ref()?)
     }
 
+    /// Whether export recorded [`FROM_OUTLINE`] on one of `filters`.
+    pub(super) fn start_at_outline(&self, filters: &[Arc<Filter>]) -> bool {
+        filters.iter().any(|f| self.of(f).is_some_and(|m| m.from_outline))
+    }
+
     fn ids_by_forms(&self) -> HashMap<Vec<String>, Option<String>> {
         let mut ids: HashMap<Vec<String>, Option<String>> = HashMap::new();
         for (id, source) in &self.sources {
@@ -103,10 +113,10 @@ impl RecordedFilters {
     }
 }
 
-/// The blend modes and silhouette gains our export recorded on the filters of `xml`. `markers` is its
-/// text, which can have its data URLs left out ([`super::depth::prescan`]).
+/// The blend modes, silhouette gains and [`FROM_OUTLINE`] that our export recorded on the filters of
+/// `xml`. `markers` is its text, which can have its data URLs left out ([`super::depth::prescan`]).
 pub(super) fn filter_metadata(xml: &roxmltree::Document, markers: &str) -> RecordedFilters {
-    if !markers.contains(BLEND) && !markers.contains(GLOW_GAIN) {
+    if ![BLEND, GLOW_GAIN, FROM_OUTLINE].iter().any(|name| markers.contains(name)) {
         return RecordedFilters::default();
     }
     let by_id: HashMap<_, _> = xml
@@ -117,7 +127,8 @@ pub(super) fn filter_metadata(xml: &roxmltree::Document, markers: &str) -> Recor
             let blend = n.attribute(BLEND).map(str::to_owned);
             // usvg reads the slope as a double and then converts it to single precision.
             let glow_gain = n.attribute(GLOW_GAIN).and_then(|v| v.parse::<f64>().ok()).map(|v| v as f32);
-            (blend.is_some() || glow_gain.is_some()).then(|| (id.to_owned(), FilterMetadata { blend, glow_gain }))
+            let from_outline = n.attribute(FROM_OUTLINE) == Some("true");
+            (blend.is_some() || glow_gain.is_some() || from_outline).then(|| (id.to_owned(), FilterMetadata { blend, glow_gain, from_outline }))
         })
         .collect();
     if by_id.is_empty() {
@@ -170,6 +181,30 @@ pub(super) fn sources(
     markers: &str,
     href: impl Fn(&str) -> Option<(Arc<str>, Option<Arc<str>>)>,
 ) -> HashMap<String, Source> {
+    sources_matching(xml, markers, href, |_, _| true)
+}
+
+/// The filters `ids` of an SVG image, which its outlined effects need ([`super::outlined`]): without them
+/// the silhouettes would paint. The image's other filters are not kept.
+pub(super) fn outlined_sources(xml: &roxmltree::Document, ids: &HashSet<&str>) -> HashMap<String, Source> {
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    let keep = |n: roxmltree::Node, id: &str| ids.contains(id) && !n.children().any(|p| p.tag_name().name() == "feImage");
+    let mut sources = sources_matching(xml, xml.input_text(), |_| None, keep);
+    // Without its primitives a source is found by its id alone ([`source_of`]): a filter that is not kept
+    // can have the same ones.
+    sources.values_mut().for_each(|s| s.primitives.clear());
+    sources
+}
+
+/// Builds sources only for filters selected by `keep`.
+fn sources_matching(
+    xml: &roxmltree::Document,
+    markers: &str,
+    href: impl Fn(&str) -> Option<(Arc<str>, Option<Arc<str>>)>,
+    keep: impl Fn(roxmltree::Node, &str) -> bool,
+) -> HashMap<String, Source> {
     if !markers.contains("<filter") && !markers.contains(":filter") {
         return HashMap::new();
     }
@@ -179,7 +214,7 @@ pub(super) fn sources(
         .filter(|n| n.has_tag_name((super::SVG_NS, "filter")))
         .enumerate()
         .filter_map(|(order, n)| {
-            let id = n.attribute("id")?.to_string();
+            let id = n.attribute("id").filter(|id| keep(n, id))?.to_string();
             // usvg skips the other elements, such as a `<desc>`.
             let primitives = n
                 .children()
@@ -637,7 +672,7 @@ pub(super) enum Blurs {
 
 /// Whether the linear part of `ts` scales every direction by the same amount (a turn, a flip and
 /// an even scale), so an even blur stays even in the document.
-fn even_space(ts: Affine) -> bool {
+pub(super) fn even_space(ts: Affine) -> bool {
     let [a, b, c, d, _, _] = ts.as_coeffs();
     let tol = 1e-9 * ts.determinant().abs().sqrt().max(1.0);
     let near = |p: f64, q: f64| (p - q).abs() <= tol;
@@ -740,9 +775,15 @@ fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool, glow_gain
 
 /// Evaluate one filter's primitives, `k` the scale from its user space to the document, `even`
 /// when that scale is the same in every direction ([`even_space`]), blurs read as `blurs` says.
-/// `glow_gain` is the recorded gain for this filter. Returns `None` when a primitive does
+/// `recorded` holds the values recorded for this filter. Returns `None` when a primitive does
 /// something the effects cannot represent.
-fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, glow_gain: Option<f32>) -> Option<V> {
+fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, recorded: Option<&FilterMetadata>) -> Option<V> {
+    let glow_gain = recorded.and_then(|m| m.glow_gain);
+    // An Inner Glow blends with the art as our export wrote it, and gets its mode from the record.
+    let glow_blends = |mode, over: &V, under: &V| {
+        matches!((over, under), (V::Paint { clipped: true, .. }, V::Graphic))
+            && recorded.and_then(|m| m.blend.as_deref()) == Some(crate::css::blend_css(super::convert::blend(mode)))
+    };
     let mut results: HashMap<&str, V> = HashMap::new();
     let mut last = V::Graphic;
     for (index, p) in f.primitives().iter().enumerate() {
@@ -767,7 +808,7 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, glow_gain: Option<f32>) ->
                     a
                 } else if transparent(&a) {
                     b_in
-                } else if b.mode() == usvg::BlendMode::Normal {
+                } else if b.mode() == usvg::BlendMode::Normal || glow_blends(b.mode(), &a, &b_in) {
                     V::stack(b_in.layers().into_iter().chain(a.layers()).collect())?
                 } else {
                     return None;
@@ -863,9 +904,8 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, blur
         }
         let recorded = metadata.of(f);
         let mode = recorded.and_then(|m| m.blend.as_deref()).unwrap_or("normal");
-        let glow_gain = recorded.and_then(|m| m.glow_gain);
         let paint = |c: Color, o: f32| (c.to_hex(), num(o as f64 * 100.0));
-        let (id, params) = match eval(f, k, even, blurs, glow_gain)? {
+        let (id, params) = match eval(f, k, even, blurs, recorded)? {
             V::Graphic => continue,
             // SVG blurs in linear light unless the filter asks for sRGB (`color-interpolation-filters`).
             V::Blurred(sd, true) => ("blur.gaussian", json!({ "radius": radius(sd)?, "linear": true })),

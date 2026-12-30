@@ -1,15 +1,15 @@
 use super::convert::{MADE_UP_ID, href};
 use super::layers::{INKSCAPE, marked_layer};
 use super::{
-    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, SVG_NS, XNode, css, css_transform, files, roxmltree,
-    server_transform, symbol_units, vector_effect,
+    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, SVG_NS, XNode, css, css_transform, files, outlined,
+    roxmltree, server_transform, symbol_units, vector_effect,
 };
 use crate::export::KnockoutMark;
 use std::collections::hash_map::Entry;
 
 mod id_styles;
 mod shown_links;
-pub(super) use id_styles::{root_style, styles_room};
+pub(super) use id_styles::{root_style, styles_room, styles_room_after};
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]
@@ -196,9 +196,10 @@ impl Edits {
     /// Does a `style` value replaced by `preserve_matches` (list entries from `first` on), or a new
     /// `style` attribute, have too many parts? XML escapes can add parts to this count.
     fn has_too_many_style_parts(&self, first: usize) -> bool {
-        use super::budget::{MAX_STYLE_PARTS, attribute_parts};
+        use super::budget::{attribute_parts, max_style_parts};
 
-        let past = |text: &str| text.len() > MAX_STYLE_PARTS && attribute_parts(text) > MAX_STYLE_PARTS;
+        let most = max_style_parts();
+        let past = |text: &str| text.len() > most && attribute_parts(text) > most;
         // Additions to existing attributes left here are on elements no rule matched.
         self.list.iter().skip(first).any(|(_, text)| past(text)) || self.styles.values().any(|(_, has_style, text)| !*has_style && past(text))
     }
@@ -274,6 +275,8 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 /// * so do `<circle>` and `<ellipse>` elements, recorded: usvg makes their arcs into a varying
 ///   number of curves, and they come back as the ellipse VectorCraft draws (not in a file whose
 ///   style sheet has an attribute selector);
+/// * the Inner Glows and Feathers our export wrote from the outline of their art get the filter that
+///   those of other art have ([`outlined`]);
 /// * linked files are read, and the data URLs of `<image>` and `<feImage>` elements are each
 ///   changed to a key that the resolver decodes once ([`files`]);
 /// * percentage lengths in a `<symbol>` with a `viewBox` become numbers ([`symbol_units`]);
@@ -340,6 +343,7 @@ pub(super) fn prepass<'s>(
     if markers.contains(crate::export::MIXES) {
         found.mixing = mixing(svg, xml, &mut edits);
     }
+    let _ = outlined::reopen(svg, xml, &mut edits, false);
     let room = room.saturating_sub(shown_links::mark(svg, xml, &mut edits, &mut found, room));
     if foreign_attrs {
         found.foreign = foreign_attributes(svg, xml, &mut edits, &mut found.warnings);
@@ -665,6 +669,8 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
     }
     if showing.too_long {
         found.warnings.push("hidden art was left out: the styles it inherits are too long".into());
+        // The files the SVG links to are read after this, and can make room.
+        crate::chunks::note_short(MAX_INHERITED as u64, showing.most_inherited as u64);
     }
     if showing.unstyled {
         found.warnings.push("hidden art was left out: the style sheet can't be kept when it is shown".into());
@@ -686,7 +692,8 @@ struct Showing<'a> {
     unread_important: bool,
     /// The properties to resolve for a wrapper. Without a resolver, omit those set by unsupported selectors.
     inherited: Vec<&'static str>,
-    /// The bytes left for the values that [`Showing::values_inherited`] finds ([`MAX_INHERITED`]).
+    /// The bytes for the values that [`Showing::values_inherited`] finds ([`inherited_room`]), and those left.
+    most_inherited: usize,
     inherited_room: usize,
     has_sheet: bool,
     /// Can the rules go in the elements' `style` attributes? Found out once something needs it.
@@ -710,6 +717,7 @@ impl<'a> Showing<'a> {
         let is_read =
             |name: &&str| resolver.is_some() || !css.of_rules(|declarations| declarations.iter().any(|(k, _, _)| k == name)).1.contains(&true);
         let inherited = INHERITED.iter().copied().filter(is_read).collect();
+        let most_inherited = inherited_room();
         Self {
             svg,
             css,
@@ -717,7 +725,8 @@ impl<'a> Showing<'a> {
             important,
             unread_important: unread.contains(&true),
             inherited,
-            inherited_room: inherited_room(),
+            most_inherited,
+            inherited_room: most_inherited,
             has_sheet,
             can_move_rules: None,
             drawing: None,

@@ -1033,6 +1033,36 @@ fn copies_of_an_image_of_copies_are_drawn_within_the_limit() {
     assert_eq!((pixel(&r, 80, 75)[3], pixel(&r, 80, 90)[3], pixel(&r, 5, 40)[3]), (255, 0, 0));
 }
 
+/// The image of copies that are objects of their own, as with two fills, is turned with its pixel grid
+/// like the image of copies that one path holds, and what is painted around it follows the same outline.
+/// So it is past the limit on draws, where the first Rasterize effect makes no image of its own.
+#[test]
+fn the_image_of_copies_that_are_objects_of_their_own_is_turned() {
+    let raster = || ("rasterize", hard(json!({})));
+    let copies = |key: &str, by: u32, count: u32| ("distort.transform", json!({key: by, "copies": count}));
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    let feather = || ("stylize.feather", json!({"radius": 3}));
+    let cases = [
+        ("one image", vec![copies("moveH", 30, 1), raster(), turn()]),
+        ("a feather in the image", vec![copies("moveH", 30, 1), raster(), feather(), turn()]),
+        // 61 × 2 × 61 = 7442 draws of the first image.
+        ("past the limit", vec![raster(), copies("moveH", 1, 60), raster(), copies("moveV", 1, 60), turn()]),
+    ];
+    // The edges of every copy lie between pixels of the image, so a second fill adds no coverage.
+    let square = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    for (what, fx) in cases {
+        let one = doc(square.clone(), &fx, 72.0);
+        let mut two = one.clone();
+        let items = &mut first_mut(&mut two).appearance.items;
+        let fill = items[0].clone();
+        items.push(fill);
+        let maps = |d: &Document| crate::rasterize_stage(d, &first(d)).map(|(_, maps)| maps);
+        let want = maps(&one).expect("the image is placed");
+        assert_eq!(maps(&two), Some(want), "{what}");
+        assert_same_picture(&draw(&two, 4.0, 400), &draw(&one, 4.0, 400), what);
+    }
+}
+
 /// What [`art_doc`] makes: a red letter, an image of 7 × 7 pixels over 10..30 pt, each of a color of
 /// its own, or an instance of the symbol "Mark" over 10..30 pt, a red square with a blue corner.
 #[derive(Clone, Copy, Debug)]
@@ -2294,6 +2324,100 @@ fn a_transform_after_rasterize_moves_the_image_of_type_in_a_group_with_geometry_
     }
 }
 
+/// The image that a Rasterize effect makes of a placed image or a symbol instance turns with the Transform
+/// effect after it in a group that offsets paths: the canvas draws the picture that the group shows of the
+/// object before that turn, turned about the center of the art. The object is measured where it is drawn,
+/// and the group's art is culled no closer.
+#[test]
+fn a_transform_after_rasterize_turns_the_image_of_art_in_a_group_that_offsets_paths() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    // The edges of the art lie between the pixels of its image, and the edges of those pixels between the
+    // centers of the pixels drawn, also when the image is turned by 90 degrees.
+    let offset = [("path.offsetPath", json!({"offset": 1.6}))];
+    for art in [Art::Image, Art::Symbol] {
+        // A Transform effect that moves nothing gives an image the paths of its frame.
+        let still = ("distort.transform", json!({"moveH": 0}));
+        let before = grouped(art_doc(art, &[vec![still, white_raster()]]), &offset);
+        let image = crate::drawn_bounds(&before, &first(&before)).unwrap();
+        let turned = art_doc(art, &[vec![("distort.transform", json!({"rotate": 90}))]]);
+        let c = crate::drawn_bounds(&turned, &first(&turned)).unwrap().center().to_vec2();
+        for degrees in [90, 30] {
+            let what = format!("{art:?} {degrees}");
+            let map = Affine::translate(c) * craft_geom::rotate_deg(-f64::from(degrees)) * Affine::translate(-c);
+            let d = grouped(art_doc(art, &[vec![white_raster(), ("distort.transform", json!({"rotate": degrees}))]]), &offset);
+            let want = Renderer::new().render(&before, 300, 300, Affine::scale(5.0) * map, &opts);
+            assert_same_picture(&draw(&d, 5.0, 300), &want, &what);
+
+            let (group, at) = (first(&d), map.transform_rect_bbox(image));
+            let b = crate::drawn_bounds(&d, &group).unwrap();
+            let off = [b.x0 - at.x0, b.y0 - at.y0, b.x1 - at.x1, b.y1 - at.y1].into_iter().map(f64::abs).fold(0.0, f64::max);
+            assert!(off < 1e-3, "{what}: {b:?}, not {at:?}");
+            let shown = crate::effects::drawn_container(Some(&d), &group).unwrap();
+            let culled = crate::fx::cull_bounds(&d.symbol_boxes(), &shown).unwrap();
+            let short = [culled.x0 - at.x0, culled.y0 - at.y0, at.x1 - culled.x1, at.y1 - culled.y1].into_iter().fold(0.0, f64::max);
+            assert!(short < 1e-3, "{what}: {culled:?} leaves out a part of {at:?}");
+        }
+    }
+}
+
+/// In a group that offsets paths, the canvas draws the image that a Rasterize effect makes of a placed image
+/// or a symbol instance once for each copy that the Transform effect after it makes, each in its own place.
+/// A Drop Shadow listed after that Transform effect is drawn around the placed images, as one on a group
+/// around them is.
+#[test]
+fn copies_and_a_shadow_of_the_image_of_art_are_drawn_in_a_group_that_offsets_paths() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let offset = [("path.offsetPath", json!({"offset": 1.7}))];
+    for art in [Art::Image, Art::Symbol] {
+        let still = ("distort.transform", json!({"moveH": 0}));
+        let before = grouped(art_doc(art, &[vec![still, white_raster()]]), &offset);
+        let placed = vec![white_raster(), ("distort.transform", json!({"rotate": 30, "moveH": 40, "copies": 1}))];
+        let copied = grouped(art_doc(art, std::slice::from_ref(&placed)), &offset);
+        // The copy turns about the center of the art.
+        let map = Affine::translate((60.0, 20.0)) * craft_geom::rotate_deg(-30.0) * Affine::translate((-20.0, -20.0));
+        let mut want = draw(&before, 5.0, 400);
+        let copy = Renderer::new().render(&before, 400, 400, Affine::scale(5.0) * map, &opts);
+        // The two do not touch, so the brighter channel is that of the one that draws there.
+        for (channel, other) in want.pixels.iter_mut().zip(&copy.pixels) {
+            *channel = (*channel).max(*other);
+        }
+        assert_same_picture(&draw(&copied, 5.0, 400), &want, &format!("{art:?}, copied"));
+
+        let listed: Vec<_> = placed.into_iter().chain([hard_shadow()]).collect();
+        let shadowed = draw(&grouped(art_doc(art, &[listed]), &offset), 5.0, 400);
+        assert_same_picture(&shadowed, &draw(&grouped(copied, &[hard_shadow()]), 5.0, 400), &format!("{art:?}, with a shadow"));
+        let green = shadowed.pixels.chunks(4).filter(|p| p[0] < 5 && p[1] > 250 && p[2] < 5).count();
+        assert!(green > 0, "{art:?}: the shadow is drawn");
+    }
+}
+
+/// The art of a brush on a stroke in a symbol is measured in the place that a Transform effect after a
+/// Rasterize effect gives the image it is in, in a group that offsets paths: twice as large, and twice as
+/// far from the center of the art, with a Transform effect that makes the image twice as large.
+#[test]
+fn brush_art_in_the_image_of_a_symbol_is_measured_in_its_place_in_a_group_that_offsets_paths() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let brushed = |fx: Vec<(&str, Value)>, offset: f64| {
+        let mut d = art_doc(Art::Symbol, &[fx]);
+        let stamp = (*filled_box(&mut d, (4.0, 4.0), Color::rgb(1.0, 0.0, 0.0))).clone();
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(Scatter { art: stamp, ..Default::default() }) }]);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Stamp".into());
+        let outline = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        d.symbols[0].art = Arc::new(Node::path(d.alloc_id(), outline, look));
+        grouped(d, &[("path.offsetPath", json!({"offset": offset}))])
+    };
+    let measured = |d: &Document| crate::fx::brush_art_bounds(&d.symbol_boxes(), &first(d)).unwrap();
+    // The offset takes the outline after the art is enlarged.
+    let before = measured(&brushed(vec![("distort.transform", json!({"moveH": 0})), white_raster()], 0.85));
+    let larger = ("distort.transform", json!({"scaleH": 200, "scaleV": 200, "strokes": false}));
+    let b = measured(&brushed(vec![white_raster(), larger], 1.7));
+    let map = Affine::translate((20.0, 20.0)) * Affine::scale(2.0) * Affine::translate((-20.0, -20.0));
+    let at = map.transform_rect_bbox(before);
+    let off = [b.x0 - at.x0, b.y0 - at.y0, b.x1 - at.x1, b.y1 - at.y1].into_iter().map(f64::abs).fold(0.0, f64::max);
+    assert!(off < 1e-3, "{b:?}, not {at:?}");
+}
+
 /// A stroke's own Feather, Inner Glow and Rasterize with Create Clipping Mask cut to the outline of
 /// the stroke when a Transform effect moves it, in the stroke's list or the object's: the canvas draws
 /// what it does without the Transform effect, moved.
@@ -2661,6 +2785,82 @@ fn preview_bounds_shrink_a_stroke_with_its_image() {
         *guide = false;
     }
     assert!(art(&path).is_some());
+}
+
+/// Use Preview Bounds measures the strokes of type in an image that a Transform effect makes half as large at
+/// half their width: a stroke of the type, of its characters and of its frame. Without Rasterize, the
+/// Transform effect leaves them at their full width.
+#[test]
+fn preview_bounds_shrink_the_strokes_of_type_with_its_image() {
+    use vectorcraft_doc::{LineJoin, TextKind, TextObject};
+
+    let round = || {
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+        ap.stroke_mut().unwrap().join = LineJoin::Round;
+        ap
+    };
+    let fill = || CharStyle { size: 40.0, fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), ..Default::default() };
+    let point = |style| Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(40.0, 90.0), "HH", style))));
+    let mut row = point(fill());
+    row.appearance = round().into();
+    let characters = point(CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 20.0, stroke_join: LineJoin::Round, ..fill() });
+    let mut frame = point(fill());
+    if let NodeKind::Text(t) = &mut frame.kind {
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(40.0, 40.0, 140.0, 100.0)) };
+        t.type_path_paint = Some(Box::new(round()));
+    }
+    let width = |n: &Node, fx: &[(&str, Value)]| {
+        let mut d = Document::new(200.0, 200.0);
+        d.raster_effects_ppi = 72.0;
+        let mut n = n.clone();
+        n.id = d.alloc_id();
+        n.appearance.effects = fx.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+        let (id, l) = (n.id, d.layers[0].id);
+        d.insert(Some(l), 0, n).unwrap();
+        crate::effects::preview::bounds_of(&d, &[id], true).unwrap().width()
+    };
+    let raster = || ("rasterize", hard(json!({"background": "transparent"})));
+    let shrink = || ("distort.transform", json!({"scaleH": 50, "scaleV": 50}));
+    for (what, n) in [("the type's stroke", row), ("a character stroke", characters), ("the frame's stroke", frame)] {
+        let narrower = width(&n, &[shrink()]) - width(&n, &[raster(), shrink()]);
+        // A 20 pt stroke reaches 10 pt past each side, and 5 pt in the smaller image. The image can be a
+        // few points wider than the letters.
+        assert!((4.0..10.5).contains(&narrower), "{what}: {narrower}");
+    }
+}
+
+/// Use Preview Bounds measures the strokes in a symbol's art as wide as they are in the image of an instance
+/// that a Transform effect makes smaller, for art in the symbol and for an instance nested in it.
+#[test]
+fn preview_bounds_shrink_the_strokes_of_a_symbol_with_its_image() {
+    use vectorcraft_doc::Symbol;
+
+    let raster = ("rasterize", hard(json!({"background": "transparent"})));
+    let shrink = ("distort.transform", json!({"scaleH": 50, "scaleV": 50}));
+    // The 2 pt stroke around 10..30 × 10..26 pt is 1 pt wide in the image at half the size.
+    let want = Rect::new(14.5, 13.5, 25.5, 22.5);
+    for nested in [false, true] {
+        let mut d = stroked(&[raster.clone(), shrink.clone()]);
+        let effects = std::mem::take(&mut first_mut(&mut d).appearance.effects);
+        let instance = |symbol: &str| NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY };
+        let mut symbol = "Mark";
+        let art = Arc::new(first(&d));
+        d.symbols.push(Symbol { dynamic: false, name: symbol.into(), art });
+        if nested {
+            let inner = Arc::new(Node::new(d.alloc_id(), instance(symbol)));
+            let art = Arc::new(Node::group(d.alloc_id(), vec![inner]));
+            symbol = "Outer";
+            d.symbols.push(Symbol { dynamic: false, name: symbol.into(), art });
+        }
+        let mut n = Node::new(d.alloc_id(), instance(symbol));
+        n.appearance.effects = effects;
+        let (id, l) = (n.id, d.layers[0].id);
+        d.insert(Some(l), 0, n).unwrap();
+        let b = crate::effects::preview::bounds_of(&d, &[id], true).unwrap();
+        // The stroke at its full width would reach 0.5 pt further.
+        let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].iter().filter(|d| d.abs() > 0.2).count();
+        assert_eq!(off, 0, "nested {nested}: {b:?}, not {want:?}");
+    }
 }
 
 /// The images in the art of an inline graphic count those around its type, the type's own or those of a

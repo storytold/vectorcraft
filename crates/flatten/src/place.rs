@@ -164,7 +164,8 @@ impl Walk<'_, '_> {
             }
         } else if self.holders.contains(&n.id) {
             self.visit_holder(n, frame, shown)?;
-        } else if self.art && n.visible && n.opacity > 0.0 && !n.is_guide() {
+        } else if self.art && n.visible && (n.opacity > 0.0 || (self.frames[frame].knockout && !n.knockout_shape)) && !n.is_guide() {
+            // Art at 0% opacity in a knockout group still removes the art below it.
             let bounds = self.bounds(n, shown);
             if let Some(at) = self.push(Paints::Art, bounds, false)
                 && !self.frames[frame].isolates.is_empty()

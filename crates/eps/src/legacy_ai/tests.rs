@@ -1515,11 +1515,11 @@ fn a_partly_clear_pixel_of_an_opaque_colorized_image_scales_the_tints_inks() {
     assert!(error(&samples) <= tolerance, "{samples:?}, expected {expected:?}");
 }
 
-/// An opaque colorized image takes its tints from the numbers the image stores, not from the
-/// colors its profile shows them in: the ProPhoto RGB gray 109, sRGB 128, gives a tint of 146 of
-/// 255. A pixel half transparent shows that tint half over paper.
+/// An opaque colorized image takes its tints from the colors its profile shows its numbers in: the
+/// ProPhoto RGB gray 109, sRGB 128, gives a tint of 127 of 255. A pixel half transparent shows that
+/// tint half over paper.
 #[test]
-fn an_opaque_colorized_image_is_tinted_by_its_stored_numbers() {
+fn an_opaque_colorized_image_is_tinted_by_the_colors_its_profile_gives() {
     let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::PROPHOTO_RGB).unwrap().to_vec();
     let pixels = vec![109, 109, 109, 255, 109, 109, 109, 128];
     let img = craft_image_codecs::Image::from_u8(2, 1, craft_image_codecs::ChannelLayout::Rgba, pixels).unwrap().with_icc(Some(icc));
@@ -1539,7 +1539,7 @@ fn an_opaque_colorized_image_is_tinted_by_its_stored_numbers() {
     let hex: String = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
     let samples: Vec<u8> =
         hex.as_bytes().as_chunks::<2>().0.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect();
-    let tint = color.tinted(146.0 / 255.0).to_rgb().map(|v| (v * 255.0).round());
+    let tint = color.tinted(127.0 / 255.0).to_rgb().map(|v| (v * 255.0).round());
     let over = tint.map(|v| (v * 128.0 + 255.0 * 127.0) / 255.0);
     let expected: Vec<u8> = tint.into_iter().chain(over).map(|v| v.round() as u8).collect();
     assert_eq!(samples.len(), 6);
@@ -4693,6 +4693,21 @@ fn graphs_are_written_with_their_records_and_open_live() {
         assert_eq!(graphs[0].1, written[0].1, "{what}: the members and their series");
         assert_eq!(sample::designs(&read.document), sample::designs(&doc), "{what}: the graph designs");
         assert_eq!(read.document.patterns.len(), 0, "{what}: a design is no pattern");
+    }
+}
+
+/// A graph whose series have no fill, a line in a color of its own beside marks without a stroke, or bands that aren't
+/// painted as their marks opens live, and keeps that paint.
+#[test]
+fn a_graph_keeps_the_paint_that_only_its_drawn_series_show() {
+    use crate::ai_graph::sample;
+    for (what, doc, want) in sample::painted_in_art() {
+        let out = write(&doc);
+        assert!(!out.warnings.iter().any(|w| w == GRAPHS), "{what}: {:?}", out.warnings);
+        let read = crate::import(&out.bytes).unwrap();
+        let graphs = sample::graphs(&read.document);
+        assert_eq!(graphs.len(), 1, "{what}: {:?}", read.warnings);
+        assert_eq!(graphs[0].0.series_paints[0], want, "{what}");
     }
 }
 

@@ -8,6 +8,7 @@ mod assets;
 mod brands;
 mod bundle;
 mod cache_units;
+mod changed;
 mod cursors;
 mod doc_tests;
 mod font_folder;
@@ -53,7 +54,8 @@ commands:
                   by crate and never fails
   command-params  check the params texts of the engine's commands: fail on a parameter that a command's
                   code reads, or a test gives it, and its text does not list, on a parameter that a
-                  command needs and a test leaves out, and on an id that a test runs and no command has
+                  command needs and a test leaves out, on an id that a test runs and no command has,
+                  and on a params text that cannot be read
   catalog-rows    check the language catalogs for the rows that tests need: fail on a string in a list such as
                   UI_STRINGS that a catalog has no row for (xtask/src/test_lint/catalog_rows.rs)
   icons           check the icons of the command buttons a toolbar can hold, the panels, the effects and the option
@@ -75,6 +77,11 @@ commands:
                   `build` only builds the tests, and `tests` runs them after that; with
                   CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for the build to that file,
                   and `clean` deletes the integration test executables the cache does not keep
+  ci changed <commit> [list]
+                  build and run the tests and the doctests of the crates that own a file changed since
+                  the branch left <commit>, or that declare a read of one, without the crates that
+                  depend on them (xtask/src/changed.rs); a change too large for that runs nothing and
+                  says so; `list` only prints the crates
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci's tests (xtask/src/shards.rs): from the
                   nextest archive in $NEXTEST_ARCHIVE_FILE when set, otherwise it builds them and
                   also runs the doctests of its crates
@@ -453,6 +460,7 @@ const TEST_STEPS: [&str; 3] = ["test", "doctests", "i18n-report"];
 fn ci_subcommand(args: &[&str]) -> Result<(), String> {
     match args {
         ["group", rest @ ..] => cmd_ci_group(rest),
+        ["changed", rest @ ..] => changed::run(rest),
         ["shard", ..] => cmd_ci_shard(),
         ["archive", ..] => cmd_ci_archive(),
         ["libraries", rest @ ..] => cmd_ci_libraries(rest),
@@ -1527,9 +1535,10 @@ mod tests {
             let count = |job: &[&str], line: &str| job.iter().filter(|l| l.trim() == line).count();
             assert_eq!((count(gate, "command: cargo xtask ci checks"), count(font_tests, "command: cargo xtask ci font-tests")), (1, 1));
             // Every job that runs `cargo xtask ci` waits for the one `turn` job: the groups, `lint` and
-            // the font tests, whose own turn could be canceled after the others had started.
-            assert_eq!(count(gate, "needs: turn"), gate_groups::GATE_GROUPS.len() + 1);
-            assert_eq!((count(font_tests, "needs: turn"), count(font_tests, "main-ci-interval-minutes: 0")), (1, 1));
+            // the font tests, whose own turn could be canceled after the others had started. All but
+            // `lint` also wait for `start`, which holds back a pull request's tests.
+            assert_eq!((count(gate, "needs: turn"), count(gate, "needs: [turn, start]")), (1, gate_groups::GATE_GROUPS.len()));
+            assert_eq!((count(font_tests, "needs: [turn, start]"), count(font_tests, "main-ci-interval-minutes: 0")), (1, 1));
             // Each group's job, the lint job and the font tests.
             let mut fonts: Vec<&str> = lines.iter().filter_map(|l| l.trim().strip_prefix("craft-fonts-ref: ")).collect();
             assert_eq!(fonts.len(), gate_groups::GATE_GROUPS.len() + 2);

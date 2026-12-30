@@ -1261,8 +1261,10 @@ fn use_symbols(
         LibraryPage::Pdf { unit, boards, trim } => data_scale(doc, unit, canvas, boards, trim.and_then(|t| t.sizes.as_deref())),
     };
     let Some(read) = ai::symbols(data, doc, names, page_scale) else { return };
-    let ai::Symbols { symbols, guides_warning, inks_warning, appearance_note, mut images, patterns, swatches, scale, blends_drawn } = read;
+    let ai::Symbols { symbols, guides_warning, inks_warning, swatch_warnings, appearance_note, mut images, patterns, swatches, scale, blends_drawn } =
+        read;
     warnings.extend(guides_warning.into_iter().chain(inks_warning));
+    add_notes(warnings, swatch_warnings);
     add_notes(warnings, appearance_note.map(str::to_owned).into_iter().collect());
     let (mut symbols, options): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
     if let Some(k) = scale {
