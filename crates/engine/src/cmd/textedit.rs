@@ -1815,7 +1815,7 @@ impl FamilyTaken {
 fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.setRangeStyle";
     // With no text named and none being edited, `typeSelection` takes the frames of all the selected stories.
-    let named = ["id", "start", "end", "story"].iter().any(|key| super::given(p, key).is_some());
+    let named = ["id", "start", "end", "story"].iter().any(|key| super::type_selection::names_target(p, key));
     let selected = if named { Vec::new() } else { super::type_selection::recorded_frames(s, p, C)? };
     // The type object given, else the one selected (#785).
     let id = match (crate::cmd::given(p, "id"), selected.first()) {

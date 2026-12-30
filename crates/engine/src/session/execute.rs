@@ -14,7 +14,7 @@ use crate::interaction::MeshPickSnapshot;
 use crate::journaled_file_query;
 
 /// The keys whose noted value replaces the one the params give ([`Session::note_journal`]).
-const NOTE_WINS: [&str; 8] = ["defaultsOnly", "editing", "commands", "with", "follow", "meshPoints", "kerning", "kerningBefore"];
+const NOTE_WINS: [&str; 9] = ["defaultsOnly", "editing", "commands", "with", "follow", "meshPoints", "kerning", "kerningBefore", "story"];
 
 /// A command's result `r` with the warnings of the edits it made and of the previews that settling
 /// an interaction applied before it ran: `previewWarning` holds them, and `warning` too when the command gives none of its
@@ -1251,7 +1251,8 @@ impl Session {
             // So do a noted `editing` (the text frame Select All selected) and `commands`
             // (the steps a batch preview or shape trail ran, with their resolved params), and `with`
             // or `follow` (the paths a drag took along, without those locked or hidden during it),
-            // and `kerning` and `kerningBefore` (the one that the caret's place takes).
+            // `kerning` and `kerningBefore` (the one that the caret's place takes), and `story`
+            // (the Type tool selected the whole story).
             // A noted `keep` replaces the given one whole: a patch beneath a drag adds to it what
             // the drag changed.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged

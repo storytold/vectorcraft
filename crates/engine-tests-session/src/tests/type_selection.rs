@@ -153,6 +153,42 @@ fn a_paragraph_step_plays_on_the_paragraph_with_the_caret() {
     assert_eq!((t.para_at(0).left_indent, t.para_at(1).left_indent), (0.0, 24.0));
 }
 
+#[test]
+fn null_character_settings_leave_paragraph_steps_at_the_caret() {
+    let mut s = session();
+    let a = text(&mut s, 50.0, "One\nTwo");
+    run(&mut s, "text.setStyle", json!({"id": a.0, "fill": "#ff0000", "stroke": "#0000ff"}));
+    let before = obj(&s, a);
+    edit(&mut s, a, 1, 1);
+    play(&mut s, "text.setStyle", &json!({"typeSelection": true, "justify": "center", "leading": null, "fill": null, "stroke": null}));
+    edit(&mut s, a, 1, 1);
+    play(&mut s, "text.setFormat", &json!({"typeSelection": true, "leftIndent": 24, "underline": null}));
+    let after = obj(&s, a);
+    assert_eq!((after.para_at(0).justify, after.para_at(1).justify), (Justify::Center, before.para_at(1).justify));
+    assert_eq!((after.para_at(0).left_indent, after.para_at(1).left_indent), (24.0, 0.0));
+    assert_eq!(after.runs, before.runs);
+
+    edit(&mut s, a, 1, 1);
+    play(&mut s, "text.setStyle", &json!({"typeSelection": true, "fill": "none", "stroke": "none"}));
+    assert!(obj(&s, a).runs.iter().all(|r| r.style.fill.is_none() && r.style.stroke.is_none()));
+}
+
+#[test]
+fn nonnumeric_kerning_before_is_refused_away_from_the_line_start() {
+    let mut s = session();
+    let a = text(&mut s, 50.0, "First");
+    let (before, undo) = (obj(&s, a).runs, undo_steps(&s));
+    for (start, end) in [(2, 2), (1, 3)] {
+        edit(&mut s, a, start, end);
+        for value in [json!("auto"), json!("optical"), json!(false)] {
+            let p = json!({"typeSelection": true, "kerningBefore": value});
+            let refused = s.replay("text.setRangeStyle", &p).unwrap_err().to_string();
+            assert!(refused.contains("`kerningBefore` must be a number"), "{refused}");
+        }
+    }
+    assert_eq!((obj(&s, a).runs, undo_steps(&s)), (before, undo));
+}
+
 /// Kerning at a caret goes to the pair around it, or before the first character of a line.
 #[test]
 fn a_kerning_step_plays_at_the_caret() {
@@ -212,19 +248,22 @@ fn steps_from_the_type_tools_keys_play_on_the_selection() {
     assert_eq!(obj(&s, a), untouched);
 }
 
+fn threaded_story(s: &mut Session) -> (NodeId, NodeId) {
+    let story = "Words that run on from the first frame into the second one, line after line, until they end there.";
+    let a = NodeId(
+        run(s, "text.create", json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 40}}))["id"].as_u64().unwrap(),
+    );
+    let b = NodeId(run(s, "shape.rectangle", json!({"x": 200, "y": 10, "width": 150, "height": 200}))["id"].as_u64().unwrap());
+    pick(s, &[a, b]);
+    run(s, "text.thread.create", json!({}));
+    (a, b)
+}
+
 /// After Select All in a threaded story, and with one of its frames selected, a step styles every frame.
 #[test]
 fn a_step_plays_on_every_frame_of_a_story() {
     let mut s = session();
-    let story = "Words that run on from the first frame into the second one, line after line, until they end there.";
-    let a = NodeId(
-        run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 40}}))["id"]
-            .as_u64()
-            .unwrap(),
-    );
-    let b = NodeId(run(&mut s, "shape.rectangle", json!({"x": 200, "y": 10, "width": 150, "height": 200}))["id"].as_u64().unwrap());
-    pick(&mut s, &[a, b]);
-    run(&mut s, "text.thread.create", json!({}));
+    let (a, b) = threaded_story(&mut s);
     let c = text(&mut s, 400.0, "Alone");
     edit(&mut s, c, 0, 2);
     let step = recorded(&mut s, "text.setRangeStyle", json!({"id": c.0, "start": 0, "end": 2, "typeSelection": true, "tracking": 40}));
@@ -240,6 +279,50 @@ fn a_step_plays_on_every_frame_of_a_story() {
     assert_eq!(s.tool_options()["story"], json!([a.0, b.0]));
     play(&mut s, "text.setRangeStyle", &step);
     assert!(all_tracked(&s, 40.0));
+}
+
+#[test]
+fn story_false_takes_the_selection_and_records_the_story() {
+    let mut s = session();
+    let (a, b) = threaded_story(&mut s);
+    let c = text(&mut s, 400.0, "Alone");
+    let p = json!({"typeSelection": true, "story": false, "underline": true});
+    let runs = |s: &Session| [obj(s, a).runs, obj(s, b).runs];
+    for editing in [true, false] {
+        if editing {
+            edit(&mut s, a, 0, 0);
+            run(&mut s, "select.all", json!({}));
+            assert_eq!(s.tool_options()["story"], json!([a.0, b.0]));
+        } else {
+            pick(&mut s, &[b]);
+        }
+        let start = s.journal.len();
+        s.replay("text.setRangeStyle", &p).unwrap();
+        let (_, noted) = s.journal.since(start)[0].clone();
+        if editing {
+            assert_eq!((noted["id"].as_u64(), noted["story"].as_bool()), (Some(a.0), Some(true)));
+        } else {
+            assert_eq!(noted["selectedText"], json!({"ids": [a.0, b.0]}));
+        }
+        let styled = runs(&s);
+        assert!(styled.iter().all(|frame| !frame.is_empty() && frame.iter().all(|r| r.style.underline)));
+        run(&mut s, "edit.undo", json!({}));
+        pick(&mut s, &[c]);
+        let untouched = obj(&s, c).runs;
+        s.replay("text.setRangeStyle", &noted).unwrap();
+        assert_eq!(runs(&s), styled);
+        assert_eq!(obj(&s, c).runs, untouched);
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+#[test]
+fn story_false_takes_the_selected_characters() {
+    let mut s = session();
+    let a = text(&mut s, 50.0, "First words");
+    edit(&mut s, a, 6, 11);
+    run(&mut s, "text.setRangeStyle", json!({"typeSelection": true, "story": false, "size": 30}));
+    assert_eq!(sized(&s, a, 30.0), "words");
 }
 
 /// The commands beside the Character and Paragraph panels' take the live selection the same way.
@@ -537,4 +620,23 @@ fn action_studio_plays_a_step_on_the_letters_selected_then() {
     assert_eq!(cmd::actionstudio::play_off_reason(&s, entry), None);
     run(&mut s, "actionStudio.play", json!({"id": entry}));
     assert_eq!((sized(&s, a, 30.0), sized(&s, b, 30.0)), ("First".into(), "line".into()));
+}
+
+#[test]
+fn action_studio_can_make_styles_with_no_type_selected() {
+    let mut s = session();
+    pick(&mut s, &[]);
+    for (command, list, attrs) in
+        [("charStyle.new", "charStyle.list", json!({"size": 30})), ("paraStyle.new", "paraStyle.list", json!({"left_indent": 24}))]
+    {
+        run(&mut s, "actionStudio.setRecording", json!({"paused": false}));
+        run(&mut s, command, json!({"typeSelection": true, "attrs": attrs}));
+        run(&mut s, "actionStudio.setRecording", json!({"paused": true}));
+        let entry = s.doc().unwrap().action_studio.nodes.last().unwrap().id();
+        assert_eq!(cmd::actionstudio::play_off_reason(&s, entry), None, "{command}");
+        run(&mut s, "actionStudio.play", json!({"id": entry}));
+        let styles = run(&mut s, list, json!({}));
+        assert_eq!(styles["styles"].as_array().unwrap().len(), 3, "{command}");
+        assert_eq!(styles["styles"][2]["attrs"], styles["styles"][1]["attrs"], "{command}");
+    }
 }

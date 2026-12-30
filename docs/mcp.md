@@ -5936,10 +5936,12 @@ does, and either leaves the text as it is.
 `typeSelection: true` marks the `id`, `ids`, `start`, `end` and `story` of a command as the text that the Type tool, or
 the selection, has now. The Type tool's keys, the panels, the menus and the dialogs send it with `text.setRangeStyle`,
 `text.setStyle`, `text.setFormat`, `text.tabs.set`, `text.tabs.clear`, `text.convertListToText`,
-`text.setGlyphAlternate`, `type.ruby`, `type.step`, `type.changeCase`, and the `apply`, `new` and `redefine` of `charStyle` and `paraStyle`. The command changes the text it
-names, and the journal keeps the names, so a replay of the journal changes the same text. A recorded action leaves the
+`text.setGlyphAlternate`, `type.ruby`, `type.step`, `type.changeCase`, and the `apply`, `new` and `redefine` of
+`charStyle` and `paraStyle`. The command changes the text it names, and the journal keeps the names, so a replay of the journal changes the same text. A recorded action leaves the
 names out, unless an earlier step of the action made the text, and each time it plays the command takes the characters
-the Type tool has selected, or every frame of the selected type's stories when no text is being edited. Kerning recorded
+the Type tool has selected, or every frame of the selected type's stories when no text is being edited.
+`text.setGlyphAlternate` and glyph feature steps need a character selected with the Type tool. The `new` and
+`redefine` commands for a style sample the first selected type object when no text is being edited. Kerning recorded
 at a caret goes to the caret's place when the action plays. A step that names its text without `typeSelection` changes
 that text each time. `text.setRangeStyle` that names no text takes the Type tool's selection without `typeSelection` too.
 

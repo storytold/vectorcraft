@@ -82,9 +82,14 @@ fn takes(command: &str, key: &str) -> bool {
     crate::find_command(command).is_some_and(|spec| super::params::takes_key(spec.params, key))
 }
 
+/// Whether this parameter names text. A false story flag names no text.
+pub(super) fn names_target(p: &Value, key: &str) -> bool {
+    given(p, key).is_some_and(|v| key != "story" || v != &Value::Bool(false))
+}
+
 /// Whether `p` has [`TYPE_SELECTION`] and names no text: the command takes the selection.
 pub(crate) fn takes_selection(p: &Value) -> bool {
-    p.get(TYPE_SELECTION) == Some(&Value::Bool(true)) && !TARGET_KEYS.iter().any(|key| given(p, key).is_some())
+    p.get(TYPE_SELECTION) == Some(&Value::Bool(true)) && !TARGET_KEYS.iter().any(|key| names_target(p, key))
 }
 
 /// Takes the text named by a recorded step's `params` out of them when it is what the Type tool had
@@ -137,7 +142,7 @@ pub(crate) fn resolved(s: &mut Session, command: &str, p: &Value) -> Result<Opti
     } else {
         [0, 0]
     };
-    let named = TARGET_KEYS.iter().any(|key| given(p, key).is_some());
+    let named = TARGET_KEYS.iter().any(|key| names_target(p, key));
     if named || !(marked || command == RANGE_STYLE) {
         return Ok(None);
     }
@@ -273,7 +278,8 @@ fn selected_text(s: &mut Session, command: &str, p: &Value, at_caret: AtCaret, s
 
 /// Whether `p` sets kerning and nothing else, as the Character panel's Kerning field does.
 fn sets_only_kerning(command: &str, p: &Value) -> bool {
-    let mut keys = p.as_object().into_iter().flat_map(Map::keys).filter(|key| *key != TYPE_SELECTION).peekable();
+    let mut keys =
+        p.as_object().into_iter().flat_map(Map::keys).filter(|key| *key != TYPE_SELECTION && (*key != "story" || names_target(p, key))).peekable();
     command == RANGE_STYLE && keys.peek().is_some() && keys.all(|key| matches!(key.as_str(), "kerning" | "kerningBefore"))
 }
 
@@ -289,7 +295,7 @@ fn with_kerning(mut out: Map<String, Value>, p: &Value, (start, end): (usize, us
     out.insert("end".into(), json!(end));
     let (key, other) = if before { ("kerningBefore", "kerning") } else { ("kerning", "kerningBefore") };
     if given(p, key).is_none()
-        && let Some(value) = given(p, other)
+        && let Some(value) = given(p, other).filter(|v| before || v.is_number())
     {
         let mut value = value.clone();
         if before && let Some(mode) = value.as_str() {
@@ -308,7 +314,7 @@ fn with_kerning(mut out: Map<String, Value>, p: &Value, (start, end): (usize, us
 
 /// Whether `p` holds a character setting, which a caret gives to all the text of the frame.
 fn sets_characters(p: &Value) -> bool {
-    p.as_object().into_iter().flat_map(Map::keys).any(|key| key != TYPE_SELECTION && takes(RANGE_STYLE, key))
+    p.as_object().into_iter().flatten().any(|(key, value)| !value.is_null() && key != TYPE_SELECTION && takes(RANGE_STYLE, key))
 }
 
 /// The selected type objects and those in selected groups, each with every frame of its threaded
@@ -337,6 +343,9 @@ pub(crate) fn recorded_frames(s: &Session, p: &Value, command: &str) -> Result<V
 
 /// Why `command` with `p`, which takes the selection, has no text to change now.
 pub(crate) fn off_reason(s: &Session, command: &str, p: &Value) -> Option<String> {
+    if matches!(command, "charStyle.new" | "paraStyle.new") {
+        return None;
+    }
     let one_character = at_caret(command, p) == Some(AtCaret::Character);
     if let Some((_, a, b)) = super::textedit::selected_range(s) {
         let no_characters = a == b && ((command == RUBY && given(p, "text").is_some()) || (one_character && a == 0));
@@ -392,5 +401,17 @@ mod tests {
         let mut named = json!({"id": 7, "start": 1, "end": 3});
         leave_out_target(&mut named);
         assert_eq!(named, json!({"id": 7, "start": 1, "end": 3}));
+    }
+
+    #[test]
+    fn a_batch_leaves_out_only_the_targets_from_the_selection() {
+        let mut batch = json!({"commands": [
+            {"command": RANGE_STYLE, "params": {"id": 7, "start": 1, "end": 3, "size": 20, "typeSelection": true,
+                (PICKED_ART): {"/id": "0123456789abcdef:0/1"}}},
+            {"command": RANGE_STYLE, "params": {"id": 8, "start": 0, "end": 2, "size": 30, "typeSelection": true}}
+        ]});
+        leave_out_step_targets("command.batch", &mut batch);
+        assert_eq!(batch["commands"][0]["params"], json!({"id": 7, "start": 1, "end": 3, "size": 20, (PICKED_ART): {"/id": "0123456789abcdef:0/1"}}));
+        assert_eq!(batch["commands"][1]["params"], json!({"size": 30, "typeSelection": true}));
     }
 }
