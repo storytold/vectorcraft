@@ -56,7 +56,9 @@ fn a_ctrl_rotate_press_only_keeps_the_axis_lock_when_the_preference_is_on() {
     app.ui.view.smart_guides = true;
     let ctx = crate::testing::ui_context();
     craft::ui::testing::windows::set_os(&ctx, Platform::Windows);
-    ctx.run_ui(egui::RawInput { events: vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL)], ..Default::default() }, |_| {});
+    ctx.run_ui(egui::RawInput { events: vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL)], ..Default::default() }, |_| {})
+        .textures_delta
+        .clear();
     let held = |app: &VectorcraftApp| held_mods_for(app, &ctx);
 
     app.session.prefs.rotation_ctrl_axis_lock = false;
@@ -73,6 +75,18 @@ fn a_ctrl_rotate_press_only_keeps_the_axis_lock_when_the_preference_is_on() {
     let no_guides = held(&app);
     assert!(no_guides.cmd, "with Smart Guides off Ctrl still counts as Cmd for the borrow");
     assert_eq!(app.session.hover_tool_id(&no_guides), "directSelection", "Ctrl borrows the last-used selection tool");
+
+    app.ui.view.smart_guides = true;
+    app.session.prefs.allow_snapping = false;
+    let no_snapping = held(&app);
+    assert!(no_snapping.cmd, "with Allow Snapping off Ctrl still counts as Cmd for the borrow");
+    assert_eq!(app.session.hover_tool_id(&no_snapping), "directSelection", "Ctrl borrows the last-used selection tool");
+
+    app.session.prefs.allow_snapping = true;
+    app.ui.view.pixel_preview = true;
+    let pixel = held(&app);
+    assert!(pixel.cmd, "with Pixel Preview on Ctrl still counts as Cmd for the borrow");
+    assert_eq!(app.session.hover_tool_id(&pixel), "directSelection", "Ctrl borrows the last-used selection tool");
 }
 
 #[test]

@@ -294,33 +294,26 @@ impl Headless {
             })
             .collect::<Result<Vec<_>, String>>()?;
         self.ensure_document();
-        let result = (|| -> Result<Value, String> {
-            let mut requests = vec![];
-            for (e, kind, pos, mods, backquote) in read {
-                let ev = PointerEvent { kind, pos, mods, backquote, pressure: PointerEvent::json_pressure(e), pen: PointerEvent::json_pen(e) };
-                // Each event reaches the tool as it is: Rotate works out the turn it commits from the
-                // release's own position and Ctrl state, so a release sent on its own (as a split
-                // gesture does) still carries what the commit needs, and no other tool gets a final
-                // drag it did not send.
-                let reqs = self.session.pointer(&ev, self.view).map_err(|e| e.to_string())?;
+        let mut requests = vec![];
+        for (e, kind, pos, mods, backquote) in read {
+            let ev = PointerEvent { kind, pos, mods, backquote, pressure: PointerEvent::json_pressure(e), pen: PointerEvent::json_pen(e) };
+            let reqs = self.session.pointer(&ev, self.view).map_err(|e| e.to_string())?;
+            self.apply_ui_requests(reqs, &mut requests)?;
+            // With no frames to show the highlight or apply an edit in later, each event waits for
+            // the work the tool runs on another thread (a hover's map, a release's merge).
+            if self.session.tool_waiting() {
+                let reqs = self.session.tool_poll(self.view, true).map_err(|e| e.to_string())?;
                 self.apply_ui_requests(reqs, &mut requests)?;
-                // With no frames to show the highlight or apply an edit in later, each event waits for
-                // the work the tool runs on another thread (a hover's map, a release's merge).
-                if self.session.tool_waiting() {
-                    let reqs = self.session.tool_poll(self.view, true).map_err(|e| e.to_string())?;
-                    self.apply_ui_requests(reqs, &mut requests)?;
-                }
-                let hold = PointerEvent::json_hold(e);
-                if hold > 0.0 {
-                    let reqs = self.session.tool_tick(hold, self.view).map_err(|e| e.to_string())?;
-                    self.apply_ui_requests(reqs, &mut requests)?;
-                }
             }
-            let sel = self.session.active().map(|d| d.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>()).unwrap_or_default();
-            let key = self.session.active().and_then(|d| d.selection.key).map(|k| k.0);
-            Ok(json!({"selection": sel, "key": key, "tool": self.session.tool_id(), "requests": requests}))
-        })();
-        result
+            let hold = PointerEvent::json_hold(e);
+            if hold > 0.0 {
+                let reqs = self.session.tool_tick(hold, self.view).map_err(|e| e.to_string())?;
+                self.apply_ui_requests(reqs, &mut requests)?;
+            }
+        }
+        let sel = self.session.active().map(|d| d.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>()).unwrap_or_default();
+        let key = self.session.active().and_then(|d| d.selection.key).map(|k| k.0);
+        Ok(json!({"selection": sel, "key": key, "tool": self.session.tool_id(), "requests": requests}))
     }
 
     fn key(&mut self, p: &Value) -> Result<Value, String> {
@@ -384,7 +377,6 @@ impl Headless {
         {
             let mut out = vec![];
             let reqs = self.session.tool_key(k, mods, self.view).map_err(|e| e.to_string())?;
-
             self.apply_ui_requests(reqs, &mut out)?;
             return Ok(json!({"handledBy": "tool", "requests": out}));
         }
@@ -404,7 +396,6 @@ impl Headless {
         if let Some(k) = tk.filter(|_| !bracket_chord) {
             let mut out = vec![];
             let reqs = self.session.tool_key(k, mods, self.view).map_err(|e| e.to_string())?;
-
             self.apply_ui_requests(reqs, &mut out)?;
             return Ok(json!({"handledBy": "tool", "requests": out}));
         }

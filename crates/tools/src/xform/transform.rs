@@ -105,6 +105,9 @@ struct Drag {
     /// line from the reference point to the pointer to the nearest horizontal or vertical
     /// direction.
     pointer: Point,
+    /// The raw pointer at the last drag event, before snapping: compared with the raw release
+    /// position so a snap does not make the release work the turn out again.
+    raw_pointer: Point,
     shift: bool,
     ctrl: bool,
     /// The pointer's own movement since the press, before snapping: a snapped press can turn a
@@ -626,6 +629,43 @@ impl TransformTool {
         let reach = axis_direction(to - d.origin).normalize() * cx.tol(AXIS_REACH);
         vec![line(d.origin + reach), line(d.origin - reach)]
     }
+
+    /// The matrix committed at release. Only Rotate's Ctrl axis lock works the turn out again from
+    /// the release position and modifiers: compare the raw release position with the raw last-drag
+    /// position so a snapped drag's turn is not recomputed from an unsnapped release. Other tools
+    /// keep the snap of the last drag, as on main.
+    fn release_matrix(&self, cx: &ToolContext, ev: &PointerEvent, p: Point, d: &Drag, level: Option<&LevelSnap>, force: bool) -> Affine {
+        let lock_on = self.kind == TransformKind::Rotate && cx.smart_guides && cx.rotation_ctrl_axis_lock;
+        let ctrl_now = lock_on && ev.mods.ctrl;
+        let release_turn = lock_on && (p != d.raw_pointer || ctrl_now != d.ctrl);
+        let (p_release, moved_release, shift_release) = if release_turn {
+            // Ctrl let go at the release: snap the release position to the axis first so
+            // the unlocked turn still follows the locked line.
+            let p = if d.ctrl && !ctrl_now { axis_snap_point(d.origin, p).unwrap_or(p) } else { p };
+            (p, p - d.start, ev.mods.shift)
+        } else {
+            (d.pointer, d.moved, d.shift)
+        };
+        if !(d.axes.anchors || force || release_turn) {
+            return d.last;
+        }
+        let angle = d.axes.angle_for(cx.drag_copies(ev.mods.alt, d.copies), ev.backquote);
+        self.solve(
+            angle,
+            d.origin,
+            SolveDrag {
+                start: d.pick,
+                p: p_release,
+                moved: moved_release,
+                shift: shift_release,
+                bounds: d.axes.bounds_for(angle, d.bounds),
+                ticks: d.ticks,
+                level: level.zip(d.level_settings).map(|(l, settings)| l.with_settings(settings)),
+                ctrl: ctrl_now,
+            },
+        )
+        .0
+    }
 }
 
 impl Tool for TransformTool {
@@ -677,6 +717,7 @@ impl Tool for TransformTool {
                     bounds,
                     axes: BoxAxes::of(cx, self.kind),
                     pointer: p,
+                    raw_pointer: p,
                     shift: false,
                     ctrl: false,
                     moved: Vec2::ZERO,
@@ -726,18 +767,19 @@ impl Tool for TransformTool {
                     self.drag = Some(d);
                     return out;
                 }
-                let moved = p - d.start;
+                let raw = p;
+                let moved = raw - d.start;
                 // Ctrl while rotating locks the line from the pivot to the pointer to the nearest
                 // horizontal or vertical direction: the pointer is pulled onto that axis and the
                 // smart-guide pointer snap, the angle ticks and the level guides give way to it.
                 // Gated by Smart Guides › Ctrl Locks the Rotation Line to an Axis (off by default).
                 let ctrl = self.kind == TransformKind::Rotate && cx.smart_guides && cx.rotation_ctrl_axis_lock && ev.mods.ctrl;
                 let (p, guides, hit) = if ctrl {
-                    (axis_snap_point(d.origin, p).unwrap_or(p), vec![], true)
+                    (axis_snap_point(d.origin, raw).unwrap_or(raw), vec![], true)
                 } else {
-                    self.snap.as_ref().map_or((p, vec![], false), |s| s.snap_hit(cx, p))
+                    self.snap.as_ref().map_or((raw, vec![], false), |s| s.snap_hit(cx, raw))
                 };
-                (d.pointer, d.moved) = (p, moved);
+                (d.pointer, d.raw_pointer, d.moved) = (p, raw, moved);
                 self.hover = guides;
                 if d.draws_no_line(cx) {
                     d.last = Affine::IDENTITY;
@@ -820,32 +862,7 @@ impl Tool for TransformTool {
                     let level_changed = level.is_some() && !d.pulled && d.backquote != ev.backquote;
                     let levels = if copy && d.axes.anchors { copy_level.as_ref() } else { level.as_ref() };
                     let level = levels.filter(|_| !d.pulled && !ev.backquote);
-                    // The release works out the turn from its own position and modifier state (not just the last
-                    // drag's) when they differ, so a caller that sends only the release after the last drag still
-                    // gets the release's result: with the axis-lock preference on and Smart Guides, holding Ctrl
-                    // at the release locks the line, and letting go frees it again.
-                    let ctrl_now = self.kind == TransformKind::Rotate && cx.smart_guides && cx.rotation_ctrl_axis_lock && ev.mods.ctrl;
-                    let release_moved = self.kind == TransformKind::Rotate && (p != d.pointer || ctrl_now != d.ctrl);
-                    let m = if d.axes.anchors || level_changed || axis_end.is_some() || release_moved {
-                        let angle = d.axes.angle_for(copy, ev.backquote);
-                        self.solve(
-                            angle,
-                            d.origin,
-                            SolveDrag {
-                                start: d.pick,
-                                p,
-                                moved: p - d.start,
-                                shift: ev.mods.shift,
-                                bounds: d.axes.bounds_for(angle, d.bounds),
-                                ticks: d.ticks,
-                                level: level.zip(d.level_settings).map(|(l, settings)| l.with_settings(settings)),
-                                ctrl: ctrl_now,
-                            },
-                        )
-                        .0
-                    } else {
-                        d.last
-                    };
+                    let m = self.release_matrix(cx, ev, p, &d, level, level_changed || axis_end.is_some());
                     // A drag draws a Reflect axis to its end, so it uses up an axis waiting for
                     // its second point.
                     self.use_up_axis(&d);
@@ -1196,7 +1213,9 @@ mod tests {
         s.add(id);
         let p = paint();
         let mut c = cx(&d, &s, &p);
-        (c.smart_guides, c.snap_to_point, c.rotation_ctrl_axis_lock) = (false, false, false);
+        (c.smart_guides, c.snap_to_point, c.rotation_ctrl_axis_lock) = (true, false, false);
+        // Smart Guides are on so only the preference gates the lock, with no pointer pull.
+        c.snapping_tolerance = 0.0;
         let ctrl = Mods { ctrl: true, ..Default::default() };
         let mut t = TransformTool::new(TransformKind::Rotate);
         t.pointer(&c, &ev(PointerKind::Down, 100.0, 150.0));
@@ -2641,6 +2660,69 @@ mod tests {
         let drag = t.pointer(&off, &ev(PointerKind::Drag, 150.0, 20.0));
         assert!((matrix(&drag[1]) * corner).distance(Point::new(200.0, 120.0)) < 1e-9, "{drag:?}");
         assert!(!copies(&drag[1]) && !t.shows_original());
+    }
+
+    /// A one-drag Reflect axis pulled onto another object's anchor keeps that angle at the release,
+    /// where the button goes up at the raw pointer position.
+    #[test]
+    fn a_snapped_one_drag_reflect_axis_keeps_the_snapped_angle_on_release() {
+        use vectorcraft_doc::{Appearance, Node};
+        let (mut d, id) = doc_with_rect();
+        let l = d.layers[0].id;
+        let target = d.alloc_id();
+        let anchor = Point::new(300.0, 110.0);
+        d.insert(
+            Some(l),
+            1,
+            Node::path(target, craft_geom::shapes::rectangle(Rect::from_origin_size(anchor, (40.0, 40.0))), Appearance::default_art()),
+        )
+        .unwrap();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let c = ToolContext { reflect_drag_draws_axis: true, smart_guides: true, snap_to_point: true, ..cx(&d, &s, &p) };
+        let press = Point::new(250.0, 50.0);
+        let raw = Point::new(300.6, 110.6);
+        let mut t = TransformTool::new(TransformKind::Reflect);
+        assert!(t.pointer(&c, &ev(PointerKind::Down, press.x, press.y)).is_empty());
+        let drag = t.pointer(&c, &ev(PointerKind::Drag, raw.x, raw.y));
+        let m = matrix(&drag[1]);
+        assert!((m * press).distance(press) < 1e-9 && (m * anchor).distance(anchor) < 1e-9, "{m:?}");
+        let up = t.pointer(&c, &ev(PointerKind::Up, raw.x, raw.y));
+        assert_eq!((up.len(), up.last()), (2, Some(&Action::Commit)));
+        assert_eq!(matrix(&up[0]), m);
+    }
+
+    /// The same snapped one-drag Reflect axis with direct-selected anchors, which work out the
+    /// transform again at the release.
+    #[test]
+    fn a_snapped_one_drag_reflect_axis_with_direct_selected_anchors_keeps_the_snapped_angle_on_release() {
+        use vectorcraft_doc::{Appearance, Node};
+        let (mut d, id) = doc_with_rect();
+        let l = d.layers[0].id;
+        let target = d.alloc_id();
+        let anchor = Point::new(300.0, 110.0);
+        d.insert(
+            Some(l),
+            1,
+            Node::path(target, craft_geom::shapes::rectangle(Rect::from_origin_size(anchor, (40.0, 40.0))), Appearance::default_art()),
+        )
+        .unwrap();
+        let mut s = Selection::default();
+        s.add(id);
+        s.anchors.insert(id, [(0, 0), (0, 1)].into());
+        let p = paint();
+        let c = ToolContext { reflect_drag_draws_axis: true, smart_guides: true, snap_to_point: true, ..cx(&d, &s, &p) };
+        let press = Point::new(250.0, 50.0);
+        let raw = Point::new(300.6, 110.6);
+        let mut t = TransformTool::new(TransformKind::Reflect);
+        assert!(t.pointer(&c, &ev(PointerKind::Down, press.x, press.y)).is_empty());
+        let drag = t.pointer(&c, &ev(PointerKind::Drag, raw.x, raw.y));
+        let m = matrix(&drag[1]);
+        assert!((m * press).distance(press) < 1e-9 && (m * anchor).distance(anchor) < 1e-9, "{m:?}");
+        let up = t.pointer(&c, &ev(PointerKind::Up, raw.x, raw.y));
+        assert!(matches!(up.as_slice(), [Action::Preview(..), Action::Commit]), "{up:?}");
+        assert_eq!(matrix(&up[0]), m);
     }
 
     /// With the preference on, Alt at the release of the drag, whether or not it was down before,

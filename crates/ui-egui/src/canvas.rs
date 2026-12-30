@@ -769,9 +769,8 @@ pub(crate) fn held_mods(ctx: &egui::Context) -> vectorcraft_tools::Mods {
 /// borrows the last-used selection tool.
 pub(crate) fn held_mods_for(app: &VectorcraftApp, ctx: &egui::Context) -> vectorcraft_tools::Mods {
     let mut mods = held_mods(ctx);
-    if mods.ctrl
-        && tool_adapter::uses_physical_ctrl(app.session.tool_id(), &app.session.prefs, app.ui.view.smart_guides)
-        && !crate::keymap::platform().is_mac()
+    let view = app.view_info();
+    if mods.ctrl && tool_adapter::uses_physical_ctrl(app.session.tool_id(), &app.session.prefs, &view) && !craft::keymap::egui::platform(ctx).is_mac()
     {
         mods.cmd = false;
     }
