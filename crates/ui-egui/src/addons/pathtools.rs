@@ -244,6 +244,7 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut typed_angles = app.addon_panels.inspector.angles;
     let angle = |ui: &mut Ui, name: String, salt: &'static str, v: Option<f64>| {
         let field = NumberField::new(name, Bind::given(v)).keeps_name(true).unit_kind(UnitKind::Degrees).fixed_decimals(1);
+        // test-lint: allow dropped-range the field has no range
         field.id_salt(salt).enabled(enabled).edit_target(target).show(ui).edit.events
     };
     // The grid takes the panel's width: sized by its content, it can widen the rows after it past the panel's edge.
