@@ -945,8 +945,6 @@ pub(super) struct Writer<'a> {
     /// id ([`Self::weigh_masked`]), and how many more comparisons it makes for such objects written live.
     mask_pages: HashMap<NodeId, usize>,
     mask_comparisons_left: usize,
-    /// The reader counts these members and their masks in the page comparisons for their group.
-    mask_members_compared_together: bool,
     /// The comparisons of paths (with a Warp or an effect on a fill or stroke) and type (with a Warp)
     /// with their drawn looks, once there is one ([`Self::path_reads`], [`Self::warp_reads`]).
     warped_type: Option<crate::import::WarpedTypeSave>,
@@ -1234,7 +1232,6 @@ impl<'a> Writer<'a> {
             compared_pages: None,
             mask_pages: HashMap::new(),
             mask_comparisons_left: crate::import::MAX_PAGE_COMPARISONS,
-            mask_members_compared_together: false,
             warped_type: None,
             stroke_bound_pairs: crate::import::MAX_FILE_LOOK_PAIRS,
             effect_work: crate::import::save_work(),

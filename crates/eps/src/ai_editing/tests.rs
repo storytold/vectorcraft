@@ -32466,13 +32466,21 @@ fn masked_images_past_the_comparisons_with_artboards_are_written_as_they_draw() 
 
 /// A group in a mask, linked to a graphic style whose Transform makes a copy, is written live and takes
 /// 128 comparisons, which leaves room for 15 transformed photos. With an opacity mask on its member, the
-/// group is written as it draws, with the photo in that mask: neither takes comparisons, which leaves
-/// room for 16.
+/// group is written as it draws, with the photo in that mask, whether its Transform makes a copy or only
+/// moves it: neither takes comparisons, which leaves room for 16.
 #[test]
 fn a_group_in_a_mask_takes_comparisons_only_where_its_style_is_written() {
-    // Whether the member has a mask, the photos in the next mask, and the groups and photos written live.
-    for (masked_member, photos, live) in [(false, 15, (1, 15)), (false, 16, (1, 15)), (true, 16, (0, 16)), (true, 17, (0, 16))] {
-        let what = format!("masked member {masked_member}, {photos} photos");
+    // The copies, whether the member has a mask, the photos in the next mask, and the groups and photos
+    // written live.
+    for (copies, masked_member, photos, live) in [
+        (1, false, 15, (1, 15)),
+        (1, false, 16, (1, 15)),
+        (1, true, 16, (0, 16)),
+        (1, true, 17, (0, 16)),
+        (0, true, 16, (0, 16)),
+        (0, true, 17, (0, 16)),
+    ] {
+        let what = format!("{copies} copies, masked member {masked_member}, {photos} photos");
         let mut doc = Document::new(200.0, 100.0);
         for i in 1..128 {
             let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
@@ -32487,8 +32495,8 @@ fn a_group_in_a_mask_takes_comparisons_only_where_its_style_is_written() {
             member = with_mask(member, photo);
         }
         let other = square(&mut doc, Rect::new(20.0, 60.0, 60.0, 80.0), SKY);
-        let copied = fx("distort.transform", serde_json::json!({"moveH": 80.0, "copies": 1}));
-        let mut art = with_effects(group(&mut doc, vec![member, other], false), &[copied]);
+        let transform = fx("distort.transform", serde_json::json!({"moveH": 80.0, "copies": copies}));
+        let mut art = with_effects(group(&mut doc, vec![member, other], false), &[transform]);
         let mut style = vectorcraft_doc::GraphicStyle::new("Repeated", (*art.appearance).clone());
         style.id = 9;
         doc.graphic_styles.push(style);
