@@ -1370,9 +1370,11 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
         let art = if crate::has_transform_art(&p) { crate::reshape(None, &p, None)? } else { p };
         // The art keeps the other geometry effects of the fills and strokes live.
         let mut art = clip_effects_applied(&art, true, || true, false, None).unwrap_or(art);
-        // The effects have taken the settings of the hidden strokes, which are no part of the region.
+        // The effects have taken what they read of the hidden rows, which are no part of the region.
         if fill {
             keep_fill_pieces(&mut art);
+        } else {
+            drop_hidden_fills(&mut art);
         }
         children.push(std::sync::Arc::new(art));
     }
@@ -1402,6 +1404,27 @@ fn keep_fill_pieces(n: &mut Node) -> bool {
                 n.appearance.items.retain(vectorcraft_doc::AppearanceItem::is_fill);
             }
             filled
+        }
+        _ => true,
+    }
+}
+
+/// Take the hidden fills that a live-effect plug-in is given ([`Node::only_strokes`]) out of the paths
+/// and compound paths in `n`, and out of its groups the paths that had no other row. Returns whether `n`
+/// holds anything else.
+fn drop_hidden_fills(n: &mut Node) -> bool {
+    match &mut n.kind {
+        NodeKind::Group { children, clip: false } => {
+            children.retain_mut(|c| drop_hidden_fills(std::sync::Arc::make_mut(c)));
+            !children.is_empty()
+        }
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let hidden = |i: &vectorcraft_doc::AppearanceItem| i.is_fill() && !i.visible();
+            if !n.appearance.items.iter().any(hidden) {
+                return true;
+            }
+            n.appearance.items.retain(|i| !hidden(i));
+            !n.appearance.items.is_empty()
         }
         _ => true,
     }

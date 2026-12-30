@@ -635,12 +635,14 @@ impl Node {
     /// takes its settings from the strokes, they stay as hidden strokes without effects, and the
     /// characters keep the weight of their strokes for it
     /// ([`crate::NodeExtras::hidden_text_strokes`]). Warps and Twists of the object that use stroke
-    /// bounds keep the painted strokes and those weights for measurement in the same way. Type placed
-    /// unevenly keeps neither: Outline Stroke outlines a 1 pt stroke there, and stroke bounds take in
-    /// no strokes, as for the region the type clips to.
+    /// bounds keep the painted strokes and those weights for measurement in the same way. So do the
+    /// live-effect plug-ins of the object and of a fill, which are given the object's fills and strokes, and
+    /// of the characters' strokes the weights without the paints. Type placed
+    /// unevenly keeps neither: Outline Stroke outlines a 1 pt stroke there, stroke bounds take in
+    /// no strokes, and plug-ins are given none, as for the region the type clips to.
     pub fn only_fills(&self) -> Node {
         use crate::appearance::AppearanceItem;
-        let outlines = |effects: &[crate::Effect]| effects.iter().any(|e| e.visible && e.id == "path.outlineStroke");
+        let outlines = |effects: &[crate::Effect]| reads_rows(effects) || effects.iter().any(|e| e.visible && e.id == "path.outlineStroke");
         let even = !matches!(&self.kind, NodeKind::Text(t) if !crate::text::is_similarity(t.xf));
         let of_object = even && outlines(&self.appearance.effects);
         let keep = of_object || even && self.appearance.items.iter().any(|i| i.is_fill() && outlines(i.effects()));
@@ -679,11 +681,24 @@ impl Node {
     }
 
     /// This path, compound path or type with only its strokes: without its fills, its characters'
-    /// fills and its type path.
+    /// fills and its type path. When a visible live-effect plug-in of the object or of a stroke is
+    /// given the fills with the strokes, they stay as hidden fills without effects, but not on type
+    /// placed unevenly, as for the region it clips to.
     pub fn only_strokes(&self) -> Node {
+        use crate::appearance::AppearanceItem;
+        let even = !matches!(&self.kind, NodeKind::Text(t) if !crate::text::is_similarity(t.xf));
+        let of_stroke = || self.appearance.items.iter().any(|i| !i.is_fill() && reads_rows(i.effects()));
+        let keep = even && (reads_rows(&self.appearance.effects) || of_stroke());
         let mut n = self.clone();
         for i in (0..n.appearance.items.len()).rev() {
-            if n.appearance.items[i].is_fill() {
+            // The row of open subpaths is no fill that a plug-in is given.
+            let open = crate::open_fills::is_open_row(&n.appearance.items[i]);
+            let AppearanceItem::Fill(f) = &mut n.appearance.items[i] else { continue };
+            if keep && !open {
+                f.visible = false;
+                f.plate_source = None;
+                f.effects.clear();
+            } else {
                 n.appearance.remove_item(i);
             }
         }
@@ -696,6 +711,12 @@ impl Node {
         }
         n
     }
+}
+
+/// Whether `effects` hold a visible live-effect plug-in, which is given all the fills and strokes of its
+/// object and can take its shape from any of them.
+fn reads_rows(effects: &[crate::Effect]) -> bool {
+    effects.iter().any(|e| e.visible && e.id.starts_with("plugin."))
 }
 
 /// Whether `item` is a fill (`fill`) or a stroke (not `fill`) that paints. On a plate (`plate`,
@@ -997,10 +1018,11 @@ fn group_pieces_of(n: &Node, children: &[Arc<Node>], pass: PiecePass) -> Option<
 pub struct ClipPaint {
     /// A text frame or type path, painted once behind the glyph clip without clipping to it.
     pub background: Option<Node>,
-    /// The clipping path with only its fills, and hidden strokes where an Outline Stroke effect
-    /// takes its settings from them: painted behind the clipped art (inside the clip).
+    /// The clipping path with only its fills, and hidden strokes where an effect reads them
+    /// ([`Node::only_fills`]): painted behind the clipped art (inside the clip).
     pub fill: Option<Node>,
-    /// The clipping path with only its strokes: painted over the clipped art, not clipped.
+    /// The clipping path with only its strokes, and hidden fills where a live-effect plug-in is given
+    /// them ([`Node::only_strokes`]): painted over the clipped art, not clipped.
     pub stroke: Option<Node>,
 }
 

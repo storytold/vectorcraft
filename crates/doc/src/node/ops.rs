@@ -1282,17 +1282,7 @@ impl Node {
             crate::pattern::transform_pattern_paints(self, sc.pattern_motion(a));
         }
         match &mut self.kind {
-            NodeKind::Path { path, live, .. } => {
-                path.transform(a);
-                if let Some(l) = live {
-                    // A rectangle scaled unevenly keeps circular corners: its path is regenerated.
-                    let reshaped = l.transform(a);
-                    let kept = sc.keep_corners && k.is_some_and(|k| l.keep_corners(k));
-                    if reshaped || kept {
-                        *path = l.to_path();
-                    }
-                }
-            }
+            NodeKind::Path { path, live, .. } => transform_live_path(path, live, a, sc),
             NodeKind::Layer { children, .. }
             | NodeKind::Group { children, .. }
             | NodeKind::Compound { children, .. }
@@ -2003,6 +1993,22 @@ impl crate::TextObject {
         if ap.has_svg_filter() {
             ap.transform_svg_filters(a);
         }
+    }
+}
+
+/// Transform `path`, the outline of live shape `live` when it is one, by `a`. A shape whose corners the
+/// transform reshapes cuts them again, so they stay circular, unless they stretch with the outline
+/// ([`Scaling::stretch_corners`]).
+fn transform_live_path(path: &mut PathData, live: &mut Option<Box<LiveShape>>, a: Affine, sc: &Scaling) {
+    path.transform(a);
+    if sc.stretch_corners && live.as_deref().is_some_and(|l| l.stretches_corners(a)) {
+        *live = None;
+    }
+    let Some(l) = live else { return };
+    let reshaped = l.transform(a);
+    let kept = sc.keep_corners && Scaling::factor(a).is_some_and(|k| l.keep_corners(k));
+    if reshaped || kept {
+        *path = l.to_path();
     }
 }
 

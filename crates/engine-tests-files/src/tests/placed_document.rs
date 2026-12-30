@@ -5420,6 +5420,40 @@ fn symbols_that_depend_on_the_placement_are_given_as_their_art_in_live_art() {
     }
 }
 
+/// Live art of a placed document that is stretched four times across has the corners the canvas draws:
+/// those of a live rectangle in the file, or in a symbol of it, are four times as wide as they are high.
+#[test]
+fn live_corners_of_a_placed_document_stretch_with_it() {
+    use craft_geom::Affine;
+    use vectorcraft_doc::LiveShape;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-corners");
+    for kind in ["path", "symbol"] {
+        let mut d = Document::new(100.0, 50.0);
+        let xf = Affine::translate((50.0, 25.0));
+        let live = LiveShape::Rectangle { w: 80.0, h: 30.0, radii: [10.0; 4], kinds: Default::default(), radii_relative: false, xf };
+        let mut art = Node::path(d.alloc_id(), live.to_path(), look(RED));
+        let NodeKind::Path { live: slot, .. } = &mut art.kind else { panic!("a path") };
+        *slot = Some(Box::new(live));
+        let src = dir.file(&format!("{kind}.vectorcraft"));
+        write_with_effect(&src, d, art, kind);
+        let shown = live_art_placed_by(&src, Affine::scale_non_uniform(4.0, 1.0));
+        // The width and height of each of the four corner arcs, which follow every other anchor.
+        let mut corners = vec![];
+        shown.walk(&mut |n| {
+            assert!(!matches!(n.kind, NodeKind::SymbolInstance { .. }), "{kind}: an instance is left");
+            let NodeKind::Path { path, .. } = &n.kind else { return };
+            let at: Vec<_> = path.subpaths[0].anchors.iter().map(|a| a.p).collect();
+            if at.len() == 8 {
+                corners.extend([(1, 2), (3, 4), (5, 6), (7, 0)].map(|(i, j)| ((at[j].x - at[i].x).abs(), (at[j].y - at[i].y).abs())));
+            }
+        });
+        let stretched = |(w, h): &(f64, f64)| (w - 40.0).abs() < 1e-6 && (h - 10.0).abs() < 1e-6;
+        assert!(corners.len() == 4 && corners.iter().all(stretched), "{kind}: {corners:?}");
+    }
+}
+
 /// `d` with a symbol named `Shaded`, a rectangle from 50 to 90 pt across whose art has a shadow,
 /// and an instance of it.
 fn shaded_instance(d: &mut Document) -> Node {

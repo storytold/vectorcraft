@@ -5846,13 +5846,22 @@ pub fn clipping_text_runs(n: &Node) -> Option<Node> {
 /// The run paths of clipping type with their paint removed. An Outline Stroke effect of the type or
 /// around it takes the paths that the strokes follow. The strokes stay as hidden strokes for an effect
 /// of the type that reads them ([`keeps_strokes`]), and for the effects around it when
-/// `keep_ancestor_strokes` is set.
+/// `keep_ancestor_strokes` is set. A live-effect plug-in of the type is given the strokes and the fills,
+/// so both stay hidden for it.
 pub fn unpainted_clipping_text_runs(n: &Node, keep_ancestor_strokes: bool) -> Option<Node> {
-    let reads_strokes = keeps_strokes(&n.appearance.effects);
+    let plugin = n.appearance.effects.iter().any(|e| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some());
+    let reads_strokes = plugin || keeps_strokes(&n.appearance.effects);
     let mut runs = if OutlinedMembers::on() || reads_strokes { clipping_text_runs(n) } else { clipping_text_runs(&n.only_fills()) }?;
     for_each_leaf(&mut runs, &mut |path| {
-        path.appearance.items.retain(|i| (keep_ancestor_strokes || reads_strokes) && !i.is_fill());
+        path.appearance.items.retain(|i| if i.is_fill() { plugin } else { keep_ancestor_strokes || reads_strokes });
         hide_stroke_items(&mut path.appearance.items);
+        for item in &mut path.appearance.items {
+            if let AppearanceItem::Fill(fill) = item {
+                fill.visible = false;
+                fill.plate_source = None;
+                fill.effects.clear();
+            }
+        }
     });
     Some(runs)
 }

@@ -402,7 +402,8 @@ impl FileArt<'_> {
     /// `g`, which names its resources as [`Self::art`] does, placed as [`Self::placed_art`] is.
     fn place(&self, mut g: Node) -> Node {
         self.show_unsliced(&mut g);
-        crate::pattern::place_art(&mut g, self.xf, crate::Scaling { strokes: true, symbol_art_strokes: true, ..Default::default() });
+        let scaling = crate::Scaling { strokes: true, symbol_art_strokes: true, stretch_corners: true, ..Default::default() };
+        crate::pattern::place_art(&mut g, self.xf, scaling);
         each_mut(&mut g, &mut |c| crate::pattern::transform_pattern_paints(c, self.xf));
         g
     }
