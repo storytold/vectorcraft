@@ -15566,8 +15566,11 @@ line encloses no area and does not change the result's shape. When a selected ob
 `warning` says so and names Object › Path › Outline Stroke. When such a path leaves the result empty (Intersect, a line
 at the back in Minus Front, or a line in front in Minus Back), the error says so too. Divide closes a filled open path
 only when its fill rule gives it an area or the area is too complex to measure. The other open paths cut the filled
-objects they cross along their lines, also a filled even-odd path traced twice, which paints nothing. Divide with open paths among
-the objects stops with an error and leaves the art unchanged when the paths are too many or too complex to map.
+objects they cross along their lines, also a filled even-odd path traced twice, which paints nothing. The live
+`pathfinder.divide` effect does the same and counts a path as filled when it has a visible fill that paints open paths.
+When closing the filled open paths passes the segment limit of the effect, or the paths are too complex to divide at all,
+the group draws its members as they are. The Divide command with open paths among the objects stops with an error and
+leaves the art unchanged when the paths are too many or too complex to map.
 This happens when the paths Divide maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where
 they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds.
 When the selected shapes exceed the sweep's work budget together, Unite can work on regions separated by

@@ -25,6 +25,7 @@ pub(crate) use vectorcraft_flatten::outline::{
     with_transparency,
 };
 use vectorcraft_flatten::own_paint::{PaintScope, before_leaving};
+use vectorcraft_render::effects::open_operands::{close_filled, fills_nothing, subpath_without_area};
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 use vectorcraft_render::effects::{SymbolArtBudget, offset_filled};
 
@@ -302,41 +303,6 @@ pub const SHAPE_MODE_OPEN_PATH_NO_AREA: &str = "a line or other open path that e
 /// area is zero (a bow tie) still counts as enclosing area, as Divide measures it.
 fn has_open_subpath_without_area(path: &PathData, rule: FillRule) -> bool {
     path.subpaths.iter().any(|sp| !sp.closed && subpath_without_area(sp, rule))
-}
-
-/// Whether `sp` fills no area under `rule` once closed. One that is too complex to measure counts as
-/// one with an area ([`fills_nothing`]).
-fn subpath_without_area(sp: &SubPath, rule: FillRule) -> bool {
-    // A point or a straight two-anchor line needs no area measurement.
-    if sp.anchors.len() < 2 || (sp.anchors.len() == 2 && sp.anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p)) {
-        return true;
-    }
-    // The signed-area test alone only holds for nonzero: evenodd can fill nothing where the
-    // signed area is not zero (a contour traced twice).
-    !(rule == FillRule::NonZero && po::encloses_area(sp)) && fills_nothing(&PathData::single(sp.clone()), rule)
-}
-
-/// Whether `path` fills no area with its open subpaths closed, as the Shape Modes fill it. A path with
-/// invalid coordinates fills nothing. One that cannot be measured for another reason, such as one that
-/// crosses itself too often, does not count as one that fills nothing.
-fn fills_nothing(path: &PathData, rule: FillRule) -> bool {
-    po::try_area(path, rule).map_or_else(|e| e == po::PathOpsError::NonFinite, |area| area <= 0.0)
-}
-
-/// Closes the open subpaths of `path`, a filled operand of Divide, so they keep the straight line that closes their fill:
-/// those that fill an area under `rule`, such as one that crosses itself and whose signed area is zero, and
-/// those that are too complex to measure. One that fills nothing, such as a line or an evenodd contour traced
-/// twice, stays an open cutter. If every subpath is open and their measured fill area is zero, they all
-/// stay open. If the combined area cannot be measured, each subpath is checked on its own.
-fn close_filled(path: &mut PathData, rule: FillRule) {
-    if path.subpaths.len() > 1 && path.subpaths.iter().all(|sp| !sp.closed) && po::try_area(path, rule).is_ok_and(|area| area <= 0.0) {
-        return;
-    }
-    for sub in path.subpaths.iter_mut().filter(|sp| !sp.closed) {
-        if !subpath_without_area(sub, rule) {
-            *sub = sub.closed_for_fill();
-        }
-    }
 }
 
 /// The paint of `n`: that of its first character for type, or the type's own fills and strokes when
