@@ -2258,7 +2258,7 @@ fn ruby_visible(app: &VectorcraftApp) -> bool {
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !has_text(app) {
         app.character_focus = None;
-        super::empty_state(ui, "type", tl!("No text selected"), tl!("Select a text object to edit its character attributes."));
+        super::empty_state(ui, "dc-character-panel", tl!("No text selected"), tl!("Select a text object to edit its character attributes."));
     } else {
         controls(app, ui, rows(app));
         // The Highlight commands' request is a signal the framework resolves once the field exists.

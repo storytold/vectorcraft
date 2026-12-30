@@ -251,7 +251,7 @@ fn view_params(edited: &CanvasView, region: DRect, print: Option<f64>, ui_scalin
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(st) = app.session.active() else {
-        super::empty_state(ui, "map", tl!("No document"), tl!("Open a document to navigate it."));
+        super::empty_state(ui, "dc-navigator", tl!("No document"), tl!("Open a document to navigate it."));
         return;
     };
     let (doc, uid, revision) = (st.doc.clone(), st.uid, st.revision);

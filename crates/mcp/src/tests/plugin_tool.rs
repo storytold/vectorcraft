@@ -143,7 +143,7 @@ fn a_leave_ends_a_hover_but_not_a_held_press() {
         ),
     ] {
         let refused = reply(&mut h, "pointer_gesture", &args).unwrap_err();
-        assert!(refused.starts_with(error), "{args}: {refused}");
+        assert!(refused.strip_prefix("pointer_gesture: ").is_some_and(|r| r.starts_with(error)), "{args}: {refused}");
         assert_eq!(h.session.tool_id(), tool, "{args}");
         assert!(!h.session.overlays(ViewInfo::default()).iter().any(|o| matches!(o, Overlay::Path { .. })), "{args}: the eraser's circle returned");
     }

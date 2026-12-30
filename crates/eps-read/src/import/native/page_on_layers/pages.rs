@@ -157,6 +157,7 @@ pub(super) fn put_pages_on_layers(visible: &mut Document, data: &Structure, text
     }
     let mut pieces: Vec<Pieces> = objects.iter().map(|_| vec![]).collect();
     let mut unmatched = vec![];
+    let mut page_of = HashMap::new();
     let mut budget = Budget { pairs: MAX_PAGE_PAIRS, searched: MAX_SEARCHED };
     for (i, ((art, to_page), board)) in drawn.into_iter().zip(to_pages).zip(&data.doc.artboards).enumerate() {
         if art.is_empty() {
@@ -170,6 +171,7 @@ pub(super) fn put_pages_on_layers(visible: &mut Document, data: &Structure, text
             continue;
         };
         for (node, (place, fits)) in art.into_iter().zip(matched) {
+            page_of.insert(node.id, i);
             pieces.get_mut(*at.get(place)?)?.push((node, fits.then_some(i)));
         }
     }
@@ -182,7 +184,7 @@ pub(super) fn put_pages_on_layers(visible: &mut Document, data: &Structure, text
     for layer in undrawn_layers {
         put_undrawn(&mut layers, own, layer, &mut original_children)?;
     }
-    let on_layers = OnLayers { left_empty: left_empty(&data.doc.layers, &layers, false), pages_apart: !unmatched.is_empty() };
+    let on_layers = OnLayers { left_empty: left_empty(&data.doc.layers, &layers, false), pages_apart: !unmatched.is_empty(), page_of };
     layers.extend(unmatched.into_iter().map(|(i, art)| page_layer(visible.alloc_id(), i, art)));
     if vectorcraft_doc::depth::nested_deeper(&layers, 1) {
         return None;

@@ -3623,7 +3623,7 @@ fn the_vertical_alignment_buttons_leave_the_control_bar_before_opacity_and_style
     let text = app.run("text.create", area).unwrap()["id"].clone();
     app.run("select.set", json!({ "ids": [text] })).unwrap();
     let mut bar = control_shown(app);
-    let names = ["Align Top", "Opacity:", "Recolor Artwork", "Style:", "Horizontal Align Left", "Paragraph:"];
+    let names = ["Align Text to Top", "Opacity:", "Recolor Artwork", "Style:", "Horizontal Align Left", "Paragraph:"];
     for type_groups in [true, false] {
         for group in ["character", "paragraph"] {
             bar.app().run("window.control.options", json!({ "group": group, "visible": type_groups })).unwrap();
@@ -3632,12 +3632,12 @@ fn the_vertical_alignment_buttons_leave_the_control_bar_before_opacity_and_style
         let seen = control_bar_widths(&mut bar, &names);
         assert!(seen.iter().any(|s| s[..5].iter().all(|shown| *shown)), "{case}: a wide bar shows {:?}", &names[..5]);
         for s in &seen {
-            assert!(!s[0] || s[1..4].iter().all(|shown| *shown), "{case}: Align Top shows only with {:?}: {s:?}", &names[1..4]);
-            assert!(!s[4] || s[0], "{case}: the Align buttons show only with Align Top: {s:?}");
+            assert!(!s[0] || s[1..4].iter().all(|shown| *shown), "{case}: Align Text to Top shows only with {:?}: {s:?}", &names[1..4]);
+            assert!(!s[4] || s[0], "{case}: the Align buttons show only with Align Text to Top: {s:?}");
             assert!(type_groups || !s[5], "{case}: the Paragraph group is off: {s:?}");
-            assert!(!type_groups || !s[0] || s[5], "{case}: Align Top shows only with the Paragraph group: {s:?}");
+            assert!(!type_groups || !s[0] || s[5], "{case}: Align Text to Top shows only with the Paragraph group: {s:?}");
         }
-        assert!(seen.iter().any(|s| s[1] && !s[0]), "{case}: some width shows Opacity without Align Top");
+        assert!(seen.iter().any(|s| s[1] && !s[0]), "{case}: some width shows Opacity without Align Text to Top");
     }
 }
 
@@ -3661,7 +3661,7 @@ fn the_inline_fields_leave_the_control_bar_before_the_type_groups() {
         ("point type", &point, [true, true], &["Character:", "Paragraph:", "Align left", "Align right", align]),
         ("point type with only Character", &point, [true, false], &["Character:", align]),
         ("point type with only Paragraph", &point, [false, true], &["Paragraph:", "Align left", align]),
-        ("area type with only vertical alignment", &area, [false, false], &["Align Top", "Align Bottom", align]),
+        ("area type with only vertical alignment", &area, [false, false], &["Align Text to Top", "Align Text to Bottom", align]),
     ];
     let set_type_groups = |bar: &mut Shown, [character, paragraph]: [bool; 2]| {
         for (group, visible) in [("character", character), ("paragraph", paragraph)] {

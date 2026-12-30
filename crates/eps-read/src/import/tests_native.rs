@@ -17684,6 +17684,30 @@ fn the_art_of_several_pages_goes_on_the_layers_of_the_editing_data() {
     }
 }
 
+/// Pieces of one object that a page draws move with that page, also when together they cover more of the
+/// other artboard than of its own.
+#[test]
+fn the_pieces_of_an_object_move_with_the_page_that_drew_them() {
+    let boards = TWO_BOARDS.replace("%_100 -150 /Real", "%_100 -250 /Real");
+    let object = "0 0 1 0 k\n-50 -140 m\n190 -140 L\n190 80 L\n-50 80 L\nf";
+    let data = native(&(boards + &layer("Cover", true, "") + &layer("Art", true, object)));
+    let pieces = [craft_geom::Rect::new(-50.0, 20.0, 190.0, 40.0), craft_geom::Rect::new(10.0, 60.0, 110.0, 240.0)];
+    let mut page = page_layers(&[("Page 1", true, &pieces), ("Page 2", true, &[])]);
+    page.artboards[1].rect.y1 = 200.0;
+
+    let (doc, notes, read) = crate::layered_ai(&private(&data), page.clone(), vec![], false, false, 1.0).unwrap();
+    assert!(!read, "{notes:?}");
+    let mut retried = page;
+    crate::put_back_on_layers(|| Some(data.into_bytes()), &mut retried, &mut notes.clone(), 1.0, Default::default());
+    for doc in [doc, retried] {
+        assert_eq!(doc.artboards[1].rect, craft_geom::Rect::new(0.0, 150.0, 100.0, 350.0), "the second page moved to its artboard");
+        let art = doc.layers.iter().find(|l| l.name.as_deref() == Some("Art")).and_then(|l| l.children()).unwrap();
+        let [group] = art.as_slice() else { panic!("one group of the pieces: {}, {notes:?}", art.len()) };
+        assert_eq!(group.children().map_or(0, Vec::len), 2);
+        assert_eq!(group.visual_bounds(), Some(pieces[0].union(pieces[1])), "the pieces stay where the first page has them");
+    }
+}
+
 /// A page whose art the layers don't have keeps a layer of its own, over the layers with the other page's
 /// art. Pages that already are on the file's layers stay on them.
 #[test]

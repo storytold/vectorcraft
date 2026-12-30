@@ -84,7 +84,6 @@ impl VectorcraftApp {
         // Every entry point (desktop, web, tests) makes the app before its first pass.
         super::dialogs::install_catalogs();
         super::icons::register();
-        craft::ui::primitives::register_app_icons(&super::icons::CLASSIC_ICONS);
         craft::ui::primitives::register_app_icons(&super::cursors::CURSOR_ICONS);
         // The font menus and the first file opened need the installed fonts: catalog them now.
         vectorcraft_text::FontDb::global().scan_in_background();

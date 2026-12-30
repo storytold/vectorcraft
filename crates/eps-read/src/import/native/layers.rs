@@ -13,7 +13,7 @@ use super::build::{
 use super::page_on_layers::{OnLayers, eps_to_page, put_eps_on_layers, put_on_layers};
 use super::page_pictures::wants_page_pictures;
 use super::slots::{DREW_DIFFERENTLY, LAYERS_UNREAD};
-use super::{Affine, Arc, Cow, Document, Imported, Node, NodeKind, PathData, Rect, Texts, Vec2, ai};
+use super::{Affine, Arc, Cow, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Texts, Vec2, ai};
 
 #[cfg(test)]
 thread_local! {
@@ -107,7 +107,7 @@ pub(in super::super) fn on_header_artboard(page: &mut Imported, ps: &[u8], space
     let by = -board.origin().to_vec2();
     let old = std::mem::replace(&mut a.rect, board + by);
     for layer in &mut doc.layers {
-        place_art(Arc::make_mut(layer), &[old], &[by]);
+        place_art(Arc::make_mut(layer), &[old], &[by], &HashMap::new());
     }
     doc.recenter_canvas();
     for stroke in page.line_strokes.values_mut() {
@@ -435,7 +435,8 @@ pub fn layered_ai_with_mismatch(
         let mut read = ai::Names::new(names);
         let mut board_names = ai::Names::new(names);
         let (boards, active) = ai::artboards(&data, &mut board_names);
-        if place_pages(&boards, active, &mut visible, unit) {
+        let page_of = on_layers.as_mut().map(|on: &mut OnLayers| std::mem::take(&mut on.page_of)).unwrap_or_default();
+        if place_pages(&boards, active, &mut visible, unit, &page_of) {
             read.absorb(board_names);
         }
         let have = visible.patterns.len();
@@ -445,7 +446,7 @@ pub fn layered_ai_with_mismatch(
         let style_inks = use_styles(&data, &mut visible, have, page, &mut warnings, &mut read);
         let mut all = match on_layers {
             None => unread(warnings, why),
-            Some(OnLayers { left_empty, pages_apart }) => {
+            Some(OnLayers { left_empty, pages_apart, .. }) => {
                 warnings.push(if left_empty {
                     format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}{LEFT_EMPTY}")
                 } else {
@@ -623,13 +624,14 @@ pub fn put_back_on_layers(
     let Some((note, end)) = warnings.iter_mut().find_map(|note| on_layers(note).map(|end| (note, end))) else { return };
     let (put, board_notes) = private()
         .map(|data| {
-            let put = ai::read_locks(&data, names).ok().and_then(|layers| {
+            let mut put = ai::read_locks(&data, names).ok().and_then(|layers| {
                 let on_layers = put_on_layers(visible, &layers, Texts::read(&data).as_ref(), unit)?;
                 Some((on_layers, layers.warnings))
             });
             let mut board_names = ai::Names::new(names);
             let (boards, active) = ai::artboards(&data, &mut board_names);
-            let notes = if place_pages(&boards, active, visible, unit) { board_names.notes() } else { Vec::new() };
+            let page_of = put.as_mut().map(|(on, _): &mut (OnLayers, _)| std::mem::take(&mut on.page_of)).unwrap_or_default();
+            let notes = if place_pages(&boards, active, visible, unit, &page_of) { board_names.notes() } else { Vec::new() };
             (put, notes)
         })
         .unwrap_or_default();
@@ -1432,8 +1434,9 @@ fn board_scale_with_sizes(boards: &[(String, Rect)], sizes: impl ExactSizeIterat
 /// read (#1068); the page of the artboard at `active` (the active one) is the active artboard. Left
 /// as they are unless there are as many artboards as pages, each the size of its page in points,
 /// or, when `unit` is above 1, each the size of its page in units of `unit` points: then the layout
-/// is drawn `unit` times as large. Whether the pages took the artboards' names.
-fn place_pages(boards: &[(String, Rect)], active: Option<usize>, doc: &mut Document, unit: f64) -> bool {
+/// is drawn `unit` times as large. `page_of`: the page of each object that is known ([`OnLayers::page_of`]).
+/// Whether the pages took the artboards' names.
+fn place_pages(boards: &[(String, Rect)], active: Option<usize>, doc: &mut Document, unit: f64, page_of: &HashMap<NodeId, usize>) -> bool {
     let Some(k) = board_scale(boards, doc, unit) else { return false };
     for ((name, _), a) in boards.iter().zip(&mut doc.artboards) {
         a.name.clone_from(name);
@@ -1446,7 +1449,7 @@ fn place_pages(boards: &[(String, Rect)], active: Option<usize>, doc: &mut Docum
     let pages: Vec<Rect> = doc.artboards.iter().map(|a| a.rect).collect();
     let moves: Vec<Vec2> = boards.iter().zip(&pages).map(|((_, b), page)| to_doc.transform_rect_bbox(*b).origin() - page.origin()).collect();
     for layer in &mut doc.layers {
-        place_art(Arc::make_mut(layer), &pages, &moves);
+        place_art(Arc::make_mut(layer), &pages, &moves, page_of);
     }
     for (a, v) in doc.artboards.iter_mut().zip(&moves) {
         a.rect = a.rect + *v;
@@ -1462,16 +1465,18 @@ fn active_page(active: Option<usize>, doc: &Document) -> Option<u32> {
     active.filter(|i| *i > 0).and_then(|i| doc.artboards.get(i)).map(|a| a.id)
 }
 
-/// The objects in `layer` (and its sublayers) moved by the move of the page they are on.
-fn place_art(layer: &mut Node, pages: &[Rect], moves: &[Vec2]) {
+/// The objects in `layer` (and its sublayers) moved by the move of the page they are on: the one that
+/// `page_of` gives for the object or, for a group of pieces, for its first piece, else the one with most of it.
+fn place_art(layer: &mut Node, pages: &[Rect], moves: &[Vec2], page_of: &HashMap<NodeId, usize>) {
     let Some(children) = layer.children_mut() else { return };
     for child in children {
         if matches!(child.kind, NodeKind::Layer { .. }) {
-            place_art(Arc::make_mut(child), pages, moves);
+            place_art(Arc::make_mut(child), pages, moves, page_of);
             continue;
         }
-        let Some(r) = child.visual_bounds() else { continue };
-        let Some(i) = page_with_most(pages, r) else { continue };
+        let drawn_by = |n: &Node| page_of.get(&n.id).copied();
+        let known = drawn_by(child).or_else(|| child.children().and_then(|pieces| pieces.first()).and_then(|piece| drawn_by(piece)));
+        let Some(i) = known.or_else(|| child.visual_bounds().and_then(|r| page_with_most(pages, r))) else { continue };
         if let Some(v) = moves.get(i).filter(|v| **v != Vec2::ZERO) {
             Arc::make_mut(child).transform(Affine::translate(*v), PAGE_MOVE);
         }

@@ -1263,6 +1263,24 @@ fn a_color_alt_dropped_on_registration_becomes_a_new_swatch() {
     assert_eq!(d.swatch(REGISTRATION).map(|w| w.paint.clone()), registration, "Registration is unchanged");
 }
 
+/// Rows of one kind share one slot for their secondary press: a new press replaces the press of a row that is gone, and
+/// a row forgets only its own.
+#[test]
+fn chip_rows_share_one_slot_for_a_secondary_press() {
+    use super::super::{keep_secondary_press, secondary_press};
+
+    let ctx = egui::Context::default();
+    let (gone, row) = (egui::Id::unique("gone"), egui::Id::unique("row"));
+    keep_secondary_press(&ctx, gone, Some(1_usize));
+    keep_secondary_press::<usize>(&ctx, row, None);
+    assert_eq!((secondary_press(&ctx, gone), secondary_press::<usize>(&ctx, row)), (Some(1_usize), None));
+    keep_secondary_press(&ctx, row, Some(2_usize));
+    assert_eq!((secondary_press::<usize>(&ctx, gone), secondary_press(&ctx, row)), (None, Some(2_usize)));
+    assert_eq!(ctx.data(|data| data.count::<(egui::Id, usize)>()), 1);
+    keep_secondary_press::<usize>(&ctx, row, None);
+    assert_eq!(ctx.data(|data| data.count::<(egui::Id, usize)>()), 0);
+}
+
 /// A measuring pass shares the row's ID and input, but must leave its press for the drawing pass.
 #[test]
 fn recent_colors_keep_a_secondary_press_through_a_measuring_pass() {

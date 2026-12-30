@@ -980,7 +980,7 @@ const CONTROL_BAR_GROUP_LABELS: &[&str] = &[
     "Graphic Style",
     "Character",
     "Paragraph",
-    "Vertical Alignment",
+    "Vertical Text Alignment",
     "Align and Distribute",
     "Transform",
     "Artboard Options",

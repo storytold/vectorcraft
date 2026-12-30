@@ -212,7 +212,7 @@ struct ShownInputs {
 const RULERS: [(&str, &str); 3] = [("view.rulers", "ruler"), ("view.grid", "grid-3x3"), ("view.transparencyGrid", "square-dashed")];
 
 /// The Guides section's commands with their icons.
-const GUIDES: [(&str, &str); 2] = [("view.guides", "layout-grid"), ("view.smartGuides", "sparkles")];
+const GUIDES: [(&str, &str); 2] = [("view.guides", "dc-guide-vertical"), ("view.smartGuides", "sparkles")];
 
 /// Whether each of `commands` is on ([`crate::menus::toggle_on`]), in their order.
 fn shown(app: &VectorcraftApp, commands: &[(&str, &str)]) -> [bool; 3] {

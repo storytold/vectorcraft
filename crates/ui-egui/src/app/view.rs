@@ -127,6 +127,10 @@ impl VectorcraftApp {
         self.canvas.content_bounds_sources.retain(|uid, _| uids.contains(uid));
         let closed: Vec<u64> = self.view_uids.iter().filter(|u| !uids.contains(u)).copied().collect();
         self.closed_memory.closed(&closed);
+        for &uid in &closed {
+            self.ui.stroke_panel.forget_document(uid);
+            self.ui.popup_views.forget_document(uid);
+        }
         if let Some(ctx) = &self.ui_ctx {
             for uid in closed {
                 panels::layers::forget(ctx, uid);
