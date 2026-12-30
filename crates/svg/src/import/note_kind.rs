@@ -3,6 +3,10 @@
 
 use super::{colors, convert, files, variables};
 
+/// The ending of the warning when the nearest live fallback changes how the document draws a filter,
+/// including when the fallback leaves no effect.
+pub(super) const APPROXIMATED_FILTER: &str = "approximated: the document draws it differently";
+
 /// A part of the text of each warning that says the file has something the document left out or
 /// changed. Writing the document over the file loses that.
 const LOSSES: &[&str] = &[
@@ -17,6 +21,7 @@ const LOSSES: &[&str] = &[
     "clip paths nested more than ",
     convert::CLIP_NOT_CUT,
     "isn't supported; drawn without it",
+    APPROXIMATED_FILTER,
     " counts by its luminance",
     ": focal radius ignored",
     "non-scaling stroke on ",

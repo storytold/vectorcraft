@@ -1,6 +1,7 @@
 use super::convert::{CLIP_NOT_CUT, aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, made_up, rule, uncut, unique_name, without_ids};
 use super::filter_budget::{Count, Outcomes, Past};
 use super::layers::{Background, filter_names};
+use super::note_kind::APPROXIMATED_FILTER;
 use super::prepass::{Label, UNCLIPPED, link};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, Dash, FillLayer, FillRule, Gradient, GradientGeom, GradientKind, GradientPaint,
@@ -65,6 +66,22 @@ fn image_pixel_size(bytes: &[u8], image: &usvg::Image) -> (u32, u32) {
     }
     let size = image.size();
     (size.width().round().max(1.0) as u32, size.height().round().max(1.0) as u32)
+}
+
+/// What a warning about the filter of group `g`, called `label`, names. usvg wraps a filtered element
+/// in a group of its own: the element is named then.
+fn filtered_label(g: &usvg::Group, label: &str) -> String {
+    match g.children() {
+        [usvg::Node::Group(_)] | [] => label.to_string(),
+        [one] if made_up(g.id()) || g.id().is_empty() => {
+            if one.id().is_empty() || made_up(one.id()) {
+                "an object".to_string()
+            } else {
+                format!("'{}'", one.id())
+            }
+        }
+        _ => label.to_string(),
+    }
 }
 
 /// Does making the paints of `n` white ([`vectorcraft_doc::node::whiten`]) make all it draws white?
@@ -795,7 +812,9 @@ impl Importer {
         // filter would run each time the mask is drawn (#14052). Not in the art of a symbol or a
         // pattern the mask shows ([`Self::shared_children`]).
         let (white, ready) = match g.filters() {
-            [f] if self.in_mask && !is_text && fx::whitens(f) => self.white_children(g, f, ts).map(|(white, children)| (white, Some(children)))?,
+            [f] if self.in_mask.is_some() && !is_text && fx::whitens(f) => {
+                self.white_children(g, f, ts).map(|(white, children)| (white, Some(children)))?
+            }
             _ => (false, None),
         };
         let effects = if white { vec![] } else { self.filter_effects(g, ts, &label) };
@@ -879,7 +898,8 @@ impl Importer {
     /// The effects the filters of group `g`, called `label`, become, `ts` mapping its user space to the
     /// document. Blurs, shadows and glows become live effects (see [`fx`]); other filters, and blurs
     /// that differ by direction in the document, become Effect › SVG Filters effects that keep their
-    /// XML.
+    /// XML. A filter that those can't keep, and a shadow or glow in an alpha mask, becomes the nearest
+    /// live effect, or none, with a warning.
     fn filter_effects(&mut self, g: &usvg::Group, ts: Affine, label: &str) -> Vec<vectorcraft_doc::Effect> {
         let filters = g.filters();
         if filters.is_empty() {
@@ -888,8 +908,9 @@ impl Importer {
         if let Some(effects) = fx::exact_effects(filters, ts, &self.filter_metadata) {
             return effects;
         }
+        let alpha_mask = self.in_mask == Some(usvg::MaskType::Alpha);
         let take = |held| self.filter_budget.take(held);
-        let imported = match fx::fallback_effects(filters, ts, &self.filter_metadata, &self.filter_sources, take) {
+        let imported = match fx::fallback_effects(filters, ts, &self.filter_metadata, &self.filter_sources, alpha_mask, take) {
             Ok(imported) => imported,
             Err(_) if self.filter_budget.is_comparing() => return vec![],
             Err(past) => {
@@ -901,22 +922,12 @@ impl Importer {
             }
         };
         let Some((effects, live)) = imported else {
-            // usvg wraps a filtered element in a group of its own: name the element then.
-            let on = match g.children() {
-                [usvg::Node::Group(_)] | [] => label.to_string(),
-                [one] if made_up(g.id()) || g.id().is_empty() => {
-                    if one.id().is_empty() || made_up(one.id()) {
-                        "an object".to_string()
-                    } else {
-                        format!("'{}'", one.id())
-                    }
-                }
-                _ => label.to_string(),
-            };
-            self.warn(format!("filter {} on {on} isn't supported; drawn without it", filter_names(filters)));
+            self.warn(format!("filter {} on {} isn't supported; drawn without it", filter_names(filters), filtered_label(g, label)));
             return vec![];
         };
-        if !live {
+        if live {
+            self.warn(format!("filter {} on {} {APPROXIMATED_FILTER}", filter_names(filters), filtered_label(g, label)));
+        } else {
             self.keep_filter_images(filters);
         }
         effects
@@ -968,7 +979,8 @@ impl Importer {
     /// (<https://www.w3.org/TR/SVG11/filters.html#FilterEffectsRegion>) cuts a filter's result at
     /// its region. A filter that didn't import (drawn without it) clips nothing.
     fn filter_regions(&mut self, g: &usvg::Group, ts: Affine, mut n: Node) -> Option<Node> {
-        if g.filters().is_empty() || !fx::live(g.filters(), ts, &self.filter_metadata, &self.filter_sources) {
+        let alpha_mask = self.in_mask == Some(usvg::MaskType::Alpha);
+        if g.filters().is_empty() || !fx::live(g.filters(), ts, &self.filter_metadata, &self.filter_sources, alpha_mask) {
             return Some(n);
         }
         let id = n.id;
@@ -1041,7 +1053,7 @@ impl Importer {
                 (nodes, ts) = (g.children(), ts * aff(g.transform()));
             }
         }
-        let outer = std::mem::replace(&mut self.in_mask, true);
+        let outer = self.in_mask.replace(m.kind());
         let mut children: Vec<Arc<Node>> = nodes.iter().filter_map(|c| self.node(c, ts)).map(Arc::new).collect();
         self.in_mask = outer;
         if m.kind() == usvg::MaskType::Alpha {
@@ -1668,7 +1680,7 @@ mod tests {
             nested_svg_images: 0,
             checked: 0,
             discovering: false,
-            in_mask: false,
+            in_mask: None,
             wanted: HashSet::new(),
             found: HashMap::new(),
         }

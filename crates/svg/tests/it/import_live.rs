@@ -648,13 +648,17 @@ fn drop_shadow_chains_become_drop_shadows() {
 }
 
 #[test]
-fn boosted_solid_silhouettes_and_dilated_shadows_stay_filters() {
+fn boosted_silhouettes_and_dilated_shadows_stay_filters() {
     let solid = r#"<feComponentTransfer in="SourceAlpha" result="solid"><feFuncA type="linear" slope="255"/></feComponentTransfer>"#;
     let dilate = r#"<feMorphology in="SourceAlpha" operator="dilate" radius="0.25" result="grown"/>"#;
     let offset = r#"<feOffset dx="4" dy="5"/>"#;
     for (first, input, movement, gain, id) in [
-        ("", "SourceAlpha", offset, 2, "stylize.dropShadow"),
-        ("", "SourceAlpha", "", 2, "stylize.outerGlow"),
+        ("", "SourceAlpha", offset, 1, "stylize.dropShadow"),
+        ("", "SourceAlpha", "", 1, "stylize.outerGlow"),
+        ("", "SourceAlpha", offset, 2, "svg.filter"),
+        ("", "SourceAlpha", "", 2, "svg.filter"),
+        // The blurred source has the same alpha.
+        ("", "SourceGraphic", "", 2, "svg.filter"),
         (solid, "solid", offset, 2, "svg.filter"),
         (solid, "solid", "", 2, "svg.filter"),
         (dilate, "grown", offset, 1, "svg.filter"),
@@ -667,12 +671,20 @@ fn boosted_solid_silhouettes_and_dilated_shadows_stay_filters() {
         assert!(matches!(effects(&d).as_slice(), [e] if e.id == id), "{first} {movement} {gain}");
         if id == "svg.filter" {
             let (d, w) = open(&body.replace("url(#s)", "blur(2px) url(#s)"));
-            assert!(w.is_empty(), "{w:?}");
+            assert!(matches!(w.as_slice(), [w] if w.contains("approximated")), "{w:?}");
             let fx = effects(&d);
             let expected = if movement.is_empty() { "stylize.outerGlow" } else { "stylize.dropShadow" };
             assert!(matches!(fx.as_slice(), [blur, paint] if blur.id == "blur.gaussian" && paint.id == expected), "{fx:?}");
             assert_eq!(fx[1].params["opacity"], json!(100.0), "{fx:?}");
         }
+    }
+    // Without a blur the raw silhouette of translucent art still has fractional alpha, and a solid one has none.
+    for (first, input, id) in [("", "SourceAlpha", "svg.filter"), (solid, "solid", "stylize.outerGlow")] {
+        let (d, w) = open(&format!(
+            r##"<defs><filter id="s">{first}<feColorMatrix in="{input}" values="0 0 0 0 1  0 0 0 0 0  0 0 0 0 0  0 0 0 2 0" result="c"/><feMerge><feMergeNode in="c"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs><rect x="50" y="30" width="60" height="40" fill="#08f" fill-opacity="0.5" filter="url(#s)"/>"##
+        ));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(effect_ids(&d), [id], "{input}");
     }
 }
 
@@ -1050,10 +1062,76 @@ fn an_oversized_blur_uses_the_live_limit_when_the_filter_cannot_be_kept() {
     let (d, w) = open(body);
     assert!(w.is_empty(), "{w:?}");
     assert!(matches!(effects(&d).as_slice(), [e] if e.id == "svg.filter"));
-    let (d, w) = open(&format!("<style>feGaussianBlur {{ color: red }}</style>{body}"));
+    // A style sheet rules the SVG filter out, and so does a deviation over 500.
+    for unkept in [format!("<style>feGaussianBlur {{ color: red }}</style>{body}"), body.replace("\"400\"", "\"501\"")] {
+        let (d, w) = open(&unkept);
+        assert!(matches!(w.as_slice(), [w] if w.contains("approximated") && vectorcraft_svg::is_loss(w)), "{w:?}");
+        let fx = effects(&d);
+        assert!(matches!(fx.as_slice(), [e] if e.id == "blur.gaussian"), "{fx:?}");
+        assert_eq!(fx[0].params["radius"], json!(vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS));
+    }
+}
+
+/// A shadow farther off than the canvas moves one stays an SVG filter. The nearest live effect has the
+/// farthest offset.
+#[test]
+fn a_shadow_past_the_live_offset_stays_a_filter() {
+    let body = r##"<defs><filter id="s"><feDropShadow dx="-12000" dy="5" stdDeviation="2"/></filter></defs><rect x="50" y="30" width="60" height="40" filter="url(#s)"/>"##;
+    let (d, w) = open(body);
     assert!(w.is_empty(), "{w:?}");
-    let fx = vectorcraft_effects::raster_effects(&effects(&d));
-    assert!(matches!(fx.as_slice(), [RasterFx::GaussianBlur { radius, .. }] if *radius == vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS), "{fx:?}");
+    assert_eq!(effect_ids(&d), ["svg.filter"]);
+    let (d, w) = open(&format!("<style>feDropShadow {{ color: red }}</style>{body}"));
+    assert!(matches!(w.as_slice(), [w] if w.contains("approximated")), "{w:?}");
+    assert_eq!(shadow(&d).0, -vectorcraft_effects::SHADOW_MAX_OFFSET);
+    let near = body.replace("-12000", "-9000");
+    assert_eq!(shadow(&open(&near).0).0, -9000.0);
+
+    let darkness = r##"<defs><filter id="s" color-interpolation-filters="sRGB">
+        <feGaussianBlur in="SourceGraphic" stdDeviation="2"/><feOffset dx="4" dy="6000"/>
+        <feComponentTransfer result="p"><feFuncR type="linear" slope="0"/><feFuncG type="linear" slope="0"/><feFuncB type="linear" slope="0"/></feComponentTransfer>
+        <feMerge><feMergeNode in="p"/><feMergeNode in="SourceGraphic"/></feMerge>
+        </filter></defs><rect x="20" y="15" width="30" height="20" transform="scale(2)" filter="url(#s)"/>"##;
+    let (d, w) = open(darkness);
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(effect_ids(&d), ["svg.filter"]);
+    let (d, w) = open(&format!("<style>feOffset {{ color: red }}</style>{darkness}"));
+    assert!(matches!(w.as_slice(), [w] if w.contains("approximated")), "{w:?}");
+    let fx = effects(&d);
+    assert_eq!(fx.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
+    let p = &fx[0].params;
+    assert_eq!((&p["x"], &p["y"], &p["blur"]), (&json!(8.0), &json!(vectorcraft_effects::SHADOW_MAX_OFFSET), &json!(8.0)));
+    assert_eq!((&p["shade"], &p["darkness"]), (&json!("darkness"), &json!(100.0)));
+}
+
+#[test]
+fn a_nonfinite_shadow_offset_cannot_be_a_live_effect() {
+    let (d, w) = open(
+        r##"<style>feDropShadow { color: red }</style>
+        <defs><filter id="s"><feDropShadow dx="1e40" dy="0" stdDeviation="2"/></filter></defs>
+        <rect x="50" y="30" width="60" height="40" filter="url(#s)"/>"##,
+    );
+    assert!(matches!(w.as_slice(), [w] if w.contains("drawn without it")), "{w:?}");
+    assert_eq!(effect_ids(&d), Vec::<String>::new());
+}
+
+/// A color matrix paints its constant in the color space the filter works in, linear RGB unless the
+/// filter says otherwise.
+#[test]
+fn a_shadow_painted_by_a_matrix_has_the_color_the_filter_draws() {
+    for (space, gray) in
+        [("", "#bcbcbc"), (r#" color-interpolation-filters="linearRGB""#, "#bcbcbc"), (r#" color-interpolation-filters="sRGB""#, "#808080")]
+    {
+        let body = format!(
+            r##"<defs><filter id="s" x="-1" y="-1" width="5" height="3"{space}><feOffset in="SourceAlpha" dx="60"/><feColorMatrix values="0 0 0 0 0.5  0 0 0 0 0.5  0 0 0 0 0.5  0 0 0 1 0" result="c"/><feMerge><feMergeNode in="c"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs><rect x="20" y="30" width="40" height="40" filter="url(#s)"/>"##
+        );
+        let (d, w) = open(&body);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(shadow(&d).3.to_hex(), gray, "{space}");
+        // The middle of the shadow, as another renderer draws it.
+        let (canvas, drawn) = (render_artboard(&d).over_white(100, 50), resvg_render(&svg(&body), 200, 120).over_white(100, 50));
+        let off = canvas.iter().zip(drawn).map(|(a, b)| a.abs_diff(b)).max();
+        assert!(off.is_some_and(|off| off <= 2), "{space}: {canvas:?} {drawn:?}");
+    }
 }
 
 /// A Feather leaves a narrow slot in the art clear. A blur listed before it fills the slot, and the
@@ -1712,6 +1790,10 @@ fn a_filter_with_a_step_that_cuts_the_art_stays_a_filter() {
         let cut = whole.replacen(step, &format!("{step}{half}"), 1);
         assert_ne!(cut, whole, "{step}");
         assert_eq!(effect_ids(&import(&cut).unwrap()), ["svg.filter"], "{cut}");
+        // An SVG image keeps no filters: this one becomes the live effect without the cut, with a warning.
+        let (d, w) = open(&as_image(&cut));
+        assert_eq!(effect_ids(&d), [id], "{cut}");
+        assert!(matches!(w.as_slice(), [w] if w.contains("approximated")), "{w:?}: {cut}");
     }
 }
 
@@ -2681,6 +2763,15 @@ fn an_opacity_mask_region_clips_a_retained_childs_shadow() {
     assert_eq!(image.over_white(105, 50), [255, 255, 255], "the mask region cuts the shadow");
 }
 
+fn mask_effect_ids(doc: &Document) -> Vec<String> {
+    let mut ids = vec![];
+    let mask = art(doc)[0].extras().mask.as_ref().expect("a mask");
+    mask.art.walk(&mut |n| ids.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+    ids
+}
+
+const BOOSTED_BLACK_SHADOW: &str = r#"<feOffset in="SourceAlpha" dx="50"/><feGaussianBlur stdDeviation="2"/><feColorMatrix values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 2 0" result="p"/><feMerge><feMergeNode in="p"/><feMergeNode in="SourceGraphic"/></feMerge>"#;
+
 /// Only the alpha of an alpha mask's art counts (<https://www.w3.org/TR/css-masking-1/#the-mask-type>),
 /// so its black shadows and glows show the masked object as white ones would, whatever their blend mode.
 #[test]
@@ -2692,6 +2783,7 @@ fn shadows_and_glows_in_an_alpha_mask_count_by_their_alpha() {
     let inner = r#"<feComponentTransfer in="SourceAlpha" result="s"><feFuncA type="linear" slope="255"/></feComponentTransfer><feGaussianBlur in="s" stdDeviation="2" result="b"/><feFlood flood-color="black"/><feComposite in2="b" operator="in"/><feComposite in2="s" operator="in" result="p"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="p"/></feMerge>"#;
     // The shadow lies at x 90 to 110, its left half over a rectangle of the mask.
     for (id, blend, filter, points) in [
+        ("stylize.dropShadow", "normal", BOOSTED_BLACK_SHADOW, [(95, 50), (105, 50)]),
         ("stylize.dropShadow", "normal", shadow, [(95, 50), (105, 50)]),
         ("stylize.dropShadow", "difference", shadow, [(95, 50), (105, 50)]),
         ("stylize.dropShadow", "normal", darkness, [(95, 50), (105, 50)]),
@@ -2707,11 +2799,9 @@ fn shadows_and_glows_in_an_alpha_mask_count_by_their_alpha() {
             </mask></defs><rect width="200" height="120" mask="url(#m)"/>"##
         );
         let (doc, warnings) = open(&body);
-        assert!(warnings.is_empty(), "{id} {blend}: {warnings:?}");
-        let mut ids = vec![];
-        let mask = art(&doc)[0].extras().mask.as_ref().expect("a mask");
-        mask.art.walk(&mut |n| ids.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
-        assert_eq!(ids, [id], "{blend}");
+        let approximated = warnings.iter().filter(|w| w.contains("approximated")).count();
+        assert_eq!((warnings.len(), approximated), if filter == BOOSTED_BLACK_SHADOW { (1, 1) } else { (0, 0) }, "{id} {blend}: {warnings:?}");
+        assert_eq!(mask_effect_ids(&doc), [id], "{blend}");
         let (canvas, reference) = (render_artboard(&doc), resvg_render(&svg(&body), 200, 120));
         for (x, y) in points {
             let (got, want) = (canvas.over_white(x, y)[0], reference.over_white(x, y)[0]);
@@ -2719,6 +2809,65 @@ fn shadows_and_glows_in_an_alpha_mask_count_by_their_alpha() {
             assert!(got.abs_diff(want) <= 16, "{id} {blend} at {x}, {y}: {got}, want {want}");
         }
     }
+}
+
+#[test]
+fn uneven_shadows_in_an_alpha_mask_use_live_effects_only_when_they_paint_nonwhite() {
+    let zero_darkness = r#"<feGaussianBlur in="SourceGraphic" stdDeviation="2 20"/>
+        <feOffset dx="50" result="p"/>
+        <feMerge><feMergeNode in="p"/><feMergeNode in="SourceGraphic"/></feMerge>"#;
+    let darkness = r#"<feGaussianBlur in="SourceGraphic" stdDeviation="2 20"/>
+        <feOffset dx="50"/>
+        <feComponentTransfer result="p">
+          <feFuncR type="linear" slope="0"/>
+          <feFuncG type="linear" slope="0"/>
+          <feFuncB type="linear" slope="0"/>
+        </feComponentTransfer>
+        <feMerge><feMergeNode in="p"/><feMergeNode in="SourceGraphic"/></feMerge>"#;
+    for (case, filter, id) in [
+        ("white", r#"<feDropShadow dx="50" dy="0" stdDeviation="2 20" flood-color="white"/>"#, "svg.filter"),
+        ("black", r#"<feDropShadow dx="50" dy="0" stdDeviation="2 20" flood-color="black"/>"#, "stylize.dropShadow"),
+        ("transparent black", r#"<feDropShadow dx="50" dy="0" stdDeviation="2 20" flood-color="black" flood-opacity="0"/>"#, "svg.filter"),
+        ("Darkness", darkness, "stylize.dropShadow"),
+        ("zero Darkness", zero_darkness, "svg.filter"),
+    ] {
+        let (doc, warnings) = open(&format!(
+            r##"<defs>
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120" color-interpolation-filters="sRGB">
+              {filter}
+            </filter>
+            <mask id="m" mask-type="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="120">
+              <rect x="40" y="40" width="20" height="20" fill="white" filter="url(#f)"/>
+            </mask></defs><rect width="200" height="120" mask="url(#m)"/>"##
+        ));
+        assert_eq!(mask_effect_ids(&doc), [id], "{case}");
+        if id == "svg.filter" {
+            assert!(warnings.is_empty(), "{case}: {warnings:?}");
+        } else {
+            assert!(matches!(warnings.as_slice(), [w] if w.contains("approximated")), "{case}: {warnings:?}");
+        }
+    }
+}
+
+#[test]
+fn the_filter_region_clips_an_approximated_shadow_in_an_alpha_mask() {
+    let body = format!(
+        r##"<defs>
+        <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="120">{BOOSTED_BLACK_SHADOW}</filter>
+        <mask id="m" mask-type="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="120">
+          <rect x="40" y="40" width="20" height="20" fill="white" filter="url(#f)"/>
+        </mask></defs><rect width="200" height="120" mask="url(#m)"/>"##
+    );
+    let (doc, warnings) = open(&body);
+    assert_eq!(mask_effect_ids(&doc), ["stylize.dropShadow"]);
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("approximated")), "{warnings:?}");
+    let image = render_artboard(&doc);
+    assert!(image.over_white(95, 50)[0] < 200, "the shadow shows inside the filter region");
+    assert_eq!(image.over_white(105, 50), [255, 255, 255], "the filter region cuts the shadow");
+
+    let (doc, warnings) = open(&body.replace(r#"mask-type="alpha""#, r#"mask-type="luminance""#));
+    assert_eq!(mask_effect_ids(&doc), ["svg.filter"]);
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 #[test]
