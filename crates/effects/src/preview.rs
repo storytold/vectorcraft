@@ -404,6 +404,12 @@ pub(crate) fn holds_reshaped_type_path(symbols: &SymbolBoxes, n: &Node) -> bool 
     Drawn::new(symbols).holds_reshaped_type_path(n)
 }
 
+/// Whether `n` or an object in it is shown and has a visible 3D effect, including in nested symbol art.
+/// The objects in a hidden group or layer are not shown.
+pub(crate) fn holds_three_d(symbols: &SymbolBoxes, n: &Node) -> bool {
+    Drawn::new(symbols).holds_three_d(n)
+}
+
 /// Does an instance in `n` show a symbol whose art a geometry or 3D effect in it changes, one on the
 /// painted type path of its type included?
 pub(crate) fn shows_reshaped_symbol(symbols: &SymbolBoxes, n: &Node) -> bool {
@@ -1147,6 +1153,8 @@ enum SymbolCheck {
     ProportionalEffects,
     /// Whether type in the art has a painted type path that its own effects reshape.
     ReshapedTypePath,
+    /// Whether an object that the art shows has a visible 3D effect.
+    ThreeD,
 }
 
 /// What is measured of the art that a symbol instance places ([`Drawn::measure_symbol_art`]).
@@ -1275,7 +1283,7 @@ impl PlacedNode {
 struct Drawn<'s, 'd> {
     symbols: &'s SymbolBoxes<'d>,
     /// Results indexed by `SymbolCheck` for each symbol name.
-    symbol_checks: RefCell<HashMap<String, [Option<bool>; 12]>>,
+    symbol_checks: RefCell<HashMap<String, [Option<bool>; 13]>>,
     /// What the art of a symbol paints, with the instance and the frame at the origin
     /// ([`Self::measure_symbol_art`]).
     symbol_paint: RefCell<HashMap<SymbolPaintKey, SymbolPaint>>,
@@ -2967,6 +2975,22 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     fn holds_reshaped_type_path(&self, n: &Node) -> bool {
         self.art_holds(n, SymbolCheck::ReshapedTypePath, crate::marks::reshapes_type_path)
+    }
+
+    /// See [`holds_three_d`].
+    fn holds_three_d(&self, n: &Node) -> bool {
+        if !n.visible {
+            return false;
+        }
+        let in_symbol = |symbol: &str| {
+            self.symbol_check(symbol, SymbolCheck::ThreeD, || {
+                self.symbols.has_effects(symbol) && self.symbols.measure_art(symbol, |art| self.holds_three_d(art)).unwrap_or(false)
+            })
+        };
+        crate::has_solid(n)
+            || crate::has_revolve(n)
+            || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if in_symbol(symbol))
+            || n.children().into_iter().flatten().any(|c| self.holds_three_d(c))
     }
 
     /// Whether `test`, which only an object with effects passes, accepts `n` or an object in it, in

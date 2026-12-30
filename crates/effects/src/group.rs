@@ -5144,7 +5144,8 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
 /// that [`crate::marks::places_reshaped_type`] tells of: such a group keeps its effects, which use the
 /// bounds of its own members. `painted` tells whether an enclosing group or layer paints `n` with
 /// its own fills or strokes, and `type_art` gets the same information for each text node. Paint
-/// outside an instance does not reach its symbol art or the replacement group. The limits of
+/// outside an instance does not reach its symbol art or the replacement group. An instance with geometry
+/// effects of its own is replaced by the art that `type_art` gives for it. The limits of
 /// [`members_as_drawn`] on the depth and number of members apply: what is past them stays as it is.
 /// `None` when nothing is replaced.
 pub(crate) fn with_clips_and_type_drawn(
@@ -5165,6 +5166,9 @@ pub(crate) fn with_clips_and_type_drawn(
     }
     let _frame = DrawnFrame::enter()?;
     if instance {
+        if crate::preview::reshapes(n) {
+            return type_art(n, false);
+        }
         let placed = placed_symbol_art(symbols, n)?;
         let mut drawn = with_clips_and_type_drawn(symbols, &placed, false, type_art)?;
         // The effects left in the art run before the remaining type is outlined and projected.
@@ -5211,12 +5215,12 @@ pub(crate) fn with_clips_and_type_drawn(
     art
 }
 
-/// The art that symbol instance `n` places, for [`with_clips_and_type_drawn`] to look in. `None` for an
-/// instance without effects in its symbol, for one with geometry effects of its own, which reshape the art
-/// as it is drawn, and past the limit on the number of members. The art is flat for one in perspective.
+/// The art that symbol instance `n`, without geometry effects of its own, places, for
+/// [`with_clips_and_type_drawn`] to look in. `None` for an instance without effects in its symbol and past
+/// the limit on the number of members. The art is flat for one in perspective.
 fn placed_symbol_art(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
-    if crate::preview::reshapes(n) || !symbols.has_effects(symbol) {
+    if !symbols.has_effects(symbol) {
         return None;
     }
     let count = symbols.measure_art(symbol, |art| art.count())?;
