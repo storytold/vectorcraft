@@ -15591,11 +15591,12 @@ sets them; a tree names flags under `appearance` (`transparency`, `fill` `{color
 branch sets all of it. With every fill and stroke attribute picked up and applied, a copy without `append` replaces
 the whole appearance stack of each path, compound path and type object it reaches, whichever Appearance panel row is
 active. A copy onto the selection makes an exception for type with an active object paint row: even a whole copy
-writes its focal rows and keeps its characters' paint of the kinds its stack holds. Any other whole copy from type to
-type, except onto a graph label, gives the characters the fill and stroke of the source's character at `at`, else of its first characters, and replaces
-the target's rows and effects with the source's own, its Characters row in the same place, so a stroke behind the
-source's characters stays behind the target's. From an object that isn't type, type with rows of its own gets the picked
-rows below its Characters row, and its characters keep no fill or stroke.
+writes its focal rows and keeps its characters' paint of the kinds its stack holds. Type that takes its own sampled
+character's attributes keeps its rows. Other whole copies between type objects, except onto graph labels, give the
+target characters the fill and stroke of the source's character at `at`, else of its first characters. They replace the
+target's rows and effects with the source's own, keeping the Characters row in the same place. A stroke behind the
+source's characters stays behind the target's. In a whole copy from a non-type source, type with its own rows gets
+the picked rows below its Characters row and loses its character fill and stroke.
 An explicit `ids` whole copy follows that replacement rule and clears the active row on a replaced stack;
 Undo and Redo restore the row with its stack and bring that row's fill or stroke proxy forward. A copy of some
 fill or stroke attributes without `append` onto the selection writes the focal fill and stroke of each selected path, compound path

@@ -1753,6 +1753,34 @@ fn a_click_on_a_word_of_the_selected_type_styles_all_of_it() {
     }
 }
 
+/// Type takes the sampled character's zero stroke weight across all its runs.
+#[test]
+fn a_click_on_a_word_of_its_own_type_keeps_zero_stroke_weight() {
+    let mut s = session();
+    let id = mixed_type(&mut s, 10.0, false);
+    s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 0, "end": 2, "stroke": "#000000", "strokeWidth": 3})).unwrap();
+    s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 2, "end": 4, "stroke": "#00ff00", "strokeWidth": 0})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    click_last_character(&mut s, id, Mods::default());
+    assert_eq!(run_styles(&s, id), [run_style("Type", "#ff0000", 200.0)]);
+    let style = sampled_type(&s, id).first_style();
+    assert_eq!((style.stroke, style.stroke_width), (Paint::solid(Color::rgb8(0, 255, 0)), 0.0));
+}
+
+/// Type takes its own character's style when the other target is graph design art.
+#[test]
+fn a_copy_to_its_own_type_skips_graph_design_art() {
+    let mut s = session();
+    let id = mixed_type(&mut s, 10.0, false);
+    let art = rect(&mut s, 300.0);
+    super::gradient::wrap_in_graph_design(Arc::make_mut(&mut s.doc_mut().unwrap().doc), art);
+    let before = node(&s, art);
+    let result = s.execute("appearance.copyFrom", &json!({"source": id.0, "at": 2, "ids": [id.0, art.0]})).unwrap();
+    assert_eq!(result["ids"], json!([id.0]));
+    assert_eq!(run_styles(&s, id), [run_style("Type", "#ff0000", 200.0)]);
+    assert_eq!(node(&s, art), before);
+}
+
 /// A click on a word of other type gives the selected type that word's style and the clicked type's rows, whether one
 /// or both have a Rectangle effect. Alt-click with nothing selected then copies the same word.
 #[test]
@@ -1890,6 +1918,8 @@ fn the_sampled_character_must_be_in_the_source() {
     for (params, expected, replay) in [
         (json!({"source": id.0, "at": 4}), bad(past_end), false),
         (json!({"source": id.0, "at": "2"}), bad("`at` must be a number, not \"2\""), false),
+        (json!({"source": id.0, "at": -1}), bad("`at` must be a whole number"), false),
+        (json!({"source": id.0, "at": 1.5}), bad("`at` must be a whole number"), false),
         (json!({"source": id.0, "at": null}), bad(null), false),
         (json!({"source": id.0, "at": null}), bad(null), true),
         (json!({"source": id.0, "at": 2, "reverse": true}), bad("`at` cannot be combined with `reverse`, which copies onto `source`"), false),
@@ -1910,6 +1940,41 @@ fn the_sampled_character_must_be_in_the_source() {
     s.execute("appearance.copyFrom", &json!({"source": id.0, "at": 2, "defaultsOnly": true})).unwrap();
     assert_eq!(s.paint.fill.color().unwrap().to_hex(), "#ff0000");
     assert_eq!(undo_len(&s), undo);
+}
+
+/// A color-only pick onto a path copies the sampled paint metadata and keeps the metadata of the other row.
+#[test]
+fn a_color_only_pick_copies_path_paint_metadata() {
+    for fill in [true, false] {
+        let mut s = session();
+        let (src, dst) = source_and_target(&mut s);
+        s.edit("Paint sources", |d, _| {
+            for (id, fill, stroke) in [(src, Color::WHITE, Color::BLACK), (dst, Color::BLACK, Color::WHITE)] {
+                let ap = &mut d.node_mut(id).unwrap().appearance;
+                let f = ap.fill_mut().unwrap();
+                f.plate_source = Some(Box::new(Paint::solid(fill)));
+                f.source_inks = Some(Arc::new(vec![(fill, Some("Fill ink".into()))]));
+                let k = ap.stroke_mut().unwrap();
+                k.plate_source = Some(Box::new(Paint::solid(stroke)));
+                k.source_inks = Some(Arc::new(vec![(stroke, Some("Stroke ink".into()))]));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let source = node(&s, src).appearance;
+        let mut expected = node(&s, dst).appearance;
+        if fill {
+            let (t, f) = (expected.fill_mut().unwrap(), source.fill().unwrap());
+            (t.paint, t.plate_source, t.source_inks) = (f.paint.clone(), f.plate_source.clone(), f.source_inks.clone());
+        } else {
+            let (t, k) = (expected.stroke_mut().unwrap(), source.stroke().unwrap());
+            (t.paint, t.plate_source, t.source_inks) = (k.paint.clone(), k.plate_source.clone(), k.source_inks.clone());
+        }
+        s.execute("eyedropper.setOptions", &json!({"apply": false})).unwrap();
+        let apply = if fill { json!({"appearance": {"fill": {"color": true}}}) } else { json!({"appearance": {"stroke": {"color": true}}}) };
+        s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0], "apply": apply})).unwrap();
+        assert_eq!(node(&s, dst).appearance, expected);
+    }
 }
 
 /// The ink data of a run's fill and stroke stays with a paint that is not copied and comes with one that is.

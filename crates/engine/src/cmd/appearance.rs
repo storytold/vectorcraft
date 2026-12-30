@@ -2389,6 +2389,27 @@ fn reverse_source(s: &Session, selected: &[NodeId]) -> Result<Option<NodeId>> {
     if s.eyedropper_sample.is_some() { Ok(None) } else { Err(bad("appearance.copyFrom", "select the object to copy from")) }
 }
 
+/// Keep editable targets, including type that can take its own character's attributes.
+fn copy_targets(
+    d: &Document,
+    mut targets: Vec<NodeId>,
+    source: Option<NodeId>,
+    character_source: Option<NodeId>,
+    hidden: &HashSet<NodeId>,
+) -> Result<(Vec<NodeId>, bool)> {
+    let mut inside_source = HashSet::new();
+    if let Some(n) = source.and_then(|id| d.node(id)).filter(|n| is_live_paint(n)) {
+        n.walk(&mut |c| {
+            inside_source.insert(c.id);
+        });
+    }
+    targets.retain(|id| (Some(*id) != source || Some(*id) == character_source) && !hidden.contains(id) && !inside_source.contains(id));
+    let mut targets = without_design_art(d, targets, "appearance.copyFrom")?;
+    let source_selected = character_source.is_some_and(|id| targets.contains(&id));
+    targets.retain(|id| Some(*id) != source);
+    Ok((targets, source_selected))
+}
+
 /// Sample enabled attributes with transform-aware character dimensions and atomic validation.
 fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "appearance.copyFrom";
@@ -2464,7 +2485,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     // stack, except on type with an active object paint row.
     let whole = attrs.appearance.fill == FillAttrs::ALL && attrs.appearance.stroke == StrokeAttrs::ALL;
     let focal = if !defaults_only && !reverse && !append && p.get("ids").is_none() { focal_rows(s, p, &selected)? } else { HashMap::new() };
-    let (source, mut targets) =
+    let (source, targets) =
         if reverse { (reverse_source(s, &selected)?, leaf_targets(s, &[clicked])?) } else { (Some(clicked), leaf_targets(s, &selected)?) };
     // A whole Live Paint group takes the fill attributes on its faces and the stroke attributes on its edges, and its
     // hidden source paths keep their paint.
@@ -2489,17 +2510,8 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         }
         a
     };
-    // A source that is a Live Paint group is not one of its own targets: neither are its faces and edges.
-    let mut inside_source = HashSet::new();
-    if let Some(n) = source.and_then(|id| s.doc().ok()?.doc.node(id)).filter(|n| is_live_paint(n)) {
-        n.walk(&mut |c| {
-            inside_source.insert(c.id);
-        });
-    }
-    let d = &s.doc()?.doc;
-    let source_selected = source.is_some_and(|id| targets.contains(&id) && !drop_design_art(d, vec![id]).is_empty());
-    targets.retain(|id| Some(*id) != source && !hidden.contains(id) && !inside_source.contains(id));
-    let mut targets = without_design_art(&s.doc()?.doc, targets, C)?;
+    let character_source = source.filter(|_| clicked_at.is_some() && !append);
+    let (mut targets, source_selected) = copy_targets(&s.doc()?.doc, targets, source, character_source, &hidden)?;
     let sample = match source {
         Some(id) => {
             let n = s.doc()?.doc.node(id).ok_or(EngineError::NoNode(id))?;
@@ -2509,7 +2521,6 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let story = super::textedit::editing_story(s);
     let mut picked = Picked::of(&sample.node, sample.at);
-    let character_source = source.filter(|_| clicked_at.is_some() && !append);
     picked.itself = character_source.filter(|_| picked.differs_in_itself(&sample.node, source_selected, range, &story, &attrs));
     targets.extend(picked.itself);
     let picked = picked;
@@ -2603,7 +2614,8 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(cs) = kept_characters.get(&id) {
             Picked::characters(st, cs);
         }
-        run_attrs(st, picked.own_characters(id).unwrap_or(&source_rows), &attrs.appearance);
+        let own = picked.own_characters(id);
+        run_attrs(st, own.unwrap_or(&source_rows), &attrs.appearance, own.is_some());
         if attrs.appearance.fill.color {
             st.fill = super::gradient::unplaced(&st.fill);
         }
@@ -2651,7 +2663,9 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
                 });
                 picked.type_attrs(t, Some((start, end)), &attrs, characters.get(&id), picked.itself == Some(id));
                 let placed = picked.placed_on_characters(id, Some(t.local_bounds()));
-                vectorcraft_text::edit::style_range(&mut t.runs, start, end, |st| run_attrs(st, &placed, &attrs.appearance));
+                vectorcraft_text::edit::style_range(&mut t.runs, start, end, |st| {
+                    run_attrs(st, &placed, &attrs.appearance, picked.itself == Some(id))
+                });
                 // With Block on, a leading the picked paragraph style gives goes to the line gap, which
                 // a pick of character attributes leaves as it is.
                 match leading_at.filter(|_| !attrs.character) {
@@ -3073,7 +3087,7 @@ impl Picked {
             if a.character {
                 Self::characters(&mut new, st);
             }
-            run_attrs(&mut new, &own.characters, &a.appearance);
+            run_attrs(&mut new, &own.characters, &a.appearance, true);
             new != *old
         };
         let paragraph_changes = |i: usize| {
@@ -3252,7 +3266,7 @@ impl Picked {
             let to = Some(t.local_bounds());
             let placed = look.map_or_else(|| self.placed(to), |l| rebased(&l.characters, Some(l.text_box), to));
             for r in &mut t.runs {
-                run_attrs(&mut r.style, &placed, &on_characters.appearance);
+                run_attrs(&mut r.style, &placed, &on_characters.appearance, false);
                 if rows_replaced {
                     r.style.fill = Paint::None;
                     r.style.stroke = Paint::None;
@@ -3308,7 +3322,7 @@ impl Picked {
         self.type_attrs(t, None, a, character, true);
         let placed = self.placed_on_characters(id, Some(t.local_bounds()));
         for r in &mut t.runs {
-            run_attrs(&mut r.style, &placed, &a.appearance);
+            run_attrs(&mut r.style, &placed, &a.appearance, true);
         }
         vectorcraft_text::edit::normalize(&mut t.runs);
         if a.character || a.paragraph {
@@ -3368,6 +3382,9 @@ fn focal_attrs(to: &mut Appearance, from: &Appearance, a: &AppearanceAttrs, mut 
     if a.fill.color {
         let rows = to.items.len();
         to.set_fill_at(focal.fill, from.fill_paint());
+        if let Some(t) = to.fill_at_mut(focal.fill) {
+            (t.plate_source, t.source_inks) = from.fill().map(|f| (f.plate_source.clone(), f.source_inks.clone())).unwrap_or_default();
+        }
         // A fill created at the bottom of the stack moves every row above it up one.
         if to.items.len() > rows {
             focal.stroke = focal.stroke.map(|i| i + 1);
@@ -3383,6 +3400,9 @@ fn focal_attrs(to: &mut Appearance, from: &Appearance, a: &AppearanceAttrs, mut 
     }
     if a.stroke.color {
         to.set_stroke_at(focal.stroke, from.stroke_paint());
+        if let Some(t) = to.stroke_at_mut(focal.stroke) {
+            (t.plate_source, t.source_inks) = from.stroke().map(|k| (k.plate_source.clone(), k.source_inks.clone())).unwrap_or_default();
+        }
     }
     if let (Some(t), Some(k)) = (to.stroke_at_mut(focal.stroke), from.stroke()) {
         let s = &a.stroke;
@@ -3413,24 +3433,24 @@ fn focal_attrs(to: &mut Appearance, from: &Appearance, a: &AppearanceAttrs, mut 
 /// The fill and stroke attributes `a` of `from` onto a type run's characters (their stroke takes
 /// what characters have: paint, weight, cap, join, miter limit, dashes and overprint). Taking a
 /// stroke color gives an unpainted stroke no weight. Applying stroke attributes gives a painted
-/// stroke at least 1 pt; disabled stroke attributes leave the character stroke untouched.
-fn run_attrs(st: &mut CharStyle, from: &Appearance, a: &AppearanceAttrs) {
+/// stroke a default weight of 1 pt. Type keeps an explicit zero from its own sampled character.
+fn run_attrs(st: &mut CharStyle, from: &Appearance, a: &AppearanceAttrs, own: bool) {
     let mut ap = st.basic_appearance();
     focal_attrs(&mut ap, from, a, Focal::default());
     let (Some(f), Some(k)) = (ap.fill(), ap.stroke()) else { return };
     (st.fill, st.overprint_fill) = (f.paint.clone(), f.overprint);
     if a.fill.color {
-        (st.fill_plate_source, st.fill_source_inks) = from.fill().map(|f| (f.plate_source.clone(), f.source_inks.clone())).unwrap_or_default();
+        (st.fill_plate_source, st.fill_source_inks) = (f.plate_source.clone(), f.source_inks.clone());
     }
     if a.stroke != StrokeAttrs::NONE {
         st.overprint_stroke = k.overprint;
         let width = if a.stroke.color { ap.stroke_width() } else { k.width };
         st.set_stroke_layer(&StrokeLayer { width, ..k.clone() });
         if a.stroke.color {
-            (st.stroke_plate_source, st.stroke_source_inks) =
-                from.stroke().map(|k| (k.plate_source.clone(), k.source_inks.clone())).unwrap_or_default();
+            st.stroke_plate_source = k.plate_source.clone();
         }
-        if !st.stroke.is_none() {
+        let sampled_zero = own && from.stroke().is_some_and(|k| !k.paint.is_none() && k.width == 0.0);
+        if !st.stroke.is_none() && !sampled_zero {
             super::gradient::run_stroke_weight(st);
         }
     }

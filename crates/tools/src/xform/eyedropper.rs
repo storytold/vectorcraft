@@ -1137,15 +1137,16 @@ pub(crate) fn source_params(cx: &ToolContext, source: NodeId, p: Point) -> Value
     }
 }
 
-/// The style of the character of `n` at `p`, for type whose characters differ in fill or stroke.
-/// None for anything else, which gives the paint behind its proxy wherever it is clicked.
+/// The style of the character of `n` at `p`, for type whose characters differ in fill, stroke or the
+/// weight of a painted stroke. None for anything else, which gives the paint behind its proxy wherever it is clicked.
 fn mixed_type_style(n: &Node, p: Point) -> Option<(&vectorcraft_doc::TextObject, &vectorcraft_doc::CharStyle)> {
     let t: &vectorcraft_doc::TextObject = if let NodeKind::Text(t) = &n.kind { t } else { return None };
     if n.extras().colorize.is_some() {
         return None;
     }
     let first = t.proxy_styles().next()?;
-    if t.proxy_styles().all(|st| st.fill == first.fill && st.stroke == first.stroke) {
+    if t.proxy_styles().all(|st| st.fill == first.fill && st.stroke == first.stroke && (st.stroke.is_none() || st.stroke_width == first.stroke_width))
+    {
         return None;
     }
     Some((t, &t.run_with(crate::touchtype::char_byte_at(n, t, p)?)?.style))
@@ -1169,12 +1170,15 @@ pub(crate) fn has_sampleable_paint(cx: &ToolContext, id: vectorcraft_doc::NodeId
     })
 }
 
-/// Where `p` is on `n` before its projection, for type in perspective, whose paints are placed on
-/// the flat text. Any other object keeps the point.
-fn flat_point(n: &Node, p: Point) -> Point {
-    match &n.kind {
-        NodeKind::Text(_) => n.projection().and_then(|h| h.inverse()?.apply(p)).unwrap_or(p),
-        _ => p,
+/// Map `p` to flat text for type in perspective, returning None if the inverse fails.
+/// Other objects keep the point.
+fn flat_point(n: &Node, p: Point) -> Option<Point> {
+    if matches!(n.kind, NodeKind::Text(_))
+        && let Some(h) = n.projection()
+    {
+        h.inverse()?.apply(p)
+    } else {
+        Some(p)
     }
 }
 
@@ -1206,7 +1210,7 @@ fn type_color_at(
 /// its character there.
 fn paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_stroke: bool, p: Point) -> Option<Color> {
     if let Some((t, st)) = mixed_type_style(n, p) {
-        return type_color_at(s, levels, t, st, on_stroke, flat_point(n, p));
+        return type_color_at(s, levels, t, st, on_stroke, flat_point(n, p)?);
     }
     let fill_none = n.proxy_paint_only(false, None).is_none_or(Paint::is_none);
     let stroke = on_stroke || fill_none;
@@ -1243,12 +1247,13 @@ fn paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_s
 fn proxy_color(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, stroke: bool, item: Option<usize>, p: Point) -> Option<Color> {
     // A failed nested sample must not leave its coverage on the next paint.
     s.alpha = 1.0;
+    let p = flat_point(n, p)?;
     match n.proxy_paint_only(stroke, item)? {
         Paint::None => None,
         Paint::Solid { color, .. } => Some(*color),
         _ => {
             let (paint, to_doc, bounds) = n.proxy_paint(stroke, item)?;
-            paint_color(s, levels, paint, to_doc, bounds, flat_point(n, p))
+            paint_color(s, levels, paint, to_doc, bounds, p)
         }
     }
 }
@@ -2017,7 +2022,30 @@ mod tests {
             color.to_rgba8(1.0)
         };
         let (plain, drawn) = (color(&flat, last), color(&turned, projection.apply(last).unwrap()));
-        assert!(plain.iter().zip(drawn).all(|(a, b)| a.abs_diff(b) <= 1), "{plain:?} and {drawn:?}");
+        let close = [0, 1, 2, 3].map(|i| plain[i].abs_diff(drawn[i]) <= 1);
+        assert_eq!(close, [true; 4], "{plain:?} and {drawn:?}");
+    }
+
+    /// A fitted stroke gradient samples against the clicked run's stroke width.
+    #[test]
+    fn a_type_stroke_gradient_samples_with_each_runs_weight() {
+        use vectorcraft_doc::{CharStyle, TextObject, TextRun, appearance::stroke_paint_bounds};
+
+        let mut d = Document::new(500.0, 500.0);
+        let (layer, id) = (d.layers[0].id, d.alloc_id());
+        let stroke = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())));
+        let thin = CharStyle { size: 40.0, fill: Paint::None, stroke: stroke.clone(), stroke_width: 2.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(100.0, 200.0), "Ty", thin.clone());
+        t.runs.push(TextRun::new("pe", CharStyle { stroke_width: 80.0, ..thin }));
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        let click = t.xf * (layout.glyphs.last().unwrap().xf * Point::ZERO + craft_geom::Vec2::new(4.0, -5.0));
+        let p = t.xf.inverse() * click;
+        let expected = |width| paint_color_at(&stroke, Some(stroke_paint_bounds(t.local_bounds(), width)), p, None).unwrap();
+        let color = expected(80.0);
+        assert_ne!(color, expected(2.0));
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        let (s, paint) = (Selection::default(), paint());
+        assert_eq!(sample_at(&cx(&d, &s, &paint), click, false), Some((color, id)));
     }
 
     /// The bucket gives the topmost row precedence over character paint.
@@ -5085,10 +5113,7 @@ mod tests {
         None
     }
 
-    /// Samples and the check for paint to sample give what the measured proxy paints give, on
-    /// paths, compound paths, groups, type and symbol instances whose fills and strokes have no
-    /// paint, a solid color or a gradient, in the top row and the row below, with and without a
-    /// colorize paint.
+    /// Color samples follow the measured proxy paints, and the bucket checks the top rows or colorize paint.
     #[test]
     fn samples_give_the_measured_proxy_paints_colors() {
         use craft_geom::Rect;
@@ -5137,9 +5162,7 @@ mod tests {
                         }
                         let cx = cx(&d, &sel, &pd);
                         let n = d.node(id).unwrap();
-                        let measured =
-                            [false, true].into_iter().any(|stroke| n.proxy_paint(stroke, None).is_some_and(|(paint, ..)| !paint.is_none()));
-                        assert_eq!(has_sampleable_paint(&cx, id, points[0]), measured, "{n:?}");
+                        assert_eq!(has_sampleable_paint(&cx, id, points[0]), colorize.is_some() || !top.is_none(), "{n:?}");
                         for on_stroke in [false, true] {
                             for p in points {
                                 let mut s = Sampler {
