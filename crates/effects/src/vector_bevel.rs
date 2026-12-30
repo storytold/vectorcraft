@@ -213,7 +213,8 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     let mut children = Vec::new();
     if matches!(base_node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         if !before_refs.is_empty() {
-            crate::reshape::reshape_leaves(&mut base_node, &before_refs, &n.appearance.effects, Some(d));
+            let members = crate::reshape::ArtOf::MEMBERS;
+            crate::reshape::reshape_leaves_carrying(&mut base_node, &before_refs, &n.appearance.effects, members, Some(d));
         }
         let clipping = base_node.clipping_path_index();
         if let NodeKind::Group { children: kids, clip } | NodeKind::Layer { children: kids, clip, .. } = &base_node.kind {

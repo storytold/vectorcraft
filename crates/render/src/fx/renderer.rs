@@ -132,9 +132,9 @@ enum FxDraw {
 /// of its own where a `usize` has 32 bits.
 const _: () = assert!(effects::MAX_IMAGE_DRAWS <= 1 << (u32::BITS - PLACEMENT_SLOT_SHIFT));
 
-/// Is `n` an image, or the [`effects::placed_image_group`] of one, which has the image's id?
-fn paints_image(n: &Node) -> bool {
-    let holds = |c: &Arc<Node>| c.id == n.id && matches!(c.kind, NodeKind::Image(_));
+/// Is `n` an image, or the [`effects::placed_image_group`] of one, which the image is a piece of?
+pub(super) fn paints_image(n: &Node) -> bool {
+    let holds = |c: &Arc<Node>| effects::is_piece_of(n, c) && matches!(c.kind, NodeKind::Image(_));
     matches!(n.kind, NodeKind::Image(_)) || n.children().and_then(|c| c.first()).is_some_and(holds)
 }
 

@@ -41,7 +41,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId
 use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
 
 use crate::member_images::without_places;
-use crate::reshape::{MarkedCharacterStrokes, SymbolNodes};
+use crate::reshape::{ArtOf, MarkedCharacterStrokes, SymbolNodes};
 
 mod clipped;
 mod three_d;
@@ -1730,7 +1730,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             // The members' own effects run first, as on the canvas.
             three_d::keeping_three_d_members(|| counted_in(nodes, || members_as_drawn(doc, &mut m)));
             drop(later);
-            let carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, doc);
+            let carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, ArtOf::MEMBERS, doc);
             // The group's own fills and strokes follow the effects as its members do.
             if carry.moves(&m.appearance) {
                 carry.apply(&mut m.appearance);
@@ -1764,7 +1764,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             if nested && nodes.spent() {
                 return None;
             }
-            let carry = crate::reshape::reshape_leaves_carrying(&mut art, &fx, &n.appearance.effects, doc);
+            let carry = crate::reshape::reshape_leaves_carrying(&mut art, &fx, &n.appearance.effects, ArtOf::MEMBERS, doc);
             crate::reshape::transform_items_on_plane(&mut art, n, doc);
             if let Some(copied) = copied {
                 nodes.charge_count((art.count_with_masks() as u64).saturating_sub(copied));
@@ -3831,7 +3831,7 @@ fn closed_member_shapes(doc: Option<&Document>, n: &Node, owner: &Node, keep: fn
     }
     let effects = art.appearance.effects.clone();
     let fx: Vec<&vectorcraft_doc::Effect> = effects.iter().filter(|e| e.visible && crate::is_geometry(&e.id)).collect();
-    crate::reshape::reshape_leaves_carrying(&mut art, &fx, &effects, doc);
+    crate::reshape::reshape_leaves_carrying(&mut art, &fx, &effects, ArtOf::MEMBERS, doc);
     let mut shapes = member_shapes(doc, &art);
     shapes.retain(|(path, _)| !path.is_empty());
     Some(shapes)
@@ -4033,7 +4033,7 @@ fn closed_shapes(doc: Option<&Document>, n: &Node, mut m: Node) -> Vec<(PathData
     let mut reshape = |m: &mut Node, fx: &[&vectorcraft_doc::Effect]| {
         let place = |e: &&vectorcraft_doc::Effect| n.appearance.effects.iter().position(|x| std::ptr::eq(x, *e));
         let fx: Vec<_> = fx.iter().filter_map(place).filter_map(|i| ran.get(i)).collect();
-        let carry = crate::reshape::reshape_leaves_carrying(m, &fx, &ran, doc);
+        let carry = crate::reshape::reshape_leaves_carrying(m, &fx, &ran, ArtOf::MEMBERS, doc);
         carry.hide_skipped(&mut ran);
     };
     reshape(&mut m, before);
@@ -4244,7 +4244,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
             && let Some(shapes) = take_shaper_sources(&mut m)
         {
             let mut shapes = Node::group(n.id, vec![shapes]);
-            crate::reshape::reshape_leaves_as(&mut shapes, m.clone(), &fx, &n.appearance.effects, doc);
+            crate::reshape::reshape_leaves_as(&mut shapes, m.clone(), &fx, &n.appearance.effects, ArtOf::MEMBERS, doc);
             sources = Some(shapes);
         }
         // An effect that can close an open subpath runs on the members before the group's own fills
@@ -4252,7 +4252,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
         if n.appearance.items.iter().any(open_fills::fills_only_closed) && fx.iter().any(|e| !open_fills::keeps_ends(&e.id)) {
             before_effects = Some((m.clone(), generation_refusals()));
         }
-        carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, doc);
+        carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, ArtOf::MEMBERS, doc);
         // The group's own fills and strokes paint the members as a whole: their gradients follow
         // the effects as the members' do.
         if paint && carry.moves(&m.appearance) {

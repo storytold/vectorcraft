@@ -1231,6 +1231,25 @@ fn a_fill_with_a_moved_image_is_a_path_of_its_own() {
     assert_eq!(members(&n), want);
 }
 
+/// The members of a placed image group are pieces of its object, also when that has the id 0. The members
+/// of a blend step, which have the id 0 as the step does, are not.
+#[test]
+fn a_placed_image_is_told_from_the_members_of_a_blend_step() {
+    let moved = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 30})), shadow(5.0, 5.0, 2.0)];
+    let on_fills =
+        |id: u64| Node { id: NodeId(id), ..filled(vec![vec![], vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))]], vec![]) };
+    for id in [0, 5] {
+        for (what, n, pieces) in [("a path", square(id, moved()), 1), ("an image", image(id, moved()), 1), ("two fills", on_fills(id), 2)] {
+            let group = crate::placed_image_group(&n).unwrap();
+            let told: Vec<bool> = group.children().unwrap().iter().map(|c| crate::is_piece_of(&group, c)).collect();
+            assert_eq!(told, vec![true; pieces], "{what} with the id {id}");
+        }
+    }
+    let step = group(0, vec![image(0, vec![]), square(0, moved())], vec![]);
+    let told: Vec<bool> = step.children().unwrap().iter().map(|c| crate::is_piece_of(&step, c)).collect();
+    assert_eq!(told, [false, false]);
+}
+
 /// A fill's Rasterize image that nothing moves stays with the object, and so does one of several fills
 /// that the object's own Transform effect copies together.
 #[test]
@@ -4047,7 +4066,7 @@ fn a_skipped_transform_leaves_the_next_ones_reference_point_in_every_pass() {
         let (effects, mut art) = (reflected(), group(46, vec![member()], vec![]));
         let fx: Vec<&Effect> = effects.iter().filter(|e| crate::is_geometry(&e.id)).collect();
         let drawn = art.clone();
-        crate::reshape::reshape_leaves_as(&mut art, drawn, &fx, &effects, None);
+        crate::reshape::reshape_leaves_as(&mut art, drawn, &fx, &effects, crate::reshape::ArtOf::MEMBERS, None);
         art
     };
     let cases = [

@@ -5408,6 +5408,25 @@ fn a_nested_bitmap_reuses_the_images_of_one_object_in_two_colors_free() {
     assert_eq!(lefts, [60, 60], "the coverage pass charges both images once, before and after the nested Bitmap");
 }
 
+/// Inner Glow follows the pixels of an image, and of an image that a Transform effect places. A blend step
+/// whose first member is an image is neither, although the step and the image both have the id 0.
+#[test]
+fn a_step_group_that_starts_with_an_image_is_not_the_group_of_that_image() {
+    use super::renderer::paints_image;
+    use vectorcraft_doc::{ImageObject, NodeId, NodeKind};
+
+    for id in [0, 5] {
+        let image =
+            ImageObject { key: "k".into(), width: 20, height: 20, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(NodeId(id), NodeKind::Image(Box::new(image)));
+        let step = Node::group(NodeId(0), vec![Arc::new(n.clone())]);
+        let moved = [("rasterize", json!({})), ("distort.transform", json!({"moveH": 5})), ("stylize.innerGlow", json!({}))];
+        n.appearance.effects = moved.map(|(id, params)| Effect { id: id.into(), params, visible: true }).to_vec();
+        let placed = effects::placed_image_group(&n).unwrap();
+        assert_eq!([&n, &placed, &step].map(paints_image), [true, true, false], "the image has the id {id}");
+    }
+}
+
 /// The Rasterize images placed inside one another on one path are different images, the same ones each
 /// time the path is evaluated. A nested transparent Bitmap that reuses them in the coverage pass
 /// charges none of them again.

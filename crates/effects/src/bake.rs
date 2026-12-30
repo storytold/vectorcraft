@@ -4315,7 +4315,8 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         crate::group::members_as_drawn(Some(d), &mut m);
         drop(total);
         drop(later);
-        reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, Some(d)).hide_skipped(&mut m.appearance.effects);
+        let members = crate::reshape::ArtOf::MEMBERS;
+        reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, members, Some(d)).hide_skipped(&mut m.appearance.effects);
         m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
         m.appearance.effects.retain(|e| !is_pathfinder(&e.id) && e.id != crate::CROP_MARKS);
         m.appearance.items.clear();

@@ -1464,11 +1464,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
         out
     }
 
-    /// Keep what is made of `node`, and of the first member of a group and the others with the group's
-    /// id (the paths whose images a [`placed_image_group`] places), until the measurement of the places
-    /// ends.
+    /// Keep what is made of `node`, and of the first member of a group and the others that are pieces of
+    /// the group's object ([`crate::is_piece_of`], the paths whose images a [`placed_image_group`]
+    /// places), until the measurement of the places ends.
     fn share(&self, node: &Arc<Node>) {
-        let members = node.children().into_iter().flatten().enumerate().filter(|(i, c)| *i == 0 || c.id == node.id).map(|(_, c)| c);
+        let members = node.children().into_iter().flatten().enumerate().filter(|(i, c)| *i == 0 || crate::is_piece_of(node, c)).map(|(_, c)| c);
         let mut placed = self.placed.borrow_mut();
         for n in std::iter::once(node).chain(members) {
             placed.entry(Arc::as_ptr(n)).or_insert_with(|| Rc::new(PlacedNode::of(n.clone())));
@@ -2601,12 +2601,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let g = if let Some(item) = item { apply_geometry_with(item.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(item)) } else { g };
             return Some(g.to_bezpath());
         }
-        // The images that a [`placed_image_group`] places, whose members have the group's id, are the
-        // outline of the group. The copies of art that each carry raster effects have that id as well.
+        // The images that a [`placed_image_group`] places, whose members are pieces of one object, are
+        // the outline of the group. The copies of art that each carry raster effects can be such pieces
+        // as well.
         let places = |c: &Arc<Node>| self.raster_stage(c).is_some() || self.placed_group(c).is_some();
         let images = match n.children().map(|c| &c[..]) {
-            Some([member]) if member.id == n.id => self.image_outline(member),
-            Some(members) if members.iter().all(|c| c.id == n.id) && members.iter().any(places) => {
+            Some([member]) if crate::is_piece_of(n, member) => self.image_outline(member),
+            Some(members) if members.iter().all(|c| crate::is_piece_of(n, c)) && members.iter().any(places) => {
                 self.images_together(n).map(|(outline, _)| outline)
             }
             _ => None,

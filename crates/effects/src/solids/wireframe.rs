@@ -307,7 +307,7 @@ fn reshaped_beside(faces: Vec<WireFace>, shadow: Vec<Arc<Node>>, outlined: Vec<W
         art
     } else {
         let mut art = behind(vec![], faces);
-        crate::reshape::reshape_leaves_as(&mut art, behind(shadow, outlined), &after, later, ctx.doc);
+        crate::reshape::reshape_leaves_as(&mut art, behind(shadow, outlined), &after, later, crate::reshape::ArtOf::Object, ctx.doc);
         art
     };
     let mut out = vec![];

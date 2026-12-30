@@ -290,6 +290,7 @@ pub(super) enum BitmapPasses {
 /// Each such group is told apart by the number of effects on that path, which falls from each group
 /// to the one nested in it.
 pub(super) fn image_owner(n: &Node) -> u64 {
+    // test-lint: allow member-id the objects with the id 0 share this id with or without a member
     match n.children().and_then(|c| c.first()).filter(|c| c.id == n.id) {
         Some(inside) => {
             let mut h = DefaultHasher::new();

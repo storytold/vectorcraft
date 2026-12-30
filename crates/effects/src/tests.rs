@@ -3255,6 +3255,64 @@ fn a_warp_or_twist_can_measure_the_path_with_its_strokes() {
     }
 }
 
+/// A Warp or Twist with `strokeBounds` on a group measures the members without their strokes, also in a
+/// blend step, where the group and its members all have the id 0. A path with the id 0 is still measured
+/// with its strokes, after a Transform effect copied it as well.
+#[test]
+fn a_stroke_measured_effect_on_a_group_with_the_id_0_leaves_its_members_strokes_out() {
+    use vectorcraft_doc::{NodeId, color::Color, color::Paint};
+    let black = || Paint::solid(Color::BLACK);
+    let path = |id: u64, x: f64| {
+        let at = shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0));
+        Node::path(NodeId(id), at, vectorcraft_doc::Appearance::basic(black(), black(), 20.0))
+    };
+    for id in ["warp.arc", "distort.twist"] {
+        let effect = |measured: bool| fx(id, json!({"angle": 40, "bend": 50, "version": 1, "strokeBounds": measured}));
+        let of_group = |ids: [u64; 3], measured: bool| {
+            let members = [path(ids[1], 0.0), path(ids[2], 150.0)].map(std::sync::Arc::new).to_vec();
+            let mut group = Node::group(NodeId(ids[0]), members);
+            group.appearance.effects = vec![effect(measured)];
+            evaluate_container(None, &group).unwrap().geometric_bounds().unwrap()
+        };
+        let plain = of_group([1, 2, 3], false);
+        assert_eq!([of_group([1, 2, 3], true), of_group([0, 0, 0], true)], [plain, plain], "{id}: a group");
+
+        // Divide keeps the ids of the members, and each copying Transform effect after a raster effect
+        // puts the copies of the last one in a group. The group's own stroke is measured in all of them.
+        let copies = || fx("distort.transform", json!({"moveV": 300, "copies": 1}));
+        let shadow = || fx("stylize.dropShadow", json!({}));
+        let own_stroke = || vec![vectorcraft_doc::AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(black(), 20.0))];
+        let cases = [
+            ("Divide", vec![], vec![fx("pathfinder.divide", json!({}))], false),
+            ("copies of the members", vec![], vec![shadow(), copies()], false),
+            ("an own stroke", own_stroke(), vec![], true),
+            ("copies of an own stroke", own_stroke(), vec![shadow(), copies(), copies()], true),
+        ];
+        for (what, items, before, strokes_count) in cases {
+            let of = |ids: [u64; 3], measured: bool| {
+                let members = [path(ids[1], 0.0), path(ids[2], 150.0)].map(std::sync::Arc::new).to_vec();
+                let mut group = Node::group(NodeId(ids[0]), members);
+                group.appearance.items.clone_from(&items);
+                group.appearance.effects.clone_from(&before);
+                group.appearance.effects.push(effect(measured));
+                evaluate_container(None, &group).unwrap().geometric_bounds().unwrap()
+            };
+            let with_ids = of([1, 2, 3], true);
+            assert_eq!(of([0, 0, 0], true), with_ids, "{id}: {what}");
+            assert_eq!(of([1, 2, 3], false) != with_ids, strokes_count, "{id}: {what}, without the strokes");
+        }
+
+        let of_path = |own: u64, measured: bool| {
+            let mut n = path(own, 0.0);
+            n.appearance.effects = vec![fx("distort.transform", json!({"moveH": 150, "copies": 1})), effect(measured)];
+            crate::reshape::applied_own_effects(None, &n).unwrap().geometric_bounds().unwrap()
+        };
+        let with_strokes = of_path(2, true);
+        assert_eq!(of_path(0, true), with_strokes, "{id}: a path");
+        assert_ne!(of_path(2, false), with_strokes, "{id}: a path without its strokes");
+    }
+}
+
 #[test]
 fn a_stroke_measured_warp_bends_a_linked_opacity_mask_with_its_path() {
     use vectorcraft_doc::{

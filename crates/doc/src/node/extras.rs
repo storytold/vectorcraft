@@ -163,7 +163,8 @@ pub struct NodeExtras {
     /// members of the group around it. Unrelated objects that live objects make share the id 0. It is
     /// - a group that holds a clip group and what its clipping path paints beside it, or that clip group;
     /// - what an own fill or stroke of the group paints, and each shape in it;
-    /// - the crop marks beside a copy of an object.
+    /// - the crop marks beside a copy of an object;
+    /// - an object in the group that holds its own art, such as the image that a Transform effect places.
     ///
     /// An object with an id of its own does not use the flag. Copies keep it. Documents do not save it.
     pub clip_apart: bool,
