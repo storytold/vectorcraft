@@ -109,8 +109,9 @@ fn a_panic_while_a_field_has_the_keyboard_takes_the_keyboard_from_it() {
         let focused = ui.ctx().memory(|memory| memory.focused()).is_some();
         assert!(!(failing.get() && focused), "the focused field failed");
     });
-    let field = window.fixture.by_role(Role::TEXT_INPUT).pop().expect("the field shows");
-    window.fixture.click(&field);
+    let fields = window.fixture.by_role(Role::TEXT_INPUT);
+    assert_eq!(fields.len(), 1, "the field shows");
+    window.fixture.click(&fields[0]);
     window.fixture.settle();
     let focused = |window: &Window| window.fixture.ctx().memory(|memory| memory.focused());
     assert!(focused(&window).is_some(), "the click gave the field the keyboard");

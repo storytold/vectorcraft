@@ -851,7 +851,7 @@ mod tests {
         assert!(close(b.rect.width(), 100.0) && close(b.rect.height(), 120.0), "{b:?}");
         // Without the flag the box tracks the shear, as before.
         let id2 = d.alloc_id();
-        d.insert(Some(l), 1, Node::path(id2, shapes::rectangle(Rect::new(200.0, 0.0, 100.0, 100.0)), Appearance::default_art())).unwrap();
+        d.insert(Some(l), 1, Node::path(id2, shapes::rectangle(Rect::new(200.0, 0.0, 300.0, 100.0)), Appearance::default_art())).unwrap();
         d.node_mut(id2).unwrap().transform(shear, crate::node::Scaling::default());
         assert!(close(d.oriented_bounds(&[id2], false).unwrap().angle, -(0.2f64).atan().to_degrees()));
     }

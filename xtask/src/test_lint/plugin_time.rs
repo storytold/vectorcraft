@@ -81,7 +81,7 @@ fn is_short(manifest: &str) -> bool {
 }
 
 /// The package that a dependency's entry names: `package = "NAME"` in its table, or the value of its field `package`.
-fn package_of<'a>(field: &str, value: &'a str) -> Option<&'a str> {
+pub(super) fn package_of<'a>(field: &str, value: &'a str) -> Option<&'a str> {
     let parts: Vec<&str> = value.split(['"', '\'']).collect();
     if field == "package" {
         return parts.get(1).copied();
@@ -92,7 +92,7 @@ fn package_of<'a>(field: &str, value: &'a str) -> Option<&'a str> {
 
 /// The entries of a manifest, with each key prefixed by its table name. Arrays and inline tables can span
 /// several lines. Multiline strings are unsupported, and no workspace manifest uses them.
-fn entries(manifest: &str) -> Vec<(String, String)> {
+pub(super) fn entries(manifest: &str) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = vec![];
     let (mut table, mut depth) = (String::new(), 0);
     for line in manifest.lines() {

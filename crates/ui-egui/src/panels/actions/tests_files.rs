@@ -335,6 +335,7 @@ fn load_actions_refuses_a_file_that_is_not_an_action_set() {
     let many = json!({"format": "vcactions", "version": 1, "name": "Many", "actions": vec![json!({"name": "A", "steps": []}); 1001]});
     let steps = vec![json!({"command": "object.move"}); 10_001];
     let long = json!({"format": "vcactions", "version": 1, "name": "Long", "actions": [{"name": "A", "steps": steps}]});
+    let later = json!({"format": "vcactions", "version": files::MAX_SET_VERSION + 1, "name": "S", "actions": []});
     for (data, want) in [
         (json!("GIMP Palette"), "not an action set file (expected value at line 1 column 1)"),
         (json!("{\"format\": \"vcstyles\", \"version\": 1, \"name\": \"S\", \"actions\": []}"), "not an action set file"),
@@ -342,10 +343,7 @@ fn load_actions_refuses_a_file_that_is_not_an_action_set() {
         (json!(many.to_string()), "the action set file holds more than 1,000 actions"),
         (json!(long.to_string()), "an action in the action set file has more than 10,000 steps"),
         (json!(" ".repeat(files::MAX_SET_FILE + 1)), "the action set file is larger than 8 MiB"),
-        (
-            json!("{\"format\": \"vcactions\", \"version\": 14, \"name\": \"S\", \"actions\": []}"),
-            "the action set file needs a later version of VectorCraft",
-        ),
+        (json!(later.to_string()), "the action set file needs a later version of VectorCraft"),
     ] {
         assert_eq!(app.run(LOAD_SET, json!({ "data": data })).unwrap_err(), want);
     }
