@@ -163,7 +163,8 @@ to the target triple, so host build scripts aren't affected.
   that says where to find the app, with a ticked "Launch VectorCraft" box. The pages name the full
   version (`vectorcraft.en-us.wxl`). `package.ps1` draws the wizard's banner and side bitmaps from
   the app icon, so no WiX stock art ships. `msiexec /qn` still installs silently, with the desktop
-  shortcut unless `INSTALLDESKTOPSHORTCUT=0` is passed. An update (the ArtCraft Launcher runs
+  shortcut unless `INSTALLDESKTOPSHORTCUT=0` is passed. The installer treats `INSTALLDESKTOPSHORTCUT=""`
+  as unset. Use `INSTALLDESKTOPSHORTCUT=0` to omit the shortcut. An update (the ArtCraft Launcher runs
   `msiexec /passive` with no properties) keeps the desktop shortcut only if `VectorCraft.lnk` is
   still on the desktop of the install's scope, so deleting it once keeps it away (#13157); a value
   given on the command line wins. Building needs the WiX UI and Util
