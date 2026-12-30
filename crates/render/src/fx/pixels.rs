@@ -1265,7 +1265,7 @@ impl Renderer {
             (vectorcraft_text::layout_inputs(), overprints, highlights, o.image_smoothing()).hash(&mut h);
             if overprints {
                 // Whether overprinting characters reach the art below a group: not in a mask.
-                f.symbols.darkened_overprints().0.hash(&mut h);
+                f.symbols.darkened_overprints()[0].hash(&mut h);
                 f.doc.setup.discard_white_overprint.then_some(doc.names).hash(&mut h);
             }
         }

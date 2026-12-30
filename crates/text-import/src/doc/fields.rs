@@ -48,12 +48,8 @@ pub(super) enum Begun {
 pub(super) struct Fields {
     /// In the order they begin.
     story: Vec<Field>,
-    /// The first of them that doesn't begin before the last character asked for.
-    next: usize,
-    /// The ends of the fields around the last one that began, the outermost one first.
-    around: Vec<usize>,
-    /// The text before this character is left out with a field.
-    until: usize,
+    /// How far they are read.
+    open: Open,
     /// Where the last story they have been looked for in ends.
     found: usize,
     /// The bytes of properties read for them in all stories.
@@ -63,15 +59,49 @@ pub(super) struct Fields {
 impl Fields {
     /// Is the character `at` of the text in a field's instructions, or in a field nested too deep?
     pub(super) fn hides(&self, at: usize) -> bool {
-        at < self.until
+        self.open.hides(at)
     }
 
     /// Starts the field whose U+0013 is the character `at` of the text, which is after the last one asked for.
     pub(super) fn begin(&mut self, at: usize) -> Begun {
-        while self.story.get(self.next).is_some_and(|field| (field.begin as usize) < at) {
+        self.open.begin(&self.story, at)
+    }
+
+    /// The fields open after the last one that began, to look ahead in the story from there with
+    /// [`Self::begin_ahead`].
+    pub(super) fn open(&self) -> Open {
+        self.open.clone()
+    }
+
+    /// [`Self::begin`] for a look ahead, whose open fields are `open`.
+    pub(super) fn begin_ahead(&self, open: &mut Open, at: usize) {
+        open.begin(&self.story, at);
+    }
+}
+
+/// The fields open at a character of a story.
+#[derive(Clone, Default)]
+pub(super) struct Open {
+    /// The first field of the story that doesn't begin before the last character asked for.
+    next: usize,
+    /// The ends of the fields around the last one that began, the outermost one first.
+    around: Vec<usize>,
+    /// The text before this character is left out with a field.
+    until: usize,
+}
+
+impl Open {
+    /// [`Fields::hides`].
+    pub(super) fn hides(&self, at: usize) -> bool {
+        at < self.until
+    }
+
+    /// [`Fields::begin`] for the fields `story`.
+    fn begin(&mut self, story: &[Field], at: usize) -> Begun {
+        while story.get(self.next).is_some_and(|field| (field.begin as usize) < at) {
             self.next += 1;
         }
-        let Some(field) = self.story.get(self.next).filter(|field| field.begin as usize == at) else { return Begun::Nothing };
+        let Some(field) = story.get(self.next).filter(|field| field.begin as usize == at) else { return Begun::Nothing };
         let place = |at: Option<NonZeroU32>| at.map(|at| at.get() as usize);
         let (separator, end) = (place(field.separator), place(field.end));
         let Some(instructions) = separator.or(end) else { return Begun::Nothing };
@@ -132,7 +162,7 @@ impl Reader<'_> {
             return;
         }
         self.fields.found = story.end;
-        self.fields.next = 0;
+        self.fields.open.next = 0;
         self.fields.story = pair(field_chars(text, story.clone()).map(|(at, ch)| (at, ch.0, false)));
         if let Some((first, field)) = self.fields.story.iter().enumerate().find(|(_, field)| field.end.is_none()) {
             let start = field.begin as usize;

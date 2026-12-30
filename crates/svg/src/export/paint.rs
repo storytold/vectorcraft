@@ -767,11 +767,7 @@ impl<'a> Writer<'a> {
         match paint {
             Paint::None => true,
             Paint::Pattern { pattern, xf } => self.doc.pattern(pattern).is_none_or(|def| {
-                if def.nests_too_deep(*xf, self.pattern_nest) {
-                    self.stand_in(def).paint.is_none()
-                } else {
-                    self.pattern_nest >= MAX_TILE_DEPTH
-                }
+                if def.nests_too_deep(*xf, self.pattern_nest) { self.stand_in(def).paint.is_none() } else { self.pattern_nest >= MAX_TILE_DEPTH }
             }),
             _ => false,
         }

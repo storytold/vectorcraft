@@ -5890,7 +5890,7 @@ mod tests {
             assert!(!search.node(&translucent, true, 0), "overprints {overprints}");
             assert!(!search.mixes, "overprints {overprints}");
         }
-        let mut search = BrushSearch { overprints: true, ..BrushSearch::new(&symbols, &brushes) };
+        let mut search = BrushSearch { overprints: true, ..BrushSearch::new(&symbols, &brushes, &periods) };
         let hidden_under_tiles = |pattern: &str| {
             let mut n = square(BlendMode::Normal, true);
             n.opacity = 0.5;

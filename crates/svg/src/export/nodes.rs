@@ -6,6 +6,7 @@ use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 
+use super::outlined::EffectGroup;
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{
     MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_raster, mixes_spot_inks, pixel_gradient, shown_ramp, shown_stroke,
@@ -1532,10 +1533,10 @@ impl Writer<'_> {
     }
 
     /// Opens the filter groups of the raster effects that fill or stroke `item` of `n` has of its own
-    /// ([`Self::open_filters`]). Returns how many groups to close, and the blend mode to write on the
-    /// element inside them: that of `item`, unless the outermost group has it
+    /// ([`Self::open_filters`]). Returns the groups to close ([`Self::close_effects`]), and the blend mode
+    /// to write on the element inside them: that of `item`, unless the outermost group has it
     /// ([`Self::filter_takes_blend`]).
-    fn open_item_filters(&mut self, n: &Node, item: &AppearanceItem) -> (usize, Option<(&'static str, String)>) {
+    fn open_item_filters(&mut self, n: &Node, item: &AppearanceItem) -> (Vec<EffectGroup>, Option<(&'static str, String)>) {
         let blend = (item.blend() != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(item.blend()).to_string()));
         if !self.filter_takes_blend(item) {
             let (opened, _) = self.open_filters(n, Some(item), &mut None, item_mixes(item));

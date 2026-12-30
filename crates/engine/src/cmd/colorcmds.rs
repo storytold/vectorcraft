@@ -596,11 +596,7 @@ impl<'a> Recolor<'a> {
             _ => match self.links {
                 Some(f) => {
                     // A new tint of a stop's own ink leaves its process plates, and another color takes them off.
-                    if self.source_stops {
-                        shift_tints(d, p, f)
-                    } else {
-                        replace_links(p, f)
-                    }
+                    if self.source_stops { shift_tints(d, p, f) } else { replace_links(p, f) }
                 }
                 None => map_paint(p, self.f),
             },

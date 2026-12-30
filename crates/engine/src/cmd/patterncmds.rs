@@ -387,7 +387,7 @@ pub(crate) fn set_pattern(
     }
     let mut art: Option<Vec<Arc<Node>>> = art.map(|art| {
         let parts: Vec<Arc<Node>> = art.iter().filter(|n| !n.is_ruler_guide()).cloned().map(Arc::new).collect();
-        copies(d, &parts).into_iter().map(Arc::new).collect()
+        vectorcraft_flatten::repeats::copies(d, &parts).into_iter().map(Arc::new).collect()
     });
     for n in art.iter_mut().flatten() {
         Document::drop_ruler_guides(n);

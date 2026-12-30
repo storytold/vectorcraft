@@ -27,8 +27,7 @@ use vectorcraft_doc::text::LIST_LEVELS;
 
 use super::super::docx::{Format, Legal, Level, Lists, MAX_MARKER, Marker, RunProps, symbol_font};
 use super::{
-    Align, Char, Chars, CharsChange, Direct, Fib, Font, Formats, MAX_FIELDS, Para, Reader, Result, Sheet, Toggle, bytes_at, each_prl, numbers,
-    u16_at, u32_at,
+    Align, Char, Chars, CharsChange, Direct, Fib, Font, Formats, Para, Reader, Result, Sheet, Toggle, bytes_at, each_prl, numbers, u16_at, u32_at,
 };
 
 /// The FibRgFcLcb97 pairs of the PlfLst and the PlfLfo.
@@ -443,37 +442,23 @@ impl Reader<'_> {
         // Nothing of the story is looked at again after an error.
         self.items.line = (text.len(), false);
         // The fields open, as `Reader::character` keeps them.
-        let (mut fields, mut overflow) = (self.fields.clone(), self.field_overflow);
+        let mut open = self.fields.open();
         loop {
             let segment = text.get(paragraph.clone()).unwrap_or_default();
             let mut read = None;
-            for ch in segment.iter().filter(|ch| matches!(ch.0, '\u{13}'..='\u{15}')) {
+            for (at, ch) in (paragraph.start..).zip(segment).filter(|(_, ch)| ch.0 == '\u{13}') {
                 let key = formats.key(ch);
                 let deleted = match read {
                     Some((of, deleted)) if of == key => deleted,
                     _ => self.chars(key, &base, formats, prl_left, cmd)?.deleted,
                 };
                 read = Some((key, deleted));
-                if deleted {
-                    continue;
-                }
-                match ch.0 {
-                    '\u{13}' if fields.len() < MAX_FIELDS && overflow == 0 => fields.push(true),
-                    '\u{13}' => overflow += 1,
-                    '\u{14}' if overflow == 0 => {
-                        if let Some(instructions) = fields.last_mut() {
-                            *instructions = false;
-                        }
-                    }
-                    '\u{15}' if overflow > 0 => overflow -= 1,
-                    '\u{15}' => {
-                        fields.pop();
-                    }
-                    _ => {}
+                if !deleted {
+                    self.fields.begin_ahead(&mut open, at);
                 }
             }
             let Some(last) = segment.last() else { return Ok(false) };
-            let shown = !mark.hidden && !mark.deleted && overflow == 0 && !fields.contains(&true);
+            let shown = !mark.hidden && !mark.deleted && !open.hides(paragraph.end - 1);
             // Of the marks in a covered cell, only the last one is not left out with it.
             let covered = self.cells.ends_after(paragraph.end - 1) == Some(false);
             let ended = formats.ends(last) && shown && !covered;
