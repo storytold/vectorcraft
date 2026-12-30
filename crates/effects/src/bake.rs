@@ -4058,9 +4058,11 @@ pub fn raster_staging_losses() -> (u64, u64, u64) {
 /// Keep export loss reports only when the attempt succeeds.
 pub(crate) fn keeping_retained_losses<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     let (group_effects, art, refusals) = raster_staging_losses();
+    let kept = GROUP_EFFECTS_KEPT.get();
     let (result, clip_loss) = left_clips::noting_left(attempt);
     if result.is_err() {
         GROUP_EFFECTS_LOST.set(group_effects);
+        GROUP_EFFECTS_KEPT.set(kept);
         ART_LOST.set(art);
         LEFT_OUT.set(refusals);
     } else if clip_loss {
@@ -5533,12 +5535,14 @@ pub fn count_effects_left_incomplete(doc: &Document) {
 /// Whether baking the written art leaves an effect incomplete. The art and loss counts are discarded.
 pub fn leaves_effect_incomplete(doc: &Document, written: WrittenLayers) -> bool {
     let (group_effects, art, refusals) = raster_staging_losses();
+    let kept = GROUP_EFFECTS_KEPT.get();
     let files = crate::live::files_shown_unbaked();
     let _blends = BlendLosses::start();
     let incomplete = crate::geometry::probe_incomplete_effects(|| {
         drop(crate::stroke::without_lobe_fallback(|| bake_document_placing_symbols(doc, true, written)));
     });
     GROUP_EFFECTS_LOST.set(group_effects);
+    GROUP_EFFECTS_KEPT.set(kept);
     ART_LOST.set(art);
     LEFT_OUT.set(refusals);
     crate::live::set_files_shown_unbaked(files);

@@ -20,8 +20,8 @@ use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind};
 
 use super::{
-    ART_LOST, BLEND_STEPS_LOST, DROPPED_NODES, Flag, FreshMasks, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, KEYS_ALONE, NESTED_DROPPED, NESTED_NODES,
-    PLACED_NODES, REPEATER_LEFT, STEPS_BAKED, blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
+    ART_LOST, BLEND_STEPS_LOST, DROPPED_NODES, Flag, FreshMasks, GROUP_EFFECTS_KEPT, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, KEYS_ALONE,
+    NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT, STEPS_BAKED, blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
 };
 use crate::adjust::{adjust_noting_images, forget_shared_copies};
 use crate::group::{draws, has_plain_group_paint, member_shapes};
@@ -208,6 +208,8 @@ pub(crate) struct Spent {
     repeaters: Option<usize>,
     hidden_repeaters: usize,
     effects_lost: u64,
+    /// [`super::group_effects_kept`].
+    effects_kept: u64,
     art_lost: u64,
     steps_lost: u64,
     lost_since: (u64, Vec<NodeId>),
@@ -225,6 +227,7 @@ impl Spent {
             repeaters: REPEATER_LEFT.get(),
             hidden_repeaters: HIDDEN_REPEATERS.get(),
             effects_lost: GROUP_EFFECTS_LOST.get(),
+            effects_kept: GROUP_EFFECTS_KEPT.get(),
             art_lost: ART_LOST.get(),
             steps_lost: blend_steps_left_out(),
             lost_since: (blend_steps_left_out(), vec![]),
@@ -248,6 +251,7 @@ impl Spent {
         REPEATER_LEFT.set(self.repeaters);
         HIDDEN_REPEATERS.set(self.hidden_repeaters);
         GROUP_EFFECTS_LOST.set(self.effects_lost);
+        GROUP_EFFECTS_KEPT.set(self.effects_kept);
         ART_LOST.set(self.art_lost);
         BLEND_STEPS_LOST.with_borrow_mut(|lost| {
             lost.forget_since(self.lost_since.0);

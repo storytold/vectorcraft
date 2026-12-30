@@ -7186,6 +7186,24 @@ fn a_pathfinder_group_charges_the_repeater_of_an_instance_that_other_bakes_leave
     }
 }
 
+/// A bake that runs a second time, because an effect in it was incomplete, counts what stays live once.
+#[test]
+fn a_second_run_counts_a_kept_effect_once() {
+    let group = Node::group(NodeId(700), vec![Arc::new(shows("Copies"))]);
+    let mut d = doc_with(with_effects(group, &[("pathfinder.add", json!({}))]));
+    d.symbols = doc_with_copies().symbols;
+    let before = group_effects_kept();
+    let mut runs = 0;
+    let ((), incomplete) = with_repeater_allowance(0, || {
+        crate::noting_incomplete_effects_as_drawn(|| {
+            runs += 1;
+            crate::note_incomplete_effect();
+            drop(bake(&d, None));
+        })
+    });
+    assert_eq!((incomplete, runs, group_effects_kept() - before), (true, 2, 1));
+}
+
 /// The distorted Repeater in an opacity mask that the effect of a group or instance moves is expanded
 /// within the limit on what effects make. The first object whose mask does not fit stays as it is, and so
 /// does the second one, whose mask is not expanded. Of an instance around others, only the ones in it stay

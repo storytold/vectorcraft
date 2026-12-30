@@ -18224,11 +18224,13 @@ fn arrowheads_this_does_not_read_keep_the_drawn_look() {
         let a = art(&r.doc);
         assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{why}: {:?} {a:#?}", r.warnings);
         assert!(!matches!(a[0].kind, NodeKind::Path { .. }), "{why}: the look, not the object");
-        // A graphic style with an arrowhead it doesn't read isn't read either, rather than read
-        // without its heads.
+        // The graphic style with an arrowhead it doesn't read comes in without its heads, and a note
+        // names it. Where only the object's look differs, the style has its head and no note.
         let headless = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.end_arrow.is_none());
-        let styles: Vec<_> = r.doc.graphic_styles.iter().filter(|g| g.name == "Arrowed").collect();
-        assert!(styles.iter().all(|g| !g.appearance.items.iter().any(headless)), "{why}: {styles:?}");
+        let [style] = r.doc.graphic_styles.iter().filter(|g| g.name == "Arrowed").collect::<Vec<_>>()[..] else { panic!("{why}: one style") };
+        let noted = r.warnings.iter().any(|w| w.starts_with(crate::import::GRAPHIC_STYLES_IN_PART) && w.ends_with(": `Arrowed` (an arrowhead)"));
+        let in_part = look != line_only;
+        assert_eq!((style.appearance.items.iter().any(headless), noted), (in_part, in_part), "{why}: {style:?} {:?}", r.warnings);
     }
 }
 
@@ -20748,8 +20750,8 @@ fn style_note(body: &str, start: &str) -> (Vec<vectorcraft_doc::GraphicStyle>, O
     let library = graphic_styles(stream(body).as_bytes(), false, &[], ColorMode::Rgb, None, true, &mut Names::default());
     let file = read_ok(&format!("{body}{}", layer("")));
     if library.styles.is_empty() {
-        let defaults = Document::new_with_mode(200.0, 100.0, file.doc.color_mode);
-        assert_eq!(&*file.doc.graphic_styles, &*defaults.graphic_styles);
+        // The default styles of the reader's document stay as they are, in a CMYK file too.
+        assert_eq!(&*file.doc.graphic_styles, &*Document::new(1.0, 1.0).graphic_styles);
     } else {
         assert_eq!(library.styles.as_slice(), &*file.doc.graphic_styles);
     }

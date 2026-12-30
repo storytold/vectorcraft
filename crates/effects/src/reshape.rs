@@ -4994,7 +4994,12 @@ fn resolved_with(
                 if art.is_some() || stays || !matches!(m.kind, NodeKind::SymbolInstance { .. }) {
                     return art;
                 }
-                crate::live::outline_object_within(doc, m, Some(&|count| count <= nodes.left()))
+                let mut art = crate::live::outline_object_within(doc, m, Some(&|count| count <= nodes.left()))?;
+                // The own fills and strokes of a group around the envelope paint nothing for an instance.
+                if PathShapes::on() {
+                    art.extras_mut().symbol_art = true;
+                }
+                Some(art)
             };
             nodes.for_envelope(|| art_of(doc, paint_doc, m, &bent, (nodes, shown), mapped)).map(|mut art| {
                 unmark_instances(&mut art);
