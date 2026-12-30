@@ -16,6 +16,7 @@ test-access = []
 [dependencies]
 craft-geom = { workspace = true }
 craft-image-codecs = { workspace = true }
+craft-nest = { workspace = true }
 craft-pathops = { workspace = true }
 image = { workspace = true }
 serde_json = { workspace = true }
