@@ -320,6 +320,21 @@ fn each_check_finds_and_fixes_its_issue_and_leaves_clean_art_alone() {
     }
 }
 
+/// Filled Open Paths closes a path along the line its fill ends at, also when its end anchors have
+/// handles on the side away from it, so the fill looks the same.
+#[test]
+fn closing_a_filled_open_path_keeps_the_area_of_its_fill() {
+    let mut s = session();
+    let anchors = vec![json!({"x": 10, "y": 150, "in": [-70, 240]}), json!({"x": 50, "y": 150}), json!({"x": 50, "y": 190, "out": [-40, 280]})];
+    let id = path(&mut s, anchors.into(), false);
+    change(&mut s, id, |n| n.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 1.0).into());
+    let fixed = s.execute("addon.cleanup.fix", &json!({"kinds": ["filledOpenPaths"], "scope": "document"})).unwrap();
+    assert_eq!(fixed["fixed"]["filledOpenPaths"], 1, "{fixed}");
+    let closed = node(&s, id).unwrap().path_data().unwrap().subpaths[0].clone();
+    assert!(closed.closed && closed.segment_is_line(2), "{closed:?}");
+    assert!((closed.area().abs() - 800.0).abs() < 1e-9, "{}", closed.area());
+}
+
 /// With Don't Fill Open Paths on, a fill that is not drawn is no issue, and closing the path would
 /// make it draw. The path stays in the document, since it keeps the fill.
 #[test]
@@ -452,6 +467,57 @@ fn art_shown_by_a_clipping_path_an_effect_moves_is_kept() {
     change(&mut s, ids[0], |n| n.visible = false);
     wrap_all(&mut s, &ids, plain_group);
     assert_eq!(found(&mut s, "offArtboard", "document"), 1, "hidden");
+}
+
+/// The clipping rectangle and its plain stroke are off the artboard. A visible brush can still
+/// reach it unless an enclosing mask hides the overlap.
+#[test]
+fn cleanup_keeps_an_off_artboard_clip_group_when_its_brush_reaches_the_artboard() {
+    for (ys, visible, clipped, kept) in [
+        (&[20.0][..], true, false, true),
+        (&[20.0][..], true, true, false),
+        (&[20.0][..], false, false, false),
+        (&[-80.0, 330.0][..], true, false, false),
+    ] {
+        let mut s = session();
+        s.execute("brush.options", &json!({"name": "3 pt. Round", "params": {"size": 20}})).unwrap();
+        let groups: Vec<_> = ys
+            .iter()
+            .map(|&y| {
+                let art = rect(&mut s, 406.0, y + 10.0, 6.0, 25.0);
+                let mask = rect(&mut s, 404.0, y, 12.0, 50.0);
+                change(&mut s, mask, |n| {
+                    n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+                    let stroke = n.appearance.stroke_mut().unwrap();
+                    stroke.brush = Some("3 pt. Round".into());
+                    stroke.visible = visible;
+                });
+                wrap_all(&mut s, &[mask, art], |children| NodeKind::Group { children, clip: true })
+            })
+            .collect();
+        // Two brush bounds can enclose part of the artboard without either touching it.
+        let group = if groups.len() == 1 {
+            groups[0]
+        } else {
+            let group = wrap_all(&mut s, &groups, plain_group);
+            change(&mut s, group, |n| {
+                n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": -100}), visible: false });
+            });
+            group
+        };
+        if clipped {
+            // The layer shows the group's paths but masks the part of the brush that reaches the artboard.
+            let layer = s.doc().unwrap().doc.layers[0].id;
+            let mask = rect(&mut s, 402.0, 0.0, 30.0, 100.0);
+            change(&mut s, mask, |n| n.set_clipping_path(true));
+            change(&mut s, layer, |n| n.set_clips(true));
+            assert_eq!(node(&s, layer).unwrap().clipping_path().unwrap().id, mask);
+        }
+        let case = format!("brushes at {ys:?}, visible: {visible}, inside a clipping layer: {clipped}");
+        assert_eq!(found(&mut s, "offArtboard", "document"), usize::from(!kept), "{case}");
+        s.execute("addon.cleanup.fix", &json!({"kinds": ["offArtboard"], "scope": "document"})).unwrap();
+        assert_eq!(node(&s, group).is_some(), kept, "{case}");
+    }
 }
 
 /// An envelope or a repeat clips by the paths in it with their effects: a Transform effect on such a

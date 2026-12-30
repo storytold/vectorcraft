@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ShapeMode};
 use vectorcraft_render::effects;
 
-use super::edit::{roots_of, selected_roots};
+use super::edit::{roots_in_paint_order, selected_roots};
 use super::pathops::{Style, has_points, pf_leaves, shape_node, style_of, with_trim_param};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_multi};
 
@@ -82,12 +82,13 @@ fn shape_of(d: &Document, id: NodeId) -> Option<NodeId> {
 fn selected_shapes(s: &Session) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
     let mut shapes: Vec<NodeId> = vec![];
+    let mut seen = std::collections::HashSet::new();
     for id in st.selection.in_paint_order(&st.doc) {
-        if let Some(shape) = shape_of(&st.doc, id).filter(|shape| !shapes.contains(shape)) {
+        if let Some(shape) = shape_of(&st.doc, id).filter(|shape| seen.insert(*shape)) {
             shapes.push(shape);
         }
     }
-    Ok(roots_of(&st.doc, shapes))
+    Ok(roots_in_paint_order(&st.doc, &shapes))
 }
 
 /// The members of compound shapes that the selected objects are or are in, in selection order and
@@ -221,18 +222,13 @@ fn adds_no_area(d: &Document, n: &Node, hook: effects::OutlineHook) -> bool {
         if subpaths.iter().all(|sp| sp.closed) {
             return false;
         }
-        let closed = |sp: &SubPath| {
-            let mut sp = sp.clone();
-            sp.closed = true;
-            sp
-        };
         // An area that can't be measured counts as an area, so a failed measurement gives no warning.
         let no_area = |p: PathData| po::try_area(&p, rule).is_ok_and(|a| a <= 0.0);
         subpaths.iter().filter(|sp| !sp.closed).any(|sp| {
             // The signed-area test alone only holds for nonzero: evenodd can fill nothing where
             // the signed area is not zero (a contour traced twice).
-            !(rule == FillRule::NonZero && po::encloses_area(sp)) && no_area(PathData::single(closed(sp)))
-        }) || (subpaths.len() > 1 && no_area(PathData::new(subpaths.iter().map(|sp| closed(sp)).collect())))
+            !(rule == FillRule::NonZero && po::encloses_area(sp)) && no_area(PathData::single(sp.closed_for_fill()))
+        }) || (subpaths.len() > 1 && no_area(PathData::new(subpaths.iter().map(|sp| sp.closed_for_fill()).collect())))
     })
 }
 

@@ -79,6 +79,16 @@ pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<Strin
     export_with_crop(app, format, path, params, fileio::selection_doc)
 }
 
+/// Refuses an `acknowledgeLoss` in the params of the app's export `cmd` that is not true or false or,
+/// for one that `lists` files, a list: the OK of the question about what replacing a file loses gives
+/// it. In a saved step that plays, any value passes ([`fileio::check_acknowledge_loss`]).
+pub(crate) fn check_loss_answer(app: &VectorcraftApp, params: &Value, cmd: &str, lists: bool) -> Result<(), String> {
+    if app.session.replaying() {
+        return Ok(());
+    }
+    fileio::check_acknowledge_loss(params, cmd, lists).map_err(|e| e.to_string())
+}
+
 /// Prepare and write an export using `crop` to measure and isolate the selection.
 fn export_with_crop(
     app: &mut VectorcraftApp,
@@ -92,6 +102,7 @@ fn export_with_crop(
     // encoder (an exporter plug-in is told the file it writes).
     let params = &if params.is_object() { params.clone() } else { json!({}) };
     let (selection, params) = take_selection(params)?;
+    check_loss_answer(app, &params, "file.exportAs", true)?;
     // An exporter plug-in, or a live effect's, that the launch is still loading is installed
     // before the format is looked up and the document drawn.
     app.session.finish_plugin_loads();
@@ -579,8 +590,8 @@ pub fn save_command_output(
 }
 
 /// Run an engine command that returns `{data}` or `{dataBase64}` and write the bytes to a file
-/// picked with file name `name` suggested next to the document (the web downloads them as `name`);
-/// `then` gets where they went.
+/// picked with file name `name` suggested next to the document (the web downloads them as `name`),
+/// reported with the command's warnings ([`report_saved`]); `then` gets where they went.
 pub(crate) fn save_command_output_named(
     app: &mut VectorcraftApp,
     id: &str,
@@ -603,7 +614,7 @@ pub(crate) fn save_command_output_named_for(
     let mut v = app.session.execute(id, &params).map_err(|e| e.to_string())?;
     let bytes = take_output(&mut v)?;
     write_named_for(app, context, None, name, bytes, move |app, path| {
-        app.status(format!("Saved {path}"));
+        report_saved(app, &path, &v);
         then(app, path)
     })
 }
@@ -718,6 +729,8 @@ pub(crate) fn run_to_file(
     mut params: Value,
     then: impl FnOnce(&mut VectorcraftApp, String, Value) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    // Before a save panel opens for the file.
+    check_loss_answer(app, &params, id, false)?;
     let path = params.as_object_mut().and_then(|o| o.remove("path")).and_then(|p| p.as_str().map(str::to_string));
     let selection = id == "document.exportSelection";
     let given = params.get("format").and_then(Value::as_str).and_then(fileio::format).filter(|_| selection);
@@ -952,6 +965,7 @@ pub(crate) fn write_output(
 /// `file.export.pdf` again on OK.
 pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, String> {
     let retry = app.saves.export_retry.take();
+    check_loss_answer(app, &params, "file.export.pdf", true)?;
     let before = retry.unwrap_or_else(|| WriteSnapshot::capture(app));
     if let Some(path) = params.get("path").and_then(Value::as_str)
         && let Some(r) = ask_export_before_losing(app, path, "file.export.pdf", &params, before)
@@ -963,7 +977,12 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     let asked_in = app.session.active().map(|st| (st.uid, st.reverts));
     let source = app.session.active().and_then(|st| fileio::lossy_source(st, &params));
     let at = app.session.journal.len();
-    let mut v = app.session.execute("document.exportPdf", &params).map_err(|e| e.to_string())?;
+    // The command gets no path, so it needs no answer about the file, and takes no list of files.
+    let mut options = params.clone();
+    if let Some(o) = options.as_object_mut() {
+        o.remove("acknowledgeLoss");
+    }
+    let mut v = app.session.execute("document.exportPdf", &options).map_err(|e| e.to_string())?;
     // This command always writes PDF. The picked file's extension does not select a format.
     let mut recorded = take_back_step(app, at, "document.exportPdf", None);
     if let Some((id, params, _)) = recorded.as_mut() {
@@ -1041,6 +1060,11 @@ fn show_in_file_manager(app: &mut VectorcraftApp, path: &str) -> Result<(), Stri
 /// command or the name of a button. Refused when automation asked for it.
 pub(crate) fn open_in_app(app: &mut VectorcraftApp, id: &str, path: &str) -> Result<(), String> {
     app.refuse_automation(id)?;
+    open_in_app_for_person(app, path)
+}
+
+/// [`open_in_app`] for a caller that already knows a person asked for it.
+pub(super) fn open_in_app_for_person(app: &mut VectorcraftApp, path: &str) -> Result<(), String> {
     app.services.open_file.as_mut().ok_or("no app to open files here")?(path)
 }
 
@@ -1148,7 +1172,11 @@ fn export_files_remembering(
     // Without a folder the files come back in the reply, which the caller waits for.
     let in_background = exports_in_background(app) && !folder.is_empty();
     if !in_background && (folder.is_empty() || meshes && is_web(app)) {
-        let r = if folder.is_empty() && is_web(app) { app.run_for_download(id, params) } else { run_asking(app, &asking, id, params) }?;
+        let r = if folder.is_empty() && is_web(app) {
+            if meshes { app.run_for_download(id, params)? } else { pictures_for_download(app, id, params)? }
+        } else {
+            run_asking(app, &asking, id, params)?
+        };
         let mut replaces = ReplaceAsk::replaces(&r);
         if hidden.is_some() {
             replaces = replaces.into_iter().map(|p| format!("{folder}/{p}")).collect();
@@ -1182,6 +1210,45 @@ fn export_files_remembering(
         let step = step.map(|step| step.after_waiting(app, doc.as_ref()));
         write_prepared(app, work, to, asking, step, settings)
     })
+}
+
+/// Runs the export `id` (`document.exportForScreens` or `assets.export`) for a browser download.
+/// When `zip` is omitted or false, a single drawing with its images downloads as one ZIP.
+fn pictures_for_download(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
+    let one_file = matches!(params.get("zip"), None | Some(Value::Bool(false))) && names_one_file(app, id, &params);
+    let r = app.run_for_download(id, params)?;
+    if one_file { zip_with_images(r) } else { Ok(r) }
+}
+
+/// Do the rows of the export `id` (`document.exportForScreens` or `assets.export`) with `params` make one file,
+/// not counting the images a drawing links to?
+fn names_one_file(app: &VectorcraftApp, id: &str, params: &Value) -> bool {
+    let names = if id == "assets.export" {
+        vectorcraft_engine::cmd::asset_export_file_names(&app.session, params)
+    } else {
+        fileio::screen_file_names(&app.session, params)
+    };
+    names.is_ok_and(|names| names.len() == 1)
+}
+
+/// The reply `r` of an export that returned a drawing and the images it links to, as the reply of one ZIP named
+/// after the drawing: files a browser downloads one by one can get other names. A reply with one file stays as it is.
+fn zip_with_images(r: Value) -> Result<Value, String> {
+    let returned = r["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let [first, _, ..] = returned else { return Ok(r) };
+    let mut files: Vec<(&str, Vec<u8>)> = Vec::with_capacity(returned.len());
+    for file in returned {
+        let bytes = file["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode);
+        files.push((file["name"].as_str().unwrap_or_default(), bytes.ok_or("the export returned unreadable data")?));
+    }
+    let zip = fileio::zip::deflate(&files, fileio::zip::FIXED_TIME, cancel::is_cancelled);
+    cancel::check().map_err(|e| e.to_string())?;
+    let zip = zip?;
+    let drawing = fileio::file_name(first["name"].as_str().unwrap_or_default());
+    let stem = drawing.rsplit_once('.').map_or(drawing.as_str(), |(stem, _)| stem);
+    let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+    let data = vectorcraft_format::base64_encode(&zip);
+    Ok(json!({ "name": format!("{stem}.zip"), "dataBase64": data, "bytes": zip.len(), "files": names, "warnings": r["warnings"] }))
 }
 
 /// What the status bar shows for an export into `folder`.
@@ -1881,7 +1948,7 @@ impl JointAssets {
 pub(crate) fn download_joint_assets(app: &mut VectorcraftApp, meshes: Value, (command, pictures): PictureExport) -> Result<(), String> {
     forget_stopped_notes(app);
     let meshes = app.run_for_download(EXPORT_3D, meshes)?;
-    let mut pictures = app.run_for_download(command, pictures)?;
+    let mut pictures = pictures_for_download(app, command, pictures)?;
     // The name of a reply's ZIP, or of its first file.
     let first = |r: &Value| r["name"].as_str().or_else(|| r["files"][0]["name"].as_str()).unwrap_or("Export.zip").to_string();
     // A prefix can give the pictures' ZIP the name of the mesh files' ZIP.

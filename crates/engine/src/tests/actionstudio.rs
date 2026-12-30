@@ -2,6 +2,7 @@
 //! renamed, locked, grouped, limited and played back.
 
 use serde_json::{Value, json};
+use vectorcraft_doc::LiveNode;
 
 use crate::*;
 
@@ -64,6 +65,114 @@ fn commands_are_recorded_as_they_run() {
     assert_eq!(commands(&mut s), recorded);
 }
 
+/// An entry can play when its first step can run: with something selected for a step that acts on the selection, always
+/// for one that makes its own objects. A group and a recorded batch go by their first step.
+#[test]
+fn an_entry_says_why_it_cannot_play_now() {
+    use crate::cmd::actionstudio::play_off_reason;
+
+    let mut s = session_with_doc();
+    let rect = s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.rotate", &json!({ "angle": 30, "ids": [rect] })).unwrap();
+    let turned = json!({ "command": "object.rotate", "params": { "angle": 10 } });
+    s.execute("command.batch", &json!({ "label": "Turn", "commands": [turned] })).unwrap();
+    let ids = ["shape.rectangle", "object.rotate", "command.batch"].map(|command| entry_id(&mut s, command));
+    let [draw, turn, batch] = ids;
+    assert_eq!(ids.map(|id| play_off_reason(&s, id)), [None, None, None], "the rectangle is selected");
+
+    s.execute(
+        "actionStudio.setParams",
+        &json!({
+            "id": batch,
+            "params": { "commands": [{ "command": "command.batch", "params": { "commands": [] } }, turned] }
+        }),
+    )
+    .unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(play_off_reason(&s, draw), None, "drawing needs no selection");
+    for id in [turn, batch] {
+        let why = play_off_reason(&s, id).expect("nothing is selected to rotate");
+        let failed = s.execute("actionStudio.play", &json!({ "id": id })).unwrap_err().to_string();
+        assert!(failed.contains(&why), "playing says {failed:?} and the reason is {why:?}");
+    }
+
+    let guide = s.execute("guide.add", &json!({ "vertical": true, "pos": 50 })).unwrap()["index"].clone();
+    s.execute("guide.select", &json!({ "indexes": [guide] })).unwrap();
+    let why = play_off_reason(&s, turn);
+    let played = s.execute("actionStudio.play", &json!({ "id": turn }));
+    assert_eq!(why.is_some(), played.is_err(), "guide-only selection: {why:?}, {played:?}");
+    assert!(played.is_ok(), "the rotation can act on the selected guide: {played:?}");
+    s.execute("select.none", &json!({})).unwrap();
+
+    let group = s.execute("actionStudio.group", &json!({ "id": turn, "target": draw })).unwrap()["group"].as_u64().unwrap();
+    assert_eq!(play_off_reason(&s, group), None, "the group draws the rectangle it rotates");
+    assert_eq!(play_off_reason(&s, 9999), None, "no such entry");
+    s.execute("actionStudio.setParams", &json!({ "id": batch, "params": { "commands": [] } })).unwrap();
+    let why = play_off_reason(&s, batch).expect("the batch is empty");
+    let failed = s.execute("actionStudio.play", &json!({ "id": batch })).unwrap_err().to_string();
+    assert!(failed.contains(&why), "playing says {failed:?} and the reason is {why:?}");
+
+    s.execute("object.transform", &json!({ "ids": [rect], "matrix": [2, 0, 0, 2, 0, 0] })).unwrap();
+    let scale = entry_id(&mut s, "object.transform");
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(play_off_reason(&s, scale), Some(crate::cmd::has_selection(&s).unwrap_err()));
+    s.execute("select.set", &json!({ "ids": [rect] })).unwrap();
+    assert_eq!(play_off_reason(&s, scale), None);
+
+    s.execute("object.nudge", &json!({ "dx": 1, "dy": 0 })).unwrap();
+    let nudge = entry_id(&mut s, "object.nudge");
+    s.execute("actionStudio.setParams", &json!({ "id": nudge, "params": { "dx": 1, "dy": 0, "meshPoints": [] } })).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let why = play_off_reason(&s, nudge).expect("nudging still needs a selection");
+    let failed = s.execute("actionStudio.play", &json!({ "id": nudge })).unwrap_err().to_string();
+    assert!(failed.contains(&why), "playing says {failed:?} and the reason is {why:?}");
+
+    // Playback leaves out the characters the journal recorded, and keeps an object the step names.
+    let text = s.execute("text.create", &json!({ "x": 10, "y": 40, "text": "hello" })).unwrap()["id"].as_u64().unwrap();
+    for (case, params) in [
+        ("recorded characters", json!({ "case": "upper", "selectedText": { "id": text, "start": 0, "end": 2 } })),
+        ("a named object", json!({ "case": "lower", "id": text })),
+    ] {
+        s.execute("actionStudio.clear", &json!({})).unwrap();
+        s.execute("type.changeCase", &params).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        let change = entry_id(&mut s, "type.changeCase");
+        let why = play_off_reason(&s, change);
+        let played = s.execute("actionStudio.play", &json!({ "id": change }));
+        assert_eq!(why.is_some(), played.is_err(), "{case}: {why:?}, {played:?}");
+        assert_eq!(why.is_some(), case == "recorded characters");
+    }
+
+    // Playback takes an effect's targets out, and the effect commands themselves are on without a selection.
+    s.execute("effect.apply", &json!({ "effect": "stylize.dropShadow", "ids": [text] })).unwrap();
+    let effect = entry_id(&mut s, "effect.apply");
+    assert!(play_off_reason(&s, effect).is_some());
+    s.execute("actionStudio.play", &json!({ "id": effect })).unwrap_err();
+    s.execute("select.set", &json!({ "ids": [text] })).unwrap();
+    assert_eq!(play_off_reason(&s, effect), None);
+    s.execute("actionStudio.play", &json!({ "id": effect })).unwrap();
+}
+
+/// An entry recorded without `ids` for a command that is on in every document says that it needs a selection. A selected
+/// guide is enough for a transform.
+#[test]
+fn an_entry_recorded_without_ids_needs_a_selection() {
+    use crate::cmd::actionstudio::play_off_reason;
+
+    let mut s = session_with_doc();
+    let guide = s.execute("guide.add", &json!({ "vertical": true, "pos": 50 })).unwrap()["index"].clone();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
+    s.execute("object.transform", &json!({ "matrix": [2, 0, 0, 2, 0, 0] })).unwrap();
+    s.execute("object.setProps", &json!({ "opacity": 50 })).unwrap();
+    let entries = ["object.transform", "object.setProps"].map(|command| entry_id(&mut s, command));
+    assert_eq!(entries.map(|id| play_off_reason(&s, id)), [None, None], "the rectangle is selected");
+    s.execute("select.none", &json!({})).unwrap();
+    let why = crate::cmd::has_selection(&s).unwrap_err();
+    assert_eq!(entries.map(|id| play_off_reason(&s, id)), [Some(why.clone()), Some(why)]);
+    s.execute("guide.select", &json!({ "indexes": [guide] })).unwrap();
+    assert_eq!(play_off_reason(&s, entries[0]), None, "a transform moves a selected guide");
+}
+
 #[test]
 fn recording_pauses_stop_new_entries() {
     let mut s = session_with_doc();
@@ -87,6 +196,40 @@ fn recording_pauses_stop_new_entries() {
 }
 
 #[test]
+fn resuming_the_same_type_unticks_every_entry_of_it_and_no_other() {
+    let mut s = session_with_doc();
+    for x in [20, 90] {
+        s.execute("shape.rectangle", &json!({ "x": x, "y": 20, "width": 60, "height": 60 })).unwrap();
+    }
+    s.execute("paint.setFill", &json!({ "color": "#00ff00" })).unwrap();
+    let ticked = |s: &Session| -> Vec<(u64, bool)> {
+        let entry = |node: &LiveNode| match node {
+            LiveNode::Entry(e) => (e.id, e.pause_type),
+            LiveNode::Group(g) => panic!("no group was made: {g:?}"),
+        };
+        s.active().unwrap().action_studio.nodes.iter().map(entry).collect()
+    };
+    let ids: Vec<u64> = ticked(&s).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), 3);
+    for id in &ids {
+        s.execute("actionStudio.setPauseType", &json!({ "id": id })).unwrap();
+    }
+    let all = [(ids[0], true), (ids[1], true), (ids[2], true)];
+    for refused in [
+        json!({ "id": ids[0], "sameType": true }),
+        json!({ "id": ids[0], "paused": true, "sameType": true }),
+        json!({ "id": ids[0], "paused": false, "sameType": "yes" }),
+        json!({ "id": 9999, "paused": false, "sameType": true }),
+    ] {
+        assert!(s.execute("actionStudio.setPauseType", &refused).is_err(), "{refused}");
+        assert_eq!(ticked(&s), all, "{refused}");
+    }
+    let reply = s.execute("actionStudio.setPauseType", &json!({ "id": ids[1], "paused": false, "sameType": true })).unwrap();
+    assert_eq!(reply, json!({ "id": ids[1], "paused": false }));
+    assert_eq!(ticked(&s), [(ids[0], false), (ids[1], false), (ids[2], true)]);
+}
+
+#[test]
 fn locks_limit_and_clear_hold_in_the_session() {
     let mut s = session_with_doc();
     for i in 0..4 {
@@ -105,6 +248,36 @@ fn locks_limit_and_clear_hold_in_the_session() {
     let live = list(&mut s);
     assert_eq!(live["nodes"].as_array().unwrap().len(), 1);
     assert_eq!(live["nodes"][0]["name"], "Kept");
+}
+
+#[test]
+fn a_lock_is_set_on_several_items_at_once() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 30, "height": 30 })).unwrap();
+    s.execute("paint.setFill", &json!({ "color": "#ff0000" })).unwrap();
+    let ids = [entry_id(&mut s, "shape.rectangle"), entry_id(&mut s, "paint.setFill")];
+    for bad in [
+        json!({ "items": [] }),
+        json!({ "items": 1 }),
+        json!({ "items": [ids[0], "x"] }),
+        json!({ "items": [ids[0], 999] }),
+        json!({ "id": ids[0], "items": ids }),
+    ] {
+        let mut p = bad.clone();
+        p["lock"] = json!("full");
+        assert!(s.execute("actionStudio.setLock", &p).is_err(), "{bad}");
+    }
+    for params in [json!({ "items": ids }), json!({ "items": ids, "lock": "unknown" })] {
+        let err = s.execute("actionStudio.setLock", &params).unwrap_err();
+        let EngineError::BadParams { cmd, msg } = err else { panic!("unexpected error for {params}: {err}") };
+        assert_eq!(cmd, "actionStudio.setLock");
+        assert_eq!(msg, "`lock` must be none, history or full");
+    }
+    let locks = |s: &mut Session| list(s)["nodes"].as_array().unwrap().iter().map(|n| n["lock"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(locks(&mut s), ["none", "none"], "a refused call locks nothing");
+    let out = s.execute("actionStudio.setLock", &json!({ "items": ids, "lock": "full" })).unwrap();
+    assert_eq!(out, json!({ "items": ids, "lock": "full" }));
+    assert_eq!(locks(&mut s), ["full", "full"]);
 }
 
 #[test]
@@ -523,6 +696,56 @@ fn playing_inside_a_batch_is_refused_and_direct_batches_are_recorded() {
     assert!(stored["commands"][0]["params"].get("originRel").is_some(), "direct batch keeps originRel: {stored}");
 }
 
+/// An action leaves out the paths a drag moved with the selected ones, and their references with them:
+/// a reference to an id that is not there stops the playback.
+#[test]
+fn values_only_a_replay_reads_leave_a_step_with_their_references() {
+    let mut step = json!({ "dx": 5, "dy": 0, "ids": [1], "with": [{ "id": 2, "anchors": [[0, 0]] }],
+        "pickedArt": { "/ids/0": "a:0/2", "/with/0/id": "a:1/2" } });
+    crate::command_sets::strip_replay_only("path.moveAnchors", &mut step);
+    assert_eq!(step, json!({ "dx": 5, "dy": 0, "ids": [1], "pickedArt": { "/ids/0": "a:0/2" } }));
+}
+
+/// A played move acts on the selection, without the ids it was recorded with or their references.
+#[test]
+fn a_batch_with_references_to_new_art_plays_back_on_the_selection() {
+    let mut s = session_with_doc();
+    let rectangle = json!({ "x": 10, "y": 10, "width": 20, "height": 20, "madeArt": ["rect"] });
+    let moved = json!({ "ids": [0], "dx": 40, "dy": 0, "pickedArt": { "/ids/0": "rect:0/1" } });
+    let steps = json!([{ "command": "shape.rectangle", "params": rectangle }, { "command": "object.move", "params": moved }]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap();
+    let batch_id = entry_id(&mut s, "command.batch");
+    s.execute("actionStudio.play", &json!({ "id": batch_id })).unwrap();
+    let layer = s.doc().unwrap().doc.layers[0].clone();
+    let lefts: Vec<f64> = layer.children().unwrap().iter().map(|node| node.geometric_bounds().unwrap().x0).collect();
+    assert_eq!(lefts, [50.0, 50.0]);
+}
+
+/// A played fill of mesh points on art whose step ran fills those points of the new mesh. When that step did not run, it
+/// fills the selected mesh, whose points keep their colors.
+#[test]
+fn a_played_fill_of_mesh_points_does_without_art_that_was_not_made() {
+    let rectangle =
+        |mark: &str| json!({ "command": "shape.rectangle", "params": { "x": 10, "y": 10, "width": 20, "height": 20, "madeArt": [mark] } });
+    let mesh = json!({ "command": "object.mesh.create", "params": { "rows": 1, "cols": 1 } });
+    let points = json!([{ "id": 0, "points": [1] }]);
+    let fill = json!({ "command": "paint.setFill",
+        "params": { "color": "#0000ff", "meshPoints": points, "pickedArt": { "/meshPoints/0/id": "rect:0/1" } } });
+    for (mark, colored, mesh_filled) in [("rect", vec![1], false), ("other", vec![], true)] {
+        // A fill also sets the color of new art, so each batch has a session of its own.
+        let mut s = session_with_doc();
+        s.replay("command.batch", &json!({ "commands": [rectangle(mark), mesh, fill] })).unwrap();
+        let st = s.active().unwrap();
+        let node = st.doc.node(st.selection.objects[0]).unwrap();
+        let NodeKind::Mesh(m) = &node.kind else { panic!("not a mesh") };
+        assert_eq!(m.points.len(), 4);
+        let blue: Vec<usize> = m.points.iter().enumerate().filter(|(_, p)| p.color.to_hex() == "#0000ff").map(|(i, _)| i).collect();
+        assert_eq!(blue, colored, "{mark}");
+        let fill = node.appearance.fill_paint().color().map(|c| c.to_hex());
+        assert_eq!(fill.as_deref() == Some("#0000ff"), mesh_filled, "{mark}: {fill:?}");
+    }
+}
+
 #[test]
 fn committed_preview_batch_with_single_rotation_records_origin_rel() {
     let mut s = session_with_doc();
@@ -604,6 +827,166 @@ fn canceling_undo_group_restores_action_studio_list() {
     s.execute("edit.undoGroup.end", &json!({ "cancel": true })).unwrap();
 
     assert_eq!(s.active().unwrap().action_studio.nodes, before.nodes, "canceling undo group restores Action Studio list");
+}
+
+/// Canceling a group takes back every entry it recorded, also when it ran more commands than the
+/// journal keeps take-back info for outside a group.
+#[test]
+fn canceling_a_long_undo_group_restores_the_action_studio_list() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
+    s.execute("actionStudio.setLimit", &json!({ "limit": 20 })).unwrap();
+    let before = s.active().unwrap().action_studio.clone();
+
+    s.execute("edit.undoGroup.begin", &json!({ "label": "Canceled" })).unwrap();
+    for _ in 0..journal::Journal::MIN_ENTRIES + 10 {
+        s.execute("object.move", &json!({ "dx": 1, "dy": 0 })).unwrap();
+    }
+    assert_eq!(commands(&mut s), vec!["object.move"; 20], "the moves took the place of the rectangle");
+    s.execute("edit.undoGroup.end", &json!({ "cancel": true })).unwrap();
+
+    assert_eq!(s.active().unwrap().action_studio.nodes, before.nodes);
+}
+
+/// Once its group is closed, an old entry gives up its take-back info with the next command.
+#[test]
+fn a_closed_undo_group_lets_go_of_old_take_back_info() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    let first = s.journal.len();
+    for _ in 0..journal::Journal::MIN_ENTRIES + 10 {
+        s.execute("object.move", &json!({ "dx": 1, "dy": 0 })).unwrap();
+    }
+    assert!(s.journal.take_live(first).is_some_and(|live| live.recorded.id.is_some()), "the open group can cancel its first entry");
+    s.end_undo_scope(scope, false);
+    s.execute("object.move", &json!({ "dx": 1, "dy": 0 })).unwrap();
+    assert_eq!(s.journal.take_live(first + 1), None);
+    assert!(s.journal.take_live(s.journal.len() - 1).is_some_and(|live| live.recorded.id.is_some()), "the newest entry keeps its own");
+}
+
+/// Adds a 40 pt square at `(x, y)` with an SVG filter on it, and leaves it selected.
+fn filtered_square(s: &mut Session, x: f64, y: f64) -> NodeId {
+    let xml = r##"<filter id="Red"><feFlood flood-color="#ff0000"/></filter>"##;
+    let id = s.execute("shape.rectangle", &json!({ "x": x, "y": y, "width": 40, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({ "ids": [id], "effect": "svg.filter", "item": null, "params": { "xml": xml } })).unwrap();
+    s.execute("select.set", &json!({ "ids": [id] })).unwrap();
+    NodeId(id)
+}
+
+/// The origin of the SVG filter on `id`.
+fn filter_origin(s: &Session, id: NodeId) -> [f64; 2] {
+    let origin = &s.doc().unwrap().doc.node(id).unwrap().appearance.effects[0].params["origin"];
+    [origin[0].as_f64().unwrap(), origin[1].as_f64().unwrap()]
+}
+
+/// An edit of an SVG filter's origin plays back at the same place of the selected object, whether the
+/// command ran alone, in a batch or in a preview.
+#[test]
+fn an_edited_svg_filter_origin_plays_back_on_the_selection() {
+    let edit = json!({ "index": 0, "item": null, "params": { "origin": [15.0, 30.0] } });
+    let batch = json!({ "commands": [{ "command": "effect.setParams", "params": edit.clone() }] });
+    for (way, command) in [("alone", "effect.setParams"), ("batch", "command.batch"), ("preview", "command.batch")] {
+        let mut s = session_with_doc();
+        let first = filtered_square(&mut s, 10.0, 20.0);
+        match way {
+            "alone" => {
+                s.execute(command, &edit).unwrap();
+            }
+            "batch" => {
+                s.execute(command, &batch).unwrap();
+            }
+            _ => {
+                s.begin_interaction("Effect Options").unwrap();
+                s.preview(command, &batch).unwrap();
+                s.commit_interaction().unwrap();
+            }
+        }
+        assert_eq!(filter_origin(&s, first), [15.0, 30.0], "{way}");
+        let entry = entry_id(&mut s, command);
+        let second = filtered_square(&mut s, 110.0, 70.0);
+        s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+        let [x, y] = filter_origin(&s, second);
+        assert!((x - 115.0).abs() < 1e-6 && (y - 80.0).abs() < 1e-6, "{way}: 5 pt and 10 pt from the corner, not [{x}, {y}]");
+        assert_eq!(filter_origin(&s, first), [15.0, 30.0], "{way}: the recorded object is left as it is");
+    }
+}
+
+/// The origin of a filter on a horizontal line, whose box has no height, keeps its distance from the
+/// line, and Use Preview Bounds does not change where the origin plays back.
+#[test]
+fn an_svg_filter_origin_off_a_line_plays_back_at_the_same_distance() {
+    for preview_bounds in [false, true] {
+        let mut s = session_with_doc();
+        s.prefs.use_preview_bounds = preview_bounds;
+        let xml = r##"<filter id="Red"><feFlood flood-color="#ff0000"/></filter>"##;
+        let mut line = |x: f64, y: f64| {
+            let id = s.execute("shape.line", &json!({ "x1": x, "y1": y, "x2": x + 40.0, "y2": y })).unwrap()["id"].as_u64().unwrap();
+            s.execute("effect.apply", &json!({ "ids": [id], "effect": "svg.filter", "item": null, "params": { "xml": xml } })).unwrap();
+            NodeId(id)
+        };
+        let (first, second) = (line(10.0, 50.0), line(110.0, 90.0));
+        let edit = json!({ "ids": [first.0], "index": 0, "item": null, "params": { "origin": [15.0, 30.0] } });
+        s.execute("effect.setParams", &edit).unwrap();
+        let entry = entry_id(&mut s, "effect.setParams");
+        s.execute("select.set", &json!({ "ids": [second.0] })).unwrap();
+        s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+        let [x, y] = filter_origin(&s, second);
+        assert!((x - 115.0).abs() < 1e-6 && (y - 70.0).abs() < 1e-6, "20 pt above the line, not [{x}, {y}] ({preview_bounds})");
+    }
+}
+
+/// An origin that an earlier version saved in two numbers is relative to the box with the stroke while Use Preview
+/// Bounds is on, as it was there. A new one has four numbers, relative to the path alone.
+#[test]
+fn a_saved_svg_filter_origin_of_two_numbers_keeps_its_box() {
+    let recorded = json!([-0.5, -0.5, 0.0, 0.0]);
+    for (preview_bounds, saved, expected) in [
+        (false, json!([-0.5, -0.5]), [10.0, 20.0]),
+        (true, json!([-0.5, -0.5]), [5.0, 15.0]),
+        (false, recorded.clone(), [10.0, 20.0]),
+        (true, recorded.clone(), [10.0, 20.0]),
+    ] {
+        let mut s = session_with_doc();
+        s.prefs.use_preview_bounds = preview_bounds;
+        s.execute("shape.rectangle", &json!({ "x": 10, "y": 20, "width": 40, "height": 40 })).unwrap();
+        s.execute("paint.setStroke", &json!({ "color": "#000000" })).unwrap();
+        s.execute("stroke.set", &json!({ "weight": 10 })).unwrap();
+        let mut step = json!({ "effect": "svg.filter", "params": { "originRel": saved } });
+        crate::cmd::actionstudio::resolve_effect_origin(&s, &mut step);
+        let origin = step["params"]["origin"].as_array().unwrap();
+        let [x, y] = [0, 1].map(|i| origin[i].as_f64().unwrap());
+        let near = (x - expected[0]).abs() < 1e-6 && (y - expected[1]).abs() < 1e-6;
+        assert!(near, "{saved} with Use Preview Bounds {preview_bounds}: [{x}, {y}]");
+        let given = json!({ "params": { "origin": [10.0, 20.0] } });
+        let new = crate::cmd::actionstudio::relative_effect_params(&s, "effect.setParams", &given).unwrap();
+        assert_eq!(new["params"], json!({ "originRel": recorded }), "Use Preview Bounds {preview_bounds}");
+    }
+}
+
+/// Two edits in one undo step that set different parameters of an effect both stay in the list, and a
+/// later value of the same parameter takes the place of the earlier one.
+#[test]
+fn undo_scope_keeps_edits_to_different_effect_parameters() {
+    let mut s = session_with_doc();
+    filtered_square(&mut s, 10.0, 20.0);
+    let before = commands(&mut s).len();
+    let scope = s.begin_undo_scope().unwrap();
+    for params in [json!({ "scale": 2.0 }), json!({ "origin": [15.0, 30.0] }), json!({ "origin": [20.0, 40.0] })] {
+        s.execute("effect.setParams", &json!({ "index": 0, "item": null, "params": params })).unwrap();
+    }
+    s.end_undo_scope(scope, false);
+    assert_eq!(commands(&mut s)[before..], ["effect.setParams", "effect.setParams"]);
+
+    let entries: Vec<_> = s.active().unwrap().action_studio.nodes[before..].iter().map(LiveNode::id).collect();
+    let second = filtered_square(&mut s, 110.0, 70.0);
+    for id in entries {
+        s.execute("actionStudio.play", &json!({ "id": id })).unwrap();
+    }
+    let params = &s.doc().unwrap().doc.node(second).unwrap().appearance.effects[0].params;
+    assert_eq!(params["scale"], json!(2.0));
+    let [x, y] = filter_origin(&s, second);
+    assert!((x - 120.0).abs() < 1e-6 && (y - 90.0).abs() < 1e-6, "the last origin, not [{x}, {y}]");
 }
 
 #[test]
@@ -721,6 +1104,26 @@ fn undo_scope_does_not_coalesce_edits_to_different_objects() {
     s.execute("object.setProps", &json!({ "ids": [b], "opacity": 20.0 })).unwrap();
     s.end_undo_scope(scope, false);
     assert_eq!(commands(&mut s).len(), before + 2, "edits to different ids stay separate entries");
+}
+
+/// Two fills of different mesh points in one undo scope are two entries, and a second fill of the same point replaces
+/// the first.
+#[test]
+fn fills_of_different_mesh_points_in_one_undo_scope_are_two_steps() {
+    let mut s = session_with_doc();
+    let m = s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.mesh.create", &json!({ "rows": 1, "cols": 1 })).unwrap();
+    s.select_tool("mesh", ViewInfo::default()).unwrap();
+    for (second, colors, entries) in [(2, ["#0000ff", "#00ff00"], 2), (1, ["#ff00ff", "#ffff00"], 1)] {
+        let before = commands(&mut s).len();
+        let scope = s.begin_undo_scope().unwrap();
+        for (index, color) in [1, second].into_iter().zip(colors) {
+            s.set_tool_option("meshPoints", &json!([{ "id": m, "index": index }]));
+            s.execute("paint.setFill", &json!({ "color": color })).unwrap();
+        }
+        s.end_undo_scope(scope, false);
+        assert_eq!(commands(&mut s).len(), before + entries, "points 1 and {second}");
+    }
 }
 
 #[test]

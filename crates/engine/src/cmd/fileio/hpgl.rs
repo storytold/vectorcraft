@@ -4,14 +4,16 @@
 
 use craft_geom::Rect;
 use serde_json::Value;
-use vectorcraft_cad::hpgl::write::{DEFAULT_TOLERANCE, MAX_PENS, TOLERANCE_RANGE};
-use vectorcraft_cad::hpgl::{HpglOptions, Origin, ReadError, Version};
-use vectorcraft_doc::Document;
+use vectorcraft_cad::hpgl::write::{DEFAULT_TOLERANCE, MANY_COLORS, MAX_PENS, TOLERANCE_RANGE};
+use vectorcraft_cad::hpgl::{HpglOptions, HpglOutput, Origin, ReadError, Version};
+use vectorcraft_doc::{Document, Node};
 
 use super::super::{Result, bad, number_or, switch_or, text_param};
 use super::reader::{Read, Reading, Source};
 use super::{ArtboardPick, Encoded, FormatOption};
 use crate::EngineError;
+use crate::cmd::links::LinkBase;
+use crate::cmd::place::document::measured_full;
 
 const C: &str = "document.export";
 
@@ -97,6 +99,11 @@ fn parse(p: &Value) -> Result<HpglOptions> {
     Ok(o)
 }
 
+/// Check the HP-GL options in `p` alone, without a document ([`check`] checks the artboards too).
+pub(super) fn check_options(p: &Value) -> Result<()> {
+    parse(p).map(drop)
+}
+
 /// A `#rrggbb` color.
 fn hex(v: &Value) -> Option<[u8; 3]> {
     let s = v.as_str()?.strip_prefix('#').filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()))?;
@@ -105,33 +112,40 @@ fn hex(v: &Value) -> Option<[u8; 3]> {
 }
 
 /// Check the HP-GL options and the artboard choice in `p` for an export of `doc`, as the export
-/// reads them, without exporting (dialogs keep themselves open on an error).
-pub fn check(doc: &Document, p: &Value) -> std::result::Result<(), String> {
+/// reads them, without exporting (dialogs keep themselves open on an error). The files of links are
+/// looked for from `base`, and are read only to measure the bounds of the art.
+pub fn check(doc: &Document, p: &Value, base: LinkBase<'_>) -> std::result::Result<(), String> {
     let run = || -> Result<()> {
         parse(p)?;
-        with_plotted(doc, p, |_, _| Ok(()))
+        let passes = |doc: &Document| with_plotted(doc, p, |_, _| Ok(()));
+        if super::encode::use_artboards(C, p)? == Some(false) { measured_full(doc, base, passes) } else { passes(doc) }
     };
     run().map_err(|e| e.to_string())
 }
 
 /// The pen table an export of `doc` with the options and artboard choice in `p`, and no `pens`,
-/// uses: pen 1's color first, as `#rrggbb` colors. Empty when nothing is plotted; an error when
-/// the options or the artboard choice are refused.
-pub fn automatic_pens(doc: &Document, p: &Value) -> std::result::Result<Vec<String>, String> {
-    let run = || -> Result<Vec<[u8; 3]>> {
-        let mut q = p.clone();
-        if let Some(o) = q.as_object_mut() {
-            o.remove("pens");
-        }
-        // The order the paths are drawn in doesn't change which pen a color gets.
-        let opts = HpglOptions { sort: false, inside_first: false, ..parse(&q)? };
-        with_plotted(doc, &q, |doc, regions| {
-            let plots = vectorcraft_cad::hpgl::export_regions(doc, &opts, &regions).map_err(|e| bad(C, e))?;
-            Ok(plots.first().map(|o| o.pens.clone()).unwrap_or_default())
-        })
-    };
-    let pens = run().map_err(|e| e.to_string())?;
-    Ok(pens.iter().map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")).collect())
+/// uses: pen 1's color first, as `#rrggbb` colors. Placed documents are resolved from `base`, as in
+/// the export. Linked images are not opened. Empty when nothing is plotted; an error when the
+/// options or the artboard choice are refused.
+pub fn automatic_pens(doc: &Document, p: &Value, base: LinkBase<'_>) -> std::result::Result<Vec<String>, String> {
+    measured_full(doc, base, |full| used_pens(full, p)).map(|(pens, _)| pens).map_err(|e| e.to_string())
+}
+
+/// [`automatic_pens`] of `doc`, whose links have their files back, and whether the art has more colors
+/// than a plot has pens.
+pub(super) fn used_pens(doc: &Document, p: &Value) -> Result<(Vec<String>, bool)> {
+    let mut q = p.clone();
+    if let Some(o) = q.as_object_mut() {
+        o.remove("pens");
+    }
+    // The order the paths are drawn in doesn't change which pen a color gets.
+    let opts = HpglOptions { sort: false, inside_first: false, ..parse(&q)? };
+    with_plotted(doc, &q, |doc, regions| {
+        let plots = vectorcraft_cad::hpgl::export_regions(doc, &opts, &regions).map_err(|e| bad(C, e))?;
+        let many = plots.iter().any(|plot| plot.warnings.iter().any(|w| w == MANY_COLORS));
+        let pens = plots.first().map(|plot| plot.pens.as_slice()).unwrap_or_default();
+        Ok((pens.iter().map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")).collect(), many))
+    })
 }
 
 /// Run `f` on the document an export of `doc` with `p` plots and the regions of its plots: with
@@ -146,9 +160,10 @@ fn with_plotted<T>(doc: &Document, p: &Value, f: impl FnOnce(&Document, Vec<Rect
     let doc = &*doc.without_template_sublayers();
     let use_artboards = super::encode::use_artboards(C, p)?;
     let brushes = vectorcraft_brush::BrushLookup::default();
+    let left_out = |n: &Node| vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n);
+    // This measures the art as `doc` holds it and opens no placed files: the callers gave it theirs back.
     if use_artboards == Some(false)
-        && let Some((art, q)) =
-            super::encode::art_page(C, format.id, doc, p, true, |n| vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))?
+        && let Some((art, q)) = super::encode::art_page(C, format.id, doc, p, LinkBase::default(), true, left_out)?
     {
         let (_, regions) = boards(&art, &q, None)?;
         return f(&art, regions);
@@ -181,6 +196,30 @@ fn boards(doc: &Document, p: &Value, use_artboards: Option<bool>) -> Result<(Vec
     Ok((boards, regions))
 }
 
+/// The warning that `out`, the plot of artboard `board` of `doc`, is empty or leaves art out, with the
+/// reasons. `None` for a plot with lines that leaves none out. A document with more than one artboard
+/// has the number of the empty one in it.
+fn left_out_warning(doc: &Document, board: usize, out: &HpglOutput) -> Option<String> {
+    let left_out = out.left_out;
+    let reasons = [
+        (left_out.off, "art off the artboard"),
+        (left_out.hidden, "hidden or non-printing art"),
+        (left_out.unpainted, "art with no visible fill or stroke"),
+    ];
+    let reasons: Vec<&str> = reasons.into_iter().filter(|(holds, _)| *holds).map(|(_, reason)| reason).collect();
+    let list = match reasons.split_last() {
+        None => None,
+        Some((last, [])) => Some((*last).to_string()),
+        Some((last, first)) => Some(format!("{} and {last}", first.join(", "))),
+    };
+    let of = if doc.artboards.len() > 1 { format!(" of artboard {}", board + 1) } else { String::new() };
+    match (out.empty, list) {
+        (true, Some(list)) => Some(format!("the plot{of} is empty: it leaves out {list}")),
+        (true, None) => Some(format!("the plot{of} is empty")),
+        (false, list) => list.map(|list| format!("the plot leaves out {list}")),
+    }
+}
+
 /// Encode `doc` as HP-GL: a plot of the chosen artboard (default the first), or with
 /// `use_artboards` one plot per chosen artboard (default all), with one pen numbering for them all.
 pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>) -> Result<Encoded> {
@@ -188,6 +227,11 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>) -> 
     let (boards, regions) = boards(doc, p, use_artboards)?;
     let plots = vectorcraft_cad::hpgl::export_regions(doc, &opts, &regions).map_err(|e| bad(C, e))?;
     let mut enc = Encoded::default();
+    // An empty plot is reported first: the status bar shows the first warning.
+    let mut left_out: Vec<(bool, String)> =
+        boards.iter().zip(&plots).filter_map(|(b, out)| Some((!out.empty, left_out_warning(doc, *b, out)?))).collect();
+    left_out.sort_by_key(|(drawn, _)| *drawn);
+    enc.add_warnings(left_out.iter().map(|(_, w)| w.as_str()));
     for (b, out) in boards.into_iter().zip(plots) {
         enc.files.push((Some(b), out.bytes));
         for w in out.warnings {

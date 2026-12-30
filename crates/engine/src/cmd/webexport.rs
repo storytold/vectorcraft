@@ -25,7 +25,7 @@ use vectorcraft_render::encode::web::{self, ColorSort};
 use vectorcraft_render::encode::{gif, jpeg, png};
 
 use super::fileinfo::{JPEG_PACKET_TOO_LONG, fits_jpeg, xmp_packet};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, f64_or, has_doc, str_param, switch_or, text_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, recorded_number_or, recorded_switch_or, str_param, switch_or, text_param};
 
 mod markup;
 mod output;
@@ -645,6 +645,34 @@ fn is_builtin(name: &str) -> bool {
     builtin_presets().iter().any(|p| p.name.eq_ignore_ascii_case(name.trim()))
 }
 
+/// The settings `p` asks for: its `preset`, one of `presets` (else `base`), with its settings keys.
+fn settings_over(presets: &[WebPreset], base: &WebSettings, p: &Value) -> std::result::Result<WebSettings, String> {
+    // A saved step with a preset of another type plays without one, as when it was recorded.
+    let start = match p.get("preset").filter(|v| v.is_string() || !(v.is_null() || super::is_reading_saved_step())) {
+        Some(name) => {
+            let name = name.as_str().ok_or_else(|| format!("`{key}` must be a string", key = "preset"))?;
+            let key = name.trim();
+            let preset = presets.iter().find(|q| q.name.eq_ignore_ascii_case(key));
+            &preset.ok_or_else(|| format!("unknown preset `{name}` (see webExport.presets.list)"))?.settings
+        }
+        None => base,
+    };
+    start.merged(p)
+}
+
+/// The extension of the file that a `document.exportForWeb` call with the params `p` writes at its
+/// path, and whether it writes other files beside it: a page with its images, or an image for each
+/// slice of `doc`. `presets` holds the presets `p` can name. Params the export refuses count as the
+/// default settings.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn written_at_path(doc: &Document, presets: &[WebPreset], p: &Value) -> (&'static str, bool) {
+    let settings = settings_over(presets, &WebSettings::default(), p).unwrap_or_default();
+    if settings.output == WebOutput::Html {
+        return ("html", true);
+    }
+    (settings.format.ext(), !settings.without_slices() && !doc.slice_ids().is_empty())
+}
+
 impl Session {
     /// Every Save for Web preset: the built-in ones, then the saved ones.
     pub fn web_presets(&self) -> Vec<WebPreset> {
@@ -655,18 +683,7 @@ impl Session {
 
     /// The settings `p` asks for: its `preset` (else `base`) with its settings keys.
     pub fn web_settings_over(&self, base: &WebSettings, p: &Value) -> std::result::Result<WebSettings, String> {
-        let start = match p.get("preset").and_then(Value::as_str) {
-            Some(name) => {
-                let key = name.trim();
-                self.web_presets()
-                    .into_iter()
-                    .find(|q| q.name.eq_ignore_ascii_case(key))
-                    .ok_or_else(|| format!("unknown preset `{name}` (see webExport.presets.list)"))?
-                    .settings
-            }
-            None => base.clone(),
-        };
-        start.merged(p)
+        settings_over(&self.web_presets(), base, p)
     }
 
     /// The settings of a `document.exportForWeb` call: the defaults (or its preset) with its keys.
@@ -728,6 +745,8 @@ pub struct WebRender {
     pub scale: f64,
     /// The art as measured for `region`, when it follows the art.
     art: Option<Rect>,
+    /// The warning for measuring the image region with clipping paths open.
+    region_warning: Option<&'static str>,
 }
 
 /// Draw what `s` exports of `doc` (template layers left out; on white when the document's
@@ -737,10 +756,10 @@ pub struct WebRender {
 pub fn render(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result::Result<WebRender, String> {
     let doc = doc.without_edit_modes();
     let drawn = doc.without_template_sublayers();
-    let art = art_measured(&drawn, s);
+    let (art, region_warning) = super::rasterfx::with_opened_clip_warning(|| art_measured(&drawn, s));
     let (region, scale) = region_of(&doc, s, art)?;
     let img = draw_area(&drawn, s, rich_black, (region, scale));
-    Ok(WebRender { rgba: img.to_straight(), width: img.width, height: img.height, region, scale, art })
+    Ok(WebRender { rgba: img.to_straight(), width: img.width, height: img.height, region, scale, art, region_warning })
 }
 
 /// Draw `doc`, which has no template sublayers, as [`render`] does, over a region at a scale ([`region`]).
@@ -1170,9 +1189,11 @@ struct Cell<'a> {
 /// The slices of `doc` as laid out for `s` and its image `r`, for [`cells`]: none when `s` saves one
 /// image ([`WebSettings::without_slices`]).
 fn slice_areas(doc: &Document, s: &WebSettings, r: &WebRender) -> Vec<SliceArea> {
+    if s.without_slices() {
+        return vec![];
+    }
     match r.art {
-        _ if s.without_slices() => vec![],
-        Some(art) => doc.slice_layout(|_| Some(art)),
+        Some(art) => doc.without_edit_modes().slice_layout(|_| Some(art)),
         None => vectorcraft_render::encode::output_slice_layout(doc),
     }
 }
@@ -1222,6 +1243,45 @@ fn crop(r: &WebRender, [x0, y0, x1, y1]: [u32; 4]) -> Vec<u8> {
         .collect()
 }
 
+/// The error of an export without a page whose slices are all No Image or HTML Text.
+pub const NO_IMAGE_SLICE: &str = "none of the slices to save is an image: save an HTML page with them";
+
+/// Whether the slice of `c` is written as an image file, rather than as the text of its page cell.
+fn holds_image(doc: &Document, c: &Cell) -> bool {
+    c.area.id.and_then(|id| doc.slice_options(id)).is_none_or(|o| o.kind == SliceKind::Image)
+}
+
+/// Lists the pixel rectangles (`[x0, y0, x1, y1]`) in `r` of the images encoded from `st`'s document for `s`.
+/// The list contains the whole image when `s` saves without slices, or when the document has no slices and
+/// Selected Slices is not chosen. The list excludes a page's copied background file. It is empty when
+/// the page's slices are all No Image or HTML Text. Returns the same errors as export if no chosen slice is
+/// in the image, or if none of the chosen slices is an image and there is no page.
+pub fn image_files(st: &crate::DocState, s: &WebSettings, r: &WebRender) -> std::result::Result<Vec<[u32; 4]>, String> {
+    let areas = slice_areas(&st.doc, s, r);
+    let cells = cells(&areas, &super::slices::selected_slices(&st.doc, &st.selection), s, r)?;
+    if cells.is_empty() {
+        return Ok(vec![[0, 0, r.width, r.height]]);
+    }
+    let files: Vec<[u32; 4]> = cells.iter().filter(|c| holds_image(&st.doc, c)).map(|c| c.px).collect();
+    if files.is_empty() && s.output != WebOutput::Html {
+        return Err(NO_IMAGE_SLICE.into());
+    }
+    Ok(files)
+}
+
+/// The error for an empty or reversed pixel rectangle, or one outside the rendering.
+pub const INVALID_FILE_RECT: &str = "the file rectangle must be nonempty and within the rendering";
+
+/// The size in bytes of the file an export with `s` writes for the pixels `px` (from [`image_files`]) of `r`.
+/// Returns [`INVALID_FILE_RECT`] if `px` is empty, reversed, or outside `r`.
+pub fn file_size(doc: &Document, r: &WebRender, px: [u32; 4], s: &WebSettings) -> std::result::Result<usize, String> {
+    let [x0, y0, x1, y1] = px;
+    if x0 >= x1 || y0 >= y1 || x1 > r.width || y1 > r.height {
+        return Err(INVALID_FILE_RECT.into());
+    }
+    Ok(optimize(doc, &file_pixels(r, px), x1 - x0, y1 - y0, s)?.bytes.len())
+}
+
 /// What an export writes, by name relative to its folder.
 pub struct WebFile {
     /// The whole image, rather than a slice's, the page or a background.
@@ -1240,7 +1300,7 @@ pub struct WebFiles {
     pub drawn: (Rect, f64),
     /// The areas of the document that the images show.
     pub shown: Vec<Rect>,
-    /// What the page could not write as the settings say.
+    /// Approximate bounds and parts of the page that could not be written as requested.
     pub warnings: Vec<String>,
 }
 
@@ -1258,6 +1318,7 @@ pub fn export_files(
     stem: &str,
     when: [i64; 6],
 ) -> std::result::Result<WebFiles, String> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let html = s.output == WebOutput::Html;
     if html && s.output_settings.images_folder.to_lowercase() == format!("{stem}.html").to_lowercase() {
         return Err(format!("outputSettings.imagesFolder `{}` is the page's own name", s.output_settings.images_folder));
@@ -1265,7 +1326,7 @@ pub fn export_files(
     // Read first: a background file that cannot be used stops the export before the drawing.
     let background = if html { s.output_settings.read_background().map_err(|e| e.to_string())? } else { None };
     let r = render(doc, s, rich_black)?;
-    let areas = slice_areas(doc, s, &r);
+    let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(|| slice_areas(doc, s, &r));
     let cells = cells(&areas, selected, s, &r)?;
     let mut names = Names::new(doc, s, when);
     let mut images = vec![];
@@ -1295,10 +1356,11 @@ pub fn export_files(
         }
     }
     if images.is_empty() && !html {
-        return Err("none of the slices to save is an image: save an HTML page with them".into());
+        return Err(NO_IMAGE_SLICE.into());
     }
     let mut files = vec![];
-    let mut warnings = vec![];
+    let slice_warning = slice_warning.filter(|_| cells.iter().any(|c| c.area.id.is_none()));
+    let mut warnings: Vec<String> = r.region_warning.or(slice_warning).into_iter().map(str::to_owned).collect();
     if html {
         let copied = background.map(|(name, bytes)| {
             let name = names.background(&name);
@@ -1321,7 +1383,8 @@ pub struct WebExportFiles {
 }
 
 impl Session {
-    /// Prepare and journal the export without writing any output file.
+    /// Prepare and journal the export without writing any output file. The caller checks the files against
+    /// [`portal_grants_only`](super::fileio::portal_grants_only) before it writes them.
     pub fn prepare_web_export(&mut self, params: &Value) -> Result<WebExportFiles> {
         self.web_hand_off = Some(None);
         let result = self.execute(C, params);
@@ -1335,6 +1398,30 @@ impl Session {
 /// The exports note the value they used in the journal, so a replay draws black as the first run did.
 fn rich_black(s: &Session, p: &Value, cmd: &str) -> Result<bool> {
     switch_or(p, "richBlack", s.prefs.black_output == "rich", cmd)
+}
+
+/// The folder an export writes its images into. When the export made the folder and no file went
+/// into it, as when the page could not be written, dropping this removes the folder again.
+struct ImagesFolder {
+    path: String,
+    made: bool,
+}
+
+impl ImagesFolder {
+    /// The folder at `path`, made when nothing is there.
+    fn make(path: String) -> Result<Self> {
+        let made = super::fileio::create_dir_noted(&path)?;
+        Ok(Self { path, made })
+    }
+}
+
+impl Drop for ImagesFolder {
+    fn drop(&mut self) {
+        if self.made && crate::file_access::check_write(&self.path).is_ok() {
+            // Fails, as it should, for a folder that holds a file.
+            let _ = std::fs::remove_dir(&self.path);
+        }
+    }
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1377,12 +1464,12 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if settings.output == WebOutput::Html {
         settings.output_settings.keep_background(dir, &targets).map_err(|e| bad(C, e))?;
     }
-    super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
     if let Some(slot) = &mut s.web_hand_off {
         let reply = json!({"path": targets.first(), "files": targets, "bytes": total, "width": width, "height": height, "warnings": warnings});
         *slot = Some(WebExportFiles { files: files.into_iter().zip(targets).map(|(f, path)| (path, f.bytes)).collect(), reply });
         return Ok(Value::Null);
     }
+    super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
     let replaced = super::fileio::replaced(s.replace_check.as_ref(), targets.iter().map(String::as_str));
     if !replaced.is_empty() {
         return Ok(super::fileio::replaces_reply(&replaced));
@@ -1391,9 +1478,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(source) = &lossy {
         super::fileio::check_files_not_lossy_overwrite(source, targets.iter().map(String::as_str), C)?;
     }
-    if let Some((folder, _)) = files.iter().find_map(|f| f.name.split_once('/')) {
-        super::fileio::create_dir(&format!("{dir}{folder}"))?;
-    }
+    let folder = files.iter().find_map(|f| f.name.split_once('/')).map(|(folder, _)| format!("{dir}{folder}"));
+    let _images = folder.map(ImagesFolder::make).transpose()?;
     let mut written = vec![];
     for (f, target) in files.iter().zip(targets) {
         if !super::fileio::write_export_file(&target, &f.bytes, s.replace_check.as_ref(), lossy.as_ref().map(|source| (source, C)))? {
@@ -1475,8 +1561,9 @@ fn render_with_warnings<T>(render: impl FnOnce() -> std::result::Result<T, Strin
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     const P: &str = "document.exportForWeb.preview";
+    let image = recorded_switch_or(p, "image", false, P)?;
     let settings = s.web_settings(p).map_err(|e| bad(P, e))?;
-    let kbps = f64_or(p, "kbps", 56.6);
+    let kbps = recorded_number_or(p, "kbps", 56.6, P)?;
     if !(kbps.is_finite() && kbps > 0.0) {
         return Err(bad(P, format!("kbps must be a positive number, not {kbps}")));
     }
@@ -1498,7 +1585,7 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
             .collect();
         out["mappedToTransparent"] = o.mapped.iter().map(|c| json!(hex(*c))).collect();
     }
-    if bool_or(p, "image", false) {
+    if image {
         out["dataBase64"] = json!(vectorcraft_format::base64_encode(&o.bytes));
     }
     Ok(out)
@@ -1531,7 +1618,8 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     let contours = super::rasterfx::contour_counts();
     let (r, mut warnings) = render_with_warnings(|| render(doc, settings, rich)).map_err(|e| bad(cmd, e))?;
     let look_up = count_images || slice.is_some();
-    let areas = if look_up { slice_areas(doc, settings, &r) } else { vec![] };
+    let measured = || if look_up { slice_areas(doc, settings, &r) } else { vec![] };
+    let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(measured);
     let cells = if look_up {
         let selected = super::slices::selected_slices(doc, &st.selection);
         cells(&areas, &selected, settings, &r).map_err(|e| bad(cmd, e))?
@@ -1542,8 +1630,10 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
         (false, _) => 0,
         // The whole image.
         (true, true) => 1,
-        (true, false) => cells.iter().filter(|c| c.area.id.and_then(|id| doc.slice_options(id)).is_none_or(|o| o.kind == SliceKind::Image)).count(),
+        (true, false) => cells.iter().filter(|c| holds_image(doc, c)).count(),
     };
+    let automatic = slice.is_some_and(|n| cells.iter().any(|c| c.area.number as u64 == n && c.area.id.is_none()));
+    warnings.extend(r.region_warning.or(slice_warning.filter(|_| automatic)));
     let mut written = r.region;
     let o = match slice {
         Some(n) => {
@@ -1760,7 +1850,7 @@ impl Trials<'_> {
         self.used += 1;
         let mut out = 0usize;
         for &px in self.files {
-            let n = optimize(self.doc, &file_pixels(self.r, px), px[2] - px[0], px[3] - px[1], s)?.bytes.len();
+            let n = file_size(self.doc, self.r, px, s)?;
             out = if self.each { out.max(n) } else { out.saturating_add(n) };
         }
         Ok(Some(out))
@@ -1972,11 +2062,10 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let uncut_before = uncut_strokes();
     let contours = super::rasterfx::contour_counts();
     let (r, mut warnings) = render_with_warnings(|| render(doc, &settings, rich)).map_err(|e| bad(O, e))?;
-    let areas = slice_areas(doc, &settings, &r);
+    let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(|| slice_areas(doc, &settings, &r));
     let selected = super::slices::selected_slices(doc, &st.selection);
     let cells = cells(&areas, &selected, &settings, &r).map_err(|e| bad(O, e))?;
-    let image_cells: Vec<&Cell> =
-        cells.iter().filter(|c| c.area.id.and_then(|id| doc.slice_options(id)).is_none_or(|o| o.kind == SliceKind::Image)).collect();
+    let image_cells: Vec<&Cell> = cells.iter().filter(|c| holds_image(doc, c)).collect();
     let picked: Vec<&Cell> = match (scope, slice) {
         ("currentSlice", Some(n)) => {
             let c = image_cells.iter().find(|c| c.area.number as u64 == n);
@@ -1987,6 +2076,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => image_cells,
     };
+    warnings.extend(r.region_warning.or(slice_warning.filter(|_| picked.iter().any(|c| c.area.id.is_none()))));
     let written: Vec<Rect> = if cells.is_empty() { vec![r.region] } else { picked.iter().map(|c| c.area.rect.intersect(r.region)).collect() };
     warnings.extend(written_contour_warnings(doc, &settings, rich, (r.region, r.scale), &written, contours));
     warnings.extend(written_strokes_warning(doc, &written, uncut_before));
@@ -2001,7 +2091,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     const S: &str = "webExport.settings";
-    let base = if bool_or(p, "reset", false) { WebSettings::default() } else { s.last_web_settings() };
+    let base = if recorded_switch_or(p, "reset", false, S)? { WebSettings::default() } else { s.last_web_settings() };
     let next = s.web_settings_over(&base, p).map_err(|e| bad(S, e))?;
     next.output_settings.check_kept(p).map_err(|e| bad(S, e))?;
     if p.as_object().is_some_and(|o| !o.is_empty()) {
@@ -2035,7 +2125,7 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     let keys = Value::Object(keys);
     let settings = s.web_settings_over(&base, &keys).map_err(|e| bad(S, e))?;
     settings.output_settings.check_kept(&keys).map_err(|e| bad(S, e))?;
-    let name = match str_param(p, "newName").map(str::trim) {
+    let name = match super::recorded_text(p, "newName", S)?.map(str::trim) {
         Some("") => return Err(bad(S, "`newName` is empty")),
         Some(n) if is_builtin(n) || saved_index(&s.prefs.web_export_presets, n).is_some_and(|i| Some(i) != at) => {
             return Err(bad(S, format!("a preset named `{n}` exists")));

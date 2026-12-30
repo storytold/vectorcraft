@@ -27,6 +27,27 @@ fn rect(x: i64) -> Value {
 }
 
 #[test]
+fn a_script_file_rejects_the_stroke_weight_that_a_saved_action_limits() {
+    let mut s = doc();
+    let id = s.execute("shape.rectangle", &rect(0)["params"]).unwrap()["id"].as_u64().unwrap();
+    let params = json!({"ids": [id], "weight": 1001});
+    let dir = vectorcraft_testkit::TempDir::new("script-stroke-limit");
+    let path = dir.join("stroke.js");
+    std::fs::write(&path, format!("vc.run('stroke.set', {params});")).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_labels(&s);
+    let error = s.execute("script.run", &json!({"path": path})).unwrap_err().to_string();
+    assert!(error.contains("`weight` must be"), "{error}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_labels(&s), undo);
+
+    let actions = set(&[("Stroke", vec![json!({"command": "stroke.set", "params": params})])]);
+    run_with(&mut s, "app.doScript('Stroke', 'Set');", &actions).unwrap();
+    let stroke = s.doc().unwrap().doc.node(crate::NodeId(id)).unwrap().appearance.stroke_width();
+    assert_eq!(stroke, 1000.0);
+}
+
+#[test]
 fn do_script_plays_every_step_as_one_undo_step_with_the_script() {
     let mut s = doc();
     let before = undo_labels(&s);
@@ -60,6 +81,33 @@ fn do_script_remembers_the_paint_of_each_standalone_step_of_a_batch_run() {
     run_with(&mut s, "app.doScript('Paint', 'Set');", &actions).unwrap();
     assert_ne!(s.last_gradient, before);
     assert_eq!(s.last_solid.to_hex(), "#ff0000");
+}
+
+/// A step that names the art of an earlier step acts on the art of this run, also when that step is
+/// a recorded batch, whose steps play one by one. Without that step the call throws.
+#[test]
+fn do_script_gives_a_step_the_art_an_earlier_step_made() {
+    let marked = |mut step: Value| {
+        step["params"][action_art::MADE_ART] = json!(["m"]);
+        step
+    };
+    let hidden = |count: usize, place: usize| {
+        let picked = json!({"/id": format!("m:{place}/{count}")});
+        json!({"command": "layer.setProps", "params": {"id": 1, "name": "New", action_art::PICKED_ART: picked}})
+    };
+    let batch = json!({"command": "command.batch", "params": {"commands": [rect(0), rect(50)]}});
+    let actions =
+        set(&[("One", vec![marked(rect(0)), hidden(1, 0)]), ("Batch", vec![marked(batch), hidden(2, 0)]), ("Missing", vec![rect(0), hidden(1, 0)])]);
+    let names = |s: &Session| -> Vec<bool> {
+        let layers = &s.active().unwrap().doc.layers;
+        layers[0].children().unwrap().iter().map(|node| node.name.as_deref() == Some("New")).collect()
+    };
+    let mut s = doc();
+    run_with(&mut s, "app.doScript('One', 'Set'); app.doScript('Batch', 'Set');", &actions).unwrap();
+    assert_eq!(names(&s), [true, true, false]);
+    let error = caught(&mut s, "app.doScript('Missing', 'Set')", &actions);
+    assert!(error.contains("a step that did not run before it"), "{error}");
+    assert_eq!(names(&s), [true, true, false, false], "the steps before it stay done");
 }
 
 #[test]

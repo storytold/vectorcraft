@@ -350,11 +350,10 @@ pub(super) fn outlines(app: &VectorcraftApp, st: &DocState) -> Vec<Outlined> {
 /// The spine of each selected blend, or of the blend a selected key object belongs to, with the blend's id.
 fn blend_spines(st: &DocState) -> Vec<(NodeId, PathData)> {
     let is_blend = |id: &NodeId| st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. }));
-    let mut seen: Vec<NodeId> = vec![];
+    let mut seen: HashSet<NodeId> = HashSet::new();
     let mut spines = vec![];
     for id in &st.selection.objects {
-        let Some(blend) = [Some(*id), st.doc.parent_of(*id)].into_iter().flatten().find(is_blend).filter(|b| !seen.contains(b)) else { continue };
-        seen.push(blend);
+        let Some(blend) = [Some(*id), st.doc.parent_of(*id)].into_iter().flatten().find(is_blend).filter(|b| seen.insert(*b)) else { continue };
         let Some(NodeKind::Blend { children, spec }) = st.doc.node(blend).map(|n| &n.kind) else { continue };
         if let Some((path, _)) = vectorcraft_doc::live::blend_spine(children, spec) {
             spines.push((blend, path));
@@ -626,14 +625,15 @@ fn by_key<K: Copy + Eq + Hash, V>(listed: impl IntoIterator<Item = (K, Vec<V>)>)
 /// Highlighting: the object a click of the selection tools would pick, unless the click keeps the selection (the
 /// object, or with the Selection tool selected art inside it, is selected) or the object has too many points.
 /// None while the view moves (`still` false), under Snap to Grid or Pixel Preview, with a tool that is busy or is not
-/// a selection tool, and with the preference off. `tool` is the tool whose marks show ([`super::shown_tool`]): while
+/// a selection tool, and with the preference off. Shared Points, whose click picks no object, marks the edges under the
+/// pointer itself. `tool` is the tool whose marks show ([`super::shown_tool`]): while
 /// Cmd is held, the selection tool a press borrows.
 pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, zoom: f64, still: bool) -> Option<Hovered> {
     let (view, prefs) = (&app.ui.view, &app.session.prefs);
     if !still || !prefs.allow_snapping || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
         return None;
     }
-    if app.session.tool_busy() || !vectorcraft_tools::catalog::is_selection_tool(tool) {
+    if app.session.tool_busy() || tool == vectorcraft_tools::shared::ID || !vectorcraft_tools::catalog::is_selection_tool(tool) {
         return None;
     }
     let hit = selection_hit_at(app, at, zoom)?;
@@ -1660,6 +1660,41 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         }
     } else if kind != BodyKind::Pane && app.hover_doc.is_none() {
         app.canvas.hover_outline.clear();
+    }
+    if kind == BodyKind::Live
+        && current
+        && app.ui.find_replace_art_panel.highlight_active
+        && app.ui.find_replace_art_panel.highlighted_doc == Some(st.uid)
+        && app.ui.find_replace_art_panel.highlighted_revision == st.revision
+        && !app.ui.find_replace_art_panel.highlighted_ids.is_empty()
+    {
+        let hides = view_hides(app);
+        let symbols = st.doc.symbol_boxes();
+        let resolved: Vec<_> = app
+            .ui
+            .find_replace_art_panel
+            .highlighted_ids
+            .iter()
+            .take(crate::panels::find_replace_art::HIGHLIGHT_LIMIT)
+            .filter_map(|&raw| drawn_object(&st.doc, NodeId(raw)))
+            .collect();
+        let mut combined = craft_geom::BezPath::new();
+        if too_many_anchors(resolved.iter().map(|n| &**n), hides) {
+            for node in &resolved {
+                if let Some(b) = node.geometric_bounds_with(&symbols) {
+                    combined.extend(bounds_path(b));
+                }
+            }
+        } else {
+            for node in &resolved {
+                combined.extend(node_outline(node, &symbols, hides));
+            }
+        }
+        if !combined.elements().is_empty() {
+            HoverOutline::new("Find match highlight", Some(HoverShape::Path(combined)))
+                .color(DataColor::new(Color32::from_rgb(255, 140, 0)))
+                .show_at(ui, rect);
+        }
     }
     let view = view_key(app, st, tool, tool_points);
     if st.selection.is_empty() && st.selection.key.is_none() && st.selection.key_anchor.is_none() {

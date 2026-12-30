@@ -72,6 +72,7 @@ use vectorcraft_flatten::placed::{clip_paints, clip_path, limit_placed};
 pub(super) use vectorcraft_flatten::placed::{copies, holds_art};
 use vectorcraft_import::psdsource::PsdSource;
 use vectorcraft_pdf::CropTo;
+use vectorcraft_render::effects::ClipRoom;
 use vectorcraft_text_import::{doc, docx, rtf, text};
 
 use super::clipboard::{layer_has_look, layer_looks};
@@ -108,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Place…",
             ["File"],
             Some("Cmd+Shift+P"),
-            "{path | name | dataBase64 (a file's path, or its name with its bytes), link?: true (a raster image keeps its file's path; a VectorCraft document at path becomes one locked placed document showing artboard `page`, linked to the file and read again when it changes (links.update; saving it in this app updates it at once), drawn as vectors in every output; so does a PDF/.ai page at path, showing its `crop` box, unless password or textAs: \"outlines\" is given, and an EPS file, a PostScript file or a PostScript .ai at path, showing the art false gives; false: an editable copy of its art, as from dataBase64; other files are embedded), text?: {characterSet?: \"unicode\" (UTF-8, or UTF-16 with a byte-order mark, or without one by dataset.import's rule: an even length, at least half of its two-byte units holding a NUL byte, the byte order that reads a line break, valid UTF-16 with no NUL character; other bytes as the platform's 8-bit set) | \"ansi\" (the platform's 8-bit set) | \"shiftJis\" | \"gb2312\" (read as GBK) | \"chineseBig5\" | \"cyrillic\" (windows-1251, x-mac-cyrillic on mac) | \"gb18030\" | \"greek\" (windows-1253) | \"turkish\" (windows-1254) | \"baltic\" (windows-1257) | \"centralEuropean\" (windows-1250) (the WHATWG Encoding Standard's decoders: a byte-order mark is read as ordinary bytes, a malformed sequence as U+FFFD), platform?: \"windows\" (ANSI is Windows-1252) | \"mac\" (ANSI is Mac Roman), removeLineReturns?: false (each block of lines becomes one paragraph; blank lines end paragraphs), removeParagraphReturns?: false (drop blank lines), replaceSpaces?: n (runs of n ≥ 2 spaces become a tab)} (a .txt file, placed as area type filling rect, the replaced object's bounds, or else the artboard less a 36 pt margin), template?: false (onto a new locked template layer below the current layer), parent?: id (a shown, unlocked layer or group: the art goes on top of its contents; default: where new art goes; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, a group inside one or inside a graph, an image that would go first in a group named Image Trace, and parent with replace or template; art that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused where it would go into an Intertwine group, with replace too), replace?: false (swap the one selected object, keeping its stacking place and transform; an image changed by Perspective Distort or Free Distort keeps its corners, which a raster image or a DCS file's image fills, with its file's clipping path drawn through them, and other files but text are refused; no at/rect; refused while an object of a symbol instance's art is selected), at?: [x, y] center (default: the first artboard's center. Placement rejects transformed geometry beyond the destination document's coordinate limit on either axis (±4,000,000 pt on a standard canvas or ±1,000,000,000 pt on an infinite canvas), including geometry retained outside a crop frame and geometry placed on a template layer, before changing the document), rect?: [x, y, width, height] fit inside; aspect kept (wins over at), page?: 1 (PDF/.ai page, or a native document's artboard), crop?: \"crop\" (clipped to that page or artboard, default; an SVG, only when given: framed and clipped by its viewBox, else by its art's bounds) | \"bounding\" (the bounds of the art that shows, with its strokes and effects, as an export measures them: hidden objects and guides left out, and, except for an SVG, DXF, DWG or HP-GL file, what the own fills, strokes and effects of a top-level layer that does not clip add) | \"art\" | \"trim\" | \"bleed\" | \"media\" (a PDF page's boxes), password? (an encrypted PDF), textAs?: \"text\" | \"outlines\" (what a PDF page's text becomes. Horizontal lines whose ActualText cannot reproduce the painted glyphs in the kept font come in as outlines with a warning, and so do lines whose see-through glyphs overlap and show through each other in the file; where only see-through strokes overlap, over opaque fills with ActualText or over fills that come in as type apart from them, they stay type with a warning that they can look different (with ActualText, that they are over all its fills), but with ActualText and more than eight stroke opacities on a line it can still come in as outlines. With outlines, type of a .ai file saved without PDF compatibility, other than a PostScript one, that would look different as outlines stays type, with a warning), textAsDefault?: \"text\" | \"outlines\" (without textAs: what the text of a PDF placed embedded becomes, unless the PDF carries an editor's copy of its art or a VectorCraft document; it does not embed a linked page; the app sends its pdfTextAs preference), textAsDefaultForAi?: false (true applies textAsDefault to an embedded .ai PDF page when editing artwork was not restored), layers?: false (a PSD or PSB file: true embeds its layers as one group named after the file, read as document.open reads them: an image for each layer (a path for a solid color shape that stores no pixels) and a group for each layer group, with the layer's name, visibility, opacity, blend mode and opacity mask, at the place its merged image would take and clipped to the canvas when layers, hidden ones included, reach past it; never linked: link is then false unless given, and link: true is refused; a file without layers is embedded as its merged image, and so are one whose layers are all left out and one whose layers can't be read, with a warning; in Last Document State, supported printing spot channels use the merged image even when layers are requested), hiddenLayers?: false (with layers: true, the hidden layers come in hidden instead of being left out; refused without it), layerComp?: a layer comp's id or name (with layers: true, the layers come in as that comp of the file records them, as document.open reads it; refused without it, for a file that isn't a PSD file and for a comp the file doesn't list), importSlices?: bool (a PSD or PSB file: its slices become user slices, moved and scaled with the placed art, in the same undo step; default true when the file is embedded, false when it is linked, and true with link is refused; slices the file generated automatically are left out), legacyNameEncoding?: the code page of the names in the editing data of a .ai or an EPS (as document.open takes it), dxf?: {…the DXF options of document.open} (a .dxf drawing: fit fills the artboard under at, else the first; fitted or uncentred art lands with its drawing's artboard on that artboard, else it is centred on at), showImportOptions?: true (in the app, a text file without text, a DXF drawing without dxf, a PSD or PSB file embedded without layers (with two layers or more, or with slices) and a PDF with several pages or a password and no page ask for those options first, and an encrypted PDF given page and no password asks for its password; false places them with the options last confirmed, a PDF on page 1 (or page), and asks only an encrypted PDF's password), importer?: \"plugin.<id>\" (an importer plug-in whose manifest sets place, see document.formats: it reads the file, which must have an extension it lists, also one a built-in format reads; without importer, a file no built-in format reads, by its content or its extension, is read by the first such importer by id that lists its extension; it is given the file, at most 128 MiB, with _context.mode \"place\", and its visible layers' objects (all objects without layers), guides left out, are placed as one group named after the file, from the bottom layer upward in each layer's listed order (returned object order without layers), embedded whatever link says), params?: {…} (the importer's own parameters, see plugin.info)} → {ids, name, format, linked, width, height, warnings, image?: the id of the image of a DCS file or PSD/PSB file placed in a clip group, which the Links commands take, slices?: [the ids of the user slices a PSD file brought in]}. A PSD or PSB file that names a clipping path places in a clip group of that path (even-odd), as does its merged image in document.open. Raster images come in at 100% of their physical size (the file's ppi, else 72); SVG, DXF, HP-GL (.plt, .hpgl, .hgl, .hpg; each page in its own place in rows; placed at its size, the pages that would pass the destination canvas's coordinate limit where the group goes (centered on at, else the first artboard's center, or where replace puts it) are left out from the first such page on, with a warning; with rect, every page), PDF/.ai, EMF/WMF and PICT (.pct, .pic, .pict; clipped to the picture's frame; a PICT with blending modes has Isolate Blending on), EPS (clipped to its bounding box; as document.open reads it), a .ai saved without PDF compatibility (from its editing data, as document.open reads it: the art of the layers that show on artboard `page`, clipped to that artboard unless crop is \"bounding\") and native documents as one group, with the images, symbols, patterns, swatches and brushes they use and the graph designs their graphs name (a top-level layer that clips or has an opacity, blend mode, knockout, fill, stroke, effect or opacity mask of its own becomes a group with it, inside that group; other layers give their objects); in a document in CMYK mode the RGB colors of such a group become CMYK through its color settings, as edit.paste brings them (a linked placed document or page keeps its file's colors). A DCS file (an EPS file with one program per printing plate, DCS 1.0 or 2.0) is placed only from its path with link (else an error, as are document.open and links.embed): one linked image of its plates mixed into CMYK, clipped by the clipping path its composite is drawn through, its spot plates added as spot swatches in the process equivalents the file gives (a swatch of the same name is kept, with a warning); print separations and Separations Preview show each plate on its own ink, and plate files of their own are read from its folder. One undo step; selects what it placed (unless on a template layer); never touches the clipboard. The reported geometric size of placed SVG art uses its visible group members. A clip containing only hidden art adds no size unless its clipping path paints or a containing group's own fill or stroke above 0% opacity paints the frame. A clip holding shown art adds its whole clipping frame, so the size can be larger than the visible art; hidden members stay editable and an explicit crop uses its frame. A PNG, JPEG, GIF or WebP image whose pixels can't be read (a file cut short) is an error, and nothing is placed. An embedded RGB or CMYK image whose file embeds a profile other than the document's follows edit.colorSettings' policy for its colors: off (and preserveNumbers for CMYK) keeps its color numbers and leaves the profile out, convert converts its pixels into the document's profile with the intent and bpc, and preserveEmbedded keeps it as its file has it; one that can't be changed (an unusable profile) is left as it is, with a warning. The opaque layers of a CMYK PSD or PSB file placed with layers follow it too, unless they are merged. Its other layers, a CMYK PSD, PSB or TIFF image with transparency and an RGB PSD or PSB file are read as RGB without their profile, an AVIF file and a gray or CMYK JPEG 2000 file are converted to sRGB through their own when they are read, and the policies leave them all as they are. An RGB JPEG 2000 or HEIC file keeps its RGB profile and follows them. A linked image keeps its file's pixels, with a warning when a policy would change it: links.embed applies the policy",
+            "{path | name | dataBase64 (a file's path, or its name with its bytes), link?: true (a raster image keeps its file's path; a VectorCraft document at path becomes one locked placed document showing artboard `page`, linked to the file and read again when it changes (links.update; saving it in this app updates it at once), drawn as vectors in every output; so does a PDF/.ai page at path, showing its `crop` box, unless password or textAs: \"outlines\" is given, and an EPS file, a PostScript file or a PostScript .ai at path, showing the art false gives; false: an editable copy of its art, as from dataBase64; other files are embedded), text?: {characterSet?: \"unicode\" (UTF-8, or UTF-16 with a byte-order mark, or without one by dataset.import's rule: an even length, at least half of its two-byte units holding a NUL byte, the byte order that reads a line break, valid UTF-16 with no NUL character; other bytes as the platform's 8-bit set) | \"ansi\" (the platform's 8-bit set) | \"shiftJis\" | \"gb2312\" (read as GBK) | \"chineseBig5\" | \"cyrillic\" (windows-1251, x-mac-cyrillic on mac) | \"gb18030\" | \"greek\" (windows-1253) | \"turkish\" (windows-1254) | \"baltic\" (windows-1257) | \"centralEuropean\" (windows-1250) (the WHATWG Encoding Standard's decoders: a byte-order mark is read as ordinary bytes, a malformed sequence as U+FFFD), platform?: \"windows\" (ANSI is Windows-1252) | \"mac\" (ANSI is Mac Roman), removeLineReturns?: false (each block of lines becomes one paragraph; blank lines end paragraphs), removeParagraphReturns?: false (drop blank lines), replaceSpaces?: n (runs of n ≥ 2 spaces become a tab)} (a .txt file, placed as area type filling rect, the replaced object's bounds, or else the artboard less a 36 pt margin), template?: false (onto a new locked template layer below the current layer), parent?: id (a shown, unlocked layer or group: the art goes on top of its contents; default: where new art goes; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, a group inside one or inside a graph, an image that would go first in a group named Image Trace, and parent with replace or template; art that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused where it would go into an Intertwine group, with replace too), replace?: false (swap the one selected object, keeping its stacking place and transform; an image changed by Perspective Distort or Free Distort keeps its corners, which a raster image or a DCS file's image fills, with its file's clipping path drawn through them, and other files but text are refused; no at/rect; refused while an object of a symbol instance's art is selected), at?: [x, y] center (default: the first artboard's center. Placement rejects transformed geometry beyond the destination document's coordinate limit on either axis (±4,000,000 pt on a standard canvas or ±1,000,000,000 pt on an infinite canvas), including geometry retained outside a crop frame and geometry placed on a template layer, before changing the document), rect?: [x, y, width, height] fit inside; aspect kept (wins over at), page?: 1 (PDF/.ai page, or a native document's artboard), crop?: \"crop\" (clipped to that page or artboard, default; an SVG, only when given: framed and clipped by its viewBox, else by its art's bounds) | \"bounding\" (the bounds of the art that shows, with its strokes and effects, as an export measures them: hidden objects and guides left out, and, except for an SVG, DXF, DWG or HP-GL file, what the own fills, strokes and effects of a top-level layer that does not clip add) | \"art\" | \"trim\" | \"bleed\" | \"media\" (a PDF page's boxes), password? (an encrypted PDF), textAs?: \"text\" | \"outlines\" (what a PDF page's text becomes. Horizontal lines whose ActualText cannot reproduce the painted glyphs in the kept font come in as outlines with a warning, and so do lines whose see-through glyphs overlap and show through each other in the file; where only see-through strokes overlap, over opaque fills with ActualText or over fills that come in as type apart from them, they stay type with a warning that they can look different (with ActualText, that they are over all its fills), but with ActualText and more than eight stroke opacities on a line it can still come in as outlines. With outlines, type of a .ai file saved without PDF compatibility, other than a PostScript one, that would look different as outlines stays type, with a warning), textAsDefault?: \"text\" | \"outlines\" (without textAs: what the text of a PDF placed embedded becomes, unless the PDF carries an editor's copy of its art or a VectorCraft document; it does not embed a linked page; the app sends its pdfTextAs preference), textAsDefaultForAi?: false (true applies textAsDefault to an embedded .ai PDF page when editing artwork was not restored), layers?: false (a PSD or PSB file: true embeds its layers as one group named after the file, read as document.open reads them: an image for each layer (a path for a solid color shape that stores no pixels) and a group for each layer group, with the layer's name, visibility, opacity, blend mode and opacity mask, at the place its merged image would take and clipped to the canvas when layers, hidden ones included, reach past it; never linked: link is then false unless given, and link: true is refused; a file without layers is embedded as its merged image, and so are one whose layers are all left out and one whose layers can't be read, with a warning; in Last Document State, supported printing spot channels use the merged image even when layers are requested), hiddenLayers?: false (with layers: true, the hidden layers come in hidden instead of being left out; refused without it), layerComp?: a layer comp's id or name (with layers: true, the layers come in as that comp of the file records them, as document.open reads it; refused without it, for a file that isn't a PSD file and for a comp the file doesn't list), importSlices?: bool (a PSD or PSB file: its slices become user slices, moved and scaled with the placed art, in the same undo step; default true when the file is embedded, false when it is linked, and true with link is refused; slices the file generated automatically are left out), legacyNameEncoding?: the code page of the names in the editing data of a .ai or an EPS (as document.open takes it), dxf?: {…the DXF options of document.open} (a .dxf drawing: fit fills the artboard under at, else the first; fitted or uncentred art lands with its drawing's artboard on that artboard, else it is centred on at), showImportOptions?: true (in the app, a text file without text, a DXF drawing without dxf, a PSD or PSB file embedded without layers (with two layers or more, or with slices) and a PDF with several pages or a password and no page ask for those options first, and an encrypted PDF given page and no password asks for its password; false places them with the options last confirmed, a PDF on page 1 (or page), and asks only an encrypted PDF's password), importer?: \"plugin.<id>\" (an importer plug-in whose manifest sets place, see document.formats: it reads the file, which must have an extension it lists, also one a built-in format reads; without importer, a file no built-in format reads, by its content or its extension, is read by the first such importer by id that lists its extension; it is given the file, at most 128 MiB, with _context.mode \"place\", and its visible layers' objects (all objects without layers), guides left out, are placed as one group named after the file, from the bottom layer upward in each layer's listed order (returned object order without layers), embedded whatever link says), params?: {…} (the importer's own parameters, see plugin.info)} → {ids, name, format, linked, width, height, warnings, image?: the id of the image of a DCS file or PSD/PSB file placed in a clip group, which the Links commands take, slices?: [the ids of the user slices a PSD file brought in]}. A PSD or PSB file that names a clipping path places in a clip group of that path (even-odd), as does its merged image in document.open. Raster images come in at 100% of their physical size (the file's ppi, else 72); SVG, DXF, HP-GL (.plt, .hpgl, .hgl, .hpg; each page in its own place in rows; placed at its size, the pages that would pass the destination canvas's coordinate limit where the group goes (centered on at, else the first artboard's center, or where replace puts it) are left out from the first such page on, with a warning; with rect, every page), PDF/.ai, EMF/WMF and PICT (.pct, .pic, .pict; clipped to the picture's frame; a PICT with blending modes has Isolate Blending on, with a transfer-color warning in CMYK documents), EPS (clipped to its bounding box; as document.open reads it), a .ai saved without PDF compatibility (from its editing data, as document.open reads it: the art of the layers that show on artboard `page`, clipped to that artboard unless crop is \"bounding\") and native documents as one group, with the images, symbols, patterns, swatches and brushes they use and the graph designs their graphs name (a top-level layer that clips or has an opacity, blend mode, knockout, fill, stroke, effect or opacity mask of its own becomes a group with it, inside that group; other layers give their objects); in a document in CMYK mode the RGB colors of such a group become CMYK through its color settings, as edit.paste brings them (a linked placed document or page keeps its file's colors). A DCS file (an EPS file with one program per printing plate, DCS 1.0 or 2.0) is placed only from its path with link (else an error, as are document.open and links.embed): one linked image of its plates mixed into CMYK, clipped by the clipping path its composite is drawn through, its spot plates added as spot swatches in the process equivalents the file gives (a swatch of the same name is kept, with a warning); print separations and Separations Preview show each plate on its own ink, and plate files of their own are read from its folder. One undo step; selects what it placed (unless on a template layer); never touches the clipboard. The reported geometric size of placed SVG art uses its visible group members. A clip containing only hidden art adds no size unless its clipping path paints or a containing group's own fill or stroke above 0% opacity paints the frame. A clip holding shown art adds its whole clipping frame, so the size can be larger than the visible art; hidden members stay editable and an explicit crop uses its frame. A PNG, JPEG, GIF or WebP image whose pixels can't be read (a file cut short) is an error, and nothing is placed. An embedded RGB or CMYK image whose file embeds a profile other than the document's follows edit.colorSettings' policy for its colors: off (and preserveNumbers for CMYK) keeps its color numbers and leaves the profile out, convert converts its pixels into the document's profile with the intent and bpc, and preserveEmbedded keeps it as its file has it; one that can't be changed (an unusable profile) is left as it is, with a warning. The opaque layers of a CMYK PSD or PSB file placed with layers follow it too, unless they are merged. Its other layers, a CMYK PSD, PSB or TIFF image with transparency and an RGB PSD or PSB file are read as RGB without their profile, an AVIF file and a gray or CMYK JPEG 2000 file are converted to sRGB through their own when they are read, and the policies leave them all as they are. An RGB JPEG 2000 or HEIC file keeps its RGB profile and follows them. A linked image keeps its file's pixels until links.embed applies the policy. In an RGB document, a linked CMYK image shows its inks through the profile its file embeds under convert as under preserveEmbedded. A warning says when embedding it can change the colors it shows",
             has_doc,
             place
         ),
@@ -252,14 +253,16 @@ fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms, path: Option<&
     let notes = fileio::dxfimport::missing_image_notes(&links.missing);
     let source = |id: NodeId| paths.get(&id).and_then(|path| named.get(path)).into_iter().flatten().copied();
     let restored = super::links::give_back(src, &was, source, &mut links, true, path);
-    *nodes = std::mem::take(&mut src.layers).into_iter().map(Arc::unwrap_or_clone).collect();
-    if restored.is_empty() {
-        return false;
-    }
+    let layers = std::mem::take(&mut src.layers);
+    let natural = (!restored.is_empty()).then(|| restored_image_bounds(src, &layers));
+    *nodes = layers.into_iter().map(Arc::unwrap_or_clone).collect();
+    let Some((natural, approximated)) = natural else { return false };
     // A restored image can have a clipping path, which its placeholder is drawn without.
-    let natural = placed_bounds(&src.without_template_sublayers().symbol_boxes(), nodes, false);
-    if let Some(natural) = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0) {
+    if let Some(natural) = natural {
         loaded.natural = natural;
+    }
+    if approximated && !loaded.warnings.iter().any(|w| w == OPENED_CLIP_BOUNDS) {
+        loaded.warnings.push(OPENED_CLIP_BOUNDS.into());
     }
     // Two files of one name in different folders have the same note: one is dropped for each file given back.
     let mut dropped: HashMap<String, usize> = HashMap::new();
@@ -736,6 +739,14 @@ impl KeptFile {
         }
     }
 
+    /// The same file for a later read, which goes on when it is gone from its path by then.
+    fn detached(self) -> Self {
+        match self {
+            Self::OnDisk(file) => Self::OnDisk(Arc::new(file.again_without_path())),
+            bytes => bytes,
+        }
+    }
+
     fn given(&self) -> Given<'_> {
         match self {
             Self::Bytes(bytes) => Given::Bytes(bytes),
@@ -921,13 +932,50 @@ fn image_art(name: String, format: &'static Format, src: PlacedFile<'_>, p: &Val
     Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link, board: None })
 }
 
+/// The bytes that page `page` (1-based) of the PDF, `.ai` or `.ait` file `name` (`file`) is read from: the
+/// parts that the page needs of a file on disk, kept in `excerpt`, or all of the file, also when an earlier
+/// read left it in memory.
+fn page_bytes<'b>(
+    name: &str,
+    format: &Format,
+    file: FileSource<'b>,
+    page: usize,
+    opts: &LoadOptions,
+    excerpt: &'b mut Option<Arc<Vec<u8>>>,
+    cmd: &str,
+) -> Result<fileio::FileBytes<'b>> {
+    if matches!(file, FileSource::File(file) if file.is_held_whole()) {
+        return fileio::FileBytes::whole(file);
+    }
+    if let Some(parts) = fileio::page_to_place(name, format, file, page, opts, excerpt)? {
+        return fileio::FileBytes::whole(parts);
+    }
+    document::held(&fileio::file_name(name), file, cmd)
+}
+
+/// The bytes of the file on disk `file` named `name` that File › Place reads its page `page` (zero-based)
+/// from, for [`pdf_preview_document`]. A file whose parts can't be told apart is read whole once, and
+/// `file` holds it from then on.
+pub fn pdf_page_bytes(name: &str, file: &fileio::OpenFile, page: usize, opts: &LoadOptions) -> Result<Arc<Vec<u8>>> {
+    let format = fileio::detect(name, file.head())
+        .filter(|_| document::is_pdf(name, file.head()))
+        .ok_or_else(|| bad(PLACE, format!("`{}` is not a PDF", fileio::file_name(name))))?;
+    let page = page.checked_add(1).ok_or_else(|| bad(PLACE, "page must be a whole number from 1"))?;
+    let source = FileSource::File(file);
+    let mut excerpt = None;
+    let read = page_bytes(name, format, source, page, opts, &mut excerpt, PLACE);
+    // A file that changed while it was read is the error, whatever the reader made of it.
+    source.finish()?;
+    read.map(|bytes| match bytes {
+        fileio::FileBytes::Shared(bytes) => Arc::clone(bytes),
+        fileio::FileBytes::Borrowed(bytes) => Arc::new(bytes.to_vec()),
+    })
+}
+
 /// Page `page` of the PDF, `.ai` or `.ait` file `src`, embedded.
 fn pdf_page(name: String, format: &'static Format, src: PlacedFile<'_>, page: usize, mut opts: LoadOptions, cmd: &str) -> Result<Loaded> {
     let mut excerpt = None;
-    let file = match fileio::page_to_place(src.name, format, src.file, page, &opts, &mut excerpt)? {
-        Some(parts) => fileio::FileBytes::whole(parts)?,
-        None => document::held(&name, src.file, cmd)?,
-    };
+    let file = page_bytes(src.name, format, src.file, page, &opts, &mut excerpt, cmd)?;
     // Without `textAs`, `textAsDefault` decides the text of a PDF the reader opens that carries neither
     // an editor's copy of its art nor a VectorCraft document ([`LoadOptions::text_as_for`]); the file
     // read for that check is the one the page is read from.
@@ -1036,11 +1084,12 @@ fn place_vector(p: &Value, cmd: &str, name: String, read: VectorRead, page: usiz
         let bounds = if frame.is_none() { placed_bounds(&symbols, &nodes, matches!(format.id, "svg" | "svgz")) } else { None };
         (nodes, frame, bounds)
     } else {
-        let n = doc.artboards.len();
-        let pages = if n == 1 { "page" } else { "pages" };
-        let board = doc.artboards.get(page - 1).map(|a| a.rect).ok_or_else(|| bad(cmd, format!("page {page}: `{name}` has {n} {pages}")))?;
+        let board = doc.artboards.get(page - 1).map(|a| a.rect).ok_or_else(|| no_page(cmd, page, &name, doc.artboards.len()))?;
         // An EPS file's art is whatever lies on the artboard.
-        let (nodes, bounds) = on_artboard(&symbols, &layers, board, crop);
+        let (nodes, bounds, approximated) = on_artboard(&symbols, &layers, board, crop);
+        if approximated {
+            warnings.push(OPENED_CLIP_BOUNDS.into());
+        }
         (nodes, crop.then_some(board), bounds)
     };
     let natural = clip.or(bounds).filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| no_art(cmd, &format!("`{name}`"), &warnings))?;
@@ -1336,11 +1385,12 @@ pub(crate) fn pdf_art(
     // The page placed is a PDF import's only one, with one layer; the editing data's art is
     // whatever lies on the artboard.
     let index = if alone { index } else { 0 };
-    let n = doc.artboards.len();
-    let pages = if n == 1 { "page" } else { "pages" };
-    let board = doc.artboards.get(index).map(|a| a.rect).ok_or_else(|| bad(cmd, format!("page {page}: `{name}` has {n} {pages}")))?;
+    let board = doc.artboards.get(index).map(|a| a.rect).ok_or_else(|| no_page(cmd, page, &name, doc.artboards.len()))?;
     let pages = if alone { &layers[..] } else { layers.get(index..=index).unwrap_or_default() };
-    let (nodes, bounds) = on_artboard(&symbols, pages, board, !bounding);
+    let (nodes, bounds, approximated) = on_artboard(&symbols, pages, board, !bounding);
+    if approximated {
+        warnings.push(OPENED_CLIP_BOUNDS.into());
+    }
     let clip = (!bounding).then_some(board);
     let frame = clip.or(bounds);
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
@@ -1350,31 +1400,34 @@ pub(crate) fn pdf_art(
 
 /// A thumbnail document of the requested zero-based page, with the same artwork and frame as File Place.
 /// A `file` the caller shares is read without a copy of it.
+/// If a page in the file can't be read, this returns the error File Place gives when it reads that page.
 pub fn pdf_preview_document<'a>(
     name: &str,
     file: impl Into<fileio::FileBytes<'a>>,
     path: Option<&str>,
     page: usize,
     opts: &fileio::LoadOptions,
-) -> Option<Document> {
+) -> Result<Document> {
+    const C: &str = "file.place";
+    let page_number = page.checked_add(1).ok_or_else(|| bad(C, "page must be a whole number from 1"))?;
     let art = pdf_art(
         name,
         (file.into(), None, true),
         Some(super::links::LinkBase::file(path)),
-        page.checked_add(1)?,
+        page_number,
         opts.clone(),
         opts.crop == CropTo::Bounding,
-        "file.place",
-    )
-    .ok()?;
+        C,
+    )?;
     let mut doc = art.doc;
-    let mut board = doc.artboards.get(if art.editing_data { page } else { 0 })?.clone();
+    let board = doc.artboards.get(if art.editing_data { page } else { 0 });
+    let mut board = board.ok_or_else(|| bad(C, "the document has no artboards"))?.clone();
     board.rect = art.frame;
     doc.artboards = vec![board];
     let layer = doc.add_layer(None);
-    doc.children_mut(Some(layer)).ok()?.extend(art.nodes.into_iter().map(Arc::new));
+    doc.children_mut(Some(layer))?.extend(art.nodes.into_iter().map(Arc::new));
     // The frame is measured without these sublayers.
-    Some(match doc.without_template_sublayers() {
+    Ok(match doc.without_template_sublayers() {
         Cow::Owned(drawn) => drawn,
         Cow::Borrowed(_) => doc,
     })
@@ -1396,6 +1449,92 @@ fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
     vectorcraft_render::encode::drawn_layout_bounds(symbols, &n)
 }
 
+/// Opens groups and layers in `n` whose clipping paths make copies so they show all their members.
+/// Keeps each path as an ordinary member in place ([`opened_clip`]), or keeps clipping by its region while
+/// `room` holds the copies where an effect places the art by its box. `painted`: whether a layer around `n`
+/// paints its shape. Returns whether any changed.
+fn open_copied_clips(n: &mut Arc<Node>, painted: bool, room: &ClipRoom) -> bool {
+    vectorcraft_render::effects::open_copied_clips(n, painted, room, &|painted, clip| opened_clip(painted, clip))
+}
+
+/// Clipping path `clip` to measure as an ordinary member once it is open: without its copies, unless it paints
+/// or a group or layer that holds it paints its shape (`painted`). The placed art draws those copies.
+fn opened_clip(painted: bool, clip: &Node) -> Node {
+    use vectorcraft_render::effects::{clip_without_copies, drawn_clip};
+    drawn_clip(painted, clip).unwrap_or_else(|| clip_without_copies(clip))
+}
+
+/// The warning for a frame measured with clipping paths open ([`on_artboard`]).
+const OPENED_CLIP_BOUNDS: &str = "Placement bounds were approximated with clipping paths open because their copies exceeded the object limit";
+
+/// A document that a placement is measured in, before and after its copying clips are open.
+struct OpenedClips {
+    before: Document,
+    opened: Document,
+    /// What the regions of clipping paths in the objects placed can still be made of.
+    room: ClipRoom,
+}
+
+impl OpenedClips {
+    /// Opens copying clips in the symbols and placed files used to measure placement.
+    fn new(doc: &Document, layers: &[Arc<Node>]) -> Self {
+        let mut doc = doc.clone();
+        doc.layers = layers.to_vec();
+        let before = doc.with_placed_art().into_owned();
+        let room = ClipRoom::new(vectorcraft_doc::live::max_generated());
+        let opened = vectorcraft_render::effects::layers_with_open_clips(&before, layers, &room, &|painted, clip| opened_clip(painted, clip));
+        Self { before, opened, room }
+    }
+}
+
+/// Opens copying clips in the art and resources used to measure a placement.
+struct PlacementMeasure {
+    clips: Option<OpenedClips>,
+}
+
+impl PlacementMeasure {
+    fn new(doc: &Document, layers: &[Arc<Node>], past: bool) -> Self {
+        Self { clips: past.then(|| OpenedClips::new(doc, layers)) }
+    }
+
+    /// The boxes of the symbols with copying clips open. `None` when the clips stay as they are.
+    fn symbols(&self) -> Option<SymbolBoxes<'_>> {
+        self.clips.as_ref().map(|clips| clips.opened.symbol_boxes())
+    }
+
+    /// The bounds of what `n` draws, with `n` added to `framed` when it draws something. `painted` as in
+    /// [`open_copied_clips`].
+    fn frame(&self, symbols: &SymbolBoxes, n: Arc<Node>, painted: bool, framed: &mut Vec<Arc<Node>>) -> Option<Rect> {
+        let bounds = exported_bounds(symbols, self.art(&n, painted))?;
+        framed.push(n);
+        Some(bounds)
+    }
+
+    /// Whether the bounds of the `framed` objects were measured with a clip open.
+    fn approximates(&self, framed: Vec<Arc<Node>>) -> bool {
+        self.clips.as_ref().is_some_and(|clips| vectorcraft_render::encode::shows_copied_clip(&clips.before, framed))
+    }
+
+    fn art(&self, n: &Arc<Node>, painted: bool) -> Arc<Node> {
+        let Some(clips) = &self.clips else { return n.clone() };
+        let mut art = n.clone();
+        open_copied_clips(&mut art, painted, &clips.room);
+        art
+    }
+}
+
+/// Measures the placement frame after restoring its linked images. The last value is as in [`on_artboard`].
+fn restored_image_bounds(doc: &Document, layers: &[Arc<Node>]) -> (Option<Rect>, bool) {
+    let drawn = doc.without_template_sublayers();
+    let past = vectorcraft_render::effects::clip_copies_pass_limit(&drawn, layers);
+    let measure = PlacementMeasure::new(&drawn, layers, past);
+    let symbols = measure.symbols().unwrap_or_else(|| drawn.symbol_boxes());
+    let mut framed = vec![];
+    let bounds = layers.iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure.frame(&symbols, n.clone(), false, &mut framed)));
+    let bounds = bounds.filter(|r| r.width() > 0.0 || r.height() > 0.0);
+    (bounds, bounds.is_some() && measure.approximates(framed))
+}
+
 /// The placeable art of `layers` that lies on `board`, as [`layer_objects`] gives it, and without
 /// `cropped` the bounds of what its objects draw. An object lies on it when its drawn bounds
 /// ([`exported_bounds`]) do, or, for an object that draws nothing, its visual bounds. A clipping
@@ -1403,40 +1542,60 @@ fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
 /// strokes or effects draw: they can fit the bounds of all its objects and draw on `board` from
 /// beside it. The bounds leave out what those fills, strokes and effects of a layer that doesn't
 /// clip add: the size of a linked file placed at its art's bounds is stored, and other bounds would
-/// scale its art.
-fn on_artboard(symbols: &SymbolBoxes, layers: &[Arc<Node>], board: Rect, cropped: bool) -> (Vec<Node>, Option<Rect>) {
-    let on_board = |n: &Arc<Node>| {
-        let b = exported_bounds(symbols, Arc::clone(n)).or_else(|| n.visual_bounds_with(symbols));
+/// scale its art. When the copies in the clipping paths do not fit in the limit on generated objects,
+/// objects are measured with those paths open ([`open_copied_clips`]); the last value is whether an
+/// object that the bounds hold shows such a path.
+fn on_artboard(symbols: &SymbolBoxes, layers: &[Arc<Node>], board: Rect, cropped: bool) -> (Vec<Node>, Option<Rect>, bool) {
+    let past = vectorcraft_render::effects::clip_copies_pass_limit(symbols.document(), layers);
+    on_artboard_with_clip_limit(symbols, layers, board, cropped, past)
+}
+
+/// Measures placeable art with copying clips open when `past` is true.
+fn on_artboard_with_clip_limit(
+    symbols: &SymbolBoxes,
+    layers: &[Arc<Node>],
+    board: Rect,
+    cropped: bool,
+    past: bool,
+) -> (Vec<Node>, Option<Rect>, bool) {
+    let measure = PlacementMeasure::new(symbols.document(), layers, past);
+    let opened_symbols = measure.symbols();
+    let symbols = opened_symbols.as_ref().unwrap_or(symbols);
+    let on_board = |n: &Arc<Node>, painted: bool| {
+        let n = measure.art(n, painted);
+        let b = exported_bounds(symbols, n.clone()).or_else(|| n.visual_bounds_with(symbols));
         b.is_some_and(|b| b.intersect(board).area() > 0.0 || board.contains(b.origin()))
     };
-    let (mut art, mut bounds) = (vec![], None);
+    let (mut art, mut bounds, mut framed) = (vec![], None, vec![]);
     for layer in layers.iter().filter(|l| placeable(l)) {
         let clips = matches!(layer.kind, NodeKind::Layer { clip: true, .. });
         let paints = layer.appearance.paints_members() || layer.appearance.effects.iter().any(|e| e.visible);
+        // The copies of a clipping path whose shape the layer paints draw, though nothing else paints them.
+        let painted = layer.appearance.items.iter().any(vectorcraft_render::effects::draws);
         let nodes = if clips || (cropped && paints) {
-            if !on_board(layer) {
+            if !on_board(layer, false) {
                 continue;
             }
             layer_objects(layer, false)
         } else {
             let mut kept = Node::clone(layer);
             if let Some(children) = kept.children_mut() {
-                children.retain(on_board);
+                children.retain(|c| on_board(c, painted));
             }
             layer_objects(&Arc::new(kept), false)
         };
         if !cropped {
             let drawn = if !clips && layer_looks(layer) {
                 let objects = nodes.iter().flat_map(|group| group.children().into_iter().flatten());
-                objects.fold(None, |acc, n| craft_geom::union_opt(acc, exported_bounds(symbols, Arc::clone(n))))
+                objects.fold(None, |acc, n| craft_geom::union_opt(acc, measure.frame(symbols, n.clone(), painted, &mut framed)))
             } else {
-                shown_bounds(symbols, &nodes)
+                nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure.frame(symbols, Arc::new(n.clone()), false, &mut framed)))
             };
             bounds = craft_geom::union_opt(bounds, drawn);
         }
         art.extend(nodes);
     }
-    (art, bounds)
+    (art, bounds, measure.approximates(framed))
 }
 
 /// The placeable art of the top-level layer `layer`, without guides ([`art_with_guides`]): its
@@ -1989,6 +2148,7 @@ impl PlaceJob {
             self.reads_path = self.file.is_some();
         }
         let (loaded, psd, inks) = self.decode()?;
+        self.file = self.file.take().map(KeptFile::detached);
         if !given && inks.is_none() && loaded.format.id != "hpgl" {
             self.first = self.file.take().filter(|_| loaded.board.is_some());
         }
@@ -2107,34 +2267,6 @@ fn lost_images(first: &Art, second: &Art, path: Option<&str>) -> bool {
 }
 
 impl PlaceRead {
-    /// The art fitted into `room` when its natural size is wider or higher than that, as `rect` fits it. Art that fits
-    /// already keeps its size, and so does a place that says where or in whose place the art goes (`at`, `rect`,
-    /// `replace`). An HP-GL plot is measured with every page, also those that [`PlaceJob::read`] left out at the canvas's
-    /// edge, and is read again for that. An error when it can't be, or when the work is canceled.
-    pub fn shrunk_into(mut self, room: Rect) -> Result<Self> {
-        let is_larger = |natural: Rect| natural.width() > room.width() || natural.height() > room.height();
-        let placed = self.job.old.is_some() || ["at", "rect"].iter().any(|key| self.job.params.get(key).is_some_and(|v| !v.is_null()));
-        let plot = self.loaded.format.id == "hpgl";
-        if placed || !(plot || is_larger(self.loaded.natural)) {
-            return Ok(self);
-        }
-        self.job.params["rect"] = json!([room.x0, room.y0, room.width(), room.height()]);
-        if plot {
-            // With `rect` the reader keeps every page, as it does when the journal is replayed.
-            crate::cancel::check()?;
-            let (loaded, psd, inks) = self.job.decode()?;
-            crate::cancel::check()?;
-            if is_larger(loaded.natural) {
-                self.reader_warnings = loaded.warnings.len();
-                self.psd_uses_cmyk_context = psd.uses_cmyk_context;
-                (self.loaded, self.slices, self.inks) = (loaded, psd.slices, inks);
-            } else if let Some(params) = self.job.params.as_object_mut() {
-                params.remove("rect");
-            }
-        }
-        Ok(self)
-    }
-
     /// This read of a file that holds `bytes` from now on: what decoding it again reads (tests).
     #[cfg(test)]
     pub(crate) fn with_file_now(mut self, bytes: Vec<u8>) -> Self {
@@ -2212,8 +2344,8 @@ impl PlaceRead {
         match &mut self.loaded.art {
             Art::Image(img, _) => {
                 let note = if linked {
-                    let shown = policies.choose_shown_profile(img).filter(|note| fileio::keep_policy_note(note, &self.loaded.warnings));
-                    policies.linked_note(&img.blob).or(shown)
+                    let shown = policies.choose_linked_profile(img).filter(|note| fileio::keep_policy_note(note, &self.loaded.warnings));
+                    shown.or_else(|| policies.linked_note(&img.blob))
                 } else {
                     let (made, note) = policies.embedded(img.clone())?;
                     if made.key != img.key {
@@ -2286,10 +2418,20 @@ impl Session {
     /// the art is placed against the artboard under `at` as it is when [`Session::place_read`]
     /// places it.
     pub fn prepare_place(&self, params: &Value) -> Result<PlaceJob> {
-        let spec = super::find_command(PLACE).ok_or_else(|| super::params::unknown_command(PLACE))?;
-        super::params::check_file_values(PLACE, spec.params, params)?;
+        self.check_place_files(PLACE, params)?;
         has_doc(self).map_err(|why| EngineError::Disabled(PLACE.into(), why))?;
         prepare(self, params)
+    }
+
+    /// Checks the types of the files that `params` give the place command `id`. A saved step that is played can hold a
+    /// key the command no longer reads, which passes as it does when the command runs.
+    fn check_place_files(&self, id: &str, params: &Value) -> Result<()> {
+        let spec = super::find_command(id).ok_or_else(|| super::params::unknown_command(id))?;
+        if self.replaying() {
+            super::params::check_saved_file_values(id, spec.params, params)
+        } else {
+            super::params::check_file_values(id, spec.params, params)
+        }
     }
 
     /// Run `file.place` with the params of `read` as a command (checked and journaled as any
@@ -2412,6 +2554,11 @@ impl Session {
 fn no_art(cmd: &str, what: &str, warnings: &[String]) -> EngineError {
     let none = format!("{what} has no art to place");
     bad(cmd, if warnings.is_empty() { none } else { format!("{none}: {}", warnings.join("; ")) })
+}
+
+/// The error of command `cmd` for `page`, which the file `name` with `n` pages does not have.
+fn no_page(cmd: &str, page: usize, name: &str, n: usize) -> EngineError {
+    if n == 1 { bad(cmd, format!("page {page}: `{name}` has {n} page")) } else { bad(cmd, format!("page {page}: `{name}` has {n} pages")) }
 }
 
 fn place(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2707,6 +2854,9 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             let depth = into.and_then(|p| d.ancestry(p)).map_or(1, |up| up.len() + 1);
             limit_placed(d, &mut node, depth, &mut warnings)?;
         }
+        if format == "pict" && node.isolate && d.color_mode == vectorcraft_doc::ColorMode::Cmyk {
+            warnings.push("PICT transfer modes can change colors in a CMYK document".into());
+        }
         let symbols = d.symbol_boxes();
         let size = if measure_svg_art {
             svg_measurement_art(&node, false).and_then(|art| art.transform_bounds_in(&symbols, Affine::IDENTITY, false))
@@ -2936,8 +3086,7 @@ impl Session {
     /// `params` → what reads the files ([`QueueJob::read`]; on the
     /// desktop the Place dialog's OK with several files does this off the UI thread).
     pub fn prepare_place_queue(&self, params: &Value) -> Result<QueueJob> {
-        let spec = super::find_command(QUEUE).ok_or_else(|| super::params::unknown_command(QUEUE))?;
-        super::params::check_file_values(QUEUE, spec.params, params)?;
+        self.check_place_files(QUEUE, params)?;
         has_doc(self).map_err(|why| EngineError::Disabled(QUEUE.into(), why))?;
         check_switches(params, &["link", "template", "layers", "hiddenLayers", "importSlices"], QUEUE)?;
         check_numbers(params, &["thumbnail"], QUEUE)?;
@@ -3136,6 +3285,219 @@ mod tests {
     use vectorcraft_doc::Appearance;
 
     use super::*;
+
+    /// Placement uses open copying clips for the artboard query and the frame when copies exceed the limit.
+    #[test]
+    fn placement_opens_copying_clips_for_bounds_past_the_limit() {
+        let mut doc = Document::new(200.0, 100.0);
+        let paint = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let mut clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        clip.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: json!({"moveH": 25, "copies": 2}),
+            visible: true,
+        });
+        let extent = Rect::new(0.0, 0.0, 100.0, 10.0);
+        let member = Node::path(doc.alloc_id(), shapes::rectangle(extent), paint.clone());
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip), Arc::new(member)]);
+        group.set_clips(true);
+        let outside = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(120.0, 0.0, 130.0, 10.0)), paint);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, group.clone()).unwrap();
+        doc.insert(Some(layer), 1, outside).unwrap();
+
+        let symbols = doc.symbol_boxes();
+        let board = Rect::new(50.0, 0.0, 60.0, 10.0);
+        let placed = |cropped| on_artboard_with_clip_limit(&symbols, &doc.layers, board, cropped, true);
+        assert_eq!(placed(false), (vec![group.clone()], Some(extent), true));
+        assert_eq!(placed(true), (vec![group], None, false));
+    }
+
+    /// Opening a marked clipping path keeps its fill, the copies that the fill paints and its place among the
+    /// members. An artboard that only a copy meets takes the group.
+    #[test]
+    fn placement_keeps_the_only_fill_on_the_board_when_opening_a_clip() {
+        let mut doc = Document::new(200.0, 100.0);
+        let extent = Rect::new(20.0, 0.0, 30.0, 10.0);
+        let fill = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let mut clip = Node::path(doc.alloc_id(), shapes::rectangle(extent), fill);
+        clip.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: json!({"moveH": 25, "copies": 2}),
+            visible: true,
+        });
+        clip.set_clipping_path(true);
+        let hidden = |id, x| {
+            let mut n = Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default());
+            n.visible = false;
+            n
+        };
+        let before = hidden(doc.alloc_id(), 60.0);
+        let after = hidden(doc.alloc_id(), 80.0);
+        let order = [before.id, clip.id, after.id];
+        let copying = clip.appearance.effects.clone();
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(before), Arc::new(clip), Arc::new(after)]);
+        group.set_clips(true);
+        doc.insert(Some(doc.layers[0].id), 0, group.clone()).unwrap();
+
+        // The copies lie at 45 and 70 pt, where the other artboards are.
+        for board in [extent, Rect::new(45.0, 0.0, 55.0, 10.0), Rect::new(72.0, 0.0, 78.0, 10.0)] {
+            let placed = |cropped| on_artboard_with_clip_limit(&doc.symbol_boxes(), &doc.layers, board, cropped, true);
+            let (art, bounds, opened) = placed(false);
+            assert_eq!((art, opened), (vec![group.clone()], true), "{board:?}");
+            let bounds = bounds.unwrap();
+            assert!((bounds.x0 - 20.0).abs() < 1e-6 && (bounds.x1 - 80.0).abs() < 1e-6, "{bounds:?}");
+            assert_eq!(placed(true), (vec![group.clone()], None, false), "{board:?}");
+        }
+        let mut measured = Arc::new(group);
+        assert!(open_copied_clips(&mut measured, false, &ClipRoom::new(100)));
+        assert!(!measured.clips());
+        let members = measured.children().unwrap();
+        assert_eq!(members.iter().map(|n| n.id).collect::<Vec<_>>(), order);
+        assert!(!members[1].is_clipping_path());
+        assert_eq!(members[1].appearance.effects, copying);
+    }
+
+    /// The copies of a clipping path without paint count when its group, or one around that, paints its shape,
+    /// and only then.
+    #[test]
+    fn placement_keeps_the_copies_of_a_clip_that_its_group_paints() {
+        let fill = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let mut clip = Node::path(NodeId(1), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), Appearance::default());
+        let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 25, "copies": 2}), visible: true };
+        clip.appearance.effects.push(copies.clone());
+        let plain = Appearance::default();
+        for (look, around, kept) in [(&fill, &plain, vec![copies.clone()]), (&plain, &fill, vec![copies]), (&plain, &plain, vec![])] {
+            let mut group = Node::group(NodeId(2), vec![Arc::new(clip.clone())]);
+            group.appearance = look.clone().into();
+            group.set_clips(true);
+            let mut outer = Node::group(NodeId(3), vec![Arc::new(group)]);
+            outer.appearance = around.clone().into();
+            let mut outer = Arc::new(outer);
+            assert!(open_copied_clips(&mut outer, false, &ClipRoom::new(100)));
+            let group = &outer.children().unwrap()[0];
+            assert_eq!(group.children().unwrap()[0].appearance.effects, kept);
+        }
+    }
+
+    /// An artboard that only a copy of a clipping path reaches keeps the clip group when its layer paints the
+    /// shape of that path, and not otherwise.
+    #[test]
+    fn placement_keeps_a_clip_group_whose_copies_its_layer_paints_on_the_artboard() {
+        let fill = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let mut doc = Document::new(200.0, 100.0);
+        let mut clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), Appearance::default());
+        let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 25, "copies": 2}), visible: true };
+        clip.appearance.effects.push(copies);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip)]);
+        group.set_clips(true);
+        let id = group.id;
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        // The second copy lies at 70 pt.
+        let board = Rect::new(72.0, 0.0, 78.0, 10.0);
+        for (look, kept) in [(fill, vec![id]), (Appearance::default(), vec![])] {
+            Arc::make_mut(&mut doc.layers[0]).appearance = look.into();
+            let (art, ..) = on_artboard_with_clip_limit(&doc.symbol_boxes(), &doc.layers, board, false, true);
+            let mut groups = vec![];
+            art.iter().for_each(|n| n.walk(&mut |n| groups.extend(n.clips().then_some(n.id))));
+            assert_eq!(groups, kept);
+        }
+    }
+
+    /// The frame counts as approximate only when an object in it shows a clip that was opened: not one in a
+    /// hidden layer or a hidden object, nor a Repeat source that no placement draws or in a Repeat without
+    /// placements.
+    #[test]
+    fn placement_bounds_are_approximate_only_when_an_opened_clip_is_shown() {
+        let mut doc = Document::new(200.0, 100.0);
+        let extent = Rect::new(0.0, 0.0, 100.0, 10.0);
+        let fill = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let square = |id| Node::path(id, shapes::rectangle(extent), fill.clone());
+        // Without paint, so that no copies are measured.
+        let mut clip = Node::path(doc.alloc_id(), shapes::rectangle(extent), Appearance::default());
+        for _ in 0..4 {
+            clip.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: json!({"moveH": 25, "copies": 100}),
+                visible: true,
+            });
+        }
+        let mut clipped = Node::group(doc.alloc_id(), vec![Arc::new(clip), Arc::new(square(doc.alloc_id()))]);
+        clipped.set_clips(true);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(clipped.clone()) });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+        let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", Default::default());
+        text.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Clipped"), Default::default())];
+        let inline = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let (layer, plain) = (doc.layers[0].id, square(doc.alloc_id()));
+        doc.insert(Some(layer), 0, plain).unwrap();
+
+        let file = vectorcraft_doc::PlacedDocument {
+            link: LinkInfo::new("clipped.vectorcraft"),
+            key: "placed-with-opened-clip".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![48]);
+        let art = Node::group(NodeId(0), vec![Arc::new(clipped.clone())]);
+        vectorcraft_doc::placed_document::prime(&file, blob.bytes.clone(), (Document::new(100.0, 100.0), art, Rect::new(0.0, 0.0, 100.0, 100.0)));
+        doc.images.insert(file.key.clone(), blob);
+        let file = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(file)));
+
+        // A Template Repeat that draws one of its two sources.
+        let mut repeat = |plain: &str, copied: &str| {
+            let named = |n: Node, name: &str| Arc::new(Node { name: Some(name.into()), ..n });
+            let sources = vec![named(square(doc.alloc_id()), plain), named(clipped.clone(), copied)];
+            let mut r = vectorcraft_doc::RepeatSpec::repeater(sources, Arc::new(square(doc.alloc_id())));
+            let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut r.kind else { panic!("expected a Repeater") };
+            grid.geometry = vectorcraft_doc::repeater::RepeaterGeometry::Template;
+            let area = vectorcraft_doc::repeater_template::TemplateArea { name: "Shown".into(), bounds: extent };
+            grid.template = vectorcraft_doc::repeater_template::RepeaterTemplate::new(vec![area]).map(Box::new);
+            Node::new(doc.alloc_id(), NodeKind::Repeat(r))
+        };
+        let (plain_shown, copied_shown) = (repeat("Shown", "Unused"), repeat("Unused", "Shown"));
+
+        // A Repeater with an empty boundary places nothing.
+        let empty = Node::path(doc.alloc_id(), craft_geom::PathData::default(), Appearance::default());
+        let unplaced = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(clipped.clone())], Arc::new(empty));
+        assert_eq!(unplaced.instances(Some(&doc)), 0);
+        let unplaced = Node::new(doc.alloc_id(), NodeKind::Repeat(unplaced));
+
+        // The steps of a blend can show a hidden member of a key.
+        let member = Node { visible: false, ..clipped.clone() };
+        let key = Node::group(doc.alloc_id(), vec![Arc::new(square(doc.alloc_id())), Arc::new(member)]);
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let children = vec![Arc::new(key), Arc::new(square(doc.alloc_id()))];
+        let blended = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+
+        let shown = [(clipped, true), (instance, true), (inline, true), (file, true), (copied_shown, true), (blended, true)];
+        for (shown, copied) in shown.into_iter().chain([(plain_shown, false), (unplaced, false)]) {
+            let within = Node::group(doc.alloc_id(), vec![Arc::new(square(doc.alloc_id())), Arc::new(shown)]);
+            for (layer_visible, visible) in [(true, true), (true, false), (false, true)] {
+                let mut within = within.clone();
+                Arc::make_mut(&mut within.children_mut().unwrap()[1]).visible = visible;
+                let mut layer = Node::clone(&doc.layers[0]);
+                layer.id = doc.alloc_id();
+                layer.visible = layer_visible;
+                *layer.children_mut().unwrap() = vec![Arc::new(within)];
+                let layers = [doc.layers[0].clone(), Arc::new(layer)];
+
+                assert!(vectorcraft_render::effects::clip_copies_pass_limit(&doc, &layers));
+                let (_, bounds, placed) = on_artboard(&doc.symbol_boxes(), &layers, extent, false);
+                let (restored, restored_opened) = restored_image_bounds(&doc, &layers);
+                let shows = layer_visible && visible;
+                let expected = shows && copied;
+                assert_eq!((placed, restored_opened), (expected, expected), "copied: {copied}, layer: {layer_visible}, object: {visible}");
+                if !shows {
+                    assert_eq!((bounds, restored), (Some(extent), Some(extent)));
+                }
+            }
+        }
+    }
 
     /// In a clip group whose marked clipping path lies above its members, a hidden object or a guide
     /// below the path is not taken for the path, nor the path for art.

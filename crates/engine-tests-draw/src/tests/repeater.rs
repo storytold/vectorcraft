@@ -188,7 +188,7 @@ fn make_refuses_what_it_cannot_build() {
     s.execute("object.group", &json!({})).unwrap();
     let group = s.doc().unwrap().selection.objects[0];
     select(&mut s, &[group, square]);
-    assert!(err(&mut s, json!({"boundary": group.0})).contains("path or compound path"));
+    assert!(err(&mut s, json!({"boundary": group.0})).contains(cmd::REPEATER_BOUNDARY_KINDS));
     let mut repeats = 0;
     for l in &s.doc().unwrap().doc.layers {
         l.walk(&mut |n| repeats += usize::from(matches!(n.kind, NodeKind::Repeat(_))));
@@ -330,7 +330,7 @@ fn backdrop_gradient_controls_copy_size_rotation_and_paint_after_reopen() {
         &s.execute(
             "object.repeater.make",
             &json!({
-                "scaling": "backdropContent", "scaleMin": -5, "scaleMax": 100,
+                "scaling": "backdropContent", "scaleMin": 0, "scaleMax": 100,
                 "rotateByTone": true, "toneRotation": 90, "colorizer": "backdropContent"
             }),
         )

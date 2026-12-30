@@ -82,6 +82,92 @@ fn a_long_manifest_needs_free_memory() {
     assert_eq!(read(&file, short, 0), Ok((300, None)));
 }
 
+/// `payload` in a zstd frame that stores it uncompressed.
+fn stored_zstd(payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() <= 1 << 17, "one block");
+    let size = payload.len() as u32;
+    let block = (size << 3) | 1;
+    [&[0x28, 0xB5, 0x2F, 0xFD, 0xA0][..], &size.to_le_bytes(), &block.to_le_bytes()[..3], payload].concat()
+}
+
+/// `bundle` with the ICC profile `icc` as its document's.
+fn with_profile(bundle: Bundle<'_>, icc: &[u8]) -> Vec<u8> {
+    let hash = blake3::hash(icc).to_hex().to_string();
+    let named = format!(r#""{hash}""#);
+    let mut files = super::zip::entries(&Bundle { icc: &named, ..bundle }.bytes()).unwrap();
+    files.push((format!("blobs/{hash}.zst"), stored_zstd(icc)));
+    super::zip::store(&files).unwrap()
+}
+
+/// The full-size image, the combined layers and the preview of an RGB document keep their numbers and
+/// carry the RGB profile the document names. A PNG that has a profile of its own keeps it, and neither the
+/// flattened image of a document in another mode nor a gray PNG takes the document's profile.
+#[test]
+fn the_image_carries_the_rgb_profile_the_document_names() {
+    use vectorcraft_color::cms;
+
+    let wide = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    let own = cms::icc_bytes(cms::DISPLAY_P3).unwrap().to_vec();
+    let read = |bundle, icc: &[u8]| {
+        let img = super::pcraftread::image(&with_profile(bundle, icc)).unwrap();
+        let png = craft_image_codecs::decode(&img.blob.bytes).unwrap();
+        ((img.width, img.height), img.ppi, png.to_rgba8()[..4].to_vec(), png.icc)
+    };
+    // Its layer can't be combined.
+    let multiply = || Bundle::new(vec![layer(true, "Multiply", 1.0, &raster(&rgba8([0; 4])), "")]);
+    let full = |pixels: Vec<u8>| {
+        let mut bundle = multiply();
+        bundle.full = Some(Some(pixels));
+        bundle
+    };
+    let green = || png(300, 200, [40, 200, 90, 255]);
+
+    let (size, ppi, pixel, icc) = read(multiply(), &wide);
+    assert_eq!((size, pixel), ((30, 20), vec![9, 9, 9, 255]), "the preview");
+    assert!(ppi.is_some_and(|(x, y)| (x - 15.0).abs() < 0.1 && (y - 15.0).abs() < 0.1), "{ppi:?}");
+    assert!(icc.as_ref() == Some(&wide), "the preview");
+    let (size, _, pixel, icc) = read(full(green()), &wide);
+    assert_eq!((size, pixel), ((300, 200), vec![40, 200, 90, 255]), "the full-size image");
+    assert!(icc.as_ref() == Some(&wide), "the full-size image");
+    let (size, _, pixel, icc) = read(Bundle::new(vec![plain([40, 200, 90, 255], 1.0)]), &wide);
+    assert_eq!((size, pixel), ((300, 200), vec![40, 200, 90, 255]), "the layers");
+    assert!(icc.as_ref() == Some(&wide), "the layers");
+
+    let tagged = craft_image_codecs::decode(&green()).unwrap().with_icc(Some(own.clone()));
+    let tagged = craft_image_codecs::encode(&tagged, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    assert!(read(full(tagged), &wide).3.as_ref() == Some(&own), "its own profile");
+
+    // An sRGB image that its Exif data turns by 180 degrees, so that the image stored has other chunks.
+    let chunk = |kind: &[u8; 4], data: &[u8]| {
+        let body = [&kind[..], data].concat();
+        [&(data.len() as u32).to_be_bytes()[..], &body, &crc32fast::hash(&body).to_be_bytes()].concat()
+    };
+    let exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x03\0\0\0\0\0\0\0";
+    let plain_png = green();
+    // The chunks go after the signature and `IHDR`.
+    let turned = [&plain_png[..33], &chunk(b"sRGB", &[0]), &chunk(b"eXIf", exif), &plain_png[33..]].concat();
+    assert_eq!(read(full(turned), &wide).3, None, "a standard space of its own");
+
+    let mut cmyk = multiply();
+    cmyk.mode = "Cmyk";
+    assert_eq!(read(cmyk, &wide).3, None, "a document in another mode");
+    let mut gray = vec![];
+    image::GrayImage::from_pixel(300, 200, image::Luma([90])).write_to(&mut std::io::Cursor::new(&mut gray), image::ImageFormat::Png).unwrap();
+    assert_eq!(read(full(gray), &wide).3, None, "a gray PNG");
+    let gray_profile = cms::icc_bytes(cms::GRAY).unwrap();
+    assert_eq!(read(multiply(), &gray_profile).3, None, "a gray profile");
+}
+
+/// A preview whose document names a profile that can't be read comes in without one.
+#[test]
+fn a_profile_that_cannot_be_read_leaves_the_preview_without_one() {
+    let mut bundle = Bundle::new(vec![layer(true, "Multiply", 1.0, &raster(&rgba8([0; 4])), "")]);
+    bundle.icc = r#""0000000000000000000000000000000000000000000000000000000000000000""#;
+    let img = super::pcraftread::image(&bundle.bytes()).unwrap();
+    assert_eq!((img.width, img.height), (30, 20));
+    assert_eq!(craft_image_codecs::decode(&img.blob.bytes).unwrap().icc, None);
+}
+
 /// Each layer may take the bytes of one read: layers that are larger together are combined, and one
 /// that is larger alone is refused, also when the layers below it took less.
 #[test]
@@ -99,6 +185,20 @@ fn each_layer_may_take_the_bytes_of_one_read() {
     assert_eq!(read(vec![red(), red(), red()]), Ok(300));
     let refused = read(vec![red(), masked]);
     assert!(refused.as_ref().is_err_and(|e| e.contains("limit exceeded")), "{refused:?}");
+}
+
+/// Without the memory for the canvas that the layers are combined on, the preview is read.
+#[test]
+fn a_canvas_without_the_memory_for_it_leaves_the_preview() {
+    use super::pcraftread::{image_within, limits};
+    let file = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]).bytes();
+    let read = |room| {
+        let img = vectorcraft_doc::cmyk::with_image_room(room, || image_within(&file, &limits(), u64::MAX)).unwrap();
+        (img.width, img.note.is_some_and(|note| note.contains("isn't enough free memory to combine its layers")))
+    };
+    // Four 32-bit samples for each pixel of the 300 × 200 canvas.
+    let canvas = 300 * 200 * 16;
+    assert_eq!((read(canvas), read(canvas - 1)), ((300, false), (30, true)));
 }
 
 /// Opening the file again for a layer counts toward the file's allowance: past it the preview is

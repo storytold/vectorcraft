@@ -1878,6 +1878,42 @@ fn area_type_in_a_wrap_group_flows_around_the_objects_above_it() {
     assert_eq!(wrap_work(&d), (5 + 5 + 5) + (11 + 5 + 5) + (26 + 5));
 }
 
+/// Area type flows around the bounds of the drawn steps of a blend that waits to become live, also in a
+/// group with wrap options, and around each member of any other group.
+#[test]
+fn area_type_flows_around_the_bounds_of_a_blend_to_be() {
+    use crate::{Document, Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    // The spine of the blend reaches past its steps.
+    let bounds = Rect::new(0.0, 20.0, 100.0, 60.0);
+    for (blend_to_be, in_group) in [(false, false), (false, true), (true, false), (true, true)] {
+        let squares = [(21, 0.0), (22, 90.0)].map(|(id, x)| Arc::new(clip_member(id, Rect::new(x, 40.0, x + 10.0, 60.0))));
+        let mut art = Node::group(NodeId(20), squares.to_vec());
+        art.extras_mut().blend_box = blend_to_be.then_some(bounds);
+        if in_group {
+            art = Node::group(NodeId(30), vec![Arc::new(art)]);
+        }
+        art.extras_mut().wrap = Some(TextWrap::default());
+        let mut d = Document::new(300.0, 300.0);
+        let layer = d.default_layer();
+        for n in [Node::new(NodeId(10), NodeKind::Text(Box::new(area_type()))), art.clone()] {
+            d.insert(layer, usize::MAX, n).unwrap();
+        }
+        resolve_wrap(None, &mut d);
+        let what = format!("a blend to be {blend_to_be}, in a group {in_group}");
+        let shapes = wrap_shapes(&d, NodeId(10));
+        let [shape] = shapes.as_slice() else { panic!("{what}: {shapes:?}") };
+        // One box, or two squares with a boundary between them.
+        let (boxes, boundaries) = if blend_to_be { (1, vec![]) } else { (2, vec![1]) };
+        assert_eq!((shape.path.subpaths.len(), &shape.member_ends), (boxes, &boundaries), "{what}");
+        let around = if blend_to_be { bounds } else { Rect::new(0.0, 40.0, 100.0, 60.0) };
+        assert_eq!(wrap_outline(&art).bounds(), Some(around), "{what}");
+        // Four anchors for each box, one for the shape, and one for each box of a group's members.
+        assert_eq!(wrap_work(&d), 4 * boxes + 1 + if blend_to_be && !in_group { 0 } else { boxes }, "{what}");
+    }
+}
+
 /// A wrap object has type below it only where that type flows around it: one in a group with wrap
 /// options has none when all the type of the group is above it.
 #[test]
@@ -1885,6 +1921,28 @@ fn a_wrap_object_in_a_wrap_group_has_the_type_of_the_group_below_it() {
     let d = wrap_group_with_type();
     let below = [20, 21, 23, 25, 26, 30].map(|id| has_area_type_below(&d, &[crate::NodeId(id)]));
     assert_eq!(below, [true, false, true, true, true, true]);
+}
+
+/// Only the area type below a wrap object with an outline in its layer gets wrap shapes: not that above
+/// it or in another layer, nor that below an open line of two points, which has no outline to wrap around.
+#[test]
+fn only_area_type_below_a_wrap_outline_is_wrapped() {
+    use crate::{Document, Node, NodeId, NodeKind};
+
+    let text = |id: u64| Node::new(NodeId(id), NodeKind::Text(Box::new(area_type())));
+    let line = Node::path(NodeId(23), craft_geom::shapes::line(Point::new(0.0, 0.0), Point::new(50.0, 50.0)), Appearance::default());
+    let [square, line] = [clip_member(20, Rect::new(0.0, 40.0, 10.0, 60.0)), line].map(|mut n| {
+        n.extras_mut().wrap = Some(TextWrap::default());
+        n
+    });
+    let mut d = Document::new(300.0, 300.0);
+    let (layer, other) = (d.layers[0].id, d.add_layer(None));
+    for (layer, n) in [(layer, text(10)), (layer, square), (layer, text(11)), (other, text(12)), (other, line)] {
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let mut found: Vec<u64> = wrapped_area_type(&d).into_iter().map(|id| id.0).collect();
+    found.sort_unstable();
+    assert_eq!(found, [10]);
 }
 
 /// An edit of a layer with type in a group with wrap options gives the shapes that resolving the
@@ -2595,6 +2653,94 @@ fn baking_non_uniform_text_scale_keeps_clear_character_contour_paint() {
         let baked = &text.runs[0].style;
         assert_eq!((baked.size, baked.h_scale), (expected.size, expected.h_scale));
         assert_eq!((&baked.fill, &baked.stroke), (&style.fill, &style.stroke));
+    }
+}
+
+/// Taking an even scale out of the matrix of type leaves the turn of the matrix and where the type is,
+/// gives the lengths without the noise of the multiplication, and scales what was measured of it. A
+/// paragraph keeps the standard grid of tab stops where no tab of its story goes to one.
+#[test]
+fn taking_an_even_scale_keeps_the_turn_and_the_measured_box() {
+    use crate::color::{Color, Paint};
+
+    let style = CharStyle { size: 0.7, leading: Some(1.1), stroke: Paint::solid(Color::BLACK), stroke_width: 0.3, ..Default::default() };
+    assert!(TextObject::point(Point::ZERO, "A\ttab", style.clone()).uses_tab_stops());
+    assert!(!TextObject::point(Point::ZERO, "Type", style.clone()).uses_tab_stops());
+    let wider = Some(3.0 * DEFAULT_TAB_INTERVAL);
+    for (words, tabbed, interval) in [("Type", false, None), ("Type", true, wider), ("A\ttab", true, wider)] {
+        let mut text = TextObject::point(Point::ZERO, words, style.clone());
+        text.para.left_indent = 1.1;
+        text.xf = Affine::translate((40.0, 60.0)) * Affine::rotate(0.3) * Affine::scale(3.0);
+        text.cached_bounds = Some(Rect::new(0.0, -1.0, 5.0, 2.0));
+        let corner = text.xf * Point::new(5.0, 2.0);
+        assert!(text.take_scale(3.0, tabbed));
+        let now = &text.runs[0].style;
+        assert_eq!((now.size, now.leading, now.stroke_width, text.para.left_indent), (2.1, Some(3.3), 0.9, 3.3), "{words}");
+        assert_eq!(text.para.default_tab_interval, interval, "{words}");
+        assert_eq!(text.cached_bounds, Some(Rect::new(0.0, -3.0, 15.0, 6.0)), "{words}");
+        assert!((text.xf * Point::new(15.0, 6.0)).distance(corner) < 1e-9, "{words}: {:?}", text.xf);
+        let turn = text.style_scale().unwrap();
+        assert!((turn.points - 1.0).abs() < 1e-9 && (turn.horizontal - 1.0).abs() < 1e-9, "{words}: {turn:?}");
+    }
+}
+
+/// Area type that takes a scale keeps the lines its file laid it out in, with and without tab stops
+/// in its story, and type edited since it was read doesn't get them back.
+#[test]
+fn area_type_that_takes_a_scale_keeps_the_lines_of_its_file() {
+    let frame = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0));
+    let mut text = TextObject::point(Point::ZERO, "Some words", CharStyle { size: 1.2, ..Default::default() });
+    text.kind = TextKind::Area { frame };
+    text.para.space_after = 0.5;
+    text.xf = Affine::scale(10.0);
+    text.keep_source_lines(vec![5, 10], vec![]);
+    for (tabbed, interval) in [(false, None), (true, Some(10.0 * DEFAULT_TAB_INTERVAL))] {
+        let mut large = text.clone();
+        assert!(large.take_scale(10.0, tabbed));
+        assert_eq!((large.para.space_after, large.para.default_tab_interval), (5.0, interval));
+        assert_eq!(large.source_lines_in_use().map(|lines| lines.ends.as_slice()), Some([5, 10].as_slice()), "tabbed: {tabbed}");
+    }
+    text.runs[0].text.push('s');
+    assert!(text.take_scale(10.0, false));
+    assert_eq!(text.source_lines_in_use(), None);
+}
+
+/// Area type of one cell that takes a scale takes it into the gutters it doesn't use, as type with
+/// columns does. The gutter of new area type stays as it is in type of one cell.
+#[test]
+fn area_type_that_takes_a_scale_scales_its_unused_gutters() {
+    for (columns, gutter, row_gutter, want) in [
+        (1, 1.8, None, (18.0, None)),
+        (1, 1.8, Some(2.5), (18.0, Some(25.0))),
+        (1, 18.0, None, (18.0, None)),
+        (2, 1.8, Some(2.5), (18.0, Some(25.0))),
+        (2, 18.0, None, (180.0, None)),
+    ] {
+        let mut text = TextObject::point(Point::ZERO, "Some words", CharStyle::default());
+        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 600.0, 400.0)) };
+        (text.area.columns, text.area.gutter, text.area.row_gutter) = (columns, gutter, row_gutter);
+        text.xf = Affine::scale(10.0);
+        assert!(text.take_scale(10.0, false));
+        assert_eq!((text.area.gutter, text.area.row_gutter), want, "{columns} columns, {gutter}");
+    }
+}
+
+/// Type whose size, stroke weight or tab stop would be past the range of a document keeps its scale in
+/// the matrix.
+#[test]
+fn type_that_cannot_take_a_scale_stays_as_it_is() {
+    let mut large = TextObject::point(Point::ZERO, "Type", CharStyle { size: crate::MAX_COORD / 2.0, ..Default::default() });
+    large.xf = Affine::scale(3.0);
+    let mut stroked = TextObject::point(Point::ZERO, "Type", CharStyle { stroke_width: crate::MAX_COORD / 2.0, ..Default::default() });
+    stroked.xf = Affine::scale(3.0);
+    let mut tabbed = TextObject::point(Point::ZERO, "A\ttab", CharStyle::default());
+    tabbed.para.tabs = vec![TabStop { position: 40_000.0, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+    tabbed.xf = Affine::scale(3.0);
+    for mut text in [large, stroked, tabbed] {
+        let before = text.clone();
+        assert!(!text.take_scale(3.0, true), "{:?}", text.xf);
+        assert!(!text.take_scale(0.0, true), "{:?}", text.xf);
+        assert_eq!(text, before);
     }
 }
 

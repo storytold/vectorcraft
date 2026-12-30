@@ -45,6 +45,39 @@ fn filename_pattern_numbers_the_artboards_and_reopens_with_the_exported_value() 
     assert_eq!(zip_names(&log.last().unwrap().1), ["proof-Cover.png", "proof-Inside.png"]);
 }
 
+/// The browser downloads a drawing and the images it links to as one ZIP, and a drawing without images as itself.
+#[test]
+fn a_web_download_keeps_a_drawing_with_its_images() {
+    let (mut app, log) = app(1, true);
+    let export = |app: &mut VectorcraftApp| {
+        open(app);
+        set(app, "formats", json!([{"format": "dxf", "scale": "1x", "suffix": ""}]));
+        set(app, "subfolders", json!(false));
+        try_confirm(app).unwrap();
+    };
+    export(&mut app);
+    let pixels = vec![200; 8 * 8 * 4];
+    let (layout, sample) = (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8);
+    let image = craft_image_codecs::Image::from_raw(8, 8, layout, sample, pixels).unwrap();
+    let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    app.run("file.place", json!({"name": "photo.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+    export(&mut app);
+    app.run("file.exportForScreens", json!({"formats": [{"format": "dxf"}], "subfolders": false})).unwrap();
+    app.run("file.exportForScreens", json!({"formats": [{"format": "dxf"}], "subfolders": false, "zip": false})).unwrap();
+    let error = app.run("file.exportForScreens", json!({"formats": [{"format": "dxf"}], "subfolders": false, "zip": null})).unwrap_err();
+    assert!(error.contains("expected a boolean"), "{error}");
+    let log = log.borrow();
+    assert_eq!(log.len(), 4, "a download for each successful export");
+    assert_eq!(log[0].0, "Artboard-1.dxf");
+    for (zipped, bytes) in &log[1..] {
+        assert_eq!(zipped, "Artboard-1.zip");
+        let names = zip_names(bytes);
+        let [drawing, image] = names.as_slice() else { panic!("a drawing and its image: {names:?}") };
+        assert_eq!(drawing, "Artboard-1.dxf");
+        assert!(image.ends_with(".png"), "{names:?}");
+    }
+}
+
 #[test]
 fn filename_pattern_reuses_the_documents_saved_date() {
     let (mut app, log) = app(1, true);
@@ -618,9 +651,9 @@ fn a_refused_export_keeps_the_dialog_open_with_background_export_on() {
     let (mut app, _, files) = app_with_worker(2, &Gate::default());
     open(&mut app);
     set(&mut app, "folder", json!(temp_folder("refused").to_string_lossy().replace('\\', "/")));
-    set(&mut app, "formats", json!([{"format": "dxf", "scale": "1x", "suffix": ""}]));
+    set(&mut app, "formats", json!([{"format": "txt", "scale": "1x", "suffix": ""}]));
     let e = try_confirm(&mut app).unwrap_err();
-    assert!(e.contains("Export for Screens writes png"), "{e}");
+    assert!(e.contains("Export for Screens writes "), "{e}");
     assert_eq!((kind(&app).as_deref(), app.ui.status.as_str()), (Some(export_for_screens::KIND), e.as_str()));
     assert!(app.background.jobs.is_empty() && written(&files).is_empty());
 }
@@ -799,9 +832,9 @@ fn a_refused_export_keeps_the_choices_of_the_previous_export() {
     open(&mut app);
     set(&mut app, "prefix", json!("other-"));
     set(&mut app, "view", json!("grid"));
-    set(&mut app, "formats", json!([{"format": "dxf", "scale": "1x", "suffix": ""}]));
+    set(&mut app, "formats", json!([{"format": "txt", "scale": "1x", "suffix": ""}]));
     let error = try_confirm(&mut app).unwrap_err();
-    assert!(error.contains("Export for Screens writes png"), "{error}");
+    assert!(error.contains("Export for Screens writes "), "{error}");
     assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND));
     assert_eq!(app.session.prefs.last_screen_export, kept);
     assert_eq!(log.borrow().len(), 1);
@@ -1061,7 +1094,7 @@ fn clear_selection_leaves_nothing_to_export() {
 fn invalid_tab_view_and_document_folder_values_are_refused() {
     let (mut app, _) = app(1, false);
     open(&mut app);
-    for (key, value) in [("tab", "layers"), ("view", "tiles"), ("documentFolder", "yes")] {
+    for (key, value) in [("tab", "selection"), ("view", "tiles"), ("documentFolder", "yes"), ("artboardSize", "yes"), ("layers", "all")] {
         let before = field(&app, key);
         let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": key, "value": value}));
         assert_eq!(reply["ok"], false, "{reply}");
@@ -1091,6 +1124,8 @@ fn values_the_fields_cannot_hold_are_refused() {
         ("includeArtboardFill", json!("yes")),
         ("boards", json!(true)),
         ("boards", json!([true, "no"])),
+        ("boards", json!([true])),
+        ("boards", json!([true, false, true])),
         ("assets", json!(1)),
         ("assets", json!([-1])),
         ("formats", json!({"format": "png"})),
@@ -1110,6 +1145,27 @@ fn values_the_fields_cannot_hold_are_refused() {
         let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": key, "value": value}));
         assert_eq!(reply["ok"], false, "{key}: {reply}");
         assert_eq!(values(&app), before, "{key}");
+    }
+}
+
+/// `ui.dialog.set` of the checked artboards, Select or Range sets the other two as the dialog's controls do, so the
+/// export writes the artboards the dialog shows as checked.
+#[test]
+fn setting_the_artboards_select_or_range_sets_the_others() {
+    let (mut app, _) = app(3, false);
+    open(&mut app);
+    for (key, value, select, range, boards) in [
+        ("boards", json!([true, false, true]), "range", "1, 3", [true, false, true]),
+        ("boards", json!([true, true, true]), "all", "1-3", [true, true, true]),
+        ("range", json!("2"), "range", "2", [false, true, false]),
+        ("range", json!("9"), "range", "9", [false, true, false]),
+        ("select", json!("all"), "all", "1-3", [true, true, true]),
+        ("select", json!("full"), "full", "1-3", [true, true, true]),
+        ("range", json!("1-2"), "full", "1-2", [true, true, false]),
+    ] {
+        set(&mut app, key, value.clone());
+        let shown = (field(&app, "select"), field(&app, "range"), field(&app, "boards"));
+        assert_eq!(shown, (json!(select), json!(range), json!(boards)), "{key} {value}");
     }
 }
 

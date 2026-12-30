@@ -14,9 +14,10 @@ include!("../../engine/src/tests/support/cmd/fileio/tests_psdread_import.rs");
 #[test]
 fn layered_tiff_resource_scan_respects_allocation_allowance() {
     let bytes = layered_tiff(&[240, 32, 16, 128], &[255, 255, 255, 255, 247, 143, 135, 255]);
-    let ((flat, _), tags) = vectorcraft_doc::decode::decode_tiff_with_photoshop_layers(&bytes, 1 << 30).unwrap();
-    let flat = flat.to_rgb8();
-    let tags = tags.unwrap();
+    let tiff = vectorcraft_doc::decode::decode_tiff_with_photoshop_layers(&bytes, 1 << 30).unwrap();
+    assert!(!tiff.cut_short);
+    let flat = tiff.image.0.to_rgb8();
+    let tags = tiff.photoshop.unwrap();
     let resources = tiff_resource(true, 2000, b"Path", &[1, 2, 3]);
     let recover = |layers: &[u8], resources: Option<&[u8]>, allowance| psdread::tiff_layer_transparency(&flat, layers, resources, allowance);
     let recovered = recover(&tags.layers, Some(&resources), 1 << 30).unwrap();
@@ -52,6 +53,30 @@ fn a_row_count_of_many_bytes_reads_what_the_row_needs() {
         let pixels: Vec<_> = shown.pixels().map(|p| p.0).collect();
         assert_eq!(pixels, [10, 20, 30, 40].map(|v| [v, v, v, 255]), "{before} bytes first");
         assert_eq!(read.get() < 3 << 20, few, "{} bytes read, {before} bytes first", read.get());
+    }
+}
+
+/// A profile too large to use is not held whole, and the file opens as it does from memory.
+#[test]
+fn a_profile_too_large_to_use_stays_on_disk() {
+    use vectorcraft_doc::cmyk::MAX_ICC;
+    use vectorcraft_doc::source::{OpenFile, Source};
+    let dir = tempfile::tempdir().unwrap();
+    for extra in [1, 2, 3, (8 << 20) + 1] {
+        // The block after the profile is still found.
+        let resources = [icc_resource(&vec![0; MAX_ICC + extra]), resource(1077, b"", &[7; 6])].concat();
+        let bytes = red_psd(&resources);
+        let path = dir.path().join(format!("{extra}.psd"));
+        std::fs::write(&path, &bytes).unwrap();
+        let open = OpenFile::open(&path).unwrap();
+        let file = PsdSource::from(Source::File(&open));
+        let (id, _, after) = super::psdread::resources(&file.header().unwrap().resources, false).nth(1).unwrap();
+        assert_eq!((id, after), (1077, &[7; 6][..]), "{extra} bytes past the limit");
+        let small = [icc_resource(&[]), resource(1077, b"", &[7; 6])].concat().len();
+        assert_eq!(file.header().unwrap().resources.len(), small + MAX_ICC + 2, "{extra} bytes past the limit");
+
+        let shown = |file: &PsdSource<'_>| super::psdread::decode_tagged(file, 1 << 30).map(|img| img.note);
+        assert_eq!(shown(&file), shown(&PsdSource::from(&bytes)), "{extra} bytes past the limit");
     }
 }
 
@@ -402,6 +427,23 @@ fn large_table_ink_profile() -> Vec<u8> {
     let icc = table_profile(b"prtrCMYKLab ", &[([b"A2B0", b"A2B1"], lut)]);
     assert!(icc.len() < 10 << 20);
     icc
+}
+
+/// The CMYK profile a file embeds is read once: the conversion of its inks holds the profile that the
+/// warnings and the images are made from.
+#[test]
+fn the_embedded_cmyk_profile_is_read_once() {
+    let planes: [&[u8]; 4] = [&[0], &[255], &[255], &[255]];
+    let bytes = psd(1, 4, (1, 1), 8, 4, &[], &icc_resource(&black_ink_only_profile()), &[], &raw(&planes));
+    let file = PsdSource::from(&bytes);
+    let h = file.header().unwrap();
+    let convert = psdread::ink_converter(h);
+    let cyan = convert([1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(cyan.map(|v| v > 0.99), [true; 3], "the profile's cyan prints nothing: {cyan:?}");
+    let profile = psdread::cmyk_profile(h).unwrap().unwrap().read.profile.unwrap();
+    let held = std::sync::Arc::strong_count(&profile);
+    drop(convert);
+    assert_eq!(std::sync::Arc::strong_count(&profile), held - 1);
 }
 
 /// A CMYK profile that nothing converts into can't show the inks of a merged image that comes in as

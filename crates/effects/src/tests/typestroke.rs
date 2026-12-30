@@ -362,6 +362,30 @@ fn a_fill_keeps_its_contours_where_opposite_letters_overlap() {
         assert_eq!(painted(art.children().unwrap()), [(2, vec![true, false])], "{id}");
     }
     assert_eq!(solids::solid_paints(&n).len(), 2, "the fill and the stroke of the characters");
+    // A Transform effect moves two paths alike, unless it makes copies or another effect reshapes them.
+    let transform = |params| Effect { id: "distort.transform".into(), params, visible: true };
+    let moved = transform(serde_json::json!({"moveH": 30.0, "rotate": 20.0}));
+    let offset = Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 2.0}), visible: true };
+    let (apart, together) = (vec![(4, vec![true]), (2, vec![false])], vec![(2, vec![true, false])]);
+    for (what, effects, want) in [
+        ("moved", vec![moved.clone()], &apart),
+        ("copied", vec![transform(serde_json::json!({"moveH": 30.0, "copies": 1}))], &together),
+        ("moved, then offset", vec![moved, offset], &together),
+    ] {
+        n.appearance.effects = effects;
+        let art = outline_text_to_paint(&n).unwrap();
+        assert_eq!(&painted(art.children().unwrap()), want, "{what}");
+        if want == &apart {
+            // An effect gives a compound path, whose paths have no fills and strokes of their own.
+            let mut reshaped = Painted::new();
+            crate::reshape(None, &n, None).unwrap().walk(&mut |piece| {
+                if let NodeKind::Compound { children, .. } = &piece.kind {
+                    reshaped.push((children.len(), piece.appearance.items.iter().map(AppearanceItem::is_fill).collect()));
+                }
+            });
+            assert_eq!(&reshaped, want, "{what}, with its effects applied");
+        }
+    }
     n.appearance.effects.clear();
     // An effect on a group around the type reshapes one path, from which Outline Stroke takes the
     // stroke of the letters.
@@ -417,6 +441,59 @@ fn a_fill_keeps_its_contours_where_opposite_letters_overlap() {
     n.appearance.items[1].effects_mut().push(Effect { id: "plugin.test".into(), params: serde_json::json!({}), visible: true });
     let art = outline_text_to_paint(&n).unwrap();
     assert_eq!(painted(art.children().unwrap()), [&characters[..], &[(2, vec![true, false])]].concat());
+}
+
+/// Type whose fills need contours of their own copies an outline for each run of fills or strokes while
+/// the copies fit. Past the limit they share the outline that strokes follow, and none is left out.
+#[test]
+fn many_fills_and_strokes_of_type_share_an_outline_past_the_copy_limit() {
+    let plain = CharStyle { size: 100.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+    let t = vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, true, plain).unwrap();
+    let mut n = Node::new(NodeId(7), NodeKind::Text(Box::new(t)));
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 4.0));
+    n.appearance.items = (0..20).flat_map(|_| [fill.clone(), stroke.clone()]).collect();
+    let outlined = |room: usize| {
+        let (art, made) = vectorcraft_doc::live::with_copy_room(room, || outline_text_to_paint(&n).unwrap());
+        assert!(!made.cut, "nothing is left out with room for {room}");
+        painted(art.children().unwrap())
+    };
+    let characters = [(3, vec![true]), (1, vec![true])];
+    let copied: Painted = (0..20).flat_map(|_| [(4, vec![true]), (2, vec![false])]).collect();
+    assert_eq!(outlined(1_000_000), [&characters[..], &copied].concat());
+    let rows = (0..20).flat_map(|_| [true, false]).collect();
+    assert_eq!(outlined(100), [&characters[..], &[(2, rows)]].concat());
+}
+
+/// The fills and strokes drawn beside type that a file keeps as text share the outline that strokes
+/// follow past the same limit.
+#[test]
+fn many_fills_and_strokes_beside_text_share_an_outline_past_the_copy_limit() {
+    let plain = CharStyle { size: 100.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+    let t = vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, true, plain).unwrap();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 4.0));
+    let items: Vec<_> = (0..20).flat_map(|_| [fill.clone(), stroke.clone()]).collect();
+    let n = Node::new(NodeId(7), NodeKind::Text(Box::new(t.clone())));
+    let beside = |room: usize| {
+        let (pieces, made) = vectorcraft_doc::live::with_copy_room(room, || type_beside_text(&n, &t, &layout, &items, &mut |_, _, _| true));
+        assert!(!made.cut, "nothing is left out with room for {room}");
+        painted(pieces.placed.children().unwrap())
+    };
+    let copied: Painted = (0..20).flat_map(|_| [(4, vec![true]), (2, vec![false])]).collect();
+    assert_eq!(beside(1_000_000), copied);
+    let rows = (0..20).flat_map(|_| [true, false]).collect();
+    assert_eq!(beside(100), [(2, rows)]);
+    // Without a fill that paints, the strokes share one outline and nothing is copied.
+    let hide = |item: &AppearanceItem| match item {
+        AppearanceItem::Fill(fill) => AppearanceItem::Fill(FillLayer { visible: false, ..fill.clone() }),
+        stroke => stroke.clone(),
+    };
+    let hidden: Vec<_> = items.iter().map(hide).collect();
+    let all = whole_type_outline(&layout, &[], &items);
+    let fits = |items: &[AppearanceItem]| vectorcraft_doc::live::with_copy_room(100, || take_row_copies(&all, &[items])).0;
+    assert_eq!((all.rows(&hidden).len(), fits(&hidden), fits(&items)), (1, true, false));
 }
 
 /// Letters of one font run one way and overlap without a hole: a fill and a stroke stay one path.
@@ -641,6 +718,95 @@ fn letters_fill_alike_unless_opposite_ones_meet() {
     assert!(!alike([&letter, &twice], true), "counters that overlap");
     assert!(!alike([&letter, &crossed], true), "lobes that cancel out");
     assert!(!alike([&letter, &unequal], true), "lobes of unequal area");
+    // The top side of a square of 1000 units with a loop 0.15 units high that runs against it.
+    let square = |top: &str| kurbo::BezPath::from_svg(&format!("M6 0 L1006 0 L1006 1000 {top} L6 1000 Z")).unwrap();
+    assert!(alike([&letter, &square("L500 1000")], true), "a plain square");
+    assert!(!alike([&letter, &square("L500 1000 C499.8 1000.2 500.2 1000.2 500 1000")], true), "a small loop");
+
+    // On paths of their own, letters fill what they fill on one path, unless opposite ones meet.
+    let alone = |outlines: [&kurbo::BezPath; 2]| {
+        let mut paths = TypePaths::default();
+        outlines.iter().for_each(|outline| paths.push(outline, false));
+        paths.letters_fill_alone()
+    };
+    assert!(alone([&letter, &bar(6.0)]), "one way");
+    assert!(alone([&letter, &bar(40.0).reverse_subpaths()]), "apart");
+    assert!(!alone([&bar(0.0), &bar(2.0).reverse_subpaths()]), "opposite");
+}
+
+/// A stroke follows the outside of a letter where two contours that run one way overlap, wherever they
+/// lie among the others.
+#[test]
+fn contours_overlap_as_their_boxes_do() {
+    let mut seed = 1_u32;
+    let mut below = |n: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        f64::from((seed >> 16) % n)
+    };
+    let mut met = 0;
+    for case in 0..200 {
+        let boxes: Vec<Rect> = (0..4)
+            .map(|_| {
+                let (x, y) = (below(60), below(60));
+                Rect::new(x, y, x + 5.0 + below(15), y + 5.0 + below(15))
+            })
+            .collect();
+        let overlap = boxes.iter().enumerate().any(|(i, a)| boxes[i + 1..].iter().any(|b| a.intersect(*b).area() > 0.0));
+        let glyph: kurbo::BezPath = boxes.iter().flat_map(|b| b.to_path(0.1)).collect();
+        assert_eq!(stroke_boundary(&glyph).is_some(), overlap, "case {case}: {boxes:?}");
+        met += usize::from(overlap);
+    }
+    assert!((1..200).contains(&met), "{met} cases overlap");
+    // The part in the opening of a frame runs against it.
+    let mut frame: kurbo::BezPath = Rect::new(0.0, 0.0, 40.0, 40.0).to_path(0.1);
+    frame.extend(Rect::new(10.0, 10.0, 30.0, 30.0).to_path(0.1).reverse_subpaths());
+    assert!(stroke_boundary(&frame).is_none());
+}
+
+/// A stroke at 0% opacity shows nothing, so the fill beside it keeps the contours of the fonts. An
+/// Outline Stroke effect on the type, around it or on its fill takes the outside of the letters for the
+/// top stroke, also at 0% opacity or hidden beside the separated fill.
+#[test]
+fn a_stroke_that_shows_nothing_counts_only_for_outline_stroke() {
+    let plain = CharStyle { size: 100.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+    let t = vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, true, plain).unwrap();
+    let mut n = Node::new(NodeId(7), NodeKind::Text(Box::new(t)));
+    let effect = |id: &str| Effect { id: id.into(), params: serde_json::json!({}), visible: true };
+    let stroke = |opacity| AppearanceItem::Stroke(StrokeLayer { opacity, ..StrokeLayer::new(Paint::solid(red()), 4.0) });
+    let fill = || AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let own = |n: &Node| painted(outline_text_to_paint(n).unwrap().children().unwrap()).pop().unwrap();
+    let (fonts, outside) = ((4, vec![true, false]), (2, vec![true, false]));
+
+    for (opacity, id, want) in [(1.0, "path.offsetPath", &outside), (0.0, "path.offsetPath", &fonts), (0.0, "path.outlineStroke", &outside)] {
+        n.appearance.items = vec![fill(), stroke(opacity)];
+        n.appearance.effects = vec![effect(id)];
+        assert_eq!(&own(&n), want, "{id} on the type, the stroke at {opacity}");
+        n.appearance.effects.clear();
+        let mut group = Node::group(NodeId(8), vec![std::sync::Arc::new(n.clone())]);
+        group.appearance.effects = vec![effect(id)];
+        let _later = raster::LaterGroups::enter(&group);
+        assert_eq!(&own(&n), want, "{id} around the type, the stroke at {opacity}");
+    }
+
+    n.appearance.items = vec![fill(), stroke(1.0)];
+    n.appearance.items[0].effects_mut().push(effect("path.outlineStroke"));
+    let fills = n.only_fills();
+    assert!(fills.appearance.stroke().is_some_and(|stroke| !stroke.visible), "the separated fill keeps the stroke hidden");
+    assert_eq!(own(&fills), outside, "the fill alone");
+
+    // The effect of a fill that shows nothing does not count.
+    let mut clear = FillLayer { opacity: 0.0, ..FillLayer::new(Paint::solid(red())) };
+    clear.effects.push(effect("path.outlineStroke"));
+    n.appearance.items = vec![fill(), AppearanceItem::Fill(clear), stroke(0.0)];
+    assert_eq!(own(&n), (4, vec![true, true, false]), "a clear fill");
+
+    // A fill below the characters is on a path of its own, apart from a stroke above them.
+    n.appearance.items = vec![fill(), fill(), stroke(1.0)];
+    n.appearance.contents_index = Some(1);
+    n.appearance.effects = vec![effect("path.offsetPath")];
+    let art = outline_text_to_paint(&n).unwrap();
+    let rows = painted(art.children().unwrap());
+    assert_eq!([rows.first(), rows.last()], [Some(&(4, vec![true])), Some(&outside)]);
 }
 
 #[test]

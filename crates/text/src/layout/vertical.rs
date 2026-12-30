@@ -56,7 +56,8 @@ pub(super) fn whole_character_widths(glyphs: &mut [SGlyph], unit: f64) {
 /// longer number (`2026`) stay on their side.
 ///
 /// Manual (Character panel menu › Tate-chu-yoko): any characters marked `tateChuYoko`, including
-/// one character, letters and numbers longer than three digits. Marked characters are taken
+/// one character, letters and numbers longer than three digits. Tabs keep their paragraph stops,
+/// and forced line breaks end blocks. Marked characters are taken
 /// before the automatic digit rule. A marked block moves by the Tate-chu-yoko Settings Up/Down
 /// and Left/Right of its first character; an automatic block does not move.
 /// <https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html>
@@ -64,7 +65,7 @@ pub(super) fn whole_character_widths(glyphs: &mut [SGlyph], unit: f64) {
 /// With `whole` (System Layout on or Fractional Widths off), each side of a block's Insert Aki is
 /// set in whole points ([`whole_character_widths`]).
 pub(super) fn tate_chu_yoko(g: &mut [SGlyph], whole: Option<f64>, style: impl Fn(&SGlyph) -> TcyStyle) {
-    let manual: Vec<bool> = g.iter().map(|gl| gl.ch != '\u{2028}' && style(gl).marked).collect();
+    let manual: Vec<bool> = g.iter().map(|gl| !matches!(gl.ch, '\u{2028}' | '\t') && style(gl).marked).collect();
     // Digits marked Warichu are stacked with their block, not set across the column.
     let digits: Vec<bool> = g.iter().map(|gl| gl.inline.is_none() && gl.ch.is_ascii_digit() && !style(gl).warichu).collect();
     let mut i = 0;

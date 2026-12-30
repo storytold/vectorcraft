@@ -876,6 +876,30 @@ fn refuses_too_complex(s: &mut Session, cmd: &str, p: serde_json::Value) {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{p}");
 }
 
+/// Divide Objects Below with a closed path keeps a path that is too complex to cut. The reply says so when
+/// the closed path cuts another object, and it is the error when it does not.
+#[test]
+fn divide_objects_below_with_a_closed_path_keeps_a_path_too_complex_to_cut() {
+    const CMD: &str = "object.path.divideObjectsBelow";
+    let mut s = session();
+    let bars = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    make_too_complex(&mut s, bars);
+    let square = rect(&mut s, 640.0, 100.0, 20.0, 20.0);
+    let whole = path(&s, bars);
+    let cutter = rect(&mut s, 100.0, 90.0, 550.0, 20.0);
+    s.execute("select.set", &json!({"ids": [cutter.0]})).unwrap();
+    let r = s.execute(CMD, &json!({})).unwrap();
+    assert_eq!(r["ids"].as_array().map(Vec::len), Some(2), "the square is cut: {r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("an object was not cut")), "{r}");
+    assert!(s.doc().unwrap().doc.node(square).is_none() && path(&s, bars) == whole);
+
+    let cutter = rect(&mut s, 100.0, 200.0, 50.0, 50.0);
+    s.execute("select.set", &json!({"ids": [cutter.0]})).unwrap();
+    let error = s.execute(CMD, &json!({})).unwrap_err().to_string();
+    assert!(!error.contains("cuts no object below it"), "{error}");
+    assert!(s.doc().unwrap().doc.node(cutter).is_some() && path(&s, bars) == whole);
+}
+
 /// The Eraser over a path too complex to cut is an error that changes nothing: with a plain tip, one
 /// that varies, and the marquee. Between that path's contours it still erases other art.
 #[test]
@@ -5176,8 +5200,7 @@ fn rectangular_grid_options_frame_fill_and_skew() {
     let filled = grid(&mut s, CMD, with(&base, json!({"fill": true})));
     assert!(filled.iter().all(|n| is_filled(n)), "Fill Grid paints the current fill");
     assert_eq!(filled[0].appearance.fill().unwrap().paint, s.paint.fill);
-    // Skew: toward the top and the right when positive, the bottom and the left when negative;
-    // past ±500 % is ±500 %.
+    // Positive skew crowds dividers toward the top and right. Negative skew crowds them toward the bottom and left.
     let top_right = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": 100, "columnSkew": 100}))));
     for (got, want) in top_right.iter().zip([6.25, 25.0, 56.25, 43.75, 75.0, 93.75]) {
         assert!((got - want).abs() < 1e-9, "{top_right:?}");
@@ -5185,8 +5208,12 @@ fn rectangular_grid_options_frame_fill_and_skew() {
     let bottom_left = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": -100, "columnSkew": -100}))));
     assert!(bottom_left[1] > 50.0 && bottom_left[4] < 50.0, "{bottom_left:?}");
     let most = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": 500, "columnSkew": -500}))));
-    let beyond = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": 1e300, "columnSkew": -1e300}))));
-    assert_eq!(most, beyond);
+    let past = with(&base, json!({"rowSkew": 1e300, "columnSkew": -1e300}));
+    let error = s.execute(CMD, &past).unwrap_err().to_string();
+    assert!(error.contains("`rowSkew` must be"), "{error}");
+    let id = NodeId(s.replay(CMD, &past).unwrap()["id"].as_u64().unwrap());
+    let replayed = s.doc().unwrap().doc.node(id).unwrap().children().unwrap();
+    assert_eq!(most, dividers(replayed));
     assert_eq!(most.len(), 6, "{most:?}");
     assert!(most.iter().all(|v| *v > 0.0 && *v < 100.0), "{most:?}");
 }
@@ -5934,6 +5961,22 @@ fn set_handle_refuses_a_subpath_that_is_not_a_whole_number() {
 }
 
 #[test]
+fn a_saved_handle_edit_with_an_unknown_which_moves_the_outgoing_handle() {
+    let mut s = session();
+    let id = two_subpaths(&mut s);
+    let p = json!({"id": id.0, "anchor": 0, "which": "outer", "x": 140, "y": 250});
+    let want = "`which` must be one of in, out";
+    refuses_with(&mut s, "path.setHandle", &p, want);
+    let proportional = with(&p, json!({"proportional": true}));
+    assert!(matches!(s.replay("path.setHandle", &proportional), Err(EngineError::BadParams { msg, .. }) if msg == want));
+    let before = path(&s, id).subpaths[0].anchors[0];
+    s.replay("path.setHandle", &p).unwrap();
+    let after = path(&s, id).subpaths[0].anchors[0];
+    assert_eq!(after.h_out, Point::new(140.0, 250.0));
+    assert_eq!(after.h_in, before.h_in);
+}
+
+#[test]
 fn move_anchor_takes_its_handles_along_and_refuses_a_subpath_that_is_not_a_whole_number() {
     let mut s = session();
     let id = two_subpaths(&mut s);
@@ -5997,6 +6040,34 @@ fn convert_anchor_refuses_a_handle_position_given_as_text_or_alone() {
     }
     s.execute("path.convertAnchor", &p).unwrap();
     assert_eq!(path(&s, id).subpaths[0].anchors[1].h_out, Point::new(330.0, 150.0));
+}
+
+/// `path.convertAnchor` refuses a missing, misspelled or non-string `to` instead of retracting the
+/// anchor's handles. A saved step with such a `to` still retracts them, as it did when it was recorded.
+#[test]
+fn convert_anchor_refuses_a_missing_or_unknown_to() {
+    let mut s = session();
+    let id = curve(&mut s);
+    let p = json!({"id": id.0, "anchor": 1});
+    refuses_with(&mut s, "path.convertAnchor", &p, "missing `to`");
+    for to in [json!("smoth"), json!("Corner"), json!(5), json!(null)] {
+        let p = with(&p, json!({"to": to}));
+        let before = s.doc().unwrap().doc.clone();
+        let undo = undo_steps(&s);
+        let error = s.execute("path.convertAnchor", &p).unwrap_err().to_string();
+        assert!(error.contains("`to`"), "{p}: {error}");
+        assert!(s.doc().unwrap().doc == before, "{p}");
+        assert_eq!(undo_steps(&s), undo, "{p}");
+    }
+    let end = |s: &Session| path(s, id).subpaths[0].anchors[1];
+    assert_ne!(end(&s).h_in, end(&s).p, "the refused calls left the handle");
+    let curved = end(&s);
+    for p in [p.clone(), with(&p, json!({"to": "round"}))] {
+        s.replay("path.convertAnchor", &p).unwrap();
+        assert_eq!(end(&s).h_in, end(&s).p, "{p}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(end(&s), curved, "{p}: undo");
+    }
 }
 
 /// The Curvature tool's edits and Add Anchor Point refuse a `t`, `x` or `y` given as text or as
@@ -9691,8 +9762,167 @@ fn join_to_smooth_smooths_both_meeting_places() {
     s.execute("path.join", &json!({"ids": [a.0, b.0], "to": "smooth"})).unwrap();
     let ring = &path(&s, a).subpaths[0];
     assert!(ring.closed);
+    let (angled, round) = (craft_geom::AnchorKind::Corner, craft_geom::AnchorKind::Smooth);
+    assert_eq!(ring.anchors.iter().map(|x| x.kind).collect::<Vec<_>>(), [round, round, angled, angled]);
+    assert!(smooth(ring.anchors[0]) && smooth(ring.anchors[1]), "their handles are in line: {:?}", ring.anchors);
+}
+
+/// `subpaths` counts the subpaths of the paths in `ids`. Without `ids` it is an error, also with one path
+/// selected, and joins nothing.
+#[test]
+fn join_refuses_subpaths_without_ids() {
+    let mut s = session();
+    let lines = [100.0, 200.0, 300.0].map(|y| [Point::new(100.0, y), Point::new(200.0, y)]);
+    let id = path_of_lines(&mut s, &lines);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let (before, steps) = (path(&s, id).clone(), undo_steps(&s));
+    let error = s.execute("path.join", &json!({"subpaths": [0, 1]})).unwrap_err().to_string();
+    assert!(error.contains("`subpaths` needs `ids`"), "{error}");
+    assert_eq!((path(&s, id).clone(), undo_steps(&s)), (before, steps));
+    s.execute("path.join", &json!({"ids": [id.0], "subpaths": [0, 1]})).unwrap();
+    assert_eq!(path(&s, id).subpaths.len(), 2, "with `ids` those two are joined");
+}
+
+/// Two paths of one segment that share both ends: both neighbors of each joined anchor are at the
+/// other one. Smooth takes the direction from the two curves, a third of the way to the other
+/// anchor long, whether the join or Convert Anchor Points asks for it.
+#[test]
+fn smooth_anchors_of_a_ring_of_two_curves_follow_the_curves() {
+    let pt = Point::new;
+    for way in ["join", "average", "convert"] {
+        let mut s = session();
+        let [a, b] = ["M0 0 C0 -50 90 -50 90 0", "M0 0 C0 50 90 50 90 0"].map(|d| s.execute("path.create", &json!({"d": d})).unwrap()["id"].clone());
+        if way == "join" {
+            s.execute("path.join", &json!({"ids": [a, b], "to": "smooth"})).unwrap();
+        } else if way == "average" {
+            s.execute("path.averageJoin", &json!({"ids": [a, b], "to": "smooth"})).unwrap();
+        } else {
+            s.execute("path.join", &json!({"ids": [a, b]})).unwrap();
+            s.execute("path.convertAnchors", &json!({"to": "smooth"})).unwrap();
+        }
+        let ring = &path(&s, NodeId(a.as_u64().unwrap())).subpaths[0];
+        assert!(ring.closed, "{way}");
+        assert_eq!(ring.anchors.len(), 2, "{way}");
+        // The ring leaves the first anchor along the upper curve and comes back along the lower one, so
+        // the incoming handle is below the first anchor and above the second.
+        for (x, (at, side)) in ring.anchors.iter().zip([(pt(0.0, 0.0), 30.0), (pt(90.0, 0.0), -30.0)]) {
+            assert_eq!(x.kind, craft_geom::AnchorKind::Smooth, "{way}: {x:?}");
+            assert!(near(x.p, at), "{way}: {x:?}");
+            assert!(near(x.h_in, pt(at.x, side)) && near(x.h_out, pt(at.x, -side)), "{way}: {x:?}");
+        }
+    }
+}
+
+/// A curve and a line that share both ends: each joined anchor halves the directions of the two as
+/// they were drawn, so the anchor made smooth first does not turn the line for the second one.
+#[test]
+fn smooth_joins_at_both_ends_follow_the_curve_and_line_as_drawn() {
+    let (curve, straight) = ("M0 0 C0 90 90 0 90 0", "M0 0 L90 0");
+    for way in ["join", "average", "one path"] {
+        let mut s = session();
+        let mut create = |d: &str| s.execute("path.create", &json!({"d": d})).unwrap()["id"].clone();
+        let ids = if way == "one path" { vec![create(&format!("{curve} {straight}"))] } else { vec![create(curve), create(straight)] };
+        let command = if way == "average" { "path.averageJoin" } else { "path.join" };
+        s.execute(command, &json!({"ids": ids, "to": "smooth"})).unwrap();
+        let pd = path(&s, NodeId(ids[0].as_u64().unwrap()));
+        assert_eq!(pd.subpaths.len(), 1, "{way}");
+        let ring = &pd.subpaths[0];
+        assert!(ring.closed, "{way}");
+        assert_eq!(ring.anchors.len(), 2, "{way}");
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        // The curve leaves the first anchor downward and reaches the second from (0, 90); the line
+        // runs back along the x axis.
+        for (a, (x, y)) in ring.anchors.iter().zip([(-1.0, 1.0), (half - 1.0, -half)]) {
+            let along = craft_geom::Vec2::new(x, y).normalize() * 30.0;
+            assert_eq!(a.kind, craft_geom::AnchorKind::Smooth, "{way}: {a:?}");
+            assert!(near(a.h_out, a.p + along) && near(a.h_in, a.p - along), "{way}: {a:?}");
+        }
+    }
+}
+
+/// Paths that are turned around while others are joined to them keep their joined anchors: those
+/// become smooth, and the anchors between them stay corners.
+#[test]
+fn smooth_join_of_several_paths_smooths_only_the_joined_anchors() {
+    let mut s = session();
+    let ids = ["M-60 -100 L-200 -100", "M0 0 L100 0", "M100 0 L100 100 L200 100", "M0 0 L-50 -100"]
+        .map(|d| s.execute("path.create", &json!({"d": d})).unwrap()["id"].clone());
+    s.execute("path.join", &json!({"ids": ids, "to": "smooth"})).unwrap();
+    let joined = &path(&s, NodeId(ids[0].as_u64().unwrap())).subpaths[0];
+    assert!(!joined.closed);
     let (corner, smooth) = (craft_geom::AnchorKind::Corner, craft_geom::AnchorKind::Smooth);
-    assert_eq!(ring.anchors.iter().map(|x| x.kind).collect::<Vec<_>>(), [smooth, smooth, corner, corner]);
+    let anchors: Vec<_> = joined.anchors.iter().map(|a| (a.p.x, a.p.y, a.kind)).collect();
+    assert_eq!(
+        anchors,
+        [
+            (-200.0, -100.0, corner),
+            (-60.0, -100.0, smooth),
+            (-50.0, -100.0, corner),
+            (0.0, 0.0, smooth),
+            (100.0, 0.0, smooth),
+            (100.0, 100.0, corner),
+            (200.0, 100.0, corner),
+        ]
+    );
+}
+
+/// Two lines on one another have opposite directions at each end, so smooth handles run across
+/// them: the closed path goes out on one side and comes back on the other. A single point has no
+/// direction and stays a corner.
+#[test]
+fn smooth_anchors_of_a_line_and_back_open_it_into_a_loop() {
+    for way in ["join", "convert"] {
+        let mut s = session();
+        let (a, b) = (line(&mut s, 0.0, 0.0, 90.0, 0.0), line(&mut s, 0.0, 0.0, 90.0, 0.0));
+        if way == "join" {
+            s.execute("path.join", &json!({"ids": [a.0, b.0], "to": "smooth"})).unwrap();
+        } else {
+            s.execute("path.join", &json!({"ids": [a.0, b.0]})).unwrap();
+            s.execute("path.convertAnchors", &json!({"to": "smooth"})).unwrap();
+        }
+        let ring = &path(&s, a).subpaths[0];
+        assert!(ring.closed, "{way}");
+        assert_eq!(ring.anchors.len(), 2, "{way}");
+        let side = ring.anchors[0].h_out.y;
+        assert!((side.abs() - 30.0).abs() < 1e-6, "{way}: {ring:?}");
+        for (x, out) in ring.anchors.iter().zip([side, -side]) {
+            assert_eq!(x.kind, craft_geom::AnchorKind::Smooth, "{way}: {x:?}");
+            assert!(near(x.h_out, Point::new(x.p.x, out)) && near(x.h_in, Point::new(x.p.x, -out)), "{way}: {x:?}");
+        }
+    }
+}
+
+/// A closed path's only anchor has no segment on either side, so Convert Anchor Points leaves it
+/// and its handle as they are.
+#[test]
+fn a_single_closed_anchor_has_no_direction_to_smooth() {
+    let mut s = session();
+    let dot = line(&mut s, 5.0, 5.0, 60.0, 5.0);
+    let only = craft_geom::Anchor { h_out: Point::new(5.0, 25.0), ..craft_geom::Anchor::corner(Point::new(5.0, 5.0)) };
+    s.edit("Keep One Point", |d, _| {
+        d.node_mut(dot).unwrap().path_data_mut().unwrap().subpaths[0] = craft_geom::SubPath::new(vec![only], true);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [dot.0]})).unwrap();
+    s.execute("path.convertAnchors", &json!({"to": "smooth"})).unwrap();
+    assert_eq!(path(&s, dot).subpaths[0].anchors.to_vec(), [only]);
+}
+
+/// Converting both anchors of a closed path of two anchors gives each the handles it gets when it
+/// is converted alone: the first one's new handles do not turn the second one's.
+#[test]
+fn converting_two_anchors_together_matches_converting_each_alone() {
+    let convert = |picked: serde_json::Value| {
+        let mut s = session();
+        let id = NodeId(s.execute("path.create", &json!({"d": "M0 0 C0 90 90 0 90 0 Z"})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": picked, "mode": "set"})).unwrap();
+        s.execute("path.convertAnchors", &json!({"to": "smooth"})).unwrap();
+        path(&s, id).subpaths[0].anchors.to_vec()
+    };
+    let (first, second, both) = (convert(json!([[0, 0]])), convert(json!([[0, 1]])), convert(json!([[0, 0], [0, 1]])));
+    assert_eq!(both, [first[0], second[1]]);
+    assert_eq!(both[1].kind, craft_geom::AnchorKind::Smooth);
 }
 
 /// The joined path stays open when its ends are apart, and when the ends to join were named: only
@@ -10566,6 +10796,17 @@ fn shape_counts_that_are_not_whole_numbers_are_errors() {
 
 fn all_at(pts: &[Point], c: Point) -> bool {
     !pts.is_empty() && pts.iter().all(|p| (p.x - c.x).abs() < 1e-6 && (p.y - c.y).abs() < 1e-6)
+}
+
+#[test]
+fn a_saved_average_with_an_unknown_axis_averages_both_axes() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 200.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let p = json!({"axis": "diagonal"});
+    refuses_with(&mut s, "path.average", &p, "`axis` must be one of horizontal, vertical, both");
+    s.replay("path.average", &p).unwrap();
+    assert!(all_at(&anchor_points(&s, id), Point::new(50.0, 100.0)));
 }
 
 #[test]

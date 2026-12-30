@@ -49,7 +49,9 @@ pages describe it.
   for the type it leaves (keyed by document, object and effect), and switching back seeds them again, but only
   the settings the type left does not take: shared settings such as rotation stay as the conversion left them,
   and lights and mapped graphics stay with the conversion. The memory lasts while the document is open. One
-  click is one undo step, and an object whose effect already has the type does not change.
+  click is one undo step, and an object whose effect already has the type does not change. Selected members of a
+  compound path or compound shape stand for the compound that draws them, here and in the rest of the panel. A member
+  targeted by its circle in the Layers panel keeps its own settings.
 - **Render Settings › Wireframe**, under the object types, draws each selected 3D object as the edges of its
   faces instead of its shaded surface, as the public
   [Render 3D vector artwork](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/render-3d-vector-artwork.html)
@@ -85,7 +87,8 @@ pages describe it.
   draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A pattern
   nested more than four deep shows one color instead of its tiles, so no 3D effect in it is drawn. A placed
   file kept only as its saved preview that cannot be read, or that is nested too deeply to draw, shows that preview,
-  which keeps the 3D at the quality it was saved with. Before the
+  which keeps the 3D at the quality it was saved with. One whose file is no longer in memory shows its preview until
+  the file has been read in the background. Before the
   value changes, and after it returns to its starting value, the canvas draws each effect's own quality. From the frame after the drag ends, by release, Escape or the control
   going away, each draws at its own quality again. Exports, printing and saved files always use the effect's own
   quality, and a drag of a mapped graphic's handle on the canvas keeps it.
@@ -468,7 +471,9 @@ solids are ([Groups](#groups)), turned about one shared axis.
 - The solids of a blend, an envelope or a repeat never knock each other out, whatever its Knockout Group setting.
   The group that Expand or Release puts the 3D effect on has Knockout Group off, so Expand does not change the
   drawing. Without a visible 3D effect the steps of a blend knock each other out as the setting says, and the art of an
-  envelope or a repeat never does. This is VectorCraft's own rule.
+  envelope or a repeat never does. The steps of a blend whose 3D effect builds nothing, for example because a key holds
+  an image, knock each other out as the setting says too, and Expand and Release keep the setting. This is VectorCraft's
+  own rule.
 - A symbol instance builds from its symbol's art where the instance places it. Redefining the symbol reshapes the
   solid. An instance of a symbol that is not in the document, a symbol that holds an instance of itself, or art
   nested more than 64 levels deep is refused.
@@ -952,6 +957,9 @@ These rules are VectorCraft's own:
   paints in the parts take up to 256 MiB per object, apart from those of the surfaces). Commands refuse a graphic
   past either limit. A loaded file
   draws the object without a graphic past the first limit, and without all of its graphics past the second.
+  When the painted surfaces of Extrude & Bevel or Rotate that carry the graphics are themselves past a limit, such as
+  the 256 MiB that the copies of their paints take together, a loaded file draws the object without the 3D effect and
+  its graphics, and commands refuse the graphics.
 - A hollow Extrude & Bevel has no caps, so the graphics on its caps are not drawn until Cap is turned on again,
   and `threeD.mapGraphic` refuses to map a new one onto a cap; its side takes graphics. With a depth of 0 the object
   is a plane, and `threeD.mapGraphic` maps graphics onto its front only. Changing between Extrude, Plane, Revolve

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Point, Rect, shapes};
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Artboard, CharStyle, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeId, NodeKind, TextObject,
 };
@@ -731,8 +731,12 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
         }
         d
     };
-    assert_eq!(leaves(&roundtrip(&doc(2))).len(), 18);
-    assert_eq!(leaves(&roundtrip(&doc(1_000))).len(), 9);
+    for (mask_objects, expected, omitted) in [(2, 18, false), (1_000, 9, true)] {
+        let report = export_with_report(&doc(mask_objects), &PdfOptions::default()).expect("export");
+        let art = import(&report.bytes).expect("import");
+        assert_eq!(leaves(&art).len(), expected);
+        assert_eq!(report.warnings.iter().any(|warning| warning.contains("symbol instances") && warning.contains("object limit")), omitted);
+    }
 }
 
 #[test]
@@ -837,6 +841,24 @@ fn gradients_exported_as_shadings_and_reimported() {
     let Paint::Gradient(g) = l[1].appearance.fill_paint() else { panic!("radial gradient lost") };
     assert_eq!(g.gradient.kind, GradientKind::Radial);
     assert!((g.geom.unwrap().start - Point::new(200.0, 50.0)).hypot() < 0.1);
+}
+
+#[test]
+fn axial_shading_roundtrip_keeps_both_hard_padding_colors() {
+    let mut d = doc(200.0, 100.0);
+    let (left, right) = (Color::rgb(1.0, 1.0, 0.0), Color::rgb(0.0, 1.0, 0.0));
+    let stops =
+        vec![GradientStop::new(0.0, left), GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK), GradientStop::new(1.0, right)];
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    g.geom = Some(vectorcraft_color::GradientGeom { start: Point::new(60.0, 50.0), end: Point::new(140.0, 50.0), aspect: 1.0, focal: None });
+    let mut n = rect_node(Rect::new(10.0, 10.0, 190.0, 90.0), Color::BLACK);
+    n.appearance.set_fill(Paint::Gradient(Box::new(g)));
+    add(&mut d, n);
+    let out = roundtrip(&d);
+    let paths = leaves(&out);
+    let Paint::Gradient(g) = paths[0].appearance.fill_paint() else { panic!("axial gradient lost") };
+    assert_eq!(g.gradient.stops.first().unwrap().color.to_hex(), "#ffff00");
+    assert_eq!(g.gradient.stops.last().unwrap().color.to_hex(), "#00ff00");
 }
 
 #[test]

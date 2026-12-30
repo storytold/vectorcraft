@@ -363,9 +363,11 @@ fn headless_command_list_includes_ui_commands() {
     let r = call(&mut s, 40, "command_run", json!({"id": "view.fitArtboard", "params": {}}));
     assert_eq!(r["isError"], true, "{r}");
     assert!(text_of(&r).contains("needs the open VectorCraft window"), "{r}");
-    let r = call(&mut s, 41, "command_run", json!({"id": "type.addSessionFonts", "params": {}}));
-    assert_eq!(r["isError"], true, "{r}");
-    assert!(text_of(&r).contains("available only in the VectorCraft web app"), "{r}");
+    for (n, id) in [(41, "type.addSessionFonts"), (42, "type.addedFonts")] {
+        let r = call(&mut s, n, "command_run", json!({"id": id, "params": {}}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(text_of(&r).contains("available only in the VectorCraft web app"), "{r}");
+    }
 }
 
 /// Desktop commands that the app refuses for every automated request are not offered through
@@ -2212,6 +2214,36 @@ fn headless_render_warns_when_a_trace_view_draws_a_linked_source_preview() {
                 .flatten()
                 .any(|w| w.as_str().is_some_and(|w| w.contains("1 linked image output as its preview")));
             assert_eq!(warns, trace_views && shows_preview, "{view} at {split}, traceViews {trace_views}: {}", r["warnings"]);
+        }
+    }
+}
+
+/// A Split trace view draws the source image left of the divider only, so an artboard over the traced
+/// side alone gives no note about the linked file's preview.
+#[test]
+fn headless_render_notes_a_split_trace_source_only_over_its_side() {
+    let dir = vectorcraft_testkit::TempDir::new("render-trace-split-link");
+    let pic = dir.join("source.png");
+    let saved = dir.join("trace.vectorcraft");
+    std::fs::write(&pic, one_color_png(600, 300, [20, 20, 230])).unwrap();
+    let mut h = Headless::new();
+    h.session.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let placed = h.session.execute("file.place", &json!({"path": pic, "link": true})).unwrap();
+    let trace = h.session.execute("imageTrace.make", &json!({"id": placed["ids"][0]})).unwrap();
+    h.session.execute("document.save", &json!({"path": saved})).unwrap();
+    std::fs::remove_file(&pic).unwrap();
+    h.session.execute("document.open", &json!({"path": saved})).unwrap();
+    for x in [100, 400] {
+        h.session.execute("artboard.new", &json!({"x": x, "y": 100, "width": 100, "height": 100})).unwrap();
+    }
+
+    for (view, left, right) in [("split", 1, 0), ("sourceImage", 1, 1)] {
+        h.session.execute("imageTrace.setView", &json!({"id": trace["id"], "view": view, "split": 0.5})).unwrap();
+        for (artboard, notes) in [(1, left), (2, right)] {
+            let r = h.call("ui.render", json!({"traceViews": true, "artboard": artboard})).unwrap();
+            let warnings: Vec<&str> = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let found = warnings.iter().filter(|w| w.contains("1 linked image output as its preview")).count();
+            assert_eq!(found, notes, "{view}, artboard {artboard}: {warnings:?}");
         }
     }
 }

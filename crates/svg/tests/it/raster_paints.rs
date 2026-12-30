@@ -12,7 +12,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_svg::{ExportOptions, ImageMode, SHARED_IMAGE_SIZE, export_full, import};
 use vectorcraft_testkit::format::base64_decode;
-use vectorcraft_testkit::raster::{assert_similar, render_artboard, render_region};
+use vectorcraft_testkit::raster::{assert_similar, channel_diff, render_artboard, render_region};
 
 /// Red at the top left, blue at the bottom right, a half-transparent green at the top right.
 fn freeform() -> Paint {
@@ -412,6 +412,54 @@ fn a_gradient_image_in_nested_symbols_is_not_much_larger_than_shown() {
     assert!((26..=80).contains(across), "{across} pixels across");
 }
 
+/// The canvas can draw a tile at another scale along x than along y. A symbol that turns the art in such
+/// a tile by a right angle swaps the two, also for the symbol inside it.
+#[test]
+fn a_freeform_gradient_in_a_symbol_turned_in_a_tile_has_the_pixels_of_its_own_axes() {
+    let mut d = Document::new(200.0, 160.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Inner".into(), art: Arc::new(small_square(freeform())) });
+    let child = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::scale(0.5) });
+    d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(child) });
+    let turned = Affine::new([0.0, 2.0, -2.0, 0.0, 60.0, 20.0]);
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: turned });
+    // At 8 times its size the tile would be 32,768 pixels wide. The canvas draws it 2,048 wide, half a
+    // point across for each of its units and 8 points down.
+    let mut def = PatternDef::new("Tile", vec![Arc::new(instance)]);
+    def.tile = Rect::new(0.0, 0.0, 2048.0, 64.0);
+    d.patterns.push(def);
+    let mut art = small_square(Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(8.0) });
+    art.id = d.alloc_id();
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let svg = export_full(&d, &ExportOptions::default(), None).svg;
+    assert_eq!(svg.matches("<symbol ").count(), 2, "{svg}");
+    // 8 points across the page for each unit of the square's width: 128 cells, 16 for its height.
+    assert_eq!(image_sizes(&svg), [(128, 16)]);
+}
+
+/// Outlined type drawn at 4 times its size keeps the pixels of that size in a tile drawn at a quarter.
+#[test]
+fn a_freeform_fill_of_enlarged_outlined_type_keeps_its_pixels_in_a_reduced_tile() {
+    let sizes = |in_tile: bool| {
+        let mut t = TextObject::point(Point::ZERO, "Type", CharStyle { fill: freeform(), ..Default::default() });
+        t.xf = Affine::translate((10.0, 60.0)) * Affine::scale(4.0);
+        let text = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+        let d = if in_tile {
+            let tiles = Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(0.25) };
+            let mut d = doc_with(small_square(tiles));
+            let mut def = PatternDef::new("Tile", vec![Arc::new(text)]);
+            def.tile = Rect::new(-200.0, -200.0, 400.0, 400.0);
+            d.patterns.push(def);
+            d
+        } else {
+            doc_with(text)
+        };
+        image_sizes(&export_full(&d, &ExportOptions { outline_text: true, ..Default::default() }, None).svg)
+    };
+    let direct = sizes(false);
+    assert_eq!(direct.len(), 1);
+    assert_eq!(sizes(true), direct);
+}
+
 /// Shrinking the outer symbol cancels the inner symbol's enlargement for page sampling.
 #[test]
 fn a_gradient_image_in_a_shrunk_outer_symbol_uses_the_combined_scale() {
@@ -560,6 +608,77 @@ fn turned_type_on_a_path_shares_a_freeform_tile_at_the_same_size() {
     }
     let svg = export_full(&d, &ExportOptions::default(), None).svg;
     assert_eq!(svg.matches("<pattern ").count(), 1);
+}
+
+/// A rectangle filled with a freeform gradient of `colors`, from left to right.
+fn freeform_between(colors: [Color; 2]) -> Node {
+    let points = [40.0, 160.0].into_iter().zip(colors).map(|(x, c)| FreeformPoint::new(Point::new(x, 80.0), c)).collect();
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+    g.set_freeform(Freeform { points, ..Default::default() });
+    let shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 140.0));
+    Node::path(NodeId(0), shape, Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0))
+}
+
+/// The canvas of a CMYK document draws the colors of a freeform gradient in the inks they separate
+/// into, and so do the pixels of its image.
+#[test]
+fn a_freeform_gradient_of_a_cmyk_document_looks_as_on_the_canvas() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    for colors in
+        [[red, blue], [Color::gray(0.5), blue], [Color::gray(0.2), Color::gray(0.7)], [Color::lab(50.0, 60.0, 40.0), Color::lab(60.0, -40.0, 30.0)]]
+    {
+        let mut d = doc_with(freeform_between(colors));
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let written = render_artboard(&import(&export_full(&d, &ExportOptions::default(), None).svg).unwrap());
+        let canvas = render_artboard(&d);
+        for x in [44, 100, 156] {
+            let (got, want) = (written.pixel(x, 80), canvas.pixel(x, 80));
+            assert!(channel_diff(got, want) <= 12, "{colors:?} at {x}: {got:?}, not {want:?}");
+        }
+    }
+}
+
+/// The SVG of a CMYK document with a symbol of `art` on the page and in an opacity mask.
+fn svg_of_cmyk_symbol_on_page_and_in_mask(art: Node) -> String {
+    let mark = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    let mut d = doc_with(mark.clone());
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
+    let page = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 160.0));
+    let mut masked = Node::path(d.alloc_id(), page, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mark, true)));
+    d.insert(d.default_layer(), 1, masked).unwrap();
+    export_full(&d, &ExportOptions::default(), None).svg
+}
+
+/// The page and mask use separate definitions for a freeform Gray fill and share one for a CMYK fill.
+#[test]
+fn a_symbol_with_a_freeform_gradient_is_written_in_inks_and_in_screen_colors() {
+    let gray = Color::gray(0.5);
+    let ink = Color::cmyk(0.2, 0.6, 0.0, 0.1);
+    for (color, shown) in [(gray, vec![gray.separated(), gray]), (ink, vec![ink])] {
+        let svg = svg_of_cmyk_symbol_on_page_and_in_mask(freeform_between([color; 2]));
+        let pixels: Vec<_> = svg.split("<symbol ").skip(1).map(|s| png_of(s).get_pixel(10, 10).0).collect();
+        assert_eq!(pixels.len(), shown.len(), "{color:?}");
+        for (got, want) in pixels.into_iter().zip(shown) {
+            assert!(channel_diff(got, want.to_rgba8(1.0)) <= 1, "{color:?}: {got:?}, not {want:?}");
+        }
+    }
+}
+
+/// An outside stroke reaches past the box of its freeform gradient, where the cells at the box's edge
+/// mix in inks on the page and in screen colors in a mask, so CMYK colors get two definitions too.
+#[test]
+fn a_symbol_with_an_outside_stroke_between_cmyk_colors_is_written_for_the_page_and_the_mask() {
+    let mut art = freeform_between([Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0)]);
+    art.appearance = Appearance::basic(Paint::None, art.appearance.fill_paint(), 20.0).into();
+    for item in &mut art.appearance.items {
+        if let AppearanceItem::Stroke(s) = item {
+            s.align = StrokeAlign::Outside;
+        }
+    }
+    let svg = svg_of_cmyk_symbol_on_page_and_in_mask(art);
+    assert_eq!(svg.matches("<symbol ").count(), 2, "{svg}");
 }
 
 /// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past

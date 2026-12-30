@@ -125,12 +125,16 @@ const MAX_HEADER_LINES: usize = 10_000;
 /// Most bytes kept from each header line.
 const MAX_HEADER_LINE: usize = 64 << 10;
 
-/// Reads nonempty header lines in order, splitting at LF or CR and discarding bytes past
-/// `MAX_HEADER_LINE` on each line. Stops after `%%EndComments`, at the first byte of a
-/// non-comment line, after `MAX_HEADER_LINES` nonempty lines, or at EOF.
+/// Most spaces and tabs in a row kept in a header line. More of them than the longest plate name has
+/// bytes only pad a comment's value.
+const MAX_BLANKS: usize = 1 << 10;
+
+/// Reads nonempty header lines in order, splitting at LF or CR and discarding the blanks in a row
+/// past `MAX_BLANKS`, then bytes past `MAX_HEADER_LINE`, on each line. Stops after
+/// `%%EndComments`, at the first byte of a non-comment line, after `MAX_HEADER_LINES` nonempty lines, or at EOF.
 pub(crate) fn header(mut text: impl std::io::BufRead) -> std::io::Result<Vec<u8>> {
     let mut header = Vec::new();
-    let mut start = 0;
+    let (mut start, mut blanks) = (0, 0);
     let mut lines = 0;
     while lines < MAX_HEADER_LINES {
         let buf = text.fill_buf()?;
@@ -140,8 +144,14 @@ pub(crate) fn header(mut text: impl std::io::BufRead) -> std::io::Result<Vec<u8>
             break;
         }
         let end = memchr::memchr2(b'\n', b'\r', buf);
-        let keep = end.unwrap_or(buf.len()).min(MAX_HEADER_LINE - len);
-        header.extend(buf.iter().take(keep));
+        let kept = buf.iter().take(end.unwrap_or(buf.len())).filter(|b| {
+            blanks = if matches!(b, b' ' | b'\t') { blanks + 1 } else { 0 };
+            blanks <= MAX_BLANKS
+        });
+        header.extend(kept.take(MAX_HEADER_LINE - len));
+        if end.is_some() {
+            blanks = 0;
+        }
         let consumed = end.map_or(buf.len(), |i| i + 1);
         text.consume(consumed);
         if end.is_some() && header.len() > start {
@@ -313,7 +323,7 @@ struct PlateImage {
 /// apart read with `file` (the name the file gives → the plate file's bytes). The plates are put on
 /// the pixel grid of the first plate's image, grown to hold every plate's image where it prints;
 /// another plate is resampled onto it. An error when the file names more than [`MAX_PLATES`]
-/// plates or a plate can't be read.
+/// plates, a plate can't be read, or the clipping paths around the composite can't be combined.
 pub fn place(bytes: &[u8], dcs: &Dcs, file: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Placed, String> {
     if dcs.plates.len() > MAX_PLATES {
         return Err(format!("it names {} plates, and at most {MAX_PLATES} are read", dcs.plates.len()));
@@ -359,7 +369,7 @@ pub fn place(bytes: &[u8], dcs: &Dcs, file: &mut dyn FnMut(&str) -> Result<Vec<u
         plates.push(InkPlate { name, cmyk, data });
     }
     let separated = Separated::new(w, h, plates).ok_or("its plates can't be kept together")?;
-    let clip = clip_path(main);
+    let clip = clip_path(main)?;
     // Points one pixel spans along each axis.
     let [a, b, c, d, ..] = xf.as_coeffs();
     let ppi = [a.hypot(b), c.hypot(d)].map(|l| (l > 1e-12).then_some(72.0 / l));
@@ -475,15 +485,17 @@ fn plate_image(eps: &[u8]) -> Result<PlateImage, String> {
     Ok(PlateImage { width, height, data, xf })
 }
 
-/// The clipping path the first image of `main` is drawn through, when it is drawn through one.
-fn clip_path(main: &[u8]) -> Option<Node> {
-    let r = crate::import_with(main, false).ok().filter(|r| !r.preview)?;
-    first_clip(&r.document)
+/// The clipping path the first image of `main` is drawn through, when it is drawn through one. An error
+/// when several clip it and cannot be combined ([`first_clip`]).
+fn clip_path(main: &[u8]) -> Result<Option<Node>, String> {
+    let read = crate::import_with(main, false).ok().filter(|r| !r.preview);
+    read.map_or(Ok(None), |r| first_clip(&r.document).map_err(|e| format!("its clipping paths can't be combined: {e}")))
 }
 
 /// The clipping path the first image of `d` is drawn through: the clipping path of the innermost
-/// clipping group that holds an image, cut to the clipping paths of the clipping groups around it.
-fn first_clip(d: &Document) -> Option<Node> {
+/// clipping group that holds an image, cut to the clipping paths of the clipping groups around it. An
+/// error when they cross too often to combine: ink outside one of them would print.
+fn first_clip(d: &Document) -> Result<Option<Node>, craft_pathops::PathOpsError> {
     /// The clipping paths around the innermost clipping group under `n` that holds an image,
     /// outermost first.
     fn find(n: &Node) -> Option<Vec<Node>> {
@@ -506,12 +518,12 @@ fn first_clip(d: &Document) -> Option<Node> {
         };
         first.filter(|_| holds_image()).map(|f| vec![(**f).clone()])
     }
-    let mut clips = d.layers.iter().find_map(|l| find(l))?;
-    let mut innermost = clips.pop()?;
+    let mut clips = d.layers.iter().find_map(|l| find(l)).unwrap_or_default();
+    let Some(mut innermost) = clips.pop() else { return Ok(None) };
     // The clipping paths together clip to where they overlap.
     for outer in clips.iter().rev() {
         if let (NodeKind::Path { path: o, rule: or, .. }, NodeKind::Path { path, rule, .. }) = (&outer.kind, &mut innermost.kind) {
-            *path = craft_pathops::boolean(path, *rule, o, *or, craft_pathops::BoolOp::Intersect);
+            *path = craft_pathops::try_boolean(path, *rule, o, *or, craft_pathops::BoolOp::Intersect, craft_pathops::DEFAULT_PRECISION)?;
             *rule = craft_geom::FillRule::NonZero;
         }
     }
@@ -522,7 +534,7 @@ fn first_clip(d: &Document) -> Option<Node> {
     {
         (*path, *rule) = (nonzero, craft_geom::FillRule::NonZero);
     }
-    Some(innermost)
+    Ok(Some(innermost))
 }
 
 #[cfg(test)]

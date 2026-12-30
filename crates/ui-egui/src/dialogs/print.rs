@@ -55,6 +55,7 @@ use vectorcraft_pdf::{
 use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
 use super::form;
+use crate::background::JobReply;
 use crate::file_asks::{self, Owner};
 use crate::menus::opt_text;
 use crate::panels::separations::intent_label;
@@ -785,17 +786,9 @@ fn discover(app: &mut VectorcraftApp) -> mpsc::Receiver<Vec<Printer>> {
     let (tx, rx) = mpsc::channel();
     match shared_printers(app) {
         Some(find) => {
-            let ctx = app.ui_ctx.clone();
-            app.jobs().spawn(
-                "printer-discovery",
-                Box::new(move || {
-                    // The dialog may have closed and dropped the receiver; nothing waits for the list then.
-                    let _ = tx.send(listed(find(), true));
-                    if let Some(ctx) = ctx {
-                        ctx.request_repaint();
-                    }
-                }),
-            );
+            let reply = JobReply::new(tx, app.ui_ctx.clone());
+            // The dialog may close and drop the receiver before the list is ready.
+            app.jobs().spawn("printer-discovery", Box::new(move || reply.send(listed(find(), true))));
         }
         None => {
             // The receiver is held by the dialog, so the send cannot fail.
@@ -1442,7 +1435,7 @@ fn load_preview(
             (result, refused_inks)
         });
         let previous_art = open.preview.as_ref().and_then(|(_, p)| p.as_ref().as_ref().ok()).map(|(_, art)| art);
-        if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(previous, art)) {
+        if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(&previous.doc, &art.doc)) {
             clear_preview_textures(open);
         }
         open.refused_inks = refused_inks;
@@ -1940,7 +1933,7 @@ fn art_key(
 /// The art of `area` as it prints ([`art_image`]); kept until its pixel inputs change.
 fn art_texture(app: &VectorcraftApp, open: &mut Open, area: DRect, plate: Option<(PrintSettings, &str)>, key: ArtKey) -> Option<egui::TextureHandle> {
     let st = app.session.active()?;
-    let art = open.preview.as_ref().and_then(|(_, preview)| preview.as_ref().as_ref().ok()).map_or(st.doc.as_ref(), |(_, art)| art.as_ref());
+    let art = open.preview.as_ref().and_then(|(_, preview)| preview.as_ref().as_ref().ok()).map_or(st.doc.as_ref(), |(_, art)| art.doc.as_ref());
     if let Some((k, tex)) = &open.art
         && *k == key
     {
@@ -3095,13 +3088,13 @@ mod plate_cache_tests {
         load_preview(&mut app, &mut open, &settings, false, stamp, now);
         let preview = open.preview.as_ref().unwrap().1.clone();
         let (_, art) = preview.as_ref().as_ref().unwrap();
-        let (key, recovered) = art.images.iter().find(|(_, blob)| blob.bytes.as_slice() == bytes).unwrap();
+        let (key, recovered) = art.doc.images.iter().find(|(_, blob)| blob.bytes.as_slice() == bytes).unwrap();
         let placed = json!({"output": {"mode": "separations"}, "copies": 2, "placement": {"x": 15.0}});
         for (settings, postscript) in [(json!({"output": {"mode": "separations"}, "copies": 2}), false), (placed.clone(), false), (placed, true)] {
             assert!(load_preview(&mut app, &mut open, &settings, postscript, stamp, now));
             let (pv, art) = open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap();
             assert!(pv["pages"].as_u64().unwrap() > 1);
-            assert!(Arc::ptr_eq(&art.images[key].bytes, &recovered.bytes), "the preview reread the linked original");
+            assert!(Arc::ptr_eq(&art.doc.images[key].bytes, &recovered.bytes), "the preview reread the linked original");
         }
     }
 
@@ -3416,7 +3409,7 @@ mod plate_cache_tests {
         dialog_preview(&mut app, &mut open, &json!({}));
         let preview = open.preview.as_ref().unwrap().1.clone();
         let (_, art) = preview.as_ref().as_ref().unwrap();
-        assert!((height(art, id) - laid_out).abs() < 0.01, "the sheet has the frame the other fonts sized: {}", height(art, id));
+        assert!((height(&art.doc, id) - laid_out).abs() < 0.01, "the sheet has the frame the other fonts sized: {}", height(&art.doc, id));
         assert!(app.session.tool_busy() && Arc::ptr_eq(&app.session.doc().unwrap().doc, &shown), "the open document was replaced");
     }
 

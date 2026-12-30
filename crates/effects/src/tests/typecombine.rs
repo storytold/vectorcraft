@@ -296,6 +296,9 @@ fn letters_past_the_limits_of_an_operation_stay_apart() {
     let (kept, letters) = (paths(&reshape(None, &many, None).unwrap()), paths(&outline_text(&plain).unwrap()));
     assert_eq!(letters.len(), 1);
     assert_eq!(kept, letters);
+    // An export asks which type draws its letters apart.
+    let apart = [many, plain, with_effects(stacked(10), &add)].map(|n| crate::leaves_members_apart(None, &n, None));
+    assert_eq!(apart, [true, false, false]);
 }
 
 /// Type whose letters the effect leaves nothing of draws nothing, and takes part in the effect of the
@@ -398,7 +401,7 @@ fn subtract_takes_the_preceding_traps_as_operands() {
 /// Moving gradient-filled type moves its Trap strips with it and preserves their bounds and area relative to the letters.
 #[test]
 fn moving_gradient_filled_type_keeps_its_trap_strips() {
-    use crate::trap::{TrapOptions, TrapSource, top_fill, traps};
+    use crate::trap::{TrapOptions, TrapSource, traps};
 
     let mut plain = wedges(Affine::IDENTITY, 0.0);
     let NodeKind::Text(t) = &mut plain.kind else { panic!("type") };
@@ -409,7 +412,7 @@ fn moving_gradient_filled_type_keeps_its_trap_strips() {
     let mut sources = vec![];
     outline_text(&plain).unwrap().walk(&mut |leaf| {
         if let Some((path, rule)) = crate::reshape::leaf_geometry(leaf) {
-            sources.push(TrapSource { path, rule, fill: top_fill(&leaf.appearance) });
+            sources.push(TrapSource::of(path, rule, leaf, &leaf.appearance, None));
         }
     });
     let expected = traps(&sources, &TrapOptions::from_params(&params));

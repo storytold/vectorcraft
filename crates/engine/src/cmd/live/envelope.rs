@@ -37,9 +37,11 @@ fn warp_kind(p: &Value, cmd: &str, cur: Option<&EnvelopeKind>) -> Result<Envelop
         }
         style = s.to_string();
     }
-    bend = f64_or(p, "bend", bend).clamp(-100.0, 100.0);
-    h = f64_or(p, "h", f64_or(p, "horizontalDistortion", h)).clamp(-100.0, 100.0);
-    v = f64_or(p, "v", f64_or(p, "verticalDistortion", v)).clamp(-100.0, 100.0);
+    // A percentage that is left out keeps its value, moved into the range when a file gave one outside it.
+    let percent = |key: &str, now: f64| crate::cmd::number_in(p, key, now.clamp(-100.0, 100.0), (-100.0, 100.0), cmd);
+    bend = percent("bend", bend)?;
+    h = percent("h", percent("horizontalDistortion", h)?)?;
+    v = percent("v", percent("verticalDistortion", v)?)?;
     let given = switch_or(p, "horizontal", horizontal, cmd)?;
     horizontal = match choice(p, cmd, "orientation", &["horizontal", "vertical"])? {
         Some(o) => o == "horizontal",
@@ -130,9 +132,10 @@ pub(super) fn env_make_top(s: &mut Session, p: &Value) -> Result<Value> {
     let content = content.to_vec();
     let path = s.doc()?.doc.node(top).and_then(outline_of).filter(|p| p.bounds().is_some()).ok_or_else(|| bad(C, "the top object must be a path"))?;
     let defaults = envelope_defaults(s);
+    let kind = EnvelopeKind::top_object(path);
     let id = s.edit("Make Envelope", |d, sel| {
         d.keep_template_sources(&roots, |d| {
-            let id = wrap(d, sel, &content, C, |id, content| envelope(id, content, EnvelopeKind::TopObject { path, corners: None }, defaults))?;
+            let id = wrap(d, sel, &content, C, |id, content| envelope(id, content, kind, defaults))?;
             d.remove(top)?;
             Ok(id)
         })

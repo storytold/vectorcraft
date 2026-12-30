@@ -8,7 +8,7 @@ use std::slice::from_ref;
 
 use kurbo::{Affine, CubicBez, ParamCurve, Point, Rect, Shape, Vec2};
 
-use crate::model::{Fill, Image, Item, Path, Subpath, Text, gradient_angle, outline_bounds, step_size, unslanted};
+use crate::model::{Fill, Image, ImageFile, Item, Path, Stop, Subpath, Text, TextRun, gradient_angle, outline_bounds, step_size, unslanted};
 use crate::records::Matrix;
 use crate::room::Room;
 
@@ -158,6 +158,35 @@ pub(crate) fn has_unsized_text(items: &[Item]) -> bool {
 
 const UNIT: Rect = Rect::new(0.0, 0.0, 1.0, 1.0);
 
+/// The bytes a copy of `items` takes. What copies share, such as a stored picture, is not counted.
+fn art_bytes(items: &[Item]) -> u64 {
+    fn all<T>(count: usize) -> u64 {
+        (count as u64).saturating_mul(size_of::<T>() as u64)
+    }
+    let sub = |sub: &Subpath| all::<[[f64; 2]; 3]>(sub.cubics.len());
+    let path = |path: &Path| {
+        let stops = match &path.fill {
+            Fill::Linear { stops, .. } | Fill::Radial { stops, .. } => all::<Stop>(stops.len()),
+            _ => 0,
+        };
+        let dash = path.stroke.as_ref().map_or(0, |stroke| all::<f64>(stroke.dash.len()));
+        all::<Subpath>(path.subpaths.len()) + path.subpaths.iter().map(sub).sum::<u64>() + stops + dash
+    };
+    let held = |item: &Item| match item {
+        Item::Group(children) => art_bytes(children),
+        Item::ClipGroup { clip, children } => path(clip) + art_bytes(children),
+        Item::Blend { ends, .. } => art_bytes(&ends[..]),
+        Item::Path(shape) | Item::Compound(shape) => path(shape),
+        Item::Text(text) => {
+            let letters: u64 = text.runs.iter().map(|run| (run.text.len() + run.font.len()) as u64).sum();
+            all::<TextRun>(text.runs.len()) + letters + text.path.as_ref().map_or(0, sub)
+        }
+        Item::Image(Image { file: ImageFile::Linked(file), .. }) => (file.name.len() + file.path.as_ref().map_or(0, String::len)) as u64,
+        Item::Image(_) => 0,
+    };
+    all::<Item>(items.len()) + items.iter().map(held).sum::<u64>()
+}
+
 fn image_frame(image: &Image) -> Affine {
     let ([a, b], [c, d], [x, y]) = (image.right, image.down, image.origin);
     Affine::new([a, b, c, d, x, y])
@@ -301,23 +330,25 @@ impl<'a> Bend<'a> {
     fn even_ends(&mut self, ends: &[Item; 2]) -> (Vec<Item>, bool) {
         let (halvings, lost) = (*self.halvings, self.lost);
         if self.even.is_some() {
-            let bent = self.items(ends.to_vec());
+            let bent = self.bend_copy(ends);
             return (bent, self.lost == lost && !self.spent);
         }
         let notes = self.notes.clone();
         let mut halve = 0;
         let bent = loop {
             (self.even, self.rough, self.spent, *self.halvings) = (Some(halve), false, false, halvings);
-            let bent = self.items(ends.to_vec());
+            let bent = self.bend_copy(ends);
             if self.room.check().is_err() {
                 break bent;
             }
             if self.lost != lost {
+                // The next copy takes the place of this one.
+                drop(bent);
                 // These ends do not blend, so each curve is cut only as often as it needs. What this
                 // try spent stays spent, so that a file cannot ask for the work again and again.
                 (self.even, self.rough, self.spent) = (None, false, false);
                 (self.notes, self.lost) = (notes, lost);
-                return (self.items(ends.to_vec()), false);
+                return (self.bend_copy(ends), false);
             }
             if !self.rough || halve == HALVINGS || self.spent {
                 break bent;
@@ -330,6 +361,18 @@ impl<'a> Bend<'a> {
             self.notes.insert(TOO_ROUGH);
         }
         (bent, !self.spent)
+    }
+
+    /// A copy of `ends` drawn through the projection. The copy is charged while it is held. It is
+    /// empty when there is no memory for it.
+    fn bend_copy(&mut self, ends: &[Item; 2]) -> Vec<Item> {
+        let bytes = art_bytes(ends);
+        if self.room.take(bytes).is_err() {
+            return Vec::new();
+        }
+        let bent = self.items(ends.to_vec());
+        self.room.give(bytes);
+        bent
     }
 
     fn path(&mut self, path: Path) -> Option<Path> {
@@ -510,7 +553,7 @@ mod tests {
 
     use super::*;
     use crate::container::Limits;
-    use crate::model::{Rgba, Stop, Stroke, TextRun, Tile};
+    use crate::model::{Rgba, Stroke, Tile};
     use crate::records::IDENTITY;
 
     const BOX: Rect = Rect::new(10.0, 20.0, 50.0, 40.0);
@@ -539,6 +582,29 @@ mod tests {
         let mut room = Room::new(&Limits { unasked: 0, more_memory: |_| false, ..Limits::default() });
         assert!(Bend::new(&map, &mut 0, &mut 0, &mut room).items(vec![Item::Path(square(10.0, 20.0, 5.0))]).is_empty());
         assert_eq!(room.check(), Err(crate::no_memory()));
+    }
+
+    /// Each try at the ends of a blend works on a copy of them, which is charged until it is drawn.
+    #[test]
+    fn the_copy_of_a_blends_ends_is_charged_while_it_is_held() {
+        let map = slanted();
+        let ends = [Item::Path(square(15.0, 25.0, 5.0)), Item::Group(vec![Item::Path(square(40.0, 25.0, 5.0))])];
+        let cubics = (8 * size_of::<[[f64; 2]; 3]>()) as u64;
+        let copy = (3 * size_of::<Item>() + 2 * size_of::<Subpath>()) as u64 + cubics;
+        assert_eq!(art_bytes(&ends), copy);
+
+        let room = |unasked| Room::new(&Limits { unasked, more_memory: |_| false, ..Limits::default() });
+        let mut short = room(copy - 1);
+        assert_eq!(Bend::new(&map, &mut 10, &mut 0, &mut short).even_ends(&ends).0, []);
+        assert_eq!(short.check(), Err(crate::no_memory()));
+
+        // The drawn curves stay charged, and the bytes of the copy are free again.
+        let mut enough = room(copy + cubics);
+        let (mut halvings, mut step_art) = (10, 0);
+        let mut bend = Bend::new(&map, &mut halvings, &mut step_art, &mut enough);
+        bend.even = Some(0);
+        assert_eq!(bend.bend_copy(&ends).len(), 2);
+        assert_eq!((enough.take(copy), enough.take(1)), (Ok(()), Err(crate::no_memory())));
     }
 
     fn slanted() -> Projection {
@@ -949,7 +1015,7 @@ mod tests {
         let map = slanted();
         let center = shown(&map, BOX.center());
         let file = crate::ImageFile::Stored(Arc::new(vec![1]));
-        let image = Image { origin: [10.0, 20.0], right: [40.0, 0.0], down: [0.0, 20.0], color: None, transparent: false, file };
+        let image = Image { origin: [10.0, 20.0], right: [40.0, 0.0], down: [0.0, 20.0], size: [40.0, 20.0], color: None, transparent: false, file };
         let words = text(40.0, 20.0, None);
         assert_eq!(art_box(&[Item::Text(words.clone())]), Some(BOX));
         assert_eq!(art_box(&[Item::Image(image.clone())]), Some(BOX));

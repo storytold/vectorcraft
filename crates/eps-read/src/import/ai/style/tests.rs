@@ -462,8 +462,7 @@ fn a_scribble_reads_its_settings() {
     let scribble = only_effect(&style);
     assert_eq!(scribble.id, "stylize.scribble");
     let want = [
-        // Counterclockwise in the file, clockwise in the effect.
-        ("angle", -67.0),
+        ("angle", 67.0),
         ("overlap", -7.0),
         ("overlapVariation", 4.0),
         ("strokeWidth", 2.3),
@@ -476,8 +475,8 @@ fn a_scribble_reads_its_settings() {
         near(&scribble.params, key, v);
     }
     assert!(style.simple);
-    // Level lines and half a turn are the same both ways: no -0, and the end the effect's range has.
-    for (file, want) in [("0", "0.0"), ("180", "180.0"), ("-180", "180.0")] {
+    // Angles wrap into the stored range, which includes 180 and excludes -180.
+    for (file, want) in [("0", "0.0"), ("180", "180.0"), ("-180", "180.0"), ("270", "-90.0")] {
         let keys = SCRIBBLE_KEYS.replace("67 /Real (Angle)", &format!("{file} /Real (Angle)"));
         let style = effect_style("Adobe Scribble Fill", &keys);
         assert_eq!(only_effect(&style).params["angle"].to_string(), want, "{file}");
@@ -2248,7 +2247,7 @@ fn only_a_style_of_one_swatch_colour_holds_it_for_type() {
     let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
     let ink = "0 1 1 0 (Red Ink) 0.25 x";
     let linked = Paint::Solid { color: red.tinted(0.75), swatch: Some("Red Ink".into()), tint: 0.75 };
-    let named = |spot: bool| paint::Named { name: "Red Ink".into(), color: red, tint: 0.75, spot };
+    let named = |spot: bool| paint::Named { name: "Red Ink".into(), color: red, rgb: None, tint: 0.75, spot };
     assert_eq!(color(&simple(ink)), Some((linked.clone(), Some(named(true)))));
     // A global process colour is no ink of its own.
     assert_eq!(color(&simple("0 1 1 0 (Red Ink) 0.25 0 Xk")), Some((linked, Some(named(false)))));
@@ -2482,6 +2481,7 @@ fn a_freeform_gradients_points_are_read() {
         color,
         opacity,
         spread,
+        selection_tag: 0,
     };
     let red = Color::rgb(1.0, 0.0, 0.0);
     assert_eq!(read.points, [point(0.25, 0.5, red, 1.0, 0.25), point(-0.5, 1.5, red, 0.5, 0.0), point(1.0, 0.0, ink.tinted(0.5), 1.0, 1.0)]);

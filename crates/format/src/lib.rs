@@ -43,7 +43,9 @@
 //! its Pucker & Bloat amounts halved when it opens
 //! ([`vectorcraft_doc::Document::migrate_pucker_bloat`]); [`save_with`] writes a version 3 document
 //! (version 1 with the Twist angles) with them doubled back for a file version older than
-//! [`LIVE_STAR_SINCE`].
+//! [`LIVE_STAR_SINCE`]. A document before version 5 has its Scribble angles, which turned clockwise,
+//! negated when it opens ([`vectorcraft_doc::Document::migrate_scribble_angles`]), and they are
+//! negated back for the same file versions.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
@@ -65,6 +67,7 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserializer, Serialize};
 use vectorcraft_brush::stored_art::StoredArt;
 use vectorcraft_doc::geom::path::MAX_READ_ANCHORS;
+use vectorcraft_doc::lost::Lost;
 use vectorcraft_doc::node::{MAX_BUFFERED_VALUES, MAX_READ_NODES, with_node_budget_in_chunks};
 use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, Source, SourceError, free_memory};
 use vectorcraft_doc::{Document, ImageBlob};
@@ -387,9 +390,11 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     }
     // Every app that doesn't read version 5 moves an anchor half its Pucker & Bloat amount. (So do
     // VectorCraft 0.25.3 to 0.27.0, which read version 5 with the amounts as they are.) Before the
-    // conversions below, which mark the document a still earlier version.
+    // conversions below, which mark the document a still earlier version. Those apps also turn a
+    // Scribble's lines clockwise, whose conversion comes first: it leaves an earlier document alone.
     let mut limited = Limited::default();
     if version < LIVE_STAR_SINCE {
+        d.store_legacy_scribble_angles();
         limited.pucker_bloat = d.store_legacy_pucker_bloat();
     }
     // Apps before version 4 take Color Halftone's Max Radius in points (#3260), and predate
@@ -437,6 +442,11 @@ pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -
 /// Existing mounted art keeps its owners and follows the requested display or wire order.
 pub fn put_clipping_paths(d: &mut Document, at: vectorcraft_doc::ClippingPathAt) {
     let art = StoredArt::read_all(d);
+    put_clipping_paths_with(d, art, at);
+}
+
+/// [`put_clipping_paths`] with `art`, all the stored brush art of `d` ([`StoredArt::read_all`]).
+fn put_clipping_paths_with(d: &mut Document, art: StoredArt, at: vectorcraft_doc::ClippingPathAt) {
     if art.is_empty() {
         d.put_clipping_paths(at);
         return;
@@ -759,8 +769,8 @@ pub struct NativeFile {
     pub doc: Document,
     /// What was done to bring the document within the nesting caps
     /// ([`Document::limit_depth_noting`]: a file saved before them, or a damaged one) and within
-    /// the canvas ([`Document::drop_beyond_canvas`]: a damaged or hand-made file), and the Mockups
-    /// whose settings could not be used ([`vectorcraft_doc::mockup::unusable_note`]).
+    /// the canvas ([`Document::drop_beyond_canvas`]: a damaged or hand-made file), and the settings
+    /// that objects lost because they could not be used ([`vectorcraft_doc::lost::Lost::notes`]).
     pub depth_notes: Vec<String>,
     pub info: FileInfo,
     /// ICC files by profile name (saved with Embed ICC Profiles; undecodable ones are left out).
@@ -890,20 +900,20 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
     // The JSON reader stops at 128 levels (a document's objects use three each), the paths read
     // at `MAX_READ_ANCHORS` anchors together, the document at `MAX_READ_NODES` objects, and the
     // fields read before an object's type at `MAX_BUFFERED_VALUES` values, each for every chunk of
-    // the JSON. The preview and the PDF are skipped without being kept. `lost_mockups` is set to how
-    // many Mockups the last read left as plain art.
-    let lost_mockups = std::cell::Cell::new(0);
+    // the JSON. The preview and the PDF are skipped without being kept. `lost` is set to the
+    // settings that objects lost in the last read.
+    let lost = std::cell::Cell::new(Lost::default());
     let within_budgets = |read: &dyn Fn(&[u8]) -> DocumentRead| {
         #[cfg(test)]
         DOCUMENT_READS.with(|n| n.set(n.get() + 1));
-        let (out, lost) = vectorcraft_doc::mockup::counting_unusable(|| {
+        let (out, lost_now) = vectorcraft_doc::lost::counting(|| {
             vectorcraft_doc::geom::path::with_anchor_budget(anchors.most, || {
                 with_node_budget_in_chunks(budget.nodes, chunks, || {
                     vectorcraft_doc::node::with_buffered_value_budget(values.most, || read(file.json()))
                 })
             })
         });
-        lost_mockups.set(lost);
+        lost.set(lost_now);
         out
     };
     let read_error = |e| document_read_error(e, chunks, &anchors, &values);
@@ -963,8 +973,10 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
     // Saved before v3: the assigned profiles move out of `unknown`.
     doc.migrate_color_profiles();
     // A document before version 4: Pucker & Bloat amounts, which moved an anchor half as far, are
-    // halved. Before the radii, whose conversion marks the document today's version.
+    // halved. A document before version 5: Scribble angles, which turned clockwise, are negated. Both
+    // before the radii, whose conversion marks the document today's version.
     doc.migrate_pucker_bloat();
+    doc.migrate_scribble_angles();
     // A document before version 3: Color Halftone's Max Radius in points becomes pixels (#3260).
     doc.migrate_halftone_radii();
     doc.fix_next_id();
@@ -1002,14 +1014,16 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
             doc.coord_limit()
         )));
     }
-    depth_notes.extend(beyond.note());
-    depth_notes.extend(vectorcraft_doc::mockup::unusable_note(lost_mockups.get()));
+    depth_notes.extend(beyond.notes());
     // The saved ruler guides become nodes on their layers (after the guides beyond the canvas are
     // dropped, and after `fix_next_id`: new ids start above the file's).
     doc.guides_into_nodes();
     // A clip's clipping path, first in the file, goes on top of its art, marked (after the ruler
     // guides become nodes: it goes under them).
-    put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::Top);
+    // The art of the stored brushes is read here, so the settings that objects in it lose count too.
+    let (brush_art, lost_in_brushes) = vectorcraft_doc::lost::counting(|| StoredArt::read_all(&doc));
+    put_clipping_paths_with(&mut doc, brush_art, vectorcraft_doc::ClippingPathAt::Top);
+    depth_notes.extend((lost.get() + lost_in_brushes).notes());
     // Plain layer art with no type, graph labels, named type styles or other stored
     // artwork has nothing for the three recursive type validators to normalize. Detect that
     // case during the required flag scan, and conservatively validate any mask or stored art.
@@ -2003,7 +2017,60 @@ mod tests {
         DOCUMENT_READS.with(|n| n.set(0));
         let loaded = load_file(&bytes).unwrap();
         assert_eq!(DOCUMENT_READS.with(|n| n.get()), 2);
-        assert_eq!(loaded.depth_notes, [vectorcraft_doc::mockup::unusable_note(2).unwrap()]);
+        assert_eq!(loaded.depth_notes, Lost { mockups: 2, ..Lost::default() }.notes());
+    }
+
+    /// The Mockups in the art of stored brushes count with those of the drawing, each once: also in a brush whose art is
+    /// read twice to find its key color, and in one that the load writes back with its clipping path moved.
+    #[test]
+    fn an_unusable_mockup_in_a_stored_brush_is_in_the_warning() {
+        use std::sync::Arc;
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+        use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+        let leaf = |id| {
+            Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()))
+        };
+        let brush = |name: &str| {
+            let art = Node::new(NodeId(1), NodeKind::Group { children: vec![leaf(2), leaf(3)], clip: true });
+            let mut value = serde_json::to_value(Brush { name: name.into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }).unwrap();
+            value["art"]["mockup"] = serde_json::json!({});
+            value
+        };
+        let mut keyless = brush("Keyless");
+        keyless["colorization"] = serde_json::json!({"method": "hueShift"});
+        let mut d = Document::new(100.0, 100.0);
+        d.add_layer(None);
+        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::json!([brush("Plain"), keyless]));
+        let mut wire = serde_json::json!({"format": "vectorcraft", "version": VERSION, "document": d});
+        let notes = |wire: &serde_json::Value| load_file(&serde_json::to_vec(wire).unwrap()).unwrap().depth_notes;
+        assert_eq!(notes(&wire), Lost { mockups: 2, ..Lost::default() }.notes(), "the brushes alone");
+        wire["document"]["layers"][0]["kind"]["children"] = serde_json::json!([{"id": 90, "kind": {"type": "group", "children": []}, "mockup": {}}]);
+        assert_eq!(notes(&wire), Lost { mockups: 3, ..Lost::default() }.notes(), "one warning for the drawing and its brushes");
+    }
+
+    /// An image in the art of a stored brush whose distortion can't be used is in the warning too.
+    #[test]
+    fn an_unusable_distortion_in_a_stored_brush_is_in_the_warning() {
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+        use vectorcraft_doc::{ImageObject, Node, NodeId, NodeKind};
+        let image = ImageObject {
+            key: "photo".into(),
+            width: 10,
+            height: 10,
+            xf: craft_geom::Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let art = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+        let mut brush = serde_json::to_value(Brush { name: "Photo".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }).unwrap();
+        brush["art"]["image_quad"] = serde_json::json!("corners");
+        let mut d = Document::new(100.0, 100.0);
+        d.add_layer(None);
+        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::json!([brush]));
+        let wire = serde_json::json!({"format": "vectorcraft", "version": VERSION, "document": d});
+        let loaded = load_file(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert_eq!(loaded.depth_notes, Lost { distortions: 1, ..Lost::default() }.notes());
     }
 
     /// A document past a read budget is refused after one read, also in a file whose preference
@@ -2333,6 +2400,35 @@ mod tests {
             d.version = version;
             let old = load(&save(&d, false)).unwrap();
             assert_eq!((old.version, amount(&old)), (vectorcraft_doc::FORMAT_VERSION, 20.0), "document version {version}");
+        }
+    }
+
+    /// A Scribble's angle turns counterclockwise since document version 5: a document from before
+    /// opens with its angle negated, one saved since as it was, and a save for an older file version
+    /// negates it back.
+    #[test]
+    fn scribble_angles_follow_the_document_version() {
+        let mut d = Document::new(100.0, 100.0);
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        let mut look = Appearance::default_art();
+        let params = serde_json::json!({"angle": 40.0});
+        look.effects.push(vectorcraft_doc::Effect { id: "stylize.scribble".into(), params, visible: true });
+        d.insert(Some(l), 0, Node::path(id, shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0)), look)).unwrap();
+        let angle = |d: &Document| d.node(id).unwrap().appearance.effects[0].params["angle"].as_f64().unwrap();
+        for version in MIN_VERSION..=VERSION {
+            let bytes = save_with(&d, &SaveOptions { version, ..SaveOptions::default() }).unwrap();
+            let json = String::from_utf8(unpack::Unpacked::new(&bytes).unwrap().json().to_vec()).unwrap();
+            let at = json.find("\"angle\":").unwrap() + "\"angle\":".len();
+            let saved: f64 = json[at..].split([',', '}']).next().unwrap().trim().parse().unwrap();
+            assert_eq!(saved, if version < LIVE_STAR_SINCE { -40.0 } else { 40.0 }, "file version {version}");
+            let back = load(&bytes).unwrap();
+            assert_eq!((back.version, angle(&back)), (vectorcraft_doc::FORMAT_VERSION, 40.0), "file version {version} opens as it was");
+        }
+        for version in 1..5 {
+            d.version = version;
+            let old = load(&save(&d, false)).unwrap();
+            assert_eq!((old.version, angle(&old)), (vectorcraft_doc::FORMAT_VERSION, -40.0), "document version {version}");
+            assert_eq!(angle(&load(&save(&old, false)).unwrap()), -40.0, "saved again, it is not turned twice");
         }
     }
 

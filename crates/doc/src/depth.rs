@@ -39,17 +39,22 @@ pub const MAX_SYMBOL_NODES: u64 = 16_000_000;
 /// Symbols a few objects deep nest in one another dozens deep within it.
 pub const MAX_DRAWN_DEPTH: usize = 4 * MAX_DEPTH;
 
+/// The template of [`merged_note`]: `{depth}` is [`MAX_DEPTH`].
+pub(crate) const MERGED_NOTE: &str = "objects nested more than {depth} deep were merged into the group around them";
+
+/// The template of [`symbols_note`]: `{depth}` is [`MAX_DRAWN_DEPTH`].
+pub(crate) const SYMBOLS_NOTE: &str =
+    "symbol instances and pattern paints inside their own symbol or pattern, or drawn more than {depth} objects deep, were left out";
+
 /// The warning of a file whose objects were nested deeper than [`MAX_DEPTH`].
 pub fn merged_note() -> String {
-    format!("objects nested more than {MAX_DEPTH} deep were merged into the group around them")
+    MERGED_NOTE.replace("{depth}", &MAX_DEPTH.to_string())
 }
 
 /// The warning of a file with symbols or patterns that use themselves or are drawn deeper than
 /// [`MAX_DRAWN_DEPTH`].
 pub fn symbols_note() -> String {
-    format!(
-        "symbol instances and pattern paints inside their own symbol or pattern, or drawn more than {MAX_DRAWN_DEPTH} objects deep, were left out"
-    )
+    SYMBOLS_NOTE.replace("{depth}", &MAX_DRAWN_DEPTH.to_string())
 }
 
 /// Run `f` where recursion has room: on a thread of its own with a 16 MB stack (the main thread

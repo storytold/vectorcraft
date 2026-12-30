@@ -52,7 +52,7 @@ fn metafile(format: &'static vectorcraft_engine_base::Format, bytes: &[u8]) -> s
     let mut doc = read.doc;
     let frame = doc.artboards.first().map(|a| a.rect).ok_or(LeftOut::Unreadable)?;
     let layers = std::mem::take(&mut doc.layers);
-    let (nodes, _) = on_artboard(&doc.symbol_boxes(), &layers, frame, true);
+    let (nodes, _, _) = on_artboard(&doc.symbol_boxes(), &layers, frame, true);
     let copy = nodes.iter().map(copied_bytes).fold(0, u64::saturating_add);
     Ok(Metafile { src: Box::new(doc), nodes, frame, copy, warnings: read.warnings })
 }
@@ -90,7 +90,7 @@ pub(super) fn place(pictures: Pictures, d: &mut Document, runs: &mut [TextRun], 
     for picture in &pictures.pictures {
         let Some((node, natural, extent)) = art.get(picture.art) else { continue };
         // A name the document keeps a natural size for would draw this symbol at that size.
-        let name = unique_name_from(NAME, &mut next, |n| taken.contains(n) || d.symbol_natural_xf(n) != Affine::IDENTITY);
+        let name = unique_name_from(NAME, &mut next, str::to_string, |n| taken.contains(n) || d.symbol_natural_xf(n) != Affine::IDENTITY);
         let (drawn, reduced) = drawn(picture, d, node, *natural, *extent);
         d.symbols.push(Symbol { name: name.clone(), art: Arc::new(drawn), dynamic: false });
         taken.insert(name.clone());

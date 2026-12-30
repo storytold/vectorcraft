@@ -5,14 +5,17 @@
 //! step, selection and errors. The files the Place dialog loads the place cursor with are read, and
 //! their thumbnails made, the same way, and so is the file each click or drag of the place cursor
 //! places. A Paste the user gives decodes another app's bitmap on the same thread, and runs once it
-//! is decoded ([`adopt_for_paste`]). Embed Image and Break Link convert the images Color Settings'
-//! policies change on it too, and run once they are converted ([`embed`]). Files are read and placed
-//! in the order they were started. `file.place`, `file.place.queue`, `links.embed` and `edit.paste*`
-//! from MCP and scripts run at once, and so does every place, paste and embed on wasm (no threads),
-//! with `VECTORCRAFT_SYNC_OPEN` set, and in unit tests that do not set `off_the_ui_thread`
-//! ([`available`]).
+//! is decoded ([`adopt_for_paste`]). Embed Image and Break Link read the files of images that show their
+//! preview, and convert the images Color Settings' policies change, on it too, and run once that is done
+//! ([`embed`]). Relink and Replace Image read and decode the files they point images at the same way
+//! ([`relink`]), and so does Update Link with the files it reads again ([`update`]). Files are read and placed
+//! in the order they were started. The watch of linked files reads those that changed on disk on a thread of
+//! its own for each document ([`update_changed`]), so a slow one does not hold up what the user starts or
+//! the other documents. `file.place`, `file.place.queue`, `links.embed`, `links.relink`, `links.update` and
+//! `edit.paste*` from MCP and scripts run at once, and so does all of that on wasm (no threads), with
+//! `VECTORCRAFT_SYNC_OPEN` set, and in unit tests that do not set `off_the_ui_thread` ([`available`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,9 +27,12 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken};
 use vectorcraft_engine::cmd::clipboard::{Clipboard, Flavour, ImageRead, ImageWork};
 use vectorcraft_engine::cmd::fileio::{self, ImagePolicies};
-use vectorcraft_engine::cmd::links::{EmbedRead, EmbedShown};
+use vectorcraft_engine::cmd::links::{EmbedLinks, EmbedRead, EmbedShown, RelinkLinks, RelinkRead, UpdateJob, UpdateRead};
 use vectorcraft_engine::cmd::place::{PlaceJob, PlaceRead, QueueRead};
+use vectorcraft_engine::cmd::{check_paste, reading_saved_step};
 use vectorcraft_engine::file_access::{ScopeHandle, check_read_opened};
+#[cfg(not(target_arch = "wasm32"))]
+use vectorcraft_engine::link_watch::{ChangedLinks, FollowLinks, FollowedLinks};
 use vectorcraft_engine::{SourceFile, SourceStamp};
 use vectorcraft_text::FontWait;
 
@@ -36,13 +42,23 @@ use crate::dialogs::import_opens::Held;
 use crate::export_progress::Shown;
 use crate::sysclip::{ArtPaste, CopySource, DecodedCopy, SystemPaste};
 
+/// What runs after a relink's files were read. It gets the objects relinked since ([`Pending::links`]).
+type AfterRelink = Box<dyn FnOnce(&mut VectorcraftApp, BTreeSet<u64>) + Send>;
+
 /// What was read: one file to place (and where new art went when it was placed), the files to load
 /// the place cursor with (and whether they ask for their import options when placed), a bitmap
-/// to paste, a paste whose question was answered, or the images to embed (and what embeds them).
+/// to paste, a paste whose question was answered, the images to embed (and what embeds them), the
+/// files to relink objects to (and what relinks them), or the linked files to show again (and what
+/// updates their objects).
 enum Read {
     Place(Box<PlaceRead>, Insertion),
     Queue(QueueRead, bool),
     Embed(Box<EmbedRead>, Box<dyn FnOnce(&mut VectorcraftApp) + Send>),
+    Relink(Box<RelinkRead>, AfterRelink),
+    Update(Box<UpdateRead>, Box<dyn FnOnce(&mut VectorcraftApp) + Send>),
+    /// The linked files that changed on disk, and where their links lead ([`Pending::changed`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    Changed(Box<UpdateRead>, FollowedLinks),
     Paste(Box<Paste>),
     Answered(Box<AnsweredPaste>),
 }
@@ -202,6 +218,25 @@ pub struct Pending {
     pub(crate) paste: bool,
     /// Whether it is the images Embed Image or Break Link embeds ([`embed`]).
     embed: bool,
+    /// Whether it is the files Relink or Replace Image points images at ([`relink`]).
+    relink: bool,
+    /// Whether it is the files Update Link reads again ([`update`]).
+    update: bool,
+    /// The linked files changed on disk that it reads again ([`update_changed`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    changed: Option<ChangedLinks>,
+    /// Whether what was read for [`Self::changed`] waited for a dialog, an interaction or a script to end. The files
+    /// that the links lead to are then found again first ([`follow_again`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    waited: bool,
+    /// Whether it only tries linked files again that could not be read in the last look either. The status bar
+    /// does not show it: the watch does so in every look.
+    quiet: bool,
+    /// The links that the objects of a [`relink`] had when it was given, or were given since by the
+    /// relinks started before it.
+    links: Option<RelinkLinks>,
+    /// Whether Color Settings' policies can change the colors of those images.
+    converts: bool,
     /// The number of the paste's chain ([`Placing::chains`]).
     chain: Option<u64>,
     done: Receiver<Result<Read, String>>,
@@ -221,7 +256,12 @@ pub struct Pending {
     _keep: Option<Box<dyn std::any::Any + Send>>,
     /// The selection its document gets back when the file is not placed ([`Placing::select_on_failure`]).
     select_on_failure: Option<Reselect>,
+    /// What runs when the read is canceled ([`cancel_all`]) while its document is still there.
+    on_cancel: Option<OnCancel>,
 }
+
+/// What a canceled read still does in the app ([`Pending::on_cancel`]).
+pub(crate) type OnCancel = Box<dyn FnOnce(&mut VectorcraftApp) + Send>;
 
 impl Pending {
     /// The busy indicator names a decoded paste that is waiting, even when another status message
@@ -229,7 +269,22 @@ impl Pending {
     pub(crate) fn busy_label(&self) -> &str {
         if self.paste && self.ready.as_ref().is_some_and(pastes) { WAITING.trim_end_matches('…') } else { &self.label }
     }
+
+    /// Takes what was read into [`Self::ready`] when it has arrived → whether it is there.
+    fn arrived(&mut self) -> bool {
+        if self.ready.is_none() {
+            self.ready = match self.done.try_recv() {
+                Ok(r) => Some(r),
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => Some(Err(STOPPED.to_string())),
+            };
+        }
+        true
+    }
 }
+
+/// The error of a read that ended without a result.
+const STOPPED: &str = "the file stopped being read (please report this bug)";
 
 /// The user's selection, which a Replace swapped for the object it replaces ([`Placing::select_on_failure`]).
 #[derive(Clone)]
@@ -303,7 +358,10 @@ impl GivenFile {
 /// The files being read for Place, in the order they were started.
 #[derive(Default)]
 pub struct Placing {
+    /// What the user started.
     pub pending: Vec<Pending>,
+    /// The linked files that changed on disk ([`update_changed`]).
+    updates: Vec<Pending>,
     /// Canceled paste reads retained only to process their clipboard observations on completion.
     canceled_pastes: Vec<Receiver<Result<Read, String>>>,
     /// What the next read started ([`spawn_labeled`]) keeps alive until it is placed, canceled or
@@ -314,6 +372,9 @@ pub struct Placing {
     /// file is not placed: the user's selection before a DWG drawing's Replace selected the object
     /// it swaps again.
     pub(crate) select_on_failure: Option<Reselect>,
+    /// The next read started ([`spawn_labeled`]) shows no progress window: Continue in Background was used
+    /// while the drawing was read for its import options.
+    pub(crate) hidden_next: bool,
     /// The file being placed through its import options ([`crate::place::run_from_dialog`]): the next
     /// place of its path places these bytes, the ones the dialog showed, instead of reading the file
     /// again.
@@ -333,8 +394,11 @@ pub struct Placing {
     latest_chain: HashMap<u64, u64>,
     /// The number the next chain takes.
     next_chain: u64,
-    /// Reads the files one at a time in the order they were started.
+    /// Reads the files of [`Self::pending`] one at a time in the order they were started.
     lane: Lane,
+    /// Reads those of [`Self::updates`] in the same way, for each document on a lane of its own.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    update_lanes: HashMap<u64, Lane>,
     /// Unit tests: how many reads run now, and the most that ran at once.
     #[cfg(test)]
     pub(crate) reading: std::sync::Arc<Reading>,
@@ -344,6 +408,27 @@ impl Placing {
     /// Does the paste that runs now take the internal clipboard as it is?
     pub(crate) fn takes_internal_clipboard(&self) -> bool {
         self.adopted
+    }
+
+    /// Everything being read: what the user started, then the linked files that changed on disk.
+    pub(crate) fn reads(&self) -> impl Iterator<Item = &Pending> {
+        self.pending.iter().chain(&self.updates)
+    }
+
+    /// The reads that show as work in progress.
+    pub(crate) fn busy(&self) -> impl Iterator<Item = &Pending> {
+        self.reads().filter(|p| !p.quiet)
+    }
+
+    /// Is nothing being read?
+    pub(crate) fn idle(&self) -> bool {
+        self.pending.is_empty() && self.updates.is_empty()
+    }
+
+    /// The lane that reads the changed linked files of document `doc`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn update_lane(&mut self, doc: u64) -> Lane {
+        self.update_lanes.entry(doc).or_default().clone()
     }
 }
 
@@ -385,17 +470,37 @@ impl Reading {
     }
 }
 
-/// Unit tests: waits for the first file read for Place and leaves its result for [`poll`].
-/// A stopped lane leaves a closed result channel.
+/// Unit tests: waits for the first file read for Place, or for the first update of linked files that changed on
+/// disk when no other file is read, and leaves its result for [`poll`].
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn wait(app: &mut VectorcraftApp) {
-    let Some(p) = app.placing.pending.first_mut() else { return };
+    let Placing { pending, lane, .. } = &mut app.placing;
+    match pending.first_mut() {
+        Some(p) => wait_read(p, lane),
+        None => wait_update(app),
+    }
+}
+
+/// Unit tests: waits for the first update of linked files that changed on disk and leaves its result for [`poll`].
+#[cfg(any(test, feature = "testing"))]
+fn wait_update(app: &mut VectorcraftApp) {
+    let Placing { updates, update_lanes, .. } = &mut app.placing;
+    if let Some(p) = updates.first_mut() {
+        let lane = update_lanes.entry(p.doc).or_default();
+        wait_read(p, lane);
+    }
+}
+
+/// Unit tests: waits for the read of `p` on `lane` and leaves its result for [`poll`].
+/// A stopped lane leaves a closed result channel.
+#[cfg(any(test, feature = "testing"))]
+fn wait_read(p: &mut Pending, lane: &Lane) {
     if p.ready.is_some() {
         return;
     }
     let (tx, done) = channel();
     // A read that stopped without a result leaves the new channel closed too.
-    if let Some(Ok(r)) = app.placing.lane.wait_for(|| match p.done.try_recv() {
+    if let Some(Ok(r)) = lane.wait_for(|| match p.done.try_recv() {
         Err(std::sync::mpsc::TryRecvError::Empty) => None,
         result => Some(result),
     }) {
@@ -516,10 +621,11 @@ pub fn start_queue(app: &mut VectorcraftApp, p: &Value, asks: bool) -> Result<Va
 }
 
 /// Runs `run`, which embeds the images `p` (the params of `links.embed`) names, with the params to
-/// embed them with. Where placed files are read off the UI thread ([`available`]), the images Color
-/// Settings' policies change are read and converted there first, and `run` then runs in the document
-/// they were embedded in, for the same objects ([`vectorcraft_engine::Session::prepare_embed`])
-/// → `{background: true, status}` then, and null when it ran at once.
+/// embed them with. Where placed files are read off the UI thread ([`available`]), the files of images
+/// that show their preview are read there first, and the images Color Settings' policies change are
+/// converted there. `run` then runs in the document they were embedded in, for the same objects
+/// ([`vectorcraft_engine::Session::prepare_embed`]) → `{background: true, status}` then, and null when
+/// it ran at once.
 pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut VectorcraftApp, Value) + Send + 'static) -> Value {
     if !available(app) {
         run(app, p);
@@ -533,7 +639,7 @@ pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut Ve
         return Value::Null;
     };
     let (name, ids, links) = (job.name().to_string(), job.ids(), job.links().clone());
-    let label = format!("Embedding {name}");
+    let (label, converts) = (format!("Embedding {name}"), job.converts());
     let read = move || {
         let read = job.read().map_err(|e| e.to_string())?;
         // While `p` still names the same objects with the same links, a recorded action takes the
@@ -553,7 +659,7 @@ pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut Ve
     match spawn_labeled(app, name, label, false, None, read) {
         Ok(reply) => {
             if let Some(started) = app.placing.pending.last_mut() {
-                started.embed = true;
+                (started.embed, started.converts) = (true, converts);
             }
             reply
         }
@@ -561,6 +667,236 @@ pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut Ve
             app.status(e);
             Value::Null
         }
+    }
+}
+
+/// Runs `run`, which runs `links.relink` with each of `calls`, the commands' params, in order. Where
+/// placed files are read off the UI thread ([`available`]), the files they point objects at are read and
+/// decoded there first ([`vectorcraft_engine::Session::prepare_relink`]). `run` then runs in the document
+/// they were given in, with the params for the objects that are left of each call, `None` for a call
+/// without any ([`vectorcraft_engine::Session::relink_left`]), and the ids whose links changed since `links`
+/// was recorded, or during the read. An object linked to another file during the read keeps that link,
+/// unless a relink started before this one gave it. The status bar shows a deferred error. `on_cancel` runs instead of `run` when the read is canceled.
+/// An error when the commands ran at once and failed.
+pub(crate) fn relink(
+    app: &mut VectorcraftApp,
+    calls: Vec<Value>,
+    links: Option<EmbedLinks>,
+    on_cancel: Option<OnCancel>,
+    run: impl FnOnce(&mut VectorcraftApp, Vec<Option<Value>>, &BTreeSet<u64>) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    if !available(app) {
+        return run(app, calls.into_iter().map(Some).collect(), &Default::default());
+    }
+    // The objects selected are those after the edit the tool computes on another thread.
+    let r = app.session.finish_tool_edit();
+    crate::canvas::apply_requests(app, r);
+    let Some(job) = app.session.prepare_relink(&calls) else { return run(app, calls.into_iter().map(Some).collect(), &Default::default()) };
+    let name = job.name();
+    let label = format!("Relinking {name}");
+    let calls = job.calls().to_vec();
+    let mut given = job.links().clone();
+    // What `links` says was relinked before now stays so, whatever the relinks started before this one do.
+    let before = links.as_ref().map_or_else(BTreeSet::new, |links| {
+        app.session.watch_links(&mut given, links);
+        app.session.links_lost(links)
+    });
+    let read = move || {
+        let read = job.read().map_err(|e| e.to_string())?;
+        let run = move |app: &mut VectorcraftApp, mut lost: BTreeSet<u64>| {
+            lost.extend(before);
+            let left: Vec<Option<Value>> = calls.iter().map(|call| app.session.relink_left(call, &lost)).collect();
+            if let Err(e) = run(app, left, &lost) {
+                app.status(e);
+            }
+        };
+        Ok(Read::Relink(Box::new(read), Box::new(run)))
+    };
+    spawn_labeled(app, name, label, false, None, read)?;
+    if let Some(started) = app.placing.pending.last_mut() {
+        (started.relink, started.links, started.on_cancel) = (true, Some(given), on_cancel);
+    }
+    Ok(())
+}
+
+/// [`relink`] for one `links.relink` with `p`. When none of its objects is left, the status bar says that
+/// nothing was relinked. It says how many were left out when only some are left.
+pub(crate) fn relink_one(
+    app: &mut VectorcraftApp,
+    p: Value,
+    run: impl FnOnce(&mut VectorcraftApp, Value) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    relink(app, vec![p], None, None, |app, left, lost| {
+        let Some(p) = left.into_iter().flatten().next() else {
+            return Err("Nothing was relinked: the objects were deleted or linked to other files while the file was read".into());
+        };
+        run(app, p)?;
+        if !lost.is_empty() {
+            let left_out = crate::i18n::msg_n(
+                lost.len() as u64,
+                "{n} object was left out: it was deleted or linked to another file while the file was read",
+                "{n} objects were left out: they were deleted or linked to other files while the file was read",
+                &[],
+            );
+            crate::panels::links::add_to_status(app, &left_out);
+        }
+        Ok(())
+    })
+}
+
+/// Runs `run`, which runs `links.update` with `p`, the command's params. Where placed files are read
+/// off the UI thread ([`available`]), the linked files are found, read and decoded there first
+/// ([`vectorcraft_engine::Session::prepare_update`]). `run` then runs in the document it was given in,
+/// for the objects of `p` that were neither deleted nor linked to other files meanwhile, and not at all
+/// when none is left. The status bar shows a deferred error. With `keeps_notes` it shows its message with
+/// notes again once the read is canceled, or done without a message of its own. An error when the
+/// command ran at once and failed.
+pub(crate) fn update(
+    app: &mut VectorcraftApp,
+    p: Value,
+    keeps_notes: bool,
+    run: impl FnOnce(&mut VectorcraftApp, Value) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    if !available(app) {
+        return run(app, p);
+    }
+    // The links are those after the edit the tool computes on another thread.
+    let r = app.session.finish_tool_edit();
+    crate::canvas::apply_requests(app, r);
+    let Some(job) = app.session.prepare_update(&p) else { return run(app, p) };
+    let name = job.name();
+    let label = format!("Updating {name}");
+    let notes = app.ui.status_notes.clone().filter(|(status, _)| keeps_notes && *status == app.ui.status);
+    let (notes_on_cancel, sets) = (notes.clone(), app.ui.status_sets);
+    let read = move || {
+        let read = job.read().map_err(|e| e.to_string())?;
+        let links = read.links().cloned();
+        let run = move |app: &mut VectorcraftApp| {
+            let lost: BTreeSet<u64> = links.as_ref().map_or_else(Default::default, |links| app.session.links_lost(links));
+            let mut p = p;
+            if let Some(ids) = p.get_mut("ids").and_then(Value::as_array_mut).filter(|_| !lost.is_empty()) {
+                ids.retain(|id| id.as_u64().is_none_or(|id| !lost.contains(&id)));
+            }
+            if let Err(e) = run(app, p) {
+                app.status(e);
+            }
+            show_notes_again(app, notes, sets);
+        };
+        Ok(Read::Update(Box::new(read), Box::new(run)))
+    };
+    spawn_labeled(app, name, label, false, None, read)?;
+    if let Some(started) = app.placing.pending.last_mut() {
+        started.update = true;
+        started.on_cancel = Some(Box::new(move |app| show_notes_again(app, notes_on_cancel, sets)));
+    }
+    Ok(())
+}
+
+/// Reads the linked files of `changed` again, which changed on disk, for the active document. Where placed
+/// files are read off the UI thread ([`available`]), they are found, read and decoded first on a thread that
+/// only reads those of this document, and the status bar's progress names them, without a message or a
+/// progress window: nobody asked for them just now. The progress leaves out files that could not be read in
+/// the last look either. The objects are updated once the files are read, while their document is in front
+/// ([`finish_changed`]). When `file.cancelPlace` cancels them ([`cancel_all`]), they stay modified until their
+/// files change again. The UI thread checks files only when background reads are unavailable.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn update_changed(app: &mut VectorcraftApp, mut changed: ChangedLinks) {
+    if !available(app) {
+        let r = app.session.update_changed_links_now(changed);
+        report_changed(app, r);
+        return;
+    }
+    if let Some((job, follow)) = app.session.read_changed_links(&changed) {
+        let name = job.name();
+        let label = format!("Updating {name}");
+        let read = move || read_followed(follow, |objects| job.only(|id| objects.contains(&id)).read());
+        app.placing.update_lanes.retain(|doc, _| app.session.documents().iter().any(|st| st.uid == *doc));
+        let lane = app.session.active().map(|st| app.placing.update_lane(st.uid)).unwrap_or_default();
+        match changed.within(|| new_read(app, &lane, name, label, read)) {
+            Ok(mut started) => {
+                (started.update, started.quiet) = (true, changed.tries_unread_again());
+                started.changed = Some(changed);
+                app.placing.updates.push(started);
+            }
+            Err(e) => app.status(e),
+        }
+        return;
+    }
+    app.session.pass_changed_links(&mut changed);
+}
+
+/// Finds the changed files that `follow` looks for and reads them with `read`, which gets the objects whose links
+/// lead to them.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_followed(follow: FollowLinks, read: impl FnOnce(&BTreeSet<u64>) -> vectorcraft_engine::Result<UpdateRead>) -> Result<Read, String> {
+    let mut followed = follow.find();
+    let read = read(followed.objects()).map_err(|e| e.to_string())?;
+    // The own file of a link can be back by now, and was not read then.
+    followed.find_again();
+    Ok(Read::Changed(Box::new(read), followed))
+}
+
+/// Whether files of the active document that changed on disk are being read ([`update_changed`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn updates_changed(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| app.placing.updates.iter().any(|p| p.doc == st.uid))
+}
+
+/// The status bar shows what became of an [`update_changed`].
+#[cfg(not(target_arch = "wasm32"))]
+fn report_changed(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Value>) {
+    match r {
+        Ok(r) => app.report_link_look(&r),
+        Err(e) => app.status(e.to_string()),
+    }
+}
+
+/// Updates the objects of `changed` with their files, which `p` read ([`update_changed`]). A document that is
+/// not in front, or was closed, is left as it is: a look at it sees the changes again. So does a look at one
+/// whose links or color settings the files were not read for, as after Save As. If Update Links no longer
+/// calls for an automatic update, the next look acts on the changes under the new setting. File → Revert
+/// drops what was read. Objects whose files a command read meanwhile stay as they are, whoever ran it. The
+/// next look reads their files again only if those changed since.
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_changed(app: &mut VectorcraftApp, p: &Pending, mut changed: ChangedLinks, r: Result<Read, String>) {
+    let newer = app.session.take_newer_updates(&changed);
+    if app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts != p.reverts) {
+        app.session.pass_changed_links(&mut changed);
+        return;
+    }
+    let front = app.session.active().filter(|st| st.uid == p.doc);
+    let outdated = |st: &vectorcraft_engine::DocState| matches!(&r, Ok(Read::Changed(read, _)) if read.again_except(st, &newer).is_some());
+    if !app.session.should_read_changed_links(&changed) || front.is_none_or(outdated) {
+        app.session.look_again(&changed);
+        return;
+    }
+    match r {
+        Ok(Read::Changed(read, mut followed)) => {
+            let lost = read.links().map_or_else(BTreeSet::new, |links| app.session.links_lost(links));
+            if !newer.is_disjoint(followed.objects()) {
+                app.session.look_again(&changed);
+                followed.leave_out(&newer);
+            }
+            app.session.hand_in_update(Some(*read));
+            let r = app.session.update_changed_links(changed, &followed, &lost);
+            app.session.hand_in_update(None);
+            report_changed(app, r);
+        }
+        Ok(_) => {}
+        Err(e) => {
+            app.session.pass_changed_links(&mut changed);
+            app.status(e);
+        }
+    }
+}
+
+/// The status bar shows the message and notes of `notes` again, unless it shows another message. `sets` is
+/// [`crate::state::UiState::status_sets`] from when they were shown: what clears the message once it is
+/// out of date looks for it ([`crate::io::clear_notes_left`]).
+fn show_notes_again(app: &mut VectorcraftApp, notes: Option<(String, Vec<String>)>, sets: u64) {
+    if let Some((status, notes)) = notes.filter(|_| app.ui.status.is_empty()) {
+        crate::io::show_with_notes(app, status, notes);
+        app.ui.status_sets = sets;
     }
 }
 
@@ -579,11 +915,14 @@ fn converts_image(app: &VectorcraftApp, clipboard: &Clipboard) -> bool {
 /// ([`crate::SystemClipboard::read_deferred`]), and the bitmap is read as `clipboard.importImage`
 /// reads it ([`crate::sysclip::read_bitmap`]: a raw bitmap's pixels are taken as they are). The paste runs once it is decoded, in the document it was given in,
 /// as it would at once ([`poll`]). A Paste the user gives while such a paste waits waits behind it,
-/// also when it has no bitmap to read.
+/// also when it has no bitmap to read. Before replacing the internal clipboard, [`check_paste`]
+/// checks `swatchConflict` and `profileMismatch`, plus `center`, `artboardsAt`, `dx`, and `dy` for
+/// Paste and Paste without Formatting.
 pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<Option<Value>, String> {
     if std::mem::take(&mut app.placing.adopted) {
         return Ok(None);
     }
+    reading_saved_step(app.session.replaying(), || check_paste(id, p)).map_err(|e| e.to_string())?;
     if !(app.placing.for_user && available(app)) {
         return app.adopt_system_clipboard().map(|()| None);
     }
@@ -667,6 +1006,25 @@ fn spawn_labeled(
     chain: Option<u64>,
     read: impl FnOnce() -> Result<Read, String> + Send + 'static,
 ) -> Result<Value, String> {
+    let status = format!("{label}…");
+    let started = new_read(app, &app.placing.lane, name, label, read)?;
+    let keep = app.placing.keep_next.take();
+    let select_on_failure = app.placing.select_on_failure.take();
+    let hidden = std::mem::take(&mut app.placing.hidden_next);
+    app.placing.pending.push(Pending { dropped, paste: chain.is_some(), chain, hidden, _keep: keep, select_on_failure, ..started });
+    app.status(status.clone());
+    Ok(json!({ "background": true, "status": status }))
+}
+
+/// Runs `read` for the active document on `lane`, after the reads that wait there → what to add to the list of
+/// that lane's reads.
+fn new_read(
+    app: &VectorcraftApp,
+    lane: &Lane,
+    name: String,
+    label: String,
+    read: impl FnOnce() -> Result<Read, String> + Send + 'static,
+) -> Result<Pending, String> {
     let (doc, reverts) = app.session.doc().map(|st| (st.uid, st.reverts)).map_err(|e| e.to_string())?;
     // The automation roots in force here are in force there.
     let scope = ScopeHandle::capture();
@@ -674,38 +1032,43 @@ fn spawn_labeled(
     // What is placed keeps the type its import makes: it is set in the installed fonts.
     let fonts = Arc::<AtomicBool>::default();
     let wait = FontWait::current().waiting().noting(Arc::clone(&fonts));
-    let done = read_on_lane(app, false, scope.clone(), token.clone(), move || wait.run(read));
-    let started = crate::export_progress::now(app);
-    let keep = app.placing.keep_next.take();
-    let select_on_failure = app.placing.select_on_failure.take();
-    app.placing.pending.push(Pending {
+    let done = read_on_lane(app, lane, false, scope.clone(), token.clone(), move || wait.run(read));
+    Ok(Pending {
         name,
-        label: label.clone(),
+        label,
         doc,
         reverts,
-        dropped,
-        paste: chain.is_some(),
+        dropped: false,
+        paste: false,
         embed: false,
-        chain,
+        relink: false,
+        update: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        changed: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        waited: false,
+        quiet: false,
+        links: None,
+        converts: false,
+        chain: None,
         done,
         ready: None,
         scope,
         token,
         hidden: false,
-        started,
+        started: crate::export_progress::now(app),
         fonts,
-        _keep: keep,
-        select_on_failure,
-    });
-    let status = format!("{label}…");
-    app.status(status.clone());
-    Ok(json!({ "background": true, "status": status }))
+        _keep: None,
+        select_on_failure: None,
+        on_cancel: None,
+    })
 }
 
-/// Runs `read` on the place lane, after the reads that wait there or, with `first`, before them, within
+/// Runs `read` on `lane`, after the reads that wait there or, with `first`, before them, within
 /// the automation roots of `scope` and until `token` is canceled → where its result arrives.
 fn read_on_lane(
     app: &VectorcraftApp,
+    lane: &Lane,
     first: bool,
     scope: ScopeHandle,
     token: CancelToken,
@@ -727,7 +1090,6 @@ fn read_on_lane(
         lane.notify();
     });
     let jobs = app.jobs();
-    let lane = &app.placing.lane;
     if first {
         lane.push_first(&*jobs, "vectorcraft-place", job);
     } else {
@@ -747,7 +1109,8 @@ fn read_on_lane(
 /// the file is placed unless the tool has a preview open (the Flare tool after its center drag).
 /// A paste whose bitmap was read and has to wait shows [`WAITING`] through the busy indicator.
 /// Its stored "Pasting…" status also becomes [`WAITING`]; a newer message is preserved. A failed
-/// read keeps "Pasting…" until it reports the failure.
+/// read keeps "Pasting…" until it reports the failure. The changed linked files that are ready come last
+/// ([`poll_updates`]), so that an Update Link that is ready too uses what it read.
 pub fn poll(app: &mut VectorcraftApp) {
     for done in std::mem::take(&mut app.placing.canceled_pastes) {
         match done.try_recv() {
@@ -762,13 +1125,16 @@ pub fn poll(app: &mut VectorcraftApp) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     settle_swatch_paste(app);
+    poll_pending(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    poll_updates(app);
+}
+
+/// [`poll`] for what the user started.
+fn poll_pending(app: &mut VectorcraftApp) {
     while let Some(p) = app.placing.pending.first_mut() {
-        if p.ready.is_none() {
-            p.ready = match p.done.try_recv() {
-                Ok(r) => Some(r),
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => Some(Err("the file stopped being read (please report this bug)".to_string())),
-            };
+        if !p.arrived() {
+            return;
         }
         if app.asking_dialog_open() || crate::canvas::edit_in_progress(app) {
             let paste = app.placing.pending.first().filter(|p| p.paste && p.ready.as_ref().is_some_and(pastes)).map(|p| format!("{}…", p.label));
@@ -781,9 +1147,16 @@ pub fn poll(app: &mut VectorcraftApp) {
             continue;
         }
         let mut p = app.placing.pending.remove(0);
-        let r = p.ready.take().unwrap_or_else(|| Err("the file stopped being read (please report this bug)".to_string()));
+        let r = p.ready.take().unwrap_or_else(|| Err(STOPPED.to_string()));
         // The status bar no longer says it is placing.
         clear_status(app, &p);
+        if app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts == p.reverts && !has_targets(&r, st)) {
+            // The objects were deleted or linked to other files: the document stays where it is.
+            if let Some(on_cancel) = p.on_cancel.take() {
+                on_cancel(app);
+            }
+            continue;
+        }
         // A file placed into the document the Home screen covers shows the document again.
         let covered = crate::menus::covered_document(app);
         // An answered paste leaves its chain itself when it runs ([`confirm_swatch_paste`]).
@@ -798,24 +1171,81 @@ pub fn poll(app: &mut VectorcraftApp) {
     }
 }
 
+/// Updates the objects of the changed linked files that are ready ([`finish_changed`]), whatever the user's
+/// reads and the files of other documents wait for. They wait for dialogs and interactions as [`poll`] says.
+#[cfg(not(target_arch = "wasm32"))]
+fn poll_updates(app: &mut VectorcraftApp) {
+    while let Some(i) = app.placing.updates.iter_mut().position(Pending::arrived) {
+        if app.asking_dialog_open() || crate::canvas::edit_in_progress(app) {
+            note_waiting_updates(app);
+            return;
+        }
+        let mut p = app.placing.updates.remove(i);
+        let r = match p.ready.take().unwrap_or_else(|| Err(STOPPED.to_string())) {
+            Ok(Read::Changed(read, followed)) if std::mem::take(&mut p.waited) => {
+                p.done = follow_again(app, &p, read, followed);
+                app.placing.updates.insert(i, p);
+                continue;
+            }
+            r => r,
+        };
+        if let Some(changed) = p.changed.take() {
+            p.scope.clone().run(|| finish_changed(app, &p, changed, r));
+        }
+    }
+}
+
+/// Notes that the changed linked files that are ready wait, for a dialog, an interaction or a script
+/// ([`Pending::waited`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn note_waiting_updates(app: &mut VectorcraftApp) {
+    for p in &mut app.placing.updates {
+        p.waited |= p.arrived();
+    }
+}
+
+/// Finds the files again that the links of `read`, what `p` read of changed linked files, lead to, on the
+/// thread that read them → where `read` arrives with them.
+#[cfg(not(target_arch = "wasm32"))]
+fn follow_again(app: &mut VectorcraftApp, p: &Pending, read: Box<UpdateRead>, mut followed: FollowedLinks) -> Receiver<Result<Read, String>> {
+    let lane = app.placing.update_lane(p.doc);
+    read_on_lane(app, &lane, false, p.scope.clone(), p.token.clone(), move || {
+        followed.find_again();
+        Ok(Read::Changed(read, followed))
+    })
+}
+
+/// Whether an embed or an update that was read as `r` still changes something in the document of `st`. Other
+/// reads always count.
+fn has_targets(r: &Result<Read, String>, st: &vectorcraft_engine::DocState) -> bool {
+    match r {
+        Ok(Read::Embed(read, _)) => read.has_targets(st),
+        Ok(Read::Update(read, _)) => read.has_targets(st),
+        _ => true,
+    }
+}
+
 /// What is made again of a read for the color settings its document has now ([`decode_again`]).
 enum Again {
     /// The copy a paste brings, decoded for these settings.
     Copy(CopySource, std::sync::Arc<vectorcraft_color::cms::Cms>),
     /// The bitmap a paste brings.
     Image(ImageWork),
-    /// The images a place takes in.
+    /// The images a place takes in, or the files a relink reads.
     Policies(ImagePolicies),
     /// The images an embed takes in, as the document shows them now.
     Images(ImagePolicies, EmbedShown),
+    /// The files Update Link reads again for the links it still targets.
+    Update(Box<UpdateJob>),
 }
 
 /// When the color settings of the first read's document have changed since it was read, makes again
-/// what follows them (the copy or bitmap of a paste, the images of a placed file or of an embed) off
+/// what follows them (the copy or bitmap of a paste, the images of a placed file, an embed or a relink) off
 /// the UI thread, from what was read → whether it does. It also makes the images of an embed whose
 /// files Update Link or a data set read again meanwhile, and reads again the files of those that show
-/// their preview since an undo. The read keeps its place: what was started after it is placed after
-/// it. The work runs on the thread that reads placed files, before the reads that wait there.
+/// their preview since an undo. Update Link reads again when its earlier reads no longer fit. It skips
+/// explicit targets that lose their links. The read keeps its place: what was started after
+/// it is placed after it. The work runs on the thread that reads placed files, before the reads that wait there.
 fn decode_again(app: &mut VectorcraftApp) -> bool {
     let Some(p) = app.placing.pending.first_mut() else { return false };
     let Some(st) = app.session.documents().iter().find(|st| st.uid == p.doc && st.reverts == p.reverts) else { return false };
@@ -836,12 +1266,14 @@ fn decode_again(app: &mut VectorcraftApp) -> bool {
             let (now, shown) = (ImagePolicies::of(&st.doc), read.shown_in(st));
             (!read.covers(&shown) || !read.follows(&now)).then_some(Again::Images(now, shown))
         }
+        Some(Ok(Read::Relink(read, _))) => Some(ImagePolicies::of(&st.doc)).filter(|now| !read.follows(now)).map(Again::Policies),
+        Some(Ok(Read::Update(read, _))) => read.again(st).map(|job| Again::Update(Box::new(job))),
         _ => None,
     };
     let Some(again) = again else { return false };
     let Some(r) = p.ready.take() else { return false };
     let (scope, token) = (p.scope.clone(), p.token.clone());
-    let done = read_on_lane(app, true, scope, token, move || {
+    let done = read_on_lane(app, &app.placing.lane, true, scope, token, move || {
         let read = r?;
         if cancel::is_cancelled() {
             return Ok(read);
@@ -881,6 +1313,12 @@ fn made_again(read: Read, again: Again) -> Result<Read, String> {
             Read::Paste(paste)
         }
         (Read::Place(read, insertion), Again::Policies(now)) => Read::Place(Box::new(read.with_policies(now).map_err(|e| e.to_string())?), insertion),
+        (Read::Relink(read, run), Again::Policies(now)) => Read::Relink(Box::new(read.with_policies(now).map_err(|e| e.to_string())?), run),
+        (Read::Update(earlier, run), Again::Update(job)) => {
+            // The earlier files are dropped before they are read again: both can hold large images.
+            drop(earlier);
+            Read::Update(Box::new(job.read().map_err(|e| e.to_string())?), run)
+        }
         (Read::Embed(read, run), Again::Images(now, shown)) => Read::Embed(Box::new(read.with_shown(now, shown).map_err(|e| e.to_string())?), run),
         (read, _) => read,
     })
@@ -931,6 +1369,10 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             app.status("Couldn't paste: the document it was pasted in was closed");
         } else if p.embed {
             app.status(format!("Couldn't embed {name}: the document was closed"));
+        } else if p.relink {
+            app.status(format!("Couldn't relink to {name}: the document was closed"));
+        } else if p.update {
+            app.status(format!("Couldn't update {name}: the document was closed"));
         } else if p.dropped {
             app.status(format!("Couldn't place {name}: the document it was dropped on was closed"));
         } else {
@@ -946,6 +1388,10 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             app.status("Couldn't paste: the document it was pasted in was reverted");
         } else if p.embed {
             app.status(format!("Couldn't embed {name}: the document was reverted"));
+        } else if p.relink {
+            app.status(format!("Couldn't relink to {name}: the document was reverted"));
+        } else if p.update {
+            app.status(format!("Couldn't update {name}: the document was reverted"));
         } else if p.dropped {
             app.status(format!("Couldn't place {name}: the document it was dropped on was reverted"));
         } else {
@@ -1007,6 +1453,34 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             app.session.hand_in_embed(None);
             return;
         }
+        Ok(Read::Relink(read, run)) => {
+            app.sync_views();
+            let since = |links: Option<&RelinkLinks>| links.map_or_else(BTreeSet::new, |links| app.session.relinked_since(links));
+            let relinked = since(p.links.as_ref());
+            // The relinks given after this one replace the links it makes.
+            let later: Vec<_> = app.placing.pending.iter().map(|next| since(next.links.as_ref().filter(|_| next.doc == p.doc))).collect();
+            app.session.hand_in_relink(Some(*read));
+            run(app, relinked);
+            app.session.hand_in_relink(None);
+            if app.session.active().is_some_and(|st| st.uid == p.doc) {
+                for (next, relinked) in app.placing.pending.iter_mut().zip(&later).filter(|(next, _)| next.doc == p.doc) {
+                    if let Some(links) = &mut next.links {
+                        app.session.follow_links(links, relinked);
+                    }
+                }
+            }
+            return;
+        }
+        Ok(Read::Update(read, run)) => {
+            app.sync_views();
+            app.session.hand_in_update(Some(*read));
+            run(app);
+            app.session.hand_in_update(None);
+            return;
+        }
+        // [`finish_changed`] takes these.
+        #[cfg(not(target_arch = "wasm32"))]
+        Ok(Read::Changed(..)) => return,
         Ok(Read::Paste(paste)) => return finish_paste(app, *paste),
         Ok(Read::Answered(paste)) => {
             app.show_paste_losses(&paste.report);
@@ -1046,26 +1520,18 @@ impl Placed {
         Placed { warnings: warnings(r), clip_group: in_clip_group(app, r) }
     }
 
-    /// A place of art that is no editable clip group, with `warnings`.
-    pub(crate) fn with_warnings(warnings: Vec<String>) -> Self {
-        Placed { warnings, clip_group: false }
-    }
-
-    /// Show it in the status bar: [`Self::counted`], with all the warnings in the status bar's hover
-    /// ([`crate::io::show_with_notes`]). Art placed in a clip group also says how to edit its contents
-    /// or release it. A place without warnings outside a clip group shows nothing.
+    /// Show it in the status bar: the first warning, with how many there are, and all of them in the
+    /// status bar's hover ([`crate::io::show_with_notes`]). Art placed in a clip group also says how
+    /// to edit its contents or release it. A place without warnings outside a clip group shows nothing.
     pub(crate) fn report(self, app: &mut VectorcraftApp) {
-        if let Some(status) = self.counted() {
-            crate::io::show_with_notes(app, status, self.warnings);
-        } else if self.clip_group {
-            app.status(PLACED_CLIP_GROUP);
-        }
-    }
-
-    /// The message with the first warning and how many there are. `None` without warnings.
-    pub(crate) fn counted(&self) -> Option<String> {
-        let first = self.warnings.first()?;
-        let (one, other) = if self.clip_group {
+        let Placed { warnings, clip_group } = self;
+        let Some(first) = warnings.first() else {
+            if clip_group {
+                app.status(PLACED_CLIP_GROUP);
+            }
+            return;
+        };
+        let (one, other) = if clip_group {
             (
                 "Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with {n} note: {first}",
                 "Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with {n} notes: {first}",
@@ -1073,7 +1539,8 @@ impl Placed {
         } else {
             ("Placed with {n} note: {first}", "Placed with {n} notes: {first}")
         };
-        Some(crate::i18n::msg_n(self.warnings.len() as u64, one, other, &[("first", first)]))
+        let status = crate::i18n::msg_n(warnings.len() as u64, one, other, &[("first", first)]);
+        crate::io::show_with_notes(app, status, warnings);
     }
 }
 
@@ -1352,6 +1819,15 @@ fn decode_answered(app: &mut VectorcraftApp, question: Question, answer: Value) 
         dropped: false,
         paste: true,
         embed: false,
+        relink: false,
+        update: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        changed: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        waited: false,
+        quiet: false,
+        links: None,
+        converts: false,
         chain: Some(chain),
         done: channel().1,
         ready: Some(Ok(Read::Answered(Box::new(AnsweredPaste { waiting, report: Default::default(), question, answer })))),
@@ -1362,6 +1838,7 @@ fn decode_answered(app: &mut VectorcraftApp, question: Question, answer: Value) 
         fonts: Arc::default(),
         _keep: None,
         select_on_failure: None,
+        on_cancel: None,
     };
     app.placing.pending.insert(0, pending);
     None
@@ -1482,9 +1959,11 @@ pub(crate) fn confirm_swatch_paste(
 /// (waiting for their bitmap, or for a dialog or a drag to end) aren't pasted. Nothing changes in
 /// the documents, so no undo step is recorded. Clipboard observations from canceled reads still
 /// invalidate a failed Copy. A paste that waits on its own Swatch Conflict or
-/// Paste Profile Mismatch question is not queued: that question's answer or Cancel decides it.
+/// Paste Profile Mismatch question is not queued: that question's answer or Cancel decides it. Linked files that
+/// changed on disk ([`update_changed`]) are read on: they are canceled only when nothing else is being read.
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
-    let pending = std::mem::take(&mut app.placing.pending);
+    let Placing { pending, updates, .. } = &mut app.placing;
+    let pending = std::mem::take(if pending.is_empty() { updates } else { pending });
     let cancelled = pending.len();
     for mut p in pending {
         p.token.cancel();
@@ -1497,12 +1976,19 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
             Err(TryRecvError::Empty) => p.paste,
             Err(TryRecvError::Disconnected) => false,
         };
-        if let Some(back) = &p.select_on_failure
-            && app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts == p.reverts)
-        {
+        let there = app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts == p.reverts);
+        if let Some(back) = p.select_on_failure.as_ref().filter(|_| there) {
             reselect(app, back);
         }
         clear_status(app, &p);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(mut changed) = p.changed.take() {
+            app.session.take_newer_updates(&changed);
+            app.session.pass_changed_links(&mut changed);
+        }
+        if let Some(on_cancel) = p.on_cancel.take().filter(|_| there) {
+            on_cancel(app);
+        }
         // Each canceled paste leaves its chain; a paste of the chain that waits on its question still holds its own
         // place there until the question is answered.
         if let Some(chain) = p.chain {
@@ -1515,9 +2001,9 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     json!({ "cancelled": cancelled })
 }
 
-/// Can any placed file being read, or any queued paste, be canceled?
+/// Can any file being read, or any queued paste, be canceled?
 pub fn can_cancel(app: &VectorcraftApp) -> bool {
-    !app.placing.pending.is_empty()
+    !app.placing.idle()
 }
 
 /// Is a placed file being read that the progress window shows?
@@ -1532,7 +2018,11 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
     let more = waiting.len() - 1;
     Some(Shown {
         title: format!("{}…", crate::i18n::msg(&first.label)),
-        step: if first.embed { tl!("Converting colors…").to_string() } else { crate::opening::reading_step(first.fonts.load(Ordering::Acquire)) },
+        step: if first.converts {
+            tl!("Converting colors…").to_string()
+        } else {
+            crate::opening::reading_step(first.fonts.load(Ordering::Acquire))
+        },
         fraction: None,
         counts: None,
         queued: (more > 0).then(|| crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting").to_string()),

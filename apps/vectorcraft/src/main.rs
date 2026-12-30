@@ -40,11 +40,12 @@ mod compositor_gpu;
 mod crash_notice;
 mod cursor_theme;
 mod display_profile;
-mod enlarger;
 #[cfg(feature = "wgpu")]
 mod gpu;
 mod hang_watch;
 mod launch_profile;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod linux_malloc;
 #[cfg(target_os = "linux")]
 mod linux_stylus;
 mod logging;
@@ -866,6 +867,9 @@ fn main() -> std::process::ExitCode {
     // DWG drawings open through that copy, so a damaged file can't end this process.
     vectorcraft_engine::dwg::use_own_worker();
     vectorcraft_render::follow_installed_memory();
+    // Before any thread starts: glibc's limit on memory arenas.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    linux_malloc::install();
     let nightly = launch_profile::current().is_nightly();
     #[cfg(windows)]
     finish_pending_update(nightly);
@@ -1258,7 +1262,6 @@ fn main() -> std::process::ExitCode {
                 #[cfg(windows)]
                 host_services::install_clipboard_focus(ctx);
                 window_frame::install_caption_layout(ctx, |key| std::env::var(key).ok());
-                egui_extras::install_image_loaders(ctx);
                 host.clone().install(ctx);
                 // After the runtime's plugins, so the reader reads the cursor they set for each frame.
                 let wayland_pen = wayland_reader.map(|reader| reader.start(ctx));
@@ -1405,11 +1408,6 @@ fn main() -> std::process::ExitCode {
                     && let Some(agents) = agents_link(&cc.egui_ctx, control_port, control_server.as_ref())
                 {
                     app = app.with_agents(agents);
-                }
-                // The person's sign-in is the stable app's: a nightly and a run without preferences leave it alone.
-                if !nightly && prefs_enabled() {
-                    app.services.artcraft = host_services::artcraft();
-                    app.services.enlarger = enlarger::enlarger();
                 }
                 #[cfg(target_os = "macos")]
                 {

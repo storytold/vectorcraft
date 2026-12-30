@@ -36,7 +36,7 @@ use vectorcraft_tools::intertwine::{
 
 use super::edit::{editable_roots, selected_roots};
 use super::pathops::Beside;
-use super::{CommandSpec, EngineError, Result, Session, bad, checked_id, checked_ids_param, cmd, has_doc, has_selection, point_param, str_param};
+use super::{CommandSpec, EngineError, Result, Session, bad, checked_id, checked_ids_param, cmd, has_doc, has_selection, point_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -86,10 +86,11 @@ pub fn specs() -> Vec<CommandSpec> {
 fn selected_groups(s: &Session) -> Vec<NodeId> {
     let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
     let mut out = vec![];
+    let mut seen = HashSet::new();
     for id in &st.selection.objects {
         let group = st.doc.ancestry(*id).unwrap_or_default().into_iter().rev().find(|a| st.doc.node(*a).is_some_and(is_intertwine));
         if let Some(g) = group
-            && !out.contains(&g)
+            && seen.insert(g)
         {
             out.push(g);
         }
@@ -793,19 +794,16 @@ fn polygon(v: &Value) -> Option<PathData> {
     Some(PathData::single(SubPath::polyline(&pts, true)))
 }
 
-/// Area `old` with `face` added (`add`) or taken out.
-fn with_face(old: Option<PathData>, face: &PathData, add: bool) -> Option<PathData> {
-    match (old, add) {
-        (None, true) => nonempty(face.clone()),
-        (None, false) => None,
-        (Some(a), true) => nonempty(po::boolean(&a, FillRule::NonZero, face, FillRule::NonZero, po::BoolOp::Union)),
-        (Some(a), false) => nonempty(po::boolean(&a, FillRule::NonZero, face, FillRule::NonZero, po::BoolOp::Difference)),
-    }
+/// Area `old` with `face` added (`add`) or taken out, or why the two cannot be combined.
+fn with_face(old: Option<PathData>, face: &PathData, add: bool) -> std::result::Result<Option<PathData>, po::PathOpsError> {
+    let Some(old) = old else { return Ok(if add { nonempty(face.clone()) } else { None }) };
+    let op = if add { po::BoolOp::Union } else { po::BoolOp::Difference };
+    po::try_boolean(&old, FillRule::NonZero, face, FillRule::NonZero, op, po::DEFAULT_PRECISION).map(nonempty)
 }
 
 /// Draw `n` at `tier` in `face` (0: in its own order): `face` joins its area of that tier and
-/// leaves its areas of the other tiers.
-fn set_tier(n: &mut Node, face: &PathData, tier: usize) {
+/// leaves its areas of the other tiers. An error leaves `n` as it was.
+fn set_tier(n: &mut Node, face: &PathData, tier: usize) -> std::result::Result<(), po::PathOpsError> {
     let e = n.extras();
     let mut areas: Vec<Option<PathData>> =
         std::iter::once(e.intertwine.as_deref().cloned()).chain(e.intertwine_tiers.iter().map(|a| (!a.is_empty()).then(|| a.clone()))).collect();
@@ -813,7 +811,7 @@ fn set_tier(n: &mut Node, face: &PathData, tier: usize) {
         areas.resize(tier, None);
     }
     for (k, a) in areas.iter_mut().enumerate() {
-        *a = with_face(a.take(), face, k + 1 == tier);
+        *a = with_face(a.take(), face, k + 1 == tier)?;
     }
     while areas.len() > 1 && areas.last().is_some_and(Option::is_none) {
         areas.pop();
@@ -826,6 +824,7 @@ fn set_tier(n: &mut Node, face: &PathData, tier: usize) {
         e.intertwine = first.map(Box::new);
         e.intertwine_tiers = rest;
     }
+    Ok(())
 }
 
 /// The tiers that draw members in `order` (bottom first): each member one tier above the member
@@ -868,24 +867,28 @@ fn raised_area(face: &PathData, i: usize, areas: &[Option<PathData>]) -> PathDat
             .filter(|a| a.bounds().is_some_and(|b| b.overlaps(near)))
             .map(|a| (a, FillRule::NonZero)),
     );
-    let only = po::boolean_n(&paths, |inside| inside == [0, 1]);
+    // Where the parts beside the face cannot be found or added, `i` is raised in the face alone.
+    let Ok(only) = po::try_boolean_n(&paths, |inside| inside == [0, 1]) else { return face.clone() };
     if only.is_empty() {
         return face.clone();
     }
-    nonempty(po::boolean(face, FillRule::NonZero, &only, FillRule::NonZero, po::BoolOp::Union)).unwrap_or_else(|| face.clone())
+    let grown = po::try_boolean(face, FillRule::NonZero, &only, FillRule::NonZero, po::BoolOp::Union, po::DEFAULT_PRECISION);
+    grown.ok().and_then(nonempty).unwrap_or_else(|| face.clone())
 }
 
 /// Draw the members of `face` in `order` there (bottom first), leaving the other areas as they
-/// are (`areas`: what each member paints, [`painted_areas`]).
-fn arrange_face(children: &mut [Arc<Node>], face: &Face, order: &[usize], areas: &[Option<PathData>]) {
+/// are (`areas`: what each member paints, [`painted_areas`]). An error when the face and the area a
+/// member has cross too often to combine.
+fn arrange_face(children: &mut [Arc<Node>], face: &Face, order: &[usize], areas: &[Option<PathData>]) -> std::result::Result<(), po::PathOpsError> {
     for (i, tier) in tiers(order) {
         let Some(c) = children.get_mut(i) else { continue };
         // A member drawn in its own order there with no areas has nothing to change.
         if tier == 0 && c.extras().intertwine.is_none() && c.extras().intertwine_tiers.is_empty() {
             continue;
         }
-        set_tier(Arc::make_mut(c), &raised_area(&face.path, i, areas), tier);
+        set_tier(Arc::make_mut(c), &raised_area(&face.path, i, areas), tier)?;
     }
+    Ok(())
 }
 
 /// `drawn` (the members of an area, bottom first) with member `x` moved as `order` says.
@@ -943,7 +946,7 @@ fn arrange_overlap(s: &mut Session, p: &Value) -> Result<Value> {
     if at.is_some() == lasso.is_some() {
         return Err(bad(C, "give either at (a click) or area (a path drawn around the overlaps)"));
     }
-    let order = match str_param(p, "order").unwrap_or("toggle") {
+    let order = match super::recorded_text(p, "order", C)?.unwrap_or("toggle") {
         "toggle" => Order::Toggle,
         "front" => Order::Front,
         "forward" => Order::Forward,
@@ -1008,7 +1011,7 @@ fn arrange_overlap(s: &mut Session, p: &Value) -> Result<Value> {
         let n = d.node_mut(group).ok_or(EngineError::NoNode(group))?;
         let NodeKind::Intertwine { children } = &mut n.kind else { return Err(EngineError::NoNode(group)) };
         for (face, new) in &plans {
-            arrange_face(children, face, new, &painted);
+            arrange_face(children, face, new, &painted).map_err(|e| bad(C, e.to_string()))?;
         }
         Ok(())
     })?;
@@ -1026,8 +1029,31 @@ mod tests {
     use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind};
     use vectorcraft_render::effects::has_pathfinder;
 
-    use super::{Arrivals, expand_intertwines, refused_in_symbol, settle_members};
+    use super::{Arrivals, expand_intertwines, po, refused_in_symbol, set_tier, settle_members};
     use crate::Session;
+
+    /// An area that cannot be combined with the one an object is raised in is an error, and the object keeps
+    /// its area.
+    #[test]
+    fn a_raised_area_too_complex_to_change_stays() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bars = (0..1100)
+            .map(|i| f64::from(i) * 0.5)
+            .flat_map(|at| [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)])
+            .flat_map(|r| shapes::rectangle(r).subpaths)
+            .collect();
+        let face = shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0));
+        let mut n = Node::path(NodeId(1), face.clone(), Appearance::default_art());
+        n.extras_mut().intertwine = Some(Box::new(craft_geom::PathData::new(bars)));
+        let before = n.clone();
+        for tier in [0, 1] {
+            assert_eq!(set_tier(&mut n, &face, tier), Err(po::PathOpsError::TooComplex), "tier {tier}");
+            assert!(n == before, "tier {tier}");
+        }
+        n.extras_mut().intertwine = None;
+        assert_eq!(set_tier(&mut n, &face, 1), Ok(()));
+        assert_eq!(n.extras().intertwine.as_deref(), Some(&face));
+    }
 
     /// The plain group that Object › Expand makes of an Intertwine group, and the one that stays
     /// when a single member is left, carry the group's effects but for its visible Pathfinder

@@ -14,6 +14,7 @@ use super::{
     json, named_ids, set_natural_size,
 };
 use crate::cmd::clipboard::{SymbolOptions, resources::same_but_ids};
+use crate::cmd::object::check_shared_masks;
 use crate::cmd::repeater::{refresh_changed_stored_wrap, same_stored_wrap_inputs};
 use crate::cmd::textwrap::WrapRefreshBudget;
 
@@ -150,6 +151,7 @@ fn variant_for(d: &mut Document, base: &str, swaps: &[SymbolSwap], wrap: &mut Wr
     }
     let sym = d.symbols.iter().find(|s| s.name == base).ok_or_else(|| EngineError::Other(format!("no symbol named `{base}`")))?;
     let (art, dynamic) = (sym.art.clone(), sym.dynamic);
+    check_shared_masks([&*art])?;
     let name = d.unique_symbol_name(&variant_name(base, swaps));
     // Its area type flows around the new symbols that are wrap objects, or are in one, as on the canvas.
     let art = refresh_changed_stored_wrap(&art, d.art_with_swaps(&art, swaps), wrap)?;
@@ -186,7 +188,8 @@ pub(crate) fn refresh_symbol_variants(before: &Document, doc: &mut Arc<Document>
 /// Symbol Options and type. A replacement goes, and the symbol's own nested symbol shows again, when
 /// its object is no longer a symbol instance, its symbol is gone, that symbol now holds the base, or
 /// the base became static. The instances of a variant left without replacements are the base's. Fails
-/// when flowing area type around the replacements exceeds the limit of `wrap`.
+/// when flowing area type around the replacements exceeds the limit of `wrap`, or when a variant would
+/// copy the opacity masks shared in the art of its base into too many objects.
 pub(crate) fn derive_variants(d: &mut Document, wrap: &mut WrapRefreshBudget) -> Result<()> {
     let mut plain = vec![];
     // The symbols keep their names and places here, so one lookup serves every variant.
@@ -207,6 +210,8 @@ pub(crate) fn derive_variants(d: &mut Document, wrap: &mut WrapRefreshBudget) ->
         SymbolOptions::of(d, &v.of).give(d, &name);
         let Some(place) = variants.place(d, &name) else { continue };
         let Some(own) = d.symbols.get(place).map(|s| s.art.clone()) else { continue };
+        // Comparing the art below copies its masks too.
+        check_shared_masks([&*art])?;
         // Type that already flows around the replacements is not laid out again.
         let swapped = variants.art_with_swaps(d, &art, &v.swaps);
         let flows = !same_stored_wrap_inputs(&art, &swapped) && same_but_ids(&[without_wrap(&own)], &[without_wrap(&swapped)]);
@@ -264,7 +269,7 @@ fn show_everywhere(d: &mut Document, names: &[(String, String)]) {
 /// designs, pattern tiles and the tiles that pattern editing's Cancel puts back, the art of the
 /// document's brushes and graphic styles, the symbols `also`, and the art of every symbol one of
 /// those places. A variant's base symbol counts with the variant.
-pub(super) fn placed_symbols(d: &Document, also: Vec<String>) -> BTreeSet<String> {
+pub(crate) fn placed_symbols(d: &Document, also: Vec<String>) -> BTreeSet<String> {
     let mut todo = also;
     let lib = brush::library(d);
     let patterns = d.patterns.iter().chain(d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));

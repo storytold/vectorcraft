@@ -690,10 +690,11 @@ pub(super) fn brush_region(pts: &[Point], size: f64) -> PathData {
 pub(super) fn target_paths(st: &DocState, sel: &Selection, area: Rect) -> Vec<NodeId> {
     let doc = &st.doc;
     let mut out = vec![];
+    let mut seen = std::collections::HashSet::new();
     let mut push = |n: &Node| {
         if let NodeKind::Path { guide: false, path, .. } = &n.kind
             && path.control_bounds().is_some_and(|b| b.inflate(0.5, 0.5).intersect(area).area() > 0.0 || b.width() == 0.0 || b.height() == 0.0)
-            && !out.contains(&n.id)
+            && seen.insert(n.id)
         {
             out.push(n.id);
         }
@@ -747,26 +748,32 @@ pub(super) fn contours_near(pd: &PathData, region: &PathData) -> Option<PathData
     (near.len() < pd.subpaths.len()).then(|| PathData::new(near))
 }
 
+/// Keep the cleanup tolerance below a narrow band's mean width, including the round ends of a dab.
+pub(super) fn tip_precision(short_axis: f64) -> f64 {
+    po::DEFAULT_PRECISION.min(short_axis / 2.0)
+}
+
 /// Tests whether the fill of `pd` overlaps the nonzero `region` and retries with nearby contours if needed.
 /// After a final refusal, pads the tried contours' bounds to account for thin overlaps and returns false only if the
-/// intersection with the padded bounds succeeds and has an area of at most `1e-6`.
-pub(super) fn fills_part_of(pd: &PathData, rule: FillRule, region: &PathData) -> Result<bool> {
+/// intersection with the padded bounds succeeds and is below the same area tolerance.
+pub(super) fn fills_part_of(pd: &PathData, rule: FillRule, region: &PathData, precision: f64) -> Result<bool> {
+    let min_area = (precision / 10.0).powi(2);
     let covered = |pd: &PathData, rule| {
-        let hit = po::try_boolean(pd, rule, region, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION)?;
+        let hit = po::try_boolean(pd, rule, region, FillRule::NonZero, po::BoolOp::Intersect, precision)?;
         po::try_area(&hit, FillRule::NonZero)
     };
     let e = match covered(pd, rule) {
-        Ok(area) => return Ok(area > 1e-6),
+        Ok(area) => return Ok(area > min_area),
         Err(e) => e,
     };
     let near = contours_near(pd, region);
     let e = match near.as_ref().map_or(Err(e), |near| covered(near, rule)) {
-        Ok(area) => return Ok(area > 1e-6),
+        Ok(area) => return Ok(area > min_area),
         Err(e) => e,
     };
     let pad = 10.0 * po::DEFAULT_PRECISION;
     let bounds = near.as_ref().unwrap_or(pd).bounds().map(|bounds| craft_geom::shapes::rectangle(bounds.inflate(pad, pad)));
-    if bounds.is_some_and(|bounds| covered(&bounds, FillRule::NonZero).is_ok_and(|area| area <= 1e-6)) {
+    if bounds.is_some_and(|bounds| covered(&bounds, FillRule::NonZero).is_ok_and(|area| area <= min_area)) {
         return Ok(false);
     }
     Err(refused(e))
@@ -791,10 +798,11 @@ pub(super) fn fill_targets(st: &DocState, area: Rect, open_fills: bool) -> Resul
     };
     let editable = st.editable_in_isolation();
     let mut out: Vec<(NodeId, PathData, FillRule)> = vec![];
+    let mut seen = std::collections::HashSet::new();
     for id in target_paths(st, &st.selection, area) {
         let compound = doc.parent_of(id).and_then(|p| doc.node(p)).filter(|p| area_compound(p) && editable(p.id));
         let target = compound.map_or(id, |c| c.id);
-        if out.iter().any(|t| t.0 == target) {
+        if !seen.insert(target) {
             continue;
         }
         let (pd, rule) = match compound.map(|c| &c.kind) {

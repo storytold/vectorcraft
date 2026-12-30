@@ -81,8 +81,7 @@ type Direct<'a> = (&'a str, &'a [(&'a str, usize)], &'a str);
 /// The calls that need no check. Lower a number when a call goes, and take a function off when its last
 /// call does.
 const DIRECT: &[Direct<'_>] = &[
-    ("crates/engine/src/cmd/arrowheads.rs", &[("edit", 1), ("read", 1), ("same_file", 1)], "the arrowheads file in the app's own folder"),
-    ("crates/engine/src/cmd/bevels.rs", &[("edit", 1)], "makes the app's own folder of the bevels file"),
+    ("crates/engine/src/cmd/arrowheads.rs", &[("read", 1), ("same_file", 1)], "the arrowheads file in the app's own folder"),
     (
         "crates/engine/src/cmd/fileinfo.rs",
         &[("save_template", 1), ("template_bytes", 2), ("template_files", 1)],
@@ -101,11 +100,12 @@ const DIRECT: &[Direct<'_>] = &[
         &[
             ("check", 3),
             ("file_identity", 2),
-            ("listed_entry", 1),
             ("listed_name", 2),
             ("name_in_folder", 2),
+            ("named_entry", 1),
             ("of", 1),
             ("open_font_source", 1),
+            ("same_entry", 1),
             ("same_file", 6),
             ("same_folder", 1),
         ],
@@ -128,7 +128,7 @@ const DIRECT: &[Direct<'_>] = &[
     ("crates/engine/src/cmd/fontfiles.rs", &[("worth_reading", 1)], "a file that a search found in a folder it checked"),
     (
         "crates/engine/src/cmd/library.rs",
-        &[("changed_in_file", 1), ("file_exists", 1), ("library_entries", 1), ("library_paths", 1), ("links_to", 2), ("remove_file", 1)],
+        &[("file_exists", 1), ("library_entries", 1), ("library_paths", 1), ("links_to", 2), ("remove_file", 1)],
         "the libraries in the app's own folder",
     ),
     ("crates/engine/src/cmd/linkfiles.rs", &[("items_until", 2)], "a file that a search found in a folder it checked"),
@@ -182,7 +182,6 @@ const DIRECT: &[Direct<'_>] = &[
     ("crates/text/src/fontdb/type1.rs", &[("installed_type1_fonts", 4), ("read_font", 2)], "the font folders, each compared with its real path"),
     ("crates/text/src/suitcase.rs", &[("fork_len", 1), ("is_suitcase", 1), ("read_fork_within", 1)], "a file that the caller found in a font folder"),
     ("crates/ui-egui/src/agents/setup.rs", &[("of", 1)], "the app's own program"),
-    ("crates/ui-egui/src/artcraft_generate/place.rs", &[("read", 1)], "a picture in the app's own folder"),
     ("crates/ui-egui/src/closed_docs.rs", &[("reopen", 1), ("show_open", 1)], "`of_command` offers only documents whose file may be read"),
     ("crates/ui-egui/src/dialogs/file_info.rs", &[("save_template", 1)], "the answer of a save dialog; the write checks its path"),
     ("crates/ui-egui/src/dialogs/missing_links.rs", &[("real", 1)], "compares the files that warnings name"),
@@ -203,7 +202,6 @@ const OWN_FILES: &[(&str, &str)] = &[
     ("crates/engine/src/store.rs", "the preferences folder; the callers of `open_plain` and `open_no_link` check the open file"),
     ("crates/engine/src/store/grant_keys.rs", "the preferences folder"),
     ("crates/ui-dialogs/src/preview_folders.rs", "the folders of browser previews"),
-    ("crates/ui-egui/src/artcraft_generate/desktop.rs", "the folder of generated pictures"),
 ];
 
 /// Fails when shipped code reads or writes a file directly in a way that [`DIRECT`] does not allow.

@@ -4,8 +4,8 @@
 //! ranges: the sections, the start of each object, then the objects to keep. The excerpt is a PDF of
 //! its own with every object the file has in use under its own number. What it leaves out is the data
 //! of the images that no page asked for reaches, and what the file no longer uses, such as the
-//! objects of earlier revisions. The dictionaries of those images stay, because the import looks for
-//! inks and color profiles in all of the file.
+//! objects of earlier revisions and those that a later revision frees. The dictionaries of those
+//! images stay, because the import looks for inks and color profiles in all of the file.
 //!
 //! Only a file that keeps to the rules is read this way. For any other one, the caller reads the whole
 //! file, which the reader can repair.
@@ -14,6 +14,7 @@ use std::borrow::Borrow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read as _;
+use std::rc::Rc;
 
 use vectorcraft_doc::cancel;
 use vectorcraft_doc::source::{Source, SourceError};
@@ -147,7 +148,7 @@ fn version(file: Source<'_>) -> Option<&[u8]> {
 fn count_pages(file: Source<'_>) -> Step<usize> {
     version(file).ok_or(Stop::Whole)?;
     let table = Table::read(file, MAX_ENTRIES)?;
-    let mut objects = PageObjects { file, table: &table, packs: HashMap::new(), room: MAX_DECODED };
+    let mut objects = PageObjects { file, table: &table, packs: HashMap::new(), room: MAX_DECODED, list_room: MAX_DECODED };
     let catalog = objects.get(table.root)?;
     let (tree, 0) = catalog.pages.ok_or(Stop::Whole)? else { return Err(Stop::Whole) };
     Ok(pages(tree, |number| objects.get((number, 0)).map(|object| object.kind))?.len())
@@ -257,9 +258,11 @@ fn unescape_key(mut key: &[u8]) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
-/// One cross-reference section: the objects in use it places, and its trailer.
+/// One cross-reference section: the objects in use it places, those it frees, and its trailer.
 struct Section {
     places: Vec<(u32, Place)>,
+    /// The numbers that are free from this section on, whatever the older ones say.
+    free: Vec<u32>,
     trailer: Trailer,
     /// The rows that the older sections may still have.
     rows_left: usize,
@@ -280,11 +283,13 @@ impl Table {
         let mut at = last_section(file)?;
         let (mut places, mut bounds) = (BTreeMap::new(), BTreeSet::from([len]));
         let mut newest = None;
+        // The numbers that a section read so far frees. An older section places them in vain.
+        let mut freed = HashSet::new();
         for _ in 0..MAX_SECTIONS {
             if at >= len || !bounds.insert(at) {
                 return Err(Stop::Whole);
             }
-            let Section { places: own, trailer, rows_left: remaining } = section(file, at, rows_left)?;
+            let Section { places: own, free, trailer, rows_left: remaining } = section(file, at, rows_left)?;
             rows_left = remaining;
             let mut listed = HashSet::new();
             for (row, (number, place)) in own.into_iter().enumerate() {
@@ -293,12 +298,16 @@ impl Table {
                 if !listed.insert(number) {
                     return Err(Stop::Whole);
                 }
+                if freed.contains(&number) {
+                    continue;
+                }
                 let known = *places.entry(number).or_insert(place);
                 // The reader takes two generations of one number for two objects.
                 if generation(known) != generation(place) {
                     return Err(Stop::Whole);
                 }
             }
+            freed.extend(free.into_iter().filter(|number| !places.contains_key(number)));
             let Trailer { root, info, .. } = *newest.get_or_insert(trailer);
             let Some(previous) = trailer.previous else {
                 let offsets = places.values().filter_map(|place| match place {
@@ -374,7 +383,7 @@ fn table_section(bytes: &[u8], mut rows_left: usize) -> Option<Step<Section>> {
         (Tok::Word(w), start, end) => Some((u64::try_from(int(w)?).ok()?, start, end - start)),
         _ => None,
     };
-    let mut places = vec![];
+    let (mut places, mut free) = (vec![], vec![]);
     let mut listed_end = 0;
     loop {
         let mut look = lx.clone();
@@ -382,7 +391,7 @@ fn table_section(bytes: &[u8], mut rows_left: usize) -> Option<Step<Section>> {
             let dict = look.object(0)?;
             let trailer =
                 dict.get(b"Size").and_then(whole_number).filter(|size| *size > 0 && u64::from(*size) >= listed_end).and_then(|_| Trailer::of(&dict));
-            return Some(trailer.map(|trailer| Section { places, trailer, rows_left }).ok_or(Stop::Whole));
+            return Some(trailer.map(|trailer| Section { places, free, trailer, rows_left }).ok_or(Stop::Whole));
         }
         let (first, count) = (number(&mut lx)?.0, number(&mut lx)?.0);
         let Some(remaining) = usize::try_from(count).ok().and_then(|count| rows_left.checked_sub(count)) else {
@@ -407,7 +416,8 @@ fn table_section(bytes: &[u8], mut rows_left: usize) -> Option<Step<Section>> {
                     let number = u32::try_from(first.checked_add(i)?).ok()?;
                     places.push((number, Place::At { offset, generation: u16::try_from(own).ok()? }));
                 }
-                Tok::Word(b"f") => {}
+                // A number past the largest one is no object's.
+                Tok::Word(b"f") => free.extend(first.checked_add(i).and_then(|number| u32::try_from(number).ok())),
                 _ => return None,
             }
         }
@@ -472,7 +482,7 @@ impl Layout {
     /// The section that `data` holds, decoded.
     fn section(self, mut data: &[u8], rows_left: usize) -> Step<Section> {
         let Self { widths: [kind_width, second_width, third_width], runs, trailer } = self;
-        let mut places = vec![];
+        let (mut places, mut free) = (vec![], vec![]);
         for (first, count) in runs {
             for (row, i) in (0..count).enumerate() {
                 check_row(row)?;
@@ -484,7 +494,7 @@ impl Layout {
                 let [kind, second, third] = [field(kind_width)?, field(second_width)?, field(third_width)?];
                 let number = first.checked_add(i).ok_or(Stop::Whole)?;
                 match if kind_width == 0 { 1 } else { kind } {
-                    0 => {}
+                    0 => free.push(number),
                     1 => places.push((number, Place::At { offset: second.into(), generation: u16::try_from(third).map_err(|_| Stop::Whole)? })),
                     2 => places.push((number, Place::In { stream: second, index: third })),
                     _ => return Err(Stop::Whole),
@@ -494,7 +504,7 @@ impl Layout {
         if !data.is_empty() {
             return Err(Stop::Whole);
         }
-        Ok(Section { places, trailer, rows_left })
+        Ok(Section { places, free, trailer, rows_left })
     }
 }
 
@@ -634,23 +644,23 @@ fn paeth(left: u8, up: u8, corner: u8) -> u8 {
 }
 
 /// What an object is for the walk of the file.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Kind {
     Page,
     /// A node of the page tree and the pages or nodes under it.
-    Tree(Vec<u32>),
+    Tree(Rc<[u32]>),
     Number(u64),
     Other,
 }
 
-/// An object as the walk of the file needs it.
-#[derive(Debug)]
+/// An object as the walk of the file needs it. Copies share its lists.
+#[derive(Clone, Debug)]
 struct Object {
     kind: Kind,
     /// What its `Pages` refers to: the root of the page tree, for the catalog.
     pages: Option<Id>,
     /// The objects it refers to.
-    refs: Vec<u32>,
+    refs: Rc<[u32]>,
 }
 
 impl Object {
@@ -674,11 +684,26 @@ impl Object {
         };
         let mut refs = vec![];
         value.refs(&[], &mut refs);
-        Some(Self { kind, pages: reference(value, b"Pages"), refs })
+        Some(Self { kind, pages: reference(value, b"Pages"), refs: refs.into() })
+    }
+
+    /// The bytes of its lists.
+    fn list_bytes(&self) -> usize {
+        let kids = if let Kind::Tree(kids) = &self.kind { size_of_val(&**kids) } else { 0 };
+        size_of_val(&*self.refs).saturating_add(kids)
     }
 }
 
 type Objects = HashMap<u32, Object>;
+
+/// The references of `objects`, each list once: the objects at one offset of an object stream share theirs.
+fn reference_lists(objects: &Objects) -> impl Iterator<Item = &[u32]> {
+    let mut seen = HashSet::new();
+    objects.values().map(|object| &*object.refs).filter(move |refs| seen.insert(refs.as_ptr()))
+}
+
+/// The objects read from an object stream, by their offsets in it.
+type AtOffsets = HashMap<usize, Object>;
 
 /// The length of a stream, or the object that gives it.
 #[derive(Clone, Copy)]
@@ -791,22 +816,36 @@ impl Pack {
         Ok(index)
     }
 
-    /// Reads one object at its index and verifies its number.
-    fn object(self, data: &[u8], index: &[(i64, usize)], number: u32, at: u32) -> Option<Object> {
+    /// Reads one object at its index and verifies its number. An offset that `read` holds isn't read again,
+    /// however many numbers name it. One whose lists take more than the `room` left isn't held: every number
+    /// can have an offset of its own that leads to one long object.
+    fn object(self, data: &[u8], index: &[(i64, usize)], number: u32, at: u32, (read, room): (&mut AtOffsets, &mut usize)) -> Option<Object> {
         let &(own, offset) = index.get(usize::try_from(at).ok()?)?;
-        let value = Lexer::at(data, self.first.checked_add(offset)?).object(0)?;
-        (own == i64::from(number)).then_some(Object::of(&value)?)
+        if own != i64::from(number) {
+            return None;
+        }
+        if let Some(object) = read.get(&offset) {
+            return Some(object.clone());
+        }
+        let object = Object::of(&Lexer::at(data, self.first.checked_add(offset)?).object(0)?)?;
+        if let Some(left) = room.checked_sub(object.list_bytes()) {
+            *room = left;
+            read.insert(offset, object.clone());
+        }
+        Some(object)
     }
 
     /// Reads the objects `wanted`, by number and index, from the decoded stream.
     fn objects(self, data: &[u8], wanted: &[(u32, u32)]) -> Step<Vec<(u32, Object)>> {
         let index = self.index(data)?;
+        // The caller keeps all of these objects.
+        let (mut read, mut room) = (AtOffsets::new(), usize::MAX);
         wanted
             .iter()
             .enumerate()
             .map(|(row, &(number, at))| {
                 check_row(row)?;
-                self.object(data, &index, number, at).map(|object| (number, object)).ok_or(Stop::Whole)
+                self.object(data, &index, number, at, (&mut read, &mut room)).map(|object| (number, object)).ok_or(Stop::Whole)
             })
             .collect()
     }
@@ -862,6 +901,14 @@ struct DecodedPack {
     pack: Pack,
     data: Vec<u8>,
     index: Vec<(i64, usize)>,
+    /// The objects looked up so far.
+    read: AtOffsets,
+}
+
+impl DecodedPack {
+    fn object(&mut self, number: u32, at: u32, room: &mut usize) -> Option<Object> {
+        self.pack.object(&self.data, &self.index, number, at, (&mut self.read, room))
+    }
 }
 
 /// Reads the objects requested by the page tree walk and caches their decoded streams.
@@ -871,6 +918,8 @@ struct PageObjects<'a, 't> {
     packs: HashMap<u32, DecodedPack>,
     /// This limits how many more decoded stream bytes the cache can hold.
     room: usize,
+    /// The bytes that the lists of the objects held for all the streams may still take.
+    list_room: usize,
 }
 
 impl PageObjects<'_, '_> {
@@ -897,7 +946,7 @@ impl PageObjects<'_, '_> {
                 entry.insert(decoded)
             }
         };
-        decoded.pack.object(&decoded.data, &decoded.index, number, index).ok_or(Stop::Whole)
+        decoded.object(number, index, &mut self.list_room).ok_or(Stop::Whole)
     }
 
     /// Reads the stream and its length object when the length is indirect.
@@ -912,7 +961,7 @@ impl PageObjects<'_, '_> {
         stream.end(file, limit, length)?;
         let data = pack.coding.decoded(file, stream.data, length, room)?;
         let index = pack.index(&data)?;
-        Ok(DecodedPack { pack, data, index })
+        Ok(DecodedPack { pack, data, index, read: AtOffsets::new() })
     }
 
     /// Reads the integer object that gives an object stream's length.
@@ -977,7 +1026,8 @@ fn images_drawn(table: &Table, objects: &Objects, pick: impl FnOnce(usize) -> Op
             left_out.insert(page);
         }
     }
-    let mut reached = HashSet::new();
+    // The objects at one offset of an object stream share their references, which are followed once.
+    let (mut reached, mut followed) = (HashSet::new(), HashSet::new());
     let mut next: Vec<u32> = [Some(table.root), table.info].into_iter().flatten().map(|(number, _)| number).collect();
     let mut row = 0;
     while let Some(number) = next.pop() {
@@ -986,7 +1036,9 @@ fn images_drawn(table: &Table, objects: &Objects, pick: impl FnOnce(usize) -> Op
         if left_out.contains(&number) || !reached.insert(number) {
             continue;
         }
-        if let Some(object) = objects.get(&number) {
+        if let Some(object) = objects.get(&number)
+            && followed.insert(object.refs.as_ptr())
+        {
             for refs in object.refs.chunks(ROW_CHECK_INTERVAL) {
                 cancel::check()?;
                 next.extend_from_slice(refs);
@@ -1099,7 +1151,7 @@ fn copy(file: Source<'_>, from: u64, to: u64, out: &mut Vec<u8>) -> Step<()> {
 
 /// The excerpt's cross-reference stream at `start`, with its objects at `offsets`.
 fn write_table(table: &Table, mut offsets: HashMap<u32, u32>, objects: &Objects, start: u32) -> Option<Vec<u8>> {
-    let refs = objects.values().flat_map(|object| object.refs.iter().copied());
+    let refs = reference_lists(objects).flatten().copied();
     let own = refs.chain(table.places.keys().next_back().copied()).max()?.checked_add(1)?;
     let size = own.checked_add(1).filter(|size| i32::try_from(*size).is_ok())?;
     offsets.insert(own, start);

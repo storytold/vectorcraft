@@ -314,6 +314,10 @@ fn what_the_reader_left_out_or_set_differently_is_warned_about() {
     assert!(p.warnings.iter().any(|w| w == "2 drawing elements cut short or describing no shape were left out"), "{:?}", p.warnings);
     assert_eq!(paths(&p.document).len(), 1);
 
+    let bytes = cgm(&[], &[extent()], &[el(4, 11, &be(&[0, 0])), el(4, 11, &be(&[0, 0, 10, 10]))]);
+    let p = import_cgm(&bytes).unwrap();
+    assert_eq!(p.warnings, ["1 drawing element cut short or describing no shape was left out"]);
+
     // Continuous horizontal alignment before a text, and a marker type past cross before a marker.
     let bytes = cgm(
         &[],
@@ -434,6 +438,24 @@ fn a_picture_cut_short_keeps_what_came_before() {
     let p = import_cgm(cut).unwrap();
     assert_eq!(paths(&p.document).len(), 1);
     assert!(p.warnings.iter().any(|w| w.contains("cut short")), "{:?}", p.warnings);
+}
+
+/// When free memory is known, each 4 MiB chunk gets its own element budget.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_elements_of_a_picture_are_limited_for_each_chunk() {
+    use crate::import::PICT_TRUNCATED;
+    use vectorcraft_doc::source::with_free;
+
+    let no_ops = vec![0; 2 * ((1 << 24) + 1)];
+    let bytes = cgm(&[], &[extent()], &[el(5, 22, &be(&[1])), el(4, 11, &be(&[0, 0, 100, 100])), no_ops, el(4, 11, &be(&[200, 0, 300, 100]))]);
+
+    let p = with_free(None, None, || import_cgm(&bytes)).unwrap();
+    assert_eq!(paths(&p.document).len(), 1);
+    assert!(p.warnings.iter().any(|w| w == PICT_TRUNCATED), "{:?}", p.warnings);
+    let p = with_free(Some(u64::MAX), None, || import_cgm(&bytes)).unwrap();
+    assert_eq!(paths(&p.document).len(), 2);
+    assert!(!p.warnings.iter().any(|w| w == PICT_TRUNCATED), "{:?}", p.warnings);
 }
 
 #[test]

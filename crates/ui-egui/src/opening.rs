@@ -312,7 +312,7 @@ pub fn long_operation_busy(app: &VectorcraftApp) -> bool {
         || !app.opening.pending.is_empty()
         || !app.opening.converting.is_empty()
         || !app.plugin_runs.running.is_empty()
-        || !app.placing.pending.is_empty()
+        || app.placing.busy().next().is_some()
         || !app.trace_runs.running.is_empty()
         || crate::retype_runs::any_running(app)
         || app.concept_runs.busy()
@@ -444,12 +444,16 @@ pub(crate) fn continue_read(
 /// `file.place` params `place` in the document active now, where new art goes now and, with
 /// `replace`, in place of the object selected now, or else to open it.
 pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, file: Held, origin: (Option<String>, ReadOrigin), place: Option<Value>) {
-    convert_drawing_with(app, name, file, origin, place, |file, converts| {
-        let held = converts.then(|| vectorcraft_cad::dwg::hold_from(file.source())).transpose()?;
-        let info = vectorcraft_cad::info_of(file.source())?;
-        file.source().finish().map_err(|e| e.to_string())?;
-        Ok((info, held))
-    });
+    convert_drawing_with(app, name, file, origin, place, read_drawing);
+}
+
+/// The layouts and units of the drawing `file`, with its DWG conversion when it `converts` one. When the
+/// file changed meanwhile, the error says that, also where what it holds now can't be read.
+fn read_drawing(file: &Held, converts: bool) -> DrawingInfo {
+    let held = converts.then(|| vectorcraft_cad::dwg::hold_from(file.source())).transpose();
+    let read = held.and_then(|held| Ok((vectorcraft_cad::info_of(file.source())?, held)));
+    file.source().finish().map_err(|e| e.to_string())?;
+    read
 }
 
 /// Runs the drawing reader in a background job under the conversion's cancellation token.
@@ -630,7 +634,7 @@ pub fn poll(app: &mut VectorcraftApp) {
                 continue;
             }
         }
-        c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, (c.path, c.origin), c.place.as_ref(), c.placed_in));
+        c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, (c.path, c.origin), c.place.as_ref(), c.placed_in, c.hidden));
         if !may_switch(app) {
             return;
         }

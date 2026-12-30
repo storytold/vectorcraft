@@ -32,7 +32,8 @@
 //! file expects the function to give the error, the key takes a `test-lint: allow` with the reason.
 //!
 //! The runs that the rule finds are also the ones whose ids the `unknown-command` rule checks
-//! ([`super::unknown_command`]).
+//! ([`super::unknown_command`]), and in which the `missing-param` rule looks for the keys that the command
+//! needs ([`super::missing_param`]).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -44,7 +45,8 @@ use super::shared_process::{Scope, scope_at, use_tree};
 use super::unknown_command::{self, Ids, drops_error};
 use super::{
     File, Hit, Rule, brace_depths, calls_at, closure_body_start, closure_params_end, contains, effect_params, enclosing_open, in_regions, is_ident,
-    loops, mask, matching, name_scopes, norm, parallel, skip_turbofish, skip_ws, split_args, statement_end, statement_start, unescape, words,
+    loops, mask, matching, missing_param, name_scopes, norm, parallel, skip_turbofish, skip_ws, split_args, statement_end, statement_start, unescape,
+    words,
 };
 
 /// The engine's own reader of a params text.
@@ -70,6 +72,8 @@ const MAX_WAY: usize = 4;
 #[derive(Default)]
 pub struct Known {
     commands: Params,
+    /// The keys that each command needs, for the `missing-param` rule.
+    needed: Params,
     /// The ids of the commands, for the `unknown-command` rule.
     ids: Ids,
     /// The keys of the `params` of each effect.
@@ -113,6 +117,8 @@ struct Helper {
     /// The parameters that hold the command of another run of the function, which adds another effect
     /// with the same keys. The function counts only for a command that adds none.
     rivals: Vec<usize>,
+    /// Whether the command gets the object that the function is given.
+    whole: bool,
 }
 
 /// What another file can call or import of a file.
@@ -180,6 +186,8 @@ struct Call {
     panics: bool,
     /// Whether the refusal is dropped.
     drops: bool,
+    /// Whether the code shows every key that the command gets.
+    whole: bool,
     way: Vec<Step>,
 }
 
@@ -226,11 +234,6 @@ struct Ready {
 /// The calls of each function, by its index: where each is, and its arguments.
 type Calls = HashMap<usize, Vec<(usize, Vec<Span>)>>;
 
-/// The keys of the commands that `files` declare.
-pub(super) fn listed(files: &[(String, String)]) -> Params {
-    keys_of(&command_specs::specs(files).1)
-}
-
 /// The keys of the commands of `specs`.
 pub(super) fn keys_of(specs: &[Spec]) -> Params {
     let mut texts = HashMap::new();
@@ -256,7 +259,9 @@ impl Known {
             files.iter().map(|(path, _)| path.as_str()).zip(parallel::map(&files, |(path, src)| shared(path, src))).collect();
         let brought = users.iter().zip(&named).map(|((path, _), named)| (path.clone(), Brought::of(named, &shared)));
         let brought = brought.filter(|(_, brought)| !brought.helpers.is_empty()).collect();
-        Known { commands: listed(declaring), ids: Ids::of(declaring), effects: effect_params::listed(declaring), brought }
+        let (codes, specs) = command_specs::specs(declaring);
+        let needed = missing_param::needed(declaring, &codes, &specs);
+        Known { commands: keys_of(&specs), needed, ids: Ids::of(declaring), effects: effect_params::listed(declaring), brought }
     }
 
     /// Whether the ids of the app's commands were read.
@@ -391,7 +396,8 @@ fn shared(path: &str, src: &str) -> Shared {
             }
             _ => (None, vec![]),
         };
-        let helper = Helper { name: all[run.callee].name.clone(), of: run.of, command: run.command, id: run.id.clone(), keys, fails, rivals };
+        let whole = run.call.whole && passes(m, &all, &runs, run) && run.call.way.iter().all(|step| passes(m, &all, &runs, &runs[step.run]));
+        let helper = Helper { name: all[run.callee].name.clone(), of: run.of, command: run.command, id: run.id.clone(), keys, fails, rivals, whole };
         let Some(modules) = modules(all[run.callee].span.0).filter(|_| alone(run.callee)) else { continue };
         if !helpers.contains(&(modules.clone(), helper.clone())) {
             helpers.push((modules, helper));
@@ -405,6 +411,24 @@ fn shared(path: &str, src: &str) -> Shared {
         names.extend(items.into_iter().map(|(name, _)| vec![name]));
     }
     Shared { helpers, names }
+}
+
+/// Whether the function always runs the command with these keys. It passes any keys it receives
+/// unchanged and to only one command.
+fn passes(m: &[u8], all: &[Callable], runs: &[Run], run: &Run) -> bool {
+    let c = &all[run.callee];
+    if !missing_param::always_runs(m, c, run.call.at, false) {
+        return false;
+    }
+    let Given::Param(index) = run.keys else { return true };
+    let is_changed = c.params.get(index).is_none_or(|name| {
+        words(m, name.as_bytes(), c.span.0, c.body.1).into_iter().any(|at| {
+            // `mut p: Value`, `p: &mut Value` and `&mut p`.
+            let ty = skip_ws(m, skip_ws(m, at + name.len()) + 1);
+            m[..at].trim_ascii_end().ends_with(b"mut") || m[ty..].starts_with(b"&mut")
+        })
+    });
+    !is_changed && runs.iter().filter(|other| other.callee == run.callee && other.keys == run.keys).count() == 1
 }
 
 /// Whether the command adds the effect that its parameters name.
@@ -448,14 +472,15 @@ impl<'a> Walk<'a> {
                     }
                     continue;
                 };
-                walk.give(Call { at, panics: false, drops: false, way: vec![] }, Taker { of, command: None, id }, given);
+                walk.give(Call { at, panics: false, drops: false, whole: true, way: vec![] }, Taker { of, command: None, id }, given);
                 continue;
             }
             for helper in walk.called(brought, &mut scopes, &name, at) {
                 let other = |index: &usize| args.get(*index).and_then(|&arg| walk.text(arg)).is_none_or(|id| adds_effect(&id));
                 let keys = helper.keys.filter(|_| !helper.rivals.iter().any(other));
                 let Some(taker) = walk.taker(helper.of, helper.command, &helper.id, &args) else { continue };
-                let call = Call { at, panics: helper.fails != Fails::Caller, drops: helper.fails == Fails::Dropped, way: vec![] };
+                let whole = helper.whole && keys.is_some();
+                let call = Call { at, panics: helper.fails != Fails::Caller, drops: helper.fails == Fails::Dropped, whole, way: vec![] };
                 match keys {
                     None => walk.add(call, taker, (None, Given::Written(vec![]))),
                     Some(keys) => {
@@ -512,7 +537,7 @@ impl<'a> Walk<'a> {
 
     /// Adds the runs that the call makes with the parameters `given`: the command itself, and the effect
     /// that it adds.
-    fn give(&mut self, call: Call, taker: Taker, given: Span) {
+    fn give(&mut self, mut call: Call, taker: Taker, given: Span) {
         // The command of the effect, when this one can add one: known, or the parameter that holds it.
         let command = match &taker.id {
             _ if taker.of != Of::Command => None,
@@ -536,12 +561,16 @@ impl<'a> Walk<'a> {
             Some(object) => {
                 let id = if let Given::Written(id) = &taker.id.1 { Some(id.as_str()) } else { None };
                 self.take(&object, call.at, taker.of, id);
+                call.whole &= object.unread.is_none();
                 (None, Given::Written(object.fields.into_iter().map(|field| (field.at, field.name)).collect()))
             }
             None => match parameter(&self.file.m, self.all, given) {
                 Some((own, index)) => (Some(own), Given::Param(index)),
                 // The id of the run is read without its keys.
-                None => (None, Given::Written(vec![])),
+                None => {
+                    call.whole = false;
+                    (None, Given::Written(vec![]))
+                }
             },
         };
         self.add(call, taker, keys);
@@ -596,7 +625,7 @@ impl<'a> Walk<'a> {
         }
         let (of, command, id, keys) = (run.of, run.command, run.id.clone(), run.keys.clone());
         let drops = run.fails == Fails::Dropped;
-        let (panics, way) = (drops || run.fails == Fails::Test, run.call.way.clone());
+        let (panics, whole, way) = (drops || run.fails == Fails::Test, run.call.whole, run.call.way.clone());
         let (file, all, callee) = (self.file, self.all, run.callee);
         let callers = self.calls.entry(callee).or_insert_with(|| calls_of(file, all, callee)).clone();
         for (at, args) in callers {
@@ -605,7 +634,7 @@ impl<'a> Walk<'a> {
                 Given::Param(index) => args.get(*index).copied(),
                 Given::Written(_) => None,
             };
-            let call = Call { at, panics, drops, way: way.iter().cloned().chain([Step { run: index, at, args }]).collect() };
+            let call = Call { at, panics, drops, whole, way: way.iter().cloned().chain([Step { run: index, at, args }]).collect() };
             match (&keys, given) {
                 (Given::Written(keys), _) => self.add(call, taker, (None, Given::Written(keys.clone()))),
                 (Given::Param(_), Some(given)) => self.give(call, taker, given),
@@ -704,6 +733,18 @@ impl<'a> Walk<'a> {
         });
         keys
     }
+
+    /// The keys that the command of `ready` needs and does not get, as text. `None` when it has them all, or
+    /// when the code does not show every key that it gets.
+    fn missing(&self, known: &Known, ready: &Ready) -> Option<String> {
+        let passes = |step: &Step| passes(&self.file.m, self.all, &self.runs, &self.runs[step.run]);
+        if ready.of != Of::Command || !ready.call.whole || !ready.call.way.iter().all(passes) {
+            return None;
+        }
+        let needed = known.needed.get(&ready.id)?.iter().filter(|needed| !ready.keys.iter().any(|(_, key)| key == *needed));
+        let missing: Vec<String> = needed.map(|key| format!("`{key}`")).collect();
+        (!missing.is_empty()).then(|| missing.join(" and "))
+    }
 }
 
 pub(super) fn hits(file: &File, known: &Known) -> Vec<Hit> {
@@ -727,15 +768,18 @@ pub(super) fn hits(file: &File, known: &Known) -> Vec<Hit> {
         };
         let faults: Vec<(usize, Rule, String)> = if unknown {
             vec![(walk.place_of(id, way.clone()).unwrap_or(at), Rule::UnknownCommand, unknown_command::note(id, ready.call.drops))]
-        } else if let Some(listed) = known.keys(ready.of, id).filter(|_| !ready.call.drops) {
+        } else if ready.call.drops {
+            continue;
+        } else {
             let note = |key: &str| match ready.of {
                 Of::Effect => format!("the effect `{id}` does not take `{key}`"),
                 _ => format!("the params text of `{id}` does not list `{key}`"),
             };
-            let unlisted = walk.untaken(known, ready).into_iter().filter(|(_, key)| !listed.contains(key));
-            unlisted.map(|(at, key)| (at, Rule::UnlistedParam, note(&key))).collect()
-        } else {
-            continue;
+            let listed = known.keys(ready.of, id);
+            let given = listed.map_or(vec![], |_| walk.untaken(known, ready));
+            let unlisted = given.into_iter().filter(|(_, key)| listed.is_some_and(|listed| !listed.contains(key)));
+            let missing = walk.missing(known, ready).map(|keys| (at, Rule::MissingParam, format!("`{id}` fails without {keys}")));
+            unlisted.map(|(at, key)| (at, Rule::UnlistedParam, note(&key))).chain(missing).collect()
         };
         if faults.is_empty() {
             continue;
@@ -749,8 +793,8 @@ pub(super) fn hits(file: &File, known: &Known) -> Vec<Hit> {
         let gates: Vec<usize> = calls.iter().flat_map(|&at| lines_of(file, at)).chain(drops).chain(locals).collect();
         for (place, rule, note) in faults {
             // One call of a helper can stand for two ids.
-            let unknown = (rule == Rule::UnknownCommand).then(|| id.clone());
-            let what = (place, unknown);
+            let of = (rule != Rule::UnlistedParam).then(|| id.clone());
+            let what = (place, of);
             if let Some((_, seen)) = hits.iter_mut().find(|(seen, _)| *seen == what) {
                 seen.gates.extend(&gates);
                 continue;
@@ -988,7 +1032,7 @@ fn panics_on_error(m: &[u8], at: usize, open: usize) -> bool {
 }
 
 /// The function whose parameter `arg` is, and the index of the parameter.
-fn parameter(m: &[u8], all: &[Callable], arg: Span) -> Option<(usize, usize)> {
+pub(super) fn parameter(m: &[u8], all: &[Callable], arg: Span) -> Option<(usize, usize)> {
     let (name, at) = named(m, arg)?;
     match source(m, all, name, at)? {
         Source::Param(callee, index) => Some((callee, index)),
@@ -1052,8 +1096,13 @@ pub(super) fn listed_keys(text: &str) -> Option<BTreeSet<String>> {
     Some(text::doc_keys(text).ok()?.keys.into_iter().map(str::to_owned).collect())
 }
 
+/// Why the keys of a params text cannot be read, or `None` when they can.
+pub(super) fn unread(text: &str) -> Option<String> {
+    text::doc_keys(text).err()
+}
+
 /// The value of `arg` when it is a string literal and nothing else.
-fn literal(src: &[u8], m: &[u8], arg: Span) -> Option<String> {
+pub(super) fn literal(src: &[u8], m: &[u8], arg: Span) -> Option<String> {
     let (from, to) = unborrowed(m, arg);
     let inside = m[from..to].strip_prefix(b"\"")?.strip_suffix(b"\"")?;
     (!inside.contains(&b'"')).then(|| unescape(&String::from_utf8_lossy(&src[from + 1..to - 1])))
@@ -1081,7 +1130,7 @@ mod tests {
     use super::super::command_reads::source_of;
     use super::super::effect_params::tests::CATALOG;
     use super::super::{Ctx, finish, lint_file, touches};
-    use super::{Known, Params, listed, text};
+    use super::{Known, Params, command_specs, keys_of, text};
 
     /// Commands as the engine declares them: one with two forms, one that refers to another, one that
     /// takes any key, and one with a quote in its text.
@@ -1095,6 +1144,11 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 "#;
+
+    /// The keys of the commands that `files` declare.
+    fn listed(files: &[(String, String)]) -> Params {
+        keys_of(&command_specs::specs(files).1)
+    }
 
     fn params() -> Params {
         listed(&[("crates/engine/src/cmd/text.rs".to_owned(), COMMANDS.to_owned())])

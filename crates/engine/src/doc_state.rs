@@ -278,8 +278,8 @@ pub struct DocState {
     pub action_studio: Arc<vectorcraft_doc::ActionStudio>,
     /// The latest recorded hand-drawn stroke with Keep Selected off.
     pub(crate) pending_stroke: Option<crate::cmd::actionstudio::PendingStroke>,
-    /// View → Show Transparency Grid, per document (saved view state, not undoable).
-    pub transparency_grid: bool,
+    /// The document's explicit transparency grid choice, if set. Saved outside undo history.
+    pub(crate) transparency_grid: Option<bool>,
     /// View → Show Missing Links: transient canvas decoration, never document artwork.
     pub show_missing_links: bool,
     /// Last worker scan, tied to the exact document snapshot it inspected.
@@ -505,6 +505,8 @@ struct EmptyArtboards {
     /// The document measured. While this reference lasts, its allocation holds no other document,
     /// and `Arc::make_mut` moves a document it changes to a new allocation.
     doc: std::sync::Weak<Document>,
+    outside: (u64, u64, u64),
+    trim: u64,
     any: bool,
 }
 
@@ -814,6 +816,11 @@ impl DocState {
         self.svg_source_targets.extract_if(NodeId(next_id)..NodeId(previous_next_id), |_, _| true).collect()
     }
 
+    /// The document's transparency grid visibility, inheriting the preference when unset.
+    pub fn transparency_grid_enabled(&self, default: bool) -> bool {
+        self.transparency_grid.unwrap_or(default)
+    }
+
     /// Cached missing links still present and visible in the current art. Geometry-only edits
     /// keep their markers moving with the objects; relinking or embedding drops them immediately.
     pub fn marked_missing_links(&self) -> Vec<NodeId> {
@@ -844,7 +851,7 @@ impl DocState {
         // Saved view state lives here while the document is open (saves write it back).
         let view = doc.last_view.take();
         let action_studio = Arc::new(vectorcraft_doc::ActionStudio::default());
-        let transparency_grid = std::mem::take(&mut doc.transparency_grid);
+        let transparency_grid = doc.transparency_grid.take();
         let saved_open = doc.layers_open.take();
         let layers_open = OpenRows::new(&doc, saved_open);
         // Type not measured yet is measured in the fonts now as the document opens: a document
@@ -1044,15 +1051,17 @@ impl DocState {
             self.by_script = Some(ByScript::Changed { doc: doc.clone(), path: path.clone(), links_from: links_from.clone() });
         }
     }
-    /// `measure`'s answer for the document now. `measure` runs once for each version of the document,
-    /// so a menu that asks on every frame measures it once, and a change of the selection or the view
-    /// keeps the answer.
+    /// `measure`'s answer for this document while its external measurement inputs stay the same.
+    /// The selection and the view leave this answer intact.
     pub(crate) fn any_empty_artboards(&self, measure: impl FnOnce(&Document) -> bool) -> bool {
-        let mut last = self.empty_artboards.borrow_mut();
-        if !std::ptr::eq(last.doc.as_ptr(), Arc::as_ptr(&self.doc)) {
+        let (outside, trim) = (outside_inputs(), vectorcraft_render::effects::stroke::trim_key());
+        let Ok(mut last) = self.empty_artboards.try_borrow_mut() else {
+            return measure(&self.doc);
+        };
+        if !std::ptr::eq(last.doc.as_ptr(), Arc::as_ptr(&self.doc)) || last.outside != outside || last.trim != trim {
             #[cfg(test)]
             EMPTY_ARTBOARD_MEASURES.with(|c| c.set(c.get() + 1));
-            *last = EmptyArtboards { doc: Arc::downgrade(&self.doc), any: measure(&self.doc) };
+            *last = EmptyArtboards { doc: Arc::downgrade(&self.doc), outside, trim, any: measure(&self.doc) };
         }
         last.any
     }
@@ -1093,7 +1102,8 @@ impl DocState {
     fn measure_art_to_fit(&self, indices: &[usize]) -> bool {
         let art = self.doc.without_template_sublayers();
         let unlocked = indices.iter().filter_map(|i| art.artboards.get(*i)).filter(|a| !a.locked);
-        vectorcraft_render::encode::has_art_on_any(&art, unlocked.map(|a| a.rect))
+        let mut rects = unlocked.map(|a| a.rect).peekable();
+        rects.peek().is_some() && vectorcraft_render::encode::has_art_on_any(&vectorcraft_render::encode::sized_document(&art), rects)
     }
     /// The bounds Fit to Selected Art fits an artboard to: those of the selected objects
     /// ([`objects_art_bounds`]). `None` when they have none.

@@ -52,7 +52,8 @@ enum Phase {
 }
 
 /// Snap `p` as the drawing tools do ([`DrawSnap`]), then to the nearest ruler guide within reach
-/// (guides win, and the Smart Guides are then not shown), unless the guides are hidden.
+/// (guides win, and the Smart Guides are then not shown), unless the guides are hidden or Allow
+/// Snapping is off.
 fn snap(draw: &mut DrawSnap, cx: &ToolContext, p: Point, phase: Phase) -> (Point, Vec<Overlay>) {
     let mut q = match phase {
         Phase::Hover => draw.hover(cx, p, &[], None),
@@ -61,7 +62,7 @@ fn snap(draw: &mut DrawSnap, cx: &ToolContext, p: Point, phase: Phase) -> (Point
     };
     let mut ov = draw.guides().to_vec();
     let tol = cx.tol(5.0);
-    let guides = if cx.guides_visible { cx.doc.ruler_guides() } else { vec![] };
+    let guides = if cx.guides_visible && cx.allow_snapping { cx.doc.ruler_guides() } else { vec![] };
     let nearest = |vertical: bool, v: f64| {
         guides
             .iter()
@@ -206,7 +207,10 @@ struct ResizeSnap {
 impl ResizeSnap {
     /// For a handle of user slice `id`.
     fn new(cx: &ToolContext, id: NodeId) -> Self {
-        Self { art: PointSnap::scaling_slice(cx, id, || Targets::collect(cx.snap_art(), &[], None)), rulers: Targets::rulers(cx) }
+        Self {
+            art: PointSnap::scaling_slice(cx, id, || Targets::collect(cx.snap_art(), &[], None)),
+            rulers: Targets::rulers(&ToolContext { guides_visible: true, ..*cx }),
+        }
     }
 
     /// Snap the resize `a` ([`scale_for_drag`]) of the slice `rect` by `handle`: the handle snaps
@@ -216,8 +220,8 @@ impl ResizeSnap {
     fn scale(&self, cx: &ToolContext, rect: Rect, handle: Handle, a: Affine, m: Mods) -> (Affine, Vec<Overlay>) {
         let bx = OrientedBox::aligned(rect);
         let (a, ov) = self.art.snap_scale(cx, &bx, handle, a, m.shift, m.alt);
-        // The ruler guides may have been hidden or locked since the press.
-        if !cx.guides {
+        // The ruler guides may have been hidden, or Allow Snapping turned off, since the press.
+        if !cx.guides_visible || !cx.allow_snapping {
             return (a, ov);
         }
         let (b, guide) = self.rulers.snap_scale(&bx, handle, a, m.shift, m.alt, cx.tol(5.0));
@@ -739,8 +743,8 @@ mod tests {
         }
     }
 
-    /// A drawn slice's corner and a resized slice's side land on a ruler guide until the guides are
-    /// hidden, before the press or during the drag. Locked, they still pull the drawn corner only.
+    /// A drawn slice's dragged corner and a resized slice's side snap to locked or unlocked ruler
+    /// guides when the guides are shown and Allow Snapping is on at the drag event.
     #[test]
     fn slices_leave_hidden_ruler_guides_alone() {
         let (mut d, a, _) = doc_with_slices();
@@ -750,22 +754,30 @@ mod tests {
         sel.set_slices([a]);
         let shown = cx(&d, &sel, &p);
         let hidden = guides_hidden(&shown);
-        let locked = ToolContext { guides: false, ..cx(&d, &sel, &p) };
-        for (down, drag, corner, side) in [
-            (&shown, &shown, 78.0, 78.0),
-            (&shown, &locked, 78.0, 80.0),
-            (&locked, &locked, 78.0, 80.0),
-            (&shown, &hidden, 80.0, 80.0),
-            (&hidden, &hidden, 80.0, 80.0),
+        let locked = ToolContext { guides_pickable: false, ..cx(&d, &sel, &p) };
+        let ruler_only = ToolContext { guides_pickable: false, smart_guides: false, snap_to_point: false, allow_snapping: true, ..cx(&d, &sel, &p) };
+        // As the session passes it with Allow Snapping off.
+        let off = ToolContext { allow_snapping: false, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+        for (down, drag, edge) in [
+            (&shown, &shown, 78.0),
+            (&shown, &locked, 78.0),
+            (&locked, &locked, 78.0),
+            (&ruler_only, &ruler_only, 78.0),
+            (&hidden, &locked, 78.0),
+            (&off, &ruler_only, 78.0),
+            (&shown, &hidden, 80.0),
+            (&hidden, &hidden, 80.0),
+            (&shown, &off, 80.0),
+            (&off, &off, 80.0),
         ] {
             let mut t = SliceTool::default();
             t.pointer(down, &ev(PointerKind::Down, 30.0, 60.0));
             let v = create_preview(&t.pointer(drag, &ev(PointerKind::Drag, 80.0, 75.0))).unwrap();
-            assert_eq!(v["width"], corner - 30.0, "{v}");
+            assert_eq!(v["width"], edge - 30.0, "{v}");
             let mut t = SliceSelectionTool::default();
             t.pointer(down, &ev(PointerKind::Down, 60.0, 25.0));
             let r = set_rect(&t.pointer(drag, &ev(PointerKind::Drag, 80.0, 25.0)));
-            assert!(near(r, Rect::new(10.0, 10.0, side, 40.0)), "{r:?}");
+            assert!(near(r, Rect::new(10.0, 10.0, edge, 40.0)), "{r:?}");
         }
     }
 
@@ -845,8 +857,8 @@ mod tests {
         assert!(by(m, 16.0, 3.0), "{m:?}");
     }
 
-    /// A moved slice's side lands on a ruler guide while View › Snap to Point is on, until the
-    /// guides are locked or hidden, before the press or during the drag.
+    /// A moved slice's side lands on a ruler guide, locked or not, while View › Snap to Point is on,
+    /// until the guides are hidden, before the press or during the drag.
     #[test]
     fn a_moved_slice_snaps_to_the_ruler_guides_shown() {
         let (mut d, a, _) = doc_with_slices();
@@ -856,10 +868,10 @@ mod tests {
         sel.set_slices([a]);
         let shown = cx(&d, &sel, &p);
         let hidden = guides_hidden(&shown);
-        let locked = ToolContext { guides: false, ..cx(&d, &sel, &p) };
+        let locked = ToolContext { guides_pickable: false, ..cx(&d, &sel, &p) };
         let no_point = ToolContext { snap_to_point: false, ..cx(&d, &sel, &p) };
         for (down, drag, x) in
-            [(&shown, &shown, 18.0), (&shown, &hidden, 16.0), (&hidden, &hidden, 16.0), (&shown, &locked, 16.0), (&no_point, &no_point, 16.0)]
+            [(&shown, &shown, 18.0), (&shown, &hidden, 16.0), (&hidden, &hidden, 16.0), (&shown, &locked, 18.0), (&no_point, &no_point, 16.0)]
         {
             let mut t = SliceSelectionTool::default();
             t.pointer(down, &ev(PointerKind::Down, 20.0, 20.0));
@@ -910,6 +922,35 @@ mod tests {
         t.pointer(&c, &ev(PointerKind::Down, 120.0, 130.0));
         let m = moved_by(&t.pointer(&c, &ev(PointerKind::Drag, 123.5, 130.0)));
         assert!(by(m, 3.5, 0.0), "{m:?}");
+    }
+
+    /// The crop marks around an object slice move with it and are no targets of that move either.
+    #[test]
+    fn a_moved_object_slice_does_not_snap_to_its_crop_marks() {
+        let (mut d, id) = doc_with_rect();
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.3);
+        let bounds = d.node(id).unwrap().geometric_bounds().unwrap();
+        // The slice's left side goes 3.5 pt right, 0.5 pt from the mark.
+        let mark = Rect::new(bounds.x0 + 4.0, bounds.y0 - 40.0, bounds.x0 + 14.0, bounds.y0 - 20.0);
+        let mark = Node::path(d.alloc_id(), shapes::rectangle(mark), look);
+        for named in [true, false] {
+            let mut d = d.clone();
+            let mut object = Node::clone(&d.remove(id).unwrap());
+            object.extras_mut().slice = Some(Box::default());
+            let mut marks = Node::group(d.alloc_id(), vec![std::sync::Arc::new(mark.clone())]);
+            marks.name = named.then(|| vectorcraft_doc::marks::TrimMarks::GROUP_NAME.into());
+            let group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(object), std::sync::Arc::new(marks)]);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group).unwrap();
+            let p = paint();
+            let mut sel = Selection::default();
+            sel.set_slices([id]);
+            let c = cx(&d, &sel, &p);
+            let mut t = SliceSelectionTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, 120.0, 130.0));
+            let m = moved_by(&t.pointer(&c, &ev(PointerKind::Drag, 123.5, 130.0)));
+            assert!(by(m, if named { 3.5 } else { 4.0 }, 0.0), "crop marks: {named}: {m:?}");
+        }
     }
 
     /// A moved object slice snaps by its object's geometry, as the object moved with the Selection

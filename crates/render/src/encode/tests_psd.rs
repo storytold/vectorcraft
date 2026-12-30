@@ -712,6 +712,46 @@ fn all_caps_type_is_a_type_layer_when_its_font_has_the_capitals() {
     }
 }
 
+/// A letter typed with a combining mark is drawn with its font's composed letter, so it is a type
+/// layer without a glyph for the mark. A mark in a color of its own is drawn with another font.
+#[test]
+fn a_letter_with_a_mark_is_a_type_layer_when_its_font_has_the_composed_letter() {
+    use vectorcraft_doc::{CharStyle, TextRun};
+
+    const FAMILY: &str = "Type Layer Accents Test";
+    let font = vectorcraft_text::test_fonts::limited_font(FAMILY, "TypeLayerAccentsTest-Regular", "eé").expect("the test font builds");
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    let red = vectorcraft_color::Paint::solid(Color::rgb8(255, 0, 0));
+    for (letter, colored_mark, editable) in [("e\u{301}", None, true), ("e\u{302}", None, false), ("e", Some("\u{301}"), false)] {
+        let mut b = DocBuilder::new(100.0, 60.0);
+        let t = type_node(&mut b, (20.0, 40.0), letter, |t| {
+            (t.runs[0].style.font_family, t.runs[0].style.font_style) = (FAMILY.into(), "Regular".into());
+            let style = CharStyle { fill: red.clone(), ..t.runs[0].style.clone() };
+            t.runs.extend(colored_mark.map(|mark| TextRun::new(mark, style)));
+        });
+        b.add(t);
+        let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+        assert_eq!(parse(&file).records.iter().any(|r| r.type_tool.is_some()), editable, "{letter:?} and {colored_mark:?}");
+    }
+}
+
+/// A run without text draws nothing, so its font need not be available.
+#[test]
+fn an_empty_run_in_a_missing_font_does_not_keep_type_from_a_type_layer() {
+    use vectorcraft_doc::{CharStyle, TextRun};
+
+    for (text, tracking, editable) in [("", 0.0, true), ("", 0.5, true), ("\n", 0.0, false), ("x", 0.0, false)] {
+        let mut b = DocBuilder::new(100.0, 60.0);
+        let t = type_node(&mut b, (20.0, 40.0), "Hi", |t| {
+            let missing = CharStyle { font_family: "Missing Family 28665".into(), tracking, ..t.runs[0].style.clone() };
+            t.runs.push(TextRun::new(text, missing));
+        });
+        b.add(t);
+        let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+        assert_eq!(parse(&file).records.iter().any(|r| r.type_tool.is_some()), editable, "{text:?} with tracking {tracking}");
+    }
+}
+
 #[test]
 fn vertical_type_and_maximum_editability() {
     let mut b = DocBuilder::new(100.0, 60.0);
@@ -1491,6 +1531,46 @@ fn a_fill_that_an_object_does_not_paint_blends_nothing() {
         }
     };
     assert_eq!(lost(&image, &outlined), ["Shading"], "an image with Outline Object on its fill");
+}
+
+/// With Don't Fill Open Paths, the Multiply fill of a group with an Offset Path effect blends when a
+/// Pathfinder effect of a nested group makes a closed area of open paths, or a member is closed, and
+/// not when the Offset Path effect is what closes the member.
+#[test]
+fn a_group_fill_of_closed_paths_blends_over_what_a_nested_pathfinder_effect_closes() {
+    use craft_geom::{PathData, Point, SubPath};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, AppearanceItem, Effect};
+    let gray = || Appearance::basic(Paint::solid(Color::rgb8(200, 200, 200)), Paint::None, 0.0);
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let corner = |b: &mut DocBuilder, x: f64, closed: bool| {
+        let points = [Point::new(x, 10.0), Point::new(x + 20.0, 10.0), Point::new(x + 20.0, 30.0)];
+        Node::path(b.alloc(), PathData::new(vec![SubPath::polyline(&points, closed)]), gray())
+    };
+    let lost = |member: &dyn Fn(&mut DocBuilder) -> Node| {
+        let mut doc = shaded(|b| {
+            let (member, open) = (member(b), corner(b, 12.0, false));
+            let mut group = Node::group(b.alloc(), vec![Arc::new(member), Arc::new(open)]);
+            group.appearance = gray().into();
+            group.appearance.items.retain(AppearanceItem::is_fill);
+            group.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+            group.appearance.effects.push(effect("path.offsetPath", serde_json::json!({"offset": 1})));
+            let clip = b.rect_node(Rect::new(0.0, 0.0, 40.0, 60.0), Color::rgb8(255, 255, 255));
+            let plain = grey(b, "Plain");
+            b.group(vec![clip, plain, group], true);
+        });
+        doc.setup.dont_fill_open_paths = true;
+        export_lost(&doc, PsdOptions::default()).1
+    };
+    let joined = |b: &mut DocBuilder| {
+        let paths = vec![Arc::new(corner(b, 10.0, false)), Arc::new(corner(b, 14.0, false))];
+        let mut group = Node::group(b.alloc(), paths);
+        group.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        group
+    };
+    assert_eq!(lost(&joined), ["Shading"], "open paths that Add joins");
+    assert_eq!(lost(&|b| corner(b, 10.0, true)), ["Shading"], "a closed path");
+    assert!(lost(&|b| corner(b, 10.0, false)).is_empty(), "an open path that Offset Path closes");
 }
 
 /// An inline graphic in Multiply past the end of its type's frame isn't drawn: no blending is

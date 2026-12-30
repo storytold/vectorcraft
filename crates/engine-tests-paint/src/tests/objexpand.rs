@@ -537,6 +537,200 @@ fn crop_marks_around_copies_expand_as_the_canvas_draws_them() {
     }
 }
 
+/// The color adjustment of a group recolors what the group's Offset Path or Pathfinder effect makes of a
+/// symbol instance without effects of its own, and Expand Appearance keeps those colors. The instance shows
+/// a red square (20..40 across) and the group has another beside it (100..120 across). A green drop shadow
+/// listed with the effects keeps its color.
+#[test]
+fn a_groups_adjustment_recolors_reshaped_instances_when_expanded() {
+    let invert = ("adjust.curves", json!({"points": "0,255 255,0"}));
+    let shadow = ("stylize.dropShadow", json!({"x": 0, "y": 60, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let copies = ("distort.transform", json!({"moveV": 100, "copies": 1}));
+    let (cyan, green) = ([0, 255, 255, 255], [0, 255, 0, 255]);
+    for effect in [("path.offsetPath", json!({"offset": 6})), ("pathfinder.trim", json!({}))] {
+        for effects in [
+            vec![invert.clone(), effect.clone()],
+            vec![effect.clone(), invert.clone(), shadow.clone()],
+            vec![effect.clone(), invert.clone(), shadow.clone(), copies.clone()],
+        ] {
+            let what = format!("{:?}", effects.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+            let mut s = session();
+            let squares = [20, 100].map(|x| {
+                let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+                run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+                run(&mut s, "paint.setStroke", json!({"none": true}));
+                id
+            });
+            let instance = run(&mut s, "symbol.new", json!({"name": "Mark", "ids": [squares[0]]}))["id"].as_u64().unwrap();
+            assert!(matches!(node(&s, NodeId(instance)).kind, NodeKind::SymbolInstance { .. }));
+            let group = run(&mut s, "object.group", json!({"ids": [instance, squares[1]]}))["id"].as_u64().unwrap();
+            for (id, params) in &effects {
+                run(&mut s, "effect.apply", json!({"effect": id, "params": params, "ids": [group], "item": null}));
+            }
+            let before = render(&s);
+            run(&mut s, "effect.expandAppearance", json!({"ids": [group]}));
+            let after = render(&s);
+            for (state, image) in [("drawn", &before), ("expanded", &after)] {
+                assert_eq!([30, 110].map(|x| image.pixel(x, 30)), [cyan; 2], "{what}, {state}: the squares");
+                if effects.len() > 2 {
+                    assert_eq!([30, 110].map(|x| image.pixel(x, 90)), [green; 2], "{what}, {state}: their shadows");
+                }
+            }
+            let diff = differing(&before, &after, 64);
+            assert_eq!(diff, 0, "{what}: {diff} pixels differ");
+            assert!(node(&s, NodeId(group)).appearance.effects.is_empty(), "{what}: no effects are left on the group");
+        }
+    }
+}
+
+/// Vector Bevel makes no facets of an image, so Expand Appearance recolors its pixels: a red image with
+/// inverted colors stays cyan and has no color adjustment left.
+#[test]
+fn an_adjusted_image_with_a_vector_bevel_is_recolored_when_expanded() {
+    let mut s = session();
+    let png = crate::tests_links::png(30, 30, [255, 0, 0]);
+    let data = vectorcraft_format::base64_encode(&png);
+    run(&mut s, "file.place", json!({"name": "red.png", "dataBase64": data, "at": [65, 35], "link": false}));
+    let id = s.doc().unwrap().selection.objects[0];
+    for (effect, params) in [("stylize.vectorBevel", json!({})), ("adjust.curves", json!({"points": "0,255 255,0"}))] {
+        run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [id.0], "item": null}));
+    }
+    assert_eq!(render(&s).pixel(65, 35), [0, 255, 255, 255], "drawn");
+    run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+    assert_eq!(render(&s).pixel(65, 35), [0, 255, 255, 255], "expanded");
+    let left: Vec<String> = node(&s, id).appearance.effects.iter().map(|e| e.id.clone()).collect();
+    assert_eq!(left, ["stylize.vectorBevel"]);
+}
+
+/// Extrude draws no solids for an image. Expand Appearance inverts the pixels and applies the adjustment.
+#[test]
+fn an_adjusted_image_with_an_extrude_is_recolored_when_expanded() {
+    let mut s = session();
+    let png = crate::tests_links::png(30, 30, [255, 0, 0]);
+    let data = vectorcraft_format::base64_encode(&png);
+    run(&mut s, "file.place", json!({"name": "red.png", "dataBase64": data, "at": [65, 35], "link": false}));
+    let id = s.doc().unwrap().selection.objects[0];
+    // The fixture represents saved art that carries a 3D effect on an image.
+    s.edit("Add saved Extrude effect", |d, _| {
+        let effect = vectorcraft_render::effects::new_effect("threeD.extrude", &json!({"depth": 20})).unwrap();
+        d.node_mut(id).unwrap().appearance.effects.push(effect);
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "effect.apply", json!({"effect": "adjust.curves", "params": {"points": "0,255 255,0"}, "ids": [id.0], "item": null}));
+    assert_eq!(render(&s).pixel(65, 35), [0, 255, 255, 255], "drawn");
+    run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+    assert_eq!(render(&s).pixel(65, 35), [0, 255, 255, 255], "expanded");
+    assert!(!node(&s, id).appearance.effects.iter().any(|e| e.id == "adjust.curves"));
+}
+
+/// A color adjustment recolors the shaded faces of a 3D effect or Vector Bevel on a path or a group, the art
+/// of a symbol instance in an envelope with Offset Path, and the flat art of an instance with a Vector Bevel,
+/// which makes no facets of it. Expand Appearance keeps the colors that are drawn.
+#[test]
+fn an_adjustment_of_shaded_and_reshaped_art_keeps_its_colors_when_expanded() {
+    let make_square = |s: &mut Session, x: f64| {
+        let id = run(s, "shape.rectangle", json!({"x": x, "y": 60, "width": 60, "height": 60}))["id"].as_u64().unwrap();
+        run(s, "paint.setFill", json!({"color": "#c04010"}));
+        run(s, "paint.setStroke", json!({"none": true}));
+        id
+    };
+    let path = |s: &mut Session| make_square(s, 60.0);
+    let gradient = |s: &mut Session| {
+        gradient_rect(
+            s,
+            Rect::new(60.0, 60.0, 120.0, 120.0),
+            json!({"kind": "linear", "stops": [{"offset": 0, "color": "#c04010"}, {"offset": 1, "color": "#803020"}]}),
+            false,
+        )
+        .0
+    };
+    let group = |s: &mut Session| {
+        let ids = [make_square(s, 30.0), make_square(s, 110.0)];
+        run(s, "object.group", json!({"ids": ids}))["id"].as_u64().unwrap()
+    };
+    let instance = |s: &mut Session| {
+        make_square(s, 60.0);
+        run(s, "symbol.new", json!({"name": "Mark"}))["id"].as_u64().unwrap()
+    };
+    let envelope = |s: &mut Session| {
+        instance(s);
+        run(s, "object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20}))["id"].as_u64().unwrap()
+    };
+    let extrude = ("threeD.extrude", json!({"depth": 20}));
+    let rendered = ("threeD.extrude", json!({"depth": 20, "render": {"mode": "rendered", "quality": "low"}}));
+    let bevel = ("stylize.vectorBevel", json!({}));
+    let offset = ("path.offsetPath", json!({"offset": 6}));
+    type Make<'a> = &'a dyn Fn(&mut Session) -> u64;
+    let cases: [(&str, Make<'_>, _); _] = [
+        ("path", &path, &extrude),
+        ("gradient path", &gradient, &rendered),
+        ("path", &path, &bevel),
+        ("symbol instance", &instance, &bevel),
+        ("group", &group, &extrude),
+        ("group", &group, &bevel),
+        ("envelope", &envelope, &offset),
+    ];
+    for (kind, make, (effect, params)) in cases {
+        let what = format!("{effect} on {kind}");
+        let mut s = session();
+        let id = make(&mut s);
+        run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [id], "item": null}));
+        let unadjusted = render(&s);
+        run(&mut s, "effect.apply", json!({"effect": "adjust.curves", "params": {"points": "0,255 255,0"}, "ids": [id], "item": null}));
+        let before = render(&s);
+        assert!(differing(&unadjusted, &before, 8) > 1000, "{what}: the adjustment shows");
+        run(&mut s, "effect.expandAppearance", json!({"ids": [id]}));
+        let after = render(&s);
+        let diff = differing(&before, &after, 8);
+        assert!(diff < 200, "{what}: {diff} pixels differ");
+        assert!(node(&s, NodeId(id)).appearance.effects.is_empty(), "{what}: no effects are left on the object");
+    }
+}
+
+/// A group with Transform and Invert Colors holds two red symbol instances. The first one (20..40 across)
+/// turns its Rasterize image and stays an instance on the canvas. The second one (100..120 across) has Offset
+/// Path. Both become cyan, and Expand Appearance keeps that color, also when the Transform effect makes
+/// copies that each have a shadow.
+#[test]
+fn a_placed_image_of_an_instance_takes_the_adjustment_beside_a_reshaped_one_when_expanded() {
+    let invert = ("adjust.curves", json!({"points": "0,255 255,0"}));
+    let shadow = ("stylize.dropShadow", json!({"x": 60, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let moved = ("distort.transform", json!({"moveV": 100}));
+    let copied = ("distort.transform", json!({"moveV": 100, "copies": 1}));
+    let image = [("rasterize", json!({"useDocumentResolution": false, "resolution": 72})), ("distort.transform", json!({"rotate": 90}))];
+    let offset = [("path.offsetPath", json!({"offset": 6}))];
+    let cyan = [0, 255, 255, 255];
+    for (what, effects, rows) in
+        [("moved", vec![moved, invert.clone()], vec![130]), ("copies with shadows", vec![shadow, copied, invert], vec![30, 130])]
+    {
+        let mut s = session();
+        let instances = [(20, "Image", &image[..]), (100, "Paths", &offset[..])].map(|(x, name, own)| {
+            let square = run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            let id = run(&mut s, "symbol.new", json!({"name": name, "ids": [square]}))["id"].as_u64().unwrap();
+            for (effect, params) in own {
+                run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [id], "item": null}));
+            }
+            id
+        });
+        let group = run(&mut s, "object.group", json!({ "ids": instances }))["id"].as_u64().unwrap();
+        for (effect, params) in &effects {
+            run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [group], "item": null}));
+        }
+        let before = render(&s);
+        run(&mut s, "effect.expandAppearance", json!({"ids": [group]}));
+        let after = render(&s);
+        for (state, image) in [("drawn", &before), ("expanded", &after)] {
+            for y in &rows {
+                assert_eq!([30, 110].map(|x| image.pixel(x, *y)), [cyan; 2], "{what}, {state}, at {y}");
+            }
+        }
+        assert!(node(&s, NodeId(group)).appearance.effects.is_empty(), "{what}: no effects are left on the group");
+    }
+}
+
 /// A group's shadow falls from its member's shadow too, and Expand Appearance keeps that part: the
 /// square (20..40) has its shadow 20 pt to its right, and the group's shadow is 15 pt below both.
 #[test]
@@ -1031,6 +1225,56 @@ fn reshaped_type_keeps_the_shadow_through_its_lowest_fill_when_expanded() {
     assert!(diff < 100, "{diff} pixels differ");
 }
 
+/// A Transform effect listed after the drop shadow of type scales that shadow's offset on the canvas.
+/// Expand Appearance keeps it, also when a fill below the characters casts a shadow of its own.
+#[test]
+fn a_types_shadow_beside_that_of_its_fill_expands_scaled_by_a_later_transform() {
+    let mut s = session();
+    let style = vectorcraft_doc::text::CharStyle::default();
+    if vectorcraft_text::FontDb::global().face(&style.font_family, &style.font_style).is_none() {
+        eprintln!("skipped: built without a font that draws the type");
+        return;
+    }
+    // The edges of the letters lie between whole pixels. Images that are finer than the canvas after the
+    // Transform effect doubles their size keep them sharp.
+    run(&mut s, "document.rasterEffectsSettings", json!({"resolution": 288}));
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 70, "y": 120, "text": "HI", "size": 60}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    let shadow = |x: f64, y: f64| json!({"x": x, "y": y, "blur": 0, "opacity": 100, "mode": "normal", "color": "#0000ff"});
+    let effect = |id: &str, params: Value| vectorcraft_render::effects::new_effect(id, &params).unwrap();
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    fill.effects.push(effect("stylize.dropShadow", shadow(0.0, 3.0)));
+    s.edit("Fill", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        n.appearance.items = vec![AppearanceItem::Fill(fill)];
+        n.appearance.set_contents_at(1);
+        n.appearance.effects =
+            vec![effect("stylize.dropShadow", shadow(8.0, 0.0)), effect("distort.transform", json!({"scaleH": 200, "scaleV": 200}))];
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let mut live = 0;
+    selected(&s).walk(&mut |n| live += n.appearance.effects.len() + n.appearance.items.iter().map(|i| i.effects().len()).sum::<usize>());
+    assert_eq!(live, 0, "the shadows became images");
+    let after = render(&s);
+    // The images are drawn between whole pixels, which changes the smoothed edges of the shadows. Each pixel
+    // keeps a color between those that it and the pixels around it had. A shadow offset by half as much
+    // would break that in a strip along the letters.
+    let strays = |x: u32, y: u32| {
+        let around: Vec<_> = (y - 1..=y + 1).flat_map(|v| (x - 1..=x + 1).map(move |u| (u, v))).map(|(u, v)| before.pixel(u, v)).collect();
+        after.pixel(x, y).iter().enumerate().any(|(i, q)| {
+            let least = around.iter().map(|p| p[i]).min().unwrap();
+            let most = around.iter().map(|p| p[i]).max().unwrap();
+            *q < least.saturating_sub(64) || *q > most.saturating_add(64)
+        })
+    };
+    let diff = (1..199).flat_map(|y| (1..199).map(move |x| (x, y))).filter(|&(x, y)| strays(x, y)).count();
+    assert_eq!(diff, 0, "{diff} pixels have a color that was not beside them");
+}
+
 #[test]
 fn a_blurred_type_fill_expands_with_its_frame_when_it_multiplies() {
     let style = vectorcraft_doc::text::CharStyle::default();
@@ -1395,6 +1639,27 @@ fn a_shadows_blend_mode_lost_in_an_image_warns_once() {
         run(&mut s, "select.set", json!({"ids": ids}));
         let out = run(&mut s, "effect.expandAppearance", json!({}));
         assert_eq!(out["warningDetails"], warning, "{effects:?}");
+    }
+}
+
+/// The image of a group with a Multiply Inner Glow does not blend the glow with the art behind a
+/// half-transparent member.
+#[test]
+fn a_groups_inner_glow_over_a_translucent_member_warns_when_expanded() {
+    for (opacity, warning) in [(1.0, Value::Null), (0.5, json!([BLEND_LOSS_WARNING]))] {
+        let mut s = session();
+        let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 50, "height": 50}))["id"].as_u64().unwrap());
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "paint.setFill", json!({"color": "#2255cc"}));
+        s.edit("Opacity", |d, _| {
+            d.node_mut(id).unwrap().opacity = opacity;
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "object.group", json!({}));
+        run(&mut s, "effect.apply", json!({"effect": "stylize.innerGlow", "params": {"mode": "multiply", "color": "#888888", "blur": 4}}));
+        let out = run(&mut s, "effect.expandAppearance", json!({}));
+        assert_eq!(out["warningDetails"], warning, "opacity {opacity}: {out}");
     }
 }
 

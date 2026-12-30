@@ -3,16 +3,20 @@
 //!
 //! A context holds what is drawn into it until it is rendered. Between two objects outside every
 //! open layer, [`Renderer::render_queued`] renders what it holds once that passes [`QUEUE_LIMIT`].
-//! A layer that is open around more art than that is drawn again into a context of its own
-//! ([`Renderer::layer_content`]). The caches let go of the parts of art made for one drawing once those are drawn
-//! ([`Renderer::forget_made`]), and [`RenderOptions::made_art`] limits the work.
+//! The copies of an image that an effect places are rendered in parts the same way
+//! ([`Renderer::between_copies`]). A layer that is open around more art than that is drawn again into
+//! a context of its own ([`Renderer::layer_content`]). The caches let go of the parts of art made for
+//! one drawing once those are drawn ([`Renderer::forget_made`]), and [`RenderOptions::made_art`]
+//! limits the work.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, PathEl, Point, Rect};
+use craft_geom::{Affine, BezPath, PathEl, Point, Rect, Shape};
 use vectorcraft_doc::Node;
+use vectorcraft_doc::live::max_generated;
 use vello_cpu::peniko::{self, BlendMode, Compose, Mix};
-use vello_cpu::{Pixmap, RasterizerSettings, RenderContext, RenderMode};
+use vello_cpu::{ImageSource, PaintType, Pixmap, RasterizerSettings, RenderContext, RenderMode};
 
 use crate::effects::render_allowance;
 use crate::group::{ClipPath, Content, Region, draw_pixmap};
@@ -22,8 +26,57 @@ use crate::{Frame, Renderer, fx};
 /// objects and effects make, for [`crate::RenderOptions::made_art`].
 pub const PICTURE_ART: u64 = 1 << 24;
 
-/// The most [`tiles_crossed`] that a context holds before it is rendered.
+/// The most tiles ([`Queued`]) that a context holds before it is rendered.
 pub(crate) const QUEUE_LIMIT: u64 = 1 << 21;
+
+/// The tiles that a context may hold for each object of the limit on generated objects
+/// ([`max_generated`]). The app's limit allows more than [`QUEUE_LIMIT`].
+const OBJECT_TILES: u64 = 32;
+
+/// [`QUEUE_LIMIT`], or less when the limit on generated objects is lowered.
+pub(crate) fn queue_limit() -> u64 {
+    queue_within(max_generated())
+}
+
+/// [`QUEUE_LIMIT`], or less when `objects` objects take less.
+fn queue_within(objects: usize) -> u64 {
+    QUEUE_LIMIT.min((objects as u64).saturating_mul(OBJECT_TILES))
+}
+
+/// What a context holds since it was last rendered.
+#[derive(Default)]
+pub(crate) struct Queued {
+    /// About how many squares of [`TILE`] pixels it holds: those that the edges drawn into it cross
+    /// ([`tiles_crossed`]), and those that the pixmaps it paints with cover, but for the largest one.
+    /// The pixels of one pixmap painted many times then never fill the context, however large it is.
+    /// Its edges count each time.
+    tiles: u64,
+    /// The addresses of the pixmaps counted. The context holds each until it is rendered, and
+    /// holds one that it paints with again only once.
+    pixmaps: HashSet<usize>,
+    /// The squares that the largest of `pixmaps` covers.
+    largest: u64,
+}
+
+impl Queued {
+    fn add(&mut self, tiles: u64) {
+        self.tiles = self.tiles.saturating_add(tiles);
+    }
+
+    /// Count the squares that `pm` covers, unless it was counted before.
+    fn add_pixmap(&mut self, pm: &Arc<Pixmap>) {
+        if self.pixmaps.insert(Arc::as_ptr(pm) as usize) {
+            let tiles = tiles_covered(pm.width(), pm.height());
+            self.add(tiles.min(self.largest));
+            self.largest = self.largest.max(tiles);
+        }
+    }
+}
+
+/// How many squares of [`TILE`] pixels `w` by `h` pixels cover.
+fn tiles_covered(w: u16, h: u16) -> u64 {
+    u64::from(w) * u64::from(h) / (TILE * TILE) as u64
+}
 
 /// How many times [`QUEUE_LIMIT`] a context holds that composites in floating point.
 const PRECISE_QUEUES: u64 = 4;
@@ -39,13 +92,15 @@ pub(crate) struct Held {
     outside: u32,
     /// The settings the context is rendered with, `None` for the frame's.
     settings: Option<RasterizerSettings>,
-    /// The count of [`Renderer::queued`] past which the open layer is drawn again
+    /// The tiles in [`Renderer::queued`] past which the open layer is drawn again
     /// ([`Renderer::layer_content`]), `None` when no open layer can be.
     layer_limit: Option<u64>,
     /// Whether that layer passed it.
     layer_full: bool,
     /// Whether the context holds the picture of a layer drawn again.
     pictures: bool,
+    /// Whether a filter layer is open in the current context.
+    pub(crate) filter_layer: bool,
 }
 
 /// What each object of made art counts as besides its paths, in path elements.
@@ -67,24 +122,48 @@ pub fn made_art_left_out() -> u64 {
     LEFT_OUT.get()
 }
 
-/// Restore the count after discarding a draw.
-pub(crate) fn restore_made_art_left_out(count: u64) {
-    LEFT_OUT.set(count);
+/// What a frame has counted of the art that live objects and effects make.
+///
+/// Each object of such art counts once in a frame, whichever way its pixels get there:
+///
+/// - A draw that the frame repeats starts from the counts before the first one, and leaves the higher
+///   ones ([`Renderer::drawing_again`], [`Renderer::raise_made_art`]).
+/// - A draw that is thrown away gives back what it counted ([`Renderer::set_made_art`]).
+/// - Kept pixels count what drawing them counted. They are used only where the frame has room for the
+///   same art ([`Renderer::note_made_admitted`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MadeArt {
+    /// How much was drawn ([`Renderer::made_drawn`]).
+    pub(crate) drawn: u64,
+    /// How many objects were left out ([`made_art_left_out`]).
+    pub(crate) left_out: u64,
+}
+
+impl MadeArt {
+    /// `f` of each count and that of `other`.
+    pub(crate) fn zip(self, other: Self, f: impl Fn(u64, u64) -> u64) -> Self {
+        Self { drawn: f(self.drawn, other.drawn), left_out: f(self.left_out, other.left_out) }
+    }
+
+    /// The higher of each count.
+    pub(crate) fn max(self, other: Self) -> Self {
+        self.zip(other, u64::max)
+    }
 }
 
 /// About how many squares of [`TILE`] pixels the edges of `path` cross, drawn through `view` in a
-/// context of `size` pixels.
-fn tiles_crossed(path: &BezPath, view: Affine, (w, h): (u16, u16)) -> u64 {
+/// context of `w` by `h` pixels.
+fn tiles_crossed(path: impl Iterator<Item = PathEl>, view: Affine, (w, h): (u16, u16)) -> u64 {
     let (w, h) = (f64::from(w), f64::from(h));
     let (mut start, mut at) = (Point::ZERO, Point::ZERO);
     let mut tiles = 0.0;
-    for el in path.elements() {
+    for el in path {
         let mut edge = |to: Point| {
             tiles += (to.x - at.x).abs().min(w) / TILE + (to.y - at.y).abs().min(h) / TILE;
             at = to;
         };
         // A curve is no longer than the line through its control points.
-        match *el {
+        match el {
             PathEl::MoveTo(p) => (start, at) = (view * p, view * p),
             PathEl::LineTo(p) => edge(view * p),
             PathEl::QuadTo(a, p) => [a, p].map(|p| view * p).into_iter().for_each(edge),
@@ -98,33 +177,94 @@ fn tiles_crossed(path: &BezPath, view: Affine, (w, h): (u16, u16)) -> u64 {
 }
 
 impl Renderer {
-    /// Start counting for an empty context that the frame's art is drawn into. The passes of a frame
-    /// drawn in ink planes each count all of the art, so that they leave out the same objects.
-    pub(crate) fn count_made_art_again(&mut self) {
-        (self.queued, self.made_drawn, self.held, self.apart_pixels) = (0, 0, Held::default(), 0);
+    /// What the frame has counted so far.
+    pub(crate) fn made_art(&self) -> MadeArt {
+        MadeArt { drawn: self.made_drawn, left_out: made_art_left_out().wrapping_sub(self.left_out_before) }
     }
 
-    /// Run `draw`, which draws again the art drawn since [`Self::made_drawn`] was `start`: another
+    /// Go back to the counts `made`.
+    pub(crate) fn set_made_art(&mut self, made: MadeArt) {
+        self.made_drawn = made.drawn;
+        LEFT_OUT.set(self.left_out_before.wrapping_add(made.left_out));
+    }
+
+    /// Raise the counts to those in `made`, of another draw of the same art.
+    pub(crate) fn raise_made_art(&mut self, made: MadeArt) {
+        let most = self.made_art().max(made);
+        self.set_made_art(most);
+    }
+
+    /// Count the art in pixels kept from an earlier draw of the same object, which left the counts at
+    /// `kept`. It is counted already, except in a draw that starts from the counts before it.
+    pub(crate) fn count_kept_made(&mut self, kept: MadeArt) {
+        self.note_made_admitted(kept.drawn);
+        self.raise_made_art(kept);
+    }
+
+    /// Start a frame, which has counted nothing.
+    pub(crate) fn start_made_art(&mut self) {
+        self.left_out_before = made_art_left_out();
+        self.count_made_art_again();
+    }
+
+    /// Start counting for an empty context that the frame's art is drawn into. The passes of a frame
+    /// drawn in ink planes each count all of the art, so that they leave out the same objects. Gives the
+    /// counts of the passes before, for [`Self::raise_made_art`] after this one.
+    pub(crate) fn count_made_art_again(&mut self) -> MadeArt {
+        let earlier = self.made_art();
+        self.set_made_art(MadeArt::default());
+        (self.queued, self.held, self.apart_pixels) = (Queued::default(), Held::default(), 0);
+        earlier
+    }
+
+    /// Run `draw`, which draws again the art drawn since [`Self::made_art`] was `start`: another
     /// pass of a knockout group, another band of an image or its other inks. The art counts once, so
     /// every pass leaves out the same objects.
-    pub(crate) fn drawing_again<T>(&mut self, start: u64, draw: impl FnOnce(&mut Self) -> T) -> T {
-        let before = std::mem::replace(&mut self.made_drawn, start);
+    pub(crate) fn drawing_again<T>(&mut self, start: MadeArt, draw: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.made_art();
+        self.set_made_art(start);
         let out = draw(self);
-        self.made_drawn = self.made_drawn.max(before);
+        self.raise_made_art(before);
         out
     }
 
-    /// Count `path`, painted once by the object being drawn into `ctx`. `made`: an effect made it.
+    /// Count `path`, painted once with the paint of `ctx` by the object being drawn into it. `made`: an
+    /// effect made it.
     pub(crate) fn count_painted(&mut self, ctx: &RenderContext, view: Affine, path: &BezPath, made: bool) {
-        self.queued = self.queued.saturating_add(tiles_crossed(path, view, (ctx.width(), ctx.height())));
+        self.queued.add(tiles_crossed(path.iter(), view, (ctx.width(), ctx.height())));
+        self.count_pixmap(ctx);
         if made || self.in_made_art {
             self.made_drawn = self.made_drawn.saturating_add(path.elements().len() as u64);
         }
     }
 
+    /// Count the pixmap that `ctx` paints with, if it paints with one that it does not hold yet.
+    fn count_pixmap(&mut self, ctx: &RenderContext) {
+        if let PaintType::Image(image) = ctx.paint()
+            && let ImageSource::Pixmap(pm) = &image.image
+        {
+            self.queued.add_pixmap(pm);
+        }
+    }
+
+    /// Count the image that is the paint of `ctx`, painted over `area`, which `place` puts in `ctx`.
+    /// Images take no part in the limit on made art.
+    pub(crate) fn count_image(&mut self, ctx: &RenderContext, place: Affine, area: &impl Shape) {
+        self.queued.add(tiles_crossed(area.path_elements(0.1), place, (ctx.width(), ctx.height())));
+        self.count_pixmap(ctx);
+    }
+
+    /// Draw the picture `pm` of a group or an effect with its top-left corner at pixel `at`
+    /// ([`draw_pixmap`]), and count it.
+    pub(crate) fn draw_picture(&mut self, ctx: &mut RenderContext, pm: Arc<Pixmap>, at: (f64, f64)) {
+        let rect = Rect::new(0.0, 0.0, f64::from(pm.width()), f64::from(pm.height()));
+        draw_pixmap(ctx, pm, at);
+        self.count_image(ctx, Affine::translate(at), &rect);
+    }
+
     /// Count `shapes` small shapes that the object being drawn paints.
     pub(crate) fn count_drawn(&mut self, shapes: u64) {
-        self.queued = self.queued.saturating_add(shapes);
+        self.queued.add(shapes);
         if self.in_made_art {
             self.made_drawn = self.made_drawn.saturating_add(shapes);
         }
@@ -149,11 +289,27 @@ impl Renderer {
     /// compositing they can differ by the rounding of the picture, so only a context with art that live
     /// objects and effects make is rendered in parts.
     pub(crate) fn render_queued(&mut self, ctx: &mut RenderContext) {
-        if self.queued <= self.most_held() || self.nested > self.held.outside {
+        self.render_held(ctx, self.in_made_art);
+    }
+
+    /// Render what `ctx` holds as [`Self::render_queued`] does, between two of the copies that an effect
+    /// places of the image it makes of an object. Whether the copies left are drawn: not when the open
+    /// layer holds as much as it may ([`Self::layer_is_full`]).
+    pub(crate) fn between_copies(&mut self, ctx: &mut RenderContext) -> bool {
+        if self.fills_layer(true) {
+            return false;
+        }
+        self.render_held(ctx, true);
+        true
+    }
+
+    /// [`Self::render_queued`] where `made` tells whether a live object or an effect makes the art.
+    fn render_held(&mut self, ctx: &mut RenderContext, made: bool) {
+        if self.queued.tiles <= self.most_held() || self.nested > self.held.outside {
             return;
         }
         let exact = self.context_raster().render_mode == RenderMode::OptimizeSpeed;
-        if !exact && !self.in_made_art && !self.held.pictures {
+        if !exact && !made && !self.held.pictures {
             return;
         }
         #[cfg(test)]
@@ -166,7 +322,12 @@ impl Renderer {
     /// Whether the open layer that [`Self::layer_content`] draws holds as much art as it may. The rest
     /// of its art is then left out, as the layer is drawn again.
     pub(crate) fn layer_is_full(&mut self) -> bool {
-        let full = self.in_made_art && self.nested > self.held.outside && self.held.layer_limit.is_some_and(|limit| self.queued > limit);
+        self.fills_layer(self.in_made_art)
+    }
+
+    /// [`Self::layer_is_full`] where `made` tells whether a live object or an effect makes the art.
+    fn fills_layer(&mut self, made: bool) -> bool {
+        let full = made && self.nested > self.held.outside && self.held.layer_limit.is_some_and(|limit| self.queued.tiles > limit);
         self.held.layer_full |= full;
         self.held.layer_full
     }
@@ -189,9 +350,9 @@ impl Renderer {
             // Too many layers around this one are drawn again: this one holds all of its art.
             return draw(self, ctx, f);
         }
-        let (made, left_out, work) = (self.made_drawn, made_art_left_out(), self.draw_work());
+        let (made, work) = (self.made_art(), self.draw_work());
         let (contours, warnings) = (self.stats.contours(), crate::paint::DrawMark::now());
-        self.held.layer_limit = Some(self.queued.saturating_add(self.most_held()));
+        self.held.layer_limit = Some(self.queued.tiles.saturating_add(self.most_held()));
         draw(self, ctx, f);
         self.held.layer_limit = None;
         if !std::mem::take(&mut self.held.layer_full) {
@@ -199,7 +360,6 @@ impl Renderer {
         }
         #[cfg(test)]
         LAYERS_REDRAWN.set(LAYERS_REDRAWN.get() + 1);
-        restore_made_art_left_out(left_out);
         self.set_draw_work(&work);
         self.stats.restore_contours(contours);
         warnings.restore();
@@ -225,18 +385,20 @@ impl Renderer {
         draw_pixmap(ctx, Arc::new(picture), (0.0, 0.0));
         self.push_clip_paths(ctx);
         self.held.pictures = true;
-        self.queued = self.queued.saturating_add(u64::from(w) * u64::from(h) / (TILE * TILE) as u64);
+        self.queued.add(tiles_covered(w, h));
     }
 
     /// Count the open filter layer while running `draw`. The filter also reads art outside the
     /// context, so the layer keeps its art unless an enclosing layer is drawn again.
     pub(crate) fn in_filter_layer<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> T {
         let outer = self.held.layer_limit;
+        let outer_filter = std::mem::replace(&mut self.held.filter_layer, true);
         self.held.layer_limit = outer.or(Some(u64::MAX));
         self.nested += 1;
         let out = draw(self);
         self.nested -= 1;
         self.held.layer_limit = outer;
+        self.held.filter_layer = outer_filter;
         out
     }
 
@@ -276,18 +438,37 @@ impl Renderer {
     /// Whether the frame leaves `a` out, as it has drawn [`crate::RenderOptions::made_art`] of the
     /// art that live objects and effects make and `a` is or makes more of it.
     pub(crate) fn past_made_art(&mut self, f: &Frame, a: &Node) -> bool {
-        if f.opts.made_art.is_none_or(|limit| self.made_drawn < limit) {
-            if self.in_made_art {
-                self.made_drawn = self.made_drawn.saturating_add(OBJECT_COST);
-            }
-            return false;
+        if self.leaves_out_made(f, a) {
+            self.count_left_out();
+            return true;
         }
-        let past = self.in_made_art || fx::has_drawn_fx(a) || vectorcraft_doc::live::is_drawn_live(a);
-        if past {
-            self.made_art_omitted = true;
-            LEFT_OUT.set(LEFT_OUT.get().wrapping_add(1));
+        if self.below_made_limit(f) {
+            self.note_made_admitted(self.made_drawn.saturating_add(1));
         }
-        past
+        if self.in_made_art {
+            self.made_drawn = self.made_drawn.saturating_add(OBJECT_COST);
+        }
+        false
+    }
+
+    /// Whether the frame can draw more of the art that live objects and effects make.
+    fn below_made_limit(&self, f: &Frame) -> bool {
+        f.opts.made_art.is_none_or(|limit| self.made_drawn < limit)
+    }
+
+    /// [`Self::past_made_art`] without counting `a`. The pieces of a mesh-warped image that are drawn
+    /// together are admitted together, before the area under them is erased
+    /// ([`Self::draw_warp_pieces`]).
+    pub(crate) fn leaves_out_made(&self, f: &Frame, a: &Node) -> bool {
+        !self.below_made_limit(f)
+            && !(self.in_warp_run && a.extras().warp_piece)
+            && (self.in_made_art || fx::has_drawn_fx(a) || vectorcraft_doc::live::is_drawn_live(a))
+    }
+
+    /// Count an object left out past the limit.
+    pub(crate) fn count_left_out(&mut self) {
+        self.made_art_omitted = true;
+        LEFT_OUT.set(LEFT_OUT.get().wrapping_add(1));
     }
 
     /// Run `draw`, which draws art that a live object or an effect made.
@@ -336,7 +517,7 @@ mod tests {
     use craft_geom::{Rect, shapes};
     use vectorcraft_color::{BlendMode, Color, Paint};
     use vectorcraft_doc::live::{BlendSpacing, BlendSpec, GradientMesh, MeshAppearance};
-    use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, Effect, Knockout, NodeKind, OpacityMask, PatternDef};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, Effect, Knockout, NodeId, NodeKind, OpacityMask, PatternDef};
 
     use super::*;
     use crate::lru::FrameCache;
@@ -357,6 +538,10 @@ mod tests {
         });
         let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(steps), ..Default::default() });
         Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec })
+    }
+
+    fn effect(id: &str, params: serde_json::Value) -> Effect {
+        Effect { id: id.into(), params, visible: true }
     }
 
     fn page(art: impl FnOnce(&mut Document) -> Vec<Node>) -> Document {
@@ -591,6 +776,148 @@ mod tests {
         assert!(parts.0.pixels == whole.0.pixels);
     }
 
+    /// Art whose pixels were kept before a layer was drawn again counts in the layer that is shown: the
+    /// image of an effect, and the opacity mask that the fill and the stroke of a clipping path share.
+    #[test]
+    fn kept_pixels_count_their_live_art_in_a_layer_drawn_again() {
+        let documents = [
+            (
+                "effect image",
+                page(|d| {
+                    let children = vec![Arc::new(blend(d, 5.3, 8, 4))];
+                    let mut blurred = Node::group(d.alloc_id(), children);
+                    blurred.appearance.effects.push(effect("blur.gaussian", serde_json::json!({"radius": 2})));
+                    let members = vec![Arc::new(blurred), Arc::new(blend(d, 45.0, 8, 4))];
+                    vec![Node { opacity: 0.5, ..Node::group(d.alloc_id(), members) }]
+                }),
+            ),
+            (
+                "shared mask",
+                page(|d| {
+                    let mut path = square(d, (5.0, 5.0), 80.0, Color::rgb8(200, 120, 0));
+                    path.extras_mut().mask = Some(Box::new(OpacityMask::new(blend(d, 24.0, 8, 4), false)));
+                    let children = vec![Arc::new(path), Arc::new(blend(d, 45.0, 8, 4))];
+                    vec![Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })]
+                }),
+            ),
+        ];
+        for (what, d) in &documents {
+            let render = |queue_limit, made_art| {
+                let mut r = Renderer::new();
+                r.queue_limit = queue_limit;
+                let before = made_art_left_out();
+                let image = draw(&mut r, d, made_art);
+                (image, r.made_drawn, made_art_left_out() - before)
+            };
+            let (_, made, _) = render(QUEUE_LIMIT, None);
+            for limit in [None, Some(made * 3 / 4), Some(made / 4)] {
+                let whole = render(QUEUE_LIMIT, limit);
+                let before = LAYERS_REDRAWN.get();
+                let parts = render(40, limit);
+                assert!(LAYERS_REDRAWN.get() > before || limit.is_some(), "{what}: the layer is drawn again");
+                assert_eq!((parts.1, parts.2), (whole.1, whole.2), "{what}, limit {limit:?}");
+                assert_eq!(whole.2 > 0, limit.is_some(), "{what}, limit {limit:?}");
+                assert!(parts.0.pixels == whole.0.pixels, "{what}, limit {limit:?}");
+            }
+        }
+    }
+
+    /// The image of an effect that an earlier frame made counts the art in it, and is used only where
+    /// the frame has room for that art.
+    #[test]
+    fn an_effect_image_of_an_earlier_frame_counts_its_live_art() {
+        for (id, params) in
+            [("blur.gaussian", serde_json::json!({"radius": 2})), ("stylize.dropShadow", serde_json::json!({"x": 4, "y": 4, "blur": 2}))]
+        {
+            let d = page(|d| {
+                let children = vec![Arc::new(blend(d, 5.0, 20, 5))];
+                let mut group = Node::group(d.alloc_id(), children);
+                group.appearance.effects.push(effect(id, params));
+                vec![group]
+            });
+            let mut r = Renderer::new();
+            let first = draw(&mut r, &d, None);
+            let made = r.made_drawn;
+            assert!(made > 0, "{id}");
+            assert!(draw(&mut r, &d, None).pixels == first.pixels, "{id}");
+            assert_eq!(r.made_drawn, made, "{id}");
+            let mut new = Renderer::new();
+            let limited = draw(&mut new, &d, Some(made / 2));
+            assert!(limited.pixels != first.pixels, "{id}: art is left out");
+            assert!(draw(&mut r, &d, Some(made / 2)).pixels == limited.pixels, "{id}");
+            assert_eq!(r.made_drawn, new.made_drawn, "{id}");
+        }
+    }
+
+    /// While interacting, a frame draws an object to compare it with the image kept from the frame
+    /// before. When they differ the object is drawn again, and both draws count once.
+    #[test]
+    fn an_object_drawn_to_be_compared_with_a_kept_image_counts_once() {
+        let mut group = NodeId(0);
+        let base = page(|d| {
+            let children = vec![Arc::new(blend(d, 5.0, 20, 5))];
+            let mut n = Node::group(d.alloc_id(), children);
+            n.appearance.effects.push(effect("blur.gaussian", serde_json::json!({"radius": 2})));
+            group = n.id;
+            vec![n]
+        });
+        let mut moved = base.clone();
+        moved.node_mut(group).unwrap().transform(Affine::translate((0.4, 0.3)), false);
+        let mut r = Renderer::new();
+        draw(&mut r, &base, None);
+        let limit = r.made_drawn / 2;
+        let opts = RenderOptions { interacting: true, made_art: Some(limit), ..Default::default() };
+        let render = |r: &mut Renderer| {
+            let before = made_art_left_out();
+            let image = r.render(&moved, 100, 100, Affine::IDENTITY, &opts);
+            (image.pixels, r.made_drawn, made_art_left_out() - before)
+        };
+        let compared = render(&mut r);
+        let new = render(&mut Renderer::new());
+        assert!(new.2 > 0);
+        assert_eq!((compared.1, compared.2), (new.1, new.2));
+        assert!(compared.0 == new.0);
+    }
+
+    /// Kept pixels raise the counts to what they were once those pixels were drawn, and no further.
+    #[test]
+    fn kept_pixels_count_once() {
+        let mut r = Renderer::new();
+        r.start_made_art();
+        let start = MadeArt { drawn: 10, left_out: 1 };
+        let kept = MadeArt { drawn: 40, left_out: 3 };
+        r.set_made_art(start);
+        for _ in 0..2 {
+            r.count_kept_made(kept);
+            assert_eq!(r.made_art(), kept);
+        }
+        let later = MadeArt { drawn: 70, left_out: 3 };
+        r.set_made_art(later);
+        r.count_kept_made(kept);
+        assert_eq!(r.made_art(), later);
+        // The omissions made up here are not those of a frame.
+        r.set_made_art(MadeArt::default());
+    }
+
+    /// An object counts exactly when the limit could leave it out.
+    #[test]
+    fn an_object_whose_effects_draw_nothing_counts_nothing() {
+        let made = |visible| {
+            let d = page(|d| {
+                let mut square = square(d, (60.0, 60.0), 20.0, Color::rgb8(0, 160, 0));
+                let stroke = square.appearance.stroke_mut().unwrap();
+                stroke.visible = visible;
+                stroke.effects.push(effect("blur.gaussian", serde_json::json!({"radius": 4})));
+                vec![square]
+            });
+            let mut r = Renderer::new();
+            draw(&mut r, &d, None);
+            r.made_drawn
+        };
+        assert_eq!(made(false), 0);
+        assert!(made(true) > 0);
+    }
+
     /// An image-work allowance keeps live art in its original layer.
     #[test]
     fn a_layer_with_an_image_work_allowance_is_drawn_once() {
@@ -704,7 +1031,7 @@ mod tests {
         assert!(r.held.layer_limit.is_none());
         r.in_made_art = true;
         r.nested = 1;
-        r.queued = QUEUE_LIMIT * 100;
+        r.queued.tiles = QUEUE_LIMIT * 100;
         r.in_filter_layer(|r| {
             assert_eq!(r.nested, 2);
             assert_eq!(r.held.layer_limit, Some(u64::MAX));
@@ -745,6 +1072,52 @@ mod tests {
         assert_eq!((QUEUES_RENDERED.get(), LAYERS_REDRAWN.get()), before);
         assert!(whole.pixel(0, 55)[3] > 0 && whole.pixel(65, 55)[3] > 0);
         assert!(parts.pixels == whole.pixels);
+    }
+
+    #[test]
+    fn a_warped_image_shadow_filter_draws_the_same_pixels_at_the_frame_edge() {
+        use vectorcraft_doc::live::mesh_warp_image;
+        use vectorcraft_doc::{ImageBlob, ImageObject};
+
+        let d = page(|d| {
+            let rgba = [255, 0, 0, 128].repeat(16);
+            let png = crate::encode::png::encode(&rgba, 4, 4, &Default::default()).unwrap();
+            d.images.insert("warp".into(), ImageBlob::png(png));
+            let im = ImageObject {
+                key: "warp".into(),
+                width: 4,
+                height: 4,
+                xf: Affine::translate((40.0, 12.0)) * Affine::scale_non_uniform(8.0, 6.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+            let mut warp = mesh_warp_image(&image, &im, &|p| craft_geom::Point::new(p.x, p.y + (p.x - 40.0) / 8.0), 1, false, false);
+            warp.appearance
+                .effects
+                .push(effect("stylize.dropShadow", serde_json::json!({"mode": "normal", "opacity": 100, "x": 0, "y": 30, "blur": 4})));
+            vec![warp]
+        });
+        let render = |width| {
+            let mut r = Renderer::new();
+            r.threads = 0;
+            let opts = RenderOptions { background: None, shadows_only: true, ..Default::default() };
+            let before = fx::silhouettes();
+            let budget = fx::SHADOW_PIXEL_BUDGET.replace(0.0);
+            let image = r.render(&d, width, 96, Affine::IDENTITY, &opts);
+            fx::SHADOW_PIXEL_BUDGET.set(budget);
+            assert!(r.shadows.is_empty());
+            assert_eq!(fx::silhouettes() - before, 1, "the filter draws one silhouette with the raster budget disabled");
+            image
+        };
+        let direct = render(64);
+        let large = render(96);
+        assert!(large.pixel(63, 55)[3] > 0);
+        let rows = direct.pixels.as_chunks::<{ 64 * 4 }>().0.iter().zip(large.pixels.as_chunks::<{ 96 * 4 }>().0);
+        for (y, (direct_row, large_row)) in rows.enumerate() {
+            assert_eq!(direct_row[..], large_row[..64 * 4], "row {y}");
+        }
     }
 
     /// The limit leaves out only the art that live objects and effects make, and what comes after it
@@ -812,7 +1185,7 @@ mod tests {
             });
             let mut r = Renderer::new();
             draw(&mut r, &d, None);
-            r.queued
+            r.queued.tiles
         };
         let solid = queued(None);
         assert!(solid > 0);
@@ -824,7 +1197,7 @@ mod tests {
     #[test]
     fn the_ink_passes_leave_out_the_same_art() {
         let cmyk = |c, k| Color::Cmyk { c, m: 0.0, y: 0.0, k };
-        let d = page(|d| {
+        let mut d = page(|d| {
             d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
             let keys = [2.0, 80.0].map(|x| {
                 let mut key = square(d, (x, 10.0), 5.0, cmyk(1.0, 0.5));
@@ -838,13 +1211,19 @@ mod tests {
         let mut r = Renderer::new();
         let before = made_art_left_out();
         let some = draw(&mut r, &d, Some(100));
-        assert!(made_art_left_out() > before);
+        let left_out = made_art_left_out() - before;
+        assert!(left_out > 0);
         let all = draw(&mut r, &d, None);
         let shown = some.pixels.as_chunks::<4>().0.iter().zip(all.pixels.as_chunks::<4>().0).filter(|(s, _)| s[3] > 0);
         assert!(shown.clone().count() > 0);
         for (s, a) in shown {
             assert_eq!(s, a);
         }
+        // An RGB document is drawn in one pass.
+        d.color_mode = vectorcraft_doc::ColorMode::Rgb;
+        let before = made_art_left_out();
+        draw(&mut Renderer::new(), &d, Some(100));
+        assert_eq!(made_art_left_out() - before, left_out, "an object is left out once for all the inks");
     }
 
     /// An element of a knockout group erases what is below it, then is drawn there. Both passes leave
@@ -865,7 +1244,11 @@ mod tests {
         assert_eq!(count, made(Knockout::Off, None).1);
         let before = made_art_left_out();
         let (some, _) = made(Knockout::On, Some(200));
-        assert!(made_art_left_out() > before);
+        let left_out = made_art_left_out() - before;
+        assert!(left_out > 0);
+        let before = made_art_left_out();
+        made(Knockout::Off, Some(200));
+        assert_eq!(made_art_left_out() - before, left_out, "both passes leave out the same objects");
         assert!(some.pixels != all.pixels);
         for (x, y) in (10..90).flat_map(|x| (2..40).map(move |y| (x, y))) {
             // The two passes round the coverage of an edge separately.
@@ -877,18 +1260,22 @@ mod tests {
     /// A group that blends with what is below it is drawn twice, and its blend counts once.
     #[test]
     fn a_blending_group_counts_its_live_art_once() {
-        let made = |mode| {
+        let made = |mode, limit| {
             let d = page(|d| {
                 let members = vec![Arc::new(blend(d, 5.0, 20, 5))];
                 vec![square(d, (0.0, 0.0), 100.0, Color::rgb8(0, 160, 0)), Node { blend: mode, ..Node::group(d.alloc_id(), members) }]
             });
             let mut r = Renderer::new();
-            draw(&mut r, &d, None);
-            r.made_drawn
+            let before = made_art_left_out();
+            draw(&mut r, &d, limit);
+            (r.made_drawn, made_art_left_out() - before)
         };
-        let plain = made(BlendMode::Normal);
-        assert!(plain > 0);
-        assert_eq!(made(BlendMode::Multiply), plain);
+        let plain = made(BlendMode::Normal, None);
+        assert!(plain.0 > 0);
+        assert_eq!(made(BlendMode::Multiply, None), plain);
+        let limited = made(BlendMode::Normal, Some(200));
+        assert!(limited.1 > 0);
+        assert_eq!(made(BlendMode::Multiply, Some(200)), limited);
     }
 
     /// A shadow draws the group's blend for its silhouette, then the group itself is drawn.
@@ -940,7 +1327,7 @@ mod tests {
         });
         let mut r = Renderer::new();
         draw(&mut r, &d, None);
-        assert!(r.queued > 0);
+        assert!(r.queued.tiles > 0);
         assert_eq!(r.made_drawn, 0, "the document holds the mesh");
     }
 
@@ -1016,6 +1403,81 @@ mod tests {
         assert!(!r.fx_geom.is_empty());
     }
 
+    /// The copies that a Transform effect places of one image are rendered in parts, and an open layer
+    /// around them is drawn again, with the same pixels.
+    #[test]
+    fn copies_of_one_image_are_rendered_in_parts() {
+        let copies = |opacity: f32, rotate: f64| {
+            let moves = serde_json::json!({"moveH": 4, "moveV": 3, "rotate": rotate, "copies": 12});
+            page(|d| {
+                let mut n = square(d, (3.3, 5.2), 30.0, Color::rgb8(200, 120, 0));
+                n.opacity = opacity;
+                n.appearance.effects.push(effect("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72})));
+                n.appearance.effects.push(effect("distort.transform", moves));
+                vec![n]
+            })
+        };
+        // The second Transform effect turns its copies off the pixel grid.
+        for (opacity, rotate, layers) in [(1.0, 0.0, 0), (1.0, 5.0, 0), (0.5, 0.0, 1)] {
+            let what = format!("opacity {opacity}, rotated {rotate}");
+            let ([whole, parts], (queues, redrawn)) = whole_and_in_parts(&copies(opacity, rotate), Affine::IDENTITY, &RenderOptions::default());
+            assert!(queues >= 4, "{what}: rendered {queues} times");
+            assert_eq!(redrawn, layers, "{what}");
+            assert!(parts.0.pixels == whole.0.pixels, "{what}");
+        }
+    }
+
+    /// A context counts the pixels of a pixmap that it paints with again once, and leaves out those of
+    /// the largest one.
+    #[test]
+    fn pixmaps_count_once_but_for_the_largest() {
+        let mut r = Renderer::new();
+        let mut ctx = crate::single_threaded_context(40, 40);
+        let [small, large, other] = [20, 40, 40].map(|side| Arc::new(Pixmap::new(side, side)));
+        let mut added = |pm: &Arc<Pixmap>| {
+            let before = r.queued.tiles;
+            r.draw_picture(&mut ctx, pm.clone(), (0.0, 0.0));
+            r.queued.tiles - before
+        };
+        let [small_edges, small_again] = [added(&small), added(&small)];
+        assert_eq!([small_edges, small_again], [25; 2], "the only pixmap adds its four edges and their ends alone");
+        let [first, again] = [added(&large), added(&large)];
+        assert_eq!(first - again, 25, "the small one is no longer the largest");
+        assert_eq!(added(&other) - again, 100, "40 by 40 pixels cover 100 tiles");
+    }
+
+    /// Copies of one pixmap fill a context with their edges, and rendering it leaves the same pixels.
+    #[test]
+    fn one_pixmap_painted_many_times_is_rendered_in_parts() {
+        let red = vello_cpu::color::PremulRgba8 { r: 90, g: 0, b: 0, a: 120 };
+        let pm = Arc::new(Pixmap::from_parts(vec![red; 400], 20, 20));
+        let pixels = |queue_limit| {
+            let mut r = Renderer::new();
+            r.queue_limit = queue_limit;
+            let mut ctx = crate::single_threaded_context(40, 40);
+            let before = QUEUES_RENDERED.get();
+            for k in 0..20 {
+                assert!(r.between_copies(&mut ctx));
+                r.draw_picture(&mut ctx, pm.clone(), (f64::from(k), 3.0));
+            }
+            let rendered = QUEUES_RENDERED.get() - before;
+            (rendered, r.flatten(&mut ctx, Region { x: 0, y: 0, w: 40, h: 40 }).data().to_vec())
+        };
+        let (whole, parts) = (pixels(QUEUE_LIMIT), pixels(40));
+        assert_eq!(whole.0, 0);
+        assert!(parts.0 >= 2, "rendered {} times", parts.0);
+        assert!(whole.1.iter().any(|p| p.a > 0));
+        assert!(parts.1 == whole.1);
+    }
+
+    /// A lower limit on generated objects lowers what a context holds, and the app's does not.
+    #[test]
+    fn a_lowered_limit_on_generated_objects_lowers_the_queue() {
+        assert_eq!(Renderer::new().queue_limit, QUEUE_LIMIT);
+        assert_eq!(queue_within(vectorcraft_doc::live::MAX_GENERATED), QUEUE_LIMIT);
+        assert_eq!(queue_within(1000), 32_000);
+    }
+
     #[test]
     fn long_edges_count_the_tiles_they_cross() {
         let line = |to: (f64, f64)| {
@@ -1024,7 +1486,7 @@ mod tests {
             path.line_to(to);
             path
         };
-        let tiles = |path: &BezPath, view| tiles_crossed(path, view, (400, 200));
+        let tiles = |path: &BezPath, view| tiles_crossed(path.iter(), view, (400, 200));
         assert_eq!(tiles(&line((0.0, 0.0)), Affine::IDENTITY), 2);
         assert_eq!(tiles(&line((40.0, 80.0)), Affine::IDENTITY), 2 + 10 + 20);
         assert_eq!(tiles(&line((40.0, 80.0)), Affine::scale(2.0)), 2 + 20 + 40);

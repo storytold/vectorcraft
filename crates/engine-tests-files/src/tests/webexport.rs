@@ -97,6 +97,21 @@ fn gif_transparent_index(gif: &[u8]) -> Option<u8> {
 }
 
 #[test]
+fn file_size_checks_the_rectangle_against_the_rendering() {
+    use cmd::webexport::{self, INVALID_FILE_RECT, WebSettings};
+
+    let s = two_colours();
+    let doc = &s.active().unwrap().doc;
+    let settings = WebSettings::default();
+    let r = webexport::render(doc, &settings, false).unwrap();
+    let bytes = webexport::optimize(doc, &r.rgba, r.width, r.height, &settings).unwrap().bytes;
+
+    assert_eq!(webexport::file_size(doc, &r, [0, 0, r.width, r.height], &settings), Ok(bytes.len()));
+    assert_eq!(webexport::file_size(doc, &r, [r.width, 0, 0, r.height], &settings).unwrap_err(), INVALID_FILE_RECT);
+    assert_eq!(webexport::file_size(doc, &r, [0, 0, r.width + 1, r.height], &settings).unwrap_err(), INVALID_FILE_RECT);
+}
+
+#[test]
 fn two_colours_give_a_two_colour_palette() {
     let mut s = two_colours();
     for format in ["gif", "png8"] {
@@ -523,6 +538,23 @@ fn files_are_written_beside_the_path() {
     assert!(std::fs::read_to_string(&page).unwrap().contains("src=\"images/page.png\""));
     assert!(dir.join("images").join("page.png").exists());
     assert_eq!(r["bytes"].as_u64().unwrap(), std::fs::metadata(&page).unwrap().len() + std::fs::metadata(dir.join("images/page.png")).unwrap().len());
+}
+
+/// A page that cannot be written, here for its long name, leaves no empty images folder. A folder
+/// that was there before the export stays.
+#[test]
+fn a_page_that_cannot_be_written_leaves_no_images_folder() {
+    let mut s = two_colours();
+    for kept in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("webexport-failed-page");
+        if kept {
+            std::fs::create_dir(dir.join("images")).unwrap();
+        }
+        let page = dir.join(format!("{}.html", "a".repeat(252)));
+        s.execute("document.exportForWeb", &json!({"path": page, "output": "html"})).unwrap_err();
+        assert_eq!(dir.join("images").exists(), kept);
+        assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), usize::from(kept));
+    }
 }
 
 /// A Flatpak file chooser's answer in the document portal keeps only that one name: a page whose

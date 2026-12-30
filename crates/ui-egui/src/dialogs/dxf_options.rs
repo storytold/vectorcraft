@@ -10,17 +10,16 @@
 //! options of `document.exportDxf`. OK remembers the options for next time (DXF and DWG share them)
 //! and writes the file (asking where when there is no path); bad options keep the dialog open.
 
-use craft::ui::contract::{Bind, Entry, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Show as _};
 use craft::ui::display::{Shade, Text};
-use craft::ui::layout_components::Row;
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
-use craft::ui::pickers::Select;
+use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
 use craft::ui::style::TypeRole;
-use craft::ui::text::NumberField;
 use serde_json::{Map, Value, json};
-use vectorcraft_cad::{ColorDepth, DxfPreset, DxfVersion, Preserve, RasterFormat};
-use vectorcraft_doc::Unit;
+use vectorcraft_cad::{DxfVersion, Preserve};
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_ui_dialogs::drawing_options::{
+    DXF_BINARY as BINARY, dxf_defaults, dxf_kinds, dxf_rows as rows, needs_color_note, settle_dxf as settle,
+};
 
 use super::export_host::{self, After, Export, Open};
 use super::form;
@@ -31,162 +30,16 @@ pub(super) const KIND: &str = "dxfOptions";
 /// Fields that are not remembered between exports (they belong to one export).
 const PER_EXPORT: [&str; 8] = ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly", io::EXPORT_SELECTION];
 
-/// The preset field (the `dxfPreset` param).
-const PRESET: &str = "dxfPreset";
-
-/// The Binary DXF field (the `binary` param), which DWG Options leave out.
-const BINARY: &str = "binary";
-
 /// The options a first DXF Options dialog starts from (the export's defaults).
 fn defaults() -> Map<String, Value> {
-    let mut m = preset_fields(DxfPreset::Custom);
-    m.insert(PRESET.into(), json!(DxfPreset::Custom.id()));
+    let mut m = dxf_defaults(false);
     m.insert("selectedOnly".into(), json!(false));
-    m.insert("groupBlocks".into(), json!(DxfPreset::Custom.options().group_blocks));
-    m.insert(BINARY.into(), json!(DxfPreset::Custom.options().binary));
     m
-}
-
-/// The fields `preset` sets (Custom: the export's defaults).
-fn preset_fields(preset: DxfPreset) -> Map<String, Value> {
-    let o = preset.options();
-    let mut m = Map::new();
-    for (k, v) in [
-        ("version", json!(o.version.id())),
-        ("unit", json!(o.unit.label())),
-        ("scale", json!(o.scale)),
-        ("scaleLineweights", json!(o.scale_lineweights)),
-        ("colors", json!(o.colors.id())),
-        ("rasterFormat", json!(o.raster.id())),
-        ("includeImages", json!(o.include_images)),
-        ("includeHatches", json!(o.include_hatches)),
-        ("preserve", json!(o.preserve.id())),
-        ("alterPaths", json!(o.alter_paths)),
-        ("outlineText", json!(o.outline_text)),
-    ] {
-        m.insert(k.into(), v);
-    }
-    m
-}
-
-/// `map` as the dialog's values.
-fn dialog_fields(map: &Map<String, Value>) -> DialogFields {
-    form::fields_of(&kinds(), map)
-}
-
-/// The rows as far as their kinds go, for reading values to and from JSON.
-fn kinds() -> Vec<Param> {
-    rows(false, false, false, false)
 }
 
 /// Is `format` (an id or extension) DWG?
 fn is_dwg(format: Option<&str>) -> bool {
     format.and_then(fileio::format).is_some_and(|f| f.id == "dwg")
-}
-
-/// Gives the dialog the fields the current preset sets and the others have lost (a change of the preset row removes
-/// them), then shows the preset the fields match: CNC / CAM while every field it sets is as it sets it, else Custom.
-/// An unknown preset stays as it is, for OK to refuse.
-fn settle(fields: &mut DialogFields) {
-    let Some(preset) = fields.text(PRESET).and_then(DxfPreset::from_id) else { return };
-    for (key, value) in dialog_fields(&preset_fields(preset)).iter() {
-        if !fields.contains(key) {
-            fields.set(key, value.clone());
-        }
-    }
-    let shown = fileio::dxf::options(&Value::Object(form::json_of(&kinds(), fields))).map_or(DxfPreset::Custom, |o| DxfPreset::of(&o));
-    fields.set(PRESET, shown.id());
-}
-
-/// A choice row over `rows` (id, label).
-pub(super) fn choice_param(key: &str, label: &'static str, rows: impl IntoIterator<Item = (&'static str, &'static str)>) -> Param {
-    let options = rows.into_iter().map(|(id, name)| (id.to_string(), tl!(name).into())).collect();
-    Param::new(key, label, ParamKind::choice(options, None))
-}
-
-/// A radio row over `rows` (id, label).
-pub(super) fn radio_param(key: &str, label: &'static str, rows: impl IntoIterator<Item = (&'static str, &'static str)>) -> Param {
-    let options = rows.into_iter().map(|(id, name)| (id.to_string(), tl!(name).into())).collect();
-    Param::new(key, label, ParamKind::radio(options, None))
-}
-
-/// A check box row.
-pub(super) fn check_param(key: &str, label: &'static str) -> Param {
-    Param::new(key, label, ParamKind::bool(false))
-}
-
-/// The rows. Export Selection leaves Export Selected Art Only out, as it writes the selected art alone;
-/// without a selection that row is off. `note` shows the true-colour note; `dwg` offers the versions a
-/// DWG file is written as and leaves Binary DXF out.
-fn rows(selection: bool, has_selection: bool, note: bool, dwg: bool) -> Vec<Param> {
-    let keys: Vec<String> = preset_fields(DxfPreset::Custom).keys().cloned().collect();
-    let versions = DxfVersion::ALL.iter().filter(|v| !dwg || vectorcraft_cad::dwg::writes(**v));
-    let mut rows = vec![
-        choice_param(PRESET, tl!("Preset:"), DxfPreset::ALL.iter().map(|p| (p.id(), p.label()))).resets(keys),
-        choice_param("version", tl!("Version:"), versions.map(|v| (v.id(), v.label()))),
-        scale_param(None),
-        check_param("scaleLineweights", tl!("Scale Lineweights")),
-        choice_param("colors", tl!("Number of Colors:"), ColorDepth::ALL.iter().map(|c| (c.id(), c.label()))),
-    ];
-    if !dwg {
-        // Under Version.
-        rows.insert(2, check_param(BINARY, tl!("Binary DXF")));
-    }
-    if note {
-        rows.push(Param::read_only_text("__colorNote", "", tl!("True colour needs version 2004 or later: the nearest of 256 colours is written.")));
-    }
-    rows.extend([
-        choice_param("rasterFormat", tl!("Raster File Format:"), RasterFormat::ALL.iter().map(|r| (r.id(), r.label()))),
-        check_param("includeImages", tl!("Include Placed Images")),
-        Param::section(tl!("Export Option")),
-        radio_param("preserve", "", Preserve::ALL.iter().map(|p| (p.id(), p.label()))),
-    ]);
-    if !selection {
-        let row = check_param("selectedOnly", tl!("Export Selected Art Only"));
-        rows.push(if has_selection { row } else { row.enabled_when_in("selectedOnly", std::iter::empty::<FieldValue>()) });
-    }
-    rows.extend([
-        check_param("alterPaths", tl!("Alter Paths for Appearance")),
-        // Preserve Appearance always outlines type.
-        check_param("outlineText", tl!("Outline Text")).enabled_when("preserve", FieldValue::Text(Preserve::Editability.id().into())),
-        check_param("includeHatches", tl!("Include Fill Hatches")),
-        check_param("groupBlocks", tl!("Always Export Group as Block Reference")),
-    ]);
-    rows
-}
-
-/// Scale: 1 [unit] = [scale] Units (the `unit` and `scale` fields; DXF import reads them too). The row is disabled
-/// while the check box `disabled_when` names holds the value it gives.
-pub(crate) fn scale_param(disabled_when: Option<(&str, FieldValue)>) -> Param {
-    let row = Param::custom("scale", tl!("Scale:"), |ui, fields, _| {
-        let units: Vec<Entry<String>> =
-            Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(u.label().to_string(), tl!(u.label()))).collect();
-        let mut unit = fields.text("unit").map_or_else(|| Unit::Millimeters.label().to_string(), str::to_string);
-        let mut scale = Some(fields.number("scale").unwrap_or(1.0));
-        let (lo, hi) = (*vectorcraft_cad::SCALE_RANGE.start(), *vectorcraft_cad::SCALE_RANGE.end());
-        let shown = Row::new()
-            .show(ui, |ui, _| {
-                Text::new("1").show(ui);
-                Select::new(tl!("Unit"), Bind::bound(&mut unit), &units).show(ui);
-                Text::new("=").show(ui);
-                NumberField::new(tl!("Scale"), Bind::bound(&mut scale)).range(lo..=hi).show(ui);
-                Text::new(tl!("Units")).show(ui);
-            })
-            .output;
-        let scale = scale.unwrap_or(1.0);
-        if fields.text("unit") != Some(unit.as_str()) {
-            fields.set("unit", unit);
-        }
-        if fields.number("scale") != Some(scale) {
-            fields.set("scale", scale);
-        }
-        shown
-    })
-    .companions(["unit"]);
-    match disabled_when {
-        Some((key, FieldValue::Bool(v))) => row.enabled_when(key, FieldValue::Bool(!v)),
-        _ => row,
-    }
 }
 
 /// Open DXF Options for an export whose params (path, artboard choice, any DXF option) are
@@ -226,20 +79,16 @@ pub fn open_with(app: &mut VectorcraftApp, params: &Value, selection: bool) {
         fields.remove(BINARY);
     }
     if let Some(o) = params.as_object() {
-        if let Some(p) = o.get(PRESET).and_then(Value::as_str).and_then(DxfPreset::from_id) {
-            fields.extend(preset_fields(p));
-        }
-        fields.extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
+        fileio::dxf::merge_format_settings(if dwg { "dwg" } else { "dxf" }, &mut fields, o);
     }
     fields.insert("format".into(), json!(if dwg { "dwg" } else { "dxf" }));
-    let mut values = dialog_fields(&fields);
+    let mut values = form::fields_of(&dxf_kinds(), &fields);
     settle(&mut values);
     let has_selection = app.session.active().is_some_and(|st| !st.selection.is_empty());
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let dialog = HostedParamDialog::new(&ctx, KIND, values, move |fields| {
         settle(fields);
-        let note = fields.text("colors").and_then(ColorDepth::from_id) == Some(ColorDepth::True)
-            && fields.text("version").and_then(DxfVersion::from_id).unwrap_or_default() < DxfVersion::R2004;
+        let note = needs_color_note(fields);
         let heading = if dwg { tl!("DWG Options") } else { tl!("DXF Options") };
         ParamDialog::new(KIND, heading, rows(selection, has_selection, note, dwg)).values(Bind::bound(fields)).ok_label(tl!("Export").into()).below(
             |ui, fields| {

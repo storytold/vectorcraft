@@ -21,7 +21,6 @@
 //! document's), in Graph Design `name` (the name Rename gives), and in Column `columnType`, `each`
 //! and `fractions`. Setting `selected` to a name finds its library itself.
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -51,8 +50,9 @@ pub const DESIGN: &str = "graphDesign";
 pub const COLUMN: &str = "graphColumn";
 pub const MARKER: &str = "graphMarker";
 
-/// The design list, and the preview beside it or, in a narrow window, under it.
-const BESIDE: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
+/// The design list, and the preview beside it or, in a narrow window, under it. The list narrows before the preview's
+/// column, so the buttons there keep their whole names.
+const BESIDE: [ColumnWidth; 2] = [ColumnWidth::fill(1.0), ColumnWidth::Content];
 
 /// The rows the design list shows, empty or not, before it scrolls.
 const LIST_ROWS: u16 = 7;
@@ -682,7 +682,7 @@ fn blank() -> egui::ColorImage {
 /// `art` drawn on white at the preview's side.
 fn thumbnail(doc: &Document, art: &Node) -> egui::ColorImage {
     thread_local! {
-        static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
+        static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
     }
     RENDERER
         .with(|r| r.borrow_mut().render_node_thumbnail_words(doc, art, PREVIEW_PX, Some([255, 255, 255, 255])))
@@ -986,12 +986,14 @@ mod tests {
 
         let (app, _) = app_with_design();
         let mut panel = Panel::new(crate::testing::windowed(app), crate::tests::picks::dialogs);
-        panel.exact_window(egui::vec2(420.0, 1200.0));
         super::open_design(&mut panel.app()).unwrap();
-        for _ in 0..4 {
-            panel.frame();
+        for width in [380.0, 480.0, 420.0] {
+            panel.exact_window(egui::vec2(width, 1200.0));
+            for _ in 0..4 {
+                panel.frame();
+            }
+            panel.assert_whole(&[tl!("Rename"), tl!("Delete Design"), tl!("Paste Design"), tl!("Select Unused")], width);
         }
-        panel.assert_whole(&[tl!("Rename"), tl!("Delete Design"), tl!("Paste Design"), tl!("Select Unused")], 420.0);
         panel.click_role(tl!("Delete Design"), Role::BUTTON);
         panel.frame();
         assert_eq!(super::names(&panel.app()).unwrap(), [""; 0]);

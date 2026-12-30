@@ -54,6 +54,43 @@ fn a_dcs_file_places_as_one_linked_image_of_its_plates() {
 }
 
 #[test]
+fn a_dcs_relink_read_ahead_covers_the_plate_names_it_prepared() {
+    let dir = temp_dir("relink-plate-names");
+    let source = write(&dir, "pic.eps", &two_plates());
+    let replacement = write(&dir, "replacement.eps", &two_plates());
+    let mut s = session();
+    let ids = [0, 1].map(|_| {
+        let placed = s.execute("file.place", &json!({"path": source})).unwrap();
+        image_of(&s, &placed["ids"][0]).id
+    });
+    let rename = |s: &mut Session, id, to: &str| {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Image(im) = &mut doc.node_mut(id).unwrap().kind else { not_an_image() };
+        im.link.as_mut().unwrap().plate_names.insert("PANTONE 185 C".to_owned(), to.to_owned());
+    };
+    rename(&mut s, ids[0], "First Ink");
+    let calls = [json!({"ids": ids.map(|id| id.0), "path": replacement})];
+    let read = s.prepare_relink(&calls).unwrap().read().unwrap();
+    std::fs::remove_file(&replacement).unwrap();
+    s.hand_in_relink(Some(read));
+    let call = |id: NodeId| json!({"ids": [id.0], "path": replacement});
+    let reply = s.execute("links.relink", &call(ids[0])).unwrap();
+    assert_eq!(reply["relinked"], json!([ids[0].0]));
+    let doc = &s.doc().unwrap().doc;
+    let NodeKind::Image(im) = &doc.node(ids[0]).unwrap().kind else { not_an_image() };
+    assert_eq!(im.link.as_ref().unwrap().plate_names["PANTONE 185 C"], "First Ink");
+    let plates = doc.images[&im.key].separated().unwrap();
+    assert_eq!(plates.plates[1].name, "First Ink");
+    assert_eq!(plates.plates[1].data, [128, 0, 128, 0]);
+
+    rename(&mut s, ids[1], "Second Ink");
+    let reason = error(&mut s, "links.relink", call(ids[1]));
+    assert!(reason.contains("replacement.eps"), "{reason}");
+    let NodeKind::Image(im) = &s.doc().unwrap().doc.node(ids[1]).unwrap().kind else { not_an_image() };
+    assert_eq!(im.link.as_ref().unwrap().path, source);
+}
+
+#[test]
 fn a_dcs_file_is_never_opened_or_embedded() {
     let dir = temp_dir("refused");
     let bytes = two_plates();
@@ -625,12 +662,63 @@ fn the_link_watch_reads_the_link_again_when_only_a_plate_file_changes() {
     let mut s = session();
     let r = s.execute("file.place", &json!({ "path": path })).unwrap();
     let id = image_of(&s, &r["ids"][0]).id;
-    let files: Vec<String> = crate::link_watch::linked_files(&s.doc().unwrap().doc).into_iter().map(|(p, _)| p).collect();
+    let files = crate::link_watch::linked_files(s.doc().unwrap());
     assert!(files.iter().any(|p| p.ends_with("pic.C")), "the plate file is watched too: {files:?}");
     // The first look only remembers the files.
     assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([]));
     write(&dir, "pic.C", format!("{}% more\n", plate_eps([255, 255, 255, 0])).as_bytes());
     assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([id.0]));
+    let NodeKind::Image(im) = &s.doc().unwrap().doc.node(id).unwrap().kind else { not_an_image() };
+    assert_eq!(s.doc().unwrap().doc.images[&im.key].separated().unwrap().plates[0].data, [0, 0, 0, 255]);
+}
+
+/// A changed plate file that `links.update` read is no change for the next look. A later change of the plate file
+/// still counts.
+#[test]
+fn the_link_watch_leaves_out_a_plate_file_that_a_command_read() {
+    let dir = temp_dir("plate-watch-read");
+    write(&dir, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let path = write(&dir, "pic.eps", main.as_bytes());
+    let mut s = session();
+    let r = s.execute("file.place", &json!({ "path": path })).unwrap();
+    let id = image_of(&s, &r["ids"][0]).id;
+    assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([]));
+    write(&dir, "pic.C", format!("{}% more\n", plate_eps([255, 255, 255, 0])).as_bytes());
+    assert_eq!(s.execute("links.update", &json!({"ids": [id.0]})).unwrap()["updated"], json!([id.0]));
+    let steps = s.doc().unwrap().history.undo.len();
+    assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([]));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    write(&dir, "pic.C", format!("{}% even more\n", plate_eps([0, 0, 255, 255])).as_bytes());
+    assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([id.0]));
+}
+
+/// The plates of a DCS file found by its name beside the document are watched where they are now. A
+/// second DCS file of that folder that names the same plate file, and is away when the plate
+/// changes, is read again once it is back.
+#[test]
+fn the_link_watch_follows_the_plates_of_a_file_found_away_from_its_stored_path() {
+    let (old, dir) = (temp_dir("plate-watch-old"), temp_dir("plate-watch-moved"));
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let plate = plate_eps([0, 255, 255, 255]);
+    let mut s = session();
+    s.doc_mut().unwrap().path = Some(dir.join("doc.vectorcraft").to_string_lossy().into_owned());
+    write(&old, "pic.C", plate.as_bytes());
+    let mut place = |folder: &std::path::Path, name: &str| {
+        let path = write(folder, name, main.as_bytes());
+        let r = s.execute("file.place", &json!({ "path": path })).unwrap();
+        image_of(&s, &r["ids"][0]).id
+    };
+    let id = place(&old, "pic.eps");
+    write(&dir, "pic.C", plate.as_bytes());
+    let other = place(&dir, "other.eps");
+    std::fs::rename(old.join("pic.eps"), dir.join("pic.eps")).unwrap();
+    assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([]));
+    std::fs::rename(dir.join("other.eps"), dir.join("away.eps")).unwrap();
+    write(&dir, "pic.C", format!("{}% more\n", plate_eps([255, 255, 255, 0])).as_bytes());
+    assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([id.0]));
+    std::fs::rename(dir.join("away.eps"), dir.join("other.eps")).unwrap();
+    assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([other.0]));
     let NodeKind::Image(im) = &s.doc().unwrap().doc.node(id).unwrap().kind else { not_an_image() };
     assert_eq!(s.doc().unwrap().doc.images[&im.key].separated().unwrap().plates[0].data, [0, 0, 0, 255]);
 }

@@ -4,18 +4,19 @@
 //! switches and are saved with the preferences).
 //!
 //! Fields: `width`, `height` (points), `angle` (degrees), `intensity` (%), `usePressure`;
-//! `detail` (1–10); `simplify` (1–100) and `simplifyOn` (Warp, Twirl, Pucker, Bloat); `rate`
+//! `detail` (1–10); `simplify` (0–100) and `simplifyOn` (Warp, Twirl, Pucker, Bloat); `rate`
 //! (Twirl, −180–180°); `complexity` (0–15), `affectAnchors`, `affectIn`, `affectOut` (Scallop,
 //! Crystallize, Wrinkle); `horizontal`, `vertical` (Wrinkle, %); `showBrush`.
 
 use craft::ui::contract::Bind;
-use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::patterns::form_dialogs::{FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Map, Value, json};
 use vectorcraft_tools::distort::liquify::LiquifyKind;
 
-use super::{form, host, tool_options};
+use super::tool_options::{self, ToolRows};
+use super::{form, host};
 use crate::VectorcraftApp;
 
 /// The dialog kind of the Liquify Tool Options.
@@ -82,7 +83,7 @@ fn params(k: LiquifyKind, lengths: LengthUnits) -> Vec<Param> {
     rows.push(slider("detail", tl!("Detail:"), (1.0, 10.0, 2.0), UnitKind::Times));
     if k.simplifies() {
         rows.push(check("simplifyOn", tl!("Simplify"), true));
-        rows.push(slider("simplify", tl!("Simplify:"), (1.0, 100.0, 50.0), UnitKind::Times).enabled_when("simplifyOn", true));
+        rows.push(slider("simplify", tl!("Simplify:"), (0.0, 100.0, 50.0), UnitKind::Times).enabled_when("simplifyOn", true));
     } else {
         rows.push(check("affectAnchors", tl!("Anchor Points"), true));
         rows.push(check("affectIn", tl!("In Tangent Handles"), false));
@@ -91,13 +92,12 @@ fn params(k: LiquifyKind, lengths: LengthUnits) -> Vec<Param> {
     rows.push(check("showBrush", tl!("Show Brush Size"), true));
     let hint = crate::i18n::fmt(tl!("{shortcut} with the tool sizes the brush"), &[("shortcut", crate::keymap::chord_text("Alt+Drag").as_str())]);
     rows.push(Param::read_only_text("hint", "", hint).full_width());
-    form::paired(rows, &[("width", "height"), ("angle", "intensity"), ("affectIn", "affectOut")])
+    rows
 }
 
-/// Open the options of Liquify tool `tool` with its current values.
-pub fn open(app: &mut VectorcraftApp, tool: &str) -> Result<Value, String> {
-    let k = LiquifyKind::parse(tool).ok_or_else(|| format!("`{tool}` isn't a Liquify tool"))?;
-    let params = params(k, crate::canvas::general_lengths(app)); // PLAN: assumed path of cv.B5b
+/// The option rows of Liquify tool `k` with their current values.
+fn rows(app: &VectorcraftApp, k: LiquifyKind) -> ToolRows {
+    let params = params(k, crate::canvas::general_lengths(app));
     let o = app.session().tool_options_of(k.id());
     let mut values: Map<String, Value> = KEYS.iter().filter_map(|key| Some((key.to_string(), o.get(*key)?.clone()))).collect();
     for key in PERCENT {
@@ -106,18 +106,58 @@ pub fn open(app: &mut VectorcraftApp, tool: &str) -> Result<Value, String> {
         }
     }
     let fields = form::fields_of(&params, &values);
+    ToolRows::new(params, fields, save)
+}
+
+/// The Liquify option rows for Properties. Percentage sliders display whole numbers and hold the exact saved values
+/// until edited.
+pub fn panel_rows(app: &VectorcraftApp, k: LiquifyKind) -> ToolRows {
+    let mut rows = rows(app, k);
+    hold_exact_percentages(app, k, &mut rows, |row| matches!(row.kind, ParamKind::Range { .. }));
+    rows
+}
+
+/// Makes the percentage rows that `held` picks hold the exact saved values, so typing the whole number that a row shows
+/// for a fraction is an edit.
+fn hold_exact_percentages(app: &VectorcraftApp, k: LiquifyKind, rows: &mut ToolRows, held: impl Fn(&Param) -> bool) {
+    let options = app.session().tool_options_of(k.id());
+    for row in &mut rows.params {
+        if PERCENT.contains(&row.key.as_str())
+            && held(row)
+            && let Some(value) = options[&row.key].as_f64()
+        {
+            rows.fields.set(row.key.as_str(), FieldValue::Number(value * 100.0));
+            if matches!(row.kind, ParamKind::Range { .. }) {
+                *row = row.clone().decimals(0).range_edit_target((row.key.as_str(), value.to_bits()));
+            }
+        }
+    }
+}
+
+/// Sets the options of Liquify tool `tool` to the rows' `values`.
+fn save(app: &mut VectorcraftApp, tool: &str, mut values: Map<String, Value>) -> Result<(), String> {
+    for key in PERCENT {
+        if let Some(v) = values.get(key).and_then(Value::as_f64) {
+            values.insert(key.into(), json!(v / 100.0));
+        }
+    }
+    tool_options::set_options(app, tool, values)
+}
+
+/// Open the options of Liquify tool `tool` with its current values.
+pub fn open(app: &mut VectorcraftApp, tool: &str) -> Result<Value, String> {
+    let k = LiquifyKind::parse(tool).ok_or_else(|| format!("`{tool}` isn't a Liquify tool"))?;
+    let mut rows = rows(app, k);
+    hold_exact_percentages(app, k, &mut rows, |_| true);
+    let ToolRows { params, fields, save, .. } = rows;
+    let params = form::paired(params, &[("width", "height"), ("angle", "intensity"), ("affectIn", "affectOut")]);
     let opened = form::json_of(&params, &fields);
     let title = crate::i18n::fmt(tl!("{tool} Tool Options"), &[("tool", tl!(k.label()))]);
     let shown = params.clone();
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
         let mut values = form::json_of(&params, &result.fields);
         values.retain(|key, value| opened.get(key) != Some(value));
-        for key in PERCENT {
-            if let Some(v) = values.get(key).and_then(Value::as_f64) {
-                values.insert(key.into(), json!(v / 100.0));
-            }
-        }
-        tool_options::set_options(app, k.id(), values)
+        save(app, k.id(), values)
     };
     let opened = app.ui_ctx().and_then(|ctx| {
         let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |f| ParamDialog::new(KIND, title.clone(), shown.clone()).values(Bind::bound(f)));

@@ -773,6 +773,9 @@ pub const DEFAULT_FILLED_LINE_WIDTH: f64 = 3.0;
 pub const MIN_FILLED_LINE_WIDTH: f64 = 0.01;
 pub const MAX_FILLED_LINE_WIDTH: f64 = 1000.0;
 
+/// Most data points, rows times series, of a graph that Draw Filled Lines draws with bands.
+const FILLED_LINE_BUDGET: usize = 20_000;
+
 /// The weight of the black outline Draw Filled Lines draws around each band, in points.
 pub const FILLED_LINE_OUTLINE_WIDTH: f64 = 0.25;
 
@@ -863,6 +866,12 @@ impl GraphSpec {
     pub fn filled_line_width(&self) -> f64 {
         self.line_width.filter(|w| (MIN_FILLED_LINE_WIDTH..=MAX_FILLED_LINE_WIDTH).contains(w)).unwrap_or(DEFAULT_FILLED_LINE_WIDTH)
     }
+
+    /// Whether Draw Filled Lines is on and the table has no more than [`FILLED_LINE_BUDGET`] data points. The graph draws
+    /// thin lines otherwise.
+    pub fn draws_filled_lines(&self) -> bool {
+        self.filled_lines && self.rows.len().saturating_mul(self.series_count()) <= FILLED_LINE_BUDGET
+    }
 }
 
 /// Edge-to-Edge Lines for a graph saved before the option existed: on, as it was drawn then.
@@ -947,33 +956,45 @@ impl GraphSpec {
     /// misread as one.
     pub fn to_csv(&self) -> String {
         let cells = self.cells();
-        let width = cells.iter().map(Vec::len).max().unwrap_or(0).max(self.series.len());
-        let mut out = String::from(",");
-        // Quote a label holding a separator, quote or line break (inner quotes doubled), or one with
-        // surrounding spaces; `always` also quotes blank and numeric labels so they stay labels.
-        let field = |c: &str, always: bool| {
-            let special = c.contains([',', '\t', '"', '\n', '\r']) || c != c.trim();
-            if special || (always && (c.trim().is_empty() || c.trim().parse::<f64>().is_ok())) {
-                format!("\"{}\"", c.replace('"', "\"\""))
-            } else {
-                c.to_string()
-            }
-        };
-        out.push_str(&(0..width).map(|s| field(self.series.get(s).map(String::as_str).unwrap_or_default(), false)).collect::<Vec<_>>().join(","));
-        out.push('\n');
-        let labelled = !self.categories.is_empty();
-        for (i, r) in cells.iter().enumerate() {
-            if labelled {
-                out.push_str(&field(self.categories.get(i).map(String::as_str).unwrap_or_default(), true));
-                out.push(',');
-            }
-            let line = r.iter().map(|v| v.map(|v| v.to_string()).unwrap_or_default()).collect::<Vec<_>>().join(",");
-            // A lone blank value would be an empty line, which readers skip; a quoted empty field keeps the row.
-            out.push_str(if line.is_empty() && !labelled { "\"\"" } else { &line });
+        let mut out = String::new();
+        for line in csv_lines(&self.series, &self.categories, &cells) {
+            out.push_str(&line);
             out.push('\n');
         }
         out
     }
+}
+
+/// The lines of the CSV that [`GraphSpec::to_csv`] writes for `series`, `categories` and `cells`, without their line
+/// breaks. Each row is as long as the longest one.
+fn csv_lines(series: &[String], categories: &[String], cells: &[Vec<Option<f64>>]) -> impl Iterator<Item = String> {
+    // Quote a label holding a separator, quote or line break (inner quotes doubled), or one with
+    // surrounding spaces; `always` also quotes blank and numeric labels so they stay labels.
+    let field = |c: &str, always: bool| {
+        let special = c.contains([',', '\t', '"', '\n', '\r']) || c != c.trim();
+        if special || (always && (c.trim().is_empty() || c.trim().parse::<f64>().is_ok())) {
+            format!("\"{}\"", c.replace('"', "\"\""))
+        } else {
+            c.to_string()
+        }
+    };
+    let width = cells.iter().map(Vec::len).max().unwrap_or(0);
+    let names = (0..width.max(series.len())).map(|s| field(series.get(s).map(String::as_str).unwrap_or_default(), false));
+    let header = format!(",{}", names.collect::<Vec<_>>().join(","));
+    let labelled = !categories.is_empty();
+    let rows = cells.iter().enumerate().map(move |(i, r)| {
+        let value = |s: usize| r.get(s).copied().flatten().map(|v| v.to_string()).unwrap_or_default();
+        let line = (0..width).map(value).collect::<Vec<_>>().join(",");
+        if labelled {
+            format!("{},{line}", field(categories.get(i).map(String::as_str).unwrap_or_default(), true))
+        } else if line.is_empty() {
+            // A lone blank value would be an empty line, which readers skip; a quoted empty field keeps the row.
+            "\"\"".to_string()
+        } else {
+            line
+        }
+    });
+    std::iter::once(header).chain(rows)
 }
 
 /// One CSV cell: its text, and whether it was in straight quotes (a quoted number is a label, not a value).
@@ -1074,6 +1095,17 @@ pub fn drop_blank_data(series: &mut Vec<String>, categories: &mut Vec<String>, r
     rows.retain(|_| kept.next().copied().unwrap_or(false));
     let mut kept = keep.iter();
     categories.retain(|_| kept.next().copied().unwrap_or(false));
+}
+
+/// Whether a graph given the data `csv` holds `held`, a graph's data as [`GraphSpec::to_csv`] writes it. A graph keeps
+/// neither blank data ([`drop_blank_data`]) nor cells past [`MAX_GRAPH_CATEGORIES`] rows and [`MAX_GRAPH_SERIES`]
+/// series. The lines are compared up to the first one that differs.
+pub(crate) fn csv_gives(csv: &str, held: &str) -> bool {
+    let (mut series, mut categories, mut rows) = parse_csv(csv);
+    rows.truncate(MAX_GRAPH_CATEGORIES);
+    rows.iter_mut().for_each(|r| r.truncate(MAX_GRAPH_SERIES));
+    drop_blank_data(&mut series, &mut categories, &mut rows);
+    csv_lines(&series, &categories, &rows).try_fold(held, |rest, line| rest.strip_prefix(line.as_str())?.strip_prefix('\n')) == Some("")
 }
 
 /// The data set value of a graph variable that holds `series`, `categories` and `rows`: their CSV as

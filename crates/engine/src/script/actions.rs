@@ -91,6 +91,7 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
             }));
         }
     }
+    let mut art = crate::action_art::ActionArt::default();
     for s in &p.steps {
         // A run asked to stop runs no further step; the realm ends it at its next instruction and
         // puts the documents back.
@@ -125,11 +126,11 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         let outer = h.session.borrow_mut().set_replaying(true);
         // A save step that writes no file fails, as when the panel plays the action.
         let roots = s.no_files.then(crate::file_access::AutomationRoots::none);
-        let r = crate::file_access::confine(roots.as_ref(), || command_value(h, &s.id, &params)).and_then(|(_, reply)| {
-            match save_without_file(&s.id, &reply) {
-                Some(reason) => Err(HostError::Error(reason.to_string())),
-                None => Ok(()),
-            }
+        let step_art = art.prepare(&h.session.borrow(), &s.id, &mut params);
+        let r = step_art.map_err(HostError::Error).and_then(|step_art| {
+            let (_, reply) = crate::file_access::confine(roots.as_ref(), || command_value(h, &s.id, &params))?;
+            art.ran(&h.session.borrow(), &s.id, &step_art);
+            save_without_file(&s.id, &reply).map_or(Ok(()), |reason| Err(HostError::Error(reason.to_string())))
         });
         h.session.borrow_mut().set_replaying(outer);
         super::dom::forget_removed(h)?;

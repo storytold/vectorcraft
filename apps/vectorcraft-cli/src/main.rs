@@ -51,6 +51,11 @@ macro_rules! errln {
 /// closed-app choice and the agent folders the app saved.
 #[path = "../../vectorcraft/src/agent_settings.rs"]
 mod agent_settings;
+/// The desktop app's limit on glibc's memory arenas, shared: a long MCP session keeps less
+/// memory that it has freed.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "../../vectorcraft/src/linux_malloc.rs"]
+mod linux_malloc;
 /// The desktop app's CoreText font lister, shared: exports and MCP find the same fonts.
 #[cfg(target_os = "macos")]
 #[path = "../../vectorcraft/src/mac_fonts.rs"]
@@ -253,6 +258,9 @@ fn main() -> ExitCode {
     // DWG drawings open through that copy, so a damaged file can't end this process.
     vectorcraft_engine::dwg::use_own_worker();
     vectorcraft_render::follow_installed_memory();
+    // Before any thread starts: glibc's limit on memory arenas.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    linux_malloc::install();
     // Before the first render: the cores the process may run on.
     #[cfg(windows)]
     windows_cores::install();

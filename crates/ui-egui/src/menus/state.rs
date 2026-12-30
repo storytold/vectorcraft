@@ -2,6 +2,7 @@ use super::run::{normalize_panel, opt_bool, toolbar_double, toolbar_panel};
 use super::slots::{perspective_grid, recent_font_slot, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
 use super::{Brightness, Value, VectorcraftApp};
 use crate::i18n::LangExt as _;
+use crate::panels::action_studio;
 use craft::keymap::{Chord, CommandRef};
 use craft::ui::runtime::commands;
 
@@ -81,6 +82,11 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         id if let Some(option) = super::smart_guides::option(id) => option.is_on(&app.session.prefs),
         // With no set named, as on a toolbar button, the command asks for one and has no check.
         super::smart_guides::ANGLES if p.get("angles").is_some() => super::smart_guides::is_angle_set(&app.session.prefs, p),
+        id if p.get("angle").is_some()
+            && let Some(step) = super::smart_guides::step(id) =>
+        {
+            super::smart_guides::is_step(&app.session.prefs, step, p)
+        }
         "edit.autoSpellCheck" => v.auto_spell_check,
         "view.snapToGrid" => v.snap_to_grid,
         "view.snapToPoint" => v.snap_to_point,
@@ -479,6 +485,9 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
     if id == "ui.expandDialog" {
         return expand_dialog_off(app);
     }
+    if id == action_studio::REPLAY && document_shown(app) {
+        return action_studio::replay_off_reason(app).map(Some);
+    }
     (!ui_enabled(app, id, || document_shown(app))).then_some(None)
 }
 
@@ -514,7 +523,9 @@ fn expand_dialog_off(app: &VectorcraftApp) -> Option<Option<String>> {
 fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> bool) -> bool {
     match id {
         // Presentation Mode shows no panel.
-        "window.panel" | "ui.threeDMaterials" => app.ui.screen_mode < 3,
+        "window.panel" | "ui.threeDMaterials" | action_studio::OPEN_PANEL => app.ui.screen_mode < 3,
+        action_studio::PLAY_ENTRY => document_shown() && !action_studio::still_playing(app),
+        action_studio::REPLAY | action_studio::TOGGLE_RECORDING | action_studio::LIMIT => document_shown(),
         // Save is off for a clean document that already has its own file.
         "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || crate::unsaved::has_unsaved_changes(app, d)),
         // Also with no type selected, for new type.
@@ -593,7 +604,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
             document_shown()
                 && app.last_pathfinder.as_ref().is_some_and(|op| {
                     let min = crate::panels::pathfinder::minimum_operands(op);
-                    crate::panels::pathfinder::operands(app) >= min
+                    crate::panels::pathfinder::operands_for(app, op) >= min
                 })
         }
         "file.export.pdf" | "ui.savePdfDialog" | "ui.fileInfoDialog" => app.session.active().is_some(),
@@ -649,7 +660,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "file.saveForWeb.browser" | "file.export.svg.browser" => app.session.active().is_some() && !crate::io::is_web(app),
         // The web saves by downloading: it makes no automatic saves.
         "file.saveToFileAutomatically" => !crate::io::is_web(app),
-        "type.addSessionFonts" => crate::io::is_web(app),
+        "type.addSessionFonts" | crate::dialogs::added_fonts::COMMAND => crate::io::is_web(app),
         "file.exportSelection" | "file.exportSelectionMultiple" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.collectForExport" => document_shown(),
         // On with no document open, as they were; off while the Home screen covers one.

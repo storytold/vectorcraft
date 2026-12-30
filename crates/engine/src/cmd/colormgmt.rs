@@ -19,6 +19,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, ColorSettings, Intent, Model, Policy, ProofTarget};
 use vectorcraft_color::recolor::Neutral;
+use vectorcraft_color::swatch::InkColor;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::ColorMode;
 use vectorcraft_doc::dimension::DimensionInk;
@@ -233,7 +234,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Overprint Black…",
             ["Edit", "Edit Colors"],
             None,
-            "{remove?: false, percentage?: 100, fill?: true, stroke?: true, includeCmyBlacks?: false, includeSpotBlacks?: false, ids?} make the black fills and/or strokes of the selection (or ids; groups: their contents; type: its characters; a grayscale or 1-bit image colorized by paint.setFill: its color, as a fill) overprint, or stop (remove). Black: K ≥ percentage with no C, M or Y (any with includeCmyBlacks), not linked to a spot swatch (unless includeSpotBlacks); a gradient is black when every stop is → {changed: objects}",
+            "{remove?: false, percentage?: 0..100 (100), fill?: true, stroke?: true, includeCmyBlacks?: false, includeSpotBlacks?: false, ids?} make the black fills and/or strokes of the selection (or ids; groups: their contents; type: its characters; a grayscale or 1-bit image colorized by paint.setFill: its color, as a fill) overprint, or stop (remove). Black: K ≥ percentage with no C, M or Y (any with includeCmyBlacks), not linked to a spot swatch (unless includeSpotBlacks); a gradient is black when every stop is → {changed: objects}",
             has_doc,
             super::overprint::overprint_black
         ),
@@ -300,10 +301,20 @@ fn touch_all(s: &mut Session) {
     }
 }
 
+/// Record the color settings that the previews in the open documents were made with, before a change
+/// of the settings or of a profile ([`super::place::document::note_previews`]).
+fn note_open_previews(s: &Session) {
+    s.docs.iter().for_each(|d| super::place::document::note_previews(&d.doc));
+}
+
 /// Make the active settings the working settings with the profiles the front document is assigned
 /// in place of the working spaces (none, or no document open: the working spaces). The open
 /// documents redraw when the active settings change.
 pub(crate) fn use_front_profiles(s: &mut Session) {
+    // Before an edit of an opened document gives it other colors.
+    if let Some(d) = s.active() {
+        super::place::document::note_previews(&d.doc);
+    }
     let (rgb, cmyk) = s.active().map(|d| doc_profiles(&d.doc)).unwrap_or_default();
     if cms::use_document_profiles(rgb.as_deref(), cmyk.as_deref()) {
         touch_all(s);
@@ -339,6 +350,7 @@ fn color_settings(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("`{name}` is carried by an open document: load its file with color.loadProfile to use it as a working space")));
     }
     if st != before {
+        note_open_previews(s);
         cms::set_active(&st).map_err(|e| bad(C, e.to_string()))?;
         // Saved for the next start when the app attached a settings file (#6335).
         s.store_color_settings(&st);
@@ -354,6 +366,7 @@ fn load_profile(s: &mut Session, p: &Value) -> Result<Value> {
     let path = text_param(p, "path", C)?.ok_or_else(|| bad(C, "missing `path`"))?;
     crate::file_access::check_read(path).map_err(EngineError::Other)?;
     let bytes = crate::store::read_capped(std::path::Path::new(path), crate::store::MAX_PROFILE_FILE).map_err(|e| bad(C, format!("{path}: {e}")))?;
+    note_open_previews(s);
     let working = cms::working_settings();
     let info = cms::register_icc_for_working_spaces(&bytes, &working).map_err(|e| bad(C, e.to_string()))?;
     // The bytes are kept, not the path: the file may move or go away.
@@ -390,6 +403,7 @@ fn remove_profile(s: &mut Session, p: &Value) -> Result<Value> {
     if working.rgb == name || working.cmyk == name {
         return Err(bad(C, format!("`{name}` is a working space: choose another with edit.colorSettings first")));
     }
+    note_open_previews(s);
     let active = cms::active_settings();
     if !cms::unregister_icc(&info.name) {
         return Err(bad(C, format!("no profile named `{name}`")));
@@ -597,7 +611,7 @@ fn convert_new_art_colors(s: &mut Session, mode: ColorMode, intent: Option<Inten
     let d = &s.doc()?.doc;
     let bases = global_bases(d);
     let conv = mode_converter(mode, intent, grays);
-    let mut f = |col: &Color, link: proof::Link| mode_color(col, link, &bases, &conv);
+    let mut f = |col: &Color, link: proof::Link, plated| mode_color(col, link, plated, &bases, &conv);
     for (fill, paint) in [(true, &mut s.paint.fill), (false, &mut s.paint.stroke)] {
         let before = paint.clone();
         map_paint_colors(paint, &mut f);
@@ -645,33 +659,32 @@ fn mode_converter(mode: ColorMode, intent: Option<Intent>, grays: Grays) -> impl
     }
 }
 
-/// The name and color of each global swatch of `d`, for [`mode_color`].
-fn global_bases(d: &vectorcraft_doc::Document) -> BTreeMap<String, Color> {
+struct SwatchBase {
+    ink: InkColor,
+    spot: bool,
+}
+
+/// The name of each global swatch of `d`, the ink its links show, and whether it prints as a spot ink.
+fn global_bases(d: &vectorcraft_doc::Document) -> BTreeMap<String, SwatchBase> {
     let mut first = BTreeMap::new();
     for w in d.swatches_iter() {
         // An ineligible first record still shadows a later global solid of the same name.
         first.entry(w.name.as_str()).or_insert(w);
     }
-    first
-        .into_values()
-        .filter_map(|w| {
-            if !w.global {
-                return None;
-            }
-            let Paint::Solid { color, swatch: None, .. } = &w.paint else { return None };
-            Some((w.name.clone(), d.linked_color(*color, w.spot)))
-        })
-        .collect()
+    first.into_values().filter_map(|w| Some((w.name.clone(), SwatchBase { ink: d.own_ink(w)?, spot: w.spot }))).collect()
 }
 
-/// The color Document Color Mode gives `col` (swatch link `link`): a tint of a global swatch in
-/// `bases` (already converted) is that swatch's color at its tint; any other color goes through
-/// `conv` ([`mode_converter`]).
-fn mode_color(col: &Color, link: proof::Link, bases: &BTreeMap<String, Color>, conv: &dyn Fn(&Color) -> Color) -> Color {
-    match link.and_then(|(name, tint)| Some((bases.get(name)?, tint))) {
-        Some((base, tint)) if tint < 1.0 => base.tinted(tint),
-        _ => conv(col),
-    }
+/// The converted swatch tint, if it supplies the color. A spot stop with process plates has its own mix color.
+fn converted_tint(link: proof::Link, plated: bool, bases: &BTreeMap<String, SwatchBase>) -> Option<Color> {
+    let (name, tint) = link?;
+    let base = bases.get(name)?;
+    (tint < 1.0 && !(plated && base.spot)).then(|| base.ink.tinted(tint))
+}
+
+/// The color Document Color Mode gives `col` (swatch link `link`, `plated` for a stop with process plates): the tint of
+/// its converted swatch ([`converted_tint`]), or else `conv` of the color itself ([`mode_converter`]).
+fn mode_color(col: &Color, link: proof::Link, plated: bool, bases: &BTreeMap<String, SwatchBase>, conv: &dyn Fn(&Color) -> Color) -> Color {
+    converted_tint(link, plated, bases).unwrap_or_else(|| conv(col))
 }
 
 /// Put `d` in color `mode` and, with `convert`, convert every color of its art (opacity masks,
@@ -695,15 +708,26 @@ pub(crate) fn set_color_mode(d: &mut vectorcraft_doc::Document, mode: ColorMode,
         return 0;
     }
     let conv = mode_converter(mode, intent, grays);
-    let changed = convert_colors(d, &conv, initialize_dimension_inks);
+    let changed = convert_colors(d, &conv, &|c| *c, initialize_dimension_inks);
     convert_style_colors(d, &conv);
     convert_normal_character_color(d, &conv);
     changed
 }
 
-/// Every color of `d` that [`set_color_mode`] converts, converted with `conv` → how many colors of
-/// the art changed, as [`set_color_mode`] counts them.
-fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Color, initialize_dimension_inks: bool) -> usize {
+/// Convert art and resources with `conv` and their RGB tint sources with `tint_rgb`.
+/// Return the number of art colors changed.
+fn convert_colors(
+    d: &mut vectorcraft_doc::Document,
+    conv: &dyn Fn(&Color) -> Color,
+    tint_rgb: &dyn Fn(&Color) -> Color,
+    initialize_dimension_inks: bool,
+) -> usize {
+    // The inks whose tints are mixed from an RGB color, which follows their converted CMYK color.
+    let sourced: BTreeMap<String, Color> = if d.tint_sources.is_empty() {
+        BTreeMap::new()
+    } else {
+        global_bases(d).into_iter().filter_map(|(name, base)| Some((name, base.ink.tints?))).collect()
+    };
     for sw in d.swatches_iter_mut() {
         match &mut sw.paint {
             Paint::Solid { color, .. } => *color = conv(color),
@@ -720,13 +744,16 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
             _ => {}
         }
     }
-    // Tints are their converted swatch's colour at their tint (exact ink percentages).
+    for (name, ink) in &sourced {
+        d.set_tint_source(name, tint_rgb(ink));
+    }
+    // Tints use the converted swatch's color at their ink percentage.
     let bases = global_bases(d);
     let mut brushes = vectorcraft_brush::library(d);
     let brush_colors = brush_art_colors(&brushes);
     let changed = std::cell::Cell::new(0usize);
-    let mut count = |col: &Color, link: proof::Link| {
-        let n = mode_color(col, link, &bases, &conv);
+    let mut count = |col: &Color, link: proof::Link, plated| {
+        let n = mode_color(col, link, plated, &bases, conv);
         if n != *col {
             changed.set(changed.get() + 1);
         }
@@ -769,8 +796,8 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
         for art in b.art_mut() {
             let inks_changed = map_art_colors(
                 art,
-                &mut |col: &Color, link: proof::Link| {
-                    let n = count(col, link);
+                &mut |col: &Color, link: proof::Link, plated| {
+                    let n = count(col, link, plated);
                     if new_key.is_none() && old_key.is_some_and(|k| matches_key(col, &k)) {
                         new_key = Some(n);
                     }
@@ -801,15 +828,47 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
     if brush_metadata_changed.get() || changed.get() > in_styles {
         vectorcraft_brush::store(d, &brushes);
     }
-    // This pass gives tint swatches their converted swatch's color at their tint; the passes above already did the same for the art's tints.
-    d.map_solid_paints(&mut |c, link, tint| match link.as_ref().and_then(|name| bases.get(name)) {
-        Some(base) if *tint < 1.0 => {
-            *c = base.tinted(*tint);
+    // This pass sets the colors of linked tints in swatches and keeps spot mixes at their converted color.
+    let mut tinted = |c: &mut Color, link: &mut Option<String>, tint: &mut f32| {
+        if let Some(color) = converted_tint(link.as_deref().map(|name| (name, *tint)), false, &bases) {
+            *c = color;
             true
+        } else {
+            false
         }
-        _ => false,
+    };
+    d.map_paints(&mut |p| {
+        let mut p = matches!(p, Paint::Solid { .. } | Paint::Gradient(_)).then(|| p.clone())?;
+        p.map_links_mixing(&mut tinted, &|stop| converted_tint(stop.swatch.as_deref().map(|name| (name, stop.tint)), true, &bases)).then_some(p)
     });
+    // The gradient stops of these inks mix their tints from the same color.
+    if !sourced.is_empty() {
+        super::swatch::map_all_paints(d, &mut |p| {
+            let mut p = matches!(p, Paint::Gradient(_)).then(|| p.clone())?;
+            source_stops(&mut p, &bases).then_some(p)
+        });
+    }
     in_art
+}
+
+/// Give the gradient stops of `p` that are linked to one of `bases` the source of its tints
+/// ([`InkColor::stop_source`]) → whether one changed. A tint that had a source takes the converted ink's
+/// color at that tint, in a gradient swatch as in the art.
+fn source_stops(p: &mut Paint, bases: &BTreeMap<String, SwatchBase>) -> bool {
+    let Paint::Gradient(g) = p else { return false };
+    let mut changed = false;
+    for stop in &mut g.gradient.stops {
+        let Some(base) = stop.swatch.as_ref().and_then(|name| bases.get(name)) else { continue };
+        if stop.tints.is_some() && stop.tint < 1.0 && !(stop.plates.is_some() && base.spot) {
+            let color = base.ink.tinted(stop.tint);
+            changed |= stop.color != color;
+            stop.color = color;
+        }
+        let source = base.ink.stop_source(stop);
+        changed |= stop.tints != source;
+        stop.tints = source;
+    }
+    changed
 }
 
 /// Apply the color management policies of Edit → Color Settings to `d`, a document being opened:
@@ -1140,7 +1199,7 @@ pub(crate) fn apply_open_policies_choosing(
             Color::Cmyk { .. } if cmyk_on => convert_profile_inks(&source, &dest, c, intent, &bpc_skipped),
             _ => *c,
         };
-        convert_colors(d, &conv, false);
+        convert_colors(d, &conv, &conv, false);
         convert_setting_colors(d, &conv);
         if bpc_skipped.get() {
             notes.push(CMYK_BPC_WARNING.into());
@@ -1157,8 +1216,13 @@ pub(crate) fn apply_open_policies_choosing(
 
 /// The colors of `d`'s art and resources ([`convert_colors`]) and of its character and paragraph
 /// styles, converted with `conv`; not its artboards' backgrounds or Document Setup's colors.
-pub(crate) fn convert_art_and_style_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Color, initialize_dimension_inks: bool) {
-    convert_colors(d, conv, initialize_dimension_inks);
+pub(crate) fn convert_art_and_style_colors(
+    d: &mut vectorcraft_doc::Document,
+    conv: &dyn Fn(&Color) -> Color,
+    tint_rgb: &dyn Fn(&Color) -> Color,
+    initialize_dimension_inks: bool,
+) {
+    convert_colors(d, conv, tint_rgb, initialize_dimension_inks);
     convert_style_colors(d, conv);
 }
 
@@ -1172,12 +1236,12 @@ pub(crate) fn place_colors(d: &vectorcraft_doc::Document, src: &mut vectorcraft_
     let conv = |c: &Color| super::paint::stored_color(Some(&store), *c);
     let original_brushes = vectorcraft_brush::library(src);
     let layers = std::mem::take(&mut src.layers);
-    convert_art_and_style_colors(src, &conv, true);
+    convert_art_and_style_colors(src, &conv, &|c| *c, true);
     src.layers = layers;
     let bases = global_bases(src);
     let brush_colors = brush_art_colors(&original_brushes);
     for n in nodes {
-        map_art_colors(n, &mut |c, link| mode_color(c, link, &bases, &conv), &conv, &brush_colors, true);
+        map_art_colors(n, &mut |c, link, plated| mode_color(c, link, plated, &bases, &conv), &conv, &brush_colors, true);
     }
 }
 
@@ -1320,14 +1384,12 @@ pub(crate) fn paste_mismatches(clip: &super::clipboard::Clipboard, d: &vectorcra
     };
     // Which models the pasted colors use.
     let seen = std::cell::Cell::new((false, false));
-    let _ = clip.with_colors(
-        &|c: &Color| {
-            let (rgb, cmyk) = seen.get();
-            seen.set((rgb || matches!(c, Color::Rgb { .. }), cmyk || matches!(c, Color::Cmyk { .. })));
-            *c
-        },
-        false,
-    );
+    let scan = |c: &Color| {
+        let (rgb, cmyk) = seen.get();
+        seen.set((rgb || matches!(c, Color::Rgb { .. }), cmyk || matches!(c, Color::Cmyk { .. })));
+        *c
+    };
+    let _ = clip.with_colors(&scan, &scan, false);
     let (rgb, cmyk) = seen.get();
     out.retain(|m| if m.model == ColorMode::Rgb { rgb } else { cmyk });
     out
@@ -1380,15 +1442,16 @@ pub(crate) fn paste_profiles(
     let dest = doc_cms(d);
     let intent = cms::working_settings().intent;
     let bpc_skipped = Cell::new(false);
+    let tint_rgb = |c: &Color| source.as_ref().filter(|_| rgb_on).map_or(*c, |from| from.convert_into(&dest, c, intent));
     let conv = |c: &Color| {
         let c = match (c, &source) {
-            (Color::Rgb { .. }, Some(from)) if rgb_on => from.convert_into(&dest, c, intent),
+            (Color::Rgb { .. }, _) => tint_rgb(c),
             (Color::Cmyk { .. }, Some(from)) if cmyk_on => convert_profile_inks(from, &dest, c, intent, &bpc_skipped),
             _ => *c,
         };
         super::paint::stored_color(store.as_ref(), c)
     };
-    let mut converted = clip.with_colors(&conv, store.is_some());
+    let mut converted = clip.with_colors(&conv, &tint_rgb, store.is_some());
     if bpc_skipped.get()
         && let Some(line) = report.iter_mut().find(|line| line["model"] == "cmyk")
     {
@@ -1432,7 +1495,7 @@ fn convert_style_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color)
     // A tint of a global swatch is the converted swatch's color at its tint, which
     // [`convert_colors`] already gave it.
     let bases = global_bases(d);
-    let mut f = |c: &Color, link: proof::Link| mode_color(c, link, &bases, conv);
+    let mut f = |c: &Color, link: proof::Link, plated| mode_color(c, link, plated, &bases, conv);
     for styles in [&mut d.char_styles, &mut d.para_styles] {
         if !styles.iter().any(|s| [&s.attrs, &s.char_attrs].iter().any(|m| m.contains_key("fill") || m.contains_key("stroke"))) {
             continue;
@@ -1442,6 +1505,7 @@ fn convert_style_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color)
                 let Some(value) = attrs.get_mut(key) else { continue };
                 let Ok(mut paint) = serde_json::from_value::<Paint>(value.clone()) else { continue };
                 map_paint_colors(&mut paint, &mut f);
+                source_stops(&mut paint, &bases);
                 if let Ok(v) = serde_json::to_value(&paint) {
                     *value = v;
                 }
@@ -1451,7 +1515,13 @@ fn convert_style_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color)
 }
 
 /// Original brush-art colors and their swatch links, used to convert matching per-stroke keys.
-type BrushColors = BTreeMap<String, Vec<(Color, Option<(String, f32)>)>>;
+type BrushColors = BTreeMap<String, Vec<BrushColor>>;
+
+struct BrushColor {
+    color: Color,
+    link: Option<(String, f32)>,
+    plated: bool,
+}
 
 fn brush_art_colors(brushes: &[vectorcraft_brush::Brush]) -> BrushColors {
     let mut by_name = BTreeMap::new();
@@ -1460,8 +1530,8 @@ fn brush_art_colors(brushes: &[vectorcraft_brush::Brush]) -> BrushColors {
         for art in brush.art_mut() {
             map_art_colors(
                 art,
-                &mut |c, link| {
-                    colors.push((*c, link.map(|(name, tint)| (name.to_owned(), tint))));
+                &mut |c, link, plated| {
+                    colors.push(BrushColor { color: *c, link: link.map(|(name, tint)| (name.to_owned(), tint)), plated });
                     *c
                 },
                 &|c| *c,
@@ -1474,17 +1544,19 @@ fn brush_art_colors(brushes: &[vectorcraft_brush::Brush]) -> BrushColors {
     by_name
 }
 
-/// [`proof::map_node_colors`] over `n`'s subtree, then [`map_more_colors`]. Dimension recipes
+type ColorMap<'a> = dyn FnMut(&Color, proof::Link<'_>, bool) -> Color + 'a;
+
+/// [`vectorcraft_doc::inks::map_node_inks`] over `n`'s subtree, then [`map_more_colors`]. Dimension recipes
 /// use `convert_ink` so their stored colors do not count as drawn colors or match brush keys.
 /// Returns whether any saved dimension inks changed.
 fn map_art_colors(
     n: &mut vectorcraft_doc::Node,
-    f: &mut dyn FnMut(&Color, proof::Link) -> Color,
+    f: &mut ColorMap<'_>,
     convert_ink: &dyn Fn(&Color) -> Color,
     brush_colors: &BrushColors,
     initialize_dimension_inks: bool,
 ) -> bool {
-    proof::map_node_colors(n, f);
+    vectorcraft_doc::inks::map_node_inks(n, &mut |c, link, plates| f(c, link, plates.is_some()));
     map_more_colors(n, f, convert_ink, brush_colors, initialize_dimension_inks)
 }
 
@@ -1492,7 +1564,7 @@ fn map_art_colors(
 /// `n`'s subtree with `f`. Map the saved dimension inks with `convert_ink` and report whether they changed.
 fn map_more_colors(
     n: &mut vectorcraft_doc::Node,
-    f: &mut dyn FnMut(&Color, proof::Link) -> Color,
+    f: &mut ColorMap<'_>,
     convert_ink: &dyn Fn(&Color) -> Color,
     brush_colors: &BrushColors,
     initialize_dimension_inks: bool,
@@ -1539,15 +1611,15 @@ fn map_more_colors(
 /// unmatched keys convert independently, and unreadable keys stay as they are.
 ///
 /// [`StrokeLayer::brush_options`]: vectorcraft_doc::StrokeLayer::brush_options
-fn map_stroke_brush_keys(a: &mut vectorcraft_doc::Appearance, f: &mut dyn FnMut(&Color, proof::Link) -> Color, brush_colors: &BrushColors) {
+fn map_stroke_brush_keys(a: &mut vectorcraft_doc::Appearance, f: &mut ColorMap<'_>, brush_colors: &BrushColors) {
     for it in &mut a.items {
         let vectorcraft_doc::AppearanceItem::Stroke(st) = it else { continue };
         let Some(c) = st.brush_options.get_mut("colorization").and_then(Value::as_object_mut) else { continue };
         let Some(key) = c.get("key").and_then(|k| serde_json::from_value::<Color>(k.clone()).ok()) else { continue };
-        let n = st.brush.as_ref().and_then(|name| brush_colors.get(name)).and_then(|colors| colors.iter().find(|(old, _)| matches_key(old, &key)));
+        let n = st.brush.as_ref().and_then(|name| brush_colors.get(name)).and_then(|colors| colors.iter().find(|old| matches_key(&old.color, &key)));
         let n = match n {
-            Some((color, link)) => f(color, link.as_ref().map(|(name, tint)| (name.as_str(), *tint))),
-            None => f(&key, None),
+            Some(old) => f(&old.color, old.link.as_ref().map(|(name, tint)| (name.as_str(), *tint)), old.plated),
+            None => f(&key, None, false),
         };
         if n != key {
             c.insert("key".into(), json!(n));
@@ -1565,14 +1637,14 @@ fn matches_key(c: &Color, key: &Color) -> bool {
 /// each fill and stroke) that has one ([`super::params::effect_color`]). An effect that draws its
 /// default color stores the new color as its own. The light colors of the 3D effects stay as they
 /// are.
-fn map_effect_colors(a: &mut vectorcraft_doc::Appearance, f: &mut dyn FnMut(&Color, proof::Link) -> Color) {
+fn map_effect_colors(a: &mut vectorcraft_doc::Appearance, f: &mut ColorMap<'_>) {
     let items = a.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut());
     for e in a.effects.iter_mut().chain(items) {
         if !(e.params.is_object() || e.params.is_null()) {
             continue;
         }
         let Some(color) = super::params::effect_color(&e.id, &e.params) else { continue };
-        let n = f(&color, None);
+        let n = f(&color, None, false);
         if n == color {
             continue;
         }
@@ -1588,13 +1660,13 @@ fn map_effect_colors(a: &mut vectorcraft_doc::Appearance, f: &mut dyn FnMut(&Col
 /// `f` applied to the series paints, the label styles and the line rows that graph `g` keeps, which
 /// its marks, labels and lines take each time it is drawn again. A default color kept with a size, a
 /// weight or an opacity becomes the default of the color mode that `f` converts it to.
-fn map_graph_colors(g: &mut vectorcraft_doc::GraphSpec, f: &mut dyn FnMut(&Color, proof::Link) -> Color) {
+fn map_graph_colors(g: &mut vectorcraft_doc::GraphSpec, f: &mut ColorMap<'_>) {
     // A legend fill of the labels' own stays theirs when `f` makes it black. The default black legend fill stays the
     // default, so the labels on dark pie wedges are still drawn white.
     g.label_styles.mark_own_legend_fill();
     each_kept_paint(g, &mut |paint, defaults| match defaults.and_then(|d| Some((d, d.shown(paint)?))) {
         Some((d, shown)) => {
-            if let Some(color) = d.like(&f(&shown, None)) {
+            if let Some(color) = d.like(&f(&shown, None, false)) {
                 *paint = Paint::solid(color);
             }
         }
@@ -1602,17 +1674,17 @@ fn map_graph_colors(g: &mut vectorcraft_doc::GraphSpec, f: &mut dyn FnMut(&Color
     });
 }
 
-/// `f` applied to solid, gradient-stop and freeform-control colors, with any swatch link.
-fn map_paint_colors(p: &mut Paint, f: &mut dyn FnMut(&Color, proof::Link) -> Color) {
+/// Apply `f` to solid colors, gradient stops, and freeform points, passing any swatch link and whether the stop has process plates.
+fn map_paint_colors(p: &mut Paint, f: &mut ColorMap<'_>) {
     match p {
-        Paint::Solid { color, swatch, tint } => *color = f(color, swatch.as_deref().map(|s| (s, *tint))),
+        Paint::Solid { color, swatch, tint } => *color = f(color, swatch.as_deref().map(|s| (s, *tint)), false),
         Paint::Gradient(g) => {
             for st in &mut g.gradient.stops {
-                st.color = f(&st.color, st.swatch.as_deref().map(|s| (s, st.tint)));
+                st.color = f(&st.color, st.swatch.as_deref().map(|s| (s, st.tint)), st.plates.is_some());
             }
             if let Some(freeform) = &mut g.freeform {
                 for point in &mut freeform.points {
-                    point.color = f(&point.color, None);
+                    point.color = f(&point.color, None, false);
                 }
             }
         }

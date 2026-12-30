@@ -5,6 +5,8 @@
 //! Code that wants craft-image-codecs's own image decodes stored bytes with [`decode_stored`].
 //! All of them refuse AVIF files ([`refused`]).
 
+use std::ops::Range;
+
 /// The error for a format these functions don't read though craft-image-codecs may: AVIF. File ›
 /// Open and Place read AVIF files with their own reader, which applies the container's color
 /// description and stores the image as PNG, so no document holds AVIF bytes. A build with that
@@ -19,13 +21,115 @@ fn refused(format: craft_image_codecs::Format) -> Result<(), craft_image_codecs:
     Ok(())
 }
 
-/// `bytes` decoded with `opts` in the format they are in, as [`craft_image_codecs::decode_with`]
+/// `bytes` decoded within `limits` in the format they are in, as [`craft_image_codecs::decode_with`]
 /// decodes them, except that AVIF is refused: for the bytes of an image a document stores, and for
-/// other files that are not read by File › Open or Place.
-pub fn decode_stored(bytes: &[u8], opts: &craft_image_codecs::DecodeOptions) -> Result<craft_image_codecs::Image, craft_image_codecs::CodecError> {
+/// other files that are not read by File › Open or Place. The pixels are as stored, which is how an
+/// image is drawn: an EXIF or TIFF orientation does not turn them.
+pub fn decode_stored(bytes: &[u8], limits: &craft_image_codecs::Limits) -> Result<craft_image_codecs::Image, craft_image_codecs::CodecError> {
     let format = craft_image_codecs::detect(bytes).ok_or(craft_image_codecs::CodecError::UnknownFormat)?;
     refused(format)?;
-    craft_image_codecs::decode_as_with(format, bytes, opts)
+    let opts = craft_image_codecs::DecodeOptions { limits: *limits, keep_orientation: true };
+    craft_image_codecs::decode_as_with(format, bytes, &opts)
+}
+
+/// PNG, JPEG, WebP or TIFF file `bytes` with its EXIF or TIFF orientation set to 1 and its pixels
+/// and other data as they were, animation frames and other pages included, so that other programs
+/// show it as stored, as the canvas does. `None` for a file without an orientation that turns it
+/// and for other formats.
+pub fn without_orientation(bytes: &[u8]) -> Option<Vec<u8>> {
+    use craft_image_codecs::{Format, exif_orientation, upright_exif};
+    let format = craft_image_codecs::detect(bytes)?;
+    let blocks = match format {
+        Format::Tiff => return crate::cmyk::tiff_without_orientation(bytes),
+        Format::Png => png_exif_blocks(bytes),
+        Format::Jpeg => jpeg_exif_blocks(bytes),
+        Format::WebP => webp_exif_blocks(bytes),
+        _ => return None,
+    };
+    let mut out = None;
+    for block in blocks {
+        let exif = bytes.get(block.clone())?;
+        if exif_orientation(exif) == 1 {
+            continue;
+        }
+        let upright = upright_exif(exif);
+        let out = out.get_or_insert_with(|| bytes.to_vec());
+        if format == Format::Png {
+            let crc = crate::ppi::crc32(&[b"eXIf", &upright]).to_be_bytes();
+            out.get_mut(block.end..block.end + crc.len())?.copy_from_slice(&crc);
+        }
+        out.get_mut(block)?.copy_from_slice(&upright);
+    }
+    out
+}
+
+/// Data ranges of `eXIf` chunks with valid CRCs, including chunks after the pixels. Stops at `IEND`
+/// or a truncated chunk.
+fn png_exif_blocks(bytes: &[u8]) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    // Past the signature. Each chunk has its length and type before its data, and a CRC after it.
+    let mut at = 8;
+    for (kind, data) in crate::ppi::png_chunks(bytes) {
+        let start = at + 8;
+        let end = start + data.len();
+        at = end + 4;
+        if kind == b"IEND" || at > bytes.len() {
+            break;
+        }
+        if kind == b"eXIf" && bytes[end..at] == crate::ppi::crc32(&[kind, data]).to_be_bytes() {
+            found.push(start..end);
+        }
+    }
+    found
+}
+
+/// Where the data of the `EXIF` chunks of WebP `bytes` is, up to the end of its RIFF container or a
+/// chunk that is cut off.
+fn webp_exif_blocks(bytes: &[u8]) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let Some(&[l0, l1, l2, l3]) = bytes.get(4..8) else { return found };
+    // The container's length counts what follows it.
+    let bytes = bytes.get(..(u32::from_le_bytes([l0, l1, l2, l3]) as usize).saturating_add(8)).unwrap_or(bytes);
+    // Past the RIFF header. A chunk of an odd length has a byte of padding.
+    let mut at = 12;
+    while let Some(&[a, b, c, d, l0, l1, l2, l3]) = bytes.get(at..at + 8) {
+        let start = at + 8;
+        let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+        let Some(end) = start.checked_add(len).filter(|end| *end <= bytes.len()) else { break };
+        if [a, b, c, d] == *b"EXIF" {
+            found.push(start..end);
+        }
+        at = end + len % 2;
+    }
+    found
+}
+
+/// Where the EXIF blocks of JPEG `bytes` are: the contents of its APP1 segments that start with
+/// `Exif`, up to the start of the scan or to the first segment that can't be read.
+fn jpeg_exif_blocks(bytes: &[u8]) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut at = 2;
+    while bytes.get(at) == Some(&0xff) {
+        match bytes.get(at + 1) {
+            // A fill byte before the marker.
+            Some(0xff) => at += 1,
+            // TEM and the restart markers have no length.
+            Some(0x01 | 0xd0..=0xd7) => at += 2,
+            // The end of the image, or the start of the scan.
+            Some(0xd9 | 0xda) | None => break,
+            Some(marker) => {
+                let Some(&[hi, lo]) = bytes.get(at + 2..at + 4) else { break };
+                let start = at + 4;
+                let end = at + 2 + usize::from(u16::from_be_bytes([hi, lo]));
+                let Some(segment) = bytes.get(start..end) else { break };
+                if *marker == 0xe1 && segment.starts_with(b"Exif\0\0") {
+                    found.push(start..end);
+                }
+                at = end;
+            }
+        }
+    }
+    found
 }
 
 thread_local! {
@@ -81,17 +185,27 @@ pub struct TiffPhotoshopLayers {
     pub image_resources: Option<Vec<u8>>,
 }
 
+/// A decoded TIFF image ([`decode_tiff_with_photoshop_layers`]).
+pub struct DecodedTiff {
+    /// The pixels and the ICC profile, as [`decode_image`] gives them.
+    pub image: DecodedImage,
+    /// The Photoshop layer data of the same directory.
+    pub photoshop: Option<TiffPhotoshopLayers>,
+    /// Whether the file ends before some of the image's strips or tiles, which are left empty.
+    pub cut_short: bool,
+}
+
 /// The TIFF pixels and optional Photoshop layer data from the same selected directory.
-pub fn decode_tiff_with_photoshop_layers(
-    bytes: &[u8],
-    allowance: u64,
-) -> Result<(DecodedImage, Option<TiffPhotoshopLayers>), craft_image_codecs::CodecError> {
+pub fn decode_tiff_with_photoshop_layers(bytes: &[u8], allowance: u64) -> Result<DecodedTiff, craft_image_codecs::CodecError> {
     let mut image = decode_source(craft_image_codecs::Format::Tiff, bytes, allowance)?;
     let photoshop =
         image.meta.photoshop_layers.take().map(|layers| TiffPhotoshopLayers { layers, image_resources: image.meta.photoshop_resources.take() });
-    Ok((decoded_image(image)?, photoshop))
+    let cut_short = image.warnings.iter().any(|w| matches!(w, craft_image_codecs::DecodeWarning::Truncated { .. }));
+    Ok(DecodedTiff { image: decoded_image(image)?, photoshop, cut_short })
 }
 
+/// Image `bytes` as the codec decodes them, with floating-point gray samples made 16-bit, so that they
+/// stay gray and their gray ICC profile applies to them.
 fn decode_source(
     format: craft_image_codecs::Format,
     bytes: &[u8],
@@ -103,7 +217,15 @@ fn decode_source(
         limits: craft_image_codecs::Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels: u64::MAX, max_alloc: allowance },
         keep_orientation: true,
     };
-    craft_image_codecs::decode_as_with(format, bytes, &opts)
+    let mut img = craft_image_codecs::decode_as_with(format, bytes, &opts)?;
+    let layout = img.layout();
+    if layout.is_gray() && img.sample_type().is_float() {
+        // The metadata can hold a file's layers, which the conversion would copy.
+        let meta = std::mem::take(&mut img.meta);
+        img = img.convert(layout, craft_image_codecs::SampleType::U16);
+        img.meta = meta;
+    }
+    Ok(img)
 }
 
 fn decoded_image(mut img: craft_image_codecs::Image) -> Result<DecodedImage, craft_image_codecs::CodecError> {
@@ -136,7 +258,7 @@ pub(crate) fn exceeds_decode_limit(bytes: &[u8], format: craft_image_codecs::For
 }
 
 /// Keeps 8- and 16-bit integer gray, gray with alpha, RGB and RGBA. Converts all other samples,
-/// including floats, to 8-bit RGBA.
+/// including floating-point RGB, to 8-bit RGBA.
 fn dynamic(img: craft_image_codecs::Image) -> Option<image::DynamicImage> {
     use craft_image_codecs::{ChannelLayout as L, SampleType as S};
     use image::{DynamicImage as D, ImageBuffer as B};
@@ -307,8 +429,67 @@ mod tests {
             let got = decode_drawn(Format::Png, &png, u64::MAX).unwrap();
             assert_eq!(got.as_bytes().len(), samples.len(), "{layout:?}: a byte a sample");
             assert!(got.to_rgba8() == want, "{layout:?}");
+            assert!(crate::source_icc::shown_rgba8(&image) == *want.as_raw(), "{layout:?}: exports write what is drawn");
             assert_eq!(want != stored, icc.is_some(), "{layout:?}: the profile changes the colors");
         }
+    }
+
+    /// Floating-point gray samples, with and without alpha, decode to 16-bit gray with the file's
+    /// gray profile and are drawn through it, as the 16-bit image of the same values is.
+    #[test]
+    fn floating_point_gray_keeps_its_gray_profile() {
+        // The gray profile with a gamma of 1, in unsigned 8.8 fixed point.
+        let mut linear = cms::icc_bytes(cms::GRAY).unwrap().to_vec();
+        let be = |icc: &[u8], at: usize| u32::from_be_bytes(icc[at..at + 4].try_into().unwrap()) as usize;
+        let entry = (0..be(&linear, 128)).map(|i| 132 + i * 12).find(|&i| &linear[i..i + 4] == b"kTRC").unwrap();
+        let start = be(&linear, entry + 4);
+        linear[entry + 8..entry + 12].copy_from_slice(&14u32.to_be_bytes());
+        linear[start..start + 14].copy_from_slice(b"curv\0\0\0\0\0\0\0\x01\x01\0");
+        // A gray so dark that converting it from 8 bits gives another one.
+        for (layout, sample, pixel) in [
+            (ChannelLayout::Gray, SampleType::F32, &[0.002][..]),
+            (ChannelLayout::GrayA, SampleType::F32, &[0.002, 0.5]),
+            (ChannelLayout::Gray, SampleType::F16, &[0.002]),
+        ] {
+            let float = Image::from_normalized(3, 2, layout, sample, &pixel.repeat(6)).unwrap();
+            let tiff = |image: &Image, icc: Option<&[u8]>| {
+                let image = image.clone().with_icc(icc.map(<[u8]>::to_vec));
+                if image.sample_type() == SampleType::F16 {
+                    half_float_tiff(&image)
+                } else {
+                    encode(&image, Format::Tiff, &EncodeOptions::default()).unwrap()
+                }
+            };
+            let file = tiff(&float, Some(&linear));
+            let source = decode_stored(&file, &Default::default()).unwrap();
+            assert_eq!((source.layout(), source.sample_type()), (layout, sample));
+            let (stored, icc) = decode_image(Format::Tiff, &file, u64::MAX).unwrap();
+            let color = if layout == ChannelLayout::Gray { image::ColorType::L16 } else { image::ColorType::La16 };
+            assert_eq!(stored.color(), color, "{layout:?} {sample:?}");
+            assert_eq!(icc.as_deref(), Some(&linear[..]), "{layout:?} {sample:?}");
+            let drawn = |file: &[u8]| decode_drawn(Format::Tiff, file, u64::MAX).unwrap().to_rgba8();
+            let integer = float.convert(layout, SampleType::U16);
+            assert_eq!(drawn(&file), drawn(&tiff(&integer, Some(&linear))), "{layout:?} {sample:?}");
+            assert_ne!(drawn(&file), drawn(&tiff(&float, None)), "{layout:?} {sample:?}: the profile changes the gray");
+            assert_eq!(crate::source_icc::shown_rgba8(&source), drawn(&file).into_raw(), "{layout:?} {sample:?}: exports write what is drawn");
+        }
+    }
+
+    /// An uncompressed TIFF of the 16-bit floating-point gray samples of `image`, with its ICC profile.
+    /// The encoder writes such samples as 32-bit ones, so their bits are encoded as integers and the
+    /// SampleFormat tag (339) of the file is set to floating point (3).
+    fn half_float_tiff(image: &Image) -> Vec<u8> {
+        let (w, h) = image.dimensions();
+        let bits = Image::from_raw(w, h, ChannelLayout::Gray, SampleType::U16, image.data().to_vec()).unwrap();
+        let mut file = encode(&bits.with_icc(image.icc.clone()), Format::Tiff, &EncodeOptions::default()).unwrap();
+        // The encoder writes the byte order of this computer.
+        let short = |file: &[u8], at: usize| u16::from_ne_bytes([file[at], file[at + 1]]);
+        let directory = u32::from_ne_bytes(file[4..8].try_into().unwrap()) as usize;
+        let entries = usize::from(short(&file, directory));
+        let entry = (0..entries).map(|i| directory + 2 + i * 12).find(|&at| short(&file, at) == 339).unwrap();
+        assert_eq!(short(&file, entry + 8), 1, "integer samples");
+        file[entry + 8..entry + 10].copy_from_slice(&3u16.to_ne_bytes());
+        file
     }
 
     /// A 3 × 2 image of one value, encoded as `format`.

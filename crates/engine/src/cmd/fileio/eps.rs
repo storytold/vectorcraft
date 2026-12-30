@@ -3,7 +3,8 @@
 //! preset, one file of the art's bounds or one per artboard (with a central file of the whole
 //! document when there are several and art shows), the preview rendered and the thumbnail made
 //! from it, and embeds the native document for reopening when serialization succeeds. On failure,
-//! export writes the artwork with a warning and the EPS cannot reopen as the original document. [`read`] reads EPS and PostScript files.
+//! export writes the artwork with a warning and the EPS cannot reopen as the original document, while
+//! Save is an error and writes nothing. [`read`] reads EPS and PostScript files.
 
 use std::borrow::Cow;
 
@@ -16,11 +17,11 @@ use vectorcraft_eps::{EpsFile, EpsOptions, Level, Overprint, Preview, Raster, Re
 use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
-    FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, SPOTS_IN_PROCESS, brush_art_shows_transparency, expand_tiles_noting, flatten_expanded_noting_in,
-    flatten_source_noting_in, live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
+    FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, SPOTS_IN_PROCESS, drawn_art_shows_transparency, expand_tiles_noting, flatten_expanded_noting_in,
+    flatten_source_noting_in, live_instance_warning,
 };
 use super::super::links::LinkBase;
-use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
+use super::super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, str_param, switch_or};
 use super::load::{EDITING_DAMAGED, err, importing_drawing, restore};
 use super::reader::{Eps, Read, Reading, Source};
 use super::{ArtboardPick, Encoded, FormatOption, file_name};
@@ -102,7 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Export EPS",
         [],
         None,
-        "{path?, level?: 2|3 (default; PostScript language level: 3 writes smooth gradients and masks transparent image pixels out, 2 steps gradients and writes those pixels white), previewFormat?: none|tiffBw|tiffColor (default: a TIFF preview other apps show), transparentPreview?: true (else on white), overprints?: preserve (default; paper white fills and strokes knock out with document.setup discardWhiteOverprint; white linked to a spot swatch that has a color, at a tint above 0%, still overprints)|discard, flattenerPreset?: \"medium\" (default; high, low or a saved preset: flattener.presets.list), flattener?: {preset fields of object.flattenTransparency over the preset} (export trimming follows the General preference), editableEps?: false (include an editing copy for other applications; requires the whole document with one artboard; in a CMYK document's copy RGB and Lab colors without a global or spot swatch are stored in CMYK), embedFonts?: true (type is always written as outlines, so no fonts are needed), includeLinkedFiles?: false (the embedded document keeps linked images whole, not just their previews), thumbnails?: true (a PNG thumbnail in the file), cmykPostScript?: true (RGB documents written in CMYK), compatibleGradients?: false (stepped gradients at level 3 too), selectedOnly?: false, useArtboards?: true (one file per chosen artboard, artboards?/range?, {stem}_{artboard}.eps, the bounding box the artboard; with two or more, also the central file {stem}.eps first: the whole document, the bounding box the visible art; none when no art shows) | false (one file, the bounding box the visible art, y up from the first artboard's bottom-left corner, even when artboards are named; the default when none are named), format?: \"eps\", artboard?: i | artboards?: [i…] | range?: \"1-3, 5\" (the artboards written; naming them without useArtboards works as useArtboards: true)} → {path, bytes, warnings, files?}; no path → {dataBase64, …}. Transparency is flattened with the preset (EPS has none), and so is an image with partly transparent pixels (at level 2, fully clear ones too) over other art; the native document is embedded in comments for reopening. If native serialization fails, export writes the visible artwork with a warning and omits the native document, even with includeLinkedFiles or editableEps. That EPS cannot reopen as the original document. Same as document.export {format: eps}. A key EPS doesn't take, and an unknown key inside flattener, are refused",
+        "{path?, level?: 2|3 (default; PostScript language level: 3 writes smooth gradients and masks transparent image pixels out, 2 steps gradients and writes those pixels white), previewFormat?: none|tiffBw|tiffColor (default: a TIFF preview other apps show), transparentPreview?: true (else on white), overprints?: preserve (default; brush art inherits Overprint Stroke; paper white fills and strokes knock out with document.setup discardWhiteOverprint; white linked to a spot swatch that has a color, at a tint above 0%, still overprints)|discard, flattenerPreset?: \"medium\" (default; high, low or a saved preset: flattener.presets.list), flattener?: {preset fields of object.flattenTransparency over the preset} (export trimming follows the General preference), editableEps?: false (include an editing copy for other applications; requires the whole document with one artboard; in a CMYK document's copy RGB and Lab colors without a global or spot swatch are stored in CMYK), embedFonts?: true (type is always written as outlines, so no fonts are needed), includeLinkedFiles?: false (the embedded document keeps linked images whole, not just their previews), thumbnails?: true (a PNG thumbnail in the file), cmykPostScript?: true (RGB documents written in CMYK), compatibleGradients?: false (stepped gradients at level 3 too), selectedOnly?: false, useArtboards?: true (one file per chosen artboard, artboards?/range?, {stem}_{artboard}.eps, the bounding box the artboard; with two or more, also the central file {stem}.eps first: the whole document, the bounding box the visible art; none when no art shows) | false (one file, the bounding box the visible art, y up from the first artboard's bottom-left corner, even when artboards are named; the default when none are named), format?: \"eps\", artboard?: i | artboards?: [i…] | range?: \"1-3, 5\" (the artboards written; naming them without useArtboards works as useArtboards: true)} → {path, bytes, warnings, files?}; no path → {dataBase64, …}. Transparency is flattened with the preset (EPS has none), and so is an image with partly transparent pixels (at level 2, fully clear ones too) over other art; the native document is embedded in comments for reopening. If native serialization fails, export writes the visible artwork with a warning and omits the native document, even with includeLinkedFiles or editableEps. That EPS cannot reopen as the original document. Same as document.export {format: eps}. A key EPS doesn't take, and an unknown key inside flattener, are refused",
         has_doc,
         export_eps
     )]
@@ -230,6 +231,7 @@ fn parse(p: &Value) -> Result<Settings> {
     let mut flatten = flattener(&q, &[])?;
     flatten.discards_overprints = flatten.preserve_overprints && overprint == Overprint::Discard;
     flatten.preserve_overprints &= overprint == Overprint::Preserve;
+    flatten.prints_overprints = flatten.preserve_overprints;
     // The writer draws colorized images in their ink.
     flatten.keeps_colorize = true;
     let level = q.level.as_ref().map(super::dxf::text);
@@ -269,12 +271,17 @@ pub fn check_scoped_export(p: &Value, command: &str) -> Result<()> {
 
 /// Refuse editing copies of cropped exports before scheduling any file work.
 pub fn check_editable_scope(doc: &Document, p: &Value) -> Result<()> {
+    editable_scope(doc, p, || switch_or(p, "selectedOnly", false, C))
+}
+
+/// [`check_editable_scope`] with `selected_only` read when the file is to be editable.
+fn editable_scope(doc: &Document, p: &Value, selected_only: impl FnOnce() -> Result<bool>) -> Result<()> {
     let set = params(p)?;
     if editable_requested(p, C)?
         && (doc.artboards.len() != 1
             || set.use_artboards == Some(true)
             || (set.use_artboards != Some(false) && set.boards.resolve(doc.artboards.len()).map_err(|e| bad(C, e))?.is_some())
-            || switch_or(p, "selectedOnly", false, C)?)
+            || selected_only()?)
     {
         return Err(bad(C, EDITABLE_SCOPE));
     }
@@ -394,9 +401,9 @@ fn thumbnail_of(preview: &Rendered, rect: Rect) -> Result<Raster> {
 
 /// What the file carries to reopen: `doc` (with only artboard `board` when the file is one of
 /// several artboards), with linked images whole when `include_linked`, and without an Export for
-/// Screens folder outside the read roots ([`super::access::with_readable_settings_folder`]).
+/// Screens folder outside the read roots ([`super::access::for_native_file`]).
 fn native(doc: &Document, board: Option<usize>, include_linked: bool) -> std::result::Result<Vec<u8>, vectorcraft_format::FormatError> {
-    let doc = &*super::access::with_readable_settings_folder(doc);
+    let doc = &*super::access::for_native_file(doc, include_linked);
     let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
     let several = board.filter(|_| doc.artboards.len() > 1);
     if several.is_none() && !include_linked {
@@ -438,8 +445,13 @@ pub(super) fn check_save_options(doc: &Document, p: &Value) -> Result<()> {
 }
 
 fn check_artwork_scope(doc: &Document, p: &Value, saving: bool) -> Result<()> {
-    check_editable_scope(doc, p)?;
-    if saving && bool_or(p, "selectedOnly", false) {
+    if !saving {
+        return check_editable_scope(doc, p);
+    }
+    // A null option of a save counts as left out.
+    let selected_only = !matches!(p.get("selectedOnly"), Some(Value::Null)) && switch_or(p, "selectedOnly", false, C)?;
+    editable_scope(doc, p, || Ok(selected_only))?;
+    if selected_only {
         return Err(bad(C, "EPS Save writes all artwork: use document.export for selected-only EPS"));
     }
     Ok(())
@@ -482,7 +494,8 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     // The pages draw no fill in an open path when Document Setup says so; the editing data keeps it.
     let hidden = doc.with_open_fills_hidden();
     let doc = &*hidden;
-    let (pages, blank) = pages(doc, &set, saving)?;
+    let (pages, opened_clips) = crate::cmd::rasterfx::with_opened_clip_warning(|| pages(doc, &set, saving));
+    let (pages, blank) = pages?;
     if pages.is_empty() {
         return Err(bad(C, "the document has no artboard"));
     }
@@ -508,9 +521,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let shows_transparency = written.layers.iter().any(|l| set.flatten.shows_transparency(&written, l));
     let transparent = shows_transparency
         || written.layers.iter().any(|l| set.flatten.draws_see_through_image(l))
-        || placed_art_shows_transparency(&written, &set.flatten)
-        || symbol_art_shows_transparency(&written, &set.flatten)
-        || brush_art_shows_transparency(&written, &set.flatten);
+        || drawn_art_shows_transparency(&written, &set.flatten, &regions);
     let trim_regions = if pages.iter().any(|(b, _, _)| b.is_some()) { regions.as_slice() } else { &[] };
     // The EPS pages write the objects within 1 pt of their area when the art is not cropped.
     let shown: Vec<_> = if trim_regions.is_empty() || !vectorcraft_render::effects::stroke::trims_inner_lobes() {
@@ -533,6 +544,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
     let drawn = super::export::trim_export_source(flat.as_ref().unwrap_or(source), trim_regions);
     let mut enc = Encoded { joiner: Some("_"), ..Encoded::default() };
+    enc.add_warnings(opened_clips.filter(|_| !blank));
     // See-through images over bare paper are not flattened, and neither is art that draws nothing.
     // A pattern fill that is expanded for the images in its tile counts.
     if transparent && flat_notes.flattened_on_pages {

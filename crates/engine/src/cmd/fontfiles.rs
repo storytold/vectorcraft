@@ -12,7 +12,7 @@ use vectorcraft_doc::Document;
 use vectorcraft_text::{FontDb, FontFace, FontMatch, OpenedFont, WantedFont, WantedFonts};
 
 use super::findfiles::{self, Limits, Visitor};
-use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, openfont};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, has_doc, openfont, recorded_switch_or};
 use crate::DocState;
 use crate::file_access::ScopeHandle;
 
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Missing Fonts",
             [],
             None,
-            "{} → {fonts: [{family, style, status: missing|substitute, resolved: {family, style}}] (sorted by name; at most 1000), count, fontsNextToDocument?} the fonts the active document's type uses, in its layers, its symbols, its patterns and its graph designs, opacity masks included (for type in a composite font, the fonts of the parts its characters are drawn in), that aren't available as named: missing (the family is unknown and the fallback family stands in) or substitute (the family is there but not the style; resolved names the stand-in), as text.fonts says. CSS generic families such as sans-serif and names longer than 256 bytes are left out. fontsNextToDocument: the Fonts folder next to the saved document (File › Package writes it), when there is one and a search may start there (not in another app's folders, such as a mail app's attachments)",
+            "{} → {fonts: [{family, style, status: missing|substitute, resolved: {family, style}, type1?: the PostScript name of the font when it is installed only as a Type 1 file (.pfb, .pfa, .t1), which can't be read}] (sorted by name; at most 1000), count, fontsNextToDocument?} the fonts the active document's type uses, in its layers, its symbols, its patterns and its graph designs, opacity masks included (for type in a composite font, the fonts of the parts its characters are drawn in), that aren't available as named: missing (the family is unknown and the fallback family stands in) or substitute (the family is there but not the style; resolved names the stand-in), as text.fonts says. CSS generic families such as sans-serif and names longer than 256 bytes are left out. fontsNextToDocument: the Fonts folder next to the saved document (File › Package writes it), when there is one and a search may start there (not in another app's folders, such as a mail app's attachments)",
             has_doc,
             missing
         ),
@@ -157,7 +157,10 @@ pub fn uses_font(d: &Document, family: &str, styles: &[impl AsRef<str>]) -> bool
 /// `text.missingFonts`'s answer for the open document `st`, where searches go by `rules` (this
 /// computer's when `None`).
 pub fn missing_fonts_of(st: &DocState, rules: Option<&findfiles::Rules>) -> Value {
-    let fonts = missing_font_rows(&st.doc);
+    let missing = missing_fonts(&st.doc);
+    let named: Vec<(&str, &str)> = missing.iter().map(|m| (m.family.as_str(), m.style.as_str())).collect();
+    let type1 = FontDb::global().type1_names(&st.doc, &named);
+    let fonts: Vec<Value> = missing.iter().zip(&type1).map(|(m, type1)| missing_font_row(m, type1.as_deref())).collect();
     let mut out = json!({ "count": fonts.len(), "fonts": fonts });
     if let Some(dir) = fonts_next_to_document(st, rules) {
         out["fontsNextToDocument"] = json!(dir);
@@ -165,17 +168,23 @@ pub fn missing_fonts_of(st: &DocState, rules: Option<&findfiles::Rules>) -> Valu
     out
 }
 
-/// `text.missingFonts`'s `fonts` rows for `d` ([`missing_fonts`]).
+/// `text.missingFonts`'s `fonts` rows for `d` ([`missing_fonts`]), without `type1`, which takes a
+/// read of the font folders.
 pub fn missing_font_rows(d: &Document) -> Vec<Value> {
-    missing_fonts(d)
-        .into_iter()
-        .map(|m| {
-            json!({
-                "family": m.family, "style": m.style, "status": m.status.as_str(),
-                "resolved": m.resolved.map(|(family, style)| json!({ "family": family, "style": style })),
-            })
-        })
-        .collect()
+    missing_fonts(d).iter().map(|m| missing_font_row(m, None)).collect()
+}
+
+/// The row of `m` in `text.missingFonts`'s `fonts`, with the PostScript name of the Type 1 font
+/// installed for it (`type1`) when there is one.
+fn missing_font_row(m: &MissingFont, type1: Option<&str>) -> Value {
+    let mut row = json!({
+        "family": m.family, "style": m.style, "status": m.status.as_str(),
+        "resolved": m.resolved.as_ref().map(|(family, style)| json!({ "family": family, "style": style })),
+    });
+    if let Some(name) = type1 {
+        row["type1"] = json!(name);
+    }
+    row
 }
 
 /// `text.missingFonts`'s `fontsNextToDocument` for the open document `st`, where searches go by
@@ -284,7 +293,7 @@ fn font_list(v: &Value) -> Option<Vec<(String, String)>> {
 fn find(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.findFontFiles";
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    if bool_or(p, "stop", false) {
+    if recorded_switch_or(p, "stop", false, C)? {
         if let Some(f) = &s.font_search {
             f.search.stop();
         }
@@ -295,7 +304,7 @@ fn find(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(font_list(v).ok_or_else(|| bad(C, "each of `fonts` is {family, style?}; 1 to 1000 of them"))?),
     };
-    let seconds = p.get("maxSeconds").and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(60.0).clamp(1.0, 600.0);
+    let seconds = super::linkfiles::seconds_param(p, C)?;
     // Only checked here: the folder is read on a walker thread.
     let folder = folder
         .as_str()
@@ -406,9 +415,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     files.dedup();
     let dir = vectorcraft_text::app_font_dir()
         .ok_or_else(|| EngineError::Other("VectorCraft's Fonts folder isn't set here: the desktop app and vectorcraft-cli set it".into()))?;
-    let found: Vec<PathBuf> =
+    let found: std::collections::HashSet<PathBuf> =
         s.font_search.as_ref().map(|f| f.search.progress().hits.into_iter().map(|(path, _)| path).collect()).unwrap_or_default();
-    if let Some(f) = files.iter().find(|f| !found.contains(f)) {
+    if let Some(f) = files.iter().find(|f| !found.contains(*f)) {
         return Err(bad(C, format!("`{}` is not a font file the last text.findFontFiles search found", f.display())));
     }
     for f in &files {

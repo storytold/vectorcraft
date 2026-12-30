@@ -23,7 +23,7 @@ pub(super) fn lineage(doc: &Document, id: NodeId) -> Option<Vec<&Node>> {
 }
 
 /// [`lineage`] of the object at the index path `path` of `doc`.
-fn lineage_at<'a>(doc: &'a Document, path: &[usize]) -> Option<Vec<&'a Node>> {
+pub(super) fn lineage_at<'a>(doc: &'a Document, path: &[usize]) -> Option<Vec<&'a Node>> {
     let (first, rest) = path.split_first()?;
     let mut nodes: Vec<&Node> = vec![doc.layers.get(*first)?];
     for &i in rest {
@@ -73,6 +73,13 @@ pub fn drawn_transforms(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -
     let paths = doc.index_paths(ids);
     let moved = |(id, path): (NodeId, Vec<usize>)| Some((id, super::lineage_transform(&lineage_at(doc, &path)?)));
     paths.into_iter().filter_map(moved).filter(|(_, m)| *m != Affine::IDENTITY).collect()
+}
+
+/// Whether the canvas draws object `id` of `doc` where it is stored, but for rounding: no blend moves or
+/// turns it. A single point of a turned object can still be drawn where it is stored.
+pub fn drawn_as_stored(doc: &Document, id: NodeId) -> bool {
+    let m = super::drawn_transform(doc, id).as_coeffs();
+    m.into_iter().zip(Affine::IDENTITY.as_coeffs()).all(|(c, i)| (c - i).abs() < 1e-9)
 }
 
 /// `doc` with the objects `ids` where the blends that hold them draw them ([`super::drawn_transform`]),

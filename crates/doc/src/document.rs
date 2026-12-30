@@ -63,6 +63,7 @@ impl Document {
             layers: _,
             swatches,
             swatch_groups,
+            tint_sources,
             graphic_styles,
             materials,
             char_styles,
@@ -127,6 +128,7 @@ impl Document {
             open_fills_hidden: _,
             inline_cycles: _,
             kept_inline_sizes: _,
+            kept_slice_boxes: _,
             mounted_art: _,
             clipping_replacements: _,
             clipping_copies: _,
@@ -157,6 +159,7 @@ impl Document {
             && *artboards == other.artboards
             && *swatches == other.swatches
             && *swatch_groups == other.swatch_groups
+            && *tint_sources == other.tint_sources
             && *graphic_styles == other.graphic_styles
             && *materials == other.materials
             && *char_styles == other.char_styles
@@ -361,6 +364,7 @@ impl Document {
             layers: vec![],
             swatches: swatches.into(),
             swatch_groups: swatch_groups.into(),
+            tint_sources: Default::default(),
             graphic_styles: default_graphic_styles(mode).into(),
             materials: Vec::new().into(),
             char_styles: Default::default(),
@@ -393,7 +397,7 @@ impl Document {
             metadata: DocMetadata::default(),
             raster_effects: RasterEffectsSettings::default(),
             last_view: None,
-            transparency_grid: false,
+            transparency_grid: None,
             layers_open: None,
             color_profiles: ColorProfiles::default(),
             profile_owners: Default::default(),
@@ -425,6 +429,7 @@ impl Document {
             open_fills_hidden: false,
             inline_cycles: Default::default(),
             kept_inline_sizes: Default::default(),
+            kept_slice_boxes: Default::default(),
             mounted_art: vec![],
             clipping_replacements: vec![],
             clipping_copies: vec![],
@@ -468,6 +473,11 @@ impl Document {
 
     pub fn peek_next_id(&self) -> u64 {
         self.next_id
+    }
+
+    /// How many ids are left to give out.
+    pub fn ids_left(&self) -> u64 {
+        MAX_NEXT_ID.saturating_sub(self.next_id)
     }
 
     /// Makes the next id at least `id`, so ids below it are not given out again.
@@ -1302,13 +1312,9 @@ impl Document {
                 .sum()
         }
 
-        fn repeater_anchors(grid: &crate::repeater::RepeaterGrid) -> usize {
-            grid.boundary_distortion.as_ref().and_then(|d| d.outline.as_ref()).map_or(0, |(path, _)| path.anchor_count())
-        }
-
         let mut objects = self.saved_guides.len() + self.materials.len();
         let mut points = self.graphic_styles.iter().map(|style| appearance_anchors(&style.appearance)).sum::<usize>()
-            + self.repeater_styles.values().map(repeater_anchors).sum::<usize>();
+            + self.repeater_styles.values().map(|grid| grid.boundary_outline_anchors()).sum::<usize>();
         let mut count = |node: &Node| {
             let extras = node.extras();
             objects += 1
@@ -1317,7 +1323,8 @@ impl Document {
                 + extras.clip_paint_bounds.as_ref().map_or(0, |bounds| bounds.paint.len());
             points += appearance_anchors(&node.appearance)
                 + extras.intertwine.as_deref().map_or(0, PathData::anchor_count)
-                + extras.intertwine_tiers.iter().map(PathData::anchor_count).sum::<usize>();
+                + extras.intertwine_tiers.iter().map(PathData::anchor_count).sum::<usize>()
+                + extras.shaper.iter().flat_map(|shaper| shaper.looks()).map(appearance_anchors).sum::<usize>();
             points += match &node.kind {
                 NodeKind::Path { path, live, .. } => {
                     let base = match live.as_deref() {
@@ -1342,7 +1349,7 @@ impl Document {
                     _ => 0,
                 },
                 NodeKind::Repeat(repeat) => match &repeat.kind {
-                    RepeatKind::Repeater(grid) => repeater_anchors(grid),
+                    RepeatKind::Repeater(grid) => grid.boundary_outline_anchors(),
                     _ => 0,
                 },
                 _ => 0,
@@ -1500,6 +1507,37 @@ mod tests {
         let read = |limit| crate::node::with_node_budget(limit, || read_svg_source_ids(&mut serde_json::Deserializer::from_str(data)));
         assert_eq!(read(2).unwrap().len(), 1);
         assert!(read(1).is_err(), "duplicate metadata entries still count against the assignment limit");
+    }
+
+    /// Reading the saved form counts the anchors of a custom arrowhead on an edited Shaper edge or face.
+    #[test]
+    fn the_read_size_counts_the_arrowheads_of_shaper_edits() {
+        use crate::shaper::{EdgeEdit, FaceEdit, FaceSelector, ShaperSpec};
+        use crate::{AppearanceItem, Arrowhead, CustomArrowhead, StrokeLayer};
+        use vectorcraft_color::Paint;
+
+        let anchor = Point::new(0.5, 0.5);
+        let points = [Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)];
+        let head = CustomArrowhead::new("Wedge".into(), craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true)));
+        let mut stroke = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        stroke.end_arrow = Some(Arrowhead::Custom(Arc::new(head)));
+        let mut look = crate::Appearance::default_art();
+        look.items = vec![AppearanceItem::Stroke(stroke)];
+        let edge = EdgeEdit { source: 0, sides: [vec![], vec![]], anchor, erase: false, paint: Some(look.clone()) };
+        let face = FaceEdit {
+            selector: FaceSelector { sources: vec![0], anchor },
+            erase: false,
+            erase_edges: false,
+            paint_source: None,
+            merge: None,
+            paint: Some(look),
+        };
+
+        let mut doc = Document::new(100., 100.);
+        let layer = doc.layers[0].id;
+        let plain = doc.native_read_size();
+        doc.node_mut(layer).unwrap().extras_mut().shaper = Some(Box::new(ShaperSpec { faces: vec![face], edges: vec![edge] }));
+        assert_eq!(doc.native_read_size(), (plain.0, plain.1 + 2 * points.len()));
     }
 
     #[test]

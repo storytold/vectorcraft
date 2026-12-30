@@ -770,6 +770,14 @@ impl Ask {
         }
     }
 
+    /// The only part of the document whose shapes count, when one is given.
+    fn area(&self) -> Option<Rect> {
+        match self {
+            Ask::Type(_) => None,
+            Ask::Fonts { area } => *area,
+        }
+    }
+
     /// Whether `other` traces the same letters in the same selection and matches them at the same tolerance.
     fn same_letters(&self, other: &Ask) -> bool {
         let same_trace = match (self, other) {
@@ -1084,7 +1092,8 @@ impl RetypeRun {
                     if pieces.iter().all(|pc| is_plain(&pc.path)) {
                         return Ok(None);
                     }
-                    pieces.into_iter().map(|pc| Shape::whole(pc.path)).collect()
+                    // The shapes across the edge of the area take no part in the search for fonts.
+                    pieces.into_iter().filter(|pc| super::inks::is_centered_in(pc, *area)).map(|pc| Shape::whole(pc.path)).collect()
                 }
             }
         };
@@ -1175,7 +1184,7 @@ impl RetypeSearch {
         let picked = self.faces.get(db, self.script);
         if self.command != "type.retype" {
             let (shapes, letters) = match pieces {
-                Some((pieces, _)) => super::fonts::rank_paths(pieces),
+                Some((pieces, _)) => super::fonts::rank_paths_in(pieces, self.work.as_ref().and_then(|work| work.ask.area())),
                 None => (self.shapes.iter().map(|s| &s.path).collect(), vec![]),
             };
             let (ranked, mut found) = super::fonts::rank_fonts(db, picked, &shapes, &letters, self.script, true, None)?;
@@ -1206,7 +1215,9 @@ impl RetypeSearch {
                 let (pieces, others) = super::inks::split(Vec::from(pieces));
                 let super::Lookup { groups, wanted, near, .. } = super::Lookup::new(&pieces, tolerance, at);
                 let index = build(&wanted, &near);
-                let (found, _) = super::match_pieces(&pieces, &groups, &[&index], tolerance, at, None, !others.is_empty());
+                let (mut found, ran_out) = super::match_pieces(&pieces, &groups, &[&index], tolerance, at, None, !others.is_empty());
+                // The command compares the outlines cut short again: only those that then match nothing are searched for.
+                super::match_cut_again(&pieces, &groups, &mut found, &ran_out.cut, &index, tolerance)?;
                 let outlines = pieces.iter().zip(found).filter(|(pc, _)| !pc.keeps_outline && pc.image.is_none());
                 (wanted, near, index, outlines.map(|(_, parts)| parts).collect::<Vec<_>>())
             }

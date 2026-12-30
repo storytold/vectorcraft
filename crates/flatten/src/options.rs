@@ -3,13 +3,14 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 use vectorcraft_doc::pattern::uses_pattern;
+use vectorcraft_engine_base::params::is_reading_saved_step;
 
 use super::analysis::{draws_image, reach};
 use super::apply::hidden_keys_draw;
+use super::clear_art::draws_nothing;
 use super::presets::{FlattenerPreset, saved_preset};
 use super::{
     BTreeSet, Color, ColorMode, Deserialize, Document, ImageBlob, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Value, effects, json,
-    str_param,
 };
 
 /// The images whose see-through pixels a file without transparency writes over white
@@ -119,11 +120,34 @@ pub struct FlattenOptions {
     /// RGB), so rasterized areas are in process inks alone. Not a preset option.
     #[serde(skip)]
     pub process_images: bool,
+    /// The file holds an opaque image as it is, with an image of the see-through art over a part of
+    /// it, where both have the same colors (PDF export). Not a preset option.
+    #[serde(skip)]
+    pub keeps_images: bool,
+    /// The file's RGB images are in the inks that a rasterized area of a CMYK document has. Only used
+    /// with [`Self::keeps_images`]. Not a preset option.
+    #[serde(skip)]
+    pub separates_images: bool,
+    /// The file converts the CMYK images that carry the document's CMYK profile and keeps the ink
+    /// amounts of the ones without a profile, such as a rasterized area. Only used with
+    /// [`Self::keeps_images`]. Not a preset option.
+    #[serde(skip)]
+    pub converts_profiled_images: bool,
+    /// The file writes images with more than the second number of pixels per inch at the first. Only
+    /// used with [`Self::keeps_images`]. Not a preset option.
+    #[serde(skip)]
+    pub downsamples_images: Option<(f64, f64)>,
     /// The file's colors are RGB, which don't mix with a spot ink on its plates (a PDF whose colors
     /// are converted to RGB), so areas that mix a spot ink with process inks are in process inks
     /// alone. Not a preset option.
     #[serde(skip)]
     pub process_mixes: bool,
+    /// Flattening for a file that is printed or exported with [`Self::preserve_overprints`]: in a CMYK
+    /// document, art that overprints leaves the ink of the art it flattens with where it has none of
+    /// that ink, as [`vectorcraft_doc::overprint`] shows it. Off for Object › Flatten Transparency,
+    /// which keeps the look of the canvas. Not a preset option.
+    #[serde(skip)]
+    pub prints_overprints: bool,
     /// The output discards the overprints that [`Self::preserve_overprints`] would keep, which is
     /// off then: art in spot inks stays in them all the same. Not a preset option.
     #[serde(skip)]
@@ -226,7 +250,12 @@ impl FlattenOptions {
             over_white: None,
             ink_images: false,
             process_images: false,
+            keeps_images: false,
+            separates_images: false,
+            converts_profiled_images: false,
+            downsamples_images: None,
             process_mixes: false,
+            prints_overprints: false,
             discards_overprints: false,
             converts_spots: false,
             keeps_colorize: false,
@@ -239,6 +268,13 @@ impl FlattenOptions {
             whole_effects: false,
             plate: false,
         }
+    }
+
+    /// Discard White Overprint for the overprints that art of `d` flattens with
+    /// ([`Self::prints_overprints`]); `None` where they are not composited.
+    pub(super) fn composited_overprints(&self, d: &Document) -> Option<DiscardWhite> {
+        (self.prints_overprints && self.preserve_overprints && !self.plate && !self.process_mixes && d.color_mode == vectorcraft_doc::ColorMode::Cmyk)
+            .then(|| DiscardWhite::printing(d, |ink| !self.converted_spots.contains(ink)))
     }
 
     /// The built-in presets, finest first.
@@ -270,15 +306,23 @@ impl FlattenOptions {
     }
 
     /// The options `p` asks for: `preset` (built-in or one of `saved`; default medium) adjusted by
-    /// the option keys given at the top level or in `options`.
+    /// the option keys given at the top level or in `options`. A `preset` that is not a string and
+    /// `options` that are neither an object nor null are errors, except in a saved step, where they read
+    /// as left out.
     pub fn from_params_with(p: &Value, saved: &[FlattenerPreset]) -> std::result::Result<Self, String> {
-        let base = match str_param(p, "preset") {
-            Some(name) => Self::find_preset(name, saved)
+        let base = match p.get("preset") {
+            Some(Value::String(name)) => Self::find_preset(name, saved)
                 .ok_or_else(|| format!("unknown preset `{name}` (high, medium, low or a saved one: see flattener.presets.list)"))?,
-            None => Self::default(),
+            Some(_) if !is_reading_saved_step() => return Err("`preset` must be a string".into()),
+            _ => Self::default(),
+        };
+        let options = match p.get("options") {
+            Some(Value::Object(options)) => Some(options),
+            Some(v) if !v.is_null() && !is_reading_saved_step() => return Err("`options` must be an object".into()),
+            _ => None,
         };
         let mut v = serde_json::to_value(&base).map_err(|e| e.to_string())?;
-        for src in [Some(p), p.get("options")].into_iter().flatten().filter_map(Value::as_object) {
+        for src in [p.as_object(), options].into_iter().flatten() {
             for (k, val) in src {
                 if let Some(slot) = v.get_mut(k) {
                     *slot = val.clone();
@@ -346,7 +390,7 @@ impl FlattenOptions {
 
     /// The visible images under object `root` of `d` (itself included) that
     /// [`Self::keeps_overprinting_colorize`] accepts under `white`, added to `out` with their image
-    /// keys. Hidden objects and everything inside them are left out, and so are images inside a
+    /// keys. Hidden objects, those at 0% opacity and everything inside them are left out, and so are images inside a
     /// knockout group, a blend object whose steps knock each other out, a clip group or a clipping
     /// layer, the groups and layers around `root` included: those stay transparency, which knocks
     /// out and clips as the groups do. `pixels`: as [`Self::keeps_overprinting_colorize`] says.
@@ -362,6 +406,9 @@ impl FlattenOptions {
         let ancestry = d.ancestry(root).unwrap_or_default();
         let (mut knockout, mut inside) = (false, false);
         for a in ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| d.node(*id)) {
+            if a.opacity <= 0.0 {
+                return;
+            }
             knockout = members_knock_out(a, knockout);
             inside |= knockout || a.clips();
         }
@@ -380,7 +427,7 @@ impl FlattenOptions {
         pixels: &mut HashMap<String, Option<(u32, u32)>>,
         out: &mut HashMap<NodeId, String>,
     ) {
-        if !n.visible {
+        if !n.visible || n.opacity <= 0.0 {
             return;
         }
         if let NodeKind::Image(im) = &n.kind
@@ -549,7 +596,7 @@ impl<'a> Painters<'a> {
             converted_spots,
             symbols: d.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
         };
-        for layer in &d.layers {
+        for layer in d.layers.iter().filter(|l| !draws_nothing(l, d.page_knockout)) {
             out.add(layer, transparent, None);
         }
         out.columns = tiers(&out.art, |r| (r.x0, r.x1 - r.x0));
@@ -809,6 +856,22 @@ mod tests {
         let n = Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, n).unwrap();
+    }
+
+    /// A saved step flattens without a `preset` or `options` of the wrong type, as when it was recorded.
+    #[test]
+    fn a_preset_or_options_of_the_wrong_type_are_left_out_only_in_a_saved_step() {
+        use vectorcraft_engine_base::params::reading_saved_step;
+
+        for (p, error) in [
+            (json!({"preset": null, "balance": 40}), "`preset` must be a string"),
+            (json!({"preset": 5, "balance": 40}), "`preset` must be a string"),
+            (json!({"options": 5, "balance": 40}), "`options` must be an object"),
+        ] {
+            assert_eq!(FlattenOptions::from_params(&p).unwrap_err(), error);
+            let saved = reading_saved_step(true, || FlattenOptions::from_params(&p)).unwrap();
+            assert!(saved == FlattenOptions { balance: 40.0, ..FlattenOptions::default() }, "{p}: {saved:?}");
+        }
     }
 
     /// Flattening an object draws the tiles of its patterns and its opacity mask, so a group there can

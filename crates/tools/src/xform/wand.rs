@@ -7,7 +7,7 @@
 //! `meshPoints` option, which a solid fill colour recolours), and selecting touched type objects
 //! whole; Shift adds, Alt subtracts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use craft_geom::Point;
 #[cfg(test)]
@@ -110,7 +110,7 @@ fn loop_touched(cx: &ToolContext, poly: &[Point]) -> Vec<NodeId> {
         vectorcraft_doc::hit::PathTouchOptions {
             scope: cx.isolation,
             outline: cx.outline,
-            skip_guides: !cx.guides,
+            skip_guides: !cx.guides_pickable,
             type_path_only: cx.type_path_only,
             ..Default::default()
         },
@@ -134,7 +134,9 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
     let mut inside: Vec<(NodeId, usize)> = vec![];
     let mut has_text = false;
     let reads = |n: &Node| {
-        EditPoints::may_be_on(n) || matches!(n.kind, NodeKind::Path { guide, .. } if cx.guides || !guide) || matches!(n.kind, NodeKind::Text(_))
+        EditPoints::may_be_on(n)
+            || matches!(n.kind, NodeKind::Path { guide, .. } if cx.guides_pickable || !guide)
+            || matches!(n.kind, NodeKind::Text(_))
     };
     let editable = cx.doc.editable();
     walk_drawn(cx.doc, cx.isolation, reads, |n, drawn, m| {
@@ -163,12 +165,9 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
     // type on a path), respecting clipping masks, visibility, locks, and isolation (#15512).
     let touched = has_text.then(|| loop_touched(cx, poly));
     if let Some(ids) = &touched {
+        let mut taken: HashSet<NodeId> = hits.iter().map(|(h, _)| *h).collect();
         for &id in ids {
-            if cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))
-                && editable(id)
-                && cx.doc.is_visible(id)
-                && !hits.iter().any(|(h, _)| *h == id)
-            {
+            if cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) && editable(id) && cx.doc.is_visible(id) && taken.insert(id) {
                 hits.push((id, BTreeSet::new()));
             }
         }
@@ -516,7 +515,7 @@ mod tests {
         let poly = [Point::new(80.0, 80.0), Point::new(140.0, 80.0), Point::new(80.0, 140.0)];
 
         for guides in [false, true] {
-            cx.guides = guides;
+            cx.guides_pickable = guides;
             let [Action::Exec(_, params)] = &lasso_select(&cx, &mut MeshEdit::default(), &poly, false, true)[..] else { panic!() };
             let items = params["items"].as_array().unwrap();
             assert_eq!(items.len(), usize::from(guides));

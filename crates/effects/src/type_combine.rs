@@ -94,7 +94,7 @@ fn combined_shapes(n: &Node, t: &TextObject, layout: &TextLayout, db: &FontDb) -
 }
 
 /// Does `t` draw a glyph, an underline or a strikethrough that a Pathfinder effect can combine?
-pub(crate) fn has_letters(t: &TextObject) -> bool {
+pub fn has_letters(t: &TextObject) -> bool {
     !crate::reshape::glyph_outlines(t).elements().is_empty()
 }
 

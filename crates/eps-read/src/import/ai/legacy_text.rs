@@ -15,7 +15,8 @@
 //! encoding pairs of the current font's `TZ`, then by the file's `TE` encoding unless that `TZ`'s
 //! `useDefault` is 0, else as Windows-1252; a re-encoded font `/_name` is the font its `%AI3_BeginEncoding` or `TZ` names
 //! (else `name`). Strings in a composite font named `base-CMap` (CJK type) whose `TZ` gives no
-//! encoding pairs are decoded by that predefined CMap instead, and the font is `base`. Strings in a
+//! encoding pairs are decoded by that predefined CMap instead, and the font is `base`; characters in a
+//! CMap that can't be read are left out, with a warning. Strings in a
 //! plain Chinese system font (SimSun, MingLiU and their kin, [`chinese_font_encoding`]) whose
 //! `TZ` gives no encoding pairs and has `useDefault` 0 are in that font's own encoding, GBK or Big5.
 
@@ -84,9 +85,12 @@ const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits
 /// to area only in the document's layers), or the group of the frames would be deeper than a document
 /// can hold.
 pub(super) const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
-/// The warning when paths in a compound path with type that doesn't clip lose the opacity mask of a group they were in: they
-/// become one compound path, which has no mask for some of its paths.
-pub(crate) const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in a compound path with type were left out";
+/// The warning when type used as a mask doesn't clip because characters of it are in a CMap that can't be read: the art
+/// shows whole rather than cut to the letters that are left.
+pub(crate) const UNREAD_MASK_NOT_CLIPPED: &str = "type used as a mask doesn't clip where its characters couldn't be read";
+/// The warning when paths in a compound path lose the opacity mask of a group they were in: they become one compound path,
+/// which has no mask for some of its paths.
+pub(crate) const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in compound paths were left out";
 /// The warning when painted type in linked areas, used as a mask, loses its opacity mask: the mask's art would be deeper than a
 /// document can hold ([`Reader::unclip_deep_linked_type`]).
 pub(crate) const TYPE_MASK_LEFT_OUT: &str = "some opacity masks of painted linked type used as a mask were left out (nested too deeply)";
@@ -112,7 +116,7 @@ const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links
 /// The warning when `Tv` changes inside a text object and a horizontal block of it doesn't open as
 /// Tate-chu-yoko: the object keeps the direction of its first character.
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
-/// The warning when a visible text object is read while a line breaking value (`TG`) is set.
+/// The warning when visible East Asian type is read while a line breaking value (`TG`) is set.
 const LINE_BREAKING_LEFT_OUT: &str = "the Line Breaking setting of legacy type was left out";
 /// The warning when a visible text object has characters set with Japanese layout rules (`Xu`, `Tu`) on.
 const JAPANESE_LAYOUT_LEFT_OUT: &str = "the Japanese layout rules of legacy type were left out";
@@ -208,6 +212,10 @@ pub(super) struct LegacyText {
     rotation_set: bool,
     /// Characters were read by a stand-in for their CMap ([`TypeState::near_cmap`]).
     near_cmap: bool,
+    /// Characters were left out, as their CMap can't be read ([`TypeState::unread_cmap`]).
+    unread_cmap: bool,
+    /// Characters were left out so in any rendering mode: the letters that stay aren't the whole mask ([`Self::unread_mask`]).
+    left_out: bool,
     /// `Tv` (true: vertical) at each character of `runs`, by how many in a row have the same.
     directions: Vec<(bool, usize)>,
     /// A manual kerning value (`Tk`, `TK`) read at the start of a line, in 1/1000 em: the space
@@ -287,6 +295,30 @@ impl LegacyText {
         self.gs.set_in = set_in;
     }
 
+    /// The most text paths that become a frame or path of it: point type has none, and type on a path has one.
+    fn most_frames(&self) -> usize {
+        match self.kind {
+            0 => 0,
+            1 => usize::MAX,
+            _ => 1,
+        }
+    }
+
+    /// Does it come in as area type? Area type without a frame is point type ([`placed`]).
+    fn is_area(&self) -> bool {
+        self.kind == 1 && self.paths.iter().any(|p| p.path.is_some())
+    }
+
+    /// Is it a mask that some of its characters were left out of? They are part of the mask in any rendering mode (§5.7).
+    fn unread_mask(&self) -> bool {
+        self.clips && self.left_out
+    }
+
+    /// Was one of its frames, or its path, painted, with a pattern that isn't read too?
+    fn paints_frame(&self) -> bool {
+        self.paths.iter().filter(|p| p.path.is_some()).take(self.most_frames()).any(|p| p.paint.is_some() || p.unread_paint)
+    }
+
     /// Put the transparency that its frames, or its path, were painted with on their fill and stroke where it isn't
     /// the text object's → whether one shows differently for it ([`FRAME_TRANSPARENCY`]). Point type has no type
     /// path to paint, and type on a path has the first one. Where no characters are painted, the text object has the
@@ -295,11 +327,7 @@ impl LegacyText {
     /// lose their fill and stroke, as they would show with the frame's transparency. With no such frame, characters at 0%
     /// keep their fill and stroke, and the text object keeps their transparency.
     fn keep_frame_transparency(&mut self) -> bool {
-        let most = match self.kind {
-            0 => 0,
-            1 => usize::MAX,
-            _ => 1,
-        };
+        let most = self.most_frames();
         let painted = || self.paths.iter().filter(|p| p.path.is_some()).take(most).filter(|p| p.paint.is_some());
         let shown = painted().find(|p| p.transparency.0 > 0.0);
         let unseen = self.painted && self.gs.opacity <= 0.0;
@@ -833,6 +861,8 @@ pub(super) struct TypeState {
     /// That font's CMap is read by a stand-in that may give other characters
     /// ([`predefined_cmap::read_by_near`]).
     near_cmap: bool,
+    /// That font's CMap, when it is one that can't be read ([`predefined_cmap::unread_text`]).
+    unread_cmap: Option<String>,
     /// The encoding strings in that font are in, when it is a plain Chinese font
     /// ([`chinese_font_encoding`]) whose `TZ` leaves it in its own encoding.
     multibyte: Option<&'static encoding_rs::Encoding>,
@@ -866,6 +896,7 @@ impl Default for TypeState {
             font: None,
             cmap: None,
             near_cmap: false,
+            unread_cmap: None,
             multibyte: None,
             cmaps: vec![],
             tabs: None,
@@ -1312,11 +1343,13 @@ impl Reader<'_> {
                     // Only a `TZ` with `useDefault` 0 leaves the strings in the font's own encoding:
                     // with 1, as this crate's writer gives fonts that aren't TrueType, they are in `TE`'s.
                     let own_encoding = !reencoded && st.font_encodings.iter().any(|(n, _, te)| *n == alias && !te);
-                    let (name, cmap, multibyte) = match full.composite.as_ref().filter(|_| !reencoded) {
+                    let composite = full.composite.as_ref().filter(|_| !reencoded);
+                    let (name, cmap, multibyte) = match composite {
                         Some((base, cmap)) => (base.as_str(), st.cmap_codes(cmap), None),
                         None => (full.name.as_str(), None, full.chinese.filter(|_| own_encoding)),
                     };
-                    st.near_cmap = !reencoded && full.composite.as_ref().is_some_and(|(_, cmap)| predefined_cmap::read_by_near(cmap));
+                    st.near_cmap = composite.is_some_and(|(_, cmap)| predefined_cmap::read_by_near(cmap));
+                    st.unread_cmap = composite.filter(|_| cmap.is_none()).map(|(_, cmap)| cmap.clone());
                     st.cmap = cmap;
                     st.multibyte = multibyte;
                     // The installed face of that PostScript name, as type from a text document
@@ -1521,7 +1554,17 @@ impl Reader<'_> {
         let Some(t) = self.text.as_mut() else { return };
         // Control codes are the same characters in the stand-in.
         t.near_cmap |= self.type_state.near_cmap && bytes.iter().any(|b| !b.is_ascii_control());
-        let decoded = self.type_state.decode(&bytes);
+        let decoded = match &self.type_state.unread_cmap {
+            Some(cmap) => {
+                let (text, left_out) = predefined_cmap::unread_text(cmap, &bytes);
+                // Render mode 3 paints nothing and doesn't make the text object a mask.
+                t.unread_cmap |= left_out && self.type_state.render != 3;
+                t.left_out |= left_out;
+                t.clips |= left_out && (4..=7).contains(&self.type_state.render);
+                text
+            }
+            None => self.type_state.decode(&bytes),
+        };
         self.add_chars(w == "TX", decoded);
     }
 
@@ -1694,6 +1737,36 @@ impl Reader<'_> {
         }
     }
 
+    /// Does the text object `t` come in? One without characters does only when its frame or path is painted, and
+    /// gets an empty run in the current style. One left out whose characters were a mask clips nothing, with a
+    /// warning.
+    fn keeps_text(&mut self, t: &mut LegacyText) -> bool {
+        if !t.runs.is_empty() {
+            return true;
+        }
+        if !t.paints_frame() {
+            if t.unread_mask() {
+                self.note_unclipped(true, t.is_area());
+            }
+            return false;
+        }
+        let style = self.type_state.style.clone();
+        t.runs.push(TextRun::new("", self.type_state.totals.kept(style, None, &mut t.styles_left_out)));
+        true
+    }
+
+    /// Type used as a mask doesn't clip, as some of its characters were left out (`unread`) or for one of the
+    /// reasons of [`Self::type_unclipped`]. As a multi-layer mask it masks nothing. `area`: it is area type.
+    fn note_unclipped(&mut self, unread: bool, area: bool) {
+        self.note_unclipped_multi_mask(area);
+        if unread {
+            self.skipped += 1;
+            self.warn_once_shown(UNREAD_MASK_NOT_CLIPPED);
+        } else {
+            self.type_unclipped();
+        }
+    }
+
     /// `TO`: the text object ends. Area type with several linked areas becomes one frame for each
     /// area, threaded in file order: the first frame holds the story, and the flow from area to
     /// area (final-form, §15.1) is laid out again. The frames are added last to first, so the
@@ -1706,7 +1779,13 @@ impl Reader<'_> {
     /// ([`LegacyText::keep_frame_transparency`]).
     pub(super) fn end_text(&mut self, hidden: bool) -> Result<(), String> {
         let Some(mut t) = self.text.take() else { return Ok(()) };
-        if t.runs.is_empty() {
+        // A copy on `%_` lines is not the type the document shows, but the art of an enabled opacity mask on them shapes
+        // what shows.
+        let shows = !(t.hidden || hidden) || self.in_mask();
+        if t.unread_cmap && shows {
+            self.warn_once_shown(super::super::super::text::UNREAD_CMAP);
+        }
+        if !self.keeps_text(&mut t) {
             return Ok(());
         }
         let frame_differs = t.keep_frame_transparency();
@@ -1742,11 +1821,11 @@ impl Reader<'_> {
         if direction_left_out {
             self.warn(DIRECTION_CHANGE_LEFT_OUT);
         }
-        // A copy on `%_` lines is not the type the document shows, but the art of an enabled opacity mask on them shapes
-        // what shows.
-        if !(t.hidden || hidden) || self.in_mask() {
+        if shows {
+            let line_breaking = self.type_state.line_breaking
+                && t.runs.iter().any(|run| (t.clips || run_paints(run)) && run.text.chars().any(vectorcraft_text::is_east_asian_character));
             let notes = [
-                (self.type_state.line_breaking, LINE_BREAKING_LEFT_OUT),
+                (line_breaking, LINE_BREAKING_LEFT_OUT),
                 (t.japanese_layout, JAPANESE_LAYOUT_LEFT_OUT),
                 (t.transparency_changes, TRANSPARENCY_CHANGE_LEFT_OUT),
                 (frame_differs, FRAME_TRANSPARENCY),
@@ -1755,7 +1834,7 @@ impl Reader<'_> {
                 self.warn_once_shown(note);
             }
             if t.near_cmap {
-                self.warn(super::super::super::text::NEAR_CMAP);
+                self.warn_once_shown(super::super::super::text::NEAR_CMAP);
             }
         }
         // A story that ends with a paragraph break has an empty last paragraph, which no character
@@ -1802,6 +1881,7 @@ impl Reader<'_> {
             }
             // The story of linked areas is all in the first frame, which places its patterns.
             super::ops::place_character_patterns(&mut obj.runs, obj.xf.inverse());
+            self.type_in_layer |= matches!(obj.kind, TextKind::Area { .. });
             let mut node = self.new_node(NodeKind::Text(Box::new(obj)), &t.gs);
             node.opacity = t.gs.opacity;
             node.blend = t.gs.blend;
@@ -1819,19 +1899,16 @@ impl Reader<'_> {
         // of linked areas are one mask: they become one clipping path when the container around them
         // closes ([`Reader::group_linked_type`]). The art of opacity masks, symbols and patterns is
         // outside the layers, where the story isn't laid out through its frames: they don't clip there.
-        // Neither do painted ones that define a mask over several layers, each of which has a copy of
-        // the mask. Type masks can move out of visible
-        // wraparound text when it ends ([`Reader::end_wraparound`]). Type in a compound path, or in groups in one, is
-        // one clipping path with its paths when the compound path ends ([`Reader::type_shape`]), where the
-        // frames of linked areas are one part. The frames up to the clipping group or opacity mask's art
-        // are checked, a group in either included.
+        // Type masks can move out of visible wraparound text when it ends ([`Reader::end_wraparound`]).
+        // Type in a compound path, or in groups in one, is one clipping path with its paths when the
+        // compound path ends ([`Reader::type_shape`]), where the frames of linked areas are one part. The
+        // frames up to the clipping group or opacity mask's art are checked, a group in either included.
         let mut around = self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Clip | Kind::Mask | Kind::Layer(_)));
         let in_compound = around.any(|f| matches!(f.kind, Kind::Compound));
-        let copied = self.defines_multi_mask() && nodes.iter().any(|(n, unread)| *unread || is_painted(n));
-        let one_clip = frames.len() == 1 || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some() || copied);
-        let clips = t.clips && one_clip && !areas_left_out && (!in_compound || self.in_plain_compound());
+        let one_clip = frames.len() == 1 || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some());
+        let clips = t.clips && !t.unread_mask() && one_clip && !areas_left_out && (!in_compound || self.in_plain_compound());
         if t.clips && !clips {
-            self.type_unclipped();
+            self.note_unclipped(t.unread_mask(), t.is_area());
         }
         if clips && let [first, _, ..] = frames.as_slice() {
             self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));
@@ -1892,7 +1969,11 @@ impl Reader<'_> {
 /// Does type `n` paint its characters, or its frame?
 pub(super) fn is_painted(n: &Node) -> bool {
     let NodeKind::Text(t) = &n.kind else { return false };
-    t.type_path_paint.is_some() || t.runs.iter().any(|r| !(r.style.fill.is_none() && r.style.stroke.is_none()))
+    t.type_path_paint.is_some() || t.runs.iter().any(run_paints)
+}
+
+fn run_paints(run: &TextRun) -> bool {
+    !(run.style.fill.is_none() && run.style.stroke.is_none())
 }
 
 /// A text object of type `kind` on text path `p` (none: at the origin): the matrix from text space

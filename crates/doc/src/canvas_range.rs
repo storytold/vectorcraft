@@ -9,47 +9,58 @@ use std::sync::Arc;
 
 use craft_geom::{Point, Rect};
 
+use crate::read_notes::CountedNote;
 use crate::{CanvasKind, Document, Node, NodeId, NodeKind, clipping_path_in};
 
-/// What [`Document::drop_beyond_canvas`] removed.
+/// What [`Document::drop_beyond_canvas`] removed or reset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BeyondCanvas {
     /// Objects removed whole (a layer or group keeps its children within the canvas).
     pub objects: usize,
+    /// Artboards removed.
     pub artboards: usize,
     /// Guides beyond the canvas, the artboard guides of the artboards removed, and the layer
     /// guides of the layers removed.
     pub guides: usize,
     /// The ruler origin was beyond the canvas and is back at the origin.
     pub ruler_origin: bool,
-    /// The canvas whose limit was applied, which the warning names.
+    /// The center of the drawing area ([`Document::canvas_center`]) was beyond the canvas and is back
+    /// at the artboards' center.
+    pub canvas_center: bool,
+    /// The canvas whose coordinate limit was applied. The warnings give the limit.
     pub canvas: CanvasKind,
 }
 
+/// The templates of the warnings for what was removed. `{limit}` is the canvas's coordinate limit.
+const OBJECTS: CountedNote = CountedNote {
+    one: "{n} object beyond the canvas (more than {limit} pt from the origin) was removed",
+    other: "{n} objects beyond the canvas (more than {limit} pt from the origin) were removed",
+};
+const ARTBOARDS: CountedNote = CountedNote {
+    one: "{n} artboard beyond the canvas (more than {limit} pt from the origin) was removed",
+    other: "{n} artboards beyond the canvas (more than {limit} pt from the origin) were removed",
+};
+const GUIDES: CountedNote = CountedNote {
+    one: "{n} guide beyond the canvas (more than {limit} pt from the origin) was removed",
+    other: "{n} guides beyond the canvas (more than {limit} pt from the origin) were removed",
+};
+/// The templates of the warnings for what was reset, with the same `{limit}`.
+const RULER_ORIGIN: &str = "the ruler origin lay beyond the canvas (more than {limit} pt from the origin) and was reset";
+const CANVAS_CENTER: &str = "the center of the drawing area lay beyond the canvas (more than {limit} pt from the origin) and was reset";
+
 impl BeyondCanvas {
-    /// The warning for what was removed, or `None` when nothing was.
-    pub fn note(&self) -> Option<String> {
-        let count = |n: usize, one: &str, many: &str| match n {
-            0 => None,
-            1 => Some(format!("1 {one}")),
-            n => Some(format!("{n} {many}")),
-        };
-        let parts: Vec<String> =
-            [count(self.objects, "object", "objects"), count(self.artboards, "artboard", "artboards"), count(self.guides, "guide", "guides")]
-                .into_iter()
-                .flatten()
-                .collect();
-        let limit = format!("more than {} pt from the origin", self.canvas.coord_limit());
-        match (parts.is_empty(), self.ruler_origin) {
-            (true, false) => None,
-            (true, true) => Some(format!("the ruler origin lay beyond the canvas ({limit}) and was reset")),
-            (false, origin) => Some(format!(
-                "{} beyond the canvas ({limit}) {} removed{}",
-                parts.join(", "),
-                if self.objects + self.artboards + self.guides == 1 { "was" } else { "were" },
-                if origin { "; the ruler origin, beyond it too, was reset" } else { "" }
-            )),
-        }
+    /// The warnings for what was removed or reset, one for each kind of thing.
+    pub fn notes(&self) -> Vec<String> {
+        let limit = self.canvas.coord_limit().to_string();
+        let removed = [OBJECTS.fill(self.objects), ARTBOARDS.fill(self.artboards), GUIDES.fill(self.guides)];
+        let reset = [(self.ruler_origin, RULER_ORIGIN), (self.canvas_center, CANVAS_CENTER)].map(|(was, note)| was.then(|| note.to_string()));
+        removed.into_iter().chain(reset).flatten().map(|note| note.replace("{limit}", &limit)).collect()
+    }
+
+    /// The templates of [`Self::notes`] (see [`crate::read_notes::templates`]).
+    pub(crate) fn templates() -> Vec<String> {
+        let removed = [OBJECTS, ARTBOARDS, GUIDES].map(CountedNote::template);
+        removed.into_iter().chain([RULER_ORIGIN, CANVAS_CENTER].map(String::from)).collect()
     }
 }
 
@@ -214,7 +225,7 @@ fn drop_guides(layer: &mut Arc<Node>, out: &impl Fn(&Node) -> bool, dropped: &mu
 
 impl Document {
     /// Whether reading this document on `canvas` would remove objects, artboards or guides,
-    /// or reset the ruler origin.
+    /// or reset the ruler origin or the center of the drawing area.
     pub fn has_beyond_canvas(&self, canvas: CanvasKind) -> bool {
         let limit = canvas.coord_limit();
         let far = |n: &Node| beyond(n, limit);
@@ -224,6 +235,7 @@ impl Document {
             || self.ruler_guides().iter().any(|g| !in_range(g.pos, limit))
             || !in_range(self.ruler_origin.x, limit)
             || !in_range(self.ruler_origin.y, limit)
+            || self.canvas_center.is_some_and(|c| !(in_range(c.x, limit) && in_range(c.y, limit)))
     }
 
     /// The objects of `ids`, and in the layers and groups of `ids`, that reach beyond the canvas
@@ -248,7 +260,8 @@ impl Document {
     /// (see [`BeyondCanvas::objects`]; a top-level layer clipping by a path beyond it is emptied
     /// and stops clipping), artboards with their ruler origins and artboard guides (their ids
     /// are retired, as deleting them does), guides with the layer guides of the layers removed,
-    /// and put a ruler origin beyond it back at the origin. Saved selections, assets and variable
+    /// and put a ruler origin beyond it back at the origin and a center of the drawing area beyond
+    /// it back at the artboards' center. Saved selections, assets and variable
     /// bindings then forget the objects removed. Run after [`Document::limit_depth`]. A document
     /// whose artboards were all removed has none left.
     pub fn drop_beyond_canvas(&mut self) -> BeyondCanvas {
@@ -304,6 +317,7 @@ impl Document {
             && !(in_range(c.x, limit) && in_range(c.y, limit))
         {
             self.recenter_canvas();
+            gone.canvas_center = true;
         }
         gone
     }
@@ -347,7 +361,7 @@ mod tests {
         let before = d.clone();
         assert_eq!(d.drop_beyond_canvas(), BeyondCanvas::default());
         assert_eq!(d, before);
-        assert_eq!(BeyondCanvas::default().note(), None);
+        assert_eq!(BeyondCanvas::default().notes(), Vec::<String>::new());
     }
 
     #[test]
@@ -366,7 +380,7 @@ mod tests {
         assert_eq!(gone, BeyondCanvas { objects: 1, canvas: CanvasKind::Infinite, ..Default::default() });
         assert_eq!(ids(&d), [layer, 10, 11], "only the object past the infinite canvas's limit goes");
         assert_eq!((d.artboards.len(), d.saved_guides.len(), d.ruler_origin), (2, 2, Point::new(far, -far)));
-        assert_eq!(gone.note().unwrap(), format!("1 object beyond the canvas (more than {MAX_COORD_INFINITE} pt from the origin) was removed"));
+        assert_eq!(gone.notes(), [format!("1 object beyond the canvas (more than {MAX_COORD_INFINITE} pt from the origin) was removed")]);
         // The same document on a standard canvas loses the far object, artboard, guides and origin.
         d.canvas = CanvasKind::Standard;
         let gone = d.drop_beyond_canvas();
@@ -384,7 +398,7 @@ mod tests {
         assert_eq!(gone, BeyondCanvas { objects: 4, ..Default::default() });
         assert_eq!(ids(&d), [layer, 10, 20, 21], "the group keeps its object within the canvas; the clip group goes with its clipping path");
         assert!(d.layers.iter().all(|l| !beyond(l, MAX_COORD)));
-        assert_eq!(gone.note().unwrap(), format!("4 objects beyond the canvas (more than {MAX_COORD} pt from the origin) were removed"));
+        assert_eq!(gone.notes(), [format!("4 objects beyond the canvas (more than {MAX_COORD} pt from the origin) were removed")]);
     }
 
     #[test]
@@ -399,7 +413,10 @@ mod tests {
         let mut nodes = d.clone();
         assert_eq!(nodes.guides_into_nodes(), 4);
         let gone = d.drop_beyond_canvas();
-        assert_eq!(gone, BeyondCanvas { objects: 0, artboards: 1, guides: 3, ruler_origin: true, canvas: CanvasKind::Standard });
+        assert_eq!(
+            gone,
+            BeyondCanvas { objects: 0, artboards: 1, guides: 3, ruler_origin: true, canvas_center: false, canvas: CanvasKind::Standard }
+        );
         assert_eq!(d.artboards.len(), 1);
         assert_eq!(d.saved_guides, [guide(50.0, None)], "the far artboard's own guide goes with it");
         assert_eq!(nodes.drop_beyond_canvas(), gone);
@@ -407,10 +424,12 @@ mod tests {
         assert_eq!(left, [(false, 50.0, None)]);
         assert_eq!(d.ruler_origin, Point::ZERO);
         assert_eq!(
-            gone.note().unwrap(),
-            format!(
-                "1 artboard, 3 guides beyond the canvas (more than {MAX_COORD} pt from the origin) were removed; the ruler origin, beyond it too, was reset"
-            )
+            gone.notes(),
+            [
+                format!("1 artboard beyond the canvas (more than {MAX_COORD} pt from the origin) was removed"),
+                format!("3 guides beyond the canvas (more than {MAX_COORD} pt from the origin) were removed"),
+                format!("the ruler origin lay beyond the canvas (more than {MAX_COORD} pt from the origin) and was reset"),
+            ]
         );
     }
 
@@ -542,7 +561,10 @@ mod tests {
         let mut nodes = d.clone();
         assert_eq!(nodes.guides_into_nodes(), 9);
         let gone = d.drop_beyond_canvas();
-        assert_eq!(gone, BeyondCanvas { objects: 4, artboards: 4, guides: 5, ruler_origin: false, canvas: CanvasKind::Standard });
+        assert_eq!(
+            gone,
+            BeyondCanvas { objects: 4, artboards: 4, guides: 5, ruler_origin: false, canvas_center: false, canvas: CanvasKind::Standard }
+        );
         assert_eq!(d.artboards.iter().map(|a| a.id).collect::<Vec<_>>(), [kept]);
         let left: Vec<f64> = d.saved_guides.iter().map(|g| g.pos).collect();
         assert_eq!(left, [2.0, 4.0, 6.0, 9.0], "the guides that stay keep their order");
@@ -668,8 +690,13 @@ mod tests {
         for bad in [Point::new(f64::NAN, 0.0), Point::new(f64::INFINITY, 10.0), Point::new(MAX_COORD + 1.0, 0.0)] {
             let mut d = Document::new(200.0, 100.0);
             d.canvas_center = Some(bad);
-            d.drop_beyond_canvas();
+            assert!(d.has_beyond_canvas(CanvasKind::Standard), "{bad:?}");
+            let gone = d.drop_beyond_canvas();
             assert_eq!(d.canvas_center, Some(Point::new(100.0, 50.0)), "bad center {bad:?} should reset to artboard center");
+            assert_eq!(gone, BeyondCanvas { canvas_center: true, ..Default::default() });
+            let center = format!("the center of the drawing area lay beyond the canvas (more than {MAX_COORD} pt from the origin) and was reset");
+            assert_eq!(gone.notes(), [center]);
+            assert!(!d.has_beyond_canvas(CanvasKind::Standard), "nothing is left to reset");
         }
     }
 }

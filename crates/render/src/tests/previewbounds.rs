@@ -1118,6 +1118,19 @@ fn a_copys_fill_shadow_spreads_from_the_shape_its_fill_takes() {
     let expected = Rect::new(80.0, 100.0, 180.0, 220.0);
     // An image.
     let mut d = doc();
+    let n = with(with_fill(red_image(&mut d), &[shape(), shadow(40.0, 0.0)]), &[copies()]);
+    let measured = assert_measured_as_painted(d, n, 1e-6, "an image");
+    assert!(near(measured, expected, 1e-6), "an image: {measured:?}");
+    // A path.
+    let mut d = doc();
+    let n = with(with_fill(square(&mut d, 100.0, 100.0, 20.0), &[shape(), shadow(40.0, 0.0)]), &[copies()]);
+    let measured = assert_measured_as_painted(d, n, 1e-6, "a path");
+    assert!(near(measured, expected, 1e-6), "a path: {measured:?}");
+}
+
+/// A red image on the 20 pt square at (100, 100), with a black fill that paints nothing without an
+/// effect that gives it a shape.
+fn red_image(d: &mut Document) -> Node {
     let (layout, sample) = (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8);
     let pixel = craft_image_codecs::Image::from_raw(1, 1, layout, sample, vec![255, 0, 0, 255]).unwrap();
     let png = craft_image_codecs::encode(&pixel, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
@@ -1126,14 +1139,86 @@ fn a_copys_fill_shadow_spreads_from_the_shape_its_fill_takes() {
     let im = vectorcraft_doc::ImageObject { key: "red".into(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
     let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
     n.appearance = Appearance::basic(black(), Paint::None, 0.0).into();
-    let n = with(with_fill(n, &[shape(), shadow(40.0, 0.0)]), &[copies()]);
-    let measured = assert_measured_as_painted(d, n, 1e-6, "an image");
-    assert!(near(measured, expected, 1e-6), "an image: {measured:?}");
-    // A path.
+    n
+}
+
+/// A fill of an image is 60 pt wide and has a shadow 40 pt to its right. An image on white of the
+/// group around it leaves 40 pt of room on every side of the fill, once.
+#[test]
+fn an_image_leaves_room_for_the_shadow_of_an_images_fill_once() {
     let mut d = doc();
-    let n = with(with_fill(square(&mut d, 100.0, 100.0, 20.0), &[shape(), shadow(40.0, 0.0)]), &[copies()]);
-    let measured = assert_measured_as_painted(d, n, 1e-6, "a path");
-    assert!(near(measured, expected, 1e-6), "a path: {measured:?}");
+    let shape = effect("convertToShape.rectangle", json!({"relative": true, "extraW": 40, "extraH": 0}));
+    let n = with_fill(red_image(&mut d), &[shape, shadow(40.0, 0.0)]);
+    let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+    let measured = assert_measured_as_painted(d, outer, 1e-6, "a shadow on the fill");
+    assert!(near(measured, Rect::new(40.0, 60.0, 180.0, 160.0), 1e-6), "{measured:?}");
+}
+
+/// A Transform effect moves the 20 pt square that a clip group or clipping layer clips to 10 pt to the
+/// right. An image on white holds the moved region and the square.
+#[test]
+fn an_image_holds_the_region_of_a_reshaped_clipping_path() {
+    for holder in ["a group", "the clip group", "a clipping layer"] {
+        let mut d = doc();
+        let moved = effect("distort.transform", json!({"moveH": 10, "copies": 0}));
+        let members = vec![with(square(&mut d, 100.0, 100.0, 20.0), &[moved]), square(&mut d, 80.0, 80.0, 80.0)];
+        let mut clipped = if holder == "a clipping layer" {
+            let mut layer = Node::layer(d.alloc_id(), "Clipped", vectorcraft_doc::LayerColor::Preset(1));
+            *layer.children_mut().unwrap() = members.into_iter().map(Arc::new).collect();
+            layer
+        } else {
+            group(&mut d, members)
+        };
+        clipped.set_clips(true);
+        let n = if holder == "a group" { group(&mut d, vec![clipped]) } else { clipped };
+        let measured = assert_measured_as_painted(d, with(n, &[rasterize(true, false, 0.0)]), 1e-6, holder);
+        assert!(near(measured, Rect::new(100.0, 100.0, 130.0, 120.0), 1e-6), "{holder}: {measured:?}");
+    }
+}
+
+/// A clipping layer with Minus Back draws the effect's result without its clip. An image on white ends
+/// at the front square, not at the region 200 pt to the right that a Transform effect moves the clipping
+/// path to.
+#[test]
+fn an_image_leaves_out_the_reshaped_clip_of_a_layer_with_a_pathfinder_effect() {
+    let mut d = doc();
+    let moved = effect("distort.transform", json!({"moveH": 200, "copies": 0}));
+    let members = vec![with(square(&mut d, 100.0, 100.0, 20.0), &[moved]), square(&mut d, 80.0, 80.0, 80.0)];
+    let mut layer = Node::layer(d.alloc_id(), "Clipped", vectorcraft_doc::LayerColor::Preset(1));
+    *layer.children_mut().unwrap() = members.into_iter().map(Arc::new).collect();
+    layer.set_clips(true);
+    let layer = with(layer, &[effect("pathfinder.minusBack", json!({}))]);
+    let outer = with(group(&mut d, vec![layer]), &[rasterize(true, false, 0.0)]);
+    let measured = assert_measured_as_painted(d, outer, 1e-6, "Minus Back");
+    assert!(near(measured, Rect::new(80.0, 80.0, 160.0, 160.0), 1e-6), "{measured:?}");
+}
+
+/// The dots of a Vector Halftone with 2 pt cells reach up to 4 pt past a square when Clip to Art is off.
+/// An image on white of a group around the square, or around an instance of it, has that room. Clip to Art
+/// has no outline for the dots of an effect on an instance itself, so that image has the room as well.
+#[test]
+fn an_image_holds_the_dots_of_an_unclipped_halftone() {
+    for (holder, clip, room) in [
+        ("a square", true, 0.0),
+        ("a square", false, 4.0),
+        ("an instance of a halftoned square", true, 0.0),
+        ("an instance of a halftoned square", false, 4.0),
+        ("a halftoned instance", true, 4.0),
+        ("a halftoned instance", false, 4.0),
+    ] {
+        let mut d = doc();
+        let halftone = effect(effects::addons::halftone::HALFTONE, json!({"frequency": 36, "clip": clip}));
+        let plain = square(&mut d, 100.0, 100.0, 20.0);
+        let n = match holder {
+            "a square" => with(plain, &[halftone]),
+            "a halftoned instance" => with(instance(&mut d, plain, Affine::IDENTITY), &[halftone]),
+            _ => instance(&mut d, with(plain, &[halftone]), Affine::IDENTITY),
+        };
+        let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+        let what = format!("{holder}, clip {clip}");
+        let measured = assert_measured_as_painted(d, outer, 1e-6, &what);
+        assert!(near(measured, Rect::new(100.0, 100.0, 120.0, 120.0).inflate(room, room), 1e-6), "{what}: {measured:?}");
+    }
 }
 
 #[test]

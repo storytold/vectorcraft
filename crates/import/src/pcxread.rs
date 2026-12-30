@@ -7,6 +7,7 @@
 //! 8-bit planes. A file on disk is read in order, a part at a time. The file is untrusted: every
 //! read is checked.
 
+use vectorcraft_doc::cancel;
 use vectorcraft_doc::source::Source;
 
 use super::Result;
@@ -15,6 +16,9 @@ use super::window::Window;
 
 /// The size of the header, after which the image data starts.
 const HEADER: usize = 128;
+
+/// The codes of the image data read between two checks for a canceled read.
+const CHECK_EVERY: u64 = 1 << 16;
 
 /// The message for a file whose header or image data ends early.
 pub(super) const TRUNCATED: &str = "the PCX file is cut short";
@@ -49,6 +53,11 @@ const EGA: [[u8; 3]; 16] = [
 /// or 5, the encoding 1 (run-length) and the bits per pixel of each plane 1, 2, 4 or 8.
 pub(super) fn is_pcx(bytes: &[u8]) -> bool {
     matches!(bytes, [0x0a, 0 | 2 | 3 | 4 | 5, 1, 1 | 2 | 4 | 8, ..])
+}
+
+/// Does PCX file `bytes` have one plane of one bit a pixel?
+pub(super) fn is_one_bit(bytes: &[u8]) -> bool {
+    bytes.get(3) == Some(&1) && bytes.get(65) == Some(&1)
 }
 
 /// The resolution in the header's HDpi and VDpi fields; `None` when either is 0 or the header is
@@ -153,6 +162,11 @@ impl Layout {
         self.line * usize::from(self.planes)
     }
 
+    /// The bytes of all the scan lines.
+    fn unpacked(&self) -> u64 {
+        self.scan() as u64 * self.h as u64
+    }
+
     /// The color of pixel `x` of scan line `row`. An index into the palette at the end of the file,
     /// which is read last, is given as a gray level.
     fn color(&self, row: &[u8], x: usize, palette: &[[u8; 3]]) -> [u8; 3] {
@@ -180,57 +194,126 @@ impl Layout {
 /// scan lines take more than `max_alloc` bytes (the pixels counted as RGBA) before anything is
 /// decoded.
 pub(super) fn decode(file: Source<'_>, max_alloc: u64) -> Result<image::RgbaImage> {
-    let head = file.head().get(..HEADER).ok_or_else(|| err(TRUNCATED))?;
-    let layout = Layout::of(head)?;
-    let (w, h, scan) = (layout.w, layout.h, layout.scan());
+    let layout = header(file)?;
+    let (w, h) = (layout.w, layout.h);
     let rgba = w as u64 * h as u64 * 4;
-    if rgba > max_alloc || scan as u64 * h as u64 > max_alloc {
+    if rgba > max_alloc || layout.unpacked() > max_alloc {
         return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
     }
-    // Two bytes stand for at most 63, so a file too short for its scan lines is refused before memory
-    // is reserved for its pixels.
-    if scan as u64 * h as u64 > (file.len() - HEADER as u64).saturating_mul(32) {
-        return Err(err(TRUNCATED));
-    }
-    let palette = header_palette(head);
+    let mut lines = Lines::new(file, layout)?;
     let mut img = image::RgbaImage::new(w as u32, h as u32);
-    let mut packed = Packed { bytes: Window::new(file), at: HEADER as u64, run: 0, value: 0 };
-    let mut row = vec![0; scan];
-    for pixels in img.chunks_exact_mut(w * 4) {
-        packed.unpack(&mut row)?;
-        for (x, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let [r, g, b] = layout.color(&row, x, &palette);
-            *pixel = [r, g, b, 255];
+    lines.read(&mut img)?;
+    if lines.layout.ends_with_palette() {
+        let end = lines.packed.at;
+        if let Some(colors) = end_palette(&mut lines.packed.bytes, end)? {
+            color_levels(&mut img, &colors);
         }
-    }
-    if layout.ends_with_palette() {
-        let Packed { mut bytes, at, .. } = packed;
-        color_levels(&mut img, &mut bytes, at)?;
     }
     Ok(img)
 }
 
-/// Gives the gray levels of `img`, whose image data ends at `end`, the colors of the palette at the
-/// end of the file. They stay as they are in a file without one.
-fn color_levels(img: &mut image::RgbaImage, bytes: &mut Window<'_>, end: u64) -> Result<()> {
+/// The layout that the header of `file` gives.
+fn header(file: Source<'_>) -> Result<Layout> {
+    Layout::of(file.head().get(..HEADER).ok_or_else(|| err(TRUNCATED))?)
+}
+
+/// The size in pixels that the header of `file` gives, and the bytes of all its decoded scan lines.
+pub(super) fn size(file: Source<'_>) -> Result<((u32, u32), u64)> {
+    header(file).map(|layout| ((layout.w as u32, layout.h as u32), layout.unpacked()))
+}
+
+/// The rows of a PCX file from the top, a few at a time.
+pub(super) struct Bands<'a> {
+    lines: Lines<'a>,
+    /// The colors of the palette at the end of the file, for an image that has one.
+    colors: Option<Vec<[u8; 3]>>,
+}
+
+impl<'a> Bands<'a> {
+    /// Those of PCX file `file`, which [`is_pcx`] accepts. The image data of a file that can have a palette
+    /// at its end is read once to find where it ends.
+    pub(super) fn new(file: Source<'a>) -> Result<Self> {
+        let lines = Lines::new(file, header(file)?)?;
+        let colors = if lines.layout.ends_with_palette() {
+            let mut bytes = Window::new(file);
+            let end = packed_end(&mut bytes, lines.layout.unpacked())?.ok_or_else(|| err(TRUNCATED))?;
+            end_palette(&mut bytes, end)?
+        } else {
+            None
+        };
+        Ok(Self { lines, colors })
+    }
+
+    /// Fills `out` with the RGBA pixels of the next rows, all of which the image has.
+    pub(super) fn read(&mut self, out: &mut [u8]) -> Result<()> {
+        self.lines.read(out)?;
+        if let Some(colors) = &self.colors {
+            color_levels(out, colors);
+        }
+        Ok(())
+    }
+}
+
+/// The scan lines of a file in order.
+struct Lines<'a> {
+    layout: Layout,
+    palette: Vec<[u8; 3]>,
+    packed: Packed<'a>,
+    /// The scan line at hand.
+    row: Vec<u8>,
+}
+
+impl<'a> Lines<'a> {
+    /// Those of `file`, whose header gives `layout`. A file too short for them is refused before memory is
+    /// reserved for the pixels: two bytes stand for at most 63.
+    fn new(file: Source<'a>, layout: Layout) -> Result<Self> {
+        let head = file.head().get(..HEADER).ok_or_else(|| err(TRUNCATED))?;
+        if layout.unpacked() > (file.len() - HEADER as u64).saturating_mul(32) {
+            return Err(err(TRUNCATED));
+        }
+        let packed = Packed { bytes: Window::new(file), at: HEADER as u64, run: 0, value: 0 };
+        Ok(Self { palette: header_palette(head), packed, row: vec![0; layout.scan()], layout })
+    }
+
+    /// Fills `out` with the RGBA pixels of the next scan lines. An index into the palette at the end of the
+    /// file is given as a gray level.
+    fn read(&mut self, out: &mut [u8]) -> Result<()> {
+        for pixels in out.chunks_exact_mut(self.layout.w * 4) {
+            self.packed.unpack(&mut self.row)?;
+            for (x, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let [r, g, b] = self.layout.color(&self.row, x, &self.palette);
+                *pixel = [r, g, b, 255];
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The colors of the palette at the end of a file whose image data ends at `end`; `None` for a file of
+/// gray levels.
+fn end_palette(bytes: &mut Window<'_>, end: u64) -> Result<Option<Vec<[u8; 3]>>> {
     let len = bytes.len();
     // The image data of a file without a palette may run to its end, whatever it holds.
     let Some(at) = palette_marker(bytes)?.filter(|_| end != len) else {
         // A palette marker right after the image data with fewer than 768 bytes after it is a palette
         // cut short.
         let cut = len - end <= PALETTE as u64 && bytes.byte(end)? == Some(0x0c);
-        return if cut { Err(err(TRUNCATED)) } else { Ok(()) };
+        return if cut { Err(err(TRUNCATED)) } else { Ok(None) };
     };
     if end > at {
         return Err(err(TRUNCATED));
     }
-    let colors = bytes.get(at + 1, PALETTE)?.ok_or_else(|| err(TRUNCATED))?.as_chunks::<3>().0;
-    for pixel in img.pixels_mut() {
-        if let Some([r, g, b]) = colors.get(usize::from(pixel.0[0])) {
-            pixel.0 = [*r, *g, *b, 255];
+    let colors = bytes.get(at + 1, PALETTE)?.ok_or_else(|| err(TRUNCATED))?;
+    Ok(Some(colors.as_chunks::<3>().0.to_vec()))
+}
+
+/// Gives the gray levels of the RGBA `pixels` the colors they stand for in `colors`.
+fn color_levels(pixels: &mut [u8], colors: &[[u8; 3]]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        if let Some([r, g, b]) = colors.get(usize::from(pixel[0])) {
+            *pixel = [*r, *g, *b, 255];
         }
     }
-    Ok(())
 }
 
 /// The four colors of a CGA picture from header bytes 16 and 19. The top four bits of `background`
@@ -254,8 +337,12 @@ fn cga(background: u8, settings: u8) -> Vec<[u8; 3]> {
 /// Where the image data of the file `bytes`, `len` bytes once [`Packed`] unpacks it, ends; `None`
 /// when the file ends before it.
 fn packed_end(bytes: &mut Window<'_>, len: u64) -> Result<Option<u64>> {
-    let (mut at, mut unpacked) = (HEADER as u64, 0);
+    let (mut at, mut unpacked, mut codes) = (HEADER as u64, 0, 0u64);
     while unpacked < len {
+        if codes.is_multiple_of(CHECK_EVERY) {
+            cancel::check()?;
+        }
+        codes += 1;
         let Some(b) = bytes.byte(at)? else { return Ok(None) };
         let (read, pixels) = if b & 0xc0 == 0xc0 { (2, u64::from(b & 0x3f)) } else { (1, 1) };
         at += read;
@@ -279,8 +366,12 @@ struct Packed<'a> {
 impl Packed<'_> {
     /// Fills `out` with the next bytes of the image data.
     fn unpack(&mut self, out: &mut [u8]) -> Result<()> {
-        let mut filled = 0;
+        let (mut filled, mut codes) = (0, 0u64);
         while let Some(rest) = out.get_mut(filled..).filter(|rest| !rest.is_empty()) {
+            if codes.is_multiple_of(CHECK_EVERY) {
+                cancel::check()?;
+            }
+            codes += 1;
             if self.run == 0 {
                 let b = self.byte()?;
                 (self.run, self.value) = if b & 0xc0 == 0xc0 { (usize::from(b & 0x3f), self.byte()?) } else { (1, b) };

@@ -10,6 +10,7 @@ use super::{
     Anchor, BezPath, CubicBez, NodeId, ParamCurve, ParamCurveNearest, PathData, Point, Rect, Result, Session, SimplifyOptions, SubPath, Value, bad,
     json, number_or, po,
 };
+use crate::cmd::path::remove_joined;
 
 // ---------- Smooth ----------
 
@@ -1591,7 +1592,7 @@ pub(super) fn join_scrub(s: &mut Session, p: &Value) -> Result<Value> {
             }
             pbm.subpaths.remove(sb);
             if ida != idb && pbm.is_empty() {
-                d.remove(idb)?;
+                remove_joined(d, idb)?;
             }
             sel.set([ida]);
             Ok(())
@@ -1693,7 +1694,7 @@ pub(super) fn join_scrub(s: &mut Session, p: &Value) -> Result<Value> {
             let pbm = path_mut(d, idb)?;
             pbm.subpaths.remove(sb);
             if pbm.is_empty() {
-                d.remove(idb)?;
+                remove_joined(d, idb)?;
             }
         }
         sel.set([ida]);

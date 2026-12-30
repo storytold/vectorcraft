@@ -509,7 +509,16 @@ fn identify_objects_by_xml_id_names_layers() {
     assert_eq!(node(&s, a).display_name(), "My Rect #2");
     assert_eq!(node(&s, a).identify_label(true), "My_Rect__x23_2");
     run(&mut s, "prefs.set", json!({"key": "identifyObjectsBy", "value": "xmlId"}));
-    assert!(s.execute("layer.setProps", &json!({"id": a.0, "name": "My Rect"})).is_err(), "spaces are refused");
+    for name in ["My Rect", " My_Rect", "My_Rect ", "\tMy_Rect", "My_Rect\n", "\u{a0}My_Rect"] {
+        assert!(s.execute("layer.setProps", &json!({"id": a.0, "name": name})).is_err(), "whitespace is refused: {name:?}");
+        assert_eq!(node(&s, a).display_name(), "My Rect #2");
+    }
+    for name in ["", " \t"] {
+        run(&mut s, "layer.setProps", json!({"id": a.0, "name": "_My_Rect_x20_"}));
+        assert_eq!(node(&s, a).display_name(), " My Rect ", "escaped whitespace is still valid");
+        run(&mut s, "layer.setProps", json!({"id": a.0, "name": name}));
+        assert_eq!(node(&s, a).display_name(), "<Rectangle>", "blank input still resets the object name");
+    }
     run(&mut s, "layer.setProps", json!({"id": a.0, "name": "My_Rect__x23_2"}));
     assert_eq!(node(&s, a).display_name(), "My Rect #2", "the XML id is stored as the object name");
     run(&mut s, "prefs.set", json!({"key": "identifyObjectsBy", "value": "objectName"}));
@@ -1118,6 +1127,81 @@ fn delete_and_duplicate_rows() {
     run(&mut s, "layer.delete", json!({}));
     assert!(s.doc().unwrap().doc.node(sub).is_none());
     assert_eq!(s.doc().unwrap().current_layer(), Some(layer), "the current layer moves on");
+}
+
+/// Deleting a layer, a sublayer, a group, a member of a group or an object, and flattening away a
+/// hidden layer, is refused while the art is on a locked artboard, and nothing changes. A layer
+/// with art on unlocked artboards only goes, and so does the refused one once the artboard is
+/// unlocked.
+#[test]
+fn deleting_rows_keeps_the_art_on_a_locked_artboard() {
+    let mut s = session();
+    let (layer, sub, a, g, b, c) = tree(&mut s);
+    run(&mut s, "artboard.new", json!({"x": 1000, "y": 0, "width": 200, "height": 200}));
+    let hidden = id(&run(&mut s, "layer.new", json!({"top": true})));
+    let kept = rect(&mut s, 150.0);
+    let off = id(&run(&mut s, "layer.new", json!({"top": true})));
+    rect(&mut s, 1050.0);
+    let other = id(&run(&mut s, "layer.new", json!({"top": true})));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "layer.setProps", json!({"ids": [hidden.0], "visible": false}));
+    run(&mut s, "artboard.setProps", json!({"index": 0, "locked": true}));
+    let (before, steps) = (format!("{:?}", s.doc().unwrap().doc.layers), undos(&s));
+    for (command, params, held) in [
+        ("layer.delete", json!({"ids": [layer.0]}), vec![c, a, g]),
+        ("layer.delete", json!({"ids": [sub.0, off.0]}), vec![a, g]),
+        ("layer.delete", json!({"ids": [g.0]}), vec![g]),
+        ("layer.delete", json!({"ids": [b.0]}), vec![b]),
+        ("layer.delete", json!({"ids": [hidden.0]}), vec![kept]),
+        ("layer.flatten", json!({"id": other.0}), vec![kept]),
+    ] {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        let list = held.iter().map(|i| i.0.to_string()).collect::<Vec<_>>().join(", ");
+        assert!(e.ends_with(&format!("on a locked artboard: {list}")), "{command} {params}: {e}");
+        assert_eq!((format!("{:?}", s.doc().unwrap().doc.layers), undos(&s)), (before.clone(), steps), "{command} {params}");
+    }
+    run(&mut s, "layer.delete", json!({"ids": [off.0]}));
+    assert!(s.doc().unwrap().doc.node(off).is_none());
+    run(&mut s, "artboard.setProps", json!({"index": 0, "locked": false}));
+    run(&mut s, "layer.delete", json!({"ids": [layer.0, hidden.0]}));
+    let left: Vec<NodeId> = s.doc().unwrap().doc.layers.iter().map(|l| l.id).collect();
+    assert_eq!(left, [other]);
+}
+
+/// An object or group that is hidden itself, in a shown or a hidden layer, stays on a locked
+/// artboard as shown art does. A hidden object on an unlocked artboard goes with its layer.
+#[test]
+fn deleting_rows_keeps_the_hidden_objects_on_a_locked_artboard() {
+    let mut s = session();
+    let (_, sub, a, g, b, _) = tree(&mut s);
+    run(&mut s, "artboard.new", json!({"x": 1000, "y": 0, "width": 200, "height": 200}));
+    let hidden = id(&run(&mut s, "layer.new", json!({"top": true})));
+    let kept = rect(&mut s, 150.0);
+    let off = id(&run(&mut s, "layer.new", json!({"top": true})));
+    let far = rect(&mut s, 1050.0);
+    let other = id(&run(&mut s, "layer.new", json!({"top": true})));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "layer.setProps", json!({"ids": [a.0, g.0, kept.0, far.0, hidden.0], "visible": false}));
+    run(&mut s, "artboard.setProps", json!({"index": 0, "locked": true}));
+    let (before, steps) = (format!("{:?}", s.doc().unwrap().doc.layers), undos(&s));
+    for (command, params, held) in [
+        ("layer.delete", json!({"ids": [sub.0, off.0]}), vec![a, g]),
+        ("layer.delete", json!({"ids": [a.0]}), vec![a]),
+        ("layer.delete", json!({"ids": [b.0]}), vec![b]),
+        ("layer.delete", json!({"ids": [hidden.0]}), vec![kept]),
+        ("layer.flatten", json!({"id": other.0}), vec![kept]),
+    ] {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        let list = held.iter().map(|i| i.0.to_string()).collect::<Vec<_>>().join(", ");
+        assert!(e.ends_with(&format!("on a locked artboard: {list}")), "{command} {params}: {e}");
+        assert_eq!((format!("{:?}", s.doc().unwrap().doc.layers), undos(&s)), (before.clone(), steps), "{command} {params}");
+    }
+    run(&mut s, "layer.delete", json!({"ids": [off.0]}));
+    assert!(s.doc().unwrap().doc.node(far).is_none());
+    run(&mut s, "artboard.setProps", json!({"index": 0, "locked": false}));
+    run(&mut s, "layer.delete", json!({"ids": [sub.0, hidden.0]}));
+    let left = [a, g, b, kept].map(|id| s.doc().unwrap().doc.node(id).is_some());
+    assert_eq!(left, [false; 4]);
 }
 
 #[test]

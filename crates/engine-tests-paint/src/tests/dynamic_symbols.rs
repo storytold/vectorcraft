@@ -49,6 +49,22 @@ fn a_dynamic_instance_paints_one_object_its_own_way_and_stays_linked() {
     assert!(svg.to_ascii_lowercase().contains("#ff0000") || svg.contains("rgb(255,0,0)"), "{svg}");
 }
 
+/// A radial gradient given without a vector to an object selected in an instance fits that object with
+/// its aspect ratio and focal point.
+#[test]
+fn a_gradient_without_a_vector_keeps_its_aspect_and_focal_point_on_a_selected_object() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    let gradient = json!({"kind": "radial", "aspect": 50, "focalOffset": [0.4, -0.2]});
+    s.execute("paint.setFill", &json!({ "gradient": gradient })).unwrap();
+    let fill = node(&s, inst).extras().symbol_overrides[0].fill.clone();
+    let Some(Paint::Gradient(g)) = fill else { panic!("a gradient fill: {fill:?}") };
+    let drawn = g.resolve(Rect::new(60.0, 10.0, 100.0, 50.0));
+    assert_eq!(drawn.aspect, 0.5);
+    assert!(drawn.focal.is_some_and(|f| f.distance(craft_geom::Point::new(88.0, 28.0)) < 1e-9), "{drawn:?}");
+}
+
 #[test]
 fn static_symbols_and_bad_targets_are_refused() {
     let mut s = session();
@@ -1328,6 +1344,28 @@ fn select_part_refuses_hidden_and_locked_objects_of_the_art() {
     s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1, 1]})).unwrap();
 }
 
+/// An instance draws the root of its art even when that is hidden, so a Direct Selection click picks
+/// an object in it, and its fill changes for that instance.
+#[test]
+fn a_click_picks_an_object_of_art_whose_root_is_hidden() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    let mut art = (*s.doc().unwrap().doc.symbols[0].art).clone();
+    art.visible = false;
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).symbols[0].art = std::sync::Arc::new(art);
+    let v = ViewInfo { smart_guides: false, ..Default::default() };
+    s.select_tool("directSelection", v).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 80.0, 30.0), v).unwrap();
+    }
+    let picked = s.doc().unwrap().selection.symbol_part.clone().expect("the click picks the object");
+    assert_eq!((picked.instance, picked.path), (inst, vec![1]));
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    assert_eq!([pixel(&s, 30, 30), pixel(&s, 80, 30)], [[0, 0, 255, 255], RED]);
+    assert!(s.doc().unwrap().selection.symbol_part.is_some(), "the object stays picked after the edit");
+}
+
 #[test]
 fn a_cmd_click_with_the_selection_tool_keeps_the_instance_selected_whole() {
     // Cmd lends Direct Selection the Selection tool: the press picks one object of a dynamic
@@ -1455,6 +1493,25 @@ fn the_fill_and_stroke_proxies_show_the_picked_object() {
     // The other object of the same instance shows the symbol's paint.
     s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [0]})).unwrap();
     assert_eq!(proxy_colors(&mut s), (Some("#0000ff".into()), None));
+}
+
+#[test]
+fn a_fitted_gradient_uses_the_picked_symbol_parts_bounds() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    let d = &s.doc().unwrap().doc;
+    let instance = d.node(inst).unwrap();
+    let vectorcraft_doc::NodeKind::SymbolInstance { symbol, .. } = &instance.kind else { panic!("expected a symbol instance") };
+    let art = &d.symbol(symbol).unwrap().art;
+    let center = vectorcraft_doc::symbol_overrides::part(art, &[1]).unwrap().geometric_bounds().unwrap().center();
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    s.execute("paint.setFill", &json!({"fitGradient": true, "gradient": {"kind": "radial", "start": [400, 500], "end": [400, 510], "aspect": 65}}))
+        .unwrap();
+    let picked = node(&s, inst);
+    let Some(Paint::Gradient(g)) = &picked.extras().symbol_overrides[0].fill else { panic!("expected a gradient fill override") };
+    let geom = g.geom.unwrap();
+    assert!(geom.start.distance(center) < 1e-9, "{geom:?}");
+    assert!((geom.aspect - 0.65).abs() < 1e-9 && (geom.angle_deg() + 90.0).abs() < 1e-9, "{geom:?}");
 }
 
 /// With an object of a dynamic symbol instance picked and the Live Paint Bucket active, the stroke
@@ -2206,7 +2263,8 @@ fn a_placed_template_repeater_keeps_the_copies_of_a_changed_instance() {
     s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
     s.execute("file.place", &place).unwrap();
     let d = &s.doc().unwrap().doc;
-    assert!(d.symbol_variants().is_empty());
+    let variants: Vec<(String, String)> = d.symbol_variants().into_iter().map(|(name, variant)| (name, variant.of)).collect();
+    assert_eq!(variants, [("Card [0: Star]".to_string(), "Card".to_string())], "the placed instance keeps its link to the dynamic symbol");
     let mut counts = vec![];
     let mut count = |n: &Node| {
         if let NodeKind::Repeat(spec) = &n.kind {

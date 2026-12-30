@@ -755,6 +755,12 @@ antiAlias	Sharp	锐利
 	Edit Path	编辑路径
 	Mask	蒙版
 	Crop Marks	裁切标记
+page-box	Art	图稿
+page-box	Bleed	出血
+page-box	Bounding Box	定界框
+page-box	Crop	裁剪
+page-box	Media	介质
+page-box	Trim	成品尺寸
 	Crop To	裁剪到
 	Crystallize Tool	晶格化工具
 	CSS Properties	CSS 属性
@@ -10018,7 +10024,7 @@ breakText	Glyphs	字形
 @msg	give a pattern name or select an object painted with a pattern	请给出图案名称，或选择用图案上色的对象
 @msg	give at least one of clip, invert, disabled, linked	请至少给出 clip、invert、disabled、linked 之一
 @msg	give color, none, swatch or gradient	请给出 color、none、swatch 或 gradient
-@msg	give color, none, swatch, gradient or opacity	请给出 color、none、swatch、gradient 或 opacity
+@msg	give color, none, swatch, gradient, pattern or opacity	请给出 color、none、swatch、gradient、pattern 或 opacity
 @msg	give dataBase64	请给出 dataBase64
 @msg	give either at (a click) or area (a path drawn around the overlaps)	请给出 at (一次单击) 或 area (围绕重叠处绘制的路径)
 @msg	give formats or a preset, not both	请给出 formats 或一个预设，不能两者都给

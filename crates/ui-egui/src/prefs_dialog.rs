@@ -14,7 +14,7 @@ use craft::ui::patterns::preferences::{PreferencesDraft as _, PreferencesState, 
 use craft::ui::runtime::memory::SaveKey;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::Prefs;
-use vectorcraft_engine::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PrefControl, PrefKind, PrefSpec, spec};
+use vectorcraft_engine::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PrefControl, PrefKind, PrefSpec, spec, validate};
 
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
@@ -84,11 +84,7 @@ pub(crate) fn setting_names(app: &VectorcraftApp, lang: crate::i18n::Lang) -> im
         let shown = crate::i18n::tr(lang, english);
         (crate::language_packs::PAGE, english.to_string(), shown.to_string())
     });
-    let artcraft = crate::artcraft_account::setting_names(app).iter().map(move |english| {
-        let shown = crate::i18n::tr(lang, english);
-        (crate::artcraft_account::PAGE, english.to_string(), shown.to_string())
-    });
-    placed.chain(packs).chain(artcraft).chain(agent_names(app, lang))
+    placed.chain(packs).chain(agent_names(app, lang))
 }
 
 /// The settings of the AI Integrations page as it shows them now ([`launcher_decides`]), for [`setting_names`]: the
@@ -140,9 +136,6 @@ pub(crate) struct SettingsHost {
     prints: bool,
     mac_modifiers: bool,
     language_packs: bool,
-    artcraft_account: bool,
-    /// Whether Image Trace offers AI Enlarge.
-    ai_enlarge: bool,
     export_for_screens_extended: bool,
     /// Whether text panels offer East Asian settings.
     show_east_asian_options: bool,
@@ -162,8 +155,6 @@ pub(crate) fn settings_host(app: &VectorcraftApp) -> SettingsHost {
         prints: app.services.print.is_some(),
         mac_modifiers: crate::keymap::platform().is_mac(),
         language_packs: !crate::language_packs::setting_names().is_empty(),
-        artcraft_account: crate::artcraft_account::available(app),
-        ai_enlarge: crate::ai_enlarge::offered(app),
         export_for_screens_extended: app.session.prefs.export_for_screens_extended,
         show_east_asian_options: app.session.prefs.show_east_asian_options,
         show_indic_options: app.session.prefs.show_indic_options,
@@ -213,7 +204,7 @@ pub struct PrefsWindow {
     /// Automation drove the window: a pass that carried injected input showed it. OK then saves no agent setting
     /// changed in it until the window closes ([`model::Live`]'s `apply`).
     automated: bool,
-    /// Folder values supplied by automation while this window is open.
+    /// Folder values supplied by automation while this window is open. A folder row the person sets loses its own.
     given_folders: std::collections::BTreeMap<&'static str, std::collections::BTreeSet<String>>,
     /// The folder values before an automated pass, also used when that pass applies the draft.
     folders_before_pass: Option<FolderValues>,
@@ -222,8 +213,6 @@ pub struct PrefsWindow {
     /// The folder New from Template… and Save as Template… use while `templatesFolder` is empty, read when the window
     /// opens; `None` where there is no home folder (the web).
     templates_default: Option<String>,
-    /// The page a link on another page goes to, once the running pass has given the page state back.
-    go_to: Option<&'static str>,
     /// Whether the search field held text when the running pass began: the pages then list the preferences whose control
     /// is elsewhere ([`moved`]) and those kept in the tools' own options ([`model::MOVED`]).
     searching: bool,
@@ -255,6 +244,18 @@ impl PrefsWindow {
             && let Some(path) = value.as_str()
         {
             self.remember_folder(folder, path);
+        }
+    }
+
+    /// Notes who set the folder row `key` in the running pass, in its field or with Browse… (`picked`). What injected
+    /// input typed is automation's also when the field commits it in the person's pass. A folder the person sets is
+    /// theirs, and so is each one they set in the row after it, also one that automation gave before.
+    fn note_folder_edit(&mut self, key: &str, picked: bool) {
+        if self.typed.pending() && !picked {
+            let folder = self.draft.get::<Value>(key).unwrap_or_default();
+            self.remember_folder_field(key, &folder);
+        } else if self.folders_before_pass.is_none() {
+            self.given_folders.remove(key);
         }
     }
 
@@ -407,10 +408,9 @@ impl PrefsWindow {
     }
 }
 
-/// The English names of the window's pages: the preference categories, then ArtCraft Account where the host keeps a
-/// sign-in and AI Integrations where agents may use the window (the desktop app with preferences).
+/// The English names of the window's pages: the preference categories, then AI Integrations where agents may use the
+/// window (the desktop app with preferences).
 fn categories(app: &VectorcraftApp) -> impl Iterator<Item = &'static str> {
-    let artcraft = crate::artcraft_account::available(app).then_some(crate::artcraft_account::PAGE);
     #[cfg(not(target_arch = "wasm32"))]
     let agents = app.agents.is_some().then_some(crate::agents::PAGE_TITLE);
     #[cfg(target_arch = "wasm32")]
@@ -418,7 +418,7 @@ fn categories(app: &VectorcraftApp) -> impl Iterator<Item = &'static str> {
         let _ = app;
         None
     };
-    PREF_CATEGORIES.iter().copied().chain([crate::language_packs::PAGE]).chain(artcraft).chain(agents)
+    PREF_CATEGORIES.iter().copied().chain([crate::language_packs::PAGE]).chain(agents)
 }
 
 /// The agent settings as the AI Integrations page edits them; `None` where the window has no such page.
@@ -512,7 +512,6 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         folders_before_pass: None,
         typed: Default::default(),
         templates_default: vectorcraft_engine::cmd::fileio::templates_folder(&vectorcraft_engine::Prefs::default()),
-        go_to: None,
         searching: false,
         leave_for: None,
         searched: false,
@@ -523,13 +522,17 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     app.prefs = Some(Box::new(w));
 }
 
-/// Opens the window on `page`, or turns the open one to it.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn go_to(app: &mut VectorcraftApp, page: &'static str) {
-    match &mut app.prefs {
-        Some(window) => window.go_to = Some(page),
-        None => open(app, Some(page)),
+/// Opens the window on the page of the setting `key` and picks the setting there as a search result is picked.
+/// A window that is open keeps its edits. The key must name a setting visible in this window.
+pub(crate) fn open_at(app: &mut VectorcraftApp, key: &str) -> Result<(), String> {
+    let (page, _) = placement::place(key).filter(|_| model::shown_here(app, key)).ok_or_else(|| format!("Preferences has no setting {key}"))?;
+    if app.prefs.is_none() {
+        open(app, Some(page.id));
     }
+    if let Some(w) = app.prefs.as_deref_mut() {
+        w.state.pick_result(page.id, key);
+    }
+    Ok(())
 }
 
 /// One pass of the window, while it is open. The window leaves `app` for the pass so its model can use the app.
@@ -551,21 +554,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let mut state = std::mem::take(&mut w.state);
     let out = {
         let mut live = Live { app: &mut *app, w: &mut w };
-        PreferencesWindow::new(Bind::bound(&mut state))
-            .size(egui::vec2(800.0, 600.0))
-            .page_steps()
-            .remember(SaveKey::new("vectorcraft.preferences"))
-            .show(ui, &mut live)
+        // Without an id scope of its own, the window would start afresh when the dialog drawn before it closes.
+        ui.push_id("preferences", |ui| {
+            PreferencesWindow::new(Bind::bound(&mut state))
+                .size(egui::vec2(800.0, 600.0))
+                .page_steps()
+                .remember(SaveKey::new("vectorcraft.preferences"))
+                .show(ui, &mut live)
+        })
+        .inner
     };
     w.remember_folder_edits();
     w.typed.end_pass(ui.ctx(), automated);
     w.state = state;
-    if let Some(page) = w.go_to.take() {
-        w.state.selected = page.to_string();
-        // A search would keep the page it found in view.
-        w.state.search.clear();
-        ui.ctx().request_repaint();
-    }
     // The pass built its pages before the search field took its first letter or lost its last.
     if w.searching == w.state.search.trim().is_empty() {
         ui.ctx().request_repaint();
@@ -626,18 +627,24 @@ pub(crate) fn show_saved(app: &mut VectorcraftApp, key: &str, value: &Value) {
     }
 }
 
+/// Sets the preferences in `values` together, which a tool's settings dialog changed, has the host write the preferences
+/// file now and shows them in the open window. A refused value sets none of them.
+pub(crate) fn save(app: &mut VectorcraftApp, values: Map<String, Value>) -> Result<(), String> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    app.run("prefs.set", json!({ "values": values }))?;
+    snapshot(app);
+    for (key, value) in &values {
+        show_saved(app, key, value);
+    }
+    app.prefs_changed = true;
+    Ok(())
+}
+
 /// Whether the window is open.
 pub(crate) fn is_open(app: &VectorcraftApp) -> bool {
     app.prefs.is_some()
-}
-
-/// Runs `work` with the app and the dialogs of the open window; `None` in their place while it is closed. The window
-/// leaves `app` meanwhile.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn with_nested(app: &mut VectorcraftApp, work: impl FnOnce(&mut VectorcraftApp, Option<&mut DialogHost>)) {
-    let mut window = app.prefs.take();
-    work(app, window.as_mut().map(|w| &mut w.nested));
-    app.prefs = window;
 }
 
 /// The viewport the open window drew in last pass; `None` while it is closed or before its first pass.
@@ -700,8 +707,9 @@ pub(crate) fn set_field(app: &mut VectorcraftApp, key: &str, value: Value) -> Re
     set_fields(app, &[(key.to_string(), value)])
 }
 
-/// Checks every field before changing the window, including its navigation state. `invertTextSelection` also takes
-/// `"true"` and `"false"`, and cannot be turned on in a window that cannot invert colors.
+/// Checks every field before changing the window, including its navigation state. A preference takes the values that
+/// `prefs.set` takes ([`validate`]): a menu's choice by its id or its label, and a number within its range.
+/// `invertTextSelection` cannot be turned on in a window that cannot invert colors.
 pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: &[(String, Value)]) -> Result<(), String> {
     if fields.is_empty() {
         return Ok(());
@@ -718,12 +726,12 @@ pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: &[(String, Value)]) -
             }
             "__search" => Some(value.as_str().ok_or("`__search` takes text")?),
             _ => {
-                if key == "invertTextSelection" {
-                    let on = vectorcraft_engine::cmd::prefscmds::validate(key, value)?;
-                    if on == Value::Bool(true) && app.services.invert_triangles.is_none() {
+                if spec(key).is_some() {
+                    let checked = validate(key, value)?;
+                    if key == "invertTextSelection" && checked == Value::Bool(true) && app.services.invert_triangles.is_none() {
                         return Err(tl!("This window cannot invert the colors under selected text.").to_string());
                     }
-                    parsed = Some(on);
+                    parsed = Some(checked);
                 }
                 let value = parsed.as_ref().unwrap_or(value);
                 PrefsWindow::validate_put(&draft, key, value)?;

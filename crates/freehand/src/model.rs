@@ -161,13 +161,17 @@ pub struct LinkedFile {
     pub path: Option<String>,
 }
 
-/// A placed image. The picture fills the parallelogram that starts at `origin`, its top-left
+/// A placed image. The picture's box is the parallelogram that starts at `origin`, its top-left
 /// corner, and has the sides `right` and `down`, in y-down points.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Image {
     pub origin: [f64; 2],
     pub right: [f64; 2],
     pub down: [f64; 2],
+    /// The width and height of the picture's box in points, before any transform. The box of a
+    /// black-and-white picture can be the bounds of its black dots, without the white border around
+    /// them, and the box of any other picture is all of it.
+    pub size: [f64; 2],
     /// The solid fill of the picture's style. FreeHand draws a black-and-white or gray picture in
     /// this color.
     pub color: Option<Rgba>,
@@ -1168,7 +1172,7 @@ impl<'a> Builder<'a> {
             Some(Rec::Fill(FillRec::Solid(color))) => self.rgba(*color, 0),
             _ => None,
         };
-        Ok(Some(Item::Image(Image { origin, right, down, color, transparent: image.transparent, file })))
+        Ok(Some(Item::Image(Image { origin, right, down, size: [width, height], color, transparent: image.transparent, file })))
     }
 
     /// The file outside the drawing that record `id` names. Its name and path are spent from the text
@@ -2889,6 +2893,7 @@ mod tests {
                 origin: [0.0; 2],
                 right: [1.0, 0.0],
                 down: [0.0, 1.0],
+                size: [1.0; 2],
                 color: None,
                 transparent: false,
                 file: ImageFile::Stored(Arc::default()),

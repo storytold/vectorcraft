@@ -193,42 +193,9 @@ pub struct MockupSpec {
 /// is, and room for the settings beside them.
 const FILE_VALUES: usize = 2 * MAX_GRID_SIDE * MAX_GRID_SIDE + 100;
 
-std::thread_local! {
-    /// How many surfaces the objects read on this thread lost since [`counting_unusable`] began.
-    /// `None` outside it.
-    static UNUSABLE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
-
-/// Run `read`, which reads objects with serde, and count the mockups among them whose surface could
-/// not be used, which it left as plain art. See [`unusable_note`].
-pub fn counting_unusable<T>(read: impl FnOnce() -> T) -> (T, usize) {
-    struct Restore(Option<usize>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            UNUSABLE.set(self.0);
-        }
-    }
-    let _restore = Restore(UNUSABLE.replace(Some(0)));
-    let out = read();
-    (out, UNUSABLE.get().unwrap_or_default())
-}
-
-/// The warning for a file in which [`counting_unusable`] counted `count` mockups. `None` for none.
-pub fn unusable_note(count: usize) -> Option<String> {
-    match count {
-        0 => None,
-        1 => Some("the settings of a Mockup can't be used; its photo and artwork open as a plain group".into()),
-        _ => Some(format!("the settings of {count} Mockups can't be used; their photos and artwork open as plain groups")),
-    }
-}
-
-fn count_unusable() {
-    UNUSABLE.set(UNUSABLE.get().map(|n| n + 1));
-}
-
 /// The surface a file holds for a group, and `None` for one that cannot be used, so that the group
-/// opens as plain art ([`counting_unusable`] counts it). One of more than [`FILE_VALUES`] values is
-/// not kept in memory to look at it.
+/// opens as plain art ([`crate::lost::counting`] counts it). One of more than [`FILE_VALUES`] values
+/// is not kept in memory to look at it.
 pub(crate) fn from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<MockupSpec>>, D::Error> {
     let value = crate::skip::value_of_at_most(d, FILE_VALUES)?;
     // A null is a group without a surface.
@@ -237,7 +204,7 @@ pub(crate) fn from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option
     }
     let spec = value.and_then(|v| serde_json::from_value::<MockupSpec>(v).ok()).filter(|m| m.check().is_ok());
     if spec.is_none() {
-        count_unusable();
+        crate::lost::count(|lost| lost.mockups += 1);
     }
     Ok(spec.map(Box::new))
 }
@@ -247,7 +214,7 @@ pub(crate) fn from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option
 pub(crate) fn drop_unusable(node: &mut Node) {
     if parts(node).is_some_and(|(image, _, spec)| spec.envelope(image).is_err()) {
         node.extras_mut().mockup = None;
-        count_unusable();
+        crate::lost::count(|lost| lost.mockups += 1);
     }
 }
 
@@ -431,9 +398,10 @@ impl MockupSpec {
     }
 }
 
-/// The handles of a grid of `cells` × `cells` whose smooth curves would turn back between two points,
-/// as they do where one cell is much shorter than the next: those of the smooth mesh, each at most
-/// half as long as its side of the cell. Empty, which is the smooth mesh, when no curve turns back.
+/// The handles of a grid of `cells` × `cells` whose smooth curves would run past the next point, as
+/// they do where one cell is much shorter than the next: those of the smooth mesh, each at most half as
+/// long as its side of the cell. Empty, which is the smooth mesh, when no handle is longer. They keep
+/// their directions: [`patches_fold`] finds a mesh that they turn over.
 fn short_handles(cells: u32, points: &[Point]) -> Vec<[Vec2; 4]> {
     let mut handles = smooth_handles(cells, cells, points);
     let width = cells as usize + 1;
@@ -532,6 +500,7 @@ mod tests {
 
     use super::*;
     use crate::live::EnvelopeOptions;
+    use crate::lost::counting;
     use crate::{ImageObject, NodeId};
 
     const CORNERS: [Point; 4] = [Point::new(0.2, 0.2), Point::new(0.8, 0.3), Point::new(0.75, 0.8), Point::new(0.25, 0.9)];
@@ -769,6 +738,27 @@ mod tests {
         assert_eq!(bent.envelope(&photo()).err(), Some(FOLDED));
     }
 
+    /// Of three strong bends whose points do not turn over, two fold between their points. On the third
+    /// some edges only leave a point at more than a right angle to the next one, so it is drawn.
+    #[test]
+    fn a_strong_bend_is_refused_only_when_its_patches_fold() {
+        let corners = [Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(1.0, 1.0), Point::new(0.0, 1.0)];
+        let at = |x: f64, y: f64, width: f64, height: f64, rotation: f64| Placement { x, y, width, height, rotation };
+        let square = node(image(400, 400, Affine::IDENTITY));
+        for (bend, placement, folded) in [
+            ([0.8, -0.3], at(0.5, 0.2, 2.6, 2.6, 260.0), Some(FOLDED)),
+            ([0.9, -0.5], at(0.25, -0.75, 1.0, 0.5, 225.0), Some(FOLDED)),
+            (
+                [0.9462315279587412, -0.24293124558329304],
+                at(1.5424830990423795, 0.8111780941006732, 2.6386684226116173, 1.54594970266976, 13.0421),
+                None,
+            ),
+        ] {
+            let spec = MockupSpec { corners, aspect: 1.0, bend, relief: None, placement };
+            assert_eq!(spec.envelope(&square).err(), folded, "{bend:?}");
+        }
+    }
+
     /// A file's surface that passes the checks of its values and still has no mesh on its photo.
     #[test]
     fn a_surface_without_a_mesh_opens_as_plain_art() {
@@ -786,14 +776,14 @@ mod tests {
             group.extras_mut().mockup = Some(Box::new(surface));
             Node::from_value(serde_json::to_value(&group).unwrap()).unwrap()
         };
-        let (group, unusable) = counting_unusable(|| opened(spec()));
-        assert_eq!((group.extras().mockup.as_deref(), unusable), (Some(&spec()), 0));
+        let (group, lost) = counting(|| opened(spec()));
+        assert_eq!((group.extras().mockup.as_deref(), lost.mockups), (Some(&spec()), 0));
         // The middle row of the mesh is on the surface's vanishing line.
         let corners = [Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(0.5, 1.0), Point::new(0.0, 1.0)];
         let vanished = MockupSpec { corners, aspect: 1.0, bend: [0.0; 2], relief: None, placement: Placement { y: -1.0, ..Placement::FULL } };
         assert_eq!((vanished.check(), vanished.envelope(&photo()).err()), (Ok(()), Some(VANISHED)));
-        let (group, unusable) = counting_unusable(|| opened(vanished));
-        assert_eq!((&group.extras().mockup, unusable), (&None, 1));
+        let (group, lost) = counting(|| opened(vanished));
+        assert_eq!((&group.extras().mockup, lost.mockups), (&None, 1));
         assert_eq!(group.children().map(|c| c.iter().map(|n| n.id).collect()), Some(vec![NodeId(1), NodeId(3)]));
     }
 
@@ -846,15 +836,15 @@ mod tests {
     fn a_surface_with_too_many_values_is_left_out_of_a_file() {
         #[derive(Deserialize)]
         struct File {
-            #[serde(deserialize_with = "from_file")]
+            #[serde(default, deserialize_with = "from_file")]
             mockup: Option<Box<MockupSpec>>,
             next: u32,
         }
         // Each surface left out is counted.
         let read = |mockup: &serde_json::Value| -> (Option<MockupSpec>, u32) {
             let text = serde_json::json!({"mockup": mockup, "next": 7}).to_string();
-            let (file, unusable) = counting_unusable(|| serde_json::from_str::<File>(&text).unwrap());
-            assert_eq!(unusable, usize::from(file.mockup.is_none() && !mockup.is_null()));
+            let (file, lost) = counting(|| serde_json::from_str::<File>(&text).unwrap());
+            assert_eq!(lost.mockups, usize::from(file.mockup.is_none() && !mockup.is_null()));
             (file.mockup.map(|m| *m), file.next)
         };
         assert_eq!(read(&serde_json::Value::Null), (None, 7));

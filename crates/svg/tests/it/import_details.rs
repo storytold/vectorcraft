@@ -1873,6 +1873,52 @@ fn files_in_the_filters_of_many_objects_share_a_limit() {
     assert_eq!(art(&d).into_iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count(), most + 2);
 }
 
+/// A filter whose embedded picture is longer than 64 KB is kept, and exporting it and importing that gives
+/// the same filter. Such pictures take at most 64 MB in the effects of all objects.
+#[test]
+fn a_filter_keeps_a_large_embedded_picture() {
+    let url = format!("data:image/png;base64,{}", vectorcraft_svg::base64_encode(&noise(200)));
+    let fe = format!(r#"<feImage href="{url}"/>"#);
+    let (d, w) = import_with_report(&svg(&filtered_by_image(&fe, 1))).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    let [kept] = &kept_filters(&d)[..] else { panic!("the filter is kept") };
+    assert_eq!((kept.matches(&url).count(), url.len() > 64 << 10), (1, true));
+    let again = vectorcraft_svg::import(&vectorcraft_svg::export(&d, &Default::default())).unwrap();
+    let [again] = &kept_filters(&again)[..] else { panic!("the exported filter is kept") };
+    assert_eq!(again.matches(&url).count(), 1);
+
+    let most = (64 << 20) / url.len();
+    let (d, w) = import_with_report(&svg(&filtered_by_image(&fe, most + 2))).unwrap();
+    assert_eq!(kept_filters(&d).len(), most);
+    assert_eq!(w, ["filters were left out: the pictures in the filters of all objects take too much memory together"]);
+}
+
+/// The uses of a symbol whose art passes the limit of the filters' files stay instances of it: each has the
+/// filters that fitted when the symbol was made, all or some of them left out.
+#[test]
+fn a_symbol_made_past_the_filter_file_limit_keeps_its_instances() {
+    let dir = folder("filterpastsymbol");
+    let picture = noise(90);
+    std::fs::write(dir.join("img").join("a.png"), &picture).unwrap();
+    let url = "data:image/png;base64,".len() + picture.len().div_ceil(3) * 4;
+    let most = (64 << 20) / url;
+    let tile: String = (0..2).map(|i| format!(r#"<rect y="{}" width="50" height="50" filter="url(#f)"/>"#, i * 60)).collect();
+    let symbol = format!(r#"<symbol id="tile" overflow="visible">{tile}</symbol>"#);
+    let uses = r##"<use xlink:href="#tile"/>"##.repeat(3);
+    for fitting in [0, 1] {
+        let before = filtered_by_image(r#"<feImage href="img/a.png"/>"#, most - fitting);
+        let (d, w) = open_in(&dir, &format!("{symbol}{before}{uses}"));
+        let [symbol] = &d.symbols[..] else { panic!("one symbol is made") };
+        let mut filters = 0;
+        symbol.art.walk(&mut |n| filters += n.appearance.effects.iter().filter(|e| e.id == vectorcraft_effects::SVG_FILTER).count());
+        assert_eq!(filters, fitting);
+        let instances = art(&d).into_iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
+        assert_eq!(instances, 3, "{fitting}");
+        assert_eq!(left_out(&w), ["images linked from filters were left out: a filter shows only the images it holds"]);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The patterns and symbols that are first shown by a use of a symbol that comes in as plain art count
 /// toward the 64 MB that the files in the objects' effects may take: those past it have no filter.
 #[test]
@@ -1923,7 +1969,7 @@ fn images_linked_from_filters_are_left_out_with_one_warning() {
     std::fs::write(dir.join("img").join("a.png"), png(2, 2)).unwrap();
     std::fs::write(dir.join("img").join("a.svg"), SMALL_SVG_IMAGE).unwrap();
     // More than a filter may hold.
-    std::fs::write(dir.join("img").join("large.png"), noise(130)).unwrap();
+    std::fs::write(dir.join("img").join("large.png"), noise(520)).unwrap();
     let linked = "images linked from filters were left out: a filter shows only the images it holds";
     let fe = r#"<feImage href="img/none.png"/>"#;
     let too_large = filtered_by_image(r#"<feImage href="img/large.png"/>"#, 1);

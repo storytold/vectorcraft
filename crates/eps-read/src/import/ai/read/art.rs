@@ -14,7 +14,7 @@ use super::{
     Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
     Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
 };
-use crate::import::ai::mesh::name_bytes;
+use crate::import::ai::mesh::{name_bytes, settle_links, show_tints};
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
 use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
@@ -317,6 +317,7 @@ impl<'a> Reader<'a> {
             Some(s) => format!("{TEXT_SLOT}{s}:{frame}"),
             None => TEXT_SLOT.to_string(),
         });
+        self.type_in_layer = true;
         // The type takes the state's transparency, as a path does; an `Xy` after it sets the slot's own.
         n.opacity = gs.opacity;
         n.blend = gs.blend;
@@ -743,14 +744,14 @@ impl<'a> Reader<'a> {
 
     /// `/End X!`: the gradient mesh read, as one object.
     pub(super) fn end_mesh(&mut self) -> Result<(), String> {
-        let Some((m, hidden)) = self.mesh.take() else { return Ok(()) };
+        let Some((mut m, hidden)) = self.mesh.take() else { return Ok(()) };
         if m.unread || m.patches.is_empty() {
             self.unread_object("gradient meshes it can't read", hidden && self.pattern.is_none());
             return Ok(());
         }
         // One mesh where the patches join up into the grid they say they make; else each patch is
         // a mesh of its own, in a group, up to a number of them.
-        let one = m.one_mesh();
+        let mut one = m.one_mesh();
         if one.is_err() && m.patches.len() > crate::import::ai::mesh::MAX_SEPARATE {
             self.unread_object("gradient meshes it can't read", hidden && self.pattern.is_none());
             return Ok(());
@@ -765,6 +766,13 @@ impl<'a> Reader<'a> {
         if m.links_dropped || stitched_without_links {
             self.warn(MESH_LINKS_LIMIT);
         }
+        let meshes = match &mut one {
+            Ok(mesh) => std::slice::from_mut(mesh),
+            Err(_) => m.patches.as_mut_slice(),
+        };
+        // The patches join using CMYK colors before spot tints take on their RGB colors.
+        settle_links(meshes.iter_mut(), &mut m.named, &m.linked);
+        show_tints(meshes.iter_mut(), (&m.named, &m.in_rgb), &self.names);
         // The mesh's color spaces define whether its named swatches are spot or global process.
         self.mesh_spots.extend(m.named);
         let gs = self.gs.clone();

@@ -62,6 +62,29 @@ fn identical_rows_download_one_asset_as_itself() {
 }
 
 #[test]
+fn a_dxf_asset_downloads_with_its_image_as_one_zip() {
+    let (mut app, log, _) = app(true);
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 40, 40, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let placed = app
+        .run("file.place", json!({"name": "photo.png", "dataBase64": vectorcraft_format::base64_encode(&png.into_inner()), "link": false}))
+        .unwrap();
+    app.run("assets.add", json!({"ids": placed["ids"], "name": "Photo"})).unwrap();
+    app.run("assets.settings.set", json!({"formats": [{"format": "dxf"}], "subfolders": false})).unwrap();
+    let mut p = panel(app);
+    p.click("Export");
+    let log = log.borrow();
+    let [(name, bytes)] = log.as_slice() else { panic!("expected one download: {}", p.app().ui.status) };
+    assert_eq!(name, "Photo.zip");
+    let zip = vectorcraft_engine::cmd::fileio::zip::Archive::open(bytes, 2).unwrap();
+    let dxf = zip.read("Photo.dxf", 1_000_000).unwrap().unwrap();
+    let dxf = std::str::from_utf8(&dxf).unwrap();
+    let image = dxf.lines().map(str::trim).find(|line| line.ends_with(".png")).unwrap();
+    let png = zip.read(image, 1_000_000).unwrap().unwrap();
+    assert!(png.starts_with(b"\x89PNG"));
+}
+
+#[test]
 fn the_panel_saves_mobile_preset_without_subfolders() {
     let (mut app, _, [a, _]) = app(true);
     app.run("assets.add", json!({"ids": [a]})).unwrap();

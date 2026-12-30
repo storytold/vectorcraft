@@ -873,6 +873,12 @@ fn affine_node(n: &Node, a: Affine, width_scale: f64) -> Option<Node> {
     Some(out)
 }
 
+/// The art of the pattern brush tile `tile` that is bent along a path: its paths, compound paths and the
+/// groups of them, with their opacity masks. `None` when nothing in the tile is bent.
+pub(crate) fn tile_art(tile: &Node) -> Option<Node> {
+    prepared(tile, 1.0, MaskScope::default(), false)
+}
+
 /// The part of [`affine_node`] that mirrors [`warp_node`]'s walk, before the single transform.
 /// `outer` is the scope around `n`, and `in_mask` tells that `n` is in the art of a mask.
 fn prepared(n: &Node, width_scale: f64, outer: MaskScope, in_mask: bool) -> Option<Node> {
@@ -1616,6 +1622,7 @@ fn outline_profile_art(
                 plate_source: st.plate_source.clone(),
                 source_inks: st.source_inks.clone(),
                 mesh_inks: None,
+                mesh_source: None,
                 opacity: st.opacity,
                 blend: st.blend,
                 visible: st.visible,
@@ -1624,6 +1631,7 @@ fn outline_profile_art(
                 darkened: st.darkened,
                 open: Default::default(),
                 part: None,
+                measure_for_marks: st.measure_for_marks,
             };
             Node::path(NodeId(0), Arc::unwrap_or_clone(region), Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() })
         } else if item.paint().is_none() {
@@ -3878,7 +3886,7 @@ mod tests {
             ("blend along a spine", NodeKind::Blend { children: vec![], spec: Box::new(spine) }, 3),
             ("warp", envelope(arc), 0),
             ("mesh envelope", envelope(EnvelopeKind::Mesh { rows: 1, cols: 1, points: vec![Point::ZERO; 4], handles: vec![] }), 4),
-            ("top object envelope", envelope(EnvelopeKind::TopObject { path: bent(), corners: None }), 3),
+            ("top object envelope", envelope(EnvelopeKind::TopObject { path: bent(), corners: None, axes: None }), 3),
         ] {
             assert_eq!(held_points(&Node::new(NodeId(1), kind)), points, "{what}");
         }

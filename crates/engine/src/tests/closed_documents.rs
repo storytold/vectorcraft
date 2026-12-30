@@ -204,6 +204,76 @@ fn a_document_being_read_keeps_its_place_when_the_list_is_cleared() {
     }
 }
 
+/// Only the images of closed documents and their undo steps are listed. One that an open document, an undo step of an open
+/// document or the clipboard holds is not.
+#[test]
+fn images_only_closed_documents_hold_are_told_apart() {
+    let image = |name: &str| vectorcraft_doc::ImageBlob::new("image/png", name.as_bytes().to_vec());
+    let [own, undone, shared, open_undo, copied] = ["own", "undone", "shared", "open undo", "copied"].map(image);
+    let mut s = open(&["A", "B"]);
+    let set = |s: &mut Session, title: &str, blobs: &[&vectorcraft_doc::ImageBlob]| {
+        assert!(s.set_active(index_of(s, title)));
+        s.edit("Images", |d, _| {
+            d.images = blobs.iter().map(|b| (b.content_key(), (*b).clone())).collect();
+            Ok(())
+        })
+        .unwrap();
+    };
+    set(&mut s, "A", &[&undone, &shared, &open_undo, &copied]);
+    set(&mut s, "A", &[&own, &shared]);
+    set(&mut s, "B", &[&shared, &open_undo]);
+    set(&mut s, "B", &[&shared]);
+    s.clipboard.images.insert(copied.content_key(), copied.clone());
+    let held = |s: &Session| {
+        let files = s.images_only_closed();
+        [&own, &undone, &shared, &open_undo, &copied].map(|b| files.iter().any(|f| std::sync::Arc::ptr_eq(f, &b.bytes)))
+    };
+    assert_eq!(held(&s), [false; 5], "both documents are open");
+
+    close(&mut s, "A");
+    assert_eq!(held(&s), [true, true, false, false, false]);
+    s.begin_undo_group();
+    let mut before = vectorcraft_doc::Document::new(10.0, 10.0);
+    before.images.insert(own.content_key(), own.clone());
+    s.doc_mut().unwrap().undo_group.as_mut().unwrap().symbol_edit_return.before = Some(std::sync::Arc::new(before));
+    assert_eq!(held(&s), [false, true, false, false, false], "the open group's symbol edit return holds the image");
+    s.end_undo_group(false);
+    s.clipboard = Clipboard::default();
+    close(&mut s, "B");
+    assert_eq!(held(&s), [true; 5]);
+    reopen(&mut s, 1).unwrap();
+    assert_eq!(held(&s), [false; 5], "A shows them again");
+
+    close(&mut s, "A");
+    s.execute("file.new", &json!({"name": "C"})).unwrap();
+    set(&mut s, "C", &[&image("own")]);
+    assert_eq!(held(&s), [false, true, true, true, true], "C holds a copy of the file");
+}
+
+/// Image files with matching samples are compared byte for byte.
+#[test]
+fn a_matching_sample_does_not_hide_a_different_closed_image() {
+    let mut s = open(&["A", "B"]);
+    // A 32-byte file is sampled at odd offsets, so byte zero can differ without changing the sample.
+    let images = [0, 1].map(|first| {
+        let mut bytes = vec![0; 32];
+        bytes[0] = first;
+        vectorcraft_doc::ImageBlob::new("image/png", bytes)
+    });
+    for (index, image) in images.iter().enumerate() {
+        assert!(s.set_active(index));
+        s.edit("Images", |d, _| {
+            d.images.insert(image.content_key(), image.clone());
+            Ok(())
+        })
+        .unwrap();
+    }
+    close(&mut s, "A");
+    let files = s.images_only_closed();
+    assert!(files.iter().any(|file| std::sync::Arc::ptr_eq(file, &images[0].bytes)));
+    assert!(!files.iter().any(|file| std::sync::Arc::ptr_eq(file, &images[1].bytes)));
+}
+
 /// A font put in the document's Fonts folder while it was closed is used once it is open again, when documents that
 /// open use the fonts of their folders.
 #[test]

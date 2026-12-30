@@ -54,6 +54,81 @@ pub struct Context<'a> {
     pub unmeasured: RefCell<HashMap<String, bool>>,
     /// [`generation_refusals`] when the pass began.
     pub refusals: u64,
+    /// Clipping paths by parent ID, including parents without a mask.
+    clips: RefCell<HashMap<NodeId, Option<CachedClip<'a>>>>,
+}
+
+struct CachedClip<'a> {
+    /// Retains the mask's ID for skipping its own paint and the node for lazy measurement.
+    mask: &'a Node,
+    bounds: Option<ClipBounds>,
+}
+
+#[derive(Clone, Copy)]
+enum ClipBounds {
+    Measured(Rect),
+    Empty,
+    Unknown,
+}
+
+impl ClipBounds {
+    fn measure(mask: &Node) -> Self {
+        let refusals = generation_refusals();
+        let outline = vectorcraft_render::effects::clip_outline(mask);
+        if generation_refusals() != refusals {
+            return Self::Unknown;
+        }
+        let Some((path, _)) = outline else { return Self::Unknown };
+        if path.elements().is_empty() {
+            return Self::Empty;
+        }
+        let bounds = path.bounding_box();
+        if bounds.is_finite() && bounds.width() > 0.0 && bounds.height() > 0.0 { Self::Measured(bounds) } else { Self::Unknown }
+    }
+}
+
+impl<'a> Context<'a> {
+    pub fn new(d: &'a Document) -> Self {
+        Self { d, symbols: d.symbol_boxes(), unmeasured: RefCell::default(), refusals: generation_refusals(), clips: RefCell::default() }
+    }
+
+    /// Limit an isolated brush box by known enclosing clips. Returns `None` if no overlap remains.
+    pub fn clip_brush_box(&self, n: &Node, mut bounds: Rect) -> Option<Rect> {
+        let Some(ancestry) = self.d.ancestry(n.id) else { return Some(bounds) };
+        let parents = ancestry.windows(2).filter_map(|pair| self.d.node(pair[0]).map(|parent| (parent, pair[1])));
+        // An enclosing appearance or generated object can move the paint beyond these boxes.
+        if parents.clone().any(|(parent, _)| {
+            !matches!(parent.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+                || is_generated(parent)
+                || parent.projection().is_some()
+                || vectorcraft_render::effects::has_container_appearance(parent)
+                || vectorcraft_render::effects::has_pathfinder(parent)
+                || parent.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible))
+        }) {
+            return Some(bounds);
+        }
+        for (parent, child) in parents {
+            let mut clips = self.clips.borrow_mut();
+            let Some(clip) = clips.entry(parent.id).or_insert_with(|| parent.clipping_path().map(|mask| CachedClip { mask, bounds: None })) else {
+                continue;
+            };
+            let mask = clip.mask;
+            if mask.id == child {
+                continue;
+            }
+            match *clip.bounds.get_or_insert_with(|| ClipBounds::measure(mask)) {
+                ClipBounds::Measured(limit) => {
+                    if !meets(bounds, limit) {
+                        return None;
+                    }
+                    bounds = bounds.intersect(limit);
+                }
+                ClipBounds::Empty => return None,
+                ClipBounds::Unknown => {}
+            }
+        }
+        Some(bounds)
+    }
 }
 
 /// The visible, unlocked objects in `scope` with where they sit, in paint order: groups, layers,

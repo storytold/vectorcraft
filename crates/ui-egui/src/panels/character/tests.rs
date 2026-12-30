@@ -28,7 +28,7 @@ fn near(value: Option<f32>, want: f64) -> bool {
 
 /// A change the Character controls raise, applied as one step the way the framework delivers it.
 fn change(app: &mut VectorcraftApp, change: CharacterChange) {
-    apply_character_event(app, EditEvent::set(Mixed::Mixed, change, "Character".into(), None));
+    apply_character_event(app, EditEvent::set(Mixed::Mixed, change, "Character".into(), None), None);
 }
 
 /// The commands the panel menu lists, the rows of its submenus included.
@@ -587,9 +587,15 @@ fn superscript_and_subscript_decide_from_the_characters_they_change() {
 fn a_change_runs_its_commands_with_the_panels_params() {
     use vectorcraft_doc::text::{MAX_AKI, MAX_DIACRITIC_POSITION, MAX_TSUME};
     type Check = fn(&CharacterValues) -> bool;
-    let table: [(&str, CharacterChange, Check); 9] = [
+    let table: [(&str, CharacterChange, Check); _] = [
         ("Size", CharacterChange::Size(24.0), |v| near(v.size, 24.0)),
         ("Leading(Auto)", CharacterChange::Leading(Leading::Auto), |v| matches!(v.leading, Some(Leading::Auto))),
+        ("Leading past the maximum", CharacterChange::Leading(Leading::Fixed(6000.0)), |v| matches!(v.leading, Some(Leading::Fixed(5000.0)))),
+        ("Tracking past the maximum", CharacterChange::Tracking(12_000.0), |v| near(v.tracking, 10_000.0)),
+        ("Kerning past the minimum", CharacterChange::Kerning(Kerning::Manual(-2000.0)), |v| matches!(v.kerning, Some(Kerning::Manual(-1000.0)))),
+        ("VerticalScale past the maximum", CharacterChange::VerticalScale(20_000.0), |v| near(v.vertical_scale, 10_000.0)),
+        ("HorizontalScale past the minimum", CharacterChange::HorizontalScale(0.0), |v| near(v.horizontal_scale, 1.0)),
+        ("BaselineShift past the maximum", CharacterChange::BaselineShift(2000.0), |v| near(v.baseline_shift, 1296.0)),
         ("Caps(SmallCaps)", CharacterChange::Caps(Caps::SmallCaps), |v| matches!(v.caps, Some(Caps::SmallCaps))),
         ("Position(Superscript)", CharacterChange::Position(BaselinePosition::Superscript), |v| {
             matches!(v.position, Some(BaselinePosition::Superscript))
@@ -1253,19 +1259,19 @@ fn scrub() -> craft::behavior::GestureId {
 }
 
 fn begin_scrub(app: &mut VectorcraftApp, from: CharacterChange) {
-    apply_character_event(app, EditEvent::begin(scrub(), Mixed::Same(from), "Character".into(), None));
+    apply_character_event(app, EditEvent::begin(scrub(), Mixed::Same(from), "Character".into(), None), None);
 }
 
 fn scrub_to(app: &mut VectorcraftApp, to: CharacterChange) {
-    apply_character_event(app, EditEvent::update(scrub(), to));
+    apply_character_event(app, EditEvent::update(scrub(), to), None);
 }
 
 fn release_scrub(app: &mut VectorcraftApp, from: CharacterChange, to: CharacterChange) {
-    apply_character_event(app, EditEvent::commit(scrub(), Mixed::Same(from), to));
+    apply_character_event(app, EditEvent::commit(scrub(), Mixed::Same(from), to), None);
 }
 
 fn cancel_scrub(app: &mut VectorcraftApp) {
-    apply_character_event(app, EditEvent::cancel(scrub(), craft::behavior::CancelReason::Escape, None));
+    apply_character_event(app, EditEvent::cancel(scrub(), craft::behavior::CancelReason::Escape, None), None);
 }
 
 /// One scrub of a Character field over a Type tool range that reaches the end of a frame that threads on sets each of
@@ -2373,7 +2379,7 @@ fn empty_story_selected() -> (VectorcraftApp, [u64; 3]) {
 }
 
 /// `read` of the style of every run in `frames`, those of empty frames included.
-fn frame_values<T>(app: &VectorcraftApp, frames: &[u64], read: fn(&CharStyle) -> T) -> Vec<T> {
+fn frame_values<T>(app: &VectorcraftApp, frames: &[u64], read: impl Fn(&CharStyle) -> T) -> Vec<T> {
     frames.iter().flat_map(|&id| story_frame(app, id).runs).map(|run| read(&run.style)).collect()
 }
 
@@ -2398,8 +2404,7 @@ fn kerning_after_select_all_sets_an_empty_story() {
 }
 
 /// After Select All in an empty threaded story, the fields read every frame, also while a font from the picker shows,
-/// and a value they set reaches every frame. At a caret they read the edited frame. The font field always does: it
-/// shows the font that typed text takes.
+/// and a value they set reaches every frame. At a caret they read the edited frame.
 #[test]
 fn fields_after_select_all_read_every_frame_of_an_empty_story() {
     let (mut app, frames) = empty_story_selected();
@@ -2414,23 +2419,177 @@ fn fields_after_select_all_read_every_frame_of_an_empty_story() {
     assert_eq!(shared_effective(&app, |s| s.size), None, "the second frame's size differs");
     let edited = story_frame(&app, a).runs[0].style.font_family.clone();
     assert_ne!(edited, "Source Serif 4", "the second frame's font differs");
-    assert_eq!(values(&mut app).family, Some(edited), "the font field shows the edited frame's font");
+    let style = story_frame(&app, a).runs[0].style.font_style.clone();
+    assert_eq!(values(&mut app).family, None, "the frames' families differ");
+    assert_eq!(values(&mut app).style, Some(style), "the frames share their font style");
     assert_eq!(shared(&app, |s| s.tracking), Some(0.0), "the frames share their tracking");
 
     let owner = egui::Id::unique("font hover");
     font_menu::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
     assert!(font_menu::owns_preview(&app));
     assert_eq!(shared_effective(&app, |s| s.size), None, "the sizes still differ while a font previews");
+    assert_eq!(values(&mut app).family, None, "the families still differ while a font previews");
     font_menu::apply_preview(&mut app, owner, Preview::Ended, None);
     assert!(!font_menu::owns_preview(&app));
 
     app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": 0}));
     assert_eq!(shared_effective(&app, |s| s.size), Some(12.0), "a caret reads its own frame");
+    assert_eq!(values(&mut app).family, Some(edited), "a caret shows its own frame's family");
 
     app.run("select.all", json!({})).unwrap();
     format(&mut app, json!({"size": 9}));
     assert_eq!(frame_values(&app, &frames, |s| s.size), [9.0; 3]);
     assert_eq!(shared_effective(&app, |s| s.size), Some(9.0));
+}
+
+/// Sets the font family and style of each frame's runs, outside the undo history.
+fn set_frame_fonts(app: &mut VectorcraftApp, fonts: [(u64, &str, &str); 3]) {
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    for (id, family, style) in fonts {
+        let NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("not text") };
+        for run in &mut text.runs {
+            run.style.font_family = family.into();
+            run.style.font_style = style.into();
+        }
+    }
+}
+
+/// After Select All in an empty threaded story whose frames have different fonts, the Style select offers the styles
+/// that every frame's family has. Choosing one sets it on every frame in one undo step and leaves each its family, with
+/// font previews on and off. Going through the list and leaving it changes nothing.
+#[test]
+fn a_style_chosen_for_an_empty_story_of_two_families_keeps_them() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY, two_axis_font};
+
+    vectorcraft_text::FontDb::global().add_font(two_axis_font().unwrap());
+    let surfaces = STYLE_PANELS.into_iter().chain([("Control and Contextual Task bar fields", font_menu::font_fields as Draw)]);
+    for (name, draw) in surfaces {
+        for preview in [false, true] {
+            let (mut app, frames) = empty_story_selected();
+            let [a, b, c] = frames;
+            app.run("prefs.set", json!({"key": "fontPreview", "value": preview})).unwrap();
+            let families = ["Source Sans 3", TWO_AXIS_FAMILY, "Source Sans 3"];
+            set_frame_fonts(&mut app, [(a, families[0], "Regular"), (b, families[1], "Bold"), (c, families[2], "Regular")]);
+            let shown = values(&mut app);
+            assert_eq!((shown.family, shown.style), (None, None), "{name}: both differ");
+            let offered = style_choices(&app, &char_style(&app).unwrap());
+            for (style, in_both) in [("Regular", true), ("Bold", true), ("Semibold", false), ("Condensed", false)] {
+                assert_eq!(offered.iter().any(|s| s == style), in_both, "{name}: {style} in {offered:?}");
+            }
+
+            let state = |panel: &Panel| {
+                let app = panel.app();
+                let styles = frame_values(&app, &frames, |s| s.font_style.clone());
+                (frame_values(&app, &frames, |s| s.font_family.clone()), styles, undo_steps(&app), app.edit_scopes.len())
+            };
+            let mut panel = Panel::new(app, draw);
+            let before = state(&panel);
+            assert_eq!(before.0, families, "{name}");
+            panel.click_role(tl!("Style"), Role::COMBO_BOX);
+            panel.hover("Bold");
+            panel.frame();
+            let hovered = state(&panel);
+            if preview {
+                assert_eq!(hovered.0, before.0, "{name}: hover keeps each frame's family");
+                assert_eq!(hovered.1, ["Bold"; 3], "{name}: hover previews Bold in every frame");
+                assert_eq!(hovered.2, before.2, "{name}: hover changes no undo history");
+            } else {
+                assert_eq!(hovered, before, "{name}: hover leaves the story as it was with previews off");
+            }
+            panel.key(Key::Escape, Modifiers::NONE);
+            panel.frame();
+            assert_eq!(state(&panel), before, "{name}, preview {preview}: Escape restores the story after hover");
+
+            panel.click_role(tl!("Style"), Role::COMBO_BOX);
+            panel.key(Key::ArrowDown, Modifiers::NONE);
+            panel.key(Key::Escape, Modifiers::NONE);
+            panel.frame();
+            assert_eq!(state(&panel), before, "{name}, preview {preview}: leaving the list changes nothing");
+
+            panel.click_role(tl!("Style"), Role::COMBO_BOX);
+            panel.click_role("Bold", Role::LIST_BOX_OPTION);
+            panel.frame();
+            let want = (before.0.clone(), vec!["Bold".to_owned(); 3], before.2 + 1, 0);
+            assert_eq!(state(&panel), want, "{name}, preview {preview}: every frame takes the style and keeps its family");
+            let shown = values(&mut panel.app());
+            assert_eq!((shown.family, shown.style.as_deref()), (None, Some("Bold")), "{name}: the families still differ");
+        }
+    }
+}
+
+/// A family row picked in the Character panel raises the family and the row's style: every frame of an empty story
+/// takes both in one undo step. A family alone also takes one step, and a later style takes its own step.
+#[test]
+fn a_picked_family_row_sets_its_family_and_style_in_one_step() {
+    for (family, styles, want_style, steps) in [
+        ("Source Sans 3", &["Regular"][..], "Regular", 1),
+        ("Source Serif 4", &[], "Regular", 1),
+        ("Source Sans 3", &["Regular", "Semibold"], "Semibold", 2),
+    ] {
+        let (mut app, frames) = empty_story_selected();
+        let [a, b, c] = frames;
+        set_frame_fonts(&mut app, [(a, "Source Sans 3", "Bold"), (b, "Source Serif 4", "Regular"), (c, "Source Sans 3", "Bold")]);
+        let fonts = |app: &VectorcraftApp| frame_values(app, &frames, |s| (s.font_family.clone(), s.font_style.clone()));
+        let (before, undo) = (fonts(&app), undo_steps(&app));
+        let event = |change| EditEvent::set(Mixed::Mixed, change, "Character".into(), None);
+        let mut edits = vec![event(CharacterChange::Family(family.into()))];
+        edits.extend(styles.iter().map(|&style| event(CharacterChange::Style(style.into()))));
+        apply_character_events(&mut app, edits);
+        assert_eq!(fonts(&app), vec![(family.to_owned(), want_style.to_owned()); 3], "{family}, {styles:?}");
+        assert_eq!(undo_steps(&app), undo + steps, "{family}, {styles:?}");
+        for _ in 0..steps {
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        assert_eq!(fonts(&app), before, "{family}, {styles:?}");
+    }
+}
+
+/// The Style select lists a style every frame of an empty story has, also when a frame's family is missing, so that it
+/// shows it. It lists none of the other styles then.
+#[test]
+fn a_shared_style_stays_listed_for_an_empty_story_with_a_missing_family() {
+    let (mut app, [a, b, c]) = empty_story_selected();
+    for [edited, other] in [["Source Sans 3", "No Such Family"], ["No Such Family", "Source Sans 3"]] {
+        set_frame_fonts(&mut app, [(a, edited, "Bold"), (b, other, "Bold"), (c, edited, "Bold")]);
+        let offered = style_choices(&app, &char_style(&app).unwrap());
+        assert_eq!(offered, ["Bold"], "the edited frame has {edited}");
+        assert_eq!(empty_story_families(&app), [edited, other]);
+        set_frame_fonts(&mut app, [(a, edited, "Bold"), (b, other, "Regular"), (c, edited, "Bold")]);
+        let offered = style_choices(&app, &char_style(&app).unwrap());
+        assert!(offered.is_empty(), "no style is in both, and the frames share none: {offered:?}");
+    }
+}
+
+/// The Control bar's and the Contextual Task Bar's family field shows no family while the frames of an empty story
+/// selected whole differ, and the family picked for them once every frame has it.
+#[test]
+fn the_bars_show_no_single_family_for_an_empty_story_of_two() {
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, [a, b, c]) = empty_story_selected();
+    set_frame_fonts(&mut app, [(a, "Source Sans 3", "Regular"), (b, "Source Serif 4", "Regular"), (c, "Source Sans 3", "Regular")]);
+    let mut panel = Panel::new(app, font_menu::font_fields);
+    panel.frame();
+    let mixed = panel.value("Font Family");
+    assert!(mixed.as_deref().is_none_or(|shown| !shown.starts_with("Source")), "{mixed:?}");
+    font_menu::apply_font(&mut panel.app(), "Source Serif 4", None, Live::Released);
+    panel.frame();
+    assert_eq!(panel.value("Font Family").as_deref(), Some("Source Serif 4"), "the frames share the family");
+}
+
+/// Select All in a threaded story that holds text shows the font of its first character, which typed text takes, also
+/// when its frames hold several fonts.
+#[test]
+fn select_all_in_a_story_with_text_shows_the_font_typed_text_takes() {
+    let (mut app, a, b, c) = three_frame_story(60);
+    set_frame_fonts(&mut app, [(a, "Source Sans 3", "Bold"), (b, "Source Serif 4", "Regular"), (c, "Source Sans 3", "Regular")]);
+    select_all_from(&mut app, a);
+    assert_eq!(text_story(&app).map(|story| story.len()), Some(3));
+    let shown = values(&mut app);
+    assert_eq!((shown.family.as_deref(), shown.style.as_deref()), (Some("Source Sans 3"), Some("Bold")));
 }
 
 /// A frame threaded in before the edited one can take a selected story's whole text: the fields still read that text,

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
-use crate::frame::FxArtWarnings;
+use crate::frame::{FxArtWarnings, type_grid};
 use crate::node_checks::HeldThreeD;
 use crate::pattern::with_nesting;
 use crate::thin::Outline;
@@ -10,14 +10,14 @@ use crate::view_items::ViewItems;
 
 use super::bounds::{
     brush_art_bounds_before_raster_without, cull_bounds, dotted, drawn_bounds, drawn_bounds_without, drawn_box, effected_path_carrying,
-    group_outline, holds_view_items, node_bezpath, rasterize_stage, stages_art, three_d_art_bounds_without, with_brush_art,
+    group_outline, holds_view_items, node_bezpath, one_image, places, rasterize_stage, stages_art, three_d_art_bounds_without, with_brush_art,
 };
 use super::entries::{
-    Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, KeptMode, Letters, LettersGrid, Made, PaintedWith, PlacedImages, PlacedReach, Reads,
-    Shadow, ShadowEntry, StackPart, StagePlaces,
+    Content, Drawn, FxGeom, Inputs, Kept, KeptMode, Letters, LettersGrid, Made, PaintedWith, PlacedImages, PlacedReach, Reads, Shadow, ShadowEntry,
+    StackPart, StagePlaces, fx_raster_budget,
 };
 use super::pixels::{FilterReach, crop_budget, cuts_to_outline, pixel_content_budget};
-use super::predicates::{draws_type_rows, evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
+use super::predicates::{draws_type_rows, evaluates_live, is_container, rasterize_bounds, reads_outside, shifted, snaps_type_rows};
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, band_work_fallbacks, content_changing, doc_raster_ppi,
     draws_from_whole_color, draws_in_bands, effect_paint, effect_rgb, grid_start, hard_edged, image_grid, image_size, inner_glows_look_around,
@@ -45,6 +45,45 @@ pub(super) const ITEM_SLOTS: usize = 256;
 /// The most splits between drawing passes in one effect list ([`Renderer::draw_in_passes`]). The
 /// effects before them are drawn in one pass, so an adversarial list costs a bounded number of draws.
 pub(super) const MAX_PASS_SPLITS: usize = 16;
+
+/// The first Rasterize effect of `n` that is drawn, at the document's resolution, and the area of its
+/// image, when the effects of `n` start from `bounds`.
+fn first_image(n: &Node, bounds: Rect, ppi: f64) -> Option<(effects::Rasterize, Rect)> {
+    let mut spread = bounds;
+    for fx in effects::drawn_rasterize(&effects::raster_effects_of(effects::outer_effects(n), n.id.0)).iter() {
+        match fx.at_document_ppi(ppi) {
+            RasterFx::Rasterize(r) => return Some((r, r.image(spread, 72.0 / ppi))),
+            fx => spread = fx.spread(spread, 72.0 / ppi),
+        }
+    }
+    None
+}
+
+/// The view and edge smoothing of `n`'s own Rasterize image when drawing for output. Large images
+/// draw in bands on that same grid. `None` when `n` has no such effect or draws nothing.
+pub(crate) fn own_image_grid(symbols: &SymbolBoxes, n: &Node) -> Option<(Affine, crate::AntiAlias)> {
+    let ppi = doc_raster_ppi(symbols.document());
+    let items = ViewItems::EXPORT;
+    let bounds = if holds_view_items(symbols, n, items) {
+        shown_image_bounds(symbols, n, items, drawn_bounds_without(&symbols.unmeasured(), n, items))
+    } else {
+        rasterize_bounds(symbols, n)
+    };
+    let (r, rect) = first_image(n, bounds?, ppi)?;
+    Some(image_grid(&r, rect, 72.0 / ppi))
+}
+
+/// The shown bounds with room for visible brush art and letters on the image's grid.
+fn shown_image_bounds(symbols: &SymbolBoxes, n: &Node, items: ViewItems, shown: Option<Rect>) -> Option<Rect> {
+    let b = craft_geom::union_opt(shown, brush_art_bounds_before_raster_without(symbols, n, items))?;
+    Some(effects::with_letters_room(symbols, n, b, &|n| items.hold(n)))
+}
+
+/// The object whose live type can be drawn on whole pixels when `a` is drawn as `art`: `a` for type
+/// with raster effects on its fills and strokes, whose art is outlines ([`draws_type_rows`]).
+fn letters_art<'a>(a: &'a Arc<Node>, art: &'a Arc<Node>) -> &'a Arc<Node> {
+    if draws_type_rows(a) { a } else { art }
+}
 
 /// The outline of the images in a group of placed images ([`Renderer::placed_reach`]).
 pub(super) type PlacedOutline = Option<Arc<(BezPath, FillRule)>>;
@@ -102,6 +141,15 @@ fn paints_image(n: &Node) -> bool {
 /// Do the Inner Glows of `content` follow the alpha of its pixels, not its outline?
 fn glows_by_alpha(content: &Content) -> bool {
     content.loose || content.part.painted || paints_image(content.node)
+}
+
+/// The effects of `a` whose color adjustments its built art still takes, with `recolored_source` set
+/// when the 3D build applied them.
+/// Vector Halftone samples the object with its adjustments, and an image of a solid is rendered with
+/// them: the dots and the solid keep their colors.
+fn adjustments_of_art(a: &Node, recolored_source: bool) -> &[vectorcraft_doc::Effect] {
+    let made_with = effects::addons::halftone::has_halftone(a) || recolored_source;
+    if made_with { &[] } else { &a.appearance.effects }
 }
 
 /// Blend object `a` as the group of its steps, the live objects in them kept as the canvas draws
@@ -285,10 +333,12 @@ impl Renderer {
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
         // The least stroke width in the silhouette follows the full-size frame's pixels, and what the
         // symbols in it charged depends on how many objects around it share a charge between their draws.
-        let inputs = self.raster_inputs(f, n, reads).with((f.coarser.to_bits(), reads.can_draw_symbols().then_some(self.repeat_levels)));
+        // A raster made in made art counts all of its content, and one made outside it does not.
+        let levels = reads.can_draw_symbols().then_some(self.repeat_levels);
+        let inputs = self.raster_inputs(f, n, reads).with((f.coarser.to_bits(), levels, self.in_made_art));
         let phase = f.type_phase(reads.text);
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none()).map(|request| (request, around, over));
-        let work = self.work_state(content);
+        let work = self.work_state(content, f.opts.made_art);
         let tile_side = self.tile_side;
         // Content drawn from an image of what this frame needs makes a raster for this frame alone.
         let keeps = !content.part.cropped;
@@ -512,7 +562,7 @@ impl Renderer {
                     && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
                 {
                     self.shadows.insert(key, entry);
-                    self.trim_fx_rasters(FX_RASTER_BUDGET);
+                    self.trim_fx_rasters(fx_raster_budget());
                 }
                 (image, x0, y0, scale, moved, cropped, nesting, band_work_fallback)
             }
@@ -529,7 +579,7 @@ impl Renderer {
     fn draw_shadow(&mut self, ctx: &mut RenderContext, s: &Shadow, to: Affine) {
         s.nesting.note();
         note_band_work_fallback(s.band_work_fallback);
-        let (w, h) = (s.image.width() as f64, s.image.height() as f64);
+        let rect = Rect::new(0.0, 0.0, f64::from(s.image.width()), f64::from(s.image.height()));
         let at = to * s.at;
         ctx.set_transform(at);
         ctx.set_blend_mode(blend_mode(s.mode));
@@ -539,7 +589,8 @@ impl Renderer {
         let sampler = peniko::ImageSampler { quality, ..Default::default() };
         ctx.reset_paint_transform();
         ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(s.image.clone()), sampler });
-        ctx.fill_rect(&Rect::new(0.0, 0.0, w, h));
+        ctx.fill_rect(&rect);
+        self.count_image(ctx, at, &rect);
         ctx.set_blend_mode(blend_mode(vectorcraft_doc::color::BlendMode::Normal));
         ctx.set_transform(Affine::IDENTITY);
     }
@@ -825,7 +876,8 @@ impl Renderer {
     /// Draw `stage`, the node an object's Rasterize image is made from ([`rasterize_stage`]), through
     /// each of `maps`, the Transform effects after that Rasterize effect, the lowest first: its art
     /// and its image, on the image's own pixel grid, move with each map. A map that flattens the
-    /// art leaves nothing to draw. `shape` is a path's own path with its fill rule, and `None` for
+    /// art leaves nothing to draw. What the context holds can be rendered between two of the maps
+    /// ([`Self::between_copies`]). `shape` is a path's own path with its fill rule, and `None` for
     /// type, images and symbol instances; with `kept`, `stage` is kept across frames and so are the geometry and
     /// rasters drawn for it. With more than one map, the image is made once for all of them
     /// ([`Kept::for_placements`]), and so are the images placed in it that charge no symbols and no
@@ -855,14 +907,13 @@ impl Renderer {
             _ => (maps.len() > 1 || outer_places.is_some()).then(|| std::rc::Rc::new(StagePlaces::of(stage.clone(), kept))),
         };
         for (k, map) in maps.iter().enumerate() {
-            let det = map.determinant();
-            if !(det.is_finite() && det.abs() > 1e-12) {
+            if !places(*map) {
                 continue;
             }
-            // A pixel's size in document units through the view and the map, measured as a frame
-            // measures it from its view.
-            let px = f.px / det.abs().sqrt();
-            let fr = Frame { view: f.view * *map, visible: map.inverse().transform_rect_bbox(f.visible), px, output: f.output * *map, ..*f };
+            if k > 0 && !self.between_copies(ctx) {
+                break;
+            }
+            let fr = f.placed_by(*map);
             let outer = if kept { self.fx_owner.replace(stage.clone()) } else { self.fx_owner.take() };
             // A placement inside another one ([`Self::draw_placed_group`]) counts on from it.
             self.fx_place = place.wrapping_mul(maps.len()).wrapping_add(k);
@@ -1099,16 +1150,18 @@ impl Renderer {
         self.fx_placed = None;
         let kept = placement.as_deref();
         let slot = self.fx_place << PLACEMENT_SLOT_SHIFT;
+        let loose = stroke.as_ref().is_some_and(|cut| cut.loose);
+        let repeats = self.brush_repeats(vectorcraft_brush::has_brush(n), loose, &rfx);
         let content = Content {
             node: n,
             owner: None,
-            instance: None,
+            instance: repeats,
             cache: Some(slot),
             reach,
             object: reach,
             outline: Some(stroke.as_ref().map_or((g, rule), |cut| (&*cut.outline, FillRule::NonZero))),
             letters: None,
-            loose: stroke.as_ref().is_some_and(|cut| cut.loose),
+            loose,
             bounds,
             kept,
             split: None,
@@ -1116,7 +1169,7 @@ impl Renderer {
             part: StackPart::default(),
         };
         let mut items = cached.map(|cache| &mut cache.items);
-        self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_items(c, fr, paints, g, rule, &gctx, items.as_deref_mut()));
+        self.raster_fx_repeating(ctx, f, &content, &rfx, &mut |r, c, fr| r.paint_items(c, fr, paints, g, rule, &gctx, items.as_deref_mut()));
         ctx.set_transform(Affine::IDENTITY);
     }
 
@@ -1280,6 +1333,12 @@ impl Renderer {
                 }
                 None if three_d => self.separate_group_three_d(f, symbols, a, &art),
                 None if draws_from_whole_color(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
+                None if matches!(a.kind, NodeKind::PlacedDocument(_)) => {
+                    // Geometry expands a placed read in the file's original inks. Its spot
+                    // swatches are available in the mounted document, as they were during expansion.
+                    let mounted = symbols.placed_resources();
+                    crate::proof::generated_colors(mounted.as_deref().unwrap_or(f.doc), f.opts, &art)
+                }
                 None => crate::proof::generated_black(f.doc, proof, &art),
             });
             if !Arc::ptr_eq(&made, &art) {
@@ -1340,7 +1399,7 @@ impl Renderer {
         let original = f.unseparated.and_then(|symbols| {
             let doc = symbols.document();
             let source = f.unseparated_node(a.id)?;
-            let outer = matches!(source.kind, NodeKind::SymbolInstance { .. }).then(|| effects::color_map(&source.appearance.effects)).flatten();
+            let outer = if matches!(source.kind, NodeKind::SymbolInstance { .. }) { source.appearance.effects.clone() } else { vec![] };
             let source = match &source.kind {
                 NodeKind::SymbolInstance { symbol, .. } => {
                     let definition = f.source_symbol(symbol)?;
@@ -1348,7 +1407,7 @@ impl Renderer {
                 }
                 _ => source.clone(),
             };
-            effects::adjust(&source, outer.as_ref(), &|name| effects::addons::duotone::swatch_kind(doc, name), &mut |_, _| None, &|key| {
+            effects::adjust(&source, &outer, &|name| effects::addons::duotone::swatch_kind(doc, name), &mut |_, _| None, &|key| {
                 doc.images.contains_key(key)
             })
         });
@@ -1380,7 +1439,7 @@ impl Renderer {
         let GroupImages { image, inside, .. } = placed.unwrap_or_default();
         match reach {
             Some(reach) if !f.opts.outline && !rfx.is_empty() => {
-                let region = outline.or_else(|| clipped.then(|| self.clip_of(f.doc, art)).flatten());
+                let region = outline.or_else(|| clipped.then(|| self.painted_region(f, art, None)).flatten());
                 // A 3D effect's art is in hand: Rasterize takes its bounds, measured once while it is
                 // kept, without building it again.
                 let rasterizes = rfx.iter().any(|x| matches!(x, RasterFx::Rasterize(_)));
@@ -1427,7 +1486,7 @@ impl Renderer {
                     reach,
                     object: reach,
                     outline: region.as_deref().map(|r| (&r.0, r.1)),
-                    letters: (!group).then_some(Letters { art, grid: None, seen: &seen }),
+                    letters: (!group).then_some(Letters { art: letters_art(a, art), grid: None, seen: &seen }),
                     loose: false,
                     bounds,
                     kept: image.as_deref().filter(|_| rasterizes),
@@ -1435,24 +1494,13 @@ impl Renderer {
                     blend: effects::pixels_blend(a),
                     part: StackPart::default(),
                 };
-                let outer_charge = repeats.map(|_| std::mem::take(&mut self.repeat_charge));
                 let outer_casting = std::mem::replace(&mut self.fx_casting, false);
-                self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| {
+                self.raster_fx_repeating(ctx, f, &content, &rfx, &mut |r, c, fr| {
                     r.fx_placed = inside.clone();
-                    match &repeats {
-                        Some(repeats) => r.draw_symbol_repeat(repeats, |r| r.draw_snapped_fx_art(c, (made_in, fr), a, art)),
-                        None => r.draw_snapped_fx_art(c, (made_in, fr), a, art),
-                    }
+                    r.draw_snapped_fx_art(c, (made_in, fr), a, art);
                     r.fx_placed = None;
                 });
                 self.fx_casting = outer_casting;
-                if let Some(repeats) = repeats.filter(|repeats| repeats.once) {
-                    let charge = self.repeat_charge.most.saturating_add(self.repeat_charge.past_limit);
-                    self.symbol_nodes = self.symbol_nodes.min(repeats.start.saturating_add(charge));
-                }
-                if let Some(charge) = outer_charge {
-                    self.repeat_charge = charge;
-                }
                 self.keep_letters_grid(a, (f.view, f.opts.anti_alias), seen.get());
                 self.keep_member_grids(a, seen.get().map_or(f.view, |(view, _)| view));
                 ctx.set_transform(Affine::IDENTITY);
@@ -1467,10 +1515,7 @@ impl Renderer {
     /// outlines are made again for the pixels of `f`, from the inks of `made_in`, the frame that `art`
     /// was made for.
     fn draw_snapped_fx_art(&mut self, ctx: &mut RenderContext, (made_in, f): (&Frame, &Frame), a: &Arc<Node>, art: &Arc<Node>) {
-        let snap = match &a.kind {
-            NodeKind::Text(t) if draws_type_rows(a) => f.text_snap(t).filter(|xf| vectorcraft_text::snaps_to_pixels(t, *xf)).map(|_| f.view),
-            _ => None,
-        };
+        let snap = snaps_type_rows(a, (f.view, f.opts.anti_alias)).then_some(f.view);
         if snap.is_none() {
             return self.drawing_made_art(|r| r.draw_fx_art(ctx, f, a, art));
         }
@@ -1514,16 +1559,50 @@ impl Renderer {
         if !effects::draws_art_again(rfx) {
             return None;
         }
-        let once = self.repeat_levels < MAX_REPEAT_LEVELS;
-        let nested = once && self.repeat_levels > 0;
         // The member of the group of a placed image has the id of the instance.
         let staged = || {
             let instance = self.fx_stage_instance?;
             a.children()?.iter().find(|n| n.id == instance)
         };
-        let own = fx_instance_objects(symbols, a).or_else(|| fx_instance_objects(symbols, staged()?)).unwrap_or(0);
-        let (start, in_band) = (self.symbol_nodes, self.rasterize_band.is_some());
-        Some(SymbolRepeats { once, nested, own, start, in_band })
+        Some(self.repeats_of(fx_instance_objects(symbols, a).or_else(|| fx_instance_objects(symbols, staged()?)).unwrap_or(0)))
+    }
+
+    /// [`Self::symbol_repeats`] for a path or one of its fills and strokes, whose brush art can show
+    /// symbols when it is `brushed`. An Inner Glow also draws `loose` content again ([`Content::loose`]).
+    pub(super) fn brush_repeats(&self, brushed: bool, loose: bool, rfx: &[RasterFx]) -> Option<SymbolRepeats> {
+        let glows = || rfx.iter().any(|fx| matches!(fx, RasterFx::InnerGlow { opacity, .. } if *opacity > 0.0));
+        (brushed && (effects::draws_art_again(rfx) || (loose && glows()))).then(|| self.repeats_of(0))
+    }
+
+    /// The repeated draws, from the current totals on, of an object with `own` objects of a symbol instance.
+    fn repeats_of(&self, own: u64) -> SymbolRepeats {
+        let once = self.repeat_levels < MAX_REPEAT_LEVELS;
+        let nested = once && self.repeat_levels > 0;
+        SymbolRepeats { once, nested, own, start: self.symbol_nodes, in_band: self.rasterize_band.is_some() }
+    }
+
+    /// [`Self::raster_fx`] with the draws of `paint` sharing the charge of [`Content::instance`]
+    /// ([`Self::draw_symbol_repeat`]), when there is one.
+    pub(super) fn raster_fx_repeating(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        content: &Content,
+        rfx: &[RasterFx],
+        paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
+    ) {
+        let Some(repeats) = content.instance else {
+            return self.raster_fx(ctx, f, content, rfx, rfx.len() == 1, paint);
+        };
+        let outer_charge = std::mem::take(&mut self.repeat_charge);
+        let outer_casting = std::mem::replace(&mut self.fx_casting, false);
+        self.raster_fx(ctx, f, content, rfx, rfx.len() == 1, &mut |r, c, fr| r.draw_symbol_repeat(&repeats, |r| paint(r, c, fr)));
+        self.fx_casting = outer_casting;
+        if repeats.once {
+            let charge = self.repeat_charge.most.saturating_add(self.repeat_charge.past_limit);
+            self.symbol_nodes = self.symbol_nodes.min(repeats.start.saturating_add(charge));
+        }
+        self.repeat_charge = outer_charge;
     }
 
     /// Run `draw`, one of `repeats`: the object itself, or, while [`Self::fx_casting`], its art again for a
@@ -1742,10 +1821,7 @@ impl Renderer {
     fn rasterize_bounds(&mut self, f: &Frame, a: &Arc<Node>, shown: Option<(ViewItems, Option<Rect>)>, cache: bool) -> Option<Rect> {
         let symbols = f.symbols;
         let measure = || match shown {
-            Some((items, shown)) => {
-                let b = craft_geom::union_opt(shown, brush_art_bounds_before_raster_without(symbols, a, items))?;
-                Some(effects::with_letters_room(symbols, a, b, &|n| items.hold(n)))
-            }
+            Some((items, shown)) => shown_image_bounds(symbols, a, items, shown),
             None => rasterize_bounds(symbols, a),
         };
         if !cache {
@@ -1857,6 +1933,14 @@ impl Renderer {
         self.make_fx_art_with(symbols, a, refresh, None)
     }
 
+    /// The outlines that a drawing with the view and edge smoothing `grid` draws type `a` as, on whole
+    /// pixels, with the bars, frame and inline graphics that it paints. `None` when it does not put them
+    /// there ([`snaps_type_rows`]).
+    pub(crate) fn type_rows_on_pixels(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, grid: LettersGrid) -> Option<Arc<Node>> {
+        let rows = effects::TypeRowLayout { ink_links: false, snap: Some(grid.0) };
+        snaps_type_rows(a, grid).then(|| self.make_fx_art_with(symbols, a, true, Some(rows)))
+    }
+
     /// [`Self::make_fx_art`], with the outlines of type `a` laid out as `rows` says
     /// ([`draws_type_rows`]).
     fn make_fx_art_with(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, refresh: bool, rows: Option<effects::TypeRowLayout>) -> Arc<Node> {
@@ -1877,6 +1961,7 @@ impl Renderer {
         let doc = symbols.document();
         // Whether the art is a 3D effect's ([`Self::three_d_art_bounds`]).
         let mut three_d = false;
+        let mut recolored_source = false;
         let symbol = match &a.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
                 symbols.symbol(symbol).map(|s| converted_type_marked(symbols, crate::brush_fx::instance_art(&s.art, a)))
@@ -1892,14 +1977,11 @@ impl Renderer {
             .or_else(|| effects::vector_bevel_art(doc, a))
             .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
             .or_else(|| {
-                let art = if self.three_d_draft {
-                    effects::revolve_art_draft_in(Some(doc), a).or_else(|| effects::solid_art_draft_in(Some(doc), a))
-                } else {
-                    effects::revolve_art_drawn_in(Some(doc), a).or_else(|| effects::solid_art_drawn_in(Some(doc), a))
-                };
-                self.stats.three_d_built += usize::from(art.is_some());
-                three_d |= art.is_some();
-                art
+                let (art, recolored) = effects::three_d_art_drawn_in(Some(doc), a, self.three_d_draft)?;
+                self.stats.three_d_built += 1;
+                three_d = true;
+                recolored_source = recolored;
+                Some(art)
             })
             .or_else(|| match rows {
                 Some(rows) => effects::reshape_type_rows_as(doc, a, rows),
@@ -1928,13 +2010,7 @@ impl Renderer {
         }
         // The object inside its crop marks keeps its colour adjustments and is recoloured when it is
         // drawn; the marks keep their paint.
-        let mut art = if marks_around {
-            art
-        } else {
-            // Vector Halftone samples the object with its colour adjustments: its dots keep their inks.
-            let outer = if effects::addons::halftone::has_halftone(a) { None } else { effects::color_map(&a.appearance.effects) };
-            self.adjusted_art(doc, art, outer.as_ref())
-        };
+        let mut art = if marks_around { art } else { self.adjusted_art(doc, art, adjustments_of_art(a, recolored_source)) };
         // A path's geometry effects still apply when it is drawn, its Transform effects about the
         // reference points they have with the raster effects.
         let path = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
@@ -2036,10 +2112,10 @@ impl Renderer {
         self.fx_owner = outer;
     }
 
-    /// `art` with the colour adjustments inside it applied, then `outer` (its object's own) on
-    /// everything ([`effects::adjust`]), with `doc`'s swatches. Embedded images become recoloured
-    /// copies, cached with the decoded images under a key naming the adjustment.
-    fn adjusted_art(&mut self, doc: &vectorcraft_doc::Document, mut art: Node, outer: Option<&effects::ColorMap>) -> Node {
+    /// `art` with the colour adjustments inside it applied, then those in `outer` (its object's own
+    /// effects) on everything ([`effects::adjust`]), with `doc`'s swatches. Embedded images become
+    /// recoloured copies, cached with the decoded images under a key naming the adjustment.
+    fn adjusted_art(&mut self, doc: &vectorcraft_doc::Document, mut art: Node, outer: &[vectorcraft_doc::Effect]) -> Node {
         art.appearance.effects.retain(|e| !effects::is_adjustment(&e.id));
         let mut wanted: Vec<(String, String, u64, effects::ColorMap)> = vec![];
         // shortcut: art kept by `fx_arts` isn't made again when only a swatch's kind (spot or
@@ -2078,21 +2154,59 @@ impl Renderer {
         }
     }
 
-    /// The silhouette of `content` with its type on whole pixels. Uses the recorded grid, the
-    /// expected Rasterize grid, or the supplied view and edge smoothing, and the grids kept for the
-    /// members of the content ([`Self::keep_letters_grid`]). `None` leaves [`Content::outline`].
-    pub(super) fn letters_outline(
-        &mut self,
-        doc: &vectorcraft_doc::Document,
-        content: &Content,
-        drawn: LettersGrid,
-    ) -> Option<Arc<(BezPath, FillRule)>> {
-        let letters = content.letters?;
-        let grid = letters.seen.get().or(letters.grid).unwrap_or(drawn);
-        if grid.1 != crate::AntiAlias::Type && self.letters_grids.is_empty() {
+    /// The view and edge smoothing that the image of the first Rasterize effect of type `a` draws its
+    /// letters with in frame `f`, as [`Self::raster_fx`] makes that image. `None` when `a` has no
+    /// Rasterize effect or draws nothing.
+    pub(crate) fn type_image_grid(&mut self, f: &Frame, a: &Arc<Node>) -> Option<(Affine, crate::AntiAlias)> {
+        let ppi = doc_raster_ppi(f.doc);
+        let (r, rect) = first_image(a, self.image_bounds(f, a, true)?, ppi)?;
+        Some(self.letters_grid(f, (&RasterFx::Rasterize(r), &r), rect, 72.0 / ppi))
+    }
+
+    /// The type that the Rasterize image of type `a` is made of, and the places that the Transform effects
+    /// after it put the image in, those of the images around it included. `a` is held across frames.
+    /// `None` when no Transform effect places an image of `a`.
+    pub(crate) fn placed_type(&mut self, f: &Frame, a: &Arc<Node>) -> Option<(Arc<Node>, Arc<[Affine]>)> {
+        if let Some((group, _)) = self.placed_group_of(a, Some(a.clone())) {
+            return self.placed_type(f, one_image(&group)?);
+        }
+        let (stage, maps, _) = self.rasterize_stage_of(f, a, Some(a.clone()))?;
+        Some(match self.placed_type(f, &stage) {
+            Some((inner, within)) => (inner, effects::nested_places(&maps, &within).into()),
+            None => (stage, maps),
+        })
+    }
+
+    /// [`Self::type_image_grid`] of `stage` drawn in each of the places `maps` ([`Self::placed_type`]).
+    /// `None` when effects draw its letters as outlines, and when the places have different grids. An image
+    /// that is too large to be made has the grid of the frame in each place: places that are whole pixels
+    /// apart share it, and places on different parts of a pixel, or turned or scaled differently, do not.
+    pub(crate) fn placed_type_grid(&mut self, f: &Frame, stage: &Arc<Node>, maps: &[Affine]) -> Option<LettersGrid> {
+        if effects::outlines_type(stage) {
             return None;
         }
-        self.clip_on_grid(doc, letters.art, Some(grid))
+        let ppi = doc_raster_ppi(f.doc);
+        let (r, rect) = first_image(stage, self.image_bounds(f, stage, true)?, ppi)?;
+        let fx = RasterFx::Rasterize(r);
+        let mut grids = maps.iter().filter(|map| places(**map)).map(|map| self.letters_grid(&f.placed_by(*map), (&fx, &r), rect, 72.0 / ppi));
+        let grid = grids.next()?;
+        let shared = type_grid(grid.0);
+        grids.all(|(view, anti_alias)| anti_alias == grid.1 && type_grid(view) == shared).then_some(grid)
+    }
+
+    /// The silhouette of `content` with its painted type and the boxes of its images on white.
+    /// Uses the recorded grid, the expected Rasterize grid, or the supplied view and edge smoothing
+    /// ([`Self::painted_region`]). `None` leaves [`Content::outline`].
+    pub(super) fn letters_outline(&mut self, f: &Frame, content: &Content, drawn: LettersGrid) -> Option<Arc<(BezPath, FillRule)>> {
+        let letters = content.letters?;
+        let grid = letters.seen.get().or(letters.grid).unwrap_or(drawn);
+        if grid.1 != crate::AntiAlias::Type && self.letters_grids.is_empty() && !crate::node_checks::paints_past_clip(letters.art) {
+            return None;
+        }
+        if draws_type_rows(letters.art) {
+            return self.type_rows_region(f.doc, letters.art, grid);
+        }
+        self.painted_region(f, letters.art, Some(grid))
     }
 
     /// Paint `content` with raster effects `rfx`, in which Rasterize only comes first, in their drawing
@@ -2416,7 +2530,7 @@ impl Renderer {
         let reach = content.reach;
         // The `Arc` drawn: the caller's, or the node `draw_arc` is drawing.
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
-        let made_start = self.made_drawn;
+        let made_start = self.made_art();
         // Below the content: shadows and outer glows, each of the content with the ones before it in the stack, as AI
         // files draw a glow round a glow and the SVG export nests them. Their rasters are made first to last, each once
         // and drawn into the later ones' silhouettes as an image (so n of them cost n rasters, not 2^n draws), then
@@ -2481,7 +2595,10 @@ impl Renderer {
                 };
                 let view = (screen, around, over);
                 let short = made.iter().enumerate().filter_map(|(at, (_, s))| Some((at, s.as_ref()?.left_out_at?))).collect();
-                content.cache.and_then(|slot| self.shadow_raster(f, content, slot + i, fx, stacked, owner.as_ref(), view, short, &mut art))
+                // Each raster is measured from where the content starts, so it is reused from the same count.
+                content.cache.and_then(|slot| {
+                    self.drawing_again(made_start, |r| r.shadow_raster(f, content, slot + i, fx, stacked, owner.as_ref(), view, short, &mut art))
+                })
             };
             if effects::render_allowance::refused()
                 || matches!(self.rasterize_band, Some(crate::RasterizeBand::Rejected | crate::RasterizeBand::WorkDenied))
@@ -2528,7 +2645,7 @@ impl Renderer {
         // visible pixels, not its frame (#5308), in the places of its Rasterize image as well, as does
         // that of brush art that is not only paths, and that of what earlier effects painted.
         let glows = rfx.iter().any(|fx| matches!(fx, RasterFx::InnerGlow { .. }));
-        let snapped = glows.then(|| self.letters_outline(f.doc, content, (f.view, f.opts.anti_alias))).flatten();
+        let snapped = glows.then(|| self.letters_outline(f, content, (f.view, f.opts.anti_alias))).flatten();
         let Some((g, rule)) = snapped.as_deref().map(|(g, rule)| (g, *rule)).or(content.outline) else { return };
         let drawn = content.seen_letters_grid();
         let painted = content.part.painted;
@@ -2615,12 +2732,15 @@ impl Renderer {
                 let opts = solid.as_ref().unwrap_or(f.opts);
                 match &before {
                     // The mask has the room for symbols that the source of the glow had and is culled
-                    // to the same area, so it holds the same symbols.
+                    // to the same area, so it holds the same symbols. It is a repeated draw as the source is.
                     Some(before) => {
                         let mask = Frame { opts, visible, ..*f };
+                        let repeated = self.fx_casting || content.instance.is_some();
+                        let outer_casting = std::mem::replace(&mut self.fx_casting, repeated);
                         self.charge_with_last_draw(content, opts, (made_start, before), |r| {
                             r.inside_layer(|r| r.layer_content(ctx, &mask, paint));
                         });
+                        self.fx_casting = outer_casting;
                     }
                     None => {
                         // What earlier effects painted comes from the image that the glow's source drew.

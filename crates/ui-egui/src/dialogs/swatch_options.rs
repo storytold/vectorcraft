@@ -37,9 +37,11 @@ use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::text::{HexField, NumberField};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Model};
-use vectorcraft_color::gradient::MIDPOINT_RANGE;
+use vectorcraft_color::gradient::{MIDPOINT_RANGE, TintSource};
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::inks::{SpotInks, shown_gradient_paint};
+use vectorcraft_engine::cmd::color_is_finite;
 
 use super::color_context::ColorContext;
 use super::host::{HeldOptions, open_held_with, preview_canvas};
@@ -216,6 +218,28 @@ pub(super) fn set_color(fields: &mut DialogFields, c: Color) {
     fields.set("color", FieldValue::Json(json!(c)));
 }
 
+/// Sets the color row from outside it: `color` as a hex code or a color object, `hex` as a hex code the row's next
+/// draw takes as typed in Hex Color, or `hsb` as hue, saturation and brightness in degrees and percent. `null` clears
+/// `hex` and `hsb`. A hex code with an alpha part is refused, as `swatch.edit` refuses it.
+fn set_color_field(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if value.is_null() && key != "color" {
+        fields.remove(key);
+        return Ok(());
+    }
+    let reads = match (key, &value) {
+        ("color" | "hex", Value::String(hex)) => !hex_with_alpha(hex) && Color::from_hex(hex).is_some(),
+        ("color", _) => serde_json::from_value::<Color>(value.clone()).is_ok_and(|color| color_is_finite(&color)),
+        ("hsb", _) => serde_json::from_value::<[f32; 3]>(value.clone())
+            .is_ok_and(|hsb| hsb.iter().zip([360.0, 100.0, 100.0]).all(|(v, max)| (0.0..=max).contains(v))),
+        _ => false,
+    };
+    if !reads {
+        return Err(FieldRefusal::Rejects(&value).message(key));
+    }
+    fields.set(key, FieldValue::Json(value));
+    Ok(())
+}
+
 fn is_spot(fields: &DialogFields) -> bool {
     fields.text("type") == Some("spot")
 }
@@ -315,7 +339,8 @@ pub(super) fn colour_rows(gamut: Gamut<'static>) -> Vec<Param> {
         Param::custom("color", tl!("Color").to_owned(), move |ui, fields, context| {
             cms::with_active(profiles.clone(), || edit_colour(ui, fields, &gamut, context))
         })
-        .companions(["hex", "hsb"]),
+        .companions(["hex", "hsb"])
+        .on_set(set_color_field),
     ]
 }
 
@@ -444,14 +469,7 @@ impl GradientSwatchColor {
         // Resolve the same base colors as Document::tint_paint, once per global swatch. Tint choices
         // can then use their base without scanning the document's palette for each choice.
         let swatches = first_swatches(doc);
-        let bases: HashMap<_, _> = swatches
-            .iter()
-            .copied()
-            .filter_map(|swatch| match swatch.paint {
-                Paint::Solid { color, swatch: None, .. } if swatch.global => Some((swatch.name.as_str(), doc.linked_color(color, swatch.spot))),
-                _ => None,
-            })
-            .collect();
+        let bases: HashMap<_, _> = swatches.iter().copied().filter_map(|swatch| Some((swatch.name.as_str(), doc.own_ink(swatch)?))).collect();
         swatches
             .iter()
             .copied()
@@ -466,7 +484,8 @@ impl GradientSwatchColor {
 }
 
 /// A draft may carry links from the opening palette, including an imported missing link. A link
-/// that was renamed, replaced, recolored or deleted while the dialog was open must not be restored.
+/// that was renamed, replaced, recolored or deleted while the dialog was open must not be restored, nor
+/// a tint of a swatch that lost or changed the RGB color its tints are mixed from.
 /// Point positions must also fit the current canvas, which may have changed since opening.
 fn validate_gradient_context(opening: &vectorcraft_doc::Document, current: &vectorcraft_doc::Document, draft: &GradientPaint) -> Result<(), String> {
     if draft.freeform.as_ref().is_some_and(|freeform| freeform.points.iter().any(|point| !current.within_limit(point.at))) {
@@ -486,7 +505,11 @@ fn validate_gradient_context(opening: &vectorcraft_doc::Document, current: &vect
         .filter(|swatch| names.contains(swatch.name.as_str()))
         .map(|swatch| (swatch.name.as_str(), swatch))
         .collect();
-    if former != now || (opening.spot_use_lab != current.spot_use_lab && former.values().any(|swatch| swatch.spot)) {
+    let tints = |doc: &vectorcraft_doc::Document, swatch: &vectorcraft_color::Swatch| doc.own_ink(swatch).and_then(|ink| ink.tints);
+    if former != now
+        || (opening.spot_use_lab != current.spot_use_lab && former.values().any(|swatch| swatch.spot))
+        || former.values().any(|swatch| tints(opening, swatch) != tints(current, swatch))
+    {
         return Err(tl!("A linked color swatch changed. Reopen this dialog to continue.").into());
     }
     Ok(())
@@ -713,6 +736,7 @@ fn swatch_stop(ui: &mut egui::Ui, stop: &mut GradientStop, owner: &vectorcraft_d
             Listed(index) => {
                 if let Some(choice) = colors.get(index) {
                     stop.set_color(choice.color, choice.link.clone());
+                    stop.tints = tint_source(owner, stop);
                 }
             }
             Custom => stop.set_color(stop.color, None),
@@ -728,11 +752,18 @@ fn swatch_stop(ui: &mut egui::Ui, stop: &mut GradientStop, owner: &vectorcraft_d
             stop.color = stop
                 .plates
                 .and_then(|plates| vectorcraft_doc::inks::mixed_stop_color(owner, &profiles, &base.name, tint, plates, profiles.settings().intent))
-                .unwrap_or_else(|| base.color.tinted(tint));
+                .unwrap_or_else(|| owner.ink_color(&base.name).map_or_else(|| base.color.tinted(tint), |ink| ink.tinted(tint)));
             stop.tint = tint;
+            stop.tints = tint_source(owner, stop);
         }
     }
     selection.response
+}
+
+/// The source of the tints of `stop`'s swatch in `doc`, when the stop shows a tint of it.
+fn tint_source(doc: &vectorcraft_doc::Document, stop: &GradientStop) -> Option<TintSource> {
+    let ink = doc.ink_color(stop.swatch.as_deref()?)?;
+    ink.source(stop.tint).filter(|source| source.shown == stop.color)
 }
 
 /// Commits a labeled number in the local gradient draft, using the shared field's keyboard and mouse behavior.
@@ -1128,6 +1159,23 @@ mod tests {
         assert_eq!(choice.color, linked);
         assert_eq!(choice.color.model(), Model::Cmyk);
         assert_eq!(choice.link.as_ref(), Some(&("Lab ink".to_string(), 1.0)));
+    }
+
+    /// A draft whose linked ink lost the RGB color of its tints since the dialog opened is refused, though
+    /// the swatch itself is the same.
+    #[test]
+    fn a_gradient_draft_is_stale_once_its_ink_loses_the_rgb_color_of_its_tints() {
+        let mut opening = vectorcraft_doc::Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+        let ink = Color::cmyk(0.85, 0.55, 0.0, 0.0);
+        opening.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
+        let without = opening.clone();
+        assert!(opening.set_tint_source("Ink", Color::rgb(0.08, 0.43, 0.82)));
+        let mut draft = GradientPaint::new(vectorcraft_color::Gradient::default());
+        draft.gradient.stops[0].set_color(ink, Some(("Ink".into(), 1.0)));
+        let checked = |from: &vectorcraft_doc::Document, to: &vectorcraft_doc::Document| validate_gradient_context(from, to, &draft).map_err(|_| ());
+        assert_eq!(checked(&opening, &opening), Ok(()));
+        assert_eq!(checked(&opening, &without), Err(()), "the source is gone");
+        assert_eq!(checked(&without, &opening), Err(()), "the source is new");
     }
 
     #[test]
@@ -1788,7 +1836,16 @@ mod tests {
                     assert_eq!(draft.to_rgba8(1.0)[..3], [0x33, 0x66, 0x99], "{owner}, new={new}");
                 });
                 assert_eq!(cms::active().settings().rgb, other, "drawing the row restores the active profiles");
-                host.with(|h| h.set_json_field(&ctx, id, "hex", json!("invalid"))).unwrap();
+                for (field, value) in [
+                    ("hex", json!("invalid")),
+                    ("hex", json!("#ff000080")),
+                    ("color", json!("invalid")),
+                    ("color", json!("ff000080")),
+                    ("color", json!(null)),
+                    ("hsb", json!([400, 0, 0])),
+                ] {
+                    assert!(host.with(|h| h.set_json_field(&ctx, id, field, value)).is_err(), "{field}");
+                }
                 crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
                 assert_eq!(with_dialog(&app, id, |d| color_of(d.fields())), Some(draft), "invalid hex keeps the draft");
                 host.with(|h| h.confirm_by_id(&ctx, id));

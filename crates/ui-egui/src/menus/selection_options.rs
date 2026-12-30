@@ -8,7 +8,7 @@ use vectorcraft_tools::MarqueeMode;
 use super::{Value, VectorcraftApp, json};
 
 /// The preference that holds the selection box's rule.
-const BOX_RULE: &str = "marqueeSelection";
+pub(crate) const BOX_RULE: &str = "marqueeSelection";
 
 /// The section of the menu an option is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +52,22 @@ impl SelectionOption {
         match self.setting {
             Setting::Rule { mode, .. } => prefs.marquee_mode() == mode,
             Setting::Switch { on, .. } => on(prefs),
+        }
+    }
+
+    /// The preference that the option sets.
+    pub(crate) fn key(&self) -> &'static str {
+        match self.setting {
+            Setting::Rule { .. } => BOX_RULE,
+            Setting::Switch { key, .. } => key,
+        }
+    }
+
+    /// The value [`BOX_RULE`] has when the option is the selection box's rule; `None` for a switch.
+    pub(crate) fn rule(&self) -> Option<&'static str> {
+        match self.setting {
+            Setting::Rule { value, .. } => Some(value),
+            Setting::Switch { .. } => None,
         }
     }
 

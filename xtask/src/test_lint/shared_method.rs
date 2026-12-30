@@ -155,6 +155,7 @@ const ROWS: &[Row] = &[
                 why: "the copy is searched for the names of symbols and patterns",
             },
             Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "writes_band_fallback", why: "the copy is searched for images" },
+            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "writes_blend_loss", why: "the copy is searched for images" },
             Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",
                 function: "art_over_regions",
@@ -174,6 +175,11 @@ const ROWS: &[Row] = &[
                 file: "crates/engine/src/cmd/fileio/export.rs",
                 function: "all_crops",
                 why: "the copy is searched for placed files and not written, which the next row checks",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "shown_art",
+                why: "the copy is searched for the objects and definitions that the pages draw",
             },
             Keep { file: "crates/engine/src/cmd/fileio/importer.rs", function: "build", why: "it fills a new document with the objects it reads" },
             Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "flattened", why: "the copy is drawn into an image" },
@@ -245,6 +251,11 @@ const ROWS: &[Row] = &[
                 function: "OutputCrops::measure",
                 why: "it reads the placed files that the copy shows",
             },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/screens.rs",
+                function: "empty_rows",
+                why: "it checks whether a format draws anything of the copy, which is not written",
+            },
         ],
         older: &[],
     },
@@ -263,11 +274,18 @@ const ROWS: &[Row] = &[
         tests: false,
         instead: "`Field::new(caption)` around the control (`FieldLayout::Above` places the caption over it), in a `FieldGroup` with the fields beside it, or in a `Grid` for fields side by side",
         reason: "a caption that is placed by hand does not line up with the captions and controls of the other fields",
-        keeps: &[Keep {
-            file: "crates/ui-egui/src/panels/doc_info.rs",
-            function: "row",
-            why: "it is the shared row for a value to read, which stands at the end of the row or wraps under its label",
-        }],
+        keeps: &[
+            Keep {
+                file: "crates/ui-egui/src/panels/doc_info.rs",
+                function: "row",
+                why: "it is the shared row for a value to read, which stands at the end of the row or wraps under its label",
+            },
+            Keep {
+                file: "crates/ui-egui/src/dialogs/graph_data.rs",
+                function: "column_width",
+                why: "the caption and its field move to the next line together and stay side by side in a narrow window, where a `Field` cuts the caption",
+            },
+        ],
         older: OLDER_CAPTIONS,
     },
     Row {
@@ -313,7 +331,11 @@ const ROWS: &[Row] = &[
                 function: "show_in_file_manager",
                 why: "`reveal_path` calls it after the check, and an export that a person asked for calls it when it ends",
             },
-            Keep { file: "crates/ui-egui/src/io/export.rs", function: "open_in_app", why: "it is a shared method" },
+            Keep {
+                file: "crates/ui-egui/src/io/export.rs",
+                function: "open_in_app_for_person",
+                why: "`open_in_app` calls it after the check, and a PDF save that a person asked for calls it when it ends",
+            },
             Keep { file: "crates/ui-egui/src/io/export.rs", function: "open_original", why: "it is a shared method" },
             Keep { file: "crates/ui-egui/src/original_editor.rs", function: "launch", why: "`open_original` calls it after the check" },
             Keep {
@@ -336,11 +358,10 @@ const ROWS: &[Row] = &[
         instead: "`io::save::view_written(app, reply)` in `ui-egui`, which a dialog's reply goes to",
         reason: "it opens the written file only for a person, and once the file is there",
         keeps: &[
-            Keep { file: "crates/ui-egui/src/io/save.rs", function: "view_written", why: "it is the shared method" },
             Keep {
                 file: "crates/ui-egui/src/io/save.rs",
-                function: "view_file",
-                why: "the shared method calls it, and it opens nothing for automation",
+                function: "open_written_pdf",
+                why: "`view_written` and `view_file` call it only for a person, once the file is written",
             },
             Keep {
                 file: "crates/ui-egui/src/dialogs/save_for_web.rs",
@@ -361,6 +382,15 @@ const ROWS: &[Row] = &[
         older: &[],
     },
     Row {
+        calls: &["vectorcraft_ui_dialogs::panels::color_key", "vectorcraft_ui_egui::panels::color_key", "vectorcraft_render::color_settings_key"],
+        within: &["crates/ui-egui/src/", "crates/ui-dialogs/src/"],
+        tests: false,
+        instead: "`panels::picture_key()`, or `panels::picture_key_of(cms)` for a picture in the colors of its own document. Add `panels::definitions(doc)` where the art can draw symbols, patterns, brushes or images by name, and `panels::node_version(node)` for the object",
+        reason: "art can hold plug-in effects, so a picture kept under the color settings alone stays as it is when a plug-in is installed or removed",
+        keeps: COLOR_KEYS,
+        older: &[],
+    },
+    Row {
         calls: &[
             "std::hash::RandomState::new",
             "std::hash::RandomState::default",
@@ -378,6 +408,11 @@ const ROWS: &[Row] = &[
                 why: "it spreads the entries of hash maps in memory, and nothing outside this run reads it",
             },
             Keep {
+                file: "crates/engine/src/cmd/pathops.rs",
+                function: "aside_mark",
+                why: "it names a mark that an operation takes off its art again, and the mark needs no secret",
+            },
+            Keep {
                 file: "crates/js/src/interp.rs",
                 function: "random_seed_from",
                 why: "`Math.random` cannot fail, so it still gets a seed when the system has no random numbers",
@@ -385,6 +420,173 @@ const ROWS: &[Row] = &[
         ],
         older: &[],
     },
+    Row {
+        calls: &[".reid(_)"],
+        within: &["crates/addons/src/", "crates/effects/src/", "crates/engine/src/cmd/", "crates/flatten/src/", "crates/graph/src/"],
+        tests: false,
+        instead: "`Document::reid_with_connectors` for one object, `Document::reid_connector_parts` for objects copied together or `Document::reid_drawn` for art that is drawn",
+        reason: "it detaches the connectors in the copy from the objects copied with them",
+        keeps: REID_KEEPS,
+        older: &[],
+    },
+    Row {
+        calls: &[
+            "vectorcraft_engine::cmd::links::LinkBase::default",
+            "vectorcraft_engine::cmd::fileio::encode",
+            "vectorcraft_engine::cmd::fileio::encode::encode",
+            "vectorcraft_engine::cmd::fileio::encode_all",
+            "vectorcraft_engine::cmd::fileio::encode::encode_all",
+            "vectorcraft_engine::cmd::fileio::encode_with_notes",
+            "vectorcraft_engine::cmd::fileio::encode::encode_with_notes",
+            "vectorcraft_engine::cmd::fileio::encode_with_warnings",
+            "vectorcraft_engine::cmd::fileio::encode::encode_with_warnings",
+            "vectorcraft_engine::cmd::fileio::pdf::encode",
+        ],
+        within: &["crates/engine/src/", "crates/ui-egui/src/", "crates/ui-dialogs/src/", "apps/"],
+        tests: false,
+        instead: "`LinkBase::of(st)`, or `LinkBase::file(path)` for a file that is not open, with an encoder that takes a base, such as `encode_all_with_base`",
+        reason: "a linked file is then not looked for beside the document, and the output gets its preview",
+        keeps: &[
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode_all", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode_with_notes", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode_with_warnings", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/pdf.rs", function: "encode", why: "it is for a document with no file" },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/hpgl.rs",
+                function: "with_plotted",
+                why: "its callers give the document its placed files back first, and it only measures the art",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/pdfimport.rs",
+                function: "thumbnail",
+                why: "the art of an imported file holds no link to a file beside it",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/links.rs",
+                function: "files_linked",
+                why: "it lists the files found from the document and those found without it",
+            },
+        ],
+        older: &[],
+    },
+    Row {
+        // The modules below import the crate as `po`, and their child modules take the name from them.
+        calls: &[
+            "craft_pathops::area",
+            "vectorcraft_effects::addons::halftone::po::area",
+            "vectorcraft_effects::group::po::area",
+            "vectorcraft_engine::cmd::buildcmds::po::area",
+            "vectorcraft_engine::cmd::draw2::po::area",
+            "vectorcraft_engine::cmd::pathops::po::area",
+            "vectorcraft_engine::cmd::shaper::po::area",
+            "vectorcraft_flatten::po::area",
+            "vectorcraft_tools::builder::po::area",
+            "vectorcraft_tools::draw2::po::area",
+            "vectorcraft_tools::draw2::gesture::po::area",
+        ],
+        within: &["crates/", "apps/"],
+        tests: false,
+        instead: "`craft_pathops::try_area`, and decide what its error means here",
+        reason: "`area` gives 0 for a path it cannot measure, which looks like a path without an area",
+        keeps: &[],
+        older: &[],
+    },
+];
+
+/// The functions that copy with `Document::reid`: what each copies holds no connector whose objects are
+/// copied with it.
+const REID_KEEPS: &[Keep] = &[
+    Keep { file: "crates/addons/src/cleanup/release.rs", function: "Release::split", why: "it copies one path for each subpath" },
+    Keep { file: "crates/engine/src/cmd/addons/cleanup/text.rs", function: "replace_with_pieces", why: "it copies one type object" },
+    Keep { file: "crates/engine/src/cmd/addons/pathtools.rs", function: "expand_dashes", why: "it copies one path" },
+    Keep { file: "crates/engine/src/cmd/addons/pathtools/bridge.rs", function: "bridge", why: "it copies one path" },
+    Keep { file: "crates/engine/src/cmd/arrowheads.rs", function: "starter", why: "it copies a built-in arrowhead" },
+    Keep { file: "crates/engine/src/cmd/bevels.rs", function: "starter", why: "it copies a built-in bevel" },
+    Keep { file: "crates/engine/src/cmd/expand.rs", function: "baked_open_fill", why: "it copies the fill of one path" },
+    Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "separate_changed_clip", why: "it copies one clipping path" },
+    Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "clip_around_templates", why: "it copies one clipping path" },
+    Keep {
+        file: "crates/engine/src/cmd/fileio/legacy_ai/symbols.rs",
+        function: "Placer::art_of",
+        why: "the older file that it writes has no connectors",
+    },
+    Keep {
+        file: "crates/engine/src/cmd/fileio/outlines.rs",
+        function: "TypeOutliner::brush",
+        why: "it copies brush art into the document of a written file, which is not edited",
+    },
+    Keep { file: "crates/engine/src/cmd/object/compound.rs", function: "compound_release", why: "it copies one path for each subpath" },
+    Keep { file: "crates/engine/src/cmd/place.rs", function: "build", why: "it copies the clipping path of a placed image" },
+    Keep { file: "crates/engine/src/cmd/place/pictures.rs", function: "drawn", why: "it copies a picture of a placed file, which has no connectors" },
+    Keep {
+        file: "crates/engine/src/cmd/printadvanced.rs",
+        function: "CharacterOutlines::replace",
+        why: "it copies art into the document of a print, which is not edited",
+    },
+    Keep { file: "crates/engine/src/cmd/rasterfx.rs", function: "rasterize_effect_image", why: "it copies one image" },
+    Keep { file: "crates/engine/src/cmd/rasterfx.rs", function: "shared_raster", why: "it copies one image" },
+    Keep { file: "crates/engine/src/cmd/typecmd.rs", function: "outline_runs_in_place", why: "it copies the outlines of type" },
+    Keep { file: "crates/engine/src/cmd/typecmd.rs", function: "outline_reshaped_clip_in_place", why: "it copies the outlines of type" },
+    Keep { file: "crates/engine/src/cmd/typecmd.rs", function: "outline_children", why: "it copies the art of a character" },
+    Keep { file: "crates/flatten/src/analysis.rs", function: "Scratch::tiles_expanded", why: "it copies one object to measure it" },
+    Keep { file: "crates/flatten/src/apply.rs", function: "take_hidden", why: "it copies a layer without its members" },
+    Keep { file: "crates/flatten/src/apply.rs", function: "take_unflattened", why: "it copies a layer without its members" },
+    Keep { file: "crates/flatten/src/expand.rs", function: "expand_pieces", why: "it copies the art of one path" },
+    Keep {
+        file: "crates/flatten/src/outline.rs",
+        function: "outline_beside_images",
+        why: "it copies the art of one path whose strokes stay strokes",
+    },
+    Keep { file: "crates/flatten/src/outline.rs", function: "styled_copy", why: "it copies one path" },
+    Keep { file: "crates/graph/src/columns.rs", function: "column_art", why: "it copies the type of a total" },
+    Keep { file: "crates/graph/src/labels.rs", function: "shadow_of", why: "it copies one shape that a graph draws" },
+];
+
+/// The keys that have only the color settings, because no plug-in changes what is kept under them or because the
+/// plug-ins are in the key beside them.
+const COLOR_KEYS: &[Keep] = &[
+    Keep { file: "crates/ui-dialogs/src/panels.rs", function: "color_key", why: "it is the key for colors without art" },
+    Keep { file: "crates/ui-dialogs/src/panels.rs", function: "picture_key_of", why: "it is the shared method" },
+    Keep { file: "crates/ui-dialogs/src/panels/color.rs", function: "printable_color", why: "it keeps colors" },
+    Keep { file: "crates/ui-egui/src/canvas/task_bar/members.rs", function: "Shown::of", why: "the chips show a paint and no art" },
+    Keep { file: "crates/ui-egui/src/chrome/control_bar.rs", function: "control_version", why: "the plug-ins are in the key" },
+    Keep { file: "crates/ui-egui/src/dialogs/brush_options.rs", function: "PreviewDrawing::new", why: "it tells the profiles of a drawing apart" },
+    Keep {
+        file: "crates/ui-egui/src/dialogs/brush_options.rs",
+        function: "PreviewDrawing::through",
+        why: "it tells the profiles of a drawing apart",
+    },
+    Keep { file: "crates/ui-egui/src/dialogs/color_picker.rs", function: "ShownThrough::new", why: "it tells the profiles of a drawing apart" },
+    Keep { file: "crates/ui-egui/src/dialogs/color_picker.rs", function: "draw_rows_in_print", why: "the rows show swatch colors" },
+    Keep { file: "crates/ui-egui/src/dialogs/color_picker.rs", function: "follow_new_profiles", why: "it tells the profiles of a drawing apart" },
+    Keep { file: "crates/ui-egui/src/dialogs/dimension.rs", function: "printed_picker_color", why: "it keeps colors" },
+    Keep { file: "crates/ui-egui/src/dialogs/shapes.rs", function: "ArcPreviewPrefs::sync", why: "the picture is an arc with a fill and a stroke" },
+    Keep { file: "crates/ui-egui/src/dock.rs", function: "BodyInputs::of", why: "the plug-ins are in the key" },
+    Keep { file: "crates/ui-egui/src/font_studio/import_fonts.rs", function: "Sized::revision", why: "it draws a glyph of a font" },
+    Keep { file: "crates/ui-egui/src/font_studio/letter_grid.rs", function: "Request::revision", why: "it draws the outlines of a letter" },
+    Keep { file: "crates/ui-egui/src/font_studio/preview_well.rs", function: "Request::revision", why: "it draws the outlines of letters" },
+    Keep { file: "crates/ui-egui/src/panels.rs", function: "ProxyInputs::of", why: "the wells show a paint and no art" },
+    Keep { file: "crates/ui-egui/src/panels/brushes.rs", function: "library_brushes", why: "`BrushPictures::revision` adds the plug-ins" },
+    Keep { file: "crates/ui-egui/src/panels/brushes.rs", function: "preview_key", why: "`BrushPictures::revision` adds the plug-ins" },
+    Keep { file: "crates/ui-egui/src/panels/gradient.rs", function: "memo_inputs", why: "it keeps the values of a gradient" },
+    Keep { file: "crates/ui-egui/src/panels/gradient.rs", function: "preset_rows", why: "the faces show gradients" },
+    Keep { file: "crates/ui-egui/src/panels/properties/appearance_section.rs", function: "RowInputs::of", why: "the chips show a paint and no art" },
+    Keep { file: "crates/ui-egui/src/panels/separations.rs", function: "ink_point", why: "the plug-ins are in the key" },
+    Keep { file: "crates/ui-egui/src/panels/separations.rs", function: "panel_plates", why: "it keeps the list of the plates" },
+    Keep { file: "crates/ui-egui/src/panels/swatch_strip.rs", function: "display", why: "the chips show solid colors" },
+    Keep { file: "crates/ui-egui/src/panels/swatches.rs", function: "pattern_key", why: "the plug-ins are in the key" },
+    Keep {
+        file: "crates/ui-egui/src/panels/swatches/libraries.rs",
+        function: "SwatchLibraries::thumbs",
+        why: "the library panel adds `picture_key()`",
+    },
+    Keep {
+        file: "crates/ui-egui/src/panels/swatches/libraries.rs",
+        function: "shown_source",
+        why: "it keeps documents, whose pictures have keys of their own",
+    },
+    Keep { file: "crates/ui-egui/src/toolbar.rs", function: "ColorChips::of", why: "the chips show a color and a gradient" },
 ];
 
 /// The captions that were placed by hand before their row.
@@ -1146,6 +1348,31 @@ mod tests {
         assert_eq!(lines("crates/svg/src/read.rs", src), [0; 0], "another crate has a module of that name");
     }
 
+    /// Copied art keeps its connectors attached, and the copies of one path are in `keeps`.
+    #[test]
+    fn copied_art_goes_through_the_methods_that_keep_connectors() {
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        let copy = "fn stepped(d: &mut Document, n: &Node) -> Node {\n    d.reid(n)\n}\n";
+        let copying = [
+            "crates/engine/src/cmd/edit.rs",
+            "crates/effects/src/placed_image.rs",
+            "crates/flatten/src/expand.rs",
+            "crates/graph/src/markers.rs",
+            "crates/addons/src/lib.rs",
+        ];
+        for path in copying {
+            assert_eq!(told(path, copy), [(2, ".reid(_)")], "{path}");
+        }
+        assert_eq!(told("crates/doc/src/document_guides.rs", copy), [(0, ""); 0], "the shared methods are in this crate");
+        let attached = "fn stepped(d: &mut Document, n: &Node) -> Node {\n    d.reid_with_connectors(n)\n}\n";
+        assert_eq!(told("crates/engine/src/cmd/edit.rs", attached), [(0, ""); 0]);
+        let dashes = "fn expand_dashes(d: &mut Document, n: &Node) -> Node {\n    d.reid(n)\n}\n";
+        assert_eq!(told("crates/engine/src/cmd/addons/pathtools.rs", dashes), [(0, ""); 0]);
+    }
+
     /// A file of some objects is written from a copy that leaves out the resources of the others.
     #[test]
     fn a_document_cut_to_other_layers_goes_through_the_shared_method() {
@@ -1164,6 +1391,92 @@ mod tests {
         assert_eq!(told(FILE, crops), [(5, "vectorcraft_engine::cmd::fileio::export::all_crops")]);
         let shared = "fn cut_out(doc: &Document) -> Document {\n    with_single_artboard(cut_to_layers(doc, enclosed(doc)))\n}\n";
         assert_eq!(told(FILE, shared), [(0, ""); 0]);
+    }
+
+    /// A picture of art kept under the color settings alone stays when a plug-in is installed.
+    #[test]
+    fn a_picture_of_art_is_kept_under_the_shared_key() {
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        let panel = "use crate::panels::color_key;\nfn preview_area(app: &App) -> Revision {\n    Revision::of(&(app.shot, color_key()))\n}\n";
+        assert_eq!(told("crates/ui-egui/src/panels/flattener_preview.rs", panel), [(3, "vectorcraft_ui_egui::panels::color_key")]);
+        let own = "fn node_revision(node: &Arc<Node>) -> Revision {\n    Revision::of(&(address(node), crate::panels::color_key()))\n}\n";
+        assert_eq!(told("crates/ui-dialogs/src/panels/layers/thumbs.rs", own), [(2, "vectorcraft_ui_dialogs::panels::color_key")]);
+        let state = "impl ThumbSource<Key> for Thumbs {\n    fn revision(&self) -> Revision {\n        Revision::of(&vectorcraft_render::color_settings_key(&self.cms))\n    }\n}\n";
+        assert_eq!(told("crates/ui-egui/src/panels/history.rs", state), [(3, "vectorcraft_render::color_settings_key")]);
+        let shared = panel.replace("color_key", "picture_key");
+        assert_eq!(told("crates/ui-egui/src/panels/flattener_preview.rs", &shared), [(0, ""); 0]);
+        let chips = "impl<'a> ColorChips<'a> {\n    fn of(app: &App) -> ColorChips<'a> {\n        ColorChips { color: crate::panels::color_key() }\n    }\n}\n";
+        assert_eq!(told("crates/ui-egui/src/toolbar.rs", chips), [(0, ""); 0], "chips show no art");
+        assert_eq!(told("crates/ui-egui/src/dock.rs", chips), [(3, "vectorcraft_ui_egui::panels::color_key")], "the entry is for one file");
+        let raster = "fn color_key() -> u64 {\n    1\n}\nfn key() -> Key {\n    Key { color: color_key() }\n}\n";
+        assert_eq!(told("crates/ui-egui/src/canvas/raster.rs", raster), [(0, ""); 0], "another function of that name");
+    }
+
+    /// An encoder without a base looks for a linked file by its own path only, and not beside the document.
+    #[test]
+    fn an_encoder_without_the_place_of_the_document_is_reported() {
+        const FILE: &str = "crates/engine/src/cmd/fileio/export.rs";
+        const DIALOG: &str = "crates/ui-egui/src/dialogs/save.rs";
+        const OF_FILEIO: &str = "vectorcraft_engine::cmd::fileio::encode_all";
+        const BASE: &str = "vectorcraft_engine::cmd::links::LinkBase::default";
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        for (path, src, call) in [
+            (FILE, "fn export(doc: &Document) {\n    super::encode_all(doc, ID, P);\n}\n", OF_FILEIO),
+            (DIALOG, "fn export(doc: &Document) {\n    vectorcraft_engine::cmd::fileio::encode_all(doc, ID, P);\n}\n", OF_FILEIO),
+            (DIALOG, "use vectorcraft_engine::cmd::fileio;\nfn export(doc: &Document) { fileio::encode_all(doc, ID, P); }\n", OF_FILEIO),
+            (FILE, "fn export(doc: &Document) {\n    super::pdf::encode(C, doc, P);\n}\n", "vectorcraft_engine::cmd::fileio::pdf::encode"),
+            (FILE, "use super::super::links::LinkBase;\nfn export(doc: &Document) { with_base(doc, LinkBase::default()); }\n", BASE),
+        ] {
+            assert_eq!(told(path, src), [(2, call)], "{src}");
+        }
+        let with_base =
+            "use super::super::links::LinkBase;\nfn export(st: &DocState) {\n    super::encode_all_with_base(&st.doc, ID, P, LinkBase::of(st));\n}\n";
+        let own = "fn encode(doc: &Document) {}\nfn export(doc: &Document) {\n    encode(doc);\n    super::encode::anti_alias(P);\n    super::dxf::encode(doc);\n}\n";
+        let kept =
+            "use super::super::links::LinkBase;\nfn encode_all(doc: &Document) {\n    encode_all_with_base(doc, ID, P, LinkBase::default());\n}\n";
+        assert_eq!(told(FILE, with_base), [(0, ""); 0]);
+        assert_eq!(told(FILE, own), [(0, ""); 0], "the encoders of single formats take no base or need one");
+        assert_eq!(told("crates/engine/src/cmd/fileio/encode.rs", kept), [(0, ""); 0]);
+        assert_eq!(told(FILE, kept), [(3, BASE)], "only the encoder of that name in its own file is kept");
+    }
+
+    /// `area` gives 0 for a path it cannot measure, so shipped code measures with `try_area`.
+    #[test]
+    fn an_area_that_hides_a_failure_is_reported() {
+        const FILE: &str = "crates/engine/src/cmd/cut.rs";
+        const DIRECT: &str = "craft_pathops::area";
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().map(|direct| (direct.line, direct.call)).collect()
+        };
+        for (path, import, code, call) in [
+            (FILE, "use craft_geom::FillRule;", "craft_pathops::area(p, RULE) > 0.0", DIRECT),
+            (FILE, "use craft_pathops as po;", "po::area(p, RULE) > 0.0", DIRECT),
+            (FILE, "use craft_pathops::{self as po, BoolOp};", "po::area(p, RULE) > 0.0", DIRECT),
+            (FILE, "use craft_pathops::{BoolOp, area};", "area(p, RULE) > 0.0", DIRECT),
+            (
+                "crates/engine/src/cmd/buildcmds/live_paint.rs",
+                "use super::{b, po};",
+                "po::area(p, RULE) > 0.0",
+                "vectorcraft_engine::cmd::buildcmds::po::area",
+            ),
+            ("crates/tools/src/builder/map.rs", "use super::*;", "po::area(p, RULE) > 0.0", "vectorcraft_tools::builder::po::area"),
+            ("crates/flatten/src/apply.rs", "use super::{Paint, po};", "po::area(p, RULE) > 0.0", "vectorcraft_flatten::po::area"),
+        ] {
+            let src = format!("{import}\nfn shows(p: &PathData) -> bool {{\n    {code}\n}}\n");
+            assert_eq!(told(path, &src), [(3, call)], "{src}");
+        }
+        let measured = "use craft_pathops as po;\nfn shows(p: &PathData) -> bool {\n    po::try_area(p, RULE).map_or(true, |area| area > 0.0)\n}\n";
+        assert_eq!(told(FILE, measured), [(0, ""); 0]);
+        let test =
+            "use craft_pathops as po;\n#[cfg(test)]\nmod tests {\n    fn filled(p: &PathData) -> f64 {\n        super::po::area(p, RULE)\n    }\n}\n";
+        assert_eq!(told(FILE, test), [(0, ""); 0], "a test that measures its own paths may use it");
     }
 
     #[test]

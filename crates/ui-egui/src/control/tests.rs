@@ -10,26 +10,6 @@ use vectorcraft_ui_dialogs::control::testing::{leave_out_unreadable_params, unre
 
 include!("../tests/support/control/tests.rs");
 
-/// A person can give a layer or a document any name, also the one that a request for a hidden control asks for instead.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn a_control_that_is_not_there_has_a_name_and_an_id_that_nothing_else_has() {
-    let first = super::NoSuchControl::beside(&[], "");
-    let taken = [format!("Layer {}", first.name.to_uppercase()), first.id.clone()];
-    let second = super::NoSuchControl::beside(&taken, "");
-    assert!(second.name != first.name && second.id != first.id);
-    let request = json!({"name": "Lake 1", "within": second.name}).to_string();
-    let mut third = super::NoSuchControl::beside(&taken, &request);
-    assert!(third.name != first.name && third.name != second.name, "{}", third.name);
-
-    let mut target = json!({"name": "Lake \"1\"", "within": second.name});
-    let asked = third.replace_in(&mut target);
-    assert_eq!((asked.as_str(), &target["name"]), ("Lake \"1\"", &json!(third.name)));
-    third.name = "none".into();
-    let Reply::Done(answer) = third.named_again(Reply::Done(json!({"error": "no `none`, no \"none\""})), &asked) else { panic!("an answer") };
-    assert_eq!(answer["error"], "no `Lake \"1\"`, no \"Lake \\\"1\\\"\"");
-}
-
 /// A reply hides a hidden library's id and path at every occurrence, in an error that wraps them in
 /// spaces, brackets or quotes, follows them with more path text, or quotes the path with `{:?}`.
 #[test]
@@ -1259,6 +1239,68 @@ fn invoking_construction_guide_angles_refuses_a_set_while_guides_are_off() {
     let r = input_request(&mut app, "ui.menu.invoke", json!({"command": id, "params": {"angles": "45° Angles"}}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(app.session.prefs.construction_angles, "45° Angles", "with Construction Guides on, the row sets the angles");
+}
+
+/// `ui.menu.invoke` of the row that asks for a rotation step opens its dialog, as a click on it does, and
+/// `engine.execute` reads the step. While the angle ticks are off, the row of their step is refused and Shift's opens.
+#[test]
+fn invoking_a_rotation_step_row_opens_its_dialog() {
+    use crate::menus::smart_guides::{SHIFT_STEP, TICK_STEP};
+    for (id, ticks, opens) in [(TICK_STEP, true, true), (TICK_STEP, false, false), (SHIFT_STEP, false, true)] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("prefs.set", json!({"key": "rotationAngleTicks", "value": ticks})).unwrap();
+        app.run(id, json!({"angle": 30})).unwrap();
+        let r = crate::testing::control_reply(&mut app, "engine.execute", json!({"command": id, "params": {}}));
+        assert_eq!(r["result"], json!({"angle": 30.0}), "{id}: {r}");
+        assert!(!dialog_open(&app), "{id}");
+        let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": id}));
+        assert_eq!(r["ok"], opens, "{id} with the ticks {ticks}: {r}");
+        assert_eq!(dialog_open(&app), opens, "{id} with the ticks {ticks}");
+        if !opens {
+            assert_eq!(r["error"], "turn on Angle Ticks While Rotating first");
+        }
+    }
+}
+
+/// The rotation step dialog rejects out-of-range angle values from automation and keeps its current value.
+#[test]
+fn setting_a_rotation_step_dialog_angle_out_of_range_is_refused() {
+    use crate::menus::smart_guides::SHIFT_STEP;
+    use crate::testing::control_reply;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.run(SHIFT_STEP, json!({"angle": 22.5})).unwrap();
+    let r = control_reply(&mut app, "ui.menu.invoke", json!({"command": SHIFT_STEP}));
+    assert_eq!(r["ok"], true, "{r}");
+    for angle in [0, 181] {
+        let r = control_reply(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "angle", "value": angle}));
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().is_some_and(|error| error.starts_with(&format!("`angle` can't take {angle}"))), "{r}");
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the rotation step dialog");
+        assert_eq!(dialog.fields.unwrap()["angle"], json!(22.5));
+    }
+}
+
+#[test]
+fn invoking_the_angle_tick_step_with_a_value_requires_angle_ticks() {
+    use crate::menus::smart_guides::TICK_STEP;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.session.prefs.rotation_angle_ticks = false;
+    app.session.prefs.rotation_tick_step = 15.0;
+    let params = json!({"command": TICK_STEP, "params": {"angle": 30}});
+
+    let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", params.clone());
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"], "turn on Angle Ticks While Rotating first");
+    assert_eq!(app.session.prefs.rotation_tick_step, 15.0);
+    assert!(!dialog_open(&app));
+
+    app.session.prefs.rotation_angle_ticks = true;
+    let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", params);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(app.session.prefs.rotation_tick_step, 30.0);
+    assert!(!dialog_open(&app));
 }
 
 #[test]

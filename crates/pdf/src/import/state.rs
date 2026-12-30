@@ -105,18 +105,25 @@ pub(super) struct MaskCopy {
 pub(super) enum OfText {
     /// It is no line of type.
     No,
-    /// A line of type that is not of one text object with text knockout on.
+    /// A line of type that is of several text objects, or whose text objects are not known.
     Untold,
-    /// A line of type of the text object with this number.
+    /// A line of type of the text object with this number, with text knockout on.
     Object(usize),
+    /// A line of type with text knockout off, whose glyphs are an element each.
+    Apart(crate::import_text::ApartLine),
 }
 
 impl OfText {
-    /// May the two be of one text object, whose type is one element, in which nothing shows through (ISO
-    /// 32000-1, 9.3.8)?
+    /// May the two be one element, in which nothing shows through? The type of one text object is, with text
+    /// knockout on (ISO 32000-1, 9.3.8), and so are the fill and the stroke of a glyph by one operator
+    /// (11.7.4.4).
     pub(super) fn may_be_with(self, other: Self) -> bool {
         match (self, other) {
             (Self::Object(a), Self::Object(b)) => a == b,
+            (Self::Apart(a), Self::Apart(b)) => a.parted && b.parted && a.first <= b.last && b.first <= a.last,
+            // The other line may have the fills of the strokes among glyphs with text knockout on.
+            (Self::Apart(line), Self::Untold) | (Self::Untold, Self::Apart(line)) => line.parted,
+            (Self::Apart(_), _) | (_, Self::Apart(_)) => false,
             _ => self != Self::No && other != Self::No,
         }
     }
@@ -695,9 +702,9 @@ pub(super) fn may_overlap(runs: &[GlyphRun]) -> bool {
 /// it is part of ([`Builder::hold_stroke`]): the glyph's font, placement, opacity and text, the
 /// stroke, whether it overprints, the glyph's outline as drawn (kept as for a line of type kept
 /// as outlines; none for a glyph that shows nothing), which glyph it is if it is one of an ActualText
-/// span, whether no type of that span shows it ([`TextLine::strokes_apart`]), and the first glyph filled so
-/// it may go over, as its line's place among the parked lines and the open one and its index in the line's
-/// filled glyphs.
+/// span, its operator ([`StrokeOver::operator`](crate::import_text::StrokeOver::operator)), whether no type of
+/// that span shows it ([`TextLine::strokes_apart`]), and the first glyph filled so it may go over, as its
+/// line's place among the parked lines and the open one and its index in the line's filled glyphs.
 pub(super) struct HeldStroke {
     pub(super) font: u128,
     pub(super) at: super::Placement,
@@ -707,8 +714,17 @@ pub(super) struct HeldStroke {
     pub(super) overprint: bool,
     pub(super) glyph: Option<GlyphRun>,
     pub(super) actual: Option<crate::import_text::SpanGlyphId>,
+    pub(super) operator: Option<usize>,
     pub(super) apart: bool,
     pub(super) first: (usize, usize),
+}
+
+impl HeldStroke {
+    /// What it is matched to a glyph filled before it by.
+    pub(super) fn over(&self) -> crate::import_text::StrokeOver<'_> {
+        let (font, at, opacity, actual, operator) = (self.font, self.at, self.opacity, self.actual, self.operator);
+        crate::import_text::StrokeOver { font, at, opacity, text: &self.text, actual, operator }
+    }
 }
 
 /// A swatch made for a tiling pattern: the art its reading drew (as its paints), its name, and the
@@ -920,6 +936,8 @@ pub(super) struct Builder<'p> {
     /// The fill overprint (`/op`) and overprint mode (`/OPM`) the interpreter reported last. It
     /// reports them before each image it draws, and an image paints with the fill's overprint.
     pub(super) fill_overprint: (bool, u8),
+    /// The blend mode before each open group of a path that is filled and stroked.
+    pub(super) fill_stroke_blends: Vec<BlendMode>,
     /// These mask keys identify images whose decoded alpha is opaque.
     pub(super) opaque: HashSet<u128>,
     pub(super) warnings: Vec<String>,
@@ -1007,6 +1025,9 @@ pub(super) struct Builder<'p> {
     /// filled with a pattern ([`Builder::fill_stencil`]), and the color key, the explicit mask or, under
     /// `/AIS`, the soft mask of an image ([`Builder::placed_image_mask`]). Any other soft mask is an opacity.
     pub(super) stencil_masks: HashSet<NodeId>,
+    /// The knockout groups that stay one element of the knockout group round them for their blend mode
+    /// ([`Builder::keep_mixed_blends`]).
+    pub(super) whole_blends: HashSet<NodeId>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,
     pub(super) scans_repeatable: bool,
@@ -1026,8 +1047,6 @@ pub(super) struct Builder<'p> {
     /// The clip groups, and those of [`Self::plain_groups`], with art on layers that don't all show
     /// alike ([`Shows`]), until they reach the page ([`Builder::split_mixed`]).
     pub(super) mixed: HashMap<NodeId, MixedClip>,
-    /// For each form and image in [`Self::marked`], how many of those are around it.
-    pub(super) marked_round: Vec<usize>,
     pub(super) nested: u32,
     /// The active resource scope for diagnostics while importing nested artwork.
     pub(super) image_scope: Option<ImageScope>,
@@ -1221,6 +1240,12 @@ const MAX_OUTLINE_DASHES: f64 = 1e5;
 /// document takes for a stroke. `None` when it paints nothing or the requested dash fidelity
 /// exceeds the bound.
 pub(super) fn stroke_outline(path: &BezPath, transform: Affine, p: &StrokeProps, allow_solid_dash_fallback: bool) -> Option<BezPath> {
+    stroke_area(path, transform, p, allow_solid_dash_fallback).filter(|area| !area.elements().is_empty())
+}
+
+/// [`stroke_outline`], as an empty path where the stroke paints nothing, such as where the path is within a
+/// gap of the dashes. `None` when the requested dash fidelity exceeds the bound, or `transform` has no area.
+pub(super) fn stroke_area(path: &BezPath, transform: Affine, p: &StrokeProps, allow_solid_dash_fallback: bool) -> Option<BezPath> {
     let scale = mean_scale(transform);
     if !(scale.is_finite() && scale > 1e-9) {
         return None;
@@ -1252,7 +1277,7 @@ pub(super) fn stroke_outline(path: &BezPath, transform: Affine, p: &StrokeProps,
     let tolerance = (0.01 / scale).clamp(1e-4, 1.0);
     let mut out = vectorcraft_effects::stroke::expand(path, &style, tolerance);
     out.apply_affine(transform);
-    (!out.elements().is_empty()).then_some(out)
+    Some(out)
 }
 
 pub(crate) fn round3(v: f32) -> f32 {

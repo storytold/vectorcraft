@@ -74,8 +74,13 @@ fn insert_inline_rejects_junk() {
         assert!(s.execute("text.insertInline", &p).is_err(), "{p}");
     }
     assert_eq!(inline_count(&obj(&s, id)), 0);
-    // Offsets past the end are clamped; mid-character offsets land on a boundary.
-    let r = s.execute("text.insertInline", &json!({"id": id.0, "at": 99, "symbol": "Dot"})).unwrap();
+    // An offset past the end is refused, and a saved step puts the symbol at the end.
+    let past = json!({"id": id.0, "at": 99, "symbol": "Dot"});
+    let e = s.execute("text.insertInline", &past).unwrap_err().to_string();
+    assert!(e.contains("`at` must be"), "{e}");
+    assert_eq!(inline_count(&obj(&s, id)), 0);
+    let r = s.replay("text.insertInline", &past).unwrap();
+    // An offset inside a character lands on its boundary.
     assert_eq!(r["caret"], json!(3 + INLINE_CHAR.len_utf8()));
     s.execute("text.insertInline", &json!({"id": id.0, "at": 4, "symbol": "Dot"})).unwrap();
     let t = obj(&s, id);
@@ -85,6 +90,88 @@ fn insert_inline_rejects_junk() {
     let mut s = session();
     let id = text(&mut s, "abc");
     assert!(s.execute("text.insertInline", &json!({"id": id.0})).is_err());
+}
+
+fn threaded_inline_story() -> (Session, NodeId, NodeId) {
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    circle_symbol(&mut s, "Dot", 8.0);
+    let first =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc", "size": 12, "area": {"width": 150, "height": 20}})).unwrap();
+    let first = NodeId(first["id"].as_u64().unwrap());
+    let second = s.execute("text.thread.add", &json!({"from": first.0, "rect": [200, 10, 150, 200]})).unwrap();
+    let second = NodeId(second["id"].as_u64().unwrap());
+    assert_eq!(obj(&s, first).plain_text(), "Aaaa\n");
+    s.execute("select.set", &json!({"ids": [first.0]})).unwrap();
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    (s, first, second)
+}
+
+#[test]
+fn inline_offset_can_reach_text_that_reflows_into_the_editing_frame() {
+    let (mut s, first, _) = threaded_inline_story();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.set_tool_option("textSelection", &json!({"editing": first.0, "anchor": 4, "caret": 5}));
+    s.tool_text("x", ViewInfo::default()).unwrap();
+    assert!(s.typing_in_progress());
+    // The typing takes the next line into the frame at once.
+    assert_eq!(obj(&s, first).plain_text(), "AaaaxBbbb\n");
+    let placed = s.execute("text.insertInline", &json!({"id": first.0, "at": 7, "symbol": "Dot"})).unwrap();
+    assert_eq!(placed["caret"], json!(7 + INLINE_CHAR.len_utf8()));
+    assert_eq!(obj(&s, first).plain_text(), format!("AaaaxBb{INLINE_CHAR}bb\n"));
+    let undo = &s.doc().unwrap().history.undo;
+    assert_eq!(undo.len(), steps + 2);
+    assert_eq!(undo[steps].label, "Typing");
+    assert_eq!(undo[steps + 1].label, "Insert Inline Symbol");
+}
+
+#[test]
+fn inline_offset_past_the_reflowed_frame_is_refused_after_typing() {
+    let (mut s, first, second) = threaded_inline_story();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.set_tool_option("textSelection", &json!({"editing": first.0, "anchor": 1, "caret": 1}));
+    s.tool_key(ToolKey::Enter, Mods::default(), ViewInfo::default()).unwrap();
+    assert!(s.typing_in_progress());
+    assert_eq!(obj(&s, first).plain_text(), "A\n");
+    let error = s.execute("text.insertInline", &json!({"id": first.0, "at": 4, "symbol": "Dot"})).unwrap_err().to_string();
+    assert!(error.contains("`at` must be from 0 to 2, not 4"), "{error}");
+    assert_eq!(obj(&s, first).plain_text(), "A\n");
+    assert_eq!(obj(&s, second).plain_text(), "aaa\nBbbb\nCccc");
+    let undo = &s.doc().unwrap().history.undo;
+    assert_eq!(undo.len(), steps + 1);
+    assert_eq!(undo[steps].label, "Typing");
+}
+
+#[test]
+fn inline_offset_can_reach_text_that_reflows_into_the_next_frame() {
+    let (mut s, first, second) = threaded_inline_story();
+    let at = obj(&s, second).plain_text().len() + 1;
+    s.set_tool_option("textSelection", &json!({"editing": first.0, "anchor": 1, "caret": 1}));
+    s.tool_key(ToolKey::Enter, Mods::default(), ViewInfo::default()).unwrap();
+    assert!(s.typing_in_progress());
+    assert_eq!(obj(&s, second).plain_text(), "aaa\nBbbb\nCccc");
+    let placed = s.execute("text.insertInline", &json!({"id": second.0, "at": at, "symbol": "Dot"})).unwrap();
+    assert_eq!(placed["caret"], json!(at + INLINE_CHAR.len_utf8()));
+    assert_eq!(obj(&s, first).plain_text(), "A\n");
+    assert_eq!(obj(&s, second).plain_text(), format!("aaa\nBbbb\nC{INLINE_CHAR}ccc"));
+}
+
+#[test]
+fn inline_offset_can_fall_past_the_next_frame_after_reflow() {
+    let (mut s, first, second) = threaded_inline_story();
+    let at = obj(&s, second).plain_text().len();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.set_tool_option("textSelection", &json!({"editing": first.0, "anchor": 4, "caret": 5}));
+    s.tool_text("x", ViewInfo::default()).unwrap();
+    assert!(s.typing_in_progress());
+    assert_eq!(obj(&s, second).plain_text(), "Cccc");
+    let error = s.execute("text.insertInline", &json!({"id": second.0, "at": at, "symbol": "Dot"})).unwrap_err().to_string();
+    assert!(error.contains("`at` must be from 0 to 4, not 9"), "{error}");
+    assert_eq!(obj(&s, first).plain_text(), "AaaaxBbbb\n");
+    assert_eq!(obj(&s, second).plain_text(), "Cccc");
+    let undo = &s.doc().unwrap().history.undo;
+    assert_eq!(undo.len(), steps + 1);
+    assert_eq!(undo[steps].label, "Typing");
 }
 
 #[test]
@@ -138,7 +225,13 @@ fn inserting_while_typing_keeps_the_typing() {
     }
     let id = s.doc().unwrap().selection.objects[0];
     s.tool_text("Pay ", v).unwrap();
-    s.execute("text.insertInline", &json!({})).unwrap();
+    // A refused offset leaves the typing in progress; the offset can lie in the typed text.
+    let undo = s.doc().unwrap().history.undo.len();
+    let e = s.execute("text.insertInline", &json!({"at": 5})).unwrap_err().to_string();
+    assert!(e.contains("`at` must be from 0 to 4, not 5"), "{e}");
+    assert!(s.typing_in_progress());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.execute("text.insertInline", &json!({"at": 4})).unwrap();
     assert_eq!(obj(&s, id).plain_text(), format!("Pay {INLINE_CHAR}"));
     let labels: Vec<String> = s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect();
     assert_eq!(labels[labels.len() - 2..], ["Typing", "Insert Inline Symbol"], "{labels:?}");

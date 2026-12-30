@@ -343,7 +343,7 @@ fn load_actions_refuses_a_file_that_is_not_an_action_set() {
         (json!(long.to_string()), "an action in the action set file has more than 10,000 steps"),
         (json!(" ".repeat(files::MAX_SET_FILE + 1)), "the action set file is larger than 8 MiB"),
         (
-            json!("{\"format\": \"vcactions\", \"version\": 13, \"name\": \"S\", \"actions\": []}"),
+            json!("{\"format\": \"vcactions\", \"version\": 15, \"name\": \"S\", \"actions\": []}"),
             "the action set file needs a later version of VectorCraft",
         ),
     ] {
@@ -677,6 +677,60 @@ fn a_saved_repeater_make_with_data_requires_version_10() {
     }
 }
 
+/// A saved Repeater make with a Create Mode requires version 13, excluded and in a recorded batch too, and loads back.
+/// A null one does not.
+#[test]
+fn a_saved_repeater_create_mode_requires_version_13() {
+    let make = "object.repeater.make";
+    let params = json!({"createMode": "all", "resizeChangesCount": false});
+    let nested = json!({"commands": [{"command": make, "params": params}]});
+    for (command, params) in [(make, params), ("command.batch", nested)] {
+        let mut a = action("A", &[(command, params)]);
+        a.disabled.insert(0);
+        assert_eq!(saved_version(std::slice::from_ref(&a)), json!(13), "{command}");
+        let (_, loaded) = files::read_set(&files::write_set("Repeat", std::slice::from_ref(&a)), "Test").unwrap();
+        assert_eq!(loaded[0].steps, a.steps, "{command}");
+    }
+    assert_eq!(saved_version(&[action("A", &[(make, json!({"createMode": null}))])]), json!(1));
+}
+
+/// A saved effect step with an SVG filter's origin in four numbers requires version 14, also in a recorded batch, and
+/// loads back. One in two numbers, from an earlier version, does not.
+#[test]
+fn a_saved_filter_origin_of_four_numbers_requires_version_14() {
+    for (origin, version) in [(json!([-0.5, 0.25, 0.0, 0.0]), 14), (json!([-0.5, 0.25]), 1)] {
+        let params = json!({"index": 0, "params": {"originRel": origin}});
+        let nested = json!({"commands": [{"command": "effect.setParams", "params": params}]});
+        for (step, params) in [("effect.setParams", params), ("command.batch", nested)] {
+            let a = action("A", &[(step, params)]);
+            assert_eq!(saved_version(std::slice::from_ref(&a)), json!(version), "{origin} in {step}");
+            let (_, loaded) = files::read_set(&files::write_set("Origin", std::slice::from_ref(&a)), "Test").unwrap();
+            assert_eq!(loaded[0].steps, a.steps, "{origin} in {step}");
+        }
+    }
+}
+
+/// A saved step that says which gradient mesh points take a color or an opacity requires version 14, also excluded, in
+/// a recorded batch and with an empty list, and loads back. A null list does not.
+#[test]
+fn a_saved_step_that_paints_mesh_points_requires_version_14() {
+    let points = json!([{"id": 12, "points": [1, 4]}]);
+    let steps =
+        [("paint.setFill", points.clone()), ("paint.sampleColor", points.clone()), ("paint.lastColor", json!([])), ("transparency.set", points)];
+    for (command, meshes) in steps {
+        let params = json!({"opacity": 40, "meshPoints": meshes});
+        let nested = json!({"commands": [{"command": command, "params": params}]});
+        for (step, params) in [(command, params), ("command.batch", nested)] {
+            let mut a = action("A", &[(step, params)]);
+            a.disabled.insert(0);
+            assert_eq!(saved_version(std::slice::from_ref(&a)), json!(14), "{command} in {step}");
+            let (_, loaded) = files::read_set(&files::write_set("Points", std::slice::from_ref(&a)), "Test").unwrap();
+            assert_eq!(loaded[0].steps, a.steps, "{command} in {step}");
+        }
+        assert_eq!(saved_version(&[action("A", &[(command, json!({"meshPoints": null}))])]), json!(1), "{command}");
+    }
+}
+
 /// The version of the file that Save Actions… writes for a set with `actions`.
 fn saved_version(actions: &[Action]) -> Value {
     serde_json::from_str::<Value>(&files::write_set("Repeat", actions)).unwrap()["version"].clone()
@@ -891,7 +945,7 @@ fn a_saved_stop_survives_and_older_files_still_load() {
             json!({"format": "vcactions", "version": version, "name": "Old", "actions": [{"name": "A", "steps": [{"command": "object.move"}]}]});
         assert_eq!(files::read_set(&old.to_string(), "Test").unwrap().1[0].steps.len(), 1, "version {version}");
     }
-    let later = json!({"format": "vcactions", "version": 13, "name": "New", "actions": []});
+    let later = json!({"format": "vcactions", "version": 15, "name": "New", "actions": []});
     assert_eq!(files::read_set(&later.to_string(), "Test").unwrap_err(), "the action set file needs a later version of VectorCraft");
     for params in [json!({"message": 5}), json!({"allowContinue": "yes"}), json!(42)] {
         let stop = json!({"command": "action.stop", "params": params});

@@ -127,8 +127,8 @@ fn hint_strings_leave_out_keys_that_stay_as_they_are() {
 }
 
 /// As the window narrows, the app bar gives up its right-hand controls one at a time, each before the one after it:
-/// Discord, the search and last the workspace switcher; each keeps its whole width until it goes. Whatever shows lies inside the window. Safe Mode's rows are in `tests/safe_mode.rs`, whose
-/// process owns the Safe Mode switch.
+/// Discord, What's New, the search and last the workspace switcher; each keeps its whole width until it goes. Whatever
+/// shows lies inside the window. Safe Mode's rows are in `tests/safe_mode.rs`, whose process owns the Safe Mode switch.
 #[test]
 fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
@@ -136,8 +136,9 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
     // The bar is the shell's title bar, which only the whole window's frame draws.
     let mut bar = Shown::new(app, egui::vec2(1600.0, 600.0), |app, ui| app.ui(ui));
     // In the order the bar gives them up; the search's name goes on with its chord.
-    let controls = ["Discord", "Search commands", "Choose a workspace"];
+    let controls = ["Discord", "What's New", "Search commands", "Choose a workspace"];
     let mut before: Option<Vec<bool>> = None;
+    let mut seen: Vec<Vec<bool>> = vec![];
     let mut search_widths = vec![];
     for width in (30..=160).rev().map(|w| w as f32 * 10.0) {
         bar.room(egui::vec2(width, 600.0));
@@ -149,16 +150,21 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
             }
         }
         let on: Vec<bool> = shown.iter().map(Option::is_some).collect();
-        assert_eq!(on.len(), 3);
+        assert_eq!(on.len(), 4);
         assert!(width < 1600.0 || on.iter().all(|o| *o), "a wide bar shows every control: {on:?}");
         assert!(on.windows(2).all(|w| !w[0] || w[1]), "{width}: a control outlasted one the bar gives up after it: {on:?}");
         if let Some(before) = &before {
             assert!(on.iter().zip(before).all(|(now, was)| !now || *was), "{width}: a control came back as the window narrowed: {on:?}");
         }
-        if let Some(search) = shown[1] {
+        if let Some(search) = shown[2] {
             search_widths.push(search.rect.width());
         }
+        seen.push(on.clone());
         before = Some(on);
+    }
+    for (gone, control) in controls.iter().enumerate().take(3) {
+        let alone = seen.iter().any(|on| !on[gone] && on[gone + 1]);
+        assert!(alone, "{control} goes while {} still shows: {seen:?}", controls[gone + 1]);
     }
     let (widest, narrowest) = (search_widths.first().copied(), search_widths.last().copied());
     assert!(widest.zip(narrowest).is_some_and(|(w, n)| n >= w - 0.5), "the search keeps its width until it goes: {search_widths:?}");
@@ -231,7 +237,7 @@ fn the_app_bar_keeps_its_right_hand_controls_an_item_gap_apart() {
     });
     bar.frame(Vec::new()).frame(Vec::new());
     assert!(gap.get() > 0.0, "the item gap is read from the theme");
-    let controls = ["Discord", "Search commands", "Choose a workspace"];
+    let controls = ["Discord", "Search commands", "What's New", "Choose a workspace"];
     let rects: Vec<egui::Rect> = controls.iter().map(|c| bar.app_bar_control(c).unwrap_or_else(|| panic!("{c} shows")).rect).collect();
     for pair in rects.windows(2) {
         let between = pair[1].left() - pair[0].right();
@@ -4256,6 +4262,54 @@ fn the_control_bar_align_to_menu_chooses_what_align_aligns_to() {
     assert_eq!(menu(&mut bar).1.as_deref(), Some("Align to Selection"));
 }
 
+/// Below the choices, the Control bar's Align To menu has the Align panel's rows that change how Align measures objects.
+/// Each is checked while its preference is on, and a pick turns it on or off. With the Artboard tool chosen the menu
+/// has the choices alone.
+#[test]
+fn the_control_bar_align_to_menu_sets_how_align_measures() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 50, "y": 40, "width": 30, "height": 20})).unwrap();
+    let mut bar = control_shown(app);
+    let open = |bar: &mut Shown| {
+        let opener = bar.settle().named("Align To:");
+        bar.click_on(&opener).settle();
+    };
+    let on = |bar: &Shown| {
+        let app = bar.app();
+        let prefs = &app.session.prefs;
+        [prefs.use_preview_bounds, prefs.align_optical_centers, prefs.align_glyph_bounds_point, prefs.align_glyph_bounds_area]
+    };
+    open(&mut bar);
+    let (last_choice, first_row) = (bar.named("Align to Artboard").rect, bar.named("Use Preview Bounds").rect);
+    assert!(last_choice.bottom() < first_row.top(), "the choices come first");
+    bar.key(egui::Key::Escape);
+    let rows = [("Use Preview Bounds", false), ("Align by Optical Center", false), ("Point Text", true), ("Area Text", true)];
+    for (i, (name, submenu)) in rows.into_iter().enumerate() {
+        for was_on in [false, true] {
+            open(&mut bar);
+            if submenu {
+                bar.click("Align to Glyph Bounds").settle();
+            }
+            let row = bar.named(name);
+            assert_eq!(bar.tree().toggled_of(row.node), Some(Mixed::Same(was_on)), "{name} checked");
+            bar.click_on(&row).settle();
+            let mut expected = [false; 4];
+            expected[i] = !was_on;
+            assert_eq!(on(&bar), expected, "{name} changes its preference alone");
+            assert!(bar.find("Align to Artboard").is_none(), "the menu closes");
+        }
+    }
+    // The Artboard tool's buttons align artboards, which none of the rows changes.
+    bar.app().select_tool("artboard");
+    open(&mut bar);
+    assert!(bar.find("Align to Artboard").is_some(), "the menu is open");
+    for name in ["Use Preview Bounds", "Align by Optical Center", "Align to Glyph Bounds"] {
+        assert!(bar.find(name).is_none(), "{name} is left out");
+    }
+}
+
 /// What the latest frame paints in the Control bar's Style field.
 struct StyleFace {
     /// The field's rect.
@@ -4910,8 +4964,8 @@ fn properties_paint_chips_close_their_popover_on_a_second_click() {
 
 /// With one rectangle selected, the closed width profile drop-down paints the profile picture and omits its name.
 /// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1720 points it
-/// shows them with the width profile, Recolor Artwork and Global Edit Options. At 1000 points every node the bar
-/// keeps lies inside it.
+/// shows them with the rectangle's Radius, and at 1870 points also with the width profile, Recolor Artwork and Global
+/// Edit Options. At 1000 points every node the bar keeps lies inside it.
 #[test]
 fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
@@ -4926,8 +4980,12 @@ fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
         assert!(bar.find(field).is_some(), "1600: {field} shows: {:?}", bar.names());
     }
     bar.room(egui::vec2(1720.0, 300.0)).settle();
-    for name in [x, y, w, h, "Profile", "Recolor Artwork", "Global Edit Options"] {
+    for name in [x, y, w, h, "Radius"] {
         assert!(bar.find(name).is_some(), "1720: {name} shows: {:?}", bar.names());
+    }
+    bar.room(egui::vec2(1870.0, 300.0)).settle();
+    for name in [x, y, w, h, "Radius", "Profile", "Recolor Artwork", "Global Edit Options"] {
+        assert!(bar.find(name).is_some(), "1870: {name} shows: {:?}", bar.names());
     }
     let profile = bar.find("Profile").unwrap();
     let named = bar.texts().into_iter().filter(|t| t.text.starts_with("Uni") && profile.rect.intersects(t.bounds)).count();
@@ -4957,7 +5015,7 @@ fn the_control_bar_s_closed_width_profile_paints_the_selected_profile() {
     let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
     app.run("select.set", json!({ "ids": [id] })).unwrap();
     let mut bar = control_shown(app);
-    bar.room(egui::vec2(1700.0, 300.0)).settle();
+    bar.room(egui::vec2(1870.0, 300.0)).settle();
     let extents = |bar: &mut Shown, state: &str| {
         let rect = bar.find("Profile").expect("the closed Profile picker is visible").rect;
         let mut meshes = Vec::new();

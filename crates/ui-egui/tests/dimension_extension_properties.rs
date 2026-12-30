@@ -220,7 +220,7 @@ fn selected_dimension_properties_exposes_extension_weight_and_color() {
 
     // Properties holds them too, apart from the main line's.
     select_properties(&mut d, id);
-    assert!((d.number("Extension Line Weight") - 0.5).abs() < 1e-9);
+    assert!((d.number("Line Weight, Extension Lines") - 0.5).abs() < 1e-9);
     assert_eq!(d.color("Extension Line Color"), "#000000");
     assert!((d.number("Line Weight") - 2.1).abs() < 1e-9, "the selected main-line weight is shown");
     assert_eq!(d.color("Line Color"), "#ff0000");
@@ -237,7 +237,7 @@ fn properties_edits_both_extensions_preserves_main_text_and_roundtrips_editable_
     let original = recipe(&d.app.borrow(), id);
     let selection = d.app.borrow().session.active().unwrap().selection.clone();
     let paint = d.app.borrow().session.paint.clone();
-    d.type_number("Extension Line Weight", &Format::new(&Region::system(), Digits::Locale).number_ungrouped(0.35, 2));
+    d.type_number("Line Weight, Extension Lines", &Format::new(&Region::system(), Digits::Locale).number_ungrouped(0.35, 2));
     let weighted = recipe(&d.app.borrow(), id);
     assert_eq!(weighted.options.extension_weight, 0.35);
     assert_eq!(geometry(&weighted), geometry(&original));
@@ -267,7 +267,7 @@ fn properties_edits_both_extensions_preserves_main_text_and_roundtrips_editable_
     d.run("document.open", json!({"name": "dimension.vectorcraft", "dataBase64": data}));
     assert_eq!(recipe(&d.app.borrow(), id), edited);
     select_properties(&mut d, id);
-    d.type_number("Extension Line Weight", &Format::new(&Region::system(), Digits::Locale).number_ungrouped(0.6, 1));
+    d.type_number("Line Weight, Extension Lines", &Format::new(&Region::system(), Digits::Locale).number_ungrouped(0.6, 1));
     assert_eq!(recipe(&d.app.borrow(), id).options.extension_weight, 0.6, "the native recipe remains editable through Properties");
     assert_eq!(geometry(&recipe(&d.app.borrow(), id)), geometry(&edited));
     generated_styles(&d.app.borrow(), id, [128, 128, 128], 0.6);
@@ -299,7 +299,7 @@ fn properties_apply_all_copies_full_style_to_editable_dimensions_and_undoes_as_o
     let other_original = recipe(&d.app.borrow(), other);
     let locked_original = recipe(&d.app.borrow(), locked);
     select_properties(&mut d, id);
-    d.type_number("Extension Line Weight", &Format::new(&Region::system(), Digits::Locale).number_ungrouped(0.35, 2));
+    d.type_number("Line Weight, Extension Lines", &Format::new(&Region::system(), Digits::Locale).number_ungrouped(0.35, 2));
     d.pick_color("Extension Line Color", "extensionColor", "#808080");
     assert_eq!(recipe(&d.app.borrow(), other), other_original, "selected edits do not change an unselected dimension");
     assert_eq!(recipe(&d.app.borrow(), locked), locked_original);
@@ -328,7 +328,7 @@ fn properties_set_default_is_inherited_by_an_options_free_new_dimension() {
         NodeId(d.run("dimension.create", json!({"a": [200,150], "b": [241.13,150], "options": {"extensionWeight": 0.8}}))["id"].as_u64().unwrap());
     let other_original = recipe(&d.app.borrow(), other);
     select_properties(&mut d, id);
-    d.type_number("Extension Line Weight", &Format::new(&Region::system(), Digits::Locale).number_ungrouped(0.35, 2));
+    d.type_number("Line Weight, Extension Lines", &Format::new(&Region::system(), Digits::Locale).number_ungrouped(0.35, 2));
     d.pick_color("Extension Line Color", "extensionColor", "#808080");
     let selected = recipe(&d.app.borrow(), id);
     let document = d.app.borrow().session.active().unwrap().doc.clone();

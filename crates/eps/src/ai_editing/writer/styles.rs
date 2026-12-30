@@ -32,14 +32,16 @@ use super::envelopes::Record;
 use super::folds::TileForm;
 use super::meshes::StyledMesh;
 use super::paints::{
-    DefinitionsMark, GradientDefs, StylePatterns, keeps_its_place, midpoints_read, unplaced_gradient, writable_gradient, written_radial,
+    DefinitionsMark, GradientDefs, StylePatterns, curve_as_stops, keeps_its_place, midpoints_read, unplaced_gradient, writable_gradient,
+    written_radial,
 };
 use super::{ImageEffects, ImageRoom, MAX_NEST, Writer, Xy, blend_code, clip_path, compound_path, hide, texts};
 use crate::ai_ops;
-use crate::import::{ImageLook, MAX_PATH_WARPS};
+use crate::gradient_key::gradient_key;
+use crate::import::{GradientLook, GradientPlaces, GradientRow, ImageLook, MAX_PATH_WARPS, gradient_rows_to_place, type_gradient_places};
 use crate::ps;
 
-pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with fills, strokes or effects the editing data can't hold as a graphic style (gradient and pattern strokes and gradients with a position of their own among them), with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
+pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with fills, strokes or effects the editing data can't hold as a graphic style (including gradients with a position of their own), with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
 pub(in crate::ai_editing) const LARGE_CANVAS_STYLES: &str = "on a large canvas, objects whose appearance the editing data can't hold at the canvas's scale are written without an art style: their geometry effects are applied to the artwork, where they can no longer be edited, and their other effects are left out of the editing data for other apps";
 pub(in crate::ai_editing) const DEFINITION_STYLES: &str = "on a large canvas, objects in the opacity masks of symbols and patterns whose appearance the editing data can't hold are written without an art style: their geometry effects are applied to the artwork, their other effects are left out, and their fills and strokes are written as separate objects in the editing data for other apps";
 pub(in crate::ai_editing) const FOLDED_STYLES: &str = "objects in the opacity masks of patterns written as one repeat of their tiles are written without an art style in the editing data for other apps: a plain fill and stroke stay editable, but live effects and stacks of fills and strokes no longer stay together as one editable style";
@@ -827,14 +829,14 @@ fn clips_plain_art(children: &[Arc<Node>]) -> bool {
 /// Is `orig`, one of the [`styled_objects`], written without an art style in a graph, which then
 /// stays a graph: type, a clipping group, live art ([`is_live`]), a group holding any, an image or a
 /// member with live effects, an image with other effects than a Warp alone ([`live_effects_image`]), or
-/// an object whose style only holds its fills and strokes ([`only_stacked`])?
-pub(super) fn plain_in_graphs(orig: &Node) -> bool {
+/// an object whose style only holds its fills and strokes ([`only_stacked`], which takes `doc`)?
+pub(super) fn plain_in_graphs(orig: &Node, doc: &Document) -> bool {
     fn members_have_effects(n: &Node) -> bool {
         matches!(&n.kind, NodeKind::Group { children, .. }
             if children.iter().any(|c| !c.appearance.effects.is_empty() || members_have_effects(c)))
     }
     let kept = |n: &Node| is_live(n) || is_type(n) || matches!(n.kind, NodeKind::Image(_));
-    only_stacked(orig)
+    only_stacked(orig, doc)
         || match &orig.kind {
             NodeKind::Group { clip, .. } => *clip || holds(orig, kept) || members_have_effects(orig),
             _ => is_type(orig) || is_live(orig) || live_effects_image(orig),
@@ -1201,6 +1203,22 @@ fn paint_stack(n: &Node) -> bool {
     own || fills > 1 || strokes > 1
 }
 
+/// Is one pattern fill all that path or compound path `n` paints, shown, opaque, in Normal mode and
+/// without effects? The reader takes a style with a pattern as a stack
+/// ([`crate::import::read_parsed_style`]'s `stacked`), also one of a single fill, and places the
+/// pattern where the drawn look has it.
+fn pattern_filled(n: &Node) -> bool {
+    let mut painting = n.appearance.items.iter().filter(|i| !i.paint().is_none());
+    let (Some(item), None) = (painting.next(), painting.next()) else { return false };
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && item.is_fill()
+        && matches!(item.paint(), Paint::Pattern { .. })
+        && item.visible()
+        && !super::translucent(item)
+        && item.effects().is_empty()
+        && n.appearance.effects.is_empty()
+}
+
 /// How many objects `orig` counts as without its look: type its stubs, `live` art one.
 fn own_objects(orig: &Node, typed: Option<&StyledType>, live: Option<&LiveArt>) -> usize {
     match &orig.kind {
@@ -1256,9 +1274,15 @@ pub(super) fn corner_dashed(i: &AppearanceItem) -> bool {
 
 /// Has `n`, one of the [`styled_objects`], an art style only for its fills and strokes
 /// ([`paint_stack`], [`dashed_path`]) and the effects on them ([`warped_path`]): without live effects on
-/// the object, a graphic style or a brush?
-fn only_stacked(n: &Node) -> bool {
-    n.appearance.effects.is_empty() && n.extras().graphic_style.is_none() && !brushed(n)
+/// the object, one of `doc`'s graphic styles that it has the look of, or a brush?
+fn only_stacked(n: &Node, doc: &Document) -> bool {
+    n.appearance.effects.is_empty() && !brushed(n) && n.extras().graphic_style.is_none_or(|id| changed_since(n, id, doc))
+}
+
+/// Has object `n`, linked to the graphic style `id` of `doc`, another look than the style gives it, or has `doc` no such
+/// style? The link of such an object isn't written ([`Writer::linked_style`]).
+fn changed_since(n: &Node, id: u32, doc: &Document) -> bool {
+    doc.graphic_style_by_id(id).is_none_or(|g| !g.transparency_matches(n) || !g.appearance_on(n).is_style_of(&n.appearance))
 }
 
 /// Does `path` write anything ([`Writer::plain_object`] skips subpaths without points)?
@@ -1363,6 +1387,11 @@ pub(in crate::ai_editing) struct Styles {
     /// graphic style's id, and the ids of those an object would have named.
     held: HashMap<u32, String>,
     wanted: HashSet<u32>,
+    /// Pattern styles requested by an object, those confirmed in the first pass, and those whose
+    /// final position still has to be confirmed in this pass.
+    pattern_wanted: HashSet<u32>,
+    pattern_links: HashSet<u32>,
+    pending_pattern_links: HashSet<u32>,
     /// The names styles have, and the name of each object style by its text.
     names: HashSet<String>,
     by_text: HashMap<String, String>,
@@ -1903,9 +1932,11 @@ impl Writer<'_> {
                 (String::new(), format!("Bb\n{}0 BB\n", self.gradient_bg(&placed, path)?))
             }
             // The linear and radial gradients that stand for conic and diamond ones fit an object
-            // another way than those do.
-            (Paint::Gradient(g), PaintOn::Any) if g.geom.is_none() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) => {
-                (String::new(), self.unplaced_instance(&g.gradient, g.angle, g.swatch.as_deref())?)
+            // another way than those do, and an instance without a placement has no aspect ratio.
+            (Paint::Gradient(g), PaintOn::Any)
+                if g.geom.is_none() && g.shape.is_none() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) =>
+            {
+                (String::new(), self.unplaced_instance(&g.gradient, g.angle, g.swatch.as_deref(), false)?)
             }
             (Paint::Pattern { pattern, xf }, PaintOn::Any) => (self.pattern_line(pattern, *xf, false).ok()?, String::new()),
             (Paint::Gradient(_) | Paint::Pattern { .. } | Paint::None, _) => return None,
@@ -1925,24 +1956,18 @@ impl Writer<'_> {
     /// corners and path ends (`BSDashAdj`), and its width profile as the arrays
     /// `BSVariableWidthTValuesArray`, `BSLeftWidthsArray` and `BSRightWidthsArray`; a stroke
     /// with a brush, the brush's filter ([`Self::brush_filter`]). A gradient within the stroke is an
-    /// instance on the stroke (`1 Bb`), placed on the outline of `on`. `None` for other paint, a
-    /// gradient or a pattern on no object, a shifted profile that cannot be expressed in path
+    /// instance on the stroke (`1 Bb`), placed on its outline or written at the style's angle.
+    /// A graphic style's pattern keeps the transform stored in the style.
+    /// `None` for other paint, a shifted profile that cannot be expressed in path
     /// coordinates, a profile or aligned dashes in version 14 data, or a gradient in version 14 or 15
     /// data, which are older than them.
     fn stroke_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, on: PaintOn<'_>, closed: Option<bool>) -> Option<()> {
         if st.brush.is_some() {
             return self.brush_filter(s, st, visible, closed);
         }
-        // A graphic style's strokes have no gradients and no patterns.
-        let on = match on {
-            PaintOn::Object(outline) => outline,
-            PaintOn::Any => None,
-        };
         let graded = matches!(st.paint, Paint::Gradient(_)) && st.path_gradient().is_none();
-        let patterned = matches!(st.paint, Paint::Pattern { .. }) && on.is_some();
         let aligned = st.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed());
-        if !(graded || patterned || matches!(st.paint, Paint::Solid { .. }))
-            || st.overprint
+        if st.overprint
             || st.dash.as_ref().is_some_and(|d| d.is_dashed() && ai_ops::written_dashes(d).is_none())
             || (graded && !self.version.holds(16))
             || ((st.profile.is_some() || aligned) && !self.version.holds(15))
@@ -1954,12 +1979,19 @@ impl Writer<'_> {
             Some(p) => Some(path_profile(st, p, closed)?),
         };
         // A color or a pattern comes before the paint state, a gradient's instance after it.
-        let (ops, gradient) = if graded {
-            let (path, _) = on?;
-            let Paint::Gradient(placed) = self.placed(&st.paint, st.paint_bounds(path.bounding_box())) else { return None };
-            (String::new(), format!("1 Bb\n{}0 BB\n", self.gradient_bg(&placed, path)?))
-        } else {
-            (self.color_ops(&st.paint, true), String::new())
+        let (ops, gradient) = match (&st.paint, on) {
+            (Paint::Solid { .. }, _) | (Paint::Pattern { .. }, PaintOn::Object(Some(_))) => (self.color_ops(&st.paint, true), String::new()),
+            (Paint::Gradient(_), PaintOn::Object(Some((path, _)))) if graded => {
+                let Paint::Gradient(placed) = self.placed(&st.paint, st.paint_bounds(path.bounding_box())) else { return None };
+                (String::new(), format!("1 Bb\n{}0 BB\n", self.gradient_bg(&placed, path)?))
+            }
+            (Paint::Gradient(g), PaintOn::Any)
+                if graded && g.geom.is_none() && g.shape.is_none() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) =>
+            {
+                (String::new(), self.unplaced_instance(&g.gradient, g.angle, g.swatch.as_deref(), true)?)
+            }
+            (Paint::Pattern { pattern, xf }, PaintOn::Any) => (self.pattern_line(pattern, *xf, true).ok()?, String::new()),
+            _ => return None,
         };
         basic(s, "Stroke Style Filter", false, visible);
         s.push_str("2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n");
@@ -2130,7 +2162,7 @@ impl Writer<'_> {
                 "Adobe Round Corners" // brand-ok: the filter's name in the files
             }
             "stylize.scribble" => {
-                d.real("Angle", crate::ai_editing::scribble_angle(num(p, "angle")?));
+                d.real("Angle", num(p, "angle")?);
                 d.real("EdgeOverlap", num(p, "overlap")?);
                 d.real("EdgeOverlapVariation", num(p, "overlapVariation")?);
                 d.real("StrokeWidth", num(p, "strokeWidth")?);
@@ -2292,7 +2324,16 @@ impl Writer<'_> {
     /// the panel's order that can be written: where those that wait decide whether it has a place for
     /// another style, that one waits too, unless an object is linked to it and may be written with it;
     /// one of a name in `past` waits also then.
-    pub(in crate::ai_editing) fn panel_styles(&mut self, own: bool, refused: &HashSet<String>, past: &HashSet<String>) {
+    pub(in crate::ai_editing) fn panel_styles(
+        &mut self,
+        own: bool,
+        refused: &HashSet<String>,
+        past: &HashSet<String>,
+        pattern_links: Option<&HashSet<u32>>,
+    ) {
+        if let Some(ids) = pattern_links {
+            self.styles.pattern_links.clone_from(ids);
+        }
         let doc = self.doc;
         // A new document's styles are what the reader gives a file without a style list; they are
         // still written when an object is linked to one of them, so that it keeps its link.
@@ -2314,7 +2355,7 @@ impl Writer<'_> {
                 self.warn(PANEL_STYLES);
                 break;
             }
-            let patterned = has_fill(g, |p| matches!(p, Paint::Pattern { .. }));
+            let patterned = g.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. }));
             let waits = if patterned {
                 !refused.contains(&g.name) && self.patterned_style_fits(g)
             } else {
@@ -2379,6 +2420,29 @@ impl Writer<'_> {
         (wanted.iter().filter(|id| panel.contains_key(*id)).filter_map(|id| held.get(id).cloned()).collect(), past)
     }
 
+    /// Try named pattern links only for styles the ordinary pass successfully listed.
+    pub(in crate::ai_editing) fn plan_pattern_links(&self) -> Option<(HashSet<u32>, Vec<usize>)> {
+        if self.styles.pattern_wanted.is_empty() {
+            return None;
+        }
+        let listed_names: HashSet<&str> = self.styles.listed.iter().map(|(_, name)| name.as_str()).collect();
+        let ids: HashSet<u32> = self
+            .styles
+            .pattern_wanted
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.styles.panel.get(id).and_then(|i| self.styles.known.get(*i)).is_some_and(|(name, _)| listed_names.contains(name.as_str()))
+            })
+            .collect();
+        (!ids.is_empty()).then(|| (ids, self.styles.listed.iter().map(|(index, _)| *index).collect()))
+    }
+
+    /// The retry may not change the set or order of listed styles or name a style that lost its slot.
+    pub(in crate::ai_editing) fn keeps_pattern_links(&self, listed: &[usize]) -> bool {
+        self.styles.pending_pattern_links.is_empty() && self.styles.listed.iter().map(|(index, _)| *index).eq(listed.iter().copied())
+    }
+
     /// Does the reader read `name` in the style list, and has no style written it?
     fn name_free(&self, name: &str) -> bool {
         !self.styles.listed_names.contains(name) && name_listed(name)
@@ -2387,16 +2451,27 @@ impl Writer<'_> {
     /// Write graphic style `g`, at `place` in the panel, or leave it out with a warning. One whose Free
     /// Distort would draw another outline once reopened ([`distorts_apart`]) is written with a warning.
     fn panel_style(&mut self, place: usize, g: &GraphicStyle) {
-        let Some(text) = self.name_free(&g.name).then(|| self.panel_text(g)).flatten() else { return self.warn(PANEL_STYLES) };
+        if !self.name_free(&g.name) {
+            return self.warn(PANEL_STYLES);
+        }
+        let Some(text) = self.panel_text(g) else { return self.warn(PANEL_STYLES) };
+        if self.styles.pending_pattern_links.contains(&g.id) {
+            let same = self.styles.panel.get(&g.id).and_then(|i| self.styles.known.get(*i)).is_some_and(|(_, early)| early == &text);
+            if !same {
+                return self.warn(PANEL_STYLES);
+            }
+            self.styles.pending_pattern_links.remove(&g.id);
+        } else {
+            if objects_name(g) {
+                self.styles.panel.insert(g.id, self.styles.known.len());
+            }
+            self.styles.known.push((g.name.clone(), text));
+        }
         if distorts_apart(&g.appearance) {
             self.warn(PANEL_DISTORTS);
         }
-        if objects_name(g) {
-            self.styles.panel.insert(g.id, self.styles.known.len());
-        }
         self.styles.listed_names.insert(g.name.clone());
         self.styles.listed.push((place, g.name.clone()));
-        self.styles.known.push((g.name.clone(), text));
     }
 
     /// The style text of graphic style `g`, `None` when the reader wouldn't read it as it is. The
@@ -2425,13 +2500,11 @@ impl Writer<'_> {
         }
         let mut plain = g.clone();
         for item in &mut plain.appearance.items {
-            if let AppearanceItem::Fill(f) = item
-                && let Paint::Pattern { pattern, xf } = &f.paint
-            {
+            if let Paint::Pattern { pattern, xf } = item.paint() {
                 if !self.pattern_writable(pattern) || self.pattern_matrix(pattern, *xf).is_none() {
                     return false;
                 }
-                f.paint = Paint::solid(Color::BLACK);
+                *item.paint_mut() = Paint::solid(Color::BLACK);
             }
         }
         self.panel_style_fits(&plain)
@@ -2446,8 +2519,8 @@ impl Writer<'_> {
         fits
     }
 
-    /// Does the reader read graphic style `g` from style text `text` as it is, a gradient fill as
-    /// its definition holds it, without its link to a swatch, and a pattern fill under the name its
+    /// Does the reader read graphic style `g` from style text `text` as it is, a gradient as
+    /// its definition holds it, without its link to a swatch, and a pattern under the name its
     /// definition is written under? It leaves out a graphic style with a brush on a stroke that
     /// paints. A style isn't read as it is either when a midpoint of its gradient would be moved
     /// ([`midpoints_read`]) or drawn Smooth in place of Straight, or its pattern's definition lacks a
@@ -2459,8 +2532,7 @@ impl Writer<'_> {
         let mut expected = in_document_colors(self.doc, &g.appearance).into_owned();
         let mut tiles: HashMap<String, Rect> = HashMap::new();
         for item in &mut expected.items {
-            let AppearanceItem::Fill(f) = item else { continue };
-            f.paint = match &f.paint {
+            *item.paint_mut() = match item.paint() {
                 Paint::Gradient(p) => {
                     // A stop's process inks beside its spot ink have no place in a definition, whose
                     // stops on a curve don't hold them.
@@ -2647,14 +2719,46 @@ impl Writer<'_> {
         let id = orig.extras().graphic_style?;
         let doc = self.doc;
         let g = doc.graphic_style_by_id(id).filter(|_| self.styles.panel.contains_key(&id) || self.styles.held.contains_key(&id))?;
-        if !g.transparency_matches(orig) || !g.appearance_on(orig).approx_eq(&orig.appearance) || filled_even_odd(orig) {
+        let patterned = has_fill(g, |p| matches!(p, Paint::Pattern { .. }));
+        // A plain path puts its fill on the same outline as the panel style. Other shapes and
+        // paint stacks may give the fill's gradient or pattern another place.
+        if (patterned || has_fill(g, |p| matches!(p, Paint::Gradient(_))))
+            && (!matches!(orig.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+                || g.appearance.items.iter().filter(|i| !i.paint().is_none()).count() != 1
+                || g.appearance.items.iter().any(|i| !i.effects().is_empty())
+                || !g.appearance.effects.is_empty()
+                || orig.extras().mask.is_some())
+        {
             return None;
+        }
+        if g.appearance
+            .items
+            .iter()
+            .any(|i| matches!(i, AppearanceItem::Stroke(stroke) if matches!(stroke.paint, Paint::Gradient(_) | Paint::Pattern { .. })))
+        {
+            return None;
+        }
+        if changed_since(orig, id, doc) || filled_even_odd(orig) {
+            return None;
+        }
+        if patterned && !self.styles.panel.contains_key(&id) {
+            self.styles.pattern_wanted.insert(id);
+            if !self.styles.pattern_links.contains(&id) || !self.name_free(&g.name) {
+                return None;
+            }
+            // This pass only prepares a pattern after the first pass found room for its panel style.
+            // Here the same pattern is also used by the path's drawn look.
+            let text = self.panel_text(g)?;
+            self.styles.pending_pattern_links.insert(id);
+            self.styles.panel.insert(id, self.styles.known.len());
+            self.styles.known.push((g.name.clone(), text));
         }
         let Some((name, text)) = self.styles.panel.get(&id).and_then(|i| self.styles.known.get(*i)) else {
             self.styles.wanted.insert(id);
             return None;
         };
-        if !object_reads(doc, orig, text, &mut self.styles.parsed, None, Some((n, &mut self.stroke_bound_pairs))) {
+        let patterns = patterned.then(|| self.style_patterns(&orig.appearance));
+        if !object_reads(doc, orig, text, &mut self.styles.parsed, patterns.as_ref(), Some((n, &mut self.stroke_bound_pairs))) {
             return None;
         }
         if compared {
@@ -4124,7 +4228,7 @@ impl Writer<'_> {
         made
     }
 
-    /// The art of symbol `symbol`, `art`, that instance `n`, which is written as its art, places, with the
+    /// The art of symbol `symbol`, `art`, that instance `n`, which is written as its art, places by `xf`, with the
     /// instance's own changes and stain, and how many more objects its type may be written as. On the
     /// layers ([`Self::on_live_layers`]) it is the art before baking changed its type
     /// ([`Self::unbaked_art`]): that type is baked where the instance puts it ([`Self::placed_type`]), as
@@ -4133,10 +4237,10 @@ impl Writer<'_> {
     /// ([`Self::unbaked_instance_art`]) and zero for the second value. The writer charges the objects
     /// that [`Self::baked_where_placed`] adds after baking. The art has short names for the long ones
     /// ([`Self::art_to_copy`]).
-    pub(super) fn instance_source(&mut self, n: &Node, symbol: &str, art: &Arc<Node>, sliced: bool) -> (Node, u64, bool) {
+    pub(super) fn instance_source(&mut self, n: &Node, symbol: &str, art: &Arc<Node>, xf: Affine, sliced: bool) -> (Node, u64, bool) {
         let cells = if sliced { 9 } else { 1 };
         let (art, baked) = if self.on_live_layers() { self.unbaked_art(symbol, art) } else { (art.clone(), 0) };
-        let made = match self.unbaked_instance_art(n, symbol, &art, sliced) {
+        let made = match self.unbaked_instance_art(n, symbol, &art, xf, sliced) {
             Some(live) => (live, 0, true),
             None => (vectorcraft_brush::instance_art(&self.art_to_copy(&art), n), baked.saturating_mul(cells), false),
         };
@@ -5221,8 +5325,8 @@ fn without_effects(n: &Node) -> Node {
 /// The appearance of type `orig` (object type `t`; `n` as baking left it) with the gradients of its
 /// fills and strokes placed where the type draws them, on the box of its layout in the document
 /// ([`vectorcraft_effects::outline_text`]), and that box. The reader takes each gradient's place from
-/// the drawn look by the gradient's name, so `None` when the look has a gradient of the type
-/// anywhere else: moved by an effect, or painting a fill and a stroke, whose boxes differ. A placed
+/// the drawn look by the gradient's name, so `None` when it finds a gradient of the type anywhere else
+/// ([`shared_gradient_places`]): moved by another effect than a Transform, say. A placed
 /// gradient that the look doesn't have (hidden, say) gives `None` too: the reader fits it to the
 /// type. So does a gradient that repeats or reflects, whose stops the look repeats over each piece's
 /// own box, and one too small for the written decimals ([`keeps_its_place`]). `defs`: the
@@ -5245,7 +5349,10 @@ fn type_paints(n: &Node, orig: &Node, t: &TextObject, defs: &GradientDefs, doc: 
     };
     let mut drawn = LookPaints::default();
     look_paints(look, &mut drawn);
-    for (item, placed) in orig.appearance.items.iter().zip(&placed.items) {
+    // Whether the reader takes the place of each gradient that several fills and strokes have or a
+    // Transform moves, by the item's place in the list, and to where.
+    let shared = shared_gradient_places(look, orig, &placed, defs, doc)?;
+    for (i, (item, placed)) in orig.appearance.items.iter().zip(&placed.items).enumerate() {
         let (own, placed) = match (item.paint(), placed.paint()) {
             (Paint::Gradient(own), Paint::Gradient(placed)) => (own, placed),
             (Paint::Pattern { pattern, xf }, _) => {
@@ -5265,11 +5372,72 @@ fn type_paints(n: &Node, orig: &Node, t: &TextObject, defs: &GradientDefs, doc: 
         // Gradients written with the same stops share a name in the file, unless they are of two swatches.
         let mut same = drawn.gradients.iter().filter(|g| defs.one_definition(g, placed, doc)).peekable();
         let fitted = same.peek().is_none();
-        if (fitted && (own.geom.is_some() || shows())) || !same.all(|g| g.geom.is_some_and(|g| same_place(&g, &place))) {
+        let at_place = |g: &GradientPaint| g.geom.is_some_and(|g| same_place(&g, &place));
+        let read_there = match shared.get(&i) {
+            Some(read) => at_place(read),
+            None => same.all(|g| at_place(g)),
+        };
+        if (fitted && (own.geom.is_some() || shows())) || !read_there {
             return None;
         }
     }
     Some((placed, bounds.to_path(0.1)))
+}
+
+/// Where the reader puts the gradients of type `orig`'s own fills and strokes that several of them have
+/// or that a Transform moves, by the item's place in the list, from the drawn `look`
+/// ([`crate::import::type_gradient_places`]). `placed`: its appearance with the gradients placed. `None`
+/// when it can't tell where one is, so the style isn't read.
+fn shared_gradient_places(
+    look: &Node,
+    orig: &Node,
+    placed: &Appearance,
+    defs: &GradientDefs,
+    doc: &Document,
+) -> Option<HashMap<usize, GradientPaint>> {
+    let gradients = || {
+        placed.items.iter().enumerate().filter_map(|(i, item)| match item.paint() {
+            Paint::Gradient(g) => Some((i, g.as_ref())),
+            _ => None,
+        })
+    };
+    let mut buckets: HashMap<_, Vec<usize>> = HashMap::new();
+    let mut groups: Vec<(Cow<'_, Gradient>, &GradientPaint, Vec<usize>)> = vec![];
+    for (i, g) in gradients() {
+        let curve = curve_as_stops(&g.gradient, doc, false);
+        // A swatch link shares the unnamed definition when it has no matching swatch definition.
+        let swatch = g.swatch.as_deref().filter(|_| {
+            let mut unnamed = g.clone();
+            unnamed.swatch = None;
+            !defs.one_definition(g, &unnamed, doc)
+        });
+        let bucket = buckets.entry((gradient_key(&curve), swatch)).or_default();
+        if let Some(group) = bucket.iter().copied().find(|&j| groups[j].0 == curve) {
+            groups[group].2.push(i);
+        } else {
+            bucket.push(groups.len());
+            groups.push((curve, g, vec![i]));
+        }
+    }
+    let mut out = HashMap::new();
+    let rows = groups.iter().map(|(_, _, items)| (items.len(), items.iter().filter_map(|i| placed.items.get(*i)).flat_map(|i| i.effects())));
+    if gradient_rows_to_place(&orig.appearance.effects, rows)? == 0 {
+        return Some(out);
+    }
+    let look = &strokes_as_written(look);
+    let framed = vectorcraft_effects::has_painted_type_frame(orig);
+    let shows = |n: &Node| std::ptr::eq(n, look) || (n.visible && n.opacity > 0.0);
+    for (_, gradient, items) in groups {
+        let rows: Vec<GradientRow> = items.iter().filter_map(|i| placed.items.get(*i)).map(GradientRow::of).collect();
+        let is = |g: &GradientPaint| defs.one_definition(g, gradient, doc);
+        let drawn = GradientLook { look, drawn: &shows, is: &is, alike: &|_, _| true, framed };
+        match type_gradient_places(drawn, &orig.appearance.effects, &rows) {
+            GradientPlaces::AsDrawn => {}
+            GradientPlaces::Unknown => return None,
+            GradientPlaces::At(at) => out.extend(items.into_iter().zip(at)),
+        }
+    }
+    Some(out)
 }
 
 /// The gradients and the patterns, by name and place, that a drawn look paints with
@@ -5474,11 +5642,9 @@ fn has_fill(g: &GraphicStyle, is: impl Fn(&Paint) -> bool) -> bool {
     g.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if is(&f.paint)))
 }
 
-/// Can an object be written with graphic style `g` when the panel has it? The reader reads no pattern
-/// on an object's style, and an object's gradient has a placement, which the style's doesn't: it links
-/// no object to a style with either.
+/// Can an object name graphic style `g`? The style needs a document identity to be linked.
 fn objects_name(g: &GraphicStyle) -> bool {
-    g.id != 0 && !has_fill(g, |p| matches!(p, Paint::Gradient(_) | Paint::Pattern { .. }))
+    g.id != 0
 }
 
 /// Does the reader read `name` in a style list?
@@ -5487,8 +5653,10 @@ fn name_listed(name: &str) -> bool {
 }
 
 /// `ap` with the colors its style text holds in `doc`'s color model ([`ai_ops::in_mode`]): its solid
-/// colors that name no swatch the text names, and the colors of its shadows and glows. An RGB
-/// document's appearance is unchanged. Gradients are left as they are: the reader takes the object's own.
+/// colors that name no swatch the text names, and the colors of its shadows and glows. A full spot ink
+/// with an RGB color for its tints ([`ai_ops::rgb_ink`]) has that color, as the style text alone is read
+/// without the document's color model. An RGB document's appearance is unchanged. Gradients are left as
+/// they are: the reader takes the object's own.
 fn in_document_colors<'a>(doc: &Document, ap: &'a Appearance) -> Cow<'a, Appearance> {
     if doc.color_mode == ColorMode::Rgb {
         return Cow::Borrowed(ap);
@@ -5499,10 +5667,11 @@ fn in_document_colors<'a>(doc: &Document, ap: &'a Appearance) -> Cow<'a, Appeara
             AppearanceItem::Fill(f) => &mut f.paint,
             AppearanceItem::Stroke(s) => &mut s.paint,
         };
-        if let Paint::Solid { color, swatch, .. } = paint
-            && !swatch.as_deref().is_some_and(|name| name == REGISTRATION || ai_ops::full_color(doc, name).is_some())
-        {
-            *color = ai_ops::in_mode(*color, doc.color_mode);
+        let Paint::Solid { color, swatch, tint } = paint else { continue };
+        match swatch.as_deref().filter(|name| *name == REGISTRATION || ai_ops::full_color(doc, name).is_some()) {
+            Some(name) if *tint >= 1.0 => *color = ai_ops::rgb_ink(doc, name).unwrap_or(*color),
+            Some(_) => {}
+            None => *color = ai_ops::in_mode(*color, doc.color_mode),
         }
     }
     let effects = out.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut());
@@ -5523,8 +5692,8 @@ fn in_document_colors<'a>(doc: &Document, ap: &'a Appearance) -> Cow<'a, Appeara
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
-/// path with a style it reads on any object, a paint stack ([`paint_stack`]) or Warps and effects on
-/// fills and strokes ([`warped_path`]), or a group, symbol instance, gradient mesh, blend or envelope with no fills or strokes of its own and no Zig Zag (which the reader compares with the drawn look
+/// path with a style it reads on any object, a paint stack ([`paint_stack`]), one pattern fill
+/// ([`pattern_filled`]) or Warps and effects on fills and strokes ([`warped_path`]), or a group, symbol instance, gradient mesh, blend or envelope with no fills or strokes of its own and no Zig Zag (which the reader compares with the drawn look
 /// of a path or compound path), with effects that move the outline only where the reader reads them
 /// ([`crate::import::parsed_moves_with`]), and Pucker & Bloat and Pathfinder effects only on a group
 /// that doesn't clip, or an image with a style of one Warp ([`warped_image`]),
@@ -5567,7 +5736,7 @@ fn object_reads(
     let zig_zag = || read.appearance.effects.iter().any(|e| e.id == "distort.zigZag");
     let image_reads = read.image_shape && (warped_image(n) || shaped_image(n)) || read.simple && raster_effects_image(n);
     if (image && !image_reads)
-        || (!image && !(read.simple || read.stacked && paint_stack(n) || read.path_warp && warped_path(n)))
+        || (!image && !(read.simple || read.stacked && (paint_stack(n) || pattern_filled(n)) || read.path_warp && warped_path(n)))
         || ((group || instance || live) && (!read.appearance.items.is_empty() || zig_zag()))
         || ((instance || matches!(n.kind, NodeKind::Group { clip: true, .. })) && crate::import::puckers_outline(&read.appearance.effects))
         || (!matches!(n.kind, NodeKind::Group { clip: false, .. }) && read.pathfinder)
@@ -5582,6 +5751,9 @@ fn object_reads(
     let colors = in_document_colors(doc, &n.appearance);
     let mut expected = appearance_in_path_coords(&colors, node_closure(n));
     leave_out_brush_settings(&mut expected);
+    if let Some(patterns) = patterns {
+        rename_style_patterns(expected.to_mut(), patterns);
+    }
     let measured = |e: &Effect| e.visible && vectorcraft_effects::takes_stroke_bounds(&e.id);
     let key = vectorcraft_effects::STROKE_BOUNDS;
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && read.appearance.effects.iter().any(measured) {
@@ -5632,13 +5804,7 @@ fn type_reads(doc: &Document, n: &Node, mut read: Appearance, patterns: Option<&
     }
     let mut expected = in_document_colors(doc, &n.appearance);
     if let Some(patterns) = patterns {
-        for item in &mut expected.to_mut().items {
-            if let Paint::Pattern { pattern, .. } = item.paint_mut()
-                && let Some(written) = patterns.names.get(pattern.as_str())
-            {
-                pattern.clone_from(written);
-            }
-        }
+        rename_style_patterns(expected.to_mut(), patterns);
     }
     // An untouched placement isn't in an appearance's data, so one that the written numbers move
     // by less than they are rounded to is compared as the object's.
@@ -5652,6 +5818,17 @@ fn type_reads(doc: &Document, n: &Node, mut read: Appearance, patterns: Option<&
         }
     }
     same_appearance(&read, &expected)
+}
+
+/// Use the definition names that the reader sees, including names shortened for the file.
+fn rename_style_patterns(appearance: &mut Appearance, patterns: &StylePatterns) {
+    for item in &mut appearance.items {
+        if let Paint::Pattern { pattern, .. } = item.paint_mut()
+            && let Some(written) = patterns.names.get(pattern.as_str())
+        {
+            pattern.clone_from(written);
+        }
+    }
 }
 
 /// Does `ap` hold a Free Distort that bends the whole outline (map `version` 0 or none) and draws
@@ -5818,8 +5995,16 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
         if let Some((before, after)) = chain_order(&ap.effects) {
             ap.effects = before.into_iter().chain(after).cloned().collect();
         }
-        for e in ap.effects.iter_mut().chain(ap.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut())) {
-            e.params = normalized_params(e);
+        let is_brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if st.visible && st.brush.is_some());
+        let any_brushed = ap.items.iter().any(is_brushed);
+        for e in &mut ap.effects {
+            e.params = normalized_params(e, any_brushed);
+        }
+        for i in &mut ap.items {
+            let brushed = is_brushed(i);
+            for e in i.effects_mut() {
+                e.params = normalized_params(e, brushed);
+            }
         }
         serde_json::to_value(&ap).unwrap_or(Value::Null)
     };
@@ -5837,7 +6022,9 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
 /// Unpainted Artwork for an operation that doesn't use it. Its precision is the text of the number
 /// written for it, which [`near`] compares exactly: precisions a few thousandths of a point apart are
 /// different settings, and one scaled and scaled back is the same.
-fn normalized_params(e: &Effect) -> Value {
+/// An explicit Transform `stackOrder: "below"` is left out when no brushed stroke is painted,
+/// since the reader omits it and only brushed strokes paint differently with it set; `"above"` stays.
+fn normalized_params(e: &Effect, brushed: bool) -> Value {
     let mut p = vectorcraft_effects::merged_params(&e.id, &e.params);
     if vectorcraft_effects::takes_pathfinder_options(&e.id) {
         let mut options = vectorcraft_effects::PathfinderEffectOptions::from_params(&p);
@@ -5863,6 +6050,13 @@ fn normalized_params(e: &Effect) -> Value {
         && let Value::Object(m) = &mut p
     {
         m.remove("wide");
+    }
+    if e.id == "distort.transform"
+        && !brushed
+        && let Value::Object(m) = &mut p
+        && m.get("stackOrder").and_then(Value::as_str) == Some("below")
+    {
+        m.remove("stackOrder");
     }
     if let Some(m) = word(&p, "mode") {
         p["mode"] = Value::String(m);

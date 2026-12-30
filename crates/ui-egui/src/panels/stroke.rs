@@ -150,8 +150,8 @@ fn silhouette(points: &[(f64, f64, f64)]) -> Option<&[(f64, f64, f64)]> {
 
 /// The Arrowheads Align buttons: (alignment, `stroke.set` value, icon, tooltip).
 const ARROW_ALIGN: [(ArrowAlign, &str, &str, &str); 2] = [
-    (ArrowAlign::Extend, "extend", "dc-arrow-extend", "Tip extends past the end point"),
-    (ArrowAlign::Tip, "tip", "dc-arrow-tip", "Tip on the end point"),
+    (ArrowAlign::Extend, "extend", "dc-arrow-extend", tl_later!("Tip extends past the end point")),
+    (ArrowAlign::Tip, "tip", "dc-arrow-tip", tl_later!("Tip on the end point")),
 ];
 
 /// Which Align button is on, and whether they are usable (only a stroke with a head can be aligned).
@@ -404,7 +404,7 @@ pub(crate) fn params_of(old: &draw::StrokeStyle, new: &draw::StrokeStyle, field:
         StrokeField::Align => json!({"align": new.align}),
         StrokeField::Cap => json!({"cap": new.cap}),
         StrokeField::Join => json!({"join": new.join}),
-        StrokeField::MiterLimit => json!({"miterLimit": num(new.miter_limit)}),
+        StrokeField::MiterLimit => json!({"miterLimit": num(new.miter_limit).clamp(1.0, 500.0)}),
         StrokeField::Dashed => json!({"dash": dash, "alignDashes": corners}),
         StrokeField::Dash(_) => json!({"dash": dash}),
         StrokeField::DashOffset => json!({"dashOffset": num(new.dash_offset)}),
@@ -896,7 +896,8 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
         app.ui.stroke_panel.scale_linked = *on;
     }
     if let Some([a, b]) = out.as_ref().and_then(|out| out.edit.events.landed()).map(|p| (*p).map(|m| m.same().copied().flatten())) {
-        super::run_or_report(app, "stroke.setAdvanced", json!({"arrowScale": [a.unwrap_or(scale.0), b.unwrap_or(scale.1)]}));
+        let scales = [a.unwrap_or(scale.0), b.unwrap_or(scale.1)].map(|v| v.clamp(1.0, 1000.0));
+        super::run_or_report(app, "stroke.setAdvanced", json!({ "arrowScale": scales }));
         updated = true;
     }
     if let Some(out) = &out {
@@ -905,7 +906,7 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
     } else {
         app.ui.stroke_panel.scale_gesture.held = None;
     }
-    let aligns: Vec<Entry<ArrowAlign>> = ARROW_ALIGN.iter().map(|(v, _, icon, tip)| Entry::new(*v, *tip).icon(IconId::new(icon))).collect();
+    let aligns: Vec<Entry<ArrowAlign>> = ARROW_ALIGN.iter().map(|(v, _, icon, tip)| Entry::new(*v, tl!(*tip)).icon(IconId::new(icon))).collect();
     let out = Field::new(tl!("Align"))
         .enabled(has_head)
         .show(ui, |ui, _| Segmented::new(tl!("Align"), Bind::given(arrow_align), &aligns).enabled(has_head).show(ui))

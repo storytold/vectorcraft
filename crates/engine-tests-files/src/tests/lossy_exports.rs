@@ -109,6 +109,24 @@ fn an_export_that_names_its_files_does_not_replace_a_lossy_source_unacknowledged
     }
 }
 
+/// The refusals name three of the things left out, and say how many more there are.
+#[test]
+fn a_refusal_names_three_losses_and_counts_the_rest() {
+    let dir = TempDir::new("lossy-exports-many");
+    let source = dir.join("art.svg");
+    std::fs::write(&source, b"the original").unwrap();
+    let path = source.to_string_lossy().into_owned();
+    let mut s = session();
+    read_with_losses(&mut s, &source);
+    for (losses, listed) in [(3, "(“a”; “b”; “c”)"), (5, "(“a”; “b”; “c”; 2 more)")] {
+        s.doc_mut().unwrap().import_losses = ["a", "b", "c", "d", "e"].into_iter().take(losses).map(String::from).collect();
+        let export = s.execute("document.export", &json!({"path": path})).unwrap_err().to_string();
+        assert!(export.contains(listed) && export.contains("acknowledgeLoss"), "{export}");
+        let job = crate::cmd::cutjob::program(&s, &json!({}), Some(&path)).unwrap_err().to_string();
+        assert!(job.contains(listed) && job.contains("sending the job there"), "{job}");
+    }
+}
+
 /// The pictures a library material's maps are written to beside an OBJ or USDA are checked as the
 /// mesh file is, before anything is written.
 #[test]

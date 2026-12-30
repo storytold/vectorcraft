@@ -735,6 +735,198 @@ fn knockout_groups_come_back_in_clip_groups_and_symbols() {
     }
 }
 
+/// The data, classes, events, SVG id and attributes of other applications of the neutral groups in
+/// `n`, in order.
+fn neutral_attributes(n: &Node) -> Vec<ObjectAttributes> {
+    let mut out = vec![];
+    n.walk(&mut |c| {
+        if c.children().is_some() && c.knockout == Knockout::Neutral {
+            let attrs = c.extras().attrs.as_deref().cloned().unwrap_or_default();
+            let ObjectAttributes { data, classes, events, svg_id, foreign, .. } = attrs;
+            out.push(ObjectAttributes { data, classes, events, svg_id, foreign, ..Default::default() });
+        }
+    });
+    out
+}
+
+/// A neutral group in a knockout group whose members are elements of that group keeps its data,
+/// class, event, SVG id and attribute of another application: it is written around its members, with
+/// and without masks, and comes back neutral.
+#[test]
+fn a_neutral_group_in_a_knockout_group_keeps_its_attributes() {
+    let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+    let pen = ForeignAttribute { ns: "urn:plotter".into(), prefix: "p".into(), name: "pen".into(), value: "2".into() };
+    let cases = [
+        ObjectAttributes { data: vec![pair("kind", "pair")], ..Default::default() },
+        ObjectAttributes { classes: vec!["shiny".into()], ..Default::default() },
+        ObjectAttributes { events: vec![pair("onclick", "pick()")], ..Default::default() },
+        ObjectAttributes { svg_id: Some("both".into()), ..Default::default() },
+        ObjectAttributes { foreign: vec![pen], ..Default::default() },
+    ];
+    for attrs in cases {
+        for (opacity, hidden) in [(0.5, false), (1.0, false), (0.5, true)] {
+            let mut d = Document::new(100.0, 100.0);
+            let (below, last) = (glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 25.0, [90, 0, 90]));
+            let mut members = vec![glass(&mut d, 8.0, [0, 200, 0]), glass(&mut d, 15.0, [0, 0, 255])];
+            members.iter_mut().for_each(|n| n.opacity = opacity);
+            if hidden {
+                let mut n = glass(&mut d, 5.0, [0, 0, 0]);
+                n.visible = false;
+                members.insert(1, n);
+            }
+            let mut inner = Node::group(d.alloc_id(), members.into_iter().map(Into::into).collect());
+            inner.edit_attrs(|a| *a = attrs.clone());
+            let mut children = vec![below, inner];
+            if opacity < 1.0 {
+                children.push(last);
+            }
+            let group = knockout_group(&mut d, children);
+            let d = page(d, group);
+            let svg = export(&d, &ExportOptions { hidden_layers: true, ..Default::default() });
+            let (back, _) = import_with_report(&svg).unwrap();
+            let want = match (opacity < 1.0, hidden) {
+                (false, _) => "Neutral[o On[o Neutral[o o]]]",
+                (true, false) => "Neutral[o On[o Neutral[o o] o]]",
+                (true, true) => "Neutral[o On[o Neutral[o o o] o]]",
+            };
+            assert_eq!(outline(&back.layers[0]), want, "{svg}");
+            assert_eq!(svg.contains("<mask"), opacity < 1.0, "{svg}");
+            let group = back.layers[0].children().and_then(|c| c.last()).unwrap();
+            assert_eq!(neutral_attributes(group), std::slice::from_ref(&attrs), "{svg}");
+            assert_same_picture(&d, &back, &svg);
+        }
+    }
+}
+
+/// Neutral groups with attributes nest as they did, and come back in the art of a symbol.
+#[test]
+fn nested_neutral_groups_come_back_in_a_knockout_group_and_a_symbol() {
+    for in_symbol in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let [first, second, third] = [(0.0, [255, 0, 0]), (10.0, [0, 200, 0]), (20.0, [0, 0, 255])].map(|(inset, rgb)| glass(&mut d, inset, rgb));
+        let mut inner = Node::group(d.alloc_id(), vec![second.into(), third.into()]);
+        inner.edit_attrs(|a| a.data = vec![("level".into(), "2".into())]);
+        let mut outer = Node::group(d.alloc_id(), vec![first.into(), inner.into()]);
+        outer.edit_attrs(|a| a.data = vec![("level".into(), "1".into())]);
+        let group = knockout_group(&mut d, vec![outer]);
+        let art = if in_symbol {
+            d.symbols.push(Symbol { dynamic: false, name: "Levels".into(), art: group.into() });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Levels".into(), xf: Affine::IDENTITY })
+        } else {
+            group
+        };
+        let d = page(d, art);
+        let (svg, back) = round_trip(&d);
+        let group = if in_symbol { back.symbols[0].art.as_ref() } else { back.layers[0].children().and_then(|c| c.last()).unwrap() };
+        assert_eq!(outline(group), "On[Neutral[o Neutral[o o]]]", "in a symbol {in_symbol}: {svg}");
+        assert_eq!((svg.matches("data-level=\"1\"").count(), svg.matches("data-level=\"2\"").count()), (1, 1), "{svg}");
+        if !in_symbol {
+            let levels: Vec<_> = neutral_attributes(group).into_iter().flat_map(|a| a.data).map(|(_, value)| value).collect();
+            assert_eq!(levels, ["1", "2"], "{svg}");
+        }
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// With a mask around lower elements together, a neutral group around all of those is written once
+/// around the mask, and one that is only partly under it once in it and once above it. A group that
+/// is inside one mask goes around a second one inside that mask.
+#[test]
+fn a_neutral_group_goes_around_or_partly_into_a_shared_mask() {
+    // The opacities of the partly transparent shapes above the lowest object. Neighbors with one
+    // opacity share the mask around all the objects below them.
+    let cases: [(&[f32], std::ops::Range<usize>, &str); _] = [
+        (&[0.6, 0.4], 0..2, "Neutral[o On[Neutral[o o] o]]"),
+        (&[0.6, 0.4], 1..3, "Neutral[o On[o Neutral[o] Neutral[o]]]"),
+        (&[0.6, 0.4, 0.4, 0.8], 0..3, "Neutral[o On[Neutral[o o o] o o]]"),
+    ];
+    for (opacities, grouped, want) in cases {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = vec![glass(&mut d, 0.0, [255, 0, 0])];
+        for (inset, &opacity) in [8.0, 16.0, 24.0, 32.0].into_iter().zip(opacities) {
+            let mut n = glass(&mut d, inset, [0, 200, if inset > 10.0 { 255 } else { 0 }]);
+            n.opacity = opacity;
+            n.appearance.fill_mut().unwrap().opacity = 0.5;
+            children.push(n);
+        }
+        let at = grouped.start;
+        let members = children.drain(grouped).map(Into::into).collect();
+        let mut inner = Node::group(d.alloc_id(), members);
+        inner.edit_attrs(|a| a.data = vec![("kind".into(), "pair".into())]);
+        children.insert(at, inner);
+        let group = knockout_group(&mut d, children);
+        let d = page(d, group);
+        let (svg, back) = round_trip(&d);
+        assert_eq!(outline(&back.layers[0]), want, "{svg}");
+        let pieces = back.layers[0].children().and_then(|c| c.last()).map(|group| neutral_attributes(group)).unwrap();
+        assert_eq!(pieces.len(), want.matches("Neutral").count() - 1, "{svg}");
+        for piece in &pieces {
+            assert_eq!(piece.data, [("kind".to_string(), "pair".to_string())], "{svg}");
+        }
+        assert_same_picture(&d, &back, &svg);
+
+        // The second part gets an SVG id of its own, and a warning tells of the parts with or without ids.
+        for (svg_id, ids) in [(None, [None, None]), (Some("both"), [Some("both"), Some("both-2")])] {
+            let mut d = d.clone();
+            d.edit_nodes_where(|n| n.extras().attrs.is_some(), |n| n.edit_attrs(|a| a.svg_id = svg_id.map(Into::into)));
+            let (svg, warnings) = export_with_report(&d, &ExportOptions::default());
+            let (back, _) = import_with_report(&svg).unwrap();
+            let written = back.layers[0].children().and_then(|c| c.last()).map(|group| neutral_attributes(group)).unwrap();
+            let written: Vec<Option<&str>> = written.iter().map(|a| a.svg_id.as_deref()).collect();
+            assert_eq!(written, ids[..pieces.len()], "{svg}");
+            let split = warnings.iter().filter(|w| w.contains("written in parts")).count();
+            assert_eq!(split, pieces.len() - 1, "SVG id {svg_id:?}: {warnings:?}");
+        }
+    }
+}
+
+/// A neutral sublayer with data in a knockout layer comes back as a neutral sublayer.
+#[test]
+fn a_neutral_sublayer_with_data_comes_back_in_a_knockout_layer() {
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let below = glass(&mut d, 0.0, [255, 0, 0]);
+    d.insert(Some(l), usize::MAX, below).unwrap();
+    let mut sublayer = Node::layer(d.alloc_id(), "Glass", LayerColor::Preset(0));
+    sublayer.edit_attrs(|a| a.data = vec![("kind".into(), "pair".into())]);
+    let sublayer = d.insert(Some(l), usize::MAX, sublayer).unwrap();
+    for (inset, rgb) in [(10.0, [0, 200, 0]), (20.0, [0, 0, 255])] {
+        let n = glass(&mut d, inset, rgb);
+        d.insert(Some(sublayer), usize::MAX, n).unwrap();
+    }
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+    let (svg, back) = round_trip(&d);
+    assert_eq!(outline(&back.layers[0]), "On[o Neutral[o o]]", "{svg}");
+    let sublayer = &back.layers[0].children().unwrap()[1];
+    assert_eq!((sublayer.is_layer(), sublayer.name.as_deref()), (true, Some("Glass")), "{svg}");
+    let data = sublayer.extras().attrs.as_deref().map(|a| a.data.clone()).unwrap_or_default();
+    assert_eq!(data, [("kind".to_string(), "pair".to_string())], "{svg}");
+    assert_same_picture(&d, &back, &svg);
+}
+
+/// A clipping path whose fill is hidden adds no element to a knockout clip group, which comes back
+/// without masks, with or without the hidden fill in the file.
+#[test]
+fn a_hidden_filled_clipping_path_does_not_keep_a_knockout_group_from_coming_back() {
+    for hidden_layers in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut clip = glass(&mut d, 8.0, [0, 0, 0]);
+        (clip.opacity, clip.visible) = (1.0, false);
+        let children = vec![clip, glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 15.0, [0, 0, 255])];
+        let mut clipped = knockout_group(&mut d, children);
+        clipped.set_clips(true);
+        let d = page(d, clipped);
+        let svg = export(&d, &ExportOptions { hidden_layers, ..Default::default() });
+        let (back, _) = import_with_report(&svg).unwrap();
+        assert_eq!(masks(&back).len(), 0, "hidden layers {hidden_layers}: {svg}");
+        let group = back.layers[0].children().and_then(|c| c.last()).unwrap();
+        assert_eq!((group.knockout, group.clips()), (Knockout::On, true), "{svg}");
+        let shown = group.children().unwrap().iter().skip(1).filter(|n| n.visible).count();
+        assert_eq!(shown, 2, "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
 /// A knockout layer comes back as one. The objects of a page knockout group come back in one
 /// knockout group.
 #[test]

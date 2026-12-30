@@ -1,6 +1,6 @@
 //! Targa layouts and alpha.
 
-use super::load::raster_image;
+use super::load::{raster_image, tiff_profile};
 
 /// A Targa header: no image id or color map, image type `kind`, `w` × `h` pixels of `depth` bits,
 /// image descriptor `descriptor`.
@@ -22,6 +22,45 @@ fn an_image_is_opened_within_the_current_limit() {
     assert_eq!(open(2 << 20), Ok((600, 600)));
     let refused = "an image of 600 × 600 pixels is too large to draw: it needs 2 MB of memory, and one image can use up to 1 MB";
     assert_eq!(open(1 << 20), Err(refused.into()));
+}
+
+/// The first page of a classic TIFF uses the file's ICC profile if present and returns `None` if it
+/// is missing. A BigTIFF, a later page, or an unreadable first directory uses the decoder's profile.
+#[test]
+fn a_tiffs_profile_is_the_files_own_only_for_the_first_page_of_a_classic_tiff() {
+    use tiff::encoder::{TiffEncoder, TiffKind, colortype::RGB8};
+    use tiff::tags::Tag;
+    /// Writes an image of one pixel for each NewSubfileType in `kinds`, all with one profile.
+    fn write<K: TiffKind>(mut enc: TiffEncoder<&mut std::io::Cursor<Vec<u8>>, K>, kinds: &[u32]) {
+        for &kind in kinds {
+            let mut image = enc.new_image::<RGB8>(1, 1).unwrap();
+            image.encoder().write_tag(Tag::NewSubfileType, kind).unwrap();
+            image.encoder().write_tag(Tag::IccProfile, &[5u8; 9][..]).unwrap();
+            image.write_data(&[1, 2, 3]).unwrap();
+        }
+    }
+    let file = |big: bool, kinds: &[u32]| {
+        let mut file = std::io::Cursor::new(Vec::new());
+        if big {
+            write(TiffEncoder::new_big(&mut file).unwrap(), kinds)
+        } else {
+            write(TiffEncoder::new(&mut file).unwrap(), kinds)
+        }
+        file.into_inner()
+    };
+    let decoded = Some(vec![7u8; 3]);
+    let profile = |bytes: &[u8]| tiff_profile(bytes, decoded.clone());
+    assert_eq!(profile(&file(false, &[0, 0])), Some(vec![5; 9]), "the first page");
+    let big_endian_without_profile = [
+        0x4d, 0x4d, 0, 42, 0, 0, 0, 8, // Classic TIFF header and first directory offset.
+        0, 1, // One directory entry.
+        1, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 1, // ImageWidth, LONG, one value of 1.
+        0, 0, 0, 0, // No next directory.
+    ];
+    assert_eq!(profile(&big_endian_without_profile), None, "the first page of a big-endian classic TIFF without a profile");
+    assert_eq!(profile(&file(false, &[1, 0])), decoded, "a later page");
+    assert_eq!(profile(&file(true, &[0])), decoded, "a BigTIFF");
+    assert_eq!(profile(b"II*\0\x08\0\0\0"), decoded, "no directory");
 }
 
 /// A 64 × 64 RGB TIFF at 300 pixels per inch, with an ICC profile and optional layer data.
@@ -74,6 +113,8 @@ fn a_tiff_past_the_limit_opens_a_group_of_strips_at_a_time() {
     let mut cut = striped.clone();
     cut[table + 28..table + 32].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(open(&cut, Some(1 << 40)).unwrap().note.as_deref(), Some(super::large_tiff::CUT_SHORT));
+    assert_eq!(raster_image(&cut).unwrap().note.as_deref(), Some(super::large_tiff::CUT_SHORT), "within the limit");
+    assert_eq!(raster_image(&striped).unwrap().note, None);
     let layered = open(&striped_tiff(8, Some(b"layers"), 1), Some(1 << 40)).unwrap();
     assert_eq!(layered.note.as_deref(), Some(super::large_tiff::LAYERS_LEFT_OUT));
 }
@@ -111,6 +152,39 @@ fn a_canceled_read_of_a_tiff_past_the_limit_is_a_cancel() {
     assert_eq!(decode::decodes(), before);
 }
 
+/// A CMYK TIFF past the limit is placed as it is, with its inks, when each of its strips is within the
+/// limit, and shown in tiles; a cancel while its inks are checked is a cancel.
+#[test]
+fn a_cmyk_tiff_past_the_limit_is_placed_as_it_is() {
+    use tiff::encoder::{TiffEncoder, colortype::CMYK8};
+    use vectorcraft_doc::cancel;
+
+    for strip_rows in [8, 24] {
+        let mut file = std::io::Cursor::new(Vec::new());
+        let mut encoder = TiffEncoder::new(&mut file).unwrap();
+        let mut image = encoder.new_image::<CMYK8>(64, 64).unwrap();
+        image.rows_per_strip(strip_rows).unwrap();
+        image.write_data(&[64, 96, 128, 32].repeat(64 * 64)).unwrap();
+        let file = file.into_inner();
+        vectorcraft_doc::with_max_raster_alloc(8_000, || {
+            let rows = vectorcraft_doc::cmyk::InkRows::open(&file).unwrap();
+            assert!(rows.held() <= 7_000);
+            if strip_rows == 24 {
+                assert!(rows.pixels_at_once() < 64 * u64::from(strip_rows));
+            }
+            let (w, h) = vectorcraft_render::reduced_size(&file).unwrap();
+            assert!(w < 64 && h < 64);
+        });
+        let open = || vectorcraft_doc::with_max_raster_alloc(8_000, || raster_image(&file).map(|image| (image, super::load::size_note(&file))));
+        let (placed, note) = open().unwrap();
+        assert_eq!((placed.width, placed.height, placed.blob.is_cmyk(), note), (64, 64, true, None));
+        assert_eq!(placed.blob.bytes.as_slice(), file);
+        let token = cancel::CancelToken::new();
+        token.cancel();
+        assert!(matches!(cancel::scope(&token, None, open), Err(super::EngineError::Cancelled)));
+    }
+}
+
 #[test]
 fn a_large_tiff_needs_room_for_its_metadata_copies() {
     use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
@@ -120,6 +194,29 @@ fn a_large_tiff_needs_room_for_its_metadata_copies() {
     let open = |room| with_free(Some(SPARE_MEMORY + room), None, || vectorcraft_doc::with_max_raster_alloc(8_000, || raster_image(&file)));
     assert_eq!(open(room as u64).err().unwrap().to_string(), SourceError::Memory.to_string());
     assert_eq!(open(8 << 20).unwrap().note.as_deref(), Some(super::large_tiff::LAYERS_LEFT_OUT));
+}
+
+/// The XMP packet and the text tags are copied when the file opens too.
+#[test]
+fn a_large_tiff_needs_room_for_its_xmp_and_text_copies() {
+    use tiff::encoder::{TiffEncoder, colortype::RGB8};
+    use tiff::tags::Tag;
+    use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+
+    let room = 5 << 20;
+    for tag in [Tag::Unknown(700), Tag::Artist, Tag::Copyright] {
+        let mut file = std::io::Cursor::new(Vec::new());
+        let mut encoder = TiffEncoder::new(&mut file).unwrap();
+        let mut image = encoder.new_image::<RGB8>(64, 64).unwrap();
+        image.rows_per_strip(8).unwrap();
+        image.encoder().write_tag(tag, "x".repeat(room).as_str()).unwrap();
+        image.write_data(&[64, 96, 128].repeat(64 * 64)).unwrap();
+        let file = file.into_inner();
+        let open = |room| with_free(Some(SPARE_MEMORY + room), None, || vectorcraft_doc::with_max_raster_alloc(8_000, || raster_image(&file)));
+        assert_eq!(open(room as u64).err().unwrap().to_string(), SourceError::Memory.to_string(), "{tag:?}");
+        let opened = open(8 << 20).unwrap();
+        assert_eq!((opened.width, opened.height, opened.note), (64, 64, None), "{tag:?}");
+    }
 }
 
 #[test]
@@ -235,17 +332,14 @@ fn a_large_tiff_with_a_damaged_strip_gives_an_error_after_admission() {
 }
 
 #[test]
-fn a_turned_tiff_and_a_read_with_a_finite_byte_budget_require_the_whole_image() {
-    let upright = striped_tiff(8, None, 1);
-    let turned = striped_tiff(8, None, 6);
+fn a_tiff_read_with_a_finite_byte_budget_requires_the_whole_image() {
+    let file = striped_tiff(8, None, 1);
     vectorcraft_doc::source::with_free(Some(1 << 40), None, || {
         vectorcraft_doc::with_max_raster_alloc(8_000, || {
-            assert!(raster_image(&upright).is_ok());
-            let refused = raster_image(&turned).err().unwrap().to_string();
-            assert!(refused.contains("an image of 64 × 64 pixels is too large to draw"));
+            assert_eq!(raster_image(&file).unwrap().note, None);
         });
         vectorcraft_doc::with_max_raster_alloc(32_000, || {
-            let refused = super::load::read_raster(&upright, None, 8_000).err().unwrap().to_string();
+            let refused = super::load::read_raster(&file, None, 8_000).err().unwrap().to_string();
             assert!(refused.contains("an image of 64 × 64 pixels is too large to draw"));
         });
     });

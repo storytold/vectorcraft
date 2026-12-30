@@ -291,6 +291,7 @@ impl<'de> Deserialize<'de> for NewTypeDefaults {
             char_align: Option<CharAlign>,
         }
         let saved = Saved::deserialize(deserializer)?;
+        // test-lint: allow lost-setting the value is no part of the look of the type
         let language = saved.language.and_then(|l| crate::setup::char_language(&l).ok().flatten());
         Ok(Self { language, char_align: saved.char_align })
     }

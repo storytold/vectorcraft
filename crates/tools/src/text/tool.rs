@@ -63,6 +63,9 @@ impl Tool for TypeTool {
     fn busy(&self) -> bool {
         self.press.is_some() || self.selecting || self.loaded.is_some()
     }
+    fn holds_loaded_text(&self) -> bool {
+        self.press.is_none() && !self.selecting && self.loaded.is_some_and(|text| !text.pressed())
+    }
     fn hover_ended(&mut self, _cx: &ToolContext) {
         if !self.busy() {
             self.snap.clear();
@@ -233,6 +236,7 @@ impl Tool for TypeTool {
     }
     fn text_input(&mut self, cx: &ToolContext, s: &str) -> Vec<Action> {
         let insert_font = self.insert_font.take();
+        let ime_commit_style = self.ime_commit_style.take();
         if self.editing.is_none() {
             return vec![];
         }
@@ -246,6 +250,10 @@ impl Tool for TypeTool {
         if let Some(p) = self.preedit.take() {
             self.anchor = p.range.start;
             self.caret = p.range.end;
+            if let Some(style) = ime_commit_style {
+                self.clicks = (None, 0);
+                return self.replace(cx, "", Some(TypeFragment { runs: vec![TextRun::new(s, style)], ..Default::default() }));
+            }
         }
         let Some(s) = self.input_text(cx, s) else { return vec![] };
         self.clicks = (None, 0);
@@ -523,8 +531,10 @@ impl Tool for TypeTool {
     /// Editing ends when a command takes the text out of the selection (Deselect, another object
     /// picked in the Layers panel) or removes it. After an Undo that takes back a list typed
     /// characters started, the caret goes on after the characters, and after its Redo the caret
-    /// goes before the paragraph's text.
+    /// goes before the paragraph's text. Text loaded from a port drops when its source type is
+    /// gone, locked or hidden.
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
+        self.loaded = self.loaded.filter(|text| text.has_source(cx));
         self.after_typed_list(cx);
         self.after_outside_command(cx);
         match self.editing {
@@ -614,6 +624,8 @@ impl Tool for TypeTool {
                     .zip(v.get("style").and_then(Value::as_str))
                     .map(|(family, style)| (family.to_owned(), style.to_owned()));
             }
+            // The Glyphs panel supplies the style of a run that replaces the marked text.
+            "imeCommitStyle" => self.ime_commit_style = serde_json::from_value(v.clone()).ok(),
             "missingFontEdit" => {
                 if let (Some(token), Some(ok)) = (v.get("token").and_then(Value::as_u64), v.get("ok").and_then(Value::as_bool)) {
                     self.answer_edit(token, ok);

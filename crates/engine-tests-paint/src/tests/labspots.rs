@@ -114,6 +114,140 @@ fn spot_colors_options_switch_lab_spots_between_lab_and_cmyk() {
     assert!(s.execute("swatch.spotOptions", &json!({"useLab": "yes"})).is_err());
 }
 
+/// The tint, gradient and pattern art of a library come into a document with the color its Spot Colors option shows for
+/// the Lab spot color they link to, whichever way the library stores them. Adding them again adds nothing.
+#[test]
+fn swatches_added_from_a_library_show_a_lab_spot_as_the_document_does() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    const NAMES: [&str; 5] = ["Lab Ink", "Ink Tint", "Ink Ramp", "Ink Weave", "Ink Mix"];
+    for use_lab in [false, true] {
+        let (mut s, id) = lab_ink();
+        run(&mut s, "swatch.new", json!({"name": "Ink Tint", "swatch": "Lab Ink", "tint": 70}));
+        let stops = json!([{"offset": 0, "swatch": "Lab Ink"}, {"offset": 1, "color": "#ffffff"}]);
+        run(&mut s, "swatch.new", json!({"name": "Ink Ramp", "gradient": {"stops": stops}}));
+        s.edit("Pattern", |d, _| {
+            let art = std::sync::Arc::new(d.node(id).unwrap().clone());
+            d.patterns.push(vectorcraft_doc::PatternDef::new("Ink Weave", vec![art]));
+            let paint = Paint::Pattern { pattern: "Ink Weave".into(), xf: Default::default() };
+            d.swatches.push(vectorcraft_color::Swatch { name: "Ink Weave".into(), paint, global: false, spot: false });
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "swatch.spotOptions", json!({ "useLab": !use_lab }));
+        // A gradient whose first stop prints the ink with some black.
+        let mixed = Color::Cmyk { c: 0.1, m: 0.7, y: 0.6, k: 0.5 };
+        s.edit("Mix", |d, _| {
+            let mut mix = d.swatch("Ink Ramp").unwrap().clone();
+            mix.name = "Ink Mix".into();
+            let Paint::Gradient(g) = &mut mix.paint else { panic!("a gradient swatch") };
+            (g.gradient.stops[0].color, g.gradient.stops[0].plates) = (mixed, Some([0.0, 0.0, 0.0, 0.5]));
+            d.swatches.push(mix);
+            Ok(())
+        })
+        .unwrap();
+        let data = run(&mut s, "document.serialize", json!({}))["dataBase64"].clone();
+        let library = run(&mut s, "swatch.library.load", json!({"dataBase64": data, "name": "Inks.vectorcraft"}))["library"].clone();
+
+        run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+        run(&mut s, "swatch.spotOptions", json!({ "useLab": use_lab }));
+        let r = run(&mut s, "swatch.library.add", json!({"library": library, "names": NAMES}));
+        assert_eq!(r["added"], json!(NAMES), "Lab values {use_lab}");
+        let shown = if use_lab { LAB } else { cmyk_of(LAB) };
+        let d = doc(&s);
+        assert_eq!(d.swatch("Lab Ink").unwrap().paint, Paint::solid(LAB), "Lab values {use_lab}: the definition stays Lab");
+        assert_eq!(d.swatch("Ink Tint").unwrap().paint, linked(shown.tinted(0.7), 0.7), "Lab values {use_lab}");
+        let Paint::Gradient(ramp) = &d.swatch("Ink Ramp").unwrap().paint else { panic!("a gradient swatch") };
+        let stop = &ramp.gradient.stops[0];
+        assert_eq!((stop.color, stop.swatch.as_deref()), (shown, Some("Lab Ink")), "Lab values {use_lab}");
+        let Paint::Gradient(mix) = &d.swatch("Ink Mix").unwrap().paint else { panic!("a gradient swatch") };
+        assert_eq!(mix.gradient.stops[0].color, mixed, "Lab values {use_lab}: the ink with black keeps its color");
+        let weave = d.pattern("Ink Weave").unwrap().art[0].appearance.fill_paint();
+        assert_eq!(weave, linked(shown.tinted(0.4), 0.4), "Lab values {use_lab}: the pattern's art");
+
+        let before = d.clone();
+        let r = run(&mut s, "swatch.library.add", json!({"library": library, "names": NAMES}));
+        assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(NAMES)), "Lab values {use_lab}");
+        assert_eq!(*doc(&s), before, "Lab values {use_lab}: nothing added again");
+    }
+}
+
+/// Libraries of colors on screen hold a Lab spot color as the document shows it; the native format
+/// keeps its Lab values.
+#[test]
+fn saved_libraries_hold_a_lab_spot_as_the_spot_colors_option_shows_it() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut s, _) = lab_ink();
+    // A green that the working CMYK space can't hold.
+    const GREEN: Color = Color::Lab { l: 87.0, a: -86.0, b: 83.0 };
+    run(&mut s, "swatch.edit", json!({"name": "Lab Ink", "color": {"l": 87, "a": -86, "b": 83}}));
+    let cmyk = cmyk_of(GREEN);
+    assert_ne!(GREEN.to_rgba8(1.0), cmyk.to_rgba8(1.0), "the two show different colors");
+    for (use_lab, shown) in [(true, GREEN), (false, cmyk)] {
+        run(&mut s, "swatch.spotOptions", json!({ "useLab": use_lab }));
+        let save = |s: &mut Session, format: &str| {
+            let r = run(s, "swatch.library.save", json!({"format": format, "names": ["Lab Ink"]}));
+            r["data"].as_str().unwrap().to_string()
+        };
+        let [r, g, b, _] = shown.to_rgba8(1.0);
+        let css = save(&mut s, "css");
+        assert!(css.contains(&format!("  --lab-ink: #{r:02x}{g:02x}{b:02x};")), "Lab values {use_lab}: {css}");
+        for (format, want) in [("gpl", Color::rgb8(r, g, b)), ("vcswatches", GREEN)] {
+            let lib = vectorcraft_color::palette_io::read(&save(&mut s, format), "Saved").unwrap();
+            let got = lib.swatch("Lab Ink").unwrap().paint.color().unwrap();
+            assert_eq!((got.model(), got.to_rgba8(1.0)), (want.model(), want.to_rgba8(1.0)), "{format}, Lab values {use_lab}");
+        }
+        let ase = run(&mut s, "swatch.library.save", json!({"format": "ase", "names": ["Lab Ink"]}));
+        let bytes = vectorcraft_format::base64_decode(ase["dataBase64"].as_str().unwrap()).unwrap();
+        let lib = vectorcraft_color::palette_io::read_bytes(&bytes, "Saved").unwrap();
+        let ink = lib.swatch("Lab Ink").unwrap();
+        assert!(ink.spot, "ASE, Lab values {use_lab}");
+        let got = ink.paint.color().unwrap();
+        let (Color::Lab { l, a, b }, Color::Lab { l: want_l, a: want_a, b: want_b }) = (got, GREEN) else {
+            panic!("ASE, Lab values {use_lab}: {got:?}");
+        };
+        assert!([l - want_l, a - want_a, b - want_b].iter().all(|delta| delta.abs() < 0.01), "ASE, Lab values {use_lab}: {got:?}");
+    }
+}
+
+/// The colors of a saved library and of CSS rules are those of their own document's profiles, also
+/// right after a command in another session whose document has none.
+#[test]
+fn saved_libraries_and_css_rules_use_the_documents_own_profiles() {
+    // The commands make each document's profiles active in the whole process.
+    if !crate::tests::in_own_process("tests::labspots::saved_libraries_and_css_rules_use_the_documents_own_profiles") {
+        return;
+    }
+    let save = |s: &mut Session| {
+        let r = run(s, "swatch.library.save", json!({"format": "css", "names": ["Press"], "name": "Kit"}));
+        r["data"].as_str().unwrap().to_string()
+    };
+    let css = |s: &mut Session| {
+        let r = run(s, "css.generate", json!({}));
+        r["css"].as_str().unwrap().to_string()
+    };
+    let [mut own, mut other] = [Some(cms::FOGRA51_CMYK), None].map(|profile| {
+        let mut s = session();
+        run(&mut s, "swatch.new", json!({"name": "Press", "color": {"c": 90, "m": 20, "y": 60, "k": 10}, "spot": true}));
+        if let Some(profile) = profile {
+            run(&mut s, "edit.assignProfile", json!({ "cmyk": profile }));
+        }
+        let rect = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30}));
+        run(&mut s, "paint.setFill", json!({"ids": [rect["id"]], "swatch": "Press"}));
+        s
+    });
+    run(&mut own, "swatch.list", json!({}));
+    let want_library = save(&mut own);
+    let want_css = css(&mut own);
+    assert!(want_css.contains("background-color:"), "{want_css}");
+    run(&mut other, "swatch.list", json!({}));
+    assert_eq!(save(&mut own), want_library, "library after the other session's command");
+    run(&mut other, "swatch.list", json!({}));
+    assert_eq!(css(&mut own), want_css, "CSS rules after the other session's command");
+    run(&mut other, "swatch.list", json!({}));
+    assert_ne!(save(&mut other), want_library, "the profiles show different library colors");
+    assert_ne!(css(&mut other), want_css, "the profiles show different fill colors");
+}
+
 #[test]
 fn colour_values_parse_lab() {
     let mut s = session();

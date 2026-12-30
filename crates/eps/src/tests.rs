@@ -8,6 +8,7 @@ use vectorcraft_color::{
     Color, ContourGradient, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch,
 };
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeKind};
+use vectorcraft_testkit::postscript::checked_page;
 
 use crate::*;
 
@@ -344,70 +345,6 @@ fn dsc(ps: &str, key: &str) -> Option<String> {
     ps.lines().find_map(|l| l.strip_prefix(&prefix)).map(|v| v.trim().to_string())
 }
 
-/// The program, checked for balanced procedures, arrays, dictionaries, strings and graphics
-/// state saves (the syntax a PostScript interpreter would reject first); image data and comments
-/// are skipped.
-fn checked_page(ps: &str) -> String {
-    let mut code = String::new();
-    let mut lines = ps.lines();
-    while let Some(l) = lines.next() {
-        if !l.starts_with('%') {
-            code.push_str(l);
-            code.push('\n');
-        }
-        // Image data follows the procedure that reads it, up to the ASCII85 end marker.
-        if l.ends_with("} exec") {
-            assert!(lines.any(|d| d.contains("~>")), "image data ends");
-        }
-    }
-    let mut stack = vec![];
-    let mut chars = code.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '(' => {
-                let mut depth = 1;
-                while depth > 0 {
-                    match chars.next().expect("string closes") {
-                        '\\' => {
-                            chars.next();
-                        }
-                        '(' => depth += 1,
-                        ')' => depth -= 1,
-                        _ => {}
-                    }
-                }
-            }
-            '{' | '[' => stack.push(c),
-            // An ASCII85 string: its digits are data.
-            '<' if chars.peek() == Some(&'~') => {
-                let mut last = ' ';
-                loop {
-                    let c = chars.next().expect("ASCII85 string closes");
-                    if last == '~' && c == '>' {
-                        break;
-                    }
-                    last = c;
-                }
-            }
-            '<' if chars.peek() == Some(&'<') => {
-                chars.next();
-                stack.push('<');
-            }
-            '>' if chars.peek() == Some(&'>') => {
-                chars.next();
-                assert_eq!(stack.pop(), Some('<'), "dictionary closes");
-            }
-            '}' => assert_eq!(stack.pop(), Some('{'), "procedure closes"),
-            ']' => assert_eq!(stack.pop(), Some('['), "array closes"),
-            _ => {}
-        }
-    }
-    assert!(stack.is_empty(), "unclosed: {stack:?}");
-    let count = |op: &str| code.split_whitespace().filter(|t| *t == op).count();
-    assert_eq!(count("q"), count("Q"), "gsave and grestore pair up");
-    code
-}
-
 #[test]
 fn the_header_follows_dsc_and_the_file_ends_with_eof() {
     let d = doc_with(|d| vec![red_rect(d)]);
@@ -494,6 +431,25 @@ fn gradients_are_smooth_shadings_at_level_3_and_stepped_fills_at_level_2() {
     assert!(page_of(&radial, &EpsOptions { level: Level::Two, ..opts(&radial) }).contains("0 360 newpath arc fill"));
     let ps = text(&export(&linear, &EpsOptions { level: Level::Two, ..opts(&linear) }, None, None).unwrap());
     assert_eq!(dsc(&ps, "LanguageLevel").as_deref(), Some("2"));
+}
+
+#[test]
+fn smooth_axial_shading_encodes_both_hard_padding_colors() {
+    let stops = vec![
+        GradientStop::new(0.0, Color::rgb(1.0, 1.0, 0.0)),
+        GradientStop::new(0.0, Color::BLACK),
+        GradientStop::new(1.0, Color::BLACK),
+        GradientStop::new(1.0, Color::rgb(0.0, 1.0, 0.0)),
+    ];
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    g.geom = Some(vectorcraft_color::GradientGeom { start: Point::new(60.0, 50.0), end: Point::new(140.0, 50.0), aspect: 1.0, focal: None });
+    let d = doc_with(|d| {
+        let area = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0));
+        vec![path(d, area, Paint::Gradient(Box::new(g)), Paint::None, 0.0)]
+    });
+    let page = page_of(&d, &opts(&d));
+    assert!(page.contains("/C0 [1 1 0] /C1 [1 1 0]"), "left padding: {page}");
+    assert!(page.contains("/C0 [0 1 0] /C1 [0 1 0]"), "right padding: {page}");
 }
 
 /// PostScript has no conic shading: a conic is solid wedges about its center at both levels, each
@@ -2382,6 +2338,117 @@ fn a_registration_gradient_stop_prints_on_every_plate() {
 }
 
 const REGISTRATION_WARNING: &str = "gradients with a Registration stop are written without it";
+const REGISTRATION_ALTERNATE_WARNING: &str = crate::scene::REGISTRATION_GRADIENT_ALTERNATE;
+
+/// Without plates, a gradient from Registration to a spot ink shows the colors of its stops: 50%
+/// Registration is 50% of each process ink, and halfway is the mix of it and Gold Ink. The tints on the
+/// plates of Gold Ink and Leaf Ink add nothing to it.
+#[test]
+fn a_registration_gradient_shows_the_mix_of_its_stops_without_plates() {
+    let d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), spot_stop(1.0, "Gold Ink", GOLD, 1.0)]);
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 0, "{:?}", out.warnings);
+    assert!(text(&out).contains("/Black (Gold Ink) cvn (Leaf Ink) cvn ]"), "{}", text(&out));
+    let read = import(&out.bytes).unwrap().document;
+    let colors = fill_colors(&read);
+    assert!(has_cmyk(&colors, [0.5; 4]) && has_cmyk(&colors, [0.0, 0.2, 0.8, 0.1]), "{colors:?}");
+    let color = color_at(&read, Point::new(100.0, 70.0));
+    let Some(Color::Cmyk { c, m, y, k }) = color else { panic!("CMYK halfway, not {color:?}") };
+    for (amount, want) in [(c, 0.25), (m, 0.35), (y, 0.65), (k, 0.3)] {
+        assert!((amount - want).abs() < 2e-2, "{amount}, not {want}, in {color:?}");
+    }
+}
+
+/// CMYK and Gold Ink can leave out different inks on opposite sides of Registration. The band that ends
+/// at the Registration stop has a color within 1% of 50% of each process ink.
+#[test]
+fn a_registration_stop_between_cmyk_and_a_spot_keeps_its_color_without_plates() {
+    for cmyk in [Color::cmyk(0.8, 0.0, 0.0, 0.0), Color::cmyk(0.8, 0.8, 0.8, 0.8)] {
+        let process = GradientStop::new(0.0, cmyk);
+        let mut d = spot_gradient_doc(vec![process, registration_stop(0.5, 0.5), spot_stop(1.0, "Gold Ink", GOLD, 1.0)]);
+        d.swatches.retain(|s| s.name != "Leaf Ink");
+        let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+        assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 0, "{:?}", out.warnings);
+        let color = color_at(&import(&out.bytes).unwrap().document, Point::new(99.9, 70.0));
+        let Some(Color::Cmyk { c, m, y, k }) = color else { panic!("CMYK beside Registration, not {color:?}") };
+        for amount in [c, m, y, k] {
+            assert!((amount - 0.5).abs() < 1e-2, "{amount} in {color:?}");
+        }
+    }
+}
+
+/// A pair of stops at the same written offset does not mix its inks across a stretch.
+#[test]
+fn a_hard_stop_beside_registration_keeps_its_color_without_plates() {
+    let rich = GradientStop::new(0.5, Color::cmyk(0.8, 0.8, 0.8, 0.8));
+    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), rich, spot_stop(0.5, "Gold Ink", GOLD, 1.0), registration_stop(1.0, 0.5)]);
+    d.swatches.retain(|s| s.name != "Leaf Ink");
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 0, "{:?}", out.warnings);
+    let colors = fill_colors(&import(&out.bytes).unwrap().document);
+    assert!(has_cmyk(&colors, [0.5; 4]), "{colors:?}");
+}
+
+/// Between two stops beside Registration that have every ink between them, the color is the mix of
+/// theirs: halfway from 80% of each process ink to Gold Ink, both at half.
+#[test]
+fn a_mix_with_every_ink_beside_registration_shows_all_of_its_inks() {
+    let rich = GradientStop::new(0.5, Color::cmyk(0.8, 0.8, 0.8, 0.8));
+    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), rich, spot_stop(1.0, "Gold Ink", GOLD, 1.0)]);
+    d.swatches.retain(|s| s.name != "Leaf Ink");
+    let o = EpsOptions { compatible_gradients: true, ..opts(&d) };
+    let out = export(&d, &o, None, None).unwrap();
+    assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 1, "{:?}", out.warnings);
+    let page = crate::scene::Scene::new(&d, &o).in_rip(true).run();
+    assert_eq!(warned(&page.warnings, REGISTRATION_ALTERNATE_WARNING), 0, "{:?}", page.warnings);
+    let color = color_at(&import(&out.bytes).unwrap().document, Point::new(140.0, 70.0));
+    let Some(Color::Cmyk { c, m, y, k }) = color else { panic!("CMYK, not {color:?}") };
+    for (amount, want) in [(c, 0.4), (m, 0.5), (y, 0.8), (k, 0.45)] {
+        assert!((amount - want).abs() < 2e-2, "{amount}, not {want}, in {color:?}");
+    }
+}
+
+/// Beside Registration, a stop with some of every ink keeps the color of all of its inks: 60% Gold Ink
+/// over 40% of each process ink.
+#[test]
+fn a_stop_with_every_ink_beside_registration_shows_all_of_its_inks() {
+    let gold = GradientStop { plates: Some([0.4; 4]), ..spot_stop(1.0, "Gold Ink", GOLD, 0.6) };
+    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), gold]);
+    d.swatches.retain(|s| s.name != "Leaf Ink");
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 1, "{:?}", out.warnings);
+    assert!(text(&out).contains("/Black (Gold Ink) cvn ]"), "{}", text(&out));
+    let colors = fill_colors(&import(&out.bytes).unwrap().document);
+    assert!(has_cmyk(&colors, [0.4, 0.52, 0.88, 0.46]), "{colors:?}");
+}
+
+/// A last stop with every ink triggers the preview warning even when it shares the previous offset.
+#[test]
+fn a_last_stop_with_every_ink_at_a_shared_offset_warns_without_plates() {
+    let gold = GradientStop { plates: Some([0.4; 4]), ..spot_stop(1.0, "Gold Ink", GOLD, 0.6) };
+    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), registration_stop(1.0, 0.5), gold]);
+    d.swatches.retain(|s| s.name != "Leaf Ink");
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 1, "{:?}", out.warnings);
+}
+
+/// A gradient from Registration to a swatch named for a process plate prints Registration on the plate
+/// of every spot ink, and the swatch's tint on the plate of its name. Without plates, 50% Registration
+/// is 50% of each process ink there too.
+#[test]
+fn a_registration_gradient_to_a_process_named_swatch_keeps_every_plate() {
+    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), spot_stop(1.0, "Cyan", LEAF, 0.5)]);
+    d.swatches.retain(|s| s.name != "Cyan");
+    d.swatches.push(spot_swatch("Cyan", LEAF));
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Gold Ink) cvn (Leaf Ink) cvn ]"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [0.5 0.5 0.5 0.5 0.5 0.5] /C1 [0.5 0 0 0 0 0]"), "{ps}");
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    let colors = fill_colors(&import(&out.bytes).unwrap().document);
+    assert!(has_cmyk(&colors, [0.5; 4]), "{colors:?}");
+}
 
 /// Where Registration reaches the process plates alone, the export warns: a freeform gradient whose
 /// points come from the stops, a gradient that reflects and is mixed around the hue wheel, a
@@ -3411,6 +3478,28 @@ fn a_contour_gradient_leaves_its_zero_ink_cells_clear_only_when_overprinting() {
     };
     assert!(page(true).contains("/ImageType 4"), "the plate's zero-ink cells are keyed out");
     assert!(!page(false).contains("/ImageType 4"), "the same cells knock out without overprint");
+}
+
+/// The noise of a dithered contour gradient puts no ink on a plate where the gradient has none: one that
+/// is white throughout and overprints has no image, and the art below it stays.
+#[test]
+fn a_dithered_contour_gradient_adds_no_ink_to_a_plate() {
+    let page = |end| {
+        let mut d = doc_with(|d| {
+            let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, end)];
+            let gradient = Gradient { dither: true, ..Gradient::new(GradientKind::Contour, stops) };
+            let shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+            let mut node = path(d, shape, Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None, 0.0);
+            if let Some(AppearanceItem::Fill(fill)) = node.appearance.items.first_mut() {
+                fill.overprint = true;
+            }
+            vec![node]
+        });
+        d.setup.discard_white_overprint = false;
+        let o = EpsOptions { level: Level::Three, ..opts(&d) };
+        crate::scene::Scene::new(&d, &o).on_plate(true).run().body
+    };
+    assert_eq!([Color::BLACK, Color::WHITE].map(|end| page(end).contains("/ImageType ")), [true, false]);
 }
 
 /// A contour gradient on a page that has no room for its whole image takes a coarser one, which stays
@@ -4771,18 +4860,6 @@ fn level_preview_and_overprint_ids_read_back() {
     assert_eq!(Preview::from_id("tiff"), None);
     assert_eq!(Overprint::from_id("DISCARD"), Some(Overprint::Discard));
     assert_eq!(Overprint::from_id(""), None);
-}
-
-#[test]
-fn a_rich_document_is_well_formed_at_both_levels() {
-    let d = (*vectorcraft_testkit::fixtures::rich_session().doc().unwrap().doc).clone();
-    for level in Level::ALL {
-        for cmyk in [false, true] {
-            let out = export(&d, &EpsOptions { level, cmyk, ..opts(&d) }, None, None).unwrap();
-            let page = checked_page(&text(&out));
-            assert!(page.lines().count() > 50, "{page}");
-        }
-    }
 }
 
 /// A colour bitmap glyph (emoji) is written as an image where it sits; the type's fill doesn't

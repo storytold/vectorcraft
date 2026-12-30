@@ -694,6 +694,21 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// The extension of the file that a `cut.export` of `doc` with the params `p` writes: its machine's
+/// own, else that of the language it writes, which the document's registration marks can pick
+/// ([`marked_language`]). Params the export refuses count as the default ones.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn file_extension(doc: &Document, p: &Value) -> &'static str {
+    const C: &str = "cut.export";
+    let options = options(p, C).unwrap_or_default();
+    if let Some(own) = options.machine.and_then(|m| m.file_extension) {
+        return own;
+    }
+    let page = marks_layer(doc, C).and_then(|marks| print_and_cut(doc, marks, C)).ok().flatten();
+    let marked = page.and_then(|page| marked_language(p, &options, page.marks.system(), C).ok());
+    marked.unwrap_or(options.language).extension()
+}
+
 /// The program `cut.export` writes for `p` (the keys of cut.preview), and its plan with the
 /// encoding's warnings added: what the Cut dialog's Send sends. Not a command, so automation can
 /// preview and export a cut job but not send one to a machine. When the job goes to `file`, an
@@ -701,13 +716,20 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 pub fn program(s: &Session, p: &Value, file: Option<&str>) -> Result<(Plan, Program)> {
     const C: &str = "cut.export";
     if let Some(losses) = file.and_then(|file| super::fileio::overwrite_losses(s.doc().ok()?, file, &json!({}))) {
-        let what = super::fileio::losses_summary(losses);
-        return Err(bad(
-            C,
-            format!(
-                "this is the file the document was read from, and reading it left things out ({what}): sending the job there would lose them for good. Choose another file"
+        return Err(match super::fileio::listed_losses(losses) {
+            (what, 0) => bad(
+                C,
+                format!(
+                    "this is the file the document was read from, and reading it left things out ({what}): sending the job there would lose them for good. Choose another file"
+                ),
             ),
-        ));
+            (what, n) => bad(
+                C,
+                format!(
+                    "this is the file the document was read from, and reading it left things out ({what}; {n} more): sending the job there would lose them for good. Choose another file"
+                ),
+            ),
+        });
     }
     let (mut plan, _) = planned(s, p, C)?;
     let (program, warnings) = vectorcraft_cut::program(&plan).map_err(|e| bad(C, e.to_string()))?;

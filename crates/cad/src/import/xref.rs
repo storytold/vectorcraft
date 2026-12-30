@@ -16,7 +16,7 @@ use super::ImportOptions;
 use super::parts::{CANCELED, CHUNK_MEMORY, Parts, Room};
 use super::reader::Drawing;
 use crate::MAX_NEST;
-use crate::dwg::{NO_DISK, NO_MEMORY, TOO_LARGE};
+use crate::dwg::{CANT_READ, NO_DISK, NO_MEMORY};
 
 /// The most referenced drawings one import reads where the free memory isn't known. Elsewhere only the
 /// references of a drawing that was followed before count, and this many are read for each drawing
@@ -125,15 +125,30 @@ pub(super) struct ReadDrawing {
     pub parts: Parts<'static>,
     /// Its own external references.
     refs: Vec<Named>,
-    version: ReadVersion,
 }
 
+/// What a file of a reference came to when it was read.
+struct Known {
+    /// The version of the file. Another one is read again.
+    version: ReadVersion,
+    /// The drawing, or why the file can't be read.
+    read: Result<Rc<ReadDrawing>, String>,
+}
+
+/// The version of a file that was read, which tells whether it is still the same.
 enum ReadVersion {
     Memory(Arc<Vec<u8>>),
     Disk(ClosedFile),
 }
 
 impl ReadVersion {
+    fn of(file: &XrefData) -> Self {
+        match file {
+            XrefData::Memory(bytes) => Self::Memory(bytes.clone()),
+            XrefData::Disk(file) => Self::Disk(file.to_reopen()),
+        }
+    }
+
     fn matches(&self, file: &XrefData) -> bool {
         match (self, file) {
             (Self::Memory(read), XrefData::Memory(file)) => read == file,
@@ -146,16 +161,12 @@ impl ReadVersion {
 impl ReadDrawing {
     /// Reads the drawing in `file`, or tells why it can't be read.
     fn read(file: XrefData, room: Room) -> Result<Self, String> {
-        let version = match &file {
-            XrefData::Memory(bytes) => ReadVersion::Memory(bytes.clone()),
-            XrefData::Disk(file) => ReadVersion::Disk(file.to_reopen()),
-        };
         let parts = Parts::read_owned(file, room)?;
         let refs = {
             let d = Drawing::read(parts.document());
             (d.sections > 0).then(|| named(&d))
         };
-        refs.map(|refs| Self { parts, refs, version }).ok_or_else(|| NOT_A_DRAWING.into())
+        refs.map(|refs| Self { parts, refs }).ok_or_else(|| NOT_A_DRAWING.into())
     }
 }
 
@@ -239,7 +250,7 @@ pub(super) struct Loader<'o, 'r> {
     /// Whether free memory was known when loading began.
     pub by_memory: bool,
     /// The drawings read, or why they can't be, by their identities ([`Xrefs::identity`]).
-    drawings: HashMap<String, Result<Rc<ReadDrawing>, String>>,
+    drawings: HashMap<String, Known>,
     bytes: u64,
     /// How many of the drawings read count ([`MAX_XREF_FILES`]).
     reads: usize,
@@ -401,7 +412,8 @@ impl<'o, 'r> Loader<'o, 'r> {
                 }
                 Ok(None) => return,
                 Err(why) if why == NO_MEMORY => format!(" {XREF_MEMORY}"),
-                Err(why) if why == NO_DISK || why == TOO_LARGE || why == SourceError::Changed.to_string() => format!(": {why}"),
+                Err(why) if why == NO_DISK || why == SourceError::Changed.to_string() => format!(": {why}"),
+                Err(why) if why.starts_with(CANT_READ) => format!(": {why}"),
                 Err(_) => format!(" {NOT_A_DRAWING}"),
             },
             XrefFile::Unreadable { why, .. } => format!(": {why}"),
@@ -428,17 +440,14 @@ impl<'o, 'r> Loader<'o, 'r> {
             return Ok(None);
         }
         let known = self.drawings.get(&identity);
-        let repeated = of.repeated || known.is_some_and(Result::is_ok);
-        let known = known
-            .filter(|read| match read {
-                Ok(drawing) => drawing.version.matches(&file),
-                Err(_) => true,
-            })
-            .cloned();
+        let repeated = of.repeated || known.is_some_and(|known| known.read.is_ok());
+        // A file that is another one by now is read again, also when the first one couldn't be read.
+        let known = known.filter(|known| known.version.matches(&file)).map(|known| known.read.clone());
         let read = known.unwrap_or_else(|| {
+            let version = ReadVersion::of(&file);
             let read = ReadDrawing::read(file, self.room).map(Rc::new);
             if !matches!(&read, Err(why) if *why == SourceError::Changed.to_string()) {
-                self.drawings.insert(identity.clone(), read.clone());
+                self.drawings.insert(identity.clone(), Known { version, read: read.clone() });
             }
             read
         });
@@ -594,6 +603,44 @@ mod tests {
         });
     }
 
+    /// A file that can't be read is not read again for another reference, unless it was replaced since.
+    #[test]
+    fn a_file_replaced_after_it_could_not_be_read_is_read_again() {
+        let options = ImportOptions::default();
+        let replaced = Cell::new(false);
+        let read = |path: &str, _: Option<&str>, _| {
+            let bytes: &[u8] = if replaced.get() { b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n" } else { b"not a drawing" };
+            XrefFile::in_memory(path, bytes.to_vec())
+        };
+        let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+        let mut loader = Loader::new(&options, &xrefs, Room::default());
+        let mut load = |name: &str| {
+            loader.load(&[(name.to_uppercase(), name.to_string(), Some("plan.dxf".to_string()), false)], Holder::default());
+            (loader.files.len(), loader.missing.len())
+        };
+        assert_eq!([load("A"), load("B")], [(0, 1), (0, 2)]);
+        replaced.set(true);
+        assert_eq!(load("C"), (1, 2));
+    }
+
+    /// The warning for a file that the system did not read gives the system's error.
+    #[test]
+    fn a_reference_the_system_does_not_read_says_why() {
+        let options = ImportOptions::default();
+        let bytes = Arc::new(b"0\nEOF\n".to_vec());
+        let read = |path: &str, _: Option<&str>, _| XrefFile::Read { path: path.into(), file: XrefData::Memory(bytes.clone()) };
+        let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+        let warning = |why: &str| {
+            let mut loader = Loader::new(&options, &xrefs, Room::default());
+            loader.drawings.insert("plan.dwg".into(), Known { version: ReadVersion::Memory(bytes.clone()), read: Err(why.into()) });
+            loader.load(&[("PLAN".into(), "Plan".into(), Some("plan.dwg".into()), false)], Holder::default());
+            loader.warnings
+        };
+        let why = format!("{CANT_READ}no files");
+        assert_eq!(warning(&why), [format!("the external reference `Plan` (plan.dwg): {why}: it is left out")]);
+        assert_eq!(warning("damaged"), [format!("the external reference `Plan` (plan.dwg) {NOT_A_DRAWING}: it is left out")]);
+    }
+
     #[test]
     fn a_given_nested_path_bypasses_the_repeat_lookup_limit() {
         let options = ImportOptions { xref_paths: vec![("Plan|Door".into(), "door.dxf".into())], ..ImportOptions::default() };
@@ -613,23 +660,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_oversized_dwg_reference_reports_the_size_limit() {
+    fn a_dwg_reference_that_does_not_fit_in_memory_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plan.dwg");
         std::fs::write(&path, b"AC1015").unwrap();
         std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len((8 << 30) + 1).unwrap();
-        let read = |stored: &str, _: Option<&str>, max: u64| {
+        let read = |stored: &str, _: Option<&str>, _| {
             let file = OpenFile::open(&path).unwrap();
-            assert!(file.len() <= max);
             XrefFile::Read { path: stored.into(), file: XrefData::Disk(Arc::new(file)) }
         };
         let xrefs = Xrefs { read: &read, ..Xrefs::none() };
         let options = ImportOptions::default();
-        with_free(Some(u64::MAX), None, || {
+        with_free(Some(8 << 30), None, || {
             let mut loader = Loader::new(&options, &xrefs, Room::default());
             loader.load(&[("PLAN".into(), "Plan".into(), Some("plan.dwg".into()), false)], Holder::default());
             assert!(loader.files.is_empty());
-            assert_eq!(loader.warnings, [format!("the external reference `Plan` (plan.dwg): {TOO_LARGE}: it is left out")]);
+            assert_eq!(loader.warnings, [format!("the external reference `Plan` (plan.dwg) {XREF_MEMORY}: it is left out")]);
         });
     }
 

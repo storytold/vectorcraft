@@ -169,7 +169,8 @@ pub fn set_wrap_alone(n: &mut Node, wrap: Option<TextWrap>) {
     }
 }
 
-fn clear_wraps(n: &mut Node) {
+/// Takes the options type runs around `n` and everything in it with.
+pub(crate) fn clear_wraps(n: &mut Node) {
     if n.extras().wrap.is_some() {
         n.extras_mut().wrap = None;
     }

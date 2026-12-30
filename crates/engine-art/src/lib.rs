@@ -14,6 +14,6 @@ pub mod type_layout;
 
 pub use art::{
     char_stroke_scale, clip_group, default_black, default_white, doc_cms, doc_profiles, each_mut, is_tiled, overrides_tiles, place_override_tiles,
-    placed, plain_shape, position_in, scale_layer, unplaced,
+    placed, plain_shape, position_in, scale_layer, unplaced, unplaced_in_shape,
 };
-pub use text_file::utf16_order_without_mark;
+pub use text_file::{semicolon_separated, semicolon_separated_sheet, separator_line, tab_separated, utf16_order_without_mark};

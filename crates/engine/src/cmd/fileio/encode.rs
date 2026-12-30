@@ -12,7 +12,7 @@ use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::open_fills::with_closed_parts;
 use vectorcraft_doc::symbol_overrides::root_shown;
-use vectorcraft_doc::{Artboard, CanvasKind, Document, Node, NodeKind, SYMBOL_SIZES, SymbolOverride};
+use vectorcraft_doc::{Artboard, CanvasKind, Document, Node, NodeId, NodeKind, SYMBOL_SIZES, SymbolOverride};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::addons::halftone::uncut_strokes;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
@@ -146,12 +146,16 @@ pub fn note_texts(notes: &[Note]) -> Vec<String> {
     of(NoteKind::Loss).chain(of(NoteKind::Setting)).collect()
 }
 
-/// Return the native editing bytes, or report why they were left out.
+/// How the warning starts that a file was written without its native editing data. The reason comes after it.
+pub(super) const EDITING_LEFT_OUT: &str = "Editing data was left out: ";
+
+/// Return the native editing bytes, or report why they were left out. Save is an error then
+/// ([`super::save`]).
 pub(super) fn editing_attachment(saved: std::result::Result<Vec<u8>, vectorcraft_format::FormatError>, warn: impl FnOnce(String)) -> Option<Vec<u8>> {
     match saved {
         Ok(bytes) => Some(bytes),
         Err(error) => {
-            warn(format!("Editing data was left out: {error}"));
+            warn(format!("{EDITING_LEFT_OUT}{error}"));
             None
         }
     }
@@ -549,12 +553,14 @@ pub(super) const ART_PAGE_IS_ARTBOARD: &str = "_artPageIsArtboard";
 /// bounds hold the brush art that the format's page does ([`page_bounds`]). A layer's
 /// own appearance is measured without its template sublayers
 /// ([`Document::without_template_sublayers`]). The document returned keeps their art, on the page or
-/// off it.
+/// off it. For a format whose encoder prepares placed files ([`prepares_its_files`]), the files of the
+/// links are looked for from `base`.
 pub(super) fn art_page(
     cmd: &str,
     format: &str,
     doc: &Document,
     p: &Value,
+    base: LinkBase<'_>,
     objects: bool,
     left_out: impl Fn(&Node) -> bool,
 ) -> Result<Option<(Document, Value)>> {
@@ -563,7 +569,7 @@ pub(super) fn art_page(
     }
     let doc = &*doc.without_edit_modes();
     let measure = |doc: &Document| bounds_without(&doc.with_open_fills_hidden().without_template_sublayers(), format, objects, &left_out);
-    let bounds = if prepares_its_files(format) { crate::cmd::place::document::measured_full(doc, measure) } else { measure(doc) };
+    let bounds = if prepares_its_files(format) { crate::cmd::place::document::measured_full(doc, base, measure) } else { measure(doc) };
     let mut bounds = bounds.ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
     if p.get(ART_PAGE_IS_ARTBOARD).and_then(Value::as_bool) == Some(true)
         && let Some(artboard) = doc.artboards.first()
@@ -593,10 +599,49 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     bounds_without(doc, format, plot, &|n| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))
 }
 
-/// [`export_art_bounds`] with the files of linked art back, as the page of the exported file is
-/// measured.
-pub fn output_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
-    crate::cmd::place::document::measured_full(doc, |full| export_art_bounds(full, format))
+/// Whether a `format` file of `doc` that leaves placed images out draws anything: an HP-GL plot, a CMX
+/// file, or a DXF or DWG drawing without images.
+pub(super) fn draws_without_images(doc: &Document, format: &str) -> bool {
+    let doc = &*doc.without_edit_modes();
+    let doc = &*doc.without_template_sublayers();
+    let doc = &*doc.with_open_fills_hidden();
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let plot = format == "hpgl";
+    let left_out = |n: &Node| draws_only_images(doc, &brushes, n) || (plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n));
+    bounds_without(doc, format, true, &left_out).is_some()
+}
+
+/// Whether `n` is a placed image without a paint, crop marks or halftone dots of its own, or a group of
+/// only such images, whose clipping path paints nothing. What is hidden in the group does not count.
+fn draws_only_images(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
+    use vectorcraft_cad::hpgl::write::{paints, plots_nothing};
+    if paints(doc, brushes, n) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Image(_) => plots_nothing(doc, brushes, n),
+        NodeKind::Group { children, .. } => {
+            let clip = n.clipping_path_index();
+            !n.appearance.effects.iter().any(|e| e.visible)
+                && n.clipping_path().is_none_or(|c| !vectorcraft_render::effects::clip_paints(c))
+                && children.iter().enumerate().all(|(i, c)| clip == Some(i) || !c.visible || draws_only_images(doc, brushes, c))
+        }
+        _ => false,
+    }
+}
+
+/// [`export_art_bounds`] with the files of linked art back, looked for from `base`, as the page of the
+/// exported file is measured.
+pub fn output_art_bounds(doc: &Document, format: &str, base: LinkBase<'_>) -> Option<Rect> {
+    crate::cmd::place::document::measured_full(doc, base, |full| export_art_bounds(full, format))
+}
+
+/// [`export_art_bounds`] of `doc` as [`encode_all_with_base`] encodes it: the files of its links are
+/// looked for from `base`.
+pub(super) fn full_art_bounds(doc: &Document, format: &str, base: LinkBase<'_>) -> Option<Rect> {
+    let (full, _) = crate::cmd::place::document::full_documents(doc, base);
+    let _reads = full.use_prepared_placed_reads();
+    export_art_bounds(&full, format)
 }
 
 /// The bounds of the art of `doc` as it is held for a `format` file. HP-GL draws a brushed stroke along
@@ -635,18 +680,24 @@ fn prepares_its_files(format: &str) -> bool {
 /// whole. A Repeater that places its sources by their boxes is measured as the copies it draws, each
 /// placed by its symbol's whole art ([`with_placed_copies`]). Where it stays a Repeater, the
 /// instances in its sources ([`boxed_art`]) show a copy of their symbol with its whole art. With
-/// `objects`, `left_out` can pick more than layers: an
+/// `objects`, `left_out` can pick more than layers. Clip groups, clipping layers
+/// ([`hidden_clipping_layers`]), blends, envelopes, intertwined objects and placed files
+/// ([`placed_file_left_out`]) of only such objects are then hidden too. An
 /// instance whose own effect uses its art, or whose art a compound shape or an effect around it is
 /// made from, is then measured on a copy of its symbol ([`with_used_symbols`]) with only picked
 /// layers taken out, and stays an instance when its symbol has 9-slice guides. The open subpaths
 /// that Document Setup leaves unfilled in a path with closed ones too, which a plot draws, are then
 /// measured as well ([`with_open_parts`]).
 fn bounds_without(doc: &Document, format: &str, objects: bool, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
+    let transformed = matches!(format, "pdf" | "hpgl").then(|| transformed_symbols_for_bounds(doc, left_out)).flatten();
+    let doc = transformed.as_ref().unwrap_or(doc);
     let brushes = vectorcraft_brush::BrushLookup::default();
     let (with_used, used) = objects.then(|| with_used_symbols(doc, &brushes)).flatten().unzip();
     let (doc, used) = (with_used.as_ref().unwrap_or(doc), used.unwrap_or_default());
     let with_copies = with_placed_copies(doc, &brushes, left_out, &used);
     let doc = with_copies.as_ref().unwrap_or(doc);
+    let files = FileArt::default();
+    let left_out = &|n: &Node| left_out(n) || (objects && placed_file_left_out(doc, &brushes, n, left_out, &files));
     let separator = free_separator(doc);
     let is_used = |name: &str| used.contains(name) || name.rsplit_once(separator.as_str()).is_some_and(|(base, _)| used.contains(base));
     // The symbols instances show (the first of each name).
@@ -715,19 +766,28 @@ fn bounds_without(doc: &Document, format: &str, objects: bool, left_out: &dyn Fn
     }) {
         empty.insert(&s.name);
     }
-    // An instance of one of them, or a repeat of only what `left_out` leaves nothing of, is picked too.
-    let left_out = &|n: &Node| {
+    // An instance of one of them is picked too, and so is a repeat, and with `objects` another live object
+    // or a clip group, of only what `left_out` leaves nothing of.
+    let nothing_left = |n: &Node| all_left_out(src, &brushes, n, left_out, &empty, None, &mut Vec::new());
+    // `changed` are the clip groups with members that an instance's changes can paint.
+    let picks = |n: &Node, changed: &HashSet<NodeId>| {
         left_out(n)
             || match &n.kind {
                 NodeKind::SymbolInstance { symbol, .. } => empty.contains(symbol.as_str()) && !has_effects(src, &brushes, n),
-                NodeKind::Repeat(_) => all_left_out(src, &brushes, n, left_out, &empty, None, &mut Vec::new()),
+                NodeKind::Repeat(_) => nothing_left(n),
+                NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Intertwine { .. } => objects && nothing_left(n),
+                NodeKind::Group { clip: true, .. } => objects && !changed.contains(&n.id) && nothing_left(n),
                 _ => false,
             }
     };
+    let unchanged = HashSet::new();
+    let left_out = &|n: &Node| picks(n, &unchanged);
     // The instances whose art goes through 9-slice guides, at any depth, are measured as their art
     // placed by those guides without the objects `left_out` picks, and without a clip group that
     // holds only such objects.
     let layers = hidden_nodes(src, &brushes, &src.layers, left_out, MemberUse::Nothing);
+    let hidden = if objects { hidden_clipping_layers(src, &brushes, layers.as_deref().unwrap_or(&src.layers), &nothing_left) } else { None };
+    let layers = hidden.or(layers);
     let mut placing = holding(src, &whole);
     placing.retain(|name| !is_used(name));
     let layers = if placing.is_empty() {
@@ -748,8 +808,16 @@ fn bounds_without(doc: &Document, format: &str, objects: bool, left_out: &dyn Fn
         .filter_map(|(i, c)| {
             let s = src.symbols.get(*i).filter(|s| !whole.contains(s.name.as_str()))?;
             let layers_only = is_used(&s.name) || empty.contains(s.name.as_str());
-            let picked: &dyn Fn(&Node) -> bool = if layers_only { &picked_layer } else { left_out };
-            without_nodes(src, &brushes, &s.art, picked, MemberUse::Nothing, *c, &mut Vec::new()).map(|art| (*i, art))
+            let changed = changed_clip_groups(&s.art, *c);
+            let picked_object = |n: &Node| picks(n, &changed);
+            let picked: &dyn Fn(&Node) -> bool = if layers_only { &picked_layer } else { &picked_object };
+            let art = without_nodes(src, &brushes, &s.art, picked, MemberUse::Nothing, *c, &mut Vec::new());
+            // An instance's changes can paint what a clipping layer holds.
+            let clipping = (objects && !layers_only && c.is_none_or(<[_]>::is_empty))
+                .then(|| hidden_clipping_layers(src, &brushes, std::slice::from_ref(art.as_ref().unwrap_or(&s.art)), &nothing_left))
+                .flatten()
+                .and_then(|mut art| art.pop());
+            clipping.or(art).map(|art| (*i, art))
         })
         .collect();
     let copy = |symbol: &str| format!("{symbol}{separator}placed");
@@ -778,6 +846,10 @@ fn bounds_without(doc: &Document, format: &str, objects: bool, left_out: &dyn Fn
     if let Some(layers) = layers {
         d.to_mut().layers = layers;
     }
+    if !symbols.is_empty() {
+        // Type that shows a symbol inline is laid out by the symbol's whole art.
+        d.to_mut().keep_inline_sizes_of(doc);
+    }
     for (i, art) in symbols {
         if let Some(s) = d.to_mut().symbols.get_mut(i) {
             s.art = art;
@@ -798,6 +870,81 @@ fn bounds_without(doc: &Document, format: &str, objects: bool, left_out: &dyn Fn
     }
     let with_open = objects.then(|| with_open_parts(&d, &brushes, &entries)).flatten();
     page_bounds(with_open.as_ref().unwrap_or(&d), format)
+}
+
+/// Materialize a plain symbol's own Transform before measuring its printable layers. The
+/// writer transforms the full symbol, using its unfiltered box, then leaves the layers out.
+fn transformed_symbols_for_bounds(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Document> {
+    use vectorcraft_render::effects;
+
+    fn plain(n: &Node) -> bool {
+        if n.projection().is_some() || n.extras().mask.is_some() || n.appearance.effects.iter().any(|e| e.visible) {
+            return false;
+        }
+        match &n.kind {
+            NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
+                n.appearance.items.is_empty() && children.iter().all(|c| plain(c))
+            }
+            NodeKind::Path { guide: false, .. } => {
+                !vectorcraft_brush::has_brush(n) && n.appearance.items.iter().all(|i| !i.effects().iter().any(|e| e.visible))
+            }
+            _ => false,
+        }
+    }
+
+    fn measured(doc: &Document, n: &Node, left_out: &dyn Fn(&Node) -> bool, symbols: &mut HashMap<String, Option<Arc<Node>>>) -> Option<Arc<Node>> {
+        if !n.visible || n.opacity <= 0.0 || n.projection().is_some() || left_out(n) {
+            return None;
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            let mut active = n.appearance.effects.iter().filter(|e| e.visible);
+            if !active.next().is_some_and(|e| e.id == "distort.transform")
+                || active.next().is_some()
+                || !n.appearance.items.is_empty()
+                || effects::has_transform_copies(n)
+                || doc.symbol_nine_slice(symbol).is_some()
+            {
+                return None;
+            }
+            let definition = symbols
+                .entry(symbol.clone())
+                .or_insert_with(|| {
+                    let art = &doc.symbol(symbol)?.art;
+                    let picked = |n: &Node| matches!(n.kind, NodeKind::Layer { .. }) && left_out(n);
+                    let has_picked_layer = art
+                        .try_walk(&mut |n| {
+                            if picked(n) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+                        })
+                        .is_break();
+                    (has_picked_layer && plain(art)).then(|| art.clone())
+                })
+                .as_ref()?;
+            let art = vectorcraft_doc::symbol_overrides::instance_art(definition, n);
+            if !n.extras().symbol_overrides.is_empty() && !plain(&art) {
+                return None;
+            }
+            return effects::try_whole_effects(|| effects::reshape(Some(doc), n, Some(&art))).ok().flatten().map(Arc::new);
+        }
+        // Leave the sources of other live objects and clipping paths in their authored form.
+        let container = matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. });
+        if !container || n.appearance.effects.iter().any(|e| e.visible) || !n.appearance.items.is_empty() {
+            return None;
+        }
+        with_children(n, &mut |c| measured(doc, c, left_out, symbols))
+    }
+
+    let mut symbols = HashMap::new();
+    let layers: Vec<_> = doc.layers.iter().map(|n| measured(doc, n, left_out, &mut symbols)).collect();
+    if layers.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut out = doc.clone();
+    for (layer, changed) in out.layers.iter_mut().zip(layers) {
+        if let Some(changed) = changed {
+            *layer = changed;
+        }
+    }
+    Some(out)
 }
 
 /// `doc`, a document as it is drawn, with the open subpaths of its paths with closed ones too filled
@@ -957,6 +1104,7 @@ fn with_placed_copies(
         return None;
     }
     let mut d = doc.clone();
+    d.keep_inline_sizes_of(doc);
     for (n, new) in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).zip(layers.into_iter().chain(arts)) {
         if let Some(new) = new {
             *n = new;
@@ -1377,14 +1525,15 @@ fn with_children(n: &Node, change: &mut dyn FnMut(&Arc<Node>) -> Option<Arc<Node
 
 /// Whether `n` is hidden, picked by `left_out`, an instance of one of the `empty` symbols, or a
 /// layer or a group holding only such objects (its clipping path among them when it clips), or a
-/// repeat whose copies, in the colors they sample, are only such objects. A Shaper group, a Repeater
+/// repeat whose copies, in the colors they sample, are only such objects, or an envelope, an intertwined
+/// object or a blend of only such objects whose steps show nothing ([`step_can_show`]). A Shaper group, a Repeater
 /// distorted by its boundary's effects, or a layer, group, repeat or instance whose own effect or
 /// fill or stroke draws with its members ([`has_effects`]), is none of these unless it is hidden or
 /// picked, or is a layer or group that draws only with their closed subpaths
 /// ([`MemberUse::ClosedShapes`]) and holds nothing else that draws and no such subpath ([`is_bare`]).
 /// In the art of a dynamic symbol (`changed`, the changes an instance makes to it; `n` is at place
 /// `at`), each object is judged with those changes ([`as_drawn`]); none of them names an object in a
-/// repeat.
+/// live object.
 fn all_left_out(
     doc: &Document,
     brushes: &vectorcraft_brush::BrushLookup,
@@ -1418,8 +1567,156 @@ fn all_left_out(
                     !spec.distorted()
                         && spec.repeated_as_painted().iter().all(|c| all_left_out(doc, brushes, c, left_out, empty, None, &mut Vec::new()))
                 }
+                NodeKind::Blend { children, .. } => {
+                    children.iter().all(|c| !step_can_show(c, empty) && all_left_out(doc, brushes, c, left_out, empty, None, &mut Vec::new()))
+                }
+                NodeKind::Envelope { content: children, .. } | NodeKind::Intertwine { children } => {
+                    children.iter().all(|c| all_left_out(doc, brushes, c, left_out, empty, None, &mut Vec::new()))
+                }
                 _ => false,
             }
+}
+
+/// The clip groups in the symbol art `art` that hold an object the changes `changed` name.
+fn changed_clip_groups(art: &Node, changed: Option<&[&SymbolOverride]>) -> HashSet<NodeId> {
+    let mut found = HashSet::new();
+    for change in changed.unwrap_or_default() {
+        let mut n = art;
+        for i in &change.path {
+            if matches!(n.kind, NodeKind::Group { clip: true, .. }) {
+                found.insert(n.id);
+            }
+            let Some(child) = n.children().and_then(|c| c.get(*i as usize)) else { break };
+            n = child;
+        }
+    }
+    found
+}
+
+/// Whether a step of a blend can show a color, a visible effect or an object that its key `n` holds
+/// but does not draw: the steps between a hidden or clear key and another one lie between their looks.
+/// An image without visible effects shows nothing, and an instance shows what the art of its symbol
+/// has, nothing for the `empty` ones.
+fn step_can_show(n: &Node, empty: &HashSet<&str>) -> bool {
+    use vectorcraft_doc::AppearanceItem;
+    use vectorcraft_doc::coverage::draws_color;
+    use vectorcraft_doc::open_fills::OpenFill;
+    let shows = |a: &vectorcraft_doc::Appearance| {
+        a.effects.iter().any(|e| e.visible)
+            || a.items.iter().any(|i| {
+                i.effects().iter().any(|e| e.visible)
+                    || draws_color(i.paint())
+                    || match i {
+                        // The mark of an open path that Document Setup leaves unfilled: a plot can draw it as a line.
+                        AppearanceItem::Fill(f) => f.open != OpenFill::Kept,
+                        AppearanceItem::Stroke(s) => s.brush.is_some(),
+                    }
+            })
+    };
+    shows(&n.appearance)
+        || match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Image(_) => false,
+            NodeKind::SymbolInstance { symbol, .. } => !empty.contains(symbol.as_str()) || !n.extras().symbol_overrides.is_empty(),
+            NodeKind::Text(t) => {
+                t.type_path_appearance().is_some_and(shows)
+                    || t.runs.iter().any(|r| r.inline.is_some() || draws_color(&r.style.fill) || draws_color(&r.style.stroke))
+            }
+            NodeKind::Layer { children, .. }
+            | NodeKind::Group { children, .. }
+            | NodeKind::Compound { children, .. }
+            | NodeKind::Blend { children, .. }
+            | NodeKind::Envelope { content: children, .. }
+            | NodeKind::Intertwine { children } => children.iter().any(|c| step_can_show(c, empty)),
+            NodeKind::Mesh(m) => m.points.iter().any(|p| p.opacity > 0.0),
+            _ => true,
+        }
+}
+
+/// The art of the placed files looked at, by its address, and whether [`placed_file_left_out`] finds
+/// nothing in it that draws. The art is held so that its address stays its own.
+type FileArt = std::cell::RefCell<HashMap<*const Node, (Arc<Node>, bool)>>;
+
+/// Whether `n` is a placed file whose art `left_out` leaves nothing of, without an effect or paint of its
+/// own that draws ([`has_effects`]). A file that `doc` does not hold, or only the preview of, counts as
+/// drawn, and so does one with a symbol instance, another placed file or a visible brushed stroke: what
+/// those draw depends on the file. A visible effect counts as drawn on an object, and on a group or
+/// layer when it draws with the members ([`has_effects`]), which raster effects and color adjustments do
+/// not. Brushed strokes count anywhere in the art, including on type paths. `files` keeps the answer for
+/// the art of each file.
+fn placed_file_left_out(
+    doc: &Document,
+    brushes: &vectorcraft_brush::BrushLookup,
+    n: &Node,
+    left_out: &dyn Fn(&Node) -> bool,
+    files: &FileArt,
+) -> bool {
+    let NodeKind::PlacedDocument(p) = &n.kind else { return false };
+    if has_effects(doc, brushes, n) {
+        return false;
+    }
+    let Some(read) = p.art_read(Some(doc)).0.filter(|read| !read.is_preview()) else { return false };
+    let art = read.shown_art();
+    if let Some((_, nothing)) = files.borrow().get(&Arc::as_ptr(art)) {
+        return *nothing;
+    }
+    let picked = &|n: &Node| left_out(n) && !n.appearance.effects.iter().any(|e| e.visible);
+    let nothing = all_left_out(doc, brushes, art, picked, &HashSet::new(), None, &mut Vec::new()) && !holds_brushed_stroke(art);
+    files.borrow_mut().insert(Arc::as_ptr(art), (art.clone(), nothing));
+    nothing
+}
+
+/// Whether `art` holds a visible brushed stroke, on an object or on the path of type.
+fn holds_brushed_stroke(art: &Node) -> bool {
+    let mut brushed = false;
+    art.walk(&mut |n| {
+        brushed = brushed
+            || vectorcraft_brush::has_brush(n)
+            || matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(|a| {
+                a.items.iter().any(|i| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(s) if s.visible && s.brush.is_some()))
+            }));
+    });
+    brushed
+}
+
+/// `layers`, or the art of a symbol, with the visible clipping layers that `nothing_left` finds nothing in
+/// hidden and emptied, in layers and groups that neither clip nor draw with their members, at any depth;
+/// `None` when there are none. A clipping layer is measured by its clipping path, whatever it clips.
+fn hidden_clipping_layers(
+    doc: &Document,
+    brushes: &vectorcraft_brush::BrushLookup,
+    layers: &[Arc<Node>],
+    nothing_left: &dyn Fn(&Node) -> bool,
+) -> Option<Vec<Arc<Node>>> {
+    let mut out: Option<Vec<Arc<Node>>> = None;
+    for (i, l) in layers.iter().enumerate().filter(|(_, l)| l.visible) {
+        let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &l.kind else { continue };
+        let new = if *clip {
+            (l.is_layer() && nothing_left(l)).then(|| {
+                let mut n = (**l).clone();
+                n.visible = false;
+                if let Some(children) = n.children_mut() {
+                    children.clear();
+                }
+                n
+            })
+        } else if l.extras().shaper.is_some() || has_effects(doc, brushes, l) {
+            None
+        } else {
+            hidden_clipping_layers(doc, brushes, children, nothing_left).map(|members| {
+                let mut n = (**l).clone();
+                if let Some(children) = n.children_mut() {
+                    *children = members;
+                }
+                n
+            })
+        };
+        if let Some(new) = new
+            && let Some(slot) = out.get_or_insert_with(|| layers.to_vec()).get_mut(i)
+        {
+            *slot = Arc::new(new);
+        }
+    }
+    out
 }
 
 /// Add the sets of appearance changes that the instances in `n` and its subtree make to the art of
@@ -1795,10 +2092,34 @@ pub(crate) fn encode_with_warnings_and_base(doc: &Document, format: &str, p: &Va
 /// [`encode_with_notes`] of a document whose links are looked for from `base`.
 pub(crate) fn encode_with_notes_and_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<(Vec<u8>, Vec<Note>)> {
     let f = super::writable(C, Some(format), None)?;
-    let enc = encode_all_with_base(doc, f.id, p, base)?;
+    single_file(encode_all_with_base(doc, f.id, p, base)?, f, p)
+}
+
+/// The one file of `enc`, made in the format `f` with options `p`, and its notes ([`Encoded::single`]).
+fn single_file(enc: Encoded, f: &Format, p: &Value) -> Result<(Vec<u8>, Vec<Note>)> {
     // The error for a version 7 .ai of several artboards names the legacy .ai.
     let legacy = f.id == "ai" && super::legacy_ai::wanted(C, f, p)?;
     enc.single(&if legacy { super::legacy_ai::named(f) } else { *f })
+}
+
+/// One file with the images it links to by name, which go into the same folder, and its notes.
+pub(super) struct WithImages {
+    /// The bytes of the main file alone.
+    pub(super) bytes: Vec<u8>,
+    /// The notes from encoding the file.
+    pub(super) notes: Vec<Note>,
+    /// The linked images, named relative to the main file's folder.
+    pub(super) images: Vec<vectorcraft_svg::LinkedImage>,
+}
+
+/// [`encode_with_notes_and_base`] that gives the images a DXF or DWG drawing links to beside the
+/// drawing. Other formats that link to images are refused, as they are there.
+pub(super) fn encode_with_images(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<WithImages> {
+    let f = super::writable(C, Some(format), None)?;
+    let mut enc = encode_all_with_base(doc, f.id, p, base)?;
+    let images = if matches!(f.id, "dxf" | "dwg") { std::mem::take(&mut enc.linked) } else { Vec::new() };
+    let (bytes, notes) = single_file(enc, f, p)?;
+    Ok(WithImages { bytes, notes, images })
 }
 
 /// [`encode`], with every file the export writes.
@@ -1808,6 +2129,7 @@ pub fn encode_all(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
 
 /// [`encode_all`] of a document whose links are looked for from `base`.
 pub fn encode_all_with_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let format = super::writable(C, Some(format), None)?.id;
     // Formats with editing data prepare their drawn output separately from their original
     // document. Other formats only need the placed files' art.
@@ -1879,12 +2201,19 @@ fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Resul
     let contours = crate::cmd::rasterfx::contour_counts();
     let left_out = crate::cmd::rasterfx::LeftOut::so_far();
     let uncut_before = uncut_strokes();
-    let (encoded, fallback) = with_lobe_fallback(encode);
+    let ((encoded, fallback), opened_clips) = crate::cmd::rasterfx::with_opened_clip_warning(|| with_lobe_fallback(encode));
     let mut enc = encoded?;
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
     vectorcraft_doc::cancel::check()?;
     if fallback && !enc.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
         enc.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    // A native file has no page the size of its art: only its PDF copy can have one. EPS gives this warning
+    // itself, and not for a drawing without art.
+    if let Some(w) = opened_clips.filter(|_| !writes_native(f) && f.id != "eps")
+        && !enc.warnings.iter().any(|note| note == w)
+    {
+        enc.warnings.push(w.into());
     }
     // An image the renderer couldn't decode draws nothing: say so rather than write a picture
     // that silently lacks it. The other formats draw effects as pictures, which lack an image whose
@@ -1928,7 +2257,7 @@ fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Resul
 /// The file exporter plug-in `plugin` writes of `doc` in its format `f`
 /// ([`vectorcraft_plugins::export`]). The plug-in is given the native file's JSON
 /// ([`vectorcraft_format::json_part`]), without an Export for Screens folder outside the read roots
-/// ([`super::access::with_readable_settings_folder`]), and `p`'s `params`, for the file `p`'s `path`
+/// ([`super::access::for_native_file`]), and `p`'s `params`, for the file `p`'s `path`
 /// names (else one named after the document) with that path's extension when the plug-in lists it,
 /// else its first. Its warnings come back with the file, as losses (the plug-in gives them no kind).
 /// A document too large to hand over with its parameters is refused before the plug-in runs
@@ -1937,7 +2266,7 @@ fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Resul
 fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format, p: &Value) -> Result<Encoded> {
     use vectorcraft_plugins::{Error, export};
     let doc = doc.without_edit_modes();
-    let doc = &*super::access::with_readable_settings_folder(&doc);
+    let doc = &*super::access::for_native_file(&doc, false);
     let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
     let file = vectorcraft_format::save_with(doc, &options).map_err(|e| EngineError::Other(e.to_string()))?;
     let path = p.get("path").and_then(Value::as_str);
@@ -2058,7 +2387,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
     let plot = f.id == "hpgl";
     let left_out = |n: &Node| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n);
     if use_artboards == Some(false)
-        && let Some((art, q)) = art_page(C, f.id, doc, p, plot, left_out)?
+        && let Some((art, q)) = art_page(C, f.id, doc, p, base, plot, left_out)?
     {
         return encode_files(&art, f, &q, base);
     }
@@ -2221,22 +2550,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             if links_left_out {
                 enc.warnings.push(imagemap::LINKS_LEFT_OUT.into());
             }
-            if !lost_blends.is_empty() {
-                // On one line, whatever the names hold.
-                let names: Vec<String> = lost_blends
-                    .iter()
-                    .map(|n| {
-                        let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
-                        let mut short: String = n.chars().take(MAX_NOTE_NAME).map(|c| if breaks(c) { ' ' } else { c }).collect();
-                        if n.chars().nth(MAX_NOTE_NAME).is_some() {
-                            short.push('…');
-                        }
-                        short
-                    })
-                    .collect();
-                let what = super::losses_summary(&names);
-                enc.warnings.push(format!("blend modes were lost in the PSD layers: art in {what} no longer blends with the layers below it"));
-            }
+            enc.warnings.extend(lost_blends_warning(&lost_blends));
             enc.warnings.extend(crate::cmd::fonts::substitution_warning_of(psd_fonts));
             enc.areas = Some(regions);
             return Ok(enc);
@@ -2244,4 +2558,41 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
         _ => return Err(bad(C, format!("no encoder for {} yet", f.label))),
     };
     Ok(Encoded::one(bytes))
+}
+
+/// The warning about the layers `lost`, whose blend modes a PSD file does not keep; `None` when there are none. It is
+/// one line, whatever the names hold.
+fn lost_blends_warning(lost: &[String]) -> Option<String> {
+    if lost.is_empty() {
+        return None;
+    }
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    let short = |name: &String| {
+        let mut short: String = name.chars().take(MAX_NOTE_NAME).map(|c| if breaks(c) { ' ' } else { c }).collect();
+        if name.chars().nth(MAX_NOTE_NAME).is_some() {
+            short.push('…');
+        }
+        short
+    };
+    let names: Vec<String> = lost.iter().map(short).collect();
+    Some(match super::listed_losses(&names) {
+        (what, 0) => format!("blend modes were lost in the PSD layers: art in {what} no longer blends with the layers below it"),
+        (what, n) => format!("blend modes were lost in the PSD layers: art in {what}; {n} more no longer blends with the layers below it"),
+    })
+}
+
+#[cfg(test)]
+mod lost_blends_tests {
+    use super::lost_blends_warning;
+
+    /// The warning names three layers, and says how many more there are.
+    #[test]
+    fn the_warning_names_three_layers_and_counts_the_rest() {
+        assert_eq!(lost_blends_warning(&[]), None);
+        for (count, listed) in [(3, "art in “a”; “b”; “c” no longer"), (5, "art in “a”; “b”; “c”; 2 more no longer")] {
+            let lost: Vec<String> = ["a", "b", "c", "d", "e"].into_iter().take(count).map(String::from).collect();
+            let warning = lost_blends_warning(&lost).unwrap();
+            assert!(warning.contains(listed), "{warning}");
+        }
+    }
 }

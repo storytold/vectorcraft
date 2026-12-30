@@ -6,6 +6,7 @@ use craft::imaging::ui::adjust::{AdjustField, AdjustSliders, AdjustTrack};
 use craft::imaging::ui::{Curve, CurveEditor};
 use craft::theme::Srgba;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind};
@@ -15,11 +16,11 @@ use craft::ui::text::TextField;
 use egui::{Color32, Response, Ui};
 use serde_json::Value;
 use vectorcraft_color::hsb_to_rgb;
-use vectorcraft_effects::addons::duotone::tone_curve_points;
-use vectorcraft_effects::{curve_at, curve_points, default_params};
+use vectorcraft_effects::{CURVE_POINT_LIMIT, curve_at, curve_points, default_params, normalized_curve_points};
 
 // PLAN: assumed `EffectCx` is declared in `effect_params.rs` (ef.C3, effects-w4).
 use super::effect_params::{EffectCx, own_choices};
+use super::set_rules::set_number_in;
 
 /// A slider of a colour adjustment dialog: (effect, field, label, range, rail colour at 0..1).
 type Slider = (&'static str, &'static str, &'static str, (f64, f64), fn(f32) -> Color32);
@@ -121,7 +122,7 @@ pub(crate) fn params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
         rows.push(Param::new("channel", tl!("Channel"), ParamKind::choice(options, None)));
     }
     if fields.contains(CURVE_ROW) {
-        rows.push(curve_row(255, CURVE_ROW));
+        rows.push(curve_row());
     }
     if fields.contains("color") {
         rows.push(Param::new("color", tl!("Color"), ParamKind::color(None)));
@@ -137,6 +138,13 @@ pub(crate) fn params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     rows
 }
 
+/// Sets a slider from outside the table: a number in the slider's range. A field name is in [`SLIDERS`] once.
+fn set_slider(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    let slider = SLIDERS.iter().find(|(_, field, ..)| *field == key);
+    let &(_, _, _, range, _) = slider.ok_or_else(|| FieldRefusal::Unknown.message(key))?;
+    set_number_in(fields, key, &value, range)
+}
+
 /// The slider table as one row over the `table`'s keys, which it reads and writes as numbers.
 fn sliders_row(table: Vec<AdjustField>) -> Param {
     Param::custom(SLIDERS_ROW, tl!("Adjustments"), move |ui, fields, _| {
@@ -149,14 +157,39 @@ fn sliders_row(table: Vec<AdjustField>) -> Param {
         }
         edit.response.clone()
     })
+    .on_set(set_slider)
     .full_width()
 }
 
-/// The points of a curve of `levels` levels (0..1 each) from its stored value: the effect's own
-/// reader of that scale.
-// PLAN: the effects crate exports no reader of a given scale (`curve_points_on` is private to it); the two scales the dialogs use pick their exported reader.
-fn curve_points_of(levels: u32, value: Option<&Value>) -> Vec<(f32, f32)> {
-    if levels == 100 { tone_curve_points(value) } else { curve_points(value) }
+/// Whether the curve fits the point limit and scale and has at least two distinct inputs after normalization.
+pub(crate) fn readable_curve(value: &Value, scale: f64, limit: usize) -> bool {
+    let in_scale = |n| (0.0..=scale).contains(&n);
+    let number = |text: &str| text.trim().parse::<f64>().is_ok_and(in_scale);
+    let readable = match value {
+        Value::String(text) => text
+            .split(|c: char| c.is_whitespace() || c == ';')
+            .filter(|pair| !pair.is_empty())
+            .enumerate()
+            .all(|(i, pair)| i < limit && pair.split_once(',').is_some_and(|(x, y)| number(x) && number(y))),
+        Value::Array(points) => {
+            let point = |xy: &Value| xy.as_array().is_some_and(|xy| xy.len() == 2 && xy.iter().all(|n| n.as_f64().is_some_and(in_scale)));
+            points.len() <= limit && points.iter().all(point)
+        }
+        _ => false,
+    };
+    readable && normalized_curve_points(Some(value), scale, limit).len() >= 2
+}
+
+/// Sets the Curves points from outside the row. A null value gives the identity line.
+fn set_curve(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if !value.is_null() && !readable_curve(&value, 255.0, CURVE_POINT_LIMIT) {
+        return Err(format!(
+            "{}: it takes two or more points as \"x,y x,y\" or [x, y] pairs, with distinct inputs on the 0 to 255 scale and at most {CURVE_POINT_LIMIT} points",
+            FieldRefusal::Rejects(&value).message(key)
+        ));
+    }
+    fields.set(key, FieldValue::Json(value));
+    Ok(())
 }
 
 /// Curve points in level units as the `"x,y x,y …"` text of the effect's `points` and `curve` parameters.
@@ -164,26 +197,24 @@ fn points_text(pts: impl IntoIterator<Item = [f32; 2]>) -> String {
     pts.into_iter().map(|[x, y]| format!("{},{}", x.round(), y.round())).collect::<Vec<_>>().join(" ")
 }
 
-/// A curve row over the points text under `key`, on a scale of 0..`levels`: the graph and the points
-/// as text. Curves' (255) and, through [`curve_body`], each Duotone tone's (100).
-pub(crate) fn curve_row(levels: u32, key: &str) -> Param {
-    let key = key.to_owned();
-    let at = key.clone();
-    Param::custom(key, tl!("Curve"), move |ui, fields, _| {
-        let pts = curve_points_of(levels, json_value(fields, &at).as_ref());
-        let (response, text) = curve_body(ui, levels, &pts);
+/// The Curves graph and its points as text, on a scale of 0 to 255.
+fn curve_row() -> Param {
+    Param::custom(CURVE_ROW, tl!("Curve"), |ui, fields, _| {
+        let pts = curve_points(json_value(fields, CURVE_ROW).as_ref());
+        let (response, text) = curve_body(ui, 255, CURVE_POINT_LIMIT, &pts);
         if let Some(text) = text {
-            fields.set(at.as_str(), FieldValue::Text(text));
+            fields.set(CURVE_ROW, FieldValue::Text(text));
         }
         response
     })
+    .on_set(set_curve)
     .full_width()
 }
 
 /// The graph of the curve through `pts` (0..1 each; input across, output up) on a scale of 0..`levels`
-/// and its points as text. Returns the body's response and the new points text when the graph or
-/// the text was edited. The graph draws the curve the effect applies.
-pub(crate) fn curve_body(ui: &mut Ui, levels: u32, pts: &[(f32, f32)]) -> (Response, Option<String>) {
+/// and its points as text. Returns the body's response and the new points text after a graph edit or a text
+/// edit that fits the scale and point limit. The graph draws the curve the effect applies.
+pub(crate) fn curve_body(ui: &mut Ui, levels: u32, limit: usize, pts: &[(f32, f32)]) -> (Response, Option<String>) {
     let scale = levels.max(1) as f32;
     let curve = Curve::smooth(pts.iter().map(|&(x, y)| [(x * scale).round(), (y * scale).round()]).collect());
     let text = points_text(pts.iter().map(|&(x, y)| [x * scale, y * scale]));
@@ -203,7 +234,10 @@ pub(crate) fn curve_body(ui: &mut Ui, levels: u32, pts: &[(f32, f32)]) -> (Respo
             edited = Some(points_text(points.iter().copied()));
         }
         Field::new(tl!("Points")).show(ui, |ui, _| {
-            if let Some(typed) = TextField::new(tl!("Points"), Bind::given(text.clone())).id_salt("points").show(ui).events.landed() {
+            let shown = TextField::new(tl!("Points"), Bind::given(text.clone())).id_salt("points").show(ui);
+            if let Some(typed) = shown.events.landed()
+                && readable_curve(&Value::String(typed.clone()), f64::from(levels.max(1)), limit)
+            {
                 edited = Some(typed.clone());
             }
         });
@@ -223,12 +257,12 @@ pub mod testing {
     pub const SLIDERS: [Slider; 12] = super::SLIDERS;
 
     /// `curve_body` of this module.
-    pub fn curve_body(ui: &mut Ui, levels: u32, pts: &[(f32, f32)]) -> (Response, Option<String>) {
-        super::curve_body(ui, levels, pts)
+    pub fn curve_body(ui: &mut Ui, levels: u32, limit: usize, pts: &[(f32, f32)]) -> (Response, Option<String>) {
+        super::curve_body(ui, levels, limit, pts)
     }
 
-    /// `curve_points_of` of this module.
+    /// The points of a curve of `levels` levels (0..1 each): the effect's own reader of that scale.
     pub fn curve_points_of(levels: u32, value: Option<&Value>) -> Vec<(f32, f32)> {
-        super::curve_points_of(levels, value)
+        if levels == 100 { vectorcraft_effects::addons::duotone::tone_curve_points(value) } else { super::curve_points(value) }
     }
 }

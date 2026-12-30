@@ -1,23 +1,33 @@
-use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, made_up, only_clips, rule, uncut, unique_name, without_ids};
+use super::convert::{CLIP_NOT_CUT, aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, made_up, rule, uncut, unique_name, without_ids};
+use super::filter_budget::{Count, Outcomes, Past};
 use super::layers::{Background, filter_names};
+use super::note_kind::APPROXIMATED_FILTER;
 use super::prepass::{Label, UNCLIPPED, link};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, Dash, FillLayer, FillRule, Gradient, GradientGeom, GradientKind, GradientPaint,
     ImageBlob, ImageObject, Importer, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect, Reuse,
     StrokeLayer, Vec2, fnv1a, fx, shapes, text, uneven_stroke, vector_effect,
 };
-use crate::SvgError;
 use crate::export::KnockoutMark;
+use crate::{SvgError, chunks};
 use craft_svg::tree::usvg;
 use kurbo::BezPath;
 use std::collections::HashSet;
 use vectorcraft_color::GradientSpread;
+use vectorcraft_doc::SymbolBoxes;
 
 /// How many clip paths deep (`<clipPath clip-path>`) an object's clip is read.
 const MAX_CLIP_NEST: usize = 16;
 
+/// How many filters before the last one of an object cut what they paint at their regions. Each cut nests
+/// the art two groups deeper, and a document holds [`vectorcraft_doc::MAX_DEPTH`] levels.
+const MAX_STEP_CUTS: usize = 4;
+
 /// The warning for images whose pixels can't be read ([`Importer::with_pixels_checked`]).
 const UNREADABLE_PIXELS: &str = "images can't be shown: their pixels can't be read, and the files may be damaged";
+
+/// The warning for images that the renderer draws at no size ([`Importer::past_decode_limit`]).
+const TOO_LARGE_TO_DRAW: &str = "images can't be shown: they are too large to draw";
 
 /// Points per inch.
 pub(crate) const PT_PER_IN: f64 = 72.0;
@@ -26,11 +36,13 @@ pub(crate) const PT_PER_IN: f64 = 72.0;
 pub(super) const CSS_PX_PER_IN: f64 = 96.0;
 
 /// A `<symbol>` made a symbol: its name, its art with no object ids (what each `<use>` has to show
-/// to be an instance of it) and the instance transforms the art can stand for.
+/// to be an instance of it), the instance transforms the art can stand for and whether the filters of its
+/// objects fitted ([`super::filter_budget`]).
 pub(super) struct SymbolMade {
     name: String,
     art: Node,
     reuse: Reuse,
+    filters: Outcomes,
 }
 
 /// The image key of a linked image of the file at `path` that shows `bytes` (the file's pixels or
@@ -60,9 +72,26 @@ fn image_pixel_size(bytes: &[u8], image: &usvg::Image) -> (u32, u32) {
     (size.width().round().max(1.0) as u32, size.height().round().max(1.0) as u32)
 }
 
+/// What a warning about the filter of group `g`, called `label`, names. usvg wraps a filtered element
+/// in a group of its own: the element is named then.
+fn filtered_label(g: &usvg::Group, label: &str) -> String {
+    match g.children() {
+        [usvg::Node::Group(_)] | [] => label.to_string(),
+        [one] if made_up(g.id()) || g.id().is_empty() => {
+            if one.id().is_empty() || made_up(one.id()) {
+                "an object".to_string()
+            } else {
+                format!("'{}'", one.id())
+            }
+        }
+        _ => label.to_string(),
+    }
+}
+
 /// Does making the paints of `n` white ([`vectorcraft_doc::node::whiten`]) make all it draws white?
-/// Images, patterns, symbols, type (it may have color glyphs) and effects keep their colors, and
-/// some blend modes make white art dark.
+/// Images, patterns, symbols, type (it may have color glyphs) and effects other than shadows and
+/// glows can keep their colors, so art with any effect counts as one that does. Some blend modes
+/// make white art dark.
 fn can_whiten(n: &Node) -> bool {
     let kind = match &n.kind {
         NodeKind::Group { children, .. } => children.iter().all(|c| can_whiten(c)),
@@ -72,6 +101,67 @@ fn can_whiten(n: &Node) -> bool {
     kind && n.blend == BlendMode::Normal
         && n.appearance.effects.is_empty()
         && n.appearance.items.iter().all(|i| !matches!(i.paint(), Paint::Pattern { .. }))
+}
+
+/// Finds clip groups with effects of their own and filters wrapped around translucent children.
+/// The search stops at clip groups.
+fn has_retained_filter(n: &Node) -> bool {
+    let NodeKind::Group { children, clip } = &n.kind else { return false };
+    if *clip {
+        return !n.appearance.effects.is_empty();
+    }
+    (!n.appearance.effects.is_empty() && matches!(children.as_slice(), [c] if c.opacity != 1.0)) || children.iter().any(|c| has_retained_filter(c))
+}
+
+/// The region of a filter or a mask, in its user space.
+pub(super) fn region_rect(region: usvg::NonZeroRect) -> Rect {
+    Rect::new(region.left() as f64, region.top() as f64, region.right() as f64, region.bottom() as f64)
+}
+
+/// Does `painted` lie inside `region` (in the user space `ts` maps to the document)? True where `ts`
+/// flattens the region.
+fn fits_region(painted: Rect, region: usvg::NonZeroRect, ts: Affine) -> bool {
+    let r = region_rect(region);
+    let det = ts.determinant();
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return true;
+    }
+    let to_user = ts.inverse();
+    let eps = 1e-6 * (1.0 + r.width().max(r.height()));
+    [(painted.x0, painted.y0), (painted.x1, painted.y0), (painted.x1, painted.y1), (painted.x0, painted.y1)].into_iter().all(|(x, y)| {
+        let p = to_user * Point::new(x, y);
+        p.x >= r.x0 - eps && p.x <= r.x1 + eps && p.y >= r.y0 - eps && p.y <= r.y1 + eps
+    })
+}
+
+/// Bounds for a filter or mask region check. When measuring a retained translucent branch,
+/// grow the children's paint before applying the reach of the effects on their parent.
+fn region_painted_bounds(n: &Node, symbols: &SymbolBoxes, glow_grow: f64, include_descendants: bool) -> Option<Rect> {
+    let bounds = if include_descendants && matches!(n.kind, NodeKind::Group { clip: false, .. }) {
+        let members = n.editing_children().iter().map(|c| (c.as_ref(), region_painted_bounds(c, symbols, glow_grow, true)));
+        n.visual_of_measured_members(members, Some(symbols))
+    } else {
+        n.visual_bounds_with(symbols)
+    }?;
+    Some(effects_painted_bounds(&n.appearance.effects, bounds, glow_grow))
+}
+
+/// What `effects` paint, in order, over art that paints inside `bounds`.
+fn effects_painted_bounds(effects: &[vectorcraft_doc::Effect], bounds: Rect, glow_grow: f64) -> Rect {
+    use vectorcraft_effects::RasterFx;
+    // As for export filter regions, an Outer Glow grows by a quarter of a raster pixel first.
+    let pad = |effect: &RasterFx, bounds| effect.outset(bounds) + if matches!(effect, RasterFx::OuterGlow { .. }) { glow_grow } else { 0.0 };
+    vectorcraft_effects::raster_effects(effects).iter().fold(bounds, |painted, effect| match effect {
+        RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } if *opacity == 0.0 => painted,
+        RasterFx::DropShadow { dx, dy, blur, .. } => {
+            let reach = 1.5 * blur;
+            painted.union((painted + Vec2::new(*dx, *dy)).inflate(reach, reach))
+        }
+        _ => {
+            let reach = pad(effect, painted);
+            painted.inflate(reach, reach)
+        }
+    })
 }
 
 impl Importer {
@@ -126,7 +216,7 @@ impl Importer {
     /// The mark our export left on `g` ([`crate::export::KNOCKOUT`]): by its id, or in a symbol by
     /// that of the mask that stands for it ([`super::prepass::prepass`]).
     fn knockout_mark(&self, g: &usvg::Group) -> Option<KnockoutMark> {
-        self.knockouts.get(g.id()).or_else(|| self.knockouts.get(g.mask()?.id())).copied()
+        self.knockouts.get(g.id()).or_else(|| self.knockouts.get(self.mask(g)?.id())).copied()
     }
 
     /// Whether `g` is a knockout group our export marked.
@@ -134,14 +224,25 @@ impl Importer {
         matches!(self.knockout_mark(g), Some(KnockoutMark::Group { .. }))
     }
 
+    /// Whether our export marked `g` as a neutral group whose members are elements of the knockout
+    /// group around it.
+    fn passes_knockout_through(&self, g: &usvg::Group) -> bool {
+        self.knockout_mark(g) == Some(KnockoutMark::Neutral)
+    }
+
+    /// Whether the members of `g` are elements of a knockout group: `g` itself, or the one around it.
+    fn holds_elements(&self, g: &usvg::Group) -> bool {
+        self.knocks_out(g) || self.passes_knockout_through(g)
+    }
+
     /// Whether `g`, which has no name, stays a group around its one object: with `data-*` or event
-    /// attributes of its own, as a knockout group, or when it is hidden and so is the object
-    /// (`holds_hidden`), each by itself. An `<a>` is no group: export hides it with the object it is
-    /// around, which takes its link.
+    /// attributes of its own, as a knockout group or one that its members knock out through, or when it
+    /// is hidden and so is the object (`holds_hidden`), each by itself. An `<a>` is no group: export
+    /// hides it with the object it is around, which takes its link.
     fn stays_a_group(&self, g: &usvg::Group, holds_hidden: bool) -> bool {
         let id = g.id();
         let both_hidden = holds_hidden && self.hidden.contains(id) && !self.links.contains_key(id);
-        self.data.contains_key(id) || self.events.contains_key(id) || self.knocks_out(g) || both_hidden
+        self.data.contains_key(id) || self.events.contains_key(id) || self.holds_elements(g) || both_hidden
     }
 
     /// The own setting to isolate blending that our export recorded on `g`, a part of a knockout
@@ -149,7 +250,7 @@ impl Importer {
     fn marked_isolation(&self, g: &usvg::Group) -> Option<bool> {
         match self.knockout_mark(g)? {
             KnockoutMark::Group { isolate } => Some(isolate),
-            KnockoutMark::Clip => Some(false),
+            KnockoutMark::Clip | KnockoutMark::Neutral => Some(false),
             KnockoutMark::Element => None,
         }
     }
@@ -162,7 +263,7 @@ impl Importer {
 
     /// The opacity mask of `g` ([`Self::opacity_mask`]), unless its mask only stands for a mark.
     fn mask_of(&mut self, g: &usvg::Group, ts: Affine, label: &str) -> Option<Box<vectorcraft_doc::OpacityMask>> {
-        let mask = g.mask().filter(|m| !self.knockouts.contains_key(m.id()))?;
+        let mask = self.mask(g).filter(|m| !self.knockouts.contains_key(m.id()))?;
         self.opacity_mask(mask, ts, label)
     }
 
@@ -174,14 +275,18 @@ impl Importer {
     /// Whether export wrote `g` only to draw the elements in it as a knockout group does: through a
     /// mask marked `knockout` ([`crate::export::MASK_FLAGS`]), or isolated from those below.
     fn wraps_elements(&self, g: &usvg::Group) -> bool {
-        self.knockout_mark(g) == Some(KnockoutMark::Element) || g.mask().and_then(|m| self.mask_flags.get(m.id())).is_some_and(|f| f.knockout)
+        self.knockout_mark(g) == Some(KnockoutMark::Element) || self.mask(g).and_then(|m| self.mask_flags.get(m.id())).is_some_and(|f| f.knockout)
     }
 
-    /// The children of `g`, in order. In a knockout group ([`Self::knocks_out`]), those of the
+    /// The children of `g`, in order. In a knockout group ([`Self::holds_elements`]), those of the
     /// groups around its elements ([`Self::wraps_elements`]) take their place, each with the blend
     /// mode that its group has instead of it (Normal for none): such a group holds one element.
+    /// A layer with a synthetic empty clip has no members to convert.
     fn members<'g>(&self, g: &'g usvg::Group) -> Vec<(&'g usvg::Node, BlendMode)> {
-        if !self.knocks_out(g) {
+        if g.clip_path().is_some_and(|cp| self.is_empty_layer_clip(cp)) {
+            return vec![];
+        }
+        if !self.holds_elements(g) {
             return g.children().iter().map(|c| (c, BlendMode::Normal)).collect();
         }
         let mut out = vec![];
@@ -206,12 +311,13 @@ impl Importer {
         if self.error.is_some() {
             return vec![];
         }
-        let knockout = self.knocks_out(g);
+        let holds_elements = self.holds_elements(g);
         let mut out = Vec::new();
         for (c, mode) in self.members(g) {
             if self.error.is_some() {
                 break;
             }
+            let is_element = holds_elements && !matches!(c, usvg::Node::Group(c) if self.passes_knockout_through(c));
             if let Some(mut node) = self.node(c, acc) {
                 if mode != BlendMode::Normal {
                     // A group with one member came as that member, which keeps a blend mode of its own.
@@ -222,8 +328,9 @@ impl Importer {
                     node.blend = mode;
                 }
                 // A neutral group would knock out too, and a plain one pass its members through as
-                // elements: each child of `g` is one element, its members drawn as the file does.
-                if knockout && matches!(node.kind, NodeKind::Group { .. }) && node.knockout == Knockout::Neutral {
+                // elements: each child of `g` is one element, its members drawn as the file does, but for
+                // one marked to pass them through.
+                if is_element && matches!(node.kind, NodeKind::Group { .. }) && node.knockout == Knockout::Neutral {
                     node.knockout = Knockout::Off;
                 }
                 out.push(Arc::new(node));
@@ -318,14 +425,135 @@ impl Importer {
         }
     }
 
-    /// The clip path of `g`, unless it only marks the group ([`UNCLIPPED`]).
+    /// The clip path of `g`, unless it only marks the group ([`UNCLIPPED`], [`Self::marks_link`]).
     pub(super) fn clip<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::ClipPath> {
-        g.clip_path().filter(|cp| cp.id() != UNCLIPPED)
+        g.clip_path().filter(|cp| self.clips(cp))
     }
 
-    /// Does group `g` leave its art as it is, but for a transform?
+    fn clips(&self, cp: &usvg::ClipPath) -> bool {
+        cp.id() != UNCLIPPED && !self.marks_link(cp.id())
+    }
+
+    fn is_empty_layer_clip(&self, cp: &usvg::ClipPath) -> bool {
+        self.empty_layer_clip.as_deref() == Some(cp.id())
+    }
+
+    /// The mask of `g`, unless it only marks a link.
+    fn mask<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Mask> {
+        g.mask().filter(|m| !self.marks_link(m.id()))
+    }
+
+    /// Does group `g` leave its art as it is, but for a clip path?
+    pub(super) fn only_clips(&self, g: &usvg::Group) -> bool {
+        self.mask(g).is_none() && g.filters().is_empty() && g.opacity().get() >= 1.0 && g.blend_mode() == usvg::BlendMode::Normal
+    }
+
+    /// The group that supplies a top-level layer's identity. An unnamed effect wrapper can
+    /// supply the appearance of a marked layer when it folds into that layer.
+    pub(super) fn reads_as_layer<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Group> {
+        if self.sublayers.contains(g.id()) && g.filters().is_empty() || !g.id().is_empty() && !made_up(g.id()) && self.only_clips(g) {
+            return Some(g);
+        }
+        self.wrapped_top_layer(g)
+    }
+
+    /// The marked layer inside a chain of single-child wrappers.
+    fn wrapped_top_layer<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Group> {
+        let mut inner = g;
+        let (mut filtered, mut masked) = (false, false);
+        while !self.sublayers.contains(inner.id()) {
+            let child = self.only_group(inner)?;
+            if !self.layer_wrapper(inner) {
+                return None;
+            }
+            if self.mask(inner).is_some() {
+                if masked || filtered || !self.mask_layer_wrapper(inner) {
+                    return None;
+                }
+                masked = true;
+            }
+            filtered |= !inner.filters().is_empty();
+            if (filtered && child.opacity().get() != 1.0) || child.blend_mode() != usvg::BlendMode::Normal {
+                return None;
+            }
+            inner = child;
+        }
+        ((filtered || masked) && self.mask(inner).is_none() && inner.filters().is_empty()).then_some(inner)
+    }
+
+    /// Keep marked layers that saved guides name by number. Top-level layer conversion keeps empty layers itself.
+    pub(super) fn reserve_guide_marks(&mut self, marks: HashSet<&str>) {
+        self.guide_layers.extend(
+            self.guide_marks.iter().filter(|(id, mark)| self.sublayers.contains(*id) && marks.contains(mark.as_str())).map(|(id, _)| id.clone()),
+        );
+    }
+
+    /// Note `node`, made of element `id`, for the guides that name the element by its number. The last
+    /// one noted counts: a top-level layer is noted after the group in it that holds the element.
+    pub(super) fn note_guide_layer(&mut self, id: &str, node: NodeId) {
+        if let Some(mark) = self.guide_marks.get(id) {
+            self.marked_layers.insert(mark.clone(), node);
+        }
+    }
+
+    /// An unnamed group with no clip, link or metadata of its own.
+    fn layer_wrapper(&self, g: &usvg::Group) -> bool {
+        let id = g.id();
+        (id.is_empty() || made_up(id))
+            && !self.sublayers.contains(id)
+            && self.clip(g).is_none()
+            && self.url_of(g).is_none()
+            && !self.uses.contains_key(id)
+            && !self.hidden.contains(id)
+            && self.text_slot(g).is_none()
+            && !self.foreign.contains_key(id)
+            && !self.stays_a_group(g, false)
+            && self.knockout_mark(g).is_none()
+            && !self.wraps_elements(g)
+    }
+
+    /// A wrapper that applies an opacity mask, a blend mode and a transform. A blend-through
+    /// marker uses a synthetic clip path that [`Self::clip`] ignores.
+    fn mask_layer_wrapper(&self, g: &usvg::Group) -> bool {
+        self.layer_wrapper(g)
+            && self.mask(g).is_some()
+            && g.filters().is_empty()
+            && g.opacity().get() == 1.0
+            && !self.is_set_to_isolate(g)
+            && self.only_group(g).is_some()
+    }
+
+    /// The group in `g`, when `g` holds nothing else but paths that import leaves out. Export writes
+    /// such a path beside a masked object to widen its box.
+    fn only_group<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Group> {
+        let mut kept = g.children().iter().filter(|c| !matches!(c, usvg::Node::Path(p) if self.leaves_out(p)));
+        match (kept.next(), kept.next()) {
+            (Some(usvg::Node::Group(only)), None) => Some(only),
+            _ => None,
+        }
+    }
+
+    /// Whether import makes no object of path `p`. usvg calls a path without fill and stroke
+    /// invisible. Files use such paths as frames and guides, so only the ones our export marked are
+    /// objects.
+    fn leaves_out(&self, p: &usvg::Path) -> bool {
+        !p.is_visible() && !(p.fill().is_none() && p.stroke().is_none() && self.unpainted.contains(p.id()))
+    }
+
+    /// Does the clip path or mask with this id only mark the `<a>` it is on ([`super::prepass::prepass`])?
+    fn marks_link(&self, id: &str) -> bool {
+        made_up(id) && self.links.contains_key(id)
+    }
+
+    /// The URL group `g`, an `<a>`, links to: by its id, or by that of its mark where a `<use>` shows it.
+    fn url_of(&self, g: &usvg::Group) -> Option<&String> {
+        let marks = [g.clip_path().map(|cp| cp.id()), g.mask().map(|m| m.id())];
+        self.links.get(g.id()).or_else(|| marks.into_iter().flatten().filter(|id| made_up(id)).find_map(|id| self.links.get(id)))
+    }
+
+    /// Does group `g` leave its art as it is, but for a transform, and link nowhere?
     fn is_plain(&self, g: &usvg::Group) -> bool {
-        self.clip(g).is_none() && only_clips(g)
+        self.clip(g).is_none() && self.only_clips(g) && self.url_of(g).is_none()
     }
 
     /// Does SVG isolate group `g` for another reason than its `isolation` property
@@ -343,7 +571,7 @@ impl Importer {
             !made || self.clip_paths.contains(cp.id()) || !cp.transform().is_identity()
         };
         let is_marked = g.clip_path().is_some_and(|cp| self.mixing.contains(cp.id()));
-        !is_marked && (!only_clips(g) || g.clip_path().is_some_and(is_own))
+        !is_marked && (!self.only_clips(g) || self.clip(g).is_some_and(is_own))
     }
 
     /// Does something in `g` blend with the art below `g`, unless `g` is isolated?
@@ -366,17 +594,17 @@ impl Importer {
     }
 
     /// A marked group exposed by folding unnamed single-child wrappers, with the resulting blend
-    /// mode and whether the result is hidden: two non-normal blends keep their intervening group,
-    /// and so do two hidden groups ([`Self::stays_a_group`]).
-    fn exposed_sublayer<'g>(&self, g: &'g usvg::Group, names: &HashSet<&str>) -> Option<(&'g usvg::Group, usvg::BlendMode, bool)> {
+    /// mode, opacity, visibility and whether it has a mask.
+    fn exposed_sublayer<'g>(&self, g: &'g usvg::Group, names: &HashSet<&str>) -> Option<(&'g usvg::Group, usvg::BlendMode, f32, bool, bool)> {
         let is_hidden = self.hidden.contains(g.id());
-        if self.filter_clips.contains(&(g as *const usvg::Group as usize)) {
+        let at = g as *const usvg::Group as usize;
+        if self.filter_wrappers.contains(&at) {
             return None;
         }
         if self.sublayers.contains(g.id()) {
-            return Some((g, g.blend_mode(), is_hidden));
+            return Some((g, g.blend_mode(), g.opacity().get(), is_hidden, self.mask(g).is_some()));
         }
-        if !(g.id().is_empty() || made_up(g.id())) || self.clip(g).is_some() || g.mask().is_some() || self.text_slot(g).is_some() {
+        if !(g.id().is_empty() || made_up(g.id())) || self.clip(g).is_some() || self.text_slot(g).is_some() {
             return None;
         }
         // Conversion removes empty branches before testing for a single child. Only
@@ -386,14 +614,20 @@ impl Importer {
         if children.next().is_some() {
             return None;
         }
-        let (layer, child_blend, holds_hidden) = self.exposed_sublayer(child, names)?;
+        let (layer, child_blend, child_opacity, holds_hidden, child_masked) = self.exposed_sublayer(child, names)?;
+        let masked = self.mask(g).is_some();
+        if masked && (!self.mask_layer_wrapper(g) || child_masked || child_blend != usvg::BlendMode::Normal) {
+            return None;
+        }
         if self.stays_a_group(g, holds_hidden)
             || child_blend != usvg::BlendMode::Normal && (g.blend_mode() != usvg::BlendMode::Normal || self.is_set_to_isolate(g) || self.isolates(g))
-            || !g.filters().is_empty() && (child_blend != usvg::BlendMode::Normal || layer.mask().is_some())
+            || !g.filters().is_empty() && (child_blend != usvg::BlendMode::Normal || child_masked)
+            || child_opacity != 1.0 && self.imported_filters.contains(&at)
         {
             return None;
         }
-        Some((layer, if g.blend_mode() == usvg::BlendMode::Normal { child_blend } else { g.blend_mode() }, is_hidden || holds_hidden))
+        let blend = if g.blend_mode() == usvg::BlendMode::Normal { child_blend } else { g.blend_mode() };
+        Some((layer, blend, child_opacity * g.opacity().get(), is_hidden || holds_hidden, masked || child_masked))
     }
 
     /// Empty groups disappear unless reserved or still needed by a guide. Clipping
@@ -408,7 +642,8 @@ impl Importer {
                     && g.children().iter().all(|c| self.discarded_guide_sibling(c, names))
             }
             usvg::Node::Text(_) => true,
-            _ => false,
+            usvg::Node::Path(p) => self.leaves_out(p),
+            usvg::Node::Image(_) => false,
         }
     }
 
@@ -429,10 +664,9 @@ impl Importer {
         }
     }
 
-    /// Observe filter wrappers through conversion before reserving empty destinations. Empty
-    /// groups have no painted bounds, so retaining them cannot introduce a region clip. Use the
-    /// same conversion and bounds checks as the final pass, including effects and transforms.
-    pub(super) fn discover_filter_clips(
+    /// Observe imported filters and the wrappers they keep before reserving empty destinations.
+    /// Use the same conversion and bounds checks as the final pass, including effects and transforms.
+    pub(super) fn discover_filter_wrappers(
         &mut self,
         art: &[usvg::Node],
         base: Affine,
@@ -450,29 +684,37 @@ impl Importer {
         if names.is_empty() || self.filter_sources.is_empty() || !needed(self, art, names, false) {
             return Ok(());
         }
+        self.observe_filters(|im| {
+            for c in art {
+                if let usvg::Node::Group(g) = c
+                    && is_layer(im, c)
+                    && im.reads_as_layer(g).is_some_and(|layer| std::ptr::eq(layer, &**g))
+                {
+                    drop(im.children(g, base * aff(g.transform())));
+                } else {
+                    drop(im.node(c, base));
+                }
+            }
+        })
+    }
+
+    /// Convert art to observe filter wrappers without retaining the converted objects.
+    fn observe_filters(&mut self, convert: impl FnOnce(&mut Self)) -> Result<(), SvgError> {
         let doc = self.doc.clone();
         let warnings = self.warnings.len();
         let converted_nodes = self.converted_nodes;
         // The real import reads the pixels ([`Self::read_blob`]).
         self.discovering = true;
-        let held = self.files.held_by_objects();
-        for c in art {
-            if is_layer(self, c) {
-                if let usvg::Node::Group(g) = c {
-                    drop(self.children(g, base * aff(g.transform())));
-                }
-            } else {
-                drop(self.node(c, base));
-            }
-        }
-        // Only the observed wrappers survive this pass. Restore allocation, assets and naming
+        let filter_budget = std::mem::take(&mut self.filter_budget);
+        convert(self);
+        // Only the filter observations survive this pass. Restore allocation, assets and naming
         // so the real import charges each object once and retains its original finding order.
         self.doc = doc;
         self.warnings.truncate(warnings);
         self.uneven = uneven_stroke::Uneven::default();
         self.converted_nodes = converted_nodes;
         self.discovering = false;
-        self.files.set_held_by_objects(held);
+        self.filter_budget = filter_budget;
         self.patterns.clear();
         self.symbols.clear();
         self.symbol_names.clear();
@@ -482,6 +724,7 @@ impl Importer {
         self.image_keys.clear();
         self.hidden_images.clear();
         self.sublayer_groups.clear();
+        self.marked_layers.clear();
         self.found.clear();
         self.nested_svg_images = 0;
         match self.error.take() {
@@ -522,7 +765,7 @@ impl Importer {
         if self.error.is_some() {
             return None;
         }
-        let url = self.links.get(g.id()).cloned();
+        let url = self.url_of(g).cloned();
         let mut n = match self.instance(g, acc) {
             Some(n) => n,
             None => {
@@ -569,8 +812,8 @@ impl Importer {
     /// the symbol's art, placed by `xf`.
     fn instance_of(&mut self, sym: &str, g: &usvg::Group, inner: &usvg::Group, ts: Affine, xf: Affine) -> Option<Node> {
         let outer = self.uneven.enter_symbol(xf);
-        let comparing = self.symbols.contains_key(sym);
-        let mut kids = self.shared_children(inner, Affine::IDENTITY, comparing);
+        let count = self.symbols.get(sym).map_or_else(|| Count::Noted(vec![]), |made| Count::compared(&made.filters));
+        let (mut kids, count) = self.shared_children(inner, Affine::IDENTITY, count);
         self.uneven.leave(outer);
         let art = match kids.len() {
             0 => return None,
@@ -578,7 +821,7 @@ impl Importer {
             _ => self.named("", NodeKind::Group { children: kids, clip: false })?,
         };
         // usvg clips a `<use>` of a symbol to its viewport: that only counts when it cuts the art.
-        let whole = self.clip(g).is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m)));
+        let whole = self.clip(g).is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m), &|cp| self.clips(cp)));
         let name = match self.symbols.get(sym) {
             Some(made) if whole && made.art == without_ids(&art) && made.reuse.allows(xf) => made.name.clone(),
             Some(_) => return None,
@@ -590,7 +833,7 @@ impl Importer {
                 let find = |n: &str| names.get(n).and_then(|&i| doc.symbols.get(i)).filter(|s| s.name == n);
                 let reuse = Reuse::of(doc, &find, &art);
                 self.symbol_names.insert(name.clone(), self.doc.symbols.len());
-                let made = SymbolMade { name: name.clone(), art: without_ids(&art), reuse };
+                let made = SymbolMade { name: name.clone(), art: without_ids(&art), reuse, filters: count.outcomes() };
                 self.doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
                 self.symbols.insert(sym.to_string(), made);
                 if !whole || !reuse.allows(xf) {
@@ -600,7 +843,7 @@ impl Importer {
             }
         };
         let label = if made_up(g.id()) { "a symbol instance".to_string() } else { format!("'{}'", g.id()) };
-        let mask = g.mask().and_then(|m| self.opacity_mask(m, ts, &label));
+        let mask = self.mask(g).and_then(|m| self.opacity_mask(m, ts, &label));
         let mut n = self.named(g.id(), NodeKind::SymbolInstance { symbol: name, xf })?;
         n.opacity = g.opacity().get();
         n.blend = blend(g.blend_mode());
@@ -707,51 +950,47 @@ impl Importer {
         // filter would run each time the mask is drawn (#14052). Not in the art of a symbol or a
         // pattern the mask shows ([`Self::shared_children`]).
         let (white, ready) = match g.filters() {
-            [f] if self.in_mask && !is_text && fx::whitens(f) => self.white_children(g, f, ts).map(|(white, children)| (white, Some(children)))?,
+            [f] if self.in_mask.is_some() && !is_text && fx::whitens(f) => {
+                self.white_children(g, f, ts).map(|(white, children)| (white, Some(children)))?
+            }
             _ => (false, None),
         };
-        let effects = if white { vec![] } else { self.filter_effects(g, ts, &label) };
-        let mut children = match text.or(ready) {
+        let steps = if white { vec![] } else { self.filter_effects(g, ts, &label) };
+        // An empty candidate disappears in this pass. Record the filter before that so guide
+        // discovery can tell whether the wrapper would fold if the child were reserved.
+        if self.discovering && id.is_empty() && !is_text && steps.iter().any(Option::is_some) {
+            self.imported_filters.insert(g as *const usvg::Group as usize);
+        }
+        let children = match text.or(ready) {
             Some(c) => c,
             None => self.children(g, ts),
         };
+        let (mut children, effects) = self.filter_steps(g, ts, &label, children, steps)?;
         let mut n = if let Some(cp) = self.clip(g) {
             // SVG filters before it clips: the effects go on the art inside the clip.
             if !effects.is_empty() {
                 let mut inner = self.named("", NodeKind::Group { children, clip: false })?;
-                inner.appearance.effects = effects.clone();
+                inner.appearance.effects = effects;
                 children = vec![Arc::new(inner)];
             }
-            let children = self.clipped(cp, ts, children, &label)?;
-            self.named(id, NodeKind::Group { children, clip: true })?
+            // A clip path with no shape shows nothing: only a reserved layer stays, empty.
+            let children = self.clipped(cp, ts, children, &label).or_else(|| self.guide_layers.contains(g.id()).then(Vec::new))?;
+            let clip = !children.is_empty();
+            self.named(id, NodeKind::Group { children, clip })?
         } else {
             if children.is_empty() && !self.guide_layers.contains(g.id()) {
                 return None;
             }
-            // An id-less wrapper around a single object (usvg adds these for opacity/transform on
-            // shapes): fold its opacity, blend and effects into the object (unless the object
-            // blends or masks before the effects, or the wrapper limits what it blends with). A text
-            // takes its own mask too.
-            if (is_text || id.is_empty() && mask.is_none() && !self.stays_a_group(g, children.iter().any(|c| !c.visible)))
-                && children.len() == 1
-                && (g.blend_mode() == usvg::BlendMode::Normal && !limits || children[0].blend == BlendMode::Normal)
-                && (effects.is_empty() || children[0].blend == BlendMode::Normal && children[0].extras().mask.is_none())
+            let filter_stays = !effects.is_empty() && children.len() == 1 && self.effects_stay_around(g, &effects, &children[0]);
+            if let [child] = children.as_slice()
+                && !filter_stays
+                && self.folds_group(g, child, is_text, mask.is_some(), !effects.is_empty(), limits)
                 && let Some(only) = children.pop()
             {
-                let mut c = Arc::unwrap_or_clone(only);
-                c.opacity *= g.opacity().get();
-                if g.blend_mode() != usvg::BlendMode::Normal {
-                    c.blend = blend(g.blend_mode());
-                }
-                c.isolate |= self.is_set_to_isolate(g) || limits;
-                if mask.is_some() {
-                    c.extras_mut().mask = mask;
-                }
-                // Even adding nothing would end the sharing of a compound path's appearance.
-                if !effects.is_empty() {
-                    c.appearance.effects.extend(effects);
-                }
-                return Some(c);
+                return Some(self.fold_group(g, only, mask, effects, limits));
+            }
+            if self.discovering && filter_stays && id.is_empty() && !is_text && !self.sublayers.contains(g.id()) {
+                self.filter_wrappers.insert(g as *const usvg::Group as usize);
             }
             let mut n = self.named(id, NodeKind::Group { children, clip: false })?;
             n.appearance.effects = effects;
@@ -764,49 +1003,101 @@ impl Importer {
         n.knockout = self.knockout_of(g);
         if !is_text && self.sublayers.contains(g.id()) {
             self.sublayer_groups.insert(n.id);
+            self.note_guide_layer(g.id(), n.id);
         }
         Some(n)
+    }
+
+    /// Whether `effects`, made of the filters of `g`, look different as the last effects of `only`, the one
+    /// object in `g`: it fades before them, or they start at its outline and it has a shadow, glow, blur or
+    /// Feather, which effects listed after it follow.
+    fn effects_stay_around(&self, g: &usvg::Group, effects: &[vectorcraft_doc::Effect], only: &Node) -> bool {
+        let from_outline = || effects.iter().all(|e| e.id != "svg.filter") && self.filter_metadata.start_at_outline(g.filters());
+        let reshaped = || vectorcraft_effects::paints_silhouette(false, &vectorcraft_effects::raster_effects(&only.appearance.effects));
+        only.opacity != 1.0 || from_outline() && reshaped()
+    }
+
+    /// Whether group `g` only wraps its one member `child` (usvg adds such groups for opacity or a
+    /// transform on a shape), so that `child` can take the opacity, blend mode and effects of `g`, those
+    /// that do not have to stay around it ([`Self::effects_stay_around`]). Not
+    /// when the object blends or masks before the effects, or `g` limits what it blends with.
+    /// A text takes its own mask too, and a marked layer the mask around it. A marked layer is never
+    /// such a wrapper itself.
+    fn folds_group(&self, g: &usvg::Group, child: &Node, is_text: bool, masked: bool, filtered: bool, limits: bool) -> bool {
+        let can_take_mask = || {
+            child.blend == BlendMode::Normal
+                && child.extras().mask.is_none()
+                && self.sublayer_groups.contains(&child.id)
+                && self.mask_layer_wrapper(g)
+        };
+        (is_text
+            || (g.id().is_empty() || made_up(g.id()))
+                && !self.sublayers.contains(g.id())
+                && !self.stays_a_group(g, !child.visible)
+                && (!masked || can_take_mask()))
+            && (g.blend_mode() == usvg::BlendMode::Normal && !limits || child.blend == BlendMode::Normal)
+            && (!filtered || child.blend == BlendMode::Normal && child.extras().mask.is_none())
+    }
+
+    /// Apply the wrapper's appearance to its only object.
+    fn fold_group(
+        &self,
+        g: &usvg::Group,
+        only: Arc<Node>,
+        mask: Option<Box<vectorcraft_doc::OpacityMask>>,
+        effects: Vec<vectorcraft_doc::Effect>,
+        limits: bool,
+    ) -> Node {
+        let mut c = Arc::unwrap_or_clone(only);
+        c.opacity *= g.opacity().get();
+        if g.blend_mode() != usvg::BlendMode::Normal {
+            c.blend = blend(g.blend_mode());
+        }
+        c.isolate |= self.is_set_to_isolate(g) || limits;
+        if mask.is_some() {
+            c.extras_mut().mask = mask;
+        }
+        // Even adding nothing would end the sharing of a compound path's appearance.
+        if !effects.is_empty() {
+            c.appearance.effects.extend(effects);
+        }
+        c
     }
 
     /// The effects the filters of group `g`, called `label`, become, `ts` mapping its user space to the
     /// document. Blurs, shadows and glows become live effects (see [`fx`]); other filters, and blurs
     /// that differ by direction in the document, become Effect › SVG Filters effects that keep their
-    /// XML.
-    fn filter_effects(&mut self, g: &usvg::Group, ts: Affine, label: &str) -> Vec<vectorcraft_doc::Effect> {
+    /// XML, as do the `<filter>` elements in a list with one of those. A filter that those can't keep, and a shadow or glow in an alpha mask, becomes the nearest
+    /// live effect, or none, with a warning. Empty when the filters are left out.
+    fn filter_effects(&mut self, g: &usvg::Group, ts: Affine, label: &str) -> fx::Steps {
         let filters = g.filters();
         if filters.is_empty() {
             return vec![];
         }
-        if let Some(effects) = fx::exact_effects(filters, ts, &self.blends) {
+        let art = fx::Art::of(g);
+        if let Some(effects) = fx::exact_effects(filters, ts, &self.filter_metadata, art) {
             return effects;
         }
-        let held = if self.files.held_by_filters() { fx::held(filters, &self.filter_sources) } else { 0 };
-        let held_before = self.files.held_by_objects();
-        let fits = held == 0 || self.files.fits_object(held);
-        if !fits {
-            self.warn(super::files::LINKED_FROM_FILTER.into());
-        }
-        let imported = fits.then(|| fx::fallback_effects(filters, ts, &self.blends, &self.filter_sources)).flatten();
-        if !matches!(imported, Some((_, false))) {
-            self.files.set_held_by_objects(held_before);
-        }
-        let Some((effects, live)) = imported else {
-            // usvg wraps a filtered element in a group of its own: name the element then.
-            let on = match g.children() {
-                [usvg::Node::Group(_)] | [] => label.to_string(),
-                [one] if made_up(g.id()) || g.id().is_empty() => {
-                    if one.id().is_empty() || made_up(one.id()) {
-                        "an object".to_string()
-                    } else {
-                        format!("'{}'", one.id())
-                    }
+        let alpha_mask = self.in_mask == Some(usvg::MaskType::Alpha);
+        let take = |held| self.filter_budget.take(held);
+        let imported = match fx::fallback_effects(filters, ts, &self.filter_metadata, &self.filter_sources, art, alpha_mask, take) {
+            Ok(imported) => imported,
+            Err(_) if self.filter_budget.is_comparing() => return vec![],
+            Err(past) => {
+                self.warn(past.warning());
+                if past != Past::Files {
+                    return vec![];
                 }
-                _ => label.to_string(),
-            };
-            self.warn(format!("filter {} on {on} isn't supported; drawn without it", filter_names(filters)));
+                None
+            }
+        };
+        let Some((effects, live)) = imported else {
+            self.warn(format!("filter {} on {} isn't supported; drawn without it", filter_names(filters), filtered_label(g, label)));
             return vec![];
         };
-        if !live {
+        if live {
+            self.warn(format!("filter {} on {} {APPROXIMATED_FILTER}", filter_names(filters), filtered_label(g, label)));
+        } else {
             self.keep_filter_images(filters);
         }
         effects
@@ -841,32 +1132,94 @@ impl Importer {
     }
 
     /// The children of `g` as the art of a symbol or a pattern: art outside the mask may show it
-    /// too, so it isn't made for the mask. Art made only to be compared with a symbol's (`comparing`)
-    /// doesn't count toward what the objects' filters may hold; the art of a new symbol or pattern does,
-    /// also while other art is compared.
-    fn shared_children(&mut self, g: &usvg::Group, acc: Affine, comparing: bool) -> Vec<Arc<Node>> {
+    /// too, so it isn't made for the mask. What the filters of its objects hold is counted by `count`,
+    /// given back with what it noted. Art made only to be compared with a symbol's doesn't count with the
+    /// document's; the art of a new symbol or pattern does, also while other art is compared.
+    fn shared_children(&mut self, g: &usvg::Group, acc: Affine, count: Count) -> (Vec<Arc<Node>>, Count) {
         let in_mask = std::mem::take(&mut self.in_mask);
-        let previous_comparison = self.files.replace_comparison_budget(comparing.then_some(0));
+        let outer = self.filter_budget.replace_count(count);
         let children = self.children(g, acc);
-        self.files.replace_comparison_budget(previous_comparison);
+        let count = self.filter_budget.replace_count(outer);
         self.in_mask = in_mask;
-        children
+        (children, count)
     }
 
-    /// `n`, made of group `g` (whose user space `ts` maps to the document), clipped to the regions
-    /// of the filters it imported as effects: SVG 1.1 §15.5
+    /// Did the filters of group `g`, whose user space `ts` maps to the document, become live effects?
+    fn filters_live(&self, g: &usvg::Group, ts: Affine) -> bool {
+        let alpha_mask = self.in_mask == Some(usvg::MaskType::Alpha);
+        !g.filters().is_empty() && fx::live(g.filters(), ts, &self.filter_metadata, &self.filter_sources, fx::Art::of(g), alpha_mask)
+    }
+
+    /// The art of group `g` (whose user space `ts` maps to the document) and the effects still to go on it,
+    /// from its `children` and the effects its filters became. Each filter runs on what the region of the one
+    /// before it leaves, so where live effects paint outside a region, they go on a group of the
+    /// art in a clip group. [`Self::filter_regions`] cuts to the last region. The regions past
+    /// [`MAX_STEP_CUTS`] cut nothing, with a warning that names the art by `label`. `None` only past the
+    /// object limit.
+    fn filter_steps(
+        &mut self,
+        g: &usvg::Group,
+        ts: Affine,
+        label: &str,
+        children: Vec<Arc<Node>>,
+        steps: fx::Steps,
+    ) -> Option<(Vec<Arc<Node>>, Vec<vectorcraft_doc::Effect>)> {
+        let filters = g.filters();
+        if filters.len() < 2 || children.is_empty() || !self.filters_live(g, ts) {
+            return Some((children, steps.into_iter().flatten().collect()));
+        }
+        let glow_grow = self.glow_grow();
+        let mut art = Node::new(NodeId(0), NodeKind::Group { children, clip: false });
+        let mut painted = region_painted_bounds(&art, &self.doc.symbol_boxes(), glow_grow, true);
+        let mut cuts = 0;
+        for (at, (step, f)) in steps.into_iter().zip(filters).enumerate() {
+            if let Some(effect) = step {
+                painted = painted.map(|b| effects_painted_bounds(std::slice::from_ref(&effect), b, glow_grow));
+                art.appearance.effects.push(effect);
+            }
+            let last = at + 1 == filters.len();
+            if last || fx::is_function(f, &self.filter_sources) || painted.is_none_or(|b| fits_region(b, f.rect(), ts)) {
+                continue;
+            }
+            cuts += 1;
+            if cuts > MAX_STEP_CUTS {
+                continue;
+            }
+            art.id = self.alloc_id()?;
+            let cut = Arc::new(self.cut_to_region(art, f.rect(), ts)?);
+            art = Node::new(NodeId(0), NodeKind::Group { children: vec![cut], clip: false });
+            // The clip group can measure as the whole region, including empty space.
+            painted = painted
+                .zip(region_painted_bounds(&art, &self.doc.symbol_boxes(), glow_grow, true))
+                .and_then(|(before, after)| before.overlaps(after).then(|| before.intersect(after)));
+            self.filter_wrappers.insert(g as *const usvg::Group as usize);
+        }
+        if cuts > MAX_STEP_CUTS {
+            self.warn(format!("filter {} on {} {APPROXIMATED_FILTER}", filter_names(filters), filtered_label(g, label)));
+        }
+        let effects = std::mem::take(&mut art.appearance.effects);
+        let NodeKind::Group { children, .. } = art.kind else { return None };
+        Some((children, effects))
+    }
+
+    /// How far the silhouette of an Outer Glow grows: a quarter of a raster pixel.
+    fn glow_grow(&self) -> f64 {
+        18.0 / self.doc.raster_ppi()
+    }
+
+    /// `n`, made of group `g` (whose user space `ts` maps to the document), clipped to the region
+    /// of the last of the filters it imported as effects: SVG 1.1 §15.5
     /// (<https://www.w3.org/TR/SVG11/filters.html#FilterEffectsRegion>) cuts a filter's result at
-    /// its region. A filter that didn't import (drawn without it) clips nothing.
-    fn filter_regions(&mut self, g: &usvg::Group, ts: Affine, mut n: Node) -> Option<Node> {
-        if g.filters().is_empty() || !fx::live(g.filters(), ts, &self.blends, &self.filter_sources) {
+    /// its region. [`Self::filter_steps`] cuts to those of the others. A filter that didn't import (drawn
+    /// without it) clips nothing, and neither does a CSS function ([`fx::is_function`]).
+    fn filter_regions(&mut self, g: &usvg::Group, ts: Affine, n: Node) -> Option<Node> {
+        let Some(last) = g.filters().last().filter(|f| !fx::is_function(f, &self.filter_sources) && self.filters_live(g, ts)) else {
             return Some(n);
-        }
+        };
         let id = n.id;
-        for f in g.filters() {
-            n = self.region_clipped(n, f.rect(), ts)?;
-        }
+        let n = self.region_clipped(n, last.rect(), ts)?;
         if n.id != id {
-            self.filter_clips.insert(g as *const usvg::Group as usize);
+            self.filter_wrappers.insert(g as *const usvg::Group as usize);
         }
         Some(n)
     }
@@ -875,43 +1228,25 @@ impl Importer {
     /// the document), unless all it paints (its visual bounds, grown by the reach of its effects)
     /// lies inside the region. `None` only past the object limit.
     fn region_clipped(&mut self, n: Node, region: usvg::NonZeroRect, ts: Affine) -> Option<Node> {
-        let r = Rect::new(region.left() as f64, region.top() as f64, region.right() as f64, region.bottom() as f64);
-        let det = ts.determinant();
-        let Some(bounds) = n.visual_bounds_with(&self.doc.symbol_boxes()) else { return Some(n) };
-        if !det.is_finite() || det.abs() < 1e-12 {
+        // Effects on a separate child can reach beyond its visual box.
+        let painted = region_painted_bounds(&n, &self.doc.symbol_boxes(), self.glow_grow(), has_retained_filter(&n));
+        if painted.is_none_or(|b| fits_region(b, region, ts)) {
             return Some(n);
         }
-        // A clip group paints inside its clipping path; anything else as far as its effects reach
-        // (as export sizes the filter regions it writes: an Outer Glow grows by a quarter of a
-        // raster pixel first).
-        let reach = if matches!(n.kind, NodeKind::Group { clip: true, .. }) {
-            0.0
-        } else {
-            let grow = 18.0 / self.doc.raster_ppi();
-            vectorcraft_effects::raster_effects(&n.appearance.effects)
-                .iter()
-                .map(|f| f.outset(bounds) + if matches!(f, vectorcraft_effects::RasterFx::OuterGlow { .. }) { grow } else { 0.0 })
-                .sum()
-        };
-        let painted = bounds.inflate(reach, reach);
-        let to_user = ts.inverse();
-        let eps = 1e-6 * (1.0 + r.width().max(r.height()));
-        let inside =
-            [(painted.x0, painted.y0), (painted.x1, painted.y0), (painted.x1, painted.y1), (painted.x0, painted.y1)].into_iter().all(|(x, y)| {
-                let p = to_user * Point::new(x, y);
-                p.x >= r.x0 - eps && p.x <= r.x1 + eps && p.y >= r.y0 - eps && p.y <= r.y1 + eps
-            });
-        if inside {
-            return Some(n);
-        }
-        let path = shapes::rectangle(r).transformed(ts);
+        self.cut_to_region(n, region, ts)
+    }
+
+    /// `n` in a clip group cut to `region`, in the user space `ts` maps to the document. `None` only past
+    /// the object limit.
+    fn cut_to_region(&mut self, n: Node, region: usvg::NonZeroRect, ts: Affine) -> Option<Node> {
+        let path = shapes::rectangle(region_rect(region)).transformed(ts);
         let clip = self.named("", NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: true, guide: false })?;
         self.named("", NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true })
     }
 
     /// `<mask>` → opacity mask. An alpha mask's art comes in white with its opacity kept, so its
-    /// luminance is its alpha (images in it keep their colours, with a warning). A mask our export wrote gets its
-    /// options back ([`mask_flags`]) and its art without what stands for them: the inverting
+    /// luminance is its alpha, shadows and glows included (images in it keep their colours, with a
+    /// warning). A mask our export wrote gets its options back ([`mask_flags`]) and its art without what stands for them: the inverting
     /// filter group, the backdrop rectangle and the isolated group over it.
     fn opacity_mask(&mut self, m: &usvg::Mask, ts: Affine, label: &str) -> Option<Box<vectorcraft_doc::OpacityMask>> {
         if m.mask().is_some() {
@@ -941,7 +1276,7 @@ impl Importer {
                 (nodes, ts) = (g.children(), ts * aff(g.transform()));
             }
         }
-        let outer = std::mem::replace(&mut self.in_mask, true);
+        let outer = self.in_mask.replace(m.kind());
         let mut children: Vec<Arc<Node>> = nodes.iter().filter_map(|c| self.node(c, ts)).map(Arc::new).collect();
         self.in_mask = outer;
         if m.kind() == usvg::MaskType::Alpha {
@@ -971,6 +1306,9 @@ impl Importer {
     /// turn (`<clipPath clip-path>`) nests one clip group in another, so the clips intersect.
     /// `None` when the clip path has no shape (nothing shows).
     pub(super) fn clipped(&mut self, cp: &usvg::ClipPath, ts: Affine, mut children: Vec<Arc<Node>>, label: &str) -> Option<Vec<Arc<Node>>> {
+        if self.is_empty_layer_clip(cp) {
+            return None;
+        }
         let mut clips = vec![self.clip_node(cp, ts)?];
         let mut next = cp.clip_path();
         while let Some(c) = next {
@@ -1035,7 +1373,10 @@ impl Importer {
         if let Some(n) = self.clip_type(cp, ts) {
             return Some(n);
         }
-        let mut shapes = clip_shapes(cp, ts, &|p, m| self.clip_text(p, m));
+        let (mut shapes, cut) = clip_shapes(cp, ts, &|p, m| self.clip_text(p, m), &|cp| self.clips(cp));
+        if !cut {
+            self.warn(CLIP_NOT_CUT.into());
+        }
         let id = cp.id().to_string();
         if shapes.len() == 1 {
             let (bp, r) = shapes.pop()?;
@@ -1169,7 +1510,7 @@ impl Importer {
         }
         let tile = Rect::new(0.0, 0.0, r.width() as f64, r.height() as f64);
         let outer = self.uneven.enter_pattern(key);
-        let content = self.shared_children(pt.root(), aff(pt.root().transform()), false);
+        let (content, _) = self.shared_children(pt.root(), aff(pt.root().transform()), Count::Document);
         self.uneven.leave(outer);
         if content.is_empty() {
             self.patterns.insert(key, None);
@@ -1261,9 +1602,7 @@ impl Importer {
 
     /// The object path `p` makes under transform `acc`; `None` for one that isn't shown.
     pub(super) fn path(&mut self, p: &usvg::Path, acc: Affine) -> Option<Node> {
-        // usvg calls a path without fill and stroke invisible. Files use such paths as frames and guides,
-        // so only the ones our export marked are objects.
-        if !p.is_visible() && !(p.fill().is_none() && p.stroke().is_none() && self.unpainted.contains(p.id())) {
+        if self.leaves_out(p) {
             return None;
         }
         let ellipse = if self.ellipses.contains(p.id()) { drawn_ellipse(p.data()) } else { None };
@@ -1343,27 +1682,46 @@ impl Importer {
     }
 
     /// Checks the pixels of the hidden images and of those filters hold that no visible image shows,
-    /// within what the visible images left of the budget, and warns if they can't be read. Called once
-    /// the art is imported.
+    /// within what the visible images left of the budget, and warns if they can't be read or are too
+    /// large to draw. Called once the art is imported.
     pub(super) fn check_hidden_images(&mut self) {
-        // The one warning is all a check can give.
-        if self.error.is_some() || self.warnings.iter().any(|w| w == UNREADABLE_PIXELS) {
+        if self.error.is_some() {
             return;
         }
-        let warnings = self.warnings.len();
+        // Once there is a warning about pixels, reading more of them gives nothing new.
+        let mut unreadable = self.warnings.iter().any(|w| w == UNREADABLE_PIXELS);
         for (key, (blob, size)) in std::mem::take(&mut self.hidden_images) {
-            if !self.doc.images.contains_key(&key) {
-                self.with_pixels_checked(blob, false, size);
+            if self.doc.images.contains_key(&key) {
+                continue;
             }
-            if self.warnings.len() > warnings {
-                return;
+            if unreadable {
+                self.past_decode_limit(&blob, size);
+                continue;
             }
+            let warnings = self.warnings.len();
+            self.with_pixels_checked(blob, false, size);
+            unreadable = self.warnings.iter().skip(warnings).any(|w| w == UNREADABLE_PIXELS);
         }
     }
 
+    /// Whether `blob`, an image of `width` × `height` pixels, is too large to decode, told from its
+    /// header. The renderer draws most such images at a reduced size
+    /// ([`vectorcraft_render::reduced_size`]); warns about one that it does not draw.
+    fn past_decode_limit(&mut self, blob: &ImageBlob, (width, height): (u32, u32)) -> bool {
+        let pixels = u64::from(width) * u64::from(height);
+        // A pixel takes at most 16 bytes decoded, so the header of a smaller image isn't read again.
+        if pixels.saturating_mul(16) <= vectorcraft_doc::MAX_RASTER_ALLOC || !blob.exceeds_decode_limit() {
+            return false;
+        }
+        if vectorcraft_render::reduced_size(&blob.bytes).is_none() {
+            self.warn(TOO_LARGE_TO_DRAW.into());
+        }
+        true
+    }
+
     /// Reads the pixels of `blob`: to check them, unless the import converted them already, and to
-    /// make the preview of a linked image. The pass that looks for filter clips reads none
-    /// ([`Self::discover_filter_clips`]).
+    /// make the preview of a linked image. The pass that looks for filter wrappers reads none
+    /// ([`Self::discover_filter_wrappers`]).
     fn read_blob(&mut self, blob: ImageBlob, converted: bool, linked: bool, size: (u32, u32)) -> ImageBlob {
         if self.discovering {
             return blob;
@@ -1381,16 +1739,15 @@ impl Importer {
 
     /// Checks the pixels and warns if they can't be read. Past the cumulative RGBA budget,
     /// only linked images that need a preview are checked. An image too large to decode is neither
-    /// checked nor counted.
+    /// checked nor counted ([`Self::past_decode_limit`]).
     fn with_pixels_checked(&mut self, blob: ImageBlob, preview: bool, (width, height): (u32, u32)) -> ImageBlob {
+        if self.past_decode_limit(&blob, (width, height)) {
+            return blob;
+        }
         let pixels = u64::from(width) * u64::from(height);
         let checked = self.checked.saturating_add(pixels.saturating_mul(4));
         let counted = checked <= vectorcraft_doc::MAX_RASTER_ALLOC;
         if !counted && (!preview || width.max(height) <= vectorcraft_doc::links::PROXY_SIZE) {
-            return blob;
-        }
-        // A pixel takes at most 16 bytes decoded, so the header of a smaller image isn't read again.
-        if pixels.saturating_mul(16) > vectorcraft_doc::MAX_RASTER_ALLOC && blob.exceeds_decode_limit() {
             return blob;
         }
         if counted {
@@ -1434,8 +1791,9 @@ impl Importer {
         if self.error.is_some() {
             return None;
         }
-        if self.nested_svg_images >= crate::MAX_NESTED_SVG_IMAGES {
-            self.error = Some(SvgError::TooManyImages(crate::MAX_NESTED_SVG_IMAGES));
+        let most = chunks::count(crate::MAX_NESTED_SVG_IMAGES);
+        if self.nested_svg_images >= most {
+            self.error = Some(SvgError::TooManyImages(most));
             return None;
         }
         self.nested_svg_images += 1;
@@ -1453,11 +1811,17 @@ impl Importer {
             std::mem::take(&mut self.unpainted),
             std::mem::take(&mut self.mixing),
             std::mem::take(&mut self.clip_paths),
+            std::mem::take(&mut self.filter_metadata),
             std::mem::take(&mut self.filter_sources),
             std::mem::take(&mut self.mask_flags),
             std::mem::take(&mut self.knockouts),
         );
-        super::files::Groups { mixing: self.mixing, clip_paths: self.clip_paths } = self.files.groups(tree);
+        super::files::Groups {
+            mixing: self.mixing,
+            clip_paths: self.clip_paths,
+            filters: self.filter_metadata,
+            filter_sources: self.filter_sources,
+        } = self.files.groups(tree);
         let art = self.group_node(tree.root(), acc, true);
         (
             self.links,
@@ -1473,6 +1837,7 @@ impl Importer {
             self.unpainted,
             self.mixing,
             self.clip_paths,
+            self.filter_metadata,
             self.filter_sources,
             self.mask_flags,
             self.knockouts,
@@ -1485,6 +1850,7 @@ impl Importer {
 mod tests {
     use super::*;
     use crate::import::files::Files;
+    use crate::import::filter_budget::MAX_KEPT_XML;
     use crate::import::text::TextSlots;
     use std::collections::{BTreeMap, HashMap, HashSet};
     use vectorcraft_doc::Document;
@@ -1508,8 +1874,9 @@ mod tests {
             symbol_suffixes: HashMap::new(),
             pattern_names: HashSet::new(),
             pattern_suffixes: HashMap::new(),
-            blends: HashMap::new(),
+            filter_metadata: Arc::default(),
             filter_sources: HashMap::new(),
+            filter_budget: Default::default(),
             files: Files::default(),
             image_keys: HashMap::new(),
             hidden_images: BTreeMap::new(),
@@ -1520,9 +1887,13 @@ mod tests {
             events: HashMap::new(),
             foreign: HashMap::new(),
             sublayers: HashSet::new(),
+            empty_layer_clip: None,
             sublayer_groups: HashSet::new(),
             guide_layers: HashSet::new(),
-            filter_clips: HashSet::new(),
+            guide_marks: HashMap::new(),
+            marked_layers: HashMap::new(),
+            filter_wrappers: HashSet::new(),
+            imported_filters: HashSet::new(),
             knockouts: HashMap::new(),
             ellipses: HashSet::new(),
             mixing: HashSet::new(),
@@ -1536,7 +1907,7 @@ mod tests {
             nested_svg_images: 0,
             checked: 0,
             discovering: false,
-            in_mask: false,
+            in_mask: None,
             wanted: HashSet::new(),
             found: HashMap::new(),
         }
@@ -1574,7 +1945,8 @@ mod tests {
     }
 
     /// An image whose samples are too large to decode uses up none of the allowance, though its
-    /// pixels fit it as RGBA: a small damaged image after it is still checked.
+    /// pixels fit it as RGBA: a small damaged image after it is still checked. One that the renderer
+    /// reads a row at a time gives no warning, and one that it can't draw does, once.
     #[test]
     fn an_image_too_large_to_decode_is_not_counted_as_checked() {
         use vectorcraft_doc::MAX_RASTER_ALLOC;
@@ -1584,15 +1956,30 @@ mod tests {
         deep[16..20].copy_from_slice(&w.to_be_bytes());
         deep[20..24].copy_from_slice(&h.to_be_bytes());
         deep[24..26].copy_from_slice(&[16, 6]);
-        let deep = ImageBlob::new("image/png", deep);
-        assert!(deep.exceeds_decode_limit());
-        for linked in [false, true] {
+        // An empty chunk of pixels: the renderer reads the rows of a PNG that isn't interlaced.
+        deep.extend(*b"\0\0\0\0IDAT\0\0\0\0");
+        let mut interlaced = deep.clone();
+        interlaced[28] = 1;
+        for (bytes, warnings) in [(deep, vec![]), (interlaced, vec![TOO_LARGE_TO_DRAW])] {
+            let image = ImageBlob::new("image/png", bytes);
+            assert!(image.exceeds_decode_limit());
+            for linked in [false, true] {
+                let mut im = importer();
+                for _ in 0..2 {
+                    let kept = im.with_pixels_checked(image.clone(), linked, (w, h));
+                    assert_eq!((kept.bytes, im.checked), (image.bytes.clone(), 0), "linked {linked}");
+                    assert_eq!(im.warnings, warnings, "linked {linked}");
+                }
+                im.with_pixels_checked(ImageBlob::new("image/png", png(3, 2, 1)[..33].to_vec()), linked, (3, 2));
+                assert_eq!((im.warnings.last().map(String::as_str), im.checked), (Some(UNREADABLE_PIXELS), 24), "linked {linked}");
+            }
+            // The other images take the whole allowance, and one of them is damaged.
             let mut im = importer();
-            let kept = im.with_pixels_checked(deep.clone(), linked, (w, h));
-            assert_eq!((kept.bytes, im.checked), (deep.bytes.clone(), 0), "linked {linked}");
-            assert!(im.warnings.is_empty(), "{:?}", im.warnings);
-            im.with_pixels_checked(ImageBlob::new("image/png", png(3, 2, 1)[..33].to_vec()), linked, (3, 2));
-            assert_eq!((im.warnings.len(), im.checked), (1, 24), "linked {linked}");
+            im.checked = MAX_RASTER_ALLOC;
+            im.warnings.push(UNREADABLE_PIXELS.into());
+            im.hidden_images.insert("a".into(), (image, (w, h)));
+            im.check_hidden_images();
+            assert_eq!(im.warnings[1..], warnings, "hidden");
         }
     }
 
@@ -1632,7 +2019,13 @@ mod tests {
         let res = im.svg_image(&tree, Affine::IDENTITY);
         assert!(res.is_none());
         assert!(matches!(im.error, Some(SvgError::TooManyImages(crate::MAX_NESTED_SVG_IMAGES))));
-        assert_eq!(im.error.unwrap().to_string(), "the SVG expands to more than 256 nested SVG images");
+        assert_eq!(im.error.take().unwrap().to_string(), "the SVG expands to more than 256 nested SVG images");
+        #[cfg(not(target_family = "wasm"))]
+        {
+            crate::chunks::with_at_least(2, || crate::chunks::reading("<svg/>", || im.svg_image(&tree, Affine::IDENTITY)));
+            assert!(im.error.is_none(), "{:?}", im.error);
+            assert_eq!(im.nested_svg_images, crate::MAX_NESTED_SVG_IMAGES + 1);
+        }
     }
 
     /// A pattern gets its name from the names kept for the patterns made so far. The document's list
@@ -1692,6 +2085,28 @@ mod tests {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="200">{body}</svg>"#)
     }
 
+    /// A marked custom filter folds onto a shadowed path after its shadow.
+    #[test]
+    fn a_marked_custom_filter_folds_onto_shadowed_art() {
+        let svg = svg_of(
+            r##"<defs>
+              <filter id="shadow" x="-0.5" y="-0.5" width="2" height="2" color-interpolation-filters="sRGB"><feDropShadow dx="4" dy="5" stdDeviation="2"/></filter>
+              <filter id="blur" data-vc-from-outline="true" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="2 3"/></filter>
+            </defs>
+            <g filter="url(#blur)"><rect x="50" y="50" width="60" height="40" filter="url(#shadow)"/></g>"##,
+        );
+        let (doc, warnings) = crate::import_with_report(&svg).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut filtered = vec![];
+        doc.walk(|n| {
+            if !n.appearance.effects.is_empty() {
+                let ids = n.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>();
+                filtered.push((matches!(n.kind, NodeKind::Path { .. }), ids));
+            }
+        });
+        assert_eq!(filtered, [(true, vec!["stylize.dropShadow", "svg.filter"])]);
+    }
+
     /// A `w` × `h` PNG of pixels made from `seed`.
     fn png(w: u32, h: u32, seed: u32) -> Vec<u8> {
         let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
@@ -1737,8 +2152,36 @@ mod tests {
             doc.walk(|n| effects += n.appearance.effects.len());
             (effects, fx::COPIED.get())
         });
+        let body = format!(r#"{filter}<rect width="50" height="50" filter="blur(1px) url(#f)"/>"#);
+        fx::COPIED.set(0);
+        let (doc, warnings) = crate::import::import(&svg_of(&body), &opts, crate::MAX_NODES).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(found, [(1, 1), (3, 3), (0, 0)]);
+        doc.walk(|n| assert!(n.appearance.effects.is_empty()));
+        assert_eq!(fx::COPIED.get(), 0);
+        assert!(matches!(warnings.as_slice(), [w] if w.contains("isn't supported")), "{warnings:?}");
+    }
+
+    /// The XML of the filters in the objects' effects has a limit too when no filter links to a file. An
+    /// object past it comes in without its filters, none of them copied, and with one warning. The object
+    /// after it keeps its filter.
+    #[test]
+    fn the_xml_of_the_filters_objects_keep_has_a_limit() {
+        let long = "x".repeat(65_000);
+        let filter = format!(r#"<filter id="f"><!--{long}--><feTurbulence baseFrequency="0.05"/></filter>"#);
+        let past = MAX_KEPT_XML / long.len() + 1;
+        let rect = |uses: usize| format!(r#"<rect width="50" height="50" filter="{}"/>"#, "url(#f) ".repeat(uses));
+        fx::COPIED.set(0);
+        let svg = svg_of(&format!("{filter}{}{}", rect(past), rect(1)));
+        let (doc, warnings) = crate::import::import(&svg, &Default::default(), crate::MAX_NODES).unwrap();
+        let (mut rects, mut effects) = (0, 0);
+        doc.walk(|n| {
+            rects += usize::from(n.path_data().is_some());
+            effects += n.appearance.effects.len();
+        });
+        assert_eq!((rects, effects, fx::COPIED.get()), (2, 1, 1));
+        assert_eq!(warnings, [Past::Xml.warning()]);
+        assert!(crate::import::is_loss(&warnings[0]));
     }
 
     /// A TIFF, embedded or linked, is stored as a PNG made from its pixels, which aren't read again

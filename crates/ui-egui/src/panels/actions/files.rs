@@ -1,6 +1,6 @@
 //! Action set files: the Actions panel menu's Save Actions…, Load Actions… and Replace Actions….
 //!
-//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 12, "name",
+//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 14, "name",
 //! "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "key"?, "color"?, "automaticAlignTo"?}]}`. Each step is a
 //! command id and its params, as `command.batch` takes them, or a stop: the command `action.stop`
 //! with `{"message", "allowContinue"}`. A Select Object step is the command `select.byNote` with
@@ -24,7 +24,13 @@
 //! that says whether a Repeater's copy count follows its size ([`names_a_resize_choice`]) uses version
 //! 12, also in excluded steps and recorded batches, since older builds would ignore the choice. So does
 //! a Window menu step ([`crate::menus::plays_from_window_menu`]), whose params are an object, null or
-//! left out.
+//! left out. An `object.repeater.make` step with non-null `createMode` uses version 13, also in excluded
+//! steps and recorded batches, since older builds would fill another object. A paint or transparency
+//! step with `meshPoints` ([`names_painted_points`]) uses version 14 in the same places, since older
+//! builds don't read that list. So does an effect step with an SVG filter's origin from Action Studio
+//! ([`names_a_filter_origin`]), which older builds would leave out.
+//! The file holds a new Scribble's angle clockwise, as earlier builds play it, and says which way the
+//! angle of an effect edit turns ([`super::scribble`]).
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
 //! `actionSet.read`): steps with no values by their labels, and the steps recorded with values that
 //! [`super::recorded`] describes.
@@ -35,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::keys::FunctionKey;
-use super::model;
+use super::{model, scribble};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner}; // PLAN: assumed home of fl.A3 and fl.A6
 
@@ -153,6 +159,7 @@ pub(super) fn step_bytes(command: &str, params: &Value) -> usize {
         }
     }
     let mut count = Count::default();
+    let params = &*scribble::converted(command, params, scribble::Way::Save);
     if serde_json::to_writer_pretty(&mut count, &IncludedStep { command, params }).is_err() {
         return MAX_SET_FILE + 1;
     }
@@ -243,9 +250,23 @@ fn names_a_resize_choice(command: &str, params: &Value) -> bool {
             || ["/resizeChangesCount", "/resizeChangesCountDefault", "/data/geometry/resizeChangesCount"].into_iter().any(holds))
 }
 
+/// Whether a step that paints or fades art says which gradient mesh points take it (`meshPoints`), an empty list for
+/// none included.
+fn names_painted_points(command: &str, params: &Value) -> bool {
+    vectorcraft_engine::action_art::PAINTS_MESH_POINTS.contains(&command) && params.get("meshPoints").is_some_and(|points| !points.is_null())
+}
+
+/// Whether an effect step gives an SVG filter's origin in the four numbers that Action Studio records. Earlier builds
+/// read two and leave the origin out otherwise.
+fn names_a_filter_origin(params: &Value) -> bool {
+    params.pointer("/params/originRel").and_then(Value::as_array).is_some_and(|numbers| numbers.len() == 4)
+}
+
 /// The version a step requires, including steps in recorded batches and recorded Batch runs (`action.batch`).
 fn step_version(command: &str, params: &Value) -> u32 {
     match command {
+        _ if names_painted_points(command, params) || names_a_filter_origin(params) => 14,
+        "object.repeater.make" if params.get("createMode").is_some_and(|mode| !mode.is_null()) => 13,
         _ if names_a_resize_choice(command, params) => 12,
         "object.align" if params.get("to").and_then(Value::as_str) == Some("auto") => 7,
         "object.repeater.make" if params.get("data").is_some_and(|data| !data.is_null()) => 10,
@@ -282,7 +303,7 @@ pub(super) fn set_version(actions: &[Action]) -> u32 {
     let has_ui_step = steps().any(|s| !ui_steps_in(&s.command, &s.params).is_empty());
     let step_version = steps().map(|s| step_version(&s.command, &s.params)).max().unwrap_or(1);
     match (has_select_path, has_select_object, has_stop, actions.iter().any(|a| !a.disabled.is_empty())) {
-        _ if step_version == 12 => 12,
+        _ if step_version >= 12 => step_version,
         _ if actions.iter().any(|a| !a.dialogs.is_empty()) => 11,
         _ if step_version == 10 => 10,
         _ if step_version == 9 => 9,
@@ -309,7 +330,7 @@ pub fn write_set(name: &str, actions: &[Action]) -> String {
                 .enumerate()
                 .map(|(i, s)| FileStep {
                     command: s.command.clone(),
-                    params: s.params.clone(),
+                    params: scribble::converted(&s.command, &s.params, scribble::Way::Save).into_owned(),
                     excluded: a.disabled.contains(&i),
                     dialog: a.dialogs.contains(&i),
                 })
@@ -333,7 +354,7 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
     if f.format != ACTIONS_EXT {
         return Err("not an action set file".into());
     }
-    if !matches!(f.version, 1..=12) {
+    if !matches!(f.version, 1..=14) {
         return Err("the action set file needs a later version of VectorCraft".into());
     }
     if f.actions.len() > MAX_SET_ACTIONS {
@@ -365,7 +386,11 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
         .map(|a| {
             let disabled = a.steps.iter().enumerate().filter_map(|(i, step)| step.excluded.then_some(i)).collect();
             let dialogs = a.steps.iter().enumerate().filter_map(|(i, step)| step.dialog.then_some(i)).collect();
-            let steps = a.steps.into_iter().map(|s| ActionStep::new(s.command, s.params)).collect();
+            let step = |s: FileStep| {
+                let params = scribble::converted(&s.command, &s.params, scribble::Way::Read).into_owned();
+                ActionStep::new(s.command, params)
+            };
+            let steps = a.steps.into_iter().map(step).collect();
             let color = a.color.as_deref().map(ActionColor::from_name).unwrap_or_default();
             let mut action = Action { disabled, dialogs, color, ..Action::new(a.name, steps) };
             model::set_function_key(&mut action, a.key);

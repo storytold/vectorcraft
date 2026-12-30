@@ -37,10 +37,12 @@ use vectorcraft_tools::addons::{anchor_eraser, extend_path, measure_inspect, par
 
 use crate::canvas::rulers::general_lengths;
 use crate::dialogs::host::open_held;
+use crate::dialogs::tool_options::ToolRows;
 use crate::edits::{EditPath, apply_event};
 use crate::field_grid::{NARROW_PANEL, controls_line};
 use crate::menus::{Sep, c, cp};
 use crate::panels::empty_state;
+use crate::panels::transform::selection_target;
 use crate::{VectorcraftApp, fields};
 
 /// The Anchor Inspector panel's id (`window.panel {panel: "anchorInspector"}`).
@@ -73,7 +75,7 @@ const ACTIONS: [(&str, &str); 4] = [
     ("Remove Points, Keep Shape", "addon.pathtools.removeKeepShape"),
 ];
 /// The Extend Path tool's modes, as (value, label).
-const EXTEND_MODES: [(&str, &str); 3] = [("straight", "Straight"), ("bezier", "Stretch Curve"), ("arc", "Arc")];
+pub(crate) const EXTEND_MODES: [(&str, &str); 3] = [("straight", "Straight"), ("bezier", "Stretch Curve"), ("arc", "Arc")];
 
 /// The Anchor Inspector panel's run-only state.
 pub(crate) struct Inspector {
@@ -233,14 +235,17 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
         None => Text::new(tl!("Direct-select anchor points to edit them.")).show(ui),
     };
     let enabled = anchor.is_some();
+    // An anchor field drops an unfinished value when other anchors are selected.
+    let target = selection_target(app);
     // A cleared field sends no params, and its gesture still begins and ends.
     let length = |ui: &mut Ui, salt: &'static str, field: NumberField<'static>, to: &dyn Fn(f64) -> Value| {
-        field.id_salt(salt).enabled(enabled).show(ui).edit.events.map(|v| v.map(to))
+        field.id_salt(salt).enabled(enabled).edit_target(target).show(ui).edit.events.map(|v| v.map(to))
     };
     let mut typed_angles = app.addon_panels.inspector.angles;
     let angle = |ui: &mut Ui, name: String, salt: &'static str, v: Option<f64>| {
         let field = NumberField::new(name, Bind::given(v)).keeps_name(true).unit_kind(UnitKind::Degrees).fixed_decimals(1);
-        field.id_salt(salt).enabled(enabled).show(ui).edit.events
+        // test-lint: allow dropped-range the field has no range
+        field.id_salt(salt).enabled(enabled).edit_target(target).show(ui).edit.events
     };
     // The grid takes the panel's width: sized by its content, it can widen the rows after it past the panel's edge.
     let columns = if ui.available_width() < NARROW_PANEL { 2 } else { 4 };
@@ -405,17 +410,27 @@ fn set_curve_normal_divisions(app: &mut VectorcraftApp, fields: &DialogFields) -
     app.run("prefs.set", json!({ "key": CURVE_NORMAL_DIVISIONS, "value": value })).map(|_| ())
 }
 
+/// The option rows of add-on tool `tool` with their current values.
+pub(crate) fn rows(app: &VectorcraftApp, tool: &str) -> ToolRows {
+    let save = if tool == measure_inspect::ID { save_curve_normal_divisions } else { crate::dialogs::tool_options::set_options };
+    ToolRows::new(options_params(tool, general_lengths(app)), options_fields(app, tool), save)
+}
+
+/// Stores the number of divisions in `values`, a preference that `prefs.set` sets.
+fn save_curve_normal_divisions(app: &mut vectorcraft_ui_dialogs::VectorcraftApp, _: &str, mut values: Map<String, Value>) -> Result<(), String> {
+    let Some(value) = values.remove(CURVE_NORMAL_DIVISIONS) else { return Ok(()) };
+    app.run("prefs.set", json!({ "key": CURVE_NORMAL_DIVISIONS, "value": value })).map(|_| ())
+}
+
 /// Open the options of add-on tool `tool` with its current values. OK sets them; when one is refused, the dialog
 /// stays open with the reason.
 pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let title = crate::dialogs::tool_options::title(tool);
-    let lengths = general_lengths(app);
-    let fields = options_fields(app, tool);
+    let ToolRows { params, fields, .. } = rows(app, tool);
     let tool = tool.to_owned();
-    let shown = tool.clone();
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
-        ParamDialog::new(KIND, Label::from(title.clone()), options_params(&shown, lengths)).values(Bind::bound(fields))
+        ParamDialog::new(KIND, Label::from(title.clone()), params.clone()).values(Bind::bound(fields))
     });
     open_held(app, dialog, move |app, answer| {
         if tool == measure_inspect::ID {

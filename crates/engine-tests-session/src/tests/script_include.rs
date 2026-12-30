@@ -31,6 +31,50 @@ fn script_include_sibling_runs_in_place() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A value ends at its closing quote, or without quotes before the comments, semicolons and blanks
+/// at the end of the line. Slashes inside a value start no comment.
+#[test]
+fn a_semicolon_or_a_comment_may_follow_the_value_of_a_preprocessor_line() {
+    let base = folder("line-end");
+    write(&base.join("main/a.jsxinc"), "n++;");
+    write(&base.join("main/a;b.jsxinc"), "n += 10;");
+    write(&base.join("main/sub/c.jsxinc"), "n += 100;");
+    for (line, want) in [
+        ("#include \"a.jsxinc\";", 1),
+        ("#include 'a.jsxinc' // the \"counter\"", 1),
+        ("//@include \"a.jsxinc\"; /* twice */", 1),
+        ("#include \"a.jsxinc\" counts", 1),
+        ("#include a.jsxinc;", 1),
+        ("#include a.jsxinc; ;  ", 1),
+        ("#include a.jsxinc // counts", 1),
+        ("#include a.jsxinc;// counts", 1),
+        ("#include 'a;b.jsxinc';", 10),
+        ("#include a;b.jsxinc;", 10),
+        ("#include sub//c.jsxinc", 100),
+        ("#includepath \"none;sub\"; // folders\n#include 'c.jsxinc'", 100),
+        ("#includepath none;sub; // folders\n#include 'c.jsxinc'", 100),
+    ] {
+        let r = run(&base, &format!("var n = 0;\n{line}\nvc.log(n);")).unwrap();
+        assert_eq!(r["log"], json!([want]), "{line}");
+    }
+    let report = failed(&base, "#include ; // note");
+    assert!(report["message"].as_str().unwrap().contains("#include needs a file name"), "{report}");
+    let head = "#script Tidy; // the name\n#strict on; // checks\n#target acme; // the app\n";
+    let r = run(&base, &format!("{head}try {{ undefined = 1; vc.log('wrote'); }} catch (e) {{ vc.log(e.name); }}")).unwrap();
+    assert_eq!((r["name"].as_str(), r["log"].clone()), (Some("Tidy"), json!(["TypeError"])));
+    let r = run(&base, "#script Release /* beta */ Candidate // label\n#target // b\nvc.log(1);").unwrap();
+    assert_eq!(r["name"], "Release /* beta */ Candidate");
+    assert_eq!(r["log"], json!([1]));
+    let r = run(&base, &format!("#script on // {}\nvc.log(1);", "a".repeat(4097))).unwrap();
+    assert_eq!(r["name"], "on");
+    // A comment that does not end the line is part of a value without quotes.
+    for line in ["#strict on /* checks", "#strict on /* checks */ off"] {
+        let report = failed(&base, line);
+        assert!(report["message"].as_str().unwrap().contains("#strict takes on or off"), "{line}: {report}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn script_nested_include_uses_including_folder() {
     let base = folder("nested");

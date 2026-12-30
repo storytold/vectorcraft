@@ -51,6 +51,7 @@ mod excerpt;
 mod export;
 mod file_info;
 mod forms;
+mod gray_images;
 mod images;
 mod import;
 mod import_color;
@@ -102,9 +103,10 @@ pub use import::{form_content_of, function_evaluations_of, imports_of};
 pub use import_scan::form_content_limit;
 #[cfg(any(test, feature = "read-count"))]
 pub use import_shading::function_evaluation_limit;
+pub use import_shading::radial_area;
 pub use import_text::style_split;
 pub use marks::{leaves_out_bleed, page_bleed, printer_marks};
-pub use output::{ActiveProfiles, CmykImages, keeps_process_numbers, keeps_spot_plates};
+pub use output::{ActiveProfiles, CmykImages, converts_profiled_images, keeps_process_numbers, keeps_spot_plates, separates_images_as_shown};
 pub use page_widths::{FontWidths, PageWidths};
 pub use pages::{
     IllustratorData, Opened, PageInfo, PdfInfo, TrimPages, has_illustrator_data, illustrator_data, illustrator_data_without_pdf_part, info,
@@ -139,7 +141,7 @@ pub struct PdfOptions {
     /// Tag the file: a structure tree with a paragraph (`/P`) for each type object that draws
     /// content in reading order, an element (`/Link`) for each link annotation, with the type it is
     /// over in it, and everything else marked as an artifact. Refused in PDF 1.3 files
-    /// ([`check_tagged`]).
+    /// ([`check_tagged`]). The writer reads this and not [`PdfSettings::tagged`].
     pub tagged: bool,
     /// Creation date as Unix seconds (UTC); `None` = now (native) / omitted (wasm). PDF/A needs a date.
     pub created: Option<i64>,

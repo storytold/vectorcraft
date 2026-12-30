@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -152,7 +152,7 @@ pub struct CanvasCache {
     pub slices: Option<SliceCache>,
     /// The art the auto slices of [`Self::slices`] cover, brush art and effects included.
     pub slice_reach: Option<SliceReach>,
-    /// The print tiling's pages for the document revision, PPD file stamp and stroke trimming key (View → Show Print Tiling).
+    /// The print tiling's pages for the document revision, PPD file stamp and live art inputs (View → Show Print Tiling).
     pub print_tiling: Option<PrintTilingCache>,
     /// When the cached tiling last failed, for bounded retries of an unchanged PPD.
     pub print_tiling_failed: Option<crate::print::PpdInstant>,
@@ -194,6 +194,8 @@ pub struct CanvasCache {
     pub zoom_tool: Option<craft::ui::canvas::ZoomTool>,
     /// The selected Rotate View tool keeps its press angle and view between canvas passes.
     pub(crate) rotate_view_tool: Option<canvas::RotateViewCanvasTool>,
+    /// Whether the last `tool_adapter::run` pass ran the selected `rotateView` tool branch.
+    pub(crate) rotate_view_ran: bool,
     /// [`VectorcraftApp::selection_box`] for (document uid, revision, Use Preview Bounds and
     /// Measure Type by Glyph Bounds), with the stroke trimming key for preview bounds, and for
     /// Keep Bounding Box Square to the Page.
@@ -224,9 +226,14 @@ pub struct CanvasCache {
     pub content_bounds: Vec<((u64, u64), Option<craft_geom::Rect>)>,
     /// Drawing snapshots corresponding to the values in `content_bounds`.
     pub(crate) content_bounds_sources: HashMap<u64, ContentBoundsSource>,
-    /// Whether the 3D and Materials panel's Export 3D Object button is available (a selected
-    /// object has a 3D effect that `assets.add3D` exports) for (document uid, revision).
+    /// Whether the 3D and Materials panel's Export 3D Object and Expand as Wireframes buttons are available (a
+    /// selected object has a 3D effect that `assets.add3D` exports) for (document uid, revision).
     pub three_d_exportable: Option<((u64, u64), bool)>,
+    /// The render settings of the selected objects' 3D effects, which the 3D and Materials panel shows, for (document
+    /// uid, revision).
+    pub(crate) three_d_renders: Option<((u64, u64), crate::panels::three_d::Renders)>,
+    /// Whether the 3D and Materials panel's Clear Material button is available for (document uid, revision).
+    pub(crate) three_d_clearable: Option<((u64, u64), bool)>,
     /// The Transform panel's Align to Pixel Grid state (on, off or mixed, and whether every
     /// selected object can be aligned) for (document uid, revision).
     pub pixel_aligned: Option<((u64, u64), Option<PixelAligned>)>,
@@ -314,9 +321,9 @@ pub struct CanvasCache {
     /// edited. Its focus is the canvas's own, wherever the caret is.
     pub(crate) type_editor: Option<egui::Id>,
     /// Text was typed in the first pass of an edit a script's run left ([`crate::type_editing::show`]): until the next
-    /// frame's input, a key that can type (no Cmd or Ctrl held, or AltGr held) runs no command. It holds the right Alt
-    /// key's state during that pass: a chord can run after the pass ran again, which has none of its events.
-    pub(crate) typed_first_text: Option<crate::shortcuts::RightAlt>,
+    /// frame's input, the keys that typed it, and those with AltGr held, run no command. It holds those keys' places and
+    /// the right Alt key's state during that pass: a chord can run after the pass ran again, which has none of its events.
+    pub(crate) typed_first_text: Option<crate::shortcuts::FirstText>,
     /// The touch held still on the canvas, and the Context widget it opened ([`canvas::context_widget`]).
     pub(crate) touch_hold: canvas::context_widget::TouchHold,
     /// The host's Caps Lock state at the last canvas pass, which `VectorcraftApp::follow_caps_lock` compares with the
@@ -359,6 +366,8 @@ pub struct CanvasCache {
     pub images_with_other_art: Option<((u64, u64), bool)>,
     /// Whether the Smooth tool can work on the selection's paths, for (document uid, revision).
     pub smooth_paths: Option<((u64, u64), bool)>,
+    /// Whether a selected object shows an outline for Live Paint: the Quick Actions read it on each frame.
+    pub(crate) live_paint_outline: Cell<Option<LivePaintOutlineCache>>,
     /// What the Contextual Task Bar keeps of its members between passes.
     pub task_bar_members: crate::canvas::task_bar::members::MemberState,
     /// Whether the selection mixes colours, for (document uid, revision): the Properties panel's
@@ -370,6 +379,11 @@ pub struct CanvasCache {
     pub shape_angle: Option<ShapeAngleCache>,
     /// The shape-wide edit target, for (document uid, revision).
     pub(crate) shape_edit_target: Option<((u64, u64), egui::IdSalt)>,
+    /// Whether a blend is selected, for (document uid, revision): the Control bar asks every frame.
+    pub(crate) blend_selected: Option<((u64, u64), bool)>,
+    /// The selected live shapes when they are all of one kind, for (document uid, revision): the Control bar reads them
+    /// every frame.
+    pub(crate) selected_shapes: Option<crate::addons::shapes::SelectedShapesCache>,
     /// The corners a live shape's Corner Radius field sets, as one hash, for (document uid,
     /// File › Revert count, revision).
     pub(crate) radius_corners: Option<((u64, u64, u64), u64)>,
@@ -619,8 +633,22 @@ pub struct SymbolInstances {
     pub shared: Option<Option<String>>,
 }
 
-/// [`CanvasCache::print_tiling`]: pages for (document uid, revision), the PPD file stamp and stroke trimming.
-pub type PrintTilingCache = (((u64, u64), Option<crate::print::PpdStamp>, u64), std::sync::Arc<Vec<vectorcraft_pdf::TilingPage>>);
+/// [`CanvasCache::print_tiling`]: pages and the inputs of the completed layout.
+pub type PrintTilingCache = (PrintTilingInputs, Arc<Vec<vectorcraft_pdf::TilingPage>>);
+
+/// Layout inputs and the last comparison of the document's held placed files.
+pub struct PrintTilingInputs {
+    /// The document uid and revision, PPD stamp, stroke trimming, plug-ins and font layout.
+    pub(crate) key: ((u64, u64), Option<crate::print::PpdStamp>, [u64; 3]),
+    /// The process-wide read revision at which the document's placed reads were last checked.
+    pub(crate) checked_reads: u64,
+    /// The document's full parsed files, including the files that they place.
+    pub(crate) placed_reads: Vec<u64>,
+}
+
+/// [`CanvasCache::live_paint_outline`]: whether a selected object shows an outline, for (document uid,
+/// revision, plug-ins, type layout inputs).
+pub(crate) type LivePaintOutlineCache = ((u64, u64, u64, u64), bool);
 
 /// [`CanvasCache::shape_angle`]: the selected live shape's angle, for (document uid, revision, kind
 /// of shape).
@@ -710,6 +738,9 @@ pub struct CacheKey {
     /// General › Show Clipped Art in Isolation Mode, while something is isolated
     /// ([`vectorcraft_render::RenderOptions::clipped_art_in_isolation`]).
     pub clipped_art: bool,
+    /// Tenths of a percent (`0..=1000`) for non-isolated artwork opacity in isolation mode
+    /// ([`vectorcraft_render::RenderOptions::isolation_dim`]).
+    pub isolation_dim: u16,
     /// Appearance of Black › On Screen › Display All Blacks as Rich Black
     /// ([`vectorcraft_render::RenderOptions::rich_black`]).
     pub rich_black: bool,

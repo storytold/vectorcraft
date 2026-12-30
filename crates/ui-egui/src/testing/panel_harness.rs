@@ -35,6 +35,28 @@ pub fn previews_of(panel: &mut Panel, color: Color) -> usize {
     shapes.iter().filter(shows).count()
 }
 
+/// One frame of `panel`: how many times it draws a texture with a name starting with `name`, and how many times one of
+/// any name that is already freed.
+pub fn drawn_pictures(panel: &mut Panel, name: &str) -> (usize, usize) {
+    vectorcraft_ui_dialogs::graphics::begin_frame();
+    let shapes = panel.clipped_shapes();
+    let textures = panel.ctx().tex_manager();
+    let textures = textures.read();
+    let (mut named, mut freed) = (0, 0);
+    for (_, shape) in &shapes {
+        // The default texture is the font atlas.
+        let egui::Shape::Mesh(mesh) = shape else { continue };
+        if mesh.texture_id == egui::TextureId::default() {
+            continue;
+        }
+        match textures.meta(mesh.texture_id) {
+            Some(meta) => named += usize::from(meta.name.starts_with(name)),
+            None => freed += 1,
+        }
+    }
+    (named, freed)
+}
+
 /// The "?" marks among `shapes`, each with the room inside the innermost outline around it: a well's inside, or the
 /// open middle of a ring. In the order fill, stroke for a pair or a row of chips: from the top left to the bottom right.
 pub fn mixed_marks(shapes: &[egui::Shape]) -> Vec<(Rect, Rect)> {
@@ -277,7 +299,7 @@ impl Panel {
     }
 
     /// The names the latest frame shows.
-    fn names(&self) -> Vec<String> {
+    pub fn names(&self) -> Vec<String> {
         let tree = self.fixture.tree();
         tree.keys().into_iter().filter_map(|key| tree.name_of(key)).map(str::to_owned).collect()
     }
@@ -343,6 +365,15 @@ impl Panel {
     pub fn click(&mut self, name: &str) {
         let target = self.find_aimed(name);
         self.fixture.click(&target);
+        self.after();
+    }
+
+    /// Clicks the control named `name` with input the control channel injects, as an agent's click is.
+    pub fn click_injected(&mut self, name: &str) {
+        let at = self.find_aimed(name).center();
+        let window = craft::ui::runtime::windows::WindowHost::of(self.fixture.ctx());
+        window.inject_click(egui::ViewportId::ROOT, at, craft::behavior::PointerButton::Primary, 1, Default::default(), false);
+        self.fixture.run_injected();
         self.after();
     }
 
@@ -852,6 +883,14 @@ impl Panel {
     /// Where the control named `name` is.
     pub fn rect(&self, name: &str) -> Rect {
         self.look(name).rect
+    }
+
+    /// Where each control named `name` is, where several share the name.
+    pub fn rects(&self, name: &str) -> Vec<Rect> {
+        let tree = self.fixture.tree();
+        let found: Vec<Rect> = tree.keys().into_iter().filter(|key| tree.name_of(*key) == Some(name)).filter_map(|key| tree.bounds_of(key)).collect();
+        assert!(!found.is_empty(), "no {name:?} in {:?}", self.names());
+        found
     }
 
     /// One frame with no input at `pixels_per_point`; the shapes it painted, nested shapes flattened, and its texture

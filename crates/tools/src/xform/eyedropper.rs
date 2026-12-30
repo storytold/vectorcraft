@@ -1605,7 +1605,8 @@ impl Tool for EyedropperTool {
                 self.mesh_points = Arc::new(self.given_mesh_points.iter().copied().collect());
                 self.mesh_points_join_selection = false;
             }
-            "textSelection" => self.text_selection.set_option(key, value),
+            // `prevTool` comes with the characters from the Type tool, and goes back to it with them.
+            "textSelection" | "prevTool" => self.text_selection.set_option(key, value),
             _ => {}
         }
     }
@@ -5529,7 +5530,7 @@ mod tests {
         ] {
             let mut gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
             gradient.stops[0].midpoint = 0.25;
-            let stops = cms::with_active(Arc::new(inks.clone()), || gradient.with_black_midpoints().as_ref().unwrap_or(&gradient).expanded_stops());
+            let stops = cms::with_active(Arc::new(inks.clone()), || gradient.with_ink_midpoints().as_ref().unwrap_or(&gradient).expanded_stops());
             let mut g = GradientPaint::new(gradient);
             g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
             let paint = Paint::Gradient(Box::new(g));

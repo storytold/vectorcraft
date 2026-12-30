@@ -147,6 +147,24 @@ fn an_open_window_shows_a_switch_set_outside_it() {
     assert!(!a.session.prefs.interpolate_control_points);
 }
 
+/// A tool's settings are saved together: a refused value leaves the others as they were, in the preferences in use and in
+/// those the host writes, and asks for no save.
+#[test]
+fn a_refused_setting_of_a_tool_saves_none_of_them() {
+    let mut a = app();
+    a.prefs_changed = false;
+    let before = (a.session.prefs.rotation_angle_ticks, a.session.prefs.rotation_tick_step);
+    let written = a.ui.engine_prefs.clone();
+    let values = |step: f64| json!({"rotationAngleTicks": true, "rotationTickStep": step}).as_object().cloned().unwrap();
+    assert!(save(&mut a, values(0.0)).is_err());
+    assert_eq!((a.session.prefs.rotation_angle_ticks, a.session.prefs.rotation_tick_step), before);
+    assert_eq!(a.ui.engine_prefs, written);
+    assert!(!a.prefs_changed);
+    save(&mut a, values(20.0)).unwrap();
+    assert_eq!((a.session.prefs.rotation_angle_ticks, a.session.prefs.rotation_tick_step), (true, 20.0));
+    assert!(a.prefs_changed, "the host is asked to save them");
+}
+
 /// A Point Options command asks the host to save its preference, and the open window shows the new value without writing
 /// it back.
 #[test]
@@ -301,6 +319,46 @@ fn set_in_window(a: &mut VectorcraftApp, key: &str, value: craft::ui::patterns::
     a.prefs = Some(w);
 }
 
+/// What's New opens Preferences at a setting. A window that is open goes to its page and keeps the edits in it.
+#[test]
+fn opening_at_a_setting_keeps_the_edits_of_an_open_window() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    open(&mut a, Some("General"));
+    set_in_window(&mut a, "alignPushTogether", PrefValue::Bool(true));
+    assert!(open_at(&mut a, "rotationLevelGuides").is_ok());
+    assert_eq!(page(&a), Some("Smart Guides"));
+    assert_eq!(field(&a, "alignPushTogether"), json!(true), "the edit is still in the window");
+    assert!(!a.session.prefs.align_push_together, "and not applied");
+}
+
+#[test]
+fn opening_at_a_hidden_setting_leaves_the_window_alone() {
+    let mut a = app();
+    let key = "hostSaveInPlace";
+    let error = format!("Preferences has no setting {key}");
+    assert_eq!(open_at(&mut a, key), Err(error.clone()));
+    assert!(a.prefs.is_none());
+
+    open(&mut a, Some("General"));
+    assert_eq!(open_at(&mut a, key), Err(error));
+    assert_eq!(page(&a), Some("General"));
+}
+
+/// Preferences opened at a setting far down its page scrolls to the setting's row.
+#[test]
+fn opening_at_a_setting_scrolls_to_its_row() {
+    let label = spec("rotationLevelGuides").expect("a preference").label;
+    let mut panel = crate::tests::panel_harness::Panel::showing(app(), show);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.frame();
+    assert!(open_at(&mut panel.app(), "rotationLevelGuides").is_ok());
+    for _ in 0..60 {
+        panel.frame();
+    }
+    assert!(panel.in_view(label), "the row is in view");
+}
+
 /// Each number row shows the decimals its setting needs, with its own step and unit. A value saved with more decimals
 /// than its field shows is kept exactly when the field takes and loses the keyboard focus and Apply runs. A value out
 /// of range from `ui.dialog.set`, `prefs.set` or `prefs.import` changes nothing, with another edit pending too.
@@ -310,7 +368,7 @@ fn number_rows_show_their_own_decimals_and_keep_untouched_values() {
     use craft::ui::runtime::env::UnitKind;
     use vectorcraft_engine::cmd::prefscmds::PrefKind;
     let listed: Vec<&str> = controls::numbers().collect();
-    for s in PREF_SPECS.iter().filter(|s| matches!(s.kind, PrefKind::Num { .. }) && s.key != "uiScaling") {
+    for s in PREF_SPECS.iter().filter(|s| matches!(s.kind, PrefKind::Num { .. }) && s.control.place().is_none() && s.key != "uiScaling") {
         assert!(listed.contains(&s.key), "`{}` has its decimals", s.key);
     }
     let mut a = app();
@@ -345,7 +403,10 @@ fn number_rows_show_their_own_decimals_and_keep_untouched_values() {
     assert_eq!(a.session.prefs.to_json(), saved, "focus alone changes no value");
 
     set_field(&mut a, "keyHoldDelay", json!(0.25)).unwrap();
-    set_field(&mut a, "selectionTolerance", json!(42.0)).unwrap();
+    // OK checks the draft too: `ui.dialog.set` refuses this number, and a preferences file can hold it.
+    assert!(set_field(&mut a, "selectionTolerance", json!(42.0)).is_err());
+    assert_eq!(field(&a, "selectionTolerance"), saved["selectionTolerance"]);
+    a.prefs.as_mut().unwrap().draft.set("selectionTolerance", &42.0);
     assert!(confirm(&mut a).is_err());
     assert!(is_open(&a));
     assert_eq!(a.session.prefs.to_json(), saved, "a refused value leaves the other edit unapplied");
@@ -418,7 +479,8 @@ fn automatic_render_threads_is_a_box_over_the_threads_field() {
     reset_section(&mut a, "Performance");
     assert_eq!(threads_rows(&mut a), (true, false, in_use), "Reset Section turns Automatic back on");
 
-    set_field(&mut a, "renderThreads", json!(65)).unwrap();
+    assert!(set_field(&mut a, "renderThreads", json!(65)).is_err());
+    a.prefs.as_mut().unwrap().draft.set("renderThreads", &65);
     assert!(confirm(&mut a).is_err());
     assert_eq!(a.session.prefs.render_threads, -1);
     assert!(a.run("prefs.set", json!({"key": "renderThreads", "value": -2})).is_err());
@@ -1402,14 +1464,29 @@ fn a_search_result_shows_the_icon_of_what_it_opens() {
     assert_eq!(icon("exportForScreensExtended"), Some("dc-export-for-screens"));
 }
 
+/// Puts a Keyboard Increment outside its range in the open window's draft. The field and `ui.dialog.set` do not let one
+/// in, so the window meets it when it applies its changes.
+fn hold_a_refused_increment(panel: &crate::tests::panel_harness::Panel) {
+    panel.app().prefs.as_mut().expect("open").draft.set("keyboardIncrement", &-5.0);
+}
+
+/// Preferences is still open, says that it does not take the Keyboard Increment, and did not save it.
+fn assert_kept_open_with_the_reason(panel: &crate::tests::panel_harness::Panel) {
+    let a = panel.app();
+    let window = a.prefs.as_ref().expect("the window stays open");
+    let reason = window.state.error.as_deref();
+    assert!(reason.is_some_and(|reason| reason.contains("keyboardIncrement")), "the window says why: {reason:?}");
+    assert_eq!(a.session.prefs.keyboard_increment, Prefs::default().keyboard_increment);
+}
+
 /// A change that Preferences cannot apply keeps the window open, and the panel does not open.
 #[test]
 fn a_refused_change_keeps_the_window_open_when_a_result_leads_to_a_panel() {
-    let mut panel = searching_for_the_repeater_option(json!(-5.0));
+    let mut panel = searching_for_the_repeater_option(json!(7.0));
+    hold_a_refused_increment(&panel);
     panel.click("Open Repeater");
+    assert_kept_open_with_the_reason(&panel);
     let a = panel.app();
-    assert!(is_open(&a));
-    assert!(a.prefs.as_ref().is_some_and(|w| w.state.error.is_some()), "the window says why");
     assert!(!crate::panel_docking::showing(&a.ui, "repeater"));
 }
 
@@ -2823,6 +2900,48 @@ fn apply_a_folder_automation_typed(person_tabs: bool) {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A folder that automation gave stays confined while the person leaves it alone. Once the person picks a folder in the
+/// row, also the same one, the row is theirs until automation sets it again.
+#[test]
+fn a_folder_the_person_picks_after_automation_gave_it_is_theirs() {
+    use vectorcraft_engine::file_access::AutomationRoots;
+
+    let base = temp_folder("given-then-picked");
+    let [root, given, other] = ["root", "given", "other"].map(|name| base.join(name));
+    for dir in [&root, &given, &other] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let (given, other) = (text(&given), text(&other));
+    let key = "templatesFolder";
+    for picks in [vec![], vec![given.as_str()], vec![other.as_str(), given.as_str()]] {
+        let (a, picker) = with_picker("File Handling");
+        let mut a = a.with_automation_roots(AutomationRoots::new(&[&root], &[&root]).unwrap());
+        let before = a.session.prefs.to_json()[key].clone();
+        let give = |a: &mut VectorcraftApp| {
+            a.ui.answering_control = true;
+            set_field(a, key, json!(given)).unwrap();
+            a.ui.answering_control = false;
+        };
+        give(&mut a);
+        let (browse, _) = folder_row(&mut a, key, "Templates Folder");
+        for pick in picks.iter().copied() {
+            act(&mut a, browse, egui::accesskit::Action::Click);
+            picker.answer(&[pick]);
+            settled_tree(&mut a);
+        }
+        assert_eq!(field(&a, key), json!(given), "{picks:?}");
+        let (apply, _) = the_control(&mut a, "Apply", egui::accesskit::Role::Button);
+        act(&mut a, apply, egui::accesskit::Action::Click);
+        let saved = a.session.prefs.to_json()[key].clone();
+        assert_eq!(saved, if picks.is_empty() { before } else { json!(given) }, "{picks:?}");
+
+        give(&mut a);
+        assert!(a.prefs.as_ref().unwrap().given_folders[key].contains(&given), "{picks:?}: automation set the row again");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A folder row picked away from the saved folder and back to it is not written on OK: nothing changed.
 #[test]
 fn restoring_the_saved_folder_skips_prefs_set() {
@@ -3569,12 +3688,12 @@ fn warn_type_over_artboard_edge_turns_the_export_warning_on_and_off() {
 /// A change that Preferences cannot apply keeps the window open, and a panel that is not in view stays closed.
 #[test]
 fn a_refused_change_keeps_the_window_open_when_a_result_leads_elsewhere() {
-    let mut panel = searching_for("wireframesTraceStrokesAsLines", json!(-5.0));
+    let mut panel = searching_for("wireframesTraceStrokesAsLines", json!(7.0));
+    hold_a_refused_increment(&panel);
     let before = crate::panel_docking::showing(&panel.app().ui, "threeD");
     panel.click("Open 3D and Materials");
+    assert_kept_open_with_the_reason(&panel);
     let a = panel.app();
-    assert!(is_open(&a));
-    assert!(a.prefs.as_ref().is_some_and(|w| w.state.error.is_some()), "the window says why");
     assert_eq!(crate::panel_docking::showing(&a.ui, "threeD"), before);
 }
 

@@ -1,4 +1,4 @@
-use craft_geom::shapes;
+use craft_geom::{BezPath, shapes};
 use serde_json::json;
 use vectorcraft_doc::Symbol;
 use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
@@ -621,6 +621,93 @@ fn a_map_past_the_surfaces_draws_nothing_and_a_missing_symbol_is_left_out() {
     assert_eq!(missing(&d, &json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]})), None);
 }
 
+/// Only an effect that draws a symbol of the document on a face the viewer sees counts, on the object,
+/// on its fill or on its type path.
+#[test]
+fn an_object_draws_mapped_symbols_only_where_its_effect_draws_them() {
+    let mut d = document();
+    d.symbols.push(Symbol { dynamic: false, name: "Empty".into(), art: Arc::new(Node::group(NodeId(0), vec![])) });
+    let map = |surface: usize, symbol: &str| json!([{"surface": surface, "symbol": symbol}]);
+    let front = || object(CLASSIC_EXTRUDE, json!({"mapArt": map(1, "Mark")}));
+    let cases = [
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(1, "Mark")}), true),
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(2, "Mark")}), false),
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(99, "Mark")}), false),
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(1, "Gone")}), false),
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(1, "Empty")}), false),
+        (CLASSIC_EXTRUDE, json!({"mapArt": map(1, "Mark"), "surface": "wireframe"}), false),
+        (CLASSIC_REVOLVE, json!({"mapArt": map(1, "Mark")}), true),
+        (CLASSIC_REVOLVE, json!({"mapArt": map(99, "Mark")}), false),
+        (crate::EXTRUDE, json!({"graphics": [{"symbol": "Mark"}]}), true),
+        (crate::EXTRUDE, json!({"graphics": [{"symbol": "Gone"}]}), false),
+        (crate::EXTRUDE, json!({"graphics": [{"symbol": "Mark"}], "render": {"mode": "wireframe"}}), false),
+    ];
+    for (id, params, drawn) in cases {
+        let n = object(id, params);
+        assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "{id} {}", n.appearance.effects[0].params);
+    }
+    let blank = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default());
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Blank", vec![Arc::new(blank)]));
+    let pattern = Paint::Pattern { pattern: "Blank".into(), xf: Affine::IDENTITY };
+    let stops = [0.0, 1.0].map(|at| GradientStop { opacity: 0.0, ..GradientStop::new(at, RED) });
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))));
+    let graphics = json!([{"symbol": "Mark"}]);
+    let classic = [CLASSIC_EXTRUDE, CLASSIC_REVOLVE].map(|id| (id, json!({"mapArt": map(1, "Mark")}), false));
+    let modern = [crate::EXTRUDE, crate::INFLATE, crate::ROTATE, crate::REVOLVE].into_iter().flat_map(|id| {
+        [
+            (id, json!({"graphics": graphics, "shade": false}), true),
+            (id, json!({"graphics": graphics, "shade": true, "material": {"roughness": 0.5}}), false),
+            (id, json!({"graphics": graphics, "shade": true, "lightColor": "#ff0000"}), id == crate::REVOLVE),
+        ]
+    });
+    for (id, params, gradient_draws) in classic.into_iter().chain(modern) {
+        let mut n = object(id, params);
+        n.appearance.set_fill(pattern.clone());
+        assert!(crate::draws_mapped_symbols(&d, &n), "{id} with a blank pattern, {}", n.appearance.effects[0].params);
+        n.appearance.set_fill(gradient.clone());
+        assert_eq!(crate::draws_mapped_symbols(&d, &n), gradient_draws, "{id} with a clear gradient, {}", n.appearance.effects[0].params);
+    }
+    for (x, drawn) in [(52.0, true), (60.0, false)] {
+        let cases = [
+            (CLASSIC_EXTRUDE, json!({"mapArt": [{"surface": 1, "symbol": "Mark", "x": x}]})),
+            (CLASSIC_EXTRUDE, json!({"rotationY": 180, "mapArt": [{"surface": 2, "symbol": "Mark", "x": x}]})),
+            (CLASSIC_REVOLVE, json!({"angle": 180, "rotationY": 180, "mapRuns": true, "mapArt": [{"surface": 4, "symbol": "Mark", "x": x}]})),
+            (crate::EXTRUDE, json!({"graphics": [{"symbol": "Mark", "x": x}]})),
+            (crate::EXTRUDE, json!({"rotationY": 180, "graphics": [{"symbol": "Mark", "x": x, "face": "back"}]})),
+            (crate::INFLATE, json!({"volume": 0, "graphics": [{"symbol": "Mark", "x": x}]})),
+            (crate::ROTATE, json!({"graphics": [{"symbol": "Mark", "x": x}]})),
+        ];
+        for (id, params) in cases {
+            let n = object(id, params);
+            assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "{id} {}", n.appearance.effects[0].params);
+            assert_eq!(crate::shown_graphic_symbols(&d, &n), ["Mark"]);
+        }
+    }
+    let mut hidden = front();
+    hidden.appearance.effects[0].visible = false;
+    assert!(!crate::draws_mapped_symbols(&d, &hidden), "a hidden effect");
+    let mut clear = front();
+    clear.appearance.fill_mut().unwrap().opacity = 0.0;
+    assert!(!crate::draws_mapped_symbols(&d, &clear), "a clear fill");
+    let mut on_fill = front();
+    let effects = std::mem::take(&mut on_fill.appearance.effects);
+    on_fill.appearance.fill_mut().unwrap().effects = effects.clone();
+    assert!(crate::draws_mapped_symbols(&d, &on_fill), "the effect on the fill");
+    let mut frame = Appearance::basic(Paint::solid(GREEN), Paint::None, 0.0);
+    frame.effects = effects;
+    let mut text = vectorcraft_doc::TextObject::point(Point::new(0.0, 0.0), "", vectorcraft_doc::CharStyle::default());
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)) };
+    text.type_path_paint = Some(Box::new(frame));
+    let mut text = Node::new(NodeId(8), NodeKind::Text(Box::new(text)));
+    assert!(crate::draws_mapped_symbols(&d, &text), "the effect on the type path");
+    let NodeKind::Text(t) = &mut text.kind else { panic!("type fixture") };
+    t.type_path_paint.as_mut().unwrap().effects.clear();
+    for (surface, drawn) in [(1, true), (2, false), (99, false)] {
+        text.appearance.effects = object(CLASSIC_EXTRUDE, json!({"mapArt": map(surface, "Mark")})).appearance.effects.clone();
+        assert_eq!(crate::draws_mapped_symbols(&d, &text), drawn, "the effect on the type with a painted path, surface {surface}");
+    }
+}
+
 #[test]
 fn the_points_drawn_on_earlier_surfaces_leave_the_next_symbol_its_own_allowance() {
     let d = document();
@@ -878,6 +965,28 @@ fn each_mapped_surface_is_a_mesh_of_its_own() {
     // Without the caps the walls come first.
     let hollow = meshes(&object(CLASSIC_EXTRUDE, json!({"cap": false, "mapArt": corners_on(&[1])})));
     assert_eq!(hollow[1].graphics.as_ref().map(|g| g.face), Some(PlanarFace::Side));
+}
+
+/// Invert Colors on the object also inverts the symbol that Map Art puts on a face of its meshes.
+#[test]
+fn map_art_on_a_mesh_takes_the_adjustments_of_the_object() {
+    let d = document();
+    let colors = |n: &Node| {
+        let parts = meshes(n);
+        let mapped = parts.iter().filter_map(|m| m.graphics.as_ref()).find(|g| g.map.is_some()).expect("a mapped face");
+        let art = super::super::mesh_graphics_art(&mut SymbolArt::new(Some(&d)), NodeId(1), mapped).unwrap().unwrap();
+        let mut out = std::collections::HashSet::new();
+        art.walk(&mut |c| out.extend(c.appearance.items.iter().filter_map(|i| i.paint().color()).map(|c| c.to_hex())));
+        out
+    };
+    let plain = object(CLASSIC_EXTRUDE, json!({"mapArt": corners_on(&[1])}));
+    let mut inverted = plain.clone();
+    inverted.appearance.effects.push(crate::new_effect(crate::addons::color::INVERT, &json!({})).unwrap());
+    let (plain, inverted) = (colors(&plain), colors(&inverted));
+    for (color, opposite) in [("#ff0000", "#00ffff"), ("#0000ff", "#ffff00"), ("#00ff00", "#ff00ff")] {
+        assert!(plain.contains(color) && !plain.contains(opposite), "{plain:?}");
+        assert!(inverted.contains(opposite) && !inverted.contains(color), "{inverted:?}");
+    }
 }
 
 /// The walls of a mapped ring share the full painted outline, including the hole. The caps take
