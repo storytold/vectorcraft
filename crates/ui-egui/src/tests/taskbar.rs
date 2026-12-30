@@ -593,7 +593,9 @@ fn ending_editing_and_switching_to_artboard_clears_the_text_anchor_cache_without
     assert!(offer(&mut app).is_some(), "editing again hangs the bar under the selected text");
     assert!(app.canvas.task_bar_text_anchor.is_some(), "active editing memoizes the layout again");
     app.ui.task_bar = false;
-    on_canvas(&mut app, |rig| rig.fx.settle());
+    on_canvas(&mut app, |rig| {
+        rig.fx.settle();
+    });
     assert!(app.canvas.task_bar_text_anchor.is_none(), "dismissing the bar clears the memoized layout without the text route");
 }
 
