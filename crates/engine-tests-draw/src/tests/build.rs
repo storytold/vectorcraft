@@ -11083,6 +11083,9 @@ fn image_trace_presets_import_checks_the_whole_file_first() {
     assert!(s.execute("imageTrace.presets.import", &json!({"data": data, "replace": "yes"})).is_err());
     let saved = s.prefs.trace_presets.clone();
     let revision = s.trace_presets_revision();
+    let exported = s.execute("imageTrace.presets.export", &json!({})).unwrap();
+    let exported: Value = serde_json::from_str(exported["data"].as_str().unwrap()).unwrap();
+    let version = exported["version"].as_u64().unwrap();
     let bad_files = [
         (file(json!([{"name": "New One", "params": {}}, {"name": "[Default]", "params": {}}])), "built-in preset"),
         (file(json!([{"name": "custom", "params": {}}])), "built-in preset"),
@@ -11091,7 +11094,7 @@ fn image_trace_presets_import_checks_the_whole_file_first() {
         (file(json!([{"name": "No Params"}])), "has no `params`"),
         (file(json!([{"name": "Neither", "params": {"fills": false, "strokes": false}}])), "Create needs fills"),
         (file(json!([{"name": "Typo", "params": {"nosie": 3}}])), "nosie"),
-        (json!({"format": "vctracepresets", "version": 2, "presets": []}).to_string(), "newer"),
+        (json!({"format": "vctracepresets", "version": version + 1, "presets": []}).to_string(), "newer"),
         (json!({"format": "vcflattener", "version": 1, "presets": []}).to_string(), "not a tracing presets file"),
         ("{".to_string(), "not a tracing presets file"),
         (file(Value::Array(vec![json!({"name": "x", "params": {}}); 1001])), "more than 1000"),

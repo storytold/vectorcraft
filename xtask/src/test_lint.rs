@@ -261,6 +261,18 @@
 //!   change to the crate's manifest that takes the feature away counts for every hit in the crate.
 //!   A change to a parent module declaration counts if the file had no hit at the base.
 //!
+//! - `unwalked-chunk`: a test looks for shapes in a frame and passes over the ones in a `Shape::PaintChunk`
+//!   ([`unwalked_chunk`]).
+//! - `role-pick`: a test takes a control by its place among the controls of its role, so one more control
+//!   changes what the test clicks ([`role_pick`]).
+//! - `next-version`: a test of a file from a later version writes the number of the next one, so the change
+//!   that adds the version breaks it ([`next_version`]).
+//! - `inverted-rect`: a rectangle in a test whose second corner is left of or above the first
+//!   ([`inverted_rect`]).
+//!
+//! `undeclared-read` reads all code: a file that a crate reads from another crate's folder and does not
+//! declare, so CI leaves its tests out of a change to that file ([`undeclared_read`]).
+//!
 //! Two rules read code that ships, for results that are not exact or not complete:
 //! - `inexact-turn`: a rotation by an angle in degrees that is made from radians, which leaves a
 //!   quarter turn a little off ([`inexact_turn`]).
@@ -485,6 +497,7 @@ pub mod icons;
 mod idle_frame;
 mod ignored_type;
 mod inexact_turn;
+mod inverted_rect;
 mod joined_values;
 mod joined_warning;
 mod kept_renderer;
@@ -504,6 +517,7 @@ mod moved_frame;
 mod name_scan;
 mod name_scopes;
 mod nested_mask;
+mod next_version;
 mod os_paths;
 mod paired_search;
 mod panel_dialog;
@@ -519,6 +533,7 @@ mod refused_boolean;
 mod render_origin;
 mod repeat_scan;
 mod replaced_window;
+mod role_pick;
 mod section_name;
 mod session_fonts;
 mod set_compare;
@@ -541,6 +556,7 @@ mod types;
 mod unbounded_wait;
 mod unchecked_row;
 mod uncut_outline;
+mod undeclared_read;
 mod unheld_answer;
 mod unknown_command;
 mod unmade_folder;
@@ -552,6 +568,7 @@ mod unseeded_random;
 mod unseen_move;
 mod unsettled;
 mod untargeted_field;
+mod unwalked_chunk;
 mod value_skip;
 mod whole_file;
 mod written_id;
@@ -729,6 +746,11 @@ pub enum Rule {
     MissingParam,
     MissingField,
     UnloadedFile,
+    UnwalkedChunk,
+    RolePick,
+    NextVersion,
+    InvertedRect,
+    UndeclaredRead,
 }
 
 impl Rule {
@@ -860,6 +882,11 @@ impl Rule {
         Rule::MissingParam,
         Rule::MissingField,
         Rule::UnloadedFile,
+        Rule::UnwalkedChunk,
+        Rule::RolePick,
+        Rule::NextVersion,
+        Rule::InvertedRect,
+        Rule::UndeclaredRead,
     ];
 
     pub fn id(self) -> &'static str {
@@ -991,6 +1018,11 @@ impl Rule {
             Rule::MissingParam => "missing-param",
             Rule::MissingField => "missing-field",
             Rule::UnloadedFile => "unloaded-file",
+            Rule::UnwalkedChunk => "unwalked-chunk",
+            Rule::RolePick => "role-pick",
+            Rule::NextVersion => "next-version",
+            Rule::InvertedRect => "inverted-rect",
+            Rule::UndeclaredRead => "undeclared-read",
         }
     }
 
@@ -1323,6 +1355,21 @@ impl Rule {
             Rule::MissingParam => "give the command the parameter, or check the refusal with `unwrap_err()`",
             Rule::MissingField => "write the field, after a merge of the main branch when the field is only there",
             Rule::UnloadedFile => "load the file with a `mod`, or delete it when its code is not needed",
+            Rule::UnwalkedChunk => {
+                "take the shapes from `painted_shapes` in `vectorcraft_ui_egui::testing::labels`, which opens both, or add an arm for `Shape::PaintChunk(shapes)` that goes through the `shape` of each"
+            }
+            Rule::RolePick => {
+                "find the control by its name, `.find(|t| tree.name_of(t.node) == Some(\"OK\"))`, or keep the list in a local and assert how many there are, `assert_eq!(tabs.len(), 1)`"
+            }
+            Rule::NextVersion => {
+                "write `VERSION + 1` with the constant of the format, or add 1 to the version of a file that the app writes in the test: the test then keeps to the first version that is refused"
+            }
+            Rule::InvertedRect => {
+                "`Rect::new` takes two corners, `(x0, y0, x1, y1)`: write them in order, or give a size with `Rect::from_origin_size((x, y), (width, height))`. If the test needs the corners the other way round, say so in the name of the local or in a comment, with a word such as `inverted`"
+            }
+            Rule::UndeclaredRead => {
+                "add the file or its folder to `reads` under `[package.metadata.craft]` in the `Cargo.toml` of the crate that reads it"
+            }
         }
     }
 
@@ -1382,8 +1429,8 @@ impl Hit {
 /// titles of the collapsible sections with whether each starts open, the parameters that commands and
 /// effects take with the functions of other files that run a command, by crate the limits of a thread
 /// with the functions that work on another one, by crate the messages that a constant holds, the
-/// crates whose tests give plug-in events no more time than the app does, and the lints that the
-/// files above a file turn off for it.
+/// crates whose tests give plug-in events no more time than the app does, the manifests of the
+/// crates, and the lints that the files above a file turn off for it.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
@@ -1396,6 +1443,7 @@ pub struct Ctx {
     pub threads: thread_limit::Threads,
     pub messages: copied_message::Messages,
     pub short_crates: HashSet<String>,
+    pub manifests: undeclared_read::Manifests,
     lints_off: loaded::LintsOff,
 }
 
@@ -1552,8 +1600,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let messages = copied_message::messages(&sources, &module_cfgs);
         let short_crates = plugin_time::short_crates(&files.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
         let alternate_modules = alternate_modules(&overrides, sources.iter().map(|(p, s)| (p.as_str(), s.as_str())));
-        let helpers = asserting_helpers(&sources);
-        let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, lints_off };
+        let (helpers, manifests) = (asserting_helpers(&sources), undeclared_read::Manifests::of(&files, &read_work));
+        let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, lints_off };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
         hits.extend(dev_dependency::all(&sources, &ctx.module_cfgs, &read_work));
@@ -1668,7 +1716,8 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let short_crates = plugin_time::short_crates(&gated.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
     let alternate_modules = discover_alternate_modules(root, None, &read_work, &overrides);
     let (helpers, lints_off) = (asserting_helpers(&beside), lints_off.clone());
-    let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, lints_off };
+    let manifests = undeclared_read::Manifests::of(files, &read_work);
+    let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, lints_off };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off, moves from report-only to failing, or gains a `plugin-time` hit.
     // The files that code moved out of can be gone from the work tree.
@@ -1682,6 +1731,8 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         module_cfgs: base_cfgs,
         alternate_modules: discover_alternate_modules(root, Some(base), &read_base, &base_overrides),
         short_crates: plugin_time::short_crates(&base_crates, &read_base),
+        // As they are now, so a read that moved is not a new one.
+        manifests: ctx.manifests.clone(),
         lints_off: ctx.lints_off.clone(),
         ..Ctx::default()
     };
@@ -4263,6 +4314,11 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(symbol_size::hits(&file, inherited_cfgs));
     hits.extend(complex_type::hits(&file, &ctx.lints_off));
     hits.extend(fixed_chunks::hits(&file));
+    hits.extend(unwalked_chunk::hits(&file));
+    hits.extend(role_pick::hits(&file));
+    hits.extend(next_version::hits(&file));
+    hits.extend(inverted_rect::hits(&file));
+    hits.extend(undeclared_read::hits(&file, &ctx.manifests));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
         !is_allowed(&allows, h.rule, first, h.line)

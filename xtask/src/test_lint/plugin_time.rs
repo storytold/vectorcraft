@@ -81,7 +81,7 @@ fn is_short(manifest: &str) -> bool {
 }
 
 /// The package that a dependency's entry names: `package = "NAME"` in its table, or the value of its field `package`.
-fn package_of<'a>(field: &str, value: &'a str) -> Option<&'a str> {
+pub(super) fn package_of<'a>(field: &str, value: &'a str) -> Option<&'a str> {
     let parts: Vec<&str> = value.split(['"', '\'']).collect();
     if field == "package" {
         return parts.get(1).copied();

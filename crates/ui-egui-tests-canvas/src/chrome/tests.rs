@@ -2006,7 +2006,9 @@ fn the_document_title_leaves_room_beside_its_close_button() {
     app.run("file.new", json!({"width": 200, "height": 100, "name": "Spacing proof"})).unwrap();
     let mut bar = Shown::new(app, egui::vec2(800.0, 100.0), tabs_with_views);
     bar.settle();
-    let tab = bar.fixture.by_role(Role::TAB).into_iter().next().expect("the document tab");
+    let tabs = bar.fixture.by_role(Role::TAB);
+    assert_eq!(tabs.len(), 1, "the document tab");
+    let tab = &tabs[0];
     let title = bar.tree().name_of(tab.node).expect("the tab's accessible name");
     let close = bar.find(&format!("Close {title}")).expect("the tab's close button").rect;
     let title = bar.texts().into_iter().find(|text| text.text.contains("Spacing proof")).expect("the visible title").bounds;
