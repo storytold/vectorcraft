@@ -1,5 +1,5 @@
 use super::clipped::{clip_inputs, is_masked, lines_of};
-use super::lookup::{Face, GAP_SEARCHES, MAPS_BUILT, MERGES_COMPUTED, faces_of, fill_closes, node_outline, outline_snap, shape_builder_shapes};
+use super::lookup::{Face, GAP_SEARCHES, MAPS_BUILT, MERGES_COMPUTED, faces_of, fill_closes, node_outline, outline_snap, shape_builder_shapes_with};
 use super::*;
 
 /// Shape Builder hover hatch colour (neutral grey) and Live Paint highlight red.
@@ -97,7 +97,18 @@ impl BuilderMap {
 
     /// The same arrangement with Gap Detection, using the shared Live Paint gap finder.
     pub fn with_gap<'a>(doc: &'a Document, roots: &[NodeId], with_edges: bool, open_filled_as_closed: bool, gap: f64) -> (Self, Vec<&'a Node>) {
-        let (shapes, leaves) = shape_builder_shapes(doc, roots, open_filled_as_closed);
+        Self::with_gap_live(doc, roots, with_edges, open_filled_as_closed, gap, false)
+    }
+
+    pub fn with_gap_live<'a>(
+        doc: &'a Document,
+        roots: &[NodeId],
+        with_edges: bool,
+        open_filled_as_closed: bool,
+        gap: f64,
+        live_blends: bool,
+    ) -> (Self, Vec<&'a Node>) {
+        let (shapes, leaves) = shape_builder_shapes_with(doc, roots, open_filled_as_closed, live_blends);
         (Self::of_shapes(shapes, with_edges, gap).without_clip_edges(clip_inputs(doc, &leaves)), leaves)
     }
 

@@ -181,10 +181,11 @@ fn merge_map(
     shared: Option<&(Arc<BuilderMap>, b::ReadArt)>,
 ) -> (Arc<BuilderMap>, Vec<Node>) {
     let owned = |leaves: Vec<&Node>| leaves.into_iter().cloned().collect();
-    if let Some((map, leaves)) = shared.and_then(|(map, art)| Some((map, art.leaves_in(d, roots, how.open_filled_as_closed)?))) {
+    if let Some((map, leaves)) = shared.and_then(|(map, art)| Some((map, art.leaves_in_with(d, roots, how.open_filled_as_closed, how.live_blends)?)))
+    {
         return (Arc::clone(map), owned(leaves));
     }
-    let (shapes, leaves) = b::shape_builder_shapes(d, roots, how.open_filled_as_closed);
+    let (shapes, leaves) = b::shape_builder_shapes_with(d, roots, how.open_filled_as_closed, how.live_blends);
     let clip_inputs = b::clip_inputs(d, &leaves);
     let map = match shared {
         // The tool's map has the outline edges, which erasing and splitting need.
@@ -254,6 +255,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
     // marquee does not.
     let split_tol = (switch_or(p, "splitStroke", false, C)? && !erase && pts.len() == 1 && marquee.is_none()).then_some(tolerance);
     let open_filled_as_closed = switch_or(p, "openFilledAsClosed", true, C)?;
+    let live_blends = switch_or(p, "liveBlendsAsSteps", false, C)?;
     let swatches = match p.get("pickColorFrom") {
         None | Some(Value::Null) => false,
         Some(v) => match v.as_str() {
@@ -274,7 +276,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
     let prepared = s.tool.shape_builder_merge();
     // A marquee's drag starts at its first corner and ends at the opposite one.
     let ends = marquee.map_or_else(|| [pts.first().copied(), pts.last().copied()], |(a, b)| [Some(a), Some(b)]);
-    let how = b::MergeHow { gap, open_filled_as_closed, erase, swatches, painted: fill.is_some(), ends };
+    let how = b::MergeHow { gap, open_filled_as_closed, erase, swatches, painted: fill.is_some(), ends, live_blends };
     let label = if erase { "Shape Builder Delete" } else { "Shape Builder" };
     type Built = (Vec<NodeId>, Option<NodeId>, Touched, Option<NodeId>, bool);
     let build = |d: &mut Document, sel: &mut Selection| -> Result<Built> {
@@ -313,7 +315,9 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         // A live Blend touched by the merge is expanded, only that Blend, in this same edit, so the
         // merge below works on real steps and one undo restores the Blend. Untouched Blends stay live.
         let mut expanded = false;
-        let blend_ids: Vec<NodeId> = {
+        let blend_ids: Vec<NodeId> = if !how.live_blends {
+            vec![]
+        } else {
             let mut ids: Vec<NodeId> = vec![];
             let mut seen: HashSet<NodeId> = HashSet::new();
             for &r in &touched.regions {
@@ -372,7 +376,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
                 && !expanded
                 && m.how == how
                 && m.touched == touched
-                && m.art.leaves_in(d, &roots, open_filled_as_closed).is_some()
+                && m.art.leaves_in_with(d, &roots, open_filled_as_closed, how.live_blends).is_some()
         });
         let computed;
         let parts = match ready {
@@ -481,10 +485,11 @@ fn copy_region(s: &mut Session, p: &Value, c: &str) -> Result<Value> {
 /// the open paths and edges between them.
 pub(super) fn sb_regions(s: &mut Session, p: &Value) -> Result<Value> {
     let open_filled_as_closed = switch_or(p, "openFilledAsClosed", true, "shapeBuilder.regions")?;
+    let live_blends = switch_or(p, "liveBlendsAsSteps", false, "shapeBuilder.regions")?;
     check_numbers(p, &["gap"], "shapeBuilder.regions")?;
     let roots = builder_root_ids(s, p)?;
     let d = &s.doc()?.doc;
-    let (shapes, leaves) = b::shape_builder_shapes(d, &roots, open_filled_as_closed);
+    let (shapes, leaves) = b::shape_builder_shapes_with(d, &roots, open_filled_as_closed, live_blends);
     let map = BuilderMap::checked(shapes, true, gap_param(p)).without_clip_edges(b::clip_inputs(d, &leaves));
     if map.gaps_limited() {
         return Err(sb_gaps_too_many());

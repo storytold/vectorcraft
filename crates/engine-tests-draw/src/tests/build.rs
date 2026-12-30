@@ -8915,6 +8915,32 @@ fn shape_builder_tool_options_take_valid_values_and_clamp_the_gap() {
     assert_eq!(s.prefs.tool_settings[tool]["gapLength"], 7.5);
 }
 
+/// The saved `liveBlendsAsSteps` choice survives a fresh Shape Builder tool made from the
+/// stored preferences: omitted it restores off, a set true is saved and restored, and setting
+/// it back off overwrites the stored true. Fill Area never gains the key.
+#[test]
+fn shape_builder_live_blends_as_steps_saved_choice_survives_tool_recreation() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    // Old preferences with the key omitted restore the default off.
+    s.select_tool("shapeBuilder", v).unwrap();
+    assert_eq!(s.tool_options_of("shapeBuilder")["liveBlendsAsSteps"], json!(false));
+    // A user action with true is saved with the preferences.
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "key": "liveBlendsAsSteps", "value": true})).unwrap();
+    assert_eq!(s.prefs.tool_settings["shapeBuilder"]["liveBlendsAsSteps"], json!(true), "saved");
+    // A separate tool made from the stored preferences restores true, not the default.
+    s.select_tool("selection", v).unwrap();
+    s.select_tool("shapeBuilder", v).unwrap();
+    assert_eq!(s.tool_options_of("shapeBuilder")["liveBlendsAsSteps"], json!(true), "restored");
+    assert!(s.tool_options_of("fillArea").get("liveBlendsAsSteps").is_none(), "Fill Area has no such option");
+    // Toggling back off clears the prior true on the next real persistence read.
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "key": "liveBlendsAsSteps", "value": false})).unwrap();
+    assert_eq!(s.prefs.tool_settings["shapeBuilder"]["liveBlendsAsSteps"], json!(false), "saved off");
+    s.select_tool("selection", v).unwrap();
+    s.select_tool("shapeBuilder", v).unwrap();
+    assert_eq!(s.tool_options_of("shapeBuilder")["liveBlendsAsSteps"], json!(false), "restored off");
+}
+
 #[test]
 fn live_paint_bucket_alt_sample_paints_next_face_without_changing_selection() {
     let mut s = session();
@@ -11615,9 +11641,11 @@ fn line_blend(s: &mut Session) -> NodeId {
     .unwrap()
 }
 
-fn region_summary(s: &mut Session, ids: &[NodeId]) -> Vec<Value> {
+fn region_summary(s: &mut Session, ids: &[NodeId], live_blends: bool) -> Vec<Value> {
     // Bounds and area only: live sources name the Blend, expanded sources name its steps.
-    let mut regions = s.execute("shapeBuilder.regions", &json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })).unwrap()["regions"]
+    let mut regions = s
+        .execute("shapeBuilder.regions", &json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "liveBlendsAsSteps": live_blends }))
+        .unwrap()["regions"]
         .as_array()
         .unwrap()
         .iter()
@@ -11639,9 +11667,9 @@ fn shape_builder_regions_and_merge_treat_a_live_blend_as_its_steps() {
     // in the same single undo step.
     let mut live = session();
     let blend = rect_blend(&mut live);
-    let live_regions = region_summary(&mut live, &[blend]);
+    let live_regions = region_summary(&mut live, &[blend], true);
     assert!(live_regions.len() >= 3, "{live_regions:?}");
-    assert!(s_execute_err(&mut live, "shapeBuilder.merge", &json!({ "ids": [blend.0], "points": [[500.0, 500.0]] })));
+    assert!(s_execute_err(&mut live, "shapeBuilder.merge", &json!({ "ids": [blend.0], "points": [[500.0, 500.0]], "liveBlendsAsSteps": true })));
     assert!(matches!(node(&live, blend).kind, NodeKind::Blend { .. }), "a missed merge leaves the Blend live");
 
     // Expanded control: the same regions, by bounds and area.
@@ -11649,10 +11677,11 @@ fn shape_builder_regions_and_merge_treat_a_live_blend_as_its_steps() {
     let control = rect_blend(&mut expanded);
     expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
     expanded.execute("object.blend.expand", &json!({})).unwrap();
-    let control_regions = region_summary(&mut expanded, &[control]);
+    let control_regions = region_summary(&mut expanded, &[control], false);
     assert_eq!(live_regions, control_regions);
 
-    let r = live.execute("shapeBuilder.merge", &json!({ "ids": [blend.0], "points": [[10.0, 50.0], [60.0, 50.0]] })).unwrap();
+    let r =
+        live.execute("shapeBuilder.merge", &json!({ "ids": [blend.0], "points": [[10.0, 50.0], [60.0, 50.0]], "liveBlendsAsSteps": true })).unwrap();
     assert!(r["regions"].as_u64().unwrap() >= 2, "{r}");
     assert!(!matches!(node(&live, blend).kind, NodeKind::Blend { .. }), "a touched Blend is expanded by the merge");
     live.execute("edit.undo", &json!({})).unwrap();
@@ -11668,7 +11697,7 @@ fn shape_builder_regions_mix_a_lines_only_blend_with_a_filled_blend() {
     let mut live = session();
     let lines = line_blend(&mut live);
     let filled = rect_blend(&mut live);
-    let live_regions = region_summary(&mut live, &[lines, filled]);
+    let live_regions = region_summary(&mut live, &[lines, filled], true);
     assert!(!live_regions.is_empty(), "the filled Blend still yields regions beside a lines-only Blend");
 
     let mut expanded = session();
@@ -11676,7 +11705,7 @@ fn shape_builder_regions_mix_a_lines_only_blend_with_a_filled_blend() {
     let filled2 = rect_blend(&mut expanded);
     expanded.execute("select.set", &json!({ "ids": [lines2.0, filled2.0] })).unwrap();
     expanded.execute("object.blend.expand", &json!({})).unwrap();
-    assert_eq!(live_regions, region_summary(&mut expanded, &[lines2, filled2]));
+    assert_eq!(live_regions, region_summary(&mut expanded, &[lines2, filled2], false));
 }
 
 /// A live Blend of two unfilled vertical lines at x=90 and x=110, with one generated step at x=100.
@@ -11703,7 +11732,9 @@ fn shape_builder_merge_expands_lines_only_blend_between_touched_regions() {
     let mut s = session();
     let lines = vertical_line_blend(&mut s);
     let filled = rect_blend(&mut s);
-    let r = s.execute("shapeBuilder.merge", &json!({ "ids": [lines.0, filled.0], "points": [[75.0, 50.0], [125.0, 50.0]] })).unwrap();
+    let r = s
+        .execute("shapeBuilder.merge", &json!({ "ids": [lines.0, filled.0], "points": [[75.0, 50.0], [125.0, 50.0]], "liveBlendsAsSteps": true }))
+        .unwrap();
     assert!(r["regions"].as_u64().unwrap() >= 2, "{r}");
     assert!(!matches!(node(&s, lines).kind, NodeKind::Blend { .. }), "the lines-only Blend is expanded");
     assert!(!matches!(node(&s, filled).kind, NodeKind::Blend { .. }), "the filled Blend is expanded");
@@ -11718,7 +11749,12 @@ fn shape_builder_split_stroke_inside_live_blend_keeps_blend_live() {
     let mut s = session();
     let blend = rect_blend(&mut s);
     let inner = rect(&mut s, 25.0, 25.0, 50.0, 50.0);
-    let r = s.execute("shapeBuilder.merge", &json!({ "ids": [blend.0, inner.0], "points": [[50.0, 25.0]], "splitStroke": true })).unwrap();
+    let r = s
+        .execute(
+            "shapeBuilder.merge",
+            &json!({ "ids": [blend.0, inner.0], "points": [[50.0, 25.0]], "splitStroke": true, "liveBlendsAsSteps": true }),
+        )
+        .unwrap();
     assert!(r.get("split").is_some_and(Value::is_number), "{r}");
     assert!(matches!(node(&s, blend).kind, NodeKind::Blend { .. }), "the Blend stays live after a stroke split");
     s.execute("edit.undo", &json!({})).unwrap();
@@ -11760,13 +11796,13 @@ fn shape_builder_regions_of_clip_group_blend_match_expanded() {
     // the expanded control.
     let mut live = session();
     let blend = clip_blend(&mut live);
-    let live_regions = region_summary(&mut live, &[blend]);
+    let live_regions = region_summary(&mut live, &[blend], true);
 
     let mut expanded = session();
     let control = clip_blend(&mut expanded);
     expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
     expanded.execute("object.blend.expand", &json!({})).unwrap();
-    assert_eq!(live_regions, region_summary(&mut expanded, &[control]));
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
 }
 
 /// A Blend whose keys are clip groups nested inside a non-clip-input outer clip group: a filled
@@ -11817,14 +11853,14 @@ fn shape_builder_regions_of_nested_clip_group_blend_match_expanded() {
     // steps, as it does the expanded steps through their ancestry.
     let mut live = session();
     let blend = nested_clip_blend(&mut live);
-    let live_regions = region_summary(&mut live, &[blend]);
+    let live_regions = region_summary(&mut live, &[blend], true);
     assert!(!live_regions.is_empty(), "{live_regions:?}");
 
     let mut expanded = session();
     let control = nested_clip_blend(&mut expanded);
     expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
     expanded.execute("object.blend.expand", &json!({})).unwrap();
-    assert_eq!(live_regions, region_summary(&mut expanded, &[control]));
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
 }
 
 /// A Blend whose keys are clip groups holding an open filled path, clipped by a 50x50 mask.
@@ -11865,14 +11901,14 @@ fn shape_builder_regions_of_open_filled_clip_group_blend_match_expanded() {
     let mut live = session();
     let blend = open_filled_clip_blend(&mut live);
     live.execute("document.setup", &json!({ "dontFillOpenPaths": true })).unwrap();
-    let live_regions = region_summary(&mut live, &[blend]);
+    let live_regions = region_summary(&mut live, &[blend], true);
 
     let mut expanded = session();
     let control = open_filled_clip_blend(&mut expanded);
     expanded.execute("document.setup", &json!({ "dontFillOpenPaths": true })).unwrap();
     expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
     expanded.execute("object.blend.expand", &json!({})).unwrap();
-    assert_eq!(live_regions, region_summary(&mut expanded, &[control]));
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
 }
 
 /// A Blend whose keys are clip groups containing only their clipping path.
@@ -11903,14 +11939,14 @@ fn shape_builder_regions_of_mask_only_clip_group_blend_match_expanded() {
     // A clip group with only its mask has no member, so it yields no region live or expanded.
     let mut live = session();
     let blend = mask_only_clip_blend(&mut live);
-    let live_regions = region_summary(&mut live, &[blend]);
+    let live_regions = region_summary(&mut live, &[blend], true);
     assert!(live_regions.is_empty(), "{live_regions:?}");
 
     let mut expanded = session();
     let control = mask_only_clip_blend(&mut expanded);
     expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
     expanded.execute("object.blend.expand", &json!({})).unwrap();
-    assert_eq!(live_regions, region_summary(&mut expanded, &[control]));
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
 }
 
 /// A Blend whose keys are non-clip-input clip groups holding an unfilled compound path: a
@@ -11962,14 +11998,14 @@ fn shape_builder_regions_of_compound_in_clip_group_blend_match_expanded() {
     // overlaps it, as in the expanded control.
     let mut live = session();
     let blend = compound_in_clip_blend(&mut live);
-    let live_regions = region_summary(&mut live, &[blend]);
+    let live_regions = region_summary(&mut live, &[blend], true);
     assert!(!live_regions.is_empty(), "{live_regions:?}");
 
     let mut expanded = session();
     let control = compound_in_clip_blend(&mut expanded);
     expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
     expanded.execute("object.blend.expand", &json!({})).unwrap();
-    assert_eq!(live_regions, region_summary(&mut expanded, &[control]));
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
 }
 
 /// A Blend whose keys are clip groups whose only area-painting member is locked.
@@ -12008,24 +12044,24 @@ fn shape_builder_regions_of_locked_member_clip_group_blend_match_expanded() {
     // the unlocked clip_blend control still matches.
     let mut live = session();
     let blend = locked_member_clip_blend(&mut live);
-    let live_regions = region_summary(&mut live, &[blend]);
+    let live_regions = region_summary(&mut live, &[blend], true);
     assert_eq!(live_regions.len(), 1, "{live_regions:?}");
 
     let mut expanded = session();
     let control = locked_member_clip_blend(&mut expanded);
     expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
     expanded.execute("object.blend.expand", &json!({})).unwrap();
-    assert_eq!(live_regions, region_summary(&mut expanded, &[control]));
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
 
     let mut live2 = session();
     let unlocked = clip_blend(&mut live2);
-    let live2_regions = region_summary(&mut live2, &[unlocked]);
+    let live2_regions = region_summary(&mut live2, &[unlocked], true);
     assert!(!live2_regions.is_empty(), "{live2_regions:?}");
     let mut expanded2 = session();
     let control2 = clip_blend(&mut expanded2);
     expanded2.execute("select.set", &json!({ "ids": [control2.0] })).unwrap();
     expanded2.execute("object.blend.expand", &json!({})).unwrap();
-    assert_eq!(live2_regions, region_summary(&mut expanded2, &[control2]));
+    assert_eq!(live2_regions, region_summary(&mut expanded2, &[control2], false));
 }
 
 /// A Blend whose keys are Shaper groups: a retained 100x100 source first child, with a
@@ -12062,14 +12098,14 @@ fn shape_builder_regions_of_shaper_blend_match_expanded() {
     // first child contributes no boundary.
     let mut live = session();
     let blend = shaper_blend(&mut live);
-    let live_regions = region_summary(&mut live, &[blend]);
+    let live_regions = region_summary(&mut live, &[blend], true);
     assert!(!live_regions.is_empty(), "{live_regions:?}");
 
     let mut expanded = session();
     let control = shaper_blend(&mut expanded);
     expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
     expanded.execute("object.blend.expand", &json!({})).unwrap();
-    assert_eq!(live_regions, region_summary(&mut expanded, &[control]));
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
 }
 
 /// A Blend whose keys are outer clip groups holding an inner clip group whose clipping mask is
@@ -12121,12 +12157,82 @@ fn shape_builder_regions_of_compound_mask_clip_group_blend_match_expanded() {
     // accumulated outer mask.
     let mut live = session();
     let blend = compound_mask_clip_blend(&mut live);
-    let live_regions = region_summary(&mut live, &[blend]);
+    let live_regions = region_summary(&mut live, &[blend], true);
     assert!(!live_regions.is_empty(), "{live_regions:?}");
 
     let mut expanded = session();
     let control = compound_mask_clip_blend(&mut expanded);
     expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
     expanded.execute("object.blend.expand", &json!({})).unwrap();
-    assert_eq!(live_regions, region_summary(&mut expanded, &[control]));
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
+}
+
+#[test]
+fn shape_builder_live_blend_omitted_and_off_give_no_regions_and_merge_errors() {
+    let mut s = session();
+    let blend = rect_blend(&mut s);
+    for params in [json!({ "ids": [blend.0] }), json!({ "ids": [blend.0], "liveBlendsAsSteps": false })] {
+        let regions = s.execute("shapeBuilder.regions", &params).unwrap()["regions"].as_array().unwrap().clone();
+        assert!(regions.is_empty(), "{params}: {regions:?}");
+    }
+    for params in [
+        json!({ "ids": [blend.0], "points": [[10.0, 50.0], [60.0, 50.0]] }),
+        json!({ "ids": [blend.0], "points": [[10.0, 50.0], [60.0, 50.0]], "liveBlendsAsSteps": false }),
+    ] {
+        assert!(s_execute_err(&mut s, "shapeBuilder.merge", &params), "{params}");
+        assert!(matches!(node(&s, blend).kind, NodeKind::Blend { .. }), "a refused merge leaves the Blend live");
+    }
+}
+
+#[test]
+fn shape_builder_live_blend_explicit_true_matches_expanded_and_merges_in_one_undo() {
+    let mut live = session();
+    let blend = rect_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[blend], true);
+    assert!(!live_regions.is_empty(), "{live_regions:?}");
+    let mut expanded = session();
+    let control = rect_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
+    let r =
+        live.execute("shapeBuilder.merge", &json!({ "ids": [blend.0], "points": [[10.0, 50.0], [60.0, 50.0]], "liveBlendsAsSteps": true })).unwrap();
+    assert!(r["regions"].as_u64().unwrap() >= 2, "{r}");
+    assert!(!matches!(node(&live, blend).kind, NodeKind::Blend { .. }), "an opted-in touched Blend expands");
+    live.execute("edit.undo", &json!({})).unwrap();
+    assert!(matches!(node(&live, blend).kind, NodeKind::Blend { .. }), "one undo restores the live Blend");
+}
+
+#[test]
+fn shape_builder_mixed_ordinary_and_live_blend_merge_leaves_blend_live_when_opted_in() {
+    let mut s = session();
+    let blend = rect_blend(&mut s);
+    let a = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    let b = rect(&mut s, 250.0, 0.0, 100.0, 100.0);
+    let r = s
+        .execute("shapeBuilder.merge", &json!({ "ids": [blend.0, a.0, b.0], "points": [[260.0, 50.0], [300.0, 50.0]], "liveBlendsAsSteps": true }))
+        .unwrap();
+    assert!(r["regions"].as_u64().unwrap() >= 1, "{r}");
+    assert!(matches!(node(&s, blend).kind, NodeKind::Blend { .. }), "a drag touching only ordinary inputs leaves the Blend live");
+    // The ordinary inputs are consumed by the merge, replaced by the merged shape.
+    assert!(s.doc().unwrap().doc.node(a).is_none(), "the merged ordinary input is gone");
+    assert!(s.doc().unwrap().doc.node(b).is_none(), "the merged ordinary input is gone");
+}
+
+#[test]
+fn shape_builder_merge_with_live_blends_expands_only_touched_blend() {
+    let mut s = session();
+    let blend = rect_blend(&mut s);
+    let neighbor = rect(&mut s, 300.0, 300.0, 50.0, 50.0);
+    let before = node(&s, neighbor).geometric_bounds().unwrap();
+    let r = s
+        .execute("shapeBuilder.merge", &json!({ "ids": [blend.0, neighbor.0], "points": [[10.0, 50.0], [60.0, 50.0]], "liveBlendsAsSteps": true }))
+        .unwrap();
+    assert!(r["regions"].as_u64().unwrap() >= 2, "{r}");
+    assert!(!matches!(node(&s, blend).kind, NodeKind::Blend { .. }), "the touched Blend expands");
+    assert!(matches!(node(&s, neighbor).kind, NodeKind::Path { .. }), "the untouched neighbor stays a path");
+    assert_eq!(node(&s, neighbor).geometric_bounds().unwrap(), before, "the untouched neighbor keeps its bounds");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(matches!(node(&s, blend).kind, NodeKind::Blend { .. }), "one undo restores the Blend");
+    assert_eq!(node(&s, neighbor).geometric_bounds().unwrap(), before);
 }

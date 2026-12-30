@@ -9,7 +9,7 @@ use crate::select::hover_inputs;
 /// What a [`RegionCache`] map was built for: the document's address and revision, the selected ids,
 /// whether filled open paths count as closed, and the fonts, plug-ins and placed files as they were
 /// ([`hover_inputs`]).
-pub(super) type CacheKey = (usize, (u64, u64), Vec<NodeId>, bool, (u64, u64));
+pub(super) type CacheKey = (usize, (u64, u64), Vec<NodeId>, bool, (u64, u64), bool);
 
 /// A map being built on another thread: the key it is for, the art it is built from, and the channel
 /// it arrives on.
@@ -47,6 +47,8 @@ pub(super) struct RegionCache {
     live: bool,
     /// Gap Detection distance; changing tool options invalidates the cache.
     pub(super) gap: f64,
+    /// Include Live Blends as their evaluated steps; changing it invalidates the cache.
+    pub(super) live_blends: bool,
     /// The last key whose art [`Self::rekey`] compared with the map's.
     compared: Option<CacheKey>,
     /// The map being built on another thread, if any.
@@ -126,13 +128,23 @@ impl RegionCache {
     }
 
     pub(super) fn key_for(cx: &ToolContext, open_filled_as_closed: bool) -> CacheKey {
-        (cx.doc as *const Document as usize, cx.revision, cx.selection.objects.clone(), open_filled_as_closed, hover_inputs())
+        Self::key_for_with(cx, open_filled_as_closed, false)
+    }
+
+    pub(super) fn key_for_with(cx: &ToolContext, open_filled_as_closed: bool, live_blends: bool) -> CacheKey {
+        (cx.doc as *const Document as usize, cx.revision, cx.selection.objects.clone(), open_filled_as_closed, hover_inputs(), live_blends)
+    }
+
+    fn current_key(&self, cx: &ToolContext, open_filled_as_closed: bool) -> CacheKey {
+        Self::key_for_with(cx, open_filled_as_closed, self.live_blends)
     }
 
     /// Is the map the one for the document's revision and the selection of `cx`? Also in a copy of
     /// the document at that revision (a save stamps its dates on a copy).
     pub(super) fn is_current(&self, cx: &ToolContext, open_filled_as_closed: bool) -> bool {
-        let same = |k: &CacheKey| (k.1, k.3) == (cx.revision, open_filled_as_closed) && k.2 == cx.selection.objects && !self.outside_changed();
+        let same = |k: &CacheKey| {
+            (k.1, k.3, k.5) == (cx.revision, open_filled_as_closed, self.live_blends) && k.2 == cx.selection.objects && !self.outside_changed()
+        };
         self.key.as_ref().is_some_and(same)
     }
 
@@ -144,7 +156,7 @@ impl RegionCache {
 
     /// The art of the selection of `cx`, not read yet.
     fn found(&self, cx: &ToolContext, open_filled_as_closed: bool) -> Found {
-        Found { source: Arc::new(ArtSource::new(cx, self.live, open_filled_as_closed)), inputs: None }
+        Found { source: Arc::new(ArtSource::new_with(cx, self.live, open_filled_as_closed, self.live_blends)), inputs: None }
     }
 
     fn job(&self, found: Found) -> Job {
@@ -190,8 +202,8 @@ impl RegionCache {
     /// key failed on another thread, the map [`Self::get`] gives, which can read the art on this thread.
     pub(super) fn for_gesture(&mut self, cx: &ToolContext, open_filled_as_closed: bool) -> &BuilderMap {
         let doc = cx.doc as *const Document as usize;
-        let kept = |k: &CacheKey| (k.0, k.1, k.3) == (doc, cx.revision, open_filled_as_closed) && k.2 == cx.selection.objects;
-        let failed = self.failed.as_ref().is_some_and(|k| *k == Self::key_for(cx, open_filled_as_closed));
+        let kept = |k: &CacheKey| (k.0, k.1, k.3, k.5) == (doc, cx.revision, open_filled_as_closed, self.live_blends) && k.2 == cx.selection.objects;
+        let failed = self.failed.as_ref().is_some_and(|k| *k == self.current_key(cx, open_filled_as_closed));
         if !failed && self.key.as_ref().is_some_and(kept) {
             return &self.built.map;
         }
@@ -203,7 +215,7 @@ impl RegionCache {
     /// so hovering and erasing use the same map. Waits for a map being built on another thread for
     /// the same key.
     pub(super) fn get(&mut self, cx: &ToolContext, open_filled_as_closed: bool) -> &BuilderMap {
-        let key = Self::key_for(cx, open_filled_as_closed);
+        let key = self.current_key(cx, open_filled_as_closed);
         if self.key.as_ref() != Some(&key) {
             let found = self.rekey(cx, open_filled_as_closed);
             if self.key.as_ref() == Some(&key) {
@@ -234,8 +246,8 @@ impl RegionCache {
     /// Art that is not heavy is read too, so its map also stays when a change of the art leaves its
     /// inputs as they were. Returns the art when that did not file a map, for the caller to build from.
     fn rekey(&mut self, cx: &ToolContext, open_filled_as_closed: bool) -> Option<Found> {
-        let key = Self::key_for(cx, open_filled_as_closed);
-        let other = |k: &CacheKey| *k != key && (&k.2, k.3) == (&key.2, key.3);
+        let key = self.current_key(cx, open_filled_as_closed);
+        let other = |k: &CacheKey| *k != key && (&k.2, k.3, k.5) == (&key.2, key.3, key.5);
         if self.pending.as_ref().is_some_and(|p| p.key == key) {
             return None;
         }
@@ -270,7 +282,7 @@ impl RegionCache {
     /// it is for that selection.
     pub(super) fn source_for(&mut self, cx: &ToolContext, open_filled_as_closed: bool) -> Arc<ArtSource> {
         let found = self.rekey(cx, open_filled_as_closed);
-        let key = Self::key_for(cx, open_filled_as_closed);
+        let key = self.current_key(cx, open_filled_as_closed);
         let installed = self.source.as_ref().filter(|_| self.key.as_ref() == Some(&key));
         let building = || self.pending.as_ref().filter(|p| p.key == key).map(|p| &p.source);
         installed.or_else(building).cloned().unwrap_or_else(|| found.unwrap_or_else(|| self.found(cx, open_filled_as_closed)).source)
@@ -302,7 +314,7 @@ impl RegionCache {
     /// being built for an earlier key is let finish before the next one starts.
     pub(super) fn ready(&mut self, cx: &ToolContext, open_filled_as_closed: bool) -> Option<&BuilderMap> {
         self.settle(false);
-        let key = Self::key_for(cx, open_filled_as_closed);
+        let key = self.current_key(cx, open_filled_as_closed);
         if self.key.as_ref() == Some(&key) {
             return Some(&self.built.map);
         }

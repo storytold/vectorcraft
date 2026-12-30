@@ -628,18 +628,18 @@ enum Take<'d> {
     Areas,
     /// The Shape Builder's inputs in a document: as [`Take::Areas`], with a clip group that paints an
     /// area as one member ([`is_clip_input`]).
-    Builder(&'d Document),
+    Builder(&'d Document, bool),
 }
 
 impl Take<'_> {
     /// Is `n` a clip group that is one member?
     fn whole_clip(self, n: &Node) -> bool {
-        matches!(self, Take::Builder(doc) if is_clip_input(doc, n))
+        matches!(self, Take::Builder(doc, _) if is_clip_input(doc, n))
     }
 
     /// Does member `n` give its outline?
     fn uses(self, n: &Node) -> bool {
-        if let Take::Builder(doc) = self { builder_takes(doc, n) } else { n.visible && !n.locked }
+        if let Take::Builder(doc, _) = self { builder_takes(doc, n) } else { n.visible && !n.locked }
     }
 }
 
@@ -647,7 +647,7 @@ impl Take<'_> {
 /// it skips because it is hidden or locked ([`builder_takes`]) in its place.
 pub fn builder_members<'a>(doc: &Document, n: &'a Node) -> Vec<&'a Node> {
     let mut out = vec![];
-    collect_members(n, Take::Builder(doc), &mut out);
+    collect_members(n, Take::Builder(doc, false), &mut out);
     out
 }
 
@@ -664,7 +664,7 @@ fn collect_members<'a>(n: &'a Node, take: Take<'_>, out: &mut Vec<&'a Node>) {
     match &n.kind {
         NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => {}
         NodeKind::Path { .. } | NodeKind::Compound { .. } => out.push(n),
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if matches!(take, Take::Builder(_)) && n.clips() => {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if matches!(take, Take::Builder(..)) && n.clips() => {
             let mask = n.clipping_path().map(|m| m.id);
             children.iter().filter(|c| Some(c.id) != mask).for_each(|c| collect_members(c, take, out));
         }
@@ -680,7 +680,7 @@ fn collect_members<'a>(n: &'a Node, take: Take<'_>, out: &mut Vec<&'a Node>) {
         // A live Blend reaches shapes_of, which reads it as its evaluated steps; other takes
         // (Fill Area) still drop it. Hidden and locked Blends already returned above and are
         // filtered by take.uses().
-        NodeKind::Blend { .. } if matches!(take, Take::Builder(_)) => out.push(n),
+        NodeKind::Blend { .. } if matches!(take, Take::Builder(_, true)) => out.push(n),
         _ => {}
     }
 }
@@ -759,7 +759,7 @@ fn shapes_of<'a>(doc: &'a Document, roots: &[NodeId], take: Take, open_filled_as
         // A live Blend is an input as its evaluated steps, without expanding it: each step
         // contributes its path or compound leaves, keyed by the Blend itself. Only the Shape
         // Builder reads a Blend this way; Fill Area keeps the member collector's behaviour.
-        if matches!(take, Take::Builder(_)) && matches!(l.kind, NodeKind::Blend { .. }) {
+        if matches!(take, Take::Builder(_, true)) && matches!(l.kind, NodeKind::Blend { .. }) {
             let mut steps = vec![];
             blend_leaves(doc, l, &mut vec![], &mut steps);
             for step in &steps {
@@ -942,7 +942,16 @@ pub fn fill_closes(doc: &Document, leaf: &Node) -> bool {
 /// given as a root of its own, are cut to the masks around them. Paths and compound paths are taken
 /// as [`area_shapes`] takes them.
 pub fn shape_builder_shapes<'a>(doc: &'a Document, roots: &[NodeId], open_filled_as_closed: bool) -> (Vec<po::Shape>, Vec<&'a Node>) {
-    let (shapes, leaves) = outlines_of(doc, roots, open_filled_as_closed, Take::Builder(doc));
+    shape_builder_shapes_with(doc, roots, open_filled_as_closed, false)
+}
+
+pub fn shape_builder_shapes_with<'a>(
+    doc: &'a Document,
+    roots: &[NodeId],
+    open_filled_as_closed: bool,
+    live_blends: bool,
+) -> (Vec<po::Shape>, Vec<&'a Node>) {
+    let (shapes, leaves) = outlines_of(doc, roots, open_filled_as_closed, Take::Builder(doc, live_blends));
     let lines = lines_of(doc, &leaves);
     let mut masks = Masks::new();
     let mut out = (vec![], vec![]);

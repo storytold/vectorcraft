@@ -107,6 +107,7 @@ const ROWS: &[Row] = &[
             "clickStrokeSplitsPath",
             "highlightStroke",
             "highlightColor",
+            "liveBlendsAsSteps",
         ],
     ),
     // Fill Area uses the Shape Builder's Gap Detection and open-filled-path options.

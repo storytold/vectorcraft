@@ -28,6 +28,8 @@ pub struct MergeHow {
     pub painted: bool,
     /// Where the drag started and ended: its first and last point, or the marquee's corners.
     pub ends: [Option<Point>; 2],
+    /// Include Live Blends as their evaluated steps (`liveBlendsAsSteps`).
+    pub live_blends: bool,
 }
 
 /// What a merge or a delete computes from the art and the map.

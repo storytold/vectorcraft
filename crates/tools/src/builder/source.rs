@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::clipped::clip_inputs;
-use super::lookup::{drawn_outlines, is_live_paint, shape_builder_shapes, shapes_for};
+use super::lookup::{drawn_outlines, is_live_paint, shape_builder_shapes_with, shapes_for};
 use super::map::{builder_roots, whole_roots};
 use super::{Arc, Document, Node, NodeId, NodeKind, PathData, ToolContext, po};
 use crate::select::outside_inputs;
@@ -115,6 +115,7 @@ pub(super) struct ArtSource {
     /// Live Paint faces rather than Shape Builder inputs.
     live: bool,
     pub(super) open_filled_as_closed: bool,
+    pub(super) live_blends: bool,
     /// Another thread should read it.
     pub(super) heavy: bool,
     /// What the outlines of the clipping paths, and for the Shape Builder which art is on a locked
@@ -124,17 +125,22 @@ pub(super) struct ArtSource {
 
 impl ArtSource {
     /// The selection of `cx`.
+    #[cfg(test)]
     pub(super) fn new(cx: &ToolContext, live: bool, open_filled_as_closed: bool) -> Self {
-        let roots = if live { whole_roots } else { builder_roots }(cx.doc, &cx.selection.objects);
-        Self::of(cx.doc, roots, live, open_filled_as_closed)
+        Self::new_with(cx, live, open_filled_as_closed, false)
     }
 
-    fn of(doc: &Document, roots: Vec<NodeId>, live: bool, open_filled_as_closed: bool) -> Self {
+    pub(super) fn new_with(cx: &ToolContext, live: bool, open_filled_as_closed: bool, live_blends: bool) -> Self {
+        let roots = if live { whole_roots } else { builder_roots }(cx.doc, &cx.selection.objects);
+        Self::of(cx.doc, roots, live, open_filled_as_closed, live_blends)
+    }
+
+    fn of(doc: &Document, roots: Vec<NodeId>, live: bool, open_filled_as_closed: bool, live_blends: bool) -> Self {
         let weight = Weight::of(doc, &roots, live);
         // Live Paint faces do not depend on the artboards.
         let locks = !live && doc.artboards.iter().any(|a| a.locked);
         let outside = (weight.live_masks || locks).then(outside_inputs);
-        Self { doc: doc.clone(), roots, live, open_filled_as_closed, heavy: weight.is_heavy(), outside }
+        Self { doc: doc.clone(), roots, live, open_filled_as_closed, live_blends, heavy: weight.is_heavy(), outside }
     }
 
     /// Does what this reads depend on the fonts, the plug-ins and the placed files too?
@@ -147,8 +153,11 @@ impl ArtSource {
         #[cfg(test)]
         READS.with(|n| n.set(n.get() + 1));
         let doc = &self.doc;
-        let (shapes, leaves) =
-            if self.live { shapes_for(doc, &self.roots) } else { shape_builder_shapes(doc, &self.roots, self.open_filled_as_closed) };
+        let (shapes, leaves) = if self.live {
+            shapes_for(doc, &self.roots)
+        } else {
+            shape_builder_shapes_with(doc, &self.roots, self.open_filled_as_closed, self.live_blends)
+        };
         let (outlines, clips) = if self.live { (vec![], vec![]) } else { (drawn_outlines(doc, &leaves), clip_inputs(doc, &leaves)) };
         Inputs { shapes, outlines, clip_inputs: clips, leaves: leaves.iter().map(|n| n.id).collect() }
     }
@@ -157,7 +166,7 @@ impl ArtSource {
     /// reading them: what the two documents share is the same. False when the selected objects, or
     /// what the groups and layers around them do to them, changed in any way.
     pub(super) fn same_art(&self, other: &Self) -> bool {
-        let rules = |s: &Self| (s.live, s.open_filled_as_closed, s.outside, s.doc.setup.dont_fill_open_paths);
+        let rules = |s: &Self| (s.live, s.open_filled_as_closed, s.live_blends, s.outside, s.doc.setup.dont_fill_open_paths);
         if rules(self) != rules(other) || self.roots != other.roots {
             return false;
         }
@@ -213,7 +222,11 @@ impl ReadArt {
     /// The objects of `doc` that the Shape Builder's inputs for `roots` (back → front) come from, when
     /// `doc` has the art these were read from. None otherwise: the command then reads it.
     pub fn leaves_in<'a>(&self, doc: &'a Document, roots: &[NodeId], open_filled_as_closed: bool) -> Option<Vec<&'a Node>> {
-        let now = ArtSource::of(doc, roots.to_vec(), false, open_filled_as_closed);
+        self.leaves_in_with(doc, roots, open_filled_as_closed, false)
+    }
+
+    pub fn leaves_in_with<'a>(&self, doc: &'a Document, roots: &[NodeId], open_filled_as_closed: bool, live_blends: bool) -> Option<Vec<&'a Node>> {
+        let now = ArtSource::of(doc, roots.to_vec(), false, open_filled_as_closed, live_blends);
         self.source.same_art(&now).then(|| self.inputs.leaves.iter().map(|id| doc.node(*id)).collect())?
     }
 }
