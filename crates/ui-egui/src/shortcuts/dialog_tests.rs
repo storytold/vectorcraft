@@ -97,8 +97,8 @@ enum Close {
 }
 
 /// #16859: a second shortcut that the dialog records for Search Commands runs it as soon as OK has closed the dialog, on a
-/// US and on a German keyboard. Closing without a Save takes the shortcut back. After every way to close, saved or not,
-/// the window has the shortcuts that the app loads at the next start.
+/// US and on a German keyboard. Closing another way takes the shortcut back, unless Save has kept it. After every way to
+/// close, the window has the shortcuts that the app loads at the next start.
 #[test]
 fn a_shortcut_added_in_the_dialog_runs_once_the_dialog_closes() {
     let ways = [
@@ -142,9 +142,7 @@ fn a_shortcut_added_in_the_dialog_runs_once_the_dialog_closes() {
             w.idle();
             assert!(w.app.shortcuts_dialog.is_none(), "{case}: the dialog closes");
             let runs = w.opens_search(physical);
-            if !saved {
-                assert_eq!(runs, matches!(close, Close::Ok), "{case}: whether the key runs Search Commands");
-            }
+            assert_eq!(runs, saved || matches!(close, Close::Ok), "{case}: whether the key runs Search Commands");
             let mut again = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
             again.ui = serde_json::from_value(serde_json::to_value(&w.app.ui).unwrap()).unwrap();
             shortcut_editor::use_active_set(&mut again);
