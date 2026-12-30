@@ -416,7 +416,8 @@ fn own_media() -> Vec<(String, String)> {
 /// The Size choices for a printer whose driver offers `papers`, with `current` (the row's choice) kept when it is one of
 /// the dialog's own papers. A paper the dialog has itself, by size, keeps the dialog's id (so `letter` stays `letter`)
 /// under the driver's name; the others are `printer:<keyword>`. Custom is always offered. No papers of the driver's: the
-/// dialog's own list. The sizes the user saved in macOS follow under their names, before Custom.
+/// dialog's own list. The sizes the user saved in macOS follow under their names, before Custom. A driver's paper with the
+/// name of another choice also shows its keyword.
 fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
     let custom = Media::Custom.id();
     let mut out = if papers.iter().all(|p| p.saved) {
@@ -439,6 +440,16 @@ fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
         // A built-in paper the printer doesn't list stays chosen until it is changed.
         let label = Media::from_name(current).map_or_else(|| current.trim_start_matches(PRINTER_PAPER).to_string(), |m| tl!(m.label()).to_string());
         out.push((current.to_string(), label));
+    }
+    // Two choices of one name can't be told apart in the list: the driver's also show their keyword.
+    let mut named: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (_, label) in &out {
+        *named.entry(label.clone()).or_default() += 1;
+    }
+    for (id, label) in &mut out {
+        if let Some(key) = id.strip_prefix(PRINTER_PAPER).filter(|_| named.get(label.as_str()).is_some_and(|n| *n > 1)) {
+            *label = format!("{label} ({key})");
+        }
     }
     out
 }
@@ -2785,6 +2796,16 @@ mod plate_cache_tests {
             assert_eq!(labels.first().map(String::as_str), Some(first), "{labels:?}");
             assert_eq!(labels[labels.len() - 2..], ["Jar", Media::Custom.label()], "{labels:?}");
         }
+    }
+
+    /// A driver's upright and turned A5 and the dialog's own A5, kept from another printer, have one name.
+    #[test]
+    fn papers_of_one_name_show_their_keyword() {
+        let papers =
+            crate::print::ppd_papers("*PaperDimension A5/A5: \"420 595\"\n*PaperDimension A5R/A5: \"595 420\"\n*PaperDimension B9/B9: \"124 176\"\n");
+        let choices = super::media_choices(&papers, Media::A5.id());
+        let labels: Vec<&str> = choices.iter().map(|(_, label)| label.as_str()).collect();
+        assert_eq!(labels, ["A5 (A5)", "A5 (A5R)", "B9", Media::Custom.label(), Media::A5.label()]);
     }
 
     #[test]

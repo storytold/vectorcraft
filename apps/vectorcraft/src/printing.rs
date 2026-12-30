@@ -548,13 +548,20 @@ mod system {
     /// The domain sockets of the local scheduler: CUPS's own, and those the `Listen` lines of `/etc/cups/cupsd.conf` add.
     #[cfg(not(windows))]
     pub(super) fn local_sockets() -> Vec<String> {
-        use std::io::Read as _;
-        let mut text = String::new();
-        let read = std::fs::File::open("/etc/cups/cupsd.conf").and_then(|f| f.take(1 << 20).read_to_string(&mut text));
+        let read = conf_text(std::path::Path::new("/etc/cups/cupsd.conf"), 1 << 20);
         if let Err(e) = &read {
             log::debug!("printing: reading the CUPS scheduler config failed: {:?}", e.kind());
         }
-        cupsd_listen_sockets(if read.is_ok() { &text } else { "" })
+        cupsd_listen_sockets(&read.unwrap_or_default())
+    }
+    /// The first `limit` bytes of the config file at `path` as text. Bytes that aren't UTF-8, such as an accent in a
+    /// comment of an older file, are replaced and leave the other lines as they are.
+    #[cfg(not(windows))]
+    pub(super) fn conf_text(path: &std::path::Path, limit: u64) -> std::io::Result<String> {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?.take(limit).read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
     /// CUPS's own domain sockets and the socket paths of the `Listen` lines of a `cupsd.conf`.
     #[cfg(not(windows))]
@@ -615,13 +622,11 @@ mod system {
         }
         let home = std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cups/client.conf"));
         home.into_iter().chain([std::path::PathBuf::from("/etc/cups/client.conf")]).find_map(|path| {
-            use std::io::Read as _;
-            let mut text = String::new();
-            if let Err(e) = std::fs::File::open(&path).and_then(|f| f.take(1 << 16).read_to_string(&mut text)) {
+            let text = conf_text(&path, 1 << 16);
+            if let Err(e) = &text {
                 log::debug!("printing: reading a CUPS client config failed: {:?}", e.kind());
-                return None;
             }
-            client_conf_server_name(&text)
+            client_conf_server_name(&text.ok()?)
         })
     }
     /// Whether the scheduler CUPS uses runs on this machine, given the server `cups_server` names, the `IPP_PORT`
@@ -1241,7 +1246,20 @@ mod turn_tests {
 
 #[cfg(all(test, not(windows)))]
 mod client_conf_tests {
-    use super::system::{client_conf_server_name, cupsd_listen_sockets, ipp_server, named_scheduler_is_local, scheduler_is_local};
+    use super::system::{client_conf_server_name, conf_text, cupsd_listen_sockets, ipp_server, named_scheduler_is_local, scheduler_is_local};
+
+    /// A comment in another encoding does not hide the other lines of a config file.
+    #[test]
+    fn a_config_file_that_is_not_utf_8_keeps_its_other_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cupsd.conf");
+        std::fs::write(&file, b"# r\xe9seau\nListen /run/office.sock\nServerName print.example.com\n").unwrap();
+        let text = conf_text(&file, 1 << 16).unwrap();
+        assert_eq!(cupsd_listen_sockets(&text).last().map(String::as_str), Some("/run/office.sock"));
+        assert_eq!(client_conf_server_name(&text).as_deref(), Some("print.example.com"));
+        assert_eq!(conf_text(&file, 9).unwrap().chars().count(), 9, "the read stops at the limit");
+        assert_eq!(conf_text(&dir.path().join("none.conf"), 9).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn with_no_server_named_the_implicit_scheduler_decides_locality() {
