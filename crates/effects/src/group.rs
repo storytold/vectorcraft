@@ -2694,9 +2694,9 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
         member_art(doc, c)
     };
     let (placed, nested, refusals) = (PlacedTotal::placed(), crate::bake::nested_counts(), generation_refusals());
-    // In a solid, members that the path operations refuse to combine have no area either.
+    // Members that the path operations refuse to combine have no area either.
     let charges = RepeaterCharges::now();
-    let combined = combined_members(doc, n, Some(&hook), &SymbolNodes::default(), makes_solid_shapes());
+    let combined = combined_members(doc, n, Some(&hook), &SymbolNodes::default());
     let area = combined.inspect_err(|_| charges.take_back()).ok().map(|(area, _)| area);
     let mut m = n.clone();
     m.extras_mut().compound_shape = false;
@@ -3656,7 +3656,7 @@ fn pathfinder_pieces(
             if region.is_some() || order.iter().zip(&lv).any(|(&at, l)| at > 0 && shows_shape(l)) {
                 crop_region = region;
             }
-            (shaped_operand(doc, lv, shape_mode, &mut segments), order)
+            (shaped_operand(doc, lv, is_shape_mode(op), &mut segments), order)
         };
         let has_shape = |(lv, _): &(Vec<Node>, Vec<usize>)| gives_shape(lv, options.precision);
         let (mut all, mut orders): (Vec<Vec<Node>>, Vec<Vec<usize>>) =

@@ -1182,6 +1182,7 @@ impl PrintAreas<'_> {
             Self::Sheet(rects) => rects.to_vec(),
             Self::Clip(rect, None) => vec![rect],
             Self::Clip(rect, Some(parent)) => parent.boxes().into_iter().map(|b| b.intersect(rect)).collect(),
+            Self::TraceSide(trace, parent) => Self::Clip(trace.bounds(), parent).boxes(),
             Self::Translated(offset, parent) => parent.boxes().into_iter().map(|b| b + -offset).collect(),
             Self::Placed(xf, parent) => {
                 let back = xf.inverse();
