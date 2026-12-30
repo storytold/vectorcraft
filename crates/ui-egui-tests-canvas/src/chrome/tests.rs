@@ -2875,14 +2875,18 @@ fn the_transform_fields_leave_a_narrow_bar_before_a_shape_tool_s_fields() {
     let [x, y, w, h] = BAR_FIELDS;
     for (tool, field) in [("rectangle", "Radius"), ("polygon", "Sides")] {
         bar.app().select_tool(tool);
-        let seen = control_bar_widths_from(&mut bar, &[field, "Transform", "Reference point", x, y, w, h], 3600);
+        let seen = control_bar_widths_from(&mut bar, &[field, "Transform", "Opacity:", "Reference point", x, y, w, h], 3600);
         assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "{tool}: a wide bar shows them all");
         for s in &seen {
-            assert!(s[0] || !s[2..].contains(&true), "{tool}: the Transform fields show only with {field}: {s:?}");
-            assert!(!s[2] || s[3] && s[4], "{tool}: the reference point leaves before X and Y: {s:?}");
-            assert!(!s[3] || s[5] && s[6], "{tool}: X and Y leave before the size: {s:?}");
+            assert!(s[0] || !s[3..].contains(&true), "{tool}: the Transform fields show only with {field}: {s:?}");
+            assert!(!s[2] || s[3], "{tool}: Opacity leaves before the reference point: {s:?}");
+            assert!(!s[3] || s[4] && s[5], "{tool}: the reference point leaves before X and Y: {s:?}");
+            assert!(!s[4] || s[6] && s[7], "{tool}: X and Y leave before the size: {s:?}");
         }
-        assert!(seen.iter().any(|s| s[0] && s[1] && !s[2..].contains(&true)), "{tool}: some width shows {field} and the link without the fields");
+        assert!(seen.iter().any(|s| s[3] && !s[2]), "{tool}: some width shows the reference point without Opacity");
+        assert!(seen.iter().any(|s| s[4] && !s[3]), "{tool}: some width shows X and Y without the reference point");
+        assert!(seen.iter().any(|s| s[6] && !s[4]), "{tool}: some width shows the size without X and Y");
+        assert!(seen.iter().any(|s| s[0] && s[1] && !s[3..].contains(&true)), "{tool}: some width shows {field} and the link without the fields");
     }
     bar.app().run("window.control.options", json!({"group": "toolOptions", "visible": false})).unwrap();
     let seen = control_bar_widths(&mut bar, &["Horizontal Align Left", w, h]);
