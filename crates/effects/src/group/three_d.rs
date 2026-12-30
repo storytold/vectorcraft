@@ -379,6 +379,14 @@ pub(crate) fn draw_placed_three_d(doc: &Document, art: &mut Node) -> bool {
     false
 }
 
+/// Replace the 3D effects left in `art`, what [`crate::reshape`] made of a symbol instance in perspective, by
+/// the art they draw on the page. The projection leaves them, as they build from what the plane draws. A
+/// member whose art has no room keeps its effect.
+pub fn draw_three_d_on_page(doc: &Document, art: &mut Node) {
+    start_count();
+    let _fits = draw_placed_three_d(doc, art);
+}
+
 /// [`draw_members`] for `n` itself, a member that [`holds_three_d`].
 fn draw(doc: &Document, n: &mut Node, faces: bool) -> Result<(), NoRoom> {
     if has_three_d(n) {

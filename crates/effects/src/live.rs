@@ -252,6 +252,10 @@ fn with_hooks_for<R>(doc: Option<&Document>, origin: Vec2, visible_only: bool, f
     let here = || if in_tile.get() { Vec2::ZERO } else { origin };
     let outline = |n: &Node| {
         let mut art = outline_rebased(doc, n, here())?;
+        // The effects of what an instance in perspective shows run on the flat art, before its plane.
+        if n.projection().is_some() && matches!(n.kind, NodeKind::SymbolInstance { .. }) && crate::group::holds_undrawn(&art) {
+            crate::group::instance_members_as_drawn(doc, n, &mut art);
+        }
         crate::marks::mark_bent_instance(n, &mut art);
         Some(art)
     };
@@ -1190,7 +1194,7 @@ mod tests {
 
     /// A gradient that the art of an instance in perspective fits to its box fits the box of what the
     /// envelope makes of it, at the angle of the plane, also in an envelope in the envelope and after a
-    /// geometry effect that the envelope bends. One placed in the art stays where the plane draws it.
+    /// geometry effect, which runs before the plane. One placed in the art stays where the plane draws it.
     #[test]
     fn envelopes_move_the_fitted_gradients_of_an_instance_in_perspective_with_its_art() {
         use vectorcraft_doc::color::{Gradient, GradientGeom, GradientKind, GradientPaint};
@@ -1233,7 +1237,9 @@ mod tests {
                     marked.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
                 }
                 let doc = doc_with_symbols(vec![("Shaded", Node::group(NodeId(30), vec![Arc::new(marked)]))]);
-                let mut art = projected(outline_object(Some(&doc), &instance(10, "Shaded")).unwrap());
+                let mut flat = outline_object(Some(&doc), &instance(10, "Shaded")).unwrap();
+                crate::group::members_as_drawn(Some(&doc), &mut flat);
+                let mut art = projected(flat);
                 if !placed {
                     fit(&mut art);
                 }
@@ -1435,9 +1441,9 @@ mod tests {
         };
         let ids = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
         let offset = "path.offsetPath";
-        // Revolve builds the solid of an object that also has Extrude & Bevel.
+        // Revolve builds the solid of an object that also has Extrude & Bevel, which then draws nothing.
         let group = with(&[(crate::EXTRUDE, true), (offset, true), ("pathfinder.add", true), (crate::REVOLVE, true), ("distort.zigZag", true)]);
-        assert_eq!(ids(&group), [crate::EXTRUDE, crate::REVOLVE, "distort.zigZag"]);
+        assert_eq!(ids(&group), [crate::REVOLVE, "distort.zigZag"]);
         let [flat] = group.children().expect("a group").as_slice() else { panic!("one instance") };
         assert_eq!(ids(flat), [offset]);
 
@@ -1642,8 +1648,8 @@ mod tests {
     }
 
     /// The pieces of [`envelopes_keep_the_fills_of_a_path_apart_that_its_pathfinder_effect_leaves_alone`]
-    /// stay apart in flat art drawn on a plane for a 3D effect, and the Pathfinder effect of a path
-    /// with a 3D effect on a fill goes on the piece with it, whose faces it combines.
+    /// stay apart in flat art drawn on a plane, and the Pathfinder effect of a path with a 3D effect on
+    /// a fill goes on the piece with it, whose faces it combines.
     #[test]
     fn the_pieces_of_a_path_on_a_plane_keep_its_pathfinder_effect_for_faces_only() {
         let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
@@ -1657,7 +1663,7 @@ mod tests {
         let combines = |n: &Node| n.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id));
 
         let mut flat = Node::group(NodeId(30), vec![Arc::new(united.clone())]);
-        assert!(crate::reshape::draw_instance_on_plane(None, &mut flat, PLANE, &crate::reshape::SymbolNodes::default(), true));
+        assert!(crate::reshape::draw_instance_on_plane(None, &mut flat, PLANE, &crate::reshape::SymbolNodes::default(), false));
         assert!(boxes(&flat).len() > 1, "the fills are objects of their own");
         flat.walk(&mut |n| assert!(!crate::group::has_pathfinder(n), "{n:?}"));
 

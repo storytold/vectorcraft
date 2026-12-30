@@ -1799,7 +1799,14 @@ fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>, faces
 
 /// [`drawn_in_perspective`], with the wrap handoff's limit result.
 fn drawn_in_perspective_with_wrap(d: &Document, n: &Node, symbol_art: Option<&Node>, faces: bool) -> Option<(Node, bool)> {
-    with_three_d_art(faces, || effects::reshape(Some(d), n, symbol_art)).map(|mut g| {
+    let drawn = with_three_d_art(faces, || {
+        let mut art = effects::reshape(Some(d), n, symbol_art)?;
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            effects::draw_three_d_on_page(d, &mut art);
+        }
+        Some(art)
+    });
+    drawn.map(|mut g| {
         effects::settle_raised_copies(&mut g);
         g.set_clipping_path(n.is_clipping_path());
         let dropped = g.take_text_wrap(n);
