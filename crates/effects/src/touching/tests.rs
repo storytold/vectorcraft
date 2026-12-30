@@ -202,25 +202,47 @@ fn curved_edges_close() {
     assert!(unchanged(&[hole(20.1), disk]));
 }
 
-/// An edge behind that folds far past both corners of the shape in front does not take that shape's edge with it.
+/// An edge behind that folds past a corner of the shape in front does not take that shape's edge with it: a wide
+/// fold past both corners, and a narrow one past a corner of a long edge.
 #[test]
 fn an_edge_that_folds_away_is_not_copied() {
-    let at = |x: f64, y: f64| Point::new(x, y);
-    let folded = PathData::single(SubPath::new(
-        vec![
-            Anchor::with_handles(at(0.0, 0.0), at(0.0, 0.0), at(10.0, 0.0)),
-            Anchor::with_handles(at(1.0, 0.0), at(-10.0, 0.01), at(1.0, 0.0)),
-            Anchor::with_handles(at(1.0, -10.0), at(1.0, -10.0), at(1.0, -10.0)),
-            Anchor::with_handles(at(0.0, -10.0), at(0.0, -10.0), at(0.0, -10.0)),
-        ],
-        true,
-    ));
     let precision = 0.025;
-    let paths = [folded, rect(0.0, 0.02, 1.0, 10.02)];
-    for (i, moved) in close_gaps(&non_zero(&paths), precision).unwrap() {
-        let (now, before) = (moved.bounds().unwrap(), paths[i].bounds().unwrap());
-        assert!(before.inflate(2.0 * precision, 2.0 * precision).union(now) == before.inflate(2.0 * precision, 2.0 * precision), "{now:?}");
+    let at = |x: f64, y: f64| Point::new(x, y);
+    for (width, first, second) in [(1.0, at(10.0, 0.0), at(-10.0, 0.01)), (1000.0, at(-30.0, 0.0), at(930.0, 0.001))] {
+        let corner = |p: Point| Anchor::with_handles(p, p, p);
+        let folded = PathData::single(SubPath::new(
+            vec![
+                Anchor::with_handles(at(0.0, 0.0), at(0.0, 0.0), first),
+                Anchor::with_handles(at(width, 0.0), second, at(width, 0.0)),
+                corner(at(width, -10.0)),
+                corner(at(0.0, -10.0)),
+            ],
+            true,
+        ));
+        let paths = [folded, rect(0.0, 0.02, width, 10.02)];
+        for (i, moved) in close_gaps(&non_zero(&paths), precision).unwrap() {
+            let (now, near) = (moved.bounds().unwrap(), paths[i].bounds().unwrap().inflate(2.0 * precision, 2.0 * precision));
+            assert_eq!(near.union(now), near, "width {width}: {now:?}");
+        }
     }
+}
+
+/// The bound on a whole piece holds for a straight and for a curved edge, in both directions.
+#[test]
+fn every_point_of_a_piece_is_measured_against_the_edge() {
+    let at = |x: f64, y: f64| Point::new(x, y);
+    let line: PathSeg = Line::new(at(0.0, 0.0), at(1000.0, 0.0)).into();
+    let arc: PathSeg = CubicBez::new(at(0.0, 0.0), at(300.0, 400.0), at(700.0, 400.0), at(1000.0, 0.0)).into();
+    let spike: PathSeg = CubicBez::new(at(0.0, 0.0), at(-30.0, 0.0), at(930.0, 0.001), at(1000.0, 0.0)).into();
+    let moved = |seg: &PathSeg, by: f64| Affine::translate((0.0, by)) * *seg;
+    for edge in [line, arc] {
+        for (by, near) in [(0.0, true), (0.03, true), (0.06, false)] {
+            assert_eq!(all_within(&moved(&edge, by), &edge, 0.05), near, "{by}");
+            assert_eq!(all_within(&moved(&edge, by).reverse(), &edge, 0.05), near, "{by}, turned round");
+        }
+    }
+    assert!(!all_within(&spike, &line, 0.05), "a narrow fold past the end");
+    assert!(all_within(&spike, &line, 1.0));
 }
 
 /// A rectangle moves onto the edge of an EvenOdd hole in same-direction contours.

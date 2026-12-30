@@ -39,6 +39,9 @@ const CURVE_HALVINGS: u32 = 6;
 /// Points an edge is measured at, apart from its end and those beside the ends of the other edge.
 const SAMPLES: u32 = 8;
 
+/// Most parts of a piece that are measured to tell whether all of it stays beside an edge.
+const MAX_PARTS: usize = 1 << 12;
+
 /// The search for gaps took more steps than it may, so no gap was closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TooManyEdges;
@@ -668,10 +671,44 @@ fn pieces(edge: &PathSeg, stretches: &[Stretch], widest: f64) -> Vec<Piece> {
     out
 }
 
-/// Is all of `piece` within `widest` of `edge`?
+/// Is `piece` within `widest` of `edge` where it is measured, and within twice that at every point?
 fn stays_beside(piece: &PathSeg, edge: &PathSeg, widest: f64) -> bool {
-    let count = 4 * SAMPLES;
-    (0..=count).all(|k| foot(edge, piece.eval(f64::from(k) / f64::from(count))).gap <= widest + MEETS)
+    let count = 2 * SAMPLES;
+    (0..=count).all(|k| foot(edge, piece.eval(f64::from(k) / f64::from(count))).gap <= widest + MEETS) && all_within(piece, edge, 2.0 * widest)
+}
+
+/// Is every point of `piece` within `reach` of `edge`? The piece is halved until its handles show it. One that
+/// needs more than [`MAX_PARTS`] parts is not.
+fn all_within(piece: &PathSeg, edge: &PathSeg, reach: f64) -> bool {
+    let handles = |seg: PathSeg| match seg {
+        PathSeg::Line(l) => [l.p0.lerp(l.p1, 1.0 / 3.0), l.p0.lerp(l.p1, 2.0 / 3.0)],
+        PathSeg::Quad(q) => [q.p0.lerp(q.p1, 2.0 / 3.0), q.p2.lerp(q.p1, 2.0 / 3.0)],
+        PathSeg::Cubic(c) => [c.p1, c.p2],
+    };
+    let mut parts = vec![(0.0, 1.0)];
+    let mut measured = 0;
+    while let Some((from, to)) = parts.pop() {
+        measured += 1;
+        let part = piece.subsegment(from..to);
+        let (start, end) = (foot(edge, part.start()), foot(edge, part.end()));
+        if measured > MAX_PARTS || start.gap.max(end.gap) > reach {
+            return false;
+        }
+        let own = handles(part);
+        let near = if matches!(edge, PathSeg::Line(_)) {
+            // A curve lies in the hull of its points, and so does its distance to a straight line.
+            own.iter().all(|&p| foot(edge, p).gap <= reach)
+        } else {
+            // The points of two curves at the same parameter are no farther apart than their points and handles.
+            let beside = if start.t <= end.t { edge.subsegment(start.t..end.t) } else { edge.subsegment(end.t..start.t).reverse() };
+            own.iter().zip(handles(beside)).all(|(p, q)| p.distance(q) <= reach)
+        };
+        if !near {
+            let middle = 0.5 * (from + to);
+            parts.extend([(middle, to), (from, middle)]);
+        }
+    }
+    true
 }
 
 /// The parameter on `along` where `p` can move within `widest`. With `to_ends`, prefer a reachable end to the
