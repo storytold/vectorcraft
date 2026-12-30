@@ -2852,9 +2852,9 @@ fn selected_command(ids: &[NodeId], on: bool) -> (&'static str, Value) {
     if on { ("select.add", json!({"ids": ids, "whole": true})) } else { ("select.toggle", json!({"ids": ids})) }
 }
 
-/// Whether the object or layer `n` is an object slice.
+/// Whether the object or layer `n` is an object slice, or a group of one and its crop marks.
 fn is_sliced(n: &crate::doc::Node) -> bool {
-    n.extras().slice.is_some()
+    n.sliced().is_some()
 }
 
 /// The command and its params that make the object or layer `id` an object slice (`on`) or release
@@ -2869,16 +2869,22 @@ fn item_sliced(h: &Host, a: &[Data]) -> Answer {
 
 /// `sliced = true` makes the object an object slice, and `false` releases it. A change to an object
 /// that is hidden or locked, itself or by a layer or group it is in, or is on a locked artboard is
-/// refused.
+/// refused. Releasing a slice through its crop marks group checks the sliced object.
 fn item_set_sliced(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let on = boolean(arg(a, 1), "sliced")?;
-    let (same, class) = with_doc(h, item.doc, |_, st| {
+    let (same, target, class) = with_doc(h, item.doc, |_, st| {
         let n = st.doc.node(item.id);
-        (n.is_some_and(|n| is_sliced(n) == on), n.and_then(typename).unwrap_or("page item"))
+        let sliced = n.and_then(crate::doc::Node::sliced);
+        let target = if on { n } else { sliced.or(n) };
+        (
+            n.is_some() && sliced.is_some() == on,
+            Item { id: target.map_or(item.id, |n| n.id), ..item },
+            target.and_then(typename).unwrap_or("page item"),
+        )
     });
     if !same {
-        text::refuse_protected(h, item, class)?;
+        text::refuse_protected(h, target, class)?;
         let (id, params) = slice_command(item.id, on);
         edit_item(h, item, id, &params)?;
     }
@@ -3208,7 +3214,7 @@ fn delete_items(h: &Host, doc: Doc, ids: &[NodeId]) -> Answer {
 }
 
 /// The error of `remove()` and `removeAll()` for an object on a locked artboard.
-pub(super) const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
+pub(super) use crate::cmd::layer::ON_LOCKED_ARTBOARD;
 
 /// The error of `move` and `duplicate` given an object of another document.
 pub const CROSS_DOCUMENT: &str = "Cross-document placement is not available";

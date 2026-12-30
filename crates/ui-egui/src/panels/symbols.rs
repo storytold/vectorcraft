@@ -45,12 +45,12 @@ use crate::panel_drag::PanelDrag;
 /// The icon of the panel's tab and of its empty state.
 pub(crate) const ICON: &str = "dc-symbols-panel";
 
-/// [`Thumbs`] of symbol library `lib` and the current color context.
+/// [`Thumbs`] of symbol library `lib`, with the current color context and plug-ins.
 pub(crate) fn library_symbols(lib: &Arc<SymbolLibrary>) -> Rc<Thumbs> {
     thread_local! {
         static MEMO: RefCell<Memo<SymbolLibrary, Thumbs>> = RefCell::new(Memo::default());
     }
-    MEMO.with(|m| m.borrow_mut().get(lib, super::color_key(), || Thumbs::of(&lib.doc)))
+    MEMO.with(|m| m.borrow_mut().get(lib, super::picture_key(), || Thumbs::of(&lib.doc)))
 }
 
 #[cfg(test)]
@@ -354,9 +354,11 @@ struct SymbolSource<'a> {
     uid: u64,
     reverts: u64,
     revision: u64,
+    /// The color settings and plug-ins the thumbnails are drawn with ([`super::picture_key`]).
+    pictures: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's symbols are fixed")]
     doc: &'a Document,
-    #[memo_props(covered_by = "revision", reason = "worked out once from the document version")]
+    #[memo_props(covered_by = "revision", reason = "worked out once from the document version and what `pictures` counts")]
     keys: &'a Thumbs,
 }
 
@@ -407,7 +409,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A tile shows no name, so only the lists rename in place. Thumbnail View and the lists keep their own browser
     // state, so a rename open in a row does not move into a tile.
     let in_place = view == PresetView::List;
-    let source = symbol_source(SymbolSource { uid, reverts, revision, doc: &doc, keys: &keys }, in_place);
+    let source = symbol_source(SymbolSource { uid, reverts, revision, pictures: super::picture_key(), doc: &doc, keys: &keys }, in_place);
     // The symbols drawn selected: the ones Select All Unused picked, which further picks change,
     // else the current one.
     let (mut selection, select) = if marked.is_empty() {

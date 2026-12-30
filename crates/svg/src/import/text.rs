@@ -413,7 +413,8 @@ fn clig_sets_ligatures(st: &CharStyle, settings: &std::collections::BTreeMap<Str
 /// that type has: its OpenType features, Proportional Metrics, an East Asian glyph form and, for the capital
 /// forms (`case`) of characters that are all capitals (`capitals`), All Caps. A ligature or
 /// alternates setting that type has without asking is left out, and so is a feature type has no
-/// setting for. Either `liga` or `clig` gives the ligature setting ([`clig_sets_ligatures`]).
+/// setting for. Either `liga` or `clig` gives the ligature setting ([`clig_sets_ligatures`]). The
+/// caller reads `kern`, which gives manual kerning.
 fn set_features(st: &mut CharStyle, settings: &std::collections::BTreeMap<String, u32>, capitals: impl Fn() -> bool) {
     for (tag, value) in settings {
         let on = *value != 0;
@@ -1721,19 +1722,21 @@ impl Ctx {
             st.kerning = Some(v / size * 1000.0);
         }
         // `font-kerning: none` turns the font's kerning off, which manual kerning of 0 does here. It
-        // is no presentation attribute, and a value CSS ignores leaves the one inherited.
+        // is no presentation attribute, and a value CSS ignores leaves the one inherited. A `kern` of
+        // `font-feature-settings` takes precedence over it
+        // (<https://www.w3.org/TR/css-fonts-4/#feature-variation-precedence>).
         let font_kerning = |a: XNode| match css.declared(a).get("font-kerning")?.to_ascii_lowercase().as_str() {
             "none" => Some(false),
             "auto" | "normal" | "initial" => Some(true),
             _ => None,
         };
-        if st.kerning.is_none() && self.lineage(n).find_map(font_kerning) == Some(false) {
+        let own = |a: XNode| css.own_as(a, "font-feature-settings", feature_settings);
+        let settings = self.lineage(n).find_map(own).unwrap_or_default();
+        let kern = settings.get("kern").map(|v| *v != 0).or_else(|| self.lineage(n).find_map(font_kerning));
+        if st.kerning.is_none() && kern == Some(false) {
             st.kerning = Some(0.0);
         }
-        let own = |a: XNode| css.own_as(a, "font-feature-settings", feature_settings);
-        if let Some(settings) = self.lineage(n).find_map(own) {
-            set_features(&mut st, &settings, || all_capitals(n));
-        }
+        set_features(&mut st, &settings, || all_capitals(n));
         if let Some(d) = self.prop(n, "text-decoration") {
             st.underline = d.contains("underline");
             st.strikethrough = d.contains("line-through");

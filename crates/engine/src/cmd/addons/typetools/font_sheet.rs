@@ -294,11 +294,11 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
 /// The warning a sheet with entries whose font lacks a glyph of the sample gives, naming the first few.
 fn fallback_warning(fallback: &[String]) -> Option<String> {
     const NAMED: usize = 5;
-    let (first, more) = (fallback.iter().take(NAMED).cloned().collect::<Vec<_>>(), fallback.len().saturating_sub(NAMED));
-    match (first.is_empty(), more) {
-        (true, _) => None,
-        (false, 0) => Some(format!("{} font(s) lack glyphs for the sample: {}", fallback.len(), first.join(", "))),
-        (false, more) => Some(format!("{} font(s) lack glyphs for the sample: {} and {more} more", fallback.len(), first.join(", "))),
+    let (total, names) = (fallback.len(), fallback.iter().take(NAMED).cloned().collect::<Vec<_>>().join(", "));
+    match (total, total.saturating_sub(NAMED)) {
+        (0, _) => None,
+        (_, 0) => Some(format!("{total} font(s) lack glyphs for the sample: {names}")),
+        (_, n) => Some(format!("{total} font(s) lack glyphs for the sample: {names} and {n} more")),
     }
 }
 
@@ -344,11 +344,11 @@ fn ink_extent(t: &TextObject) -> (f64, f64) {
 /// The warning a sheet that left fonts out gives, naming the first few.
 fn skipped_warning(skipped: &[String]) -> Option<String> {
     const NAMED: usize = 5;
-    let (first, more) = (skipped.iter().take(NAMED).cloned().collect::<Vec<_>>(), skipped.len().saturating_sub(NAMED));
-    match (first.is_empty(), more) {
-        (true, _) => None,
-        (false, 0) => Some(format!("{} font(s) could not be loaded and were left out: {}", skipped.len(), first.join(", "))),
-        (false, more) => Some(format!("{} font(s) could not be loaded and were left out: {} and {more} more", skipped.len(), first.join(", "))),
+    let (total, names) = (skipped.len(), skipped.iter().take(NAMED).cloned().collect::<Vec<_>>().join(", "));
+    match (total, total.saturating_sub(NAMED)) {
+        (0, _) => None,
+        (_, 0) => Some(format!("{total} font(s) could not be loaded and were left out: {names}")),
+        (_, n) => Some(format!("{total} font(s) could not be loaded and were left out: {names} and {n} more")),
     }
 }
 

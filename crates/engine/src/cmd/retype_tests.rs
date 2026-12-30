@@ -2257,11 +2257,17 @@ fn matched_image_letters_on_one_line_keep_distinct_colors_of_the_same_tone() {
 
 #[test]
 fn image_letters_preserve_tagged_working_rgb() {
+    if !crate::tests::in_own_process("cmd::retype::tests::image_letters_preserve_tagged_working_rgb") {
+        return;
+    }
     image_letters_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
 }
 
 #[test]
 fn image_letters_use_displayed_colors_of_other_rgb_profiles() {
+    if !crate::tests::in_own_process("cmd::retype::tests::image_letters_use_displayed_colors_of_other_rgb_profiles") {
+        return;
+    }
     image_letters_tagged_rgb(vectorcraft_color::cms::SRGB);
     image_letters_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
 }
@@ -2310,9 +2316,6 @@ fn image_letters_tagged_rgb(working: &str) {
     use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
     use vectorcraft_color::{Paint, cms};
 
-    if !crate::tests::in_own_process("cmd::retype::tests::image_letters_preserve_tagged_working_rgb") {
-        return;
-    }
     let [r, g, b] = TAGGED_INK;
     let png = prophoto_png(100, 60, |x, y| {
         if (10..50).contains(&y) && (10..30).contains(&x) {

@@ -593,8 +593,8 @@ pub fn footer(tree: &DocLayers, ui: &mut Ui, out: &mut Vec<(String, Value)>) {
 /// guide, hidden, locked and nested ones included), it asks first: OK deletes those rows, by id, in
 /// the same document (`doc`, its uid, and `reverts`, its saved-content generation, with `confirmed`).
 /// Switching documents or reverting the drawing invalidates the approval. In isolation mode a row
-/// outside the isolated art is an error. Other rows, and rows `layer.delete` refuses (an unknown id, every top-level layer),
-/// go to `layer.delete` at once. → `layer.delete`'s result, or null while the question is open
+/// outside the isolated art is an error. Other rows, and rows `layer.delete` refuses (an unknown id, every top-level layer,
+/// an object on a locked artboard), go to `layer.delete` at once. → `layer.delete`'s result, or null while the question is open
 pub fn delete(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     super::unrevealed(app, |app| delete_rows(app, p))
 }
@@ -654,6 +654,11 @@ fn delete_rows(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let every_layer = st.doc.layers.iter().all(|l| listed.contains(&l.id));
     if every_layer || !roots.iter().any(|n| n.is_layer() && holds_art(n)) {
         return app.run("layer.delete", json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }));
+    }
+    // `layer.delete` refuses these objects, and with them the rows, so there is nothing to ask.
+    let held = st.doc.locked_artboards().held_in(&ids, 20);
+    if !held.is_empty() {
+        return app.run("layer.delete", json!({ "ids": held.iter().map(|i| i.0).collect::<Vec<_>>() }));
     }
     let message = match roots.as_slice() {
         [n] if n.is_layer() => tl!("Delete this layer and its artwork?"),

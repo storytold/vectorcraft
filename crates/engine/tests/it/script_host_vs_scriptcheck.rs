@@ -787,6 +787,13 @@ fn directive_values() -> Vec<String> {
         "a b",
         "a;",
         "a // b",
+        "a;// b",
+        "a /* b */",
+        "a//b",
+        "a; b",
+        ";",
+        "// b",
+        "on; // b",
         "größe",
         "a\u{BD}",
         "\\u0061",
@@ -800,6 +807,17 @@ fn directive_values() -> Vec<String> {
         "\"",
         "\"a\" \"b\"",
         "\"a\";",
+        "\"a\" ; // b \"c\"",
+        "'a'/* b */",
+        "'a' /* b */; // c",
+        "'a' /* b */ c",
+        "'a' /* b",
+        "a /* b */ c",
+        "a /* b */; /* c */ // d",
+        "a /* b *//* c */// d",
+        "on /* b",
+        "\"a\"b",
+        "\"on\"; b",
         "\"a b\"",
         "\"9a\"",
         "\"größe\"",
@@ -808,6 +826,7 @@ fn directive_values() -> Vec<String> {
     ]
     .map(str::to_string)
     .to_vec();
+    values.push(format!("on // {}", "a".repeat(4097)));
     for n in [64, 65, 4096, 4097] {
         values.push("a".repeat(n));
         values.push(format!("\"{}\"", "a".repeat(n - 2)));

@@ -696,6 +696,30 @@ fn set_select(fields: &mut Map<String, Value>, select: &str) {
     fields.insert("select".into(), json!(select));
 }
 
+/// Checks the artboards of `on`: Select becomes All when each one is on, else Range with their numbers.
+fn check_boards(fields: &mut Map<String, Value>, on: &[bool]) {
+    set_select(fields, if on.iter().all(|b| *b) { "all" } else { "range" });
+    fields.insert("range".into(), json!(range_text(on)));
+    fields.insert("boards".into(), json!(on));
+}
+
+/// Picks `select` for `n` artboards; All checks them all.
+fn pick_select(fields: &mut Map<String, Value>, n: usize, select: &str) {
+    if select == "all" {
+        check_boards(fields, &vec![true; n]);
+    }
+    set_select(fields, select);
+}
+
+/// Keeps `range` as typed and checks the artboards it names among `n`. A range that names none of them, or that does
+/// not read, leaves the checks for OK to refuse the range.
+fn type_range(fields: &mut Map<String, Value>, n: usize, range: &str) {
+    if let Ok(Some(chosen)) = (ArtboardPick { range: Some(range.to_owned()), ..Default::default() }).resolve(n) {
+        fields.insert("boards".into(), json!((0..n).map(|i| chosen.contains(&i)).collect::<Vec<_>>()));
+    }
+    fields.insert("range".into(), json!(range));
+}
+
 /// The checked artboards, one per artboard of `n` (all checked when the field is short).
 fn boards(n: usize, fields: &Map<String, Value>) -> Vec<bool> {
     let mut boards: Vec<bool> =
@@ -1142,6 +1166,28 @@ impl ExportForScreensDialog {
         (self.example, self.example_path, self.example_document, self.example_time) = (Some(example), path.map(str::to_owned), document, time);
     }
 
+    /// Sets `boards`, `select` or `range` from outside the dialog, and the other two with it. `boards` takes one flag for
+    /// each artboard. A range set while Select is All turns it to Range, whose text the export reads.
+    fn set_boards_field(&mut self, field: &str, value: &Value) -> Result<(), String> {
+        let n = self.doc.as_ref().map_or(0, |s| s.doc.artboards.len());
+        let fields = &mut self.fields;
+        match value {
+            Value::Array(on) if on.len() != n => {
+                return Err(format!("{}: it takes one true or false for each of the {n} artboards", FieldRefusal::Rejects(value).message(field)));
+            }
+            Value::Array(on) => check_boards(fields, &on.iter().map(|b| b.as_bool().unwrap_or(false)).collect::<Vec<_>>()),
+            Value::String(select) if field == "select" => pick_select(fields, n, select),
+            Value::String(range) => {
+                type_range(fields, n, range);
+                if text(fields, "select") == "all" && *range != range_text(&vec![true; n]) {
+                    set_select(fields, "range");
+                }
+            }
+            _ => return Err(FieldRefusal::Rejects(value).message(field)),
+        }
+        Ok(())
+    }
+
     /// The saved and built-in format presets.
     fn preset_rows(&self) -> &[Value] {
         self.presets.as_array().map_or(&[], Vec::as_slice)
@@ -1254,9 +1300,7 @@ impl ExportForScreensDialog {
             self.rename = Some((self.renaming_in.take().unwrap_or((shown.key.0, shown.reverts)), Renamed::Artboard(board), name));
         }
         if on != boards(doc.artboards.len(), fields) {
-            set_select(fields, if on.iter().all(|b| *b) { "all" } else { "range" });
-            fields.insert("range".into(), json!(range_text(&on)));
-            fields.insert("boards".into(), json!(on));
+            check_boards(fields, &on);
         }
     }
 
@@ -1272,7 +1316,7 @@ impl ExportForScreensDialog {
         let caption = |at: usize| items.rows.get(at).map(|(_, name)| name.clone()).unwrap_or_default();
         let paint = |at: usize, cx: &ContentPainterCx, rect: egui::Rect| {
             if let Some(a) = doc.assets.get(at) {
-                crate::panels::asset_export::paint_thumb(&cx.painter, (key.0, key.1), doc, a, rect);
+                crate::panels::asset_export::paint_thumb(&cx.painter, (key.0, key.1), &shown.doc, a, rect);
             }
         };
         let checked = |at: usize| items.rows.get(at).is_some_and(|(id, _)| checked_ids.contains(id));
@@ -1577,17 +1621,10 @@ fn select_options(ui: &mut Ui, fields: &mut Map<String, Value>, n: usize) {
         });
     });
     if select != before {
-        set_select(fields, &select);
-        if select == "all" {
-            fields.insert("boards".into(), json!(vec![true; n]));
-            fields.insert("range".into(), json!(range_text(&vec![true; n])));
-        }
+        pick_select(fields, n, &select);
     }
     if let Some(range) = range {
-        if let Ok(Some(chosen)) = (ArtboardPick { range: Some(range.clone()), ..Default::default() }).resolve(n) {
-            fields.insert("boards".into(), json!((0..n).map(|i| chosen.contains(&i)).collect::<Vec<_>>()));
-        }
-        fields.insert("range".into(), json!(range));
+        type_range(fields, n, &range);
     }
 }
 
@@ -1759,6 +1796,9 @@ impl StackDialog for ExportForScreensDialog {
             next.insert(field.into(), value);
             screen_formats::preset_set(self.preset_rows(), &mut next)?;
             self.fields = next;
+        } else if matches!(field, "boards" | "select" | "range") {
+            // The three describe one choice of artboards: each sets the others as its control does.
+            self.set_boards_field(field, &value)?;
         } else {
             // A change to the sub-folder controls replaces an applied preset's item folders, as in the dialog.
             if matches!(field, "subfolders" | "subfolderBy") {

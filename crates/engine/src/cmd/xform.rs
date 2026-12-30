@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::hit::{drawn_transforms, placed_within};
 use vectorcraft_doc::pattern::MaskScope;
-use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, Scaling, SymbolBoxes};
-use vectorcraft_tools::distort::{bounds_by_art, project_node};
+use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, RepeaterExtent, Scaling, SymbolBoxes};
+use vectorcraft_tools::distort::{affine_of, bounds_by_art, project_node};
 
 use super::edit::{outermost_once, selected_roots};
 use super::oncanvas::{holding, is_drawn, measured_doc};
@@ -570,8 +570,12 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     let measure = |n: &Node| bounds_by_art(placed_within(n).as_ref().unwrap_or(n), &symbols);
     holding(s, ids.iter().copied().filter(|_| drawn), |s| {
         s.edit_with_mesh_effect("Free Distort", super::globaledit::MeshEffect::Distort(&transform_mesh), |d, _| {
+            let corners = d.corner_placements(warps.iter().map(|(id, _)| *id));
             for (id, pr) in &warps {
                 if let Some(n) = d.node_mut(*id) {
+                    // The warp of a whole blend goes to each key alone, so a blend starts its keys here.
+                    let placement = corners.get(id).copied().unwrap_or(Affine::IDENTITY);
+                    n.start_corner_axes(placement, affine_of(&pr.homography()).map(|a| (a, RepeaterExtent::Whole)));
                     warp_node(n, pr, &measure, &|_| true, MaskScope::default())?;
                 }
             }

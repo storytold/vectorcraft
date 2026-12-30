@@ -104,8 +104,10 @@ fn saturate_needs_a_number_intensity() {
     let full = fill_of(&s, a).to_hex();
     assert_ne!(full, "#cc6666");
     s.execute("edit.undo", &json!({})).unwrap();
-    s.execute("edit.colors.saturate", &json!({"intensity": 250})).unwrap();
-    assert_eq!(fill_of(&s, a).to_hex(), full, "250 counts as 100");
+    assert!(s.execute("edit.colors.saturate", &json!({"intensity": 250})).is_err());
+    assert_eq!(fill_of(&s, a).to_hex(), "#cc6666");
+    s.replay("edit.colors.saturate", &json!({"intensity": 250})).unwrap();
+    assert_eq!(fill_of(&s, a).to_hex(), full, "250 in a saved step counts as 100");
 }
 
 /// Saturate at 0 leaves every color as it was: a swatch-linked fill keeps its exact color and its link.
@@ -510,6 +512,128 @@ fn a_cmyk_color_saturates_and_inverts_through_the_document_profile() {
         let [c, m, y, k] = fill_of(&s, text).to_cmyk();
         assert!(c.max(m).max(y) < 0.15 && k > 0.85, "{c} {m} {y} {k}");
     });
+}
+
+/// Adjust Colors moves the red, green and blue a CMYK color shows and stores the inks of the new
+/// look through the CMYK profile. Black ink alone stays that when all three move alike.
+#[test]
+fn adjust_colors_in_rgb_separates_a_cmyk_color_through_the_profile() {
+    use vectorcraft_color::cms;
+    let settings = cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() };
+    let profiles = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+    cms::with_active(profiles.clone(), || {
+        let mut s = session();
+        let plain = rect(&mut s, json!({"c": 20, "m": 50, "y": 30, "k": 10}));
+        let [r, g, b] = fill_of(&s, plain).to_rgb();
+        s.execute("edit.colors.adjustBalance", &json!({"r": 10, "b": -10})).unwrap();
+        let [c, m, y, k] = profiles.srgb_to_cmyk([r + 0.1, g, b - 0.1], cms::Intent::RelativeColorimetric);
+        assert_eq!(fill_of(&s, plain), Color::cmyk(c, m, y, k));
+        let black = rect(&mut s, json!({"c": 0, "m": 0, "y": 0, "k": 60}));
+        s.execute("edit.colors.adjustBalance", &json!({"r": 10, "g": 10, "b": 10})).unwrap();
+        let lighter = fill_of(&s, black);
+        assert!(lighter.black_ink().is_some_and(|k| k > 0.3 && k < 0.57), "{lighter:?}");
+    });
+}
+
+/// A selected row of three rectangles filled with `colors`, left to right, in a CMYK document.
+fn cmyk_row(colors: [Color; 3]) -> (Session, [NodeId; 3]) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 200, "colorMode": "cmyk"})).unwrap();
+    let ids = [0.0, 100.0, 200.0].map(|x| {
+        let id = rect(&mut s, json!("#000000"));
+        s.execute("object.transform", &json!({"ids": [id.0], "matrix": [1, 0, 0, 1, x, 0]})).unwrap();
+        id
+    });
+    s.edit("Fills", |d, _| {
+        for (id, color) in ids.into_iter().zip(colors) {
+            d.node_mut(id).unwrap().appearance.set_fill(Paint::solid(color));
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+    (s, ids)
+}
+
+/// In a CMYK document, a Blend between ends of different color models mixes the inks the color
+/// settings give both. Between black ink alone and an RGB white it stays black ink alone.
+#[test]
+fn a_blend_of_mixed_color_models_mixes_the_inks_of_the_color_settings() {
+    let (cyan, blue) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb8(51, 102, 153));
+    let (mut s, [_, middle, _]) = cmyk_row([cyan, Color::WHITE, blue]);
+    s.execute("edit.colors.blendHorizontally", &json!({})).unwrap();
+    let Color::Cmyk { c, m, y, k } = fill_of(&s, middle) else { panic!("not CMYK") };
+    for ((got, from), to) in [c, m, y, k].into_iter().zip(cyan.inks()).zip(blue.inks()) {
+        assert!((got - (from + to) / 2.0).abs() < 1e-4, "{got}, not halfway from {from} to {to}");
+    }
+
+    let (mut s, [_, middle, _]) = cmyk_row([Color::cmyk(0.0, 0.0, 0.0, 1.0), cyan, Color::WHITE]);
+    s.execute("edit.colors.blendHorizontally", &json!({})).unwrap();
+    let [c, m, y, k] = fill_of(&s, middle).to_cmyk();
+    assert!(c.max(m).max(y) < 0.01 && (k - 0.5).abs() < 0.01, "{c} {m} {y} {k}");
+}
+
+/// Blend separates the moved points of a CMYK gradient mesh through the CMYK profile.
+#[test]
+fn blend_separates_the_points_of_a_cmyk_mesh() {
+    use vectorcraft_color::cms;
+    let mut s = session();
+    let left = rect(&mut s, json!("#404040"));
+    let m = mesh(&mut s);
+    s.execute("object.transform", &json!({"ids": [m.0], "matrix": [1, 0, 0, 1, 100, 0]})).unwrap();
+    let right = rect(&mut s, json!("#c0c0c0"));
+    s.execute("object.transform", &json!({"ids": [right.0], "matrix": [1, 0, 0, 1, 200, 0]})).unwrap();
+    let points = [Color::cmyk(0.4, 0.3, 0.1, 0.0), Color::cmyk(0.2, 0.4, 0.1, 0.0), Color::cmyk(0.3, 0.3, 0.3, 0.0), Color::cmyk(0.2, 0.3, 0.4, 0.1)];
+    s.edit("Points", |d, _| {
+        let NodeKind::Mesh(mesh) = &mut d.node_mut(m).unwrap().kind else { panic!("not a mesh") };
+        for (p, c) in mesh.points.iter_mut().zip(points) {
+            p.color = c;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [left.0, m.0, right.0]})).unwrap();
+    let before = points.map(|c| c.to_rgb());
+    let mean = [0, 1, 2].map(|i| before.iter().map(|c| c[i]).sum::<f32>() / 4.0);
+    s.execute("edit.colors.blendHorizontally", &json!({})).unwrap();
+    let after = mesh_colors(&s, m);
+    assert_eq!(after.len(), before.len());
+    for (got, was) in after.into_iter().zip(before) {
+        // Halfway from 0x40 to 0xc0.
+        let shown = [0, 1, 2].map(|i| (was[i] + 128.0 / 255.0 - mean[i]).clamp(0.0, 1.0));
+        let want = cms::active().srgb_to_cmyk(shown, cms::Intent::RelativeColorimetric);
+        let Color::Cmyk { c, m, y, k } = got else { panic!("not CMYK: {got:?}") };
+        for (a, b) in [c, m, y, k].into_iter().zip(want) {
+            assert!((a - b).abs() < 0.01, "{got:?}, not {want:?}");
+        }
+    }
+}
+
+/// Convert to Grayscale, a gradient stop's grayscale mode and the Color panel's conversion give a
+/// color the same gray: the one of its L*.
+#[test]
+fn every_conversion_to_gray_gives_the_same_ink() {
+    // sRGB red has L* 54.3, a gray of 49.1% ink.
+    let red_ink = |c: Color, what: &str| {
+        let Color::Gray { k } = c else { panic!("{what}: not Gray: {c:?}") };
+        assert!((k - 0.491).abs() < 0.002, "{what}: {k}");
+    };
+    let mut s = session();
+    let a = rect(&mut s, json!("#ff0000"));
+    let panel = s.execute("color.convert", &json!({"color": "#ff0000", "to": "gray"})).unwrap();
+    s.execute("edit.colors.toGrayscale", &json!({"stroke": false})).unwrap();
+    red_ink(fill_of(&s, a), "Convert to Grayscale");
+    let b = rect(&mut s, json!("#0000ff"));
+    s.execute("paint.editGradient", &json!({"ids": [b.0], "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#ffffff"}]})).unwrap();
+    s.execute("paint.editGradient", &json!({"ids": [b.0], "stop": {"index": 0, "colorMode": "grayscale"}})).unwrap();
+    let Paint::Gradient(g) = s.doc().unwrap().doc.node(b).unwrap().appearance.fill_paint() else { panic!("a gradient") };
+    red_ink(g.gradient.stops[0].color, "a stop's grayscale mode");
+    let k = panel["values"][0].as_f64().unwrap();
+    assert!((k - 0.491).abs() < 0.002, "color.convert: {panel}");
+    let image = image_of(&mut s, [[255, 0, 0, 255]; 4]);
+    s.execute("edit.colors.toGrayscale", &json!({})).unwrap();
+    // 50.9% of 255.
+    assert_eq!(pixels(&s, image)[0], [130, 130, 130, 255], "an image's pixels");
 }
 
 /// Under a working RGB space other than sRGB, Blend moves a mesh's shown average to the blended

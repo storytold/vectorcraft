@@ -117,7 +117,7 @@ fn only_file_open_s_dialog_lists_an_importer_s_files() {
 }
 
 /// Export As lists an installed exporter and not an installed importer, whose format can only be
-/// read, and it does not preset the importer's format.
+/// read: asked for by name, that format is an error and no dialog opens.
 #[test]
 fn export_as_lists_exporters_and_not_importers() {
     let mut app = app();
@@ -126,8 +126,11 @@ fn export_as_lists_exporters_and_not_importers() {
     let listed: Vec<&str> = export_as::formats().iter().map(|f| f.id).collect();
     assert!(listed.contains(&"plugin.test.ui.writes"), "{listed:?}");
     assert!(!listed.contains(&"plugin.test.ui.readonly"), "{listed:?}");
-    app.run("file.exportAs", json!({"format": "plugin.test.ui.readonly"})).unwrap();
-    assert_eq!(fields(&app)["format"], "png");
+    let error = app.run("file.exportAs", json!({"format": "plugin.test.ui.readonly"})).unwrap_err();
+    assert_eq!(Some(error), vectorcraft_engine::cmd::fileio::writable_format(Some("plugin.test.ui.readonly"), None).err());
+    assert_eq!(kind(&app), None);
+    app.run("file.exportAs", json!({"format": "plugin.test.ui.writes"})).unwrap();
+    assert_eq!(fields(&app)["format"], "plugin.test.ui.writes");
     app.run("plugin.remove", json!({"id": "test.ui.readonly"})).unwrap();
     app.run("plugin.remove", json!({"id": "test.ui.writes"})).unwrap();
 }

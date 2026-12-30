@@ -317,6 +317,7 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     for node in sent {
         doc.tidy_tags_of(node);
     }
+    lay_mask_mockups(doc, ops)?;
     // An override's path in the JSON counts from a symbol's art with each clipping path first. Each
     // object is changed as it goes in, by the symbols as the patch leaves them.
     let placed_in = |doc: &Document, node: &Node| {
@@ -449,6 +450,24 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
         locked.check(doc, orders.iter().filter_map(|(parent, _)| *parent))?;
     }
     Ok(fresh.iter().map(|id| id.map(|id| id.0)).collect())
+}
+
+/// Lays the artwork of the Mockups in the opacity-mask art that `ops` sends. Those in the layer tree are
+/// laid once they and what they hold are in it, and those of symbols and patterns as these are set.
+fn lay_mask_mockups(doc: &Document, ops: &mut Ops) -> Result<()> {
+    // An insert is a new object: its mask is no mask of the document's, whatever ids it has.
+    let none = super::mockup::MaskMockups::new();
+    let dropped = &ops.dropped;
+    for (_, (.., node)) in ops.inserts.iter_mut().enumerate().filter(|(k, _)| !dropped.contains(k)) {
+        super::mockup::lay_masks(node, &none, doc.canvas, CMD)?;
+    }
+    if ops.replaces.iter().any(|(node, _)| holds_mask_art(node)) {
+        let known = super::mockup::mask_mockups(doc);
+        for (node, _) in &mut ops.replaces {
+            super::mockup::lay_masks(node, &known, doc.canvas, CMD)?;
+        }
+    }
+    Ok(())
 }
 
 /// The Mockups in `replaces` whose surface is not the one they have in `doc`.

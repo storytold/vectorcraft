@@ -24,12 +24,12 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::catalog::{self, FeatureId};
-use crate::directives;
+use crate::directives::{self, IncludePaths};
 use crate::lex::{Lexer, T, Token, expr_after};
 use crate::report::{self, Acc, OutsideId};
 use sig::{
     COMPOUND, LineBreaks, NEWER, Read, Sig, ends_bare_declaration, ends_value, exact_unquote, for_in, goes_on_after, goes_on_with, is, member_mark,
-    newer_number, unquote, word,
+    newer_number, unquote, var_statement, word,
 };
 
 mod declared;
@@ -39,13 +39,13 @@ mod sig;
 pub(crate) use declared::{Declared, declarations};
 use features::platform_name;
 
-/// An `#include` line: what it names, its line, and the folders `#includepath` named at that point
-/// (one list, shared by every line it applies to).
+/// An `#include` line: what it names, its line, and the folders `#includepath` named at that point,
+/// with whether some were left out (one list, shared by every line it applies to).
 #[derive(Clone, Debug)]
 pub(crate) struct IncludeRef {
     pub value: String,
     pub line: usize,
-    pub paths: Rc<[String]>,
+    pub paths: Rc<IncludePaths>,
 }
 
 /// What variables hold, as a check learns it: the member chains assigned to them, and the ones
@@ -122,7 +122,7 @@ pub(crate) fn scan<'s>(
     declared: &Declared<'s>,
     braced: &[Braced],
     file: Option<&str>,
-    paths: Rc<[String]>,
+    paths: Rc<IncludePaths>,
     known: &Known,
     acc: &mut Acc,
 ) -> Scan {
@@ -812,7 +812,7 @@ struct Analyzer<'s, 'a, 'l> {
     module: bool,
     includes: Vec<IncludeRef>,
     /// The folders the last `#includepath` named.
-    paths: Rc<[String]>,
+    paths: Rc<IncludePaths>,
     /// Code or an `#include` line was read.
     code_seen: bool,
     /// A `#targetengine` or `#engine` line was read.
@@ -822,7 +822,7 @@ struct Analyzer<'s, 'a, 'l> {
 }
 
 impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
-    fn new(acc: &'a mut Acc<'l>, file: Option<&'a str>, paths: Rc<[String]>, known: &Known, declared: &'a Declared<'s>) -> Self {
+    fn new(acc: &'a mut Acc<'l>, file: Option<&'a str>, paths: Rc<IncludePaths>, known: &Known, declared: &'a Declared<'s>) -> Self {
         let global: Vec<&'s str> = declared.global.iter().copied().collect();
         let mut a = Analyzer {
             acc,
@@ -922,7 +922,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// This token names a variable being declared: it follows `var` or `function`, a `,` in a `var`
     /// statement, the `(` or a `,` of a function's parameters, or the `(` after `catch`.
     fn declaring(&self) -> bool {
-        word(self.h[0], "var")
+        var_statement(self.h[0], self.h[1])
             || word(self.h[0], "function")
             || (is(self.h[0], ",") && self.var_depth == Some(self.depth()))
             || self.parameter()
@@ -1472,8 +1472,9 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// the body already has, the parameter of a `catch` block it is in, and any name outside a
     /// function keep what they hold.
     fn declaration_without_value(&mut self, t: &Sig<'s>) {
-        let Some(name) = self.h[0].filter(|s| s.kind == T::Ident) else { return };
-        let declared = word(self.h[1], "var") || (is(self.h[1], ",") && self.var_depth == Some(self.depth()));
+        let [h0, h1, h2, _] = self.h;
+        let Some(name) = h0.filter(|s| s.kind == T::Ident) else { return };
+        let declared = var_statement(h1, h2) || (is(h1, ",") && self.var_depth == Some(self.depth()));
         if !declared || t.is("=") {
             return;
         }
@@ -1573,7 +1574,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             && let Some(name) = self.h[0].filter(|s| s.kind == T::Ident)
         {
             let h1 = self.h[1];
-            let declared = word(h1, "var") || (is(h1, ",") && self.var_depth.is_some());
+            let declared = var_statement(h1, self.h[2]) || (is(h1, ",") && self.var_depth.is_some());
             if !declared && !member_mark(h1) && !is(h1, "@") {
                 self.share_early(name.text);
             }
@@ -1939,23 +1940,22 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         };
         let line = self.agg(t.line);
         self.acc.feature(feature, line);
-        self.acc.directive(name, d.value, t.line, d.form, self.file);
+        let value = d.value.text;
+        self.acc.directive(name, value, t.line, d.form, self.file);
         // In the order a run looks: the text of the line, an engine line's place, then the value.
         let place = if matches!(name, "targetengine" | "engine") { self.engine_line_problem() } else { None };
-        let code = match directives::run_value(d.raw) {
-            Some((value, quote)) => place.or_else(|| directives::refused(name, value, quote).then_some(report::REFUSED_DIRECTIVE)),
-            None => Some(report::REFUSED_DIRECTIVE),
-        };
+        let refused = Some(report::REFUSED_DIRECTIVE);
+        let code = if d.value.unreadable() { refused } else { place.or_else(|| refused.filter(|_| d.value.refused(name))) };
         if let Some(code) = code {
             self.acc.problem(code, Some(t.line), self.file, Some(t.text.trim()));
         }
         self.code_seen |= name == "include";
         match name {
-            "target" => self.acc.target(d.value, t.line, self.file),
+            "target" => self.acc.target(value, t.line, self.file),
             "include" if self.includes.len() < self.acc.limits.entries => {
-                self.includes.push(IncludeRef { value: d.value.to_string(), line: t.line, paths: Rc::clone(&self.paths) });
+                self.includes.push(IncludeRef { value: value.to_string(), line: t.line, paths: Rc::clone(&self.paths) });
             }
-            "includepath" => self.paths = directives::include_paths(d.value).into(),
+            "includepath" => self.paths = directives::include_paths(value).into(),
             _ => {}
         }
     }

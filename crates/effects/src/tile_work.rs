@@ -17,7 +17,7 @@ use vectorcraft_doc::{
 use vectorcraft_text::{ByRun, FontDb, PositionedGlyph, TextLayout};
 
 use crate::drawn::{BrushArt, MAX_NEST, item_path};
-use crate::reshape::{type_outline, whole_type_outline};
+use crate::reshape::{take_row_copies, type_outline, whole_type_outline};
 use crate::stroke::{self, without_lobe_fallback};
 
 /// The warning for pattern fills written as one color because [`TileWork::reserve`] had no room.
@@ -211,7 +211,8 @@ impl From<Node> for TypePieces {
 /// The art of type `n` (`t`, laid out as `layout`) beside the glyphs written as text, those `as_text`
 /// is true for (with their run and their place in the layout): the other glyphs, the ruby and the
 /// underline and strikethrough bars in their runs' fills, the characters' strokes, color glyphs, the type
-/// path's own look, and `items`, fills and strokes of the object's own, on the outlines of all of it.
+/// path's own look, and `items`, fills and strokes of the object's own, on the outlines of all of it. When
+/// the outlines that those would copy pass the limit on copies, they are one path.
 pub fn type_beside_text(
     n: &Node,
     t: &TextObject,
@@ -267,7 +268,9 @@ pub fn type_beside_text(
     if !own.is_empty() {
         let mut all = whole_type_outline(layout, &all_bars, &own);
         all.apply_affine(t.xf);
-        placed.extend(all.rows(&own).into_iter().filter_map(|(outlines, items)| piece(outlines, items.to_vec())));
+        // Past the limit on copies, the fills and strokes share the path that strokes follow.
+        let rows = if take_row_copies(&all, &[&own]) { all.rows(&own) } else { vec![(all.stroke(), own.as_slice())] };
+        placed.extend(rows.into_iter().filter_map(|(outlines, items)| piece(outlines, items.to_vec())));
     }
     TypePieces { placed: Node::group(n.id, placed), in_type: (!in_type.is_empty()).then(|| Node::group(n.id, in_type)) }
 }

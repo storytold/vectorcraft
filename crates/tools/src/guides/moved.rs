@@ -69,7 +69,7 @@ impl MovedArt {
             each_selected(&doc.layers, None, selected, &shown, &mut |visited| {
                 held.extend(visited.node.is_guide().then_some(visited.node.id));
                 if !visited.node.is_container() {
-                    art.push(visited.node, &symbols, visited.masks(view).as_deref().unwrap_or(&unmasked));
+                    art.push(visited.node, &symbols, visited.masks(&doc, view).as_deref().unwrap_or(&unmasked));
                 }
             });
             if tangent {
@@ -88,7 +88,7 @@ impl MovedArt {
     /// without the ones selected themselves while the guides are locked. Each preview of the move starts
     /// from the selection the drag began with, so once the guides are unlocked those move again.
     pub(crate) fn shown(&self, cx: &ToolContext) -> &Self {
-        let left_out = match (cx.guides_visible, cx.guides) {
+        let left_out = match (cx.guides_visible, cx.guides_pickable) {
             (false, _) => &self.without_guides,
             (true, false) => &self.without_locked,
             (true, true) => &None,
@@ -142,7 +142,7 @@ pub(crate) fn selected_anchors(cx: &ToolContext, most: usize) -> (Vec<(NodeId, P
         if left == 0 {
             return;
         }
-        let masks = visited.masks(view);
+        let masks = visited.masks(&doc, view);
         let shows = |p: &Point| p.is_finite() && masks.as_deref().is_none_or(|m| m.contains_inclusive(*p));
         let id = crate::xform::paint_owner(&doc, visited.node.id);
         // Anchors that a mask hides count too: each is tested against it.
@@ -403,7 +403,7 @@ impl Targets {
             return None;
         }
         let near = Nearby::of(self, art.bounds? + d, reach)?;
-        if let Some(landed) = self.anchor_landing(art, &near, d, reach, search) {
+        if let Some(landed) = self.anchor_landing(art, &near, d, r, reach, search) {
             return Some(landed);
         }
         if search.landing.tangent
@@ -447,23 +447,23 @@ impl Targets {
     }
 
     /// The shift of at most `reach` that lands the nearest anchor or corner of `art`, carried by `d`, on an
-    /// anchor or corner of `near`, and its guides. None when the search's [`Landing`] does not ask for the
-    /// nearest point.
-    fn anchor_landing(&self, art: &MovedArt, near: &Nearby, d: Vec2, reach: f64, search: &mut Search) -> Option<(Vec2, Vec<Overlay>)> {
+    /// anchor or corner of `near`, and its guides, `r` being the bounds of the selection carried by `d`.
+    /// None when the search's [`Landing`] does not ask for the nearest point.
+    fn anchor_landing(&self, art: &MovedArt, near: &Nearby, d: Vec2, r: Rect, reach: f64, search: &mut Search) -> Option<(Vec2, Vec<Overlay>)> {
         if !search.landing.nearest {
             return None;
         }
         let (way, q, kind) = between_points(&art.points, &near.points, d, reach, search.pass(WORK), |_| true)?;
-        Some((way, self.label(q, kind.label()).into_iter().collect()))
+        Some((way, self.landed_on(q, kind.label(), q, Some(r + way))))
     }
 
     /// [`Self::snap_moved_art`] for landing an anchor or corner of the art on an anchor or corner alone.
-    pub(crate) fn snap_moved_anchor(&self, art: &MovedArt, d: Vec2, reach: f64, search: &mut Search) -> Option<(Vec2, Vec<Overlay>)> {
+    pub(crate) fn snap_moved_anchor(&self, art: &MovedArt, d: Vec2, r: Rect, reach: f64, search: &mut Search) -> Option<(Vec2, Vec<Overlay>)> {
         if reach < 0.0 {
             return None;
         }
         let near = Nearby::of(self, art.bounds? + d, reach)?;
-        self.anchor_landing(art, &near, d, reach, search)
+        self.anchor_landing(art, &near, d, r, reach, search)
     }
 
     /// The guides where the outline of `art`, carried by `d`, is tangent to these targets already
@@ -476,9 +476,17 @@ impl Targets {
     /// [`Self::snap_moved_art`] for a move kept to a line along the unit direction `u`, such as one Shift
     /// keeps to its own: the art slides at most `reach` along it until one of its anchors or corners
     /// meets an anchor or corner, else until its outline is tangent to a path, else until an anchor or
-    /// corner meets a path or an edge meets an anchor or corner, whichever is nearer. Returns the slide
-    /// and the guides where they meet.
-    pub(crate) fn snap_moved_art_along(&self, art: &MovedArt, d: Vec2, u: Vec2, reach: f64, search: &mut Search) -> Option<(Vec2, Vec<Overlay>)> {
+    /// corner meets a path or an edge meets an anchor or corner, whichever is nearer. `r` is the bounds
+    /// of the selection carried by `d`. Returns the slide and the guides where they meet.
+    pub(crate) fn snap_moved_art_along(
+        &self,
+        art: &MovedArt,
+        d: Vec2,
+        r: Option<Rect>,
+        u: Vec2,
+        reach: f64,
+        search: &mut Search,
+    ) -> Option<(Vec2, Vec<Overlay>)> {
         if reach < 0.0 {
             return None;
         }
@@ -487,7 +495,8 @@ impl Targets {
         if search.landing.nearest
             && let Some((way, q, kind)) = between_points(&art.points, &near.points, d, reach, search.pass(WORK), on_line)
         {
-            return Some((u * way.dot(u), self.label(q, kind.label()).into_iter().collect()));
+            let slide = u * way.dot(u);
+            return Some((slide, self.landed_on(q, kind.label(), q, r.map(|r| r + slide))));
         }
         if search.landing.tangent
             && let Some(touch) = self.touch_moved(&art.outline, &near.segments, d, Some(u), reach, search)
@@ -580,7 +589,7 @@ mod tests {
         let (mut s, p) = (Selection::default(), paint());
         s.add(id);
         let size = |art: &MovedArt| (art.points.len(), art.segments.len());
-        let (on, off) = (cx(&d, &s, &p), ToolContext { guides: false, guides_visible: false, ..cx(&d, &s, &p) });
+        let (on, off) = (cx(&d, &s, &p), ToolContext { guides_pickable: false, guides_visible: false, ..cx(&d, &s, &p) });
         let shown = MovedArt::of(&on, false);
         assert_eq!(size(shown.shown(&on)), (16, 12), "the guide object too");
         assert_eq!(size(shown.shown(&off)), (12, 8), "the guides are hidden during the move");
@@ -794,7 +803,7 @@ mod tests {
         let mut search = Search::new(4.0, BOTH);
         let reach = search.reach(None);
         let landed = t.snap_moved_art(moved, d, moved.bounds.unwrap() + d, reach, None, &mut search).is_some();
-        let along = t.snap_moved_art_along(moved, d, Vec2::new(0.0, 1.0), reach, &mut search).is_some();
+        let along = t.snap_moved_art_along(moved, d, None, Vec2::new(0.0, 1.0), reach, &mut search).is_some();
         (search.used, [landed, along])
     }
 

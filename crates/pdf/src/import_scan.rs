@@ -38,6 +38,11 @@ pub(crate) const MAX_DEPTH: u32 = 50;
 pub(crate) const MAX_STATES: usize = 65_536;
 /// The interpreter's limit on saved graphics states.
 const MAX_INTERPRETER_SAVED_STATES: usize = 4_096;
+/// The interpreter's limit on the bytes of saved graphics states.
+const MAX_INTERPRETER_SAVED_BYTES: usize = 64 << 20;
+/// More bytes than a saved graphics state has without its clips, and more than each clip adds.
+const MOST_STATE_BYTES: usize = 12 << 10;
+const CLIP_BYTES: usize = 8;
 /// About the memory that what the walk notes of one operator takes, in bytes.
 const OP_MEMORY: u64 = 32;
 /// The memory that a marked-content sequence noted takes, and a change of ink.
@@ -961,6 +966,102 @@ pub(crate) enum TextOverprint {
     Mixed,
 }
 
+/// How the graphics state composites a transparency group drawn in it (ISO 32000-1, 11.6.6). What can't
+/// be told counts as set.
+#[derive(Clone, Copy, Default)]
+struct Compositing {
+    /// The nonstroking alpha is less than opaque.
+    see_through: bool,
+    /// The blend mode isn't Normal.
+    blends: bool,
+    /// There is a soft mask.
+    masked: bool,
+}
+
+impl Compositing {
+    const UNKNOWN: Self = Self { see_through: true, blends: true, masked: true };
+
+    /// The graphics state parameter dictionary `state` is set. It keeps what it has no entry for.
+    fn set(&mut self, state: &Dict<'_>) {
+        self.see_through = state.get::<f32>(b"ca").map_or(self.see_through, |alpha| alpha < 0.999);
+        if state.contains_key(b"BM") {
+            self.blends = sets_a_blend_mode(state);
+        }
+        if state.contains_key(b"SMask") {
+            // The interpreter reads no name but `None`.
+            let name = state.get::<Name<'_>>(b"SMask");
+            self.masked = name.map_or_else(|| state.get::<Dict<'_>>(b"SMask").is_some(), |name| self.masked && name.as_ref() != b"None");
+        }
+    }
+
+    /// Can the builder keep the art of `form`, drawn in this state, as one group on one layer? Only a
+    /// transparency group that isolates, knocks out, or is composited as a whole. The art of any other
+    /// form goes to its own layers.
+    fn keeps_group(self, form: &Dict<'_>) -> bool {
+        let Some(group) = form.get::<Dict<'_>>(b"Group") else { return false };
+        let isolates = group.get::<bool>(b"I") == Some(true);
+        let knocks_out = group.get::<bool>(b"K") == Some(true);
+        isolates || knocks_out || self.see_through || self.blends || self.masked
+    }
+
+    /// The state that the content of `form` starts in. That of a transparency group starts opaque, in Normal
+    /// and unmasked (ISO 32000-1, 11.6.6).
+    fn inside(self, form: &Dict<'_>) -> Self {
+        if form.get::<Dict<'_>>(b"Group").is_some() { Self::default() } else { self }
+    }
+}
+
+/// The blend modes other than Normal (ISO 32000-1, Tables 136 and 137).
+const BLEND_MODES: [&[u8]; 15] = [
+    b"Multiply",
+    b"Screen",
+    b"Overlay",
+    b"Darken",
+    b"Lighten",
+    b"ColorDodge",
+    b"ColorBurn",
+    b"HardLight",
+    b"SoftLight",
+    b"Difference",
+    b"Exclusion",
+    b"Hue",
+    b"Saturation",
+    b"Color",
+    b"Luminosity",
+];
+
+/// The most names read of an array of blend modes.
+const MAX_LISTED_MODES: usize = 64;
+
+/// Does the `/BM` of the graphics state parameter dictionary `state` set another blend mode than Normal?
+/// An array gives the first mode that is known, and what has none gives Normal (ISO 32000-1, Table 58).
+/// More names than are read count as another mode.
+fn sets_a_blend_mode(state: &Dict<'_>) -> bool {
+    let blends = |name: &Name<'_>| BLEND_MODES.contains(&name.as_ref());
+    if let Some(name) = state.get::<Name<'_>>(b"BM") {
+        return blends(&name);
+    }
+    let Some(modes) = state.get::<Array<'_>>(b"BM") else { return false };
+    let mut read = 0;
+    for name in modes.iter::<Name<'_>>().take(MAX_LISTED_MODES) {
+        if blends(&name) || name.as_ref() == b"Normal" {
+            return blends(&name);
+        }
+        read += 1;
+    }
+    read == MAX_LISTED_MODES
+}
+
+/// The state that a form drawn in hidden content is read in.
+#[derive(Clone, Copy)]
+struct HiddenState {
+    /// The text rendering mode.
+    text_mode: i64,
+    compositing: Compositing,
+    /// How many states are saved round the form.
+    saves: usize,
+}
+
 /// This tracks overprint parameters (ISO 32000-1 §8.6.7; `OP`, `op` and `OPM` in Table 58),
 /// fill and stroke inks, and transfer functions for images.
 #[derive(Clone, Default)]
@@ -984,6 +1085,7 @@ struct State<'p> {
     /// set).
     clip: Option<Rect>,
     images: ImageState<'p>,
+    compositing: Compositing,
 }
 
 /// Which layer a frame's group can go to, as the reopen check follows the builder's first claim.
@@ -1026,8 +1128,8 @@ struct ReopenFrame {
     hidden_art: bool,
     /// Some of that art is visible in the file and is drawn on a visible layer.
     shown_art: bool,
-    /// The form is a transparency group, which the builder can keep as one group on one layer. The
-    /// art of a clip, and of any other form, goes to its own layers.
+    /// The form is one the builder can keep as one group on one layer ([`Compositing::keeps_group`]).
+    /// The art of a clip, and of any other form, goes to its own layers.
     one_group: bool,
 }
 
@@ -1478,6 +1580,11 @@ pub(crate) struct Walker<'w, 'p> {
     unkept: usize,
     /// A matrix was concatenated after the interpreter may have skipped a save.
     ctm_lost: bool,
+    /// Tracks changes to graphics state parameters after a possible skipped save.
+    /// Once set, it stays set for the rest of the page.
+    compositing_lost: bool,
+    /// How many clips and forms were opened while it is checked whether hidden layers can be read too.
+    clips: usize,
     transfer_seen: bool,
     transfer_restore_uncertain: bool,
     /// The text shown since the last painted path.
@@ -1623,6 +1730,7 @@ impl<'p> Walker<'_, 'p> {
         if !self.check_reopen {
             return;
         }
+        self.clips = self.clips.saturating_add(1);
         if self.frames.len() >= MAX_STATES {
             self.reopen_unsafe = true;
             return;
@@ -1841,7 +1949,7 @@ impl<'p> Walker<'_, 'p> {
     /// Walk a form drawn inside hidden content, which the interpreter leaves out, for art an
     /// all-on copy would draw onto a visible layer. The scan's records of the page stay as
     /// they are; content past the walk's limits cannot certify the copy.
-    fn reopen_hidden_form(&mut self, form: &Stream<'p>, res: &Resources<'p>, depth: u32, text_mode: i64) {
+    fn reopen_hidden_form(&mut self, form: &Stream<'p>, res: &Resources<'p>, depth: u32, state: HiddenState) {
         let dict = form.dict();
         let levels = self.visible.len();
         let frames = self.frames.len();
@@ -1851,8 +1959,10 @@ impl<'p> Walker<'_, 'p> {
             top.0 &= drawn;
         }
         if self.reopen_level().0 {
-            self.open_frame(dict.contains_key(b"Group"));
-            let complete = self.walk_hidden_form(form, res, depth, text_mode);
+            let compositing = if self.compositing_lost { Compositing::UNKNOWN } else { state.compositing };
+            self.open_frame(compositing.keeps_group(dict));
+            let inside = HiddenState { compositing: state.compositing.inside(dict), ..state };
+            let complete = self.walk_hidden_form(form, res, depth, inside);
             self.reopen_unsafe |= !complete;
         }
         self.close_frames(frames);
@@ -1860,7 +1970,7 @@ impl<'p> Walker<'_, 'p> {
     }
 
     /// Reads a hidden form and returns whether the walk read it whole.
-    fn walk_hidden_form(&mut self, form: &Stream<'p>, res: &Resources<'p>, depth: u32, text_mode: i64) -> bool {
+    fn walk_hidden_form(&mut self, form: &Stream<'p>, res: &Resources<'p>, depth: u32, state: HiddenState) -> bool {
         if depth >= MAX_DEPTH {
             return false;
         }
@@ -1874,14 +1984,16 @@ impl<'p> Walker<'_, 'p> {
         let dict = form.dict();
         let own = dict.contains_key(b"Resources").then(|| dict.get::<Dict<'_>>(b"Resources").unwrap_or_default());
         let inner = Resources::from_scope(own, res.clone());
-        self.with_active_content(data, |walk, data| walk.hidden_form_ops(data, &inner, depth, text_mode)).unwrap_or(false)
+        self.with_active_content(data, |walk, data| walk.hidden_form_ops(data, &inner, depth, state)).unwrap_or(false)
     }
 
     /// Walks the operators of a hidden form and returns whether the walk completed.
-    fn hidden_form_ops(&mut self, data: &[u8], inner: &Resources<'p>, depth: u32, mut text_mode: i64) -> bool {
+    fn hidden_form_ops(&mut self, data: &[u8], inner: &Resources<'p>, depth: u32, mut state: HiddenState) -> bool {
         // An `EMC` in the form never ends content tagged outside it.
         let levels = self.visible.len();
-        // Each `q` saves the open frame count and the text rendering mode.
+        // The interpreter saves once for the form and once for its content stream.
+        let form_saves = state.saves + 2;
+        // Each `q` saves the open frame count and the state.
         let mut saved = Vec::new();
         let mut skipped_saves = 0usize;
         let mut has_path = false;
@@ -1922,19 +2034,25 @@ impl<'p> Walker<'_, 'p> {
                 }
                 TypedInstruction::BeginMarkedContent(_) => self.begin(true),
                 TypedInstruction::EndMarkedContent(_) if self.visible.len() > levels => self.end(),
-                TypedInstruction::SaveState(_) if saved.len() < MAX_STATES => saved.push((self.frames.len(), text_mode)),
+                TypedInstruction::SaveState(_) if saved.len() < MAX_STATES => saved.push((self.frames.len(), state)),
                 TypedInstruction::SaveState(_) => skipped_saves += 1,
                 TypedInstruction::RestoreState(_) if skipped_saves > 0 => skipped_saves -= 1,
                 TypedInstruction::RestoreState(_) => {
-                    if let Some((frames, mode)) = saved.pop() {
+                    if let Some((frames, before)) = saved.pop() {
                         self.close_frames(frames);
-                        text_mode = mode;
+                        state = before;
+                    }
+                }
+                TypedInstruction::SetGraphicsState(gs) => {
+                    if let Some(d) = inner.get_ext_g_state(gs.0) {
+                        self.note_parameters(form_saves + saved.len(), &d);
+                        state.compositing.set(&d);
                     }
                 }
                 TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => clip = true,
                 TypedInstruction::BeginText(_) => text_clip.begin(),
                 TypedInstruction::EndText(_) if text_clip.end() => self.open_frame(false),
-                TypedInstruction::TextRenderingMode(mode) => text_mode = mode.0.as_i64(),
+                TypedInstruction::TextRenderingMode(mode) => state.text_mode = mode.0.as_i64(),
                 TypedInstruction::Shading(_) => self.reopen_drawn(),
                 TypedInstruction::ShowText(_)
                 | TypedInstruction::ShowTexts(_)
@@ -1942,12 +2060,12 @@ impl<'p> Walker<'_, 'p> {
                 | TypedInstruction::ShowTextWithParameters(_)
                     if self.reopen_level().0 && shows_glyphs(&op) =>
                 {
-                    self.follow_hidden_text(&mut text_clip, text_mode);
+                    self.follow_hidden_text(&mut text_clip, state.text_mode);
                 }
                 TypedInstruction::InlineImage(i) => self.reopen_drawn_xobject(i.0.dict()),
                 TypedInstruction::XObject(x) => {
                     if let Some(s) = inner.get_x_object(x.0) {
-                        self.hidden_xobject(&s, inner, depth, text_mode);
+                        self.hidden_xobject(&s, inner, depth, HiddenState { saves: form_saves + saved.len(), ..state });
                     }
                 }
                 _ => {}
@@ -1968,14 +2086,14 @@ impl<'p> Walker<'_, 'p> {
 
     /// An XObject drawn in hidden content, which the interpreter leaves out and an all-on copy
     /// draws.
-    fn hidden_xobject(&mut self, xobject: &Stream<'p>, res: &Resources<'p>, depth: u32, text_mode: i64) {
+    fn hidden_xobject(&mut self, xobject: &Stream<'p>, res: &Resources<'p>, depth: u32, state: HiddenState) {
         if !self.check_reopen || self.reopen_unsafe {
             return;
         }
         let d = xobject.dict();
         match d.get::<Name<'_>>(b"Subtype").as_deref() {
             Some(b"Image") => self.reopen_drawn_xobject(d),
-            Some(b"Form") if d.get::<[f32; 4]>(b"BBox").is_some() => self.reopen_hidden_form(xobject, res, depth + 1, text_mode),
+            Some(b"Form") if d.get::<[f32; 4]>(b"BBox").is_some() => self.reopen_hidden_form(xobject, res, depth + 1, state),
             _ => {}
         }
     }
@@ -2865,6 +2983,20 @@ impl<'p> Walker<'_, 'p> {
         !self.ctm_lost && self.unkept == 0 && self.states.len() < MAX_INTERPRETER_SAVED_STATES
     }
 
+    /// Marks compositing uncertain when `state` sets a compositing parameter and a save may be skipped.
+    fn note_parameters(&mut self, saves: usize, state: &Dict<'_>) {
+        if !(state.contains_key(b"ca") || state.contains_key(b"BM") || state.contains_key(b"SMask")) {
+            return;
+        }
+        let bytes = MOST_STATE_BYTES.saturating_add(self.clips.saturating_mul(CLIP_BYTES)).saturating_mul(saves);
+        self.compositing_lost |= saves >= MAX_INTERPRETER_SAVED_STATES || bytes > MAX_INTERPRETER_SAVED_BYTES;
+    }
+
+    /// How a transparency group drawn now is composited.
+    fn compositing(&self) -> Compositing {
+        self.states.last().filter(|_| !self.compositing_lost).map_or(Compositing::UNKNOWN, |state| state.compositing)
+    }
+
     /// The path that just ended is a clip from now on, if `W` or `W*` made it one (`clips`; ISO
     /// 32000-1 §8.5.4). Followed as the interpreter keeps the box round what its clips leave: a
     /// form's `/BBox` isn't one of them.
@@ -2907,7 +3039,8 @@ impl<'p> Walker<'_, 'p> {
 
     fn walk_xobject(&mut self, s: &Stream<'p>, res: &Resources<'p>, depth: u32) {
         if !self.is_visible() {
-            self.hidden_xobject(s, res, depth, self.state().images.text_mode);
+            let state = HiddenState { text_mode: self.state().images.text_mode, compositing: self.compositing(), saves: self.states.len() };
+            self.hidden_xobject(s, res, depth, state);
             return;
         }
         let d = s.dict();
@@ -2957,7 +3090,10 @@ impl<'p> Walker<'_, 'p> {
             self.out.layer_forms.insert(self.layer_tag);
         }
         self.concat(form_matrix(d));
-        self.open_state_frame(d.contains_key(b"Group"));
+        self.open_state_frame(self.compositing().keeps_group(d));
+        if let Some(state) = self.states.last_mut().filter(|_| self.unkept == 0) {
+            state.compositing = state.compositing.inside(d);
+        }
         self.walk_form(data, &inner, d, depth + 1);
         self.restore();
         if let Some(levels) = levels {
@@ -3071,8 +3207,10 @@ impl<'p> Walker<'_, 'p> {
                         }
                         let mut selection = self.state().images;
                         self.graphics_state_images(&mut selection, gs.0, &d, res, depth);
+                        self.note_parameters(self.states.len(), &d);
                         let Some(s) = self.states.last_mut() else { continue };
                         s.images = selection;
+                        s.compositing.set(&d);
                         let stroke = d.get::<bool>(b"OP");
                         s.stroke = stroke.unwrap_or(s.stroke);
                         // Without `/op`, `/OP` sets both.
@@ -3588,6 +3726,8 @@ pub(crate) fn walk_page<'w, 'p>(
         states: vec![State::default()],
         unkept: 0,
         ctm_lost: false,
+        compositing_lost: false,
+        clips: 0,
         transfer_seen: false,
         transfer_restore_uncertain: false,
         text: TextOverprint::None,

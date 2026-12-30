@@ -694,6 +694,7 @@ fn square_document() -> VectorcraftApp {
 /// again. Symbol thumbnails are keyed the same way.
 #[test]
 fn previews_render_again_only_when_what_they_show_changes() {
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut t = Trial::of(square_document());
     let n = brushes(&t.app()).0.len();
     assert_eq!(rendered(&mut t), n, "the panel's first frames render every preview");
@@ -738,6 +739,7 @@ fn keyed() -> usize {
 /// Options works its preview's key out again only when its definition or the document changes.
 #[test]
 fn frames_after_the_first_serialise_and_hash_no_brush() {
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let app = square_document();
     let n = vectorcraft_brush::library(&app.session.active().unwrap().doc).len();
     let mut t = Trial::of(app);
@@ -855,6 +857,7 @@ fn png(rgb: [u8; 3]) -> Vec<u8> {
 fn previews_follow_the_swatches_images_and_pattern_options_their_art_uses() {
     use vectorcraft_doc::pattern::{Overlap, TileType};
     use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind, Symbol};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut app = square_document();
     // Striped Ribbon brings Pinstripes.
     app.run("brush.addFromLibrary", json!({"library": "art-ribbons", "name": "Striped Ribbon"})).unwrap();
@@ -1330,9 +1333,9 @@ fn brush_preview_samples_working_colors_in_rgb_and_cmyk_documents() {
                 let def = serde_json::to_value(brush).unwrap();
                 if mode == ColorMode::Rgb {
                     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), 1.0);
-                    let ThumbRender::Ready(image) = (BrushPictures { doc: &doc, def: &def }).render(&BrushThumb::of(0, rect, false), &request) else {
-                        panic!("painted preview")
-                    };
+                    let deps = preview_key(&doc, &def, vec![]).1;
+                    let pictures = BrushPictures { doc: &doc, def: &def, deps: &deps };
+                    let ThumbRender::Ready(image) = pictures.render(&BrushThumb::of(0, rect, false), &request) else { panic!("painted preview") };
                     let actual = image.pixels[image.size[1] / 2 * image.size[0] + image.size[0] / 2].to_srgba_unmultiplied();
                     for (got, want) in actual[..3].iter().zip(cms.display_rgb(&color)) {
                         assert!((f32::from(*got) / 255.0 - want).abs() < 0.015, "preview {color:?}: {actual:?}");
@@ -1486,6 +1489,26 @@ fn calligraphic_panel_previews_render_centred_nibs_and_larger_tiles() {
     assert!(tile.width() >= 90.0 && tile.height() >= 40.0, "expected larger brush preview tile, got {tile:?}");
 }
 
+/// A stored preview of a brush holds the tile art of a pattern the brush's art paints with, which its key counts by
+/// address, after the brush's key is gone: no other art gets the address.
+#[test]
+fn a_stored_brush_preview_holds_the_art_its_key_counts() {
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let tile = Arc::new(Node::path(NodeId(2), shape.clone(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let mut doc = Document::new(100.0, 100.0);
+    doc.patterns.push(vectorcraft_doc::PatternDef::new("Checks", vec![tile.clone()]));
+    let fill = Paint::Pattern { pattern: "Checks".into(), xf: Default::default() };
+    let art = Node::path(NodeId(1), shape, Appearance::basic(fill, Paint::None, 0.0));
+    let def = Value::Null;
+    let (key, deps) = preview_key(&doc, &def, vec![&art]);
+    let thumb = BrushThumb::of(key, Rect::from_min_size(Pos2::ZERO, vec2(80.0, 28.0)), false);
+    let guard = BrushPictures { doc: &doc, def: &def, deps: &deps }.revision_guard(&thumb, &ThumbRequest::for_cell(80.0, 1.0));
+    drop(deps);
+    let held = Arc::weak_count(&tile);
+    drop(guard);
+    assert!(held > Arc::weak_count(&tile));
+}
+
 /// Sampling an Art brush preview taller than the 28 pt reference height matches the painted
 /// thumbnail's ink coverage all the way to the visible edge of a wide stroke.
 #[test]
@@ -1505,7 +1528,8 @@ fn brush_preview_sampler_matches_painted_art_edge_above_reference_height() {
     // around center, whereas the scaled 28 pt display extends well past ±16 px from center.
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(240.0, 80.0));
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), 1.0);
-    let ThumbRender::Ready(image) = (BrushPictures { doc: &doc, def: &def }).render(&BrushThumb::of(0, rect, false), &request) else {
+    let deps = preview_key(&doc, &def, vec![]).1;
+    let ThumbRender::Ready(image) = (BrushPictures { doc: &doc, def: &def, deps: &deps }).render(&BrushThumb::of(0, rect, false), &request) else {
         panic!("painted preview")
     };
     let [iw, ih] = image.size;

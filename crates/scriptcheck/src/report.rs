@@ -148,6 +148,7 @@ pub enum IncludeStatus {
     /// Read and checked (or checked already, for a file included twice).
     Checked,
     /// No such file in the script's folder, or in the folders `#includepath` names inside it.
+    /// An `#include` line without a file name also has this status.
     Missing,
     /// Not followed: an absolute name, a name longer than 4,096 bytes, a name that leads out of the
     /// script's folder, or a file the caller may not read.
@@ -156,7 +157,8 @@ pub enum IncludeStatus {
     Cycle,
     /// Includes weren't read (no loader).
     NotRead,
-    /// Not read: a limit was reached (files, depth, size, paths looked up).
+    /// Not read: a limit was reached (files, depth, size, paths looked up, or the folders of an
+    /// `#includepath` line, when none of the folders looked in has the file).
     Limit,
     /// A compiled file, or not text.
     Unreadable,

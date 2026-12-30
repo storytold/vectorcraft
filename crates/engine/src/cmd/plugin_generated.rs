@@ -120,7 +120,10 @@ pub fn open_notes(doc: &Document) -> Vec<String> {
 /// filter's checks, except that when the art it holds maps a symbol onto a 3D object, the symbols
 /// the new art maps may be gone or renamed; art past [`MAX_ART_BYTES`] is refused.
 fn draw(d: &mut Document, gid: NodeId, out: Vec<OutObject>, settings: &GeneratedArt) -> Result<()> {
-    let art = super::plugin::MappedArt::drawn_again(d.node(gid).and_then(Node::children).into_iter().flatten().map(|n| &**n));
+    let old = d.clone();
+    let children = old.node(gid).and_then(Node::children).into_iter().flatten();
+    let art = super::plugin::MappedArt::drawn_again(children.clone().map(|n| &**n));
+    let old_ids: Vec<NodeId> = children.map(|n| n.id).collect();
     if let Some(ch) = d.node_mut(gid).and_then(Node::children_mut) {
         ch.clear();
     }
@@ -140,7 +143,7 @@ fn draw(d: &mut Document, gid: NodeId, out: Vec<OutObject>, settings: &Generated
     if !super::super::sanity::objects_in_range(d, &ids) {
         return Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()));
     }
-    Ok(())
+    art.check_reshaped(Some((&old, old_ids.as_slice())), d, &ids)
 }
 
 /// `plugin.generate {id, params?}`: runs generator `id` with its parameters (checked first: missing

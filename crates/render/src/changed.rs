@@ -1349,13 +1349,11 @@ fn moved_anchors(old: &Node, new: &Node, px: f64) -> Option<MovedAnchors> {
 /// Does the path that the strokes of path or compound path `n` follow ([`Node::stroke_path`]) end
 /// closed?
 fn ends_closed(n: &Node) -> bool {
-    let last = |p: &craft_geom::PathData| p.subpaths.iter().rev().find(|s| !s.anchors.is_empty()).map(|s| s.closed);
     match &n.kind {
-        NodeKind::Path { path, .. } => last(path),
-        NodeKind::Compound { children, .. } => children.iter().rev().filter_map(|c| c.path_data()).find_map(last),
-        _ => None,
+        NodeKind::Path { path, .. } => crate::effects::stroke::ends_closed(std::iter::once(path)),
+        NodeKind::Compound { children, .. } => crate::effects::stroke::ends_closed(children.iter().filter_map(|c| c.path_data())),
+        _ => false,
     }
-    .unwrap_or(false)
 }
 
 /// Are `a` and `b` the same but for where the anchors of their paths are: two paths, or two

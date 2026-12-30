@@ -60,6 +60,8 @@ mod linkwatch;
 #[cfg(not(target_arch = "wasm32"))]
 mod lossy_exports;
 mod missing_links;
+mod native_properties;
+mod native_v3;
 mod nativefile;
 mod nested_symbol_images;
 mod newdoc;
@@ -93,6 +95,7 @@ mod saveoptions;
 mod shadow_attributes;
 mod slices;
 mod spelling;
+mod svg_round_trips;
 mod textcombos;
 mod textedit;
 pub(super) mod textimport;

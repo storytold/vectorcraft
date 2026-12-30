@@ -175,7 +175,8 @@ pub(crate) fn story_part<'a>(before: &'a Document, doc: &'a Document, id: NodeId
 
 /// Re-flow every thread with a frame that changed between `before` and `doc` (structural sharing
 /// makes "changed" a pointer comparison). Deleted frames' text flows into the remaining ones; a
-/// frame that is now point type leaves its thread with the text it holds.
+/// frame that is now point type leaves its thread with the text it holds. The frames of a story that
+/// had no text and gets none keep their own character styles ([`own_empty_runs`]).
 pub(crate) fn reflow(before: &Document, doc: &mut Document) {
     // A frame is in one thread, once: a file that lists it again (in its thread or another) would
     // copy its text into the story each time, and write the grown story back for the next thread
@@ -192,6 +193,11 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
             (t, lost)
         })
         .collect();
+    // The thread of `before` that each frame was in, listed when a story with no text needs it.
+    let old_threads = std::cell::LazyCell::new(|| {
+        let threads = before.text_threads.iter().enumerate();
+        threads.flat_map(|(i, thread)| thread.iter().map(move |id| (*id, i))).collect::<std::collections::HashMap<NodeId, usize>>()
+    });
     let mut kept = vec![];
     for (thread, lost) in threads {
         let changed = lost || frames_changed(before, doc, &thread);
@@ -213,26 +219,31 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         // The story: live frames' runs, plus the text of frames deleted by this edit.
         let mut story: Vec<TextRun> = vec![];
         let mut sources: Vec<TextObject> = vec![];
+        let mut source_ids = vec![];
         let mut later_wins = vec![];
         let mut earlier_wins = vec![];
         let mut live = vec![];
         for id in &thread {
             if let Some(t) = text_of(doc, *id) {
                 let old = text_of(before, *id);
-                story.extend(t.runs.iter().cloned());
+                let source = story_source(t);
+                story.extend(source.runs.iter().cloned());
                 // A frame whose first paragraph was just restyled gives the paragraph it
                 // shares with the frame before it that style.
                 later_wins.push(old.is_some_and(|o| o.para_at(0) != t.para_at(0)));
                 // A frame whose last paragraph was just restyled keeps that style in the
                 // paragraph it shares with the frame after it, even when it is empty.
                 earlier_wins.push(old.is_some_and(|o| o.para_at(o.paragraph_count() - 1) != t.para_at(t.paragraph_count() - 1)));
-                sources.push(t.clone());
+                sources.push(source);
+                source_ids.push(*id);
                 live.push(*id);
             } else if let Some(old) = deleted_frame(before, doc, *id) {
-                story.extend(old.runs.iter().cloned());
+                let source = story_source(old);
+                story.extend(source.runs.iter().cloned());
                 later_wins.push(false);
                 earlier_wins.push(false);
-                sources.push(old.clone());
+                sources.push(source);
+                source_ids.push(*id);
             }
         }
         if live.is_empty() {
@@ -244,6 +255,7 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         if styles.holds_chars() {
             story = story_runs(&sources, &paras, styles);
         }
+        let own = own_empty_runs(before, &old_threads, &source_ids, &live, &story);
         vectorcraft_text::edit::normalize(&mut story);
         if live.len() >= 2 {
             // Threaded frames keep their size: Auto Size is off for them (as in Illustrator).
@@ -276,7 +288,7 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
             .collect();
         let refs: Vec<&TextObject> = frames.iter().collect();
         let fragment = TypeFragment { runs: story, paras, ruby: vectorcraft_text::thread::story_ruby(&source_refs) };
-        for (id, (part, lead)) in live.iter().zip(fitted_slices(&refs, &fragment, &[])) {
+        for (id, (part, lead)) in live.iter().zip(with_own_runs(fitted_slices(&refs, &fragment, &[]), own)) {
             if let Some(t) = text_of(doc, *id)
                 && let Some(next) = fitted_frame(t, part, lead, optical.unwrap_or(t.optical_margin), vertical.unwrap_or(t.vertical))
                 && let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
@@ -289,6 +301,66 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         }
     }
     doc.text_threads = kept;
+}
+
+/// The frame `t` as [`reflow`] takes its text: with no text it has one run, in its first style. A frame without runs
+/// has no style to give the story and stays without.
+fn story_source(t: &TextObject) -> TextObject {
+    let mut t = t.clone();
+    if !t.runs.is_empty() && t.runs.iter().all(|run| run.text.is_empty()) {
+        vectorcraft_text::edit::normalize(&mut t.runs);
+    }
+    t
+}
+
+/// One run for each of `frames`, in its first style, when none of them holds text; else nothing.
+pub(super) fn empty_runs(frames: &[&TextObject]) -> Vec<TextRun> {
+    let run = |t: &&TextObject| t.runs.first().filter(|_| t.runs.iter().all(|run| run.text.is_empty())).cloned();
+    frames.iter().map(run).collect::<Option<Vec<_>>>().unwrap_or_default()
+}
+
+/// The run that each of the `live` frames keeps when [`reflow`] flows a story with no text, whose runs are `story`,
+/// one for each frame of `sources`. The story gives every frame its first style, which would undo an edit that left
+/// frames in different styles as they were. Nothing when an edit emptied the story or linked its frames, and when the
+/// frames had one style in `before`: then they share the first frame's. `old_threads` has the thread of `before` that
+/// each frame was in.
+fn own_empty_runs(
+    before: &Document,
+    old_threads: &impl std::ops::Deref<Target = std::collections::HashMap<NodeId, usize>>,
+    sources: &[NodeId],
+    live: &[NodeId],
+    story: &[TextRun],
+) -> Vec<TextRun> {
+    if story.len() != sources.len() || story.iter().any(|run| !run.text.is_empty()) {
+        return vec![];
+    }
+    let old: Option<Vec<&TextObject>> = sources.iter().map(|id| text_of(before, *id)).collect();
+    let old = empty_runs(&old.unwrap_or_default());
+    if old.windows(2).all(|pair| pair[0] == pair[1]) {
+        return vec![];
+    }
+    let mut was_in = sources.iter().map(|id| old_threads.get(id));
+    let first = was_in.next().flatten();
+    if first.is_none() || was_in.any(|thread| thread != first) {
+        return vec![];
+    }
+    let live: std::collections::HashSet<&NodeId> = live.iter().collect();
+    sources.iter().zip(story).filter(|(id, _)| live.contains(id)).map(|(_, run)| run.clone()).collect()
+}
+
+/// The slices of a story with no text, each with its frame's run of `own` ([`own_empty_runs`], [`empty_runs`]). With
+/// no `own`, the slices as they are.
+pub(super) fn with_own_runs(
+    slices: impl Iterator<Item = (vectorcraft_text::thread::Slice, Option<char>)>,
+    own: Vec<TextRun>,
+) -> impl Iterator<Item = (vectorcraft_text::thread::Slice, Option<char>)> {
+    let mut own = own.into_iter();
+    slices.map(move |(mut part, lead)| {
+        if let Some(run) = own.next() {
+            part.runs = vec![run];
+        }
+        (part, lead)
+    })
 }
 
 /// The runs of the story of `frames`, whose paragraphs have the attributes `paras`. A paragraph that

@@ -2878,6 +2878,12 @@ digits	Malayalam	Malajalam
 	Live curve fitting	Käyrän sovitus piirrettäessä
 	The document has no colour swatches.	Asiakirjassa ei ole värimalleja.
 	Style Name:	Tyylin nimi:
+page-box	Art	Kuvitus
+page-box	Bleed	Leikkuuvara
+page-box	Bounding Box	Rajausruutu
+page-box	Crop	Rajaus
+page-box	Media	Materiaali
+page-box	Trim	Leikattu koko
 	Crop To	Rajaa kohteeseen
 	e.g. 1-3, 5	esim. 1-3, 5
 	First Page	Ensimmäinen sivu

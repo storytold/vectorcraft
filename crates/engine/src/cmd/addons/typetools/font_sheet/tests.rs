@@ -422,6 +422,8 @@ fn fonts_left_out_are_named_in_a_warning() {
         super::skipped_warning(&names(7)).as_deref(),
         Some("7 font(s) could not be loaded and were left out: Font 1, Font 2, Font 3, Font 4, Font 5 and 2 more")
     );
+    let fallback = super::fallback_warning(&names(7)).unwrap();
+    assert!(fallback.starts_with("7 font(s) ") && fallback.ends_with(": Font 1, Font 2, Font 3, Font 4, Font 5 and 2 more"), "{fallback}");
     let mut s = session();
     let r = s.execute(COMMAND, &json!({"families": ["Inter"]})).unwrap();
     assert!(r.get("warning").is_none(), "nothing left out: no warning");

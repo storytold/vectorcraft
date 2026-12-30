@@ -7,6 +7,7 @@ use vectorcraft_doc::CutMesh;
 use vectorcraft_doc::ink_names::NameLimit;
 use vectorcraft_effects::contour::{ContourField, ContourRaster};
 
+use super::covered_spots::CoveredSpots;
 use super::entry::MAX_PDF14_REAL;
 use super::exporter::{MAX_COORD, MAX_FIELD_PX, MAX_GRADIENT_PX, UNWRITABLE_MASK_ART, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
 use super::images::{printed_inks, process_image, tinted_color_len, tints_image};
@@ -37,6 +38,13 @@ pub(crate) const PDFA_KNOCKS_OUT: &str = "overprinting process colors knock out 
 pub(crate) const CMYK_KEPT_BESIDE_SPOT: &str =
     "CMYK colors in gradients and gradient meshes with a spot color are not converted to RGB, so the inks keep their plates";
 
+/// The warning for covered spot inks ([`Exporter::covered_spots`]) that a gradient can't name in its color space.
+pub(crate) const COVERED_SPOTS_SHOW: &str = concat!(
+    "some gradients and gradient meshes that cover other art of an overprinting brush stroke or of overprinting pattern tiles ",
+    "let the spot inks of that art print through them: ones in PDF/A files, contour gradients, images in RGB colors, ones with colors ",
+    "written in RGB or Lab along or across strokes and in composite print jobs, and ones that cover more spot inks than one color space or image holds"
+);
+
 /// The overprint state a tiling pattern cell sets before drawing.
 pub(super) enum CellOverprint {
     Inherit,
@@ -47,9 +55,11 @@ pub(super) enum CellOverprint {
 /// The mesh whose flat pieces are being drawn, and the plates that they set.
 pub(super) struct DrawnMesh {
     cut: Arc<CutMesh>,
-    /// Whether art as drawn knocks out ([`Exporter::art_knocks_out`]), keeps the colors shown, or shows
-    /// nothing: the plates can differ with each.
-    state: [bool; 3],
+    /// Whether art as drawn knocks out ([`Exporter::art_knocks_out`]), covers earlier art
+    /// ([`Exporter::covers_art`]), keeps the colors shown, or shows nothing: the plates can differ with each.
+    state: [bool; 4],
+    /// The spot inks of earlier art that it covers ([`Exporter::covered_spots`]).
+    covered: CoveredSpots,
     plates: Option<MeshPlates>,
 }
 
@@ -59,7 +69,8 @@ struct PieceSpace {
     /// The process inks in it, as indexes into CMYK amounts.
     process: Vec<usize>,
     spots: Vec<SpotColorant>,
-    /// Whether a point of the mesh prints a spot ink, one with the name of a process plate included.
+    /// Whether a point of the mesh prints a spot ink, one with the name of a process plate included, or the
+    /// mesh covers one.
     mixes_spot: bool,
 }
 
@@ -72,13 +83,19 @@ struct MeshPlates {
     /// Whether the mesh is Registration tints and paper white ([`registration_tints`]): its white
     /// pieces print 0% of Registration, which is on every plate.
     registration: bool,
+    /// Whether the mesh prints spot inks that fit in no DeviceN space with its process inks: every piece
+    /// is then written in the process colors shown, also one whose own spot ink would fit.
+    process_only: bool,
     /// The space of those plates ([`Exporter::with_piece_space`]). `None` where a piece needs none, or
     /// where one has to be found for each piece.
     space: Option<PieceSpace>,
+    /// Whether the mesh is grays alone in an RGB document ([`Exporter::grays_in_rgb`]): its pieces stay gray, as
+    /// its shading does when it is opaque.
+    grays: bool,
 }
 
 /// The points of the patches of valid mesh `m` that show: those with a corner above 0% opacity.
-fn shown_points(m: &vectorcraft_doc::live::GradientMesh) -> Vec<vectorcraft_doc::live::MeshPoint> {
+pub(super) fn shown_points(m: &vectorcraft_doc::live::GradientMesh) -> Vec<vectorcraft_doc::live::MeshPoint> {
     let mut shown = vec![false; m.points.len()];
     for r in 0..m.rows as usize {
         for c in 0..m.cols as usize {
@@ -160,6 +177,8 @@ struct DeviceNLayout {
     /// The CMYK amounts of each stop.
     inks: Vec<[f32; 4]>,
     written: InkedColors,
+    /// Does the space have no room for a spot ink that the gradient covers ([`Exporter::covered_spots`])?
+    leaves_covered: bool,
 }
 
 /// The colors beside a spot ink that a DeviceN space holds in CMYK amounts instead of the color space
@@ -194,9 +213,10 @@ impl DeviceNRejection {
                 "gradients and gradient meshes mixing a spot color with colors written in RGB or Lab, or with a spot color named for a \
                  process ink, lose the spot ink in opacity masks, along or across strokes, and in composite print jobs",
             ),
-            Self::Output => {
-                Some("gradients and gradient meshes mixing a spot color with other colors are exported without the spot ink in PDF/A files")
-            }
+            Self::Output => Some(
+                "gradients and gradient meshes mixing a spot color with other colors, or in the art of an overprinting brush stroke or in \
+                 overprinting pattern tiles where a gradient covers other art of it, are exported without the spot ink in PDF/A files",
+            ),
             Self::MissingColor | Self::ShownColors => None,
             Self::IncompatibleInks => Some("gradients whose spot inks can't share a DeviceN color space are exported without the spot inks"),
         }
@@ -211,6 +231,11 @@ fn spot_of<'s>(doc: &vectorcraft_doc::Document, s: &'s vectorcraft_color::Gradie
 /// Clamps a finite spot tint to the range from 0 to 1 and treats a non-finite tint as zero ink.
 fn clamp_tint(tint: f32) -> f32 {
     if tint.is_finite() { tint.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// The tints of a DeviceN color of `inks` colorants that prints `tint` of the one at `at` and none of the others.
+fn tint_at(inks: usize, at: usize, tint: f32) -> Vec<f32> {
+    (0..inks).map(|i| if i == at { tint } else { 0.0 }).collect()
 }
 
 /// The tint of Registration that stop `s` prints; `None` when it is not linked to Registration.
@@ -749,10 +774,213 @@ impl Exporter<'_> {
             && self.out.standard != Standard::PdfA2b
     }
 
+    /// Is `p` a white in the art of a brush on an overprinting stroke that Discard White Overprint lets knock
+    /// out? The color it is written in would keep inks below it: `0 0 0 0 k` keeps all of them with the
+    /// overprint mode of the file, 0% of a spot ink the other ones, and a gray the spot inks. So it is written
+    /// as 0% of every plate. In an RGB file a white in process colors sets the process plates as it is, and in
+    /// PDF/A every color knocks out.
+    fn brush_white_knocks_out(&mut self, p: &Paint) -> bool {
+        let Paint::Solid { swatch, .. } = p else { return false };
+        self.brush_overprints
+            && self.doc.setup.discard_white_overprint
+            && self.keeps_inks_below()
+            && self.out.standard != Standard::PdfA2b
+            && (self.out.blends_cmyk(self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
+                || swatch.as_deref().is_some_and(|name| self.doc.swatch(name).is_some_and(|w| w.spot)))
+            && self.paper_white(p)
+    }
+
     /// Whether gradients of process colors in the brush art or pattern tiles being drawn knock out: the
     /// art is in the group of an opacity, or one of its gradients covers earlier art.
     fn art_knocks_out(&self) -> bool {
-        self.gradients_in_group || self.gradients_cover
+        self.gradients_in_group || self.gradients_cover.is_some()
+    }
+
+    /// Whether gradients and meshes drawn now set every process plate, beside their spot inks and those of
+    /// the art they cover ([`Self::covered_spots`]), so that the inks of earlier art of the same brush stroke
+    /// or tiles do not show through them. Also in the group or mask of an opacity, where a gradient itself
+    /// does not overprint ([`Self::keeps_inks_below`]). Not with a blend mode, which mixes them with that art.
+    pub(super) fn covers_art(&self) -> bool {
+        self.gradients_cover.is_some() && self.overprint && !self.overprint_blends && !self.plain_rgb
+    }
+
+    /// Can the spot inks of the art that `g` covers ([`Self::covered_spots`]) be in a DeviceN space of its
+    /// shading ([`Self::device_n_stops`])? Its colors are then written as those beside a spot ink are.
+    fn names_covered_spots(&self, g: &vectorcraft_color::Gradient) -> bool {
+        !self.covered_spots().is_empty()
+            && !g.stops.is_empty()
+            && self.device_n_keeps(g)
+            && (g.method.is_classic() || (!g.method.is_hue() && g.fits_ink_tints()))
+    }
+
+    /// Warn when what is drawn now covers spot inks ([`Self::covered_spots`]), for paint that doesn't name
+    /// them.
+    fn warn_covered_spots(&mut self) {
+        if !self.covered_spots().is_empty() {
+            self.warn(COVERED_SPOTS_SHOW);
+        }
+    }
+
+    /// Can a gradient of tints of spot ink `ink` alone be written in that ink where it is drawn now? One that
+    /// covers earlier art ([`Self::covers_art`]) needs a DeviceN space. A PDF/A file has none, and where the
+    /// file keeps the colors shown ([`Self::shown_colors`]) one can't hold an ink named for a process plate.
+    fn keeps_one_ink(&self, ink: &str) -> bool {
+        !self.covers_art() || (self.calculators && !(self.shown_colors && process_ink(ink).is_some()))
+    }
+
+    /// How many colorants [`Self::one_ink_space`] gives the space of spot ink `ink`.
+    fn one_ink_colorants(&self, ink: &str) -> usize {
+        if !self.covers_art() {
+            return 1;
+        }
+        let own = Process::ALL.len() + usize::from(process_ink(ink).is_none());
+        own + self.covered_spots_beside(&[ink], own).0.len()
+    }
+
+    /// The DeviceN space of spot ink `ink`, with every process ink where it covers earlier art
+    /// ([`Self::covers_art`]) and the spot inks of that art, and the place of the ink in it. An ink named for
+    /// a process plate is that process ink.
+    fn one_ink_space(&mut self, ink: &str) -> Option<(DeviceNSpace, usize)> {
+        let (name, [c, m, y, k]) = self.spot_ink(ink)?;
+        let plate = Process::ALL.iter().position(|p| p.name() == name.as_str());
+        let mut colorants: Vec<Colorant> = vec![];
+        if self.covers_art() {
+            colorants.extend(Process::ALL.map(Colorant::Process));
+        }
+        let at = match plate {
+            Some(i) if !colorants.is_empty() => i,
+            _ => {
+                colorants.push(match plate {
+                    Some(i) => Colorant::Process(Process::ALL[i]),
+                    None => Colorant::Spot { name, alternate: cmyk::Color::new_f32(c, m, y, k) },
+                });
+                colorants.len() - 1
+            }
+        };
+        let (covered, left_out) = self.covered_spots_beside(&[ink], colorants.len());
+        colorants.extend(self.spot_colorants(&covered));
+        let space = DeviceNSpace::new(colorants)?;
+        if left_out {
+            self.warn(COVERED_SPOTS_SHOW);
+        }
+        self.note_long_ink(ink);
+        Some((space, at))
+    }
+
+    /// The colorants of the spot swatches `names`, noted as written.
+    fn spot_colorants(&mut self, names: &[String]) -> Vec<Colorant> {
+        let mut colorants = Vec::with_capacity(names.len());
+        for swatch in names {
+            if let Some((name, [c, m, y, k])) = self.spot_ink(swatch) {
+                self.note_long_ink(swatch);
+                colorants.push(Colorant::Spot { name, alternate: cmyk::Color::new_f32(c, m, y, k) });
+            }
+        }
+        colorants
+    }
+
+    /// The `stops` of a gradient of tints of spot ink `ink` that covers earlier art, in a space that sets
+    /// every process plate ([`Self::one_ink_space`]). `None` when the file can't hold it: the gradient is then
+    /// written in the colors shown. It knocks out either way, with a warning.
+    fn covering_ink_stops(&mut self, ink: &str, stops: InkStops<f32>) -> Option<InkStops<krilla::color::Color>> {
+        self.warn_gradient_knocks_out();
+        let space =
+            if self.keeps_one_ink(ink) { self.one_ink_space(ink).ok_or(DeviceNRejection::MissingColor) } else { Err(DeviceNRejection::Output) };
+        let (space, at) = match space {
+            Ok(space) => space,
+            Err(reason) => {
+                if let Some(warning) = reason.warning(self.calculators) {
+                    self.warn(warning);
+                }
+                return None;
+            }
+        };
+        let inks = space.colorants().len();
+        let shade = |t| krilla::color::device_n::Color::new_f32(tint_at(inks, at, t), space.clone()).map(krilla::color::Color::from);
+        stops.into_iter().map(|(o, t, a)| Some((o, shade(t)?, a))).collect()
+    }
+
+    /// Warn when `g`, written in its spot and process inks, covers earlier art ([`Self::covers_art`]) and
+    /// leaves out a process ink or covers a spot ink, which it then knocks out.
+    fn warn_covering_inks(&mut self, g: &vectorcraft_color::Gradient) {
+        if !self.covers_art() {
+            return;
+        }
+        let Ok((inks, _)) = self.stop_process_inks(g, &g.drawn_stops(), true) else { return };
+        if !self.covered_spots().is_empty() || (0..4).any(|k| inks.iter().all(|v| v[k] <= 0.0)) {
+            self.warn_gradient_knocks_out();
+        }
+    }
+
+    /// The color shown for `piece`, a solid piece in a spot ink of a mesh that covers earlier art
+    /// ([`Self::covers_art`]), where the file can't hold a space of that ink and the process inks: in process
+    /// colors it sets every process plate. `None` for any other piece. Warns where the covered art prints
+    /// spot inks, except for a piece in Registration, which is on every plate.
+    fn covering_piece(&mut self, piece: &Paint) -> Option<krilla::color::Color> {
+        let Paint::Solid { color, swatch, .. } = piece else { return None };
+        if swatch.as_deref() != Some(vectorcraft_color::swatch::REGISTRATION) {
+            self.warn_covered_spots();
+        }
+        let name = swatch.as_deref()?;
+        if !self.covers_art() || self.doc.swatch(name).is_none_or(|w| !w.spot) {
+            return None;
+        }
+        if !self.calculators
+            && let Some(warning) = DeviceNRejection::Output.warning(false)
+        {
+            self.warn(warning);
+        }
+        self.warn_gradient_knocks_out();
+        Some(self.covering_color(color, true))
+    }
+
+    /// [`Self::col`] for a color of a gradient or a mesh piece, which is drawn `flat` or in a shading. A flat
+    /// one that covers earlier art ([`Self::covers_art`]) sets every process plate
+    /// ([`Self::every_plate_color`]), as a shading does.
+    fn covering_color(&mut self, c: &Color, flat: bool) -> krilla::color::Color {
+        if flat && self.covers_art() { self.every_plate_color(c) } else { self.col(c) }
+    }
+
+    /// The flat color `c` as [`Self::col`] writes it, in a DeviceN space of the four process inks, and of the
+    /// covered spot inks ([`Self::covered_spots`]) at 0%, where that is DeviceCMYK. With the overprint mode of
+    /// the file (`/OPM 1`), a flat DeviceCMYK color leaves the plates it has no ink for as they are; a DeviceN
+    /// one sets the plates of all its colorants, zeros included, and leaves other spot inks (ISO 32000-1,
+    /// 8.6.7). A PDF/A file holds no such space.
+    fn every_plate_color(&mut self, c: &Color) -> krilla::color::Color {
+        let page = self.page_color(c);
+        if let Color::Cmyk { c, m, y, k } = page
+            && self.calculators
+            && let Some(inks) = self.every_plate_inks([c, m, y, k])
+        {
+            return inks;
+        }
+        color(&page)
+    }
+
+    /// The process inks `cmyk` in the space of [`Self::every_plate_color`].
+    fn every_plate_inks(&mut self, cmyk: [f32; 4]) -> Option<krilla::color::Color> {
+        let (covered, left_out) = self.covered_spots_beside(&[], Process::ALL.len());
+        let spots = self.spot_colorants(&covered);
+        let tints = cmyk.into_iter().map(clamp_tint).chain(spots.iter().map(|_| 0.0)).collect();
+        let space = DeviceNSpace::new(Process::ALL.map(Colorant::Process).into_iter().chain(spots))?;
+        let inks = krilla::color::device_n::Color::new_f32(tints, space)?;
+        if left_out {
+            self.warn(COVERED_SPOTS_SHOW);
+        }
+        Some(inks.into())
+    }
+
+    /// The flat color of gradient stop `stop`, which stands in for its whole gradient. Where that covers
+    /// earlier art ([`Self::covers_art`]), it sets every process plate beside the spot ink of the stop.
+    fn stop_color(&mut self, stop: &vectorcraft_color::GradientStop) -> krilla::color::Color {
+        if !self.covers_art() || registration_tint(stop).is_some() {
+            return self.solid(&stop.color, stop.swatch.as_deref(), stop.tint);
+        }
+        self.warn_gradient_knocks_out();
+        let own = vectorcraft_color::GradientStop { plates: None, ..stop.clone() };
+        let own = vectorcraft_color::Gradient { stops: vec![own], ..Default::default() };
+        let spot = self.spot_stops(&own).and_then(|stops| stops.into_iter().next());
+        spot.map_or_else(|| self.every_plate_color(&stop.color), |(_, color, _)| color)
     }
 
     /// Whether `colors`, as the page writes them ([`Self::page_color`]), put nothing down in one of
@@ -849,7 +1077,7 @@ impl Exporter<'_> {
     pub(super) fn mesh_spots(&mut self, m: &vectorcraft_doc::live::GradientMesh) -> Option<Vec<krilla::color::Color>> {
         use vectorcraft_color::swatch::REGISTRATION;
         let linked = m.points.iter().any(|p| p.swatch.is_some());
-        if self.plain_rgb || !(linked || self.keeps_inks_below()) {
+        if self.plain_rgb || !(linked || self.keeps_inks_below() || self.covers_art()) {
             return None;
         }
         if let Some(tints) = registration_tints(&m.points) {
@@ -874,8 +1102,10 @@ impl Exporter<'_> {
         }
         let shown = shown_points(&cut.mesh);
         let registration = registration_tints(&shown).is_some();
-        let every = MeshPlates { process: [true; 4], spots: vec![], registration, space: None };
         let points = mesh_points(&shown);
+        let process_only = !registration && self.prints_spot(&points);
+        let grays = !registration && !process_only && self.grays_in_rgb(&points);
+        let every = MeshPlates { process: [true; 4], spots: vec![], registration, process_only, space: None, grays };
         if registration || self.spot_stops(&points).or_else(|| self.overprinting_stops(&points)).is_none() {
             return Some(self.with_piece_space(every));
         }
@@ -896,7 +1126,7 @@ impl Exporter<'_> {
             !spot && ((spots.is_empty() && matches!(color, Color::Cmyk { .. })) || !vectorcraft_doc::overprint::is_white(&Paint::solid(*color)))
         };
         let own = points.stops.iter().filter(|p| inked(&p.color, p.swatch.as_deref())).map(|p| p.color);
-        let own = self.process_inks(own).unwrap_or([true; 4]);
+        let own = self.process_inks(own).filter(|_| !self.covers_art()).unwrap_or([true; 4]);
         let mut process = own;
         let mut knocks_out = false;
         for (color, swatch) in cut.colors() {
@@ -910,7 +1140,7 @@ impl Exporter<'_> {
         if knocks_out || process != own {
             self.warn_gradient_knocks_out();
         }
-        let plates = MeshPlates { process, spots, registration, space: None };
+        let plates = MeshPlates { process, spots, registration, process_only: false, space: None, grays: false };
         // The inks that mixed pieces add can be more than a DeviceN space holds.
         let white = self.piece_color(&Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), &plates);
         Some(self.with_piece_space(if white.is_some() { plates } else { every }))
@@ -929,7 +1159,7 @@ impl Exporter<'_> {
         let outer = std::mem::replace(&mut self.slice_inks, plates.process);
         let layout = self.device_n_layout(&Gradient { stops, ..Default::default() }, &mut spots, false);
         self.slice_inks = outer;
-        let mixes_spot = !plates.spots.is_empty();
+        let mixes_spot = !plates.spots.is_empty() || !self.covered_spots().is_empty();
         let space = layout.ok().map(|DeviceNLayout { space, process, .. }| PieceSpace { space, process, spots, mixes_spot });
         MeshPlates { space, ..plates }
     }
@@ -938,22 +1168,43 @@ impl Exporter<'_> {
     /// ([`vectorcraft_doc::FillLayer::mesh_source`]), in a DeviceN space of the plates of that mesh
     /// ([`Self::mesh_plates`]). `None` for any other fill, for a piece that overprints on its own, as black
     /// ones do in a print job with Overprint Black, for one that [`Self::solid`] writes on the same plates or
-    /// in RGB or Lab, and in PDF/A, where flat process colors set every process plate.
+    /// in RGB or Lab, and in PDF/A, where flat process colors set every process plate. A piece in a spot ink
+    /// that covers earlier art is written as shown where such a space can't hold it ([`Self::covering_piece`]).
     pub(super) fn mesh_piece_paint(&mut self, s: &Surface, fl: &vectorcraft_doc::FillLayer) -> Option<krilla::paint::Paint> {
         let cut = fl.mesh_source.as_ref()?.of(&fl.paint)?;
-        if fl.overprint || !self.keeps_inks_below() || s.compositing().blends || self.out.standard == Standard::PdfA2b {
+        if fl.overprint || !self.keeps_inks_below() || s.compositing().blends {
             return None;
         }
-        let state = [self.art_knocks_out(), self.shown_colors, self.unseen_art];
-        let mesh = match self.drawn_mesh.take().filter(|mesh| mesh.state == state && Arc::ptr_eq(&mesh.cut, cut)) {
+        if self.out.standard == Standard::PdfA2b {
+            return self.covering_piece(&fl.paint).map(Into::into);
+        }
+        let state = [self.art_knocks_out(), self.covers_art(), self.shown_colors, self.unseen_art];
+        let covered = self.covered_spots();
+        let mesh = match self.drawn_mesh.take().filter(|mesh| mesh.state == state && mesh.covered == covered && Arc::ptr_eq(&mesh.cut, cut)) {
             Some(mesh) => mesh,
-            None => DrawnMesh { cut: Arc::clone(cut), state, plates: self.mesh_plates(cut) },
+            None => DrawnMesh { cut: Arc::clone(cut), state, covered, plates: self.mesh_plates(cut) },
         };
         // The color of an invisible piece is not among the inks of the mesh.
         let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
         let color = mesh.plates.as_ref().and_then(|plates| self.piece_color(if fl.opacity > 0.0 { &fl.paint } else { &white }, plates));
         self.drawn_mesh = Some(mesh);
-        color.map(Into::into)
+        color.or_else(|| self.covering_piece(&fl.paint)).map(Into::into)
+    }
+
+    /// The paint of fill `fl` of an object with `bounds`. The pieces of an overprinting mesh set the plates of the
+    /// whole mesh ([`Self::mesh_piece_paint`]), so a white one is not a white of its own in brush art
+    /// ([`Self::brush_white_knocks_out`]).
+    pub(super) fn fill_paint(&mut self, s: &Surface, fl: &vectorcraft_doc::FillLayer, bounds: Rect) -> Option<krilla::paint::Paint> {
+        if let Some(paint) = self.mesh_piece_paint(s, fl) {
+            return Some(paint);
+        }
+        let cut = fl.mesh_source.as_ref().and_then(|source| source.of(&fl.paint));
+        let piece = !s.compositing().blends && cut.is_some_and(|cut| cut.mesh.is_valid());
+        let outer = self.brush_overprints;
+        self.brush_overprints &= !piece;
+        let paint = self.paint(s, &fl.paint, bounds);
+        self.brush_overprints = outer;
+        paint
     }
 
     /// The color of `piece`, the solid color of a piece of a mesh as a stop, in `shared`, the space of the
@@ -997,16 +1248,26 @@ impl Exporter<'_> {
             return Some(self.solid(&Color::BLACK, Some(REGISTRATION), 0.0));
         }
         let spot = link.is_some_and(|n| self.doc.swatch(n).is_some_and(|w| w.spot));
+        if spot && plates.process_only {
+            return Some(self.every_plate_color(color));
+        }
         if !spot {
             // DeviceGray, DeviceRGB and Lab colors set every process plate themselves. A gray written as
             // black ink leaves the other plates as they are.
-            let every = plates.process == [true; 4] && plates.spots.is_empty();
-            let keeps = match self.page_color(color) {
+            let covers_spots = !self.covered_spots().is_empty();
+            let every = plates.process == [true; 4] && plates.spots.is_empty() && !covers_spots;
+            let shown = self.page_color(color);
+            let keeps = match shown {
                 Color::Cmyk { .. } => true,
                 Color::Gray { .. } => {
-                    !every || matches!(self.solid(color, None, 0.0), krilla::color::Color::Regular(krilla::color::RegularColor::Cmyk(_)))
+                    let ink = matches!(self.solid(color, None, 0.0), krilla::color::Color::Regular(krilla::color::RegularColor::Cmyk(_)));
+                    // A plain gray would leave the spot inks below it.
+                    if ink && plates.grays && !covers_spots && !self.grays_are_ink() {
+                        return Some(self::color(&shown));
+                    }
+                    !every || ink
                 }
-                Color::Rgb { .. } | Color::Lab { .. } => !every && vectorcraft_doc::overprint::is_white(paint),
+                Color::Rgb { .. } | Color::Lab { .. } => covers_spots || (!every && vectorcraft_doc::overprint::is_white(paint)),
             };
             if !keeps {
                 return None;
@@ -1040,10 +1301,25 @@ impl Exporter<'_> {
     /// [`Self::device_n_inks`] write it, except in PDF/A and where the file keeps the colors shown
     /// ([`Self::shown_colors`]). A gradient that mixes a spot ink with other colors, or whose
     /// Registration stops print on spot plates ([`Self::keeps_registration`]), gets
-    /// [`Self::device_n_stops`]. `None` for gradients without an ink that prints on a spot plate
-    /// ([`Self::printed_spot`]).
+    /// [`Self::device_n_stops`]. One that covers earlier art of the same brush stroke or tiles
+    /// ([`Self::covers_art`]) sets every process plate too, and the plates of the spot inks of that art
+    /// ([`Self::covered_spots`]), which a gradient of process colors sets as well. `None` for other gradients
+    /// without an ink that prints on a spot plate ([`Self::printed_spot`]), and, with a warning, for ones
+    /// whose inks the file can't hold.
     fn spot_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<InkStops<krilla::color::Color>> {
+        let stops = self.inked_stops(g);
+        if stops.is_none() {
+            self.warn_covered_spots();
+        }
+        stops
+    }
+
+    /// The stops of [`Self::spot_stops`], without the warning for covered spot inks.
+    fn inked_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<InkStops<krilla::color::Color>> {
         if let Some((ink, stops)) = self.one_ink_stops(g, MAX_INK_TINTS) {
+            if self.covers_art() {
+                return self.covering_ink_stops(ink, stops);
+            }
             if let Some(plate) = process_ink(ink)
                 && self.calculators
                 && !self.shown_colors
@@ -1058,9 +1334,13 @@ impl Exporter<'_> {
             return Some(stops.into_iter().map(|(o, t, a)| (o, SepColor::new_f32(t, space.clone()).into(), a)).collect());
         }
         let every_plate = self.keeps_registration(g);
-        let stops = if every_plate || self.prints_spot(g) { self.device_n_stops(g, every_plate) } else { None };
+        let named = every_plate || self.prints_spot(g) || self.names_covered_spots(g);
+        let stops = if named { self.device_n_stops(g, every_plate) } else { None };
         if !every_plate || stops.is_none() {
             self.warn_registration(g);
+        }
+        if stops.is_some() {
+            self.warn_covering_inks(g);
         }
         stops
     }
@@ -1164,13 +1444,7 @@ impl Exporter<'_> {
             return None;
         }
         let shades = matches!(g.kind, GradientKind::Linear | GradientKind::Radial | GradientKind::Conic);
-        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
-        let grays = !cmyk_doc
-            && g.stops.iter().zip(g.drawn_stops()).filter(|(_, draws)| *draws).all(|(s, _)| {
-                matches!(self.page_color(&s.color), Color::Gray { .. })
-                    || (matches!(s.color, Color::Rgb { .. } | Color::Lab { .. }) && vectorcraft_doc::overprint::is_white(&Paint::solid(s.color)))
-            });
-        if !shades || grays || g.method.is_hue() || !(g.method.is_classic() || g.fits_ink_tints()) {
+        if !shades || self.grays_in_rgb(g) || g.method.is_hue() || !(g.method.is_classic() || g.fits_ink_tints()) {
             self.warn_gradient_knocks_out();
             return None;
         }
@@ -1182,6 +1456,16 @@ impl Exporter<'_> {
             return None;
         }
         self.device_n_stops(g, false)
+    }
+
+    /// Is `g` grays alone, with RGB or Lab whites, in an RGB document, where black ink would show lighter than the
+    /// grays?
+    fn grays_in_rgb(&mut self, g: &vectorcraft_color::Gradient) -> bool {
+        self.doc.color_mode != vectorcraft_doc::ColorMode::Cmyk
+            && g.stops.iter().zip(g.drawn_stops()).filter(|(_, draws)| *draws).all(|(s, _)| {
+                matches!(self.page_color(&s.color), Color::Gray { .. })
+                    || (matches!(s.color, Color::Rgb { .. } | Color::Lab { .. }) && vectorcraft_doc::overprint::is_white(&Paint::solid(s.color)))
+            })
     }
 
     /// The stops of a gradient that mixes spot inks with process colors or with each other, or that
@@ -1235,7 +1519,7 @@ impl Exporter<'_> {
                 }
             }
         }
-        let DeviceNLayout { space, drawn, process, inks, written } = match layout {
+        let DeviceNLayout { space, drawn, process, inks, written, leaves_covered } = match layout {
             Ok(layout) => layout,
             Err(reason) => {
                 if let Some(warning) = reason.warning(self.calculators) {
@@ -1283,6 +1567,9 @@ impl Exporter<'_> {
             stops
         };
         self.warn_inked(written);
+        if leaves_covered {
+            self.warn(COVERED_SPOTS_SHOW);
+        }
         for spot in &spots {
             self.note_long_ink(&spot.swatch);
         }
@@ -1309,8 +1596,8 @@ impl Exporter<'_> {
     ) -> Result<DeviceNLayout, DeviceNRejection> {
         #[cfg(test)]
         INK_SPACES.with(|n| n.set(n.get() + 1));
-        // Without a spot ink that prints, the gradient overprints in process inks alone.
-        let mixes_spot = every_plate || self.prints_spot(g);
+        // Without a spot ink that prints or is covered, the gradient overprints in process inks alone.
+        let mixes_spot = every_plate || self.prints_spot(g) || !self.covered_spots().is_empty();
         if mixes_spot && !self.device_n_keeps(g) {
             return Err(DeviceNRejection::Output);
         }
@@ -1321,6 +1608,7 @@ impl Exporter<'_> {
                 continue;
             };
             let process = process_ink(n).is_some();
+            // test-lint: allow repeat-scan-in-loop the list holds at most `most_colorants` inks
             if !process && spots.iter().any(|spot| spot.swatch == n) {
                 continue;
             }
@@ -1339,7 +1627,8 @@ impl Exporter<'_> {
         // Determine process inks with fixed-size storage. Validate the colorant set before
         // allocating coverage that grows with its size, especially for large meshes.
         let (inks, written) = self.stop_process_inks(g, &drawn, mixes_spot)?;
-        let process: Vec<usize> = (0..4).filter(|&i| self.slice_inks[i] || inks.iter().any(|v| v[i] > 0.0)).collect();
+        let covers = self.covers_art();
+        let process: Vec<usize> = (0..4).filter(|&i| covers || self.slice_inks[i] || inks.iter().any(|v| v[i] > 0.0)).collect();
         if process.is_empty() && !mixes_spot {
             // In an RGB document whites in RGB or Lab alone set every plate, as solid ones do.
             let mut colors = g.stops.iter().zip(&drawn).filter_map(|(s, &draws)| draws.then_some(s.color));
@@ -1349,17 +1638,31 @@ impl Exporter<'_> {
             }
             // No color is written in the space of a gradient that puts no ink down.
             let space = DeviceNSpace::new([Colorant::Process(Process::ALL[3])]).ok_or(DeviceNRejection::IncompatibleInks)?;
-            return Ok(DeviceNLayout { space, drawn, process, inks, written });
+            return Ok(DeviceNLayout { space, drawn, process, inks, written, leaves_covered: false });
         }
         if process.len() + spots.len() > self.most_colorants {
             return Err(DeviceNRejection::IncompatibleInks);
         }
+        let leaves_covered = self.add_covered_spots(process.len(), spots);
         let colorants = process.iter().map(|&i| Colorant::Process(Process::ALL[i])).chain(spots.iter().map(|spot| {
             let [c, m, y, k] = self.out.cmyk(&spot.color, self.intent);
             Colorant::Spot { name: spot.name.clone(), alternate: cmyk::Color::new_f32(c, m, y, k) }
         }));
         let space = DeviceNSpace::new(colorants).ok_or(DeviceNRejection::IncompatibleInks)?;
-        Ok(DeviceNLayout { space, drawn, process, inks, written })
+        Ok(DeviceNLayout { space, drawn, process, inks, written, leaves_covered })
+    }
+
+    /// Adds the inks of [`Self::covered_spots`] that `spots` doesn't hold and that have room in a space beside
+    /// it and `process` process inks. Returns whether some have none.
+    fn add_covered_spots(&self, process: usize, spots: &mut Vec<SpotColorant>) -> bool {
+        let own: Vec<&str> = spots.iter().map(|spot| spot.swatch.as_str()).collect();
+        let (covered, left_out) = self.covered_spots_beside(&own, process + spots.len());
+        for swatch in covered {
+            if let Some(color) = vectorcraft_doc::inks::spot_color(self.doc, &swatch) {
+                spots.push(SpotColorant { name: self.colorant_name(&swatch), swatch, color });
+            }
+        }
+        left_out
     }
 
     /// The amounts of the process inks at each stop of `g`, of which those `drawn` color something, for
@@ -1436,8 +1739,9 @@ impl Exporter<'_> {
 
     /// Adds the inks of [`Self::registration_spots`] that `spots` doesn't hold.
     fn add_registration_spots(&self, g: &vectorcraft_color::Gradient, spots: &mut Vec<SpotColorant>) {
+        let mut held: HashSet<String> = spots.iter().map(|spot| spot.swatch.clone()).collect();
         for swatch in self.registration_spots(g) {
-            if !spots.iter().any(|spot| spot.swatch == swatch)
+            if held.insert(swatch.clone())
                 && let Some(color) = vectorcraft_doc::inks::spot_color(self.doc, &swatch)
             {
                 spots.push(SpotColorant { name: self.colorant_name(&swatch), swatch, color });
@@ -1463,7 +1767,7 @@ impl Exporter<'_> {
     /// Can the gradient's inks be written by [`Self::spot_stops`] without process fallback?
     fn keeps_spot_stops(&self, g: &vectorcraft_color::Gradient) -> bool {
         if let Some(ink) = self.one_spot_ink(g) {
-            return self.doc.swatch(ink).and_then(|swatch| swatch.paint.color()).is_some();
+            return self.keeps_one_ink(ink) && self.doc.swatch(ink).and_then(|swatch| swatch.paint.color()).is_some();
         }
         let every_plate = self.keeps_registration(g);
         (self.prints_spot(g) || every_plate) && self.device_n_layout(g, &mut Vec::new(), every_plate).is_ok()
@@ -1616,9 +1920,16 @@ impl Exporter<'_> {
     pub(super) fn paint_in(&mut self, s: &Surface, p: &Paint, bounds: Rect, space: Affine) -> Option<krilla::paint::Paint> {
         match p {
             Paint::None => None,
+            Paint::Solid { .. } if self.brush_white_knocks_out(p) => {
+                Some(self.solid(&Color::BLACK, Some(vectorcraft_color::swatch::REGISTRATION), 0.0).into())
+            }
             Paint::Solid { color: c, swatch, tint } => Some(self.solid(c, swatch.as_deref(), *tint).into()),
             Paint::Gradient(g) => {
                 s.count_resources(1);
+                // PDF shadings omit intervals with matching offsets. Keep the outside colors
+                // in separate constant intervals so the shading extends them past the vector.
+                let padded = g.with_hard_padding(bounds, 1e-5);
+                let g = padded.as_ref().unwrap_or(g);
                 let geom = g.resolve(bounds);
                 // A linear or radial gradient that repeats or reflects, where it isn't an area
                 // paint ([`Self::padded`]): its stops repeated over `bounds`, padding past them.
@@ -1638,7 +1949,7 @@ impl Exporter<'_> {
                             let gradient = gradient.into_owned();
                             self.warn_straightened(gradient.straightens(&g.gradient));
                             self.warn_simplified(simplified);
-                            Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { gradient, ..(**g).clone() }))
+                            Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { gradient, ..g.clone() }))
                         }
                     };
                     return self.paint_in(s, &paint, bounds, space);
@@ -1666,11 +1977,11 @@ impl Exporter<'_> {
                         let shown = mixed_inks.as_ref().unwrap_or(&g.gradient);
                         // The canvas masks with the colors on screen, so mask art keeps its stops.
                         let in_mask = self.image_left_out.is_some();
-                        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+                        let to_inks = self.writes_stops_in_inks();
                         // Stops of mixed models are written in RGB in an RGB document, whose canvas mixes them
-                        // there, so their midpoints do too.
+                        // there, so their midpoints do too, unless the file converts them to CMYK.
                         let one_model = || shown.stops.windows(2).all(|w| w[0].color.model() == w[1].color.model());
-                        let inked = if !in_mask && (cmyk_doc || one_model()) { shown.with_ink_midpoints() } else { None };
+                        let inked = if !in_mask && (to_inks || one_model()) { shown.with_ink_midpoints() } else { None };
                         let mut stops = inked.as_ref().unwrap_or(shown).expanded_stops();
                         if mixed_inks.is_some() {
                             self.count_rgb_stops(&g.gradient);
@@ -1682,24 +1993,26 @@ impl Exporter<'_> {
                             }
                         }
                         // The PDF writer needs every stop in one colour space: stops of mixed
-                        // models (midpoints sample in RGB) go through RGB, or stay CMYK in a CMYK
-                        // document, where `col` separates the rest and a gray is black ink alone
-                        // when all the others are written in inks.
+                        // models (midpoints sample in RGB) go through RGB, or stay CMYK where stops
+                        // are written in inks: there `col` separates the rest, and a gray is black
+                        // ink alone when all the others are written in inks.
                         let mixed = stops.windows(2).any(|w| w[0].1.model() != w[1].1.model());
                         let one = |c: Color| match c {
-                            Color::Cmyk { .. } if cmyk_doc => c,
+                            Color::Cmyk { .. } if to_inks => c,
                             _ if mixed => c.in_model(vectorcraft_color::cms::Model::Rgb),
                             _ => c,
                         };
                         let stops = if self.plain_rgb { ink_mixed_stops(stops, g.gradient.kind) } else { stops };
                         let gray = |c: &Color| matches!(c, Color::Gray { .. });
-                        let in_inks = cmyk_doc
+                        let in_inks = to_inks
                             && mixed
                             && !in_mask
                             && stops.iter().all(|(_, c, _)| gray(c) || matches!(self.page_color(&one(*c)), Color::Cmyk { .. }));
+                        // The PDF writer fills with a flat color for a gradient of one stop.
+                        let flat = stops.len() == 1;
                         let mut written = |c: Color| match c {
                             Color::Gray { k } if in_inks => color(&Color::cmyk(0.0, 0.0, 0.0, k)),
-                            c => self.col(&one(c)),
+                            c => self.covering_color(&one(c), flat),
                         };
                         stops.into_iter().map(|(o, c, a)| (o, written(c), a)).collect()
                     }
@@ -1794,7 +2107,7 @@ impl Exporter<'_> {
                         for s in &mut gradient.stops {
                             s.color = self.ink_color(&s.color);
                         }
-                        Some(self.col(&average_color(&gradient)).into())
+                        Some(self.covering_color(&average_color(&gradient), true).into())
                     }
                 }
             }
@@ -1950,8 +2263,9 @@ impl Exporter<'_> {
         self.calculators && (!self.shown_colors || g.stops.iter().zip(g.drawn_stops()).all(|(s, d)| !d || self.ink_stop(s)))
     }
 
-    /// Is `g` a Perceptual gradient of one spot ink, or of spot inks mixed with each other or
-    /// with other colors that a DeviceN space holds ([`Self::device_n_keeps`]), that paints a fill
+    /// Is `g` a Perceptual gradient of one spot ink, of spot inks mixed with each other or
+    /// with other colors that a DeviceN space holds ([`Self::device_n_keeps`]), or of such colors over
+    /// spot inks that it covers ([`Self::names_covered_spots`]), that paints a fill
     /// (`fill`) without dither or a stroke, with a curve short enough for
     /// [`vectorcraft_color::Gradient::fits_ink_tints`]: one that [`Self::spot_stops`] writes as a
     /// Separation or DeviceN shading, rather than an image?
@@ -1962,7 +2276,10 @@ impl Exporter<'_> {
         gr.method == vectorcraft_color::GradientMethod::Perceptual
             && !matches!(gr.kind, GradientKind::Freeform | GradientKind::Contour)
             && !(fill && gr.dither)
-            && (self.one_spot_ink(gr).is_some() || (self.prints_spot(gr) && self.device_n_keeps(gr)) || self.keeps_registration(gr))
+            && (self.one_spot_ink(gr).is_some_and(|ink| self.keeps_one_ink(ink))
+                || (self.prints_spot(gr) && self.device_n_keeps(gr))
+                || self.keeps_registration(gr)
+                || self.names_covered_spots(gr))
             && gr.fits_ink_tints()
     }
 
@@ -1973,7 +2290,8 @@ impl Exporter<'_> {
     /// has there, dither's noise on each ink's own tint when it paints a fill (`fill`), and the
     /// opacity of its stops as the soft mask. When the extra Registration plates exceed the
     /// raster budget, the image uses the inks named by the stops and the process inks they print.
-    /// `None` for a gradient that prints no spot swatch ([`Self::prints_spot`]) and no Registration
+    /// Where the gradient covers spot inks ([`Self::covered_spots`]), the space has them too.
+    /// `None` for a gradient that prints no spot swatch ([`Self::prints_spot`]), covers none, and has no Registration
     /// on every plate, one mixed around the hue wheel (its colors between two stops are not mixes of the stops' inks),
     /// one whose inks can't share a DeviceN space, one with more than [`MAX_INK_IMAGE_STOPS`] stops on its curve, and an image past
     /// the size [`tinted_color_len`] allows. Always returns `None` in PDF/A and where the file keeps the
@@ -1993,23 +2311,26 @@ impl Exporter<'_> {
         // The size checks below count a byte a pixel for each ink and one for the opacity.
         let pixels = usize::from(cols) * usize::from(rows);
         let colorants = self.registration_colorants(gr);
-        let every_plate = registration_image_plates(self.prints_spot(gr), colorants, pixels, vectorcraft_doc::MAX_RASTER_ALLOC)?;
+        let named = self.prints_spot(gr) || !self.covered_spots().is_empty();
+        let every_plate = registration_image_plates(named, colorants, pixels, vectorcraft_doc::MAX_RASTER_ALLOC)?;
         if !gr.curve_fits(MAX_INK_IMAGE_STOPS) {
             return None;
         }
         let (space, stops) = match self.one_ink_stops(gr, MAX_INK_IMAGE_STOPS) {
             Some((ink, stops)) => {
-                tinted_color_len(2, pixels)?;
-                let (name, f) = self.spot_ink(ink)?;
-                let colorant = match process_ink(&name) {
-                    Some(plate) => Colorant::Process(plate),
-                    None => Colorant::Spot { name, alternate: cmyk::Color::new_f32(f[0], f[1], f[2], f[3]) },
-                };
-                let space = DeviceNSpace::new([colorant])?;
-                self.note_long_ink(ink);
-                (space, stops.into_iter().map(|(o, t, a)| (o, vec![t], a)).collect())
+                tinted_color_len(self.one_ink_colorants(ink) + 1, pixels)?;
+                let (space, at) = self.one_ink_space(ink)?;
+                if self.covers_art() {
+                    self.warn_gradient_knocks_out();
+                }
+                let inks = space.colorants().len();
+                (space, stops.into_iter().map(|(o, t, a)| (o, tint_at(inks, at, t), a)).collect())
             }
-            None => self.device_n_inks(gr, MAX_INK_IMAGE_STOPS, every_plate, Some(pixels), |tints, _| Some(tints))?,
+            None => {
+                let written = self.device_n_inks(gr, MAX_INK_IMAGE_STOPS, every_plate, Some(pixels), |tints, _| Some(tints))?;
+                self.warn_covering_inks(gr);
+                written
+            }
         };
         let inks = space.colorants().len();
         let (tints, alpha) = g.tint_pixels(&InkRamp::new(inks, stops)?, bounds, area, cols, rows, fill);
@@ -2018,6 +2339,29 @@ impl Exporter<'_> {
             self.warn_registration(gr);
         }
         Some(image)
+    }
+
+    /// [`Self::spot_image`], without the spot inks that the gradient covers where an image that has them too
+    /// is past the size, with a warning.
+    fn fitting_spot_image(
+        &mut self,
+        g: &vectorcraft_color::GradientPaint,
+        bounds: Rect,
+        area: Rect,
+        size: (u16, u16),
+        fill: bool,
+    ) -> Option<krilla::image::Image> {
+        let image = self.spot_image(g, bounds, area, size, fill);
+        if image.is_some() || self.covered_spots().is_empty() || !self.prints_spot(&g.gradient) {
+            return image;
+        }
+        let covered = self.gradients_cover.replace(CoveredSpots::default());
+        let image = self.spot_image(g, bounds, area, size, fill);
+        self.gradients_cover = covered;
+        if image.is_some() {
+            self.warn_covered_spots();
+        }
+        image
     }
 
     /// Warn when gradient `g`, drawn as an image in process colors, has stops that print a spot
@@ -2054,7 +2398,10 @@ impl Exporter<'_> {
             return true;
         }
         if !g.method.is_classic()
-            || !(self.one_spot_ink(g).is_some() || (self.prints_spot(g) && self.device_n_keeps(g)) || self.keeps_registration(g))
+            || !(self.one_spot_ink(g).is_some()
+                || (self.prints_spot(g) && self.device_n_keeps(g))
+                || self.keeps_registration(g)
+                || self.names_covered_spots(g))
         {
             return false;
         }
@@ -2062,13 +2409,20 @@ impl Exporter<'_> {
         g.stops.len() + g.stops.windows(2).map(|w| curve.stops_between(&w[0], &w[1]).len()).sum::<usize>() > MAX_SWEEP_STOPS
     }
 
+    /// Are the stops of a shading that mixes color models written in inks: in a CMYK document, or where the
+    /// file converts the colors of an RGB one to CMYK? Opacity mask art of an RGB document keeps the colors
+    /// on screen, which it masks with.
+    fn writes_stops_in_inks(&self) -> bool {
+        self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk || (self.convert && self.image_left_out.is_none() && self.out.blends_cmyk(false))
+    }
+
     /// The colors of the stops written on the curves of repeating gradient `g`'s midpoints: they keep the
-    /// amounts of ink of its CMYK and gray stops, and in a CMYK document mix a gray and a CMYK color in inks,
-    /// as the canvas does. In mask art they are the colors on screen.
+    /// amounts of ink of its CMYK and gray stops, and mix a gray and a CMYK color in inks where stops are
+    /// written so ([`Self::writes_stops_in_inks`]). In mask art they are the colors on screen.
     fn repeats_in(&self, g: &vectorcraft_color::Gradient) -> RunColors {
         if self.image_left_out.is_some() || !g.has_ink_colors() {
             RunColors::Shown
-        } else if self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk {
+        } else if self.writes_stops_in_inks() {
             RunColors::Inks
         } else {
             RunColors::Model
@@ -2312,7 +2666,7 @@ impl Exporter<'_> {
         let mut failed = Vec::new();
         for (scale, raster) in rasters {
             failed.push((scale, raster.bounds, (raster.width, raster.height)));
-            if self.write_contour_image(s, paint, g, style, (raster, outline), page).is_some() {
+            if self.write_contour_image(s, paint, &shown, style, (raster, outline), page).is_some() {
                 return;
             }
         }
@@ -2322,7 +2676,7 @@ impl Exporter<'_> {
             if whole_bounds.is_some_and(|whole| whole != *bounds)
                 && let Ok(Some(whole)) = self.contour_raster(&shown, geometry, even_odd, *scale, fill, (None, outline.is_none()))
                 && whole.bounds != *bounds
-                && self.write_contour_image(s, paint, g, style, (whole, outline), page).is_some()
+                && self.write_contour_image(s, paint, &shown, style, (whole, outline), page).is_some()
             {
                 return;
             }
@@ -2332,7 +2686,7 @@ impl Exporter<'_> {
         for (scale, _, size) in clipped {
             if let Ok(Some(image)) = self.contour_raster(&shown, geometry, even_odd, scale, fill, (Some(page), true))
                 && (image.width, image.height) != size
-                && self.write_contour_image(s, paint, g, style, (image, None), page).is_some()
+                && self.write_contour_image(s, paint, &shown, style, (image, None), page).is_some()
             {
                 return;
             }
@@ -2353,7 +2707,7 @@ impl Exporter<'_> {
             }
             let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
             self.draw_contour(s, &paint, style, page, |ex, s| {
-                let paint = ex.solid(&stop.color, stop.swatch.as_deref(), stop.tint).into();
+                let paint = ex.stop_color(stop).into();
                 ex.fill_path(s, (geometry, path), krilla::paint::Fill { paint, opacity: norm(stop.opacity), rule }, true, page);
                 s.set_fill(None);
             });
@@ -2390,18 +2744,31 @@ impl Exporter<'_> {
         });
     }
 
-    /// Draw `raster`, an image of contour gradient `g` (`paint`). A PDF 1.3 file clips it to `outline`, or
-    /// to its cells that are at least half covered where there is none, with a warning. `None` when the
-    /// image or its clip can't be written.
+    /// Are `rgba`, the pixels of a gradient whose drawn stops are all grays (`grays`), written as gray levels,
+    /// as solid grays are: in black ink with a CMYK destination, and as they are with an RGB one? Gives them
+    /// one dither noise then ([`share_noise`]). Opacity mask art keeps the pixels the canvas shows.
+    fn writes_gray_levels(&self, grays: bool, rgba: &mut [u8]) -> bool {
+        let gray_levels = grays && self.image_left_out.is_none();
+        if gray_levels {
+            share_noise(rgba);
+        }
+        gray_levels
+    }
+
+    /// Draw `raster`, the image of the contour gradient `shown`, which is the one of `paint` as its pixels are
+    /// drawn, for [`Self::contour_image`]. A PDF 1.3 file clips it to `outline`, or to its cells that are at
+    /// least half covered where there is none, with a warning. `None` when the image or its clip can't be
+    /// written.
     fn write_contour_image(
         &mut self,
         s: &mut Surface,
         paint: &Paint,
-        g: &vectorcraft_color::GradientPaint,
+        shown: &vectorcraft_color::GradientPaint,
         style: (f32, BlendMode, PaintOverprint),
         (mut raster, outline): (ContourRaster, Option<ContourClip<'_>>),
         page: Rect,
     ) -> Option<()> {
+        let Paint::Gradient(g) = paint else { return None };
         if !raster.has_visible_samples {
             return Some(());
         }
@@ -2429,11 +2796,9 @@ impl Exporter<'_> {
                 pixel[3] = 255;
             }
         }
-        let pixels = if self.convert { self.out.pixels() } else { None };
-        let grays = only_grays(&g.gradient);
-        if grays && self.grays_are_ink() {
-            share_noise(&mut raster.rgba);
-        }
+        let grays = only_grays(&shown.gradient);
+        let gray_levels = self.writes_gray_levels(grays, &mut raster.rgba);
+        let pixels = if self.convert && !gray_levels { self.out.pixels() } else { None };
         let keeps_rgb = self.keeps_neutral_rgb() && !grays;
         let image = crate::images::from_rgba_in(raster.rgba, raster.width.into(), raster.height.into(), self.interpolate, pixels, keeps_rgb)?;
         let size = Size::from_wh(bounds.width() as f32, bounds.height() as f32)?;
@@ -2447,6 +2812,7 @@ impl Exporter<'_> {
         self.warn_spot_image(g);
         self.draw_contour(s, paint, style, page, |ex, s| {
             ex.warn_gradient_knocks_out();
+            ex.warn_covered_spots();
             let draw = |s: &mut Surface| {
                 s.push_transform(&xf(Affine::translate(bounds.origin().to_vec2())));
                 s.draw_image(image.clone(), size);
@@ -2506,7 +2872,7 @@ impl Exporter<'_> {
             (along(w), along(h))
         });
         let (cols, rows) = (page_cols.max(stream_cols), page_rows.max(stream_rows));
-        let spot_image = self.spot_image(g, b, area, (cols, rows), fill);
+        let spot_image = self.fitting_spot_image(g, b, area, (cols, rows), fill);
         // Whether the image loses a spot ink.
         let spot = spot_image.is_none() && self.warn_spot_image(g);
         if spot_image.is_none() {
@@ -2620,15 +2986,14 @@ impl Exporter<'_> {
             }
             _ => {
                 self.warn_gradient_knocks_out();
+                self.warn_covered_spots();
                 let mut rgba: Vec<u8> = match &field {
                     Some((field, _)) => field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect(),
                     None => shown.pixels(bounds, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect(),
                 };
                 let grays = field.as_ref().map_or_else(|| only_grays(&shown.gradient), |(field, _)| field.model() == Some(Model::Gray));
-                if !freeform && grays && self.grays_are_ink() {
-                    share_noise(&mut rgba);
-                }
-                let pixels = if self.convert { self.out.pixels() } else { None };
+                let gray_levels = self.writes_gray_levels(grays, &mut rgba);
+                let pixels = if self.convert && !gray_levels { self.out.pixels() } else { None };
                 crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels, self.keeps_neutral_rgb() && !grays)
             }
         }
@@ -2638,7 +3003,8 @@ impl Exporter<'_> {
     /// ([`crate::images::from_inks`]), as the Output settings convert them. Drawn where it overprints
     /// it uses the destination inks put down by its visible pixels and its drawn stop or point
     /// `colors` treated as opaque ([`process_image`]). An inkless image that covers earlier art
-    /// sets every plate. In PDF/A or when converted to RGB it knocks out, with a warning.
+    /// sets every plate. In PDF/A or when converted to RGB it knocks out, with a warning. One that covers
+    /// spot inks sets their plates too ([`Self::covering_image`]).
     fn ink_image(&mut self, inks: Vec<u8>, alpha: Vec<u8>, (cols, rows): (u16, u16), colors: &[u8]) -> Option<krilla::image::Image> {
         let (out, interpolate) = (self.out.clone(), self.interpolate);
         let convert = if self.convert { out.cmyk_pixels() } else { None };
@@ -2646,6 +3012,15 @@ impl Exporter<'_> {
         if !self.image_keeps_inks_below() {
             if convert.is_some_and(|pixels| !pixels.keeps_inks()) || printed_inks(&inks, &alpha).contains(&false) {
                 self.warn_gradient_knocks_out();
+            }
+            if !self.covered_spots().is_empty() {
+                let converted = convert.map(|p| p.convert(&inks).0);
+                if convert.is_none_or(|pixels| pixels.keeps_inks())
+                    && let Some(image) = self.covering_image(converted.as_deref().unwrap_or(&inks), &alpha, (width, height))
+                {
+                    return Some(image);
+                }
+                self.warn_covered_spots();
             }
             return crate::images::from_inks(inks, alpha, width, height, interpolate, convert);
         }
@@ -2661,6 +3036,31 @@ impl Exporter<'_> {
             return crate::images::from_inks(converted.unwrap_or(inks), alpha, width, height, interpolate, None);
         }
         process_image(samples, used, alpha, (width, height), interpolate)
+    }
+
+    /// An image of the CMYK ink amounts `inks` with `alpha` that also sets the plates of the spot inks it covers
+    /// ([`Self::covered_spots`]), at 0%. `None` where it covers none, in PDF/A, and past the size
+    /// [`tinted_color_len`] allows.
+    fn covering_image(&mut self, inks: &[u8], alpha: &[u8], (width, height): (u32, u32)) -> Option<krilla::image::Image> {
+        let (covered, left_out) = self.covered_spots_beside(&[], Process::ALL.len());
+        if covered.is_empty() || !self.calculators {
+            return None;
+        }
+        let len = tinted_color_len(Process::ALL.len() + covered.len() + 1, alpha.len())?;
+        let spots = self.spot_colorants(&covered);
+        let none = vec![0; spots.len()];
+        let space = DeviceNSpace::new(Process::ALL.map(Colorant::Process).into_iter().chain(spots))?;
+        let mut tints = Vec::with_capacity(len);
+        for pixel in inks.as_chunks::<4>().0 {
+            tints.extend_from_slice(pixel);
+            tints.extend_from_slice(&none);
+        }
+        let image = tints_image(space, tints, alpha.to_vec(), (width, height), self.interpolate)?;
+        self.warn_gradient_knocks_out();
+        if left_out {
+            self.warn(COVERED_SPOTS_SHOW);
+        }
+        Some(image)
     }
 
     /// In a CMYK document or ramp with a drawn CMYK stop, gray uses black ink alone, and paper
@@ -2689,7 +3089,7 @@ impl Exporter<'_> {
 }
 
 /// Gives every channel of `rgba`, the pixels of a gradient between grays, the dither noise of the first. The
-/// noise differs in each, which would make an image of grays that are written as black ink an RGB one.
+/// noise differs in each, which would make an image of grays an RGB one, whose pixels print in four inks.
 fn share_noise(rgba: &mut [u8]) {
     for px in rgba.as_chunks_mut::<4>().0 {
         (px[1], px[2]) = (px[0], px[0]);

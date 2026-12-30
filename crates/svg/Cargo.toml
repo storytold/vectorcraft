@@ -49,7 +49,8 @@ skrifa = { workspace = true }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 craft-svg = { workspace = true, features = ["tree-render", "tree-text"] }
-vectorcraft-testkit = { workspace = true }
+# Without vectorcraft-engine, which depends on this crate.
+vectorcraft-testkit = { package = "vectorcraft-testkit-core", path = "../testkit-core" }
 proptest = { workspace = true }
 # How many times the symbol list is read to find symbols by name, and images read with little memory.
 vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "image-room"] }

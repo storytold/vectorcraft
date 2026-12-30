@@ -27,6 +27,7 @@ use crate::node::{Node, NodeId, NodeKind, Scaling};
 use crate::repeater::{RepeatInstance, RepeaterGeometry, RepeaterGrid};
 use crate::repeater_sources::SourceSelection;
 use crate::repeater_template::{NamedTile, positive, template_name_in};
+use crate::symbols::Reads;
 use crate::{Document, SymbolBoxes, swatches};
 
 /// The most pattern tiles drawn one inside another, on the canvas and in every file format. A
@@ -365,6 +366,21 @@ impl PatternDef {
     /// The rectangular period of the tiling (the super-tile).
     pub fn period(&self) -> (f64, f64) {
         tile_period(self.tile_type, self.width(), self.height())
+    }
+    /// Whether the tiling repeats after [`Self::period`]. Bricks whose offset adds up to no whole tile in
+    /// 24 rows or columns don't.
+    pub fn repeats(&self) -> bool {
+        let (TileType::BrickByRow { offset } | TileType::BrickByColumn { offset }) = self.tile_type else { return true };
+        let shift = brick_repeat(offset) * offset;
+        (shift - shift.round()).abs() < 1e-6
+    }
+    /// `area`, the bounds of a fill in pattern space, less the strip along its edges as wide as rounding can
+    /// move them against the tiles. An object that only touches the edge of the fill lies outside of it, also
+    /// where the pattern is placed far away.
+    pub fn surely_in(&self, area: Rect) -> Rect {
+        let far = [area.x0, area.y0, area.x1, area.y1, self.tile.x0, self.tile.y0].into_iter().fold(0.0, |far: f64, v| far.max(v.abs()));
+        let strip = 8.0 * f64::EPSILON * far;
+        area.inflate(-strip, -strip)
     }
     /// The width and height, in whole pixels, of the image the canvas draws the tiling's period as at
     /// `scale` pixels a unit along x and y ([`raster_scale`]).
@@ -1188,7 +1204,10 @@ pub(crate) fn color_repeat_copy_for_plate(node: &mut Node, color: &Paint, plate:
     let colorize_items = |items: &mut [AppearanceItem]| {
         for item in items {
             match item {
-                AppearanceItem::Fill(fill) => colorize(&mut fill.paint, &mut fill.source_inks),
+                AppearanceItem::Fill(fill) => {
+                    colorize(&mut fill.paint, &mut fill.source_inks);
+                    fill.mesh_inks = None;
+                }
                 AppearanceItem::Stroke(stroke) => {
                     if stroke.visible
                         && !stroke.paint.is_none()
@@ -1713,6 +1732,9 @@ struct NestedCount<'a> {
     /// Source layout keeps legacy symbol boxes except when fitting named Template artwork.
     geometry_counts: Option<Box<NestedCount<'a>>>,
     template_symbols: Option<&'a SymbolBoxes<'a>>,
+    /// The boxes whose work measuring art with `template_symbols` takes ([`Self::art_bounds`]).
+    /// `None` when `template_symbols` spend their own.
+    work_from: Option<&'a SymbolBoxes<'a>>,
     /// Scalar layout measurements shared by bounds, frame measurement, and budget walks.
     /// Keyed by specification address and whether the copies are measured by their symbols' art.
     layouts: RefCell<HashMap<(usize, bool), Arc<RepeatLayout>>>,
@@ -1748,6 +1770,7 @@ impl<'a> NestedCount<'a> {
             repeat_costs: RefCell::default(),
             geometry_counts,
             template_symbols: None,
+            work_from: None,
             layouts: RefCell::default(),
             warp_bounds: RefCell::default(),
             turned_excess: RefCell::default(),
@@ -1773,8 +1796,9 @@ impl<'a> NestedCount<'a> {
     where
         'a: 'b,
     {
-        let symbols = self.geometry().template_symbols;
-        NestedCount { follows_copies: true, ..NestedCount::with_charge(None, charge).with_template_symbols(symbols) }
+        let &NestedCount { template_symbols, work_from, .. } = self.geometry();
+        let count = NestedCount::with_charge(None, charge).with_template_symbols(template_symbols).taking_work_from(work_from);
+        NestedCount { follows_copies: true, ..count }
     }
 
     fn with_template_symbols(mut self, symbols: Option<&'a SymbolBoxes<'a>>) -> Self {
@@ -1784,6 +1808,31 @@ impl<'a> NestedCount<'a> {
             self.template_symbols = symbols;
         }
         self
+    }
+
+    /// This walk, whose layouts measure the art of symbols with the work `symbols` have left
+    /// ([`Self::art_bounds`]). `symbols` are not the boxes of [`Self::with_template_symbols`].
+    fn taking_work_from(mut self, symbols: Option<&'a SymbolBoxes<'a>>) -> Self {
+        if let Some(geometry) = &mut self.geometry_counts {
+            geometry.work_from = symbols;
+        } else {
+            self.work_from = symbols;
+        }
+        self
+    }
+
+    /// The box of `node`, with symbol instances measured by their art. Placing the art of a turned
+    /// instance takes work from the boxes of [`Self::taking_work_from`], and `interrupted` is set when
+    /// they run out of it, since the box is then an estimate.
+    fn art_bounds(&self, node: &Node, interrupted: &Cell<bool>) -> Option<Rect> {
+        let Some((layout, symbols)) = self.template_symbols.zip(self.work_from) else {
+            return node.geometric(self.template_symbols);
+        };
+        let (bounds, reads) = symbols.reading(|| symbols.charging_layout(layout, || node.geometric(Some(layout))));
+        if reads == Reads::SharedWork && symbols.geometric_work_limit_hit() {
+            interrupted.set(true);
+        }
+        bounds
     }
 
     /// The name that matches Template source `node` to an area.
@@ -2894,11 +2943,11 @@ fn fitted_node_bounds(n: &Arc<Node>, m: Affine, drawn_repeats: bool, count: &Nes
         NodeKind::Repeat(_) | NodeKind::Envelope { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             measured_node_bounds(n, m, count, None, interrupted)
         }
-        _ if m == Affine::IDENTITY => n.geometric(count.template_symbols),
+        _ if m == Affine::IDENTITY => count.art_bounds(n, interrupted),
         _ => {
             let mut local = (**n).clone();
             local.transform(m, false);
-            local.geometric(count.template_symbols)
+            count.art_bounds(&local, interrupted)
         }
     }
 }
@@ -3097,7 +3146,7 @@ impl RepeatSpec {
 
     /// Whether copies can lie at another angle than the sources, other than a mirror image across a
     /// page axis or a diagonal.
-    pub(crate) fn turns_copies(&self) -> bool {
+    pub fn turns_copies(&self) -> bool {
         match &self.kind {
             RepeatKind::Grid { .. } => false,
             RepeatKind::Mirror { angle, .. } => !keeps_axes(reflect_about(Point::ZERO, *angle)),
@@ -3957,7 +4006,8 @@ impl RepeatSpec {
         // on this thread, except in a measurement made apart.
         let layout = symbols.layout_boxes();
         let charge = |work| symbols.charge_repeat_measurement(work);
-        let count = NestedCount::with_charge(Some(symbols.document()), Some(&charge)).with_template_symbols(Some(&*layout));
+        let count =
+            NestedCount::with_charge(Some(symbols.document()), Some(&charge)).with_template_symbols(Some(&*layout)).taking_work_from(Some(symbols));
         if symbols.charge_repeat_measurement(self.template_fitting_cost(symbols.document())).is_none() {
             return self.interrupted_repeater_bounds(to_frame, pad, &count);
         }
@@ -4160,7 +4210,8 @@ impl RepeatSpec {
         self.copy_reach(symbols, symbols.measures_exact_geometry().then_some(&charge), reach)
     }
 
-    /// [`Self::unclipped_copy_reach`], with the layout charged to `charge` when it is given.
+    /// When `charge` is given, the layout is charged to `charge` and the symbol art it measures is
+    /// charged to `symbols`. Otherwise, the layout boxes use their own allowance.
     fn copy_reach(
         &self,
         symbols: &SymbolBoxes<'_>,
@@ -4170,7 +4221,10 @@ impl RepeatSpec {
         // The kept boxes measure as those [`Self::expand`] uses, and share the symbol art measured
         // for layout with the Repeats in the art of nested symbols.
         let layout = symbols.layout_boxes();
-        let count = NestedCount::with_charge(Some(symbols.document()), charge).with_template_symbols(Some(&*layout)).stopping_when_refused();
+        let count = NestedCount::with_charge(Some(symbols.document()), charge)
+            .with_template_symbols(Some(&*layout))
+            .taking_work_from(charge.map(|_| symbols))
+            .stopping_when_refused();
         let ran_out = || charge.is_some() && symbols.geometric_work_limit_hit();
         let mut measured = HashMap::new();
         let mut bounds = None;
@@ -4262,7 +4316,9 @@ impl RepeatSpec {
         // with the symbol boxes [`Self::expand`] uses.
         let layout = symbols.own_layout_boxes();
         let charges = symbols.charges_layouts();
-        let count = NestedCount::with_charge(Some(symbols.document()), charges.then_some(&charge)).with_template_symbols(Some(&layout));
+        let count = NestedCount::with_charge(Some(symbols.document()), charges.then_some(&charge))
+            .with_template_symbols(Some(&layout))
+            .taking_work_from(Some(symbols));
         let (source, interrupted) = self.budget_source_bounds(count.geometry());
         let outset = || if visual { self.paint_outset(symbols, to_frame) } else { 0.0 };
         let clipped = matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped);
@@ -4627,7 +4683,9 @@ impl RepeatSpec {
             let transform = Affine::new([a, b, c, d, 0.0, 0.0]);
             let copy = Arc::new(self.copy(RepeatInstance { transform, color: None, ..*instance }, false));
             // Measurements are kept by address, so those of this copy go when it does.
-            fitted_node_bounds(&copy, m, true, &count.for_copies(count.charge_layout), &interrupted)
+            // The copy's symbol art was already charged by `charge_placed_art` in `copies_as_drawn`.
+            let copy_count = count.for_copies(count.charge_layout).taking_work_from(None);
+            fitted_node_bounds(&copy, m, true, &copy_count, &interrupted)
         };
         (!interrupted.get()).then_some(bounds)
     }
@@ -6927,6 +6985,75 @@ mod tests {
         }
     }
 
+    /// A Template and a hex grid size their copies by the art of a turned symbol instance. Placing that
+    /// art takes the work of the measurement, and once it runs out the bounds are an estimate.
+    #[test]
+    fn fitting_a_turned_symbol_instance_takes_the_work_of_the_measurement() {
+        let mut doc = Document::new(200.0, 200.0);
+        let points: Vec<Point> = (0..20_000).map(|i| Point::new(f64::from(i % 50), f64::from(i % 7))).collect();
+        let path = craft_geom::PathData { subpaths: vec![craft_geom::SubPath::polyline(&points, false)] };
+        let art = Arc::new(Node::path(NodeId(1), path, Appearance::default()));
+        doc.symbols.push(crate::Symbol { name: "Large".into(), art, dynamic: false });
+        let turned = NodeKind::SymbolInstance { symbol: "Large".into(), xf: Affine::rotate(0.5) };
+        let turned = Arc::new(Node::new(NodeId(3), turned));
+        let boxes = || doc.symbol_boxes().with_exact_geometry();
+        let used = |symbols: &SymbolBoxes<'_>| crate::MAX_SYMBOL_NODES - symbols.geometric_work_left().unwrap();
+        let alone = boxes();
+        assert!(turned.geometric(Some(&alone)).is_some());
+        let once = used(&alone);
+        assert!(once >= 20_000, "{once} for 20,000 points");
+
+        let limited_to = |work| {
+            let symbols = boxes();
+            symbols.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - work).unwrap();
+            symbols
+        };
+        for angle in [0.0, 30.0] {
+            let mut template = template_of(&turned, 10.0, 10.0);
+            let RepeatKind::Repeater(grid) = &mut template.kind else { panic!("expected a Repeater") };
+            grid.angle = angle;
+            for (layout, repeat) in [("Template", template), ("hex grid", hex_repeater(turned.clone(), angle))] {
+                let what = format!("{layout} at {angle} degrees");
+                // The reach measures no copies here, so its work is that of the layout.
+                let reach = |_: &[Arc<Node>], m: Affine| Some(m.transform_rect_bbox(Rect::new(0.0, 0.0, 1.0, 1.0)));
+                let symbols = boxes();
+                assert!(repeat.charged_copy_reach(&symbols, reach).is_some(), "{what}");
+                assert!(used(&symbols) >= once, "{what}: {} for the layout, {once} for the art", used(&symbols));
+
+                let symbols = boxes();
+                let bounds = repeat.bounds_in_frame(&symbols, Affine::IDENTITY, false).unwrap();
+                assert!(!symbols.geometric_work_limit_hit(), "{what}");
+                if angle == 0.0 {
+                    // The bounds place the art to lay the copies out and again to measure them.
+                    assert!(used(&symbols) >= 2 * once, "{what}: {} for the bounds, {once} for the art", used(&symbols));
+                }
+
+                let assert_estimate = |work| {
+                    let reach = |_: &[Arc<Node>], _: Affine| panic!("{what}: reach called after the layout ran out of work");
+                    assert_eq!(repeat.charged_copy_reach(&limited_to(work), reach), None, "{what}");
+                    let limited = limited_to(work);
+                    let estimate = repeat.bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap();
+                    assert!(limited.geometric_work_limit_hit(), "{what}");
+                    assert!(estimate.inflate(1e-9, 1e-9).contains_rect(bounds), "{what}: {estimate:?} does not hold {bounds:?}");
+                };
+                assert_estimate(once / 2);
+
+                if angle != 0.0 && !repeat.template_layout() {
+                    // The first fit finishes in document axes. The fit in grid axes needs a new measurement.
+                    let limited = limited_to(once);
+                    let layout = limited.own_layout_boxes();
+                    let count = NestedCount::new(None).with_template_symbols(Some(&layout)).taking_work_from(Some(&limited));
+                    let (source, interrupted) = repeat.budget_source_bounds(&count);
+                    assert!(source.is_some() && !interrupted && !limited.geometric_work_limit_hit(), "{what}");
+                    let RepeatKind::Repeater(grid) = &repeat.kind else { panic!("expected a Repeater") };
+                    assert_eq!(repeat.source_in_frame(grid, source, &count), Err(()), "{what}");
+                    assert!(limited.geometric_work_limit_hit(), "{what}");
+                    assert_estimate(once);
+                }
+            }
+        }
+    }
+
     /// Hovers and clicks make new boxes each time. They take the measurement of an unchanged Repeat
     /// from the last ones, and measure one that has moved.
     #[test]
@@ -7143,6 +7270,30 @@ mod tests {
         assert!(close(tile_offset(t, 10.0, 20.0, 1, 0), Vec2::new(10.0, 5.0)));
         assert!(close(tile_offset(t, 10.0, 20.0, 3, 1), Vec2::new(30.0, 35.0)));
         assert_eq!(tile_period(t, 10.0, 20.0), (40.0, 20.0));
+    }
+
+    #[test]
+    fn bricks_repeat_when_their_offsets_add_up_to_a_tile_in_24_rows_or_columns() {
+        let repeats = |tile_type: TileType| PatternDef { tile_type, ..PatternDef::new("Tile", vec![]) }.repeats();
+        for (offset, expected) in [(0.0, true), (0.25, true), (2.0 / 3.0, true), (1.0 / 24.0, true), (1.0 / 25.0, false), (0.01, false)] {
+            let bricks = [TileType::BrickByRow { offset }, TileType::BrickByColumn { offset }];
+            assert_eq!(bricks.map(repeats), [expected; 2], "{offset}");
+        }
+        assert_eq!([TileType::Grid, TileType::HexByRow, TileType::HexByColumn].map(repeats), [true; 3]);
+    }
+
+    /// Next to the origin the strip is far thinner than what counts as an overlap. At 1e8 it is wider than the
+    /// distance between two numbers there, 1.5e-8.
+    #[test]
+    fn the_strip_left_out_of_a_fill_is_as_wide_as_rounding_there() {
+        let strip = |def: &PatternDef, x: f64| x + 10.0 - def.surely_in(Rect::new(x, 0.0, x + 10.0, 10.0)).x1;
+        let def = PatternDef::new("Tile", vec![]);
+        let far_tile = PatternDef { tile: Rect::new(1e8, 0.0, 1e8 + 10.0, 10.0), ..def.clone() };
+        let near = strip(&def, 0.0);
+        assert!((0.0..1e-13).contains(&near), "{near}");
+        for (case, strip) in [("the fill", strip(&def, 1e8)), ("the tile", strip(&far_tile, 0.0))] {
+            assert!((1.5e-8..1e-6).contains(&strip), "{case}: {strip}");
+        }
     }
 
     #[test]

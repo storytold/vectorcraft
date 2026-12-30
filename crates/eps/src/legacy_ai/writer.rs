@@ -12,7 +12,7 @@ use super::{
 };
 use super::{
     CONIC, CONIC_WEDGES, DEEP_ART, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, MIDPOINTS, MIXES_PAST_LIMIT, OMITTED_SYMBOL,
-    PERCEPTUAL_STOPS, SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TYPE_STROKES,
+    PERCEPTUAL_STOPS, RASTER_FX, SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TYPE_STROKES,
 };
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_run_colors};
@@ -47,6 +47,15 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
 /// Whether `n` is a symbol instance, a live object or a distorted image, which is written as its art.
 fn written_as_art(n: &Node) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n) || n.is_distorted_image()
+}
+
+/// Whether `n`, something in it or a type path of these has a visible raster effect.
+fn holds_raster_effects(n: &Node) -> bool {
+    use std::ops::ControlFlow;
+    let has = |n: &Node| {
+        vectorcraft_effects::has_raster_effects(n) || n.type_path_shape().is_some_and(|frame| vectorcraft_effects::has_raster_effects(&frame))
+    };
+    n.try_walk(&mut |n| if has(n) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
 
 /// Whether `n` has opacity, a blending mode or an enabled opacity mask of its own.
@@ -220,6 +229,8 @@ pub(super) struct Writer<'a> {
     brushes: vectorcraft_brush::BrushLookup,
     /// How many more objects and path points of brush art the file may hold.
     pub(super) brush_room: usize,
+    /// Objects left to look at for the raster effects warning.
+    look_left: usize,
 }
 
 impl<'a> Writer<'a> {
@@ -267,6 +278,7 @@ impl<'a> Writer<'a> {
             mixed_ink_ramps: ai_ops::MixedInkRamps::default(),
             brushes: vectorcraft_brush::BrushLookup::default(),
             brush_room: vectorcraft_doc::pattern::MAX_TILE_WORK,
+            look_left: vectorcraft_effects::MAX_LOOKED_AT,
         }
     }
 
@@ -377,6 +389,9 @@ impl<'a> Writer<'a> {
         };
         let start = self.body.len();
         self.contents(&art, *clip, false);
+        if n.opacity > 0.0 && self.body[start..].lines().any(|line| !matches!(line, "0 A" | "1 A")) {
+            self.note_raster_effects(n);
+        }
         self.warn_layer_transparency(n, start);
         self.in_hidden = false;
         self.line("LB\n%AI5_EndLayer--");
@@ -444,6 +459,74 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Warn when `n` or a fill or stroke of it has a raster effect that draws something: the file holds
+    /// `n` without it. The effects of the document's own objects are images by then where they fit, but
+    /// those in the art of live objects are not.
+    fn note_raster_effects(&mut self, n: &Node) {
+        // Asked until the first warning: it can take the art of brushes.
+        if !self.warnings.iter().any(|w| w == RASTER_FX) && self.has_raster_effects(n) {
+            self.warn(RASTER_FX);
+        }
+    }
+
+    /// Does `n`, its type path, or its live object art have a raster effect that draws something?
+    /// The expansion of `n` leaves out the effects of the live objects in it.
+    fn has_raster_effects(&mut self, n: &Node) -> bool {
+        let (doc, left) = (self.doc, &mut self.look_left);
+        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
+        // Whether the art of `n` draws is looked at only when it matters.
+        let own = vectorcraft_effects::raster_effects_draw(doc, n, true, left, &mut art) && {
+            // The writer includes the art of template layers.
+            let mut layer;
+            let drawn_art = if n.is_template() {
+                layer = n.clone();
+                if let NodeKind::Layer { template, .. } = &mut layer.kind {
+                    *template = false;
+                }
+                &layer
+            } else {
+                n
+            };
+            let drawn = vectorcraft_effects::art_draws(doc, drawn_art, false, left, &mut art);
+            vectorcraft_effects::raster_effects_draw(doc, n, drawn, left, &mut art)
+        };
+        own || n.type_path_shape().is_some_and(|frame| self.has_raster_effects(&frame))
+            || (vectorcraft_doc::live::is_live(n) && (self.members_have_raster_effects(n) || self.steps_have_raster_effects(n)))
+    }
+
+    /// [`Self::has_raster_effects`] for the art in `n`, part of a live object. Art that isn't written is
+    /// passed over.
+    fn members_have_raster_effects(&mut self, n: &Node) -> bool {
+        let hidden = self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit);
+        n.children().into_iter().flatten().any(|c| (c.visible || hidden) && self.member_has_raster_effects(c))
+    }
+
+    /// [`Self::has_raster_effects`] for `n`, art of a live object, and what is in it.
+    fn member_has_raster_effects(&mut self, n: &Node) -> bool {
+        n.opacity > 0.0
+            && (self.has_raster_effects(n)
+                || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && self.members_have_raster_effects(n)))
+    }
+
+    /// [`Self::has_raster_effects`] for the steps of `n`, when it is a blend: they are drawn also between
+    /// keys that are hidden or at 0% opacity, with the effects of those keys.
+    fn steps_have_raster_effects(&mut self, n: &Node) -> bool {
+        let NodeKind::Blend { children: keys, spec } = &n.kind else { return false };
+        // Steps are made only when a key can give them such an effect.
+        if !keys.iter().any(|key| holds_raster_effects(key)) {
+            return false;
+        }
+        let mut left = self.look_left;
+        let found = vectorcraft_effects::any_blend_step(keys, spec, &mut left, &mut |step, left| {
+            self.look_left = *left;
+            let found = self.member_has_raster_effects(step);
+            *left = self.look_left;
+            found
+        });
+        self.look_left = left;
+        found
+    }
+
     /// One object (inside a container locked when `locked`).
     fn node(&mut self, n: &Node, locked: bool) {
         // Ruler guides are kept in the document's native copy only.
@@ -475,6 +558,7 @@ impl<'a> Writer<'a> {
         if has_transparency(n) {
             self.warn(TRANSPARENCY);
         }
+        self.note_raster_effects(n);
         if n.name.as_deref().is_some_and(|s| !s.is_empty()) && !n.is_layer() {
             self.warn(NAMES);
         }

@@ -10,6 +10,8 @@
 use std::ops::Range;
 
 const ZWJ: char = '\u{200D}';
+/// The base that shows a sign without a letter.
+const DOTTED_CIRCLE: char = '\u{25CC}';
 const SINHALA_VIRAMA: char = '\u{0DCA}';
 const MYANMAR_VIRAMA: char = '\u{1039}';
 const MYANMAR_ASAT: char = '\u{103A}';
@@ -61,6 +63,20 @@ pub(crate) fn reading_order(chars: &[char], glyphs: &[usize]) -> Option<ReadingO
 /// Whether `chars`, drawn as for [`reading_order`], are certain to be in reading order as they stand.
 pub(crate) fn drawn_in_reading_order(chars: &[char], glyphs: &[usize]) -> bool {
     certain_order(chars, glyphs).is_some_and(|read| read.moved.is_empty())
+}
+
+/// Whether each sign of `chars`, drawn as for [`reading_order`], that is drawn before its consonant
+/// comes after a letter it can belong to: a consonant or a dotted circle, with any nuktas and medials.
+pub(crate) fn signs_follow_letters(chars: &[char], glyphs: &[usize]) -> bool {
+    let line = Line { chars, glyphs };
+    let mut after_letter = false;
+    for (i, &c) in chars.iter().enumerate() {
+        if !after_letter && line.glyph_is(i, |g| left_sign(g) || pre_base_ra(g)).is_some() {
+            return false;
+        }
+        after_letter = consonant(c) || c == DOTTED_CIRCLE || (after_letter && (nukta(c) || medial(c)));
+    }
+    true
 }
 
 /// The reading order of `chars`, changed or not. `None` when it is not certain.
@@ -539,6 +555,25 @@ mod tests {
         ] {
             assert_eq!(drawn_in_reading_order(&chars, &glyphs), in_order, "{chars:?} as {glyphs:?}");
         }
+    }
+
+    /// A sign after a consonant can belong to it. A sign at the start of the text, after a space or
+    /// after another vowel sign has no letter before it. A glyph that joins the sign to its consonant
+    /// has no sign to place.
+    #[test]
+    fn a_sign_after_a_letter_is_told_from_one_without() {
+        for (drawn, follow) in [
+            (vec!['\u{0915}', '\u{093F}', '\u{0915}'], true),
+            (vec!['\u{1000}', MYANMAR_MEDIAL_RA, MYANMAR_VOWEL_E], true),
+            (vec![DOTTED_CIRCLE, '\u{093F}'], true),
+            (vec!['\u{093F}', '\u{0915}'], false),
+            (vec!['\u{093C}', '\u{093F}'], false),
+            (vec!['\u{0915}', ' ', '\u{093F}', '\u{0915}'], false),
+            (vec!['\u{0915}', '\u{0941}', '\u{093F}'], false),
+        ] {
+            assert_eq!(signs_follow_letters(&drawn, &vec![1; drawn.len()]), follow, "{drawn:?}");
+        }
+        assert!(signs_follow_letters(&['\u{0915}', '\u{093F}'], &[2, 0]));
     }
 
     #[test]

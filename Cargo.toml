@@ -102,8 +102,8 @@ vectorcraft-doc = { path = "crates/doc" }
 vectorcraft-brush = { path = "crates/brush" }
 vectorcraft-trace = { path = "crates/trace" }
 # Without its default `bundled-fonts`: a crate that wants the fonts asks for them (the apps and
-# vectorcraft-testkit through the engine's `bundled-fonts`), so a library crate never forces them on
-# an embedder that supplies its fonts at run time.
+# vectorcraft-testkit through the engine's `bundled-fonts`, and vectorcraft-testkit-core), so a
+# library crate never forces them on an embedder that supplies its fonts at run time.
 vectorcraft-text = { path = "crates/text", default-features = false }
 vectorcraft-effects = { path = "crates/effects" }
 vectorcraft-three-d = { path = "crates/three-d" }
@@ -131,6 +131,9 @@ vectorcraft-ui-dialogs = { path = "crates/ui-dialogs" }
 vectorcraft-overlay-gpu = { path = "crates/overlay-gpu" }
 vectorcraft-mcp = { path = "crates/mcp" }
 vectorcraft-testkit = { path = "crates/testkit" }
+# The helpers of vectorcraft-testkit that do not need the engine. Crates below the engine take it
+# under the name `vectorcraft-testkit` in their dev-dependencies.
+vectorcraft-testkit-core = { path = "crates/testkit-core" }
 vectorcraft-cad = { path = "crates/cad" }
 vectorcraft-cut = { path = "crates/cut" }
 vectorcraft-eps = { path = "crates/eps" }
@@ -213,7 +216,6 @@ encoding_rs = "0.8.42"
 
 # ui
 egui = "0.37"
-egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
 eframe = { version = "0.37", default-features = false }
 egui_kittest = "0.37"
 clipboard-win = "5.4"
@@ -292,8 +294,8 @@ skrifa = { git = "https://github.com/storytold/craft-libs", rev = "193aafd484d8d
 # usvg 0.48.1 (craft-svg, resvg, vectorcraft-svg) that lists a drawing's gradients, patterns, clip paths, masks and
 # filters in time that grows with their number (craft-libs vendor/usvg). `cargo xtask pdf-deps` checks that it is used.
 usvg = { git = "https://github.com/storytold/craft-libs", rev = "193aafd484d8d748f4a276303e7752456043fbd8" }
-# simplecss 0.2.2 (usvg, vectorcraft-svg) that reads long styles in time that grows with their length and tells when a
-# sheet has more rules and declarations than it keeps (craft-libs vendor/simplecss).
+# simplecss 0.2.2 (usvg, vectorcraft-svg) that reads long styles in time that grows with their length, keeps as many
+# rules and declarations as its caller allows and tells when a sheet has more (craft-libs vendor/simplecss).
 simplecss = { git = "https://github.com/storytold/craft-libs", rev = "193aafd484d8d748f4a276303e7752456043fbd8" }
 # jxl-oxide 0.12.6 and its crates (craft-jxl, vectorcraft-import) whose memory limit also counts ICC profiles, splines,
 # patches and noise (craft-libs vendor/README.craft-jxl.md). All four move together. `cargo xtask pdf-deps` checks them.
@@ -311,7 +313,6 @@ egui = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c
 egui-winit = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
 egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
 egui_glow = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
-egui_extras = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
 egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
 eframe = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "b760984a9ed185e0ad3458b5f958f03a05a4cc61" }

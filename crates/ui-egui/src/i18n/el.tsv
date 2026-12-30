@@ -763,6 +763,12 @@ font-technology	Variable	Μεταβλητές
 	Edit Path	Επεξεργασία διαδρομής
 	Mask	Μάσκα
 	Crop Marks	Σημάδια ξακρίσματος
+page-box	Art	Γραφικό
+page-box	Bleed	Ξάκρισμα
+page-box	Bounding Box	Πλαίσιο οριοθέτησης
+page-box	Crop	Περικοπή
+page-box	Media	Μέσα
+page-box	Trim	Τελικό μέγεθος
 	Crop To	Περικοπή ως προς
 	Crystallize Tool	Κρυσταλλοποίηση (Crystallize Tool)
 	CSS Properties	Ιδιότητες CSS

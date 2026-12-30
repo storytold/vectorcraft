@@ -256,7 +256,7 @@ fn a_cmd_shift_double_click_releases_the_guide_under_the_pointer() {
     let both = Mods { cmd: true, shift: true, ..Mods::default() };
     let index = vec![Action::Exec("view.guides.release".into(), json!({"index": 0}))];
     let ids = vec![Action::Exec("view.guides.release".into(), json!({"ids": [id.0]}))];
-    let locked = ToolContext { guides: false, ..cx(&d, &s, &p) };
+    let locked = ToolContext { guides_pickable: false, ..cx(&d, &s, &p) };
     for group in [false, true] {
         let dbl = |c: &ToolContext, x: f64, y: f64, m: Mods| {
             DirectSelectionTool::new(group).pointer(c, &PointerEvent::new(PointerKind::DoubleClick, x, y).with_mods(m))
@@ -556,10 +556,15 @@ fn a_press_past_a_hidden_open_end_takes_the_segment_only_where_its_cap_paints() 
     }
 }
 
-/// Presses Direct Selection at (499, 450) on path `sp`, stroked with a 50 pt line that `edit` changes,
-/// behind a mask that ends at x = 500. The stroke has to paint the spot. → the segment the press takes, or
-/// `None` for the whole path.
+/// [`hidden_segment_of_path_taken`] for a path of one subpath.
 fn hidden_segment_taken(sp: craft_geom::SubPath, edit: impl Fn(&mut StrokeLayer)) -> Option<usize> {
+    hidden_segment_of_path_taken(PathData::single(sp), edit)
+}
+
+/// Presses Direct Selection at (499, 450) on `path`, stroked with a 50 pt line that `edit` changes,
+/// behind a mask that ends at x = 500. The stroke has to paint the spot. → the segment of the first
+/// subpath the press takes, or `None` for the whole path.
+fn hidden_segment_of_path_taken(path: PathData, edit: impl Fn(&mut StrokeLayer)) -> Option<usize> {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, AppearanceItem};
     let (s, p) = (Selection::default(), paint());
@@ -572,8 +577,8 @@ fn hidden_segment_taken(sp: craft_geom::SubPath, edit: impl Fn(&mut StrokeLayer)
             edit(stroke);
         }
     }
-    let segments = sp.segment_count();
-    *d.node_mut(art).unwrap() = Node::path(art, PathData::single(sp), stroked);
+    let segments = path.subpaths[0].segment_count();
+    *d.node_mut(art).unwrap() = Node::path(art, path, stroked);
     let c = cx(&d, &s, &p);
     let painted = hit_test(&d, at, HitOptions { tol: 0.0, ..c.selection_hit_options() });
     assert_eq!(painted.map(|h| (h.leaf, h.kind)), Some((art, HitKind::Stroke)));
@@ -622,6 +627,24 @@ fn a_press_beside_a_hidden_segment_needs_its_own_width() {
             let got = hidden_segment_taken(craft_geom::SubPath::polyline(&points, closed), |s| s.profile = profile.cloned());
             assert_eq!(got, taken, "closed: {closed}, {profile:?}");
         }
+    }
+}
+
+/// An inside stroke along a closed subpath is as wide as the whole path has it: the narrow part of its
+/// profile reaches 3 pt from the hidden segment, and a press 2 pt beside it takes the segment. Where an
+/// open subpath ends the path, the stroke is centered and reaches 1.5 pt.
+#[test]
+fn a_press_beside_a_hidden_segment_goes_by_how_the_whole_path_ends() {
+    let corners = [(479.0, 410.0), (479.0, 490.0), (501.0, 490.0), (501.0, 410.0)].map(|(x, y)| Point::new(x, y));
+    let square = craft_geom::SubPath::polyline(&corners, true);
+    let line = craft_geom::SubPath::polyline(&[Point::new(600.0, 700.0), Point::new(700.0, 700.0)], false);
+    let narrow = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.45, 1.0, 1.0), (0.5, 0.06, 0.06), (1.0, 0.06, 0.06)] };
+    for (subpaths, taken) in [(vec![square.clone()], Some(2)), (vec![square, line], None)] {
+        let count = subpaths.len();
+        let got = hidden_segment_of_path_taken(PathData::new(subpaths), |s| {
+            (s.align, s.profile) = (StrokeAlign::Inside, Some(narrow.clone()));
+        });
+        assert_eq!(got, taken, "{count} subpaths");
     }
 }
 
@@ -3923,7 +3946,7 @@ fn segment_preview_yields_to_corner_widgets_and_ruler_guides() {
     let c = ToolContext { corner_widgets: false, ..cx(&d, &selection, &paint) };
     let mods = Mods { alt: true, cmd: true, ..Mods::default() };
     let mut t = DirectSelectionTool::new(false);
-    assert!(t.segment_edit_at(&ToolContext { guides: false, ..c }, at, mods).is_some());
+    assert!(t.segment_edit_at(&ToolContext { guides_pickable: false, ..c }, at, mods).is_some());
     assert!(t.segment_edit_at(&c, at, mods).is_none(), "the ruler guide takes priority too");
     let actions = t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(mods));
     assert!(matches!(actions.as_slice(), [Action::Exec(cmd, _)] if cmd == "guide.select"), "{actions:?}");
@@ -5303,10 +5326,10 @@ fn a_dragged_handle_and_anchor_land_on_a_locked_ruler_guide() {
         // goes, and how far the anchor dragged from x = 300 to 261 moves.
         for (guides, guides_visible, handle_x, anchor_dx) in [(true, true, 121.0, -40.0), (false, true, 121.0, -40.0), (false, false, 120.0, -39.0)] {
             let state = format!("smart guides {smart_guides}, unlocked {guides}, shown {guides_visible}");
-            let c = ToolContext { smart_guides, guides, guides_visible, ..cx(&arch_d, &whole, &p) };
+            let c = ToolContext { smart_guides, guides_pickable: guides, guides_visible, ..cx(&arch_d, &whole, &p) };
             let (v, _) = drag(&mut DirectSelectionTool::new(false), &c, (100.0, 250.0), (120.0, 240.0), none);
             assert_eq!(v["x"], json!(handle_x), "{state}: {v}");
-            let c = ToolContext { smart_guides, guides, guides_visible, ..cx(&squares, &corner, &p) };
+            let c = ToolContext { smart_guides, guides_pickable: guides, guides_visible, ..cx(&squares, &corner, &p) };
             let (v, _) = drag(&mut DirectSelectionTool::new(false), &c, (300.0, 300.0), (261.0, 240.0), none);
             assert_eq!(v["dx"], json!(anchor_dx), "{state}: {v}");
         }
@@ -6112,7 +6135,7 @@ fn a_lone_anchor_stays_occluded_when_a_stroke_is_the_top_hit() {
         if remove_stroke {
             doc.remove(line).unwrap();
         }
-        let c = ToolContext { guides: true, ..cx(&doc, &selection, &paint) };
+        let c = ToolContext { guides_pickable: true, ..cx(&doc, &selection, &paint) };
         assert!(vectorcraft_doc::hit::hit_test_fill(&doc, at, c.selection_hit_options()).is_none());
         assert_eq!(hovered_anchor(&c, at), Some((lone, at)));
         assert_eq!(DirectSelectionTool::new(false).cursor(&c, at, Mods::default()), Cursor::DirectAnchor);
@@ -6137,13 +6160,13 @@ fn a_guide_keeps_the_real_fill_below_it_in_the_anchor_occlusion_test() {
     *is_guide = true;
     doc.insert(Some(layer), 2, node).unwrap();
     let (selection, paint) = (Selection::default(), paint());
-    let c = ToolContext { guides: true, ..cx(&doc, &selection, &paint) };
+    let c = ToolContext { guides_pickable: true, ..cx(&doc, &selection, &paint) };
     let hit = hit_test(&doc, at, c.selection_hit_options()).unwrap();
     assert_eq!((hit.leaf, hit.kind), (guide, HitKind::Fill));
     assert_eq!(vectorcraft_doc::hit::hit_test_fill(&doc, at, c.selection_hit_options()).unwrap().leaf, fill);
     assert_eq!(hit_anchor(&c, at, c.point_tol()), None, "a real fill covers the anchor in the two-anchor path");
     doc.remove(fill).unwrap();
-    let c = ToolContext { guides: true, ..cx(&doc, &selection, &paint) };
+    let c = ToolContext { guides_pickable: true, ..cx(&doc, &selection, &paint) };
     assert_eq!(hit_anchor(&c, at, c.point_tol()), Some((behind, 0, 0, at)));
 }
 
@@ -6194,10 +6217,10 @@ fn a_locked_guide_anchor_does_not_intercept_a_click_on_the_fill_below_it() {
     let (selection, paint) = (Selection::default(), paint());
     let click = PointerEvent::new(PointerKind::Down, at.x, at.y);
 
-    let locked = ToolContext { guides: false, ..cx(&doc, &selection, &paint) };
+    let locked = ToolContext { guides_pickable: false, ..cx(&doc, &selection, &paint) };
     assert_eq!(hovered_anchor(&locked, at), None);
     assert_eq!(DirectSelectionTool::new(false).pointer(&locked, &click), vec![Action::Exec("select.set".into(), json!({"ids": [fill.0]}))]);
-    let unlocked = ToolContext { guides: true, ..cx(&doc, &selection, &paint) };
+    let unlocked = ToolContext { guides_pickable: true, ..cx(&doc, &selection, &paint) };
     assert_eq!(
         DirectSelectionTool::new(false).pointer(&unlocked, &click),
         vec![Action::Exec("select.anchors".into(), json!({"id": guide.0, "anchors": [[0, 0]], "mode": "set"}))]
@@ -6205,7 +6228,7 @@ fn a_locked_guide_anchor_does_not_intercept_a_click_on_the_fill_below_it() {
 
     let mut selection = selection;
     selection.add(guide);
-    let locked = ToolContext { guides: false, ..cx(&doc, &selection, &paint) };
+    let locked = ToolContext { guides_pickable: false, ..cx(&doc, &selection, &paint) };
     assert_eq!(hovered_anchor(&locked, at), None);
 }
 
@@ -6492,7 +6515,7 @@ fn a_press_on_a_dynamic_instance_passes_over_guides_while_they_cannot_be_picked(
     let (none, p) = (Selection::default(), paint());
     let part = |path: Value| vec![Action::Exec("symbol.instance.selectPart".into(), json!({"id": id.0, "path": path}))];
     let down = |d: &vectorcraft_doc::Document, guides: bool, x: f64, y: f64| {
-        let c = ToolContext { guides, ..cx(d, &none, &p) };
+        let c = ToolContext { guides_pickable: guides, ..cx(d, &none, &p) };
         DirectSelectionTool::new(false).pointer(&c, &PointerEvent::new(PointerKind::Down, x, y))
     };
     assert_eq!(down(&d, false, 305.0, 305.0), part(json!([0])), "guides off: the square beneath");
@@ -6639,7 +6662,7 @@ fn a_marquee_skips_the_anchors_and_segments_of_guides_that_cannot_be_picked() {
     }
     let (s, p) = (Selection::default(), paint());
     let marquee = |guides: bool, from: (f64, f64), to: (f64, f64)| {
-        let cx = ToolContext { guides, ..cx(&d, &s, &p) };
+        let cx = ToolContext { guides_pickable: guides, ..cx(&d, &s, &p) };
         let mut t = DirectSelectionTool::new(false);
         t.pointer(&cx, &PointerEvent::new(PointerKind::Down, from.0, from.1));
         t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, to.0, to.1));

@@ -13,7 +13,8 @@
 //!   Letters and roman numerals past 3,999 are digits ([`NumberStyle::format`]).
 //! - These rules are VectorCraft's own, the first three with a warning: numbers in a format
 //!   VectorCraft doesn't have are written 1, 2, 3 or i, ii, iii; numbers that restart on each page
-//!   restart at each section; settings that can't be read are the default ones, and restarts of the
+//!   restart at each section, with the warning only when an earlier note can be on the page of a later
+//!   one; settings that can't be read are the default ones, and restarts of the
 //!   Dop are left out when the places of the sections can't be read; and a starting number of 0 in the
 //!   Dop is 1. One of 0 in a section is 0, in digits in every format.
 
@@ -101,21 +102,25 @@ pub(super) struct Rule {
     pub(super) start: u16,
     /// The numbers restart on each page.
     pub(super) paged: bool,
+    /// The section, and the last one up to it that is known to start a page ([`Sections::pages`]).
+    pub(super) section: usize,
+    pub(super) page: usize,
     /// The section the notes are counted from: this one, or the last one before it whose numbers
     /// restart.
     pub(super) from: usize,
 }
 
 /// The rules of the sections for the notes that are numbered in `default` when their format is one
-/// VectorCraft doesn't have; `numbers` are the sections' own.
-fn rules(default: NumberStyle, numbers: impl Iterator<Item = Numbers>) -> Vec<Rule> {
+/// VectorCraft doesn't have; `numbers` are the sections' own, each with its [`Rule::page`].
+fn rules(default: NumberStyle, numbers: impl Iterator<Item = (Numbers, usize)>) -> Vec<Rule> {
     let mut from = 0;
-    let rule = |(section, n): (usize, Numbers)| {
+    let rule = |(section, (n, page)): (usize, (Numbers, usize))| {
         if n.restart != Restart::Never {
             from = section;
         }
         let style = style(n.format);
-        Rule { style: style.unwrap_or(default), replaced: style.is_none(), start: n.start, paged: n.restart == Restart::Page, from }
+        let paged = n.restart == Restart::Page;
+        Rule { style: style.unwrap_or(default), replaced: style.is_none(), start: n.start, paged, section, page, from }
     };
     numbers.enumerate().map(rule).collect()
 }
@@ -123,6 +128,18 @@ fn rules(default: NumberStyle, numbers: impl Iterator<Item = Numbers>) -> Vec<Ru
 /// Do the sections of the document give the numbers of its notes, and not its Dop?
 pub(super) fn by_section(fib: &Fib) -> bool {
     fib.nfib > DOP_NFIB
+}
+
+/// How the Dop of the document, whose tables are in the stream `table`, numbers the footnotes and the
+/// endnotes; None when it can't be read.
+fn document_numbers(table: &[u8], fib: &Fib, cmd: &str) -> Option<[Numbers; 2]> {
+    fib.part(table, DOP, cmd).ok()?.map_or(Some(DEFAULTS), dop_numbers)
+}
+
+/// Does the Dop of a document that takes the numbers from it have notes of some kind restart on each
+/// page?
+pub(super) fn paged_by_document(table: &[u8], fib: &Fib, cmd: &str) -> bool {
+    !by_section(fib) && document_numbers(table, fib, cmd).is_some_and(|kinds| kinds.iter().any(|n| n.restart == Restart::Page))
 }
 
 /// How a document numbers its notes.
@@ -143,10 +160,7 @@ impl<'a> Numbering<'a> {
         let (dop, damaged) = if by_section(fib) {
             (None, false)
         } else {
-            let numbers = match fib.part(table, DOP, cmd) {
-                Ok(dop) => dop.map_or(Some(DEFAULTS), dop_numbers),
-                Err(_) => None,
-            };
+            let numbers = document_numbers(table, fib, cmd);
             (Some(numbers.unwrap_or(DEFAULTS)), numbers.is_none())
         };
         let [footnotes, endnotes] = STYLES;
@@ -161,17 +175,18 @@ impl<'a> Numbering<'a> {
                     (list.iter().map(|s| s.numbers).collect(), list.iter().any(|s| s.cut_short))
                 }
             };
-            Some((starts, numbers, lost))
+            Some((starts, numbers, s.pages(starts.len()), lost))
         });
-        if let Some((starts, numbers, lost)) = known {
-            let rules = [rules(footnotes, numbers.iter().map(|[n, _]| *n)), rules(endnotes, numbers.iter().map(|[_, n]| *n))];
+        if let Some((starts, numbers, pages, lost)) = known {
+            let placed = || numbers.iter().zip(pages.iter().copied());
+            let rules = [rules(footnotes, placed().map(|([n, _], page)| (*n, page))), rules(endnotes, placed().map(|([_, n], page)| (*n, page)))];
             return Self { starts, rules, unread: [damaged || lost; 2] };
         }
         // The whole text is one section. The Dop's numbers need the sections only to restart.
         let numbers = dop.unwrap_or(DEFAULTS);
         let lost = sections::has_list(table, fib, cmd);
         let unread = numbers.map(|n| damaged || (lost && (dop.is_none() || n.restart != Restart::Never)));
-        let [f, e] = numbers.map(std::iter::once);
+        let [f, e] = numbers.map(|n| std::iter::once((n, 0)));
         Self { starts: &[], rules: [rules(footnotes, f), rules(endnotes, e)], unread }
     }
 

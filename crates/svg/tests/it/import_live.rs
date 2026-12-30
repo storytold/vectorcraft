@@ -1168,7 +1168,8 @@ fn a_blur_that_is_not_drawn_leaves_the_feather_around_it_alone() {
     assert!(differ > 0, "the compound path's own blur is drawn");
 }
 
-/// A Feather over a pattern whose art is blurred fades by raw alpha, which keeps the art's halo faint.
+/// A Feather on a fill whose pattern has blurred art fades by raw alpha, which keeps the art's halo faint.
+/// One on the whole object starts at its outline.
 #[test]
 fn feather_sees_blur_in_the_art_of_a_pattern() {
     let fx = |id: &str| Effect { id: id.into(), params: json!({"radius": 8.0}), visible: true };
@@ -1186,7 +1187,9 @@ fn feather_sees_blur_in_the_art_of_a_pattern() {
             effects.push(fx("stylize.feather"));
             d.insert(Some(d.layers[0].id), 0, n).unwrap();
             let svg = export(&d, &ExportOptions::default());
-            assert_eq!(svg.contains(r#"result="shape""#), !blurred, "{on_fill}: {svg}");
+            // The Feather of the object starts at its outline instead.
+            assert_eq!(svg.contains(r#"result="shape""#), !(blurred && on_fill), "{on_fill}: {svg}");
+            assert_eq!(svg.contains("data-vc-outlined"), blurred && !on_fill, "{on_fill}: {svg}");
         }
     }
 }
@@ -1261,8 +1264,9 @@ fn an_inner_glow_uses_only_the_drawn_brush_tiles() {
     }
 }
 
+/// A Feather on an object with a shadow or an Outer Glow in its art starts at the outline of the object.
 #[test]
-fn feather_uses_raw_alpha_over_a_shadow_or_outer_glow_in_the_art() {
+fn a_feather_over_a_shadow_or_outer_glow_in_the_art_starts_at_the_outline() {
     let fx = |id: &str, params| Effect { id: id.into(), params, visible: true };
     let halos = [75.0, 0.0].into_iter().flat_map(|opacity| {
         let shadow = fx("stylize.dropShadow", json!({"blur": 4.0, "x": 8.0, "opacity": opacity}));
@@ -1276,6 +1280,8 @@ fn feather_uses_raw_alpha_over_a_shadow_or_outer_glow_in_the_art() {
                 shapes::rectangle(Rect::new(50.0, 30.0, 150.0, 90.0)),
                 Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0),
             );
+            // A stroke past the path has the Feather start at the path instead.
+            n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Inside;
             match where_ {
                 "fill" => n.appearance.fill_mut().unwrap().effects.push(halo.clone()),
                 "stroke" => n.appearance.stroke_mut().unwrap().effects.push(halo.clone()),
@@ -1290,15 +1296,15 @@ fn feather_uses_raw_alpha_over_a_shadow_or_outer_glow_in_the_art() {
             let svg = export(&d, &ExportOptions::default());
             // After the object's own shadow or glow, the Feather fades the outline of all that it painted.
             // One at zero opacity paints nothing.
-            let solid = where_ == "object" || opacity == 0.0;
-            assert_eq!(svg.contains(r#"<feComposite in="f" in2="SourceAlpha" operator="in"/>"#), !solid, "{where_}, {opacity}: {svg}");
-            assert_eq!(svg.contains(r#"result="shape""#), solid, "{where_}, {opacity}: {svg}");
+            let outlined = where_ != "object" && opacity > 0.0;
+            assert_eq!(svg.contains("data-vc-outlined"), outlined, "{where_}, {opacity}: {svg}");
+            assert!(svg.contains(r#"result="shape""#), "{where_}, {opacity}: {svg}");
         }
     }
 }
 
-/// A blur in an inline graphic counts as one in the type that holds it: a Feather on the type is written
-/// as over any other blur in its object, and not when the graphic has none.
+/// A blur in an inline graphic counts as one in the type that holds it: a Feather on the type starts at
+/// its outline, as over any other blur in its object, and not when the graphic has none.
 #[test]
 fn a_feather_on_type_sees_the_blur_of_its_inline_graphics() {
     use vectorcraft_doc::{CharStyle, InlineArt, NodeId, Symbol, TextObject, TextRun};
@@ -1316,8 +1322,8 @@ fn a_feather_on_type_sees_the_blur_of_its_inline_graphics() {
         export(&d, &ExportOptions::default())
     };
     let (sharp, blurred) = (written(0.0), written(8.0));
-    assert!(sharp.contains("slope=\"255\""), "a solid silhouette: {sharp}");
-    assert!(!blurred.contains("slope=\"255\""), "the blur's halo isn't made solid: {blurred}");
+    assert!(!sharp.contains("data-vc-outlined"), "the silhouette of the type: {sharp}");
+    assert!(blurred.contains("data-vc-outlined"), "the blur's halo isn't made solid: {blurred}");
 }
 
 /// A Feather fades to nothing at the object's outline and an Inner Glow from the edge is strongest
@@ -1864,15 +1870,16 @@ fn filters_follow_only_the_art_that_is_drawn() {
         n.extras_mut().mask = mask;
         n
     };
-    // Whether the Feather sees a blur, and the gain of the Inner Glow.
-    for (what, n, soft, gain) in [
+    // Whether both start at the outline of the object, and the gain of the Inner Glow.
+    for (what, n, outlined, gain) in [
         ("an opaque pattern", square(100, pattern("Plain"), 1.0), false, None),
         ("a translucent pattern", square(100, pattern("Faint"), 1.0), false, Some("255")),
         ("a translucent pattern in a pattern", square(100, pattern("Faint outer"), 1.0), false, Some("255")),
         ("a blurred pattern in a pattern", square(100, pattern("Soft outer"), 1.0), true, None),
-        ("a blurred pattern that brush art leaves out", brushed(pattern("Soft"), 1.0), false, None),
-        ("a translucent gradient that brush art leaves out", brushed(even_gradient(0.5), 1.0), false, None),
-        ("translucent brush art", brushed(even_gradient(1.0), 0.5), false, Some("255")),
+        // Brush art paints past the path, so its opacity and what it leaves out don't count.
+        ("a blurred pattern that brush art leaves out", brushed(pattern("Soft"), 1.0), true, None),
+        ("a translucent gradient that brush art leaves out", brushed(even_gradient(0.5), 1.0), true, None),
+        ("translucent brush art", brushed(even_gradient(1.0), 0.5), true, None),
         ("a blurred clipping path that paints nothing", clipped(Paint::None), false, None),
         ("a blurred clipping path with a fill", clipped(black()), true, None),
         ("a masked member", masked(None), false, Some("255")),
@@ -1880,7 +1887,7 @@ fn filters_follow_only_the_art_that_is_drawn() {
         ("a member whose mask has a black shadow", masked(Some(shadow)), false, Some("255")),
         ("a blurred mask on the object itself", own_mask, false, Some("2")),
         ("a member with an SVG filter that blurs", member(svg_blur), true, None),
-        ("a member with an SVG filter that doesn't blur", member(svg_move), false, None),
+        ("a member with an SVG filter that moves it", member(svg_move), true, None),
         ("a symbol with a fill at no opacity", instance("Clear fill"), false, None),
         ("a translucent symbol", instance("Faint"), false, Some("255")),
         ("a gradient whose opacity rounds to zero", two_fills, false, Some("2")),
@@ -1893,15 +1900,16 @@ fn filters_follow_only_the_art_that_is_drawn() {
             export(&d, &ExportOptions::default())
         };
         let feather = written(fx("stylize.feather", json!({"radius": 8.0})));
-        assert_eq!(feather.contains(r#"result="shape""#), !soft, "{what}: {feather}");
+        assert_eq!(feather.contains("data-vc-outlined"), outlined, "{what}: {feather}");
         let glow = written(fx("stylize.innerGlow", json!({"blur": 8.0})));
+        assert_eq!(glow.contains("data-vc-outlined"), outlined, "{what}: {glow}");
         assert_eq!(glow_gains(&glow), gain.into_iter().collect::<Vec<_>>(), "{what}: {glow}");
     }
 }
 
-/// A blur beside opaque art changes the filter of a Feather on their group only when the file draws
-/// something blurred: not a path whose gradient is clear all over, nor art that a clipping path without
-/// an area hides. Translucent art hidden like that doesn't change the filter of an Inner Glow.
+/// Beside opaque art, a blur has the Feather and the Inner Glow of their group start at its outline only
+/// when the file draws something blurred: not a path whose gradient is clear all over, nor art that a
+/// clipping path without an area hides. Translucent art hidden like that doesn't change them either.
 #[test]
 fn a_blur_that_draws_nothing_leaves_the_feather_and_the_glow_alone() {
     use vectorcraft_doc::NodeId;
@@ -1936,8 +1944,8 @@ fn a_blur_that_draws_nothing_leaves_the_feather_and_the_glow_alone() {
         Node::new(NodeId(98), NodeKind::Group { children: vec![clip.into(), member.into()], clip: true })
     };
     let line = Rect::new(50.0, 20.0, 50.0, 100.0);
-    // Whether the Feather sees a blur.
-    for (what, n, soft) in [
+    // Whether both start at the outline of the group.
+    for (what, n, outlined) in [
         ("a blurred path", on_path(black(), blur()), true),
         ("a blurred path with a clear gradient", on_path(even_gradient(0.0), blur()), false),
         ("a blurred path without paint", on_path(Paint::None, blur()), false),
@@ -1958,8 +1966,9 @@ fn a_blur_that_draws_nothing_leaves_the_feather_and_the_glow_alone() {
             export(&d, &ExportOptions::default())
         };
         let feather = written(fx("stylize.feather", json!({"radius": 8.0})));
-        assert_eq!(feather.contains(r#"result="shape""#), !soft, "{what}: {feather}");
+        assert_eq!(feather.contains("data-vc-outlined"), outlined, "{what}: {feather}");
         let glow = written(fx("stylize.innerGlow", json!({"blur": 8.0})));
+        assert_eq!(glow.contains("data-vc-outlined"), outlined, "{what}: {glow}");
         assert_eq!(glow_gains(&glow), Vec::<&str>::new(), "{what}: {glow}");
     }
 }
@@ -1989,7 +1998,7 @@ fn a_feather_on_type_leaves_out_what_is_past_its_frame() {
             n.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 8.0}), visible: true });
             d.insert(Some(d.layers[0].id), 0, n).unwrap();
             let svg = export(&d, &ExportOptions::default());
-            assert_eq!(svg.contains(r#"result="shape""#), !drawn, "a frame {height} pt tall, a graphic: {graphic}: {svg}");
+            assert_eq!(svg.contains("data-vc-outlined"), drawn, "a frame {height} pt tall, a graphic: {graphic}: {svg}");
         }
     }
 }
@@ -2040,15 +2049,16 @@ fn exported_inner_glows_follow_the_shape_of_other_faint_art() {
     let mut clear_stroke = square(0.5);
     let stroke = vectorcraft_doc::StrokeLayer::new(Paint::Gradient(Box::new(clear)), 2.0);
     clear_stroke.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+    // The gain of the glow, or `None` for one that starts at the path.
     for (what, n, gain) in [
-        ("a gradient drawn as an image", dithered, "255"),
-        ("a group", faint_group, "4"),
-        ("a fill and a stroke", stroked, "4"),
-        ("a stroke outside its path", outside, "4"),
-        ("a gradient", faded(0.5), "2"),
-        ("a gradient that fades out", faded(0.0), "255"),
-        ("a transparent gradient fill", clear_fill, "2"),
-        ("a transparent gradient stroke", clear_stroke, "2"),
+        ("a gradient drawn as an image", dithered, Some("255")),
+        ("a group", faint_group, Some("4")),
+        ("a fill and a stroke", stroked, None),
+        ("a stroke outside its path", outside, None),
+        ("a gradient", faded(0.5), Some("2")),
+        ("a gradient that fades out", faded(0.0), Some("255")),
+        ("a transparent gradient fill", clear_fill, Some("2")),
+        ("a transparent gradient stroke", clear_stroke, Some("2")),
     ] {
         for source in ["edge", "center"] {
             let glow = Effect {
@@ -2062,7 +2072,7 @@ fn exported_inner_glows_follow_the_shape_of_other_faint_art() {
             n.appearance.effects = vec![glow.clone()];
             d.insert(Some(d.layers[0].id), 0, n).unwrap();
             let svg = export(&d, &ExportOptions::default());
-            assert_eq!(glow_gains(&svg), [gain], "{what}: {svg}");
+            assert_eq!(glow_gains(&svg), gain.into_iter().collect::<Vec<_>>(), "{what}: {svg}");
             let (canvas, exported) = (render_artboard(&d), resvg_render(&svg, 200, 120));
             for x in 60..140 {
                 let (c, e) = (canvas.over_white(x, 60), exported.over_white(x, 60));

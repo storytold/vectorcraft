@@ -18,7 +18,7 @@
 //!   are separated by tabs and each row (a table terminating mark) is a paragraph; of merged cells,
 //!   only the first gives its text ([`merged`]). Tabs are tabs,
 //!   and U+001E and U+001F are the nonbreaking and optional hyphens. Of a field (U+0013, U+0014 and
-//!   U+0015), its result is read.
+//!   U+0015), its result is read ([`fields`]).
 //! - Text boxes: the text of the main text's text boxes is placed after the main text, box after
 //!   box in the order of their anchors, each from a new paragraph and without blank paragraphs at
 //!   its end ([`boxes`]). A text box anchored in hidden or deleted text or in a field's
@@ -62,8 +62,10 @@
 //! - Paragraph formatting: alignment (`sprmPJc80`, then `sprmPJc`: start and end follow the
 //!   direction, and the kashida alignments are justified with Short, Medium or Long kashidas), the
 //!   left and right indents (the physical ones Word 97 writes, unless the logical ones later
-//!   versions write are given), first-line indent, space before and after, and direction
-//!   (`sprmPFBiDi`).
+//!   versions write are given), what `sprmPNest80` adds to the left indent or `sprmPNest` to the start
+//!   one (§2.6.2; as in the older specification, the sum is 0 or more), first-line indent, space before
+//!   and after, and direction (`sprmPFBiDi`). Properties too long for a property page are read from the
+//!   `Data` stream ([`papx`]).
 //! - Formatting is resolved as "Determining Formatting Properties" describes: the style sheet's
 //!   default font and 10 pt, then the paragraph style (STSH, §2.9.271) and the styles it is based
 //!   on, then the run's character style (`sprmCIstd`) and the styles it is based on, then the
@@ -75,20 +77,26 @@
 //!   §2.4.6.2). They may also change the paragraph's style (`sprmPIstd`, `sprmPIstdPermute`,
 //!   `sprmPIncLvl`) or the text's (`sprmCIstdPermute`), and give text back the formatting of its
 //!   paragraph's style (`sprmCMajority`). A Prm1 that names no list of the Clx changes nothing.
-//!
+//! - Properties of pieces that only the older specification of the format has
+//!   (<https://download.microsoft.com/download/0/b/e/0be8bdd7-e5e8-422a-abfd-4342ed7ad886/word97-2007binaryfileformat(doc)specification.pdf>)
+//!   are read as it says: `sprmCHpsNew50`, `sprmCHpsInc1`, `sprmCMajority50`, the size and the position of
+//!   `sprmCSizePos`, and the position of `sprmCHpsPosAdj`. The number of font levels in `sprmCSizePos` and
+//!   `sprmCHpsInc`, and the level that a change of the position adds or takes, are not read: they are
+//!   places in a list of font sizes that the specification doesn't give.
 //! - Pictures ([`pictures`]): an inline picture (U+0001 with `sprmCFSpec` and `sprmCPicLocation`) is
 //!   an inline graphic where it is in the text, and so is the picture an embedded object shows. A
 //!   floating picture ([`floating`]) is one where its anchor (U+0008) is, and so are the pictures of a
 //!   group of shapes and one that fills a shape.
 //!
 //! Hidden text, deleted revisions, field instructions, drawn shapes, symbols that can't be read,
-//! comment references and the comments are left out. The reply's warnings name the kinds of content that were left out or changed: drawn shapes,
-//! floating shapes that can't be read, symbols that can't be read, text that names a symbol but isn't
-//! marked as one, fields, fields left out (no result, or nested too deep), text boxes, notes, note
-//! numbers that differ from the document's, headers and footers, comments, tracked changes and
-//! tables, and the pictures left out for each reason. Each warning comes once; content of one kind
-//! that was partly placed and partly left out has a warning for each. The headers and footers of more
-//! than 100,000 sections are left out as ones that can't be read are. A stream larger than
+//! comment references and the comments are left out. The reply's warnings name the kinds of content that
+//! were left out or changed: drawn shapes, floating shapes that can't be read, paragraph formatting that
+//! can't be read, symbols that can't be read, text that names a symbol but isn't marked as one, fields,
+//! fields left out (no result, or nested too deep), text boxes, notes, note numbers that differ
+//! from the document's, headers and footers, comments, tracked changes and tables, and the pictures left
+//! out for each reason. Each warning comes once; content of one kind that was partly placed and partly
+//! left out has a warning for each. The headers and footers of more than 100,000 sections are left out
+//! as ones that can't be read are. A stream larger than
 //! [`MAX_STREAM`] bytes (the `Data` stream, which holds the inline pictures, has the limits of the
 //! pictures instead), a main text, text boxes, notes, headers and footers that together are longer
 //! than [`text::MAX_TEXT`] characters, more than [`MAX_PIECES`] pieces or [`MAX_PAGES`] property
@@ -106,6 +114,7 @@
 //! the sections when they go past the limit, and covered table cells keep their text.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use craft_cfb::CompoundFile;
 use vectorcraft_doc::source::{Source as FileSource, SourceError};
@@ -121,13 +130,17 @@ use super::text::{self, Story};
 use super::{DOC_EXTS, EngineError, Format, Paint, Result, bad, extension};
 
 mod boxes;
+mod fields;
 mod floating;
 mod headers;
 mod merged;
 mod notes;
 mod numbers;
+mod papx;
 mod pictures;
 mod sections;
+
+use fields::Begun;
 
 /// Word 97-2003 documents as `file.place` reports them.
 pub const FORMAT: Format = Format {
@@ -170,6 +183,8 @@ const MAX_PRCS: usize = 0x8000;
 const MAX_FIELDS: usize = 64;
 /// `istdBase` of a style that is based on none.
 const NO_STYLE: u16 = 0x0FFF;
+/// The largest size of text, in half points.
+const MAX_HALF_POINTS: u16 = 3276;
 /// The istd of the default character style, which text naming no character style has.
 const DEFAULT_CHARACTER_STYLE: u16 = 10;
 
@@ -240,7 +255,11 @@ fn import_streams(file: CompoundFile<'_>, allowed: Limits, readers: Readers, cmd
     let mut notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, &mut stored, cmd)?;
     let numbered = notes::any_automatic(&notes);
     let [_, headers, ..] = fib.stories;
-    let needed = sections::Needed { notes: numbered && numbers::by_section(&fib), headers: headers > 0 && headers::has_list(&table, &fib, cmd) };
+    let needed = sections::Needed {
+        notes: numbered && numbers::by_section(&fib),
+        headers: headers > 0 && headers::has_list(&table, &fib, cmd),
+        pages: numbered && numbers::paged_by_document(&table, &fib, cmd),
+    };
     let sections = if numbered || needed.headers { sections::read((&wd, &table), &fib, needed, &mut prl_left, cmd)? } else { None };
     notes::set_rules(&mut notes, &numbers::Numbering::of(&table, &fib, sections.as_ref(), cmd));
     let headers = headers::append(&mut text, (&wd, &table), &pieces, &fib, sections.as_ref(), &mut stored, cmd)?;
@@ -255,9 +274,9 @@ fn import_streams(file: CompoundFile<'_>, allowed: Limits, readers: Readers, cmd
         Some(plc) => runs(&wd, plc, Fkp::Chpx, &mut prl_left, cmd)?,
         None => vec![],
     };
-    let papx = match fib.part(&table, PLCF_BTE_PAPX, cmd)? {
-        Some(plc) => runs(&wd, plc, Fkp::Papx, &mut prl_left, cmd)?,
-        None => vec![],
+    let (papx, unread_formatting) = match fib.part(&table, PLCF_BTE_PAPX, cmd)? {
+        Some(plc) => papx::read((&wd, plc), &file, &mut prl_left, cmd)?,
+        None => (vec![], false),
     };
     let sheet = match fib.part(&table, STSHF, cmd)? {
         Some(stsh) => Sheet::read(stsh, &mut prl_left, cmd)?,
@@ -268,6 +287,7 @@ fn import_streams(file: CompoundFile<'_>, allowed: Limits, readers: Readers, cmd
         None => vec![],
     };
     let mut r = Reader::new(&sheet, &fonts, &modifiers);
+    r.seen.unread_formatting = unread_formatting;
     let boxes = [boxes, header_boxes];
     r.seen.unread_boxes = boxes.each_ref().map(Option::is_none);
     r.boxes = boxes.map(Option::unwrap_or_default);
@@ -504,9 +524,9 @@ struct Modifier {
     /// The character properties, when they are the same for any text.
     chars: Direct,
     /// The whole list, when what it does to text depends on the text's formatting
-    /// (`sprmCIstdPermute`, `sprmCMajority`) or on the style sheet (a character style replaces one
-    /// listed before it, or keeps a flag listed before it that takes or reverses the value of the
-    /// text's own style); else empty.
+    /// (`sprmCIstdPermute`, `sprmCMajority`, `sprmCMajority50`, `sprmCHpsInc1`) or on the style sheet
+    /// (a character style replaces one listed before it, or keeps a flag listed before it that takes or
+    /// reverses the value of the text's own style); else empty.
     listed: Vec<u8>,
 }
 
@@ -517,7 +537,7 @@ impl Modifier {
         let (mut listed, mut chars, sheet) = (false, Direct::default(), Sheet::default());
         each_prl(grpprl, |sprm, op| {
             let style = matches!(sprm, 0x4A30 | 0x2A33);
-            listed |= matches!(sprm, 0xCA31 | 0xCA47) || (style && chars.asks_style());
+            listed |= matches!(sprm, 0xCA31 | 0xCA47 | 0xCA4A | 0xCA4C) || (style && chars.asks_style());
             // Until it is listed it replaces no style of its own, so no style is looked up.
             chars.set(sprm, op, &sheet);
             // sgc 1: a paragraph property.
@@ -551,6 +571,27 @@ fn permuted(op: &[u8], istd: u16) -> Option<u16> {
         return None;
     }
     u16_at(op, 5 + 2 * usize::from(istd - first))
+}
+
+/// The style that the paragraph property `sprm` with operand `op` gives a paragraph in style `istd`
+/// (`sprmPIstd`, `sprmPIstdPermute`), which replaces the formatting listed before it; None when it gives
+/// none.
+fn style_given(sprm: u16, op: &[u8], istd: u16) -> Option<u16> {
+    match sprm {
+        0x4600 => u16_at(op, 0),
+        0xC601 => permuted(op, istd),
+        _ => None,
+    }
+}
+
+/// The style that a `sprmPIncLvl` with operand `op` puts under the formatting of a paragraph in style
+/// `istd`: another heading level for a heading.
+fn incremented(op: &[u8], istd: u16) -> u16 {
+    if !(1..=9).contains(&istd) {
+        return istd;
+    }
+    let by = op.first().map_or(0, |&by| i16::from(by as i8));
+    istd.saturating_add_signed(by).clamp(1, 9)
 }
 
 /// A character of the text: the character, the file position of its bytes, their number, and its
@@ -642,8 +683,28 @@ struct Run<'a> {
     end: u32,
     /// The paragraph style (Papx only).
     istd: u16,
-    /// The properties, in their property page.
-    grpprl: &'a [u8],
+    /// The properties, in their property page, or from the `Data` stream ([`papx`]).
+    grpprl: Cow<'a, [u8]>,
+}
+
+impl Run<'_> {
+    /// Counts the bytes from the `Data` stream that [`Reader::modified`] applies again when the
+    /// piece's properties change the heading level without giving a style.
+    fn reapplied(&self, grpprl: &[u8]) -> usize {
+        let Cow::Owned(list) = &self.grpprl else { return 0 };
+        if !(1..=9).contains(&self.istd) {
+            return 0;
+        }
+        let (mut istd, mut given) = (self.istd, false);
+        each_prl(grpprl, |sprm, op| {
+            if let Some(to) = style_given(sprm, op, istd) {
+                (istd, given) = (to, true);
+            } else if sprm == 0x2602 {
+                istd = incremented(op, istd);
+            }
+        });
+        if !given && istd != self.istd { list.len() } else { 0 }
+    }
 }
 
 /// The runs of the property pages the bin table `plc` (PlcBteChpx or PlcBtePapx) points to, in
@@ -720,7 +781,7 @@ fn page_runs<'a>(page: &'a [u8], kind: Fkp, out: &mut Vec<Run<'a>>) -> Option<()
         if end <= start {
             return None;
         }
-        out.push(Run { start, end, istd, grpprl });
+        out.push(Run { start, end, istd, grpprl: Cow::Borrowed(grpprl) });
     }
     Some(())
 }
@@ -760,6 +821,11 @@ thread_local! {
 /// Calls `f` with each Prl of `grpprl`: its sprm and its operand. False when the list is cut short: its
 /// last Prl has no whole operand and is not zero bytes that fill the list up.
 fn each_prl(grpprl: &[u8], mut f: impl FnMut(u16, &[u8])) -> bool {
+    each_prl_at(grpprl, |_, sprm, op| f(sprm, op))
+}
+
+/// [`each_prl`], with the bytes of `grpprl` that each Prl takes.
+fn each_prl_at(grpprl: &[u8], mut f: impl FnMut(Range<usize>, u16, &[u8])) -> bool {
     let mut at = 0;
     while let Some(sprm) = u16_at(grpprl, at) {
         #[cfg(any(test, feature = "test-access"))]
@@ -768,7 +834,7 @@ fn each_prl(grpprl: &[u8], mut f: impl FnMut(u16, &[u8])) -> bool {
         let Some((n, op)) = operand_len(sprm, rest).and_then(|n| Some((n, rest.get(..n)?))) else { break };
         // A variable operand's bytes follow its size.
         let op = if sprm >> 13 == 6 && !matches!(sprm, 0xD608 | 0xC615) { op.get(1..).unwrap_or_default() } else { op };
-        f(sprm, op);
+        f(at..at + 2 + n, sprm, op);
         at += 2 + n;
     }
     grpprl.iter().skip(at).all(|b| *b == 0)
@@ -1180,8 +1246,19 @@ impl CharsChange {
             0x2A53 => toggle(&mut self.dstrike),
             0x2A3E => self.underline = byte.or(self.underline),
             0x2A42 => self.color = Some(byte.and_then(|i| usize::from(i).checked_sub(1)).and_then(|i| ICO.get(i)).copied()),
-            0x4A43 => self.half_points = word.filter(|v| (2..=3276).contains(v)).or(self.half_points),
+            // sprmCHps, and Word 97's sprmCHpsNew50.
+            0x4A43 | 0xCA49 => self.half_points = word.filter(|v| (2..=MAX_HALF_POINTS).contains(v)).or(self.half_points),
             0x4845 => self.shift = word.map(|v| v as i16).or(self.shift),
+            // Word 97's sprmCHpsPosAdj.
+            0x2A46 => self.shift = byte.map(|v| i16::from(v as i8)).or(self.shift),
+            // Word 97's sprmCSizePos: a size, or 0 for none, a number of font levels, and a position in
+            // half points, or 0x80 for none.
+            0xEA3F => {
+                if let [size, _, position] = *op {
+                    self.half_points = Some(u16::from(size)).filter(|v| *v >= 2).or(self.half_points);
+                    self.shift = Some(position).filter(|v| *v != 0x80).map(|v| i16::from(v as i8)).or(self.shift);
+                }
+            }
             0x2A48 => {
                 self.script = Some(match byte {
                     Some(1) => Script::Super,
@@ -1352,6 +1429,10 @@ struct Para {
     set_at: [u32; 4],
     /// The indent properties applied so far.
     applied: u32,
+    /// What `sprmPNest80` adds to the physical left indent, and `sprmPNest` to the logical start one.
+    /// The second holds instead of the first.
+    nest80: Option<i32>,
+    nest: Option<i32>,
     first: i16,
     before: u16,
     after: u16,
@@ -1408,6 +1489,12 @@ impl Para {
                     *at = self.applied;
                 }
             }
+            0x4610 | 0x465F => {
+                let nest = if sprm == 0x4610 { &mut self.nest80 } else { &mut self.nest };
+                if let Some(by) = word {
+                    *nest = Some(nest.unwrap_or_default().saturating_add(i32::from(by as i16)));
+                }
+            }
             0x8411 | 0x8460 => self.first = word.map_or(self.first, |v| v as i16),
             0xA413 => self.before = word.unwrap_or(self.before),
             0xA414 => self.after = word.unwrap_or(self.after),
@@ -1430,6 +1517,13 @@ impl Para {
         };
         let (start, end) = (side((self.start, start_at), physical_start), side((self.end, end_at), physical_end));
         let (left, right) = if rtl { (end, start) } else { (start, end) };
+        // An indent that was added to is 0 or more.
+        let nested = |indent: i16, by: Option<i32>| by.map_or(i32::from(indent), |by| by.saturating_add(i32::from(indent)).max(0));
+        let (left, right) = match (self.nest, rtl) {
+            (None, _) => (nested(left, self.nest80), i32::from(right)),
+            (by, false) => (nested(left, by), i32::from(right)),
+            (by, true) => (i32::from(left), nested(right, by)),
+        };
         let points = |v: f64| (v / 20.0).clamp(-1296.0, 1296.0);
         ParaStyle {
             justify: match self.align {
@@ -1458,6 +1552,8 @@ impl Para {
 /// The kinds of content a warning names.
 #[derive(Clone, Copy, Default)]
 struct Seen {
+    /// Paragraph formatting in the `Data` stream that could not be read.
+    unread_formatting: bool,
     /// Symbols that could not be read.
     symbols: bool,
     /// Text that names a symbol but isn't marked as one.
@@ -1541,15 +1637,8 @@ struct Reader<'a> {
     cell_tab: bool,
     /// The cells of the story being read that merged cells cover.
     cells: merged::Cells,
-    /// The fields open: true while their instructions are being read.
-    fields: Vec<bool>,
-    /// The fields of `fields` whose instructions are being read.
-    in_instructions: usize,
-    /// The start of the outermost of those fields, where a note's reference can be: the note is shown
-    /// once the field has a result.
-    field_start: Option<usize>,
-    /// Fields begun past [`MAX_FIELDS`] and not yet ended.
-    field_overflow: usize,
+    /// The fields of the story being read.
+    fields: fields::Fields,
     /// The text, in runs of one character formatting; paragraphs end with `\n`.
     spans: Vec<(String, Chars)>,
     /// The bytes of text in `spans`.
@@ -1591,10 +1680,7 @@ impl<'a> Reader<'a> {
             cell_end: None,
             cell_tab: false,
             cells: merged::Cells::default(),
-            fields: vec![],
-            in_instructions: 0,
-            field_start: None,
-            field_overflow: 0,
+            fields: fields::Fields::default(),
             spans: vec![],
             len: 0,
             blank_from: Some(0),
@@ -1647,6 +1733,7 @@ impl<'a> Reader<'a> {
             };
             if !left_out {
                 self.find_covered_cells(text, start..story_end, chpx, papx, ends);
+                self.find_fields(text, start..story_end, chpx, papx, ends);
             }
             let end = text.get(start..story_end).and_then(|rest| rest.iter().position(ends)).map_or(story_end, |at| start + at + 1);
             let segment = text.get(start..end).unwrap_or_default();
@@ -1675,6 +1762,7 @@ impl<'a> Reader<'a> {
             };
             if let Some(m) = self.modifier(mark_prm).filter(|m| !m.para.is_empty()) {
                 spend(prl_left, m.para.len(), cmd)?;
+                spend(prl_left, own.map_or(0, |r| r.reapplied(&m.para)), cmd)?;
                 (para, base) = self.modified(own, para, base, &m.para);
             }
             self.para = para;
@@ -1685,7 +1773,7 @@ impl<'a> Reader<'a> {
                     Some((last, chars)) if last == key => chars,
                     _ => {
                         let own = match key.0.and_then(|i| Some((chpx.get(i)?, directs.get_mut(i)?))) {
-                            Some((r, slot)) => *slot.get_or_insert_with(|| Direct::of(r.grpprl, self.sheet)),
+                            Some((r, slot)) => *slot.get_or_insert_with(|| Direct::of(&r.grpprl, self.sheet)),
                             None => Direct::default(),
                         };
                         let direct = match self.modifier(key.1) {
@@ -1755,17 +1843,11 @@ impl<'a> Reader<'a> {
         let (mut n, mut replaced) = (0usize, None);
         each_prl(grpprl, |sprm, op| {
             n += 1;
-            let style = match sprm {
-                0x4600 => u16_at(op, 0),
-                0xC601 => permuted(op, istd),
-                _ => None,
-            };
-            if let Some(to) = style {
+            if let Some(to) = style_given(sprm, op, istd) {
                 istd = to;
                 replaced = Some(n);
-            } else if sprm == 0x2602 && (1..=9).contains(&istd) {
-                let by = op.first().map_or(0, |&by| i16::from(by as i8));
-                istd = istd.saturating_add_signed(by).clamp(1, 9);
+            } else if sprm == 0x2602 {
+                istd = incremented(op, istd);
             } else {
                 para.set(sprm, op);
             }
@@ -1775,7 +1857,7 @@ impl<'a> Reader<'a> {
         }
         let (mut restyled, base) = self.sheet.paragraph_style(istd);
         if let (None, Some(r)) = (replaced, run) {
-            restyled.apply(r.grpprl);
+            restyled.apply(&r.grpprl);
         }
         let mut n = 0;
         each_prl(grpprl, |sprm, op| {
@@ -1788,15 +1870,9 @@ impl<'a> Reader<'a> {
         (restyled, base)
     }
 
-    /// Ends the story being read ([`Reader::part`]): its open fields and cells end with it, the
-    /// blank paragraphs at its end are dropped, and the next story starts a paragraph.
+    /// Ends the story being read ([`Reader::part`]): its open cells end with it, the blank paragraphs at
+    /// its end are dropped, and the next story starts a paragraph.
     fn end_story(&mut self) {
-        // A field still in its instructions has no result.
-        self.seen.unread_fields |= self.in_instructions > 0;
-        self.fields.clear();
-        self.in_instructions = 0;
-        self.field_start = None;
-        self.field_overflow = 0;
         self.cell_tab = false;
         let from = std::mem::take(&mut self.story);
         let cell = self.cell_end.take();
@@ -1859,7 +1935,7 @@ impl<'a> Reader<'a> {
     fn paragraph(&self, run: Option<&Run>) -> (Para, Chars) {
         let (mut para, chars) = self.sheet.paragraph_style(run.map_or(0, |r| r.istd));
         if let Some(r) = run {
-            para.apply(r.grpprl);
+            para.apply(&r.grpprl);
         }
         (para, chars)
     }
@@ -1875,12 +1951,20 @@ impl<'a> Reader<'a> {
                 }
             }
             // sprmCMajority gives text with no character style the paragraph's formatting where its
-            // own is the same as the formatting listed (or the default).
-            0xCA47 => {
+            // own is the same as the formatting listed (or the default). sprmCMajority50 does the same.
+            0xCA47 | 0xCA4C => {
                 if direct.istd() == DEFAULT_CHARACTER_STYLE {
                     let like = Chars { font: self.sheet.font, ..Chars::default() }.with(&CharsChange::of(op));
                     let now = base.with(&direct.over_style(self.sheet));
                     direct.change.reset(&now, &like);
+                }
+            }
+            // sprmCHpsInc1 adds half points to the text's size, which stays 4 pt or more.
+            0xCA4A => {
+                if let Some(by) = u16_at(op, 0) {
+                    let now = base.with(&direct.over_style(self.sheet)).half_points;
+                    let size = i32::from(now) + i32::from(by as i16);
+                    direct.change.half_points = Some(size.clamp(8, i32::from(MAX_HALF_POINTS)) as u16);
                 }
             }
             _ => direct.set(sprm, op, self.sheet),
@@ -1906,58 +1990,18 @@ impl<'a> Reader<'a> {
         }
         // A note is placed with its reference, whatever character that is. Its mark can start with a
         // field, and then it is placed with the field's result.
-        let left_out = self.field_overflow > 0 || self.in_instructions > 0 || chars.hidden;
+        let left_out = self.fields.hides(self.at) || chars.hidden;
+        let field = if c == '\u{13}' { self.fields.begin(self.at) } else { Begun::Nothing };
+        self.seen.fields |= field == Begun::Result;
+        self.seen.unread_fields |= field == Begun::LeftOut;
+        // The reference of an automatically numbered note is never a field's start, so a field has no
+        // number to write.
         let number = match self.part {
-            Part::Main if !left_out && c != '\u{13}' => notes::refer(&mut self.notes, self.at),
+            Part::Main if !left_out && field != Begun::LeftOut => notes::refer(&mut self.notes, self.at),
             Part::Note { kind, index } if c == '\u{2}' => self.notes.get(kind).and_then(|n| n.number(index)).map(str::to_string),
             _ => None,
         };
-        match c {
-            '\u{13}' => {
-                if self.fields.len() < MAX_FIELDS && self.field_overflow == 0 {
-                    self.fields.push(true);
-                    if self.in_instructions == 0 {
-                        self.field_start = (!left_out && matches!(self.part, Part::Main)).then_some(self.at);
-                    }
-                    self.in_instructions += 1;
-                } else {
-                    self.seen.unread_fields = true;
-                    self.field_overflow += 1;
-                }
-                return;
-            }
-            '\u{14}' if self.field_overflow == 0 => {
-                if let Some(instructions) = self.fields.last_mut() {
-                    if std::mem::take(instructions) {
-                        self.in_instructions = self.in_instructions.saturating_sub(1);
-                    }
-                    self.seen.fields = true;
-                }
-                if self.in_instructions == 0
-                    && let Some(at) = self.field_start.take()
-                {
-                    // The reference of an automatically numbered note is never a field's start, so
-                    // there is no number to write.
-                    notes::refer(&mut self.notes, at);
-                }
-                return;
-            }
-            '\u{15}' => {
-                if self.field_overflow > 0 {
-                    self.field_overflow -= 1;
-                } else if self.fields.pop() == Some(true) {
-                    // A field that ends without a separator has no result.
-                    self.in_instructions = self.in_instructions.saturating_sub(1);
-                    if self.in_instructions == 0 {
-                        self.field_start = None;
-                    }
-                    self.seen.unread_fields = true;
-                }
-                return;
-            }
-            _ => {}
-        }
-        if left_out {
+        if left_out || matches!(c, '\u{13}'..='\u{15}') {
             return;
         }
         let para = self.para;
@@ -2112,6 +2156,9 @@ impl<'a> Reader<'a> {
         if self.floating.unread {
             out.push("the Word document's floating pictures and shapes that can't be read were left out".to_string());
         }
+        if self.seen.unread_formatting {
+            out.push("the Word document's paragraphs whose formatting can't be read were placed in its default paragraph style".to_string());
+        }
         if self.seen.symbols {
             out.push("the Word document's symbols whose font or character can't be read were left out".to_string());
         }
@@ -2121,8 +2168,7 @@ impl<'a> Reader<'a> {
         if self.seen.fields {
             out.push("the Word document's fields were placed as the text of their results".to_string());
         }
-        // A field still in its instructions when the text ends has no result either.
-        if self.seen.unread_fields || self.in_instructions > 0 {
+        if self.seen.unread_fields {
             out.push("the Word document's fields without a result that could be read were left out".to_string());
         }
         if self.seen.revisions {

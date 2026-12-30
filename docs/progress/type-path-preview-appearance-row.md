@@ -1,0 +1,1 @@
+- Canceling or replacing a preview restores the active stroke row of a type path when a temporary fill had shifted it.

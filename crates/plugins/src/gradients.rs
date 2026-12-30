@@ -88,8 +88,12 @@ impl GivenGradients {
         if let Some(geom) = g.geom.as_mut().filter(|geom| !in_range(kind, geom.aspect)) {
             geom.aspect = self.aspects.get(is_conic(kind), geom.aspect).ok_or_else(|| {
                 let (lo, hi) = GradientGeom::ASPECT_RANGE.into_inner();
-                let mirrored = if is_conic(kind) { format!(", or from -{hi} to -{lo}") } else { String::new() };
-                out_err(&format!("{at}.geom.aspect"), format!("`aspect` must be from {lo} to {hi}{mirrored}"))
+                let at = format!("{at}.geom.aspect");
+                if is_conic(kind) {
+                    out_err(&at, format!("`aspect` must be from {lo} to {hi}, or from -{hi} to -{lo}"))
+                } else {
+                    out_err(&at, format!("`aspect` must be from {lo} to {hi}"))
+                }
             })?;
         }
         if let Some(c) = g.contour.filter(|c| !c.valid()) {

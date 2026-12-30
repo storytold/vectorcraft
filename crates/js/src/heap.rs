@@ -134,6 +134,9 @@ impl<T> PropMap<T> {
 pub(crate) const WRITABLE: u8 = 1;
 pub(crate) const ENUMERABLE: u8 = 2;
 pub(crate) const CONFIGURABLE: u8 = 4;
+/// A `const` statement made the property read-only ([`crate::Options::var_constants`]), and may
+/// give it a new value.
+pub(crate) const CONSTANT: u8 = 8;
 /// Writable, enumerable and configurable: a property made by assignment.
 pub(crate) const OPEN: u8 = WRITABLE | ENUMERABLE | CONFIGURABLE;
 /// Writable and configurable but not enumerable: the built-in methods.

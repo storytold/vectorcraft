@@ -2202,10 +2202,10 @@ fn a_rasterize_image_beside_a_hidden_guide_follows_the_plugins_installed() {
 }
 
 /// The art drawn for an object's effects follows the plug-ins installed: in the next frame, a group
-/// with a plug-in effect, the same group feathered (Feather clips to the art's outline), a group
-/// with a Transform effect holding a square with a plug-in effect, an
-/// instance of symbol `S` ([`symbol_art`]) and type, each with a plug-in effect, are drawn as the
-/// plug-in installed again with another shape draws them.
+/// with a plug-in effect, the same group feathered (Feather clips to the art's outline), a feathered
+/// group with an instance of a symbol whose art has a plug-in effect, a group with a Transform effect
+/// holding a square with a plug-in effect, an instance of symbol `S` ([`symbol_art`]) and type, each
+/// with a plug-in effect, are drawn as the plug-in installed again with another shape draws them.
 #[test]
 fn effect_art_follows_the_plugins_installed() {
     let _fonts = fonts_steady();
@@ -2224,7 +2224,15 @@ fn effect_art_follows_the_plugins_installed() {
     };
     plugin_change_draws_as_new(group(vec![]), ID, small.clone(), big.clone());
     let feather = effect("stylize.feather", serde_json::json!({"radius": 2.0}));
-    plugin_change_draws_as_new(group(vec![feather]), ID, small.clone(), big.clone());
+    plugin_change_draws_as_new(group(vec![feather.clone()]), ID, small.clone(), big.clone());
+    // A feathered group that shows the square with the plug-in effect through a symbol instance.
+    let mut d = Document::new(200.0, 100.0);
+    let square = filled(&mut d, rectangle(Rect::new(20.0, 30.0, 60.0, 70.0)), Paint::solid(Color::BLACK), vec![plugin()]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(square) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+    let mut feathered = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+    feathered.appearance.effects.push(feather);
+    plugin_change_draws_as_new(with_art(d, vec![feathered]), ID, small.clone(), big.clone());
     // A group with a Transform effect holding a square with the plug-in effect: the group's art
     // holds what the plug-in draws for the square.
     let mut d = Document::new(200.0, 100.0);

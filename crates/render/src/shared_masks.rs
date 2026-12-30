@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_doc::{MaskId, Node, OpacityMask};
+use vectorcraft_doc::{MaskId, Node, NodeKind, OpacityMask};
 use vello_cpu::RenderContext;
 
 use crate::made_art::MadeArt;
@@ -174,6 +174,30 @@ impl Renderer {
     ) {
         if let Some(stroke) = stroke {
             self.draw_clip_part(ctx, f, stroke, shared, source.and_then(|p| p.stroke.as_ref()));
+        }
+    }
+
+    /// Draw what the clipping path of `n` paints over the clipped art when it has no region to clip to:
+    /// the `stroke` of type, which without letters can still have underline and strikethrough bars, and
+    /// the Crop Marks of a group of a clipping path's pieces ([`Node::clip_crop_marks`]).
+    pub(crate) fn draw_stroke_without_region(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        n: &Node,
+        stroke: Option<&Arc<Node>>,
+        shared: &mut SharedMasks,
+        source: Option<&vectorcraft_doc::node::ClipPaint>,
+    ) {
+        let Some(clip) = n.clipping_path() else { return };
+        match &clip.kind {
+            NodeKind::Text(_) => self.draw_clip_stroke(ctx, f, stroke, shared, source),
+            NodeKind::Group { .. } => {
+                if let Some(marks) = clip.clip_crop_marks() {
+                    self.draw_clip_part(ctx, f, &Arc::new(marks), shared, None);
+                }
+            }
+            _ => {}
         }
     }
 

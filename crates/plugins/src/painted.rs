@@ -18,6 +18,8 @@
 //! a spot swatch, and every swatch and pattern a paint names in the document ([`check_references`]).
 //! One fault refuses the whole result, naming the field.
 
+use std::collections::HashMap;
+
 use craft_geom::{FillRule, PathData};
 use serde_json::{Map, Value};
 use vectorcraft_color::gradient::MAX_REPEATS;
@@ -624,13 +626,56 @@ fn newer_color(color: Color, name: Option<&str>, tint: f32, doc: &Document) -> O
     doc.ink_color(name?).map(|ink| ink.tinted(tint)).filter(|c| *c != color)
 }
 
+/// The colors of the gradient stops an effect was given that print a spot ink with process plates, by [`mix_key`]; `None`
+/// where stops of the same inks have different colors.
+type GivenMixes<'a> = HashMap<(&'a str, [u32; 5]), Option<Color>>;
+
+/// The ink that stop `s` prints with process plates, with its tint and the plates in steps of 1/10,000, since a plug-in's
+/// JSON reader may keep fewer digits; `None` for a stop without plates or a link.
+fn mix_key(s: &GradientStop) -> Option<(&str, [u32; 5])> {
+    let (name, [c, m, y, k]) = (s.swatch.as_deref()?, s.plates?);
+    Some((name, [s.tint, c, m, y, k].map(|v| (v * 10_000.0).round() as u32)))
+}
+
+/// The [`GivenMixes`] of an effect on an object with `appearance`.
+fn given_mixes(appearance: Option<&Appearance>) -> GivenMixes<'_> {
+    let mut mixes = GivenMixes::new();
+    for p in appearance.into_iter().flat_map(|a| a.items.iter()).map(AppearanceItem::paint) {
+        let Paint::Gradient(g) = p else { continue };
+        for s in &g.gradient.stops {
+            if let Some(key) = mix_key(s) {
+                let color = mixes.entry(key).or_insert(Some(s.color));
+                if *color != Some(s.color) {
+                    *color = None;
+                }
+            }
+        }
+    }
+    mixes
+}
+
+/// [`newer_color`] of gradient stop `s`. The color of a stop that prints a spot ink with process plates is how they look
+/// together: the one of a stop of the same inks in `given`, or else the color of its mix
+/// ([`vectorcraft_doc::inks::mixed_stop_color`]).
+fn newer_stop_color(s: &GradientStop, doc: &Document, given: &GivenMixes) -> Option<Color> {
+    let Some(plates) = s.plates else { return newer_color(s.color, s.swatch.as_deref(), s.tint, doc) };
+    let color = match given.get(&mix_key(s)?) {
+        Some(color) => *color,
+        None => {
+            let cms = vectorcraft_color::cms::active();
+            vectorcraft_doc::inks::mixed_stop_color(doc, &cms, s.swatch.as_deref()?, s.tint, plates, cms.settings().intent)
+        }
+    };
+    color.filter(|c| *c != s.color)
+}
+
 /// Does `p` hold a color older than the global swatch it is linked to, or a gradient stop without the
 /// source of its swatch's tints ([`Document::stop_source`])?
-fn behind_swatches(p: &Paint, doc: &Document) -> bool {
+fn behind_swatches(p: &Paint, doc: &Document, given: &GivenMixes) -> bool {
     match p {
         Paint::Solid { color, swatch, tint } => newer_color(*color, swatch.as_deref(), *tint, doc).is_some(),
         Paint::Gradient(g) => {
-            let behind = |s: &GradientStop| newer_color(s.color, s.swatch.as_deref(), s.tint, doc).is_some() || s.tints != doc.stop_source(s);
+            let behind = |s: &GradientStop| newer_stop_color(s, doc, given).is_some() || s.tints != doc.stop_source(s);
             g.gradient.stops.iter().any(behind)
         }
         Paint::None | Paint::Pattern { .. } => false,
@@ -638,8 +683,8 @@ fn behind_swatches(p: &Paint, doc: &Document) -> bool {
 }
 
 /// Gives a solid paint or gradient stop of `p` linked to a global swatch that swatch's current
-/// color at its own tint, and a stop the source of the swatch's tints.
-fn take_swatch_colors(p: &mut Paint, doc: &Document) {
+/// color at its own tint ([`newer_stop_color`] for a stop), and a stop the source of the swatch's tints.
+fn take_swatch_colors(p: &mut Paint, doc: &Document, given: &GivenMixes) {
     match p {
         Paint::Solid { color, swatch, tint } => {
             if let Some(c) = newer_color(*color, swatch.as_deref(), *tint, doc) {
@@ -648,7 +693,7 @@ fn take_swatch_colors(p: &mut Paint, doc: &Document) {
         }
         Paint::Gradient(g) => {
             for s in &mut g.gradient.stops {
-                if let Some(c) = newer_color(s.color, s.swatch.as_deref(), s.tint, doc) {
+                if let Some(c) = newer_stop_color(s, doc, given) {
                     s.color = c;
                 }
             }
@@ -660,14 +705,22 @@ fn take_swatch_colors(p: &mut Paint, doc: &Document) {
 
 /// `pieces` with every paint linked to a global swatch of `doc` in that swatch's current color, as
 /// a global swatch edit changes linked art. A paint linked to a swatch that isn't global keeps the
-/// color the plug-in gave.
-pub(crate) fn with_swatch_colors(mut pieces: std::sync::Arc<Vec<Piece>>, doc: &Document) -> std::sync::Arc<Vec<Piece>> {
-    let behind =
-        |p: &Piece| p.fills.iter().flatten().any(|f| behind_swatches(f, doc)) || p.strokes.iter().flatten().any(|s| behind_swatches(&s.paint, doc));
+/// color the plug-in gave. A gradient stop with process plates has the color of its mix, or that of a stop of
+/// `appearance`, the look the effect was given, with the same inks.
+pub(crate) fn with_swatch_colors(
+    mut pieces: std::sync::Arc<Vec<Piece>>,
+    doc: &Document,
+    appearance: Option<&Appearance>,
+) -> std::sync::Arc<Vec<Piece>> {
+    let given = given_mixes(appearance);
+    let behind = |p: &Piece| {
+        p.fills.iter().flatten().any(|f| behind_swatches(f, doc, &given))
+            || p.strokes.iter().flatten().any(|s| behind_swatches(&s.paint, doc, &given))
+    };
     if pieces.iter().any(behind) {
         for p in std::sync::Arc::make_mut(&mut pieces) {
-            p.fills.iter_mut().flatten().for_each(|f| take_swatch_colors(f, doc));
-            p.strokes.iter_mut().flatten().for_each(|s| take_swatch_colors(&mut s.paint, doc));
+            p.fills.iter_mut().flatten().for_each(|f| take_swatch_colors(f, doc, &given));
+            p.strokes.iter_mut().flatten().for_each(|s| take_swatch_colors(&mut s.paint, doc, &given));
         }
     }
     pieces

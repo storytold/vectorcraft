@@ -508,6 +508,99 @@ fn a_converted_gray_stop_beside_cyan_stays_black() {
     }
 }
 
+/// `settings` that convert colors to the document's own CMYK profile, which keeps CMYK numbers.
+fn to_own_cmyk() -> Value {
+    json!({"output": {"conversion": "destination", "destination": cms::active_settings().cmyk}})
+}
+
+/// An RGB document converted to CMYK writes a gradient's stops as it writes solid colors: a gray is black ink
+/// alone beside any color, a CMYK stop keeps its inks, and a midpoint between the two mixes them. In an
+/// opacity mask the gray keeps its color on screen.
+#[test]
+fn converted_stops_of_an_rgb_document_are_written_in_inks() {
+    let (gray, red, cyan) = (Color::gray(0.8), Color::rgb(1.0, 0.0, 0.0), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let text = |d: &Document, set: Value| String::from_utf8_lossy(&pdf(d, set).bytes).into_owned();
+    let t = text(&ramp(ColorMode::Rgb, gray, red), to_own_cmyk());
+    assert!(t.contains("/C0[0 0 0 0.8]"), "beside red: {t}");
+    let t = text(&ramp(ColorMode::Rgb, red, cyan), to_own_cmyk());
+    assert!(t.contains("/C1[1 0 0 0]"), "cyan beside red: {t}");
+    let mut d = gold_gradient_doc(vec![GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, gray) }, GradientStop::new(1.0, cyan)], false);
+    d.color_mode = ColorMode::Rgb;
+    let t = text(&d, to_own_cmyk());
+    for ink in ["/C0[0 0 0 0.8]/C1[0.5 0 0 0.4]", "/C0[0.5 0 0 0.4]/C1[1 0 0 0]"] {
+        assert!(t.contains(ink), "{ink}: {t}");
+    }
+    // PDF/X-1a converts without being asked.
+    let r = standard_pdf(&ramp(ColorMode::Rgb, gray, cyan), json!({"standard": "pdfX1a"}));
+    let t = String::from_utf8_lossy(&r.bytes);
+    assert!(t.contains("/C0[0 0 0 0.8]/C1[1 0 0 0]"), "PDF/X-1a: {t}");
+    // Without the conversion, the gradient stays in RGB.
+    let t = text(&ramp(ColorMode::Rgb, gray, red), json!({}));
+    assert!(t.contains("/C1[1 0 0]") && !t.contains("/C0[0 0 0 0.8]"), "{t}");
+    let mut d = doc(ColorMode::Rgb, &[red]);
+    let art = Node::clone(&ramp(ColorMode::Rgb, gray, cyan).layers[0].children().unwrap()[0]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    let t = text(&d, to_own_cmyk());
+    assert!(t.contains("/C0[") && !t.contains("/C0[0 0 0 0.8]") && !t.contains("/C1[1 0 0 0]"), "in a mask: {t}");
+}
+
+/// A dithered gradient between grays is written as a gray image, as one without noise is. One between RGB
+/// colors, and one in an opacity mask, stay color images.
+#[test]
+fn dithered_grays_are_gray_images() {
+    let (grays, rgb) = ([Color::gray(1.0), Color::gray(0.0)], [Color::BLACK, Color::WHITE]);
+    for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+        for kind in [GradientKind::Linear, GradientKind::Contour] {
+            for (colors, in_mask, gray) in [(grays, false, true), (rgb, false, false), (grays, true, false)] {
+                let mut d = ramp(mode, colors[0], colors[1]);
+                let id = d.layers[0].children().unwrap()[0].id;
+                let Paint::Gradient(g) = d.node_mut(id).unwrap().appearance.items[0].paint_mut() else { panic!("a gradient") };
+                (g.gradient.kind, g.gradient.dither) = (kind, true);
+                if in_mask {
+                    let art = Node::clone(&d.layers[0].children().unwrap()[0]);
+                    d = doc(mode, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
+                    let id = d.layers[0].children().unwrap()[0].id;
+                    d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                }
+                for set in [json!({}), to_own_cmyk()] {
+                    let r = pdf(&d, set.clone());
+                    let t = String::from_utf8_lossy(&r.bytes).into_owned();
+                    // A soft mask is an image too, and always gray.
+                    let spaces: Vec<bool> =
+                        t.split("/Subtype/Image").skip(1).map(|i| i.split("stream").next().unwrap().contains("/ColorSpace/DeviceGray")).collect();
+                    assert!(!spaces.is_empty(), "{mode:?}, {kind:?}, {set}: an image");
+                    assert_eq!(spaces.iter().all(|gray| *gray), gray, "{mode:?}, {kind:?}, {set}, in a mask: {in_mask}: {colors:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The image of a gradient between grays has the gray levels of solid grays with a wide RGB destination too,
+/// whose conversion would change them.
+#[test]
+fn gray_gradient_images_keep_their_levels_with_an_rgb_destination() {
+    for (kind, method, dither) in [
+        (GradientKind::Linear, GradientMethod::Perceptual, false),
+        (GradientKind::Linear, GradientMethod::Classic, true),
+        (GradientKind::Contour, GradientMethod::Classic, true),
+    ] {
+        let mut d = ramp(ColorMode::Rgb, Color::gray(1.0), Color::gray(0.0));
+        let id = d.layers[0].children().unwrap()[0].id;
+        let Paint::Gradient(g) = d.node_mut(id).unwrap().appearance.items[0].paint_mut() else { panic!("a gradient") };
+        (g.gradient.kind, g.gradient.method, g.gradient.dither) = (kind, method, dither);
+        let images = |set: Value| -> Vec<Vec<u8>> {
+            let file = import(&pdf(&d, set).bytes).unwrap();
+            file.images.values().map(|image| image.bytes.to_vec()).collect()
+        };
+        let kept = images(json!({}));
+        let converted = images(json!({"output": {"conversion": "destination", "destination": cms::PROPHOTO_RGB}}));
+        assert_eq!(kept.len(), 1, "{kind:?}, {method:?}: an image");
+        assert!(kept == converted, "{kind:?}, {method:?}: the levels");
+    }
+}
+
 /// A gradient in an opacity mask keeps its colors on screen: a gray black beside a CMYK white is not
 /// black ink alone, which is brighter.
 #[test]
@@ -740,7 +833,8 @@ fn straightened_midpoints_between_repeated_inks_are_reported() {
 }
 
 /// With more Smooth midpoints than are drawn on their curves, a repeating gradient between a gray and a CMYK color
-/// has stops on the curves. In a CMYK document they hold the two colors' inks, as the canvas shows them.
+/// has stops on the curves. In a CMYK document they hold the two colors' inks, as the canvas shows them, and so do
+/// those of an RGB document converted to CMYK.
 #[test]
 fn the_repeated_curves_between_a_gray_and_cyan_hold_their_inks() {
     let stop = |i: u8| {
@@ -753,16 +847,20 @@ fn the_repeated_curves_between_a_gray_and_cyan_hold_their_inks() {
         repeats: 100,
         ..Gradient::new(GradientKind::Linear, (0..4).map(stop).collect())
     };
-    let text = String::from_utf8_lossy(&export(&gold_doc(g), &PdfOptions::uncompressed()).unwrap()).into_owned();
-    let inks: Vec<Vec<f32>> = text
-        .split("/C0[")
-        .skip(1)
-        .map(|f| f.split(']').next().unwrap().split(' ').map(|v| v.parse().unwrap()).collect())
-        .filter(|v: &Vec<f32>| v.len() == 4)
-        .collect();
-    assert!(inks.iter().filter(|v| v[0] > 0.1 && v[3] > 0.1).count() > 2, "stops between the colors: {inks:?}");
-    let odd: Vec<_> = inks.iter().filter(|v| (v[0] + v[3] - 1.0).abs() > 0.01 || v[1].max(v[2]) > 0.01).collect();
-    assert!(odd.is_empty(), "other inks: {odd:?}");
+    let mut d = gold_doc(g);
+    for (mode, set) in [(ColorMode::Cmyk, json!({})), (ColorMode::Rgb, to_own_cmyk())] {
+        d.color_mode = mode;
+        let text = String::from_utf8_lossy(&pdf(&d, set).bytes).into_owned();
+        let inks: Vec<Vec<f32>> = text
+            .split("/C0[")
+            .skip(1)
+            .map(|f| f.split(']').next().unwrap().split(' ').map(|v| v.parse().unwrap()).collect())
+            .filter(|v: &Vec<f32>| v.len() == 4)
+            .collect();
+        assert!(inks.iter().filter(|v| v[0] > 0.1 && v[3] > 0.1).count() > 2, "{mode:?}: stops between the colors: {inks:?}");
+        let odd: Vec<_> = inks.iter().filter(|v| (v[0] + v[3] - 1.0).abs() > 0.01 || v[1].max(v[2]) > 0.01).collect();
+        assert!(odd.is_empty(), "{mode:?}: other inks: {odd:?}");
+    }
 }
 
 /// A gradient that repeats so often that its runs have no room for every stop along the curves of

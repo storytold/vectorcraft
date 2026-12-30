@@ -27,8 +27,8 @@ use crate::ast::BinaryOp;
 use crate::bytecode::{Code, CodeKind, NamePrefix, Op, Source};
 use crate::compiler::{CompileFail, compile_program};
 use crate::heap::{
-    ArgMap, Binding, CONFIGURABLE, Class, ENUMERABLE, ENV_BYTES, Env, EnvId, ForIn, Func, HIDDEN, Heap, Key, Listed, ModuleExports, NativeKind,
-    OBJECT_BYTES, OPEN, ObjId, Object, PROP_BYTES, Prop, PropMap, ROPE_BYTES, Roots, WRITABLE, code_bytes, key, string_bytes,
+    ArgMap, Binding, CONFIGURABLE, CONSTANT, Class, ENUMERABLE, ENV_BYTES, Env, EnvId, ForIn, Func, HIDDEN, Heap, Key, Listed, ModuleExports,
+    NativeKind, OBJECT_BYTES, OPEN, ObjId, Object, PROP_BYTES, Prop, PropMap, ROPE_BYTES, Roots, WRITABLE, code_bytes, key, string_bytes,
 };
 use crate::parser::SuperRules;
 use crate::string_builtins::flat_charged;
@@ -1595,6 +1595,7 @@ impl Interp {
             Op::PushBlock(i) => self.op_push_block(i),
             Op::CopyEnv => self.op_copy_env(),
             Op::InitVar(n) => self.op_init_var(n),
+            Op::InitConstant(n) => self.op_init_constant(n),
             Op::LoadParam(n) => self.op_load_param(n),
             Op::BodyEnv => self.op_body_env(),
             Op::AnnexB(n) => self.op_annex_b(n),
@@ -1931,6 +1932,43 @@ impl Interp {
         let name = self.name(n)?;
         let v = self.peek(0)?;
         self.set_var(&name, v)
+    }
+
+    /// A `const` statement's declaration ([`Options::var_constants`]): assigns the variable and
+    /// makes a writable own data property read-only. A constant can take a new value this way
+    /// while its object is extensible.
+    fn op_init_constant(&mut self, n: u32) -> JsResult<()> {
+        let name = self.name(n)?;
+        let v = self.peek(0)?;
+        let r = self.resolve(&name)?;
+        let holder = match r {
+            Resolved::Decl(_) => None,
+            Resolved::Obj { object, .. } => Some(object),
+            Resolved::Unresolved => Some(self.global),
+        };
+        let Some(holder) = holder else {
+            self.set_resolved(r, &name, v)?;
+            return self.pop().map(drop);
+        };
+        let object = self.object_mut(holder)?;
+        if object.extensible
+            && let Some(Prop::Data { value, flags }) = object.props.get_mut(&name)
+            && *flags & (CONSTANT | WRITABLE) == CONSTANT
+        {
+            *value = v;
+        } else {
+            let accessor = matches!(object.props.get(&name), Some(Prop::Accessor { .. }));
+            self.set_resolved(r, &name, v)?;
+            // Only writable own data properties become constants. An array's length is outside
+            // the property map, and an accessor keeps what its setter leaves.
+            if !accessor
+                && let Some(Prop::Data { flags, .. }) = self.object_mut(holder)?.props.get_mut(&name)
+                && *flags & WRITABLE != 0
+            {
+                *flags = (*flags & !WRITABLE) | CONSTANT;
+            }
+        }
+        self.pop().map(drop)
     }
 
     fn op_typeof_var(&mut self, n: u32) -> JsResult<()> {
@@ -5601,7 +5639,9 @@ pub(crate) fn merge_desc(current: &Prop, desc: &Desc) -> Option<Prop> {
                     return None;
                 }
             }
-            Some(Prop::Data { value: desc.value.clone().unwrap_or_else(|| value.clone()), flags: attrs(flags, true) })
+            // A constant stays one unless the descriptor makes the property read-only or permanent itself.
+            let constant = if desc.writable.is_none() && desc.configurable != Some(false) { flags & CONSTANT } else { 0 };
+            Some(Prop::Data { value: desc.value.clone().unwrap_or_else(|| value.clone()), flags: attrs(flags, true) | constant })
         }
         Prop::Accessor { get, set, .. } => {
             if !configurable && (desc.get.is_some_and(|g| g != *get) || desc.set.is_some_and(|s| s != *set)) {

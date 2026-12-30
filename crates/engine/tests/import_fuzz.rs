@@ -1167,6 +1167,7 @@ fn arb_svg_attr() -> impl Strategy<Value = String> {
         "overflow",
         "data-vc-blend",
         "data-vc-glow-gain",
+        "data-vc-from-outline",
         "data-vc-face",
         // SVG Interactivity: event attributes, kept as text.
         "onclick",

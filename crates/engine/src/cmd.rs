@@ -43,6 +43,7 @@ pub(crate) mod effectcmd;
 /// Expand Appearance's error when no object expands because a geometry effect could not be applied in full, for integration tests.
 #[doc(hidden)]
 pub use effectcmd::EFFECT_INCOMPLETE as APPEARANCE_INCOMPLETE;
+pub use effectcmd::read_texture_image;
 pub mod expand;
 pub(crate) mod fileinfo;
 pub mod fileio;
@@ -608,10 +609,21 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 /// Reads the params of a recorded step as playing it does, with a null as an omitted value.
 pub use vectorcraft_engine_base::params::reading_saved_step;
 pub(crate) use vectorcraft_engine_base::params::{
-    f64_req, finite_numbers, list_param, number_or, recorded_switch_or, recorded_text, recorded_texts, switch_or, text_or_null, text_param,
-    texts_param, trimmed_param,
+    at_least, f64_req, finite_numbers, in_range, list_param, number_at_least, number_in, number_or, param_in, recorded_number_or, recorded_switch_or,
+    recorded_text, recorded_texts, switch_or, text_or_null, text_param, texts_param, trimmed_param,
 };
 use vectorcraft_engine_base::params::{given, is_reading_saved_step};
+
+/// The param that a recorded step has when the command kept a size past its limit because the frame or the artboard
+/// had that size already.
+pub(crate) const KEEP_OWN_SIZE: &str = "keepOwnSize";
+
+/// Whether an existing frame or artboard size can be given back outside its range.
+/// [`KEEP_OWN_SIZE`] defaults to true for live calls and false for saved steps.
+/// A saved step uses the nearest limit unless it keeps the existing size.
+pub(crate) fn keeps_own_size(p: &Value, cmd: &str) -> Result<bool> {
+    switch_or(p, KEEP_OWN_SIZE, !is_reading_saved_step(), cmd)
+}
 
 /// The values `p` gives for `keys`, as params for another command: a key `p` leaves out stays out,
 /// so the other command takes its default.
@@ -619,6 +631,9 @@ pub(crate) fn passed_on(p: &Value, keys: &[&str]) -> Value {
     Value::Object(keys.iter().filter_map(|k| Some((k.to_string(), p.get(*k)?.clone()))).collect())
 }
 
+/// The number `p` gives for `key`, or `default` for anything else: for params that the command has checked
+/// ([`check_numbers`]) and for values it made itself. A command reads its own params with [`number_or`], or with
+/// [`recorded_number_or`] when it didn't refuse other values before.
 pub(crate) fn f64_or(p: &Value, key: &str, default: f64) -> f64 {
     p.get(key).and_then(Value::as_f64).unwrap_or(default)
 }
