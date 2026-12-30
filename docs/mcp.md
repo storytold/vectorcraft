@@ -19877,7 +19877,8 @@ Edit › Keyboard Shortcuts › Preferences has a row for each on/off preference
 current platform, grouped by its page and section in Preferences. The row's id is
 `ui.preferences.toggle {"key":"usePreciseCursors"}`, and its key turns the preference on or off for good, as
 `ui.preferences.toggle {key}` does; the command returns whether the preference is on, and rejects a key that has no
-row on the tab.
+row on the tab. On Linux and the BSDs, `systemTitleBar` and `appTitleBar` select the System or VectorCraft choice of
+Title Bar, respectively, set both preferences, and return to Automatic when that choice is already selected.
 
 Edit › Keyboard Shortcuts › While Held has a row for each setting that a key can invert while it is down: Smart Guides,
 Snap to Grid, Point, Pixel and Glyph, Outline, Pixel Preview, Trim View, Guides, Grid, Rulers, Edges, Artboards,

@@ -364,11 +364,10 @@ fn a_preferences_setting_opens_its_page() {
     assert_eq!(fields["__category"], json!("General"));
 }
 
+/// The old names of the two boxes find the one Title Bar setting, on the systems that show it.
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")))]
 #[test]
 fn title_bar_search_aliases_open_the_combined_setting_page() {
-    if !crate::prefs_dialog::TITLE_BAR_CHOICE {
-        return;
-    }
     let mut app = listing();
     let built = built_for(&app);
     let id = "preferences:User Interface#Title Bar";

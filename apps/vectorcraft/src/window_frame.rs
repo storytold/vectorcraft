@@ -52,8 +52,8 @@ pub(crate) fn startup_titlebar(
     (decision, desktop_keeps_frame)
 }
 
-/// The environment variable that chose the frame of `decision`, if one did. The shared policy reads
-/// `CRAFT_TITLEBAR` only while `VECTORCRAFT_TITLEBAR` is unset.
+/// The environment variable that chose the frame of `decision`, if one did. The shared policy falls back to `CRAFT_TITLEBAR` when `VECTORCRAFT_TITLEBAR` is unset or contains invalid Unicode.
+/// A readable but unrecognized `VECTORCRAFT_TITLEBAR` value hides `CRAFT_TITLEBAR`.
 pub(crate) fn titlebar_variable(decision: &Decision, read_env: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
     decision.overridden?;
     Some(if read_env("VECTORCRAFT_TITLEBAR").is_some() { "VECTORCRAFT_TITLEBAR" } else { "CRAFT_TITLEBAR" })

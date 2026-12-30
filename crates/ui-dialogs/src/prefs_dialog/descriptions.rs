@@ -538,7 +538,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("regularWidthTabTitles", "Shows document tab names in the regular semibold interface face instead of the narrower condensed face."),
     (
         "titleBar",
-        "What draws the window's title bar: System always uses the desktop's, VectorCraft always uses the app's own, and Automatic uses the app's own only where the desktop draws none.",
+        "What draws the window's title bar from the next start: System uses the desktop's, VectorCraft uses its own on every desktop, and Automatic uses its own only where the desktop draws none.",
     ),
     (
         "systemTitleBar",

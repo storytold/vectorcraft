@@ -1158,7 +1158,7 @@ fn title_bar_is_one_choice_over_the_two_saved_preferences() {
         assert_eq!(saved(&a), stored, "{choice}");
     }
 
-    a.run("prefs.set", json!({"key": "appTitleBar", "value": true})).unwrap();
+    a.run("prefs.set", json!({"values": {"systemTitleBar": true, "appTitleBar": true}})).unwrap();
     open(&mut a, Some("User Interface"));
     reset_section(&mut a, "User Interface");
     assert_eq!(title_bar_row(&mut a).0, "automatic", "Reset Section");
@@ -1169,6 +1169,8 @@ fn title_bar_is_one_choice_over_the_two_saved_preferences() {
         let help = title_bar_row(&mut a).1;
         assert!(help.starts_with(&format!("{note}\nApplies the next time VectorCraft starts.")), "{help}");
     }
+    confirm(&mut a).unwrap();
+    assert_eq!(saved(&a), (false, false), "Reset Section clears both saved preferences");
 }
 
 #[test]

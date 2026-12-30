@@ -57,11 +57,10 @@ fn fire(app: &mut VectorcraftApp, ctx: &egui::Context, row: &str, phase: FirePha
     crate::shortcuts::run_fired(app, ctx, &fired);
 }
 
+/// The keys of the two old boxes choose System and VectorCraft, on the systems that show Title Bar.
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")))]
 #[test]
 fn existing_title_bar_shortcuts_switch_the_combined_choice() {
-    if !crate::prefs_dialog::TITLE_BAR_CHOICE {
-        return;
-    }
     let binding = |key| CommandRef::with_params(TOGGLE, json!({ "key": key })).key();
     let integrated = binding("appTitleBar");
     let system = binding("systemTitleBar");
