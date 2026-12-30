@@ -11623,6 +11623,7 @@ name = "xtask"
 version = "0.25.3"
 dependencies = [
  "craft-fonts-build",
+ "resvg",
  "serde_json",
  "tempfile",
 ]
