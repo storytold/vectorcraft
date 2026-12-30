@@ -170,7 +170,8 @@ fn null_character_settings_leave_paragraph_steps_at_the_caret() {
 
     edit(&mut s, a, 1, 1);
     play(&mut s, "text.setStyle", &json!({"typeSelection": true, "fill": "none", "stroke": "none"}));
-    assert!(obj(&s, a).runs.iter().all(|r| r.style.fill.is_none() && r.style.stroke.is_none()));
+    let unpainted: String = obj(&s, a).runs.iter().filter(|r| r.style.fill.is_none() && r.style.stroke.is_none()).map(|r| r.text.as_str()).collect();
+    assert_eq!(unpainted, "One\nTwo");
 }
 
 #[test]
@@ -305,7 +306,8 @@ fn story_false_takes_the_selection_and_records_the_story() {
             assert_eq!(noted["selectedText"], json!({"ids": [a.0, b.0]}));
         }
         let styled = runs(&s);
-        assert!(styled.iter().all(|frame| !frame.is_empty() && frame.iter().all(|r| r.style.underline)));
+        assert_eq!([styled[0].is_empty(), styled[1].is_empty()], [false, false]);
+        assert_eq!(styled.iter().flatten().filter(|r| !r.style.underline).count(), 0);
         run(&mut s, "edit.undo", json!({}));
         pick(&mut s, &[c]);
         let untouched = obj(&s, c).runs;

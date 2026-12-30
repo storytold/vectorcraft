@@ -1509,7 +1509,7 @@ pub(crate) fn type_paste_into(params: &Value) -> Value {
 /// edited.
 fn type_paste_params(app: &VectorcraftApp, answers: &Map<String, Value>) -> Option<Value> {
     let (id, start, end) = text_editing_shown(app)?;
-    let selection = picked_keys(&app.session.tool_options(), &TYPE_SELECTION);
+    let selection = picked_keys(&app.session.tool_options(), &SELECTION_OPTIONS);
     let mut params = json!({"id": id.0, "start": start, "end": end, "clear": [], "asked": {"selection": selection}});
     // After Select All in threaded text, the other frames' text goes too.
     let doc = &app.session.active()?.doc;
@@ -1524,7 +1524,7 @@ fn type_paste_params(app: &VectorcraftApp, answers: &Map<String, Value>) -> Opti
 }
 
 /// The tool options that hold the Type tool's selection, as its `textSelection` option takes them.
-const TYPE_SELECTION: [&str; 4] = ["editing", "anchor", "caret", "story"];
+const SELECTION_OPTIONS: [&str; 4] = ["editing", "anchor", "caret", "story"];
 
 /// The plain text of each type object of `doc` that the paste with `params` changes; null for one that is gone.
 fn type_paste_texts(doc: &Document, params: &Value) -> Value {
@@ -1551,7 +1551,7 @@ pub(crate) fn answered_type_paste(app: &mut VectorcraftApp, params: &Value) -> R
     if app.session.active().is_none_or(|st| type_paste_texts(&st.doc, params) != params["asked"]["texts"]) {
         return Err(changed());
     }
-    if Value::Object(picked_keys(&options, &TYPE_SELECTION)) != *selection {
+    if Value::Object(picked_keys(&options, &SELECTION_OPTIONS)) != *selection {
         app.session.set_tool_option("textSelection", selection);
     }
     let mut answers = picked_keys(params, &PASTE_ANSWERS);
