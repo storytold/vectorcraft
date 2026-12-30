@@ -23,7 +23,7 @@ use vectorcraft_doc::live::MAX_HOOK_DEPTH;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, GraphicStyle, ImageObject, Knockout, Node, NodeId, NodeKind, PatternDef,
-    StrokeLayer, TextKind, TextObject,
+    StrokeAlign, StrokeLayer, TextKind, TextObject,
 };
 
 use super::blends::LiveBlend;
@@ -1630,7 +1630,7 @@ fn basic(s: &mut String, name: &str, effect: bool, visible: bool) {
 /// The filters written here that a plug-in draws, by name: the plug-in's file (`/PluginFileName`)
 /// and the effect's or brush's name in its menu or panel (`/Title`), as files that hold them have
 /// them.
-const PLUGINS: [(&str, &str, &str); 20] = [
+const PLUGINS: [(&str, &str, &str); 21] = [
     ("Adobe Drop Shadow", "DropShadow.aip", "Drop Shadow"), // brand-ok: the filter's name in the files
     ("Adobe Inner Glow", "DropShadow.aip", "Inner Glow"),   // brand-ok: the filter's name in the files
     ("Adobe Outer Glow", "DropShadow.aip", "Outer Glow"),   // brand-ok: the filter's name in the files
@@ -1651,7 +1651,11 @@ const PLUGINS: [(&str, &str, &str); 20] = [
     ("Adobe PSL Gaussian Blur", "PSLFilterAdapter.aip", "Gaussian Blur"), // brand-ok: the filter's name in the files
     ("Adobe Calligraphic Brush Tool", "CalligraphicBrushTool.aip", "Calligraphic Brush"), // brand-ok: the filter's name in the files
     ("Adobe ArtOnPath Brush Tool", "ArtOnPathBrushTool.aip", "Art Brush"), // brand-ok: the filter's name in the files
+    (STROKE_OFFSET, "StrokeOffset.aip", "Stroke Offset Live Effect"),
 ];
+
+/// The filter of a stroke aligned inside or outside its path.
+const STROKE_OFFSET: &str = "Adobe Stroke Offset"; // brand-ok: the filter's name in the files
 
 /// The start ([`basic`]) of the filter `name` that a plug-in draws, with its plug-in's file and its
 /// title ([`PLUGINS`]). `None` for a filter whose plug-in isn't known: an app that finds the plug-in
@@ -1662,6 +1666,27 @@ pub(super) fn plugin_filter(name: &str, visible: bool) -> Option<String> {
     basic(&mut s, name, true, visible);
     let _ = write!(s, "{} /PluginFileName ,\n{} /Title ,\n", ps::bytes(file.as_bytes()), ps::bytes(title.as_bytes()));
     Some(s)
+}
+
+/// The start of the basic filter of a stroke on side `align` of its path: a Stroke Style Filter for a
+/// centered one, else a Stroke Offset filter, whose side is an entry ([`stroke_side`]).
+fn stroke_start(align: StrokeAlign, visible: bool) -> Option<String> {
+    if align != StrokeAlign::Center {
+        return plugin_filter(STROKE_OFFSET, visible);
+    }
+    let mut s = String::new();
+    basic(&mut s, "Stroke Style Filter", false, visible);
+    Some(s)
+}
+
+/// The entries of a Stroke Offset filter that say which side of the path the stroke is on: its name,
+/// and `StrokeOffsetInside`, 1 for inside and 0 for outside. None for a centered stroke.
+fn stroke_side(align: StrokeAlign) -> &'static str {
+    match align {
+        StrokeAlign::Center => "",
+        StrokeAlign::Inside => "(Inside) /String (DisplayString) ,\n1 /Bool (StrokeOffsetInside) ,\n",
+        StrokeAlign::Outside => "(Outside) /String (DisplayString) ,\n0 /Bool (StrokeOffsetInside) ,\n",
+    }
 }
 
 /// The filter that stands for the object's contents in its stack.
@@ -1955,7 +1980,8 @@ impl Writer<'_> {
     /// A stroke's basic filter: a color or a pattern, its line style, whether its dashes are aligned to
     /// corners and path ends (`BSDashAdj`), and its width profile as the arrays
     /// `BSVariableWidthTValuesArray`, `BSLeftWidthsArray` and `BSRightWidthsArray`; a stroke
-    /// with a brush, the brush's filter ([`Self::brush_filter`]). A gradient within the stroke is an
+    /// with a brush, the brush's filter ([`Self::brush_filter`]), and one inside or outside its path, a
+    /// Stroke Offset filter ([`stroke_start`]). A gradient within the stroke is an
     /// instance on the stroke (`1 Bb`), placed on its outline or written at the style's angle.
     /// A graphic style's pattern keeps the transform stored in the style.
     /// `None` for other paint, a shifted profile that cannot be expressed in path
@@ -1993,7 +2019,7 @@ impl Writer<'_> {
             (Paint::Pattern { pattern, xf }, PaintOn::Any) => (self.pattern_line(pattern, *xf, true).ok()?, String::new()),
             _ => return None,
         };
-        basic(s, "Stroke Style Filter", false, visible);
+        s.push_str(&stroke_start(st.align, visible)?);
         s.push_str("2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n");
         if aligned {
             s.push_str("/Dictionary : /NotRecorded ,\n1 /Bool (BSDashAdj) ,\n; (kAIBeautifulStrokesParamsDictKey) ,\n");
@@ -2005,6 +2031,7 @@ impl Writer<'_> {
         s.push_str("0 XR\n1 0 Xd\n");
         s.push_str(&gradient);
         s.push_str("/Def ; \n (StrokeStyle) ,\n");
+        s.push_str(stroke_side(st.align));
         if let Some(p) = &rotated {
             real_array(s, "BSVariableWidthTValuesArray", p.points.iter().map(|q| q.0));
             real_array(s, "BSLeftWidthsArray", p.points.iter().map(|q| q.1));
@@ -2025,10 +2052,12 @@ impl Writer<'_> {
     }
 
     /// An appearance item's filter: its basic filter, or a chain of it, its effects and its
-    /// transparency. `closed`: the closure of the outline `on` holds ([`bezpath_closure`]), for a
-    /// stroke whose width profile starts along it.
+    /// transparency. A stroke inside or outside its path is always in a chain, as files have it.
+    /// `closed`: the closure of the outline `on` holds ([`bezpath_closure`]), for a stroke whose width
+    /// profile starts along it.
     fn item_filter(&mut self, s: &mut String, item: &AppearanceItem, on: PaintOn<'_>, closed: Option<bool>) -> Option<()> {
-        let plain = item.opacity() >= 1.0 && item.blend() == BlendMode::Normal && item.effects().is_empty();
+        let offset = matches!(item, AppearanceItem::Stroke(st) if st.align != StrokeAlign::Center);
+        let plain = !offset && item.opacity() >= 1.0 && item.blend() == BlendMode::Normal && item.effects().is_empty();
         let mut basic_text = String::new();
         // In a chain, the chain holds the item's visibility.
         let visible = item.visible() || !plain;

@@ -1,0 +1,7 @@
+# Strokes inside or outside the path in .ai and EPS
+
+The editing data for other apps now keeps a stroke aligned inside or outside its path on the objects it writes with an art style: type, and paths and compound paths with live effects, several fills or strokes, an opacity or a blending mode on a fill or stroke, dashes aligned to corners, or a link to a graphic style. The style holds such a stroke as a Stroke Offset filter with its side (`StrokeOffsetInside`), in the current form and in those of versions 14, 15 and 16. Such type was written as its outlines, and such paths as filled outlines, each with a warning. Graphic styles with such a stroke, which were left out, are written too. A stroke with dashes aligned to corners inside or outside its path no longer has to be written as its filled outline (`docs/progress/ai-save-path-corner-dashes.md`).
+
+A path without an art style, whose only paint is such a stroke or which has one fill beside it, both opaque and without effects, is still written with the stroke as its filled outline, with the warning. So is a brushed stroke with such an alignment, as its brush's art.
+
+Tests: `crates/eps/src/ai_editing/tests.rs` (`strokes_inside_and_outside_their_outlines_stay_live_in_art_styles`, `a_graphic_style_keeps_strokes_inside_and_outside_the_path`, `type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves`, `paths_keep_dashes_aligned_to_corners`, `area_type_wrapped_by_objects_with_art_styles_stays_type`).

@@ -18267,7 +18267,7 @@ fn type_keeps_gradient_fills_and_strokes_of_its_own() {
 /// Type whose own fills and strokes paint with one gradient, each at a place of its own, or whose
 /// gradient a Transform moves, is written as type and comes back with each gradient where the type has
 /// it: a fill and a stroke, over each other in either order, at the place of the type's box or by hand,
-/// two fills, gradients held by other settings that the data writes with
+/// two fills, a stroke inside or outside the outline, gradients held by other settings that the data writes with
 /// the same stops, very short ones that run different ways, and a Transform that moves, or turns and
 /// scales about a corner, on the type or on its fill, also one that moves the fill off the stroke, or
 /// one of 65 fills with a gradient each.
@@ -18279,6 +18279,8 @@ fn type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves()
     };
     let fill = |from, to| AppearanceItem::Fill(FillLayer::new(by_hand(sunset(), from, to)));
     let stroke = |from, to| AppearanceItem::Stroke(StrokeLayer::new(by_hand(sunset(), from, to), 2.0));
+    let inside = StrokeLayer { align: vectorcraft_doc::StrokeAlign::Inside, ..StrokeLayer::new(by_hand(sunset(), (30.0, 60.0), (60.0, 60.0)), 2.0) };
+    let outside = StrokeLayer { align: vectorcraft_doc::StrokeAlign::Outside, ..StrokeLayer::new(gradient_paint(sunset(), None, None), 2.0) };
     let mixed = Gradient { method: vectorcraft_color::gradient::GradientMethod::Perceptual, ..glow() };
     let moved = || fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0, "moveV": -3.0}));
     let turned = || fx("distort.transform", serde_json::json!({"copies": 0, "rotate": 20.0, "scaleH": 80.0, "scaleV": 120.0, "reference": 0}));
@@ -18293,6 +18295,8 @@ fn type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves()
         ("a fill and a stroke by hand", vec![fill((20.0, 60.0), (90.0, 60.0)), stroke((40.0, 50.0), (60.0, 70.0))], vec![]),
         ("a stroke under a fill", vec![stroke((40.0, 50.0), (60.0, 70.0)), fill((20.0, 60.0), (90.0, 60.0))], vec![]),
         ("two fills", vec![fill((20.0, 60.0), (90.0, 60.0)), fill((40.0, 50.0), (60.0, 70.0))], vec![]),
+        ("a stroke inside", vec![fill((20.0, 60.0), (90.0, 60.0)), AppearanceItem::Stroke(inside)], vec![]),
+        ("a stroke outside at the box", vec![graded_fill(sunset()), AppearanceItem::Stroke(outside)], vec![]),
         ("the same stops", vec![graded_fill(mixed.as_classic_curve()), graded_stroke(mixed, 2.0)], vec![]),
         ("short ones", vec![fill((50.0, 50.0), (50.0012, 50.0)), stroke((50.0, 50.0), (50.00085, 50.00085))], vec![]),
         ("a moved fill", vec![graded_fill(sunset())], vec![moved()]),
@@ -18320,8 +18324,18 @@ fn type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves()
             n.appearance.effects.iter().chain(own).map(|e| e.id.clone()).collect::<Vec<_>>()
         };
         assert_eq!(ids(got), ids(want), "{what}");
+        assert_eq!(stroke_sides(got), stroke_sides(want), "{what}");
         assert_shared_places(got, want, what);
     }
+}
+
+/// On which side of its path each stroke of `n` is.
+fn stroke_sides(n: &Node) -> Vec<vectorcraft_doc::StrokeAlign> {
+    let side = |i: &AppearanceItem| match i {
+        AppearanceItem::Stroke(s) => Some(s.align),
+        AppearanceItem::Fill(_) => None,
+    };
+    n.appearance.items.iter().filter_map(side).collect()
 }
 
 /// The gradients of `got`, type read back, start and end where those of `want` do, within a hundredth
@@ -19510,7 +19524,7 @@ fn dashed_alone(width: f64, pattern: &[f64]) -> Appearance {
 /// object with the same appearance, each by one of the reader's checks: a rectangle, an open path, a
 /// compound path, a list that repeats itself, dashes longer than half an edge, the stroke among other
 /// fills and strokes, over a gradient, beside another like it and beside a hidden one like it, with a
-/// width profile, moved out by Offset Path, and on an object that is see-through or hidden or has an
+/// width profile, inside and outside the path, moved out by Offset Path, and on an object that is see-through or hidden or has an
 /// opacity mask, whose art has such a stroke too.
 #[test]
 fn paths_keep_dashes_aligned_to_corners() {
@@ -19523,6 +19537,7 @@ fn paths_keep_dashes_aligned_to_corners() {
     let profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 0.5), (0.5, 0.25, 0.75), (1.0, 0.0, 1.0)] });
     let tapered = AppearanceItem::Stroke(StrokeLayer { profile, ..corner_dashes(6.0, &[6.0, 4.0]) });
     let offset = fx("path.offsetPath", serde_json::json!({"offset": 4.0, "joins": "miter", "miterLimit": 6.0}));
+    let on_side = |align| AppearanceItem::Stroke(StrokeLayer { align, ..corner_dashes(2.0, &[6.0, 4.0]) });
     let cases = [
         ("Alone", vec![dashed(&[6.0, 4.0])], vec![]),
         ("Four", vec![dashed(&[6.0, 3.0, 2.0, 3.0])], vec![]),
@@ -19534,9 +19549,11 @@ fn paths_keep_dashes_aligned_to_corners() {
         ("Hidden too", vec![unseen, line()], vec![]),
         ("Tapered", vec![tapered], vec![]),
         ("Offset", vec![dashed(&[6.0, 4.0])], vec![offset]),
+        ("Inside", vec![on_side(vectorcraft_doc::StrokeAlign::Inside)], vec![]),
+        ("Outside", vec![on_side(vectorcraft_doc::StrokeAlign::Outside)], vec![]),
     ];
     for (i, (name, items, effects)) in cases.into_iter().enumerate() {
-        let (x, y) = (10.0 + 70.0 * (i % 5) as f64, 60.0 + 60.0 * (i / 5) as f64);
+        let (x, y) = (10.0 + 60.0 * (i % 6) as f64, 60.0 + 60.0 * (i / 6) as f64);
         let n = Node::path(
             doc.alloc_id(),
             shapes::rectangle(Rect::new(x, y, x + 40.0, y + 30.0)),
@@ -19559,16 +19576,16 @@ fn paths_keep_dashes_aligned_to_corners() {
         put(&mut doc, named(n, name));
     }
     let objects = doc.layers[0].children().unwrap().len();
-    assert_eq!((objects, corner_dashed(&doc)), (15, 16), "one of them in an opacity mask");
+    assert_eq!((objects, corner_dashed(&doc)), (17, 18), "one of them in an opacity mask");
 
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(!out.warnings.iter().any(|w| w == writer::STROKES), "{:?}", out.warnings);
     crate::import::DASH_CHECKS_MADE.set(0);
     let (back, notes) = crate::ai_alone(&out.program).unwrap();
-    assert_eq!(crate::import::DASH_CHECKS_MADE.get(), 16, "{notes:?}");
+    assert_eq!(crate::import::DASH_CHECKS_MADE.get(), 18, "{notes:?}");
     // No drawn look is left beside its object.
     same_styles(&back, &doc);
-    assert_eq!(corner_dashed(&back), 16);
+    assert_eq!(corner_dashed(&back), 18);
     // A list that repeats itself keeps its length, which is what fits between corners.
     let twice = back.layers[0].children().unwrap().iter().find(|n| n.name.as_deref() == Some("Twice")).unwrap();
     assert_eq!(twice.appearance.stroke().and_then(|s| s.dash.as_ref()).map(|d| d.pattern.len()), Some(4));
@@ -19576,7 +19593,7 @@ fn paths_keep_dashes_aligned_to_corners() {
 
 /// A path's stroke of dashes aligned to corners is written as its filled outline, with a warning,
 /// where the reader would keep the drawn look or an art style doesn't hold the object: under a shadow,
-/// Zig Zag or Pucker & Bloat, beside a brushed stroke, with an arrowhead, inside the path, overprinted,
+/// Zig Zag or Pucker & Bloat, beside a brushed stroke, with an arrowhead, overprinted,
 /// painted with a gradient, with a list of five or eight lengths, on a knockout shape and in a symbol's own art.
 #[test]
 fn paths_whose_aligned_dashes_a_style_cant_hold_are_written_as_outlines() {
@@ -19602,7 +19619,6 @@ fn paths_whose_aligned_dashes_a_style_cant_hold_are_written_as_outlines() {
             let stroke = StrokeLayer { start_arrow: Some(vectorcraft_doc::Arrowhead::Triangle), ..corner_dashes(2.0, &LIST) };
             painted(doc, bent, vec![AppearanceItem::Stroke(stroke)])
         }),
-        ("inside the path", |doc| only(doc, StrokeLayer { align: vectorcraft_doc::StrokeAlign::Inside, ..corner_dashes(2.0, &LIST) })),
         ("overprint", |doc| only(doc, StrokeLayer { overprint: true, ..corner_dashes(2.0, &LIST) })),
         ("a gradient", |doc| only(doc, StrokeLayer { paint: gradient_paint(sunset(), None, None), ..corner_dashes(2.0, &LIST) })),
         ("five lengths", |doc| only(doc, corner_dashes(2.0, &[6.0, 4.0, 5.0, 3.0, 7.0]))),
@@ -19631,6 +19647,97 @@ fn paths_whose_aligned_dashes_a_style_cant_hold_are_written_as_outlines() {
         assert_eq!((corner_dashed(&back), crate::import::DASH_CHECKS_MADE.get()), (0, 0), "{what}");
         assert_eq!(back.layers[0].children().unwrap().len(), 1, "{what}: the outline is written");
     }
+}
+
+/// A stroke inside or outside its path or its letters stays such a stroke on a path, a compound path
+/// and type that an art style holds, in the current form and in version 14's: under a shadow, beside
+/// a centered stroke, see-through, hidden beside a shown one, and dashed. The style has it as a Stroke
+/// Offset filter in a chain with its transparency.
+#[test]
+fn strokes_inside_and_outside_their_outlines_stay_live_in_art_styles() {
+    use vectorcraft_doc::StrokeAlign;
+    type Make = fn(&mut Document, Appearance) -> Node;
+    let name = "Adobe Stroke Offset"; // brand-ok: the filter's name in the files
+    let kinds: [(&str, Make); _] = [
+        ("a path", |doc, ap| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(60.0, 30.0, 120.0, 70.0)), ap)),
+        ("a compound path", ring),
+        ("type", |doc, ap| {
+            let mut n = label(doc, 20.0, 60.0, "Sides");
+            n.appearance = ap.into();
+            n
+        }),
+    ];
+    let sides = [
+        (StrokeAlign::Inside, "(Inside) /String (DisplayString) ,\n1 /Bool (StrokeOffsetInside) ,\n"),
+        (StrokeAlign::Outside, "(Outside) /String (DisplayString) ,\n0 /Bool (StrokeOffsetInside) ,\n"),
+    ];
+    for (align, entries) in sides {
+        let on_side = || StrokeLayer { align, ..StrokeLayer::new(solid(SKY), 3.0) };
+        let centered = || AppearanceItem::Stroke(StrokeLayer::new(solid(Color::BLACK), 1.0));
+        let fill = || AppearanceItem::Fill(FillLayer::new(solid(LEAF)));
+        let dash = Some(Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: false });
+        let cases = [
+            ("under a shadow", vec![fill(), AppearanceItem::Stroke(on_side())], vec![drop_shadow()]),
+            ("beside a centered stroke", vec![AppearanceItem::Stroke(on_side()), centered()], vec![]),
+            ("see-through", vec![AppearanceItem::Stroke(StrokeLayer { opacity: 0.5, blend: BlendMode::Multiply, ..on_side() })], vec![]),
+            ("hidden", vec![fill(), AppearanceItem::Stroke(StrokeLayer { visible: false, ..on_side() }), centered()], vec![]),
+            ("dashed", vec![AppearanceItem::Stroke(StrokeLayer { dash, ..on_side() }), centered()], vec![]),
+        ];
+        for (case, items, effects) in cases {
+            let ap = Appearance { items, effects, contents_index: None };
+            for (kind, make) in kinds {
+                for version in [AiVersion::Current, AiVersion::V14] {
+                    let what = format!("{kind}, {align:?}, {case}, {version:?}");
+                    let mut doc = one_swatch_document(200.0, 100.0);
+                    let n = make(&mut doc, ap.clone());
+                    put(&mut doc, n);
+                    let (text, back, warnings) = saved_as(&doc, version);
+                    let lost = [writer::STROKES, writer::TYPE, writer::EFFECTS];
+                    assert!(!warnings.iter().any(|w| lost.contains(&w.as_str())), "{what}: {warnings:?}");
+                    let shown = u8::from(case != "hidden");
+                    let filter = format!(
+                        "/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n{shown} /Visible ,\n/BasicFilter :\n({name}) 1 0 /Filter ,\n\
+                         1 /Visible ,\n(StrokeOffset.aip) /PluginFileName ,\n(Stroke Offset Live Effect) /Title ,\n2 /FillOrStroke ,\n"
+                    );
+                    assert_eq!(text.matches(&filter).count(), 1, "{what}: {text}");
+                    assert_eq!(text.matches(&format!(" (StrokeStyle) ,\n{entries}")).count(), 1, "{what}: {text}");
+                    let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: one object") };
+                    let want = &doc.layers[0].children().unwrap()[0];
+                    assert_eq!(std::mem::discriminant(&got.kind), std::mem::discriminant(&want.kind), "{what}");
+                    assert_eq!(stroke_sides(got), stroke_sides(want), "{what}");
+                    assert!(writer::same_appearance(&got.appearance, &ap), "{what}:\n  got  {:?}\n  want {ap:?}", got.appearance);
+                }
+            }
+        }
+    }
+}
+
+/// A graphic style keeps a stroke inside and one outside the path, with a width profile on one of
+/// them, and an object keeps its link to it.
+#[test]
+fn a_graphic_style_keeps_strokes_inside_and_outside_the_path() {
+    use vectorcraft_doc::StrokeAlign;
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 0.5), (0.5, 0.25, 0.75), (1.0, 0.0, 1.0)] });
+    let inside = StrokeLayer { align: StrokeAlign::Inside, profile, ..StrokeLayer::new(solid(SKY), 4.0) };
+    let outside = StrokeLayer { align: StrokeAlign::Outside, ..StrokeLayer::new(solid(LEAF), 2.0) };
+    let ap = Appearance { items: vec![AppearanceItem::Stroke(inside), AppearanceItem::Stroke(outside)], ..Appearance::default() };
+    let mut style = vectorcraft_doc::GraphicStyle::new("Sides", ap.clone());
+    style.id = 7;
+    doc.graphic_styles.push(style);
+    let mut n = square(&mut doc, Rect::new(60.0, 20.0, 100.0, 60.0), SKY);
+    n.extras_mut().graphic_style = Some(7);
+    n.appearance = ap.clone().into();
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    let lost = [writer::STYLE_LINKS, writer::PANEL_STYLES, writer::STROKES];
+    assert!(!out.warnings.iter().any(|w| lost.contains(&w.as_str())), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let style = back.graphic_style("Sides").expect("the panel's style");
+    assert!(writer::same_appearance(&style.appearance, &ap), "{:?}", style.appearance);
+    let got = &back.layers[0].children().unwrap()[0];
+    assert_eq!(got.extras().graphic_style, Some(style.id));
+    assert_eq!(stroke_sides(got), [StrokeAlign::Inside, StrokeAlign::Outside]);
 }
 
 /// The opacity mask art of an image in a symbol keeps a stroke of dashes aligned to corners.
@@ -20193,8 +20300,7 @@ fn type_with_an_effect_keeps_its_variable() {
 /// Type is still written as its outlines, with the warning, where its appearance is one the reader
 /// wouldn't read back (a freeform or contour gradient, one of too many stops or no length, one that
 /// repeats, one along a stroke, one on a fill and a hidden stroke, one that a Transform copies or moves
-/// at random, one that a stroke inside the outline shares with a fill, one that a Transform turns on such
-/// a stroke, a hidden one placed by hand, a pattern
+/// at random, one that a Transform turns on a stroke inside the outline, a hidden one placed by hand, a pattern
 /// that isn't in the document, can't be written as a pattern or placed, lies at two places or is moved
 /// by an effect, a Warp, on the object or on a fill or a stroke, without a map version, beside a shadow or a brush that varies at random or on type too faint to
 /// compare, a Scatter or Pattern brush, a brush that isn't in the document, an Art brush too thin to
@@ -20327,12 +20433,6 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         ("a gradient on a stroke that a Transform moves at random", |doc| {
             let moved = fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0, "random": true}));
             let n = with(doc, vec![graded_stroke(sunset(), 2.0)], vec![moved]);
-            put(doc, n);
-        }),
-        ("a gradient that a fill and a stroke inside the outline share", |doc| {
-            let mut s = StrokeLayer::new(gradient_paint(sunset(), None, None), 2.0);
-            s.align = vectorcraft_doc::StrokeAlign::Inside;
-            let n = with(doc, vec![graded_fill(sunset()), AppearanceItem::Stroke(s)], vec![]);
             put(doc, n);
         }),
         ("a gradient on a stroke inside the outline that a Transform turns", |doc| {
@@ -41200,8 +41300,7 @@ fn area_type_wrapped_by_plain_objects_stays_type() {
 /// instance, a path with a gradient, a compound path with a hidden member, a group holding type,
 /// a compound path of one subpath (read back as a path), an offset past 1000 pt, a clipping group,
 /// objects whose half opaque fill and stroke are written as a group of two (one that defines a
-/// knockout shape, one whose fill overprints, one stroked inside its outline and a group of such an
-/// object and another), a half opaque gradient fill or a stroke with dashes fitted to
+/// knockout shape, one whose fill overprints and a group of such an object and another), a half opaque gradient fill or a stroke with dashes fitted to
 /// corners in an art style, and shapes of an object that has moved since.
 #[test]
 fn area_type_wrapped_by_other_objects_stays_outlines() {
@@ -41210,22 +41309,17 @@ fn area_type_wrapped_by_other_objects_stays_outlines() {
         let items = vec![clear_fill(solid(Color::gray(0.5)), 0.5, BlendMode::Normal), clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal)];
         painted(doc, shapes::rectangle(r), items)
     }
-    fn inside(mut n: Node) -> Node {
-        n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Inside;
+    fn overprinted(mut n: Node) -> Node {
+        n.appearance.fill_mut().unwrap().overprint = true;
         n
     }
-    let cases: [(&str, Make); 16] = [
+    let cases: [(&str, Make); _] = [
         ("a half opaque fill that overprints and a stroke", |doc| {
-            let mut n = half_and_stroke(doc, Rect::new(100.0, 40.0, 160.0, 120.0));
-            n.appearance.fill_mut().unwrap().overprint = true;
-            vec![wrapped(n, 4.0, false)]
-        }),
-        ("a half opaque fill and a stroke inside the outline", |doc| {
-            vec![wrapped(inside(half_and_stroke(doc, Rect::new(100.0, 40.0, 160.0, 120.0))), 4.0, false)]
+            vec![wrapped(overprinted(half_and_stroke(doc, Rect::new(100.0, 40.0, 160.0, 120.0))), 4.0, false)]
         }),
         ("a group of a path that keeps its art style and one that has none", |doc| {
             let a = half_and_stroke(doc, Rect::new(40.0, 40.0, 80.0, 80.0));
-            let b = inside(half_and_stroke(doc, Rect::new(120.0, 40.0, 160.0, 80.0)));
+            let b = overprinted(half_and_stroke(doc, Rect::new(120.0, 40.0, 160.0, 80.0)));
             vec![wrapped(group(doc, vec![a, b], false), 4.0, false)]
         }),
         ("a half opaque gradient fill and a stroke", |doc| {
@@ -41316,7 +41410,7 @@ fn area_type_wrapped_by_other_objects_stays_outlines() {
 /// Area type wrapped by paths and compound paths whose solid fills and strokes the reader reads from
 /// their art style is written as type and reopens with the same wrap shapes, and the objects reopen
 /// as one path or compound path with the same fills, strokes and fill rule: a half opaque fill under
-/// a stroke, two opaque fills, an opaque fill under a hidden one, a half opaque fill under a stroke
+/// a stroke, also one inside the outline, two opaque fills, an opaque fill under a hidden one, a half opaque fill under a stroke
 /// of varying width, compound paths filled by either rule, and a group whose members, one of them
 /// hidden, have art styles. A path with a hidden fill that overprints has no art style; with one
 /// shown fill it is one path without it.
@@ -41337,8 +41431,13 @@ fn area_type_wrapped_by_objects_with_art_styles_stays_type() {
     }
     const OVER: Rect = Rect::new(100.0, 40.0, 160.0, 120.0);
     // How many of its objects have an art style.
-    let cases: [(&str, usize, Make); 8] = [
+    let cases: [(&str, usize, Make); _] = [
         ("a half opaque fill and a stroke", 1, |doc| rect(doc, OVER, vec![half(), line()])),
+        ("a half opaque fill and a stroke inside the outline", 1, |doc| {
+            let mut n = rect(doc, OVER, vec![half(), line()]);
+            n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Inside;
+            n
+        }),
         ("two opaque fills", 1, |doc| rect(doc, OVER, vec![gray(true), clear_fill(solid(Color::BLACK), 1.0, BlendMode::Normal)])),
         ("an opaque fill under a hidden one", 1, |doc| rect(doc, OVER, vec![gray(true), gray(false)])),
         ("a half opaque fill and a stroke of varying width", 1, |doc| {
