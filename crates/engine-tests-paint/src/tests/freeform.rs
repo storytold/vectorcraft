@@ -857,6 +857,65 @@ fn a_session_focus_command_during_a_held_join_keeps_the_press_paint() {
     assert_eq!(s.selected_freeform_point(), None, "the point selection belongs to Fill while Stroke has focus");
 }
 
+/// A command from outside the tool right after a joining click commits the join first, so the
+/// line and the command's edit are both there and Undo takes them back one at a time.
+#[test]
+fn a_command_after_a_joining_click_keeps_the_join() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    let (a, b) = (add(&mut s, [120.0, 120.0]), add(&mut s, [180.0, 120.0]));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let click = |s: &mut Session, at: Point| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    };
+    let (a_at, b_at) = (points(&s, id).points[a].at, points(&s, id).points[b].at);
+    click(&mut s, a_at);
+    click(&mut s, b_at);
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]]);
+    let before = points(&s, id).points[b].color.to_hex();
+    // The pointer stays on B; an outside command edits its colour.
+    run(&mut s, "paint.freeform.setPoint", json!({"color": "#00ff00"}));
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]], "the join is kept");
+    assert_eq!(points(&s, id).points[b].color.to_hex(), "#00ff00", "the colour is applied");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(points(&s, id).points[b].color.to_hex(), before, "Undo takes back the colour");
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]], "the join stays");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(points(&s, id).lines, Vec::<Vec<usize>>::new(), "Undo then takes back the join");
+}
+
+/// A later double-click on a joined point that follows a press after the joining release commits
+/// the join instead of cancelling it.
+#[test]
+fn a_later_double_click_on_the_joined_point_keeps_the_join() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    let (a, b) = (add(&mut s, [120.0, 120.0]), add(&mut s, [180.0, 120.0]));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let click = |s: &mut Session, at: Point| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    };
+    let (a_at, b_at) = (points(&s, id).points[a].at, points(&s, id).points[b].at);
+    click(&mut s, a_at);
+    click(&mut s, b_at);
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]]);
+    // A later double-click on B: Down, Up, Down, Up and DoubleClick.
+    click(&mut s, b_at);
+    click(&mut s, b_at);
+    s.pointer(&PointerEvent::new(PointerKind::DoubleClick, b_at.x, b_at.y), v).unwrap();
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]], "the join is kept");
+}
+
 /// A point double-click cancels the join from its first release and closes the open line without
 /// adding an undo step.
 #[test]

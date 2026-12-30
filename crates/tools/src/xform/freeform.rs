@@ -441,6 +441,12 @@ fn select_gesture(g: &Gesture, index: usize) -> Action {
     }
 }
 
+/// Select the gesture's point only while the pressed paint still has the focus: `selectPoint`
+/// acts on the focused paint, so after a Fill/Stroke focus switch it would select the other paint's point.
+fn select_focused(cx: &ToolContext, g: &Gesture, index: usize) -> Option<Action> {
+    (g.stroke == !cx.fill_active).then(|| select_gesture(g, index))
+}
+
 /// Is `p` on selected art or on the object whose points the annotator shows, such as the compound
 /// path of a selected member (where a click adds a point)? The art counts as painted: points sit
 /// on the fill also in Outline view, on a layer in Outline mode and with path-only selection.
@@ -621,8 +627,9 @@ pub(super) fn drag(cx: &ToolContext, g: &mut Gesture, p: Point) -> Vec<Action> {
         // A click that would have joined the open line selects its point now that it is a drag.
         if g.join.is_some()
             && let Grab::Point(i) = g.grab
+            && let Some(a) = select_focused(cx, g, i)
         {
-            out.push(select_gesture(g, i));
+            out.push(a);
         }
         out.push(Action::Begin("Gradient".into()));
     }
@@ -666,8 +673,9 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
         if let Grab::Point(i) = g.grab
             && g.left
             && !g.out
+            && let Some(a) = select_focused(cx, &g, i)
         {
-            out.push(select_gesture(&g, i));
+            out.push(a);
         }
         if g.out {
             lines.close();
@@ -693,7 +701,7 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
                 }
                 lines.restart(g.owner, Some(j.next), j.active.clone());
                 if j.direct {
-                    return vec![select_gesture(&g, j.to)];
+                    return select_focused(cx, &g, j.to).into_iter().collect();
                 }
                 let mut params = json!({ "from": j.from, "to": j.to });
                 if let Some(l) = j.line {
@@ -748,9 +756,9 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
 
 /// Escape during a drag: the point a drag-out deselected is selected again, also when the drag
 /// came back inside the object.
-pub(super) fn cancel(g: &Gesture) -> Vec<Action> {
+pub(super) fn cancel(cx: &ToolContext, g: &Gesture) -> Vec<Action> {
     match g.grab {
-        Grab::Point(i) if g.left => vec![Action::Cancel, select_gesture(g, i)],
+        Grab::Point(i) if g.left => std::iter::once(Action::Cancel).chain(select_focused(cx, g, i)).collect(),
         _ => vec![Action::Cancel],
     }
 }
@@ -1297,6 +1305,16 @@ mod tests {
                 json!({"at": [140.0, 150.0], "line": true, "lineIndex": 0, "stroke": false, "item": null})
             )]
         );
+        // A click on a directly joined neighbor selects its point only while the pressed paint
+        // still has the focus: after a focus switch it selects no point of the other paint.
+        let mut cx = crate::testutil::cx(&d, &s, &p);
+        cx.fill_active = true;
+        cx.freeform_point = Some(1);
+        t.lines.open = true;
+        t.lines.line = Some(0);
+        assert!(t.pointer(&cx, &ev(PointerKind::Down, 120.0, 120.0)).is_empty());
+        cx.fill_active = false;
+        assert!(t.pointer(&cx, &ev(PointerKind::Up, 120.0, 120.0)).is_empty(), "no selectPoint on the other paint");
     }
 
     /// A change of the active Appearance row between press and release does not redirect the

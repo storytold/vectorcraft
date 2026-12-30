@@ -1453,6 +1453,9 @@ impl Session {
     /// commits or cancels the interaction, or that hands the active tool actions to apply, gets it
     /// back first ([`Session::put_back_interaction`]), as it found it.
     pub(crate) fn outside_interaction(&mut self, id: &str, params: &Value, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
+        if self.active().is_some_and(|st| st.interaction.is_some()) && self.tool.take_held_interaction_commit() {
+            self.commit_interaction()?;
+        }
         if cmd::typing_in_progress(self) {
             return f(self);
         }

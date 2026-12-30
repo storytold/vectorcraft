@@ -459,6 +459,14 @@ pub trait Tool: Send {
     fn holds_numbered_points(&self) -> bool {
         false
     }
+    /// Whether a command from outside the tool must commit the tool's open interaction before it
+    /// runs, as its own undo step, and let go of the held input that kept it open. The Gradient
+    /// tool holds a click that joined freeform points in an interaction until the next press or
+    /// double-click shows whether it opens the point's colour popover; an outside command must
+    /// keep the join.
+    fn take_held_interaction_commit(&mut self) -> bool {
+        false
+    }
     /// The undo history moved outside the tool (an edit, Undo or Redo the tool did not make), or
     /// another document became active. The Blend tool drops its first pick and stops adding to the
     /// blend it just made.

@@ -270,8 +270,10 @@ pub struct GradientTool {
     /// A press on a freeform gradient's annotator.
     free: Option<freeform::Gesture>,
     /// A point join held in an undo interaction until the next input distinguishes a click from
-    /// a double-click that opens the point's colour popover.
-    free_click: Option<Point>,
+    /// a double-click that opens the point's colour popover. The count is the presses after the
+    /// release that made the join: the first can be the second click of a double-click, the second
+    /// means a later double-click and commits the join.
+    free_click: Option<(Point, u8)>,
     /// The line Lines mode is drawing on a freeform gradient.
     pub(super) lines: freeform::Lines,
     /// Smart Guides for the vector being drawn or the handle being dragged, and for the pointer
@@ -852,7 +854,7 @@ impl Tool for GradientTool {
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let mut out = vec![];
-        if let Some(at) = self.free_click {
+        if let Some((at, presses)) = self.free_click {
             let near = ev.pos.distance(at) <= cx.tol(freeform::POINT_HIT);
             if ev.kind == PointerKind::DoubleClick && near {
                 self.free_click = None;
@@ -864,7 +866,17 @@ impl Tool for GradientTool {
                 self.lines.close();
                 return vec![Action::Cancel];
             }
-            if !near || matches!(ev.kind, PointerKind::Drag | PointerKind::TripleClick) {
+            if ev.kind == PointerKind::Down && near {
+                if presses == 0 {
+                    // The first press after the joining release can be the second click of the
+                    // double-click that cancels the join.
+                    self.free_click = Some((at, 1));
+                } else {
+                    // A second press is a later double-click: commit the join.
+                    self.free_click = None;
+                    out.push(Action::Commit);
+                }
+            } else if !near || matches!(ev.kind, PointerKind::Drag | PointerKind::TripleClick) {
                 self.free_click = None;
                 out.push(Action::Commit);
             }
@@ -892,7 +904,7 @@ impl Tool for GradientTool {
                     let actions = freeform::release(cx, g, &mut self.lines);
                     if self.free_click.is_none() && actions.iter().any(|a| matches!(a, Action::Exec(cmd, _) if cmd == "paint.freeform.connectPoints"))
                     {
-                        self.free_click = Some(ev.pos);
+                        self.free_click = Some((ev.pos, 0));
                         out.push(Action::Begin("Gradient".into()));
                     }
                     out.extend(actions);
@@ -965,7 +977,13 @@ impl Tool for GradientTool {
     /// An open line or a held press names freeform points and lines by index, which a command
     /// from outside the tool can renumber ([`Self::after_command`]).
     fn holds_numbered_points(&self) -> bool {
-        self.free.is_some() || self.lines.active()
+        self.free.is_some() || self.lines.active() || self.free_click.is_some()
+    }
+
+    /// A command from outside the tool commits the held joined click first, as its own undo step,
+    /// so the join is kept and Undo takes back the command and the join one at a time.
+    fn take_held_interaction_commit(&mut self) -> bool {
+        self.free_click.take().is_some()
     }
 
     /// A command from outside the tool may have changed the gradient a held press captured its
@@ -996,7 +1014,7 @@ impl Tool for GradientTool {
         if key == ToolKey::Escape && self.busy() {
             self.gesture = None;
             self.snap.clear();
-            return self.free.take().map_or_else(|| vec![Action::Cancel], |g| freeform::cancel(&g));
+            return self.free.take().map_or_else(|| vec![Action::Cancel], |g| freeform::cancel(cx, &g));
         }
         if self.busy() || !self.claims_key(cx, key) {
             return vec![];
