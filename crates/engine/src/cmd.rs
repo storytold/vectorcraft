@@ -160,6 +160,7 @@ pub use textwrap::{KEPT_SHAPES, NOT_WRAPPED_AGAIN};
 mod textwrap_results;
 pub(crate) mod threads;
 pub mod toast;
+pub mod type_selection;
 pub(crate) mod typecmd;
 pub(crate) mod typemenu;
 pub(crate) mod typepath;

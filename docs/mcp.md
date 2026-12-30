@@ -6154,6 +6154,22 @@ selects the frame the characters end up in. A `selectedText` of any other shape 
 `` `selectedText` must be {id, start, end} or {ids} ``, one naming an object that is not in the document fails as `ids`
 does, and either leaves the text as it is.
 
+`typeSelection: true` marks the `id`, `ids`, `start`, `end` and `story` of a command as the text that the Type tool, or
+the selection, has now. The Type tool's keys, the panels, the menus and the dialogs send it with `text.setRangeStyle`,
+`text.setStyle`, `text.setFormat`, `text.tabs.set`, `text.tabs.clear`, `text.convertListToText`,
+`text.setGlyphAlternate`, `type.ruby`, `type.step`, `type.changeCase`, and the `apply`, `new` and `redefine` of
+`charStyle` and `paraStyle`. The command changes the text it names, and the journal keeps the names, so a replay of the journal changes the same text. A recorded action leaves the
+names out, unless an earlier step of the action made the text, and each time it plays the command takes the characters
+the Type tool has selected, or every frame of the selected type's stories when no text is being edited. At a caret with
+no characters selected, `text.setRangeStyle` and the character settings of `text.setStyle` and `text.setFormat` change
+all the text of the frame, and paragraph settings alone change the caret's paragraph. `text.setGlyphAlternate` and glyph
+feature steps change one character: the first selected one, or the one before the caret. A glyph feature step
+(`text.setRangeStyle` with `glyphAlternate: null`) that has `glyphSpan: [before, after]` also changes that many characters
+before and after it, as for a ligature. Both kinds of step fail when the caret is at
+the start of the text and when no text is being edited. The `new` and `redefine` commands for a style sample the first selected type object when no text is being edited. Kerning recorded
+at a caret goes to the caret's place when the action plays. A step that names its text without `typeSelection` changes
+that text each time. `text.setRangeStyle` that names no text takes the Type tool's selection without `typeSelection` too.
+
 A step can use an earlier step's result, in `run` as in the `command_batch` tool. A parameter string that is exactly
 `$N` or `$N.path` takes that value from the result of step `N` (counting from 0, in the order they ran; `run --in`'s
 open isn't a step), and `$last…` from the step before. A path goes into objects by key and arrays by index:
@@ -35455,7 +35471,7 @@ The Action Studio panel records eligible journaled commands run on the active do
 - `actionStudio.group {id, target}` → `{group}`: drop entry `id` onto `target` to create or join a group.
 - `actionStudio.setCollapsed {id, collapsed?}` → `{id, collapsed}`: collapse or expand a group.
 - `actionStudio.play {id}`: replay the entry or group as one batch (one undo step, never recorded back into Action Studio; refused inside `command.batch`).
-- `actionStudio.steps {id}` → `{name, steps}`: the flattened playback steps (`origin` on rotations and SVG filter origins are converted to/from object-relative `originRel`, and explicit effect `ids`/`id` are stripped so playback targets the current selection).
+- `actionStudio.steps {id}` → `{name, steps}`: the flattened playback steps (`origin` on rotations and SVG filter origins are converted to/from object-relative `originRel`, and explicit effect `ids`/`id` are stripped so playback targets the current selection). A step with `typeSelection` leaves its text out, unless an earlier entry of the same group made that text: then it formats the same characters of the text that this playback makes, and the two steps carry `madeArt` and `pickedArt`.
 - `actionStudio.setRecording {paused?}` → `{recordingPaused}`: pause or resume recording.
 - `actionStudio.setLimit {limit}` → `{limit}`: set the history limit (`0..=100000`). Entries protected by locks or ticked pause fields are exempt, even at a limit of `0`.
 - `actionStudio.setHotkey {id, hotkey?}` → `{id, hotkey}`: assign or clear a function key (`F9`, `F10`, `F11`, `F12`; default shortcuts `F1`..=`F8` are rejected).
