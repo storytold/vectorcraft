@@ -138,14 +138,47 @@ fn a_leave_ends_a_hover_but_not_a_held_press() {
         ),
         (json!({"tool": "pen", "events": [{"kind": "leave"}], "mods": true}), "`mods` must be an object of true or false values"),
         (
+            json!({"tool": "pen", "events": [{"kind": "leave"}], "mods": {"shfit": true}}),
+            "`mods` takes only shift, alt, cmd, ctrl, space, not `shfit`",
+        ),
+        (
             json!({"tool": "pen", "events": [{"kind": "move", "x": 100, "y": 100}, {"kind": "leave", "space": "window"}]}),
             "event 1: `space` must be doc or screen",
         ),
     ] {
         let refused = reply(&mut h, "pointer_gesture", &args).unwrap_err();
-        assert!(refused.strip_prefix("pointer_gesture: ").is_some_and(|r| r.starts_with(error)), "{args}: {refused}");
+        assert_eq!(refused, format!("pointer_gesture: {error}"), "{args}");
         assert_eq!(h.session.tool_id(), tool, "{args}");
         assert!(!h.session.overlays(ViewInfo::default()).iter().any(|o| matches!(o, Overlay::Path { .. })), "{args}: the eraser's circle returned");
+    }
+}
+
+/// `press_key` refuses `mods` it does not know, without pressing the key.
+#[test]
+fn press_key_refuses_unknown_mods() {
+    let mut h = Headless::with_document();
+    let id = command(&mut h, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+    let objects = |h: &Headless| h.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect::<Vec<_>>();
+    assert_eq!(json!(objects(&h)), json!([id]));
+    for (mods, error) in [
+        (json!({"commnad": true}), "`mods` takes only shift, alt, cmd, ctrl, not `commnad`"),
+        (json!({"key": "Z"}), "`mods` takes only shift, alt, cmd, ctrl, not `key`"),
+        (json!({"space": false}), "`mods` takes only shift, alt, cmd, ctrl, not `space`"),
+        (json!("cmd"), "`mods` must be an object of true or false values"),
+    ] {
+        let refused = reply(&mut h, "press_key", &json!({"key": "Delete", "mods": mods})).unwrap_err();
+        assert_eq!(refused, format!("press_key: {error}"), "{mods}");
+        assert_eq!(json!(objects(&h)), json!([id]), "{mods}: the rectangle stays");
+    }
+    reply(&mut h, "press_key", &json!({"key": "Delete", "mods": null})).unwrap();
+    assert!(objects(&h).is_empty(), "Delete removes the rectangle");
+    // `ui.key` takes `command` for `cmd`, and a null `command` leaves `cmd` as given.
+    let node = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+    for keys in [json!({"key": "Z", "command": true}), json!({"key": "Z", "command": null, "cmd": true})] {
+        assert!(h.session.doc().unwrap().doc.node(node).is_none(), "{keys}: deleted before");
+        h.call("ui.key", keys.clone()).unwrap();
+        assert!(h.session.doc().unwrap().doc.node(node).is_some(), "{keys}: undone");
+        reply(&mut h, "redo", &json!({})).unwrap();
     }
 }
 
