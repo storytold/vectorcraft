@@ -236,6 +236,8 @@
 //! - `unpainted-stroke`: an edit of the stroke of an object that has no stroke ([`unpainted_stroke`]).
 //! - `unpainted-bounds`: a list of the bounds of every path in some art, with the paths that draw
 //!   nothing ([`unpainted_bounds`]).
+//! - `moved-frame`: a test that turns point type into area type, whose origin then moves the frame, and
+//!   compares with the frame where it was ([`moved_frame`]).
 //! - `thread-limit`: a test lowers a limit of its own thread, or reads a counter of it, around a call
 //!   that does its work on another thread ([`thread_limit`]).
 //! - `private-guides`: a test of a tool that checks the guides its snapping keeps, and not what the tool
@@ -331,6 +333,8 @@
 //!   ([`fixed_chunks`]).
 //! - `test-only-fn`: a `pub(crate)` function that only test code still uses, which is dead code in the build
 //!   without the tests ([`test_only_fn`]).
+//! - `dev-dependency`: code that ships uses a crate that only the tests of its package have
+//!   ([`dev_dependency`]).
 //! - `missing-param`: a command run in a test without a parameter that it needs ([`missing_param`]).
 //!   `cargo xtask command-params` reports each hit of the workspace.
 //! - `missing-field`: a struct or a variant written without a field that the change or the main branch adds
@@ -395,6 +399,7 @@ mod counted_rows;
 mod deep_stack;
 mod default_brush;
 mod default_swatch;
+mod dev_dependency;
 mod direct_files;
 mod document_date;
 mod double_borrow;
@@ -435,6 +440,7 @@ mod message_borrow;
 mod missing_field;
 mod missing_param;
 mod moved_code;
+mod moved_frame;
 mod name_scan;
 mod name_scopes;
 mod os_paths;
@@ -628,6 +634,8 @@ pub enum Rule {
     ComplexType,
     FixedChunks,
     TestOnlyFn,
+    DevDependency,
+    MovedFrame,
     MissingParam,
     MissingField,
     UnloadedFile,
@@ -737,6 +745,8 @@ impl Rule {
         Rule::ComplexType,
         Rule::FixedChunks,
         Rule::TestOnlyFn,
+        Rule::DevDependency,
+        Rule::MovedFrame,
         Rule::MissingParam,
         Rule::MissingField,
         Rule::UnloadedFile,
@@ -846,6 +856,8 @@ impl Rule {
             Rule::ComplexType => "complex-type",
             Rule::FixedChunks => "fixed-chunks",
             Rule::TestOnlyFn => "test-only-fn",
+            Rule::DevDependency => "dev-dependency",
+            Rule::MovedFrame => "moved-frame",
             Rule::MissingParam => "missing-param",
             Rule::MissingField => "missing-field",
             Rule::UnloadedFile => "unloaded-file",
@@ -1112,6 +1124,12 @@ impl Rule {
             Rule::TestOnlyFn => {
                 "remove the function and test the code that ships in its place, or put `#[cfg(test)]` on it: the build without the tests fails on dead code"
             }
+            Rule::DevDependency => {
+                "take the item through a crate in `[dependencies]` that has it too, such as `vectorcraft_doc::color`, or move the crate from `[dev-dependencies]` to `[dependencies]`: the build without the tests does not find it"
+            }
+            Rule::MovedFrame => {
+                "set `t.xf = Affine::IDENTITY` with the frame, make the point type at `Point::ZERO`, or compare with the frame that `t.xf` moves: the origin of point type stays in `xf`, which also moves the frame"
+            }
             Rule::MissingParam => "give the command the parameter, or check the refusal with `unwrap_err()`",
             Rule::MissingField => "write the field, after a merge of the main branch when the field is only there",
             Rule::UnloadedFile => "load the file with a `mod`, or delete it when its code is not needed",
@@ -1326,6 +1344,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, lints_off };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
+        hits.extend(dev_dependency::all(&sources, &ctx.module_cfgs, &read_work));
         hits.extend(unloaded);
         hits.sort();
         print!("{}", report(&hits, sources.len()));
@@ -1349,6 +1368,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let mut found = hits_since(root, &base, &files, ci_env, &lints_off)?;
     // These also read files that the change does not have.
     found.counted.extend(test_only_fn::since(root, &base, &files, &lints_off)?);
+    found.counted.extend(dev_dependency::since(root, &base, &files)?);
     found.counted.extend(missing_field::since(root, &base)?);
     found.counted.extend(unloaded);
     found.counted.sort();
@@ -3977,6 +3997,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(color_presence::hits(&file));
     hits.extend(unpainted_stroke::hits(&file));
     hits.extend(unpainted_bounds::hits(&file));
+    hits.extend(moved_frame::hits(&file));
     hits.extend(thread_limit::hits(&file, &ctx.threads));
     hits.extend(private_guides::hits(&file));
     hits.extend(counted_rows::hits(&file, inherited_cfgs));
@@ -15695,6 +15716,14 @@ fn arm_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
     name_scopes::binders(body).arm_at(name.as_bytes(), before)
 }
 
+/// Whether the `let` at `at` is a condition: after `if` or `while`, or after the `&&` of a chain as in
+/// `if ready && let Some(n) = next()`.
+fn conditional_let(body: &[u8], at: usize) -> bool {
+    let head = body[..at].trim_ascii_end();
+    let after = |word: &[u8]| head.strip_suffix(word).is_some_and(|before| !before.last().copied().is_some_and(is_ident));
+    head.ends_with(b"&&") || after(b"if") || after(b"while")
+}
+
 /// [`reaching_init`] over `let` bindings alone, with the position of the binding that decides it.
 fn let_init(body: &[u8], name: &str, before: usize) -> Option<(Option<(String, usize)>, usize)> {
     let mut found = None;
@@ -15703,10 +15732,7 @@ fn let_init(body: &[u8], name: &str, before: usize) -> Option<(Option<(String, u
         let is_mut = body[start..].starts_with(b"mut") && body.get(start + 3).is_some_and(u8::is_ascii_whitespace);
         let n0 = if is_mut { skip_ws(body, start + 3) } else { start };
         let n1 = n0 + body[n0..].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
-        let head = body[..at].trim_ascii_end();
-        let keyword =
-            [&b"if"[..], b"while"].into_iter().find(|k| head.ends_with(k) && !head[..head.len() - k.len()].last().copied().is_some_and(is_ident));
-        if keyword.is_some() {
+        if conditional_let(body, at) {
             // `if let` and `while let` bind the pattern's names inside their body only.
             if let Some((eq, open, close)) = let_body(body, n0) {
                 let pattern = norm_words(&body[n0..eq]);

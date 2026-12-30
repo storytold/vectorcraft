@@ -6,7 +6,7 @@
 
 use super::memo::Recent;
 use super::{
-    arm_end, block_arm_end, closure_body_start, enclosing_open, is_ident, let_body, let_pattern_end, loop_body, matching, pattern_binds,
+    arm_end, block_arm_end, closure_body_start, conditional_let, enclosing_open, let_body, let_pattern_end, loop_body, matching, pattern_binds,
     pattern_places, skip_turbofish, skip_ws, split_args, statement_end, words,
 };
 use std::cell::OnceCell;
@@ -50,10 +50,10 @@ pub(super) struct Arm {
 
 /// A closure: its parameters lie between the `|` at `open` and the one at `close`, and its body
 /// runs to `end`.
-struct Closure {
-    open: usize,
-    close: usize,
-    end: Option<usize>,
+pub(super) struct Closure {
+    pub(super) open: usize,
+    pub(super) close: usize,
+    pub(super) end: Option<usize>,
 }
 
 /// The binders of one body, each kind read out of it at the first lookup that needs it.
@@ -122,7 +122,12 @@ impl Binders {
                 // A parameter's type (`|_: helper|`) binds nothing.
                 && split_args(&self.body, c.open + 1, c.close).into_iter().any(|(f, t)| pattern_binds(&self.body, name, f, t))
         };
-        self.closures.get_or_init(|| closures(&self.body)).iter().rev().find(binds).map(|c| c.open)
+        self.closures().iter().rev().find(binds).map(|c| c.open)
+    }
+
+    /// The closures with parameters, in their order.
+    pub(super) fn closures(&self) -> &[Closure] {
+        self.closures.get_or_init(|| closures(&self.body))
     }
 }
 
@@ -135,10 +140,11 @@ fn lets(body: &[u8]) -> Vec<Bound> {
         .filter_map(|(at, close)| {
             count_read();
             let start = at + 3;
-            let head = body[..at].trim_ascii_end();
-            let conditional =
-                [&b"if"[..], b"while"].into_iter().any(|k| head.ends_with(k) && !head[..head.len() - k.len()].last().copied().is_some_and(is_ident));
-            let scope = if conditional { let_body(body, start).map(|(_, open, close)| (open, close))? } else { (statement_end(body, at), close) };
+            let scope = if conditional_let(body, at) {
+                let_body(body, start).map(|(_, open, close)| (open, close))?
+            } else {
+                (statement_end(body, at), close)
+            };
             Some(Bound { at, pattern: (start, let_pattern_end(body, start)), scope })
         })
         .collect()
@@ -315,7 +321,7 @@ fn expression_end(body: &[u8], from: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::super::memo::KEPT;
-    use super::super::{inner_binding, let_binding};
+    use super::super::{inner_binding, let_binding, reaching_init};
     use super::READ;
 
     /// Ten names, each bound by a `let`, a `for`, a match arm and a closure of its own function,
@@ -350,6 +356,16 @@ mod tests {
             assert_eq!(inner_binding(body.as_bytes(), "n", place("use_it(")), Some("each(".len()), "{returns}");
             assert_eq!(inner_binding(body.as_bytes(), "n", place("}, ")), None, "{returns}");
         }
+    }
+
+    #[test]
+    fn a_let_after_the_condition_of_a_chain_ends_with_its_block() {
+        let body = "let n = 1; if ready && let Some(n) = next() { use_it(n); } later(); last(n);";
+        let place = |text: &str| body.find(text).unwrap() + text.len();
+        let bound = |at: usize| let_binding(body.as_bytes(), b"n", at);
+        assert_eq!([bound(place("use_it(")), bound(place("last("))], [body.find("let Some"), Some(0)]);
+        let init = |at: usize| reaching_init(body.as_bytes(), "n", at).flatten().map(|(_, at)| at);
+        assert_eq!([init(place("use_it(")), init(place("last("))], [None, Some(0)]);
     }
 
     /// A lookup in another text of the same length does not find the binders of the first one, also
