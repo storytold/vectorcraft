@@ -1084,12 +1084,8 @@ pub(super) fn loses_effect_in(doc: &Document, shown: &Document, held: HeldArt) -
     let incomplete = |d: &Document| vectorcraft_render::without_rasterize_band_fallbacks(|| leaves_effect_incomplete(d, written));
     let shows = incomplete(shown) || {
         let ids = ids_with_masks(shown);
-        let mut baked = doc.clone();
-        baked.layers = through_last(&doc.layers, &ids);
-        incomplete(&baked) && {
-            baked.layers = objects_besides(&baked.layers, &ids);
-            !incomplete(&baked)
-        }
+        let baked = cut_to_layers(doc, through_last(&doc.layers, &ids));
+        incomplete(&baked) && !incomplete(&cut_to_layers(&baked, objects_besides(&baked.layers, &ids)))
     };
     restore_uncut_strokes(count);
     shows
