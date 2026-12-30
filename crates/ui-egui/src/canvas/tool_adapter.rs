@@ -800,10 +800,7 @@ impl CanvasTool for SessionTool<'_> {
             // Rotate tool's mid-drag B toggles bounding-box-only rotation (including pre-threshold),
             // and stays claimed in floating windows while B is held past mouse release.
             _ if claim(&mut app, EngineKey::Letter('b'))
-                || (app.session.tool_id() == "rotate"
-                    && self.ctx.viewport_id() != egui::ViewportId::ROOT
-                    && rotate_b_from_drag(&self.ctx)
-                    && !floating_b_ended(&self.ctx)) =>
+                || (app.session.tool_id() == "rotate" && self.ctx.viewport_id() != egui::ViewportId::ROOT && rotate_b_from_drag(&self.ctx)) =>
             {
                 LETTER_B
             }
@@ -1320,6 +1317,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         app.canvas.keys_at = Some(input_pass);
     }
     let view_info = app.view_info();
+    note_floating_rotate_box_toggle(app, ui, view_info, on_canvas);
     let mut picked = ToolHostResponse::default();
     let mut rehover = None;
     let mut response = if let Some(sampled) = sample_color(app, ui, pass) {
@@ -1383,7 +1381,6 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         }
         response
     };
-    note_floating_rotate_box_toggle(app, ui, view_info);
     drop_lost_press(app, ui, pass);
     // The framework ends a press at Escape; the engine's tool still takes the release that ends it.
     if app.canvas.escaped_press && !ui.input(|i| i.pointer.primary_down()) {
@@ -1631,57 +1628,60 @@ struct ReplayRotateB {
     released: bool,
 }
 
-fn rotate_b_ids() -> (egui::Id, egui::Id, egui::Id, egui::Id, egui::Id) {
-    (
-        egui::Id::unique("vectorcraft.rotate.box_toggle_b_held"),
-        egui::Id::unique("vectorcraft.rotate.box_toggle_b_from_drag"),
-        egui::Id::unique("vectorcraft.rotate.box_toggle_pending"),
-        egui::Id::unique("vectorcraft.rotate.box_toggle_after_release"),
-        egui::Id::unique("vectorcraft.rotate.box_toggle_replay"),
-    )
+struct RotateBIds {
+    b_held: egui::Id,
+    b_from_drag: egui::Id,
+    pending: egui::Id,
+    after_release: egui::Id,
+    replay: egui::Id,
+    release_pending: egui::Id,
+}
+
+fn rotate_b_ids() -> RotateBIds {
+    RotateBIds {
+        b_held: egui::Id::unique("vectorcraft.rotate.box_toggle_b_held"),
+        b_from_drag: egui::Id::unique("vectorcraft.rotate.box_toggle_b_from_drag"),
+        pending: egui::Id::unique("vectorcraft.rotate.box_toggle_pending"),
+        after_release: egui::Id::unique("vectorcraft.rotate.box_toggle_after_release"),
+        replay: egui::Id::unique("vectorcraft.rotate.box_toggle_replay"),
+        release_pending: egui::Id::unique("vectorcraft.rotate.box_toggle_release_pending"),
+    }
 }
 
 fn rotate_b_from_drag(ctx: &egui::Context) -> bool {
-    let (_, b_from_drag_id, ..) = rotate_b_ids();
-    ctx.data(|d| d.get_temp::<bool>(b_from_drag_id).unwrap_or(false))
-}
-
-fn floating_b_ended(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
-        || craft::ui::runtime::keys::pass_events(ctx)
-            .iter()
-            .any(|(_, event)| matches!(event, egui::Event::Key { key: egui::Key::B, pressed: false, .. }))
+    let ids = rotate_b_ids();
+    ctx.data(|d| d.get_temp::<bool>(ids.b_from_drag).unwrap_or(false))
 }
 
 /// Validates same-batch Rotate `B` state inside the canvas viewport's own pass so overlapping
 /// panels and detached viewports read the right layer stack; if covered, replays `B` through
 /// normal key routing instead of swallowing it.
 fn validate_pending_rotate_b(app: &mut VectorcraftApp, ctx: &egui::Context, on_canvas: impl Fn(egui::Pos2) -> bool) {
-    let (_, b_from_drag_id, pending_id, after_release_id, replay_id) = rotate_b_ids();
-    if let Some(pending) = ctx.data(|d| d.get_temp::<Option<PendingRotateB>>(pending_id).flatten())
+    let ids = rotate_b_ids();
+    if let Some(pending) = ctx.data(|d| d.get_temp::<Option<PendingRotateB>>(ids.pending).flatten())
         && pending.viewport == ctx.viewport_id()
         && !on_canvas(pending.pos)
     {
         ctx.data_mut(|d| {
-            d.insert_temp::<Option<PendingRotateB>>(pending_id, None);
+            d.insert_temp::<Option<PendingRotateB>>(ids.pending, None);
             if !press_held(app) {
-                d.insert_temp(b_from_drag_id, false);
+                d.insert_temp(ids.b_from_drag, false);
             }
             d.insert_temp::<Option<ReplayRotateB>>(
-                replay_id,
+                ids.replay,
                 Some(ReplayRotateB { press_pos: None, modifiers: pending.modifiers, physical_key: pending.physical_key, released: pending.released }),
             );
         });
         ctx.request_repaint();
     }
-    if let Some(ar) = ctx.data(|d| d.get_temp::<Option<ReplayRotateB>>(after_release_id).flatten())
+    if let Some(ar) = ctx.data(|d| d.get_temp::<Option<ReplayRotateB>>(ids.after_release).flatten())
         && let Some((viewport, pos)) = ar.press_pos
         && viewport == ctx.viewport_id()
         && !on_canvas(pos)
     {
         ctx.data_mut(|d| {
-            d.insert_temp::<Option<ReplayRotateB>>(after_release_id, None);
-            d.insert_temp::<Option<ReplayRotateB>>(replay_id, Some(ReplayRotateB { press_pos: None, ..ar }));
+            d.insert_temp::<Option<ReplayRotateB>>(ids.after_release, None);
+            d.insert_temp::<Option<ReplayRotateB>>(ids.replay, Some(ReplayRotateB { press_pos: None, ..ar }));
         });
         ctx.request_repaint();
     }
@@ -1694,23 +1694,24 @@ fn validate_pending_rotate_b(app: &mut VectorcraftApp, ctx: &egui::Context, on_c
 /// releases cannot strobe the toggle, ignores OS key-repeat events (including native `egui-winit`
 /// repeats that still carry `repeat: false` before `InputState::begin_pass`) and holds across mouse
 /// release, defers same-batch `PointerDown -> B` validation to the canvas viewport's own pass,
-/// keeps same-batch `PointerUp -> B` until the release actually reaches the canvas and replays it
-/// through normal key routing (preserving `hold_tool_keys`), consumes `B` during any Rotate mouse
-/// press (including pre-threshold) so it never leaks to the Paintbrush (`B`) shortcut, reports
-/// removed event indices and returns the count of synthetic events inserted at the front of
-/// `raw.events` for Windows clipboard key receipts, and immediately recalculates the preview +
-/// requests a repaint without waiting for pointer move.
+/// remembers when a same-frame `PointerDown -> PointerUp` release is still waiting on `PressMachine`
+/// so a next-frame `B` is stored in `after_release` and replayed through normal key routing
+/// (preserving `hold_tool_keys`), consumes `B` during any Rotate mouse press (including
+/// pre-threshold) so it never leaks to the Paintbrush (`B`) shortcut, reports removed event indices
+/// and returns the count of synthetic events inserted at the front of `raw.events` for Windows
+/// clipboard key receipts, and immediately recalculates the preview + requests a repaint without
+/// waiting for pointer move.
 pub(crate) fn note_rotate_box_toggle(
     app: &mut VectorcraftApp,
     ctx: &egui::Context,
     raw: &mut egui::RawInput,
     mut removed: impl FnMut(usize),
 ) -> usize {
-    let (b_held_id, b_from_drag_id, pending_id, after_release_id, replay_id) = rotate_b_ids();
-    let mut b_held = ctx.data(|d| d.get_temp::<bool>(b_held_id).unwrap_or(false));
-    let mut replay = ctx.data_mut(|d| d.get_temp::<Option<ReplayRotateB>>(replay_id).flatten());
+    let ids = rotate_b_ids();
+    let mut b_held = ctx.data(|d| d.get_temp::<bool>(ids.b_held).unwrap_or(false));
+    let mut replay = ctx.data_mut(|d| d.get_temp::<Option<ReplayRotateB>>(ids.replay).flatten());
     if replay.is_some() {
-        ctx.data_mut(|d| d.insert_temp::<Option<ReplayRotateB>>(replay_id, None));
+        ctx.data_mut(|d| d.insert_temp::<Option<ReplayRotateB>>(ids.replay, None));
     }
 
     if app.session.tool_id() != "rotate" {
@@ -1730,32 +1731,37 @@ pub(crate) fn note_rotate_box_toggle(
             }
         }
         ctx.data_mut(|d| {
-            d.insert_temp(b_held_id, b_held);
-            d.insert_temp(b_from_drag_id, false);
-            d.insert_temp::<Option<PendingRotateB>>(pending_id, None);
-            d.insert_temp::<Option<ReplayRotateB>>(after_release_id, None);
+            d.insert_temp(ids.b_held, b_held);
+            d.insert_temp(ids.b_from_drag, false);
+            d.insert_temp::<Option<PendingRotateB>>(ids.pending, None);
+            d.insert_temp::<Option<ReplayRotateB>>(ids.after_release, None);
+            d.insert_temp(ids.release_pending, false);
         });
         let mut inserted = 0;
         if let Some(ar) = replay.take() {
             inserted = push_replay_rotate_b(raw, ar, &mut b_held, b_ended);
-            ctx.data_mut(|d| d.insert_temp(b_held_id, b_held));
+            ctx.data_mut(|d| d.insert_temp(ids.b_held, b_held));
             ctx.request_repaint();
         }
         return inserted;
     }
 
-    let mut b_from_drag = ctx.data(|d| d.get_temp::<bool>(b_from_drag_id).unwrap_or(false));
+    let mut b_from_drag = ctx.data(|d| d.get_temp::<bool>(ids.b_from_drag).unwrap_or(false));
     let mut pending: Option<PendingRotateB> = None;
     let initial_held = press_held(app);
+    // Remember when a previous frame already saw `PointerUp` while `PressMachine` is holding the
+    // release until this frame, so a `B` press in this frame replays to Paintbrush instead of
+    // toggling the finished Rotate press.
+    let release_pending = initial_held && ctx.data(|d| d.get_temp::<bool>(ids.release_pending).unwrap_or(false));
     // Keep a stored post-release B alive while the deferred release is still waiting on PressMachine.
     let mut after_release: Option<ReplayRotateB> =
-        if initial_held { ctx.data(|d| d.get_temp::<Option<ReplayRotateB>>(after_release_id).flatten()) } else { None };
+        if initial_held { ctx.data(|d| d.get_temp::<Option<ReplayRotateB>>(ids.after_release).flatten()) } else { None };
     let platform = craft::keymap::egui::platform(ctx);
     let space = ctx.input_for(raw.viewport_id, |i| i.key_down(egui::Key::Space));
-    let mut held = initial_held;
+    let mut held = initial_held && !release_pending;
     let mut pointer_down_this_frame = false;
     let mut down_pos: Option<egui::Pos2> = None;
-    let mut pointer_up_this_frame = false;
+    let mut pointer_up_this_frame = release_pending;
     let mut b_ended = false;
     let mut toggled = false;
     let mut index = 0;
@@ -1767,6 +1773,7 @@ pub(crate) fn note_rotate_box_toggle(
             b_held = false;
             b_from_drag = false;
             after_release = None;
+            pointer_up_this_frame = false;
             b_ended = true;
             return true;
         }
@@ -1776,6 +1783,7 @@ pub(crate) fn note_rotate_box_toggle(
                 if in_canvas_rect {
                     held = true;
                     pointer_down_this_frame = true;
+                    pointer_up_this_frame = false;
                     down_pos = Some(*pos);
                 }
             } else {
@@ -1825,8 +1833,8 @@ pub(crate) fn note_rotate_box_toggle(
                 return false;
             }
             if !*repeat && !was_held {
-                // When PointerUp and KeyB share one frame, the tool host still holds the previous
-                // frame's keyboard claim; defer replaying the key until PointerUp reaches the canvas.
+                // When PointerUp and KeyB share one frame (or KeyB arrives while a deferred release
+                // is still waiting on PressMachine), defer replaying B until PointerUp reaches the canvas.
                 if pointer_up_this_frame {
                     after_release = Some(ReplayRotateB {
                         press_pos: down_pos.map(|pos| (raw.viewport_id, pos)),
@@ -1867,10 +1875,11 @@ pub(crate) fn note_rotate_box_toggle(
     }
 
     ctx.data_mut(|d| {
-        d.insert_temp(b_held_id, b_held);
-        d.insert_temp(b_from_drag_id, b_from_drag);
-        d.insert_temp::<Option<PendingRotateB>>(pending_id, pending);
-        d.insert_temp::<Option<ReplayRotateB>>(after_release_id, after_release);
+        d.insert_temp(ids.b_held, b_held);
+        d.insert_temp(ids.b_from_drag, b_from_drag);
+        d.insert_temp::<Option<PendingRotateB>>(ids.pending, pending);
+        d.insert_temp::<Option<ReplayRotateB>>(ids.after_release, after_release);
+        d.insert_temp(ids.release_pending, pointer_up_this_frame && !held);
     });
     if toggled {
         ctx.request_repaint();
@@ -1879,17 +1888,18 @@ pub(crate) fn note_rotate_box_toggle(
 }
 
 /// Handles the mid-drag Rotate `B` toggle for floating document windows (`viewport_id != ROOT`),
-/// which eframe runs as immediate viewports without invoking `raw_input_hook`. Reads
-/// `craft::ui::runtime::keys::pass_events(ctx)` because craft's key stage strips claimed `Key::B`
-/// events from `egui`'s input before the canvas runs.
-fn note_floating_rotate_box_toggle(app: &mut VectorcraftApp, ui: &Ui, view: ViewInfo) {
+/// which eframe runs as immediate viewports without invoking `raw_input_hook`. Runs before
+/// `host_run_session` using `craft::ui::runtime::keys::pass_events(ctx)` so a `B` pressed before
+/// `PointerUp` in the same frame toggles before the drag commits, while a `B` after `PointerUp`
+/// leaves the finished drag alone.
+fn note_floating_rotate_box_toggle(app: &mut VectorcraftApp, ui: &Ui, view: ViewInfo, on_canvas: impl Fn(egui::Pos2) -> bool) {
     let ctx = ui.ctx();
     if ctx.viewport_id() == egui::ViewportId::ROOT || ctx.current_pass_index() != 0 {
         return;
     }
-    let (b_held_id, b_from_drag_id, ..) = rotate_b_ids();
-    let mut b_held = ctx.data(|d| d.get_temp::<bool>(b_held_id).unwrap_or(false));
-    let mut b_from_drag = ctx.data(|d| d.get_temp::<bool>(b_from_drag_id).unwrap_or(false));
+    let ids = rotate_b_ids();
+    let mut b_held = ctx.data(|d| d.get_temp::<bool>(ids.b_held).unwrap_or(false));
+    let mut b_from_drag = ctx.data(|d| d.get_temp::<bool>(ids.b_from_drag).unwrap_or(false));
     let focus_lost = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
     if focus_lost {
         b_held = false;
@@ -1906,30 +1916,61 @@ fn note_floating_rotate_box_toggle(app: &mut VectorcraftApp, ui: &Ui, view: View
             }
         }
         ctx.data_mut(|d| {
-            d.insert_temp(b_held_id, b_held);
-            d.insert_temp(b_from_drag_id, false);
+            d.insert_temp(ids.b_held, b_held);
+            d.insert_temp(ids.b_from_drag, false);
         });
         return;
     }
 
     let platform = craft::keymap::egui::platform(ctx);
     let space = craft::ui::runtime::keys::held(ctx).contains(&Key::Space) || ui.input(|i| i.key_down(egui::Key::Space));
-    let held = press_held(app);
+    let mut held = press_held(app);
+    let mut pointer_down_this_frame = false;
+    let mut down_pos: Option<egui::Pos2> = None;
+    let mut pending: Option<PendingRotateB> = None;
     let mut toggled = false;
     for (_, event) in &events {
         match event {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, pos, .. } => {
+                if *pressed {
+                    if held || on_canvas(*pos) {
+                        held = true;
+                        pointer_down_this_frame = true;
+                        down_pos = Some(*pos);
+                    }
+                } else {
+                    held = false;
+                    pointer_down_this_frame = false;
+                }
+            }
             egui::Event::Key { key: egui::Key::B, pressed: false, .. } => {
                 b_held = false;
                 b_from_drag = false;
+                if let Some(p) = &mut pending {
+                    p.released = true;
+                }
             }
-            egui::Event::Key { key: egui::Key::B, pressed: true, repeat, modifiers, .. } => {
+            egui::Event::Key { key: egui::Key::B, physical_key, pressed: true, repeat, modifiers } => {
                 let was_held = b_held;
                 b_held = true;
                 let plain_or_shift_alt = !modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd;
                 if plain_or_shift_alt && held && !*repeat && !was_held {
                     b_from_drag = true;
                     let mods = held_tool_mods(*modifiers, platform, space);
-                    if take_key(app, EngineKey::Letter('b'), mods, view) {
+                    if pointer_down_this_frame && let Some(pos) = down_pos {
+                        pending = if pending.is_some() {
+                            None
+                        } else {
+                            Some(PendingRotateB {
+                                viewport: ctx.viewport_id(),
+                                pos,
+                                mods,
+                                modifiers: *modifiers,
+                                physical_key: *physical_key,
+                                released: false,
+                            })
+                        };
+                    } else if take_key(app, EngineKey::Letter('b'), mods, view) {
                         toggled = true;
                     }
                 }
@@ -1938,8 +1979,11 @@ fn note_floating_rotate_box_toggle(app: &mut VectorcraftApp, ui: &Ui, view: View
         }
     }
     ctx.data_mut(|d| {
-        d.insert_temp(b_held_id, b_held);
-        d.insert_temp(b_from_drag_id, b_from_drag);
+        d.insert_temp(ids.b_held, b_held);
+        d.insert_temp(ids.b_from_drag, b_from_drag);
+        if pending.is_some() {
+            d.insert_temp::<Option<PendingRotateB>>(ids.pending, pending);
+        }
     });
     if toggled {
         ctx.request_repaint();
@@ -1965,9 +2009,9 @@ fn push_replay_rotate_b(raw: &mut egui::RawInput, ar: ReplayRotateB, b_held: &mu
 /// Applies a deferred Rotate `B` toggle that followed a `PointerDown` in the same raw-input frame.
 fn apply_pending_rotate_box_toggle(app: &mut VectorcraftApp, view: ViewInfo) {
     let Some(ctx) = app.ui_ctx.clone() else { return };
-    let (_, _, pending_id, _, _) = rotate_b_ids();
-    let Some(pending) = ctx.data_mut(|d| d.get_temp::<Option<PendingRotateB>>(pending_id).flatten()) else { return };
-    ctx.data_mut(|d| d.insert_temp::<Option<PendingRotateB>>(pending_id, None));
+    let ids = rotate_b_ids();
+    let Some(pending) = ctx.data_mut(|d| d.get_temp::<Option<PendingRotateB>>(ids.pending).flatten()) else { return };
+    ctx.data_mut(|d| d.insert_temp::<Option<PendingRotateB>>(ids.pending, None));
     if app.session.tool_id() == "rotate" && press_held(app) && take_key(app, EngineKey::Letter('b'), pending.mods, view) {
         ctx.request_repaint();
     }
@@ -1976,18 +2020,21 @@ fn apply_pending_rotate_box_toggle(app: &mut VectorcraftApp, view: ViewInfo) {
 /// Clears any unconsumed deferred Rotate `B` toggle on release so it cannot leak into a later drag.
 fn clear_pending_rotate_box_toggle(app: &mut VectorcraftApp) {
     let Some(ctx) = app.ui_ctx.clone() else { return };
-    let (_, _, pending_id, _, _) = rotate_b_ids();
-    ctx.data_mut(|d| d.insert_temp::<Option<PendingRotateB>>(pending_id, None));
+    let ids = rotate_b_ids();
+    ctx.data_mut(|d| {
+        d.insert_temp::<Option<PendingRotateB>>(ids.pending, None);
+        d.insert_temp(ids.release_pending, false);
+    });
 }
 
 /// Schedules a deferred `B` key press for normal key routing after `PointerUp` commits on the canvas.
 fn apply_after_release_rotate_b(app: &mut VectorcraftApp) {
     let Some(ctx) = app.ui_ctx.clone() else { return };
-    let (_, _, _, after_release_id, replay_id) = rotate_b_ids();
-    let Some(ar) = ctx.data(|d| d.get_temp::<Option<ReplayRotateB>>(after_release_id).flatten()) else { return };
+    let ids = rotate_b_ids();
+    let Some(ar) = ctx.data(|d| d.get_temp::<Option<ReplayRotateB>>(ids.after_release).flatten()) else { return };
     ctx.data_mut(|d| {
-        d.insert_temp::<Option<ReplayRotateB>>(after_release_id, None);
-        d.insert_temp::<Option<ReplayRotateB>>(replay_id, Some(ar));
+        d.insert_temp::<Option<ReplayRotateB>>(ids.after_release, None);
+        d.insert_temp::<Option<ReplayRotateB>>(ids.replay, Some(ar));
     });
     ctx.request_repaint();
 }

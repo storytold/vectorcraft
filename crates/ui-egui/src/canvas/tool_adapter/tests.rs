@@ -802,6 +802,16 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
     app_step(&mut app, vec![esc.clone(), esc_up.clone()]);
     app_step(&mut app, vec![btn(moved, false, egui::Modifiers::NONE)]);
 
+    // 3l. Quick click ([Down, Up]) in one frame followed by [B down, B up] in the next frame
+    // while PressMachine is still holding the deferred release must replay B to Paintbrush.
+    app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE), btn(start, false, egui::Modifiers::NONE)]);
+    app_step(&mut app, tap_b(egui::Key::B, egui::Modifiers::NONE));
+    app_step(&mut app, vec![]);
+    app_step(&mut app, vec![]);
+    assert_eq!(app.session.tool_id(), "paintbrush", "quick click followed by next-frame B must run Paintbrush");
+    app.select_tool("rotate");
+    app.run("tool.setOption", json!({"tool": "rotate", "values": {"origin": null}})).unwrap();
+
     // Restore a fresh active normal drag for the Esc and Alt+B checks below.
     app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE)]);
     app_step(&mut app, vec![egui::Event::PointerMoved(moved)]);
@@ -915,4 +925,18 @@ fn rotate_tool_mid_drag_b_works_in_floating_document_window() {
     h.events_in(window, vec![key_b(true, false), key_b(false, false)]);
     h.events_in(window, vec![]);
     assert_eq!(h.app.session.tool_id(), "paintbrush", "idle B after releasing held B in floating window switches to Paintbrush");
+
+    // In a floating window, [B down, B up, pointer up] in one frame during a drag must toggle
+    // box-only before the release commits (art stays at orig_bounds, bounding box turns).
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.select_tool("rotate");
+    assert_eq!(node_geom(&h.app), orig_bounds);
+    assert!((box_angle(&h.app) - orig_angle).abs() < 1e-6);
+    h.events_in(window, vec![egui::Event::PointerMoved(start), btn(start, true)]);
+    h.events_in(window, vec![egui::Event::PointerMoved(moved)]);
+    assert_ne!(node_geom(&h.app), orig_bounds);
+    h.events_in(window, vec![key_b(true, false), key_b(false, false), btn(moved, false)]);
+    assert_eq!(h.app.session.tool_id(), "rotate", "B before pointer up in one frame keeps Rotate");
+    assert_eq!(node_geom(&h.app), orig_bounds, "B before pointer up in floating window keeps art at pre-drag orientation");
+    assert!((box_angle(&h.app) - orig_angle).abs() > 1.0, "B before pointer up in floating window turns the bounding box");
 }
