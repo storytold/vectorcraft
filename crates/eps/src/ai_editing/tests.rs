@@ -42481,10 +42481,17 @@ fn a_graph_with_a_changed_link_to_a_graphic_style_opens_live() {
         let out = export_ai_editing(&doc, &opts()).unwrap();
         assert_eq!(out.warnings.iter().any(|w| w == writer::GRAPHS), !live, "{what}: {:?}", out.warnings);
         assert!(!live || out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{what}: {:?}", out.warnings);
-        let (written, graphs) = (sample::graphs(&doc), sample::graphs(&read_back(&doc)));
+        let back = read_back(&doc);
+        let (written, graphs) = (sample::graphs(&doc), sample::graphs(&back));
         assert_eq!(graphs.len(), usize::from(live), "{what}");
         for (was, back) in written.iter().zip(&graphs) {
             assert!(sample::same(&was.0, &back.0), "{what}: {:#?}\n{:#?}", was.0, back.0);
+        }
+        if live {
+            let legend = back.layers[0].children().unwrap()[0].children().unwrap().last().unwrap();
+            let swatch = &legend.children().unwrap()[0];
+            assert_eq!(swatch.appearance.fill_paint(), solid(LEAF), "{what}: {swatch:?}");
+            assert!((swatch.opacity - 1.0).abs() < 1e-3, "{what}: {swatch:?}");
         }
     }
 }

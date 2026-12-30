@@ -5,15 +5,19 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 use vectorcraft_engine_art::each_mut;
 
-use super::columns::without_guides;
+use super::columns::{painted_box, without_guides};
 use super::designs::series_drawn_designs;
-use super::edit::{put_plot, regenerate_detached};
+use super::edit::{own_frame, put_plot, regenerate_detached};
 use super::generate::has_swatch;
 use super::series::legend_labels;
-use super::{Affine, Arc, Document, GraphDesign, GraphKind, Node, NodeKind, PathData, Point, Rect, draws_with, holds, placed};
+use super::{Affine, Arc, Document, GraphDesign, GraphKind, Node, NodeKind, PathData, Point, Rect, draws_with, holds, placed, shapes};
 
 /// The most two coordinates of the same art differ after the graph that holds it was moved.
 const TOLERANCE: f64 = 1e-6;
+
+/// The part of a coordinate that rounding can add to that. It is less than [`TOLERANCE`] everywhere on a standard canvas
+/// and 0.00001 points at the edge of an infinite one, so a change by hand is never taken for rounding.
+const ROUNDING: f64 = 1e-14;
 
 /// The stored art whose graphs [`refit_designs`] changed.
 #[derive(Debug, Default)]
@@ -170,7 +174,8 @@ impl Refit {
             return None;
         }
         let across = was.extras().graph.as_deref().is_some_and(|g| matches!(g.kind, GraphKind::Bar | GraphKind::StackedBar));
-        let moves: Vec<Option<Affine>> = stored.iter().zip(&drawn).map(|(stored, drawn)| self.as_drawn(stored, drawn, across)).collect();
+        let to_frame = own_frame(was);
+        let moves: Vec<Option<Affine>> = stored.iter().zip(&drawn).map(|(stored, drawn)| self.as_drawn(stored, drawn, to_frame, across)).collect();
         if moves.iter().all(Option::is_none) {
             return None;
         }
@@ -197,12 +202,13 @@ impl Refit {
 
     /// The move from `drawn`, the mark a redraw makes, to `stored`, `None` when they differ in more than that. The redraw
     /// sets the labels in the fonts there are now, which can move a legend swatch and change the outline that a cut
-    /// column's copy is clipped to. Columns run along x when `across`, as bars do.
-    fn as_drawn(&mut self, stored: &Mark, drawn: &Mark, across: bool) -> Option<Affine> {
+    /// column's copy is clipped to. In the frame of the graph's own axes, which `to_frame` takes the page to, columns run
+    /// along x when `across`, as bars do.
+    fn as_drawn(&mut self, stored: &Mark, drawn: &Mark, to_frame: Affine, across: bool) -> Option<Affine> {
         let by = swatch_move(stored, drawn);
         let mut art = moved(&drawn.art, by);
         if drawn.column {
-            take_cuts(&mut art, &stored.art, across);
+            take_cuts(&self.was, &mut art, &stored.art, to_frame, across);
         }
         self.same(&stored.art, &art).then_some(by)
     }
@@ -219,7 +225,7 @@ impl Refit {
     }
 
     /// Whether `a` and `b` are the same art but for their ids, the wrap shapes of their type, which follow the wrap objects
-    /// around the graph, and coordinates within [`TOLERANCE`].
+    /// around the graph, and coordinates that are [`near`].
     fn same(&mut self, a: &Node, b: &Node) -> bool {
         let [for_a, for_b] = &mut self.blank;
         let (a, b) = (comparable(for_a, a), comparable(for_b, b));
@@ -299,43 +305,62 @@ fn moved(art: &Node, by: Affine) -> Node {
     if by == Affine::IDENTITY { art.clone() } else { placed(art.clone(), by) }
 }
 
-/// Give the cut copies in column `mark` the outlines that cut those of `from`, when these are cut on the same line. The
-/// other sides of such an outline lie around what the copy paints in the fonts it was made in. The column runs along x
-/// when `across`.
-fn take_cuts(mark: &mut Node, from: &Node, across: bool) {
+/// Give the cut copies in column `mark` the outlines that cut those of `from`, when a graph can have drawn these
+/// ([`drawn_cut`]). `to_frame` takes the page to the frame of the graph's own axes, where the column runs along x when
+/// `across`. `d` is the document that `from` was measured in.
+fn take_cuts(d: &Document, mark: &mut Node, from: &Node, to_frame: Affine, across: bool) {
     for (part, from) in mark.children_mut().into_iter().flatten().zip(from.children().into_iter().flatten()) {
         let is_cut = |n: &Node| matches!(n.kind, NodeKind::Group { clip: true, .. });
         if !is_cut(part) || !is_cut(from) {
             continue;
         }
         let Some((at, NodeKind::Path { path: cut, .. })) = part.clipping_path_index().zip(from.clipping_path().map(|c| &c.kind)) else { continue };
+        let copy = from.children().into_iter().flatten().find(|c| !from.clips_by(c));
+        let painted = copy.and_then(|copy| {
+            let mut copy = (**copy).clone();
+            if to_frame != Affine::IDENTITY {
+                copy.transform(to_frame, false);
+            }
+            painted_box(d, &copy)
+        });
         if let Some(clip) = Arc::make_mut(part).children_mut().and_then(|c| c.get_mut(at))
             && let NodeKind::Path { path, .. } = &mut Arc::make_mut(clip).kind
-            && share_an_end(path, cut, across)
+            && let Some((drawn, stored)) = upright(&path.transformed(to_frame)).zip(upright(&cut.transformed(to_frame)))
+            && drawn_cut(drawn, stored, painted, across)
         {
             *path = cut.clone();
         }
     }
 }
 
-/// Whether one of the two sides of the four-sided outline `a` that cross the column lies on the line of the same side of
-/// `b`. The outlines start with their top side ([`craft_geom::shapes::rectangle`]), which crosses a column. The sides
-/// after and before it cross one that runs along x, `across`.
-fn share_an_end(a: &PathData, b: &PathData, across: bool) -> bool {
-    let corners = |p: &PathData| -> Option<[Point; 4]> {
-        let straight = p.anchors().all(|(_, _, an)| an.h_in.distance(an.p) <= TOLERANCE && an.h_out.distance(an.p) <= TOLERANCE);
-        let corners: Vec<Point> = p.anchors().map(|(_, _, an)| an.p).collect();
-        straight.then_some(corners)?.try_into().ok()
-    };
-    let Some((a, b)) = corners(a).zip(corners(b)) else { return false };
-    let side = |c: &[Point; 4], i: usize| (c[i], c[(i + 1) % 4]);
-    let first = usize::from(across);
-    [first, first + 2].into_iter().any(|i| {
-        let ((from, to), (p, q)) = (side(&b, i), side(&a, i));
-        let along = to - from;
-        let off = |p: Point| (along.cross(p - from) / along.hypot()).abs();
-        along.hypot() > TOLERANCE && off(p) <= TOLERANCE && off(q) <= TOLERANCE
-    })
+/// Whether a graph can have cut a copy with the outline `stored`, where a redraw cuts it with `drawn`: one of the two
+/// sides that cross the column, which runs along x when `across`, is on the same line. The other sides lie around what
+/// the copy paints in the fonts it was made in, so each can be elsewhere. When the two sides along the column are both
+/// off the box `painted` of the stored copy by the same distance, the outline was moved across the column by hand. A
+/// symbol in the copy whose art was moved since gives the same picture, and that column stays as it is too.
+fn drawn_cut(drawn: Rect, stored: Rect, painted: Option<Rect>, across: bool) -> bool {
+    let ends = |r: Rect| if across { (r.x0, r.x1) } else { (r.y0, r.y1) };
+    let sides = |r: Rect| if across { (r.y0, r.y1) } else { (r.x0, r.x1) };
+    let ((from, to), (low, high)) = (ends(drawn), ends(stored));
+    let (left, right) = sides(stored);
+    if near(left, right) || !(near(from, low) || near(to, high)) {
+        return false;
+    }
+    painted.map(sides).is_none_or(|(l, r)| near(left, l) || !near(left + (r - l), right))
+}
+
+/// The rectangle that outline `p` is, `None` for any other outline and for one that is turned or slanted.
+fn upright(p: &PathData) -> Option<Rect> {
+    let b = p.bounds()?;
+    let points = |p: &PathData| -> Vec<Point> { p.anchors().flat_map(|(_, _, an)| [an.h_in, an.p, an.h_out]).collect() };
+    let (corners, own) = (points(&shapes::rectangle(b)), points(p));
+    (own.len() == corners.len() && own.iter().zip(&corners).all(|(p, q)| near(p.x, q.x) && near(p.y, q.y))).then_some(b)
+}
+
+/// Whether `a` and `b` are the same number, or the same coordinate once the graph that holds it was moved: within
+/// [`TOLERANCE`], or within [`ROUNDING`] of `a` far out on an infinite canvas.
+fn near(a: f64, b: f64) -> bool {
+    a == b || (a - b).abs() <= TOLERANCE.max(ROUNDING * a.abs())
 }
 
 /// Put `marks` in the places of the marks of `n` that [`design_marks`] lists, those that are `Some`.
@@ -378,12 +403,10 @@ fn comparable(d: &mut Document, mark: &Node) -> Option<Value> {
     serde_json::to_value(n).ok()
 }
 
-/// Whether `a` and `b` are equal but for numbers within [`TOLERANCE`].
+/// Whether `a` and `b` are equal but for numbers that are [`near`].
 fn same_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => {
-            x == y || x.as_f64().zip(y.as_f64()).is_some_and(|(x, y)| (x - y).abs() <= TOLERANCE * x.abs().max(1.0))
-        }
+        (Value::Number(x), Value::Number(y)) => x == y || x.as_f64().zip(y.as_f64()).is_some_and(|(x, y)| near(x, y)),
         (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(a, b)),
         (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(key, a)| b.get(key).is_some_and(|b| same_value(a, b))),
         _ => a == b,

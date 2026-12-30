@@ -6674,6 +6674,31 @@ fn a_column_changed_by_hand_is_not_drawn_again_when_its_design_is_measured() {
     assert!(now.len() > 1);
 }
 
+/// Type moved by half a point in a column keeps its place when its design's type is measured in other fonts, however far
+/// from the origin the graph is, and the other columns fit the design.
+#[test]
+fn a_small_move_in_a_column_far_from_the_origin_is_kept_when_its_design_is_measured() {
+    for (far, canvas) in [(2.0e6, vectorcraft_doc::CanvasKind::Standard), (9.0e8, vectorcraft_doc::CanvasKind::Infinite)] {
+        let (mut s, id) = graph_of_narrow_tags("column");
+        let copies = |s: &Session| design_copies(s.doc().unwrap().doc.node(id).unwrap());
+        let edited = copies(&s)[0].0;
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.canvas = canvas;
+        d.node_mut(id).unwrap().transform(craft_geom::Affine::translate((far, 0.0)), false);
+        d.node_mut(edited).unwrap().transform(craft_geom::Affine::translate((0.5, 0.0)), false);
+        let was = copies(&s);
+        measure_in_fonts_now(&mut s);
+        let now = copies(&s);
+        assert_eq!(was.iter().map(|(id, _)| *id).collect::<Vec<_>>(), now.iter().map(|(id, _)| *id).collect::<Vec<_>>(), "{far}");
+        assert!(was.len() > 1, "{far}");
+        for (i, ((_, was), (_, now))) in was.iter().zip(&now).enumerate() {
+            let widened = if i == 0 { 2.0 } else { 1.0 };
+            assert!((now.x0 - was.x0).abs() < 1e-3, "copy {i} at {far}: {was:?} became {now:?}");
+            assert!((now.width() - widened * was.width()).abs() < 1e-3, "copy {i} at {far}: {was:?} became {now:?}");
+        }
+    }
+}
+
 /// A legend swatch fits its design where it is, also when a redraw of the graph would put it elsewhere.
 #[test]
 fn a_moved_legend_swatch_fits_its_design_in_its_place() {
@@ -6800,6 +6825,58 @@ fn a_chopped_column_fits_its_design_unless_its_cut_was_moved() {
     }
 }
 
+/// A chopped column or bar stays as it is when its clipping path was moved across it or slanted by hand, also in a rotated
+/// graph. It fits its design again when only one side of the path along the column is elsewhere, as other type gives it.
+#[test]
+fn a_chopped_column_whose_clipping_path_was_moved_across_it_is_kept() {
+    // Moves of the two sides of the clipping path along the column, how far it is slanted along the cut, and how many
+    // times as wide the type in the column becomes.
+    let edits = [((0.0, 0.0), 0.0, 1.0), ((0.0, 4.0), 0.0, 1.0), ((4.0, 4.0), 0.0, 2.0), ((-0.5, -0.5), 0.0, 2.0), ((0.0, 0.0), 0.5, 2.0)];
+    for (ty, turn) in [("column", 0.0), ("bar", 0.0), ("column", 30.0)] {
+        for ((low, high), slant, widened) in edits {
+            let what = format!("{ty} at {turn}°, sides moved by {low} and {high}, slant {slant}");
+            let (mut s, _) = graph_of_narrow_tags("column");
+            let id = one_series(&mut s, ty, &[35.0, 20.0]);
+            let options = json!({"id": id.0, "design": "Tag", "columnType": "repeating", "each": 10, "fractions": "chop"});
+            s.execute("graph.column", &options).unwrap();
+            let mut cuts = vec![];
+            series_parts(&s, id, 0)[0].walk(&mut |n| cuts.extend(n.clipping_path().map(|c| (c.id, c.geometric_bounds().unwrap()))));
+            assert_eq!(cuts.len(), 1, "{what}");
+            let (cut, b) = cuts[0];
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let NodeKind::Path { path, .. } = &mut d.node_mut(cut).unwrap().kind else { panic!("the clipping path is a rectangle") };
+            // The column is cut at its top and the bar at its right.
+            let (outline, slanted) = if ty == "bar" {
+                (craft_geom::Rect::new(b.x0, b.y0 + low, b.x1, b.y1 + high), [1.0, slant, 0.0, 1.0, 0.0, -slant * b.x1])
+            } else {
+                (craft_geom::Rect::new(b.x0 + low, b.y0, b.x1 + high, b.y1), [1.0, 0.0, slant, 1.0, -slant * b.y0, 0.0])
+            };
+            *path = craft_geom::shapes::rectangle(outline).transformed(craft_geom::Affine::new(slanted));
+            if turn != 0.0 {
+                d.node_mut(id).unwrap().transform(craft_geom::rotate_deg(turn), false);
+            }
+            // The width of each line of type along its own baseline.
+            let widths = |s: &Session| {
+                let mut widths = vec![];
+                series_parts(s, id, 0)[0].walk(&mut |n| {
+                    if let NodeKind::Text(t) = &n.kind {
+                        let [a, b, ..] = t.xf.as_coeffs();
+                        widths.push(t.cached_bounds.unwrap().width() * a.hypot(b));
+                    }
+                });
+                widths
+            };
+            let was = widths(&s);
+            measure_in_fonts_now(&mut s);
+            let now = widths(&s);
+            assert_eq!((was.len(), now.len()), (4, 4), "{what}: three whole copies and the chopped one");
+            for (was, now) in was.iter().zip(&now) {
+                assert!((now - widened * was).abs() < 1e-6, "{what}: {was} became {now}");
+            }
+        }
+    }
+}
+
 /// The columns of a design with type fitted to a path get new ids when they are fitted to the design again, and the type
 /// in each follows the path in the same column.
 #[test]
@@ -6862,6 +6939,46 @@ fn a_tile_sized_to_its_art_fits_a_graph_whose_design_is_measured() {
         fitted.fit_tile_to_art(&s.doc().unwrap().doc);
         assert_ne!(now.tile, was, "{place}");
         assert_eq!(now.tile, fitted.tile, "{place}");
+    }
+}
+
+/// With Size Tile to Art on, a tile that shows a graph only in a symbol, directly or through another symbol, fits the
+/// symbol once the graph fits a design whose type is measured in other fonts, and once the design is deleted. So does the
+/// tile that canceling pattern editing brings back.
+#[test]
+fn a_tile_sized_to_its_art_fits_a_symbol_whose_graph_is_drawn_again() {
+    for (nested, canceled, deleted) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true), (true, true, true)] {
+        let what = format!("nested {nested}, canceled {canceled}, deleted {deleted}");
+        let (mut s, id) = graph_of_narrow_tags("column");
+        s.execute("graph.column", &json!({"id": id.0, "design": "Tag", "columnType": "uniform"})).unwrap();
+        let mut shown = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
+        if nested {
+            shown = s.execute("symbol.new", &json!({"name": "Outer", "ids": [shown]})).unwrap()["id"].as_u64().unwrap();
+        }
+        s.execute("object.pattern.make", &json!({"ids": [shown], "name": "Tile", "edit": false})).unwrap();
+        s.execute("pattern.options", &json!({"name": "Tile", "sizeTileToArt": true})).unwrap();
+        if deleted {
+            // The tile is that of the wide columns, which the plain ones are narrower than.
+            measure_in_fonts_now(&mut s);
+        }
+        if canceled {
+            s.execute("object.pattern.edit", &json!({"name": "Tile"})).unwrap();
+        }
+        let tile = |s: &Session| {
+            let d = &s.doc().unwrap().doc;
+            if canceled { d.pattern_edit.as_ref().unwrap().original.clone().unwrap() } else { d.pattern("Tile").unwrap().clone() }
+        };
+        let was = tile(&s).tile;
+        if deleted {
+            s.execute("graph.design", &json!({"delete": "Tag"})).unwrap();
+        } else {
+            measure_in_fonts_now(&mut s);
+        }
+        let now = tile(&s);
+        let mut fitted = now.clone();
+        fitted.fit_tile_to_art(&s.doc().unwrap().doc);
+        assert_ne!(now.tile, was, "{what}");
+        assert_eq!(now.tile, fitted.tile, "{what}");
     }
 }
 
