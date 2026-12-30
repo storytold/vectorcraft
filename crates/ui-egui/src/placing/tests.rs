@@ -689,10 +689,182 @@ fn watching_app(test: &str, update_links: &str) -> (VectorcraftApp, u64) {
     // The first look only remembers the file. The app starts another one when it takes the first.
     look(&mut app);
     look(&mut app);
-    assert!(app.session.link_scan.is_none() && app.placing.pending.is_empty());
+    assert!(app.session.link_scan.is_none() && app.placing.idle());
     saved(test, "photo.png", &picture(Png, 30, 30));
     app.status("Ready");
     (app, id)
+}
+
+/// Waits for each read of changed linked files in turn and polls once it is done, until none is left.
+fn updated(app: &mut VectorcraftApp) {
+    while !app.placing.updates.is_empty() {
+        let waiting = app.placing.updates.len();
+        let Placing { updates, update_lane, .. } = &mut app.placing;
+        wait_read(&mut updates[0], update_lane);
+        poll(app);
+        assert!(app.placing.updates.len() < waiting, "the files that were read are taken");
+    }
+}
+
+/// Keeps the thread that reads changed linked files busy, as a file on a slow drive does, until what it returns is
+/// dropped.
+fn hold_updates(app: &VectorcraftApp) -> std::sync::mpsc::Sender<()> {
+    let ((started, busy), (free, freed)) = (channel(), channel::<()>());
+    let hold = Box::new(move |_: &Lane| {
+        let _ = started.send(());
+        let _ = freed.recv();
+    });
+    app.placing.update_lane.push(&*app.jobs(), "vectorcraft-place", hold);
+    busy.recv().unwrap();
+    free
+}
+
+/// A changed linked file that takes long to read does not hold up a Place, an Update Link or a Replace Image. The
+/// update then leaves out the image that was linked to another file meanwhile.
+#[test]
+fn a_slow_read_of_a_changed_file_holds_up_nothing_the_user_starts() {
+    let (mut app, id) = watching_app("changed-slow", "automatically");
+    let free = hold_updates(&app);
+    look(&mut app);
+    let path = saved("changed-slow", "placed.png", &picture(Png, 8, 8));
+    start(&mut app, &json!({"path": path}), false).unwrap();
+    let names: Vec<&str> = app.placing.reads().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["placed.png", "photo.png"]);
+    placed(&mut app);
+    let new = app.session.doc().unwrap().selection.objects[0].0;
+    assert_eq!((pixel_width(&app, new), pixel_width(&app, id)), (8, 20), "{}", app.ui.status);
+    assert!(updates_changed(&app), "the changed file is still being read");
+    drop(free);
+    updated(&mut app);
+    assert_eq!(pixel_width(&app, id), 30);
+
+    let (mut app, id) = watching_app("changed-slow-links", "automatically");
+    let free = hold_updates(&app);
+    look(&mut app);
+    crate::panels::links::update(&mut app, vec![id]);
+    placed(&mut app);
+    assert_eq!((pixel_width(&app, id), app.ui.status.as_str()), (30, "Updated 1 image"));
+    let other = saved("changed-slow-links", "other.png", &picture(Png, 5, 5));
+    replace_image(&mut app, id, &other);
+    placed(&mut app);
+    assert_eq!(pixel_width(&app, id), 5, "{}", app.ui.status);
+    assert!(updates_changed(&app), "the changed file is still being read");
+    let relinked = state(&app);
+    drop(free);
+    updated(&mut app);
+    assert!(state(&app) == relinked, "the image keeps the link it was given: {}", app.ui.status);
+}
+
+/// Waits for the read of the changed linked files and keeps its result back → what lets it arrive.
+fn keep_back(app: &mut VectorcraftApp) -> impl FnOnce() + use<> {
+    let Placing { updates, update_lane, .. } = &mut app.placing;
+    wait_read(&mut updates[0], update_lane);
+    let (arrives, done) = channel();
+    let read = std::mem::replace(&mut updates[0].done, done).recv().unwrap();
+    move || assert!(arrives.send(read).is_ok())
+}
+
+/// What was read of a changed file does not replace what a later Update Link shows, also when the file is by then
+/// what it was before the change. The other files read with it are still updated.
+#[test]
+fn an_update_link_goes_ahead_of_an_older_read_of_a_changed_file() {
+    let test = "changed-superseded";
+    let (mut app, id) = watching_app(test, "automatically");
+    look(&mut app);
+    let arrive = keep_back(&mut app);
+    saved(test, "photo.png", &picture(Png, 20, 10));
+    crate::panels::links::update(&mut app, vec![id]);
+    placed(&mut app);
+    let shown = state(&app);
+    assert_eq!((pixel_width(&app, id), app.ui.status.as_str()), (20, "Updated 1 image"));
+    arrive();
+    updated(&mut app);
+    assert!(state(&app) == shown, "the older picture is not shown: {}", app.ui.status);
+
+    let test = "changed-superseded-one";
+    let (mut app, id) = watching_app(test, "automatically");
+    let second = saved(test, "second.png", &picture(Png, 8, 8));
+    let second = app.run("file.place", json!({"path": second})).unwrap()["ids"][0].as_u64().unwrap();
+    look(&mut app);
+    updated(&mut app);
+    saved(test, "photo.png", &picture(Png, 40, 40));
+    saved(test, "second.png", &picture(Png, 9, 9));
+    look(&mut app);
+    let arrive = keep_back(&mut app);
+    saved(test, "photo.png", &picture(Png, 12, 12));
+    crate::panels::links::update(&mut app, vec![id]);
+    placed(&mut app);
+    arrive();
+    updated(&mut app);
+    assert_eq!([id, second].map(|id| pixel_width(&app, id)), [12, 9]);
+
+    // With both ready, the Update Link uses what it read.
+    let (mut app, id) = watching_app("changed-both-ready", "automatically");
+    look(&mut app);
+    crate::panels::links::update(&mut app, vec![id]);
+    wait(&mut app);
+    let Placing { updates, update_lane, .. } = &mut app.placing;
+    wait_read(&mut updates[0], update_lane);
+    poll(&mut app);
+    assert!(app.placing.idle(), "neither file is read again");
+    assert_eq!((pixel_width(&app, id), app.ui.status.as_str()), (30, "Updated 1 image"));
+
+    let test = "changed-update-link-read-earlier";
+    let (mut app, id) = watching_app(test, "automatically");
+    crate::panels::links::update(&mut app, vec![id]);
+    wait(&mut app);
+    saved(test, "photo.png", &picture(Png, 40, 40));
+    look(&mut app);
+    let Placing { updates, update_lane, .. } = &mut app.placing;
+    wait_read(&mut updates[0], update_lane);
+    poll(&mut app);
+    assert_eq!(pixel_width(&app, id), 30);
+    look(&mut app);
+    updated(&mut app);
+    assert_eq!(pixel_width(&app, id), 40);
+}
+
+/// Canceling a Place leaves the changed linked files that are read at the same time, and the image is updated.
+#[test]
+fn canceling_a_place_leaves_the_update_of_a_changed_file() {
+    let (mut app, id) = watching_app("changed-cancel", "automatically");
+    let free = hold_updates(&app);
+    look(&mut app);
+    let path = saved("changed-cancel", "placed.png", &picture(Png, 8, 8));
+    start(&mut app, &json!({"path": path}), false).unwrap();
+    let before = state(&app);
+    assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+    assert_eq!((app.placing.pending.len(), app.placing.updates.len()), (0, 1));
+    assert!(can_cancel(&app) && state(&app) == before);
+    drop(free);
+    updated(&mut app);
+    assert_eq!(pixel_width(&app, id), 30);
+    assert!(!can_cancel(&app));
+}
+
+/// A changed file that can't be read is tried again in every look, and only the first try shows as work in
+/// progress. The next change of the file shows again after it was read.
+#[test]
+fn a_changed_file_that_stays_unreadable_shows_as_busy_once() {
+    let test = "changed-unreadable";
+    let (mut app, id) = watching_app(test, "automatically");
+    let full = picture(Png, 30, 30);
+    saved(test, "photo.png", &full[..16]);
+    let try_once = |app: &mut VectorcraftApp| {
+        look(app);
+        assert_eq!(app.placing.updates.len(), 1, "the look finds the change");
+        let shown = (app.placing.busy().count(), crate::opening::long_operation_busy(app));
+        updated(app);
+        shown
+    };
+    let tries = [try_once(&mut app), try_once(&mut app), try_once(&mut app)];
+    assert_eq!(tries, [(1, true), (0, false), (0, false)]);
+    assert_eq!(pixel_width(&app, id), 20);
+
+    saved(test, "photo.png", &full);
+    assert_eq!((try_once(&mut app), pixel_width(&app, id)), ((0, false), 30));
+    saved(test, "photo.png", &picture(Png, 40, 40));
+    assert_eq!((try_once(&mut app), pixel_width(&app, id)), ((1, true), 40));
 }
 
 /// Update Links: Automatically reads a file that changed on disk off the UI thread, without a message or the
@@ -708,20 +880,20 @@ fn a_file_changed_on_disk_is_read_off_the_ui_thread() {
         let before = state(&app);
         start(&mut app);
         look(&mut app);
-        assert_eq!((app.placing.pending.len(), app.ui.status.as_str()), (1, "Ready"), "{update_links}");
+        assert_eq!((app.placing.updates.len(), app.ui.status.as_str()), (1, "Ready"), "{update_links}");
         assert!(!any_shown(&app) && updates_changed(&app), "{update_links}");
         assert!(state(&app) == before, "{update_links}: nothing is updated until the file is read");
         wait(&mut app);
         // The update does not read the file again: it holds no picture any more.
         saved(&test, "photo.png", b"no picture");
-        placed(&mut app);
+        updated(&mut app);
         assert_eq!((pixel_width(&app, id), app.ui.status.as_str()), (30, "Updated 1 linked file changed on disk"), "{update_links}");
         assert_eq!(state(&app).2, before.2 + 1, "{update_links}: one undo step");
     }
 
     let (mut app, id) = watching_app("changed-at-once", "manually");
     app.run("links.updateChanged", json!({})).unwrap();
-    assert!(app.placing.pending.is_empty());
+    assert!(app.placing.idle());
     assert_eq!(pixel_width(&app, id), 30);
 }
 
@@ -732,12 +904,12 @@ fn update_changed_links_from_automation_goes_ahead_of_a_read() {
     let (mut app, id) = watching_app("changed-ahead", "automatically");
     let before = state(&app);
     look(&mut app);
-    assert_eq!(app.placing.pending.len(), 1);
+    assert_eq!(app.placing.updates.len(), 1);
     assert_eq!(app.run("links.updateChanged", json!({})).unwrap()["updated"], json!([id]));
     assert_eq!(pixel_width(&app, id), 30);
-    placed(&mut app);
+    updated(&mut app);
     look(&mut app);
-    assert!(app.placing.pending.is_empty());
+    assert!(app.placing.idle());
     assert_eq!(state(&app).2, before.2 + 1, "one undo step");
 }
 
@@ -751,7 +923,7 @@ fn clearing_the_image_before_a_tick_skips_the_update() {
     let undo_steps = state(&app).2;
     let ctx = app.ui_ctx.clone().unwrap();
     app.tick_link_updates(&ctx, 0.0);
-    assert!(app.session.link_scan.is_none() && app.placing.pending.is_empty());
+    assert!(app.session.link_scan.is_none() && app.placing.idle());
     assert_eq!(app.ui.status, status);
     assert_eq!(state(&app).2, undo_steps);
 }
@@ -760,13 +932,13 @@ fn clearing_the_image_before_a_tick_skips_the_update() {
 fn switching_to_manual_while_a_changed_file_is_read_skips_the_update() {
     let (mut app, id) = watching_app("changed-setting", "automatically");
     look(&mut app);
-    assert_eq!(app.placing.pending.len(), 1);
+    assert_eq!(app.placing.updates.len(), 1);
     app.run("prefs.set", json!({"key": "updateLinks", "value": "manually"})).unwrap();
-    placed(&mut app);
+    updated(&mut app);
     assert_eq!(pixel_width(&app, id), 20);
 
     look(&mut app);
-    assert!(app.placing.pending.is_empty());
+    assert!(app.placing.idle());
     assert_eq!(pixel_width(&app, id), 20);
     assert_eq!(app.ui.status, crate::dialogs::missing_links::changed_on_disk_status(1));
 }
@@ -781,10 +953,10 @@ fn a_changed_file_is_looked_for_again_after_save_as() {
     let moved = saved("changed-moved-to", "art.vectorcraft", b"");
     app.session.execute("file.saveAs", &json!({"path": moved})).unwrap();
     poll(&mut app);
-    assert!(app.placing.pending.is_empty());
+    assert!(app.placing.idle());
     assert_eq!(pixel_width(&app, id), 20);
     look(&mut app);
-    placed(&mut app);
+    updated(&mut app);
     assert_eq!(pixel_width(&app, id), 30);
 }
 
@@ -797,16 +969,16 @@ fn a_changed_file_waits_for_its_document_to_be_in_front() {
     look(&mut app);
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     let front = app.session.doc().unwrap().uid;
-    placed(&mut app);
+    updated(&mut app);
     assert_eq!(app.session.doc().unwrap().uid, front);
     let behind = app.session.documents().iter().position(|st| st.uid == first).unwrap();
     app.session.set_active(behind);
     assert_eq!(pixel_width(&app, id), 20);
     look(&mut app);
-    assert_eq!(app.placing.pending.len(), 1, "the look finds the change again");
+    assert_eq!(app.placing.updates.len(), 1, "the look finds the change again");
     assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
     look(&mut app);
-    assert!(app.placing.pending.is_empty(), "a canceled update is not tried again");
+    assert!(app.placing.idle(), "a canceled update is not tried again");
     assert_eq!(pixel_width(&app, id), 20);
 }
 

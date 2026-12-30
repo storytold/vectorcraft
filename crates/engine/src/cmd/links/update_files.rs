@@ -229,10 +229,22 @@ impl UpdateRead {
         self.files.remove(&file.of()).map(|(_, updated)| updated)
     }
 
+    /// The objects whose files were read.
+    pub fn read_objects(&self) -> BTreeSet<u64> {
+        let read = self.files.values().filter(|(_, updated)| matches!(updated, Updated::Read(_)));
+        read.flat_map(|(file, _)| file.group.ids.iter().map(|id| id.0)).collect()
+    }
+
     /// A job for reads that no longer match the document's links, color settings, or link base.
     /// For explicit ids, it keeps only objects that still have their links. No file lookup runs here.
     pub fn again(&self, st: &crate::DocState) -> Option<UpdateJob> {
-        let ids = self.links.as_ref().map(|links| links.left_in(st));
+        self.again_except(st, &BTreeSet::new())
+    }
+
+    /// [`Self::again`] without the objects of `left_out`, when the call named its objects.
+    pub fn again_except(&self, st: &crate::DocState, left_out: &BTreeSet<u64>) -> Option<UpdateJob> {
+        let left = |links: &EmbedLinks| links.left_in(st).into_iter().filter(|id| !left_out.contains(&id.0)).collect::<Vec<_>>();
+        let ids = self.links.as_ref().map(left);
         if ids.as_ref().is_some_and(Vec::is_empty) {
             return None;
         }
