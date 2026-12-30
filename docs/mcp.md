@@ -18381,7 +18381,8 @@ without its copies.
 One set of marks goes around what the geometry effects listed before Crop Marks draw, those of the object's fills, strokes
 and members, and those in the art of its symbol instances, included. Marks leave out characters without a paint beside a
 type path whose own effects change its shape, those in the art of a symbol instance, blend, envelope or repeat
-included, unless the own fill or stroke of a group or layer around the type paints them.
+included, unless the own fill or stroke of a group or layer around the type paints them. When an effect of that fill or
+stroke moves it, the marks include the characters where it paints them and not where they lie unpainted.
 A Transform effect without copies listed after Crop Marks moves the marks with the object. The
 geometry effects listed between the two, such as Offset Path or Pathfinder, then count too. The marks
 of type whose letters keep their shapes go around the type's own box, such as its area frame, where Transform effects put it.

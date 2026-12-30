@@ -470,6 +470,14 @@ pub fn drawn_own_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     Some(without_carried_marks(&art).into_owned())
 }
 
+/// Like [`drawn_own_art`], with the art of the 3D effects that the canvas draws before the effects of `n`,
+/// for bounds ([`drawn_solids_art`]).
+pub(crate) fn drawn_own_solids_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
+    let drawn = Drawn { rendered: true, trim: false, ..Drawn::new(symbols) };
+    let (art, _) = crate::group::measuring_three_d_members(|| drawn.own_art(n))?;
+    Some(without_carried_marks(&art).into_owned())
+}
+
 /// `n`, a path, compound path, type or an image whose Rasterize image Transform effects place
 /// ([`rasterize_stage`]), as the areas that its images paint, for the pointer: a group of a path over
 /// each image, turned and scaled with it, that has a hard shadow without an offset, which covers what
