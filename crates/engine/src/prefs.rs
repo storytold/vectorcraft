@@ -1,4 +1,5 @@
 use vectorcraft_doc::{DocSetup, GridSize, setup::GRID_COLOR_PRESETS};
+use vectorcraft_tools::rotation_step;
 
 use super::{Color, EyedropperOptions, PathfinderOptions, Value, cmd};
 
@@ -162,6 +163,8 @@ pub struct Prefs {
     /// Artboards panel also chooses the Artboard tool. Off (the default), the click makes the artboard active and
     /// keeps the tool in use.
     pub artboards_panel_selects_tool: bool,
+    /// Show the transparency grid in documents without their own visibility choice.
+    pub transparency_grid_by_default: bool,
     /// Use the application checkerboard colors and size for a visible transparency grid.
     pub transparency_grid_override: bool,
     pub transparency_grid_size: GridSize,
@@ -452,6 +455,11 @@ pub struct Prefs {
     pub drawing_spacing_guides: bool,
     pub distance_guides: bool,
     pub rotation_angle_ticks: bool,
+    /// Angle Tick Step: the degrees from one tick of `rotation_angle_ticks` to the next
+    /// ([`rotation_step`]).
+    pub rotation_tick_step: f64,
+    /// Shift Step While Rotating: the degrees a rotation drag with Shift held turns in, with Smart Guides on or off.
+    pub rotation_shift_step: f64,
     pub rotation_level_guides: bool,
     pub snap_to_last_location: bool,
     /// A selection dragged from inside its art lands its nearest anchor or edge on other paths.
@@ -1016,6 +1024,18 @@ pub struct UnreadPreference {
 }
 
 impl Prefs {
+    /// The angle ticks' step in use, in degrees: 5 when `rotation_tick_step` holds a number that `prefs.set` refuses, as
+    /// a hand-edited preferences file can.
+    pub fn tick_step(&self) -> f64 {
+        rotation_step::valid_or(self.rotation_tick_step, rotation_step::DEFAULT_TICK)
+    }
+
+    /// Shift's step of a rotation drag in use, in degrees: 45 when `rotation_shift_step` holds a number that `prefs.set`
+    /// refuses.
+    pub fn shift_step(&self) -> f64 {
+        rotation_step::valid_or(self.rotation_shift_step, rotation_step::DEFAULT_SHIFT)
+    }
+
     /// The preferences saved as `saved`, and those whose value is not one the preference can hold
     /// (text for a switch, say). A list, a map or a group of options keeps the entries that can be
     /// read; any other such preference gets its default, and the others are read as they are. A
@@ -1253,6 +1273,7 @@ impl Default for Prefs {
             artboard_update_while_dragging: true,
             convert_to_artboards_offset: 0.0,
             artboards_panel_selects_tool: false,
+            transparency_grid_by_default: false,
             transparency_grid_override: false,
             transparency_grid_size: GridSize::default(),
             transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),
@@ -1371,6 +1392,8 @@ impl Default for Prefs {
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_tick_step: rotation_step::DEFAULT_TICK,
+            rotation_shift_step: rotation_step::DEFAULT_SHIFT,
             rotation_level_guides: false,
             snap_to_last_location: false,
             snap_moved_nearest: true,
