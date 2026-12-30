@@ -504,6 +504,40 @@ fn a_placed_files_change_is_told_without_reading_it_whole() {
     assert_eq!(check(&rewritten, false), (0, 1, kept), "without a hash");
 }
 
+/// An export reads a linked PDF that was replaced on disk once, however many of its pages are placed.
+/// The next export reads it again.
+#[test]
+fn an_export_reads_a_replaced_file_once_for_all_its_placed_pages() {
+    use crate::cmd::place::document::LINKED_TRIES;
+
+    let dir = Folder::new("placed-replaced-pages");
+    let (source, parent) = (dir.file("cards.pdf"), dir.file("parent.vectorcraft"));
+    pdf_source(&source, "pdf", &[RED, BLUE, RED], 0);
+    let mut s = session();
+    for page in 1..=3 {
+        s.execute("file.place", &json!({"path": source, "at": [200, 50 + page * 60], "page": page})).unwrap();
+    }
+    save(&mut s, &parent);
+    std::fs::remove_file(&source).unwrap();
+    let mut s = session();
+    open(&mut s, &parent);
+    pdf_source(&source, "pdf", &[BLUE, RED, BLUE], 3);
+    for export in ["first", "second", "without a command"] {
+        LINKED_TRIES.take();
+        if export == "without a command" {
+            crate::cmd::rasterfx::export_pdf_with_report(&s.doc().unwrap().doc, &Default::default()).unwrap();
+        } else {
+            s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
+        }
+        let mut tried = LINKED_TRIES.take();
+        let all = tried.len();
+        tried.sort_unstable();
+        tried.dedup();
+        assert_ne!(all, 0, "{export}: the file is looked for");
+        assert_eq!(all, tried.len(), "{export}: {tried:?}");
+    }
+}
+
 #[test]
 fn printing_a_recovered_placement_clips_a_never_read_raster() {
     use vectorcraft_doc::placed_document::read;

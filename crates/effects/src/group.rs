@@ -1231,7 +1231,7 @@ fn share_drawn_art(n: &mut Node, copies: &[(usize, usize)], nodes: &SymbolNodes)
 }
 
 /// The objects and the path anchors that `n` holds, opacity masks included.
-fn objects_and_anchors(n: &Node) -> u64 {
+pub(crate) fn objects_and_anchors(n: &Node) -> u64 {
     let mut size = 0u64;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
         size = size.saturating_add(1).saturating_add(c.path_data().map_or(0, |p| p.anchor_count() as u64));

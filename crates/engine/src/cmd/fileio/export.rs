@@ -620,8 +620,9 @@ impl OverriddenArt {
 /// ([`vectorcraft_render::effects::drawn_definitions`]): also through one another, in the art of the
 /// files placed there and of the brushes that strokes there draw with, and on the surfaces that 3D
 /// effects map symbols onto. A symbol instance with appearance changes of its own draws the changed
-/// art, so a pattern that each instance of a symbol replaces does not count ([`OverriddenArt`]).
-pub(crate) fn drawn_definitions(art: &Document) -> HashSet<(bool, String)> {
+/// art, so a pattern that each instance of a symbol replaces does not count ([`OverriddenArt`]). With
+/// them, the keys of the placed files that all of this art shows.
+pub(crate) fn drawn_definitions(art: &Document) -> (HashSet<(bool, String)>, HashSet<String>) {
     /// The art of the symbols and patterns of `drawn` in `found` and not in `used`, and whether it is the
     /// root of a symbol. The first of a name is the one drawn.
     fn art_added(drawn: &Document, found: &HashSet<(bool, String)>, used: &HashSet<(bool, String)>) -> Vec<(Arc<Node>, bool)> {
@@ -694,7 +695,7 @@ pub(crate) fn drawn_definitions(art: &Document) -> HashSet<(bool, String)> {
         look.extend(art_added(&drawn, &found, &used));
         used = found;
     }
-    overridden.names(used)
+    (overridden.names(used), files)
 }
 
 /// `doc` without the symbols and patterns whose names nothing else in it holds: not its written artwork,

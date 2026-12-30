@@ -4,7 +4,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
@@ -12,7 +12,7 @@ use craft_geom::{Affine, Rect, Vec2};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms, RetainedProfile};
-use vectorcraft_doc::{Document, ImageBlob, Node, NodeId};
+use vectorcraft_doc::{Document, ImageBlob, Node};
 use vectorcraft_eps::{DataFormat, DeviceInk, Level, MAX_PPD_BYTES, Ppd, PrintFonts, PrintJob, PrintPage};
 use vectorcraft_pdf::{
     Choice as _, DocumentColors, MAX_PAPER_SIDE, MIN_PAPER_SIDE, Media, PostScriptLevel, PrintDataFormat, PrintLayers, PrintOptions, PrintPreview,
@@ -25,7 +25,7 @@ use vectorcraft_text::FontDb;
 use super::fileio::pdf::{merge, pdf_error};
 use super::fileio::{extension, write_or_return};
 use super::flatten::{FlattenOptions, live_instance_warning};
-use super::fonts::PrintedImage;
+use super::fonts::{PrintedImage, PrintedObjects};
 use super::printadvanced::JobFormat;
 use super::rasterfx::{LostImages, any_undecodable};
 use super::{
@@ -686,7 +686,7 @@ struct ArtWarnings {
     /// Whether an image prints without its pixels ([`super::fonts::PrintedArt::missing_image`]).
     missing_image: bool,
     /// The objects that print ([`super::fonts::PrintedArt::objects`]).
-    objects: HashSet<NodeId>,
+    objects: PrintedObjects,
 }
 
 /// What the art of `doc` over the printed `areas` warns of. `omits`: the output leaves out the

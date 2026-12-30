@@ -617,7 +617,18 @@ pub(super) struct PrintedArt {
     /// Whether an object with raster effects that the output holds as images draws such an image.
     pub missing_in_effect: bool,
     /// The objects that print.
-    pub objects: HashSet<NodeId>,
+    pub objects: PrintedObjects,
+}
+
+/// The objects that print, by the ids they have in the document or in the placed file that holds them.
+#[derive(Default)]
+pub(super) struct PrintedObjects {
+    pub ids: HashSet<NodeId>,
+    /// The art of each placed file that shows, as the document shows it, by the file's key. `None` for
+    /// a file that could not be read.
+    pub files: BTreeMap<String, Option<Arc<Node>>>,
+    /// The keys of the placed files that the document has read and that show in no art that prints.
+    pub unshown_files: BTreeSet<String>,
 }
 
 /// The pixels of an image that prints.
@@ -924,8 +935,10 @@ struct Printed<'a> {
     omit_masks: bool,
     /// What applies around the object being walked, without its own effects.
     around: Around<'a>,
-    /// [`PrintedArt::objects`], while the images are collected.
+    /// [`PrintedObjects::ids`], while the images are collected.
     objects: HashSet<NodeId>,
+    /// [`PrintedObjects::files`]: the placed files whose art was walked.
+    files: BTreeMap<String, Option<Arc<Node>>>,
     /// Which images in the art being walked draw their pixels, for [`Printed::images`].
     pixels: ImagePixels,
     painting: bool,
@@ -1175,6 +1188,7 @@ impl<'a> Printed<'a> {
             omit_masks: false,
             around: Around::default(),
             objects: HashSet::new(),
+            files: BTreeMap::new(),
             pixels: ImagePixels::All,
             painting: true,
             knockout: d.page_knockout,
@@ -1199,6 +1213,8 @@ impl<'a> Printed<'a> {
 
     /// What the walk found.
     fn into_art(self) -> PrintedArt {
+        let mut unshown_files: BTreeSet<String> = self.d.placed_files_where(|_| true).into_iter().collect();
+        unshown_files.retain(|key| !self.files.contains_key(key));
         PrintedArt {
             fonts: self.fonts,
             overflow: self.overflow,
@@ -1206,7 +1222,7 @@ impl<'a> Printed<'a> {
             images: self.images.unwrap_or_default().into_values().collect(),
             missing_image: self.missing_image,
             missing_in_effect: self.missing_in_effect,
-            objects: self.objects,
+            objects: PrintedObjects { ids: self.objects, files: self.files, unshown_files },
         }
     }
 
@@ -1396,7 +1412,7 @@ impl<'a> Printed<'a> {
         let bounds = (!open && (areas.is_some() || container_clip == Some(true))).then(|| self.written_bounds(n)).flatten();
         if let Some(a) = areas
             && !open
-            && !bounds.is_some_and(|b| a.meets(b))
+            && (!bounds.is_some_and(|b| a.meets(b)) || self.shadows_miss(n, a))
         {
             // Overset text paints nothing, but retain its output findings without recursing.
             if !brushes_only {
@@ -1476,6 +1492,8 @@ impl<'a> Printed<'a> {
                 let offset = print_move(n);
                 let shifted = translated_areas(areas, offset);
                 let areas = offset.and(shifted.as_ref().or(areas));
+                let d = self.d;
+                self.files.entry(p.key.clone()).or_insert_with(|| p.art_read(Some(d)).0.map(|read| read.shown_art().clone()));
                 let own = std::mem::replace(&mut self.own, false);
                 for art in p.art_in(n, Some(self.d)) {
                     self.node(&art, areas);
@@ -2546,6 +2564,43 @@ impl<'a> Printed<'a> {
             _ => {}
         }
         n
+    }
+
+    /// Whether `n` and its drop shadows, each on the side it is offset to, all miss `areas`.
+    /// [`Self::painted_bounds`] leaves the room for a shadow on every side. False for an object with
+    /// effects of its own other than drop shadows, with brushed strokes, with a frame or path of type,
+    /// or with hidden art that the output writes.
+    fn shadows_miss(&self, n: &Node, areas: &PrintAreas<'_>) -> bool {
+        use vectorcraft_render::effects::{RasterFx, raster_effects_of};
+
+        let mut shown = n.appearance.effects.iter().filter(|e| e.visible).peekable();
+        if shown.peek().is_none() || !shown.all(|e| e.id == "stylize.dropShadow") || n.type_path_shape().is_some() {
+            return false;
+        }
+        let symbols = self.boxes.unmeasured();
+        if vectorcraft_brush::reach_within(&symbols, n) > 0.0 {
+            return false;
+        }
+        if self.hidden != HiddenArtwork::Omitted && self.with_written_art_visible(n).is_some() {
+            return false;
+        }
+        // These boxes hold all the brush art of the symbols that `n` shows.
+        let brushed = self.boxes.unmeasured().with_brush_art(vectorcraft_brush::instance_reach);
+        let visual = n.visual_bounds_with(&brushed);
+        if visual.is_some_and(|b| areas.meets(b)) {
+            return false;
+        }
+        let source = vectorcraft_render::bounds_within_limit(&symbols, n, vectorcraft_render::effect_source_bounds);
+        let Some(source) = craft_geom::union_opt(source, visual) else { return false };
+        let line = 72.0 / self.d.raster_ppi();
+        let mut painted = source;
+        for fx in raster_effects_of(&n.appearance.effects, n.id.0) {
+            let RasterFx::DropShadow { dx, dy, blur, .. } = fx else { return false };
+            // A blur also reads the pixel next to the ones it reaches. The shadows before this one cast it too.
+            let reach = if blur > 0.0 { 1.5 * blur + line } else { 0.0 };
+            painted = painted.union((painted + Vec2::new(dx, dy)).inflate(reach, reach));
+        }
+        painted.is_finite() && !areas.meets(painted)
     }
 
     /// Whether what `n` paints, its effects applied, meets one of `areas`.
@@ -5185,6 +5240,29 @@ mod dirty_tests {
         printed_art(&d, &d.layers, &[Rect::new(0.0, 0.0, 100.0, 100.0)], None, false);
         let read = vectorcraft_doc::symbols_read() - before;
         assert!(read <= d.symbols.len(), "{read} symbols read, {} in the document", d.symbols.len());
+    }
+
+    /// A sheet beside a group prints it when the group's shadows fall on the sheet, and not when they
+    /// fall away from it. A second shadow is cast by the first one too.
+    #[test]
+    fn a_shadow_prints_only_on_the_side_it_falls() {
+        let cases: [(&[(i32, i32)], bool); 4] =
+            [(&[(-20, 0)], true), (&[(20, 0)], false), (&[(-2, 2), (-2, -2)], true), (&[(-1, 2), (-1, -2)], false)];
+        for (shadows, prints) in cases {
+            let mut d = Document::new(100.0, 80.0);
+            let shape = craft_geom::shapes::rectangle(Rect::new(63.0, 5.0, 97.0, 75.0));
+            let fill = vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+            let member = Node::path(d.alloc_id(), shape, fill);
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+            for (x, y) in shadows {
+                let params = json!({"x": x, "y": y, "blur": 0});
+                group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+            }
+            let id = group.id;
+            d.insert(Some(d.layers[0].id), 0, group).unwrap();
+            let printed = printed_art(&d, &d.layers, &[Rect::new(0.0, 0.0, 60.0, 50.0)], None, false);
+            assert_eq!(printed.objects.ids.contains(&id), prints, "{shadows:?}");
+        }
     }
 
     #[test]

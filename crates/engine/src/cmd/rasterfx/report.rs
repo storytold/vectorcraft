@@ -34,8 +34,13 @@ pub(super) struct FlattenReport {
     /// swatches or RGB colors, Registration and the swatches named like a process ink
     /// ([`super::spots::Spots::for_plates`]).
     pub spot_plates: BTreeSet<String>,
-    /// The symbols and patterns that only opacity masks show ([`super::masks::own_definitions`]).
+    /// The names of the symbols and patterns and the keys of the placed files that only opacity masks
+    /// show ([`super::masks::own_definitions`]).
     pub mask_definitions: BTreeSet<String>,
+    /// The key of the placed file whose art is made into images, which has object ids of its own.
+    file: Option<String>,
+    /// The object IDs present in the file art before this pass prepares it.
+    file_source_ids: BTreeSet<NodeId>,
     /// The names of the symbols made for the sizes of instances, and of the symbol each one is made from.
     pub sized_from: HashMap<String, String>,
     /// Whether the images being made are those of staging, which later effects can draw.
@@ -49,7 +54,7 @@ pub(super) struct FlattenReport {
     /// The keys of the images made at the resolution of an object's own Rasterize effect.
     own_resolution: BTreeSet<String>,
     /// The images that failed to decode in the raster effects of each object that lost any.
-    pub lost: Vec<(NodeId, DecodeFailures)>,
+    pub lost: Vec<ObjectLoss>,
     /// The images that staging makes for later effects to draw.
     pub staged_images: Vec<ImageBlob>,
     /// How many more objects staging and the walk after it may make of the live objects in the document,
@@ -214,6 +219,14 @@ impl SvgPreviews {
     }
 }
 
+/// The images that the raster effects of one object lost.
+pub(super) struct ObjectLoss {
+    /// The key of the placed file that holds the object. `None` for an object of the document.
+    pub file: Option<String>,
+    pub id: NodeId,
+    pub images: DecodeFailures,
+}
+
 /// The symbol or pattern that an image was made for.
 #[derive(Clone)]
 pub(super) struct Definition {
@@ -224,9 +237,11 @@ pub(super) struct Definition {
 }
 
 struct Reduction {
+    /// [`FlattenReport::file`] of the object `id`.
+    file: Option<String>,
     id: NodeId,
     name: Option<String>,
-    /// `None` for an image in the layers.
+    /// `None` for an image in the layers or in the art of a placed file.
     definition: Option<Definition>,
     /// The symbol instance that the image was made for, when the object is in the art of its symbol.
     instance: Option<NodeId>,
@@ -265,6 +280,8 @@ impl FlattenReport {
             shadow_cache: None,
             spot_plates: Default::default(),
             mask_definitions: Default::default(),
+            file: None,
+            file_source_ids: BTreeSet::new(),
             sized_from: Default::default(),
             staging: false,
             definition: None,
@@ -308,19 +325,40 @@ impl FlattenReport {
         }
     }
 
-    /// Run `make` on the art of the symbol `name`, or the pattern `name` with `pattern`: as
-    /// [`Self::in_mask`] when it is one of `mask_definitions`. Keep decode losses under the source IDs,
-    /// since a copy can lose an image that the source does not. The source definition reports
-    /// resolution reductions. An image that staging makes for a symbol of `sized_from` counts for the
-    /// document's own symbol.
+    pub fn prepare_placed_file(&mut self, key: &str, doc: &mut Document, art: &Node, prepare: super::Prepare) -> Option<Node> {
+        self.file = Some(key.to_owned());
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            self.file_source_ids.insert(n.id);
+        });
+        // Generated pieces need IDs distinct from the source objects of this file.
+        if let Some(id) = self.file_source_ids.last() {
+            doc.reserve_ids(id.0.saturating_add(1));
+        }
+        let made = self.in_shared_art(key, None, |report| prepare(doc, art, report));
+        self.file = None;
+        self.file_source_ids.clear();
+        made
+    }
+
+    /// Run `make` on the art of the symbol `name`, or the pattern `name` with `pattern`, as
+    /// [`Self::in_shared_art`] does. An image that staging makes for a symbol of `sized_from` counts for
+    /// the document's own symbol.
     pub fn in_definition<T>(&mut self, pattern: bool, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
-        self.placed_rasters.clear();
-        self.clear_prepared_masks();
-        let enclosing = (self.defining, self.keeps_parts);
-        (self.defining, self.keeps_parts) = (true, !pattern && self.overridden_symbols.contains(name));
         let source = if self.staging && !pattern { self.sized_from.get(name) } else { None };
         let definition = Definition { staged: self.staging, key: (pattern, source.map_or_else(|| name.to_owned(), String::clone)) };
-        let around = self.definition.replace(definition);
+        self.in_shared_art(name, Some(definition), make)
+    }
+
+    /// Run `make` on the art of the symbol, pattern or placed file `name`: as [`Self::in_mask`] when it is
+    /// one of `mask_definitions`. Keep decode losses under the source IDs, since a copy can lose an image
+    /// that the source does not. The source reports resolution reductions.
+    fn in_shared_art<T>(&mut self, name: &str, definition: Option<Definition>, make: impl FnOnce(&mut Self) -> T) -> T {
+        self.placed_rasters.clear();
+        self.clear_prepared_masks();
+        let symbol = definition.as_ref().is_some_and(|made| !made.key.0);
+        let enclosing = (self.defining, self.keeps_parts);
+        (self.defining, self.keeps_parts) = (true, symbol && self.overridden_symbols.contains(name));
+        let around = std::mem::replace(&mut self.definition, definition);
         let made = if self.mask_definitions.contains(name) { self.without_reductions(|report| report.in_mask(make)) } else { make(self) };
         (self.defining, self.keeps_parts) = enclosing;
         self.definition = around;
@@ -348,9 +386,13 @@ impl FlattenReport {
 
     /// Keep the reductions that `shows` returns `true` for, given the object, or the symbol instance
     /// that its image was made for ([`Self::in_instance`]), and the symbol or pattern that it is in,
-    /// `None` for an object in the layers.
-    pub fn keep_reductions(&mut self, shows: impl Fn(NodeId, Option<&Definition>) -> bool) {
-        self.reductions.retain(|reduction| shows(reduction.instance.unwrap_or(reduction.id), reduction.definition.as_ref()));
+    /// `None` for an object in the layers. Those of the objects in a placed file are kept when
+    /// `shows_file` returns `true` for the key of the file.
+    pub fn keep_reductions(&mut self, shows: impl Fn(NodeId, Option<&Definition>) -> bool, shows_file: impl Fn(&str) -> bool) {
+        self.reductions.retain(|reduction| match &reduction.file {
+            Some(file) => shows_file(file),
+            None => shows(reduction.instance.unwrap_or(reduction.id), reduction.definition.as_ref()),
+        });
     }
 
     /// Run `make` on the art of an opacity mask, which no plate separates: its images show it as the
@@ -491,8 +533,9 @@ impl FlattenReport {
             let requested_ppi = super::image_scale(doc, original) * 72.0;
             if achieved_ppi + 1e-6 < requested_ppi {
                 let (id, name) = (original.id, original.name.clone());
-                let (definition, instance) = (self.definition.clone(), self.instance);
-                self.reductions.push(Reduction { id, name, definition, instance, requested_ppi, achieved_ppi, limit: limit_met(image) });
+                let (file, definition, instance) = (self.file.clone(), self.definition.clone(), self.instance);
+                let limit = limit_met(image);
+                self.reductions.push(Reduction { file, id, name, definition, instance, requested_ppi, achieved_ppi, limit });
             }
         }
     }
@@ -500,9 +543,9 @@ impl FlattenReport {
     /// Note the images that failed to decode since [`vectorcraft_render::decode_failures`] was
     /// `before`, while the raster effects of `original` were drawn.
     pub fn record_lost(&mut self, original: &Node, before: u64) {
-        let lost = DecodeFailures::since(before);
-        if lost.any() {
-            self.lost.push((original.id, lost));
+        let images = DecodeFailures::since(before);
+        if images.any() {
+            self.lost.push(ObjectLoss { file: self.file.clone(), id: original.id, images });
         }
     }
 
@@ -524,24 +567,24 @@ impl FlattenReport {
     /// symbol instances that the reductions note also become `original`, when it is not in the art
     /// of one.
     pub fn attribute_since(&mut self, (reductions, lost, staging_fallbacks): (usize, usize, usize), original: &Node) {
-        let first_new_id = self.first_new_id;
-        if original.id.0 >= first_new_id {
+        let generated = |id: NodeId| id.0 >= self.first_new_id && !self.file_source_ids.contains(&id);
+        if generated(original.id) {
             return;
         }
         let around_instances = self.instance.is_none();
         for reduction in self.reductions.iter_mut().skip(reductions) {
-            if around_instances && reduction.instance.is_some_and(|id| id.0 >= first_new_id) {
+            if around_instances && reduction.instance.is_some_and(generated) {
                 reduction.instance = Some(original.id);
             }
-            if reduction.id.0 >= first_new_id || (reduction.id == original.id && reduction.name.is_none()) {
+            if generated(reduction.id) || (reduction.id == original.id && reduction.name.is_none()) {
                 reduction.id = original.id;
                 reduction.name.clone_from(&original.name);
             }
         }
-        for (id, _) in self.lost.iter_mut().skip(lost).filter(|(id, _)| id.0 >= first_new_id) {
-            *id = original.id;
+        for loss in self.lost.iter_mut().skip(lost).filter(|loss| generated(loss.id)) {
+            loss.id = original.id;
         }
-        for id in self.staging_fallbacks.iter_mut().skip(staging_fallbacks).filter(|id| id.0 >= first_new_id) {
+        for id in self.staging_fallbacks.iter_mut().skip(staging_fallbacks).filter(|id| generated(**id)) {
             *id = original.id;
         }
     }
@@ -551,7 +594,7 @@ impl FlattenReport {
     pub fn warnings(self) -> Vec<String> {
         let mut lowest: Vec<Reduction> = vec![];
         for reduction in self.reductions {
-            if let Some(existing) = lowest.iter_mut().find(|r| r.id == reduction.id) {
+            if let Some(existing) = lowest.iter_mut().find(|r| r.id == reduction.id && r.file == reduction.file) {
                 if reduction.share() < existing.share() {
                     *existing = reduction;
                 }
@@ -693,7 +736,7 @@ mod tests {
             report.record_lost(&source, before);
             report.record(&doc, &source, &image(36.0));
         });
-        assert!(matches!(&report.lost[..], [(id, loss)] if *id == source.id && loss.any()));
+        assert!(matches!(&report.lost[..], [loss] if loss.id == source.id && loss.images.any()));
         assert!(report.warnings().is_empty());
     }
 
@@ -731,6 +774,21 @@ mod tests {
             let warnings = report.warnings();
             assert!(matches!(&warnings[..], [w] if w.contains("requested 600.0 ppi, achieved 100.0 ppi")), "{warnings:?}");
         }
+    }
+
+    /// Objects of the document and of each placed file can have the same id, and each has a warning.
+    #[test]
+    fn objects_of_different_files_with_one_id_have_a_warning_each() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 300.0;
+        let mut report = FlattenReport::new(Which::All, &doc);
+        for (file, ppi) in [(None, 150.0), (Some("one"), 100.0), (Some("one"), 75.0), (Some("two"), 50.0)] {
+            report.file = file.map(str::to_owned);
+            report.record(&doc, &doc.layers[0], &image(ppi));
+        }
+        let warnings = report.warnings();
+        let achieved: Vec<bool> = warnings.iter().zip(["150.0", "75.0", "50.0"]).map(|(w, ppi)| w.contains(ppi)).collect();
+        assert_eq!((warnings.len(), achieved), (3, vec![true; 3]), "{warnings:?}");
     }
 
     /// A Transform effect after a Rasterize effect can turn or reflect the image.
@@ -806,7 +864,7 @@ mod tests {
         });
         report.attribute_since((0, 0, 0), &object);
 
-        report.keep_reductions(|id, definition| id == object.id && definition.is_none());
+        report.keep_reductions(|id, definition| id == object.id && definition.is_none(), |_| false);
 
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 1, "{warnings:?}");

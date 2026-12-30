@@ -738,3 +738,45 @@ fn a_twist_follows_a_reflection() {
         assert_eq!(effects[0].params["angle"].as_f64(), Some(angle), "{a:?}");
     }
 }
+
+/// The paths of a file that are evaluated before they are placed share one limit on what they hold. A
+/// path past it keeps its effects.
+#[test]
+fn paths_evaluated_before_placement_share_a_limit() {
+    use std::cell::Cell;
+
+    use crate::placed::materialize_within;
+    use vectorcraft_doc::Document;
+
+    let doc = Document::new(120.0, 100.0);
+    let stretch = Affine::scale_non_uniform(2.0, 1.0);
+    let turned = |id| {
+        let mut path = Node::path(NodeId(id), triangle(30.0), Appearance::default_art());
+        path.appearance.effects.push(transform(json!({"rotate": 45})));
+        path
+    };
+    let (first, second) = (turned(41), turned(42));
+    let left = Cell::new(u64::MAX);
+    let evaluated = materialize_within(&first, &doc, stretch, &left).unwrap();
+    let one = u64::MAX - left.get();
+    assert!(one > 3, "at least a triangle and its anchors: {one}");
+    let art = Node::group(NodeId(40), vec![Arc::new(first.clone()), Arc::new(second.clone())]);
+    let within = |limit: u64| {
+        let left = Cell::new(limit);
+        let made = materialize_within(&art, &doc, stretch, &left);
+        (made.map(|made| made.children().unwrap().clone()), left.get())
+    };
+
+    let before = crate::art_left_out();
+    let (both, rest) = within(2 * one);
+    let both = both.unwrap();
+    assert_eq!((&*both[0], rest), (&evaluated, 0));
+    assert_ne!(*both[1], second);
+    assert_eq!(crate::art_left_out(), before);
+    let (some, rest) = within(2 * one - 1);
+    let some = some.unwrap();
+    assert_eq!((&*some[0], &*some[1], rest), (&evaluated, &second, 0));
+    assert_eq!(crate::art_left_out(), before + 1, "an export warns of the path past the limit");
+    assert_eq!(within(one - 1), (None, 0));
+    assert_eq!(crate::art_left_out(), before + 3, "of both");
+}
