@@ -23,7 +23,7 @@ use crate::warp_pieces::mask_dims;
 /// or a group or layer with a Pathfinder effect, clips by the shapes the operation leaves. The
 /// effects that draw other art in place of an object or beside it (Crop Marks, Vector Halftone, the
 /// 3D effects and Trap) leave the region as it is ([`clip_draws_art`]). A group made a clipping path
-/// by Make Clipping Mask clips by where its visible members overlap ([`Node::clip_parts`]). `None`
+/// by Make Clipping Mask clips by where its visible members overlap ([`Node::clip_area`]). `None`
 /// when there is nothing to clip by (the clipped art is then hidden).
 pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
     clip_outline_reserving(clip, None)

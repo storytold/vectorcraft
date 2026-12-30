@@ -2261,10 +2261,10 @@ fn a_member_that_clips_by_an_overlap_adds_its_overlap() {
     let want = Rect::new(100.0, 50.0, 350.0, 150.0);
     assert_extent(extent(&union), (want, 15_000.0), "with a square beside it");
     assert_eq!(union.clip_box(None).map(|b| b.round()), Some(want), "its box");
-    // Its plain parts, which Outline mode clicks by, and what text wraps around.
-    let parts = union.clip_parts(None);
-    let shown = |x: f64| parts.iter().all(|shapes| shapes.iter().any(|(shape, _)| shape.contains((x, 100.0).into())));
-    assert_eq!([75.0, 125.0, 175.0, 300.0].map(shown), [false, true, false, true], "the plain parts");
+    // Its plain shapes, which Outline mode clicks by, and what text wraps around.
+    let area = union.clip_area(None);
+    let shown = |x: f64| area.holds(&|shapes| shapes.iter().any(|(shape, _)| shape.contains((x, 100.0).into())));
+    assert_eq!([75.0, 125.0, 175.0, 300.0].map(shown), [false, true, false, true], "the plain shapes");
     let wrapping = Node::new(NodeId(30), NodeKind::Group { children: vec![Arc::new(union.clone()), part(0.0)], clip: true });
     let boxes = |members: Vec<PathData>| members.iter().filter_map(|m| m.bounds()).map(|b| b.round()).collect::<Vec<_>>();
     let around = [Rect::new(100.0, 50.0, 150.0, 150.0), Rect::new(250.0, 50.0, 350.0, 150.0)];

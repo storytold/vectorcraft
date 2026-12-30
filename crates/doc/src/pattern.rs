@@ -812,11 +812,11 @@ impl StandInSearch<'_> {
             && n.children().into_iter().flatten().all(|c| Self::boxed(c))
     }
 
-    /// Whether the clipping path `path`, which has no effects, has a part with no shape as large as
-    /// `extent`. One without an area hides all that it clips.
+    /// Whether the clipping path `path`, which has no effects, clips to less than `extent`: it has no
+    /// shape as large as that, or an overlap in it has a member without one. A clipping path without an
+    /// area hides all that it clips.
     fn clips_below(path: &Node, extent: Extent) -> bool {
-        let parts = path.clip_parts(None);
-        parts.is_empty() || parts.iter().any(|shapes| !shapes.iter().any(|(shape, rule)| extent.fits(shape, *rule)))
+        !path.clip_area(None).holds(&|shapes| shapes.iter().any(|(shape, rule)| extent.fits(shape, *rule)))
     }
 
     /// Whether `n` has a shape for its fills and strokes to paint, at least as large as `extent`. A
@@ -1867,13 +1867,17 @@ impl<'a> NestedCount<'a> {
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let clip = crate::split_clipping_path(children).map(|(clip, _)| clip);
-                let overlap = clip.is_some_and(|clip| clip.extras().clip_intersect);
+                let overlap = clip.is_some_and(|clip| clip.holds_clip_overlap());
                 if !outside && !overlap {
                     // The shapes these clip by are evaluated, on top of the copy charged below.
                     let mut in_part = clip.into_iter().flat_map(|clip| clip.clip_objects()).filter(|c| c.clips_in_part());
                     in_part.try_for_each(|c| self.charge_placed_art(c, true, copies, depth + 1))?;
                 }
-                outside || overlap
+                // The overlap is measured outside this walk, and the art that it clips is only copied.
+                return children.iter().try_for_each(|child| {
+                    let measured = overlap && clip.is_some_and(|clip| Arc::ptr_eq(clip, child));
+                    self.charge_placed_art(child, outside || measured, copies, depth + 1)
+                });
             }
             NodeKind::Repeat(r) if outside => {
                 if r.fits_symbol_art() && r.repeated().iter().any(|n| holds_repeat(n)) {
@@ -2203,9 +2207,7 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
             },
             // A clipping group measures as the objects in its clipping path that clip. Hidden members
             // of other layers count, since visual bounds measure them.
-            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-                if crate::split_clipping_path(children).is_some_and(|(c, _)| !c.extras().clip_intersect) =>
-            {
+            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 turned_grid_excess(&clip_objects_of(children), placing, count)
             }
             NodeKind::Group { children, .. }
@@ -2472,9 +2474,7 @@ fn node_grid_reach(n: &Node, least: f64, most: f64, count: &NestedCount, memo: &
             reach
         }
         // A clipping group measures as the objects in its clipping path that clip.
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-            if crate::split_clipping_path(children).is_some_and(|(c, _)| !c.extras().clip_intersect) =>
-        {
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             clamped_grid_reach(&clip_objects_of(children), least, most, count, memo)
         }
         // Hidden layer members are not measured.
@@ -2833,7 +2833,7 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
             })
         }
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-            if crate::split_clipping_path(children).is_some_and(|(c, _)| !c.extras().clip_intersect) =>
+            if crate::split_clipping_path(children).is_some_and(|(c, _)| !c.holds_clip_overlap()) =>
         {
             // The box of the objects in the clipping path that clip, as in [`Node::clip_box`].
             let (mask, _) = crate::split_clipping_path(children)?;
@@ -2859,6 +2859,20 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
             let clip = mask.clip_measured();
             clip.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measured_node_bounds(c, m, count, blank_type, interrupted)))
         }
+        // The region of an overlap is measured outside this walk. The layouts and the live art in it are
+        // charged first, and the region is not measured when their work is refused.
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
+            if count.charge_layout.is_some() && crate::split_clipping_path(children).is_some_and(|(c, _)| c.holds_clip_overlap()) =>
+        {
+            let (mask, _) = crate::split_clipping_path(children)?;
+            let stopped = Cell::new(false);
+            let estimate = overlap_member_bounds(mask, m, count, blank_type, &stopped);
+            if stopped.get() {
+                interrupted.set(true);
+                return estimate.filter(|_| m == Affine::IDENTITY);
+            }
+            own_node_bounds(n, m, blank_type)
+        }
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Compound { .. } => n
             .editing_children()
             .iter()
@@ -2876,17 +2890,38 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
             });
             craft_geom::union_opt(children, spine)
         }
-        _ => {
-            if let Some(blank) = blank_type {
-                return crate::live::envelope_content_geometry(n, m, blank);
-            }
-            if m == Affine::IDENTITY {
-                return n.geometric_bounds();
-            }
-            let mut c = (**n).clone();
-            c.transform(m, false);
-            c.geometric_bounds()
-        }
+        _ => own_node_bounds(n, m, blank_type),
+    }
+}
+
+/// The bounds of `n` in `m` as [`measured_node_bounds`] gives them for art that it does not walk into.
+fn own_node_bounds(n: &Arc<Node>, m: Affine, blank_type: Option<bool>) -> Option<Rect> {
+    if let Some(blank) = blank_type {
+        return crate::live::envelope_content_geometry(n, m, blank);
+    }
+    if m == Affine::IDENTITY {
+        return n.geometric_bounds();
+    }
+    let mut c = (**n).clone();
+    c.transform(m, false);
+    c.geometric_bounds()
+}
+
+/// An estimate of the box of the region of `clip`, a clipping path that clips to an overlap or holds
+/// one ([`Node::holds_clip_overlap`]), from the boxes that the walk of `count` measures its members by.
+/// Every member is measured, so `interrupted` is set when the work of any of them is refused. A member
+/// without a box does not limit the overlap, as the measurement of it can have stopped.
+fn overlap_member_bounds(clip: &Arc<Node>, m: Affine, count: &NestedCount, blank_type: Option<bool>, interrupted: &Cell<bool>) -> Option<Rect> {
+    if !clip.holds_clip_overlap() {
+        let alone = Node::new(clip.id, NodeKind::Group { children: vec![clip.clone()], clip: true });
+        return measured_node_bounds(&Arc::new(alone), m, count, blank_type, interrupted);
+    }
+    let members: Vec<Rect> = clip.clip_members().filter_map(|c| overlap_member_bounds(c, m, count, blank_type, interrupted)).collect();
+    if clip.clips_by_overlap() {
+        let (first, rest) = members.split_first()?;
+        rest.iter().try_fold(*first, |acc, b| crate::node::shared_box(acc, *b))
+    } else {
+        members.into_iter().reduce(|a, b| a.union(b))
     }
 }
 
@@ -2928,7 +2963,7 @@ fn fitted_node_bounds(n: &Arc<Node>, m: Affine, drawn_repeats: bool, count: &Nes
         // The Repeats in a clipping path, as [`measured_node_bounds`] finds them. Live art that clips
         // only in part ([`Node::clips_in_part`]) is measured there, by the shapes it clips by.
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-            if drawn_repeats && crate::split_clipping_path(children).is_some_and(|(c, _)| !c.extras().clip_intersect) =>
+            if drawn_repeats && crate::split_clipping_path(children).is_some_and(|(c, _)| !c.holds_clip_overlap()) =>
         {
             clip_objects_of(children).iter().fold(None, |acc, c| {
                 let bounds = if c.clips_in_part() {
@@ -6015,6 +6050,78 @@ mod tests {
         assert_eq!(reach(&clip), 0.0);
     }
 
+    /// A clip group whose clipping path clips to an overlap, itself or in a group in it, measures as that
+    /// overlap, and a Grid that it clips adds no reach to the group's copies.
+    #[test]
+    fn a_clip_group_measures_as_the_overlap_in_its_clipping_path() {
+        let mut overlap = Node::group(NodeId(4), vec![sq(0.0, 0.0, 20.0), sq(10.0, 0.0, 20.0)]);
+        overlap.extras_mut().clip_intersect = true;
+        // This effect keeps the box on the plain geometry when another test registers a region.
+        overlap.appearance.effects.push(crate::Effect { id: "test.plain".into(), params: serde_json::json!({}), visible: true });
+        let nested = Node::group(NodeId(6), vec![Arc::new(overlap.clone())]);
+        let row = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row_of(sq(0.0, 0.0, 10.0), 3, false))));
+        let (count, interrupted) = (NestedCount::new(None), Cell::new(false));
+        for (place, mask) in [("the clipping path", overlap), ("in a group", nested)] {
+            let clip = Arc::new(Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(mask), row.clone()], clip: true }));
+            let moved = Affine::translate((5.0, 0.0));
+            assert_eq!(measured_node_bounds(&clip, Affine::IDENTITY, &count, None, &interrupted), Some(Rect::new(10.0, 0.0, 20.0, 20.0)), "{place}");
+            assert_eq!(measured_node_bounds(&clip, moved, &count, None, &interrupted), Some(Rect::new(15.0, 0.0, 25.0, 20.0)), "{place}, moved");
+            assert_eq!(
+                fitted_node_bounds(&clip, Affine::IDENTITY, true, &count, &interrupted),
+                Some(Rect::new(10.0, 0.0, 20.0, 20.0)),
+                "{place}, fitted"
+            );
+            let clip = std::slice::from_ref(&clip);
+            assert_eq!(turned_grid_excess(clip, Placing::of(Affine::FLIP_X), &count), (0.0, 0.0), "{place}");
+            assert_eq!(clamped_grid_reach(clip, 0.0, 1.0, &count, &mut ReachMemo::default()), 0.0, "{place}");
+        }
+        assert!(!interrupted.get());
+    }
+
+    /// The layouts in the overlap that a clip group clips to are charged to the walk that measures the
+    /// group. A refused charge interrupts it, before a Grid makes placements in a walk that then stops.
+    /// Enough allowance leaves the box of the overlap.
+    #[test]
+    fn measuring_a_clip_group_charges_for_the_layouts_in_its_overlap() {
+        let clip_of = |kind: RepeatSpec, nested: bool| {
+            let repeat = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(kind)));
+            let mut overlap = Node::group(NodeId(4), vec![repeat, sq(10.0, 0.0, 15.0)]);
+            overlap.extras_mut().clip_intersect = true;
+            // This effect keeps the box on the plain geometry when another test registers a region.
+            overlap.appearance.effects.push(crate::Effect { id: "test.plain".into(), params: serde_json::json!({}), visible: true });
+            let mask = if nested { Node::group(NodeId(6), vec![Arc::new(overlap)]) } else { overlap };
+            Arc::new(Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(mask), sq(0.0, 0.0, 400.0)], clip: true }))
+        };
+        let moved = Affine::translate((5.0, 0.0));
+        let refused = |_: u64| -> Option<()> { None };
+        let allowed = |_: u64| -> Option<()> { Some(()) };
+        for nested in [false, true] {
+            let clip = clip_of(row_of(sq(0.0, 0.0, 10.0), 3, false), nested);
+            let overlap = Rect::new(10.0, 0.0, 25.0, 10.0);
+            assert_eq!(clip.geometric_bounds(), Some(overlap), "nested={nested}");
+            for (m, bounds) in [(Affine::IDENTITY, overlap), (moved, overlap + Vec2::new(5.0, 0.0))] {
+                for fitted in [false, true] {
+                    let measure = |charge: &dyn Fn(u64) -> Option<()>| {
+                        let (count, interrupted) = (NestedCount::with_charge(None, Some(charge)).stopping_when_refused(), Cell::new(false));
+                        let bounds = source_node_bounds(&clip, m, fitted, &count, &interrupted);
+                        (bounds, interrupted.get())
+                    };
+                    let case = format!("nested={nested} fitted={fitted} {m:?}");
+                    GENERATED_PLACEMENTS.with(|n| n.set(0));
+                    assert!(measure(&refused).1, "{case}");
+                    assert_eq!(GENERATED_PLACEMENTS.with(Cell::get), 0, "{case}");
+                    assert_eq!(measure(&allowed), (Some(bounds), false), "{case}");
+                }
+            }
+
+            // The estimate for a Repeater whose layout is refused stays within the other member.
+            let clip = clip_of(repeater(false), nested);
+            let (count, interrupted) = (NestedCount::with_charge(None, Some(&refused)), Cell::new(false));
+            let estimate = measured_node_bounds(&clip, Affine::IDENTITY, &count, None, &interrupted);
+            assert_eq!((estimate, interrupted.get()), (Some(Rect::new(10.0, 0.0, 25.0, 15.0)), true), "nested={nested}");
+        }
+    }
+
     /// Checks that the bounds of `repeat` hold every copy it draws, whatever is left of the
     /// measurement allowance: none, enough to lay the copies out, or enough to measure them.
     fn assert_estimates_hold_the_copies(doc: &Document, repeat: &RepeatSpec, case: &str) {
@@ -6439,9 +6546,18 @@ mod tests {
         assert!(by_layout(repeat_node(cycled)), "one of the sources of a plain Repeater");
         let mut overlap = Node::new(NodeId(10), NodeKind::Group { children: vec![hex.clone(), sq(0.0, 0.0, 90.0)], clip: false });
         overlap.extras_mut().clip_intersect = true;
-        let clipped = NodeKind::Group { children: vec![Arc::new(overlap), sq(0.0, 0.0, 10.0)], clip: true };
-        assert!(by_layout(Arc::new(Node::new(NodeId(9), clipped))), "in a clipping path of overlapping members");
+        let nested = Node::group(NodeId(11), vec![Arc::new(overlap.clone())]);
+        for (place, mask) in
+            [("in a clipping path of overlapping members", overlap), ("in a group of overlapping members in a clipping path", nested)]
+        {
+            let clipped = NodeKind::Group { children: vec![Arc::new(mask), sq(0.0, 0.0, 10.0)], clip: true };
+            assert!(by_layout(Arc::new(Node::new(NodeId(9), clipped))), "{place}");
+        }
         let row = repeat_node(row_of(sq(0.0, 0.0, 10.0), 3, false));
+        let mut overlap = Node::group(NodeId(10), vec![row.clone(), sq(0.0, 0.0, 90.0)]);
+        overlap.extras_mut().clip_intersect = true;
+        let clipped = NodeKind::Group { children: vec![Arc::new(overlap), hex.clone()], clip: true };
+        assert!(!by_layout(Arc::new(Node::new(NodeId(9), clipped))), "a hex grid clipped by overlapping members");
         let in_part = repeat_node(hex_repeater(Arc::new(Node::group(NodeId(10), vec![row, guide_at(40.0)])), 15.0));
         let clipped = NodeKind::Group { children: vec![in_part, sq(0.0, 0.0, 10.0)], clip: true };
         assert!(by_layout(Arc::new(Node::new(NodeId(9), clipped))), "in a clipping path that clips in part");

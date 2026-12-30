@@ -390,7 +390,7 @@ pub struct NodeExtras {
     /// fills and strokes ([`Node::clip_paint`]).
     pub clip_pieces: bool,
     /// As a group made the clipping path of a clip group by Object › Clipping Mask › Make: it clips
-    /// to where all of its visible members overlap, not to their union ([`Node::clip_parts`]).
+    /// to where all of its visible members overlap, not to their union ([`Node::clip_area`]).
     /// Groups without it, such as imported ones, clip to their union.
     pub clip_intersect: bool,
     /// Marks a clip group made by Object › Clipping Mask › Make as eligible for Release to take
