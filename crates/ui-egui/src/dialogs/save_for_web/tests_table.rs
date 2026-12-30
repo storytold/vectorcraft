@@ -407,6 +407,34 @@ fn a_refused_edit_after_a_preset_gives_its_reason() {
     assert_eq!((&app.web_export.table["locked"], &app.web_export.table["deleted"]), (&json!(["#cc3300"]), &json!([])));
 }
 
+/// Save with an edit that no pass took, and that is refused: the reason shows, and nothing is remembered or written.
+#[test]
+fn a_refused_edit_left_at_save_writes_nothing() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-refused-at-save");
+    let (mut app, _) = app(&dir, false);
+    let preset = json!({"name": "Red kept", "format": "gif", "antiAlias": "none", "dither": "none", "colorTable": {"locked": ["#cc3300"]}});
+    app.run("webExport.presets.save", preset).unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    let path = dir.join("refused.gif");
+    set(&mut app, "path", json!(path.to_str().expect("a Unicode path")));
+    set(&mut app, "preset", json!("Red kept"));
+    let (ctx, dialog) = (app.ui_ctx().clone().expect("the app has a window"), id(&app));
+    let windows = host(&app);
+    windows.with(|h| h.confirm_by_id(&ctx, dialog));
+    ctx.run_ui(Default::default(), |ui| windows.with(|h| h.run(ui))).textures_delta.clear();
+    let Some(craft::ui::dialog::DialogResult::Ok(mut result)) = windows.with(|h| h.take::<super::HostedSaveForWeb>()) else {
+        panic!("Save closes the dialog");
+    };
+    let mut delete_all = result.table_events.last().expect("the pick is left for the result").clone();
+    delete_all.edit = ColorTableEdit::Delete;
+    delete_all.colors = super::shown_colors(&mut app, &result.options).unwrap();
+    result.table_events.push(delete_all);
+    super::finish(&mut app, result);
+    assert_eq!(app.ui.status, webexport::KEEP_ONE);
+    assert_eq!(app.session.last_web_settings().color_table.locked, Vec::<String>::new());
+    assert!(!path.exists());
+}
+
 /// The saved file lacks the deleted colour, whose pixels take the colour left; the edit is
 /// remembered and reopens with the dialog.
 #[test]
