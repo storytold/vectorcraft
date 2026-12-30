@@ -3007,11 +3007,51 @@ pub fn is_stretch(a: Affine) -> bool {
     a.is_finite() && (m1 - m2).abs() <= 1e-9 * (m0 * m3).abs().sqrt() && m0 > 0.0 && m0 * m3 - off * off > 0.0
 }
 
-/// Whether `a` is a stretch ([`is_stretch`]) that does more than move: its linear part differs from the identity's by
-/// 1e-9 or more.
+/// Whether `a` is a stretch ([`is_stretch`]) that does more than move ([`only_moves`]).
 pub fn is_resizing_stretch(a: Affine) -> bool {
+    is_stretch(a) && !only_moves(a)
+}
+
+/// Whether `a` moves art without turning, scaling or flipping it: its linear part differs from the identity's
+/// by less than 1e-9.
+pub(crate) fn only_moves(a: Affine) -> bool {
     let [m0, m1, m2, m3, ..] = a.as_coeffs();
-    is_stretch(a) && [m0 - 1.0, m1, m2, m3 - 1.0].iter().any(|d| d.abs() >= 1e-9)
+    ![m0 - 1.0, m1, m2, m3 - 1.0].iter().any(|d| d.abs() >= 1e-9)
+}
+
+/// Copies of a Repeat that differ only in where they are ([`RepeatSpec::copy_spans`]).
+pub(crate) struct CopySpan {
+    /// The source they draw, by its place in [`RepeatSpec::repeated`]. `None`: all of them.
+    source: Option<usize>,
+    /// How they turn, scale and flip the art, without the move after it.
+    linear: Affine,
+    /// The moves after `linear`, one for each copy.
+    moves: Vec<Vec2>,
+    /// The box round `moves`, as points.
+    offsets: Rect,
+}
+
+impl CopySpan {
+    /// Do the copies draw source `index`?
+    pub(crate) fn draws(&self, index: usize) -> bool {
+        self.source.is_none_or(|source| source == index)
+    }
+
+    /// How the copies turn, scale and flip the art, without the move after it.
+    pub(crate) fn linear(&self) -> Affine {
+        self.linear
+    }
+
+    /// The move of each copy after [`Self::linear`].
+    pub(crate) fn moves(&self) -> &[Vec2] {
+        &self.moves
+    }
+
+    /// The box round all the copies of art that has the box `art` once it is turned, scaled and flipped.
+    pub(crate) fn moved(&self, art: Rect) -> Rect {
+        let by = self.offsets;
+        Rect::new(art.x0 + by.x0, art.y0 + by.y0, art.x1 + by.x1, art.y1 + by.y1)
+    }
 }
 
 impl RepeatSpec {
@@ -4243,6 +4283,68 @@ impl RepeatSpec {
         charge: Option<&dyn Fn(u64) -> Option<()>>,
         mut reach: impl FnMut(&[Arc<Node>], Affine) -> Option<Rect>,
     ) -> Option<Rect> {
+        let mut measured = HashMap::new();
+        let mut bounds = None;
+        let mut placed_any = false;
+        self.each_copy(symbols, charge, |m, source| {
+            placed_any = true;
+            let [a, b, c, d, x, y] = m.as_coeffs();
+            let linear = [a, b, c, d];
+            let box_at_origin = measured
+                .entry((source, linear.map(f64::to_bits)))
+                .or_insert_with(|| reach(self.instance_art(source), Affine::new([a, b, c, d, 0.0, 0.0])));
+            bounds = craft_geom::union_opt(bounds, box_at_origin.map(|b| b + Vec2::new(x, y)));
+        })?;
+        // The boundary itself is part of the expanded clipped group's outline.
+        if placed_any && let Some(clip) = self.clip_bounds() {
+            bounds = craft_geom::union_opt(bounds, Some(clip));
+        }
+        bounds
+    }
+
+    /// The box of the outline that a clipped Repeater clips its copies to: `None` for another Repeat
+    /// and for an outline without a box.
+    pub(crate) fn clip_bounds(&self) -> Option<Rect> {
+        match &self.kind {
+            RepeatKind::Repeater(grid) if grid.clipped => self.clipping_bounds(grid),
+            _ => None,
+        }
+    }
+
+    /// Where the copies are, one entry for the copies of the same sources that are turned, scaled and
+    /// flipped alike.
+    pub(crate) fn copy_spans(&self, symbols: &SymbolBoxes<'_>) -> Vec<CopySpan> {
+        let mut found: HashMap<(Option<usize>, [u64; 4]), usize> = HashMap::new();
+        let mut spans: Vec<CopySpan> = vec![];
+        let laid_out = self.each_copy(symbols, None, |m, source| {
+            let [a, b, c, d, x, y] = m.as_coeffs();
+            let at = *found.entry((source, [a, b, c, d].map(f64::to_bits))).or_insert(spans.len());
+            let to = Point::new(x, y);
+            match spans.get_mut(at) {
+                Some(span) => {
+                    span.moves.push(to.to_vec2());
+                    span.offsets = span.offsets.union_pt(to);
+                }
+                None => spans.push(CopySpan {
+                    source,
+                    linear: Affine::new([a, b, c, d, 0.0, 0.0]),
+                    moves: vec![to.to_vec2()],
+                    offsets: Rect::from_points(to, to),
+                }),
+            }
+        });
+        if laid_out.is_some() { spans } else { vec![] }
+    }
+
+    /// Calls `add` with the placement of each copy and the source it draws (`None`: all of them), laid
+    /// out as in [`Self::unclipped_copy_reach`] and charged to `charge` when it is given. `None` when
+    /// the copies cannot be laid out.
+    fn each_copy(
+        &self,
+        symbols: &SymbolBoxes<'_>,
+        charge: Option<&dyn Fn(u64) -> Option<()>>,
+        mut add: impl FnMut(Affine, Option<usize>),
+    ) -> Option<()> {
         // The kept boxes measure as those [`Self::expand`] uses, and share the symbol art measured
         // for layout with the Repeats in the art of nested symbols.
         let layout = symbols.layout_boxes();
@@ -4251,18 +4353,6 @@ impl RepeatSpec {
             .taking_work_from(charge.map(|_| symbols))
             .stopping_when_refused();
         let ran_out = || charge.is_some() && symbols.geometric_work_limit_hit();
-        let mut measured = HashMap::new();
-        let mut bounds = None;
-        let mut placed_any = false;
-        let mut add = |m: Affine, source: Option<usize>| {
-            placed_any = true;
-            let [a, b, c, d, x, y] = m.as_coeffs();
-            let linear = [a, b, c, d];
-            let box_at_origin = measured
-                .entry((source, linear.map(f64::to_bits)))
-                .or_insert_with(|| reach(self.instance_art(source), Affine::new([a, b, c, d, 0.0, 0.0])));
-            bounds = craft_geom::union_opt(bounds, box_at_origin.map(|b| b + craft_geom::Vec2::new(x, y)));
-        };
         if self.individual_grid().is_some() || self.template_layout() {
             // A Template measures its named sources itself, so the shared source bounds do not apply.
             let (source, interrupted) = if self.template_layout() { (None, false) } else { self.budget_source_bounds(count.geometry()) };
@@ -4303,14 +4393,7 @@ impl RepeatSpec {
                 add(m, None);
             }
         }
-        // The boundary itself is part of the expanded clipped group's outline.
-        if placed_any
-            && let RepeatKind::Repeater(grid) = &self.kind
-            && grid.clipped
-        {
-            bounds = craft_geom::union_opt(bounds, self.clipping_bounds(grid));
-        }
-        bounds
+        Some(())
     }
 
     /// The bounds in `to_frame` of unclipped `copies`, each a placement and the box of the art it

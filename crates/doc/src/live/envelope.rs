@@ -1085,6 +1085,13 @@ impl<'a> EnvelopeMap<'a> {
         r
     }
 
+    /// Where the envelope, of `kind`, draws a part of its content, without strokes. `part` gives the
+    /// part's box in the axes that the given transform takes the page to. `None` when the part has no
+    /// box or the bounds are not finite.
+    pub(crate) fn part_bounds(&self, kind: &EnvelopeKind, part: impl FnOnce(Affine) -> Option<Rect>) -> Option<Rect> {
+        self.bounds_of(part(self.to_frame)?, kind)
+    }
+
     /// Where the envelope, of `kind`, puts box `art` of its frame, which can reach past the box the
     /// envelope maps from: a box that holds the surface there ([`super::mesh::surface_extent`]), or
     /// for a warp that is not a Bézier patch the box its samples give ([`Self::peaks`]). `None` when
@@ -1197,6 +1204,12 @@ pub(super) fn expand_envelope(
 /// Geometric content measurement with the envelope's glyph and blank-type rules.
 pub(crate) fn envelope_content_geometry(node: &Arc<Node>, to: Affine, blank: bool) -> Option<Rect> {
     content_box(node, false, to, blank)
+}
+
+/// The box without strokes of object `n` in an envelope's content, in the axes `to` takes the page
+/// to, with type measured by its glyph outlines and symbol instances by their art from `symbols`.
+pub(crate) fn envelope_part_box(n: &Arc<Node>, to: Affine, symbols: &SymbolBoxes) -> Option<Rect> {
+    drawn_content_box(n, to, false, symbols).or_else(|| content_box(n, false, to, true))
 }
 
 /// Envelope bounds: a mesh's points, a top object's path, the warp's surface (sampled).

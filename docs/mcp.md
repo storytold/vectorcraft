@@ -24018,6 +24018,15 @@ inside the isolated layer ends up selected, and nothing does when a group is iso
 locked or outside the isolated object is not selected, and neither is the isolated group itself. The slice of a symbol
 instance, or of a layer that holds one, covers the symbol's art.
 
+The slice of an object inside another object covers the object as that one draws it, which is VectorCraft's own rule. A
+path in a compound path or compound shape is measured with the stroke of the compound. An object in an envelope is
+measured where the envelope draws it, and an object in a Repeat by the box around all of its copies. A clipped Repeater
+uses the box of its clip outline, and copies that only touch that box contribute no slice area. When the boundary's
+effects reshape the copies after placement, the whole distorted Repeat's box conservatively measures each source,
+with its stroke reach unchanged. In an envelope, in a distorted Repeater, and in a Repeat that turns, scales or flips
+its copies, a stroke with miter joins counts as reaching to its miter limit on every side, so the slice can be larger
+than the art.
+
 The Object → Slice commands act on the selected slices: the ones `select.object.slices` (Select → Object → Slices)
 selects, and the selected objects that are object slices. `slice.list` reports both kinds as `selected`.
 `effect.expandAppearance` turns a sliced object with Crop Marks into a group of the object and its marks. The slice
