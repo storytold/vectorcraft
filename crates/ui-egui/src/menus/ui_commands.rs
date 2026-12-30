@@ -2687,7 +2687,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "print.printerSetup",
         "Printer Setup…",
         "",
-        "{printer?} open the system's settings of the printer (the Print dialog's Setup…; desktop). Windows shows the driver's own dialog, and this session's jobs on that printer use its settings (not directPdf jobs)",
+        "{printer?} open the system's settings of the printer (the Print dialog's Setup…; desktop). Windows shows the driver's own dialog, and this session's jobs on that printer use its settings (not directPdf jobs) → {width?, height? (points; the upright paper, when another one was chosen there), landscape? (when the orientation was changed there)}, or null when neither changed and on macOS and Linux; the open Print dialog's Setup… sets its Size and Orientation to them",
     ),
     (
         "ui.printPresetsDialog",

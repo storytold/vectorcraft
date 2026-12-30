@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_engine::Session;
 
-use crate::print::{Papers, PrintJob, PrintService};
+use crate::print::{DriverSheet, Papers, PrintJob, PrintService};
 use crate::{Services, VectorcraftApp};
 
 include!("../../../ui-egui/src/tests/support/dialogs/tests_print.rs");
@@ -1537,10 +1537,99 @@ impl PrintService for SetupPrint {
         true
     }
 
-    fn setup(&mut self, printer: Option<&str>) -> Result<(), String> {
+    fn setup(&mut self, printer: Option<&str>) -> Result<DriverSheet, String> {
         self.1.borrow_mut().push(printer.map(str::to_string));
-        Ok(())
+        Ok(DriverSheet::default())
     }
+}
+
+/// One printer, Card, whose driver lists US Letter, A4 and a CR80 card, and whose Setup… answers with the sheet held.
+struct SheetPrint(Rc<Cell<DriverSheet>>);
+
+impl PrintService for SheetPrint {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Card").is_default(true)]
+    }
+
+    fn print(&mut self, _job: &PrintJob) -> Result<String, String> {
+        Ok("Sent".into())
+    }
+
+    fn papers(&mut self, _printer: &str, _fresh: bool) -> Papers {
+        let paper = |key: &str, width, height| crate::print::Paper { key: key.into(), label: key.into(), width, height, saved: false };
+        // Windows lists sizes in hundredths of an inch: A4 is 827 x 1169.
+        Papers::Ready(vec![paper("Letter", 612.0, 792.0), paper("A4", 595.44, 841.68), paper("CR80", 153.0, 243.36)])
+    }
+
+    fn has_setup(&self) -> bool {
+        true
+    }
+
+    fn setup(&mut self, _printer: Option<&str>) -> Result<DriverSheet, String> {
+        Ok(self.0.get())
+    }
+}
+
+/// What a driver's dialog answers with: the paper changed, in micrometers, and the orientation changed.
+fn driver_sheet(size: Option<(u32, u32)>, landscape: Option<bool>) -> DriverSheet {
+    let mut sheet = DriverSheet::default();
+    sheet.size = size;
+    sheet.landscape = landscape;
+    sheet
+}
+
+/// The Print dialog of [`SheetPrint`], with the sheet its Setup… answers with.
+fn sheet_app() -> (VectorcraftApp, Rc<Cell<DriverSheet>>) {
+    let sheet = Rc::new(Cell::new(DriverSheet::default()));
+    let services = Services { print: Some(Box::new(SheetPrint(sheet.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    (app, sheet)
+}
+
+#[test]
+fn the_paper_chosen_in_setup_becomes_the_dialogs_size() {
+    let (mut app, sheet) = sheet_app();
+    set(&mut app, "media", json!("letter"));
+    let setup = |app: &mut VectorcraftApp, size: Option<(u32, u32)>| {
+        sheet.set(driver_sheet(size, None));
+        press(app, "Setup…");
+        pump(app);
+        pump(app);
+        fields(app)
+    };
+    assert_eq!(setup(&mut app, None)["media"], "letter", "Cancel, or another option changed");
+    let shown = setup(&mut app, Some((210_000, 297_000)));
+    assert_eq!(shown["media"], "a4");
+    // The driver's own paper, listed a fraction of a point off.
+    assert_eq!(setup(&mut app, Some((54_000, 86_000)))["media"], "printer:CR80");
+    assert_eq!(setup(&mut app, None)["media"], "printer:CR80", "a later Setup… that changes no paper keeps it");
+    // A size the driver doesn't list.
+    let shown = setup(&mut app, Some((100_000, 150_000)));
+    assert_eq!(shown["media"], "custom");
+    assert!((shown["width"].as_f64().unwrap() - 283.46).abs() < 0.01 && (shown["height"].as_f64().unwrap() - 425.2).abs() < 0.01, "{shown}");
+}
+
+#[test]
+fn the_orientation_chosen_in_setup_becomes_the_dialogs_orientation() {
+    let (mut app, sheet) = sheet_app();
+    set(&mut app, "autoRotate", json!(true));
+    let before = fields(&app);
+    press(&mut app, "Setup…");
+    pump(&mut app);
+    assert_eq!(fields(&app)["autoRotate"], true, "nothing changed in Setup…");
+    sheet.set(driver_sheet(None, Some(true)));
+    press(&mut app, "Setup…");
+    pump(&mut app);
+    pump(&mut app);
+    let shown = fields(&app);
+    assert_eq!((&shown["orientation"], &shown["autoRotate"]), (&json!("landscape"), &json!(false)));
+    assert_eq!(shown["media"], before["media"], "the paper stays");
+    // The command answers with the change, in points.
+    sheet.set(driver_sheet(Some((254_000, 127_000)), Some(false)));
+    assert_eq!(app.run("print.printerSetup", json!({})).unwrap(), json!({"width": 720.0, "height": 360.0, "landscape": false}));
 }
 
 #[test]

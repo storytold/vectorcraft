@@ -21,8 +21,8 @@ use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
 
 use crate::{VectorcraftApp, io};
 
-pub use craft::print::PrinterOption;
 pub use craft::print::ui::Printer;
+pub use craft::print::{DriverSheet, PrinterOption};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use std::time::Instant as PpdInstant;
@@ -254,8 +254,9 @@ pub trait PrintService {
     fn scripts_may_print(&self) -> bool {
         false
     }
-    /// Setup…: open the system's settings of `printer` (`None`: the printers).
-    fn setup(&mut self, _printer: Option<&str>) -> Result<(), String> {
+    /// Setup…: open the system's settings of `printer` (`None`: the printers) → the paper and orientation changed there,
+    /// where the system tells them (a Windows driver's own dialog); empty elsewhere and when nothing changed.
+    fn setup(&mut self, _printer: Option<&str>) -> Result<DriverSheet, String> {
         Err("there are no printer settings to open here".into())
     }
     /// The driver's paper sizes, in its order, without waiting for a program. The dialog polls
@@ -276,6 +277,21 @@ pub enum PrinterLookup<T> {
     Ready(T),
     /// Poll again on a later frame.
     Pending,
+}
+
+/// `print.printerSetup`'s answer for the paper and orientation changed in the printer's settings: `width` and `height`
+/// in points for another paper, `landscape` for another orientation. Null when neither changed.
+pub(crate) fn sheet_json(sheet: &DriverSheet) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some((width, height)) = sheet.size {
+        let points = |um: u32| json!(f64::from(um) * 72.0 / 25_400.0);
+        out.insert("width".into(), points(width));
+        out.insert("height".into(), points(height));
+    }
+    if let Some(landscape) = sheet.landscape {
+        out.insert("landscape".into(), landscape.into());
+    }
+    if out.is_empty() { Value::Null } else { Value::Object(out) }
 }
 
 /// A paper size a printer's driver offers, or one the user saved in macOS ([`add_saved_papers`]).
