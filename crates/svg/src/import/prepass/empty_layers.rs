@@ -429,7 +429,7 @@ fn top_layers<'a, 'input>(
 /// the file says about it?
 fn stays(g: XNode, css: &css::Styles, edits: &Edits, found: &Found) -> bool {
     let has_notes = |id: &String| found.data.contains_key(id) || found.events.contains_key(id) || found.foreign.contains_key(id);
-    css.display_in_usvg(g) == "none" || g.has_attribute(crate::export::KNOCKOUT) || edits.ids.get(&g.id()).is_some_and(has_notes)
+    css.display_in_usvg(g) == "none" || g.has_attribute(crate::export::KNOCKOUT) || edits.ids.get(&g.range().start).is_some_and(has_notes)
 }
 
 /// Layer `g`, then the groups in `open` around it that import reads it from: those that hold nothing

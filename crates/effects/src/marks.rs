@@ -559,7 +559,7 @@ pub(crate) fn marks_apart(d: &Document, n: &Node, t: usize, art: impl FnOnce() -
         return None;
     }
     let art = uncounted(|| vectorcraft_doc::live::without_copy_room(art))?;
-    let mut marks = marks_of_copies(&art, n, t)?;
+    let marks = marks_of_copies(&art, n, t)?;
     let boxes: Vec<Rect> = marks.iter().filter_map(|m| m.visual_bounds()).collect();
     let first = *boxes.first()?;
     let alike = |b: &Rect| (b.width() - first.width()).abs() < 1e-6 && (b.height() - first.height()).abs() < 1e-6;
@@ -575,8 +575,8 @@ pub(crate) fn marks_apart(d: &Document, n: &Node, t: usize, art: impl FnOnce() -
     })
 }
 
-/// The marks that the copies of `n` carry in `art`, which the effects of `n` make of it, the last copy
-/// first. `t` is the index of the last effect that makes copies. `None` when a copy with marks is missing.
+/// The marks that the copies of `n` carry in `art`, which the effects of `n` make of it, in paint order,
+/// lowest first. `t` is the index of the last effect that makes copies. `None` when a copy with marks is missing.
 fn marks_of_copies(art: &Node, n: &Node, t: usize) -> Option<Vec<Arc<Node>>> {
     let mut marks = vec![];
     art.walk(&mut |c| marks.extend(marked_copy(c).filter(|_| c.id == n.id).map(|(_, m)| m.clone())));
