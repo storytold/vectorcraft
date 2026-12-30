@@ -4406,9 +4406,9 @@ impl DirectSelectionTool {
                 let out = if ev.mods.shift {
                     let toggle = Action::Exec("select.segments".into(), json!({"id": h.leaf.0, "segments": [[s.si, s.seg]], "mode": "toggle"}));
                     std::iter::once(toggle).chain(shared::toggle_segments(cx, h.leaf, &with, selected)).collect()
-                } else if selected {
-                    // Picked in this path alone, as by Direct Selection, the segment is picked in the others too.
-                    shared::toggle_segments(cx, h.leaf, &with, false)
+                } else if let Some(held) = shared::hold_segment(cx, h.leaf, (s.si, s.seg), &with) {
+                    // Picked in one path alone, as by Direct Selection, the segment is picked in the others too.
+                    held
                 } else if !curved && ends_picked(cx, h.leaf, s.ends) {
                     // A drag moves everything selected; a click selects the segment on release.
                     self.click_segment = Some((h.leaf, s.si, s.seg));

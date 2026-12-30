@@ -774,9 +774,28 @@ pub(crate) fn pick_segments(shared: &[SharedSegment]) -> impl Iterator<Item = Ac
 /// that lie on it leave the selection with it, or join it. A path selected whole has them already;
 /// when `id` is selected whole too, the click leaves only the segment of each selected.
 pub(crate) fn toggle_segments(cx: &ToolContext, id: NodeId, shared: &[SharedSegment], selected: bool) -> Vec<Action> {
-    let has = |s: &SharedSegment| cx.selection.segments.get(&s.id).is_some_and(|set| set.contains(&(s.subpath, s.segment)));
-    let changes = shared.iter().filter(|s| has(s) == selected && (selected || whole(cx, id) || !whole(cx, s.id)));
+    let changes = shared.iter().filter(|s| segment_picked(cx, s) == selected && (selected || whole(cx, id) || !whole(cx, s.id)));
     changes.map(|s| select_segment(s, if selected { "toggle" } else { "add" })).collect()
+}
+
+/// Whether segment `s` is picked in its path.
+fn segment_picked(cx: &ToolContext, s: &SharedSegment) -> bool {
+    cx.selection.segments.get(&s.id).is_some_and(|set| set.contains(&(s.subpath, s.segment)))
+}
+
+/// What a press on segment `segment` of path `id` does when it is picked there or in one of the segments
+/// `shared` that lie on it: it is picked in the others too, and the rest of the selection stays. None when
+/// it is picked in none of them, or only in others while `id` is selected whole.
+pub(crate) fn hold_segment(cx: &ToolContext, id: NodeId, (si, seg): SegmentRef, shared: &[SharedSegment]) -> Option<Vec<Action>> {
+    let mut out = vec![];
+    if !cx.selection.segments.get(&id).is_some_and(|set| set.contains(&(si, seg))) {
+        if whole(cx, id) || !shared.iter().any(|s| segment_picked(cx, s)) {
+            return None;
+        }
+        out.push(Action::Exec("select.segments".into(), json!({"id": id.0, "segments": [[si, seg]], "mode": "add"})));
+    }
+    out.extend(toggle_segments(cx, id, shared, false));
+    Some(out)
 }
 
 /// Whether an anchor where anchor `anchor` of path `id`, selected whole, is would stay behind when the

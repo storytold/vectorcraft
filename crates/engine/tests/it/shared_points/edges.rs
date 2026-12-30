@@ -656,13 +656,15 @@ fn a_move_the_pixel_grid_takes_back_changes_no_edge() {
     let top = json!([[0, 0], [0, 1]]);
     run(&mut s, "select.anchors", json!({"id": selected, "anchors": top, "mode": "set"}));
     let (before, undo) = (document(&s), undo_len(&s));
-    // The first point is next to a corner, which takes its place, and the second one gets an anchor.
-    for x in [200.01, 250.0] {
+    // The pixel grid has moved the corner, as its stroke is 1 pt wide.
+    let corner = anchor(&s, NodeId(joined.as_u64().unwrap()), 0).p;
+    // The first point is next to that corner, which takes its place, and the second one gets an anchor.
+    for along in [0.01, 50.0] {
         let selection = s.doc().unwrap().selection.clone();
-        let with = json!([{"id": joined, "anchors": top, "splits": [[0, 0, x, 100]]}]);
+        let with = json!([{"id": joined, "anchors": top, "splits": [[0, 0, corner.x + along, corner.y]]}]);
         run(&mut s, "path.moveAnchors", json!({"dx": 0, "dy": 0.2, "with": with}));
-        assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo), "{x}");
-        assert_eq!(s.doc().unwrap().selection, selection, "{x}");
+        assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo), "{along}");
+        assert_eq!(s.doc().unwrap().selection, selection, "{along}");
     }
 }
 
