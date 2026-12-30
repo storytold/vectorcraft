@@ -28152,24 +28152,30 @@ fn a_pattern_brushs_five_slots_are_kept() {
 }
 
 /// An Art brush in the older form (first number 1: one field fewer before its 8 numbers) is read
-/// with the art of its section, but not as plain (its numbers aren't known); a Scatter brush in
+/// with the art of its section and its numbers as the first 8 of the newer form; a Scatter brush in
 /// that form isn't read (its values aren't all there).
 #[test]
-fn an_older_art_brush_comes_in_with_its_art() {
-    const OLD_RIBBON: &str = "1 / Ribbon art/ / / / / 0 1 /  1 0 1 0 1 0 0 0";
+fn an_older_art_brush_comes_in_with_its_art_and_settings() {
+    // GUARDS: its color, width and flips came in at the defaults.
+    use vectorcraft_brush::Colorization;
+    const OLD_RIBBON: &str = "1 / Ribbon art/ / / / / 0 1 /  1 0 2.5 0 1 1 0 0";
     let d = brush::parse_tool_object(brush::Tool::Art, "Ribbon", OLD_RIBBON).unwrap();
-    assert!(matches!(d.kind, brush::DraftKind::Art { ref art, settings: None, color_read: true, .. } if art == "Ribbon art"), "{d:?}");
-    let brush::DraftKind::Art { ref brush, .. } = d.kind else { panic!("art") };
-    assert_eq!(brush.colorization, vectorcraft_brush::ArtBrush::default().colorization, "the default colorization");
+    let newer = brush::parse_tool_object(brush::Tool::Art, "Ribbon", "2 / Ribbon art/ / / / / 0 0/ 0 1 /  1 0 2.5 0 1 1 0 0 2.5 2.5 0 0 0 0 1");
+    assert_eq!(Ok(&d), newer.as_ref(), "the newer form with the same settings");
+    let brush::DraftKind::Art { ref brush, ref art, .. } = d.kind else { panic!("art") };
+    assert_eq!(
+        (art.as_str(), &brush.colorization, brush.width, brush.flip_along, d.all_read),
+        ("Ribbon art", &Colorization::None, 250.0, true, true)
+    );
     // A count of numbers neither form has isn't read.
     for bad in ["1 / Ribbon art/ / / / / 0 1 /  1 0 1 0 1 0 0", "1 / Ribbon art/ / / / / 0 1 /  1 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0"] {
         assert_eq!(brush::parse_tool_object(brush::Tool::Art, "Ribbon", bad), Err(brush::BrushError::Values), "{bad}");
     }
     assert_eq!(brush::parse_tool_object(brush::Tool::Scatter, "Spray", "1 /Dot art/ 0 1 /  1 0 1 0 1 0 0 0"), Err(brush::BrushError::Values));
-    // 8 numbers are the older form whatever the first number says: read with the defaults.
+    // 8 numbers are the older form whatever the first field says, but a field that isn't known is noted.
     let d = brush::parse_tool_object(brush::Tool::Art, "Ribbon", "0 / Ribbon art/ / / / / 0 1 /  1 0 1 0 1 0 0 0").unwrap();
     let brush::DraftKind::Art { ref brush, ref art, settings, .. } = d.kind else { panic!("art") };
-    assert_eq!((art.as_str(), settings, brush.colorization), ("Ribbon art", None, vectorcraft_brush::ArtBrush::default().colorization));
+    assert_eq!((art.as_str(), settings.is_some(), &brush.colorization, d.all_read), ("Ribbon art", true, &Colorization::None, false));
     let objects = [plugin_object(ART_BRUSH, "Ribbon", OLD_RIBBON), plugin_object(ART_BRUSH, "Bare", "1 / / / / / / 0 1 /  1 0 1 0 1 0 0 0")].concat();
     let r = read_ok(&format!("{}{objects}{}", brush_art("Ribbon art", 4.0), layer("")));
     let lib = vectorcraft_brush::library(&r.doc);
@@ -28484,7 +28490,7 @@ fn a_pattern_brush_with_settings_that_arent_read_is_noted() {
 
 /// An Art brush that comes in without some of its settings is noted: a spacing, an adjustment or a
 /// width that isn't read, both ways of scaling at once, another first number, guides that leave no
-/// art between them, or numbers of the older form other than those of the default settings. Its
+/// art between them, and the same in the older form's 8 numbers. Its
 /// colorization and `FoldAdjustment` have notes of their own. One left out isn't counted, and one
 /// whose settings are all read has no note.
 #[test]
@@ -28522,10 +28528,12 @@ fn an_art_brush_with_settings_that_arent_read_is_noted() {
     }
     assert!(with_field("0.0  0/ 0 1").is_empty(), "a plain field written another way");
     assert_eq!(notes("3 / Post art/ / / / / 0 0/ 0 1 /  1 1 1 0 1 0 0 0 1 1 0 0 0 0 1"), noted, "another first field");
-    for numbers in ["1 0 1 0 1 0 0 0", "1 1 0.5 0 1 0 0 0", "3 1 1 0 1 0 0 0"] {
+    for numbers in ["1 1 1 0.5 1 0 0 0", "1 1 20 0 1 0 0 0", "3 1 1 0 1 0 0 0"] {
         assert_eq!(older(numbers), noted, "{numbers}: the older form");
     }
-    assert!(older("1 1 1 0 1 0 0 0").is_empty(), "the older form at the default settings");
+    for numbers in ["1 1 1 0 1 0 0 0", "1 0 1 0 1 0 0 0", "1 1 0.5 0 1 1 1 1"] {
+        assert!(older(numbers).is_empty(), "{numbers}: the older form");
+    }
     let default = vectorcraft_brush::ArtBrush::default();
     assert_eq!((default.colorization, default.width), (vectorcraft_brush::Colorization::Tints, 100.0));
 }
@@ -30213,6 +30221,149 @@ fn an_art_brushed_path_in_hue_shift_keeps_its_drawn_look() {
         assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
         assert_eq!(checks, 0);
     }
+}
+
+/// A brushed path of a version 8 file: the path of [`brushed_path`] on `%_` lines in a group, with a red
+/// stroke 1 pt wide, then `look`, and the `XP` of brush tool `plugin` with the record `record`.
+fn version_8_brushed(plugin: &str, look: &str, record: &[u8]) -> String {
+    let source = "%_u\n%_0 1 1 0 1 0 0 XA\n%_0 J 0 j 1 w 10 M []0 d\n%_20 20 m\n%_100 60 L\n%_S\n%_U\n";
+    format!("{source}{}", version_8_brush_art(plugin, look, record))
+}
+
+/// What follows the path of [`version_8_brushed`].
+fn version_8_brush_art(plugin: &str, look: &str, record: &[u8]) -> String {
+    let hex: String = record.chunks(30).map(|line| format!("%{}\n", line.iter().map(|b| format!("{b:02X}")).collect::<String>())).collect();
+    format!("0 Ap\n0 A\nu\n{look}U\n({plugin}) 1 0 {} XP\n{hex}/Adobe_Brushed_Path () XT\n", record.len())
+}
+
+/// The record of a version 8 path with the Calligraphic brush `name`: its diameter, roundness and angle
+/// (each its value and variation either side) and the codes they vary by.
+fn calligraphic_record(name: &str, settings: [(f32, f32); 3], [diameter, roundness, angle]: [u8; 3]) -> Vec<u8> {
+    let mut bytes = vec![8, 7, 6, 5];
+    bytes.extend([0; 12]);
+    bytes.extend([0, angle, roundness, diameter]);
+    bytes.extend(settings.iter().flat_map(|(value, variation)| [value.to_le_bytes(), variation.to_le_bytes()]).flatten());
+    bytes.extend(name.bytes());
+    bytes
+}
+
+/// The record of a version 8 path with the Art brush `name` in Tints, at the width `width` (a factor),
+/// with `switches` in the bytes of its flips and Scale Proportionately.
+fn art_record(name: &str, width: f32, switches: [u8; 3]) -> Vec<u8> {
+    let [a, b, c] = switches;
+    let mut bytes = vec![4, 3, 2, 1];
+    bytes.extend(width.to_le_bytes());
+    bytes.extend([0, 0, 0, 0, a, b, c, 1, 1, 0, 0, 0]);
+    bytes.extend(name.bytes());
+    bytes
+}
+
+/// A brushed path of a version 8 file opens as the path, its stroke in the brush at its weight, without
+/// what the brush drew. The tags after it are its own, but for the one that only says a brush drew it.
+#[test]
+fn a_version_8_brushed_path_opens_with_its_brush() {
+    // GUARDS: the path came in under a group of what its brush drew, tagged Adobe_Brushed_Path.
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let record = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let path = version_8_brushed(CALLIGRAPHIC, &look, &record);
+    let r = read_ok(&format!("{def}{}", layer(&format!("{path}/AdobeURL (https://example.com/b) XT\n{path}"))));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 2, "{a:#?}");
+    for n in &a {
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+        let st = n.appearance.stroke().unwrap();
+        assert_eq!((st.brush.as_deref(), st.width, st.paint.color()), (Some("Six D"), 1.0, Some(Color::rgb(1.0, 0.0, 0.0))));
+        assert!(st.brush_options.is_empty(), "the brush's own settings: {st:?}");
+        assert!(n.appearance.fill().is_none_or(|f| f.paint.is_none()), "{n:#?}");
+    }
+    assert_eq!(tags(&a[0]), ("https://example.com/b".to_string(), vec![]));
+    assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
+    // A path that is also filled keeps its fill under the stroke.
+    let filled = path.replace("%_S\n", "%_B\n").replace("%_u\n", "%_u\n%_1 0 0 0 0 1 1 Xa\n");
+    let a = art(&read_ok(&format!("{def}{}", layer(&filled))).doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert_eq!(a[0].appearance.fill().and_then(|f| f.paint.color()), Some(Color::rgb(0.0, 1.0, 1.0)), "{a:#?}");
+    assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Six D"), "{a:#?}");
+}
+
+/// The settings a version 8 file's path gives its brush are the stroke's own where they differ from the
+/// brush's and draw the path's look: a Calligraphic diameter, and an Art width.
+#[test]
+fn a_version_8_brushed_path_has_the_settings_of_its_record() {
+    let pen = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let ribbon = format!("{}{}", lopsided_art("Ribbon art"), plugin_object(ART_BRUSH, "Ribbon", "1 / Ribbon art/ / / / / 0 1 /  1 1 1 0 1 0 0 0"));
+    let larger = calligraphic_record("Six D", [(12.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
+    for (def, plugin, brush, record, own) in [
+        (&pen, CALLIGRAPHIC, "Six D", larger, serde_json::json!({"size": 12.0})),
+        (&ribbon, ART_BRUSH, "Ribbon", art_record("Ribbon", 0.5, [0; 3]), serde_json::json!({"width": 50.0})),
+        (&ribbon, ART_BRUSH, "Ribbon", art_record("Ribbon", 1.0, [0; 3]), serde_json::json!({})),
+    ] {
+        let look = drawn_with(def, brush, &own, None);
+        let r = read_ok(&format!("{def}{}", layer(&version_8_brushed(plugin, &look, &record))));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{brush} {own}: {a:#?}");
+        assert!(matches!(a[0].kind, NodeKind::Path { .. }), "{brush} {own}: {a:#?}");
+        let st = a[0].appearance.stroke().unwrap();
+        assert_eq!((st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone())), (Some(brush), own));
+    }
+}
+
+/// What the brush drew stays, without the path under it, where the path can't open with its brush: a
+/// Scatter or Pattern brush, a record that isn't read or that the file ends early, a flip, a brush the
+/// file doesn't hold, and settings that draw something else. A note says so.
+#[test]
+fn a_version_8_brushed_path_that_isnt_read_keeps_what_its_brush_drew() {
+    // GUARDS: the path came in under what the brush drew too.
+    let pen = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let ribbon = format!("{}{}", lopsided_art("Ribbon art"), plugin_object(ART_BRUSH, "Ribbon", RIBBON));
+    let settings = [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)];
+    let good = calligraphic_record("Six D", settings, [2, 5, 6]);
+    let larger = [(60.0, 2.0), (40.0, 10.0), (30.0, 180.0)];
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let path = |plugin: &str, record: &[u8]| version_8_brushed(plugin, &look, record);
+    for (why, art_lines) in [
+        ("a Scatter brush", path(SCATTER, &art_record("Dots", 1.0, [0; 3]))),
+        ("a Pattern brush", path(PATTERN_BRUSH, &art_record("Fence", 1.0, [0; 3]))),
+        ("a short record", path(CALLIGRAPHIC, &good[..30])),
+        ("a record the file ends early", path(CALLIGRAPHIC, &good).replace(" 49 XP", " 80 XP")),
+        ("a record too long to read", path(CALLIGRAPHIC, &good).replace(" 49 XP", " 5000 XP")),
+        ("a record without bytes", path(CALLIGRAPHIC, &good).replace(" 49 XP", " 0 XP")),
+        ("an unknown code", path(CALLIGRAPHIC, &calligraphic_record("Six D", settings, [9, 5, 6]))),
+        ("a dashed path", path(CALLIGRAPHIC, &good).replace("[]0 d", "[4 2]0 d")),
+        ("a flip", path(ART_BRUSH, &art_record("Ribbon", 1.0, [0, 1, 0]))),
+        ("a brush the file doesn't hold", path(CALLIGRAPHIC, &calligraphic_record("Nowhere", settings, [2, 5, 6]))),
+        ("settings that draw something else", path(CALLIGRAPHIC, &calligraphic_record("Six D", larger, [2, 5, 6]))),
+    ] {
+        let r = read_ok(&format!("{pen}{ribbon}{}", layer(&art_lines)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{why}: {a:#?}");
+        assert!(matches!(a[0].kind, NodeKind::Group { .. }), "{why}: {a:#?}");
+        assert_eq!(a[0].children().map(Vec::len), Some(1), "{why}: {a:#?}");
+        assert_eq!(tags(&a[0]), (String::new(), vec![]), "{why}");
+        assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{why}: {:?}", r.warnings);
+    }
+    // A plain object before what a brush drew isn't its path: it stays.
+    let before = format!("{RED}{}f\n{}", rect_path(0.0, 0.0, 5.0, 5.0), version_8_brush_art(CALLIGRAPHIC, &look, &good));
+    let a = art(&read_ok(&format!("{pen}{}", layer(&before))).doc);
+    assert_eq!(a.len(), 2, "{a:#?}");
+}
+
+/// A newer file writes its brushed path after the `XP`, with an art style: the path opens with that
+/// style, and the record isn't read.
+#[test]
+fn a_newer_files_brushed_path_opens_with_its_style_not_the_record() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let style = brushed_style("Six D", 0.5, SIX_D_SETTINGS, [2, 5, 6], 0);
+    let record = calligraphic_record("Nowhere", [(1.0, 0.0); 3], [0; 3]);
+    let plain = format!("{RED}{}f\n", rect_path(0.0, 0.0, 5.0, 5.0));
+    let drawn = version_8_brush_art(CALLIGRAPHIC, &format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0)), &record);
+    let drawn = drawn.replace("U\n(", "U\n9 () XW\n(");
+    let r = read_ok(&format!("{def}{style}{}", layer(&format!("{plain}{drawn}%_20 20 m\n%_100 60 L\n%_n\n1 (Inked) XW\n"))));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 2, "{a:#?}");
+    let st = a[1].appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), st.width), (Some("Six D"), 0.5), "{a:#?}");
 }
 
 /// A path that gives its Calligraphic brush a diameter, roundness, angle, variations or channels of

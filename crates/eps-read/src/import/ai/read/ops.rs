@@ -228,8 +228,8 @@ impl<'a> Reader<'a> {
 
     /// `/identifier (string) XT` (version 7 specification §7): a tag on the object before it. The
     /// `AdobeURL` tag sets the object's URL, and every other tag is added to the object's data in
-    /// order, up to [`MAX_TAGS`]. A tag with no object before it, with an empty identifier, or with
-    /// an identifier or string longer than [`MAX_TAG_TEXT`] bytes is ignored, and so are tags in a
+    /// order, up to [`MAX_TAGS`]. The tag of a brushed path ([`super::brushed_path::TAG`]), a tag with no
+    /// object before it, one with an empty identifier, or with an identifier or string longer than [`MAX_TAG_TEXT`] bytes is ignored, and so are tags in a
     /// pattern's or brush's art, which is not an object of the document. A compound clipping path's tags are its own,
     /// not those of the compound path that paints its fill apart from it.
     fn object_tag(&mut self, vals: &[V], hidden: bool) {
@@ -237,7 +237,8 @@ impl<'a> Reader<'a> {
             self.note_unknown("XT", hidden);
             return;
         };
-        if id.is_empty() || id.len() > MAX_TAG_TEXT || value.len() > MAX_TAG_TEXT || !self.after_object || self.pattern.is_some() {
+        let too_long = id.len() > MAX_TAG_TEXT || value.len() > MAX_TAG_TEXT;
+        if id.is_empty() || id == super::brushed_path::TAG || too_long || !self.after_object || self.pattern.is_some() {
             return;
         }
         let (id, value) = (id.clone(), obj::text(value));
@@ -269,9 +270,9 @@ impl<'a> Reader<'a> {
     /// The operator `w`, but for the placed file it ends ([`Self::op`]).
     #[inline(never)]
     fn apply_op(&mut self, w: &str, hidden: bool) -> Result<(), String> {
-        if self.blend_record.is_some() {
-            self.end_blend();
-        }
+        // The record of a blend or a brushed path ends at the latest here.
+        self.end_blend();
+        self.end_brushed_path();
         match w {
             // The writer's placeholder for a number the object doesn't have (a radial gradient's
             // highlight `-- -- angle length Bh`): a NaN keeps the other operands where they are.
@@ -572,22 +573,7 @@ impl<'a> Reader<'a> {
             // A linked image (§8.2, §8.3): `(path) modified XG` names the file of the `XF` image after
             // it, which has `XI`'s operands and no samples.
             "XG" | "XF" => self.image_link_op(w, vals, hidden)?,
-            // A plugin group ends; a blend's record follows on `%` lines.
-            "XP" => {
-                if let Some(kinds) = self.last_unread_mask_kinds() {
-                    return Err(super::super::unread_error(kinds.iter()));
-                }
-                let name = vals.iter().find_map(V::text).unwrap_or_default();
-                let len = Self::nums(&vals).last().copied().unwrap_or(0.0);
-                if name == crate::import::ai::blend::PLUGIN && len.is_finite() && len > 0.0 && len <= crate::import::ai::blend::MAX_RECORD as f64 {
-                    self.blend_record = Some((len as usize, vec![]));
-                } else {
-                    self.end_plugin_group(&name, look_ended);
-                    if name == crate::import::ai::blend::PLUGIN {
-                        self.unread_blend_ended(false);
-                    }
-                }
-            }
+            "XP" => self.plugin_op(&vals, hidden, look_ended)?,
             "XD" => self.pen_samples_op(),
             _ if IGNORED.contains(&w) => {}
             // Before the art, the setup runs procedures of the printing format.
@@ -597,9 +583,29 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// `(name) 1 0 n XP`: a plug-in's group ends, after the end of the look `look_ended`. The `n` bytes of
+    /// a blend's or a brushed path's record follow on `%` lines.
+    fn plugin_op(&mut self, vals: &[V], hidden: bool, look_ended: Option<NodeId>) -> Result<(), String> {
+        use crate::import::ai::blend::{MAX_RECORD, PLUGIN};
+        if let Some(kinds) = self.last_unread_mask_kinds() {
+            return Err(super::super::unread_error(kinds.iter()));
+        }
+        let name = vals.iter().find_map(V::text).unwrap_or_default();
+        let len = Self::nums(vals).last().copied().unwrap_or(0.0);
+        if name == PLUGIN && len.is_finite() && len > 0.0 && len <= MAX_RECORD as f64 {
+            self.blend_record = Some((len as usize, vec![]));
+        } else if !self.begin_brushed_path(&name, len, hidden, look_ended) {
+            self.end_plugin_group(&name, look_ended);
+            if name == PLUGIN {
+                self.unread_blend_ended(false);
+            }
+        }
+        Ok(())
+    }
+
     /// The `XP` of a group of the plug-in `name`, after the end of the look `look_ended`. An
     /// envelope's drawn art is before it. Another plug-in's group counts as [`Reader::skipped`].
-    fn end_plugin_group(&mut self, name: &str, look_ended: Option<NodeId>) {
+    pub(super) fn end_plugin_group(&mut self, name: &str, look_ended: Option<NodeId>) {
         // The drawn art just ended (`U`, or its `9 () XW` after that): what follows is its.
         let drawn = self.frames.last().and_then(|f| f.children.get(last_kept(&f.children, &self.legacy_left_out)?));
         let shows = drawn.is_none_or(|n| n.visible);
@@ -1091,7 +1097,7 @@ impl<'a> Reader<'a> {
     /// `n (style) XW` after an object: `1 (style)` after the object written on `%_` lines, its
     /// drawn look before it (all on `%_` lines inside another such object), and `0 (style)` after one
     /// without a drawn look ([`Self::style_without_look`]). Other markers end what follows an object.
-    fn style_marker(&mut self, vals: &[V], hidden: bool) {
+    pub(super) fn style_marker(&mut self, vals: &[V], hidden: bool) {
         use crate::import::ai::style::ArtStyle;
         let code = Self::nums(vals).last().copied().unwrap_or(f64::NAN);
         let without_look = matches!(vals, [.., V::Num(0.0), V::Str(_) | V::Name(_)]);

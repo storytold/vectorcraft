@@ -69,21 +69,30 @@ impl<'a> Reader<'a> {
         true
     }
 
+    /// Whether the comment `line` is a line of the hex record that follows a blend's or a brushed path's
+    /// `XP`. The record ends with its last digit, or before a line that isn't one of its lines.
+    fn plugin_record_line(&mut self, line: &str) -> bool {
+        let brushed = self.brushed_path.as_mut().map(|p| &mut p.record);
+        let Some((len, hex)) = self.blend_record.as_mut().or(brushed) else { return false };
+        let is_hex = !line.is_empty() && line.bytes().all(|b| b.is_ascii_hexdigit());
+        // As many digits as the record says it has, no more.
+        let wanted = len.saturating_mul(2);
+        if is_hex {
+            let take = wanted.saturating_sub(hex.len()).min(line.len());
+            hex.extend_from_slice(line.as_bytes().get(..take).unwrap_or_default());
+        }
+        if !is_hex || hex.len() >= wanted {
+            self.end_blend();
+            self.end_brushed_path();
+        }
+        is_hex
+    }
+
     pub(super) fn comment(&mut self, c: &[u8], hidden: bool) -> Result<(), String> {
         let line = String::from_utf8_lossy(c);
         let line = line.trim_end();
-        if let Some((len, hex)) = self.blend_record.as_mut() {
-            if !line.is_empty() && line.bytes().all(|b| b.is_ascii_hexdigit()) {
-                // As many digits as the record says it has, no more.
-                let wanted = len.saturating_mul(2);
-                let take = wanted.saturating_sub(hex.len()).min(line.len());
-                hex.extend_from_slice(line.as_bytes().get(..take).unwrap_or_default());
-                if hex.len() >= wanted {
-                    self.end_blend();
-                }
-                return Ok(());
-            }
-            self.end_blend();
+        if self.plugin_record_line(line) {
+            return Ok(());
         }
         if let Some(r) = self.raster.as_mut()
             && r.operands.is_some()
