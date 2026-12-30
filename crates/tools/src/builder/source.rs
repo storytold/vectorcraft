@@ -117,8 +117,8 @@ pub(super) struct ArtSource {
     pub(super) open_filled_as_closed: bool,
     /// Another thread should read it.
     pub(super) heavy: bool,
-    /// What the outlines of the clipping paths depend on outside the document ([`outside_inputs`]);
-    /// None when every clipping path is plain.
+    /// What the outlines of the clipping paths and the art on a locked artboard depend on outside the
+    /// document ([`outside_inputs`]); None when every clipping path is plain and no artboard is locked.
     outside: Option<(u64, u64)>,
 }
 
@@ -131,7 +131,7 @@ impl ArtSource {
 
     fn of(doc: &Document, roots: Vec<NodeId>, live: bool, open_filled_as_closed: bool) -> Self {
         let weight = Weight::of(doc, &roots, live);
-        let outside = weight.live_masks.then(outside_inputs);
+        let outside = (weight.live_masks || doc.artboards.iter().any(|a| a.locked)).then(outside_inputs);
         Self { doc: doc.clone(), roots, live, open_filled_as_closed, heavy: weight.is_heavy(), outside }
     }
 
@@ -158,8 +158,9 @@ impl ArtSource {
         let shared = a.layers.len() == b.layers.len() && a.layers.iter().zip(&b.layers).all(|(a, b)| Arc::ptr_eq(a, b));
         // Which objects are on a locked artboard depends on the art around them too.
         if a.artboards.iter().chain(&b.artboards).any(|x| x.locked) {
-            // So does which of them are new there, which changes in place with the selection.
-            return shared && a.artboards == b.artboards && a.new_art.get() == b.new_art.get();
+            // So does which of them are new there, which changes in place with the selection. A symbol
+            // instance is on the artboards that the art of its symbol reaches.
+            return shared && a.artboards == b.artboards && a.new_art.get() == b.new_art.get() && a.same_symbol_art(b);
         }
         let mut around = HashMap::new();
         shared || self.roots.iter().all(|id| same_place(a, b, *id, &mut around))
