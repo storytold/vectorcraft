@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{Rect, Vec2};
+use craft_image_codecs::PngRestarts;
 use vectorcraft_color::{GradientKind, Paint};
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::cmyk::InkRows;
@@ -410,7 +411,8 @@ pub(crate) fn tiled_sizes(bytes: &[u8]) -> Option<Tiled> {
 pub(crate) fn rows_bilevel(file: &Arc<Vec<u8>>, recolor: &[Arc<ColorMap>], stencil: Stencil, lut: Option<&InkLut>) -> Option<bool> {
     let r = tiled(file)?;
     let left = decode_room().checked_sub(FileRows::bytes(&r, recolor))?;
-    let rows = if r.inks { None } else { Some(FileRows::open(file, &r, recolor, (0, SeekRows::PLACES <= left))?) };
+    let known = crate::images::store().use_restarts(file);
+    let rows = if r.inks { None } else { Some(FileRows::open(file, &r, recolor, &known, (0, SeekRows::PLACES <= left))?) };
     vectorcraft_doc::cancel::check().ok()?;
     let pixels = u64::from(r.size.0) * u64::from(r.size.1);
     if !recolor.iter().all(|_| vectorcraft_effects::render_allowance::take_pixels(pixels)) {
@@ -487,10 +489,15 @@ impl<'a> SeekRows<'a> {
     /// The memory that places found in one read take at most: they are kept only where there is room.
     const PLACES: u64 = crate::images::FILE_RESTARTS as u64;
 
-    /// Start to read `file`, opened as `dec`, for its rows from `first` on, and keep places with `keep`.
-    fn open(file: &'a Arc<Vec<u8>>, dec: &craft_image_codecs::PngDecodeRows<&'a [u8]>, first: u32, keep: bool) -> Option<Self> {
-        let known = crate::images::store().use_restarts(file);
-        let rows = dec.seek_rows(first, &known).ok()?;
+    /// Start to read `file`, opened as `dec`, for its rows from `first` on, from the last of the `known` places above
+    /// them, and keep places with `keep`.
+    fn open(
+        file: &'a Arc<Vec<u8>>,
+        dec: &craft_image_codecs::PngDecodeRows<&'a [u8]>,
+        known: &PngRestarts,
+        (first, keep): (u32, bool),
+    ) -> Option<Self> {
+        let rows = dec.seek_rows(first, known).ok()?;
         Some(Self { file, rows: if keep { rows } else { rows.without_saving() }, keep })
     }
 
@@ -529,15 +536,21 @@ impl Drop for SeekRows<'_> {
     }
 }
 
-/// The pixels that [`decode_stack_tiles`] reads or passes over for `tiles` of `files`, images of `size`
-/// pixels: in each file those from the last place known above the tiles to their end.
-pub(crate) fn stack_pixels_read(files: &[StackFile], size: (u32, u32), mip: u8, tiles: &[(u32, u32)]) -> Option<u64> {
+/// The places known in each of `files` now ([`crate::images::ImageStore::restarts`]). Another thread can drop them from
+/// the store before the files are read.
+pub(crate) fn stack_places(files: &[StackFile]) -> Vec<PngRestarts> {
+    let mut store = crate::images::store();
+    files.iter().map(|file| store.use_restarts(&file.bytes)).collect()
+}
+
+/// The pixels that [`decode_stack_tiles`] reads or passes over for `tiles` of files with the places `known`, images of
+/// `size` pixels: in each file those from the last place known above the tiles to their end.
+pub(crate) fn stack_pixels_read(known: &[PngRestarts], size: (u32, u32), mip: u8, tiles: &[(u32, u32)]) -> Option<u64> {
     let spans = tiles.iter().map(|tile| TileSpan::of(*tile, mip, size)).collect::<Option<Vec<_>>>()?;
     let first = spans.iter().map(|span| span.rows.start).min()?;
     let last = spans.iter().map(|span| span.rows.end).max()?;
-    let store = crate::images::store();
-    let from = |file: &StackFile| store.restarts(&file.bytes).rows().take_while(|place| *place <= first).last().unwrap_or(0);
-    let rows: u64 = files.iter().map(|file| u64::from(last - from(file))).sum();
+    let from = |places: &PngRestarts| places.rows().take_while(|place| *place <= first).last().unwrap_or(0);
+    let rows: u64 = known.iter().map(|places| u64::from(last - from(places))).sum();
     Some(u64::from(size.0) * rows)
 }
 
@@ -556,13 +569,13 @@ impl<'a> FileRows<'a> {
     }
 
     /// Start to read `file` as `r` says for its rows from `first` on ([`SeekRows::open`]).
-    fn open(file: &'a Arc<Vec<u8>>, r: &Reduction, recolor: &[Arc<ColorMap>], (first, keep): (u32, bool)) -> Option<Self> {
+    fn open(file: &'a Arc<Vec<u8>>, r: &Reduction, recolor: &[Arc<ColorMap>], known: &PngRestarts, (first, keep): (u32, bool)) -> Option<Self> {
         use craft_image_codecs::PngDecodeRows;
         let dec = PngDecodeRows::new_bounded_streaming(file.as_slice(), &r.row_limits(allowance_for(file))).ok().filter(PngDecodeRows::streamable)?;
         let mut row = Shrink::new((r.size.0, 1), (r.size.0, 1));
         row.source = row_profile(&dec, r);
         row.recolor = recolor.to_vec();
-        Some(Self { rows: SeekRows::open(file, &dec, first, keep)?, row })
+        Some(Self { rows: SeekRows::open(file, &dec, known, (first, keep))?, row })
     }
 
     /// Read the next row and give its pixels, or none when they aren't `wanted`. `None` when it can't be
@@ -600,20 +613,25 @@ pub(crate) struct StackFile {
 /// The tiles (column, row) `tiles` of [`TILE`](crate::images::TILE) pixels a side of `files`, a stack's
 /// images from the bottom up, each colorized with its entry of `tints` and halved `mip` times as
 /// [`crate::images::stacked`] does it: for each tile, the pixels of each image. All the files are read
-/// together, a row at a time, from the first tile, each from the last place known above it
-/// ([`SeekRows`]), to the end of the last tile. `None` when one of them isn't
+/// together, a row at a time, from the first tile, each from the last place above it that is `known`
+/// ([`stack_places`]), to the end of the last tile. `None` when one of them isn't
 /// [`drawn_in_tiles`], when they aren't all one size or there isn't a tint for each, when a row can't be
 /// read, when there is no room for the tiles, or after a cancel.
 pub(crate) fn decode_stack_tiles(
     files: &[StackFile],
+    known: &[PngRestarts],
     tints: &[crate::images::Tint],
     mip: u8,
     tiles: &[(u32, u32)],
 ) -> Option<Vec<Vec<vello_cpu::Pixmap>>> {
     let StackReading { read, spans, keep } = stack_reading(files, mip, tiles).filter(|_| tints.len() == files.len())?;
     let first = spans.iter().map(|span| span.rows.start).min()?;
-    let mut rows: Vec<FileRows> =
-        files.iter().zip(&read).map(|(file, r)| FileRows::open(&file.bytes, r, &file.recolor, (first, keep))).collect::<Option<_>>()?;
+    if known.len() != files.len() {
+        return None;
+    }
+    let mut rows: Vec<FileRows> = (files.iter().zip(&read).zip(known))
+        .map(|((file, r), known)| FileRows::open(&file.bytes, r, &file.recolor, known, (first, keep)))
+        .collect::<Option<_>>()?;
     count_decode();
     let mut sums: Vec<_> = spans.iter().map(|span| crate::images::StackSums::new(tints, mip, span.source())).collect();
     for file in &mut rows {
@@ -1207,7 +1225,8 @@ pub(crate) fn decode_tiles(
     count_decode();
     let mut converting = Converting::default();
     let first = reads.iter().map(|tile| tile.rows.start).min()?;
-    let mut rows = SeekRows::open(file, &dec, first, room.saturating_add(SeekRows::PLACES) <= decode_room())?;
+    let known = crate::images::store().use_restarts(file);
+    let mut rows = SeekRows::open(file, &dec, &known, (first, room.saturating_add(SeekRows::PLACES) <= decode_room()))?;
     rows.skip_to(first)?;
     for y in first..reads.iter().map(|tile| tile.rows.end).max()? {
         vectorcraft_doc::cancel::check().ok()?;

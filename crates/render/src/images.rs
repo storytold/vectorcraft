@@ -372,6 +372,12 @@ impl ImageStore {
         self.drop_restarts();
     }
 
+    /// Drop the places of `file`, as another thread's reads can.
+    #[cfg(test)]
+    pub(crate) fn forget_restarts(&mut self, file: &Arc<Vec<u8>>) {
+        self.restarts.retain(|(of, _)| of.as_ptr() != Arc::as_ptr(file));
+    }
+
     /// Drop the places of files that are gone, and then those of the files read longest ago until the rest are within the [`RESTARTS_SHARE`].
     fn drop_restarts(&mut self) {
         self.restarts.retain(|(of, _)| of.strong_count() > 0);

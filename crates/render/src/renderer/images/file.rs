@@ -688,7 +688,8 @@ impl Renderer {
         if bytes.saturating_mul(stack.files.len() as u64) > room || !crate::paint::stack_tiles_fit(&stack.files, mip, missing) {
             return None;
         }
-        if !self.charge_stack_work(crate::paint::stack_pixels_read(&stack.files, stack.size, mip, missing)?) {
+        let known = crate::paint::stack_places(&stack.files);
+        if !self.charge_stack_work(crate::paint::stack_pixels_read(&known, stack.size, mip, missing)?) {
             self.stats.stacks_deferred += 1;
             return Some(None);
         }
@@ -696,7 +697,7 @@ impl Renderer {
         if !stack.files.iter().all(|file| takes_recolored(file.recolor.len(), stack.size, &of_file)) {
             return None;
         }
-        let Some(made) = crate::paint::decode_stack_tiles(&stack.files, &stack.tints, mip, missing) else {
+        let Some(made) = crate::paint::decode_stack_tiles(&stack.files, &known, &stack.tints, mip, missing) else {
             return vectorcraft_doc::cancel::is_cancelled().then_some(None);
         };
         for (tile, of_images) in missing.iter().zip(made) {

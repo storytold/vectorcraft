@@ -484,7 +484,8 @@ fn the_tiles_of_a_stack_need_room_for_each_image() {
     let tint = |rgb| images::Tint { rgb, conversion: None, direct: false, plates: None, paper: None };
     let tints = [tint([255, 0, 0]), tint([0, 0, 255])];
     let read = |files: &[paint::StackFile], room| {
-        with_allowance(ALLOWANCE, || paint::with_decode_room(room, || paint::decode_stack_tiles(files, &tints, 1, &[(0, 0)])))
+        let known = paint::stack_places(files);
+        with_allowance(ALLOWANCE, || paint::with_decode_room(room, || paint::decode_stack_tiles(files, &known, &tints, 1, &[(0, 0)])))
     };
     // Two images of 601 × 601 pixels take 2.9 MB.
     assert!(read(&files, 2_800_000).is_none());
@@ -505,13 +506,16 @@ fn stack_tiles_reject_invalid_or_canceled_reads() {
     let short = file(upper.bytes[..upper.bytes.len() / 2].to_vec());
     let tints = [images::Tint::OPAQUE, images::Tint::OPAQUE];
     let tiles = [(0, 0)];
-    let read = |files: &[paint::StackFile], mip| paint::decode_stack_tiles(files, &tints, mip, &tiles).map(|made| made.len());
+    let read =
+        |files: &[paint::StackFile], mip| paint::decode_stack_tiles(files, &paint::stack_places(files), &tints, mip, &tiles).map(|made| made.len());
     with_allowance(ALLOWANCE, || {
         paint::with_decode_room(6_000_000, || {
             let bottom = || paint::StackFile { bytes: bottom.bytes.clone(), recolor: Vec::new() };
             assert_eq!(read(&[bottom(), different], 1), None);
             assert_eq!(read(&[bottom(), short], 1), None);
-            let lower = |files: &[paint::StackFile]| paint::decode_stack_tiles(files, &tints, 0, &[(1, 1)]).map(|made| made.len());
+            let lower = |files: &[paint::StackFile]| {
+                paint::decode_stack_tiles(files, &paint::stack_places(files), &tints, 0, &[(1, 1)]).map(|made| made.len())
+            };
             let short = file(upper.bytes[..upper.bytes.len() / 2].to_vec());
             assert_eq!(lower(&[bottom(), short]), None, "cut short above the tile");
             let files = [bottom(), upper];
@@ -1205,10 +1209,15 @@ fn a_later_read_of_a_stack_starts_below_the_top_of_its_files() {
     let tint = |rgb| images::Tint { rgb, conversion: None, direct: false, plates: None, paper: None };
     let tints = [tint([255, 0, 0]), tint([0, 0, 255])];
     let read = |room| {
-        let tiles = || paint::decode_stack_tiles(&files, &tints, 0, &[(1, 1)]).expect("read").into_iter().flatten().collect::<Vec<_>>();
+        // The places leave the store after they were looked up. The read still starts from them.
+        let known = paint::stack_places(&files);
+        for file in &files {
+            images::store().forget_restarts(&file.bytes);
+        }
+        let tiles = || paint::decode_stack_tiles(&files, &known, &tints, 0, &[(1, 1)]).expect("read").into_iter().flatten().collect::<Vec<_>>();
         rows_read(|| with_allowance(ALLOWANCE, || paint::with_decode_room(room, tiles)))
     };
-    let charged = || paint::stack_pixels_read(&files, (SIDE, SIDE), 0, &[(1, 1)]).unwrap() / u64::from(SIDE);
+    let charged = || paint::stack_pixels_read(&paint::stack_places(&files), (SIDE, SIDE), 0, &[(1, 1)]).unwrap() / u64::from(SIDE);
     let side = u64::from(SIDE);
     let (rows, from_top) = read(6_000_000);
     assert_eq!((rows, charged()), (2 * side, 2 * side));

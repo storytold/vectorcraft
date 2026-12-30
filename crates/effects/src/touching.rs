@@ -23,8 +23,8 @@ const MEETS: f64 = 1e-7;
 /// Largest coordinate of a shape whose edges are moved. Past it a thin gap is no longer exact.
 const MAX_COORDINATE: f64 = 1e8;
 
-/// Most steps that one search takes ([`Work`]). Counts boxes checked, pairs measured, and stretches checked
-/// for overlap.
+/// Most steps that one search takes ([`Work`]). Counts boxes checked, pairs measured, stretches checked for
+/// overlap, and the points at which the pieces put in their place are measured.
 const MAX_STEPS: usize = 1 << 25;
 
 /// Steps to measure two straight edges against each other.
@@ -419,7 +419,11 @@ fn moved_onto<'e>(front: &Edges, behind: impl Iterator<Item = &'e Edges>, widest
         let seams = seams(front, stretches, widest);
         if seams.iter().any(|s| s.gap) {
             let on = |edge: usize| &seams[seams.partition_point(|s| s.edge < edge)..seams.partition_point(|s| s.edge <= edge)];
-            let pieces: Vec<Piece> = edges.flat_map(|i| pieces(&front.segs[i], on(i), widest)).collect();
+            let mut all = vec![];
+            for i in edges {
+                all.extend(pieces(&front.segs[i], on(i), widest, work)?);
+            }
+            let pieces: Vec<Piece> = all;
             if pieces.iter().any(|p| p.fixed) {
                 moved.extend(closed(pieces).map(|path| (contour, path)));
             }
@@ -630,10 +634,9 @@ struct Piece {
 }
 
 /// `edge` in pieces, with its `stretches` replaced by the pieces of the edges they run along.
-fn pieces(edge: &PathSeg, stretches: &[Stretch], widest: f64) -> Vec<Piece> {
+fn pieces(edge: &PathSeg, stretches: &[Stretch], widest: f64, work: &Work) -> Result<Vec<Piece>, TooManyEdges> {
     let mut out = vec![];
     let mut done = 0.0;
-    let near = |a: f64, b: f64| edge.eval(a).distance(edge.eval(b)) <= widest;
     let free = |from: f64, to: f64, out: &mut Vec<Piece>| {
         if to > from {
             out.push(Piece { seg: edge.subsegment(from..to), fixed: false });
@@ -648,7 +651,7 @@ fn pieces(edge: &PathSeg, stretches: &[Stretch], widest: f64) -> Vec<Piece> {
             // A short remainder goes with the stretch only if its end can reach the edge behind.
             let end = |extra, at| {
                 let place = |t| place_beside(along, edge.eval(t), widest, to_ends).map(|u| (t, u));
-                if near(extra, at)
+                if is_short(edge, extra, at, widest)
                     && let Some(moved) = place(extra)
                 {
                     Some(moved)
@@ -656,43 +659,70 @@ fn pieces(edge: &PathSeg, stretches: &[Stretch], widest: f64) -> Vec<Piece> {
                     place(at)
                 }
             };
-            let ((from, start), (to, stop)) = (end(done, stretch.from.max(done))?, end(1.0, stretch.to)?);
-            let seg = piece_beside(along, start, stop)?;
-            stays_beside(&seg, edge, widest).then_some((from, to, seg))
+            let (Some((from, start)), Some((to, stop))) = (end(done, stretch.from.max(done)), end(1.0, stretch.to)) else { return Ok(None) };
+            let Some(seg) = piece_beside(along, start, stop) else { return Ok(None) };
+            Ok(stays_beside(&seg, edge, widest, work)?.then_some((from, to, seg)))
         };
         // The edge behind can fold away between its end and the stretch: the piece then starts and stops at the
         // nearest points, and the stretch stays where it is if that piece has a fold too.
-        let Some((from, to, seg)) = placed(true).or_else(|| placed(false)) else { continue };
+        let found = match placed(true)? {
+            None => placed(false)?,
+            found => found,
+        };
+        let Some((from, to, seg)) = found else { continue };
         free(done, from, &mut out);
         out.push(Piece { seg, fixed: true });
         done = to;
     }
     free(done, 1.0, &mut out);
-    out
+    Ok(out)
+}
+
+/// The handles of `seg` as a cubic curve. The curve lies in the hull of them and its ends.
+fn handles(seg: PathSeg) -> [Point; 2] {
+    match seg {
+        PathSeg::Line(l) => [l.p0.lerp(l.p1, 1.0 / 3.0), l.p0.lerp(l.p1, 2.0 / 3.0)],
+        PathSeg::Quad(q) => [q.p0.lerp(q.p1, 2.0 / 3.0), q.p2.lerp(q.p1, 2.0 / 3.0)],
+        PathSeg::Cubic(c) => [c.p1, c.p2],
+    }
+}
+
+/// Is all of `edge` between the parameters `a` and `b` within `widest` of one of the two points there? A curve can
+/// come back to its start from far away.
+fn is_short(edge: &PathSeg, a: f64, b: f64, widest: f64) -> bool {
+    if a.total_cmp(&b).is_eq() {
+        return true;
+    }
+    let part = edge.subsegment(a.min(b)..a.max(b));
+    let (start, [first, second], end) = (part.start(), handles(part), part.end());
+    [start, end].iter().any(|at| [start, first, second, end].iter().all(|p| p.distance(*at) <= widest))
 }
 
 /// Is `piece` within `widest` of `edge` where it is measured, and within twice that at every point?
-fn stays_beside(piece: &PathSeg, edge: &PathSeg, widest: f64) -> bool {
+fn stays_beside(piece: &PathSeg, edge: &PathSeg, widest: f64, work: &Work) -> Result<bool, TooManyEdges> {
     let count = 2 * SAMPLES;
-    (0..=count).all(|k| foot(edge, piece.eval(f64::from(k) / f64::from(count))).gap <= widest + MEETS) && all_within(piece, edge, 2.0 * widest)
+    for k in 0..=count {
+        work.spend(1)?;
+        if foot(edge, piece.eval(f64::from(k) / f64::from(count))).gap > widest + MEETS {
+            return Ok(false);
+        }
+    }
+    all_within(piece, edge, 2.0 * widest, work)
 }
 
 /// Is every point of `piece` within `reach` of `edge`? The piece is halved until its handles show it. One that
 /// needs more than [`MAX_PARTS`] parts is not.
-fn all_within(piece: &PathSeg, edge: &PathSeg, reach: f64) -> bool {
-    let handles = |seg: PathSeg| match seg {
-        PathSeg::Line(l) => [l.p0.lerp(l.p1, 1.0 / 3.0), l.p0.lerp(l.p1, 2.0 / 3.0)],
-        PathSeg::Quad(q) => [q.p0.lerp(q.p1, 2.0 / 3.0), q.p2.lerp(q.p1, 2.0 / 3.0)],
-        PathSeg::Cubic(c) => [c.p1, c.p2],
-    };
+fn all_within(piece: &PathSeg, edge: &PathSeg, reach: f64, work: &Work) -> Result<bool, TooManyEdges> {
     let mut parts = vec![(0.0, 1.0)];
     let mut measured = 0;
     while let Some((from, to)) = parts.pop() {
         measured += 1;
+        // The nearest points to its ends and handles.
+        work.spend(4)?;
         let part = piece.subsegment(from..to);
         let (start, end) = (foot(edge, part.start()), foot(edge, part.end()));
         if measured > MAX_PARTS || start.gap.max(end.gap) > reach {
-            return false;
+            return Ok(false);
         }
         let own = handles(part);
         let near = if matches!(edge, PathSeg::Line(_)) {
@@ -708,7 +738,7 @@ fn all_within(piece: &PathSeg, edge: &PathSeg, reach: f64) -> bool {
             parts.extend([(middle, to), (from, middle)]);
         }
     }
-    true
+    Ok(true)
 }
 
 /// The parameter on `along` where `p` can move within `widest`. With `to_ends`, prefer a reachable end to the
