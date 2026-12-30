@@ -1876,6 +1876,26 @@ fn notdef_mappings_can_select_base_fonts() {
     }
 }
 
+/// The glyph names that a CMap gives in a base font found by name set the characters they say, also those that
+/// Latin-1 has no code for, and whatever the font's own encoding has at their code. Each moves the point by its
+/// width. A name that says no character is left out with a warning.
+#[test]
+fn named_base_fonts_set_the_characters_of_a_cmaps_glyph_names() {
+    let cmap = BF_CMAP.replace("<0010> <0012> <41>", "<0010> <0014> [/Scaron /alpha /eacute /uni2022 /NoSuchGlyph]");
+    let set = format!("{cmap}/BF /TestBF-H [/Helvetica /Helvetica] composefont 20 scalefont setfont");
+    let shown = |hex: &str| super::tests::read(&format!("{set} 0 0 5 5 rectfill 10 20 moveto <{hex}> show"));
+    let r = shown("0010001100120013");
+    assert_eq!(plain_texts(&r).concat(), "Šαé•", "{:?}", r.warnings);
+    assert_eq!(super::tests::program_warnings(&r.warnings), [""; 0]);
+    let r = shown("0014");
+    assert!(texts(&r).is_empty(), "{:?}", plain_texts(&r));
+    assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::NO_NOTDEF]);
+    check(&format!("{set} <0010> stringwidth pop 1 gt"));
+    for op in ["show", "false charpath"] {
+        check(&format!("gsave nulldevice {set} 10 20 moveto <0010> {op} currentpoint pop 10 sub <0010> stringwidth pop sub grestore abs 0.01 lt"));
+    }
+}
+
 /// A named base font warns and leaves the point in place when asked for its notdef glyph.
 #[test]
 fn named_base_fonts_warn_and_skip_notdef_glyphs() {
@@ -2279,7 +2299,11 @@ fn show_warns_for_a_space_from_a_stand_in_cmap() {
 fn characters_left_out_warn_of_a_loss_only_where_they_show() {
     use super::text::{MISSING_CID_FONT, NO_NOTDEF, UNREAD_CMAP, UNSHOWN_CMAP, UNSHOWN_GLYPHS};
     let set = "composefont 20 scalefont setfont 0 0 5 5 rectfill 10 20 moveto";
+    // A Type 0 CIDFont that carries its glyphs, but none for CID 0.
+    let carried = cid_font_in_a_directory(true).replace("/GlyphDirectory << 0 <", "/GlyphDirectory << 99 <");
+    assert!(carried.contains("<< 99 <"), "{carried}");
     let fonts = [
+        (format!("{carried}/X /Identity-H [/TestCID] {set}"), "0009", NO_NOTDEF, UNSHOWN_GLYPHS),
         (format!("/X /GBT-H [/Ryumin-Light] {set}"), "2122", UNREAD_CMAP, UNSHOWN_CMAP),
         (format!("/X /Identity-H [/NotInFile] {set}"), "0041", MISSING_CID_FONT, UNSHOWN_GLYPHS),
         // The CID without a character is beside one that has one.

@@ -20,7 +20,7 @@ use super::symbol_type::{
     InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolSource, SymbolSpace, SymbolType, leave_out_overprinted_fills, shows_instance_type, symbol_objects,
     symbol_type_made, take_symbol_type, without_instance_type,
 };
-use super::symbols_left_out::{TYPE_AS_OUTLINES, Waiting};
+use super::symbols_left_out::{TYPE_AS_OUTLINES, Waiting, why};
 use super::{
     Affine, Arc, BTreeSet, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
@@ -926,9 +926,14 @@ pub(super) fn build_weighing(
     let threaded_frames: BTreeSet<NodeId> = threads.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
     if !unread.is_empty() {
         let Some(frame) = frame.as_ref() else { return Err(ai::unread_error(unread.iter().flat_map(|(_, kinds)| kinds))) };
-        unfilled.check(&doc)?;
+        let file_boxes = unfilled.check(&doc)?;
         let mut copied = BTreeSet::new();
         let kinds = replace_unread(&mut doc, frame, &unread, &unread_elsewhere, &held_frames(&infos, &stories, &threads), &mut copied)?;
+        // A placed file beside a symbol left out can be drawn outside its group's box: the art there must
+        // have come in with the group.
+        if leaves_page_art(frame, &file_boxes, &doc.artboards, &copied, MAX_OWNER_CHECKS) {
+            return Err(why(outlined).into());
+        }
         // With the text objects filled, the page art chosen can differ from the first try's: the
         // page's type set aside for it must be in it. Type drawn by layer text or symbol instances
         // stays with that art.
@@ -2899,13 +2904,60 @@ fn member_boxes(
 /// objects and of other unread ones. Past them such a box isn't used.
 const MAX_OWNER_CHECKS: usize = 1 << 26;
 
-/// Returns the bounds of page art inside `area`, excluding clipping paths. `by_x` indexes art by its left edge.
-fn page_art_bounds_in<'a>(area: Rect, art: &'a [PageArt], by_x: &'a [usize]) -> impl Iterator<Item = Rect> + 'a {
+/// The page art of `frame`, each piece moved to its artboard by the shift of its page in `moves`, and the
+/// places of the pieces in the order of their left edges.
+fn page_art(frame: &Frame<'_>, moves: &[Affine]) -> (Vec<PageArt>, Vec<usize>) {
+    let pages: Vec<Rect> = frame.pages.iter().map(|(page, _)| *page).collect();
+    let mut art = Vec::new();
+    for layer in &frame.page.layers {
+        if layer.visible
+            && let Some(children) = layer.children()
+        {
+            index_page(children, &pages, moves, &frame.lines, &mut art, false);
+        }
+    }
+    let mut by_x: Vec<usize> = (0..art.len()).collect();
+    by_x.sort_by(|a, b| art[*a].bounds.x0.total_cmp(&art[*b].bounds.x0));
+    (art, by_x)
+}
+
+/// The places in `by_x`, which indexes art by its left edge, of the art whose left edge is in the width of `area`.
+fn starting_in(area: Rect, art: &[PageArt], by_x: &[usize]) -> std::ops::Range<usize> {
     let start = by_x.partition_point(|i| art[*i].bounds.x0 < area.x0 - ART_MARGIN);
     let end = by_x.partition_point(|i| art[*i].bounds.x0 <= area.x1 + ART_MARGIN);
-    by_x[start..end].iter().filter_map(move |i| {
-        let a = &art[*i];
-        (!matches!(a.node.kind, NodeKind::Path { clipping: true, .. }) && inside(a.bounds, area)).then_some(a.bounds)
+    start..end.max(start)
+}
+
+/// Returns the page art inside `area`, excluding clipping paths. `by_x` indexes art by its left edge.
+fn page_art_in<'a>(area: Rect, art: &'a [PageArt], by_x: &'a [usize]) -> impl Iterator<Item = &'a PageArt> + 'a {
+    by_x[starting_in(area, art, by_x)]
+        .iter()
+        .map(move |i| &art[*i])
+        .filter(move |a| !matches!(a.node.kind, NodeKind::Path { clipping: true, .. }) && inside(a.bounds, area))
+}
+
+/// Returns the bounds of the art that [`page_art_in`] finds.
+fn page_art_bounds_in<'a>(area: Rect, art: &'a [PageArt], by_x: &'a [usize]) -> impl Iterator<Item = Rect> + 'a {
+    page_art_in(area, art, by_x).map(|a| a.bounds)
+}
+
+/// Does the page have art inside one of `areas` that isn't among `copied`, the ids of the page art that
+/// replaced unread objects? Also true when finding out takes more than `checks` comparisons, or when an area is on one
+/// of the `artboards` that has no page.
+fn leaves_page_art(frame: &Frame<'_>, areas: &[Rect], artboards: &[Artboard], copied: &BTreeSet<NodeId>, mut checks: usize) -> bool {
+    if areas.is_empty() {
+        return false;
+    }
+    let pages: Vec<Rect> = frame.pages.iter().map(|(page, shift)| shift.transform_rect_bbox(*page)).collect();
+    if areas.iter().any(|area| lacks_page(*area, &pages, artboards)) {
+        return true;
+    }
+    let moves: Vec<Affine> = frame.pages.iter().map(|(_, shift)| *shift).collect();
+    let (art, by_x) = page_art(frame, &moves);
+    areas.iter().any(|area| {
+        let Some(left) = checks.checked_sub(starting_in(*area, &art, &by_x).len()) else { return true };
+        checks = left;
+        page_art_in(*area, &art, &by_x).any(|a| !copied.contains(&a.node.id))
     })
 }
 
@@ -2982,6 +3034,12 @@ fn is_free(area: Rect, boxes: impl Iterator<Item = Rect>, art: &[PageArt], by_x:
     page_art_bounds_in(area, art, by_x).all(|r| spend(near.len()) && !near.iter().any(|b| inside(r, *b)))
 }
 
+/// Is a part of `area` on one of the `artboards` that none of the `pages` covers?
+fn lacks_page(area: Rect, pages: &[Rect], artboards: &[Artboard]) -> bool {
+    let mut parts = artboards.iter().map(|a| a.rect.intersect(area));
+    parts.any(|part| pages.iter().all(|page| part.area() > page.intersect(part).area().max(0.0)))
+}
+
 /// The one of the `pages` that art in the boxes `areas` is on, or why the page's art can't stand in for it.
 fn page_of_boxes(areas: &[Rect], pages: &[Rect], artboards: &[Artboard]) -> Result<usize, &'static str> {
     let on = areas.first().map_or(0, |area| page_for(*area, pages));
@@ -2993,7 +3051,7 @@ fn page_of_boxes(areas: &[Rect], pages: &[Rect], artboards: &[Artboard]) -> Resu
         // An artboard that has no page (a PDF part saved with some of the artboards) has no art
         // on the page for the object's part on it.
         if let Some(page) = pages.get(on)
-            && artboards.iter().map(|a| a.rect.intersect(*area)).any(|part| part.area() > page.intersect(part).area().max(0.0))
+            && lacks_page(*area, std::slice::from_ref(page), artboards)
         {
             return Err("an unread object lies on an artboard that has no page");
         }
@@ -3035,19 +3093,9 @@ fn replace_objects(
     };
     live.sort();
 
-    let source_pages: Vec<Rect> = frame.pages.iter().map(|(page, _)| *page).collect();
     let moves: Vec<Affine> = frame.pages.iter().map(|(_, shift)| *shift).collect();
     let destination_pages: Vec<Rect> = frame.pages.iter().map(|(page, shift)| shift.transform_rect_bbox(*page)).collect();
-    let mut art = Vec::new();
-    for layer in &frame.page.layers {
-        if layer.visible
-            && let Some(children) = layer.children()
-        {
-            index_page(children, &source_pages, &moves, &frame.lines, &mut art, false);
-        }
-    }
-    let mut by_x: Vec<usize> = (0..art.len()).collect();
-    by_x.sort_by(|a, b| art[*a].bounds.x0.total_cmp(&art[*b].bounds.x0));
+    let (art, by_x) = page_art(frame, &moves);
     let members = member_boxes(doc, unread, elsewhere, frame.non_printing);
     let mut claimed = std::collections::BTreeMap::<usize, usize>::new();
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
@@ -8718,6 +8766,42 @@ mod candidate_tests {
         let unread = [(group, vec!["placed files".into()])];
         replace_unread(&mut doc, &frame, &unread, &[(file, ELSEWHERE)], &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
         assert_eq!(path_boxes(&doc, group), [SQUARE]);
+    }
+
+    /// The page art in the other box of a group's placed file is all copied when the file is drawn there or
+    /// when that box is empty. It isn't when the file's own box has art too, nor when a live object is there.
+    #[test]
+    fn page_art_that_a_group_leaves_in_the_other_box_of_its_file_is_found() {
+        for (what, drawn, live, left) in [
+            ("drawn in its own box", vec![SQUARE, FILE], false, false),
+            ("drawn in the other box", vec![SQUARE, ELSEWHERE], false, false),
+            ("art in both boxes", vec![SQUARE, FILE, ELSEWHERE], false, true),
+            ("a live object in the other box", vec![SQUARE, ELSEWHERE], true, true),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (group, file) = group_with_file(&mut doc);
+            if live {
+                let object = filled_rect(&mut doc, ELSEWHERE, vectorcraft_color::Color::BLACK);
+                doc.insert(Some(doc.layers[0].id), 1, object).unwrap();
+            }
+            let page = page_of_squares(&drawn);
+            let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let mut copied = BTreeSet::new();
+            let unread = [(group, vec!["placed files".into()])];
+            replace_unread(&mut doc, &frame, &unread, &[(file, ELSEWHERE)], &BTreeSet::new(), &mut copied).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let boards = &doc.artboards;
+            assert_eq!(leaves_page_art(&frame, &[ELSEWHERE], boards, &copied, MAX_OWNER_CHECKS), left, "{what}");
+            assert!(!leaves_page_art(&frame, &[], boards, &copied, 0), "{what}");
+            // Without comparisons left, art that starts in the width of the box counts as art that stays.
+            let near = drawn.contains(&ELSEWHERE);
+            assert_eq!(leaves_page_art(&frame, &[ELSEWHERE], boards, &copied, 0), near, "{what}");
+            // The page doesn't show what is on an artboard that reaches past it.
+            let mut wide = boards.clone();
+            wide[0].rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+            let past = [Rect::new(150.0, 10.0, 160.0, 20.0)];
+            assert!(leaves_page_art(&frame, &past, &wide, &copied, MAX_OWNER_CHECKS), "{what}");
+            assert!(!leaves_page_art(&frame, &past, boards, &copied, MAX_OWNER_CHECKS), "{what}");
+        }
     }
 
     /// Each box, and each page object compared with a box near it, counts as one comparison. A box that
