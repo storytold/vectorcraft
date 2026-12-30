@@ -19815,7 +19815,8 @@ fn a_single_stroke_beside_the_path_or_of_varying_width_stays_live() {
     for (case, items, versions) in sided_paths() {
         let ap = Appearance { items, ..Appearance::default() };
         for (place, large, make) in places {
-            for &version in versions {
+            // Older versions' files hold no large canvas.
+            for &version in versions.iter().filter(|v| !large || v.number().is_none()) {
                 let what = format!("{place}, {case}, {version:?}");
                 let mut doc = one_swatch_document(200.0, 100.0);
                 let n = make(&mut doc, ap.clone());
@@ -19870,9 +19871,10 @@ fn a_single_stroke_whose_art_style_does_not_fit_is_its_outline() {
     assert!(out.warnings.iter().any(|w| w == writer::STROKES), "{:?}", out.warnings);
     assert_eq!(own_styles(&shown(&out.program)), 0);
     let back = crate::ai_alone(&out.program).unwrap().0;
-    let mut filled = 0;
-    back.layers[0].walk(&mut |n| filled += n.appearance.items.iter().filter(|i| i.is_fill() && !i.paint().is_none()).count());
-    assert_eq!(filled, 1, "{:#?}", back.layers[0]);
+    // The outline is one object, a compound path of the stroke's two edges. Its members carry its fill too.
+    let [outline] = back.layers[0].children().unwrap().as_slice() else { panic!("one object: {:#?}", back.layers[0]) };
+    let filled = outline.appearance.items.iter().filter(|i| i.is_fill() && !i.paint().is_none()).count();
+    assert_eq!((filled, stroke_sides(outline).len()), (1, 0), "{outline:#?}");
 }
 
 /// Point type at (20, 60) with `style`'s characters, in a layer of its own document.
