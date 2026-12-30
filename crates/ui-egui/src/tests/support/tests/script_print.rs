@@ -41,7 +41,8 @@ fn print_app(scripts: bool) -> (VectorcraftApp, Sent, Rc<RefCell<Vec<String>>>) 
     let sent = Sent::default();
     let names = Rc::new(RefCell::new(vec!["Office".to_string(), "Lab".to_string()]));
     let spool = Spool { sent: sent.clone(), names: names.clone(), scripts, spool_error: None, lists: Default::default() };
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services { print: Some(Box::new(spool)), ..Default::default() }));
+    let services = Services { print: Some(Box::new(spool)), ..crate::tests_sysclip::fake_clipboard_services() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
     app.run("file.new", json!({})).unwrap();
     app.session.prefs.show_external_script_warning = false;
     (app, sent, names)
@@ -69,9 +70,14 @@ fn right_alt(pressed: bool) -> egui::Event {
 }
 
 /// An app whose script left "one two" in edit with "one" selected, after the frame that gets `events`, and the text's id.
-/// `after_pass` runs at the end of each pass of that frame.
-fn frame_of_first_text(events: Vec<egui::Event>, mut after_pass: impl FnMut(&VectorcraftApp, &egui::Context)) -> (VectorcraftApp, u64) {
+/// `setup` runs before the app's first frame, and `after_pass` at the end of each pass of the frame with `events`.
+fn frame_of_first_text(
+    setup: impl FnOnce(&mut VectorcraftApp),
+    events: Vec<egui::Event>,
+    mut after_pass: impl FnMut(&VectorcraftApp, &egui::Context),
+) -> (VectorcraftApp, u64) {
     let (mut app, _, _) = print_app(true);
+    setup(&mut app);
     let ctx = app.ui_ctx().clone().unwrap();
     let input = |time: f64, events| {
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));

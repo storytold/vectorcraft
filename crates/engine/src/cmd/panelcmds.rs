@@ -3,10 +3,14 @@
 
 use craft_geom::{Rect, Vec2};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
 use vectorcraft_doc::{Composer, JustificationOptions, Mojikumi, NodeKind, Scaling, SingleWordJustify, TextRun};
 
-use super::{Affine, CommandSpec, NodeId, Result, Session, bad, bool_or, check_switches, cmd, has_doc, index, ok, switch_or};
+use super::typecmd::{BASELINE_SHIFTS, CHAR_SCALES, CHAR_SPACINGS};
+use super::{
+    Affine, CommandSpec, NodeId, Result, Session, bad, bool_or, check_switches, cmd, has_doc, in_range, index, number_or, ok, param_in, switch_or,
+};
 use crate::{Clipboard, EngineError};
 
 /// The panel command specifications registered with the engine.
@@ -69,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Character / Paragraph",
             [],
             None,
-            "{ids?|id?, kerning?: 1/1000 em|\"auto\"|\"optical\", baselineShift?: pt, hScale?: %, vScale?: %, rotation?: deg counter-clockwise (0: upright), underline?, strikethrough?, allCaps?, smallCaps?: bool, position?: \"normal\"|\"superscript\"|\"subscript\" (sizes from Document Setup), antiAlias?: \"none\"|\"sharp\"|\"crisp\"|\"strong\" (Character panel › Anti-aliasing Method, how the type's edges are drawn as pixels; it sets each targeted type object, with or without a range; each frame of a thread keeps its own method; graph labels keep it for every label of their kind when the graph is drawn again; new type: \"sharp\"), leftIndent?, rightIndent?, firstLineIndent?, spaceBefore?, spaceAfter?: pt (±1296), list?: \"none\"|\"bullet\"|\"number\", bullet?: \"none\"|\"dot\"|\"dash\"|\"circle\"|\"square\", number?: \"none\"|\"arabic\"|\"upperLetters\"|\"lowerLetters\"|\"upperRoman\"|\"lowerRoman\"|\"twoDigits\"|\"threeDigits\", listAlign?: \"left\"|\"right\", listLevel?: 1..9 (Paragraph panel › Bullets and Numbered List: each paragraph of a list starts with its marker, drawn in the font, size and color of the paragraph's first character, and its text starts at the next tab stop after the marker, the left indent counting as a stop; a bulleted list's marker is its bullet, and a numbered list's is the paragraph's number and a period: 1, 2, 3; A to Z, then AA, BB; a to z, then aa, bb; I, II, III; i, ii, iii; 01 to 99, then 100; 001 to 999, then 1000; letters and roman numerals past 3999 in Arabic digits; the numbers count the story's numbered paragraphs, its threaded frames included, from 1 after a paragraph in no list, and an empty or bulleted paragraph is not counted; list \"bullet\" keeps a list's bullet, else a dot, and list \"number\" keeps a numbered list's style, else arabic; without list, a number style makes a numbered list and a bullet makes a bulleted one; \"none\" in any of the three turns the list off; a paragraph that joins a list with left and first-line indents of 0 gets 18 and -18 unless the call sets an indent; a horizontal right-to-left list paragraph has its indents mirrored, measured from the right; listAlign \"right\" (Bullets and Numbering…'s Alignment) puts the marker against the text, and \"left\" (the default) puts it at the first line's start, the text starting at the same place with either; it sets the paragraphs that are in a list or that the call puts in one, and a list keeps it when it changes between bullets and numbers; listLevel (Tab and Shift+Tab at the start of a list paragraph, Bullets and Numbering…'s Level) is a whole number from 1 to 9 that sets the paragraphs in a list or that the call puts in one, a list keeping it when it changes between bullets and numbers, and a list turned on without listLevel starting at level 1; each level past the first sets the paragraph 18 pt further in than its left indent, and each level counts its own numbers: a list paragraph with text sets the counts of the levels deeper than its own back to 0, so a deeper numbered paragraph after it counts from 1, and a paragraph back at a shallower level goes on with that level's count), startNumber?: 1..999999999, restartNumbering?: bool (Bullets and Numbering…'s Start At, VectorCraft's own: startNumber gives the first numbered paragraph the call touches, the first that holds text or else the first, taking the type objects in the order of `ids` and passing over a threaded frame's first paragraph when it continues from the frame before, that number, and the numbered paragraphs after it at its level count on from it, through the story's threaded frames; restartNumbering true gives it 1, and false takes the number away from every paragraph the call touches but such a continued first paragraph, which then count on from the paragraph before; giving both fails the call, and when the call touches no numbered paragraph nothing changes; a paragraph made with Return does not take the number, a paragraph made bulleted keeps none, and a paragraph style made from the paragraph does not keep it, nor does a graph label when the graph is drawn again), hyphenate?: bool, wordsLongerThan?: letters 1..25 (5), afterFirst?, beforeLast?: letters 1..15 (3), hyphenLimit?: lines 0..25 (0: no limit), hyphenationZone?: pt 0..1296 (0; Single-line Composer only), hyphenateCapitalized?: bool (true) (Paragraph panel menu › Hyphenation…: only words longer than wordsLongerThan break, keeping afterFirst letters before the hyphen and beforeLast after it, a letter and the combining marks that compose with it counting as one, except in English and the Indian languages, where each character counts; at most hyphenLimit lines in a row end with a hyphen; a line whose text already ends within hyphenationZone of its right edge breaks before the next word instead of hyphenating it; the counts are rounded, and every value is clamped to its range), wordSpacing?: % 0..1000 (80, 100, 133), letterSpacing?: % of a word space -100..500 (0, 0, 0), glyphScaling?: % 50..200 (100, 100, 100): each [min, desired, max] or {min?, desired?, max?} (Paragraph panel menu › Justification…: Desired applies to every line, Minimum and Maximum bound what justified lines may use; values are clamped to their range, and Minimum ≤ Desired ≤ Maximum must hold afterwards or nothing changes), autoLeading?: % of the size 0..500 (120; the leading of characters whose leading is Auto), singleWordJustification?: \"fullJustify\"|\"alignLeft\"|\"alignCenter\"|\"alignRight\" (a justified line holding one word), mojikumi?: custom set name or \"none\"|\"yakumonoHankaku\"|\"gyomatsuYakumonoHankaku\"|\"gyomatsuYakumonoZenkaku\"|\"yakumonoZenkaku\"|\"gyomatsuYakumonoZenkakuOrHankaku\"|\"tsumeGumi\"|\"betaGumi\"|\"lineEndHalf\" (Mojikumi Set:Japanese punctuation spacing), mojikumiBeforeRoman?, mojikumiAfterRoman?: 0..100% of a Japanese em or \"preset\" to restore the set’s value, kinsoku?: \"none\"|\"hard\"|\"soft\"|name of a custom set (Kinsoku Set: Soft lets 々, ー and small kana start a line; a custom set of type.kinsokuSets.list, any case, keeps its own characters off a line's start and end, hangs its own hanging punctuation with burasagari and keeps its own inseparable sequences with bunriKinshi; a name the document has no set of fails the call), kinsokuType?: \"pushInFirst\"|\"pushOutFirst\"|\"pushOutOnly\" (Paragraph panel menu › Kinsoku Shori Type: how area type keeps those characters off a line's ends; pushInFirst sets them on the line when its gaps next to CJK characters can close up enough, by at most a tenth of an em each, pushOutFirst does so only when moving the character before them to the next line would leave the line more than an em short, and pushOutOnly, the default, moves it unless Burasagari hangs the Kinsoku Set's overflowing hanging punctuation; no effect with kinsoku \"none\"), bunriKinshi?: bool (Paragraph panel menu › Bunri-Kinshi: a line never breaks inside an inseparable pair, two em dashes, two horizontal ellipses, two two-dot leaders or the two halves of a vertical kana repeat mark, or with a custom set inside one of its inseparable sequences, and justification adds no space inside one; kept but without effect with kinsoku \"none\"; off by default), kurikaeshiMojiShori?: bool (Paragraph panel menu › Kurikaeshi Moji Shori: a repeat mark 々, ゝ, ゞ, ヽ or ヾ that starts a line is drawn as the character before it, the voiced marks ゞ and ヾ as its voiced form when it has one, and the text keeps the mark; off by default), direction?: \"auto\"|\"leftToRight\"|\"rightToLeft\" (paragraph direction; auto: from each paragraph's first strong character), leadingModel?: \"romanBaseline\"|\"emBoxTop\" (leading measured baseline to baseline, or em box top to top), charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (where characters smaller than the largest on their line line up with it), proportionalMetrics?: bool (full-width glyphs on the font's proportional widths: `palt` in horizontal type, `vpal` in vertical type), tateChuYoko?: bool (Character panel menu › Tate-chu-yoko, with Show East Asian Options: in vertical type those characters stand side by side across one em of the column; kept on the characters and ignored in horizontal type), tcyUpDown?, tcyLeftRight?: pt -1296..1296 (Character panel menu › Tate-chu-yoko Settings, as text.setRangeStyle: a tate-chu-yoko block moves up or down, right or left, and on a vertical path toward or away from the path's start, to its left or right), warichu?: bool, warichuLines?: 1..6, warichuGap?: pt 0..100, warichuScale?: % 10..100, warichuAlign?: \"auto\"|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\", warichuCharsBefore?, warichuCharsAfter?: 1..10 (Character panel menu › Warichu and Warichu Settings, as text.setRangeStyle: the characters set smaller and stacked on lines inside their line), akiLeft?, akiRight?: 1/1000 em 0..1000 (Character panel › Insert Aki Left and Right, with Show East Asian Options, as text.setRangeStyle: space before and after each character in reading order), tsume?: % 0..100 (Character panel › Tsume, with Show East Asian Options, as text.setRangeStyle: the share of the blank space beside each character's ink taken away, down the column for an upright character in vertical type), diacriticHorizontal?, diacriticVertical?: 1/1000 em -1000..1000 (Character panel › Adjust Horizontal and Vertical Diacritic Position, with Show Indic Options, as text.setRangeStyle: the mark glyphs among the characters move right or up relative to their letters), standardVerticalRoman?: bool (Character panel menu › Standard Vertical Roman Alignment, as text.setRangeStyle), noBreak?: bool (Character panel menu › No Break: these characters stay on one line, including across a space inside the run), kashidas?: bool (Character panel menu › Kashidas: selected characters allow insertion only when both joined neighbors have it on; on by default), charDirection?: \"default\"|\"leftToRight\"|\"rightToLeft\" (Character panel menu › Character Direction: the characters are set left to right or right to left inside their paragraph, as a Unicode bidi embedding; default: as the bidi algorithm sets them), digits?: \"default\"|\"arabic\"|\"hindi\"|\"farsi\"|\"devanagari\"|\"bengali\"|\"gurmukhi\"|\"gujarati\"|\"odia\"|\"tamil\"|\"telugu\"|\"kannada\"|\"malayalam\" (Character panel menu › Digits: the numeral system every digit is drawn in, whatever was typed: Western, Arabic-Indic (hindi), Eastern Arabic-Indic (farsi) or an Indic script's own digits), glyphForm?: \"traditional\"|\"expert\"|\"jis04\"|\"jis90\"|\"jis78\"|\"jis83\"|\"fullWidth\"|\"halfWidth\"|\"thirdWidth\"|\"quarterWidth\"|\"default\" (Glyphs panel menu, with Show East Asian Options, as text.setRangeStyle: the characters drawn in one OpenType form of the font, or its default glyphs; a form other than \"default\" takes away their glyph choice), fontHeightReference?: \"emBox\"|\"capHeight\"|\"xHeight\"|\"icfBox\" (Character panel › Set Font Height Reference, as text.setRangeStyle: the height of the font that the size measures), language?: name|tag (Character panel › Language, as text.setRangeStyle), fontAxes?: {\"wght\": 650, …} (Character panel › Variable Font, as text.setRangeStyle: each axis named set in its units and clamped to its range, null back to the style's own setting), burasagari?: \"none\"|\"standard\"|\"forced\" (Paragraph panel menu › Burasagari None/Regular/Force: the Kinsoku Set's hanging punctuation ending an area type line hangs outside it: when it doesn't fit, or always; with None, Hard and Soft that is an East Asian comma or full stop, and a custom set hangs its own hanging characters; new type: \"standard\"), romanHangingPunctuation?: bool (Paragraph panel menu › Roman Hanging Punctuation: quotation marks, hyphens, full stops and commas starting or ending a line hang outside the margin, asterisks, tildes, ellipses, dashes, colons and semicolons by half; off by default), koreanLineBreakAnywhere?: bool (Paragraph panel menu › Korean Line Break Anywhere: a line may break between any two Hangul syllables; off, a word with Hangul in it breaks only at its spaces and punctuation, or where it is wider than the line; new type: false, paragraphs saved before the option: true), kashida?: \"none\"|\"short\"|\"medium\"|\"long\"|\"stylistic\" (Paragraph panel › Insert Kashidas: justified lines of horizontal area type lengthen each Arabic word with a kashida between its last pair of joined letters, at most a quarter, half or whole em long, or whole tatweels up to an em for stylistic, before they widen their word spaces; none by default), composer?: \"singleLine\"|\"everyLine\"|\"balanced\"|\"standardSingleLine\"|\"standardEveryLine\"|\"standardBalanced\" (line breaking, Every-line by default; balanced breaks area type over the whole paragraph as Every-line does, with the lines of ragged text, the last one too, as close to the same length as they can be; singleLine, everyLine and balanced are the Middle Eastern & South Asian composers, which shape Indic, Arabic and Hebrew type; the standard ones set it glyph by glyph as the font maps its characters, for legacy fonts that keep a script on Latin character codes), start?: byte, end?: byte} or {paragraphIndents: [{id, start: byte where the paragraph starts, leftIndent?, firstLineIndent?: pt -1296..1296}…]} (baselineShift is in document points and hScale includes the object transform; groups include their text descendants; with a range: the character attributes style that range and the paragraph attributes apply to the paragraphs it touches; without: all the text, and graph labels keep the character and paragraph attributes for every label of their kind when the graph is drawn again, the graph still setting each label's alignment; a number or switch given as another type fails the call, and a null value leaves its attribute as it is, so a call with only null values fails with nothing to change; a call that gives the values the text already has records no undo step). `paragraphIndents` is given alone (Tabs panel indent markers over paragraphs with indents of their own): each entry sets one paragraph of a type object, at least one indent each, at most 100000 entries; every entry is checked before anything changes, and an unknown key, a value out of range, an object that is not type, a byte where no paragraph starts or two entries for one paragraph with other values fail the call; all of it is one edit, a threaded story flowing again once, and when no paragraph's indents change nothing is recorded → {ids}",
+            "{ids?|id?, kerning?: 1/1000 em -1000..10000|\"auto\"|\"optical\", baselineShift?: pt -1296..1296, hScale?, vScale?: % 1..10000 (a number outside its range is an error), rotation?: deg counter-clockwise (0: upright), underline?, strikethrough?, allCaps?, smallCaps?: bool, position?: \"normal\"|\"superscript\"|\"subscript\" (sizes from Document Setup), antiAlias?: \"none\"|\"sharp\"|\"crisp\"|\"strong\" (Character panel › Anti-aliasing Method, how the type's edges are drawn as pixels; it sets each targeted type object, with or without a range; each frame of a thread keeps its own method; graph labels keep it for every label of their kind when the graph is drawn again; new type: \"sharp\"), leftIndent?, rightIndent?, firstLineIndent?, spaceBefore?, spaceAfter?: pt -1296..1296 (outside it: an error), list?: \"none\"|\"bullet\"|\"number\", bullet?: \"none\"|\"dot\"|\"dash\"|\"circle\"|\"square\", number?: \"none\"|\"arabic\"|\"upperLetters\"|\"lowerLetters\"|\"upperRoman\"|\"lowerRoman\"|\"twoDigits\"|\"threeDigits\", listAlign?: \"left\"|\"right\", listLevel?: 1..9 (Paragraph panel › Bullets and Numbered List: each paragraph of a list starts with its marker, drawn in the font, size and color of the paragraph's first character, and its text starts at the next tab stop after the marker, the left indent counting as a stop; a bulleted list's marker is its bullet, and a numbered list's is the paragraph's number and a period: 1, 2, 3; A to Z, then AA, BB; a to z, then aa, bb; I, II, III; i, ii, iii; 01 to 99, then 100; 001 to 999, then 1000; letters and roman numerals past 3999 in Arabic digits; the numbers count the story's numbered paragraphs, its threaded frames included, from 1 after a paragraph in no list, and an empty or bulleted paragraph is not counted; list \"bullet\" keeps a list's bullet, else a dot, and list \"number\" keeps a numbered list's style, else arabic; without list, a number style makes a numbered list and a bullet makes a bulleted one; \"none\" in any of the three turns the list off; a paragraph that joins a list with left and first-line indents of 0 gets 18 and -18 unless the call sets an indent; a horizontal right-to-left list paragraph has its indents mirrored, measured from the right; listAlign \"right\" (Bullets and Numbering…'s Alignment) puts the marker against the text, and \"left\" (the default) puts it at the first line's start, the text starting at the same place with either; it sets the paragraphs that are in a list or that the call puts in one, and a list keeps it when it changes between bullets and numbers; listLevel (Tab and Shift+Tab at the start of a list paragraph, Bullets and Numbering…'s Level) is a whole number from 1 to 9 that sets the paragraphs in a list or that the call puts in one, a list keeping it when it changes between bullets and numbers, and a list turned on without listLevel starting at level 1; each level past the first sets the paragraph 18 pt further in than its left indent, and each level counts its own numbers: a list paragraph with text sets the counts of the levels deeper than its own back to 0, so a deeper numbered paragraph after it counts from 1, and a paragraph back at a shallower level goes on with that level's count), startNumber?: 1..999999999, restartNumbering?: bool (Bullets and Numbering…'s Start At, VectorCraft's own: startNumber gives the first numbered paragraph the call touches, the first that holds text or else the first, taking the type objects in the order of `ids` and passing over a threaded frame's first paragraph when it continues from the frame before, that number, and the numbered paragraphs after it at its level count on from it, through the story's threaded frames; restartNumbering true gives it 1, and false takes the number away from every paragraph the call touches but such a continued first paragraph, which then count on from the paragraph before; giving both fails the call, and when the call touches no numbered paragraph nothing changes; a paragraph made with Return does not take the number, a paragraph made bulleted keeps none, and a paragraph style made from the paragraph does not keep it, nor does a graph label when the graph is drawn again), hyphenate?: bool, wordsLongerThan?: letters 1..25 (5), afterFirst?, beforeLast?: letters 1..15 (3), hyphenLimit?: lines 0..25 (0: no limit), hyphenationZone?: pt 0..1296 (0; Single-line Composer only), hyphenateCapitalized?: bool (true) (Paragraph panel menu › Hyphenation…: only words longer than wordsLongerThan break, keeping afterFirst letters before the hyphen and beforeLast after it, a letter and the combining marks that compose with it counting as one, except in English and the Indian languages, where each character counts; at most hyphenLimit lines in a row end with a hyphen; a line whose text already ends within hyphenationZone of its right edge breaks before the next word instead of hyphenating it; the counts are rounded, and a value outside its range is an error), wordSpacing?: % 0..1000 (80, 100, 133), letterSpacing?: % of a word space -100..500 (0, 0, 0), glyphScaling?: % 50..200 (100, 100, 100): each [min, desired, max] or {min?, desired?, max?} (Paragraph panel menu › Justification…: Desired applies to every line, Minimum and Maximum bound what justified lines may use; a value outside its range is an error, and Minimum ≤ Desired ≤ Maximum must hold afterwards or nothing changes), autoLeading?: % of the size 0..500 (120; outside it: an error; the leading of characters whose leading is Auto), singleWordJustification?: \"fullJustify\"|\"alignLeft\"|\"alignCenter\"|\"alignRight\" (a justified line holding one word), mojikumi?: custom set name or \"none\"|\"yakumonoHankaku\"|\"gyomatsuYakumonoHankaku\"|\"gyomatsuYakumonoZenkaku\"|\"yakumonoZenkaku\"|\"gyomatsuYakumonoZenkakuOrHankaku\"|\"tsumeGumi\"|\"betaGumi\"|\"lineEndHalf\" (Mojikumi Set:Japanese punctuation spacing), mojikumiBeforeRoman?, mojikumiAfterRoman?: 0..100% of a Japanese em or \"preset\" to restore the set’s value, kinsoku?: \"none\"|\"hard\"|\"soft\"|name of a custom set (Kinsoku Set: Soft lets 々, ー and small kana start a line; a custom set of type.kinsokuSets.list, any case, keeps its own characters off a line's start and end, hangs its own hanging punctuation with burasagari and keeps its own inseparable sequences with bunriKinshi; a name the document has no set of fails the call), kinsokuType?: \"pushInFirst\"|\"pushOutFirst\"|\"pushOutOnly\" (Paragraph panel menu › Kinsoku Shori Type: how area type keeps those characters off a line's ends; pushInFirst sets them on the line when its gaps next to CJK characters can close up enough, by at most a tenth of an em each, pushOutFirst does so only when moving the character before them to the next line would leave the line more than an em short, and pushOutOnly, the default, moves it unless Burasagari hangs the Kinsoku Set's overflowing hanging punctuation; no effect with kinsoku \"none\"), bunriKinshi?: bool (Paragraph panel menu › Bunri-Kinshi: a line never breaks inside an inseparable pair, two em dashes, two horizontal ellipses, two two-dot leaders or the two halves of a vertical kana repeat mark, or with a custom set inside one of its inseparable sequences, and justification adds no space inside one; kept but without effect with kinsoku \"none\"; off by default), kurikaeshiMojiShori?: bool (Paragraph panel menu › Kurikaeshi Moji Shori: a repeat mark 々, ゝ, ゞ, ヽ or ヾ that starts a line is drawn as the character before it, the voiced marks ゞ and ヾ as its voiced form when it has one, and the text keeps the mark; off by default), direction?: \"auto\"|\"leftToRight\"|\"rightToLeft\" (paragraph direction; auto: from each paragraph's first strong character), leadingModel?: \"romanBaseline\"|\"emBoxTop\" (leading measured baseline to baseline, or em box top to top), charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (where characters smaller than the largest on their line line up with it), proportionalMetrics?: bool (full-width glyphs on the font's proportional widths: `palt` in horizontal type, `vpal` in vertical type), tateChuYoko?: bool (Character panel menu › Tate-chu-yoko, with Show East Asian Options: in vertical type those characters stand side by side across one em of the column; kept on the characters and ignored in horizontal type), tcyUpDown?, tcyLeftRight?: pt -1296..1296 (Character panel menu › Tate-chu-yoko Settings, as text.setRangeStyle: a tate-chu-yoko block moves up or down, right or left, and on a vertical path toward or away from the path's start, to its left or right), warichu?: bool, warichuLines?: 1..6, warichuGap?: pt 0..100, warichuScale?: % 10..100, warichuAlign?: \"auto\"|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\", warichuCharsBefore?, warichuCharsAfter?: 1..10 (Character panel menu › Warichu and Warichu Settings, as text.setRangeStyle: the characters set smaller and stacked on lines inside their line), akiLeft?, akiRight?: 1/1000 em 0..1000 (Character panel › Insert Aki Left and Right, with Show East Asian Options, as text.setRangeStyle: space before and after each character in reading order), tsume?: % 0..100 (Character panel › Tsume, with Show East Asian Options, as text.setRangeStyle: the share of the blank space beside each character's ink taken away, down the column for an upright character in vertical type), diacriticHorizontal?, diacriticVertical?: 1/1000 em -1000..1000 (Character panel › Adjust Horizontal and Vertical Diacritic Position, with Show Indic Options, as text.setRangeStyle: the mark glyphs among the characters move right or up relative to their letters), standardVerticalRoman?: bool (Character panel menu › Standard Vertical Roman Alignment, as text.setRangeStyle), noBreak?: bool (Character panel menu › No Break: these characters stay on one line, including across a space inside the run), kashidas?: bool (Character panel menu › Kashidas: selected characters allow insertion only when both joined neighbors have it on; on by default), charDirection?: \"default\"|\"leftToRight\"|\"rightToLeft\" (Character panel menu › Character Direction: the characters are set left to right or right to left inside their paragraph, as a Unicode bidi embedding; default: as the bidi algorithm sets them), digits?: \"default\"|\"arabic\"|\"hindi\"|\"farsi\"|\"devanagari\"|\"bengali\"|\"gurmukhi\"|\"gujarati\"|\"odia\"|\"tamil\"|\"telugu\"|\"kannada\"|\"malayalam\" (Character panel menu › Digits: the numeral system every digit is drawn in, whatever was typed: Western, Arabic-Indic (hindi), Eastern Arabic-Indic (farsi) or an Indic script's own digits), glyphForm?: \"traditional\"|\"expert\"|\"jis04\"|\"jis90\"|\"jis78\"|\"jis83\"|\"fullWidth\"|\"halfWidth\"|\"thirdWidth\"|\"quarterWidth\"|\"default\" (Glyphs panel menu, with Show East Asian Options, as text.setRangeStyle: the characters drawn in one OpenType form of the font, or its default glyphs; a form other than \"default\" takes away their glyph choice), fontHeightReference?: \"emBox\"|\"capHeight\"|\"xHeight\"|\"icfBox\" (Character panel › Set Font Height Reference, as text.setRangeStyle: the height of the font that the size measures), language?: name|tag (Character panel › Language, as text.setRangeStyle), fontAxes?: {\"wght\": 650, …} (Character panel › Variable Font, as text.setRangeStyle: each axis named set in its units and clamped to its range, null back to the style's own setting), burasagari?: \"none\"|\"standard\"|\"forced\" (Paragraph panel menu › Burasagari None/Regular/Force: the Kinsoku Set's hanging punctuation ending an area type line hangs outside it: when it doesn't fit, or always; with None, Hard and Soft that is an East Asian comma or full stop, and a custom set hangs its own hanging characters; new type: \"standard\"), romanHangingPunctuation?: bool (Paragraph panel menu › Roman Hanging Punctuation: quotation marks, hyphens, full stops and commas starting or ending a line hang outside the margin, asterisks, tildes, ellipses, dashes, colons and semicolons by half; off by default), koreanLineBreakAnywhere?: bool (Paragraph panel menu › Korean Line Break Anywhere: a line may break between any two Hangul syllables; off, a word with Hangul in it breaks only at its spaces and punctuation, or where it is wider than the line; new type: false, paragraphs saved before the option: true), kashida?: \"none\"|\"short\"|\"medium\"|\"long\"|\"stylistic\" (Paragraph panel › Insert Kashidas: justified lines of horizontal area type lengthen each Arabic word with a kashida between its last pair of joined letters, at most a quarter, half or whole em long, or whole tatweels up to an em for stylistic, before they widen their word spaces; none by default), composer?: \"singleLine\"|\"everyLine\"|\"balanced\"|\"standardSingleLine\"|\"standardEveryLine\"|\"standardBalanced\" (line breaking, Every-line by default; balanced breaks area type over the whole paragraph as Every-line does, with the lines of ragged text, the last one too, as close to the same length as they can be; singleLine, everyLine and balanced are the Middle Eastern & South Asian composers, which shape Indic, Arabic and Hebrew type; the standard ones set it glyph by glyph as the font maps its characters, for legacy fonts that keep a script on Latin character codes), start?: byte, end?: byte} or {paragraphIndents: [{id, start: byte where the paragraph starts, leftIndent?, firstLineIndent?: pt -1296..1296}…]} (baselineShift is in document points and hScale includes the object transform; groups include their text descendants; with a range: the character attributes style that range and the paragraph attributes apply to the paragraphs it touches; without: all the text, and graph labels keep the character and paragraph attributes for every label of their kind when the graph is drawn again, the graph still setting each label's alignment; a number or switch given as another type, null included, fails the call; a call that gives the values the text already has records no undo step). `paragraphIndents` is given alone (Tabs panel indent markers over paragraphs with indents of their own): each entry sets one paragraph of a type object, at least one indent each, at most 100000 entries; every entry is checked before anything changes, and an unknown key, a value out of range, an object that is not type, a byte where no paragraph starts or two entries for one paragraph with other values fail the call; all of it is one edit, a threaded story flowing again once, and when no paragraph's indents change nothing is recorded → {ids}",
             has_doc,
             set_format
         ),
@@ -179,7 +183,8 @@ fn artboard_rename(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Switch Orientation: each artboard that is neither square nor locked swaps its width and height
-/// and keeps its top-left corner, in one undo step. Nothing runs when none of them changes.
+/// and keeps its top-left corner, in one undo step. A side below 1 pt becomes 1 pt. Nothing runs when none of them
+/// changes.
 fn artboard_switch_orientation(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "artboard.switchOrientation";
     // Swapping width and height keeps the area, so `artboard.setProps` scales no strokes or corners.
@@ -200,7 +205,7 @@ fn artboard_switch_orientation(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let switched: Vec<usize> = turned.iter().map(|(i, _)| *i).collect();
     if !turned.is_empty() {
-        let list: Vec<Value> = turned.iter().map(|(i, r)| json!({"index": i, "width": r.height(), "height": r.width()})).collect();
+        let list: Vec<Value> = turned.iter().map(|(i, r)| json!({"index": i, "width": r.height().max(1.0), "height": r.width().max(1.0)})).collect();
         let scale = bool_or(p, "scaleArt", s.tool_options_of("artboard")["scaleArt"].as_bool().unwrap_or(false));
         s.note_journal("scaleArt", json!(scale));
         let mut set = json!({ "artboards": list, "scaleArt": scale });
@@ -533,17 +538,58 @@ const NUMBERS: [(&str, vectorcraft_doc::text::NumberStyle); 7] = [
     ("threeDigits", vectorcraft_doc::text::NumberStyle::ThreeDigits),
 ];
 
+/// The numbers `text.setFormat` takes and the range of each (`rotation` takes any angle).
+const FORMAT_NUMBERS: [(&str, Option<(f64, f64)>); 9] = [
+    ("baselineShift", Some(BASELINE_SHIFTS)),
+    ("hScale", Some(CHAR_SCALES)),
+    ("vScale", Some(CHAR_SCALES)),
+    ("rotation", None),
+    ("leftIndent", Some((-MAX_PARA, MAX_PARA))),
+    ("rightIndent", Some((-MAX_PARA, MAX_PARA))),
+    ("firstLineIndent", Some((-MAX_PARA, MAX_PARA))),
+    ("spaceBefore", Some((-MAX_PARA, MAX_PARA))),
+    ("spaceAfter", Some((-MAX_PARA, MAX_PARA))),
+];
+
+/// Hyphenation parameters, their ranges, and whether the accepted value rounds to a whole number.
+const HYPHENATION_NUMBERS: [(&str, (f64, f64), bool); 5] = [
+    ("wordsLongerThan", (1.0, 25.0), true),
+    ("afterFirst", (1.0, 15.0), true),
+    ("beforeLast", (1.0, 15.0), true),
+    ("hyphenLimit", (0.0, 25.0), true),
+    ("hyphenationZone", (0.0, MAX_PARA), false),
+];
+
+/// Reads the supplied format and hyphenation numbers.
+/// A live call rejects values outside the range. A saved step uses the nearest limit.
+fn format_numbers(p: &Value, c: &str) -> Result<HashMap<&'static str, f64>> {
+    let mut out = HashMap::new();
+    for (key, range) in FORMAT_NUMBERS {
+        if super::given(p, key).is_some() {
+            let v = number_or(p, key, 0.0, c)?;
+            out.insert(key, range.map_or(Ok(v), |range| in_range(v, key, range, c))?);
+        }
+    }
+    for (key, range, count) in HYPHENATION_NUMBERS {
+        if let Some(v) = param_in(p, key, range, c)? {
+            out.insert(key, if count { v.round() } else { v });
+        }
+    }
+    Ok(out)
+}
+
 /// A justification spacing of `text.setFormat` (`wordSpacing`, `letterSpacing`, `glyphScaling`):
-/// `[min, desired, max]` or `{min?, desired?, max?}`, in percent. The values not given are kept.
-fn spacing_param(p: &Value, key: &str, c: &str) -> Result<Option<[Option<f64>; 3]>> {
-    let number = |v: &Value| v.as_f64().filter(|v| v.is_finite());
+/// `[min, desired, max]` or `{min?, desired?, max?}`, in percent. The values not given are kept. A value
+/// outside `range` is an error in a live call. A saved step uses the nearest limit.
+fn spacing_param(p: &Value, key: &str, range: (f64, f64), c: &str) -> Result<Option<[Option<f64>; 3]>> {
     let err = || bad(c, format!("`{key}` must be [min, desired, max] or {{min?, desired?, max?}}, in percent"));
+    let number = |v: &Value| in_range(v.as_f64().ok_or_else(err)?, key, range, c);
     match crate::cmd::given(p, key) {
         None => Ok(None),
         Some(Value::Array(a)) if a.len() == 3 => {
             let mut out = [None; 3];
             for (o, v) in out.iter_mut().zip(a) {
-                *o = Some(number(v).ok_or_else(err)?);
+                *o = Some(number(v)?);
             }
             Ok(Some(out))
         }
@@ -552,7 +598,7 @@ fn spacing_param(p: &Value, key: &str, c: &str) -> Result<Option<[Option<f64>; 3
             for (k, v) in o {
                 let i = ["min", "desired", "max"].iter().position(|n| n == k).ok_or_else(err)?;
                 if let Some(slot) = out.get_mut(i) {
-                    *slot = Some(number(v).ok_or_else(err)?);
+                    *slot = Some(number(v)?);
                 }
             }
             Ok(Some(out))
@@ -683,34 +729,17 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
         ],
         C,
     )?;
-    // Each value that `num` reads below must be a number.
-    super::check_numbers(
-        p,
-        &[
-            "baselineShift",
-            "hScale",
-            "vScale",
-            "rotation",
-            "leftIndent",
-            "rightIndent",
-            "firstLineIndent",
-            "spaceBefore",
-            "spaceAfter",
-            "wordsLongerThan",
-            "afterFirst",
-            "beforeLast",
-            "hyphenLimit",
-            "hyphenationZone",
-        ],
-        C,
-    )?;
-    let num = |k: &str| p.get(k).and_then(Value::as_f64);
+    let numbers = format_numbers(p, C)?;
+    let num = |k: &str| numbers.get(k).copied();
     let flag = |k: &str| p.get(k).and_then(Value::as_bool);
     let kerning = match crate::cmd::given(p, "kerning") {
         None => None,
         // Auto and Optical both clear manual pair values.
         Some(Value::String(a)) if a.eq_ignore_ascii_case("auto") || a.eq_ignore_ascii_case("optical") => Some(None),
-        Some(v) => Some(Some(v.as_f64().ok_or_else(|| bad(C, "kerning must be a number, \"auto\", or \"optical\""))?.clamp(-1000.0, 10000.0))),
+        Some(v) => {
+            let v = v.as_f64().ok_or_else(|| bad(C, "kerning must be a number, \"auto\", or \"optical\""))?;
+            Some(Some(in_range(v, "kerning", CHAR_SPACINGS, C)?))
+        }
     };
     let optical_kerning = match p.get("kerning") {
         Some(Value::String(a)) if a.eq_ignore_ascii_case("auto") => Some(false),
@@ -952,8 +981,9 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
     // …and `startNumber` or `restartNumbering` the number of the first numbered paragraph.
     let list_start = list_start_param(p, C)?;
     let indents_given = num("leftIndent").is_some() || num("firstLineIndent").is_some();
-    let spacing = |k: &str| spacing_param(p, k, C);
-    let (word_spacing, letter_spacing, glyph_scaling) = (spacing("wordSpacing")?, spacing("letterSpacing")?, spacing("glyphScaling")?);
+    let word_spacing = spacing_param(p, "wordSpacing", JustificationOptions::WORD_SPACING, C)?;
+    let letter_spacing = spacing_param(p, "letterSpacing", JustificationOptions::LETTER_SPACING, C)?;
+    let glyph_scaling = spacing_param(p, "glyphScaling", JustificationOptions::GLYPH_SCALING, C)?;
     let single_word = match crate::cmd::given(p, "singleWordJustification") {
         None => None,
         Some(v) => Some(match v.as_str() {
@@ -964,10 +994,7 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             _ => return Err(bad(C, "`singleWordJustification` must be \"fullJustify\", \"alignLeft\", \"alignCenter\" or \"alignRight\"")),
         }),
     };
-    let auto_leading = match crate::cmd::given(p, "autoLeading") {
-        None => None,
-        Some(v) => Some(v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(C, "`autoLeading` must be a number"))?),
-    };
+    let auto_leading = param_in(p, "autoLeading", JustificationOptions::AUTO_LEADING, C)?;
     // A paragraph whose Minimum, Desired and Maximum would no longer be in order.
     let mut out_of_order: Option<&str> = None;
     let range = super::typecmd::TextRange::parse(p, C)?;
@@ -991,7 +1018,7 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             st.h_scale = v;
         }
         if let Some(v) = num("vScale") {
-            st.v_scale = v.clamp(1.0, 10000.0);
+            st.v_scale = v;
         }
         if let Some(v) = num("rotation") {
             st.rotation = ((v + 180.0).rem_euclid(360.0)) - 180.0;
@@ -1110,8 +1137,8 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
             let before = t.clone();
-            let baseline_shift = num("baselineShift").map(|v| super::typecmd::local_type_value(t, v, (-1296.0, 1296.0), false, C)).transpose()?;
-            let h_scale = num("hScale").map(|v| super::typecmd::local_type_value(t, v, (1.0, 10000.0), true, C)).transpose()?;
+            let baseline_shift = num("baselineShift").map(|v| super::typecmd::local_type_value(t, v, BASELINE_SHIFTS, false, C)).transpose()?;
+            let h_scale = num("hScale").map(|v| super::typecmd::local_type_value(t, v, CHAR_SCALES, true, C)).transpose()?;
             let local = |v: Option<f64>| v.map(|v| super::typecmd::local_type_value(t, v, (-1296.0, 1296.0), false, C)).transpose();
             let tcy = (local(tcy_up_down)?, local(tcy_left_right)?);
             let gap =
@@ -1120,61 +1147,58 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             let span = super::typecmd::para_span(range, t);
             let paras = |para: &mut vectorcraft_doc::ParaStyle, out_of_order: &mut Option<&'static str>| {
                 if let Some(v) = num("leftIndent") {
-                    para.left_indent = v.clamp(-MAX_PARA, MAX_PARA);
+                    para.left_indent = v;
                 }
                 if let Some(v) = num("rightIndent") {
-                    para.right_indent = v.clamp(-MAX_PARA, MAX_PARA);
+                    para.right_indent = v;
                 }
                 if let Some(v) = num("firstLineIndent") {
-                    para.first_line_indent = v.clamp(-MAX_PARA, MAX_PARA);
+                    para.first_line_indent = v;
                 }
                 if let Some(v) = num("spaceBefore") {
-                    para.space_before = v.clamp(-MAX_PARA, MAX_PARA);
+                    para.space_before = v;
                 }
                 if let Some(v) = num("spaceAfter") {
-                    para.space_after = v.clamp(-MAX_PARA, MAX_PARA);
+                    para.space_after = v;
                 }
                 lists(para);
                 if let Some(v) = flag("hyphenate") {
                     para.hyphenate = v;
                 }
-                let letters = |k: &str, lo: f64, hi: f64| num(k).map(|v| v.round().clamp(lo, hi) as u32);
-                if let Some(v) = letters("wordsLongerThan", 1.0, 25.0) {
-                    para.hyphenation.words_longer_than = v;
+                if let Some(v) = num("wordsLongerThan") {
+                    para.hyphenation.words_longer_than = v as u32;
                 }
-                if let Some(v) = letters("afterFirst", 1.0, 15.0) {
-                    para.hyphenation.after_first = v;
+                if let Some(v) = num("afterFirst") {
+                    para.hyphenation.after_first = v as u32;
                 }
-                if let Some(v) = letters("beforeLast", 1.0, 15.0) {
-                    para.hyphenation.before_last = v;
+                if let Some(v) = num("beforeLast") {
+                    para.hyphenation.before_last = v as u32;
                 }
-                if let Some(v) = letters("hyphenLimit", 0.0, 25.0) {
-                    para.hyphenation.hyphen_limit = v;
+                if let Some(v) = num("hyphenLimit") {
+                    para.hyphenation.hyphen_limit = v as u32;
                 }
                 if let Some(v) = num("hyphenationZone") {
-                    para.hyphenation.zone = v.clamp(0.0, MAX_PARA);
+                    para.hyphenation.zone = v;
                 }
                 if let Some(v) = flag("hyphenateCapitalized") {
                     para.hyphenation.capitalized = v;
                 }
                 let j = &mut para.justification;
-                for (name, given, value, limits) in [
-                    ("wordSpacing", &word_spacing, &mut j.word_spacing, JustificationOptions::WORD_SPACING),
-                    ("letterSpacing", &letter_spacing, &mut j.letter_spacing, JustificationOptions::LETTER_SPACING),
-                    ("glyphScaling", &glyph_scaling, &mut j.glyph_scaling, JustificationOptions::GLYPH_SCALING),
+                for (name, given, value) in [
+                    ("wordSpacing", &word_spacing, &mut j.word_spacing),
+                    ("letterSpacing", &letter_spacing, &mut j.letter_spacing),
+                    ("glyphScaling", &glyph_scaling, &mut j.glyph_scaling),
                 ] {
                     let Some(given) = given else { continue };
                     for (v, g) in value.iter_mut().zip(given) {
-                        if let Some(g) = g {
-                            *v = g.clamp(limits.0, limits.1);
-                        }
+                        *v = g.unwrap_or(*v);
                     }
                     if !(value[0] <= value[1] && value[1] <= value[2]) {
                         out_of_order.get_or_insert(name);
                     }
                 }
                 if let Some(v) = auto_leading {
-                    j.auto_leading = v.clamp(JustificationOptions::AUTO_LEADING.0, JustificationOptions::AUTO_LEADING.1);
+                    j.auto_leading = v;
                 }
                 if let Some(v) = single_word {
                     j.single_word = v;
@@ -1251,8 +1275,7 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // Graph labels keep a change made to all of their text through the graph being drawn again.
         if range.is_none() {
-            let shift = num("baselineShift").map(|v| v.clamp(-1296.0, 1296.0));
-            let scale = num("hScale").map(|v| v.clamp(1.0, 10000.0));
+            let (shift, scale) = (num("baselineShift"), num("hScale"));
             changed |= super::graph::capture_label_styles(d, &ids, &|st| chars(st, shift, scale, (tcy_up_down, tcy_left_right), warichu_gap));
             if let Some(paras) = para_change {
                 // The kept attributes are checked too: they may differ from the labels'.
@@ -1281,8 +1304,8 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
     }
     let mut result = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
-    if let Some(kerning) = p.get("kerning") {
-        result["kerning"] = kerning.clone();
+    if let Some(kerning) = super::typecmd::kerning_result(p) {
+        result["kerning"] = kerning;
     }
     Ok(result)
 }

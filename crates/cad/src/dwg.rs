@@ -106,6 +106,10 @@ pub(crate) const NO_MEMORY: &str = "there is not enough memory to open the drawi
 /// The error of a drawing whose DXF does not fit on the disk of the temporary files.
 pub(crate) const NO_DISK: &str = "there is not enough free disk space to open the drawing: free some on the disk that holds the temporary files";
 
+/// How the error of a drawing starts when the system failed to read it or to start its conversion. The
+/// system's own error follows.
+pub(crate) const CANT_READ: &str = "the drawing can't be read: ";
+
 /// Is `bytes` a DWG drawing (an `AC10nn` or `AD10nn` version code first)?
 pub fn is_dwg(bytes: &[u8]) -> bool {
     craft_dwg::is_dwg(bytes) || craft_dwg::is_dwg(&ac_code(bytes))
@@ -389,8 +393,11 @@ fn convert_within(source: Source<'_>, limits: StreamLimits) -> Result<Converted,
         if cancel::is_cancelled() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     };
     let notes = craft_dwg::decode_to(Reader::new(source), limits, &mut dxf, watch).map_err(|e| refusal(&e))?;
-    Ok(Converted { dxf, notes: notes.iter().map(|n| worded(n)).collect() })
+    Ok(Converted { dxf: dxf.finished(), notes: notes.iter().map(|n| worded(n)).collect() })
 }
+
+/// How craft-dwg's message starts when the system did not start its worker.
+const NO_WORKER: &str = "the DWG worker could not start";
 
 /// What a message of craft-dwg holds when the converter ran out of memory: its own words, and those of its
 /// DWG reader for a part of the drawing.
@@ -402,6 +409,8 @@ fn refusal(e: &StreamError) -> String {
         StreamError::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory => NO_MEMORY.into(),
         StreamError::Failed(why) if WORKER_NO_MEMORY.iter().any(|words| why.contains(words)) => NO_MEMORY.into(),
         StreamError::Io(e) if matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) => NO_DISK.into(),
+        StreamError::Io(e) => format!("{CANT_READ}{e}"),
+        StreamError::Failed(why) if why.starts_with(NO_WORKER) => format!("{CANT_READ}{why}"),
         e => worded(&e.to_string()),
     }
 }
@@ -590,7 +599,28 @@ mod tests {
         let stopped = "the DWG worker stopped while reading this file; nothing else is affected";
         assert_eq!(refusal(&StreamError::Failed(stopped.into())), stopped);
         assert_eq!(refusal(&StreamError::Io(std::io::ErrorKind::StorageFull.into())), NO_DISK);
-        assert!(refusal(&StreamError::Io(std::io::Error::other("no space"))).ends_with("no space"));
+        assert_eq!(refusal(&StreamError::Io(std::io::Error::other("no files"))), format!("{CANT_READ}no files"));
+        let not_started = format!("{NO_WORKER} (no files); nothing else is affected");
+        assert_eq!(refusal(&StreamError::Failed(not_started.clone())), format!("{CANT_READ}{not_started}"));
+        assert_eq!(refusal(&StreamError::Failed("DWG: damaged".into())), "DWG: damaged");
+    }
+
+    /// The conversions of a drawing's many references share temporary files, and each keeps its own DXF.
+    #[cfg(not(any(target_family = "wasm", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn conversions_on_disk_share_their_temporary_files() {
+        allow_in_process();
+        let dxf = b"  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  0\nENDSEC\n  0\nEOF\n";
+        let (dwg, _) = from_dxf(dxf, crate::DxfVersion::R2018).unwrap();
+        let one = dxf_of(&convert(Source::Borrowed(&dwg)).unwrap());
+        let many: Vec<Converted> = crate::rendition::on_disk(|| (0..40).map(|_| convert(Source::Borrowed(&dwg)).unwrap()).collect());
+        let shares = |i: usize| many[..i].iter().any(|before| before.dxf.shares_file_with(&many[i].dxf));
+        let files = (0..many.len()).filter(|i| !shares(*i)).count();
+        // Conversions of other tests can hold some of the files.
+        assert!((1..many.len()).contains(&files), "{files} files");
+        for converted in &many {
+            assert_eq!(dxf_of(converted), one);
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]

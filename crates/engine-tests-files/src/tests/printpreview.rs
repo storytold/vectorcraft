@@ -1611,14 +1611,12 @@ fn the_brush_art_of_live_objects_stays_within_its_limit() {
     }
 }
 
-/// A pattern brush that uses up the shared room gives each used tile once. A short stroke with
-/// fresh room gives the pieces where they lie along its path.
-#[test]
-fn pattern_brush_art_falls_back_to_tiles_when_it_uses_up_shared_room() {
+/// A document with a pattern brush whose side tile has about 4,096 anchors and that has an end tile, and
+/// the look of a stroke with it.
+fn dense_pattern_brush() -> (Document, vectorcraft_doc::Appearance) {
     use craft_geom::{PathData, Point, Rect, SubPath, shapes};
-    use vectorcraft_brush::{Brush, BrushKind, BrushLookup, PatternBrush};
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush};
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_render::{BrushPlace, BrushRoom, each_brushed_stroke_in_art};
 
     let fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
     let mut points: Vec<_> = (0..4094).map(|i| Point::new(f64::from(i) * 10.0 / 4093.0, f64::from(i % 2))).collect();
@@ -1631,6 +1629,44 @@ fn pattern_brush_art_falls_back_to_tiles_when_it_uses_up_shared_room() {
 
     let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     stroke.stroke_mut().unwrap().brush = Some("Pattern".into());
+    (doc, stroke)
+}
+
+/// The copies that a Transform effect makes of an object share the limit of its pattern brush. The brush
+/// gives its pieces along the first copy, and each used tile once along the copies past the limit.
+#[test]
+fn pattern_brush_copies_of_one_object_share_a_limit() {
+    use craft_geom::{Point, shapes};
+    use vectorcraft_doc::{Effect, Node};
+    use vectorcraft_render::BrushPlace;
+
+    let (doc, mut stroke) = dense_pattern_brush();
+    // Scale Strokes & Effects makes each copy an object of its own.
+    let params = json!({"moveV": 5, "copies": 2, "strokes": true});
+    stroke.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+    let draw = |length| {
+        let line = Node::path(NodeId(3), shapes::line(Point::ZERO, Point::new(length, 0.0)), stroke.clone());
+        let mut drawn = vec![];
+        vectorcraft_render::each_brushed_stroke(&Default::default(), &doc, &line, None, &mut |_, place, pieces| drawn.push((place, pieces.len())));
+        drawn
+    };
+    assert_eq!(draw(30.0), [(BrushPlace::OnPieces, 3); 3], "within the limit: an end and two sides along each");
+    let long = draw(1010.0);
+    let [(BrushPlace::OnPieces, pieces), past @ ..] = &long[..] else { panic!("no pieces along the first copy: {long:?}") };
+    assert!(*pieces > 50, "{pieces} pieces along the first copy");
+    assert_eq!(past, [(BrushPlace::Anywhere, 2); 2], "past the limit: each tile once");
+}
+
+/// A pattern brush that uses up the shared room gives each used tile once. A short stroke with
+/// fresh room gives the pieces where they lie along its path.
+#[test]
+fn pattern_brush_art_falls_back_to_tiles_when_it_uses_up_shared_room() {
+    use craft_geom::{Point, shapes};
+    use vectorcraft_brush::BrushLookup;
+    use vectorcraft_doc::Node;
+    use vectorcraft_render::{BrushPlace, BrushRoom, each_brushed_stroke_in_art};
+
+    let (doc, stroke) = dense_pattern_brush();
     let brushes = BrushLookup::default();
     let draw = |length, room: &BrushRoom| {
         let line = Node::path(NodeId(3), shapes::line(Point::ZERO, Point::new(length, 0.0)), stroke.clone());
@@ -2181,6 +2217,231 @@ fn a_damaged_image_in_a_hidden_clipping_path_is_not_named() {
     })
     .unwrap();
     assert_eq!(preview_and_print_notes(&mut s, &live, &json!({})), [0, 0], "the repeat clips");
+}
+
+fn clip_group(s: &mut Session, [path, art]: [NodeId; 2], visible: bool) -> NodeId {
+    s.edit("Make Clipping Group", |d, _| {
+        let id = d.alloc_id();
+        d.node_mut(path).unwrap().visible = visible;
+        Ok(d.wrap(&[path, art], |children| vectorcraft_doc::Node::new(id, NodeKind::Group { children, clip: true }))?)
+    })
+    .unwrap()
+}
+
+fn add_pathfinder_union(s: &mut Session, group: NodeId) {
+    s.edit("Add", |d, _| {
+        let add = vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: json!({}), visible: true };
+        d.node_mut(group).unwrap().appearance.effects.push(add);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A Repeat, Repeater, or group holding type in a missing font.
+fn repeated_type(s: &mut Session, kind: &str) -> NodeId {
+    let made = |v: Value| NodeId(v["id"].as_u64().unwrap());
+    let text = NodeId(type_in(s, 20.0, 50.0, "Nonexistent Sans Probe"));
+    let text_boundary = matches!(kind, "boundary" | "open boundary");
+    let size = if text_boundary { 2 } else { 80 };
+    let rect = made(s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": size, "height": size})).unwrap());
+    let art = match kind {
+        "clipped Repeater" | "clipped Repeater in an operation" | "open Repeater" | "boundary" | "open boundary" => {
+            let boundary = if text_boundary { text } else { rect };
+            let clipped = !matches!(kind, "open Repeater" | "open boundary");
+            let options = json!({"ids": [text.0, rect.0], "boundary": boundary.0, "clipped": clipped});
+            let repeater = made(s.execute("object.repeater.make", &options).unwrap());
+            if kind == "clipped Repeater in an operation" {
+                let group = made(s.execute("object.group", &json!({"ids": [repeater.0]})).unwrap());
+                add_pathfinder_union(s, group);
+                return group;
+            }
+            return repeater;
+        }
+        "symbol" => {
+            let instance = made(s.execute("symbol.new", &json!({"name": "Word", "ids": [text.0]})).unwrap());
+            made(s.execute("object.group", &json!({"ids": [instance.0, rect.0]})).unwrap())
+        }
+        "inline graphic" => {
+            let instance = made(s.execute("symbol.new", &json!({"name": "Word", "ids": [text.0]})).unwrap());
+            s.execute("edit.clear", &json!({"ids": [instance.0]})).unwrap();
+            let plain = type_in(s, 20.0, 50.0, vectorcraft_text::FALLBACK_FAMILY);
+            s.execute("text.insertInline", &json!({"id": plain, "at": 1, "symbol": "Word"})).unwrap();
+            NodeId(plain)
+        }
+        "transparent" => {
+            s.execute("transparency.set", &json!({"ids": [text.0], "opacity": 0})).unwrap();
+            text
+        }
+        "clipped by a nested group" | "clipped in an operation" | "unrepeated operation" | "clipping path" | "hidden clipping path" => {
+            let clips = kind.ends_with("clipping path");
+            let order = if clips { [text, rect] } else { [rect, text] };
+            let nested = clip_group(s, order, kind != "hidden clipping path");
+            if !kind.contains("operation") {
+                nested
+            } else {
+                let group = made(s.execute("object.group", &json!({"ids": [nested.0]})).unwrap());
+                add_pathfinder_union(s, group);
+                group
+            }
+        }
+        _ => panic!("unknown repeated type kind: {kind}"),
+    };
+    if kind == "unrepeated operation" {
+        return art;
+    }
+    made(s.execute("object.repeat.grid", &json!({"ids": [art.0], "rows": 1, "cols": 2})).unwrap())
+}
+
+/// Checks that live clipping paths warn about type that shapes the region and that printed repeats
+/// warn about type they draw. Transparent type shapes the region even when the repeat is visible.
+#[test]
+fn a_live_clipping_path_names_only_the_type_that_shapes_its_region() {
+    for (kind, printed, clipping) in [
+        ("symbol", 1, 0),
+        ("inline graphic", 1, 0),
+        ("clipped by a nested group", 1, 0),
+        ("clipped in an operation", 1, 1),
+        ("unrepeated operation", 1, 1),
+        ("clipping path", 1, 1),
+        ("hidden clipping path", 1, 1),
+        ("clipped Repeater", 1, 0),
+        ("clipped Repeater in an operation", 1, 1),
+        ("open Repeater", 1, 1),
+        ("boundary", 1, 1),
+        ("open boundary", 1, 0),
+        ("transparent", 0, 1),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let repeat = repeated_type(&mut s, kind);
+        let warnings = preview_fallback(&mut s, json!({}));
+        assert_eq!(warnings.len(), printed, "{kind}, printed: {warnings:?}");
+        let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 300, "height": 200})).unwrap();
+        let art = NodeId(art["id"].as_u64().unwrap());
+        clip_group(&mut s, [repeat, art], false);
+        let warnings = preview_fallback(&mut s, json!({}));
+        assert_eq!(warnings.len(), clipping, "{kind}, clipping: {warnings:?}");
+        if kind == "transparent" {
+            s.edit("Show Live Clipping Path", |d, _| {
+                d.node_mut(repeat).unwrap().visible = true;
+                Ok(())
+            })
+            .unwrap();
+            let warnings = preview_fallback(&mut s, json!({}));
+            assert_eq!(warnings.len(), 1, "{kind}, visible clipping path: {warnings:?}");
+        }
+    }
+}
+
+#[test]
+fn a_visible_clipping_path_names_transparent_clipped_type_inside_an_operation() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let text = type_in(&mut s, 20.0, 50.0, "Nonexistent Sans Probe");
+    s.execute("transparency.set", &json!({"ids": [text], "opacity": 0})).unwrap();
+    let rect = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 80, "height": 80})).unwrap();
+    let nested = clip_group(&mut s, [NodeId(rect["id"].as_u64().unwrap()), NodeId(text)], true);
+    let group = s.execute("object.group", &json!({"ids": [nested.0]})).unwrap();
+    let path = NodeId(group["id"].as_u64().unwrap());
+    let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 300, "height": 200})).unwrap();
+    clip_group(&mut s, [path, NodeId(art["id"].as_u64().unwrap())], true);
+
+    assert!(preview_fallback(&mut s, json!({})).is_empty());
+    add_pathfinder_union(&mut s, path);
+    let warnings = preview_fallback(&mut s, json!({}));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("Nonexistent Sans Probe"), "{warnings:?}");
+}
+
+/// Opaque type outside a nested clip still shapes the region when a Pathfinder operation takes it or
+/// a clipping layer holds it, in a visible clipping path as in a hidden one.
+#[test]
+fn a_clipping_path_names_opaque_type_outside_a_nested_clip() {
+    for (kind, layer, operation, repeated, expected) in [
+        ("a clip group", false, false, false, 0),
+        ("a clip group in a union", false, true, false, 1),
+        ("a repeated clip group", false, false, true, 0),
+        ("a repeated clip group in a union", false, true, true, 1),
+        ("a clipping layer", true, false, false, 1),
+        ("a clipping layer in a union", true, true, false, 1),
+    ] {
+        for visible in [true, false] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+            let rect = |s: &mut Session, [x, y, w, h]: [i32; 4]| {
+                let made = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap();
+                NodeId(made["id"].as_u64().unwrap())
+            };
+            // The nested clip shows nothing of the type. The wide rectangle holds the region over it.
+            let clip = rect(&mut s, [200, 150, 20, 20]);
+            let text = NodeId(type_in(&mut s, 20.0, 50.0, "Nonexistent Sans Probe"));
+            let wide = rect(&mut s, [5, 5, 280, 180]);
+            let mut path = s
+                .edit("Nest Clip", |d, _| {
+                    let id = d.alloc_id();
+                    let nested = d.wrap(&[clip, text], |children| {
+                        if !layer {
+                            return vectorcraft_doc::Node::new(id, NodeKind::Group { children, clip: true });
+                        }
+                        let mut layer = vectorcraft_doc::Node::layer(id, "Clip", vectorcraft_doc::LayerColor::Preset(1));
+                        layer.set_clips(true);
+                        *layer.children_mut().unwrap() = children;
+                        layer
+                    })?;
+                    let id = d.alloc_id();
+                    Ok(d.wrap(&[nested, wide], |children| vectorcraft_doc::Node::group(id, children))?)
+                })
+                .unwrap();
+            if operation {
+                add_pathfinder_union(&mut s, path);
+            }
+            if repeated {
+                let repeat = s.execute("object.repeat.grid", &json!({"ids": [path.0], "rows": 1, "cols": 1})).unwrap();
+                path = NodeId(repeat["id"].as_u64().unwrap());
+            }
+            let art = rect(&mut s, [0, 0, 300, 200]);
+            clip_group(&mut s, [path, art], visible);
+            let warnings = preview_fallback(&mut s, json!({}));
+            assert_eq!(warnings.len(), expected, "{kind}, visible: {visible}: {warnings:?}");
+        }
+    }
+}
+
+#[test]
+fn a_clipping_layer_names_hidden_clipping_type_inside_an_operation() {
+    for visible in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let text = NodeId(type_in(&mut s, 20.0, 50.0, "Nonexistent Sans Probe"));
+        let rect = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 80, "height": 80})).unwrap();
+        let rect = NodeId(rect["id"].as_u64().unwrap());
+        let path = s
+            .edit("Wrap Clipping Layer", |d, _| {
+                d.node_mut(text).unwrap().visible = false;
+                let id = d.alloc_id();
+                let layer = d.wrap(&[text, rect], |children| {
+                    let mut layer = vectorcraft_doc::Node::layer(id, "Clip", vectorcraft_doc::LayerColor::Preset(1));
+                    layer.set_clips(true);
+                    *layer.children_mut().unwrap() = children;
+                    layer
+                })?;
+                let id = d.alloc_id();
+                Ok(d.wrap(&[layer], |children| {
+                    let mut group = vectorcraft_doc::Node::group(id, children);
+                    group.opacity = 0.0;
+                    group
+                })?)
+            })
+            .unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 300, "height": 200})).unwrap();
+        clip_group(&mut s, [path, NodeId(art["id"].as_u64().unwrap())], visible);
+
+        let warnings = preview_fallback(&mut s, json!({}));
+        assert!(warnings.is_empty(), "hidden clipping type in the plain group (visible: {visible}): {warnings:?}");
+        add_pathfinder_union(&mut s, path);
+        let warnings = preview_fallback(&mut s, json!({}));
+        assert_eq!(warnings.len(), 1, "hidden clipping type in the union (visible: {visible}): {warnings:?}");
+    }
 }
 
 /// A 3D face draws the fills and strokes of its symbol's art and none of its images, so a damaged

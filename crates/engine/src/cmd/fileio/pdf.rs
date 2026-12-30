@@ -3,17 +3,20 @@
 //! over them, the warnings that come back, and `document.pdfSettings` (the dialog's Summary).
 
 use std::borrow::Cow;
+use std::rc::Rc;
 use std::sync::Arc;
 
+use craft_geom::PathData;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
-use vectorcraft_doc::{Document, Node, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeKind, open_fills};
 use vectorcraft_pdf::{
     APP, ActiveProfiles, Overprint, PdfError, PdfOptions, PdfPreset, PdfSettings, Standard, THUMBNAIL_SIZE, Thumbnail, default_preset_name,
     leaves_out_bleed, page_bleed,
 };
 use vectorcraft_render::RenderOptions;
+use vectorcraft_render::effects::clip_outline;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
 use super::super::flatten::{
@@ -332,7 +335,7 @@ pub const EDITING_NEEDS_THE_ARTBOARDS: &str =
 /// Editing on, the notes end with [`EDITING_NEEDS_THE_ARTBOARDS`]. `None` when `p` asks for the
 /// artboards.
 pub(super) fn encode_art_page(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Option<(Vec<u8>, Vec<Note>)>> {
-    let Some((art, mut q)) = art_page(cmd, doc, p)? else { return Ok(None) };
+    let Some((art, mut q)) = art_page(cmd, doc, p, base)? else { return Ok(None) };
     let left_out = settings(cmd, &q)?.preserve_editing;
     if left_out && let Some(o) = q.as_object_mut() {
         o.insert("preserveEditing".into(), json!(false));
@@ -348,8 +351,8 @@ pub(super) fn encode_art_page(cmd: &str, doc: &Document, p: &Value, base: LinkBa
 
 /// [`super::encode::art_page`] of a PDF with the options in `p`: the bounds of the visible art on
 /// the layers its pages draw, without the non-printing ones unless `includeNonPrinting` or
-/// `createLayers` keeps them.
-pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value) -> Result<Option<(Document, Value)>> {
+/// `createLayers` keeps them. The files of its links are looked for from `base`.
+pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Option<(Document, Value)>> {
     if super::encode::use_artboards(cmd, p)? != Some(false) {
         return Ok(None);
     }
@@ -358,7 +361,7 @@ pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value) -> Result<Option<(D
     // The bounds leave template sublayers out of a layer's own fills, strokes and effects, so the
     // page, which carries no editing data, does too.
     let left_out = |l: &Node| !keeps && matches!(l.kind, NodeKind::Layer { printable: false, .. });
-    super::encode::art_page(cmd, "pdf", &doc.without_template_sublayers(), p, false, left_out)
+    super::encode::art_page(cmd, "pdf", &doc.without_template_sublayers(), p, base, false, left_out)
 }
 
 /// The warning for a PDF/X file that leaves out the document's bleed
@@ -373,15 +376,20 @@ const EDGE_TOLERANCE: f64 = 0.5;
 /// one of `artboards` (`None`: all of them) on a side where `bleed` (`[top, bottom, left, right]`
 /// in points) is set, but end before that side's bleed edge. The objects are the members of the
 /// visible layers and sublayers, a group counted as one, measured as [`drawn_bounds`] measures them
-/// and cut to the clipping paths of the layers they are on. Template layers, also those in groups and
-/// symbol art ([`Document::measuring_without_template_layers`]), layers with an opacity
-/// mask and, unless `non_printing`, layers whose Print option is off are left out. A side whose
-/// bleed is [`EDGE_TOLERANCE`] or less counts as having none. Each object counts once.
+/// with what the fills and strokes of the layers they are on paint along them ([`PaintRows`]),
+/// and cut to the clipping paths of those layers. What is painted along the clipping path of a
+/// clipping layer is one object. Fills of the objects on the pages that Don't Fill Open Paths leaves
+/// out do not count. Template layers, also those in groups and symbol art
+/// ([`Document::measuring_without_template_layers`]) and layers with an opacity mask are left out.
+/// Unless `non_printing` is true, layers whose Print option is off are left out of the walk and
+/// supply no shapes for group or layer paint. A layer with Print off still counts inside a clip
+/// group because `without_left_out` skips clip groups and the pages still draw the layer.
+/// A side whose bleed is [`EDGE_TOLERANCE`] or less counts as having none. Each object counts once.
 pub fn short_of_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non_printing: bool) -> usize {
-    check_bleed(doc, bleed, artboards, non_printing, false).0
+    check_bleed(&doc.with_open_fills_hidden(), bleed, artboards, non_printing, false).0
 }
 
-/// Check both bleed concerns in the same walk of printable artwork.
+/// Check both bleed concerns in the same walk, with excluded layers hidden and emptied.
 fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non_printing: bool, check_neighbours: bool) -> (usize, bool) {
     let bleed = bleed.map(|b| if b.is_finite() && b > 0.0 { b } else { 0.0 });
     let short_bleed = bleed.map(|b| if b > EDGE_TOLERANCE { b } else { 0.0 });
@@ -392,6 +400,8 @@ fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non
     }
     // The pages draw no template layers, and nothing for the instances of symbols without other art.
     let doc = &doc.measuring_without_template_layers();
+    let printing = without_left_out(&doc.layers, non_printing);
+    let layers = printing.as_deref().unwrap_or(&doc.layers);
     let trims: Vec<craft_geom::Rect> = match artboards {
         Some(picked) => picked.iter().filter_map(|&i| doc.artboards.get(i)).map(|a| a.rect).collect(),
         None => doc.artboards.iter().map(|a| a.rect).collect(),
@@ -409,36 +419,80 @@ fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non
             }
         }
     };
-    // Each object with the clipping path of the layers above it.
-    let mut stack: Vec<(&Node, Option<craft_geom::Rect>)> = doc.layers.iter().map(|l| (&**l, None)).collect();
-    while let Some((n, clip)) = stack.pop() {
-        if let NodeKind::Layer { template, printable, children, clip: clipping, .. } = &n.kind {
-            // An opacity mask decides what shows, so a masked layer's art is not measured.
-            if !n.visible || *template || !(*printable || non_printing) || n.opacity <= 0.0 || n.extras().mask.is_some() {
-                continue;
-            }
-            // A clipping layer's clipping path clips the others, and its fills and strokes are an
-            // object of their own.
-            let (inner, members): (_, Vec<&Arc<Node>>) = if *clipping {
-                let Some((path, clipped)) = vectorcraft_doc::split_clipping_path(children) else { continue };
-                let Some(own) = clip_region(path, &symbols) else { continue };
-                let inner = clip.map_or(own, |c| c.intersect(own));
-                if let Drawn::Bounds(b) = clip_paint_drawn(path, inner, &symbols) {
-                    let b = clip.map_or(b, |c| c.intersect(b));
-                    check(b);
-                }
-                (Some(inner), clipped.collect())
-            } else {
-                (clip, children.iter().collect())
-            };
-            stack.extend(members.into_iter().map(|c| (&**c, inner)));
-            continue;
+    let mut stack: Vec<OnLayers> = layers.iter().map(|n| OnLayers { n, clip: None, around: Rc::default(), shown: true }).collect();
+    while let Some(at) = stack.pop() {
+        let drawn = if at.n.is_layer() { layer_drawn(&at, &symbols, &mut stack) } else { at.drawn(&symbols) };
+        if let Drawn::Bounds(b) = drawn {
+            check(b);
         }
-        let Drawn::Bounds(b) = drawn_bounds(n, &symbols) else { continue };
-        let b = clip.map_or(b, |c| c.intersect(b));
-        check(b);
     }
     (count, neighbours)
+}
+
+/// An object, layer or sublayer in the walk of [`check_bleed`], with what the layers it is on do to it.
+struct OnLayers<'a> {
+    n: &'a Node,
+    /// The clipping paths of the layers.
+    clip: Option<craft_geom::Rect>,
+    /// The fills and strokes of the layers, which paint along the shapes of `n`.
+    around: Rc<Vec<Rc<PaintRows>>>,
+    /// Whether `n` draws itself: no layer it is on is at 0% opacity. The layers around that one still
+    /// paint along its shapes.
+    shown: bool,
+}
+
+impl OnLayers<'_> {
+    /// What the object and its layers paint, with each contribution clipped before it is joined.
+    fn drawn(&self, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
+        let own = if self.shown { drawn_bounds(self.n, symbols) } else { Drawn::Nothing };
+        self.clipped(own).join(self.painted_around(symbols))
+    }
+
+    /// What each layer paints along the object's shapes within the enclosing clips.
+    fn painted_around(&self, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
+        self.around.iter().fold(Drawn::Nothing, |acc, paint| acc.join(self.clipped(paint.along(self.n, symbols))))
+    }
+
+    /// The part of `drawn` in the clipping paths of the layers.
+    fn clipped(&self, drawn: Drawn) -> Drawn {
+        match self.clip {
+            Some(region) => drawn.within(region),
+            None => drawn,
+        }
+    }
+}
+
+/// Adds the members of layer `at` to `stack` and returns what is painted along the clipping path of a
+/// clipping layer, which is an object of its own: the fills and strokes of the path, of the layer
+/// (inside the path) and of the layers around it.
+fn layer_drawn<'a>(at: &OnLayers<'a>, symbols: &vectorcraft_doc::SymbolBoxes, stack: &mut Vec<OnLayers<'a>>) -> Drawn {
+    let n = at.n;
+    let NodeKind::Layer { children, clip: clipping, .. } = &n.kind else { return Drawn::Nothing };
+    // An opacity mask decides what shows, so a masked layer's art is not measured.
+    if !n.visible || n.extras().mask.is_some() {
+        return Drawn::Nothing;
+    }
+    let shown = at.shown && n.opacity > 0.0;
+    if !shown && at.around.is_empty() {
+        return Drawn::Nothing;
+    }
+    let paint = if shown { PaintRows::of(n, symbols) } else { None };
+    if !*clipping {
+        let around = paint.map_or_else(|| at.around.clone(), |p| Rc::new(at.around.iter().cloned().chain([Rc::new(p)]).collect()));
+        stack.extend(children.iter().map(|n| OnLayers { n, clip: at.clip, around: around.clone(), shown }));
+        return Drawn::Nothing;
+    }
+    let Some((path, clipped)) = vectorcraft_doc::split_clipping_path(children) else { return Drawn::Nothing };
+    let Some(region) = clip_region(path, symbols) else { return Drawn::Nothing };
+    let mut drawn = at.painted_around(symbols);
+    if shown {
+        let inner = at.clip.map_or(region, |c| c.intersect(region));
+        // The layers' fills and strokes paint along the clipping path and not along the art it clips.
+        stack.extend(clipped.map(|n| OnLayers { n, clip: Some(inner), around: Rc::default(), shown }));
+        let own = paint.map_or(Drawn::Nothing, |p| p.along(n, symbols));
+        drawn = drawn.join(at.clipped(own.within(region))).join(at.clipped(clip_paint_drawn(path, region, symbols)));
+    }
+    drawn
 }
 
 /// Art centred on an artboard whose bounds reach the bleed of a different page, but not its trim.
@@ -466,66 +520,93 @@ enum Drawn {
     Unknown,
 }
 
-/// Whether path or compound path `n` paints: one of its fills and strokes is visible, has a paint
-/// and an opacity above 0 and, a stroke, a width above 0. Other objects count as painting.
-fn paints(n: &Node) -> bool {
-    !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-        || n.appearance.items.iter().any(|i| {
-            i.visible() && i.opacity() > 0.0 && !i.paint().is_none() && !matches!(i, vectorcraft_doc::AppearanceItem::Stroke(s) if s.width <= 0.0)
-        })
+impl Drawn {
+    /// Art within `bounds`; nothing where they have no area.
+    fn of(bounds: Option<craft_geom::Rect>) -> Self {
+        bounds.filter(|b| b.area() > 0.0).map_or(Self::Nothing, Self::Bounds)
+    }
+
+    /// This art and `other` together.
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Nothing, drawn) | (drawn, Self::Nothing) => drawn,
+            (Self::Bounds(a), Self::Bounds(b)) => Self::Bounds(a.union(b)),
+        }
+    }
+
+    /// The part of this art in `region`.
+    fn within(self, region: craft_geom::Rect) -> Self {
+        match self {
+            Self::Bounds(b) => Self::of(Some(b.intersect(region))),
+            drawn => drawn,
+        }
+    }
 }
 
-/// What `n` draws on a page, by its visual bounds (strokes included): a group without a clipping
-/// path by the members that draw, and a clip group by the part of them inside its clipping path
-/// together with what the clipping path paints itself ([`clip_paint_drawn`]).
+/// Whether path or compound path `n` paints: one of its fills and strokes does ([`item_paints`]).
+/// Other objects count as painting.
+fn paints(n: &Node) -> bool {
+    !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || n.appearance.items.iter().any(item_paints)
+}
+
+/// Whether fill or stroke `i` paints: it is visible, has a paint and an opacity above 0 and, a stroke,
+/// a width above 0, or its effects paint without it ([`AppearanceItem::paints_without_input`]).
+fn item_paints(i: &AppearanceItem) -> bool {
+    let draws = i.visible() && i.opacity() > 0.0 && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0);
+    draws || i.paints_without_input()
+}
+
+/// What `n` draws on a page, by its visual bounds (strokes included): a path by the subpaths that its
+/// fills and strokes paint, a group or a layer in one without a clipping path by the members that draw,
+/// and a clip group by the part of them inside its clipping path together with what the clipping path
+/// paints itself ([`clip_paint_drawn`]). The group's own fills and strokes count along the shapes of
+/// its members, or inside its clipping path, also where those paint nothing themselves
+/// ([`PaintRows::along`]).
 /// Hidden objects, guides, template layers, objects at 0% opacity and paths that paint nothing draw
-/// nothing. Art with a brushed stroke that draws, in `n` or (outside groups) in the objects it
-/// holds, art with an opacity mask, and area type and type on a path are [`Drawn::Unknown`].
+/// nothing. Painted brush strokes, opacity masks, and the paint of area type and type on a path
+/// can leave the bounds [`Drawn::Unknown`].
 fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
     if !n.visible || n.is_guide() || n.is_template() || n.opacity <= 0.0 || !paints(n) {
         return Drawn::Nothing;
     }
     // An opacity mask decides what shows of the object, and the bounds of area type and type on a
     // path are its frame or path, not its glyphs.
-    let frame_bounds = matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, vectorcraft_doc::TextKind::Point));
-    if vectorcraft_brush::reach(symbols, n) > 0.0 || n.extras().mask.is_some() || frame_bounds {
+    if n.extras().mask.is_some() || bounded_by_frame(n) {
         return Drawn::Unknown;
     }
-    let members = |children: &[Arc<Node>]| {
-        let mut out = Some(None);
-        for c in children {
-            out = match (out, drawn_bounds(c, symbols)) {
-                (None, _) | (_, Drawn::Unknown) => None,
-                (Some(acc), Drawn::Bounds(b)) => Some(craft_geom::union_opt(acc, Some(b))),
-                (keep, Drawn::Nothing) => keep,
-            };
-        }
-        out
-    };
-    let measured = match &n.kind {
-        NodeKind::Group { clip: false, .. } => match members(n.editing_children()) {
-            Some(art) => art.and_then(|_| n.visual_of_members(std::iter::once(art))),
-            None => return Drawn::Unknown,
-        },
-        NodeKind::Group { clip: true, children } => {
+    let own = || PaintRows::of(n, symbols).map_or(Drawn::Nothing, |paint| paint.along(n, symbols));
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => own(),
+        NodeKind::Group { clip, children } | NodeKind::Layer { clip, children, .. } => {
+            let own = own();
+            if !*clip {
+                // The members of a compound shape draw only as its area.
+                let members: &[Arc<Node>] = if n.is_compound_shape() { &[] } else { n.editing_children() };
+                return members.iter().fold(own, |acc, c| acc.join(drawn_bounds(c, symbols)));
+            }
             let Some((path, clipped)) = vectorcraft_doc::split_clipping_path(children) else { return Drawn::Nothing };
             let Some(region) = clip_region(path, symbols) else { return Drawn::Nothing };
-            let clipped: Vec<Arc<Node>> = clipped.cloned().collect();
-            let Some(art) = members(&clipped) else { return Drawn::Unknown };
-            let art = art.map(|a| region.intersect(a)).filter(|b| b.area() > 0.0);
-            match clip_paint_drawn(path, region, symbols) {
-                Drawn::Unknown => return Drawn::Unknown,
-                Drawn::Bounds(b) => craft_geom::union_opt(art, Some(b)),
-                Drawn::Nothing => art,
-            }
+            let inside = clipped.fold(own.within(region), |acc, c| acc.join(drawn_bounds(c, symbols).within(region)));
+            inside.join(clip_paint_drawn(path, region, symbols))
         }
         // Symbol art that is empty, at any depth of symbols, draws nothing: its instance would
         // measure as a default square.
-        NodeKind::SymbolInstance { symbol, .. } if symbols.is_empty(symbol) => None,
-        _ if vectorcraft_brush::reach_within(symbols, n) > 0.0 => return Drawn::Unknown,
-        _ => n.visual_bounds_with(symbols),
-    };
-    measured.map_or(Drawn::Nothing, Drawn::Bounds)
+        NodeKind::SymbolInstance { symbol, .. } if symbols.is_empty(symbol) => Drawn::Nothing,
+        _ if vectorcraft_brush::reach_within(symbols, n) > 0.0 => Drawn::Unknown,
+        _ => Drawn::of(n.visual_bounds_with(symbols)),
+    }
+}
+
+/// Whether `n` is area type or type on a path, whose box is that of its frame or path and not of its
+/// glyphs.
+fn bounded_by_frame(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, vectorcraft_doc::TextKind::Point))
+}
+
+/// Whether `n` shows type that is [`bounded_by_frame`], itself or in the objects it holds.
+fn shows_framed_type(n: &Node) -> bool {
+    n.visible && (bounded_by_frame(n) || n.children().into_iter().flatten().any(|c| shows_framed_type(c)))
 }
 
 /// The region clipping path `clip` clips to: the box of its shapes ([`Node::clip_box`]), without its
@@ -538,19 +619,97 @@ fn clip_region(clip: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<cr
 /// region it clips to, and its strokes over the clipped art, unclipped.
 fn clip_paint_drawn(clip: &Node, region: craft_geom::Rect, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
     let paint = clip.clip_paint();
-    let mut out = None;
-    for (part, clipped) in [(paint.background, false), (paint.fill, true), (paint.stroke, false)] {
-        let Some(part) = part else { continue };
-        match drawn_bounds(&part, symbols) {
-            Drawn::Unknown => return Drawn::Unknown,
-            Drawn::Nothing => {}
-            Drawn::Bounds(b) => {
-                let b = if clipped { region.intersect(b) } else { b };
-                out = craft_geom::union_opt(out, Some(b).filter(|b| b.area() > 0.0));
-            }
+    let drawn = |part: Option<Node>| part.map_or(Drawn::Nothing, |p| drawn_bounds(&p, symbols));
+    drawn(paint.background).join(drawn(paint.fill).within(region)).join(drawn(paint.stroke))
+}
+
+/// The fills and strokes of a path, group or layer that paint. Those of a group or layer paint along the
+/// shapes in it.
+struct PaintRows {
+    /// Those that paint every shape.
+    all: Appearance,
+    /// The fills that paint only closed subpaths ([`open_fills::fills_only_closed`]).
+    closed: Appearance,
+    /// Whether one of the strokes has a brush.
+    brushed: bool,
+}
+
+impl PaintRows {
+    /// The paint of path, group or layer `n`; `None` when none of its fills and strokes paints.
+    fn of(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<Self> {
+        let painting = n.appearance.items.iter().filter(|i| item_paints(i)).cloned();
+        let (closed, all): (Vec<_>, Vec<_>) = painting.partition(open_fills::fills_only_closed);
+        if closed.is_empty() && all.is_empty() {
+            return None;
+        }
+        let has_brush = all.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));
+        let appearance = |items| Appearance { items, ..Appearance::default() };
+        Some(Self { all: appearance(all), closed: appearance(closed), brushed: has_brush && vectorcraft_brush::reach(symbols, n) > 0.0 })
+    }
+
+    /// What this paints along the shapes of `n`, the object itself or an object in it. The shapes count also where `n` paints nothing itself or is at 0% opacity.
+    fn along(&self, n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
+        let part = |paint: &Appearance, closed: bool| if paint.items.is_empty() { Drawn::Nothing } else { painted_along(paint, closed, n, symbols) };
+        match part(&self.all, false).join(part(&self.closed, true)) {
+            Drawn::Bounds(_) if self.brushed => Drawn::Unknown,
+            drawn => drawn,
         }
     }
-    out.map_or(Drawn::Nothing, Drawn::Bounds)
+}
+
+/// What `paint` draws along the shapes of `n`. Clip groups and clipping layers use their clipping
+/// outlines, including glyph outlines for clipping type. Other area type and type on a path are
+/// [`Drawn::Unknown`]. With `closed`, paint only closed subpaths where the open path rule applies.
+fn painted_along(paint: &Appearance, closed: bool, n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
+    if !n.visible || n.is_guide() || n.is_template() {
+        return Drawn::Nothing;
+    }
+    if matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. }) {
+        return painted_along_clip(paint, closed, n, symbols);
+    }
+    let joined = open_fills::joins_members(n);
+    if matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) && !joined {
+        // The original shapes of a Shaper group, which draw nothing themselves, are painted too.
+        return n.children().into_iter().flatten().fold(Drawn::Nothing, |acc, c| acc.join(painted_along(paint, closed, c, symbols)));
+    }
+    if closed && !open_fills::has_closed_part(n) {
+        return Drawn::Nothing;
+    }
+    let grown = |b: craft_geom::Rect| b.inflate(paint.outset(), paint.outset());
+    let bounds = match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => painted_along_path(paint, closed, n, symbols),
+        _ if bounded_by_frame(n) || (joined && shows_framed_type(n)) => return Drawn::Unknown,
+        // The members make one area.
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
+            let members = n.editing_children().iter().filter(|c| c.visible);
+            members.fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds_with(symbols))).map(grown)
+        }
+        NodeKind::Text(_) => n.geometric_bounds_with(symbols).map(grown),
+        _ if vectorcraft_doc::live::is_live(n) => n.geometric_bounds_with(symbols).map(grown),
+        _ => None,
+    };
+    Drawn::of(bounds)
+}
+
+/// What `paint` draws along the outline used for clipping in PDF export.
+fn painted_along_clip(paint: &Appearance, closed: bool, n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
+    let Some(path) = n.clipping_path() else { return Drawn::Nothing };
+    let Some((outline, rule)) = clip_outline(path) else { return Drawn::Nothing };
+    let mut outline = Node::path(path.id, PathData::from_bezpath(&outline), Appearance::default());
+    if let NodeKind::Path { rule: fill_rule, .. } = &mut outline.kind {
+        *fill_rule = rule;
+    }
+    Drawn::of(painted_along_path(paint, closed && !open_fills::clips_to_area(path), &outline, symbols))
+}
+
+/// The visual bounds of the path or compound path with `paint` applied to it. With `closed`, use
+/// only the closed subpaths.
+fn painted_along_path(paint: &Appearance, closed: bool, n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<craft_geom::Rect> {
+    let parts = if closed { open_fills::with_closed_parts(n) } else { None };
+    let mut path = parts.unwrap_or_else(|| n.clone());
+    path.visible = true;
+    path.appearance = paint.clone().into();
+    path.visual_bounds_with(symbols)
 }
 
 /// Whether bounds `b` reach the trim edge `t` (within [`EDGE_TOLERANCE`] on either side of it) on a

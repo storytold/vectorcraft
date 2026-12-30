@@ -766,9 +766,11 @@ pub(crate) fn values(app: &VectorcraftApp) -> ParagraphValues {
 
 /// One change of the panel's controls, on the paragraphs the panel acts on.
 fn apply(app: &mut VectorcraftApp, change: &ParagraphChange) {
+    // A length past the largest the command takes stops there.
+    let most = vectorcraft_doc::text::MAX_PARA_DISTANCE;
     let length = |key: &str, v: f32| {
         let mut p = json!({});
-        p[key] = json!(f64::from(v));
+        p[key] = json!(f64::from(v).clamp(-most, most));
         p
     };
     match *change {

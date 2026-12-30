@@ -46,6 +46,13 @@ pub(crate) struct ClosedDocs {
     asking: Option<(u64, ScopeHandle)>,
 }
 
+impl ClosedDocs {
+    /// Whether the file of closed document `uid` is being read again.
+    pub(crate) fn is_reading(&self, uid: u64) -> bool {
+        self.reading.iter().any(|r| r.uid == uid)
+    }
+}
+
 /// A closed document whose file is being read again.
 struct Reading {
     uid: u64,

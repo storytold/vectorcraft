@@ -126,7 +126,7 @@ fn run_steps(app: &mut VectorcraftApp, brush: &str, steps: Vec<Step>) {
 }
 
 /// The table "dialog fields to `brush.options` params": each brush type's fields, set on the open
-/// dialog, become the brush's values at OK. Out-of-range values are kept within their ranges, Fixed
+/// dialog, become the brush's values at OK, the ends of the ranges included. Fixed
 /// takes the first value and the art's second width goes with Fixed.
 #[test]
 fn dialog_fields_become_brush_options_params() {
@@ -137,7 +137,7 @@ fn dialog_fields_become_brush_options_params() {
         "6 pt. Flat",
         vec![
             (
-                vec![json!({"angleMode": "random", "angleVariation": 500, "roundness": 140, "sizeMode": "pressure", "sizeVariation": 4})],
+                vec![json!({"angleMode": "random", "angleVariation": 180, "roundness": 100, "sizeMode": "pressure", "sizeVariation": 4})],
                 vec![
                     ("/modes", modes("random", "fixed", "pressure")),
                     ("/variation", Is(json!([180.0, 0.0, 4.0]))),
@@ -157,8 +157,8 @@ fn dialog_fields_become_brush_options_params() {
         vec![
             (
                 vec![json!({"sizeMode": "fixed", "sizeMin": 5000, "spacingMode": "pressure", "scatterMode": "random", "rotationMode": "random",
-                    "rotationMin": -400, "rotationRelativeTo": "path", "colorization": "hueShift", "hueJitter": 400, "saturationJitter": 400,
-                    "brightnessJitter": 400})],
+                    "rotationMin": -180, "rotationRelativeTo": "path", "colorization": "hueShift", "hueJitter": 180, "saturationJitter": 100,
+                    "brightnessJitter": 100})],
                 vec![
                     ("/size", Is(json!([5000.0, 140.0]))),
                     ("/rotation/0", Is(json!(-180.0))),
@@ -183,7 +183,7 @@ fn dialog_fields_become_brush_options_params() {
         vec![
             (
                 vec![
-                    json!({"width": 250, "guideStart": 10, "guideEnd": 140, "direction": "bottomToTop", "flipAcross": true, "colorization": "none"}),
+                    json!({"width": 250, "guideStart": 10, "guideEnd": 100, "direction": "bottomToTop", "flipAcross": true, "colorization": "none"}),
                 ],
                 vec![
                     ("/width", Is(json!(250.0))),
@@ -647,7 +647,7 @@ fn art_pictures_use_the_documents_patterns_and_symbols() {
     }
 }
 
-/// A menu field refuses a value its menu does not offer, and a number field refuses a value that is not a number. The
+/// A menu field refuses a value its menu does not offer, and a number field refuses a value outside its range. The
 /// dialog keeps the values it had, and OK changes nothing.
 #[test]
 fn values_a_field_does_not_offer_are_refused() {
@@ -656,6 +656,11 @@ fn values_a_field_does_not_offer_are_refused() {
         ("6 pt. Flat", "sizeMode", json!("wobble")),
         ("6 pt. Flat", "angleMode", json!("stylusWheel")),
         ("6 pt. Flat", "sizeVariation", json!("wide")),
+        ("6 pt. Flat", "angleVariation", json!(181)),
+        ("6 pt. Flat", "roundness", json!(-1)),
+        ("Bristle Round", "length", json!(24)),
+        ("Confetti", "spacingMin", json!(0)),
+        ("Arrow", "widthMax", json!(1001)),
         ("Bristle Round", "shape", json!("wobble")),
         ("Bristle Round", "density", json!("thick")),
         ("Confetti", "spacingMode", json!("wobble")),
@@ -676,7 +681,8 @@ fn values_a_field_does_not_offer_are_refused() {
         open(&mut app, brush);
         let (before, id, ctx) = (json!(fields_of(&app)), open_id(&app), ctx(&app));
         let refused = app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, key, bad.clone()));
-        assert_eq!(refused, Err(FieldRefusal::Rejects(&bad).message(key)), "{brush}");
+        // A number field also names its range.
+        assert!(refused.is_err_and(|refusal| refusal.starts_with(&FieldRefusal::Rejects(&bad).message(key))), "{brush} {key}");
         assert_eq!(json!(fields_of(&app)), before, "{brush} {key}");
         confirm(&mut app).unwrap();
         assert_eq!(app.run("brush.get", json!({ "name": brush })).unwrap(), saved, "{brush} {key}");
@@ -1016,6 +1022,21 @@ fn pattern_options_ok_leaves_corner_tiles_the_menus_were_not_set_to() {
     confirm(&mut app).unwrap();
     let def = app.run("brush.get", json!({"name": "Plain"})).unwrap();
     assert_eq!(def["inner_source"], json!("none"));
+}
+
+/// The pictures of a brush's art are made again when a plug-in, whose effect the art can hold, is installed or removed.
+#[test]
+fn the_pictures_of_a_brushs_art_follow_the_installed_plugins() {
+    use vectorcraft_plugins::{registry, steady::steady_plugins, wat as tpl};
+    let _steady = steady_plugins();
+    let source = ArtSource::of(app().session.active().unwrap());
+    let (before, id) = (source.picture_revision(), "test.ui.brush.art");
+    let effect = tpl::module(&tpl::manifest(id, "effect", "{}"), tpl::ECHO, "", 1);
+    registry::install_bytes(&wat::parse_str(effect).unwrap()).unwrap();
+    let installed = source.picture_revision();
+    assert!(registry::remove(id));
+    assert_ne!(installed, before, "the plug-in is installed");
+    assert_ne!(source.picture_revision(), installed, "the plug-in is removed");
 }
 
 /// The keys of the rows Options of Selected Object shows for brush type `ty`.

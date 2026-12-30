@@ -689,15 +689,16 @@ impl Interp<'_> {
     /// `s` shown in Type 3 font `font`, glyph by glyph, spaced as `spacing` says.
     fn show_type3(&mut self, font: &DictRef, s: &[u8], spacing: &Spacing) -> Res {
         let start = self.out.drawn.len();
+        let mut kerned = Vec::new();
         for (i, &code) in s.iter().enumerate() {
             let at = self.user_point()?;
             let w = self.type3_glyph(font, Glyph::Code(code), at, true)?;
             let d = spacing.advance(i, i64::from(code), w);
             self.g.cur = Some(self.xf() * (at + d));
-            self.kern(spacing, s, i, at + d)?;
+            self.kern_apart(spacing, s, i, at + d, &mut kerned)?;
         }
         let text: String = s.iter().map(|b| char::from(*b)).filter(|c| !c.is_control()).collect();
-        self.group_glyphs(start, &text);
+        self.group_shown(start, kerned, &text);
         Ok(())
     }
 
@@ -748,6 +749,16 @@ impl Interp<'_> {
         self.end_gsave(depth);
         r?;
         Ok(fm * Point::new(wx, wy) - fm * Point::ZERO)
+    }
+
+    /// The glyphs one show drew since `start` in a group ([`Self::group_glyphs`]), and what `kshow`'s
+    /// procedure drew between them (`kerned`, from [`Self::kern_apart`]) after them, outside it.
+    fn group_shown(&mut self, start: usize, kerned: Vec<Range<usize>>, text: &str) {
+        let before = self.out.drawn.len();
+        let art = self.out.take_runs(start, kerned);
+        self.group_glyphs(start, text);
+        self.out.drawn.extend(art);
+        self.out.regrouped(before);
     }
 
     /// The objects drawn since `start` (one show's glyphs) as one group named `text`, when they
@@ -1450,11 +1461,27 @@ impl Interp<'_> {
             Some(outer) => self.g.font.replace(outer),
             None => self.g.font.clone(),
         };
+        let pending = self.out.swap_merge(None);
+        let before = self.out.drawn.len();
         let r = self.call(p.clone());
+        // Restore the pending path only if the procedure added no objects.
+        let _ = self.out.swap_merge(if self.out.drawn.len() == before { pending } else { None });
         self.kshow_font = outer;
         self.g.font = inner;
         r?;
         Ok(self.user_point()? - pen)
+    }
+
+    /// [`Self::kern`] where glyphs are drawn as art: `kerned` gets where in the objects drawn the
+    /// procedure put its own, for [`Self::group_shown`].
+    fn kern_apart<C: Copy + Into<i64>>(&mut self, spacing: &Spacing, s: &[C], i: usize, pen: Point, kerned: &mut Vec<Range<usize>>) -> Res<Vec2> {
+        let before = self.out.drawn.len();
+        let moved = self.kern(spacing, s, i, pen);
+        let after = self.out.drawn.len();
+        if after > before {
+            kerned.push(before..after);
+        }
+        moved
     }
 
     /// `s` in a font the file carries, drawn from the font's outlines at the current point (one
@@ -1471,6 +1498,7 @@ impl Interp<'_> {
             }
         }
         let start = self.out.drawn.len();
+        let mut kerned = Vec::new();
         let mut text = String::new();
         let mut pen = at;
         for (i, (g, &code)) in glyphs.iter().zip(s).enumerate() {
@@ -1479,7 +1507,7 @@ impl Interp<'_> {
             }
             let d = spacing.advance(i, i64::from(code), f1 * Point::new(g.width, 0.0) - f1 * Point::ZERO);
             // `kshow`'s procedure moves the point as it runs, so its moves are checked as they come.
-            let d = d + self.kern(spacing, s, i, pen + d)?;
+            let d = d + self.kern_apart(spacing, s, i, pen + d, &mut kerned)?;
             pen += d;
             if !(pen.x.is_finite() && pen.y.is_finite()) {
                 return ps_err("undefinedresult", "a show");
@@ -1487,7 +1515,7 @@ impl Interp<'_> {
             text.push(g.ch.unwrap_or('\u{2022}'));
         }
         self.g.cur = Some(self.xf() * pen);
-        self.group_glyphs(start, &text);
+        self.group_shown(start, kerned, &text);
         Ok(())
     }
 
@@ -2572,11 +2600,7 @@ impl Interp<'_> {
             let d = spacing.advance(i, code, w);
             self.g.cur = Some(self.xf() * (at + d));
             // `kshow`'s procedure runs between each two characters with the values of their codes.
-            let before = self.out.drawn.len();
-            self.kern(spacing, &kern, i, at + d)?;
-            if self.out.drawn.len() > before {
-                kerned.push(before..self.out.drawn.len());
-            }
+            self.kern_apart(spacing, &kern, i, at + d, &mut kerned)?;
             if let Some((_, t)) = &g.text {
                 text.push_str(t);
                 continue;
@@ -2593,13 +2617,7 @@ impl Interp<'_> {
         {
             text = name.to_string();
         }
-        // What `kshow`'s procedure draws goes after the type, outside its group.
-        let mut art = Vec::new();
-        for run in kerned.into_iter().rev() {
-            art.splice(0..0, self.out.drawn.drain(run));
-        }
-        self.group_glyphs(start, &text);
-        self.out.drawn.extend(art);
+        self.group_shown(start, kerned, &text);
         Ok(())
     }
 

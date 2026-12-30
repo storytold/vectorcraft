@@ -633,7 +633,7 @@ fn later_reads(key: &str) -> Vec<std::thread::ThreadId> {
 
 /// The files the draft tests read again; `draft-3d-missing` cannot be read. Also those whose key
 /// starts with `later-`, also when a file placed in another shows them, once the gate is open: each
-/// reads as its key, `later-missing` cannot be read, the first read of `later-restored` fails, those
+/// reads as its key, those starting with `later-missing` cannot be read, the first read of `later-restored` fails, those
 /// starting with `later-back-` can be read while [`LATER_BACK`] is set, and `later-holds-back`
 /// places one of them. `read-drawn-files-links` is read again only at `/art/moved.vectorcraft`.
 fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
@@ -644,7 +644,7 @@ fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
     if name.starts_with("later-") {
         LATER_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((name.to_string(), std::thread::current().id()));
         wait_for_gate();
-        let missing = name == "later-missing"
+        let missing = name.starts_with("later-missing")
             || (name == "later-restored" && later_reads(name).len() == 1)
             || (name.starts_with("later-back-") && !LATER_BACK.load(std::sync::atomic::Ordering::SeqCst));
         let bytes = match name {
@@ -3912,6 +3912,94 @@ fn nine_large_bitmaps_on_screen_are_not_made_again() {
     }
 }
 
+/// An 80×40 pixel preview of one color, as fine as the box of [`doc_with`] is drawn, with nothing
+/// else stored of the file.
+fn fine_preview(px: [u8; 4]) -> ImageBlob {
+    let pixels =
+        craft_image_codecs::Image::from_raw(80, 40, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, px.repeat(80 * 40))
+            .expect("an 80×40 image");
+    let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
+    let mut blob = ImageBlob::new("image/png", png.to_vec());
+    blob.proxy = Some(blob.bytes.clone());
+    blob
+}
+
+/// Two documents that store other previews of one file each show their own on screen.
+#[test]
+fn on_screen_each_document_shows_its_own_preview_of_a_file() {
+    let _serial = serial();
+    let key = "own-previews";
+    for color in [[255, 0, 0, 255], [0, 200, 0, 255], [255, 0, 0, 255]] {
+        let mut d = doc_with(key, b"own previews");
+        d.images.insert(key.into(), fine_preview(color));
+        render(&d, true);
+        settle();
+        assert_eq!(render(&d, true).pixel(50, 30), color);
+    }
+    assert_eq!(placed_document::scheduled(key), 2, "a bitmap for each preview");
+}
+
+/// A saved preview stands for its file in the color settings it was made with. In others the file is
+/// read again, though the preview is fine enough, and the preview shows when it can't be.
+#[test]
+fn on_screen_a_file_is_read_again_when_its_preview_shows_other_color_settings() {
+    use vectorcraft_color::cms;
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let settings = [cms::GENERIC_CMYK, cms::DEVICE_CMYK]
+        .map(|cmyk| Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap()));
+    let red = [255, 0, 0, 255];
+    // Both have equal previews: what is known of one is not known of the other file's.
+    for (key, other) in [("later-colors", [0, 0, 255, 255]), ("later-missing-colors", red)] {
+        let mut d = doc_with(key, b"later colors");
+        let blob = fine_preview(red);
+        d.images.insert(key.into(), blob.clone());
+        placed_document::note_preview_colors(key, &blob.bytes, &settings[0]);
+        let shown = |cms: &Arc<cms::Cms>| {
+            cms::with_active(cms.clone(), || {
+                render(&d, true);
+                settle();
+                render(&d, true).pixel(50, 30)
+            })
+        };
+        let before = later_reads(key).len();
+        let first = shown(&settings[0]);
+        assert_eq!(first, red, "{key}: the preview");
+        assert_eq!(later_reads(key).len(), before, "{key}: not read for it");
+        let second = shown(&settings[1]);
+        assert!(later_reads(key).len() > before, "{key}: read in the other settings");
+        assert_eq!(second, other, "{key}: what shows then");
+    }
+}
+
+/// A bitmap made for a caller is not shown to another one, which may read other linked files.
+#[test]
+fn on_screen_callers_that_may_read_other_files_have_bitmaps_of_their_own() {
+    use std::cell::Cell;
+    thread_local! {
+        static CALLER: Cell<u8> = const { Cell::new(0) };
+    }
+    struct Caller(u8);
+    impl vectorcraft_doc::placed_document::ReadScope for Caller {
+        fn same_here(&self) -> bool {
+            self.0 == CALLER.get()
+        }
+    }
+    if !super::in_own_process("tests::placed_document::on_screen_callers_that_may_read_other_files_have_bitmaps_of_their_own") {
+        return;
+    }
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_read_scope(|| Arc::new(Caller(CALLER.get())));
+    let d = doc("caller-bitmaps");
+    let asked = [0, 0, 1, 0, 1].map(|caller| {
+        CALLER.set(caller);
+        render(&d, true);
+        settle();
+        placed_document::scheduled("caller-bitmaps")
+    });
+    assert_eq!(asked, [1, 1, 2, 2, 2]);
+}
+
 /// A bitmap that was not kept (it would have taken the bitmaps past the most they may hold) is
 /// not asked for again: its file draws exactly at that zoom step, at once.
 #[test]
@@ -3920,7 +4008,8 @@ fn a_bitmap_not_kept_draws_exactly_without_being_asked_for() {
     let d = doc("unkept-1");
     render(&d, false);
     // The box is drawn at 2 pixels a point: zoom step 2.
-    placed_document::mark_unkept("unkept-1", 2.0);
+    let NodeKind::PlacedDocument(p) = &d.node(NodeId(50)).unwrap().kind else { panic!("a placed document") };
+    placed_document::mark_unkept(p, &d.images["unkept-1"], 2.0);
     let shown = render(&d, true);
     assert_eq!(&shown.pixel(50, 30)[..3], &[0, 0, 255], "the art, drawn exactly");
     assert_eq!(placed_document::scheduled("unkept-1"), 0, "not asked for");

@@ -17,7 +17,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use craft::behavior::{EditEvent, EditPolicy, Preview};
+use craft::behavior::{EditEvent, EditPolicy, Mixed, Preview};
 use craft::font_manager::picker::{
     FamilySet, FilterLayout, FontFilters, FontPicker, FontPickerSettings, FontPickerStore, FontPreviewSize, FontScript, SampleText,
 };
@@ -249,7 +249,7 @@ fn show_picker(
     app: &mut VectorcraftApp,
     ui: &mut Ui,
     label: impl Into<Label>,
-    family: &str,
+    family: Mixed<String>,
     sample: Option<&str>,
 ) -> craft::font_manager::picker::FontPickerOutput {
     let mut hold = hold(app);
@@ -258,7 +258,7 @@ fn show_picker(
         let PickerHold { settings, filters, document, recently_added, library } = &mut hold;
         let sets = family_sets(document.as_deref(), recently_added, library);
         let samples = sample_texts(sample);
-        family_picker(label, Bind::given(family.to_owned()), Bind::bound(settings), Bind::bound(filters), &sets)
+        family_picker(label, Bind::given(family), Bind::bound(settings), Bind::bound(filters), &sets)
             .filter_layout(FilterLayout::Chips)
             .sample_texts(&samples)
             .show(ui)
@@ -280,12 +280,14 @@ fn sample_texts(selected: Option<&str>) -> Vec<SampleText<'_>> {
         .collect()
 }
 
-/// The font family picker and the font style select of the selected text (Character and Properties
-/// panels, Control bar, Contextual Task Bar), applying what they pick.
+/// The font family picker and the font style select of the Control bar and the Contextual Task Bar, applying what they
+/// pick to the selected or edited type, or to new type. They show a mixed value where the frames of an empty story
+/// selected whole differ ([`crate::panels::character::shown_font`]).
 pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(s) = crate::panels::character::font_field_style(app) else { return };
+    let (family, face) = crate::panels::character::shown_font(app, &s);
     let sample = sample_text(app);
-    let out = show_picker(app, ui, tl!("Font Family"), &s.font_family, sample.as_deref());
+    let out = show_picker(app, ui, tl!("Font Family"), family.clone().map_or(Mixed::Mixed, Mixed::Same), sample.as_deref());
     if out.picked.is_some() && crate::panels::character::check_panel_preview_text_range(app).is_err() {
         return;
     }
@@ -300,30 +302,44 @@ pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !applied && let (Some(family), Some(style)) = (out.picked, style) {
         apply_font(app, &family, Some(&style), Live::Released);
     }
-    let styles = FontDb::global().styles(&s.font_family);
+    let styles = crate::panels::character::style_choices(app, &s);
     let entries: Vec<Entry<String>> = styles.iter().map(|name| Entry::new(name.clone(), name.clone())).collect();
-    let mut shown = s.font_style.clone();
-    let select = Select::new(tl!("Style"), Bind::bound(&mut shown).policy(EditPolicy::OnCommit), &entries);
+    let mut shown = face.clone().map_or(Mixed::Mixed, Mixed::Same);
+    let select = Select::new(tl!("Style"), Bind::bound_mixed(&mut shown).policy(EditPolicy::OnCommit), &entries);
     let mut preview = Preview::Unchanged;
     let select = if app.session.prefs.font_preview { select.hover_preview(&mut preview) } else { select };
     let out = select.show(ui);
-    if shown != s.font_style && crate::panels::character::check_panel_preview_text_range(app).is_err() {
+    let picked = match shown {
+        Mixed::Same(style) if face.as_ref() != Some(&style) => Some(style),
+        _ => None,
+    };
+    if picked.is_some() && crate::panels::character::check_panel_preview_text_range(app).is_err() {
         return;
     }
     // This field applies a choice when its bound style changes. The current row ends any other preview.
     let preview = match preview {
-        Preview::Shows(style) if style == s.font_style => Preview::Ended,
+        Preview::Shows(style) if face.as_ref() == Some(&style) => Preview::Ended,
         preview => preview,
     };
-    apply_style_preview(app, out.response.id, preview.map(|style| json!({"font": s.font_family, "style": style})));
-    if shown != s.font_style {
-        apply_font(app, &s.font_family, Some(&shown), Live::Released);
+    // A style chosen while the families differ leaves each frame its family.
+    let params = |style: String| match &family {
+        Some(family) => font_properties(family, Some(&style)),
+        None => json!({"style": style}),
+    };
+    apply_style_preview(app, out.response.id, preview.map(params));
+    if let Some(style) = picked {
+        apply_properties(app, params(style), Live::Released);
     }
 }
 
 /// Sets `family` (and `style`, else the closest the family has) on the text the font fields act on, in
 /// the phase of the gesture.
 pub(crate) fn apply_font(app: &mut VectorcraftApp, family: &str, style: Option<&str>, phase: Live) {
+    apply_properties(app, font_properties(family, style), phase);
+}
+
+/// Sets the font settings `p` on the text the font fields act on, in the phase of the gesture.
+fn apply_properties(app: &mut VectorcraftApp, p: serde_json::Value, phase: Live) {
     if phase == Live::Released {
         if crate::panels::character::check_panel_preview_text_range(app).is_err() || crate::panels::character::text_editing_kept(app).is_err() {
             return;
@@ -335,7 +351,7 @@ pub(crate) fn apply_font(app: &mut VectorcraftApp, family: &str, style: Option<&
         // runs no preview either.
         app.begin_interaction(PREVIEW_LABEL).ok();
     }
-    let Some((cmd, params)) = style_command(app, font_properties(family, style)) else {
+    let Some((cmd, params)) = style_command(app, p) else {
         app.status(vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME);
         return;
     };

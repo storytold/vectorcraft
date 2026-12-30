@@ -192,6 +192,22 @@ fn a_line_whose_order_is_not_certain_keeps_the_files_glyphs() {
     }
 }
 
+/// The test font has no dotted circle, so type of a vowel sign with no Ka before it draws the file's
+/// glyphs in their places. A sign and the Ka after it are read in reading order all the same. A sign
+/// alone, or two signs before one Ka, keep the file's glyphs, with the note.
+#[test]
+fn a_line_that_starts_with_a_sign_is_not_type_in_the_order_drawn() {
+    let report = open(&page(&[SIGN_I, KA], None));
+    assert_eq!(texts(&report.document), [format!("{KA}{SIGN_I}")]);
+    assert_eq!(outlines(&report.document), 0);
+    for drawn in [vec![SIGN_I], vec![SIGN_I, SIGN_I, KA]] {
+        let report = open(&page(&drawn, None));
+        assert_eq!(texts(&report.document), [""; 0], "{drawn:?}");
+        assert_eq!(outlines(&report.document), 1, "{drawn:?}");
+        assert!(report.warnings.iter().any(|w| w == RESHAPED_TEXT_NOTE), "{:?}", report.warnings);
+    }
+}
+
 /// A line whose reading order is certain keeps the file's glyphs, with the note, when type in that
 /// order would draw them in other places: here the file sets the Ka after its vowel sign more than
 /// 10 pt further on than the font does, and the type of one syllable keeps the two together.

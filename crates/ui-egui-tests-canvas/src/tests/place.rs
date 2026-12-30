@@ -876,6 +876,74 @@ fn the_crop_box_steps_by_the_units_own_step_with_the_preference_on() {
     }
 }
 
+/// A resolution typed above the image's own is held to it and the status bar shows the range; Escape puts back the
+/// resolution an edit began from, and one set from outside during the edit stays; and the status bar shows why an image
+/// of less than 1 ppi takes no resolution.
+#[test]
+fn the_crop_resolution_field_reports_a_value_it_cannot_set() {
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::env::Env;
+    use craft::ui::text::TextWords;
+    use egui::{Key, Modifiers};
+    let dir = Folder::new("ui-place-crop-ppi");
+    let bar_over = |scale: f64, link: bool| {
+        let mut app = app();
+        app.run("file.place", json!({"path": dir.file("crop.png", &png(10, 5, 72.0)), "link": link})).unwrap();
+        app.run("object.scale", json!({"sx": scale})).unwrap();
+        app.run("ui.cropImage", json!({})).unwrap();
+        let mut bar = super::panel_harness::Panel::new(app, crate::toolbar::control_bar_options);
+        bar.room(vec2(1600.0, 200.0));
+        bar
+    };
+    let mut bar = bar_over(100.0, false);
+    let ppi = |bar: &super::panel_harness::Panel| bar.app().session.tool_options()["ppi"].clone();
+    bar.app().status("");
+    bar.type_into("Resolution", "36");
+    assert_eq!(ppi(&bar), json!(36.0));
+    assert_eq!(bar.app().ui.status, "", "a resolution in the range has no message");
+    bar.type_into("Resolution", "500");
+    let limit = ppi(&bar).as_f64().unwrap();
+    assert!((limit - 72.0).abs() < 1e-6, "{limit}");
+    let env = Env::of_root(bar.ctx());
+    let number = |value| env.units().number(value, 0..=2);
+    let expected = env.words::<TextWords>().range_number.fill(&[("low", &number(1.0)), ("high", &number(72.0))]);
+    assert_eq!(bar.app().ui.status, expected);
+
+    // The image's own resolution chosen, then none chosen.
+    for before in [json!(limit), Value::Null] {
+        bar.app().run("tool.setOption", json!({"key": "ppi", "value": before})).unwrap();
+        bar.click_role("Resolution", Role::SPIN_BUTTON);
+        bar.key(Key::A, Modifiers::COMMAND);
+        bar.type_text("20");
+        assert_eq!(ppi(&bar), json!(20.0), "the resolution follows the typing");
+        bar.key(Key::Escape, Modifiers::NONE);
+        bar.frame();
+        assert_eq!(ppi(&bar), before, "Escape puts it back");
+    }
+    bar.click_role("Resolution", Role::SPIN_BUTTON);
+    bar.key(Key::A, Modifiers::COMMAND);
+    bar.type_text("20");
+    bar.app().run("tool.setOption", json!({"key": "ppi", "value": 50})).unwrap();
+    bar.frame();
+    assert_eq!(ppi(&bar), json!(50.0), "a resolution set from outside during the edit stays");
+
+    // A linked image of 600 ppi can be cropped to 300 at most.
+    let mut bar = bar_over(12.0, true);
+    bar.frame();
+    let shown = bar.numeric_role("Resolution", Role::SPIN_BUTTON).and_then(|n| n.value).unwrap();
+    assert!((shown - 600.0).abs() < 1e-6, "its own resolution shows as it is: {shown}");
+    bar.type_into("Resolution", "400");
+    assert_eq!(ppi(&bar), json!(300.0));
+    let expected = env.words::<TextWords>().range_number.fill(&[("low", &number(1.0)), ("high", &number(300.0))]);
+    assert_eq!(bar.app().ui.status, expected);
+
+    // A pixel 144 points wide: half a pixel per inch.
+    let mut bar = bar_over(14400.0, false);
+    bar.type_into("Resolution", "5");
+    assert!(ppi(&bar).is_null());
+    assert_eq!(bar.app().ui.status, "`ppi` can't be more than 0.5 for this image");
+}
+
 /// Crop Image's Apply and Object › Rasterize say in the status bar when the image couldn't be
 /// decoded, as raster exports do.
 #[test]

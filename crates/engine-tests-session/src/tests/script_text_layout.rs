@@ -329,6 +329,14 @@ fn a_spacing_past_the_limit_takes_its_own_value_back() {
     assert_eq!(numbers(&mut s, &format!("{FRAME} vc.log([t.spacing]);")), [1500.0]);
     no_step(&mut s, &format!("{FRAME} t.spacing = t.spacing;"));
     refused(&mut s, &format!("{FRAME} t.spacing = 1400;"), "spacing must be -1000 to 1000");
+    for spacing in [1400, 1500] {
+        let params = json!({"ids": [id.0], "spacing": spacing, "effect": "skew"});
+        let e = s.execute("type.pathOptions", &params).unwrap_err().to_string();
+        assert!(e.contains(&format!("`spacing` must be from -1000 to 1000, not {spacing}")), "{e}");
+    }
+    s.execute("type.pathOptions", &json!({"ids": [id.0], "effect": "skew"})).unwrap();
+    let t = type_of(&s, id);
+    assert_eq!((t.path_effect.id(), t.path_spacing), ("skew", 1500.0));
 }
 
 /// A curve's T value is its own parameter, which is not the share of its length.

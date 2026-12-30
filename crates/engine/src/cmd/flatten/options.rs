@@ -22,7 +22,7 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     // A call that fails on its params leaves the typing in progress.
     switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
     let targets = target_roots(s, p)?;
-    if targets.roots.is_empty() && see_through_clip_layers(&s.doc()?.doc, &targets.clip_layers, &o)?.is_empty() {
+    if targets.roots.is_empty() && see_through_clip_layers(&s.doc()?.doc, &targets.clip_layers, &o, None)?.is_empty() {
         return Err(EngineError::Other(SELECT_OBJECTS.into()));
     }
     // The plan is made of the document with the typed text, which the edit applies it to.
@@ -63,7 +63,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
     (o.in_layers, o.whole_effects) = (true, true);
     let mut src = s.doc()?.doc.clone();
     o.target_clip_layers = clip_layers;
-    let clip_layers = flattened_clip_layers(&src, &o.target_clip_layers, &named, &o)?;
+    let clip_layers = flattened_clip_layers(&src, &o.target_clip_layers, &named, &o, None)?;
     let mut roots = named.clone();
     if !clip_layers.is_empty() {
         let groups;

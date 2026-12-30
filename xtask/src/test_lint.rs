@@ -156,7 +156,8 @@
 //! - `shared-folder`: two tests of a file that use one folder under the system temporary folder,
 //!   when one of them removes it ([`shared_process`]).
 //! - `shared-color`: a unit test that assigns a document color profile or changes Color Settings in
-//!   the process it shares with the crate's other tests ([`shared_process`]).
+//!   the process it shares with the crate's other tests, itself or through a function of its file
+//!   ([`shared_process`]).
 //! - `document-date`: a comparison of two whole documents that `file.new` dates from the clock, which
 //!   differ when a second passes between them ([`document_date`]).
 //! - `export-date`: a comparison of two whole PDF, EPS or AI exports that hold the clock's
@@ -182,6 +183,8 @@
 //!   every command refuses, or to an effect that does not take it ([`command_params`]).
 //!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
 //!   of a command reads and its text does not list ([`command_reads`]).
+//! - `unread-params`: a command of the engine whose params text cannot be read, so no parameter given to
+//!   it is checked ([`unread_params`]). `cargo xtask command-params` reports each hit of the workspace.
 //! - `unknown-command`: a command run by an id that no command has, when the run has to succeed or its
 //!   refusal is dropped ([`unknown_command`]). `cargo xtask command-params` reports each hit of the
 //!   workspace.
@@ -269,9 +272,18 @@
 //! - `uncut-outline`: a tool or a command that takes the outline of a path without the clipping masks
 //!   around it ([`uncut_outline`]).
 //!
-//! One more rule reads code that ships, for memory:
+//! `clamped-param` also reads code that ships: a command param outside its range that is moved into it,
+//! so the command does something other than it was asked and gives no error ([`clamped_param`]).
+//!
+//! Two more rules read code that ships, for memory:
 //! - `copied-file`: all the bytes of a `&[u8]` parameter or of a `bytes` field, copied into a new `Arc`, a
 //!   dialog's file or, with `.into()`, another type that shares them ([`copied_file`]).
+//! - `kept-renderer`: a renderer in a `static` that is no `KeptRenderer`, so it keeps the objects of
+//!   documents that are closed ([`kept_renderer`]).
+//!
+//! `cleared-cache` also reads code that ships, for work that every frame repeats: a cache of textures that is
+//! emptied when it is full, so a window with more pictures than its limit makes them all again
+//! ([`cleared_cache`]).
 //!
 //! One rule reads code that ships, for a panic that only a busy system shows:
 //! - `thread-spawn`: a thread started with `std::thread::spawn` or `Scope::spawn`, which panic when the
@@ -279,6 +291,10 @@
 //!
 //! `dropped-refusal` also reads code that ships: a click in the desktop app that drops the error of the
 //! command it runs, so nothing tells the user why no dialog opens ([`dropped_refusal`]).
+//!
+//! Two more rules read the dialogs and panels that ship: `unchecked-row`, a dialog row that the app draws and that
+//! keeps any value set from outside ([`unchecked_row`]), and `dropped-range`, a number field whose range message or
+//! unread text the code drops ([`dropped_range`]).
 //!
 //! `ignored-type` also reads code that ships: a command param of another type that counts as left out,
 //! so the command runs with its default and gives no error ([`ignored_type`]).
@@ -328,10 +344,10 @@
 //! directly with a list, whichever lines a change has ([`direct_files`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
-//! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
-//! or a test function.
+//! `benches` folder, `crates/testkit` or `crates/testkit-core`), an item under `#[cfg(test)]` or
+//! `#[cfg(all(test, …))]`, or a test function.
 //!
-//! An asserting helper is a function or macro in the crate's test code (or in `crates/testkit`)
+//! An asserting helper is a function or macro in the crate's test code (or in one of those two)
 //! that asserts, panics or calls one that does (every one of that name, when there are several),
 //! or a call whose name starts with `assert`, `check`, `verify`, `ensure` or `expect_`.
 //!
@@ -359,6 +375,8 @@ use std::process::{Command, Stdio};
 mod bare_refusal;
 mod cache_key;
 pub mod catalog_rows;
+mod clamped_param;
+mod cleared_cache;
 mod clock_step;
 mod color_presence;
 mod command_params;
@@ -377,6 +395,7 @@ mod double_borrow;
 mod dropped_frame;
 mod dropped_notes;
 mod dropped_parse;
+mod dropped_range;
 mod dropped_refusal;
 mod effect_params;
 mod empty_maximum;
@@ -398,6 +417,7 @@ pub mod icons;
 mod idle_frame;
 mod ignored_type;
 mod inexact_turn;
+mod kept_renderer;
 mod last_by_name;
 mod link_time;
 mod loaded;
@@ -440,11 +460,13 @@ mod thread_spawn;
 mod timed_gate;
 mod types;
 mod unbounded_wait;
+mod unchecked_row;
 mod uncut_outline;
 mod unheld_answer;
 mod unknown_command;
 mod unpainted_bounds;
 mod unpainted_stroke;
+mod unread_params;
 mod unseeded_random;
 mod unseen_move;
 mod value_skip;
@@ -537,6 +559,7 @@ pub enum Rule {
     UnseenMove,
     CacheKey,
     UnlistedParam,
+    UnreadParams,
     UnknownCommand,
     SessionFonts,
     BareRefusal,
@@ -550,6 +573,7 @@ pub enum Rule {
     TimedGate,
     FixedBytes,
     DroppedParse,
+    ClampedParam,
     MessageBorrow,
     DoubleBorrow,
     DroppedFrame,
@@ -577,16 +601,20 @@ pub enum Rule {
     UncutOutline,
     UnseededRandom,
     CopiedFile,
+    KeptRenderer,
     ThreadSpawn,
     DroppedRefusal,
     IgnoredType,
     RandomSource,
+    UncheckedRow,
+    DroppedRange,
     PathSlash,
     LostSetting,
     ParamInEdit,
     DroppedNotes,
     ForeignHref,
     EnglishLabel,
+    ClearedCache,
     IdleFrame,
     ComplexType,
     FixedChunks,
@@ -638,6 +666,7 @@ impl Rule {
         Rule::UnseenMove,
         Rule::CacheKey,
         Rule::UnlistedParam,
+        Rule::UnreadParams,
         Rule::UnknownCommand,
         Rule::SessionFonts,
         Rule::BareRefusal,
@@ -651,6 +680,7 @@ impl Rule {
         Rule::TimedGate,
         Rule::FixedBytes,
         Rule::DroppedParse,
+        Rule::ClampedParam,
         Rule::MessageBorrow,
         Rule::DoubleBorrow,
         Rule::DroppedFrame,
@@ -678,16 +708,20 @@ impl Rule {
         Rule::UncutOutline,
         Rule::UnseededRandom,
         Rule::CopiedFile,
+        Rule::KeptRenderer,
         Rule::ThreadSpawn,
         Rule::DroppedRefusal,
         Rule::IgnoredType,
         Rule::RandomSource,
+        Rule::UncheckedRow,
+        Rule::DroppedRange,
         Rule::PathSlash,
         Rule::LostSetting,
         Rule::ParamInEdit,
         Rule::DroppedNotes,
         Rule::ForeignHref,
         Rule::EnglishLabel,
+        Rule::ClearedCache,
         Rule::IdleFrame,
         Rule::ComplexType,
         Rule::FixedChunks,
@@ -739,6 +773,7 @@ impl Rule {
             Rule::UnseenMove => "unseen-move",
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
+            Rule::UnreadParams => "unread-params",
             Rule::UnknownCommand => "unknown-command",
             Rule::SessionFonts => "session-fonts",
             Rule::BareRefusal => "bare-refusal",
@@ -752,6 +787,7 @@ impl Rule {
             Rule::TimedGate => "timed-gate",
             Rule::FixedBytes => "fixed-bytes",
             Rule::DroppedParse => "dropped-parse",
+            Rule::ClampedParam => "clamped-param",
             Rule::MessageBorrow => "message-borrow",
             Rule::DoubleBorrow => "double-borrow",
             Rule::DroppedFrame => "dropped-frame",
@@ -779,16 +815,20 @@ impl Rule {
             Rule::UncutOutline => "uncut-outline",
             Rule::UnseededRandom => "unseeded-random",
             Rule::CopiedFile => "copied-file",
+            Rule::KeptRenderer => "kept-renderer",
             Rule::ThreadSpawn => "thread-spawn",
             Rule::DroppedRefusal => "dropped-refusal",
             Rule::IgnoredType => "ignored-type",
             Rule::RandomSource => "random-source",
+            Rule::UncheckedRow => "unchecked-row",
+            Rule::DroppedRange => "dropped-range",
             Rule::PathSlash => "path-slash",
             Rule::LostSetting => "lost-setting",
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedNotes => "dropped-notes",
             Rule::ForeignHref => "foreign-href",
             Rule::EnglishLabel => "english-label",
+            Rule::ClearedCache => "cleared-cache",
             Rule::IdleFrame => "idle-frame",
             Rule::ComplexType => "complex-type",
             Rule::FixedChunks => "fixed-chunks",
@@ -883,6 +923,9 @@ impl Rule {
             Rule::UnlistedParam => {
                 "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
             }
+            Rule::UnreadParams => {
+                "start the text with the `{…}` of the parameters and each entry in it with a key, and put a note that has a comma between brackets: `{ids? (two or more objects, in any order)}`. The app does not check the parameters of a command whose text cannot be read"
+            }
             Rule::UnknownCommand => {
                 "use the id that a `cmd!(…)` of `crates/engine/src` declares; in a test of the refusal, check the error with `unwrap_err()`"
             }
@@ -913,6 +956,9 @@ impl Rule {
             Rule::FixedBytes => "compute the bound from `size_of`, or compare with what an unchanged copy keeps: a new field changes the count",
             Rule::DroppedParse => {
                 "`unwrap` the parse of each value, after leaving out what is no value by what it is (an empty part, another operator): a value written wrong otherwise disappears"
+            }
+            Rule::ClampedParam => {
+                "read the param with `number_in(p, key, default, (lo, hi), C)?`, or check the number with `in_range(n, key, (lo, hi), C)?`; with only a least value, use `number_at_least(p, key, default, lo, C)?` or `at_least(n, key, lo, C)?`. They give an error for a number outside the range. When the params text says that the nearest end counts, say so in an allow comment"
             }
             Rule::MessageBorrow => {
                 "bind the compared value to a local before the assertion: `assert_eq!` holds the temporary values of its operands until the message is written"
@@ -995,6 +1041,11 @@ impl Rule {
             Rule::CopiedFile => {
                 "take the file as an `&Arc<Vec<u8>>`, share it with `Arc::clone`, and let the callers pass the `Arc` they hold: a copy keeps a large file in memory twice. Store an `Arc<Vec<u8>>` in types that hold the bytes. If the bytes are few, or no caller holds an `Arc`, say so in an allow comment"
             }
+            Rule::KeptRenderer => {
+                "keep it as a `vectorcraft_render::KeptRenderer` in a `thread_local!`: `release_kept_renderers` empties the ones on the interface's \
+                 thread when a document closes, and another thread has to release its own. If it never draws a part of a document, say so in an \
+                 allow comment"
+            }
             Rule::ThreadSpawn => {
                 "start the thread with `std::thread::Builder::new().spawn(…)`, or `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on this thread, or report that it cannot be done"
             }
@@ -1006,6 +1057,12 @@ impl Rule {
             }
             Rule::RandomSource => {
                 "take the value from `getrandom::fill` or `getrandom::u64`, and give the caller the error when the system has no random numbers"
+            }
+            Rule::UncheckedRow => {
+                "add `.on_set(rule)`: the rule converts the value that `ui.dialog.set` gives and stores it, or returns `FieldRefusal::Rejects(&value).message(key)`. `dialogs::set_rules` has rules for a number in a range, a whole number, a check box and a list of choices. If OK or the command refuses a wrong value itself, say so in an allow comment"
+            }
+            Rule::DroppedRange => {
+                "keep the whole output of the field: show its `out_of_range` message, as `range_message` in `panels/properties/tool_rows.rs` does, and in a `Param::custom` row call `cx.unparsed(typed.edit.unparsed)`"
             }
             Rule::ParamInEdit => {
                 "read and check the param before the edit, and use the value inside it: the edit ends typing in progress first, so a param refused inside it leaves the typing as an undo step of its own"
@@ -1022,6 +1079,9 @@ impl Rule {
             }
             Rule::EnglishLabel => {
                 "translate the text where it is shown, as in `Entry::new(mode, tl!(mode.label()))`: the `label()` of a type outside the interface is English. If the names are the same in every language, say so in an allow comment"
+            }
+            Rule::ClearedCache => {
+                "keep the pictures in a `craft_ui::primitives::TextureStore`, or remove only the entries that this frame has not drawn: a window that shows more pictures than the limit makes all of them again on each frame"
             }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
             Rule::ComplexType => {
@@ -1102,6 +1162,8 @@ pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
     pub ci_env: HashSet<String>,
     pub module_cfgs: HashMap<String, Vec<String>>,
+    /// Files loaded through an include or a module path override.
+    pub alternate_modules: HashSet<String>,
     pub sections: HashMap<String, HashMap<String, Option<bool>>>,
     pub params: command_params::Known,
     pub threads: thread_limit::Threads,
@@ -1138,8 +1200,10 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-notes`,
-/// `foreign-href` and `english-label`, which read the code that ships too.
+/// `uncut-outline`, `kept-renderer`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`,
+/// `dropped-notes`, `foreign-href` and `english-label`, and of `cleared-cache` when the function starts to
+/// make textures, which read the code that ships too, and of `unchecked-row` and `dropped-range`, whose
+/// hit is on the row or the field while a later call or statement can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1150,14 +1214,18 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::RefusedBoolean
             | Rule::UncutOutline
             | Rule::CopiedFile
+            | Rule::KeptRenderer
             | Rule::ThreadSpawn
             | Rule::RandomSource
+            | Rule::UncheckedRow
+            | Rule::DroppedRange
             | Rule::PathSlash
             | Rule::LostSetting
             | Rule::ParamInEdit
             | Rule::DroppedNotes
             | Rule::ForeignHref
             | Rule::EnglishLabel
+            | Rule::ClearedCache
             | Rule::IdleFrame
     )
 }
@@ -1187,9 +1255,9 @@ fn was_reported(hit: &Hit, origin: Option<&Origin>, base: &HashMap<String, Optio
     let Some(Origin { path, lines: (first, last), moved }) = origin else { return false };
     let Some(Some(hits)) = base.get(path) else { return true };
     let lines = *first..=*last;
-    // The note names the parameter, of which one line can give several, or the bytes that are copied: a
-    // local can start to borrow another field.
-    let named = matches!(hit.rule, Rule::UnlistedParam | Rule::MissingParam | Rule::CopiedFile);
+    // The note names the parameter, of which one line can give several, the command, of which one use of a
+    // macro can declare several, or the bytes that are copied: a local can start to borrow another field.
+    let named = matches!(hit.rule, Rule::UnlistedParam | Rule::MissingParam | Rule::UnreadParams | Rule::CopiedFile);
     let same = |h: &Hit| h.rule == hit.rule && (*moved || h.column == hit.column) && (!named || h.note == hit.note);
     // `plugin-time` gives one hit for all the places of a file, which its gates cover.
     let is_there = |h: &Hit| lines.contains(&h.line) || (h.rule == Rule::PluginTime && h.gates.iter().any(|l| lines.contains(l)));
@@ -1231,7 +1299,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let (sections, threads) = (section_name::titles(&sources), thread_limit::threads(&sources));
         let messages = copied_message::messages(&sources, &module_cfgs);
         let short_crates = plugin_time::short_crates(&files.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads, messages, short_crates, lints_off };
+        let alternate_modules = alternate_modules(&overrides, sources.iter().map(|(p, s)| (p.as_str(), s.as_str())));
+        let helpers = asserting_helpers(&sources);
+        let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, lints_off };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
         hits.extend(unloaded);
@@ -1299,7 +1369,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     // The changed lines without the code that moved, which counts when the lint did not report it at
     // its old place, as do the lines next to a place that code has left.
     let edited = changed_in(root, &diff, &read_verbatim, &|p, line| moves.is_gone(p, line));
-    let crates: BTreeSet<String> = changed.keys().map(|p| crate_of(p)).chain([TESTKIT.to_owned()]).collect();
+    let crates: BTreeSet<String> = changed.keys().map(|p| crate_of(p)).chain(TESTKITS.map(str::to_owned)).collect();
     let engine_tests = crates.iter().any(|c| c.starts_with(ENGINE_TEST_CRATES));
     let interface_tests = crates.iter().any(|c| c.starts_with(INTERFACE_TEST_CRATES));
     let shared = |p: &str| (engine_tests && is_engine_test_helper(p)) || (interface_tests && crate_of(p) == INTERFACE_CRATE);
@@ -1342,8 +1412,9 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
     let messages = copied_message::messages(&beside, &self::module_cfgs(&copied_message::holders(&beside), &read_work, &overrides));
     let short_crates = plugin_time::short_crates(&gated.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
-    let lints_off = lints_off.clone();
-    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads, messages, short_crates, lints_off };
+    let alternate_modules = discover_alternate_modules(root, None, &read_work, &overrides);
+    let (helpers, lints_off) = (asserting_helpers(&beside), lints_off.clone());
+    let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, lints_off };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off, moves from report-only to failing, or gains a `plugin-time` hit.
     // The files that code moved out of can be gone from the work tree.
@@ -1355,6 +1426,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         helpers: ctx.helpers.clone(),
         ci_env: ctx.ci_env.clone(),
         module_cfgs: base_cfgs,
+        alternate_modules: discover_alternate_modules(root, Some(base), &read_base, &base_overrides),
         short_crates: plugin_time::short_crates(&base_crates, &read_base),
         lints_off: ctx.lints_off.clone(),
         ..Ctx::default()
@@ -1446,9 +1518,9 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let base_ctx = if asked.iter().all(|(_, hit)| counts_unchanged(hit) || hit.rule == Rule::NeverRun) {
         base_ctx
     } else {
-        // Only the crates that a hit was in, the test kit and the helpers that every engine test can call.
+        // Only the crates that a hit was in, the test kits and the helpers that every engine test can call.
         let crates: BTreeSet<String> =
-            asked.iter().filter_map(|(origin, _)| Some(crate_of(&origin.as_ref()?.path))).chain([TESTKIT.to_owned()]).collect();
+            asked.iter().filter_map(|(origin, _)| Some(crate_of(&origin.as_ref()?.path))).chain(TESTKITS.map(str::to_owned)).collect();
         let is_read = |path: &str| crates.contains(&crate_of(path)) || is_engine_test_helper(path);
         let kept = beside.into_iter().filter(|(path, _)| is_read(path) && !changed.contains_key(path));
         let before = changed.keys().filter(|path| is_read(path)).filter_map(|path| Some((path.clone(), read_verbatim(path)?)));
@@ -3393,7 +3465,7 @@ fn checks_itself(m: &[u8], from: usize, to: usize) -> bool {
 }
 
 /// `tests.rs`, `tests_*.rs`, `*_tests.rs`, files in a `tests` or `benches` folder,
-/// `crates/testkit`, the engine's test crates with their helpers ([`ENGINE_TEST_CRATES`]), and the
+/// the [`TESTKITS`], the engine's test crates with their helpers ([`ENGINE_TEST_CRATES`]), and the
 /// interface's test crates and harness ([`INTERFACE_TEST_CRATES`], [`INTERFACE_HARNESS`]).
 fn is_test_file(path: &str) -> bool {
     let mut parts = path.split('/').rev();
@@ -3402,7 +3474,7 @@ fn is_test_file(path: &str) -> bool {
         || file.starts_with("tests_")
         || file.ends_with("_tests.rs")
         || parts.any(|d| d == "tests" || d == "benches")
-        || path.starts_with("crates/testkit/")
+        || TESTKITS.contains(&crate_of(path).as_str())
         || path.starts_with(ENGINE_TEST_CRATES)
         || path.starts_with(INTERFACE_HARNESS)
         || path.starts_with(INTERFACE_TEST_CRATES)
@@ -3473,7 +3545,7 @@ fn in_regions(regions: &[(usize, usize)], pos: usize) -> bool {
 type Def = (String, bool, Vec<String>);
 
 /// For each crate of `files` ([`crate_of`]), the names of the functions and macros in its test
-/// code, or in `crates/testkit`'s, that assert, panic or call one that does. Each file of `files`
+/// code, or in the [`TESTKITS`]', that assert, panic or call one that does. Each file of `files`
 /// also gets an entry under its path ([`helpers_for`]): a call in a top-level test reaches the
 /// function of that name the file defines only when all its definitions are at the file's top
 /// level and the file does not call that name with a path. Other names keep the crate's verdict.
@@ -3530,15 +3602,18 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
         defs.entry(crate_of(path)).or_default().extend(own.iter().cloned());
     }
     // `wait_until` panics when a wait takes too long, which checks nothing about the result.
-    let mut testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
-    testkit.retain(|(name, ..)| name != "wait_until");
+    let testkits = TESTKITS.map(|kit| {
+        let mut own = defs.get(kit).cloned().unwrap_or_default();
+        own.retain(|(name, ..)| name != "wait_until");
+        (kit, own)
+    });
     let engine = defs.get(ENGINE_TEST_SUPPORT).cloned().unwrap_or_default();
     let harness: Vec<Def> =
         by_file.iter().filter(|(path, ..)| path.starts_with(INTERFACE_HARNESS)).flat_map(|(_, own, _)| own.iter().cloned()).collect();
     let mut out: HashMap<String, HashSet<String>> = defs
         .iter()
         .map(|(krate, own)| {
-            let testkit = if krate == TESTKIT { &[][..] } else { &testkit[..] };
+            let testkit = testkits.iter().filter(|(kit, _)| kit != krate).flat_map(|(_, defs)| defs);
             let shared = match krate.as_str() {
                 k if k.starts_with(INTERFACE_TEST_CRATES) => &harness[..],
                 k if k.starts_with(ENGINE_TEST_CRATES) => &engine[..],
@@ -3638,8 +3713,9 @@ fn brace_depths(m: &[u8]) -> Vec<usize> {
         .collect()
 }
 
-/// The crate whose test helpers every crate can call.
-const TESTKIT: &str = "crates/testkit";
+/// The crates whose test helpers every crate can call: those that work on a session, and those that
+/// do not need the engine.
+const TESTKITS: [&str; 2] = ["crates/testkit", "crates/testkit-core"];
 
 /// The start of the paths of the crates that hold only the engine's tests
 /// (`crates/engine-tests-*`) and of the crate with the helpers they share
@@ -3761,6 +3837,7 @@ fn definition(m: &[u8], at: usize) -> Option<Def> {
 /// The source, its masked copy and its tests.
 struct File<'a> {
     path: &'a str,
+    alternate_module: bool,
     src: &'a [u8],
     m: Vec<u8>,
     /// The brace depth before each byte of [`File::m`] ([`brace_depths`]).
@@ -3784,7 +3861,7 @@ impl<'a> File<'a> {
         let regions = test_regions(path, &m, &tests);
         let exec = executed(&m, &tests);
         let cfgs = cfg_spans(&m, src.as_bytes());
-        File { path, src: src.as_bytes(), m, depths, exec, lines: Lines::new(src), tests, regions, cfgs }
+        File { path, alternate_module: false, src: src.as_bytes(), m, depths, exec, lines: Lines::new(src), tests, regions, cfgs }
     }
 
     fn hit(&self, at: usize, rule: Rule, test: &str, note: String) -> Hit {
@@ -3819,7 +3896,12 @@ impl<'a> File<'a> {
 
 /// Every hit in one file, exemptions applied.
 pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
-    let file = File::new(path, src);
+    let mut file = File::new(path, src);
+    file.alternate_module = ctx.alternate_modules.contains(path)
+        || path.match_indices('/').any(|(end, _)| {
+            let dir = &path[..end];
+            ctx.alternate_modules.contains(&format!("{dir}.rs")) || ctx.alternate_modules.contains(&format!("{dir}/mod.rs"))
+        });
     let allows = allows(src, &file.m);
     let mut hits: Vec<Hit> = file.tests.iter().flat_map(|t| test_hits(&file, t, ctx)).collect();
     hits.extend(ignore_hits(&file));
@@ -3847,6 +3929,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(unseen_move::hits(&file));
     hits.extend(cache_key::hits(&file));
     hits.extend(command_params::hits(&file, &ctx.params));
+    hits.extend(unread_params::hits(&file));
     hits.extend(session_fonts::hits(&file));
     hits.extend(bare_refusal::hits(&file));
     hits.extend(set_compare::hits(&file));
@@ -3859,6 +3942,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(timed_gate::hits(&file));
     hits.extend(fixed_bytes::hits(&file));
     hits.extend(dropped_parse::hits(&file));
+    hits.extend(clamped_param::hits(&file, inherited_cfgs));
     hits.extend(message_borrow::hits(&file));
     hits.extend(double_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
@@ -3886,16 +3970,20 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(uncut_outline::hits(&file, inherited_cfgs));
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     hits.extend(copied_file::hits(&file, inherited_cfgs));
+    hits.extend(kept_renderer::hits(&file, inherited_cfgs));
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
     hits.extend(ignored_type::hits(&file, inherited_cfgs));
     hits.extend(random_source::hits(&file, inherited_cfgs));
+    hits.extend(unchecked_row::hits(&file, inherited_cfgs));
+    hits.extend(dropped_range::hits(&file, inherited_cfgs));
     hits.extend(path_slash::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
     hits.extend(foreign_href::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(english_label::hits(&file, inherited_cfgs));
+    hits.extend(cleared_cache::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.extend(complex_type::hits(&file, &ctx.lints_off));
     hits.extend(fixed_chunks::hits(&file));
@@ -16554,6 +16642,40 @@ fn path_children(src: &str, parent: &str) -> Vec<(String, Vec<String>)> {
 /// as `graphics.rs` loading `tests_graphics.rs` is not among the files [`module_parent`] names.
 type Overrides = HashMap<String, Vec<(String, Vec<String>)>>;
 
+fn discover_alternate_modules(root: &Path, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) -> HashSet<String> {
+    let listing = match base {
+        Some(base) => git(root, &["grep", "-z", "-l", "-w", "include", base, "--", "*.rs"]),
+        None => git(root, &["grep", "-z", "--untracked", "-l", "-w", "include", "--", "*.rs"]),
+    }
+    .unwrap_or_default();
+    let sources = listed_sources(&listing, base, read);
+    alternate_modules(overrides, sources.iter().map(|(path, src)| (path.as_str(), src.as_str())))
+}
+
+fn alternate_modules<'a>(overrides: &Overrides, sources: impl IntoIterator<Item = (&'a str, &'a str)>) -> HashSet<String> {
+    let mut alternate: HashSet<String> = overrides.keys().cloned().collect();
+    for (path, src) in sources {
+        if !src.contains("include") {
+            continue;
+        }
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let m = mask(src);
+        for at in words(&m, b"include", 0, m.len()) {
+            let bang = skip_ws(&m, at + "include".len());
+            if m.get(bang) != Some(&b'!') {
+                continue;
+            }
+            let open = skip_ws(&m, bang + 1);
+            if let Some(close) = matching(&m, open)
+                && let Some(literal) = whole_literal(src[open + 1..close].trim().trim_end_matches(',').trim_end())
+            {
+                alternate.insert(join_path(dir, &unescape(&literal[1..literal.len() - 1])));
+            }
+        }
+    }
+    alternate
+}
+
 /// Find the files carrying `#[path]` in the work tree or at `base`, then read that tree's sources.
 fn discover_path_overrides(root: &Path, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Overrides {
     let with_path = match base {
@@ -16567,9 +16689,13 @@ fn discover_path_overrides(root: &Path, base: Option<&str>, read: &dyn Fn(&str) 
 
 /// Read paths from `git grep -z -l` (NUL-separated), removing the revision prefix for a base-tree listing.
 fn listed_path_overrides(list: &str, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Overrides {
+    let sources = listed_sources(list, base, read);
+    path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str())))
+}
+
+fn listed_sources(list: &str, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
     let prefix = base.map(|b| format!("{b}:"));
-    let sources: Vec<(String, String)> = list
-        .split('\0')
+    list.split('\0')
         .filter(|p| !p.is_empty())
         .filter_map(|p| match &prefix {
             Some(prefix) => p.strip_prefix(prefix),
@@ -16577,8 +16703,7 @@ fn listed_path_overrides(list: &str, base: Option<&str>, read: &dyn Fn(&str) -> 
         })
         .filter(|p| is_scanned(p))
         .filter_map(|p| read(p).map(|s| (p.to_owned(), s)))
-        .collect();
-    path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str())))
+        .collect()
 }
 
 /// [`Overrides`] for the files `sources`, as `(path, source)` pairs.
@@ -18435,8 +18560,12 @@ mod tests {
         let ctx = Ctx { helpers, ..Ctx::default() };
         assert_eq!(hits_in("crates/x/tests/it.rs", src, &ctx), []);
         assert_eq!(hits_in("crates/y/tests/it.rs", src, &ctx), [(8, "no-assertion")], "another crate's helper does not count");
-        let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), src.to_owned()), ("crates/y/src/lib.rs".to_owned(), String::new())]);
-        assert!(kit["crates/y"].contains("twice"), "testkit helpers count in every crate: {kit:?}");
+        for testkit in ["crates/testkit", "crates/testkit-core"] {
+            let kit = asserting_helpers(&[(format!("{testkit}/src/lib.rs"), src.to_owned()), ("crates/y/src/lib.rs".to_owned(), String::new())]);
+            assert!(kit["crates/y"].contains("twice"), "{testkit}'s helpers count in every crate: {kit:?}");
+        }
+        let kits = [("crates/testkit-core/src/lib.rs".to_owned(), src.to_owned()), ("crates/testkit/src/lib.rs".to_owned(), String::new())];
+        assert!(asserting_helpers(&kits)["crates/testkit"].contains("twice"), "one testkit calls the other's helpers");
         let waits = src.replace("same", "wait_until");
         let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), waits), ("crates/y/src/lib.rs".to_owned(), String::new())]);
         assert!(!kit["crates/y"].contains("wait_until"), "a wait checks no result: {kit:?}");
@@ -18654,6 +18783,7 @@ mod tests {
             "crates/x/src/widget_tests.rs",
             "crates/x/tests/it/a.rs",
             "crates/testkit/src/lib.rs",
+            "crates/testkit-core/src/lib.rs",
             "crates/engine-tests-draw/src/cmd/live/mesh.rs",
             "crates/engine-test-support/src/history.rs",
             "crates/ui-egui-tests-panels/src/panels/layers.rs",
@@ -22808,6 +22938,25 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_renderer_counts_when_its_import_changes() {
+        let path = "crates/x/src/load.rs";
+        let repo = TempRepo::new("kept-renderer");
+        std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        let src = "use vectorcraft_render::Renderer as Cache;\nthread_local! {\n    static R: RefCell<Cache> = make();\n}\n";
+        let hits = lint_file(path, src, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.line, h.rule)).collect::<Vec<_>>(), [(3, Rule::KeptRenderer)]);
+        for (base, lines) in [(src.replace("::Renderer", "::KeptRenderer"), vec![3]), (src.replace("use ", "pub use "), vec![])] {
+            std::fs::write(repo.join(path), &base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), src).unwrap();
+            let shipped = newly_shipped(&repo, &tree, path, &hits, &ctx());
+            assert_eq!(shipped.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{base}");
+        }
+    }
+
+    #[test]
     fn a_thread_start_counts_when_its_import_or_cfg_changes() {
         let path = "crates/x/src/load.rs";
         let repo = TempRepo::new("thread-start");
@@ -22920,6 +23069,35 @@ mod tests {
         let refused = "fn reaches(a: &PathData, b: &PathData) -> bool {\n    area(&boolean(a, RULE, b, RULE, Intersect), RULE) > 0.0\n}\n";
         assert_eq!(counted(refused, "#[cfg(test)]\nmod child;\n", Some(refused)), [2], "the area of a refused boolean");
         assert_eq!(counted(refused, "mod child;\n", Some(refused)), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn an_unchanged_row_or_field_counts_when_a_later_line_leads_to_its_hit() {
+        let path = "crates/ui-egui/src/panels/stroke.rs";
+        let field =
+            "fn row(ui: &mut Ui, app: &mut App) {\n    let out = NumberField::new(\"Width\", bind).show(ui);\n    apply(app, out.edit.events);\n}\n";
+        let row = "fn params() -> Vec<Param> {\n    vec![\n        Param::custom(\"tones\", \"\", draw)\n            .full_width()\n            .companions(KEYS),\n    ]\n}\n";
+        let repo = TempRepo::new("later-line");
+        std::fs::create_dir_all(repo.join("crates/ui-egui/src/panels")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        for (src, before, rule, at) in [
+            (field, field.replace("apply(app, out.edit.events)", "apply(app, out)"), Rule::DroppedRange, 2),
+            (row, row.replace("            .companions(KEYS),\n", ""), Rule::UncheckedRow, 3),
+        ] {
+            assert_ne!(src, before);
+            let of_rule = |src: &str| -> Vec<Hit> { lint_file(path, src, &ctx()).into_iter().filter(|h| h.rule == rule).collect() };
+            assert!(of_rule(&before).is_empty(), "{before}");
+            let hits = of_rule(src);
+            assert_eq!(hits.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(rule, at)]);
+            for (base, lines) in [(before.as_str(), vec![at]), (src, vec![])] {
+                std::fs::write(repo.join(path), base).unwrap();
+                git(&repo, &["add", "-A"]).unwrap();
+                let tree = git(&repo, &["write-tree"]).unwrap();
+                std::fs::write(repo.join(path), src).unwrap();
+                let new = newly_shipped(&repo, &tree, path, &hits, &ctx());
+                assert_eq!(new.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{base}");
+            }
+        }
     }
 
     #[test]

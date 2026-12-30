@@ -359,7 +359,7 @@ fn pictures_and_bounds_leave_template_sublayers_out_of_a_layers_appearance() {
             let crop = super::export::ObjectCrops::new(&template.0, &drawn).get(id, false).map(|(crop, _)| crop);
             assert_eq!(crop, expected, "{look}: {id:?}");
         }
-        let exported = |doc: &vectorcraft_doc::Document, id| super::export::isolated(doc, &[id], "Part").unwrap().0;
+        let exported = |doc: &vectorcraft_doc::Document, id| super::export::isolated(doc, &[id], "Part", Default::default()).unwrap().0;
         assert!(exported(&template.0, template.1).node(template.2).is_some(), "{look}: the layer keeps its template for editing");
         assert!(exported(&template.0, template.2).node(template.2).is_some(), "{look}: an object of the template, chosen itself");
     }
@@ -397,8 +397,9 @@ fn a_page_of_the_arts_bounds_measures_no_template_sublayers() {
     for look in LOOKS {
         let page = |sublayer| {
             let doc = dressed_layer(look, sublayer).0;
-            super::encode::art_page("document.export", "ai", &doc, &json!({"useArtboards": false}), false, |_| false).unwrap().unwrap().0.artboards[0]
-                .rect
+            let p = json!({"useArtboards": false});
+            let (art, _) = super::encode::art_page("document.export", "ai", &doc, &p, Default::default(), false, |_| false).unwrap().unwrap();
+            art.artboards[0].rect
         };
         assert_eq!(page(Sublayer::Template), page(Sublayer::EmptyTemplate), "{look}: a template sublayer is left out");
         assert_ne!(page(Sublayer::Template), page(Sublayer::Art), "{look}: an ordinary sublayer counts");
@@ -1435,7 +1436,7 @@ fn symbol_instance_crops_leave_template_sublayers_out_of_symbol_art() {
     for look in LOOKS {
         let crop = |sublayer| {
             let (doc, id, blue) = dressed_instance(look, sublayer);
-            let (exported, _) = super::export::isolated(&doc, &[id], "Part").unwrap();
+            let (exported, _) = super::export::isolated(&doc, &[id], "Part", Default::default()).unwrap();
             assert_eq!(symbol_holds(&exported, blue), sublayer != Sublayer::EmptyTemplate, "{look}: the exported symbol art");
             super::export::export_crop(&doc, &[id]).unwrap()
         };
@@ -1478,7 +1479,7 @@ fn an_instance_of_template_art_alone_has_no_crop() {
                 assert_eq!(super::export::export_crop(&grouped, &[clip]), box_of_clip, "{sublayer:?}: a path of the clipping group");
             }
             let what = format!("{sublayer:?}, with a fill: {dressed}, in a clipping group: {clipped}");
-            assert_eq!(super::export::isolated(&doc, &[id], "Part").is_some(), exported, "{what}");
+            assert_eq!(super::export::isolated(&doc, &[id], "Part", Default::default()).is_some(), exported, "{what}");
 
             // CSS has a rule for the instance only when it draws. Alone and without one, it is an error.
             let mut s = session_of(&doc);
@@ -1651,8 +1652,8 @@ fn an_inline_graphic_crop_is_the_same_beside_an_instance_with_an_effect() {
 fn a_pdf_of_the_arts_bounds_leaves_out_template_sublayers() {
     for look in LOOKS {
         let [template, empty] = [Sublayer::Template, Sublayer::EmptyTemplate].map(|s| dressed_layer(look, s).0);
-        let page =
-            |doc: &vectorcraft_doc::Document| super::pdf::art_page("document.export", doc, &json!({"useArtboards": false})).unwrap().unwrap().0;
+        let p = json!({"useArtboards": false});
+        let page = |doc: &vectorcraft_doc::Document| super::pdf::art_page("document.export", doc, &p, Default::default()).unwrap().unwrap().0;
         let (drawn, without) = (page(&template), page(&empty));
         assert_eq!(drawn.artboards[0].rect, without.artboards[0].rect, "{look}");
         assert_eq!(super::encode::encode(&drawn, "png", &json!({})).unwrap(), super::encode::encode(&without, "png", &json!({})).unwrap(), "{look}");

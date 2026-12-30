@@ -196,6 +196,7 @@ pub(crate) fn compound_look(d: &mut Document, id: NodeId) -> Option<Node> {
 
 /// The most objects that the copies of opacity masks made by one command may hold in all, for the
 /// paths that leave compound paths, the parts of released ones and the copies of objects that share a mask.
+/// Also the most that the copies [`check_copied_objects`] and [`check_replacement_copies`] count may hold.
 const MAX_COPIED_MASK_OBJECTS: usize = 250_000;
 
 #[cfg(test)]
@@ -247,45 +248,82 @@ pub(crate) fn check_mask_copies(d: &Document, containers: impl IntoIterator<Item
     check_mask_objects(taken_mask_objects(d, containers))
 }
 
+/// Counts what copies of objects with new ids hold, walking the art of each opacity mask once.
+#[derive(Default)]
+pub(crate) struct CopyCount {
+    /// How many objects a copy of each mask's art makes, by the address of the art.
+    sizes: std::collections::HashMap<*const Node, usize>,
+    /// How many objects the copies of each mask after the first hold, for all the masks.
+    shared: usize,
+}
+
+impl CopyCount {
+    /// How many objects a copy of `n` makes, the art of its masks included.
+    fn count(&mut self, n: &Node) -> usize {
+        let mut objects: usize = 0;
+        n.walk(&mut |c| {
+            objects = objects.saturating_add(1);
+            let Some(m) = c.extras().mask.as_deref() else { return };
+            let art = Arc::as_ptr(&m.art);
+            let size = if let Some(size) = self.sizes.get(&art).copied() {
+                self.shared = self.shared.saturating_add(size);
+                size
+            } else {
+                let size = self.count(&m.art);
+                self.sizes.insert(art, size);
+                size
+            };
+            objects = objects.saturating_add(size);
+        });
+        objects
+    }
+
+    /// Counts a copy of `art` too, which stays in place while the count goes on. An error when the copies
+    /// counted would copy the opacity masks shared in them into too many objects ([`shared_mask_objects`]).
+    pub(crate) fn add_shared(&mut self, art: &[Arc<Node>]) -> Result<()> {
+        for n in art {
+            self.count(n);
+        }
+        check_mask_objects(self.shared)
+    }
+}
+
 /// How many more objects a copy of `nodes` with new ids holds because objects in them share the art of
 /// an opacity mask: each object that shares it gets a copy of its own, and the copies after the first
 /// count. Paths copied out of one compound path share its mask, and so do the pieces of a cut path.
 /// The objects in mask art count too. Art of a mask that one object has does not count, whatever its size.
 pub(crate) fn shared_mask_objects<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> usize {
-    #[derive(Default)]
-    struct Masks {
-        /// How many objects a copy of each mask's art makes, by the address of the art: each is walked once.
-        sizes: std::collections::HashMap<*const Node, usize>,
-        shared: usize,
-    }
-
-    impl Masks {
-        /// How many objects a copy of `n` makes, the art of its masks included.
-        fn count(&mut self, n: &Node) -> usize {
-            let mut objects: usize = 0;
-            n.walk(&mut |c| {
-                objects = objects.saturating_add(1);
-                let Some(m) = c.extras().mask.as_deref() else { return };
-                let art = Arc::as_ptr(&m.art);
-                let size = if let Some(size) = self.sizes.get(&art).copied() {
-                    self.shared = self.shared.saturating_add(size);
-                    size
-                } else {
-                    let size = self.count(&m.art);
-                    self.sizes.insert(art, size);
-                    size
-                };
-                objects = objects.saturating_add(size);
-            });
-            objects
-        }
-    }
-
-    let mut masks = Masks::default();
+    let mut masks = CopyCount::default();
     for n in nodes {
         masks.count(n);
     }
     masks.shared
+}
+
+/// An error when `copies` would hold more than [`MAX_COPIED_MASK_OBJECTS`] objects in all, the art of
+/// their opacity masks included. Each of `copies` is an object and how many copies of it are made.
+pub(crate) fn check_copied_objects<'a>(copies: impl IntoIterator<Item = (&'a Node, usize)>) -> Result<()> {
+    let mut masks = CopyCount::default();
+    let objects = copies.into_iter().fold(0, |all: usize, (n, times)| all.saturating_add(masks.count(n).saturating_mul(times)));
+    check_copy_limit(objects)
+}
+
+/// An error when `count` copies of `n` would add more than [`MAX_COPIED_MASK_OBJECTS`] objects: every object
+/// of the copies after the first, and in the first the copies of masks that objects in `n` share.
+pub(crate) fn check_replacement_copies(n: &Node, count: usize) -> Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let mut masks = CopyCount::default();
+    let size = masks.count(n);
+    check_copy_limit(masks.shared.saturating_add(size.saturating_mul(count - 1)))
+}
+
+fn check_copy_limit(objects: usize) -> Result<()> {
+    if objects > MAX_COPIED_MASK_OBJECTS {
+        return Err(EngineError::Other(format!("the copies would hold too many objects (at most {MAX_COPIED_MASK_OBJECTS})")));
+    }
+    Ok(())
 }
 
 /// An error when a copy of `nodes` with new ids would copy the opacity masks they share into too many
@@ -1042,6 +1080,426 @@ mod tests {
         let error = s.execute("document.save", &json!({})).unwrap_err().to_string();
         assert!(error.contains("would hold too many objects (at most 250000)"), "{error}");
         assert_eq!(DOCUMENTS_MADE.get(), 0);
+    }
+
+    /// Run the commands `refused`, which the limit on copies stops: each leaves the document and the undo
+    /// steps as they were, and none makes a document of copies.
+    fn assert_refused(s: &mut Session, refused: &[(&str, Value)]) {
+        let before = s.doc().unwrap().doc.clone();
+        let steps = s.doc().unwrap().history.undo.len();
+        DOCUMENTS_MADE.set(0);
+        for (command, p) in refused {
+            let error = s.execute(command, p).unwrap_err().to_string();
+            assert!(error.contains("would hold too many objects (at most 250000)"), "{command}: {error}");
+            assert_eq!(s.doc().unwrap().doc, before, "{command}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{command}");
+        }
+        assert_eq!(DOCUMENTS_MADE.get(), 0);
+    }
+
+    /// Replace with Top Object counts the full size of each copy after the first, including its opacity mask.
+    #[test]
+    fn replace_with_top_object_is_refused_over_the_copy_limit() {
+        // The compound path, its one path and the 1000 objects of its mask, 250 times after the first.
+        let (mut s, layer, compound, _) = masked_compound(1, 1000);
+        let others: Vec<u64> = s
+            .edit("Paths", |d, _| {
+                let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0));
+                let mut ids = vec![];
+                for _ in 0..251 {
+                    let n = Node::path(d.alloc_id(), square.clone(), Appearance::default());
+                    ids.push(d.insert(Some(layer), 0, n)?.0);
+                }
+                Ok(ids)
+            })
+            .unwrap();
+        let select = |s: &mut Session, others: &[u64]| {
+            let ids: Vec<u64> = others.iter().copied().chain([compound.0]).collect();
+            s.execute("select.set", &json!({"ids": ids})).unwrap();
+        };
+        select(&mut s, &others);
+        assert_refused(&mut s, &[("addon.arrange.replace", json!({})), ("addon.arrange.replace", json!({"keep": true}))]);
+
+        select(&mut s, &others[..3]);
+        let out = s.execute("addon.arrange.replace", &json!({})).unwrap();
+        let arts: BTreeSet<NodeId> = mask_arts(&s, &out).into_iter().collect();
+        assert_eq!(arts.len(), 3, "each copy has a mask of its own");
+    }
+
+    #[test]
+    fn replace_with_top_object_combines_the_copy_and_shared_mask_counts() {
+        let (mut s, _, compound, _) = masked_compound(1, 1000);
+        let paths = add_paths_with_the_first_mask(&mut s, 202);
+        s.execute("select.set", &json!({"ids": &paths[1..]})).unwrap();
+        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [compound.0, paths[0], group]})).unwrap();
+
+        // The first copy adds 200,000 mask objects and the second contains 201,202 objects.
+        assert_refused(&mut s, &[("addon.arrange.replace", json!({}))]);
+    }
+
+    /// Release to Layers (Build) counts the copies it adds up in all its layers. Release to Layers
+    /// (Sequence) moves the objects, whatever their number.
+    #[test]
+    fn release_to_layers_build_is_refused_over_the_copy_limit() {
+        // 23 objects, each with a mask of 1000 objects, make 253 copies.
+        let (mut s, layer, ..) = masked_compound(1, 1000);
+        add_paths_with_the_first_mask(&mut s, 22);
+        let build = json!({"id": layer.0, "build": true});
+        assert_refused(&mut s, &[("layer.releaseToLayers", build), ("layer.releaseToLayersBuild", json!({"id": layer.0}))]);
+        let held = |s: &Session| -> Vec<usize> {
+            let layers = s.doc().unwrap().doc.node(layer).unwrap().children().unwrap();
+            layers.iter().map(|l| l.children().unwrap().len()).collect()
+        };
+        s.execute("layer.releaseToLayers", &json!({"id": layer.0})).unwrap();
+        assert_eq!(held(&s), [1; 23]);
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.edit("Fewer Paths", |d, _| {
+            let ids: Vec<NodeId> = d.node(layer).unwrap().children().unwrap().iter().skip(3).map(|n| n.id).collect();
+            d.remove_many(&ids)?;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("layer.releaseToLayersBuild", &json!({"id": layer.0})).unwrap();
+        let mut built = held(&s);
+        built.sort_unstable();
+        assert_eq!(built, [1, 2, 3]);
+    }
+
+    /// Add pattern `Marks` and symbol `Mark`, the art of each `count` paths that share the opacity mask of
+    /// the first object in the first layer, and to that layer a path painted with the pattern and an
+    /// instance of the symbol → the ids of these two.
+    fn add_definitions_with_the_first_mask(s: &mut Session, count: usize) -> [u64; 2] {
+        s.edit("Definitions", |d, _| {
+            let layer = d.layers[0].id;
+            let mask = d.layers[0].children().unwrap()[0].extras().mask.clone();
+            assert!(mask.is_some());
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0));
+            let mut paths = || -> Vec<Arc<Node>> {
+                (0..count).map(|_| Arc::new(Node::path(d.alloc_id(), square.clone(), Appearance::default()).with_mask(mask.clone()))).collect()
+            };
+            let (tile, children) = (paths(), paths());
+            let art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: false });
+            d.patterns.push(vectorcraft_doc::PatternDef::new("Marks", tile));
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art: Arc::new(art), dynamic: false });
+            let paint = vectorcraft_doc::pattern::pattern_paint("Marks");
+            let painted = Node::path(d.alloc_id(), square, Appearance::basic(paint, vectorcraft_color::Paint::None, 0.0));
+            let instance = NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY };
+            let instance = Node::new(d.alloc_id(), instance);
+            Ok([d.insert(Some(layer), usize::MAX, painted)?.0, d.insert(Some(layer), usize::MAX, instance)?.0])
+        })
+        .unwrap()
+    }
+
+    /// Commands that copy the art of a pattern or a symbol, or put it in a library, count the opacity
+    /// masks shared in that art.
+    #[test]
+    fn copies_of_definitions_that_share_a_large_opacity_mask_are_refused() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        add_definitions_with_the_first_mask(&mut s, 252);
+        let commands = [
+            ("object.pattern.edit", json!({"name": "Marks"})),
+            ("pattern.placeArt", json!({"name": "Marks"})),
+            ("library.add", json!({"kind": "fillPattern", "swatch": "Marks"})),
+            ("symbol.edit", json!({"name": "Mark"})),
+            ("symbol.duplicate", json!({"name": "Mark"})),
+            ("symbol.saveLibrary", json!({"names": ["Mark"]})),
+        ];
+        assert_refused(&mut s, &commands);
+        assert!(s.libraries.current().is_none(), "no library is made for the pattern");
+
+        let (mut s, ..) = masked_compound(1, 1000);
+        add_definitions_with_the_first_mask(&mut s, 3);
+        s.execute("symbol.duplicate", &json!({"name": "Mark"})).unwrap();
+        let copy = s.doc().unwrap().doc.symbols.last().unwrap().art.clone();
+        assert_eq!(copy.children().unwrap().len(), 3);
+        assert_eq!(shared_mask_objects([&*copy]), 0, "each path of the copy has a mask of its own");
+    }
+
+    /// A recolor of an object painted with a pattern makes a new pattern, with a mask for each object of its
+    /// tile. Over the limit neither the object nor the patterns change.
+    #[test]
+    fn a_recolor_of_a_pattern_that_shares_a_large_opacity_mask_is_refused() {
+        let painted_with = |count: usize| {
+            let (mut s, ..) = masked_compound(1, 1000);
+            let [painted, _] = add_definitions_with_the_first_mask(&mut s, count);
+            s.edit("Fill", |d, _| {
+                let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+                for n in d.patterns.iter_mut().find(|p| p.name == "Marks").unwrap().art.iter_mut() {
+                    Arc::make_mut(n).appearance = Appearance::basic(black.clone(), vectorcraft_color::Paint::None, 0.0).into();
+                }
+                Ok(())
+            })
+            .unwrap();
+            (s, json!({"ids": [painted]}))
+        };
+        let (mut s, ids) = painted_with(252);
+        assert_refused(&mut s, &[("edit.colors.invert", ids)]);
+
+        let (mut s, ids) = painted_with(3);
+        let had = s.doc().unwrap().doc.patterns.len();
+        s.execute("edit.colors.invert", &ids).unwrap();
+        let patterns = &s.doc().unwrap().doc.patterns;
+        assert_eq!(patterns.len(), had + 1);
+        let art = &patterns.last().unwrap().art;
+        assert_eq!((art.len(), shared_mask_objects(art.iter().map(|n| &**n))), (3, 0), "each path has a mask of its own");
+    }
+
+    /// Save a Copy counts the masks shared by the art on the pattern's editing layer.
+    #[test]
+    fn a_copy_of_an_edited_pattern_that_shares_a_large_opacity_mask_is_not_saved() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        add_definitions_with_the_first_mask(&mut s, 1);
+        s.execute("object.pattern.edit", &json!({"name": "Marks"})).unwrap();
+        s.edit("Paths", |d, _| {
+            let layer = d.pattern_edit.as_ref().unwrap().layer;
+            let mask = d.layers[0].children().unwrap()[0].extras().mask.clone();
+            assert!(mask.is_some());
+            for _ in 0..252 {
+                let n = Node::path(d.alloc_id(), PathData::default(), Appearance::default()).with_mask(mask.clone());
+                d.insert(Some(layer), usize::MAX, n)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_refused(&mut s, &[("object.pattern.saveCopy", json!({}))]);
+    }
+
+    /// A brush library counts the masks shared in the pattern that the art of a brush is painted with.
+    #[test]
+    fn a_brush_painted_with_a_pattern_that_shares_a_large_opacity_mask_is_not_saved() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        let [painted, _] = add_definitions_with_the_first_mask(&mut s, 252);
+        s.execute("select.set", &json!({"ids": [painted]})).unwrap();
+        let name = s.execute("brush.new", &json!({"type": "art"})).unwrap()["name"].clone();
+        assert_refused(&mut s, &[("brush.saveLibrary", json!({"names": [name]}))]);
+    }
+
+    /// Type painted with a pattern counts the masks shared in the pattern when its look goes into a library
+    /// and when its characters are pasted into another document.
+    #[test]
+    fn type_painted_with_a_pattern_that_shares_a_large_opacity_mask_is_refused() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        add_definitions_with_the_first_mask(&mut s, 252);
+        let type_in = |s: &mut Session| s.execute("text.create", &json!({"x": 20, "y": 60, "text": "Marks"})).unwrap()["id"].as_u64().unwrap();
+        let id = type_in(&mut s);
+        s.edit("Paint", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(NodeId(id)).unwrap().kind else { panic!("not type") };
+            for r in &mut t.runs {
+                r.style.fill = vectorcraft_doc::pattern::pattern_paint("Marks");
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        assert_refused(&mut s, &[("library.add", json!({"kind": "charStyle"}))]);
+        assert!(s.libraries.current().is_none(), "no library is made for the style");
+
+        let copied = crate::cmd::clipboard::Clipboard::of_type(s.doc().unwrap(), NodeId(id), Some(0..usize::MAX)).unwrap();
+        s.clipboard = copied;
+        assert_eq!(s.clipboard.shared_definition_masks, 251_000);
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let into = type_in(&mut s);
+        assert_refused(&mut s, &[("text.paste", json!({"id": into, "start": 0, "end": 0}))]);
+    }
+
+    /// Art made into a pattern, a symbol or a brush gets a mask for each object, so it has the same limit.
+    #[test]
+    fn definitions_of_objects_that_share_a_large_opacity_mask_are_refused() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        add_definitions_with_the_first_mask(&mut s, 1);
+        // Replace Pattern Art takes the first path, an unpainted rectangle, as the tile and not as art.
+        let ids = add_paths_with_the_first_mask(&mut s, 253);
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        let commands = [
+            ("object.pattern.make", json!({})),
+            ("object.pattern.replaceArt", json!({"name": "Marks"})),
+            ("symbol.new", json!({})),
+            ("symbol.new", json!({"keepArt": true})),
+            ("symbol.update", json!({"name": "Mark"})),
+            ("symbol.duplicateLinked", json!({})),
+            ("brush.new", json!({"type": "art"})),
+            ("brush.selectionArt", json!({})),
+        ];
+        assert_refused(&mut s, &commands);
+    }
+
+    /// A copy of an object whose pattern or symbol shares too large an opacity mask pastes back into its
+    /// document, which has the pattern and the symbol. Another document would copy the masks, so the paste
+    /// there is an error, and other apps get no format of it.
+    #[test]
+    fn a_copy_that_uses_definitions_with_a_large_shared_opacity_mask_stays_in_its_document() {
+        for which in [0, 1] {
+            let (mut s, ..) = masked_compound(1, 1000);
+            let id = add_definitions_with_the_first_mask(&mut s, 252)[which];
+            s.execute("select.set", &json!({"ids": [id]})).unwrap();
+            DOCUMENTS_MADE.set(0);
+            s.execute("edit.copy", &json!({})).unwrap();
+            assert_eq!((s.clipboard.shared_mask_objects, s.clipboard.shared_definition_masks), (0, 251_000), "{which}");
+            assert!(s.clipboard.mask_note().is_some(), "{which}");
+            assert_eq!(s.clipboard.svg(), None, "{which}");
+            assert_eq!(s.clipboard.to_private_bounded(usize::MAX), None, "{which}");
+            assert_eq!(DOCUMENTS_MADE.get(), 0, "{which}");
+
+            let definitions = |s: &Session| (s.doc().unwrap().doc.patterns.len(), s.doc().unwrap().doc.symbols.len());
+            let had = definitions(&s);
+            let out = s.execute("edit.paste", &json!({})).unwrap();
+            assert_eq!(out["ids"].as_array().unwrap().len(), 1, "{which}");
+            assert_eq!(definitions(&s), had, "{which}: the paste uses the definitions of the document");
+
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+            assert_refused(&mut s, &[("edit.paste", json!({})), ("clipboard.conflicts", json!({})), ("clipboard.profileMismatch", json!({}))]);
+        }
+    }
+
+    /// A paste counts the masks shared by the objects and those shared in the definitions it adds together:
+    /// each half is within the limit here. Back in the document that has the pattern and lost the small
+    /// symbol, only the symbol counts.
+    #[test]
+    fn a_paste_counts_the_masks_of_the_objects_and_of_the_definitions_it_adds() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        let [painted, _] = add_definitions_with_the_first_mask(&mut s, 200);
+        let ids: Vec<u64> = add_paths_with_the_first_mask(&mut s, 100).into_iter().chain([painted]).collect();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        // The objects have 99 more copies of the one mask, and the pattern has 200.
+        assert_eq!((s.clipboard.shared_mask_objects, s.clipboard.shared_definition_masks), (99_000, 200_000));
+        let own = s.doc().unwrap();
+        assert!(s.clipboard.check_paste_masks(own, 1).is_ok());
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        assert_refused(&mut s, &[("edit.paste", json!({}))]);
+
+        let (mut s, ..) = masked_compound(1, 1000);
+        let ids = add_definitions_with_the_first_mask(&mut s, 252);
+        s.edit("Small Symbol", |d, _| {
+            let art = Node::path(d.alloc_id(), PathData::default(), Appearance::default());
+            d.symbols.iter_mut().find(|x| x.name == "Mark").unwrap().art = Arc::new(art);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        let mut d = (*s.doc().unwrap().doc).clone();
+        d.symbols.clear();
+        assert!(s.clipboard.check_added_masks(&d, true).is_ok());
+        d.patterns.clear();
+        assert!(s.clipboard.check_added_masks(&d, true).is_err());
+    }
+
+    /// A paste that puts a pattern back in its document counts the mask that a pasted object and the
+    /// pattern's one path share.
+    #[test]
+    fn a_pattern_put_back_by_a_paste_counts_the_mask_it_shares_with_the_objects() {
+        let (mut s, ..) = masked_compound(1, MAX_COPIED_MASK_OBJECTS + 1);
+        let [painted, _] = add_definitions_with_the_first_mask(&mut s, 1);
+        let path = add_paths_with_the_first_mask(&mut s, 1)[0];
+        s.execute("select.set", &json!({"ids": [painted, path]})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        assert_eq!((s.clipboard.shared_mask_objects, s.clipboard.shared_definition_masks), (0, MAX_COPIED_MASK_OBJECTS + 1));
+        let mut d = (*s.doc().unwrap().doc).clone();
+        assert!(s.clipboard.check_added_masks(&d, true).is_ok());
+        d.patterns.clear();
+        assert!(s.clipboard.check_added_masks(&d, true).is_err());
+    }
+
+    /// A copy read back from another app's clipboard gives each object a mask of its own, and still counts
+    /// the masks that its pattern shared, in another document and in one that lost the pattern.
+    #[test]
+    fn a_copy_that_was_read_back_counts_the_masks_its_definitions_shared() {
+        let (mut s, ..) = masked_compound(1, 10);
+        let [painted, _] = add_definitions_with_the_first_mask(&mut s, 3);
+        let ids: Vec<u64> = add_paths_with_the_first_mask(&mut s, 3).into_iter().chain([painted]).collect();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        assert_eq!((s.clipboard.shared_mask_objects, s.clipboard.shared_definition_masks), (20, 30));
+        let bytes = s.clipboard.to_private_bounded(usize::MAX).unwrap();
+        let mut read = crate::cmd::clipboard::Clipboard::from_private(&bytes).unwrap();
+        assert_eq!((read.shared_mask_objects, read.shared_definition_masks), (20, 30));
+
+        // The counts of larger masks.
+        (read.shared_mask_objects, read.shared_definition_masks) = (100_000, 100_000);
+        let d = (*s.doc().unwrap().doc).clone();
+        assert!(read.check_paste_masks(s.doc().unwrap(), 2).is_ok(), "the document has the pattern");
+        let mut st = crate::DocState::new(d, None);
+        assert!(read.check_paste_masks(&st, 1).is_ok(), "another document");
+        assert!(read.check_paste_masks(&st, 2).is_err(), "another document, on two artboards");
+        st.uid = s.doc().unwrap().uid;
+        Arc::make_mut(&mut st.doc).patterns.clear();
+        assert!(read.check_paste_masks(&st, 1).is_ok(), "without the pattern");
+        assert!(read.check_paste_masks(&st, 2).is_err(), "without the pattern, on two artboards");
+    }
+
+    /// A dynamic symbol whose instances have replacements gets no art whose masks its variants would copy
+    /// past the limit.
+    #[test]
+    fn a_symbol_variant_does_not_copy_a_large_shared_opacity_mask() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        add_definitions_with_the_first_mask(&mut s, 252);
+        let error = s
+            .edit("Variant", |d, _| {
+                let mark = d.symbols.iter_mut().find(|x| x.name == "Mark").unwrap();
+                mark.dynamic = true;
+                let star = vectorcraft_doc::Symbol { name: "Star".into(), art: mark.art.clone(), dynamic: false };
+                d.symbols.push(star);
+                let swaps = vec![vectorcraft_doc::SymbolSwap { path: vec![0], symbol: "Star".into(), scale: [1.0, 1.0] }];
+                d.set_symbol_variant("Star", Some(&vectorcraft_doc::SymbolVariant { of: "Mark".into(), swaps }));
+                crate::cmd::brushsym::derive_variants(d, &mut crate::cmd::textwrap::WrapRefreshBudget::new())
+            })
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, check_mask_objects(usize::MAX).unwrap_err().to_string());
+    }
+
+    /// `pattern.addFromDocument` counts the masks shared in the pattern before it converts its colors.
+    #[test]
+    fn a_pattern_that_shares_a_large_opacity_mask_is_not_added_from_another_document() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        add_definitions_with_the_first_mask(&mut s, 252);
+        let source = s.doc().unwrap().uid;
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        assert_refused(&mut s, &[("pattern.addFromDocument", json!({"sourceDocument": source, "name": "Marks"}))]);
+    }
+
+    /// Under the limit, a paste into another document brings the pattern and the symbol.
+    #[test]
+    fn definitions_with_a_small_shared_opacity_mask_paste_into_another_document() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        let ids = add_definitions_with_the_first_mask(&mut s, 3);
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        // The pattern and the symbol share the one mask, which six paths have.
+        assert_eq!(s.clipboard.shared_definition_masks, 5000);
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        s.execute("edit.paste", &json!({})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.pattern("Marks").unwrap().art.len(), 3);
+        assert_eq!(d.symbols.iter().find(|x| x.name == "Mark").unwrap().art.children().unwrap().len(), 3);
+    }
+
+    /// A change of the fonts measures the type in an opacity mask that objects share once, and they share
+    /// the measured mask.
+    #[test]
+    fn a_change_of_the_fonts_keeps_an_opacity_mask_in_the_document_shared() {
+        if !crate::tests::in_own_process("cmd::object::compound::tests::a_change_of_the_fonts_keeps_an_opacity_mask_in_the_document_shared") {
+            return;
+        }
+        let (mut s, _, compound, _) = masked_compound(1, 3);
+        put_type_in_mask(Arc::make_mut(&mut s.doc_mut().unwrap().doc), compound);
+        add_paths_with_the_first_mask(&mut s, 3);
+        let masks = |s: &Session| -> Vec<Arc<Node>> {
+            let objects = s.doc().unwrap().doc.layers[0].children().unwrap();
+            objects.iter().map(|n| n.extras().mask.as_ref().unwrap().art.clone()).collect()
+        };
+        let before = masks(&s);
+        crate::cmd::fonts::fonts_changed();
+        s.poll_fonts();
+        let after = masks(&s);
+        assert_eq!(after.len(), 4);
+        assert_ne!(after[0], before[0], "the type in the mask is measured again");
+        for art in &after[1..] {
+            assert!(Arc::ptr_eq(art, &after[0]));
+        }
     }
 
     /// The art of the opacity masks of the objects that a command's reply `out` names.

@@ -2201,6 +2201,7 @@ fn for_of_and_patterns_stay_within_the_limits() {
 fn without_the_option_the_new_forms_are_syntax_errors() {
     for src in [
         "let x = 1; x",
+        // Off, [`Options::var_constants`] reads no `const` either.
         "const c = 1;",
         "var f = x => x;",
         "`t`",

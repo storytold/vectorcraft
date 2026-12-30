@@ -5,7 +5,9 @@
 use craft_geom::shapes::{self, CornerKind};
 use craft_geom::{Affine, Point, Rect};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Justify, LiveShape, MaskEdit, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, Justify, LiveShape, MaskEdit, Node, NodeId, NodeKind, TextObject,
+};
 use vectorcraft_svg::{CssOptions, CssRule, CssUnits, ExportOptions, Styling, css_rules, css_rules_with, export};
 
 fn doc() -> Document {
@@ -341,6 +343,143 @@ fn gradients_give_css_gradients() {
     assert!(bg.starts_with("radial-gradient(circle ") && bg.contains(" at 50px 50px, #ffffff 0%, #000000 100%)"), "{bg}");
 }
 
+/// The stops of a written CSS gradient after its first argument: red, green and blue (0..=255),
+/// opacity and position (0..=1).
+fn css_stops(css: &str) -> Vec<([f64; 3], f64, f64)> {
+    let (_, list) = css.split_once(", ").unwrap();
+    let read = |stop: &str| {
+        let (color, at) = stop.trim_start_matches(", ").rsplit_once(' ').unwrap();
+        let (rgb, opacity) = if let Some(hex) = color.strip_prefix('#') {
+            (std::array::from_fn(|i| f64::from(u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())), 1.0)
+        } else {
+            let list = color.strip_prefix("rgba(").unwrap().strip_suffix(')').unwrap();
+            let v: Vec<f64> = list.split(", ").map(|n| n.parse().unwrap()).collect();
+            ([v[0], v[1], v[2]], v[3])
+        };
+        (rgb, opacity, at.parse::<f64>().unwrap() / 100.0)
+    };
+    list.strip_suffix(')').unwrap().split_terminator('%').map(read).collect()
+}
+
+/// Compare a written red to clear blue fade with the canvas at each span's midpoint.
+fn check_premultiplied_fade(css: &str, fill: f64, offset: impl Fn(f64) -> f64) {
+    let stops = css_stops(css);
+    assert!(stops.len() > 2, "{css}");
+    for w in stops.windows(2) {
+        let ((c0, a0, p0), (c1, a1, p1)) = (w[0], w[1]);
+        if p0 == p1 {
+            continue;
+        }
+        let halfway = (p0 + p1) / 2.0;
+        let t = offset(halfway);
+        let opacity = (1.0 - t) * fill;
+        for (k, want) in [255.0 * (1.0 - t), 0.0, 255.0 * t].into_iter().enumerate() {
+            let shown = (c0[k] * a0 + c1[k] * a1) / 2.0;
+            assert!((shown - want * opacity).abs() < 1.5, "at {halfway}: {css}");
+        }
+    }
+}
+
+/// CSS mixes colors premultiplied by their opacity
+/// (https://www.w3.org/TR/css-images-3/#coloring-gradient-line) and the canvas mixes the two each on
+/// its own: a gradient from red to a clear blue is written with stops between which the premultiplied
+/// mix shows the canvas's colors, at the opacity of the fill and over a narrow part of the gradient
+/// too.
+#[test]
+fn a_gradient_with_translucent_stops_looks_like_the_canvas_when_css_premultiplies() {
+    let turned = GradientGeom { start: Point::new(50.0, 25.0), end: Point::new(100.0, 25.0), aspect: -1.0, focal: None };
+    let kinds = [(GradientKind::Linear, None), (GradientKind::Radial, None), (GradientKind::Conic, None), (GradientKind::Conic, Some(turned))];
+    for (kind, geom) in kinds {
+        for (fill, from, to) in [(1.0, 0.0, 1.0), (0.5, 0.0, 1.0), (1.0, 0.5, 0.5014)] {
+            let (red, blue) = (Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255));
+            let ends = vec![GradientStop::new(from, red), GradientStop { opacity: 0.0, ..GradientStop::new(to, blue) }];
+            let paint = Paint::Gradient(Box::new(GradientPaint { geom, ..GradientPaint::new(Gradient::new(kind, ends)) }));
+            let look =
+                Appearance { items: vec![AppearanceItem::Fill(FillLayer { opacity: fill, ..FillLayer::new(paint) })], ..Appearance::default() };
+            let mut d = doc();
+            let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look);
+            let id = add(&mut d, n);
+            let r = one(&d, id, &CssOptions::default());
+            let css = prop(&r, "background-image").unwrap();
+            check_premultiplied_fade(css, f64::from(fill), |halfway| {
+                let offset = if geom.is_some() { 1.0 - halfway } else { halfway };
+                (offset - f64::from(from)) / f64::from(to - from)
+            });
+        }
+    }
+}
+
+/// A reflected stroke fade matches the canvas in the first run and its mirror.
+#[test]
+fn a_reflected_gradient_border_matches_the_canvas_when_css_premultiplies() {
+    let (red, blue) = (Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255));
+    let ends = vec![GradientStop::new(0.0, red), GradientStop { opacity: 0.0, ..GradientStop::new(1.0, blue) }];
+    let gradient = Gradient { spread: vectorcraft_color::GradientSpread::Reflect, repeats: 2, ..Gradient::new(GradientKind::Linear, ends) };
+    let spread = gradient.spreader();
+    let stroke = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    let mut d = doc();
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::basic(Paint::None, stroke, 2.0));
+    let id = add(&mut d, n);
+    let r = one(&d, id, &CssOptions::default());
+    let css = prop(&r, "border-image").unwrap().strip_suffix(" 1").unwrap();
+    assert!(css.starts_with("repeating-linear-gradient(90deg, #ff0000 0%,") && css.ends_with("#ff0000 100%)"), "{css}");
+    check_premultiplied_fade(css, 1.0, spread);
+}
+
+/// CSS limits added stops and warns for a written gradient that needs more.
+/// Contour gradients skip this warning.
+#[test]
+fn css_warns_when_translucent_stops_need_more_stops_than_a_gradient_gets() {
+    let sheet = |kind, count: u16| {
+        let stops = (0..count).map(|i| {
+            let (color, opacity) = if i.is_multiple_of(2) { (Color::BLACK, 1.0) } else { (Color::WHITE, 0.0) };
+            GradientStop { opacity, ..GradientStop::new(f32::from(i) / f32::from(count - 1), color) }
+        });
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops.collect()))));
+        let mut d = doc();
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
+        let id = add(&mut d, n);
+        css_rules(&d, &[id], &CssOptions::default())
+    };
+    let warns = |warnings: &[String]| warnings.iter().any(|w| w.contains("color and opacity both change"));
+    assert!(sheet(GradientKind::Linear, 10).warnings.is_empty());
+    let limited = sheet(GradientKind::Linear, 3000);
+    assert!(warns(&limited.warnings), "{:?}", limited.warnings);
+    let written = css_stops(prop(&limited.rules[0], "background-image").unwrap()).len();
+    assert!((3001..=vectorcraft_color::gradient::MAX_SPREAD_STOPS).contains(&written), "{written} stops");
+    let contour = sheet(GradientKind::Contour, 3000);
+    assert!(!warns(&contour.warnings), "{:?}", contour.warnings);
+}
+
+/// A conic gradient is written with its runs repeated around the turn, and CSS warns when they
+/// need more stops than a gradient gets. A star's picture shows them all, so it gives no warning.
+#[test]
+fn css_warns_when_the_runs_of_a_conic_gradient_lose_stops() {
+    let losses = |sheet: &vectorcraft_svg::CssSheet| sheet.warnings.iter().filter(|w| w.contains("conic gradient that repeats")).count();
+    for (count, warned) in [(20_u16, false), (200, true)] {
+        let stops = (0..count).map(|i| {
+            let color = if i.is_multiple_of(2) { Color::BLACK } else { Color::WHITE };
+            GradientStop::new(f32::from(i) / f32::from(count - 1), color)
+        });
+        let g = Gradient { spread: vectorcraft_color::GradientSpread::Repeat, repeats: 100, ..Gradient::new(GradientKind::Conic, stops.collect()) };
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+        let mut d = doc();
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::basic(paint.clone(), Paint::None, 0.0));
+        let id = add(&mut d, n);
+        let sheet = css_rules(&d, &[id], &CssOptions::default());
+        assert_eq!(losses(&sheet), usize::from(warned), "{:?}", sheet.warnings);
+        let star = Node::path(d.alloc_id(), shapes::polygon(Point::new(50.0, 50.0), 30.0, 5, 0.0), Appearance::basic(paint, Paint::None, 0.0));
+        let star = add(&mut d, star);
+        let opts = CssOptions { rasterize: true, ..CssOptions::default() };
+        let sheet = css_rules(&d, &[star], &opts);
+        assert_eq!((losses(&sheet), sheet.rules[0].image.as_deref()), (0, Some("path.png")), "{:?}", sheet.warnings);
+        let sheet = css_rules_with(&d, &[star], &opts, &|_| None);
+        assert_eq!(sheet.warnings, [vectorcraft_svg::WITHOUT_PICTURE]);
+        let sheet = css_rules(&d, &[id, star], &opts);
+        assert_eq!(losses(&sheet), usize::from(warned), "{:?}", sheet.warnings);
+    }
+}
+
 /// Two spot inks print over each other between their stops, which CSS follows with stops of its own.
 #[test]
 fn a_gradient_between_two_spot_inks_gives_stops_for_the_overprint() {
@@ -670,8 +809,19 @@ fn effects_are_written_in_the_listed_order() {
     let r = rule(vec![shadow(), blur(), shadow(), blur()]);
     assert_eq!((prop(&r, "box-shadow"), prop(&r, "filter")), (boxed, Some(format!("blur(3px) {cast} blur(3px)").as_str())));
     assert!(r.unsupported.is_none(), "{r:?}");
-    let r = rule(vec![glow(), blur()]);
-    assert!(prop(&r, "box-shadow").is_some_and(|s| s.starts_with("inset ")) && r.unsupported.is_none(), "{r:?}");
+    // The glow starts at the path in the middle of the stroke, and an inset shadow inside the border.
+    for stroked in [true, false] {
+        let mut d = doc();
+        let mut n = rect(&mut d, (0.0, 0.0, 50.0, 50.0), 0.0);
+        n.appearance.effects = vec![glow(), blur()];
+        if !stroked {
+            n.appearance.stroke_mut().unwrap().paint = Paint::None;
+        }
+        let id = add(&mut d, n);
+        let r = one(&d, id, &CssOptions::default());
+        assert!(prop(&r, "box-shadow").is_some_and(|s| s.starts_with("inset ")), "{r:?}");
+        assert_eq!((prop(&r, "border").is_some(), r.unsupported.is_some()), (stroked, stroked), "{r:?}");
+    }
     let r = rule(vec![blur(), glow()]);
     assert!(prop(&r, "box-shadow").is_none() && r.unsupported.is_some(), "{r:?}");
     let mut clear = glow();

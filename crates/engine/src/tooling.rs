@@ -1084,7 +1084,7 @@ impl Session {
                 None
             },
             snap_to_slices: self.prefs.snap_to_slices && !self.menu.slices_hidden,
-            guides: view.guides && !self.menu.guides_locked,
+            guides_pickable: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,
             allow_snapping,
             hide_templates: view.hide_templates,
@@ -2810,6 +2810,8 @@ impl Session {
         }
     }
 
+    /// Set option `key` of the active tool to `v`, without the checks of [`Self::set_tool_option_cmd`]. Crop Image's
+    /// `rect` belongs to the image selected now, or with none selected to the first one selected after it.
     pub fn set_tool_option(&mut self, key: &str, v: &Value) {
         // The active tool's edit being computed is applied with the options it was started with. A
         // failure to apply it was the edit's own, and the option is set all the same.
@@ -2820,6 +2822,11 @@ impl Session {
         let before_press = self.options_before_press_set();
         let sets_pressed = self.press_taken_by(self.tool.id());
         self.tool.set_option(key, v);
+        if key == "rect"
+            && let Some(image) = self.crop_image_key(self.tool.id())
+        {
+            self.tool.set_option(vectorcraft_tools::cropimage::RECT_IMAGE, &image);
+        }
         self.note_stop_pick(key, self.tool.id() == "eyedropper");
         if key == "freeformPoint" && self.tool.id() == "eyedropper" {
             self.note_freeform_point_pick(v);
@@ -2863,7 +2870,41 @@ impl Session {
         if id == "dimension" && self.prefs.dimension_options_per_document {
             options["style"] = self.effective_dimension_style();
         }
+        self.show_selected_crop_box(id, &mut options);
         options
+    }
+
+    /// The selected image, as [`vectorcraft_tools::cropimage::RECT_IMAGE`] names it, when tool `id` is Crop Image.
+    fn crop_image_key(&self, id: &str) -> Option<Value> {
+        use vectorcraft_tools::cropimage as crop;
+        let st = self.active().filter(|_| id == crop::ID)?;
+        let (image, _) = crop::selected_image(&st.doc, &st.selection)?;
+        Some(crop::image_key(st.uid, image))
+    }
+
+    /// A crop box set while no image was selected becomes that of the first image selected after it.
+    pub(crate) fn keep_crop_box_for_selected(&mut self) {
+        use vectorcraft_tools::cropimage as crop;
+        if self.previewing || self.tool.id() != crop::ID {
+            return;
+        }
+        let options = self.tool.options();
+        if options.get("rect").is_some()
+            && options.get(crop::RECT_IMAGE).is_none()
+            && let Some(image) = self.crop_image_key(crop::ID)
+        {
+            self.tool.set_option(crop::RECT_IMAGE, &image);
+        }
+    }
+
+    /// Leaves out of Crop Image's reported `options` the box of an image that is not the selected one, and the name of
+    /// the box's image.
+    fn show_selected_crop_box(&self, id: &str, options: &mut Value) {
+        let Some(options) = options.as_object_mut().filter(|_| id == vectorcraft_tools::cropimage::ID) else { return };
+        let image = options.remove(vectorcraft_tools::cropimage::RECT_IMAGE);
+        if image.is_some() && image != self.crop_image_key(id) {
+            options.remove("rect");
+        }
     }
 
     /// Set options of tool `id` (default: the active tool). Another tool's persistent options are
@@ -2874,6 +2915,13 @@ impl Session {
         if values.contains_key("queue") && id.unwrap_or(self.tool.id()) == "place" {
             self.note_place_queue_roots();
         }
+        // A crop box is set for the image selected now.
+        let crop_box = values.contains_key("rect").then(|| self.crop_image_key(id.unwrap_or(self.tool.id()))).flatten().map(|image| {
+            let mut values = values.clone();
+            values.insert(vectorcraft_tools::cropimage::RECT_IMAGE.into(), image);
+            values
+        });
+        let values = crop_box.as_ref().unwrap_or(values);
         let active = id.is_none_or(|id| id == self.tool.id());
         let before_press = self.options_before_press_set();
         let sets_pressed = self.press_taken_by(id.unwrap_or(self.tool.id()));
@@ -2944,6 +2992,7 @@ impl Session {
             self.refresh_dimension_style();
             return self.tool_options_of("dimension");
         }
+        self.show_selected_crop_box(id.unwrap_or(self.tool.id()), &mut out);
         out
     }
 
@@ -3167,6 +3216,7 @@ impl Session {
         if cmd == Some("select.none") {
             self.notify_deselection();
         }
+        self.keep_crop_box_for_selected();
         // A panel field's tentative text stays out of the Type tool's undo tracking while the selection stays the same.
         if self.field_preview_open() && self.active().is_some_and(|st| st.interaction.as_ref().is_some_and(|it| *it.selection == st.selection)) {
             return;

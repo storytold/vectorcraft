@@ -42,7 +42,6 @@ use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::swatchlib;
 use vectorcraft_engine::script::DialogAnswer;
 use vectorcraft_engine::swatch_state::SwatchEdit;
-use vectorcraft_tools::params::stops_json;
 
 use super::color_context::{OwnerProfiles, OwnerRgb};
 use super::preview::LivePreview;
@@ -95,6 +94,7 @@ pub(crate) enum Target {
         index: usize,
         /// The document positions per run when the picker opened, used to detect points shifting indices.
         points: RunSnapshots<Point>,
+        added: Option<(u64, Vec<NodeId>)>,
     },
     /// The background color of the artboard with this id, whose number can change while the picker is open.
     Artboard { document: u64, reverts: u64, artboard: u32 },
@@ -177,13 +177,19 @@ impl Target {
             Self::FreeformPoint { index, points, .. } => runs_replaced(points, &points_at(app, stroke, owner, on_characters), *index, point_replaced),
             _ => false,
         };
+        let lost_added_point = match self {
+            Self::FreeformPoint { added: Some((tag, ids)), index, .. } => {
+                app.session.added_freeform_point_tag(*index) != Some(*tag) || app.session.active().is_none_or(|doc| doc.selection.subjects() != ids)
+            }
+            _ => false,
+        };
         let moved = if characters.is_some() {
             selected != characters || app.session.tool_paints(stroke)
         } else {
             let current_owner = app.session.proxy_source_id(stroke);
             current_owner != owner || defaults_only != gradient_defaults_only(app, stroke, current_owner)
         };
-        (character_color || moved || replaced || type_paths.as_slice() != selected_type_paths(app))
+        (character_color || moved || replaced || lost_added_point || type_paths.as_slice() != selected_type_paths(app))
             .then(|| tl!("The gradient changed while the Color Picker was open. Reopen this dialog to continue."))
     }
 }
@@ -542,8 +548,13 @@ fn proxy_target(app: &VectorcraftApp, stroke: bool, paint: Option<Paint>) -> (Ta
                 let index = app.session.selected_freeform_point().filter(|i| in_front && *i < f.points.len()).unwrap_or(0);
                 let color = f.points[index].color;
                 let points = points_at(app, stroke, owner, characters.is_some());
+                let added = app
+                    .session
+                    .added_freeform_point_tag(index)
+                    .filter(|_| in_front)
+                    .zip(app.session.active().map(|doc| doc.selection.subjects().to_vec()));
                 return (
-                    Target::FreeformPoint { document, reverts, stroke, owner, type_paths, characters, index, points },
+                    Target::FreeformPoint { document, reverts, stroke, owner, type_paths, characters, index, points, added },
                     color,
                     Unchanged::Keep(color),
                 );
@@ -1416,7 +1427,7 @@ fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Wind
             app.color_dialogs.bound.push(Bound { id, owner, profiles, opening: Some(opening.serial) });
         }
     }
-    let color_key = color_key();
+    let active_color_key = color_key();
     let working_color_key = vectorcraft_render::color_settings_key(&cms::working());
     let active = app.session.active();
     let find_owner = |uid| app.session.documents().iter().find(|st| st.uid == uid);
@@ -1433,7 +1444,16 @@ fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Wind
                 let cmyk = deciding.is_some_and(|st| st.doc.color_mode == ColorMode::Cmyk);
                 let assigned_profiles = deciding.map(|st| st.doc.color_profiles.clone());
                 let export_cmyk = export_cmyk(h, opening.id);
-                DrawnRowsKey { serial: opening.serial, owner, owner_is_active, cmyk, export_cmyk, assigned_profiles, color_key, working_color_key }
+                DrawnRowsKey {
+                    serial: opening.serial,
+                    owner,
+                    owner_is_active,
+                    cmyk,
+                    export_cmyk,
+                    assigned_profiles,
+                    color_key: active_color_key,
+                    working_color_key,
+                }
             })
             .collect();
         if app.color_dialogs.drawn_rows == keys {
@@ -1943,30 +1963,22 @@ fn paint_command(app: &VectorcraftApp, target: &Target, c: Color) -> (&'static s
         | Target::Script { .. }
         | Target::ActionStudio { .. }
         | Target::FindReplaceArt { .. } => ("paint.setFill", json!({ "color": color_json(&c) })),
-        // The selected characters can have different gradients: each one keeps its other stops.
-        Target::GradientStop { stroke, owner, type_paths, characters, defaults_only, index, .. }
-            if characters.is_some() || (!type_paths.is_empty() && !*defaults_only) =>
-        {
+        // Every targeted gradient keeps its own ramp, including the runs of a whole type object.
+        Target::GradientStop { stroke, owner, type_paths, defaults_only, index, .. } => {
             let stop = json!({ "index": index, "color": color_json(&c), "skipFreeform": true });
             let mut params = json!({ "stroke": stroke, "stop": stop, "keepModel": true });
-            set_owner(&mut params, *owner, !type_paths.is_empty());
-            ("paint.editGradient", params)
-        }
-        Target::GradientStop { stroke, owner, type_paths, defaults_only, index, .. } => {
-            let mut updated = current_gradient_stops(app, *stroke, *owner, !type_paths.is_empty()).unwrap_or_default();
-            if let Some(s) = updated.get_mut(*index) {
-                s.set_color(c, None);
-            }
-            let mut params = json!({ "stroke": stroke, "stops": stops_json(&updated), "keepModel": true });
             set_owner(&mut params, *owner, !type_paths.is_empty());
             if *defaults_only {
                 params["defaultsOnly"] = json!(true);
             }
             ("paint.editGradient", params)
         }
-        Target::FreeformPoint { stroke, owner, type_paths, index, .. } => {
-            let mut params = json!({ "index": index, "color": color_json(&c), "stroke": stroke, "keepModel": true });
-            set_owner(&mut params, *owner, !type_paths.is_empty());
+        Target::FreeformPoint { stroke, owner, type_paths, index, added, .. } => {
+            let mut params = json!({ "color": color_json(&c), "stroke": stroke, "keepModel": true });
+            if added.is_none() {
+                params["index"] = json!(index);
+                set_owner(&mut params, *owner, !type_paths.is_empty());
+            }
             ("paint.freeform.setPoint", params)
         }
     }

@@ -118,7 +118,10 @@ impl PortFrame {
                 };
                 (PortGeometry::Bounds(path.bounds()?), *xf)
             }
-            (NodeKind::SymbolInstance { symbol, xf }, _) => (PortGeometry::Bounds(symbols.instance_art_box(node, symbol)?), *xf),
+            (NodeKind::SymbolInstance { symbol, xf }, _) => {
+                let (bounds, axes) = symbols.placed_box(node, symbol, *xf)?;
+                (PortGeometry::Bounds(bounds), axes)
+            }
             (NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }, _) => path_port_frame(node, symbols)?,
             _ => return None,
         };
@@ -491,6 +494,52 @@ mod tests {
         let (point, _) = Binding { object, port: Port::Bottom }.resolve(&doc, &doc.symbol_boxes()).unwrap();
         let local_bottom = 40.0 * 36.0_f64.to_radians().cos();
         assert!(point.distance(xf * Point::new(0.0, local_bottom)) < 1e-9, "port follows the star's local bottom: {point:?}");
+    }
+
+    fn sliced_panel(doc: &mut Document) {
+        use std::sync::Arc;
+        let mut rect = |r| Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::default_art());
+        let shown = rect(Rect::new(0.0, 0.0, 80.0, 40.0));
+        let mut frame = rect(Rect::new(0.0, 0.0, 100.0, 40.0));
+        frame.visible = false;
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(frame)]);
+        doc.symbols.push(crate::Symbol { name: "Sliced".into(), dynamic: false, art: Arc::new(art) });
+        doc.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+    }
+
+    #[test]
+    fn symbol_side_port_lies_where_the_9_slice_guides_place_the_art() {
+        let mut doc = Document::new(500.0, 500.0);
+        sliced_panel(&mut doc);
+        let place = Affine::translate((80.0, 90.0)) * Affine::rotate(0.3);
+        let xf = place * Affine::scale_non_uniform(2.0, 1.0);
+        let node = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sliced".into(), xf });
+        let object = doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        // The right cell keeps its 25 pt, so the shown art ends at x 180 and not at 160.
+        let (at, _) = Binding { object, port: Port::Right }.resolve(&doc, &doc.symbol_boxes()).unwrap();
+        assert!(at.distance(place * Point::new(180.0, 20.0)) < 1e-8, "{at:?}");
+    }
+
+    #[test]
+    fn flattening_a_holder_of_sliced_art_keeps_corners_and_ports_on_the_remaining_axis() {
+        use std::sync::Arc;
+        let mut doc = Document::new(500.0, 500.0);
+        sliced_panel(&mut doc);
+        let panel = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sliced".into(), xf: Affine::IDENTITY });
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(panel)]);
+        doc.symbols.push(crate::Symbol { name: "Holder".into(), dynamic: false, art: Arc::new(art) });
+        for xf in [Affine::scale_non_uniform(0.0, 1.0), Affine::scale_non_uniform(1.0, 0.0)] {
+            let node = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Holder".into(), xf });
+            let object = doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+            let symbols = doc.symbol_boxes();
+            let corners = doc.node(object).unwrap().drawn_corners(&symbols).unwrap();
+            let on_axis = |p: Point| p.is_finite() && xf * p == p;
+            assert!(corners.into_iter().all(on_axis) && corners[0] != corners[2], "{xf:?}: {corners:?}");
+            for port in [Port::Right, Port::Bottom] {
+                let (point, direction) = Binding { object, port }.resolve(&doc, &symbols).unwrap();
+                assert!(on_axis(point) && on_axis(Point::new(direction.x, direction.y)), "{xf:?}, {port:?}: {point:?}, {direction:?}");
+            }
+        }
     }
 
     #[test]

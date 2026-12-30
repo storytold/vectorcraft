@@ -14,8 +14,9 @@
 //!   pictures and the rows of the tables in it are left out. The fields that begin or end in it still
 //!   do. A cell merged into the one before it is no cell of its own and adds no tab, and one merged into
 //!   the cell above it is blank.
-//! - The cell above is the one with the same edges. A cell that continues no set keeps its contents, and
-//!   the cells after it can continue the set that it starts.
+//! - The cell above is the one with the same edges, or with edges at most 3 twips from them
+//!   ([`super::super::cells`]). A cell that continues no set keeps its contents, and the cells after it can
+//!   continue the set that it starts.
 //! - A nested table's cells and rows end with paragraph marks that say so, and `sprmPItap` is how deep
 //!   they are. A table ends at a paragraph that is less deep, unless one of its rows has begun.
 //! - A cell whose mark is deleted starts no set: the cell after it starts the rest of a set merged across.
@@ -28,17 +29,16 @@
 //!   `sprmTDefTable`, no property but another `sprmTDefTable` defines cells.
 //! - `sprmTDxaLeft` is not read: a row without `sprmTDefTable` starts at 0, so its cells can have other
 //!   edges than the ones above, and keep their text.
-//! - The definitions that `sprmPTableProps` or `sprmPHugePapx` puts in the `Data` stream are not read.
+//! - The definitions that `sprmPTableProps` puts in the `Data` stream are not read.
 //!   §2.4.3 has `sprmTDefTable` stand beside `sprmPTableProps` for the applications that don't read it.
 //!   Neither are those in a piece's properties, which hold for its text and paragraphs (§2.4.6.1,
 //!   §2.4.6.2).
 //!
 //! That the rows of tables nested deeper than [`MAX_NESTED`], and those after [`MAX_READ`] bytes of
-//! properties, keep the text of all their cells is VectorCraft's own rule. So are that the cell above is
-//! the one with the same edges, that the value that starts a row's sets says which specification its
-//! `horzMerge` values follow, what deleted cells and rows do to a set, that tables without a paragraph
-//! between them are one, and that a floating picture or a text box anchored in a covered cell, and a note
-//! referred to in one, are left out with it.
+//! properties, keep the text of all their cells is VectorCraft's own rule. So are that the value that
+//! starts a row's sets says which specification its `horzMerge` values follow, what deleted cells and rows
+//! do to a set, that tables without a paragraph between them are one, and that a floating picture or a
+//! text box anchored in a covered cell, and a note referred to in one, are left out with it.
 //!
 //! - <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/5b45f0e7-7760-4fdb-af88-0146de2feb4c>
 //! - <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/b39a6648-501c-4361-8366-4f042f579469>
@@ -51,6 +51,7 @@
 use std::cmp::Reverse;
 use std::ops::Range;
 
+use super::super::cells::{Contents, Merge, RowCell, Sets};
 use super::{Char, Chars, Direct, MAX_PARAGRAPHS, Part, Reader, Run, boxes, each_prl, limits, notes, past, run_at, u16_at, u32_at};
 
 /// The most cells a row can have.
@@ -59,20 +60,9 @@ const MAX_CELLS: usize = 63;
 const MAX_NESTED: usize = 64;
 /// The most bytes of the marks' properties read for the cells' definitions, for each chunk of the file. The marks of a document can
 /// share their properties, which are read for each mark.
-const MAX_READ: usize = 64 << 20;
+pub(super) const MAX_READ: usize = 64 << 20;
 /// The size of a TC80.
 const TC80: usize = 20;
-
-/// A cell's place in a set of cells merged in one direction.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Merge {
-    /// In no set.
-    #[default]
-    No,
-    First,
-    /// In the set of the cell before it.
-    Next,
-}
 
 /// A cell's definition.
 #[derive(Clone, Copy, Debug, Default)]
@@ -82,9 +72,6 @@ struct Cell {
     across: Merge,
     down: Merge,
 }
-
-/// The left and right edges of a cell or a set of cells, in twips.
-type Edges = (i32, i32);
 
 /// The definitions of a row's cells.
 #[derive(Default)]
@@ -258,15 +245,6 @@ struct Ended {
     deleted: bool,
 }
 
-/// A cell of a row that has ended.
-struct Placed {
-    ended: Ended,
-    cell: Cell,
-    edges: Edges,
-    /// The right edge of a set merged across the row that starts with it.
-    end: i32,
-}
-
 /// The table being read at one depth.
 #[derive(Default)]
 struct Table {
@@ -274,70 +252,31 @@ struct Table {
     start: usize,
     /// The cells of the row that have ended.
     ended: Vec<Ended>,
-    /// The edges of the last row's cells that are in a set with the cells above or below them, from the
-    /// left on.
-    sets: Vec<Edges>,
+    /// The sets that the last row's cells are in with the cells above or below them.
+    sets: Sets,
 }
 
 impl Table {
     /// Ends the row, whose cells `row` defines: the covered ones.
     fn merge(&mut self, row: &Row) -> Vec<Covered> {
         let ended = std::mem::take(&mut self.ended);
-        let above = std::mem::take(&mut self.sets);
-        let mut covered = vec![];
         // With another number of cells than of definitions, which one each cell has isn't known.
         if ended.len() != row.cells.len() {
-            return covered;
+            self.sets = Sets::default();
+            return vec![];
         }
-        let all_deleted = ended.iter().all(|cell| cell.deleted);
         let mut right = row.left;
-        let mut placed: Vec<Placed> = ended
-            .into_iter()
+        let cells: Vec<RowCell> = ended
+            .iter()
             .zip(&row.cells)
-            .map(|(ended, &cell)| {
+            .map(|(ended, cell)| {
                 let left = right;
                 right = left.saturating_add(cell.width);
-                Placed { ended, cell, edges: (left, right), end: right }
+                RowCell { edges: (left, right), across: cell.across, down: cell.down, deleted: ended.deleted }
             })
             .collect();
-        let mut next = None;
-        for Placed { cell, end, .. } in placed.iter_mut().rev() {
-            *end = next.filter(|_| cell.across != Merge::No).unwrap_or(*end);
-            next = (cell.across == Merge::Next).then_some(*end);
-        }
-        let mut left_above = above.iter().peekable();
-        let mut covers = |down: Merge, edges: Edges| {
-            // A cell can have no width: a set at its own edges is not before it.
-            while left_above.next_if(|set| set.1 <= edges.0 && **set != edges).is_some() {}
-            down == Merge::Next && left_above.peek().is_some_and(|set| **set == edges)
-        };
-        // Whether the cell before is in a set merged across, and whether the cells of a set that the one
-        // above covers have all been deleted so far, so that the next one is its blank cell.
-        let (mut in_set, mut blank) = (false, false);
-        for Placed { ended, cell, edges: own, end } in placed {
-            if in_set && cell.across == Merge::Next {
-                covered.push(Covered { text: ended.text, blank });
-                blank &= ended.deleted;
-                continue;
-            }
-            let set = (own.0, end);
-            // Its own edges first: they can be those of a set without a width, which is before the others.
-            let alone = ended.deleted && (covers(cell.down, own) || !covers(cell.down, set));
-            let edges = if alone { own } else { set };
-            let continues = covers(cell.down, edges);
-            if continues || (cell.down != Merge::No && !ended.deleted) {
-                self.sets.push(edges);
-            }
-            if continues {
-                covered.push(Covered { text: ended.text, blank: true });
-            }
-            in_set = cell.across != Merge::No && edges == set && (continues || !ended.deleted);
-            blank = continues && ended.deleted;
-        }
-        if all_deleted {
-            self.sets = above;
-        }
-        covered
+        let covered = ended.into_iter().zip(self.sets.end_row(&cells)).filter(|(_, contents)| *contents != Contents::Placed);
+        covered.map(|(ended, contents)| Covered { text: ended.text, blank: contents == Contents::Blank }).collect()
     }
 }
 
@@ -423,7 +362,7 @@ pub(super) struct Cells {
     found: usize,
     /// The marks read for them, and the bytes of their properties.
     marks: usize,
-    read: usize,
+    pub(super) read: usize,
 }
 
 impl Cells {
@@ -467,7 +406,7 @@ impl Reader<'_> {
             }
             let paragraph = start..at + 1;
             start = at + 1;
-            let deleted = (ch.0 == '\u{7}' || mark.row_end || mark.cell_end) && self.deleted(ch, chpx, papx);
+            let deleted = (ch.0 == '\u{7}' || mark.row_end || mark.cell_end) && self.deleted(ch, ch, chpx, papx);
             let row = (!deleted).then_some(&mark.row);
             match ch.0 {
                 '\u{7}' if mark.row_end => scan.end_row(1, paragraph, row),
@@ -487,7 +426,7 @@ impl Reader<'_> {
         let mut mark = Mark { row_end: style.row_end, cell_end: style.cell_end, ..Mark::default() };
         if let Some(r) = run {
             self.cells.read += r.grpprl.len();
-            mark.read(r.grpprl);
+            mark.read(&r.grpprl);
         }
         if let Some(m) = self.modifier(ch.3) {
             self.cells.read += m.para.len();
@@ -496,19 +435,20 @@ impl Reader<'_> {
         mark
     }
 
-    /// Is the mark `ch` deleted, in the formatting that [`Reader::read`] gives it?
-    fn deleted(&mut self, ch: &Char, chpx: &[Run], papx: &[Run]) -> bool {
-        let modifier = self.modifier(ch.3);
+    /// Is the character `ch` deleted, in the formatting that [`Reader::read`] gives it? `end` ends its
+    /// paragraph. The bytes of the properties read for it are counted, apart from those of its paragraph,
+    /// which `table_mark` counts.
+    pub(super) fn deleted(&mut self, ch: &Char, end: &Char, chpx: &[Run], papx: &[Run]) -> bool {
         // What its paragraph's style says, or the style that its piece gives the paragraph.
-        let paragraph = run_at(papx, ch.1).and_then(|i| papx.get(i));
+        let paragraph = run_at(papx, end.1).and_then(|i| papx.get(i));
         let (para, mut base) = self.sheet.paragraph_style(paragraph.map_or(0, |r| r.istd));
-        if let Some(m) = modifier.as_ref().filter(|m| !m.para.is_empty()) {
-            // `table_mark` has counted the bytes of both.
+        let modifier = self.modifier(ch.3);
+        if let Some(m) = self.modifier(end.3).filter(|m| !m.para.is_empty()) {
             (_, base) = self.modified(paragraph, para, base, &m.para);
         }
         let run = run_at(chpx, ch.1).and_then(|i| chpx.get(i));
         self.cells.read += run.map_or(0, |r| r.grpprl.len());
-        let own = run.map_or_else(Direct::default, |r| Direct::of(r.grpprl, self.sheet));
+        let own = run.map_or_else(Direct::default, |r| Direct::of(&r.grpprl, self.sheet));
         let direct = match modifier {
             Some(m) if m.listed.is_empty() => own.followed_by(&m.chars, self.sheet),
             Some(m) => {
@@ -533,7 +473,7 @@ impl Reader<'_> {
     /// characters of a field are not, and the mark of a blank cell ends it.
     pub(super) fn covered(&mut self, c: char, chars: &Chars) -> bool {
         // A mark that is left out ends no cell.
-        let marks = matches!(c, '\r' | '\u{7}') && !chars.hidden && !chars.deleted && self.in_instructions == 0 && self.field_overflow == 0;
+        let marks = matches!(c, '\r' | '\u{7}') && !chars.hidden && !chars.deleted && !self.fields.hides(self.at);
         let after = self.at + 1;
         let Some(cell) = self.cells.at(self.at) else {
             if marks {
@@ -572,6 +512,8 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::{Modifier, Sheet};
+    use std::borrow::Cow;
+
     use super::*;
 
     /// Where the covered cells start and end in the text of `before` paragraphs, which share the
@@ -588,7 +530,7 @@ mod tests {
         let (first, second) = (row(3), row(1));
         let marks = std::iter::repeat_n((mark, prm), before).chain([('\u{7}', 0); 4]);
         let text: Vec<Char> = marks.zip(0..).map(|((c, prm), fc)| (c, fc, 1, prm)).collect();
-        let run = |start: usize, end: usize, grpprl| Run { start: start as u32, end: end as u32, istd: 0, grpprl };
+        let run = |start: usize, end: usize, grpprl| Run { start: start as u32, end: end as u32, istd: 0, grpprl: Cow::Borrowed(grpprl) };
         let papx = [run(0, before, shared), run(before + 1, before + 2, &first), run(before + 3, before + 4, &second)];
         let sheet = Sheet::default();
         let mut reader = Reader::new(&sheet, &[], modifiers);

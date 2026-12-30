@@ -50,7 +50,8 @@ fn options(p: &Value, cmd: &str) -> Result<CssOptions> {
 fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssSheet, Option<OutputCrops>)> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let opts = options(p, cmd)?;
-    let doc = &s.doc()?.doc;
+    let st = s.doc()?;
+    let doc = &st.doc;
     vectorcraft_color::cms::with_active(super::colormgmt::doc_cms(doc), || {
         let ids = doc.paint_order(ids);
         // Only pictures are measured, and only the files they show are opened.
@@ -63,7 +64,7 @@ fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssShee
         if pictures.is_empty() {
             return Ok((sheet, None));
         }
-        let output = OutputCrops::of(doc, &pictures);
+        let output = OutputCrops::of(doc, &pictures, super::links::LinkBase::of(st));
         let sheet = output.measure(&pictures, |full| {
             with_crops(full, |crops| {
                 css_rules_with(doc, &ids, &opts, &|n| match output.own(&[n.id]) {

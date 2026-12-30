@@ -199,6 +199,32 @@ fn nothing_to_clip_by_hides_the_art() {
     assert_eq!(r.pixel(50, 50), CLEAR);
 }
 
+/// Pieces of a clipping path that have no region in common hide the art they clip. The canvas still
+/// draws the Crop Marks of their group, around both pieces, without the pieces' strokes.
+#[test]
+fn crop_marks_of_clipping_pieces_without_a_region_are_drawn() {
+    use vectorcraft_doc::marks::CROP_MARKS;
+    for marked in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let square = |d: &mut Document, x: f64, stroke: Paint| {
+            Arc::new(Node::path(d.alloc_id(), rect(Rect::new(x, 40.0, x + 20.0, 60.0)), Appearance::basic(Paint::None, stroke, 4.0)))
+        };
+        let pieces = vec![square(&mut d, 30.0, Paint::solid(Color::rgb(0.0, 1.0, 0.0))), square(&mut d, 55.0, Paint::None)];
+        let mut clip = Node::group(d.alloc_id(), pieces);
+        clip.extras_mut().clip_pieces = true;
+        clip.extras_mut().clip_intersect = true;
+        clip.appearance.effects.push(vectorcraft_doc::Effect { id: CROP_MARKS.into(), params: serde_json::json!({}), visible: marked });
+        clip.set_clipping_path(true);
+        let image = clipped(d, Arc::new(clip));
+        let drawn = |keep: &dyn Fn(u32, u32) -> bool| {
+            (0..100_u32).flat_map(|y| (0..100_u32).map(move |x| (x, y))).filter(|&(x, y)| keep(x, y) && image.pixel(x, y)[3] > 0).count()
+        };
+        let inside = |x: u32, y: u32| (28..75).contains(&x) && (38..62).contains(&y);
+        assert_eq!(drawn(&inside), 0, "marked: {marked}: neither the art nor a stroke is drawn");
+        assert_eq!(drawn(&|x, y| !inside(x, y)) > 0, marked, "marked: {marked}: the marks around the pieces");
+    }
+}
+
 /// Crop Marks on the frame of area type draw around it though nothing paints the frame, behind type
 /// that clips and behind type that does not, on the canvas and in the art an export writes. Geometry
 /// effects on the type or its group move the marks with the frame, and the art bounds hold them.
@@ -370,27 +396,88 @@ fn a_clipping_paths_overlapping_copies_both_paint_a_see_through_stroke() {
     }
 }
 
+/// A knockout group of one clip group, whose clipping path has a half-opaque stroke that a Transform
+/// effect copies 20 pt to the right. All of it is white, so that as an opacity mask it shows as much
+/// of an object as it paints.
+fn copied_stroke_in_a_knockout_group(d: &mut Document) -> Node {
+    let square = Rect::new(30.0, 30.0, 50.0, 70.0);
+    let member = path(d, rect(square), FillRule::NonZero);
+    let mut clip = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![member], rule: FillRule::NonZero });
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::WHITE), 8.0);
+    look.stroke_mut().unwrap().opacity = 0.5;
+    clip.appearance = look.into();
+    let params = serde_json::json!({"moveH": 20, "copies": 1});
+    clip.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let art = Node::path(d.alloc_id(), rect(square), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    let g = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+    let mut knockout = Node::group(d.alloc_id(), vec![Arc::new(g)]);
+    knockout.knockout = vectorcraft_doc::Knockout::On;
+    knockout
+}
+
+/// Asserts that the stroke of [`copied_stroke_in_a_knockout_group`] paints over the clipped art: its
+/// left side covers x 26 to 34, and the art starts at x 30.
+fn assert_stroke_over_the_art(what: &str, r: &Rendered) {
+    assert!(r.pixel(32, 50)[3] >= 253, "{what}: the clipped art under the stroke");
+    assert!(r.pixel(28, 50)[3].abs_diff(128) <= 2, "{what}: the stroke outside the art");
+}
+
 /// In a knockout group a clip group is one element, so the copies of its clipping path's see-through
 /// stroke paint over the clipped art instead of erasing it.
 #[test]
 fn a_clipping_paths_copied_stroke_keeps_the_clipped_art_in_a_knockout_group() {
     let mut d = Document::new(100.0, 100.0);
-    let square = Rect::new(30.0, 30.0, 50.0, 70.0);
-    let member = path(&mut d, rect(square), FillRule::NonZero);
-    let mut clip = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![member], rule: FillRule::NonZero });
-    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0);
-    look.stroke_mut().unwrap().opacity = 0.5;
-    clip.appearance = look.into();
-    let params = serde_json::json!({"moveH": 20, "copies": 1});
-    clip.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
-    let art = Node::path(d.alloc_id(), rect(square), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
-    let g = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
-    let mut knockout = Node::group(d.alloc_id(), vec![Arc::new(g)]);
-    knockout.knockout = vectorcraft_doc::Knockout::On;
+    let knockout = copied_stroke_in_a_knockout_group(&mut d);
     for (what, r) in canvas_and_export(d, knockout) {
-        // The left side of the stroke covers x 26 to 34, and the clipped art starts at x 30.
-        assert!(r.pixel(32, 50)[3] >= 253, "{what}: the clipped art under the stroke");
-        assert!(r.pixel(28, 50)[3].abs_diff(128) <= 2, "{what}: the stroke outside the art");
+        assert_stroke_over_the_art(what, &r);
+    }
+}
+
+/// The same in the art of a symbol, which an export places as art of its own.
+#[test]
+fn a_clipping_paths_copied_stroke_keeps_the_clipped_art_in_a_knockout_group_of_a_symbol() {
+    let mut d = Document::new(100.0, 100.0);
+    let art = Arc::new(copied_stroke_in_a_knockout_group(&mut d));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Copies".into(), art });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Copies".into(), xf: Affine::IDENTITY });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, instance).unwrap();
+    let baked = vectorcraft_effects::bake_document_placing_symbols(&d, true, Default::default()).unwrap();
+    let mut instances = 0;
+    baked.layers[0].walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    assert_eq!(instances, 0, "the export places the art of the symbol");
+    for (what, d) in [("canvas", &d), ("export", &baked)] {
+        assert_stroke_over_the_art(what, &Renderer::new().render(d, 100, 100, Affine::IDENTITY, &RenderOptions::default()));
+    }
+}
+
+/// The same in the tile of a pattern and in the art of an opacity mask, each on a square that covers
+/// the canvas.
+#[test]
+fn a_clipping_paths_copied_stroke_keeps_the_clipped_art_in_a_knockout_group_of_a_pattern_and_a_mask() {
+    let whole = Rect::new(0.0, 0.0, 100.0, 100.0);
+    for used_as in ["pattern", "mask"] {
+        let mut d = Document::new(100.0, 100.0);
+        let art = copied_stroke_in_a_knockout_group(&mut d);
+        let mut square = Node::path(d.alloc_id(), rect(whole), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        if used_as == "pattern" {
+            let pattern = vectorcraft_doc::pattern::PatternDef::new("Copies", vec![Arc::new(art)]);
+            d.patterns.push(vectorcraft_doc::pattern::PatternDef { tile: whole, ..pattern });
+            square.appearance.set_fill(Paint::Pattern { pattern: "Copies".into(), xf: Affine::IDENTITY });
+        } else {
+            square.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        }
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, square).unwrap();
+        let layers = vectorcraft_effects::WrittenLayers { masks: true, tiles: true, ..Default::default() };
+        let baked = vectorcraft_effects::bake_document_placing_symbols(&d, true, layers).unwrap();
+        // The clipping path's copies are separate art only in the baked tile or mask.
+        let is_baked = if used_as == "pattern" { baked.patterns != d.patterns } else { baked.layers != d.layers };
+        assert!(is_baked, "{used_as}: the export bakes the art");
+        for (what, d) in [("canvas", &d), ("export", &baked)] {
+            let r = Renderer::new().render(d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+            assert_stroke_over_the_art(&format!("{used_as}, {what}"), &r);
+        }
     }
 }
 

@@ -230,8 +230,7 @@ pub fn pixels_per_metre(ppi: f64) -> u32 {
 }
 
 /// PNG CRC-32 (the polynomial ZIP uses) of `parts` read one after another.
-#[cfg(test)]
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for &b in parts.iter().flat_map(|p| p.iter()) {
         crc ^= u32::from(b);

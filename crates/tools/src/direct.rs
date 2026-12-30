@@ -1843,7 +1843,7 @@ pub(crate) fn hit_handle(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId
 /// The objects whose anchors [`hit_anchor`] picks, topmost first: the editable paths, area type
 /// frames and type on a path within isolation mode's scope.
 fn picked_anchor_owners(cx: &ToolContext) -> Vec<NodeId> {
-    anchor_owners(cx, |n| edits_anchors_of(n) && (cx.guides || !n.is_guide()))
+    anchor_owners(cx, |n| edits_anchors_of(n) && (cx.guides_pickable || !n.is_guide()))
 }
 
 /// [`hit_handle`] for a tool whose anchor hit takes the anchors of the objects `owners` lists:
@@ -2276,7 +2276,7 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
     let lines = |subs: &[craft_geom::SubPath]| subs.iter().filter(|sp| sp.anchors.len() > usize::from(!sp.closed)).count();
     let index = paths[..before].iter().map(|(_, path)| lines(&path.subpaths)).sum::<usize>() + lines(&pd.subpaths[..si]);
     let count = paths.iter().map(|(_, path)| lines(&path.subpaths)).sum();
-    let closed = paths.iter().flat_map(|(_, path)| &path.subpaths).rfind(|sp| !sp.anchors.is_empty()).is_some_and(|sp| sp.closed);
+    let closed = vectorcraft_doc::stroke_geometry::ends_closed(paths.iter().map(|(_, path)| *path));
     // All of a closed subpath keeps the join where it closes.
     let round = sp.closed && len == segments;
     let own =
@@ -2328,8 +2328,12 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
             alone.end_arrow = None;
         }
         alone.end_arrow_subpath = None;
+        if !closed && s.brush.is_none() {
+            // Where the whole path ends open the stroke is centered along its closed subpaths too.
+            alone.align = StrokeAlign::Center;
+        }
         let mut on_own = along_part(&alone, s);
-        if !on_own && s.brush.is_none() && s.body(closed || sp.closed).1.is_some() {
+        if !on_own && s.brush.is_none() && s.body(closed).1.is_some() {
             // The body is drawn twice as wide and cut to one side by the fill of the whole path.
             (alone.start_arrow, alone.end_arrow) = (None, None);
             (alone.align, alone.width) = (StrokeAlign::Center, 2.0 * s.width);
@@ -3217,7 +3221,7 @@ fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>, can_ex
     let tol = cx.point_tol();
     let masks = Masks::new(cx);
     let drawn = |id: NodeId| {
-        if !cx.guides && cx.doc.node(id)?.is_guide() {
+        if !cx.guides_pickable && cx.doc.node(id)?.is_guide() {
             return None;
         }
         drawn_editable_path(cx, id)
@@ -3302,7 +3306,7 @@ fn lone_anchor_near(cx: &ToolContext, p: Point, tol: f64, hit: Option<&Hit>) -> 
     let masks = Masks::new(cx);
     lone[first..last].iter().any(|&(id, a)| {
         a.distance(p) <= tol
-            && (cx.guides || cx.doc.node(id).is_some_and(|n| !n.is_guide()))
+            && (cx.guides_pickable || cx.doc.node(id).is_some_and(|n| !n.is_guide()))
             && fill.is_none_or(|h| above(cx, p, id, h.leaf) || anchor_in_fill(cx, id, p, tol, h))
             && masks.show(id)(a)
     })
@@ -4776,7 +4780,7 @@ impl DirectSelectionTool {
         // marquee or an Alt-marquee, every object it touches, each whole (#8047).
         if enclosed || whole || self.group {
             (self.spine, self.spine_more) = (None, vec![]);
-            let mut touched = vectorcraft_doc::hit::marquee_in_view(cx.doc, r, cx.isolation, true, cx.outline, !cx.guides);
+            let mut touched = vectorcraft_doc::hit::marquee_in_view(cx.doc, r, cx.isolation, true, cx.outline, !cx.guides_pickable);
             let editable = cx.doc.editable();
             touched.retain(|id| editable(*id));
             let picked = if enclosed { crate::select::inside(cx, r, touched) } else { touched };
@@ -4787,7 +4791,7 @@ impl DirectSelectionTool {
         // Anchors inside the rect, on editable paths inside isolation mode.
         let mut sel: Vec<(NodeId, Vec<AnchorRef>)> = vec![];
         // Guide paths only while guides can be picked: not while they are locked or hidden (#8538).
-        let pickable = |n: &Node| matches!(n.kind, NodeKind::Path { guide, .. } if cx.guides || !guide);
+        let pickable = |n: &Node| matches!(n.kind, NodeKind::Path { guide, .. } if cx.guides_pickable || !guide);
         walk_drawn(cx.doc, cx.isolation, pickable, |n, drawn, _| {
             if let Some(path) = drawn.path_data() {
                 let v: Vec<AnchorRef> = path.anchors().filter(|(_, _, a)| r.contains(a.p)).map(|(s, i, _)| (s, i)).collect();
@@ -4886,7 +4890,7 @@ impl DirectSelectionTool {
         // the marquee touches them, as with the Selection tool (#927).
         let mut taken: HashSet<NodeId> =
             sel.iter().map(|(s, _)| *s).chain(framed.iter().map(|(f, _)| *f)).chain(meshed.iter().copied()).chain(spined).collect();
-        for id in vectorcraft_doc::hit::marquee_in_view(cx.doc, r, cx.isolation, true, cx.outline, !cx.guides) {
+        for id in vectorcraft_doc::hit::marquee_in_view(cx.doc, r, cx.isolation, true, cx.outline, !cx.guides_pickable) {
             let whole = cx.doc.node(id).is_some_and(|n| !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
             if whole && taken.insert(id) {
                 sel.push((id, vec![]));

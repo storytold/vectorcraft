@@ -272,6 +272,91 @@ fn angles_configured_on_a_whole_shape_are_kept_for_a_later_arc_mode() {
     }
 }
 
+fn ellipse_arc(s: &Session, id: NodeId) -> ((f64, f64), shapes::EllipseMode) {
+    let Some(CustomShape::Ellipse { pie, arc_mode, .. }) = CustomShape::read(s.doc().unwrap().doc.node(id).unwrap()) else {
+        panic!("expected an ellipse");
+    };
+    (pie, arc_mode)
+}
+
+#[test]
+fn cut_whole_uses_each_ellipses_own_angles() {
+    use shapes::EllipseMode::{Slice, Whole};
+
+    let mut s = new_session();
+    let [a, b] = [10, 120].map(|x| id_of(&mut s, "addon.shapes.ellipse", json!({"x": x, "y": 0, "width": 80, "height": 60})));
+    for (id, end) in [(a, 90), (b, 180)] {
+        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "endAngle": end})).unwrap();
+    }
+    let steps = s.doc().unwrap().history.undo.len();
+    let result = s.execute("addon.shapes.configure", &json!({"ids": [a.0, b.0], "startAngle": 90, "cutWhole": true})).unwrap();
+    assert_eq!(result["updated"], 1);
+    assert_eq!(ellipse_arc(&s, a), ((0.0, 90.0), Whole));
+    assert_eq!(ellipse_arc(&s, b), ((90.0, 180.0), Slice));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+
+    s.execute("addon.shapes.configure", &json!({"ids": [b.0], "endAngle": 90, "cutWhole": true})).unwrap();
+    assert_eq!(ellipse_arc(&s, b), ((90.0, 90.0), Slice));
+}
+
+#[test]
+fn cut_shapes_keep_their_mode_at_the_default_endpoints() {
+    let mut s = new_session();
+    for (cmd, mut params) in [
+        ("addon.shapes.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 60})),
+        ("addon.shapes.ellipse", json!({"x": 10, "y": 10, "width": 80, "height": 60})),
+        ("addon.shapes.polygon", json!({"cx": 50, "cy": 50, "radius": 40})),
+        ("addon.shapes.star", json!({"cx": 50, "cy": 50, "radius1": 40})),
+    ] {
+        params["startAngle"] = json!(90);
+        for (mode, expected) in [("pie", shapes::EllipseMode::Slice), ("chord", shapes::EllipseMode::Chord), ("arc", shapes::EllipseMode::Arc)] {
+            params["arcMode"] = json!(mode);
+            let id = id_of(&mut s, cmd, params.clone());
+            s.execute("addon.shapes.configure", &json!({"ids": [id.0], "startAngle": 0, "cutWhole": true})).unwrap();
+            let (pie, arc_mode) = match shape_of(&s, id) {
+                CustomShape::Rectangle { pie, arc_mode, .. }
+                | CustomShape::Ellipse { pie, arc_mode, .. }
+                | CustomShape::Polygon { pie, arc_mode, .. } => (pie, arc_mode),
+                other => panic!("expected a shape with an arc, got {other:?}"),
+            };
+            assert_eq!((pie, arc_mode), ((0.0, 360.0), expected), "{cmd}: {mode}");
+        }
+    }
+}
+
+#[test]
+fn cut_whole_with_a_full_turn_keeps_both_angles_and_adds_no_undo_step() {
+    let mut s = new_session();
+    let id = id_of(&mut s, "addon.shapes.ellipse", json!({"x": 0, "y": 0, "width": 80, "height": 60}));
+    let steps = s.doc().unwrap().history.undo.len();
+    for (key, angle) in [("startAngle", 360), ("endAngle", 0), ("endAngle", 720)] {
+        let result = s.execute("addon.shapes.configure", &json!({"ids": [id.0], (key): angle, "cutWhole": true})).unwrap();
+        assert_eq!(result["updated"], 0, "{key}: {angle}");
+        assert_eq!(ellipse_arc(&s, id), ((0.0, 360.0), shapes::EllipseMode::Whole));
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    }
+    s.execute("addon.shapes.configure", &json!({"ids": [id.0], "endAngle": 90, "cutWhole": true})).unwrap();
+    assert_eq!(ellipse_arc(&s, id), ((0.0, 90.0), shapes::EllipseMode::Slice));
+}
+
+#[test]
+fn cut_whole_refuses_a_wrong_type_conflicts_and_missing_angles() {
+    let mut s = new_session();
+    let id = id_of(&mut s, "addon.shapes.ellipse", json!({"x": 0, "y": 0, "width": 80, "height": 60}));
+    for mut p in [
+        json!({"cutWhole": "true", "startAngle": 30}),
+        json!({"cutWhole": null, "startAngle": 30}),
+        json!({"cutWhole": true, "startAngle": 30, "arcMode": "pie"}),
+        json!({"cutWhole": true, "startAngle": 30, "reset": false}),
+        json!({"cutWhole": true}),
+    ] {
+        p["ids"] = json!([id.0]);
+        refused(&mut s, "addon.shapes.configure", p, "cutWhole");
+    }
+    s.execute("addon.shapes.configure", &json!({"ids": [id.0], "endAngle": 90, "cutWhole": false})).unwrap();
+    assert_eq!(ellipse_arc(&s, id), ((0.0, 90.0), shapes::EllipseMode::Whole));
+}
+
 /// Runs `cmd` with `p`, which must fail with `msg` and leave the document and its history as they
 /// were.
 fn refused(s: &mut Session, cmd: &str, p: serde_json::Value, msg: &str) {
@@ -382,9 +467,9 @@ fn configure_refuses_values_outside_their_ranges_before_changing_any_shape() {
     let ids = json!([rect.0, poly.0, spiral.0]);
     let cfg = |key: &str, v: serde_json::Value| json!({"ids": ids.clone(), key: v});
     let c = "addon.shapes.configure";
-    for n in [json!(2.5), json!(2), json!(-1), json!(5000), json!(4_294_967_299u64)] {
+    for n in [json!(2.5), json!(-1), json!(5000), json!(4_294_967_299u64)] {
         let x = n.as_f64().unwrap();
-        refused(&mut s, c, cfg("sides", n), &format!("`sides` must be a whole number between 3 and 1000 (got {x})"));
+        refused(&mut s, c, cfg("sides", n), &format!("`sides` must be a whole number between 2 and 1000 (got {x})"));
     }
     for (key, bad, min, max) in [
         ("spokeRatio", [0.0, 1.5], 0.01, 1.0),
@@ -729,6 +814,29 @@ fn spoke_of(s: &Session, id: NodeId) -> Option<f64> {
 
 fn star_with_ratio(s: &mut Session, ratio: f64) -> NodeId {
     id_of(s, "shape.star", json!({"cx": 100.0, "cy": 100.0, "radius1": 50.0, "radius2": 50.0 * ratio, "points": 5}))
+}
+
+#[test]
+fn two_sides_require_each_target_that_takes_sides_to_end_up_a_star() {
+    let mut s = new_session();
+    let star = star_with_ratio(&mut s, 0.5);
+    let poly = id_of(&mut s, "addon.shapes.polygon", json!({"cx": 50, "cy": 50, "radius": 40}));
+    let cmd = "addon.shapes.configure";
+    let both = [star.0, poly.0];
+    let error = "`sides` must be a whole number between 3 and 1000 for polygons";
+    refused(&mut s, cmd, json!({"ids": both, "sides": 2, "rounded": 0.5}), error);
+    refused(&mut s, cmd, json!({"ids": [star.0], "sides": 2, "isStar": false}), error);
+
+    s.execute(cmd, &json!({"ids": [star.0], "sides": 2})).unwrap();
+    assert!(matches!(shape_of(&s, star), CustomShape::Polygon { sides: 2, spoke_ratio: Some(_), .. }));
+    s.execute(cmd, &json!({"ids": [star.0], "isStar": false})).unwrap();
+    assert!(matches!(shape_of(&s, star), CustomShape::Polygon { sides: 3, spoke_ratio: None, .. }));
+
+    let result = s.execute(cmd, &json!({"ids": both, "sides": 2, "isStar": true})).unwrap();
+    assert_eq!(result["updated"], 2);
+    for id in [star, poly] {
+        assert!(matches!(shape_of(&s, id), CustomShape::Polygon { sides: 2, spoke_ratio: Some(_), .. }), "{id:?}");
+    }
 }
 
 #[test]

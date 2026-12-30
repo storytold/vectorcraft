@@ -418,15 +418,40 @@ impl Samples {
         Some((Samples { space, kind, width, height, color, alpha, form: Form::Plain, profile, working }, lost))
     }
 
-    /// What `level` makes of each pixel's index and [`darkness`], rounded; a CMYK pixel's darkness
-    /// is its display RGB's.
+    /// What `level` makes of each pixel's index and [`darkness`], rounded: the darkness of its color in
+    /// sRGB, converted from the profile the file embeds; a CMYK pixel's is its display RGB's.
     fn dark(&self, level: impl Fn(usize, f32) -> f32) -> Vec<u8> {
         let level = |(i, dark): (usize, f32)| level(i, dark).round() as u8;
         if self.kind == 4 {
             let mut memo = HashMap::new();
             return self.color.as_chunks::<4>().0.iter().map(|inks| darkness(&cmyk_rgb(&mut memo, *inks))).enumerate().map(level).collect();
         }
-        self.color.chunks_exact(usize::from(channels(self.kind))).map(darkness).enumerate().map(level).collect()
+        let Some(profile) = self.profile.as_deref().or(self.working.as_deref()) else {
+            return self.color.chunks_exact(usize::from(channels(self.kind))).map(darkness).enumerate().map(level).collect();
+        };
+        // A failed conversion leaves the pixels as they are.
+        let mut scratch = Scratch::default();
+        let mut convert = |px: &mut [[u8; 4]]| {
+            let _ = rgba_in_srgb(px, profile, profile.kind == ProfileKind::Gray, &mut scratch);
+        };
+        if self.kind == 1 {
+            // An RGB profile can give equal numbers a color that is not gray.
+            let mut levels: Vec<[u8; 4]> = (0..=255u8).map(|g| [g, g, g, 255]).collect();
+            convert(&mut levels);
+            let levels: Vec<f32> = levels.iter().map(|[r, g, b, _]| darkness(&[*r, *g, *b])).collect();
+            return self.color.iter().map(|g| levels.get(usize::from(*g)).copied().unwrap_or(0.0)).enumerate().map(level).collect();
+        }
+        let pixels = self.color.as_chunks::<3>().0;
+        let (mut dark, mut run) = (Vec::with_capacity(pixels.len()), Vec::new());
+        for part in pixels.chunks(4096) {
+            run.clear();
+            run.extend(part.iter().map(|[r, g, b]| [*r, *g, *b, 255]));
+            convert(&mut run);
+            for [r, g, b, _] in &run {
+                dark.push(level((dark.len(), darkness(&[*r, *g, *b]))));
+            }
+        }
+        dark
     }
 
     /// These pixels as the tints of the ink `ink` (the operands of `XC`) at `tint`: how much of the
@@ -727,7 +752,8 @@ impl Writer<'_> {
                     let next = self.payloads.len();
                     self.placed_images.entry(Arc::as_ptr(d) as usize).or_insert_with(|| (d.clone(), vec![])).1.push(next);
                 }
-                self.placed_file(link, samples, (im.width.max(1), im.height.max(1)), im.xf);
+                let shown = self.linked_preview(n, blob, samples);
+                self.placed_file(link, shown, (im.width.max(1), im.height.max(1)), im.xf);
             }
             other => {
                 if other.is_some() {
@@ -919,17 +945,30 @@ impl Writer<'_> {
         Some((s, *tint))
     }
 
+    /// The [`preview`] of linked image `n`, of the pixels `s` of `blob`. CMYK pixels have the colors the
+    /// document shows them in: through the profile the file embeds where the image shows its inks
+    /// through it ([`vectorcraft_render::shows_embedded_profile`]).
+    fn linked_preview(&self, n: &Node, blob: Option<&ImageBlob>, s: &Samples) -> (u32, u32, Vec<u8>) {
+        let own = blob.filter(|_| s.kind == 4 && vectorcraft_render::shows_embedded_profile(self.doc, n)).and_then(ImageBlob::cmyk_icc_profile);
+        let through = own.and_then(|icc| cms::active().with_cmyk_icc(&icc).ok());
+        let made = || preview(s, !self.envelope_look);
+        match through {
+            Some(through) => cms::with_active(Arc::new(through), made),
+            None => made(),
+        }
+    }
+
     /// A linked image whose pixels `xf` places in the document: `%AI5_BeginPlace`,
     /// `%%FileType: 1`, `[matrix] llx lly urx ury 4 4 0` and the file's path with `` ` ``,
     /// `%%IncludeFile:` and the path, the folder relative to the document's between
     /// `%AI28_BeginPlacedRelativePath` and its end (`()` for the document's own folder), the preview between
     /// `%AI26_BeginPlacedObjectPreview` and its end (`w h rowBytes 32 17 ` and rows of
-    /// premultiplied ARGB, the top one first, of the pixels `s`), `~`, `%AI5_EndPlace`. The box is
+    /// premultiplied ARGB, the top one first: `shown`, as [`preview`] gives them), `~`, `%AI5_EndPlace`. The box is
     /// as large as the file has pixels (`w` × `h`, the object's pixel grid, which `xf` places in the
     /// document), at art space's origin on the canvas (y down); the matrix takes it from there into
     /// art space. Each marked part newer releases read is in versioned content, as in the files
     /// users sent.
-    fn placed_file(&mut self, link: &LinkInfo, s: &Samples, (w, h): (u32, u32), xf: Affine) {
+    fn placed_file(&mut self, link: &LinkInfo, shown: (u32, u32, Vec<u8>), (w, h): (u32, u32), xf: Affine) {
         let (x, y) = self.canvas_origin;
         let m = matrix(self.to_art * xf * Affine::translate((-x, -y)));
         let (w, h) = (f64::from(w), f64::from(h));
@@ -948,7 +987,7 @@ impl Writer<'_> {
                 ps::bytes(folder.replace('\\', "/").as_bytes())
             );
         }
-        let (pw, ph, rows) = preview(s, !self.envelope_look);
+        let (pw, ph, rows) = shown;
         let mark = self.payload(rows);
         let _ = writeln!(
             self.body,

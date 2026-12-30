@@ -48,7 +48,8 @@ sha2 = { version = "0.10", default-features = false }
 getrandom = "0.4"
 
 [dev-dependencies]
-vectorcraft-testkit = { workspace = true }
+# Without vectorcraft-engine, which depends on this crate.
+vectorcraft-testkit = { package = "vectorcraft-testkit-core", path = "../testkit-core" }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 serde_json = { workspace = true }

@@ -49,13 +49,21 @@
 //! paper white, on which no plate can leave a gap. An object that overprints shows the inks of the objects
 //! below it too, so its traps keep clear of those with more of an ink than the trap.
 //!
+//! A trap of or into a gradient is made only where it adds an ink along the edge, too. An ink that a gradient
+//! has at any stop replaces the same ink all along it, so between a gradient and a solid colour, a trap that
+//! has less of an ink than one of the colours it is made from is that gradient with the most of each ink at its
+//! stops. Between two gradients, and where the amounts below are not known, it leaves out an ink that it would
+//! lower along the edge, as it does with a spot ink. A gradient of RGB or Lab colours, or one that is not
+//! Classic, spreads as it is, since its plates are not known. These traps do not look at the objects below the
+//! one they lie on.
+//!
 //! Behaviour from the public descriptions only:
 //! <https://helpx.adobe.com/illustrator/using/trapping.html> and
 //! <https://helpx.adobe.com/illustrator/using/pathfinder-panel-overview.html> (feature names and
 //! option ranges; the defaults of 0.25 pt, 100% and 40% are VectorCraft's own choices, the pages
 //! give none).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest, PathSeg, Shape};
 use craft_geom::{FillRule, PathData, Point, Rect};
@@ -64,7 +72,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::color::gradient::MAX_SPREAD_STOPS;
 use vectorcraft_doc::color::swatch::REGISTRATION;
 use vectorcraft_doc::color::{BlendMode, Color, GradientGeom, GradientKind, GradientMethod, GradientSpread, GradientStop, Paint};
-use vectorcraft_doc::inks::{ink_amount, process_plate};
+use vectorcraft_doc::inks::{ink_amount, process_plate, spot_color};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId};
 use vectorcraft_three_d::spend_boolean_work;
 
@@ -165,6 +173,10 @@ pub struct TrapSource {
     /// Whether the fill's swatch is a spot colour, which prints in its own ink or on the process plate it is
     /// named for.
     pub spot: bool,
+    /// The spot colours among the swatches of a gradient's stops, by name. The color is that of the ink as the
+    /// document shows it: `None` without a document, and for a swatch that prints on the process plate it is
+    /// named for.
+    pub stop_spots: BTreeMap<String, Option<Color>>,
     /// What the fill shows of the art below it: more than [`Cover::Opaque`] also for a gradient with transparent
     /// stops and a pattern.
     pub cover: Cover,
@@ -247,8 +259,30 @@ impl TrapSource {
         let item = top.map(|i| Cover::blended(i.opacity(), i.blend()).max(Cover::of_effects(i.effects())));
         let cover = Cover::of(n).max(item.unwrap_or_default()).max(if whole { Cover::Opaque } else { Cover::Clear });
         let spot = |name: &String| doc.is_none_or(|d| d.swatch(name).is_some_and(|s| s.spot && s.paint.color().is_some()));
+        let ink = |name: String| {
+            let color = doc.and_then(|d| spot_color(d, &name));
+            (name, color)
+        };
+        let stop_spots = match &fill {
+            Paint::Gradient(g) => g.gradient.stops.iter().filter_map(|s| s.swatch.clone()).filter(|name| spot(name)).map(ink).collect(),
+            Paint::None | Paint::Solid { .. } | Paint::Pattern { .. } => BTreeMap::new(),
+        };
         let spot = matches!(&fill, Paint::Solid { swatch: Some(name), .. } if spot(name));
-        TrapSource { path, rule, fill, overprint: top.is_some_and(AppearanceItem::overprint), spot, cover }
+        TrapSource { path, rule, fill, overprint: top.is_some_and(AppearanceItem::overprint), spot, stop_spots, cover }
+    }
+
+    /// Is swatch `name` of the fill a spot colour?
+    fn is_spot(&self, name: &str) -> bool {
+        match self.fill {
+            Paint::Solid { .. } => self.spot,
+            Paint::Gradient(_) => self.stop_spots.contains_key(name),
+            Paint::None | Paint::Pattern { .. } => false,
+        }
+    }
+
+    /// The spot inks with a plate of their own in `fill`, which is that of the source or made from it.
+    fn own_spots<'a>(&self, fill: &'a Paint) -> Vec<&'a str> {
+        links(fill).into_iter().filter(|name| process_plate(name).is_none() && self.is_spot(name)).collect()
     }
 }
 
@@ -498,7 +532,7 @@ fn links(fill: &Paint) -> BTreeSet<&str> {
 fn share_of(fill: &Paint, name: &str) -> Paint {
     let mut shares = fill.clone();
     shares.map_links(&mut |color, swatch, tint| {
-        *color = Color::gray(if swatch.as_deref() == Some(name) { *tint } else { 0.0 });
+        *color = Color::gray(if swatch.as_deref() == Some(name) { ink_amount(*tint) } else { 0.0 });
         true
     });
     if let Paint::Gradient(g) = &mut shares {
@@ -525,9 +559,19 @@ fn lighter(a: &[(Color, f32)], b: &[(Color, f32)]) -> bool {
     mean(a, &ink) < mean(b, &ink)
 }
 
-/// 100% black with other inks under it.
-fn rich_black(c: Color) -> bool {
-    matches!(c, Color::Cmyk { c, m, y, k } if k >= 0.995 && c + m + y > 0.005)
+/// Does `fill`, that of `source`, print 100% black with other inks under it at one of `points` where it shows?
+fn rich_black_at(source: &TrapSource, fill: &Paint, points: &[Point]) -> bool {
+    let Some(process) = colors_at(&process_fill(source, fill), points) else { return false };
+    let spots: Vec<_> = source.own_spots(fill).into_iter().filter_map(|name| colors_at(&share_of(fill, name), points)).collect();
+    process.iter().enumerate().any(|(at, (color, opacity))| {
+        let spot: f32 = spots.iter().filter_map(|tints| tints.get(at)).map(|(tint, _)| inks_of(*tint)[3]).sum();
+        shows(*opacity) && matches!(*color, Color::Cmyk { c, m, y, k } if k >= 0.995 && c + m + y + spot > 0.005)
+    })
+}
+
+/// Is a colour at `opacity` there at all, to a level of 255?
+fn shows(opacity: f32) -> bool {
+    opacity >= 1.0 / 255.0
 }
 
 /// Are the colors `a` and `b` along a shared edge the same on average, to a level of 255 where one
@@ -662,6 +706,259 @@ fn added_paint(from: &TrapSource, into: &TrapSource, cover: Cover, o: &TrapOptio
     let known = cover == Cover::Opaque && below.exact;
     let [c, m, y, k] = std::array::from_fn(|i| if known { whole.process[i].max(below.process[i]) } else { added.process[i] });
     Some(Paint::solid(Color::cmyk(c, m, y, k)))
+}
+
+/// The process inks of `color`, a gray as black ink.
+fn inks_of(color: Color) -> [f32; 4] {
+    match color {
+        Color::Gray { k } => [0.0, 0.0, 0.0, k],
+        c => c.to_cmyk(),
+    }
+}
+
+/// How much of an ink prints where two amounts of it are printed over each other.
+fn layered(a: f32, b: f32) -> f32 {
+    1.0 - (1.0 - a) * (1.0 - b)
+}
+
+/// The process inks that stop `s` of a gradient of `source` prints. `None` for an RGB or Lab color, whose
+/// plates are only known once it is converted.
+fn stop_process(source: &TrapSource, s: &GradientStop) -> Option<[f32; 4]> {
+    let Some(name) = s.swatch.as_deref().filter(|name| source.is_spot(name)) else {
+        return matches!(s.color, Color::Cmyk { .. } | Color::Gray { .. }).then(|| inks_of(s.color).map(ink_amount));
+    };
+    let mut inks = s.plates.unwrap_or_default().map(ink_amount);
+    if let Some(plate) = process_plate(name) {
+        inks[plate] = layered(inks[plate], ink_amount(s.tint));
+    }
+    Some(inks)
+}
+
+/// `fill`, that of `source` or made from it, with each color whose process inks are known replaced by them,
+/// without its spot inks.
+fn process_fill(source: &TrapSource, fill: &Paint) -> Paint {
+    let mut process = fill.clone();
+    match &mut process {
+        Paint::Solid { color, .. } => {
+            let inks = Inks::of(fill, source.spot);
+            if inks.exact {
+                let [c, m, y, k] = inks.process;
+                *color = Color::cmyk(c, m, y, k);
+            }
+        }
+        Paint::Gradient(g) => {
+            for s in &mut g.gradient.stops {
+                if let Some([c, m, y, k]) = stop_process(source, s) {
+                    s.color = Color::cmyk(c, m, y, k);
+                }
+            }
+        }
+        Paint::None | Paint::Pattern { .. } => {}
+    }
+    process
+}
+
+/// Are the amounts of ink that `fill`, that of `source` or made from it, prints known? They are not for a
+/// pattern, for an RGB or Lab color, and between the stops of a gradient that does not mix them as inks.
+fn known_inks(source: &TrapSource, fill: &Paint) -> bool {
+    match fill {
+        Paint::Solid { .. } => Inks::of(fill, source.spot).exact,
+        Paint::Gradient(g) => g.gradient.method == GradientMethod::Classic && g.gradient.stops.iter().all(|s| stop_process(source, s).is_some()),
+        Paint::None | Paint::Pattern { .. } => false,
+    }
+}
+
+/// A process ink by its place in cyan, magenta, yellow and black, or a spot ink with a plate of its own by
+/// its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ink<'a> {
+    Process(usize),
+    Spot(&'a str),
+}
+
+/// How much of each ink a fill has at some points: at each of them, or once for a solid color.
+struct InksAt<'a> {
+    process: Vec<[f32; 4]>,
+    spots: Vec<(&'a str, Vec<f32>)>,
+}
+
+impl<'a> InksAt<'a> {
+    /// Those of `fill`, that of `source` or made from it, at `points`. A color that has faded out has none.
+    fn of(source: &TrapSource, fill: &'a Paint, points: &[Point]) -> Self {
+        let read = |fill: &Paint| -> Vec<[f32; 4]> {
+            let colors = colors_at(fill, points).unwrap_or_default();
+            colors.into_iter().map(|(color, opacity)| if shows(opacity) { inks_of(color).map(ink_amount) } else { [0.0; 4] }).collect()
+        };
+        let tints = |name| read(&share_of(fill, name)).into_iter().map(|[_, _, _, tint]| tint).collect();
+        let spots = source.own_spots(fill).into_iter().map(|name| (name, tints(name))).collect();
+        InksAt { process: read(&process_fill(source, fill)), spots }
+    }
+
+    /// The amounts of `ink`.
+    fn amounts(&self, ink: Ink) -> Vec<f32> {
+        match ink {
+            Ink::Process(plate) => self.process.iter().map(|inks| inks[plate]).collect(),
+            Ink::Spot(name) => self.spots.iter().find(|(there, _)| *there == name).map_or_else(|| vec![0.0], |(_, tints)| tints.clone()),
+        }
+    }
+
+    /// Has it more of `ink` than `other` at some point?
+    fn more_than(&self, other: &InksAt, ink: Ink) -> bool {
+        let (a, b) = (self.amounts(ink), other.amounts(ink));
+        a.iter().cycle().zip(b.iter().cycle()).take(a.len().max(b.len())).any(|(a, b)| *a > b + SAME_INK)
+    }
+
+    /// Has it more of any ink than `other` at some point?
+    fn adds_to(&self, other: &InksAt) -> bool {
+        (0..4).map(Ink::Process).chain(self.spots.iter().map(|(name, _)| Ink::Spot(name))).any(|ink| self.more_than(other, ink))
+    }
+}
+
+/// The process inks of each color of `paint`, that of `source` or made from it, where they are known.
+fn stops_process(source: &TrapSource, paint: &Paint) -> Vec<[f32; 4]> {
+    match paint {
+        Paint::Solid { .. } => vec![Inks::of(paint, source.spot).process],
+        Paint::Gradient(g) => g.gradient.stops.iter().filter_map(|s| stop_process(source, s)).collect(),
+        Paint::None | Paint::Pattern { .. } => vec![],
+    }
+}
+
+/// The inks that `paint`, made from the fill of `source`, puts down. In a file, a gradient replaces each ink
+/// that one of its stops has, however little, also where it has none of it.
+fn inks_put_down<'a>(source: &TrapSource, paint: &'a Paint) -> Vec<Ink<'a>> {
+    let stops = stops_process(source, paint);
+    let process = (0..4).filter(|plate| stops.iter().any(|inks| inks[*plate] > 0.0)).map(Ink::Process);
+    process.chain(source.own_spots(paint).into_iter().map(Ink::Spot)).collect()
+}
+
+/// `paint`, made from the fill of `source`, without the spot inks `names`: only the process inks beside them
+/// are left.
+fn without_spots(source: &TrapSource, paint: &Paint, names: &[&str]) -> Paint {
+    let mut paint = paint.clone();
+    match &mut paint {
+        Paint::Solid { swatch: Some(name), .. } if names.contains(&name.as_str()) => paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)),
+        Paint::Gradient(g) if !names.is_empty() => {
+            g.swatch = None;
+            for s in g.gradient.stops.iter_mut().filter(|s| s.swatch.as_deref().is_some_and(|name| names.contains(&name))) {
+                let [c, m, y, k] = stop_process(source, s).unwrap_or_default();
+                s.set_color(Color::cmyk(c, m, y, k), None);
+            }
+        }
+        _ => {}
+    }
+    paint
+}
+
+/// `paint`, made from the fill of `source`, with the process inks of each of its colors changed by `change`.
+fn with_process(source: &TrapSource, paint: &Paint, change: impl Fn([f32; 4]) -> [f32; 4]) -> Paint {
+    let mut paint = paint.clone();
+    match &mut paint {
+        Paint::Solid { .. } => {
+            let [c, m, y, k] = change(Inks::of(&paint, source.spot).process);
+            paint = Paint::solid(Color::cmyk(c, m, y, k));
+        }
+        Paint::Gradient(g) => {
+            for s in &mut g.gradient.stops {
+                let Some(before) = stop_process(source, s) else { continue };
+                let inks = change(before);
+                if inks == before {
+                    continue;
+                }
+                g.swatch = None;
+                let Some(name) = s.swatch.clone().filter(|name| process_plate(name).is_none() && source.is_spot(name)) else {
+                    let [c, m, y, k] = inks;
+                    s.set_color(Color::cmyk(c, m, y, k), None);
+                    continue;
+                };
+                // The color of the stop shows its process inks layered over the tint of its spot ink.
+                if let Some(color) = source.stop_spots.get(&name).copied().flatten() {
+                    let cms = vectorcraft_doc::color::cms::active();
+                    let ink = cms.to_cmyk(&color.tinted(ink_amount(s.tint)), cms.settings().intent);
+                    let [c, m, y, k] = std::array::from_fn(|i| layered(ink[i], inks[i]));
+                    let tint = s.tint;
+                    s.set_color(Color::cmyk(c, m, y, k), Some((name, tint)));
+                }
+                s.plates = Some(inks);
+            }
+        }
+        Paint::None | Paint::Pattern { .. } => {}
+    }
+    paint
+}
+
+/// The points where the inks of two fills are compared in the trap `band`: points around it and the corners of
+/// each of its contours, however short.
+fn trap_points(band: &PathData) -> Vec<Point> {
+    around(band).into_iter().chain(band.subpaths.iter().flat_map(|contour| contour.anchors.iter().map(|a| a.p))).collect()
+}
+
+/// The paint of a trap that spreads `spreads`, the fill of source `from`, into `fill`, that of source `into`,
+/// where one of the two is a gradient or a pattern. `band` is the outline of the trap, and `cover` tells how
+/// `into` covers the art below it. `None` when it adds no ink there, or when how much `into` has is not known
+/// for a raster effect. A pattern, and a gradient whose plates are not known, stay as they are.
+///
+/// A gradient beside a solid color can have less of an ink than the other at one of its stops. The trap is then
+/// that gradient with the most of each ink that either has at its stops, so it has less nowhere. Between two
+/// gradients, and where the amounts of `fill` are not known, it leaves out an ink that it would lower at one of
+/// the points compared.
+fn added_along(
+    (from, spreads): (&TrapSource, &Paint),
+    (into, fill): (&TrapSource, &Paint),
+    cover: Cover,
+    band: &PathData,
+    o: &TrapOptions,
+) -> Option<Paint> {
+    let paint = trap_paint(spreads, o).0;
+    if [spreads, fill].iter().any(|f| matches!(f, Paint::Pattern { .. })) {
+        return Some(paint);
+    }
+    if cover == Cover::Changed {
+        return None;
+    }
+    let exact = known_inks(from, &paint);
+    if !exact && matches!(paint, Paint::Gradient(_)) {
+        return Some(paint);
+    }
+    let points = &trap_points(band);
+    let below = InksAt::of(into, fill, points);
+    // The process color of a spot swatch can have inks that the plate the swatch prints on does not.
+    let converted = o.process && !links(spreads).is_empty() && links(spreads) != links(fill);
+    if !converted && !InksAt::of(from, spreads, points).adds_to(&below) {
+        return None;
+    }
+    let trap = InksAt::of(from, &paint, points);
+    if !trap.adds_to(&below) {
+        return None;
+    }
+    if !exact {
+        return Some(paint);
+    }
+    let gradients = [&paint, fill].iter().all(|f| matches!(f, Paint::Gradient(_)));
+    let known = cover == Cover::Opaque && known_inks(into, fill) && !gradients;
+    let (own, there) = (stops_process(from, &paint), stops_process(into, fill));
+    let has_less = |plate: usize| own.iter().any(|a| there.iter().any(|b| a[plate] + SAME_INK < b[plate]));
+    let is_lowered = |ink: &Ink| match ink {
+        Ink::Process(plate) if known => has_less(*plate),
+        ink => below.more_than(&trap, *ink),
+    };
+    let lowered: Vec<Ink> = inks_put_down(from, &paint).into_iter().filter(is_lowered).collect();
+    let spots: Vec<&str> = lowered.iter().filter_map(|ink| if let Ink::Spot(name) = ink { Some(*name) } else { None }).collect();
+    let kept = without_spots(from, &paint, &spots);
+    let lowers = |plate: usize| lowered.contains(&Ink::Process(plate));
+    let most = |a: [f32; 4], b: [f32; 4]| std::array::from_fn(|i| a[i].max(b[i]));
+    let made = match (&kept, fill) {
+        _ if !(0..4).any(lowers) => kept,
+        (Paint::Solid { .. }, Paint::Gradient(_)) if known => {
+            let added = Inks::of(&kept, from.spot).process;
+            return Some(with_process(into, &without_spots(into, fill, &into.own_spots(fill)), |inks| most(inks, added)));
+        }
+        (Paint::Gradient(_), Paint::Solid { .. }) if known => {
+            let there = Inks::of(fill, into.spot).process;
+            with_process(from, &kept, |inks| most(inks, there))
+        }
+        _ => with_process(from, &kept, |inks| std::array::from_fn(|i| if lowers(i) { 0.0 } else { inks[i] })),
+    };
+    InksAt::of(from, &made, points).adds_to(&below).then_some(made)
 }
 
 /// The sources of traps, for what lies below one ([`clear_of_inks_below`]).
@@ -964,7 +1261,6 @@ fn woven_traps_between(
         let (fi, fj) = (held_i.as_ref().unwrap_or(fi), held_j.as_ref().unwrap_or(fj));
         let (ci, cj) = (colors_at(fi, &pi), colors_at(fj, &pj));
         // A gradient that has faded out at the edge has no color there to spread or to trap.
-        let shows = |opacity: f32| opacity >= 1.0 / 255.0;
         let clear = |c: &Option<Vec<(Color, f32)>>| c.as_ref().is_some_and(|c| !c.iter().any(|(_, opacity)| shows(*opacity)));
         if clear(&ci) || clear(&cj) {
             continue;
@@ -977,8 +1273,9 @@ fn woven_traps_between(
             (None, None) => over.contains(&(i, j)) && !over.contains(&(j, i)),
             (_, None) => false,
         };
-        let (mut from, mut into, dark) = if back_spreads { (i, j, &cj) } else { (j, i, &ci) };
-        if o.reverse && !dark.iter().flatten().any(|(c, opacity)| shows(*opacity) && rich_black(*c)) {
+        let (mut from, mut into) = if back_spreads { (i, j) } else { (j, i) };
+        let (dark, along) = if back_spreads { (fj, &pj) } else { (fi, &pi) };
+        if o.reverse && !rich_black_at(&sources[into], dark, along) {
             (from, into) = (into, from);
         }
         let solid = |i: usize| matches!(sources[i].fill, Paint::Solid { .. });
@@ -1015,7 +1312,12 @@ fn woven_traps_between(
         let spreads = if from == i { &held_i } else { &held_j };
         let (paint, opacity) = match added {
             Some(paint) => (paint, 1.0),
-            None => trap_paint(spreads.as_ref().map_err(|failure| *failure)?, o),
+            None => {
+                let spreads = spreads.as_ref().map_err(|failure| *failure)?;
+                let below = (&sources[into], fills[into].as_ref().unwrap_or(&Paint::None));
+                let Some(paint) = added_along((&sources[from], spreads), below, cover(into), &band, o) else { continue };
+                (paint, trap_paint(spreads, o).1)
+            }
         };
         if opacity <= 0.0 {
             continue; // Pattern tiles at a tint of 0% draw nothing.
@@ -1044,7 +1346,13 @@ mod tests {
     use super::*;
 
     fn src(r: Rect, c: Color) -> TrapSource {
-        TrapSource { path: rectangle(r), rule: FillRule::NonZero, fill: Paint::solid(c), overprint: false, spot: false, cover: Cover::Opaque }
+        filled(r, Paint::solid(c))
+    }
+
+    /// An opaque rectangle filled with `fill`, whose swatches are not spot colors.
+    fn filled(r: Rect, fill: Paint) -> TrapSource {
+        let (path, rule) = (rectangle(r), FillRule::NonZero);
+        TrapSource { path, rule, fill, overprint: false, spot: false, stop_spots: BTreeMap::new(), cover: Cover::Opaque }
     }
 
     fn yellow() -> Color {
@@ -1115,6 +1423,33 @@ mod tests {
         let s = vec![src(Rect::new(0.0, 0.0, 50.0, 40.0), yellow()), src(Rect::new(50.0, 0.0, 100.0, 40.0), rich)];
         let t = traps(&s, &TrapOptions { reverse: true, ..Default::default() });
         assert_eq!(t[0].from, 0, "the yellow still spreads into the rich black");
+    }
+
+    /// A spot swatch prints on one plate whatever its color is, so it is no rich black unless its gradient
+    /// stop also prints full black beside it.
+    #[test]
+    fn a_spot_swatch_that_looks_rich_black_spreads_in_a_reversed_trap() {
+        let rich = Color::cmyk(0.6, 0.4, 0.2, 1.0);
+        let solid =
+            |name: &str, spot| TrapSource { fill: Paint::Solid { color: rich, swatch: Some(name.into()), tint: 1.0 }, spot, ..src(RIGHT, rich) };
+        let stops = |plates| {
+            let mut s = ramp_of(GradientKind::Linear, RIGHT, rich, rich);
+            for stop in &mut gradient_mut(&mut s.fill).gradient.stops {
+                (stop.swatch, stop.plates) = (Some("Deep".into()), plates);
+            }
+            s.stop_spots.insert("Deep".into(), Some(rich));
+            s
+        };
+        for (what, dark, from) in [
+            ("a spot swatch", solid("Deep", true), 1),
+            ("a spot swatch that prints on the black plate", solid("Black", true), 1),
+            ("a global swatch", solid("Deep", false), 0),
+            ("a gradient of a spot swatch", stops(None), 1),
+            ("a gradient of a spot swatch over full black", stops(Some([0.0, 0.0, 0.0, 1.0])), 0),
+        ] {
+            let made = traps(&[src(LEFT, yellow()), dark], &TrapOptions { reverse: true, ..Default::default() });
+            assert_eq!(made.iter().map(|t| t.from).collect::<Vec<_>>(), [from], "{what}");
+        }
     }
 
     #[test]
@@ -1426,17 +1761,154 @@ mod tests {
         Color::cmyk(0.5, 0.0, 0.0, 0.0)
     }
 
+    fn gray() -> Color {
+        Color::cmyk(0.0, 0.0, 0.0, 0.5)
+    }
+
+    /// A trap of or into a gradient has no less of an ink than the color it lies on, where it lies, and there
+    /// is none where it adds nothing.
+    #[test]
+    fn a_trap_beside_a_gradient_takes_no_ink_away() {
+        let cmyk = Color::cmyk;
+        let (green, orange, red) = (cmyk(0.5, 0.0, 1.0, 0.0), cmyk(0.0, 1.0, 0.5, 0.2), cmyk(0.0, 1.0, 1.0, 0.0));
+        let one = |c: Color| src(LEFT, c);
+        // From magenta at the top of the shared edge to red at its bottom.
+        let along = |a, b| {
+            let mut s = ramp(a, b);
+            gradient_mut(&mut s.fill).geom =
+                Some(GradientGeom { start: Point::new(50.0, 0.0), end: Point::new(50.0, 40.0), aspect: 1.0, focal: None });
+            s
+        };
+        let magenta = cmyk(0.0, 1.0, 0.0, 0.0);
+        let down = along(magenta, red);
+        // Of these two, each has more yellow at one end of the edge.
+        let (fading, growing) = (along(yellow(), cmyk(0.0, 0.0, 0.0, 0.0)), along(gray(), cmyk(0.0, 0.0, 1.0, 0.5)));
+        // Two plates in the gradient, and a stronger tint of its spot ink beside it.
+        let mut gold = ramp(cmyk(0.3, 0.0, 0.1, 0.0), cmyk(0.3, 0.0, 0.1, 0.0));
+        for stop in &mut gradient_mut(&mut gold.fill).gradient.stops {
+            (stop.swatch, stop.tint, stop.plates) = (Some("Gold".into()), 0.4, Some([0.5, 0.0, 0.0, 0.0]));
+        }
+        gold.stop_spots.insert("Gold".into(), None);
+        // Its tint of 16% in the trap lies over 20% of black.
+        let mut on_black = ramp(cmyk(0.2, 0.0, 0.0, 0.3), cmyk(0.2, 0.0, 0.0, 0.3));
+        for stop in &mut gradient_mut(&mut on_black.fill).gradient.stops {
+            (stop.swatch, stop.tint, stop.plates) = (Some("Black".into()), 0.4, Some([0.5, 0.0, 0.0, 0.5]));
+        }
+        on_black.stop_spots.insert("Black".into(), None);
+        let mut perceptual = ramp(green, green);
+        gradient_mut(&mut perceptual.fill).gradient.method = GradientMethod::Perceptual;
+        // Its cyan is a dot 0.2 pt wide in the middle of the trap, which no point around the trap shows.
+        let mut dot = ramp_of(GradientKind::Radial, RIGHT, cmyk(1.0, 1.0, 0.0, 0.0), magenta);
+        let g = gradient_mut(&mut dot.fill);
+        g.gradient.stops[1].offset = 0.01;
+        g.geom = Some(GradientGeom { start: Point::new(50.12, 20.0), end: Point::new(60.12, 20.0), aspect: 1.0, focal: None });
+        let trace = cmyk(0.00005, 0.0, 1.0, 0.0);
+        let full_gold =
+            TrapSource { fill: Paint::Solid { color: cmyk(0.0, 0.6, 1.0, 0.3), swatch: Some("Gold".into()), tint: 1.0 }, spot: true, ..one(red) };
+        let covered = |cover| TrapSource { cover, ..one(orange) };
+        let only_cyan = [0.2, 0.0, 0.0, 0.0];
+        let whole = [0.2, 1.0, 0.5, 0.2];
+        for (what, a, b, want) in [
+            ("yellow and a gradient with full yellow", one(yellow()), ramp(red, cmyk(0.0, 0.8, 1.0, 0.0)), vec![]),
+            ("yellow and a gradient without yellow", one(yellow()), ramp(magenta, magenta), vec![[0.0, 0.0, 0.4, 0.0]]),
+            ("yellow and a gradient with yellow at its far end", one(yellow()), ramp(magenta, red), vec![[0.0, 1.0, 0.4, 0.0], [0.0, 1.0, 1.0, 0.0]]),
+            ("yellow and a gradient that turns yellow along the edge", one(yellow()), down, vec![[0.0, 1.0, 0.4, 0.0], [0.0, 1.0, 1.0, 0.0]]),
+            ("green and a gradient with a cyan dot in the trap", one(green), dot, vec![[1.0, 1.0, 0.4, 0.0], [0.2, 1.0, 0.4, 0.0]]),
+            ("green and a gradient with stops past 100%", one(green), ramp(cmyk(0.0, 1.0, 2.0, 0.0), red), vec![[0.2, 1.0, 1.0, 0.0]; 2]),
+            ("RGB red and a dark red gradient", one(Color::rgb(1.0, 0.0, 0.0)), ramp(cmyk(0.0, 1.0, 1.0, 0.5), cmyk(0.0, 1.0, 1.0, 0.5)), vec![]),
+            ("a yellow gradient with a trace of cyan and blue", ramp(yellow(), trace), one(blue()), vec![[1.0, 0.6, 0.4, 0.0]; 2]),
+            ("a yellow gradient and red", ramp(cmyk(0.0, 0.0, 0.5, 0.0), yellow()), one(red), vec![]),
+            ("a green gradient and orange", ramp(green, green), one(orange), vec![whole; 2]),
+            ("a green gradient and RGB red", ramp(green, green), one(Color::rgb(1.0, 0.0, 0.0)), vec![only_cyan; 2]),
+            ("a Perceptual gradient and orange", perceptual, one(orange), vec![[0.2, 0.0, 0.4, 0.0]; 2]),
+            ("RGB green and a magenta gradient", one(Color::rgb(0.0, 1.0, 0.0)), ramp(magenta, magenta), vec![[0.4, 0.0, 0.4, 0.0]]),
+            ("a gradient with a spot that prints on the black plate", on_black, one(cmyk(1.0, 0.6, 0.0, 0.1)), vec![[1.0, 0.6, 0.0, 0.328]; 2]),
+            ("two gradients", ramp(green, green), ramp(orange, orange), vec![only_cyan; 2]),
+            ("two gradients that each have more yellow at one end", fading, growing, vec![]),
+            ("an RGB gradient and orange with a raster effect", ramp(Color::rgb(0.0, 1.0, 0.0), yellow()), covered(Cover::Changed), vec![]),
+            ("a green gradient and see-through orange", ramp(green, green), covered(Cover::Clear), vec![only_cyan; 2]),
+            ("a green gradient and orange with a raster effect", ramp(green, green), covered(Cover::Changed), vec![]),
+            ("a gradient with a spot ink and more of that ink", gold, full_gold, vec![only_cyan; 2]),
+        ] {
+            let paint = trap_between(&a, &b, &TrapOptions::default());
+            let got: Vec<[f32; 4]> = match &paint {
+                None => vec![],
+                Some(Paint::Gradient(g)) => {
+                    let linked = g.gradient.stops.iter().filter(|s| s.swatch.is_some() || s.plates.is_some()).count();
+                    assert_eq!(linked, 0, "{what}: {paint:?}");
+                    g.gradient.stops.iter().map(|s| s.color.to_cmyk()).collect()
+                }
+                Some(paint) => paint.color().iter().map(Color::to_cmyk).collect(),
+            };
+            assert_eq!(got.len(), want.len(), "{what}: {paint:?}");
+            let same = got.iter().flatten().zip(want.iter().flatten()).filter(|(got, want)| (**got - **want).abs() < 1e-5).count();
+            assert_eq!(same, 4 * want.len(), "{what}: {paint:?} is not {want:?}");
+        }
+    }
+
+    /// The process color of a spot swatch can add an ink where the plate that the swatch prints on adds none.
+    #[test]
+    fn a_spot_gradient_in_process_inks_adds_those_of_its_color() {
+        let mut s = ramp(cyan(), cyan());
+        for stop in &mut gradient_mut(&mut s.fill).gradient.stops {
+            stop.swatch = Some("Yellow".into());
+        }
+        s.stop_spots.insert("Yellow".into(), None);
+        let red = src(RIGHT, Color::cmyk(0.0, 1.0, 1.0, 0.0));
+        assert_eq!(trap_between(&s, &red, &TrapOptions::default()), None);
+        let paint = trap_between(&s, &red, &TrapOptions { process: true, ..Default::default() }).unwrap();
+        let stops: Vec<Color> = gradient(&paint).gradient.stops.iter().map(|s| s.color).collect();
+        assert_eq!(stops, [cyan().tinted(0.4); 2]);
+    }
+
+    /// Two gradients are compared only where the trap lies, not in the gap between two of its strips.
+    #[test]
+    fn a_trap_between_gradients_keeps_its_ink_on_separate_strips() {
+        let green = Color::cmyk(0.5, 0.0, 0.5, 0.0);
+        let black = Color::cmyk(0.0, 0.0, 0.0, 0.85);
+        let mut light = ramp_of(GradientKind::Linear, Rect::new(0.0, 0.0, 50.0, 10.0), green, green);
+        light.path.subpaths.extend(rectangle(Rect::new(0.0, 30.0, 50.0, 40.0)).subpaths);
+        let mut dark = ramp_of(GradientKind::Linear, RIGHT, black, black);
+        let g = gradient_mut(&mut dark.fill);
+        g.geom = Some(GradientGeom { start: Point::new(50.0, 0.0), end: Point::new(50.0, 40.0), aspect: 1.0, focal: None });
+        // The extra yellow lies between y = 18 and y = 22, well outside both strips.
+        for (offset, color) in [(0.45, black), (0.5, Color::cmyk(0.0, 0.0, 1.0, 0.85)), (0.55, black)] {
+            g.gradient.stops.insert(g.gradient.stops.len() - 1, GradientStop::new(offset, color));
+        }
+        let made = traps(&[light, dark], &TrapOptions::default());
+        assert_eq!(made.len(), 1);
+        assert_eq!((made[0].from, made[0].into, made[0].path.subpaths.len()), (0, 1, 2));
+        let stops = &gradient(&made[0].paint).gradient.stops;
+        assert_eq!(stops.len(), 2);
+        for stop in stops {
+            assert_eq!(stop.color.to_cmyk(), [0.2, 0.0, 0.2, 0.0]);
+        }
+    }
+
+    /// A spot ink of a gradient stays in its trap, over the process inks of the color below.
+    #[test]
+    fn a_trap_of_a_spot_gradient_keeps_its_ink_and_the_process_inks_below() {
+        let mut s = ramp(cyan(), cyan());
+        for stop in &mut gradient_mut(&mut s.fill).gradient.stops {
+            (stop.swatch, stop.plates) = (Some("Pale".into()), Some([0.0, 0.5, 0.0, 0.0]));
+        }
+        s.stop_spots.insert("Pale".into(), Some(cyan()));
+        let paint = trap_between(&s, &src(RIGHT, Color::cmyk(0.0, 0.8, 0.0, 0.5)), &TrapOptions::default()).unwrap();
+        let stops = &gradient(&paint).gradient.stops;
+        assert_eq!(stops.len(), 2);
+        for stop in stops {
+            assert_eq!((stop.swatch.as_deref(), stop.plates), (Some("Pale"), Some([0.0, 0.8, 0.0, 0.5])));
+            assert!((stop.tint - 0.4).abs() < 1e-6);
+            // Its color shows the cyan look of the ink at its tint under those plates.
+            let shown = stop.color.to_cmyk().iter().zip([0.2, 0.8, 0.0, 0.5]).filter(|(got, want)| (**got - want).abs() < 1e-5).count();
+            assert_eq!(shown, 4, "{stop:?}");
+        }
+    }
+
     /// A rectangle filled with a gradient of `kind` from `a` to `b`, fitted to it on each render.
     fn ramp_of(kind: GradientKind, r: Rect, a: Color, b: Color) -> TrapSource {
         let g = Gradient::new(kind, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
-        TrapSource {
-            path: rectangle(r),
-            rule: FillRule::NonZero,
-            fill: Paint::Gradient(Box::new(GradientPaint::new(g))),
-            overprint: false,
-            spot: false,
-            cover: Cover::Opaque,
-        }
+        filled(r, Paint::Gradient(Box::new(GradientPaint::new(g))))
     }
 
     /// The left square of [`abutting`], filled with a linear gradient from `a` at its left to `b` at
@@ -1463,8 +1935,7 @@ mod tests {
     }
 
     fn pattern(r: Rect, name: &str) -> TrapSource {
-        let fill = Paint::Pattern { pattern: name.into(), xf: Affine::translate((3.0, 4.0)) };
-        TrapSource { path: rectangle(r), rule: FillRule::NonZero, fill, overprint: false, spot: false, cover: Cover::Opaque }
+        filled(r, Paint::Pattern { pattern: name.into(), xf: Affine::translate((3.0, 4.0)) })
     }
 
     #[test]
@@ -1486,13 +1957,13 @@ mod tests {
     fn the_colors_of_a_gradient_along_the_edge_decide_which_side_spreads() {
         // The same two stops either way round: only the end at the edge can tell the two apart.
         let from = |s: TrapSource, o: &TrapOptions| {
-            let t = traps(&[s, src(RIGHT, cyan())], o);
+            let t = traps(&[s, src(RIGHT, Color::cmyk(0.0, 0.7, 0.0, 0.0))], o);
             assert_eq!(t.len(), 1);
             t[0].from
         };
-        let o = TrapOptions { thickness: 1.0, ..Default::default() };
-        assert_eq!(from(ramp(blue(), yellow()), &o), 0, "yellow at the edge spreads into the cyan");
-        assert_eq!(from(ramp(yellow(), blue()), &o), 1, "blue at the edge takes the cyan's trap");
+        let o = TrapOptions { thickness: 1.0, tint: 1.0, ..Default::default() };
+        assert_eq!(from(ramp(blue(), yellow()), &o), 0, "yellow at the edge spreads into the pink");
+        assert_eq!(from(ramp(yellow(), blue()), &o), 1, "blue at the edge takes the pink's trap");
         let reverse = TrapOptions { reverse: true, ..o };
         assert_eq!(from(ramp(yellow(), blue()), &reverse), 0);
         let rich = Color::cmyk(0.6, 0.4, 0.2, 1.0);
@@ -1520,7 +1991,8 @@ mod tests {
 
     #[test]
     fn a_gradient_that_meets_its_neighbor_at_a_corner_is_compared_to_a_level() {
-        let o = TrapOptions { thickness: 1.0, ..Default::default() };
+        // Reversed, since a trap of the paler blue would add no ink.
+        let o = TrapOptions { thickness: 1.0, tint: 1.0, reverse: true, ..Default::default() };
         let corner = |cyan: f32| [ramp(yellow(), blue()), src(Rect::new(50.0, 40.0, 100.0, 80.0), Color::cmyk(cyan, 0.6, 0.0, 0.0))];
         assert!(traps(&corner(0.998), &o).is_empty(), "less than a level of 255 from the blue at the corner");
         assert_eq!(traps(&corner(0.9), &o).len(), 1);
@@ -1587,7 +2059,8 @@ mod tests {
 
     #[test]
     fn swatch_links_of_gradient_stops_are_tinted_or_turned_to_process() {
-        let mut s = [ramp(blue(), yellow()), src(RIGHT, blue())];
+        let mut s = [ramp(blue(), yellow()), src(RIGHT, gray())];
+        s[0].stop_spots.insert("Spot".into(), Some(blue()));
         let g = gradient_mut(&mut s[0].fill);
         g.swatch = Some("Sunrise".into());
         let stop = &mut g.gradient.stops[1];
@@ -1612,7 +2085,7 @@ mod tests {
         // A run ends at the edge: the only one, the last of three, the second past the vector's start,
         // and the first of two.
         for (repeats, end) in [(1, 50.0), (3, 50.0), (1, 25.0), (2, 100.0)] {
-            let mut s = [ramp(blue(), yellow()), src(RIGHT, cyan())];
+            let mut s = [ramp(blue(), yellow()), src(RIGHT, gray())];
             let g = gradient_mut(&mut s[0].fill);
             (g.gradient.spread, g.gradient.repeats) = (GradientSpread::Repeat, repeats);
             g.geom = Some(GradientGeom { start: Point::new(0.0, 20.0), end: Point::new(end, 20.0), aspect: 1.0, focal: None });
@@ -1645,7 +2118,7 @@ mod tests {
         let g = gradient_mut(&mut disc.fill);
         g.gradient.spread = GradientSpread::Repeat;
         g.geom = Some(GradientGeom { start: center, end: rim, aspect: 1.0, focal: None });
-        let s = [src(Rect::new(0.0, 0.0, 100.0, 100.0), cyan()), disc];
+        let s = [src(Rect::new(0.0, 0.0, 100.0, 100.0), gray()), disc];
         let t = traps(&s, &TrapOptions { thickness: 1.0, tint: 1.0, ..Default::default() });
         assert_eq!(t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>(), [(1, 0)], "the yellow rim spreads");
         let past = gradient(&t[0].paint).colors_at(LEFT, &[Point::new(70.5, 50.0)]).unwrap();
@@ -1662,7 +2135,7 @@ mod tests {
         (g.gradient.spread, g.gradient.repeats) = (GradientSpread::Repeat, 2);
         let geom = GradientGeom { start: Point::new(50.0, 50.0), end: Point::new(90.0, 50.0), aspect: 1.0, focal: Some(Point::new(60.0, 50.0)) };
         g.geom = Some(geom);
-        let s = [src(Rect::new(0.0, 0.0, 100.0, 100.0), cyan()), disc];
+        let s = [src(Rect::new(0.0, 0.0, 100.0, 100.0), gray()), disc];
         let t = traps(&s, &TrapOptions { thickness: 1.0, tint: 1.0, ..Default::default() });
         assert_eq!(t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>(), [(1, 0)], "the yellow rim spreads");
         let made = gradient(&t[0].paint);
@@ -1793,6 +2266,7 @@ mod tests {
             for stop in &mut gradient_mut(&mut s.fill).gradient.stops {
                 (stop.swatch, stop.plates) = (Some("Spot".into()), Some(plates));
             }
+            s.stop_spots.insert("Spot".into(), Some(blue()));
             s
         };
         let made = |plates| traps(&[spot(LEFT, [0.2, 0.0, 0.0, 0.0]), spot(RIGHT, plates)], &TrapOptions::default()).len();
@@ -1882,6 +2356,7 @@ mod tests {
         let mut s = [ramp(yellow(), blue()), src(RIGHT, blue())];
         assert!(traps(&s, &TrapOptions::default()).is_empty());
         spot(&mut gradient_mut(&mut s[0].fill).gradient.stops[1]);
+        s[0].stop_spots.insert("Spot".into(), Some(blue()));
         assert_eq!(traps(&s, &TrapOptions::default()).len(), 1, "the spot ink meets process blue");
         s[1].fill = Paint::Solid { color: blue(), swatch: Some("Spot".into()), tint: 1.0 };
         assert!(traps(&s, &TrapOptions::default()).is_empty(), "the spot ink meets itself");

@@ -328,6 +328,10 @@ fn junk_search_params_never_fail_internally() {
             assert_ne!(finished(&mut s)["state"], "searching", "{p}");
         }
     }
+    for seconds in [0.5, 601.0] {
+        let e = s.execute("text.findFontFiles", &json!({"folder": root, "maxSeconds": seconds})).unwrap_err().to_string();
+        assert!(e.contains(&format!("`maxSeconds` must be from 1 to 600, not {seconds}")), "{e}");
+    }
     // The same keys with good values start a search after all of those.
     for p in [
         json!({"folder": root}),

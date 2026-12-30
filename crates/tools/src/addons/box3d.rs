@@ -418,15 +418,17 @@ impl CustomShape {
 
     /// Whether this shape uses extended add-on parameters beyond what `LiveShape` stores on its own.
     pub fn needs_extra_storage(&self) -> bool {
-        // A whole shape's `LiveShape` keeps no angles, so angles set for a later arc mode are
-        // stored with it.
-        let angles = match self {
-            CustomShape::Rectangle { pie, .. } | CustomShape::Ellipse { pie, .. } | CustomShape::Polygon { pie, .. } => *pie != (0.0, 360.0),
+        // Keep the mode of a cut shape even at the default angles. A whole shape keeps angles
+        // set for a later cut only when they differ from the defaults.
+        let arc = match self {
+            CustomShape::Rectangle { pie, arc_mode, .. }
+            | CustomShape::Ellipse { pie, arc_mode, .. }
+            | CustomShape::Polygon { pie, arc_mode, .. } => *arc_mode != EllipseMode::Whole || *pie != (0.0, 360.0),
             _ => false,
         };
         // A polygon's `LiveShape` keeps no star ratio either.
         let star_ratio = matches!(self, CustomShape::Polygon { star_ratio: Some(_), .. });
-        self.to_live_shape().is_none() || angles || star_ratio
+        self.to_live_shape().is_none() || arc || star_ratio
     }
 
     /// Write this shape's regenerated path, `LiveShape` (if standard) and `vc-shape-tools` attribute
@@ -601,6 +603,10 @@ impl CustomShape {
     /// An entry without a `LiveShape` is read only while the path is still the outline it drew,
     /// and it gives the shape where that outline is now.
     pub fn read(n: &Node) -> Option<Self> {
+        Self::read_shape(n, true)
+    }
+
+    fn read_shape(n: &Node, detect_star: bool) -> Option<Self> {
         let NodeKind::Path { path, live, guide: false, .. } = &n.kind else { return None };
         let stored = Self::stored(n);
         let snapped = Self::is_snapped(n, stored.as_ref());
@@ -612,9 +618,15 @@ impl CustomShape {
             // Live Corners keep the outline the shape drew, with its corners uncut.
             (Some(s), Some(LiveShape::Path { base, .. })) if s.to_live_shape().is_none() => s.placed_on(base, snapped),
             (stored_opt, Some(l)) => Self::from_live_shape(l, stored_opt),
-            (None, None) if Self::entry(n) == Some(EDITED) => None,
-            (None, None) => Self::detect_star_from_path(path),
+            (None, None) if detect_star && Self::entry(n) != Some(EDITED) => Self::detect_star_from_path(path),
+            (None, None) => None,
         }
+    }
+
+    /// [`CustomShape::read`] for a shape that `n` keeps as one: its live shape or its `vc-shape-tools` entry. A plain
+    /// path that only looks like a star gives none.
+    pub fn read_live(n: &Node) -> Option<Self> {
+        Self::read_shape(n, false)
     }
 
     /// Note that the anchors of `n` are edited, before its live shape goes, so that its stored or
@@ -1256,6 +1268,17 @@ impl Tool for Box3dTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recognizable_star_with_invalid_metadata_is_not_live() {
+        let path = shapes::star(Point::new(50.0, 50.0), 40.0, 20.0, 5, 0.0);
+        let mut node = Node::path(vectorcraft_doc::NodeId(1), path, Default::default());
+        for text in ["{".into(), " ".repeat(MAX_STORED + 1)] {
+            node.edit_attrs(|attrs| attrs.data = vec![(KEY.into(), text)]);
+            assert!(matches!(CustomShape::read(&node), Some(CustomShape::Polygon { sides: 5, spoke_ratio: Some(_), .. })));
+            assert_eq!(CustomShape::read_live(&node), None);
+        }
+    }
 
     #[test]
     fn idle_box_hover_guides_clear_when_leaving_canvas() {

@@ -28,6 +28,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use vectorcraft_doc::CharStyle;
 
@@ -38,10 +39,9 @@ use super::colors::Unread;
 use super::css::{Styles, XNode, parse_decls};
 use super::files::{self, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT, identity, is_data, percent_decoded, target};
 use super::layers::INKSCAPE;
-use super::prepass::without_sheets;
-use super::{
-    DEFAULT_FONT_SIZE, Edits, MADE_UP_ID, MAX_ELEMENT_DEPTH, SVG_NS, Source, Texts, circles, depth, foreign_object, links, roxmltree, styles_room,
-};
+use super::prepass::{styles_room_after, without_sheets};
+use super::{DEFAULT_FONT_SIZE, Edits, MADE_UP_ID, MAX_ELEMENT_DEPTH, SVG_NS, Source, Texts, circles, depth, foreign_object, links, roxmltree};
+use crate::chunks::{FileCredit, FileLength};
 use crate::{ImportOptions, SvgError, chunks, fnv1a, xml_escape};
 use loops::{Graph, MAX_STEPS, Way, most_links};
 
@@ -124,14 +124,24 @@ pub(super) struct Before {
     pub(super) foreign: Option<String>,
     /// What was read of the files.
     pub(super) read: files::Spent,
+    /// How many elements of other files the `<use>`s of the SVG show.
+    pub(super) shown: usize,
 }
 
-/// What `import` makes of `svg` with the art its `<use>`s link to in other files copied into it. When it makes
+impl Before {
+    /// What is known before anything is read for `svg`.
+    pub(super) fn of(svg: &str, opts: &ImportOptions) -> Self {
+        Self { read: files::Spent { own: files::OwnText::of(svg, opts), ..files::Spent::default() }, ..Self::default() }
+    }
+}
+
+/// What `attempt`, which imports a text, makes of `svg` with the art its `<use>`s link to in other files copied into it. When it makes
 /// nothing of all that art, it looks for a subset that imports ([`most_that_fit`]), trying small art first.
 /// At the default object limit it first picks a subset by the safety limits alone, then checks candidates
-/// by importing them if needed. `max_nodes` is the object limit of one chunk ([`chunks`]).
+/// by importing them if needed. `max_nodes` is the object limit of one chunk ([`chunks`]). Each subset is read in
+/// the chunks of the SVG and of the files it shows something of.
 /// `None` when there is no art to copy, none of it fits, or the SVG can't be read.
-pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, import: impl Fn(Before, &str) -> Option<T>) -> Option<T> {
+pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, attempt: impl Fn(Before, &str) -> Option<T>) -> Option<T> {
     if opts.read.is_none() || !may_link_out(svg) {
         return None;
     }
@@ -139,8 +149,8 @@ pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, imp
     let mut art = Art::new(svg, opts);
     let Source { svg, xml, warnings, unread, written, .. } = Source::read(svg, &mut texts).ok()?;
     let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml));
-    art.before = Before { warnings, unread, foreign, ..Before::default() };
-    let flat = without_rules(svg, &xml, &mut art.room)?;
+    art.before = Before { warnings, unread, foreign, ..Before::of(art.text, opts) };
+    let flat = art.without_rules(svg, &xml)?;
     let edited = match &flat {
         Cow::Borrowed(_) => None,
         Cow::Owned(text) => Some(super::parse(text).ok()?),
@@ -153,39 +163,49 @@ pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, imp
     if linked.is_empty() {
         return None;
     }
-    if let Some(imported) = art.joined(&flat, own).and_then(|joined| import(art.before.clone(), &joined)) {
+    art.before.shown = linked.len();
+    // An import that fails has counted the files of its images too.
+    let files = chunks::counted();
+    if let Some(imported) = art.joined(&flat, own).and_then(|joined| attempt(art.before.clone(), &joined)) {
         return Some(imported);
     }
+    // No subset has more room than all of the art.
+    let widest = chunks::counted();
     // With one element linked to, leaving that out leaves none.
     if linked.len() == 1 || !fits(&flat) {
         return None;
     }
     let sizes = art.sizes(&linked);
     linked.sort_by_key(|place| sizes.get(place).copied());
-    let mut candidate = |kept: &[Place]| {
+    let mut copied = |kept: &[Place]| {
+        files.restore();
         art.keep_only(kept);
         let mut own = Own::of(xml);
         art.gather(&mut own);
-        art.joined(&flat, own).filter(|joined| fits(joined)).map(|joined| (art.before.clone(), joined))
+        art.count_shown();
+        art.joined(&flat, own).map(|joined| (art.before_shown(), joined))
     };
+    let is_within = |(_, joined): &(Before, String)| fits(joined);
     let failed = if max_nodes >= super::MAX_NODES {
-        let kept = most_that_fit(linked.clone(), chunks::count(MAX_FITTINGS), |kept| candidate(kept).is_some());
+        let kept = most_that_fit(linked.clone(), chunks::count(MAX_FITTINGS), |kept| copied(kept).filter(is_within).is_some());
         if kept.is_empty() {
             return None;
         }
-        if let Some(imported) = candidate(&kept).and_then(|(before, joined)| import(before, &joined)) {
+        if let Some(imported) = copied(&kept).filter(is_within).and_then(|(before, joined)| attempt(before, &joined)) {
             return Some(imported);
         }
         kept
     } else {
         vec![]
     };
-    // An SVG that doesn't import without the art doesn't import with some of it.
-    candidate(&[]).and_then(|(before, joined)| import(before, &joined))?;
+    // An SVG that doesn't import without the art, in the room that all of it makes, doesn't import with some of it.
+    let (before, bare) = copied(&[])?;
+    widest.restore();
+    attempt(before, &bare)?;
     let mut fitting = None;
     most_that_fit(linked, chunks::count(MAX_IMPORTS), |kept| {
         if kept != failed.as_slice()
-            && let Some(imported) = candidate(kept).and_then(|(before, joined)| import(before, &joined))
+            && let Some(imported) = copied(kept).filter(is_within).and_then(|(before, joined)| attempt(before, &joined))
         {
             fitting = Some(imported);
             return true;
@@ -644,6 +664,13 @@ struct File {
     without_image: HashSet<usize>,
     /// The elements around those, copied for what they pass on.
     around: HashSet<usize>,
+    /// What the file adds to the limits when a `<use>` shows something of it, and whether one does. One that finds
+    /// nothing in it before that takes the length back.
+    length: Option<FileLength>,
+    is_shown: bool,
+    /// The bytes read of it and of what was made of it, and those it unpacked to, of [`files::Spent`].
+    text: u64,
+    unpacked: u64,
 }
 
 impl File {
@@ -660,6 +687,10 @@ impl File {
             taken: HashSet::new(),
             without_image: HashSet::new(),
             around: HashSet::new(),
+            length: None,
+            is_shown: false,
+            text: 0,
+            unpacked: 0,
         };
         let mut places: HashMap<roxmltree::NodeId, usize> = HashMap::new();
         let mut switches = HashMap::new();
@@ -736,6 +767,15 @@ impl File {
         values.flat_map(|value| url_ids(value).filter_map(move |id| self.ids.get(value.get(id)?).copied())).collect()
     }
 
+    /// The element that a `<use>` shows by the fragment `id`: without one, the root element.
+    fn usable(&self, id: Option<&str>) -> Option<usize> {
+        let element = match id {
+            Some(id) => *self.ids.get(id).or_else(|| self.ids.get(percent_decoded(id).as_str()))?,
+            None => 0,
+        };
+        self.elements.get(element)?.can_be_used().then_some(element)
+    }
+
     /// The elements `element` links to in this file, each with whether that is a `<use>` showing it.
     fn linked(&self, element: &Element) -> Vec<(usize, bool)> {
         let resources = self.resources(&element.attributes).into_iter().map(|n| (n, false));
@@ -785,9 +825,9 @@ struct Art<'o> {
     uses: HashMap<Place, Place>,
     /// The copied `<use>`s that link back to art around them.
     circular: HashSet<Place>,
-    /// What the files make, each on its own, and the bytes left to write what their style sheets set in.
+    /// What the files make, each on its own, and the bytes written of what their style sheets set.
     spent: Cost,
-    room: usize,
+    styles: usize,
     /// How many files were past the limits by themselves.
     too_large: usize,
     /// No other file is read.
@@ -811,12 +851,22 @@ impl<'o> Art<'o> {
             uses: HashMap::new(),
             circular: HashSet::new(),
             spent: Cost::default(),
-            room: styles_room(),
+            styles: 0,
             too_large: 0,
             stopped: false,
             kept: None,
             before: Before::default(),
         }
+    }
+
+    /// [`without_rules`], within the bytes left to write what the style sheets of the files set. Each file read
+    /// can make more room ([`chunks`]).
+    fn without_rules<'t>(&mut self, svg: &'t str, xml: &roxmltree::Document) -> Option<Cow<'t, str>> {
+        let room = styles_room_after(self.styles);
+        let mut left = room;
+        let flat = without_rules(svg, xml, &mut left);
+        self.styles = self.styles.saturating_add(room.saturating_sub(left));
+        flat
     }
 
     /// About how many elements each of `places` and what it leads to show. What several `<use>`s show counts for
@@ -847,7 +897,29 @@ impl<'o> Art<'o> {
         }
         self.uses.clear();
         self.circular.clear();
+        self.before.shown = kept.len();
         self.kept = Some(kept.iter().copied().collect());
+    }
+
+    /// Count the files of which something is taken in the drawing's chunks, and take back the length of the others.
+    fn count_shown(&self) {
+        let lengths = |shown: bool| self.files.iter().filter(move |file| file.taken.is_empty() != shown).filter_map(|file| file.length.as_ref());
+        // Two paths to one file share its length: the one that shows something of it has the last word.
+        lengths(false).for_each(FileLength::take_back);
+        lengths(true).for_each(FileLength::count);
+    }
+
+    /// What was read, without the files of which nothing is taken: those add no room to read more in.
+    fn before_shown(&self) -> Before {
+        let mut before = self.before.clone();
+        let read = &mut before.read;
+        for file in self.files.iter().filter(|file| file.length.is_some() && file.taken.is_empty()) {
+            read.files = read.files.saturating_sub(1);
+            read.text = read.text.saturating_sub(file.text);
+            let unpacked = read.unpacked.get_mut();
+            *unpacked = unpacked.saturating_sub(file.unpacked);
+        }
+        before
     }
 
     /// `flat`, the imported SVG whose elements are `own`, with the art taken copied into it. `None` when the
@@ -904,12 +976,14 @@ impl<'o> Art<'o> {
         let path_on_disk = target(path, folder).1?;
         let link = resolve_link(base, path);
         let at = self.file(&path_on_disk, link)?;
-        let file = self.files.get(at)?;
-        let element = match id {
-            Some(id) => *file.ids.get(id).or_else(|| file.ids.get(percent_decoded(id).as_str()))?,
-            None => 0,
-        };
-        file.elements.get(element)?.can_be_used().then_some((at, element))
+        let file = self.files.get_mut(at)?;
+        let element = file.usable(id);
+        if let Some(length) = file.length.as_ref().filter(|_| !file.is_shown) {
+            // A file that nothing is shown of adds nothing to the limits.
+            if element.is_some() { length.count() } else { length.take_back() }
+        }
+        file.is_shown |= element.is_some();
+        element.map(|element| (at, element))
     }
 
     /// Is the file at `path`, with [`identity`] `id`, the imported SVG's own? Another path to it in another
@@ -951,13 +1025,27 @@ impl<'o> Art<'o> {
         self.before.read.files += 1;
         let (bytes, _) = read(path)?;
         let size = if is_own { bytes.len().max(self.text.len()) } else { bytes.len() };
+        let is_raster = !is_own && vectorcraft_doc::cmyk::image_format(&bytes).is_some();
+        // The file adds its own chunks to the limits it is read within.
+        let id = identity(path);
+        let credit = (!is_own && !is_raster).then(|| chunks::add_file(id.clone(), &bytes)).flatten();
+        let is_unpacked_first = credit.as_ref().is_some_and(|credit| credit.is_packed);
         self.before.read.text = self.before.read.text.saturating_add(size as u64);
         // The file is in memory, and its text and elements are kept beside it.
-        let fits = chunks::fits(self.before.read.text, MAX_NESTED_SVG_TEXT, 2 * size as u64);
-        if fits.is_err() || (!is_own && vectorcraft_doc::cmyk::image_format(&bytes).is_some()) {
+        let read_so_far = self.before.read.text;
+        let fits = || chunks::fits(read_so_far, MAX_NESTED_SVG_TEXT, 2 * size as u64).is_ok();
+        if is_raster || (!is_unpacked_first && !fits()) {
             return None;
         }
+        let unpacked = self.before.read.unpacked.load(Ordering::Relaxed);
         let text = if is_own { Cow::Borrowed(self.text) } else { crate::text_within(&bytes, &self.before.read.unpacked).ok()? };
+        let unpacked = self.before.read.unpacked.load(Ordering::Relaxed).saturating_sub(unpacked);
+        if is_unpacked_first {
+            chunks::add_unpacked(&text);
+            if !fits() {
+                return None;
+            }
+        }
         let mut texts = Texts::default();
         // A file that can't be read costs the selector tests made for it.
         let Source { svg, xml, spent, warnings, unread, .. } = match Source::read_spending(&text, &mut texts, &mut self.spent) {
@@ -965,21 +1053,22 @@ impl<'o> Art<'o> {
             Err(e) => {
                 // One there isn't the memory for leaves the limits to the smaller ones after it.
                 self.too_large += usize::from(!matches!(e, SvgError::Parse(_) | SvgError::TooDeep(_) | SvgError::NoMemory));
+                // It adds no chunks.
+                drop(credit);
                 self.stopped |= self.too_large >= chunks::count(MAX_TOO_LARGE);
                 return None;
             }
         };
         self.spent = self.spent.add(spent);
-        let root = xml.root_element().tag_name();
-        if root.name() != "svg" || !matches!(root.namespace(), None | Some(SVG_NS)) {
+        if !files::is_svg(&xml) {
             return None;
         }
-        let flat = without_rules(svg, &xml, &mut self.room)?;
+        let flat = self.without_rules(svg, &xml)?;
         let edited = match &flat {
             Cow::Borrowed(_) => None,
             Cow::Owned(text) => Some(super::parse(text).ok()?),
         };
-        let (file, made) = File::of(path, link, edited.as_ref().unwrap_or(&xml));
+        let (mut file, made) = File::of(path, link, edited.as_ref().unwrap_or(&xml));
         let more = made.saturating_sub(size) as u64;
         let growth = made.max(text.len()).max(svg.len()).max(flat.len()).saturating_sub(size) as u64;
         let peak = self.before.read.text.saturating_add(growth);
@@ -990,12 +1079,20 @@ impl<'o> Art<'o> {
         self.before.warnings.extend(new);
         self.before.unread.extend(&unread);
         // When the path of the imported SVG isn't known, only its folder and text are.
-        let is_alike = || {
-            let beside = target("-", self.opts.folder).1;
-            *text == *self.text && beside.is_some_and(|beside| Path::new(&beside).parent() == Path::new(path).parent())
-        };
+        let is_alike = || *text == *self.text && files::is_beside(path, self.opts.folder);
         if is_own || (self.own_path.is_none() && self.own.is_none() && is_alike()) {
             self.own = Some(self.files.len());
+            // The links of images need not look for it.
+            self.before.read.own = None;
+            if let Some(credit) = credit {
+                credit.mark_counted();
+            }
+        } else {
+            // One that is counted already is shown: by another path to it, or in the first run of two.
+            file.is_shown = credit.is_none();
+            file.length = credit.map(FileCredit::keep_for_now).or_else(|| chunks::length_of(&id));
+            file.text = (size as u64).saturating_add(more);
+            file.unpacked = unpacked;
         }
         Some(file)
     }
@@ -1508,6 +1605,65 @@ mod tests {
         assert_eq!(tried.into_inner(), [4, 3, 0]);
     }
 
+    /// A file whose art the search leaves out gives its chunks and what was read of it back, and so do the files
+    /// that an import which failed read. The SVG without the art is tried in the room that all of the art makes.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_file_that_the_search_leaves_out_gives_its_room_back() {
+        use vectorcraft_doc::source::with_free;
+
+        let icon = format!(r#"<svg xmlns="{SVG_NS}"><circle id="a" r="3"/></svg>"#);
+        let large = format!(r#"<svg xmlns="{SVG_NS}"><g id="a">{}</g></svg>"#, "<rect/>".repeat(200));
+        let main = |uses: &str| format!(r#"<svg xmlns="{SVG_NS}">{uses}</svg>"#);
+        let both = main(r##"<use href="large.svg#a"/><use href="icon.svg#a"/>"##);
+        let image = vec![b' '; 5000];
+        for packed in [large.clone().into_bytes(), crate::compress(&large)] {
+            let read = |path: &str| {
+                let bytes = if path.ends_with("icon.svg") { icon.clone().into_bytes() } else { packed.clone() };
+                Some((bytes, LinkInfo::new(path)))
+            };
+            let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+            // Of each import tried: whether it has the large art, the chunks it starts in, and the files and bytes
+            // read for it.
+            let tried = |svg: &str, icon_alone_works: bool| {
+                let tried = std::cell::RefCell::new(vec![]);
+                let attempt = |before: Before, joined: &str| {
+                    let has = ["<rect", "<circle"].map(|name| joined.contains(name));
+                    let Before { read, shown, .. } = before;
+                    tried.borrow_mut().push((has, shown, chunks::most(1), read.files, read.text, read.unpacked.into_inner()));
+                    // The import reads an image. The last one starts with it counted.
+                    if let Some(credit) = chunks::add_file("image.png".into(), &image) {
+                        credit.keep();
+                    }
+                    (icon_alone_works && has == [false, true]).then_some(())
+                };
+                let search = || chunks::reading(svg, || imported(svg, &opts, super::super::MAX_NODES, attempt));
+                let found = with_free(Some(u64::MAX), None, || chunks::with_chunks_of(100, u64::MAX, search));
+                assert_eq!(found, icon_alone_works.then_some(()));
+                tried.into_inner()
+            };
+            let chunks_of = |bytes: &[usize]| bytes.iter().sum::<usize>().div_ceil(100) as u64;
+            let alone = tried(&main(r##"<use href="icon.svg#a"/>"##), true);
+            let &[(_, 1, _, 1, icon_text, 0)] = alone.as_slice() else { panic!("{alone:?}") };
+            let all = tried(&both, false);
+            let shown: Vec<_> = all.iter().map(|&(has, shown, chunks, files, ..)| (has, shown, chunks, files)).collect();
+            let of_all = [both.len(), icon.len(), large.len()];
+            let widest = [of_all.as_slice(), &[image.len()]].concat();
+            assert_eq!(
+                shown,
+                [
+                    ([true, true], 2, chunks_of(&of_all), 2),
+                    ([false, true], 1, chunks_of(&[both.len(), icon.len()]), 1),
+                    ([false, false], 0, chunks_of(&widest), 0),
+                ]
+            );
+            let read: Vec<_> = all.iter().skip(1).map(|&(.., text, unpacked)| (text, unpacked)).collect();
+            assert_eq!(read, [(icon_text, 0), (0, 0)]);
+            let found = tried(&both, true);
+            assert_eq!(found, all.into_iter().take(2).collect::<Vec<_>>());
+        }
+    }
+
     /// Art is as large as what its `<use>`s show, from its own file or another.
     #[test]
     fn linked_art_is_tried_by_the_size_of_what_it_shows() {
@@ -1588,7 +1744,48 @@ mod tests {
 
     #[test]
     #[cfg(not(target_family = "wasm"))]
-    fn a_linked_svg_needs_memory_for_what_it_expands_to() {
+    fn a_link_to_the_imported_svg_without_a_known_path_counts_it_once() {
+        let svg = format!(r##"<svg xmlns="{SVG_NS}"><defs><rect id="art" width="1" height="1"/></defs><use href="own.svg#art"/></svg>"##);
+        let folder = std::env::temp_dir();
+        let own = std::sync::Mutex::new(String::new());
+        let read = |path: &str| {
+            *own.lock().unwrap() = path.to_string();
+            Some((svg.as_bytes().to_vec(), LinkInfo::new(path)))
+        };
+        let opts = ImportOptions { folder: folder.to_str(), file: None, read: Some(&read) };
+        chunks::with_chunks_of(svg.len() as u64, u64::MAX, || {
+            chunks::reading(&svg, || {
+                let (joined, _) = joined(&svg, &opts).unwrap();
+                assert!(joined.contains(r##"href="#art""##));
+                assert_eq!(chunks::most(1), 1);
+                let own = identity(&own.lock().unwrap());
+                assert!(chunks::add_file(own, svg.as_bytes()).is_none(), "an image link to it adds nothing either");
+            });
+        });
+    }
+
+    /// A file adds chunks once a `<use>` shows something of it. A link to nothing in it adds none.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_linked_file_adds_no_chunks_until_something_of_it_is_shown() {
+        use vectorcraft_doc::source::with_free;
+
+        let svg = format!(r#"<svg xmlns="{SVG_NS}"><rect id="art" width="1" height="1"/></svg>"#);
+        for bytes in [svg.clone().into_bytes(), crate::compress(&svg)] {
+            let read = |path: &str| Some((bytes.clone(), LinkInfo::new(path)));
+            let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+            let find = || {
+                let mut art = Art::new("", &opts);
+                ["a.svg#gone", "a.svg#gone", "a.svg#art", "a.svg#gone"].map(|link| (art.find(link, None).is_some(), chunks::most(1)))
+            };
+            let found = with_free(Some(u64::MAX), None, || chunks::with_chunks_of(svg.len() as u64, u64::MAX, || chunks::reading("<svg/>", find)));
+            assert_eq!(found, [(false, 1), (false, 1), (true, 2), (false, 2)]);
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_linked_svgz_rejected_for_memory_adds_its_text_when_retried() {
         use vectorcraft_doc::source::with_free;
 
         let rects = "<rect/>".repeat(64);
@@ -1596,19 +1793,71 @@ mod tests {
         let packed = crate::compress(&svg);
         let read = |path: &str| Some((packed.clone(), LinkInfo::new(path.to_string())));
         let opts = ImportOptions { read: Some(&read), ..ImportOptions::default() };
-        let fits = |free| {
-            chunks::with_at_least(2, || {
+        chunks::with_chunks_of(svg.len() as u64, u64::MAX, || {
+            chunks::reading("<svg/>", || {
+                let mut art = Art::new("", &opts);
+                art.before.read.text = MAX_NESTED_SVG_TEXT - packed.len() as u64 + 1;
+                let fits =
+                    |art: &mut Art<'_>, free| with_free(Some(free), None, || art.read("/art/sheet.svgz", "sheet.svgz".to_string(), false).is_some());
+                assert!(!fits(&mut art, 0));
+                assert_eq!(art.spent, Cost::default());
+                assert_eq!((chunks::most(1), chunks::most_unpacked()), (1, crate::MAX_SVGZ));
+                assert!(fits(&mut art, u64::MAX));
+                assert_eq!(chunks::most(1), 2);
+            });
+        });
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_linked_svgz_can_unpack_in_the_room_its_packed_bytes_add() {
+        use vectorcraft_doc::source::with_free;
+
+        let svg = format!(r#"<svg xmlns="{SVG_NS}"><rect width="1" height="1"/></svg>"#);
+        let packed = crate::compress(&svg);
+        let read = |path: &str| Some((packed.clone(), LinkInfo::new(path)));
+        let opts = ImportOptions { read: Some(&read), ..ImportOptions::default() };
+        let fits = |packed_chunk| {
+            chunks::with_chunks_of(u64::MAX, packed_chunk, || {
                 chunks::reading("<svg/>", || {
-                    with_free(Some(free), None, || {
-                        let mut art = Art::new("", &opts);
-                        art.before.read.text = MAX_NESTED_SVG_TEXT - packed.len() as u64;
-                        art.read("/art/sheet.svg", "sheet.svg".to_string(), false).is_some()
-                    })
+                    let mut art = Art::new("", &opts);
+                    art.before.read.unpacked.store(crate::MAX_SVGZ - svg.len() as u64 + 1, Ordering::Relaxed);
+                    with_free(Some(u64::MAX), None, || art.read("/art/sheet.svgz", "sheet.svgz".into(), false).is_some())
                 })
             })
         };
-        assert!(fits(u64::MAX));
-        assert!(!fits(0));
+        assert!(fits(packed.len() as u64 - 1));
+        assert!(!fits(u64::MAX));
+    }
+
+    /// A file whose art a `<use>` shows adds chunks to a short drawing, by its text when it is an SVGZ file, for
+    /// the text read and for the styles written.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_long_linked_file_raises_the_limits_of_a_short_drawing() {
+        use vectorcraft_doc::source::with_free;
+
+        let rects = "<rect/>".repeat(64);
+        let svg = format!(r#"<svg xmlns="{SVG_NS}"><style>rect{{fill:red}}</style>{rects}</svg>"#);
+        for bytes in [svg.clone().into_bytes(), crate::compress(&svg)] {
+            let read = |path: &str| Some((bytes.clone(), LinkInfo::new(path.to_string())));
+            let opts = ImportOptions { read: Some(&read), ..ImportOptions::default() };
+            let fits = |chunk: usize, text: u64, styles: usize| {
+                with_free(Some(u64::MAX), None, || {
+                    chunks::with_chunks_of(chunk as u64, u64::MAX, || {
+                        chunks::reading("<svg/>", || {
+                            let mut art = Art::new("", &opts);
+                            art.before.read.text = text;
+                            art.styles = styles;
+                            art.read("/art/sheet.svg", "sheet.svg".to_string(), false).is_some()
+                        })
+                    })
+                })
+            };
+            for (text, styles) in [(MAX_NESTED_SVG_TEXT, 0), (0, styles_room_after(0))] {
+                assert_eq!([fits(svg.len() / 2, text, styles), fits(usize::MAX, text, styles)], [true, false], "{text} {styles}");
+            }
+        }
     }
 
     /// A linked file whose entities there isn't the memory for is left out, and the files after it are read.

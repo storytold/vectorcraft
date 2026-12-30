@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 use vectorcraft_doc::hit::drawn_transform;
 use vectorcraft_doc::live::{self, EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::mockup::{MockupSpec, Placement, RELIEF_GRID, Relief, corners_under, parts};
-use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, changed_nodes};
+use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::{CanvasKind, ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, StoredRoot, changed_nodes};
 
 use super::oncanvas::holding;
 use super::pathops::{Beside, as_one_key};
@@ -299,10 +300,107 @@ fn set_mesh(d: &mut Document, envelope: NodeId, mesh: EnvelopeKind) -> Result<()
 /// when it can't lie there. Nothing for a group that is no longer a photo with artwork on it.
 pub(crate) fn lay(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     let Some((image, envelope, spec)) = d.node(id).and_then(parts) else { return Ok(()) };
-    let mesh = spec.envelope_on_canvas(image, d.canvas).map_err(|e| bad(cmd, format!("the settings of a Mockup can't be used: {e}")))?;
+    let mesh = spec.envelope_on_canvas(image, d.canvas).map_err(|e| bad(cmd, unusable(e)))?;
     let envelope = envelope.id;
     if mesh_of(d.node(envelope)) == Some(&mesh) { Ok(()) } else { set_mesh(d, envelope, mesh) }
 }
+
+/// Lay the artwork of the Mockups in `art`, the art of a symbol or a pattern from a client. It is in a
+/// space of its own, without a canvas. An error when one can't lie there.
+pub(crate) fn lay_stored(art: &mut Arc<Node>) -> std::result::Result<(), String> {
+    if !holds_mockup(art) {
+        return Ok(());
+    }
+    lay_in(Arc::make_mut(art), None, &|n, _| match parts(n) {
+        Some((image, _, spec)) => spec.envelope(image).map(Some).map_err(unusable),
+        None => Ok(None),
+    })
+}
+
+/// The [`parts`] of the Mockups in the mask art of a document's layers, by the ids of the object that
+/// has the mask and of the Mockup's group.
+pub(crate) type MaskMockups<'a> = HashMap<(NodeId, NodeId), (&'a Node, &'a Node, &'a MockupSpec)>;
+
+/// The [`MaskMockups`] of `d`.
+pub(crate) fn mask_mockups(d: &Document) -> MaskMockups<'_> {
+    let mut known = MaskMockups::new();
+    d.visit_stored(|n, place| {
+        if let (StoredRoot::Layer(_), Some(masked)) = (place.root, place.mask_of)
+            && let Some(mockup) = parts(n)
+        {
+            known.insert((masked, n.id), mockup);
+        }
+    });
+    known
+}
+
+/// Lay the artwork of the Mockups in the opacity-mask art of `sent`, an object from a client, where
+/// [`refresh`] doesn't look. Leave an unchanged Mockup from `known` as it is. Return an error if the
+/// artwork can't lie on its surface. If only the mesh of a known Mockup changed, accept it only if
+/// the new mesh fits the surface, so a stale mesh can be repaired.
+pub(crate) fn lay_masks(sent: &mut Node, known: &MaskMockups, canvas: CanvasKind, cmd: &str) -> Result<()> {
+    if !holds_mockup(sent) {
+        return Ok(());
+    }
+    lay_in(sent, None, &|n, masked| match masked {
+        Some(masked) => mask_mesh(n, known.get(&(masked, n.id)), canvas),
+        None => Ok(None),
+    })
+    .map_err(|e| bad(cmd, e))
+}
+
+/// The mesh to give a Mockup's envelope, `None` to leave it, or why its artwork can't be laid.
+type NewMesh = std::result::Result<Option<EnvelopeKind>, String>;
+
+/// Return the mesh that fits the surface of `n` in mask art, or `None` if `n` has no Mockup or its
+/// Mockup is unchanged from `old`. For a mesh-only change, return an error unless the new mesh
+/// fits the surface and repairs the stale mesh.
+fn mask_mesh(n: &Node, old: Option<&(&Node, &Node, &MockupSpec)>, canvas: CanvasKind) -> NewMesh {
+    let Some((image, envelope, spec)) = parts(n) else { return Ok(None) };
+    let sent = mesh_of(Some(envelope));
+    let old =
+        old.filter(|(old_image, old_envelope, old_spec)| spec == *old_spec && on_page(image) == on_page(old_image) && envelope.id == old_envelope.id);
+    if old.is_some_and(|(_, old_envelope, _)| sent == mesh_of(Some(old_envelope))) {
+        return Ok(None);
+    }
+    let mesh = spec.envelope_on_canvas(image, canvas).map_err(unusable)?;
+    if old.is_some() && sent != Some(&mesh) {
+        return Err(STAYS_ON_SURFACE.into());
+    }
+    Ok(Some(mesh))
+}
+
+fn holds_mockup(art: &Node) -> bool {
+    let mut found = false;
+    walk_with_masks(art, &mut |n| found |= n.extras().mockup.is_some());
+    found
+}
+
+/// Give each Mockup in `n`, mask art included, the mesh `mesh_for` has for it. `mesh_for` takes an
+/// object and, in mask art, the id of the object that has the mask (`masked` for `n` itself).
+fn lay_in(n: &mut Node, masked: Option<NodeId>, mesh_for: &dyn Fn(&Node, Option<NodeId>) -> NewMesh) -> std::result::Result<(), String> {
+    if let Some(mesh) = mesh_for(n, masked)?
+        && let Some(envelope) = n.children_mut().and_then(|children| children.get_mut(1))
+        && let NodeKind::Envelope { kind, .. } = &mut Arc::make_mut(envelope).kind
+    {
+        **kind = mesh;
+    }
+    let id = n.id;
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        lay_in(Arc::make_mut(&mut mask.art), Some(id), mesh_for)?;
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        lay_in(Arc::make_mut(child), masked, mesh_for)?;
+    }
+    Ok(())
+}
+
+fn unusable(why: &str) -> String {
+    format!("the settings of a Mockup can't be used: {why}")
+}
+
+/// The error for an edit that reshapes the envelope of a Mockup itself.
+const STAYS_ON_SURFACE: &str = "the artwork of a Mockup stays on its surface; move it in the Mockup panel or by its center handle";
 
 fn strength_param(p: &Value, default: f64, cmd: &str) -> Result<f64> {
     let strength = number_or(p, "strength", default, cmd)?;
@@ -558,8 +656,8 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- refresh ----------
 
-/// After an edit: lay the artwork of each Mockup whose photo moved on its surface again, and forget
-/// the surface of a group that is no longer a photo with artwork on it. An error, which refuses the
+/// After an edit: lay the artwork of each Mockup whose photo moved, or that has another envelope, on its
+/// surface again, and forget the surface of a group that is no longer a photo with artwork on it. An error, which refuses the
 /// edit, for one that reshapes the envelope itself. Only the parts of the tree that the edit
 /// changed are searched. Returns whether anything changed.
 pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Result<bool> {
@@ -577,7 +675,8 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Result<bool> {
         };
         // A new one (made, pasted or copied) has the mesh its command gave it.
         let Some((old_image, old_envelope, old_spec)) = before.node(id).and_then(parts) else { continue };
-        if on_page(image) != on_page(old_image) {
+        // Another envelope, put in its place, has a mesh that may be from another surface.
+        if on_page(image) != on_page(old_image) || envelope.id != old_envelope.id {
             let mesh = spec
                 .envelope_on_canvas(image, doc.canvas)
                 .map_err(|e| EngineError::Other(format!("the Mockup can't follow its photo there: {e}")))?;
@@ -586,10 +685,8 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Result<bool> {
                 set_mesh(doc, envelope, mesh)?;
                 changed = true;
             }
-        } else if spec == old_spec && envelope.id == old_envelope.id && mesh_of(Some(envelope)) != mesh_of(Some(old_envelope)) {
-            return Err(EngineError::Other(
-                "the artwork of a Mockup stays on its surface; move it in the Mockup panel or by its center handle".into(),
-            ));
+        } else if spec == old_spec && mesh_of(Some(envelope)) != mesh_of(Some(old_envelope)) {
+            return Err(EngineError::Other(STAYS_ON_SURFACE.into()));
         }
     }
     Ok(changed)

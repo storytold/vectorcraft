@@ -165,7 +165,11 @@ fn scale_snap_lands_the_handle_on_anchors() {
         let (a, ov) = t.snap_scale(&OrientedBox::aligned(r), h, scale_for_drag(r, h, p, shift, false), shift, false, 4.0);
         (a.transform_rect_bbox(r), ov)
     };
-    let anchor = |ov: &[Overlay]| matches!(ov, [Overlay::Label { text, p, .. }] if text == "anchor" && *p == Point::new(320.0, 400.0));
+    // The label, and the level line along the triangle's bottom, on which the apex lies.
+    let anchor = |ov: &[Overlay]| {
+        matches!(ov, [Overlay::Label { text, p, .. }, Overlay::Line { a, b, .. }]
+            if text == "anchor" && *p == Point::new(320.0, 400.0) && (a.y, b.y) == (400.0, 400.0) && a.x < 320.0 && b.x == 380.0)
+    };
     // A free corner takes the anchor's x and y.
     let (nr, ov) = snap(Rect::new(250.0, 350.0, 300.0, 390.0), Handle::BottomRight, Point::new(322.0, 398.0), false);
     assert_eq!(nr, Rect::new(250.0, 350.0, 320.0, 400.0));
@@ -178,6 +182,12 @@ fn scale_snap_lands_the_handle_on_anchors() {
     let (nr, ov) = snap(Rect::new(240.0, 320.0, 300.0, 380.0), Handle::BottomRight, Point::new(318.0, 398.0), true);
     assert_eq!(nr, Rect::new(240.0, 320.0, 320.0, 400.0));
     assert!(anchor(&ov), "{ov:?}");
+    // The diagonal passes beside the apex, so the label shows without a line.
+    let (nr, ov) = snap(Rect::new(240.0, 321.0, 300.0, 381.0), Handle::BottomRight, Point::new(318.0, 399.0), true);
+    let corner = Handle::BottomRight.pos(nr);
+    assert!(corner.distance(Point::new(319.5, 400.5)) < 1e-9, "{corner:?}");
+    assert_eq!(labels(&ov), ["anchor"]);
+    assert!(lines(&ov).is_empty(), "{ov:?}");
 }
 
 /// Smart Guides › Spacing Guides (#394): a moved selection lands as far from its neighbour as
@@ -470,11 +480,13 @@ fn display_options_colour_and_hide_the_guides_but_keep_the_snap() {
     let (q, ov) = t.snap_point_with(Point::new(400.0, 200.0), &[], 4.0);
     assert_eq!(q, Point::new(400.0, 200.0));
     assert!(matches!(&ov[..], [Overlay::Label { text, .. }] if text == "align"), "{ov:?}");
-    // Anchor/Path Labels off: on the anchor, without saying so.
+    let (q, ov) = t.snap_point(Point::new(102.0, 99.0), 4.0);
+    assert_eq!((q, labels(&ov), lines(&ov)), (Point::new(100.0, 100.0), vec!["anchor"], vec![]));
+    // Anchor/Path Labels off: on the anchor, without saying so, in line with the sides.
     let c = ToolContext { anchor_path_labels: false, ..cx(&d, &s, &p) };
     let t = Targets::collect(&d, &[], None).styled(&c);
     let (q, ov) = t.snap_point(Point::new(102.0, 99.0), 4.0);
-    assert_eq!((q, ov.len()), (Point::new(100.0, 100.0), 0));
+    assert_eq!((q, labels(&ov), lines(&ov).len()), (Point::new(100.0, 100.0), vec![], 2));
     let (q, ov) = t.snap_point(Point::new(301.0, 199.0), 4.0);
     assert_eq!(q.y, 200.0);
     assert!(ov.iter().all(|o| matches!(o, Overlay::Line { .. })) && !ov.is_empty(), "{ov:?}");
@@ -727,6 +739,71 @@ fn lines(ov: &[Overlay]) -> Vec<(Point, Point)> {
     ov.iter().filter_map(|o| if let Overlay::Line { a, b, .. } = o { Some((*a, *b)) } else { None }).collect()
 }
 
+/// A point that lands on a center, the middle of a segment or a crossing shows its label and the two
+/// alignment lines through it, across the art they belong to: a drawn point, also with Shift, a dragged
+/// anchor and a transform tool's reference point.
+#[test]
+fn a_point_on_a_target_shows_the_alignment_lines_through_it() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let (x, y) = (|x, a, b| (Point::new(x, a), Point::new(x, b)), |y, a, b| (Point::new(a, y), Point::new(b, y)));
+    for (what, t) in [
+        ("a drawn point", Targets::for_drawing(&d, &[], None, None)),
+        ("a dragged anchor", Targets::for_anchor_drag(&d, &s)),
+        ("a reference point", Targets::for_reference_point(&c)),
+    ] {
+        let (q, ov) = t.snap_point(Point::new(151.0, 149.0), 4.0);
+        assert_eq!((q, labels(&ov)), (Point::new(150.0, 150.0), vec!["center"]), "{what}");
+        assert_eq!(lines(&ov), [x(150.0, 100.0, 200.0), y(150.0, 100.0, 200.0)], "{what}");
+        let (q, ov) = t.snap_point(Point::new(151.0, 101.0), 4.0);
+        assert_eq!((q, labels(&ov)), (Point::new(150.0, 100.0), vec!["midpoint"]), "{what}");
+        assert_eq!(lines(&ov), [x(150.0, 100.0, 200.0), y(100.0, 100.0, 200.0)], "{what}");
+    }
+    let t = Targets::for_drawing(&d, &[], None, None);
+    // Shift keeps the point to the diagonal that runs through the center.
+    let shift = Leave::segment(&c, Point::new(50.0, 250.0), true);
+    let (q, ov) = t.snap_from(Point::new(151.0, 149.0), Some(&shift), 4.0);
+    assert!(q.distance(Point::new(150.0, 150.0)) < 1e-9, "{q:?}");
+    assert_eq!((labels(&ov), lines(&ov).len()), (vec!["center"], 2), "{ov:?}");
+    // The diagonal from (50, 200) meets the top side in its middle.
+    let to_middle = Leave::segment(&c, Point::new(50.0, 200.0), true);
+    let (q, ov) = t.snap_from(Point::new(151.0, 99.0), Some(&to_middle), 4.0);
+    assert!(q.distance(Point::new(150.0, 100.0)) < 1e-9, "{q:?}");
+    assert_eq!((labels(&ov), lines(&ov).len()), (vec!["midpoint"], 2), "{ov:?}");
+    // On a level way 2 pt below the center, only the upright line goes through the point.
+    let (q, ov) = t.snap_point_along(Point::new(147.0, 152.0), None, Vec2::new(1.0, 0.0), 4.0);
+    assert_eq!((q, labels(&ov)), (Point::new(150.0, 152.0), vec!["center"]));
+    assert_eq!(lines(&ov), [x(150.0, 100.0, 200.0)]);
+    // An upright path from y = 50 crosses the top side.
+    let mut crossed = d.clone();
+    let (l, id) = (crossed.layers[0].id, crossed.alloc_id());
+    let path = craft_geom::shapes::line(Point::new(150.0, 50.0), Point::new(150.0, 130.0));
+    crossed.insert(Some(l), 1, Node::path(id, path, Default::default())).unwrap();
+    let t = Targets::for_drawing(&crossed, &[], None, None);
+    let near = |a: (Point, Point), b: (Point, Point)| a.0.distance(b.0) < 1e-6 && a.1.distance(b.1) < 1e-6;
+    for from in [None, Some(&to_middle)] {
+        let (q, ov) = t.snap_from(Point::new(151.0, 99.0), from, 4.0);
+        assert!(q.distance(Point::new(150.0, 100.0)) < 1e-9, "{q:?}");
+        assert_eq!(labels(&ov), ["intersect"]);
+        let ends = lines(&ov);
+        assert!(matches!(ends[..], [a, b] if near(a, x(150.0, 50.0, 200.0)) && near(b, y(100.0, 100.0, 200.0))), "{ends:?}");
+    }
+}
+
+/// The lines through the center of art that a clipping mask cuts run across the part that shows.
+#[test]
+fn the_lines_through_the_center_of_masked_art_stay_inside_the_mask() {
+    let art = Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(110.0, 120.0, 250.0, 180.0)), Default::default());
+    let (d, _) = masked_doc(Rect::new(100.0, 100.0, 210.0, 220.0), art.kind);
+    let (q, ov) = Targets::collect(&d, &[], None).snap_point(Point::new(181.0, 151.0), 4.0);
+    assert_eq!((q, labels(&ov)), (Point::new(180.0, 150.0), vec!["center"]));
+    let ends = lines(&ov);
+    let [upright, level] = ends[..] else { panic!("{ends:?}") };
+    assert_eq!(upright, (Point::new(180.0, 120.0), Point::new(180.0, 180.0)));
+    assert!((level.0.x - 110.0).abs() < 1e-6 && (level.1.x - 210.0).abs() < 1e-6, "{level:?}");
+}
+
 /// A drawn point (#506): on another object's anchors, in line with them too (not only with its
 /// bounds), onto its paths; Shift slides it along its 45° step into line; near a construction
 /// guide through the point it leaves from it lands on the guide, where a target's line crosses
@@ -789,7 +866,7 @@ fn drawn_points_land_on_intersections() {
     d.add_ruler_guide(&vectorcraft_doc::Guide::new(false, 300.0));
     d.add_ruler_guide(&vectorcraft_doc::Guide::new(false, 150.0));
     let (s, p) = (Selection::default(), paint());
-    let c = ToolContext { guides: true, ..cx(&d, &s, &p) };
+    let c = ToolContext { guides_pickable: true, ..cx(&d, &s, &p) };
     let t = Targets::for_drawing(&d, &[], None, None).styled(&c).with_rulers(&c);
     let (q, ov) = t.snap_from(Point::new(152.0, 101.5), None, 4.0);
     assert!((q - Point::new(150.0, 100.0)).hypot() < 1e-9, "{q:?}");
@@ -1019,12 +1096,60 @@ fn drawn_points_snap_to_ruler_guides_with_smart_guides_on() {
     let q = snap.press(&c, Point::new(312.0, 311.0), &[], Some(&from));
     assert!((q - Point::new(313.0, 313.0)).hypot() < 1e-9, "{q:?}");
     // Lock Guides leaves them pulling, and hiding the guides does not.
-    let locked = ToolContext { guides: false, ..c };
+    let locked = ToolContext { guides_pickable: false, ..c };
     assert_eq!(snap.press(&locked, Point::new(260.0, 315.0), &[], None), Point::new(260.0, 313.0), "locked");
     assert_eq!(snap.press(&guides_hidden(&c), Point::new(260.0, 315.0), &[], None), Point::new(260.0, 315.0), "hidden");
     // Snap to Point off: Smart Guides alone don't use the ruler guides.
     let off = ToolContext { snap_to_point: false, ..cx(&d, &s, &p) };
     assert_eq!(snap.press(&off, Point::new(260.0, 315.0), &[], None), Point::new(260.0, 315.0));
+}
+
+#[test]
+fn shift_snap_at_an_angled_ruler_crossing_shows_the_winning_line() {
+    let (mut d, _) = doc_with_rect();
+    let crossing = Point::new(400.0, 300.0);
+    for angle in [45.0, -45.0] {
+        let mut guide = vectorcraft_doc::Guide { angle, ..vectorcraft_doc::Guide::new(false, 0.0) };
+        guide.pos = guide.normal().dot(crossing.to_vec2());
+        d.add_ruler_guide(&guide);
+    }
+    let (s, p) = (Selection::default(), paint());
+    // Shift follows the -45 degree guide. The 45 degree guide starts the overlay at (350, 350).
+    let start = Point::new(340.0, 240.0);
+    let line_start = Point::new(350.0, 350.0);
+    for (alignment_guides, anchor_path_labels) in [(true, false), (true, true), (false, true), (false, false)] {
+        let c = ToolContext { alignment_guides, anchor_path_labels, ..cx(&d, &s, &p) };
+        let t = Targets::for_drawing(&d, &[], None, None).styled(&c).with_rulers(&c);
+        let shift = Leave::segment(&c, start, true);
+        let (q, ov) = t.snap_from(Point::new(398.0, 298.0), Some(&shift), 4.0);
+        assert!(q.distance(crossing) < 1e-9, "{q:?}");
+        let expected_labels: &[&str] = if anchor_path_labels { &["intersect"] } else { &[] };
+        assert_eq!(labels(&ov).as_slice(), expected_labels);
+        let ends = lines(&ov);
+        if alignment_guides {
+            assert!(matches!(ends[..], [(a, b)] if a.distance(line_start) < 1e-9 && b.distance(q) < 1e-9), "{ends:?}");
+        } else {
+            assert!(ends.is_empty(), "{ends:?}");
+        }
+    }
+}
+
+#[test]
+fn shift_snap_beside_a_ruler_guide_end_is_labeled_align() {
+    let (mut d, _) = doc_with_rect();
+    let board = &d.artboards[0];
+    let y = board.rect.center().y;
+    let x = board.rect.x1 + 0.5;
+    let level = vectorcraft_doc::Guide { artboard: Some(board.id), ..vectorcraft_doc::Guide::new(false, y) };
+    d.add_ruler_guide(&level);
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, x));
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let t = Targets::default().styled(&c).with_rulers(&c);
+    let shift = Leave::segment(&c, Point::new(x - 60.0, y), true);
+    let (q, ov) = t.snap_from(Point::new(x - 2.0, y), Some(&shift), 4.0);
+    assert_eq!(q, Point::new(x, y));
+    assert_eq!(labels(&ov), ["align"]);
 }
 
 /// `doc_with_rect` (a rectangle at 100–200) with a second one whose edges lie between pixels.
@@ -1961,13 +2086,13 @@ fn angle_guides_hide_guide_paths_without_hiding_artwork() {
     let targets = Targets::for_drawing(&doc, &[], None, None).styled(&context);
     let (a, b) = (Point::new(200.0, 200.0), Point::new(280.0, 240.0));
     assert!(targets.parallel_edge(&context, a, b).is_some());
-    let locked = ToolContext { guides: false, ..context };
+    let locked = ToolContext { guides_pickable: false, ..context };
     assert!(targets.parallel_edge(&locked, a, b).is_some(), "visible locked guides still match");
-    let hidden = ToolContext { guides: false, guides_visible: false, ..context };
+    let hidden = ToolContext { guides_pickable: false, guides_visible: false, ..context };
     assert!(targets.parallel_edge(&hidden, a, b).is_none(), "a cached visible guide must disappear when hidden");
     assert!(targets.parallel_edge(&context, a, b).is_some());
     angle_guide_path(&mut doc, &path, false);
-    let hidden = ToolContext { guides: false, guides_visible: false, ..cx(&doc, &selection, &paint) };
+    let hidden = ToolContext { guides_pickable: false, guides_visible: false, ..cx(&doc, &selection, &paint) };
     for targets in [Targets::for_drawing(&doc, &[], None, None), Targets::for_angle_guides(&hidden, &[])] {
         assert!(targets.parallel_edge(&hidden, a, b).is_some(), "ordinary artwork still matches");
     }
@@ -1986,7 +2111,7 @@ fn a_drawn_point_leaves_hidden_guide_objects_alone() {
     add_guide_object(&mut d, guide_triangle());
     let (s, p) = (Selection::default(), paint());
     let shown = cx(&d, &s, &p);
-    let locked = ToolContext { guides: false, ..shown };
+    let locked = ToolContext { guides_pickable: false, ..shown };
     let hidden = guides_hidden(&shown);
     let corner = Point::new(310.0, 320.0);
     let near = corner + Vec2::new(1.5, 1.0);
@@ -2235,7 +2360,7 @@ fn a_drag_follows_guides_locked_then_hidden() {
     add_guide_object(&mut d, guide_triangle());
     let (s, p) = (Selection::default(), paint());
     let shown = cx(&d, &s, &p);
-    let locked = ToolContext { guides: false, ..shown };
+    let locked = ToolContext { guides_pickable: false, ..shown };
     let hidden = guides_hidden(&shown);
     let snap = PointSnap::new(&shown, || Targets::for_drawing(&d, &[], None, None));
     for (c, ruler, object) in [(&shown, 455.0, 310.0), (&locked, 455.0, 310.0), (&hidden, 456.5, 311.5), (&shown, 455.0, 310.0)] {
@@ -2284,7 +2409,7 @@ fn forgotten_guide_objects_leave_the_art_as_it_was() {
     let (shown, expected) = (cx(&d, &s, &p), gather(&without));
     for (mut t, expected) in gather(&d).into_iter().zip(expected) {
         let gathered = (t.points.len(), t.boxes.clone());
-        t.forget_hidden_guides(&ToolContext { guides: false, ..shown });
+        t.forget_hidden_guides(&ToolContext { guides_pickable: false, ..shown });
         assert_eq!((t.points.len(), t.boxes.clone()), gathered, "locked guides stay");
         t.forget_hidden_guides(&guides_hidden(&shown));
         assert_ne!((t.points.len(), t.boxes.clone()), gathered);
@@ -2518,6 +2643,24 @@ fn assert_effect_mask_angle(lines: [Overlay; 2], outline: bool) {
     );
 }
 
+/// Smart Guides mark an edge that a letter clips only where the letter covers it. Outline view marks all
+/// of it, into the hole.
+#[test]
+fn angle_guides_follow_the_letters_of_a_mask() {
+    vectorcraft_doc::hit::set_type_region(vectorcraft_effects::clip_outline);
+    let down = Vec2::new(0.0, 20.0);
+    let (doc, _, _, [hole, ink]) = doc_masked_by_a_letter(|hole, ink| craft_geom::shapes::line(hole, ink + down));
+    let (selection, paint) = (Selection::default(), paint());
+    for outline in [false, true] {
+        let context = ToolContext { outline, ..cx(&doc, &selection, &paint) };
+        let tested = Point::new(200.0, 400.0);
+        let (_, lines) =
+            Targets::for_angle_guides(&context, &[]).parallel_edge(&context, tested, tested + (ink + down - hole)).expect("the edge shows");
+        let Overlay::Line { a, b, .. } = lines[1] else { panic!("{lines:?}") };
+        assert_eq!(a.x.max(b.x) > hole.x - 1.0, outline, "outline={outline}: {lines:?}");
+    }
+}
+
 #[test]
 fn angle_guides_effect_masks_follow_outline_mode() {
     let doc = effect_mask_angle_fixture();
@@ -2607,7 +2750,8 @@ fn path_snapping_keeps_segments_without_collecting_angle_guides() {
     let dragged = Targets::for_anchor_drag(&doc, &selection);
     for targets in [moved, dragged] {
         assert!(targets.angle_segments.is_empty());
-        let (snapped, _) = targets.snap_onto_path(Point::new(440.0, 371.0), 4.0, None).unwrap();
+        let held = Point::new(440.0, 371.0);
+        let (snapped, _) = targets.snap_onto_path(held, Rect::from_points(held, held), 4.0, None).unwrap();
         assert!(snapped.distance(Point::new(440.4, 370.2)) < 1e-6, "{snapped:?}");
     }
 }

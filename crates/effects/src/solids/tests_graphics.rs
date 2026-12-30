@@ -3,7 +3,10 @@ use serde_json::json;
 use vectorcraft_doc::color::Color;
 use vectorcraft_doc::{CharStyle, InlineArt, OpacityMask, StrokeLayer, Symbol, TextKind, TextObject, TextRun};
 
-use super::super::{EXTRUDE, INFLATE, ROTATE, graphic_frame, solid_art_in, three_d_params_as, validate_three_d_in, validate_three_d_params};
+use super::super::{
+    EXTRUDE, INFLATE, Profile, ROTATE, facet_copies, facets, graphic_frame, profile, solid_art_in, solid_paints, surfaces_with, three_d_params_as,
+    validate_three_d_in, validate_three_d_params,
+};
 use super::*;
 
 fn red() -> Color {
@@ -90,6 +93,137 @@ fn a_graphic_is_drawn_on_the_front_cap_at_its_offset_size_and_turn() {
     let n = object(EXTRUDE, json!({"graphics": [{"symbol": "Mark", "rotation": 45.0}]}));
     let b = bounds_of(&graphics_in(&solid_art_in(Some(&d), &n).unwrap())[0]);
     assert!((b.width() - 10.0 * 2f64.sqrt()).abs() < 1e-6);
+}
+
+/// A graphic drawn on a second opacity group costs another placement, even when both groups
+/// refer to the same symbol on the same face.
+#[test]
+fn cap_only_graphics_count_each_opacity_group_in_validation() {
+    let d = document();
+    for id in [EXTRUDE, ROTATE] {
+        let mut front = object(id, json!({"graphics": [{"symbol": "Mark"}]}));
+        let effect = front.appearance.effects.pop().unwrap();
+        let mut unpainted = front.clone();
+        unpainted.appearance.items.clear();
+        assert!(validate_three_d_in(Some(&d), &unpainted, id, &effect.params).is_ok(), "{id}: an unpainted profile needs no cap graphics");
+        let mut back = front.clone();
+        back.id = NodeId(8);
+        let validate = |opacity| {
+            let mut back = back.clone();
+            back.opacity = opacity;
+            let mut group = Node::group(NodeId(9), vec![Arc::new(front.clone()), Arc::new(back)]);
+            group.appearance.effects.push(effect.clone());
+            let before = graphics_work();
+            validate_three_d_in(Some(&d), &group, id, &effect.params).unwrap();
+            (graphics_work() - before, graphics_in(&solid_art_in(Some(&d), &group).unwrap()).len())
+        };
+        let (shared, shared_placements) = validate(1.0);
+        let (split, split_placements) = validate(0.5);
+        assert_eq!((shared_placements, split_placements), (1, 2), "{id}");
+        assert!(split > shared, "{id}: one placement took {shared}, two took {split}");
+    }
+}
+
+/// An oval of the size of [`object`]'s square with effect `id` and symbol "Mark" on its front.
+fn marked_oval(id: &str) -> Node {
+    let appearance = object(id, json!({"graphics": [{"symbol": "Mark"}]})).appearance.into_inner();
+    Node::path(NodeId(7), shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)), appearance)
+}
+
+/// The shape of `n`, as [`surfaces_with`] takes it.
+fn profiles_of(n: &Node) -> Vec<Profile> {
+    let (path, rule) = profile(n).unwrap();
+    vec![Profile::new(path, rule, solid_paints(n))]
+}
+
+/// Whether the 3D effect of `n` builds surfaces from `shapes`, and whether it reports graphics
+/// that are not drawn.
+fn cap_build(n: &Node, shapes: &[Profile]) -> (bool, bool) {
+    let d = document();
+    let mut dropped = false;
+    let built = surfaces_with(&mut SymbolArt::new(Some(&d)), n, &n.appearance.effects[0], shapes, false, false, &mut dropped);
+    (built.is_some(), dropped)
+}
+
+/// A fill whose copies on the surfaces of `n` pass the allowance for paint copies: its color is
+/// linked to a swatch with a very long name.
+fn fill_past_the_allowance(n: &Node) -> AppearanceItem {
+    let effect = &n.appearance.effects[0];
+    let (path, rule) = profile(n).unwrap();
+    let faces = facets(&effect.id, &path, rule, path.bounds().unwrap(), &crate::merged_params(&effect.id, &effect.params)).unwrap();
+    let color = Color::rgb(0.5, 0.5, 0.5);
+    let copies = facet_copies(&faces, &Paint::solid(color), false);
+    let name = "s".repeat(crate::revolve::MAX_PAINT_COPIES / copies);
+    AppearanceItem::Fill(FillLayer::new(Paint::Solid { color, swatch: Some(name), tint: 1.0 }))
+}
+
+/// Surfaces whose paint copies pass the allowance draw the source path, so the graphics on their
+/// caps are reported as left out. A shape with nothing painted has no graphics to report.
+#[test]
+fn cap_graphics_are_reported_when_the_paint_copies_pass_the_allowance() {
+    for id in [EXTRUDE, ROTATE] {
+        let n = marked_oval(id);
+        let mut shapes = profiles_of(&n);
+        assert_eq!(cap_build(&n, &shapes), (true, false), "{id}: a plain fill");
+        shapes[0].items = vec![fill_past_the_allowance(&n)];
+        assert_eq!(cap_build(&n, &shapes), (false, true), "{id}: past the allowance");
+        // With nothing painted, Extrude & Bevel has no solid, and Rotate draws an empty group.
+        shapes[0].items.clear();
+        assert_eq!(cap_build(&n, &shapes), (id == ROTATE, false), "{id}: nothing painted");
+    }
+}
+
+/// Commands refuse graphics on a cap whose surface can't be drawn, and accept the same object
+/// without graphics or without paint.
+#[test]
+fn validation_refuses_cap_graphics_when_the_paint_copies_pass_the_allowance() {
+    let d = document();
+    let mut n = marked_oval(EXTRUDE);
+    let marked = n.appearance.effects[0].params.clone();
+    let mut plain = marked.clone();
+    plain["graphics"] = json!([]);
+    let check = |n: &Node, p: &Value| validate_three_d_in(Some(&d), n, EXTRUDE, p);
+    assert_eq!(check(&n, &marked), Ok(()));
+    n.appearance.items = vec![fill_past_the_allowance(&n)];
+    assert_eq!(check(&n, &plain), Ok(()), "no graphics to lose");
+    assert_eq!(check(&n, &marked).unwrap_err(), vectorcraft_three_d::TOO_COMPLEX_SOLID);
+    n.appearance.items.clear();
+    assert_eq!(check(&n, &marked), Ok(()), "nothing painted");
+}
+
+/// Graphics are also reported as left out when the surface under them can't be built, or takes
+/// more work than is left.
+#[test]
+fn cap_graphics_are_reported_when_their_surface_cannot_be_built() {
+    for id in [EXTRUDE, ROTATE] {
+        let n = marked_oval(id);
+        // Past the 100 million points that 3D effects take.
+        let far = square(7, Rect::new(0.0, 0.0, 3e8, 3e8), Paint::solid(red()));
+        assert_eq!(cap_build(&n, &profiles_of(&far)), (false, true), "{id}");
+    }
+    let n = marked_oval(EXTRUDE);
+    // The outline of a stroke around 40,000 corners takes more points than a solid takes, and there
+    // is no fill whose solid still draws.
+    let points: Vec<Point> = (0..40_000)
+        .map(|k| {
+            let (s, c) = (k as f64 * std::f64::consts::TAU / 40_000.0).sin_cos();
+            let r = if k % 2 == 0 { 10_000.0 } else { 9_999.0 };
+            Point::new(20_000.0 + r * c, 20_000.0 + r * s)
+        })
+        .collect();
+    let star = PathData::single(SubPath::polyline(&points, true));
+    let stroked = Node::path(NodeId(7), star, Appearance::basic(Paint::None, Paint::solid(red()), 2.0));
+    assert_eq!(cap_build(&n, &profiles_of(&stroked)), (false, true), "a stroke past the limits");
+    let shapes = profiles_of(&n);
+    let before = vectorcraft_three_d::geometry_work();
+    let effect = &n.appearance.effects[0];
+    let p = crate::merged_params(EXTRUDE, &effect.params);
+    let faces = facets(EXTRUDE, &shapes[0].path, shapes[0].rule, shapes[0].path.bounds().unwrap(), &p).unwrap();
+    assert!(!faces.is_empty());
+    let steps = vectorcraft_three_d::geometry_work() - before;
+    // The solid fits the steps, and drawing its faces does not.
+    let limited = vectorcraft_three_d::within_geometry_work(steps, || cap_build(&n, &shapes));
+    assert_eq!(limited, (false, true));
 }
 
 #[test]

@@ -4,14 +4,16 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, shapes};
 use craft_image_codecs::{ChannelLayout, SampleType};
 use serde_json::json;
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint};
+use vectorcraft_color::swatch::REGISTRATION;
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::overprint::DiscardWhite;
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, InlineArt, Node, NodeId, NodeKind, OpacityMask,
     PatternDef, StrokeLayer, Symbol, SymbolOverride, TextKind, TextObject, TextRun,
 };
-use vectorcraft_flatten::spots::{FlattenedSpots, Spots, coverage, uncolor};
+use vectorcraft_flatten::inks::InkPixels;
+use vectorcraft_flatten::spots::{FlattenedSpots, Process, Spots, coverage, group, other_plates, uncolor};
 
 fn document() -> Document {
     let mut s = crate::Session::new();
@@ -270,6 +272,95 @@ fn a_stain_around_a_stained_instance_decides_its_overprint() {
         let (out, art) = found.plate(&d, &art, "Ink");
         let NodeKind::SymbolInstance { symbol, .. } = &art.children().unwrap()[1].kind else { panic!("an instance") };
         assert_eq!(shown_overprint(&out, &out.symbol(symbol).unwrap().art), kept);
+    }
+}
+
+/// Registration beside spot art in a job with more spot inks than one image has plates for prints on all of
+/// them, in several images, and the art keeps the plate of its own ink.
+#[test]
+fn registration_prints_on_more_spot_plates_than_one_image_holds() {
+    let mut d = document();
+    let mut separate = BTreeSet::from(["Ink".to_owned(), REGISTRATION.to_owned()]);
+    for i in 0..61 {
+        let name = format!("Other {i}");
+        let paint = Paint::solid(Color::rgb(0.0, 0.4, 0.8));
+        d.swatches.push(Swatch { name: name.clone(), paint, global: true, spot: true });
+        separate.insert(name);
+    }
+    let art = Node::group(NodeId(103), vec![Arc::new(square(Paint::registration())), Arc::new(square(ink()))]);
+    let found = Spots::for_plates(&d, &art, Some(&separate)).expect("the art keeps its inks");
+    assert_eq!(found.inks().collect::<Vec<_>>(), ["Ink"]);
+    assert_eq!(found.images(|| 4), 5, "the ink, the process colors, the mask and two images with the other plates");
+    // A large image holds fewer plates.
+    assert_eq!((other_plates(4), other_plates(3000 * 3000)), (60, 55));
+    assert!(Separated::fits(3000, 3000, 4 + 55) && !Separated::fits(3000, 3000, 4 + 56));
+    assert!(Separated::fits(8192, 8192, 4 + other_plates(8192 * 8192)), "the most pixels");
+    assert_eq!(found.images(|| 8192 * 8192), 19, "sixteen images with the other plates");
+    let plates = found.plates(&d, &art, &mut |_| Some(vec![255; 4])).unwrap();
+    let pixels = InkPixels::new(2, 2, vec![0; 16], vec![255; 4]);
+    let place = |d: &mut Document, blob: ImageBlob| {
+        let key = blob.content_key();
+        d.images.insert(key.clone(), blob);
+        let image = ImageObject { key, width: 2, height: 2, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))
+    };
+    let images = group(&mut d, Process::Inks(pixels), plates, true, &place).unwrap();
+    let mut printed = BTreeSet::new();
+    images.walk(&mut |n| {
+        let NodeKind::Image(im) = &n.kind else { return };
+        for (name, _) in d.images[&im.key].spot_plates() {
+            assert!(printed.insert(name), "one image holds each plate");
+        }
+    });
+    separate.retain(|name| name.starts_with("Other"));
+    assert_eq!(printed, separate);
+}
+
+/// The plate of a swatch named like a process ink takes overprints only from art in that swatch. Another
+/// object that overprints leaves it as it is.
+#[test]
+fn a_process_plate_overprints_only_with_art_in_its_own_swatch() {
+    let mut d = document();
+    let separate = BTreeSet::from(["Cyan".to_owned(), "Ink".to_owned()]);
+    let cyan = || Paint::Solid { color: Color::cmyk(1.0, 0.0, 0.0, 0.0), swatch: Some("Cyan".into()), tint: 1.0 };
+    let plates = |d: &Document, members: Vec<Node>| {
+        let art = Node::group(NodeId(103), members.into_iter().map(Arc::new).collect());
+        let found = Spots::for_plates(d, &art, Some(&separate)).unwrap();
+        assert!(found.overprints() && found.process_plates.contains("Cyan"));
+        found.overprinting_plates
+    };
+    let overprinting = |paint| {
+        let mut n = square(paint);
+        *n.appearance.items[0].overprint_mut() = true;
+        n
+    };
+    assert!(plates(&d, vec![square(cyan()), overprinting(ink())]).is_empty());
+    assert_eq!(plates(&d, vec![overprinting(cyan()), square(ink())]), BTreeSet::from(["Cyan".to_owned()]));
+
+    // Beside art that knocks out, only the overprinting art is on the part of the plate that overprints.
+    let art = Node::group(NodeId(103), vec![Arc::new(square(cyan())), Arc::new(overprinting(cyan()))]);
+    let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+    let (part, art) = found.without_knockouts(&d, &art, "Cyan").expect("one square knocks out");
+    let (plate, art) = found.plate(&part, &art, "Cyan");
+    let covers: Vec<bool> = art.children().unwrap().iter().map(|n| coverage_at(&plate, (**n).clone()) > 200).collect();
+    assert_eq!(covers, [false, true]);
+    assert!(found.without_knockouts(&d, &overprinting(cyan()), "Cyan").is_none());
+
+    // An instance gives its fill to the overprinting art of its symbol.
+    d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(overprinting(ink())), dynamic: false }];
+    let mut instance = Node::new(NodeId(102), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    instance.appearance.items.push(AppearanceItem::Fill(FillLayer::new(cyan())));
+    assert_eq!(plates(&d, vec![instance.clone()]), BTreeSet::from(["Cyan".to_owned()]));
+    // So does one of a symbol that shows it.
+    let shown = Node::new(NodeId(104), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(shown), dynamic: false });
+    let mut outer = instance.clone();
+    outer.kind = NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY };
+    assert_eq!(plates(&d, vec![outer.clone()]), BTreeSet::from(["Cyan".to_owned()]));
+    // Art of the symbol that does not overprint gives none, also beside another object that does.
+    d.symbols[0].art = Arc::new(square(ink()));
+    for n in [instance, outer] {
+        assert!(plates(&d, vec![n, overprinting(ink())]).is_empty());
     }
 }
 
@@ -608,9 +699,7 @@ fn an_image_without_the_requested_ink_is_whitened_without_replacing_the_cached_p
     let mut art = separated_image(&mut d, plates(128));
     let other = plates(64);
     let cached = other.separated().unwrap();
-    let inks = vec!["Absent".into()];
-    let (symbols, patterns) = (BTreeSet::new(), BTreeSet::new());
-    let found = Spots { inks, shared: BTreeMap::new(), symbols, patterns, needs_plates: false, overprints: None, image_plates: true };
+    let found = Spots { inks: vec!["Absent".into()], image_plates: true, ..Default::default() };
     let (_, process_art) = found.process(&d, &art);
     assert_eq!(process_art, art);
     assert!(Arc::ptr_eq(&cached, &other.separated().unwrap()));

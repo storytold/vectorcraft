@@ -284,6 +284,31 @@ fn isolated_compound_shape_select_same_uses_the_type_paths_fill() {
 }
 
 #[test]
+fn canceling_a_preview_restores_the_type_path_stroke_row_shifted_by_a_fill() {
+    for replace in [false, true] {
+        let mut s = session();
+        let text = run(&mut s, "text.create", json!({"x": 20, "y": 20, "text": "Hi", "area": {"width": 160, "height": 120}}));
+        let id = NodeId(text["id"].as_u64().unwrap());
+        run(&mut s, "select.typePath", json!({"ids": [id.0]}));
+        run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+        run(&mut s, "appearance.setActiveItem", json!({"index": 0}));
+        let before = node(&s, id);
+        assert_eq!(s.appearance_item(), Some(0));
+
+        s.begin_interaction("Type Path Paint").unwrap();
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        assert_eq!(s.appearance_item(), Some(1));
+        if replace {
+            s.preview("paint.setStroke", &json!({"color": "#00ff00"})).unwrap();
+            assert_eq!(s.appearance_item(), Some(0));
+        }
+        s.cancel_interaction().unwrap();
+        assert_eq!(node(&s, id), before);
+        assert_eq!(s.appearance_item(), Some(0));
+    }
+}
+
+#[test]
 fn compound_appearance_can_reorder_effects_for_selected_members() {
     let mut s = session();
     let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 30.0));

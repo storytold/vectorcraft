@@ -58,23 +58,82 @@ fn rot(base: Vec2, angle: f64) -> Vec2 {
 
 /// How many steps the directions fanned in at a corner that turns `turn` radians take, each of 10° at
 /// most.
-fn fan_steps(turn: f64) -> usize {
-    (turn.abs() / 10f64.to_radians()).ceil().max(1.0) as usize
+fn fan_steps(turn: f64, angle: f64) -> usize {
+    (turn.abs() / angle).ceil().max(1.0) as usize
 }
 
 /// How many directions [`samples`] adds to the one it takes at a vertex where a track turns from unit
 /// direction `a` to `b`: none where that is no corner.
 pub(crate) fn fanned(a: Vec2, b: Vec2) -> usize {
     let along = a.dot(b);
-    if along < corner_cos() { fan_steps(a.cross(b).atan2(along)) } else { 0 }
+    if along < corner_cos() { fan_steps(a.cross(b).atan2(along), Sampling::STORED.angle) } else { 0 }
+}
+
+/// The segments in each round cap at the stored outline precision.
+const CAP_STEPS: usize = 16;
+
+/// Shared with art brushes: a finer stroke is used only if the entire outline fits.
+const MAX_REFINED_ANCHORS: usize = 2_000_000;
+
+/// Marks strictly inside one track segment.
+fn marks_in_segment(marks: &[f64], left: f64, right: f64) -> &[f64] {
+    let from = marks.partition_point(|m| *m <= left);
+    let until = marks.partition_point(|m| *m < right);
+    &marks[from..until.max(from)]
+}
+
+/// The number of uniform cuts strictly inside a segment.
+fn segment_cuts(left: f64, right: f64, step: f64) -> usize {
+    ((right - left) / step).ceil().clamp(1.0, MAX_STEPS) as usize - 1
+}
+
+/// Angular resolution of the corner fans and caps across the entire outline.
+#[derive(Clone, Copy)]
+struct Sampling {
+    angle: f64,
+    caps: usize,
+}
+
+impl Sampling {
+    const STORED: Self = Self { angle: 10f64.to_radians(), caps: CAP_STEPS };
+
+    /// Angular steps shrink with the square root of magnification, as the deviation of a chord
+    /// from a round cap grows with the square of its angular step.
+    fn refined(scale: f64) -> Self {
+        let detail = scale.sqrt().clamp(1.0, 16.0);
+        Self { angle: Self::STORED.angle / detail, caps: (CAP_STEPS as f64 * detail).ceil() as usize }
+    }
+
+    fn cap_anchors(self, t: &Track) -> usize {
+        if t.closed { 0 } else { 2 * (self.caps - 1) }
+    }
+}
+
+/// The number of longitudinal and corner samples, up to the first segment past the allowance.
+fn sample_count(t: &Track, step: Option<f64>, marks: &[f64], sampling: Sampling, max: usize) -> Option<usize> {
+    let n = t.segments();
+    (0..=n).try_fold(0usize, |count, i| {
+        let corners = if t.corner[i] {
+            let (a, b) = t.in_out(i);
+            fan_steps(a.cross(b).atan2(a.dot(b)), sampling.angle)
+        } else {
+            0
+        };
+        let inside = step.filter(|_| i < n).map_or(0, |step| {
+            let (left, right) = (t.cum[i], t.cum[i + 1]);
+            segment_cuts(left, right, step).saturating_add(marks_in_segment(marks, left, right).len())
+        });
+        let count = count.saturating_add(1).saturating_add(corners).saturating_add(inside);
+        (count <= max).then_some(count)
+    })
 }
 
 /// Samples (point, tangent, fraction of the track's length) along a track, with extra tangents
 /// fanned in at corners so the outer edge of the sweep follows the nib around the corner. `step`
 /// (for a nib that varies along the track): segments are cut into pieces at most that long, and at
 /// each of `marks`, arc lengths in ascending order.
-fn samples(t: &Track, step: Option<f64>, marks: &[f64]) -> Vec<(Point, Vec2, f64)> {
-    let mut out = vec![];
+fn samples(t: &Track, step: Option<f64>, marks: &[f64], sampling: Sampling, capacity: usize) -> Vec<(Point, Vec2, f64)> {
+    let mut out = Vec::with_capacity(capacity);
     let n = t.segments();
     let len = t.len().max(1e-12);
     for i in 0..=n {
@@ -83,7 +142,7 @@ fn samples(t: &Track, step: Option<f64>, marks: &[f64]) -> Vec<(Point, Vec2, f64
         if t.corner[i] {
             let (a, b) = t.in_out(i);
             let turn = a.cross(b).atan2(a.dot(b));
-            let steps = fan_steps(turn);
+            let steps = fan_steps(turn, sampling.angle);
             for k in 0..=steps {
                 out.push((p, rot(a, turn * k as f64 / steps as f64), f));
             }
@@ -94,11 +153,10 @@ fn samples(t: &Track, step: Option<f64>, marks: &[f64]) -> Vec<(Point, Vec2, f64
             && i < n
         {
             let seg = t.cum[i + 1] - t.cum[i];
-            let pieces = (seg / step).ceil().clamp(1.0, MAX_STEPS) as usize;
+            let pieces = segment_cuts(t.cum[i], t.cum[i + 1], step) + 1;
             let mut at: Vec<f64> = (1..pieces).map(|k| k as f64 / pieces as f64).collect();
-            let from = marks.partition_point(|m| *m <= t.cum[i]);
-            let inside = marks[from..].iter().take_while(|m| **m < t.cum[i + 1]);
-            at.extend(inside.map(|m| (m - t.cum[i]) / seg));
+            let inside = marks_in_segment(marks, t.cum[i], t.cum[i + 1]);
+            at.extend(inside.iter().map(|m| (m - t.cum[i]) / seg));
             at.sort_by(f64::total_cmp);
             for u in at {
                 let s = t.cum[i] + seg * u;
@@ -112,37 +170,43 @@ fn samples(t: &Track, step: Option<f64>, marks: &[f64]) -> Vec<(Point, Vec2, f64
     out
 }
 
-/// The swept outline along `t` of the nib `nib(f)` (`f`: the fraction of the track's length) as
-/// closed subpaths. `step`: how often a varying nib is sampled (None: a constant nib).
-pub(crate) fn sweep(t: &Track, nib: &dyn Fn(f64) -> Nib, step: Option<f64>) -> Vec<SubPath> {
-    outline(t, &|f, _, d| nib(f).support(d), step, &[])
-}
-
-/// [`sweep`] of the shape whose edge towards direction `d` is `support(f, tangent, d)` from the
-/// path, sampled at `marks` too ([`samples`]).
-fn outline(t: &Track, support: &dyn Fn(f64, Vec2, Vec2) -> Vec2, step: Option<f64>, marks: &[f64]) -> Vec<SubPath> {
-    let s = samples(t, step, marks);
+/// Sweep the shape whose edge towards direction `d` is `support(f, tangent, d)` from the path,
+/// sampled at `marks` too. Refuse before generating anchors when the outline cannot fit.
+fn outline(
+    t: &Track,
+    support: &dyn Fn(f64, Vec2, Vec2) -> Vec2,
+    step: Option<f64>,
+    marks: &[f64],
+    sampling: Sampling,
+    left: &mut usize,
+) -> Option<Vec<SubPath>> {
+    let caps = sampling.cap_anchors(t);
+    let capacity = sample_count(t, step, marks, sampling, left.checked_sub(caps)? / 2)?;
+    let anchors = capacity * 2 + caps;
+    *left -= anchors;
+    let s = samples(t, step, marks, sampling, capacity);
     let left: Vec<Point> = s.iter().map(|(p, tg, f)| *p + support(*f, *tg, normal(*tg))).collect();
     let right: Vec<Point> = s.iter().map(|(p, tg, f)| *p + support(*f, *tg, -normal(*tg))).collect();
     if t.closed {
         let mut r = right;
         r.reverse();
-        return vec![SubPath::polyline(&left, true), SubPath::polyline(&r, true)];
+        return Some(vec![SubPath::polyline(&left, true), SubPath::polyline(&r, true)]);
     }
     let cap = |(p, tg, f): (Point, Vec2, f64), from: f64, to: f64, out: &mut Vec<Point>| {
-        let steps = 16;
+        let steps = sampling.caps;
         for k in 1..steps {
             let ang = from + (to - from) * k as f64 / steps as f64;
             out.push(p + support(f, tg, rot(tg, ang)));
         }
     };
     let half = std::f64::consts::FRAC_PI_2;
-    let mut poly = left.clone();
-    let (Some(&end), Some(&start)) = (s.last(), s.first()) else { return Vec::new() };
+    let mut poly = left;
+    poly.reserve(anchors - poly.len());
+    let (end, start) = (*s.last()?, *s.first()?);
     cap(end, half, -half, &mut poly);
     poly.extend(right.iter().rev());
     cap(start, -half, -3.0 * half, &mut poly);
-    vec![SubPath::polyline(&poly, true)]
+    Some(vec![SubPath::polyline(&poly, true)])
 }
 
 /// The stroke's angle, roundness and size: Random ones drawn for this stroke (from `rng`), the
@@ -157,7 +221,7 @@ fn randomized(c: &Calligraphic, rng: &mut Rng) -> [f64; 3] {
         }
     }
     let [angle, round, size] = out;
-    [angle, round.clamp(1.0, 100.0), size.max(0.05)]
+    [angle, round.clamp(1.0, 100.0), size.max(Calligraphic::MIN_NIB_SIZE)]
 }
 
 /// The farthest the nib can paint past the path with any random values: half its largest size, as
@@ -166,7 +230,7 @@ pub(crate) fn random_reach(c: &Calligraphic, weight: f64) -> Option<f64> {
     let modes = c.modes();
     let ([.., varied], [.., mode]) = (c.variation, modes);
     let size = if mode == Variation::Fixed { c.size } else { c.size + varied.abs() };
-    modes.contains(&Variation::Random).then_some(size.max(0.05) * weight / 2.0)
+    modes.contains(&Variation::Random).then_some(size.max(Calligraphic::MIN_NIB_SIZE) * weight / 2.0)
 }
 
 /// The nib's angle, roundness and size where the pen recorded `pen`: each value on a mode that
@@ -181,7 +245,7 @@ fn pressured(c: &Calligraphic, base: [f64; 3], pen: PenAt) -> [f64; 3] {
         *v = Calligraphic::moved(i, value, var * (2.0 * p - 1.0));
     }
     let [angle, round, size] = out;
-    [angle, round.clamp(1.0, 100.0), size.max(0.05)]
+    [angle, round.clamp(1.0, 100.0), size.max(Calligraphic::MIN_NIB_SIZE)]
 }
 
 /// The nib where the pen recorded `pen` on a stroke that takes its size from a width profile, before
@@ -223,47 +287,54 @@ pub(crate) fn nib_varies(c: &Calligraphic, stroke: &StrokeLayer) -> bool {
     c.uses_pen() || active_profile(stroke).is_some_and(|p| !p.is_even())
 }
 
-/// The outlines along `along` of a stroke that takes its size from `profile`: the nib has the size the
-/// stroke has without the pen (`base`'s), times the profile's factors, and its angle and roundness
-/// follow the pen as they do without a profile.
-fn profiled(c: &Calligraphic, base: [f64; 3], along: &[Track], weight: f64, stroke: &StrokeLayer, profile: &WidthProfile) -> Vec<SubPath> {
+/// Outline an entire calligraphic stroke at one resolution, including marks from its width profile.
+fn calligraphic_outline(
+    c: &Calligraphic,
+    base: [f64; 3],
+    along: &[Track],
+    weight: f64,
+    stroke: &StrokeLayer,
+    (sampling, mut anchors): (Sampling, usize),
+) -> Option<Vec<SubPath>> {
+    let profile = active_profile(stroke);
     let varies = nib_varies(c, stroke);
+    let [angle, round, size] = base;
+    let fixed_nib = Nib::new(angle, round / 100.0, size * weight);
+    let varying_nib = (profile.is_none() && varies).then_some(|f| {
+        let [angle, round, size] = pressured(c, base, PenAt::of(stroke, f));
+        Nib::new(angle, round / 100.0, size * weight)
+    });
     let mut subs = vec![];
     for t in along {
         let support = |f: f64, tangent: Vec2, d: Vec2| {
-            let nib = unprofiled(c, base, weight, PenAt::of(stroke, f));
-            let (left, right) = profile_sides(stroke, t.closed, profile, f);
-            let across = normal(tangent);
-            nib.support(d) * ((left + right) / 2.0) + across * (nib.support(across).dot(across) * (right - left) / 2.0)
+            if let Some(profile) = profile {
+                let nib = unprofiled(c, base, weight, PenAt::of(stroke, f));
+                let (left, right) = profile_sides(stroke, t.closed, profile, f);
+                let across = normal(tangent);
+                nib.support(d) * ((left + right) / 2.0) + across * (nib.support(across).dot(across) * (right - left) / 2.0)
+            } else {
+                varying_nib.as_ref().map_or_else(|| fixed_nib.support(d), |varying| varying(f).support(d))
+            }
         };
-        let marks = profile_marks(stroke, (t.len(), t.closed), profile);
-        subs.extend(outline(t, &support, varies.then_some((t.len() / MAX_STEPS).max(0.25)), &marks));
+        let marks = profile.map_or_else(Vec::new, |profile| profile_marks(stroke, (t.len(), t.closed), profile));
+        let step = varies.then_some((t.len() / MAX_STEPS).max(0.25));
+        subs.extend(outline(t, &support, step, &marks, sampling, &mut anchors)?);
     }
-    subs
+    Some(subs)
 }
 
-pub(crate) fn calligraphic(c: &Calligraphic, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64) -> Vec<Node> {
-    let mut rng = Rng::new(seed);
-    let base = randomized(c, &mut rng);
-    let profile = active_profile(stroke);
-    let along = tracks(bp, flattened_to(c, base, weight, profile));
-    let subs: Vec<SubPath> = if let Some(profile) = profile {
-        profiled(c, base, &along, weight, stroke, profile)
-    } else if c.uses_pen() {
-        let nib = |f: f64| {
-            let [angle, round, size] = pressured(c, base, PenAt::of(stroke, f));
-            Nib::new(angle, round / 100.0, size * weight)
-        };
-        along.iter().flat_map(|t| sweep(t, &nib, Some((t.len() / MAX_STEPS).max(0.25)))).collect()
-    } else {
-        let [angle, round, size] = base;
-        let nib = Nib::new(angle, round / 100.0, size * weight);
-        along.iter().flat_map(|t| sweep(t, &|_| nib, None)).collect()
-    };
-    if subs.is_empty() {
-        return vec![];
-    }
-    vec![filled(PathData::new(subs), &stroke.paint)]
+pub(crate) fn calligraphic(c: &Calligraphic, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64, scale: f64) -> Vec<Node> {
+    let base = randomized(c, &mut Rng::new(seed));
+    let stored = flattened_to(c, base, weight, active_profile(stroke));
+    let precise = (scale > 1.0).then(|| {
+        let along = crate::track::tracks_with_limit(bp, stored / scale, MAX_REFINED_ANCHORS / 2)?;
+        calligraphic_outline(c, base, &along, weight, stroke, (Sampling::refined(scale), MAX_REFINED_ANCHORS))
+    });
+    let subs = precise.flatten().unwrap_or_else(|| {
+        let along = tracks(bp, stored);
+        calligraphic_outline(c, base, &along, weight, stroke, (Sampling::STORED, usize::MAX)).unwrap_or_default()
+    });
+    if subs.is_empty() { vec![] } else { vec![filled(PathData::new(subs), &stroke.paint)] }
 }
 
 /// Offset a track sideways by `d` (a polyline following it).
@@ -371,7 +442,28 @@ pub(crate) fn bristle_reach(b: &Bristle, weight: f64, stroke: &StrokeLayer) -> f
     size * (0.5 + wobble * 0.08) * spread + thick * 1.2 / 2.0 * wide
 }
 
-pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLayer, rng: &mut Rng) -> Vec<Node> {
+pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLayer, rng: &mut Rng, scale: f64) -> Vec<Node> {
+    let stored = tolerance(b.size.max(0.1) * weight);
+    if scale > 1.0 {
+        let mut trial = rng.clone();
+        if let Some(along) = crate::track::tracks_with_limit(bp, stored / scale, MAX_REFINED_ANCHORS / 2)
+            && let Some(art) = bristle_outline(b, along, weight, stroke, &mut trial, (Sampling::refined(scale), MAX_REFINED_ANCHORS))
+        {
+            *rng = trial;
+            return art;
+        }
+    }
+    bristle_outline(b, tracks(bp, stored), weight, stroke, rng, (Sampling::STORED, usize::MAX)).unwrap_or_default()
+}
+
+fn bristle_outline(
+    b: &Bristle,
+    along: Vec<Track>,
+    weight: f64,
+    stroke: &StrokeLayer,
+    rng: &mut Rng,
+    (sampling, mut anchors): (Sampling, usize),
+) -> Option<Vec<Node>> {
     let size = b.size.max(0.1) * weight;
     let strands = (3.0 + b.density.clamp(1.0, 100.0) / 100.0 * 13.0).round() as usize;
     let thick = (size * b.thickness.clamp(1.0, 100.0) / 100.0 * 0.45).max(0.15);
@@ -390,7 +482,7 @@ pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLay
         || stroke.bearing.as_ref().is_some_and(|p| varies(&p.points))
         || stroke.rotation.as_ref().is_some_and(|p| varies(&p.points));
     let mut out = vec![];
-    for t in tracks(bp, tolerance(size)) {
+    for t in along {
         let l = t.len();
         for k in 0..strands {
             // Round tips concentrate strands near the centre; flat tips spread them evenly.
@@ -407,25 +499,21 @@ pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLay
             };
             let Some((sp, source)) = sp else { continue };
             let w = thick * (0.6 + 0.4 * edge) * rng.range(0.8, 1.2);
-            let subs: Vec<SubPath> = tracks(&sp, tolerance(w))
-                .iter()
-                .flat_map(|tt| {
+            let mut subs = vec![];
+            let circular = Nib::new(0.0, 1.0, w);
+            for tt in tracks(&sp, tolerance(w)) {
+                let nib = |f, _, d| {
                     if posed {
-                        sweep(
-                            tt,
-                            &|f| {
-                                let original_fraction = source_fraction(&source, f * tt.len());
-                                let pressure = PenAt::of(stroke, original_fraction).control(Variation::Pressure).unwrap_or(0.5);
-                                Nib::new(0.0, 1.0, w * (0.5 + pressure))
-                            },
-                            pressure_varies.then_some((tt.len() / MAX_STEPS).max(0.25)),
-                        )
+                        let original_fraction = source_fraction(&source, f * tt.len());
+                        let pressure = PenAt::of(stroke, original_fraction).control(Variation::Pressure).unwrap_or(0.5);
+                        Nib::new(0.0, 1.0, w * (0.5 + pressure)).support(d)
                     } else {
-                        let nib = Nib::new(0.0, 1.0, w);
-                        sweep(tt, &|_| nib, None)
+                        circular.support(d)
                     }
-                })
-                .collect();
+                };
+                let step = (posed && pressure_varies).then_some((tt.len() / MAX_STEPS).max(0.25));
+                subs.extend(outline(&tt, &nib, step, &[], sampling, &mut anchors)?);
+            }
             if subs.is_empty() {
                 continue;
             }
@@ -434,5 +522,33 @@ pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLay
             out.push(n);
         }
     }
-    out
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outline_fits_all_caps_and_corner_samples_before_generating() {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((100.0, 0.0));
+        path.line_to((100.0, 100.0));
+        let track = &tracks(&path, 0.25)[0];
+        let fixed = Nib::new(0.0, 1.0, 20.0);
+        let support = |_, _, d| fixed.support(d);
+        let sampling = Sampling::refined(16.0);
+        let mut left = 1_000;
+        let art = outline(track, &support, Some(7.0), &[2.0, 100.0, 101.0], sampling, &mut left).unwrap();
+        let used = art.iter().map(|path| path.anchors.len()).sum::<usize>();
+        assert_eq!(used, 1_000 - left);
+        left = used - 1;
+        let refused = |_, _, _| panic!("the outline must fit before asking for its nib");
+        assert!(outline(track, &refused, Some(7.0), &[2.0, 100.0, 101.0], sampling, &mut left).is_none());
+        assert_eq!(left, used - 1);
+        let bounds = PathData::new(art).to_bezpath().control_box();
+        assert!(bounds.x0 < 0.0 && bounds.y0 < 0.0);
+        assert!(bounds.x1 > 100.0 && bounds.y1 > 100.0);
+    }
 }

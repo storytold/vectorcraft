@@ -1,7 +1,7 @@
 use crate::*;
 use craft_geom::{Point, Shape as _};
 use serde_json::{Value, json};
-use vectorcraft_doc::shaper::{FILL_PREFIX, FaceEdit, SOURCES, STROKE_PREFIX};
+use vectorcraft_doc::shaper::{EdgeEdit, FILL_PREFIX, FaceEdit, FaceSelector, SOURCES, STROKE_PREFIX};
 use vectorcraft_doc::{LiveShape, Node};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -22,6 +22,9 @@ fn node(s: &Session, id: NodeId) -> &Node {
     s.doc().unwrap().doc.node(id).unwrap()
 }
 fn fill(s: &Session, id: NodeId, x: f64, y: f64) -> Option<String> {
+    fill_node(s, id, x, y).map(|n| n.appearance.fill_paint().label())
+}
+fn fill_node(s: &Session, id: NodeId, x: f64, y: f64) -> Option<&Node> {
     node(s, id)
         .children()
         .unwrap()
@@ -32,7 +35,7 @@ fn fill(s: &Session, id: NodeId, x: f64, y: f64) -> Option<String> {
             n.name.as_deref().is_some_and(|n| n.starts_with(FILL_PREFIX))
                 && n.path_data().is_some_and(|p| p.to_bezpath().winding(Point::new(x, y)) != 0)
         })
-        .map(|n| n.appearance.fill_paint().label())
+        .map(|n| n.as_ref())
 }
 fn stroke(s: &Session, id: NodeId, x: f64, y: f64) -> bool {
     node(s, id).children().unwrap().iter().filter(|n| n.name.as_deref() != Some(SOURCES)).any(|n| {
@@ -1186,6 +1189,30 @@ fn shaper_scribble_reaches_clipped_art_when_layer_preview_is_off() {
     assert_eq!(source_ids(&s, NodeId(reached["id"].as_u64().unwrap())), vec![art]);
 }
 
+/// A scribble or a source pick in the hole of a letter that clips the art reaches nothing, and one on the
+/// letter does.
+#[test]
+fn shaper_scribble_follows_the_letters_of_a_mask() {
+    use kurbo::Shape as _;
+
+    let mut s = session();
+    let art = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 500, "height": 500})).unwrap()["id"].as_u64().unwrap());
+    let text = s.execute("text.create", &json!({"x": 100, "y": 300, "text": "O", "size": 200})).unwrap()["id"].as_u64().unwrap();
+    let letter = vectorcraft_render::effects::clip_outline(node(&s, NodeId(text))).unwrap().0.bounding_box();
+    mask_art(&mut s, &[art], text);
+    let (y, hole, ink) = (letter.center().y, letter.center().x, letter.x0 + 0.02 * letter.width());
+    let around = |x: f64| json!({"points": [[x - 1.0, y - 1.0], [x + 1.0, y + 1.0]], "ids": [art.0]});
+    let missed = s.execute("shaper.scribble", &around(hole)).unwrap();
+    assert_eq!(missed, json!({"id": null, "regions": 0, "strokes": 0}));
+    let reached = s.execute("shaper.scribble", &around(ink)).unwrap();
+    assert_eq!(reached["regions"], json!(1), "{reached}");
+    assert_eq!(source_ids(&s, NodeId(reached["id"].as_u64().unwrap())), vec![art]);
+
+    for (x, picked) in [(hole, Value::Null), (ink, json!(art.0))] {
+        assert_eq!(s.execute("shaper.select", &json!({"point": [x, y], "source": true})).unwrap()["id"], picked, "at {x}");
+    }
+}
+
 /// The fill of an open path is reached where a mask shows it and hides the whole outline.
 #[test]
 fn shaper_scribble_erases_the_visible_fill_of_an_open_triangle() {
@@ -1207,6 +1234,152 @@ fn shaper_scribble_erases_the_visible_fill_of_an_open_triangle() {
     assert_eq!(v["regions"], json!(1), "{v}");
     let g = NodeId(v["id"].as_u64().unwrap());
     assert_eq!(fill(&s, g, 30.0, 45.0), None);
+}
+
+/// Adds an open path through `points` with a black fill and `stroke` in front of the other art.
+fn open_path(s: &mut Session, points: &[(f64, f64)], stroke: Paint) -> NodeId {
+    let points: Vec<Point> = points.iter().copied().map(Point::from).collect();
+    s.edit("Open path", |d, _| {
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false));
+        let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), stroke, 2.0);
+        let path = Node::path(d.alloc_id(), path, look);
+        let layer = d.default_layer();
+        let top = layer.and_then(|layer| d.node(layer)).and_then(Node::children).map_or(0, |c| c.len());
+        Ok(d.insert(layer, top, path)?)
+    })
+    .unwrap()
+}
+
+/// No stroke runs along the line that closes the fill of an open path, also after a source edit.
+#[test]
+fn shaper_strokes_only_the_drawn_outline_of_a_filled_open_path() {
+    let mut s = session();
+    let corners = [(0.0, 0.0), (200.0, 50.0), (0.0, 100.0)];
+    let triangle = open_path(&mut s, &corners, Paint::solid(Color::BLACK));
+    // A scribble beside the closing line meets no stroke to erase.
+    let beside = s.execute("shaper.scribble", &json!({"points": [[-2, 40], [-2, 60]], "ids": [triangle.0]})).unwrap();
+    assert_eq!(beside["id"], Value::Null, "{beside}");
+    let g = scribble(&mut s, &[[30.0, 45.0], [35.0, 55.0]]);
+    assert_eq!(fill(&s, g, 30.0, 50.0), None);
+    let outline = |s: &Session| {
+        let strokes: Vec<_> =
+            node(s, g).children().unwrap().iter().filter(|n| n.name.as_deref().is_some_and(|n| n.starts_with(STROKE_PREFIX))).collect();
+        let [stroke] = &strokes[..] else { panic!("one stroke, not {strokes:?}") };
+        let [part] = &stroke.path_data().unwrap().subpaths[..] else { panic!("one part: {stroke:?}") };
+        assert!(!part.closed);
+        part.anchors.iter().map(|a| (a.p.x.round(), a.p.y.round())).collect::<Vec<_>>()
+    };
+    let drawn = |dx: f64, points: &[(f64, f64)]| {
+        let expected = corners.map(|(x, y)| (x + dx, y));
+        points == expected || points.iter().rev().eq(expected.iter())
+    };
+    let points = outline(&s);
+    assert!(drawn(0.0, &points), "{points:?}");
+    move_source(&mut s, triangle, 10.0);
+    let points = outline(&s);
+    assert!(drawn(10.0, &points), "{points:?}");
+}
+
+/// Another shape divides the closing line of an open path. None of its pieces is stroked, and the
+/// strokes of the other shape stay.
+#[test]
+fn shaper_leaves_a_divided_closing_line_without_a_stroke() {
+    let mut s = session();
+    let bar = s.execute("shape.rectangle", &json!({"x": -50, "y": 30, "width": 100, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    let triangle = open_path(&mut s, &[(0.0, 0.0), (200.0, 50.0), (0.0, 100.0)], Paint::solid(Color::BLACK));
+    let g = scribble(&mut s, &[[150.0, 48.0], [155.0, 52.0]]);
+    assert_eq!(source_ids(&s, g), vec![NodeId(bar), triangle]);
+    assert_eq!([20.0, 50.0, 80.0].map(|y| stroke(&s, g, 0.0, y)), [false; 3]);
+    for (x, y) in [(100.0, 25.0), (100.0, 75.0), (-50.0, 50.0), (-25.0, 30.0)] {
+        assert!(stroke(&s, g, x, y), "({x}, {y})");
+    }
+}
+
+/// Files can hold an edit made on a stroke along the closing line of an open path. It applies to the
+/// drawn rest of the edge it was made on, and to no other edge when that edge has none.
+#[test]
+fn shaper_keeps_a_stored_closing_line_edit_off_other_edges() {
+    let mut s = session();
+    let bar = NodeId(s.execute("shape.rectangle", &json!({"x": -50, "y": 30, "width": 300, "height": 40})).unwrap()["id"].as_u64().unwrap());
+    open_path(&mut s, &[(0.0, 0.0), (200.0, 50.0), (0.0, 100.0)], Paint::solid(Color::BLACK));
+    let g = scribble(&mut s, &[[20.0, 20.0], [25.0, 22.0]]);
+    assert_eq!([(50.0, 12.5), (200.0, 50.0)].map(|(x, y)| stroke(&s, g, x, y)), [true, true]);
+    let erase = |sides: [Vec<usize>; 2], y: f64| EdgeEdit { source: 1, sides, anchor: Point::new(0.0, y), erase: true, paint: None };
+    // Inside the bar the closing line is an edge of its own, between the same faces as the tip of the
+    // triangle. Above the bar it is one edge with the side of the triangle.
+    let edits = [erase([vec![0], vec![0, 1]], 0.5), erase([vec![], vec![1]], 0.1)];
+    s.edit("Stored edits", |d, _| {
+        d.node_mut(g).unwrap().extras_mut().shaper.as_mut().unwrap().edges.extend(edits);
+        Ok(())
+    })
+    .unwrap();
+    move_source(&mut s, bar, 5.0);
+    assert_eq!([(50.0, 12.5), (200.0, 50.0)].map(|(x, y)| stroke(&s, g, x, y)), [false, true]);
+}
+
+/// Where the closing line of an open path lies over the drawn outline of a shape behind it, that shape's
+/// stroke stays.
+#[test]
+fn shaper_keeps_a_stroke_under_the_closing_line_of_an_open_path() {
+    let mut s = session();
+    rectangle(&mut s, -100.0, "#ff0000");
+    open_path(&mut s, &[(0.0, 0.0), (200.0, 50.0), (0.0, 100.0)], Paint::None);
+    let g = scribble(&mut s, &[[30.0, 45.0], [35.0, 55.0]]);
+    assert!(stroke(&s, g, 0.0, 50.0));
+    assert!(!stroke(&s, g, 100.0, 25.0));
+}
+
+/// The closing line of an open path that crosses its own fill divides the fill into two faces, but
+/// nothing shows between them, so a new fill for one goes to both and a scribble in one erases both.
+#[test]
+fn shaper_scribble_erases_a_fill_on_both_sides_of_its_closing_line() {
+    let mut s = session();
+    let loop_inside = [(30.0, 50.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0), (70.0, 50.0)];
+    open_path(&mut s, &loop_inside, Paint::solid(Color::BLACK));
+    let g = scribble(&mut s, &[[102.0, 20.0], [102.0, 30.0]]);
+    let lower = face(&s, g, 50.0, 75.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [lower.0]})).unwrap();
+    assert_eq!([45.0, 75.0].map(|y| fill(&s, g, 50.0, y)), [Some("#00ff00".into()), Some("#00ff00".into())]);
+    let g = scribble(&mut s, &[[45.0, 70.0], [55.0, 80.0]]);
+    assert_eq!([45.0, 75.0].map(|y| fill(&s, g, 50.0, y)), [None, None]);
+    assert!(!stroke(&s, g, 50.0, 50.0));
+}
+
+/// A stored fill override makes the two faces on either side of the closing line distinct.
+#[test]
+fn shaper_scribble_keeps_a_different_fill_across_its_closing_line() {
+    let loop_inside = [(30.0, 50.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0), (70.0, 50.0)];
+    let fill_at = |s: &Session, g, x, y| fill_node(s, g, x, y).and_then(|n| n.appearance.fill()).map(|f| (f.paint.label(), f.opacity));
+    for (color, label, opacity) in [(Color::rgb8(255, 0, 0), "#ff0000", 1.0), (Color::BLACK, "#000000", 0.5)] {
+        let mut s = session();
+        let source = open_path(&mut s, &loop_inside, Paint::solid(Color::BLACK));
+        let g = scribble(&mut s, &[[102.0, 20.0], [102.0, 30.0]]);
+        let original = Some(("#000000".to_owned(), 1.0));
+        let expected = Some((label.to_owned(), opacity));
+        assert_eq!([45.0, 75.0].map(|y| fill_at(&s, g, 50.0, y)), [original.clone(), original.clone()]);
+
+        let mut paint = vectorcraft_doc::Appearance::basic(Paint::solid(color), Paint::None, 1.0);
+        paint.fill_mut().unwrap().opacity = opacity;
+        s.edit("Stored fill override", |d, _| {
+            d.node_mut(g).unwrap().extras_mut().shaper.as_mut().unwrap().faces.push(FaceEdit {
+                selector: FaceSelector { sources: vec![0], anchor: Point::new(0.5, 0.45) },
+                erase: false,
+                erase_edges: false,
+                paint_source: None,
+                merge: None,
+                paint: Some(paint),
+            });
+            Ok(())
+        })
+        .unwrap();
+        move_source(&mut s, source, 10.0);
+        assert_eq!([45.0, 75.0].map(|y| fill_at(&s, g, 60.0, y)), [expected.clone(), original]);
+        let lower = face(&s, g, 60.0, 75.0);
+        s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [lower.0]})).unwrap();
+        assert_eq!([45.0, 75.0].map(|y| fill_at(&s, g, 60.0, y)), [expected.clone(), Some(("#00ff00".to_owned(), 1.0))]);
+        let g = scribble(&mut s, &[[55.0, 70.0], [65.0, 80.0]]);
+        assert_eq!([45.0, 75.0].map(|y| fill_at(&s, g, 60.0, y)), [expected, None]);
+    }
 }
 
 /// A scribble that starts outside an Even-Odd fill and ends in its hole erases the visible fill it crosses, where

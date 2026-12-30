@@ -622,7 +622,10 @@ fn snapped_art(
     };
     let at = || ids.iter().filter_map(|id| paths.get(id)).map(Vec::as_slice);
     if xf != Affine::IDENTITY || copy {
-        transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, bool_or(p, "typeAreas", false));
+        let corners = after.corner_placements(ids.iter().copied());
+        // test-lint: allow ignored-type the command checked it with `check_switches` and `TRANSFORM_SWITCHES`
+        let areas = bool_or(p, "typeAreas", false);
+        transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, areas, &corners);
         if !finish_snap_candidate(st, &mut after, &mut selection, required_partners, None).ok()? {
             return None;
         }
@@ -634,11 +637,21 @@ fn snapped_art(
 }
 
 /// Transform candidate bounds art, then re-snap any aligned compound paths enclosing it.
-fn transform_and_snap<'a>(d: &mut Document, at: impl Iterator<Item = &'a [usize]> + Clone, xf: Affine, sc: Scaling, areas: bool) {
+fn transform_and_snap<'a>(
+    d: &mut Document,
+    at: impl Iterator<Item = &'a [usize]> + Clone,
+    xf: Affine,
+    sc: Scaling,
+    areas: bool,
+    corners: &HashMap<NodeId, Affine>,
+) {
     for q in at.clone() {
         if let Some(n) = d.node_mut_at(q)
             && !(areas && resize_type_area(n, xf, sc.patterns.then_some(xf)))
         {
+            if let Some(&placement) = corners.get(&n.id) {
+                n.start_corner_axes(placement, Some((xf, sc.repeater_extent)));
+            }
             transform_node(n, xf, sc, true);
         }
     }
@@ -805,6 +818,9 @@ fn fitted_size(
     } else {
         HashMap::new()
     };
+    // Older envelopes in keys measured where they are stored, which the edit turns from where they are
+    // drawn. With `drawn` the roots are measured where they are drawn.
+    let corner_placements = d.corner_placements(ids.iter().copied().filter(|_| !is_drawn(p)));
     let vs = if !s.prefs.use_preview_bounds {
         g
     } else if by_glyphs {
@@ -895,6 +911,7 @@ fn fitted_size(
         {
             let mut n = st.doc.node(root.id)?.clone();
             let stored = crate::cmd::oncanvas::stored_transform_in(placement, xf);
+            n.start_corner_axes(placement, Some((stored, sc.repeater_extent)));
             n.transform(stored, Scaling { pattern_frame: sc.patterns.then_some(placement), ..sc });
             rebuild_extent_outlines(&mut n, extent);
             return Some((n, placement));
@@ -903,6 +920,9 @@ fn fitted_size(
         if !(resize_areas && resize_type_area(&mut n, xf, sc.patterns.then_some(xf))) {
             if origin.is_some() && resize_areas && area_text(root).is_some() {
                 return None;
+            }
+            if let Some(&placement) = corner_placements.get(&root.id) {
+                n.start_corner_axes(placement, Some((xf, sc.repeater_extent)));
             }
             n.transform(xf, sc);
         }
@@ -1812,7 +1832,7 @@ fn reference_index(p: &Value) -> Result<usize> {
     if !reference.is_finite() || reference < 0.0 || reference.fract() != 0.0 {
         return Err(crate::cmd::bad("object.setBounds", "`reference` must be a whole number"));
     }
-    Ok(reference.min(8.0) as usize)
+    crate::cmd::in_range(reference, "reference", (0.0, 8.0), "object.setBounds").map(|n| n as usize)
 }
 
 /// The visual box of `ids` square to `frame`, as [`Document::oriented_bounds`] measures it: the

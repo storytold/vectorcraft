@@ -963,6 +963,25 @@ fn ink_options_naming_no_ink_give_one_short_warning() {
     assert!(warnings[0].contains("`Missing 0`") && warnings[0].contains("and 9990 more") && warnings[0].len() < 500, "{}", warnings[0]);
 }
 
+/// The warning about ink options naming no ink cuts the list of those names and the list of inks each on its own.
+#[test]
+fn each_list_of_the_unknown_ink_warning_is_cut_on_its_own() {
+    // The document has the four process inks, `Ink` and the spots added here.
+    let paint = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    for (unknown, spots) in [(1, 0), (12, 0), (1, 8), (12, 8)] {
+        let mut d = doc(ColorMode::Cmyk, None);
+        d.swatches.extend((0..spots).map(|i| Swatch { name: format!("Spot {i}"), paint: paint.clone(), global: true, spot: true }));
+        let inks: Vec<_> = (0..unknown).map(|i| serde_json::json!({"name": format!("Missing {i}")})).collect();
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "separations", "inks": inks}})).unwrap();
+        let (_, warnings) = print_inks(&d, &settings);
+        let [warning] = warnings.as_slice() else { panic!("one warning: {warnings:?}") };
+        let (names, inks) = warning.split_once(" to print (inks: ").unwrap_or_else(|| panic!("{warning}"));
+        assert!(names.starts_with("there is no ink named `Missing 0`") && inks.starts_with("`Cyan`, "), "{warning}");
+        assert_eq!(names.ends_with(" and 2 more"), unknown == 12, "{warning}");
+        assert_eq!(inks.ends_with(" and others)"), spots == 8, "{warning}");
+    }
+}
+
 /// An 8 × 1 image mask whose 0 bits (columns 2 to 5) are painted.
 const MASK: &str = "<< /Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true /BitsPerComponent 1 /Filter /ASCIIHexDecode /Length 3 >>\nstream\nC3>\nendstream";
 

@@ -207,29 +207,39 @@ pub(super) type Masks = std::collections::HashMap<NodeId, Option<Mask>>;
 /// A clipping mask's id and outline: None for a mask that clips to nothing, which hides all it clips.
 pub(super) type Mask = (NodeId, Option<Area>);
 
-/// The clipping mask of `clip`, for cutting paths to it.
-pub(super) fn mask_of(clip: &Node) -> Option<Mask> {
-    let (id, outline) = mask_outline(clip)?;
+/// The clipping mask of `clip`, for cutting paths to it, as [`mask_outline`] reads it.
+pub(super) fn mask_of(doc: &Document, clip: &Node) -> Option<Mask> {
+    let (id, outline) = mask_outline(doc, clip)?;
     Some((id, outline.map(|(path, rule)| Area::new(path, rule))))
 }
 
-/// The id of the clipping mask of `clip`, with its outline and fill rule as [`mask_of`] takes them.
-pub(super) fn mask_outline(clip: &Node) -> Option<(NodeId, Option<(PathData, FillRule)>)> {
+/// The clipping mask of object `clip` of `doc`, as [`mask_of`] gives it.
+pub(super) fn mask_in(doc: &Document, clip: NodeId) -> Option<Mask> {
     #[cfg(test)]
     MASK_LOOKUPS.with(|n| n.set(n.get() + 1));
+    mask_of(doc, doc.node(clip)?)
+}
+
+/// The id of the clipping mask of `clip`, with its outline and fill rule. The bounds of inline graphics
+/// in its type come from the symbols of `doc`, so `clip` can also be art that `doc` does not hold yet.
+pub(super) fn mask_outline(doc: &Document, clip: &Node) -> Option<(NodeId, Option<(PathData, FillRule)>)> {
     let mask = clip.clipping_path()?;
-    let outline = vectorcraft_effects::clip_outline(mask).and_then(|(bp, rule)| {
-        let mut p = PathData::from_bezpath(&bp);
-        // A fill closes an open outline with a line, which is an edge of the mask as well.
-        p.subpaths.iter_mut().for_each(|sp| sp.closed = true);
-        (!p.is_empty()).then_some((p, rule))
-    });
-    Some((mask.id, outline))
+    let resolved = doc.inline_resolved_art(mask);
+    Some((mask.id, closed_outline(resolved.as_deref().unwrap_or(mask))))
+}
+
+/// The outline clipping mask `mask` clips to, with its fill rule. None when it clips to nothing.
+fn closed_outline(mask: &Node) -> Option<(PathData, FillRule)> {
+    let (bp, rule) = vectorcraft_effects::clip_outline(mask)?;
+    let mut p = PathData::from_bezpath(&bp);
+    // A fill closes an open outline with a line, which is an edge of the mask as well.
+    p.subpaths.iter_mut().for_each(|sp| sp.closed = true);
+    (!p.is_empty()).then_some((p, rule))
 }
 
 #[cfg(test)]
 thread_local! {
-    /// How many times this thread has looked for a clip's mask ([`mask_outline`]).
+    /// How many times this thread has looked for a clip's mask ([`mask_in`]).
     static MASK_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -248,7 +258,7 @@ fn unmasked(doc: &Document, leaf: &Node, shape: po::Shape, masks: &mut Masks, un
     let filled = leaf.appearance.has_drawn_fill();
     let (mut out, mut around, mut cut) = (Some(shape), vec![], vec![]);
     for a in line.iter().filter(|a| **a != leaf.id) {
-        let Some((mask, outline)) = masks.entry(*a).or_insert_with(|| doc.node(*a).and_then(mask_of)) else { continue };
+        let Some((mask, outline)) = masks.entry(*a).or_insert_with(|| mask_in(doc, *a)) else { continue };
         // A mask that clips to nothing hides the subpaths no mask could cut, and its own paths, as
         // well.
         let m = outline.as_ref()?;

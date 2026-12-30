@@ -507,11 +507,15 @@ fn file_new_and_artboard_new_take_the_same_largest_side() {
     s.execute("artboard.new", &json!({"x": 0, "y": 20})).unwrap();
     assert_eq!(boards(&s)[1..], [Rect::new(0.0, 10.0, 0.5, 10.75), Rect::new(0.0, 20.0, 0.5, 20.75)]);
     // artboard.setProps keeps such sides when it changes something else, on a locked artboard too,
-    // and still raises a supplied side to 1 pt.
+    // and refuses another side below 1 pt. A saved step raises that side to 1 pt.
     s.execute("artboard.setProps", &json!({"index": 1, "name": "Small"})).unwrap();
     s.execute("artboard.setProps", &json!({"index": 2, "locked": true})).unwrap();
     s.execute("artboard.setProps", &json!({"index": 2, "name": "Small locked"})).unwrap();
-    s.execute("artboard.setProps", &json!({"index": 0, "height": 0.5})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "height": 0.25})).unwrap();
+    let short = json!({"index": 0, "height": 0.5});
+    assert!(s.execute("artboard.setProps", &short).is_err());
+    assert_eq!(boards(&s)[0], Rect::new(0.0, 0.0, 0.5, 0.25));
+    s.replay("artboard.setProps", &short).unwrap();
     assert_eq!(boards(&s), [Rect::new(0.0, 0.0, 0.5, 1.0), Rect::new(0.0, 10.0, 0.5, 10.75), Rect::new(0.0, 20.0, 0.5, 20.75)]);
 }
 

@@ -431,8 +431,19 @@ fn a_linked_gray_picture_takes_the_see_through_white_of_the_drawing_and_a_color_
         });
         std::fs::write(file, fax).unwrap();
     };
-    let files: [PictureKind; _] =
-        [("gray", &grays, true), ("Group 3 fax", &group3, true), ("palette of grays", &write_gray_palette, false), ("color", &write_picture, false)];
+    let gray_tiff = |file: &std::path::Path| {
+        let channels = [vec![0, 255, 255, 0, 255, 255], vec![255; 6]];
+        let tiff =
+            vectorcraft_testkit::tiff::Tiff { width: 3, height: 2, photometric: 1, bits: 8, extra: &[2], channels: &channels, ..Default::default() };
+        std::fs::write(file, vectorcraft_testkit::tiff::tiff(&tiff)).unwrap();
+    };
+    let files: [PictureKind; _] = [
+        ("gray", &grays, true),
+        ("Group 3 fax", &group3, true),
+        ("gray TIFF with alpha", &gray_tiff, true),
+        ("palette of grays", &write_gray_palette, false),
+        ("color", &write_picture, false),
+    ];
     for (what, write, takes) in files {
         for how in ["open", "links.update", "links.relink"] {
             let case = format!("{what}, {how}");
@@ -759,6 +770,37 @@ fn printing_warns_once_of_a_color_that_a_picture_found_later_does_not_take() {
         assert_eq!(notes_of(&preview.0, "logo.png"), 1, "{}", preview.0);
         let r = s.execute_print_preview(&params, &preview).unwrap();
         assert_eq!(notes_of(&r, "logo.png"), 1, "{r}");
+    }
+}
+
+/// Two pictures show one file. The one whose color the file does not take gives a warning only when it
+/// is printed.
+#[test]
+fn printing_does_not_warn_of_the_color_of_a_hidden_picture() {
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    for distorted in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("freehand-print-hidden");
+        let mut s = open_colored(&dir, &red, false);
+        let ids = linked_ids(&s);
+        assert_eq!(ids.len(), 2);
+        if distorted {
+            s.execute("select.set", &json!({"ids": [ids[1]]})).unwrap();
+            s.execute("object.distort", &json!({"corners": [[50, 100], [80, 105], [90, 160], [45, 150]]})).unwrap();
+        }
+        write_gray_with_alpha(&dir.join("logo.png"));
+        for visible in [true, false] {
+            let case = format!("distorted {distorted}, visible {visible}");
+            s.edit("Hide", |d, _| {
+                d.node_mut(vectorcraft_doc::NodeId(ids[0])).unwrap().extras_mut().colorize = None;
+                d.node_mut(vectorcraft_doc::NodeId(ids[1])).unwrap().visible = visible;
+                Ok(())
+            })
+            .unwrap();
+            let r = s.execute("print.preview", &json!({})).unwrap();
+            assert_eq!(notes_of(&r, "logo.png"), usize::from(visible), "{case}: {r}");
+            let r = s.execute("file.print", &json!({"format": "pdf"})).unwrap();
+            assert_eq!(notes_of(&r, "logo.png"), usize::from(visible), "{case}: {r}");
+        }
     }
 }
 

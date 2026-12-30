@@ -211,9 +211,8 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
         crate::addons::packaging::check(app, p);
         return;
     }
-    // Embed Image converts the images Color Settings' policies change off the UI thread.
-    if id == "links.embed" {
-        crate::panels::links::embed_from_menu(app, p);
+    // Embed Image and Update Link read the files they need off the UI thread first.
+    if crate::panels::links::run_menu_item(app, id, &p) {
         return;
     }
     // A Paste the user gives decodes a bitmap off the UI thread ([`crate::placing::adopt_for_paste`]).
@@ -416,7 +415,15 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
                         o.insert("__rowGutterLinked".into(), g);
                     }
                 }
-                run_or_report(app, "ui.paramDialog", json!({"command": id, "label": label, "params": fields}));
+                if id == "type.pathOptions"
+                    && let Value::Object(fields) = fields
+                {
+                    if let Err(e) = crate::dialogs::command::open_path_options(app, label, fields) {
+                        app.status(e);
+                    }
+                } else {
+                    run_or_report(app, "ui.paramDialog", json!({"command": id, "label": label, "params": fields}));
+                }
             }
             Err(e) => app.status(e.to_string()),
         }

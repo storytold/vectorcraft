@@ -29,13 +29,14 @@ pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_
 
 mod clipped_art;
 mod images;
-pub(crate) use images::{KeptTiles, image_tint};
+pub(crate) use images::{FoundStack, KeptTiles, WarpTiles, image_tint};
 mod nodes;
 pub(crate) use nodes::geom_key;
 #[cfg(test)]
 pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
 pub(crate) use paint::{coverage_item, crop_reach, min_display_width, uncached_outline, view_cut_tolerance};
+mod painted;
 mod text;
 pub(crate) use text::type_with_source_paints;
 
@@ -142,6 +143,7 @@ impl Renderer {
             text_fonts: 0,
             clips: FrameCache::new(lru::CLIP_BUDGET, 256),
             snapped_clips: FrameCache::new(lru::CLIP_BUDGET, 64),
+            painted_clips: FrameCache::new(lru::CLIP_BUDGET, 64),
             letters_grids: FrameCache::new(lru::LETTERS_GRID_BUDGET, 1024),
             threads: default_threads(),
             geom: PtrMap::default(),
@@ -199,6 +201,8 @@ impl Renderer {
             stats: FrameStats::default(),
             brushes: Default::default(),
             shadows: PtrMap::default(),
+            shadows_kept: 0,
+            shadows_swept: 0,
             pixel_fx: PtrMap::default(),
             prepaid_effect: None,
             filter_effect_owner: None,
@@ -294,6 +298,9 @@ impl Renderer {
             stacked: None,
             piece_clip: None,
             kept_tiles: Vec::new(),
+            warp_tiles: Vec::new(),
+            stack_tiles: Vec::new(),
+            stack_files: None,
             stacked_page: 0,
             bilevel: HashMap::new(),
             stack_work: 0,
@@ -767,6 +774,9 @@ impl Renderer {
         self.masks_retried = 0;
         self.placed_frame = None;
         self.kept_tiles.clear();
+        self.warp_tiles.clear();
+        self.stack_tiles.clear();
+        self.stack_files = None;
         self.stack_work = self.stack_spent;
         // Swept here because a frame can be started and never ended.
         self.sweep_blends();
@@ -831,6 +841,8 @@ impl Renderer {
     fn sweep_frames(&mut self, g: u64, first: u64) {
         let recent = |stamp: u64| g.saturating_sub(stamp) <= 3;
         self.kept_tiles.clear();
+        self.stack_tiles.clear();
+        self.stack_files = None;
         self.frame_placed_composite_proof = None;
         self.placed_proof_art.retain(|_, entry| entry.stamp >= first);
         self.sweep_node_geometry(g);
@@ -844,9 +856,7 @@ impl Renderer {
             let slices = &self.stroke_slices;
             self.moved_slices.retain(|_, k| slices.contains_key(k));
         }
-        if self.shadows.len() > 256 {
-            self.shadows.retain(|_, e| recent(e.stamp));
-        }
+        self.sweep_shadows(recent);
         self.fx_geom.sweep(g);
         if self.fx_stages.len() > 256 {
             self.fx_stages.retain(|_, e| recent(e.3));
@@ -866,9 +876,10 @@ impl Renderer {
         self.effect_strokes.sweep(g);
         self.clips.sweep(g);
         self.snapped_clips.sweep(g);
+        self.painted_clips.sweep(g);
         self.letters_grids.sweep_late(g);
         self.clip_paints.sweep(g);
-        self.fx_arts.sweep(g);
+        self.fx_arts.sweep_late(g);
         // Only the 3D art still kept (in `fx_arts`) keeps its bounds.
         self.let_go_of_measured();
         self.placed_arts.sweep(g);

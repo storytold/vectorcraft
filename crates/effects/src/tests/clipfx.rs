@@ -3092,6 +3092,176 @@ fn crop_marks_on_an_unstroked_clipping_object_draw_beside_the_clip() {
     assert!(near_rect(mark_bounds(&pieces[0]), want), "the marks draw around the empty frame");
 }
 
+/// Two pieces of a clipping path that have no region in common, one stroked green, as a group with
+/// Crop Marks: squares, or with `typed` type with marks of its own beside a square.
+fn pieces_apart(typed: bool) -> Node {
+    let square = |id: u64, x: f64, stroke: Paint| {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 50.0, x + 30.0, 80.0)), Appearance::basic(Paint::None, stroke, 4.0))
+    };
+    let mut first = if typed { painted_type(4, true, true) } else { square(4, 50.0, green()) };
+    let mut clip_effects = vec![fx(crate::CROP_MARKS, json!({}))];
+    if typed {
+        first.appearance.effects.append(&mut clip_effects);
+    }
+    let mut clip = Node::group(NodeId(3), vec![Arc::new(first), Arc::new(square(5, 320.0, Paint::None))]);
+    clip.extras_mut().clip_pieces = true;
+    clip.extras_mut().clip_intersect = true;
+    clip.appearance.effects = clip_effects;
+    clip.set_clipping_path(true);
+    assert!(crate::reshape::clip_region_path(&clip).is_none(), "typed: {typed}: the pieces do not overlap");
+    clip
+}
+
+/// Pieces of a clipping path without a region in common keep their Crop Marks, around what their strokes
+/// paint and without those strokes: with the paint separated, in an export and expanded.
+#[test]
+fn crop_marks_of_clipping_pieces_without_a_region_stay() {
+    let marked = |n: &Node| {
+        let mut count = 0;
+        n.walk(&mut |n| count += usize::from(crate::has_crop_marks(n)));
+        count
+    };
+    for typed in [false, true] {
+        let group = clip_group(2, pieces_apart(typed));
+        let separated = crate::reshape::separate_clip(&group).unwrap();
+        let mut painted = group.clone();
+        crate::reshape::paint_type_clip(None, &mut painted);
+        let expanded = crate::expand_clipping(&group).unwrap();
+        for (what, art) in [("separated", &separated), ("painted", &painted), ("expanded", &expanded)] {
+            if what == "painted" && !typed {
+                assert_eq!(*art, group, "only what type paints is taken apart here");
+                continue;
+            }
+            let what = format!("{what}, typed: {typed}");
+            assert_eq!(marked(art), 1, "{what}: the marks are there once");
+            assert!(!paints(art, false) && !paints(art, true), "{what}: the pieces paint nothing");
+        }
+
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        let baked = bake_document(&d).expect("the marks bake");
+        let (mut lines, mut strokes) = (None, 0);
+        baked.layers[0].walk(&mut |n| {
+            if n.path_data().is_some() && !n.appearance.stroke_paint().is_none() {
+                strokes += usize::from(n.appearance.stroke_paint() == green());
+                lines = craft_geom::union_opt(lines, n.visual_bounds());
+            }
+        });
+        let lines = lines.expect("an export has the marks");
+        assert_eq!(strokes, 0, "typed: {typed}: an export leaves out the strokes");
+        if !typed {
+            // The stroke reaches 2 pt past the first square.
+            let past = [48.0 - lines.x0, 48.0 - lines.y0, lines.x1 - 350.0, lines.y1 - 82.0];
+            assert!(past.iter().all(|p| *p > 1.0), "{lines:?}: the marks go around both squares");
+        }
+    }
+}
+
+/// The strokes of clipping pieces that hold type are drawn over the clip group while the pieces have a
+/// region. Without one, only their Crop Marks are.
+#[test]
+fn live_clipping_type_pieces_without_a_region_draw_their_crop_marks_without_the_strokes() {
+    let mut group = clip_group(2, pieces_apart(true));
+    let over = |group: &Node| {
+        let separated = crate::separate_clipping_text_paint(group, true).expect("the type paints");
+        let over = separated.children().unwrap().last().unwrap().clone();
+        assert!(!over.clips(), "what the strokes paint is beside the clip group");
+        let mut letters = false;
+        over.walk(&mut |n| letters |= matches!(n.kind, NodeKind::Text(_)));
+        (letters, crate::has_crop_marks(&over.children().unwrap()[0]))
+    };
+    assert_eq!(over(&group), (false, true), "the pieces have no region in common");
+    let clip = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
+    clip.extras_mut().clip_intersect = false;
+    assert!(crate::reshape::clip_region_path(clip).is_some(), "the pieces clip together");
+    assert_eq!(over(&group), (true, true), "the strokes are drawn with the marks");
+}
+
+/// A fill of a group around clipping type without a region does not fill the box of its Crop Marks.
+#[test]
+fn a_groups_own_fill_does_not_fill_the_crop_marks_of_clipping_type_without_a_region() {
+    let mut group = Node::group(NodeId(1), vec![Arc::new(clip_group(2, pieces_apart(true)))]);
+    group.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+    crate::reshape::outline_nested_text(None, &mut group, false);
+    assert_eq!(marked_frames(&group), 1, "the group's art has the marks");
+    assert!(unmarked_paths(&group).is_empty(), "the clip reveals no art");
+    assert_eq!(marked_frames(&crate::without_carried_marks(&group)), 0, "the marks are no shape of the group");
+}
+
+/// Type in the art of a repeat keeps the Crop Marks of its unpainted frame when a group around the
+/// repeat has a fill and a Transform effect, and the fill does not fill the frame.
+#[test]
+fn a_painted_groups_transform_keeps_the_crop_marks_of_a_repeats_type_frames() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+    let drawn = |marked: bool| {
+        let mut repeat = RepeatSpec::grid(vec![Arc::new(area_type(marked))], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 2);
+        let mut group = Node::group(NodeId(1), vec![Arc::new(Node::new(NodeId(8), NodeKind::Repeat(repeat)))]);
+        group.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+        group.appearance.effects.push(fx("distort.transform", json!({"moveH": 5})));
+        crate::evaluate_container(None, &group).expect("the group's art")
+    };
+    let (marked, plain) = (drawn(true), drawn(false));
+    assert_eq!((marked_frames(&marked), marked_frames(&plain)), (2, 0), "each copy has its marks");
+    let (paths, want) = (unmarked_paths(&marked), unmarked_paths(&plain));
+    assert!(!want.is_empty(), "the letters are drawn");
+    assert_eq!(paths.len(), want.len(), "the fill paints the letters alone: {paths:?}, want {want:?}");
+}
+
+/// The Crop Marks of clipping type go around what its inline graphics paint past the type's box, as they
+/// do when the type does not clip.
+#[test]
+fn crop_marks_of_clipping_type_go_around_its_inline_graphics() {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+    let mut d = Document::new(400.0, 400.0);
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0);
+    let square = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Square".into(), art: Arc::new(square), dynamic: false });
+    let style = CharStyle { size: 26.0, ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "", style.clone());
+    t.runs = vec![TextRun::inline(InlineArt { bounds: d.symbol_art_bounds("Square"), ..InlineArt::new("Square") }, style)];
+    t.xf = craft_geom::Affine::scale_non_uniform(4.0, 0.25);
+    let mut text = Node::new(NodeId(3), NodeKind::Text(Box::new(t)));
+    text.appearance.effects.push(fx(crate::CROP_MARKS, json!({})));
+    let marks = |doc: Option<&Document>, n: &Node| {
+        let art = crate::crop_marks_art(doc, n).expect("the object has marks");
+        art.children().unwrap()[1].visual_bounds().unwrap()
+    };
+    let want = marks(Some(&d), &text);
+    let over = text.clip_paint().stroke.expect("the marks draw over the clipped art");
+    let (got, alone) = (marks(Some(&d), &over), marks(None, &over));
+    assert!(near_rect(got, want), "{got:?}, want {want:?}");
+    assert!(!near_rect(alone, want), "the graphic paints past the type's box: {alone:?}, want {want:?}");
+
+    let mut copied = text.clone();
+    let reflect = fx("distort.transform", json!({"reflectX": true, "reference": 5, "moveH": 40, "copies": 1}));
+    copied.appearance.effects.insert(0, reflect);
+    let copied_box = copied.clip_paint().stroke.expect("the copied type has marks");
+    let type_bounds = text.visual_bounds_with(&d.symbol_boxes()).unwrap();
+    let mut reference = Node::path(text.id, shapes::rectangle(type_bounds), Appearance::default());
+    reference.appearance.effects.clone_from(&copied.appearance.effects);
+    let (got, want_copied) = (marks(Some(&d), &copied_box), marks(Some(&d), &reference));
+    assert!(near_rect(got, want_copied), "with a reflected copy: {got:?}, want {want_copied:?}");
+
+    // The marks of a group of the type and a smaller square go around the graphic too.
+    let mut piece = text;
+    piece.appearance.effects.clear();
+    let small = Node::path(NodeId(6), shapes::rectangle(Rect::new(1.0, -1.0, 2.0, 0.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let mut pieces = Node::group(NodeId(5), vec![Arc::new(piece), Arc::new(small)]);
+    pieces.extras_mut().clip_pieces = true;
+    pieces.appearance.effects.push(fx(crate::CROP_MARKS, json!({})));
+    let grouped = marks(Some(&d), &pieces.clip_paint().stroke.expect("the group's marks draw"));
+    assert!(near_rect(grouped, want), "in a group: {grouped:?}, want {want:?}");
+
+    let mut moved = over;
+    let NodeKind::Path { path, .. } = &mut moved.kind else { panic!("a box") };
+    *path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let (own, plain) = (marks(Some(&d), &moved), marks(None, &moved));
+    assert!(near_rect(own, plain), "a box with another shape has its own marks: {own:?}, want {plain:?}");
+}
+
 /// The Crop Marks of an unpainted type frame are in the art of a repeat that an effect reshapes, once
 /// for each copy, and in the art of an opacity mask.
 #[test]
