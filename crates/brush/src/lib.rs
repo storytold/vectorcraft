@@ -24,7 +24,7 @@ pub use warp::{art_brush_placeable, closed_pattern_corners, pattern_corner_place
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{BezPath, Rect};
+use craft_geom::{Affine, BezPath, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::placed_document::brushed_strokes;
@@ -841,7 +841,7 @@ impl Brush {
         let follows_path =
             n.appearance.effects.is_empty() && stroke.effects.is_empty() && stroke.dash.is_none() && n.extras().mounted_stroke_path.is_none();
         let path = if follows_path { path() } else { None };
-        let drawn = path.map_or([true; 5], |path| warp::drawn_pattern_tiles(p, &path));
+        let drawn = path.map_or([true; 5], |path| warp::drawn_pattern_tiles(p, &path_in_file(stroke, &path)));
         self.numbered_art().into_iter().filter(|(i, _)| drawn[*i]).collect()
     }
 
@@ -1344,7 +1344,7 @@ impl BrushLookup {
         let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
         let brush = with_stroke_settings(&brush, &stroke);
         let BrushKind::Pattern(pattern) = &brush.kind else { return None };
-        let drawn = warp::drawn_pattern_tiles(pattern, path);
+        let drawn = warp::drawn_pattern_tiles(pattern, &path_in_file(&stroke, path));
         let used = brush.numbered_art().into_iter().filter(|(tile, _)| drawn[*tile]);
         let mut tiles: Vec<Node> = used.filter_map(|(_, art)| warp::tile_art(art)).collect();
         leave_out_brushed(doc, &mut tiles, &mut Known::new());
@@ -2274,6 +2274,9 @@ pub fn pattern_has_open_tracks(bp: &BezPath) -> bool {
 /// the smallest value in its range. `art_width` comes from [`scatter_art_width`]. The stroke's
 /// own brush settings apply as in [`stroke_pieces`]. Other brush kinds return true.
 pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: &StrokeLayer) -> bool {
+    if let Some((stroke, placed)) = file_stroke(stroke) {
+        return scatter_places_copy(brush, art_width, &(placed.inverse() * bp), &stroke);
+    }
     let brush = with_stroke_settings(brush, stroke);
     let BrushKind::Scatter(s) = &brush.kind else { return true };
     warp::scatter_can_place(s, art_width, bp, stroke_weight(stroke), stroke)
@@ -2285,6 +2288,10 @@ pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: 
 /// own brush settings apply as in [`stroke_pieces`]. `None` for a brush without random values and
 /// when the brush draws nothing along `bp`.
 pub fn random_reach(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, art_box: impl FnOnce(&Node) -> Option<Rect>) -> Option<f64> {
+    if let Some((stroke, placed)) = file_stroke(stroke) {
+        let reach = random_reach(brush, &(placed.inverse() * bp), &stroke, art_box)?;
+        return Some(reach * vectorcraft_doc::image_quad::max_stretch(placed));
+    }
     let brush = with_stroke_settings(brush, stroke);
     let w = stroke_weight(stroke);
     let drawn = || !track::tracks(bp, tolerance(w)).is_empty();
@@ -2309,7 +2316,75 @@ fn stroke_weight(stroke: &StrokeLayer) -> f64 {
     if stroke.width > 0.0 { stroke.width } else { 1.0 }
 }
 
+/// Stroke `stroke` of the art of a placed file as that file has it, and the transform that places it:
+/// the canvas makes the file's brush art in the file's own coordinates and then transforms it, so a
+/// nib turns with the file and random values stay. `None` for a stroke that lies in the coordinates
+/// of its path ([`StrokeLayer::brush_space`]).
+pub(crate) fn file_stroke(stroke: &StrokeLayer) -> Option<(StrokeLayer, Affine)> {
+    stroke.brush_placement.as_ref()?;
+    let placed = *stroke.brush_space.as_deref()?;
+    let back = placed.inverse();
+    if placed == Affine::IDENTITY || !placed.is_finite() || !back.is_finite() {
+        return None;
+    }
+    let own = StrokeLayer { brush_space: None, ..stroke.clone() };
+    let look = Appearance { items: vec![AppearanceItem::Stroke(own)], ..Appearance::default() };
+    let mut holder = Node::path(NodeId(0), craft_geom::PathData::default(), look);
+    vectorcraft_doc::placed_document::place_file_art(&mut holder, back);
+    match holder.appearance.items.first() {
+        Some(AppearanceItem::Stroke(own)) => Some((own.clone(), placed)),
+        _ => None,
+    }
+}
+
+/// `path` as `stroke` has it in the coordinates its art is made in ([`file_stroke`]).
+fn path_in_file<'a>(stroke: &StrokeLayer, path: &'a BezPath) -> std::borrow::Cow<'a, BezPath> {
+    file_stroke(stroke).map_or(std::borrow::Cow::Borrowed(path), |(_, placed)| std::borrow::Cow::Owned(placed.inverse() * path))
+}
+
+/// `path`, transformed back into its file, without the rounding of the transforms: each coordinate at
+/// the nearest multiple of 2⁻³² pt. The random values start from the coordinates in steps of 1/64 pt,
+/// and a coordinate halfway between two steps takes the same one as in the file.
+fn settled(path: &BezPath) -> BezPath {
+    const STEPS: f64 = 4_294_967_296.0;
+    let at = |p: craft_geom::Point| craft_geom::Point::new((p.x * STEPS).round() / STEPS, (p.y * STEPS).round() / STEPS);
+    let settle = |el: &kurbo::PathEl| match *el {
+        kurbo::PathEl::MoveTo(p) => kurbo::PathEl::MoveTo(at(p)),
+        kurbo::PathEl::LineTo(p) => kurbo::PathEl::LineTo(at(p)),
+        kurbo::PathEl::QuadTo(a, p) => kurbo::PathEl::QuadTo(at(a), at(p)),
+        kurbo::PathEl::CurveTo(a, b, p) => kurbo::PathEl::CurveTo(at(a), at(b), at(p)),
+        kurbo::PathEl::ClosePath => kurbo::PathEl::ClosePath,
+    };
+    path.elements().iter().map(settle).collect()
+}
+
+/// [`pieces_along`] of a stroke as its placed file has it, transformed to where the file is placed
+/// ([`file_stroke`]). A source path is in the coordinates that `origin` moves the path from.
 fn stroke_pieces_at(
+    doc: &Document,
+    brush: &Brush,
+    bp: &BezPath,
+    stroke: &StrokeLayer,
+    plate: Option<&vectorcraft_doc::BrushPlate>,
+    (origin, source_path, values): (craft_geom::Vec2, Option<&BezPath>, Option<&mut ContourValues>),
+    work: (&mut BrushSymbolBudget<'_>, &mut warp::Room<'_>),
+) -> (Vec<Node>, BlendMode) {
+    let Some((stroke, placed)) = file_stroke(stroke) else {
+        return pieces_along(doc, brush, bp, stroke, plate, (origin, source_path, values), work);
+    };
+    let back = placed.inverse();
+    let own = back * bp;
+    let source = source_path.map_or_else(|| own.clone(), |source| back * Affine::translate(-origin) * source);
+    let source = settled(&source);
+    let geometry = (craft_geom::Vec2::ZERO, Some(&source), values);
+    let (mut pieces, blend) = pieces_along(doc, brush, &own, &stroke, plate, geometry, work);
+    for piece in &mut pieces {
+        vectorcraft_doc::placed_document::place_file_art(piece, placed);
+    }
+    (pieces, blend)
+}
+
+fn pieces_along(
     doc: &Document,
     brush: &Brush,
     bp: &BezPath,

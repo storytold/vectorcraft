@@ -10370,7 +10370,7 @@ impl Step<'_> {
                     return;
                 }
                 if separate {
-                    let scaling = vectorcraft_doc::Scaling { keep_fit_when_flat: true, ..Default::default() };
+                    let scaling = vectorcraft_doc::Scaling { keep_fit_when_flat: true, keep_brush_spaces: true, ..Default::default() };
                     let made = copy_leaf(leaf, &path, m, copies, scaling, (room, &self.room), None);
                     if rows {
                         follow_copies(leaf, m, None);
@@ -10885,6 +10885,7 @@ fn copy_scaling(options: crate::distort::TransformOptions) -> vectorcraft_doc::S
         patterns: options.patterns,
         // A map that flattens the path leaves its fitted gradients fitted, as `fixes_fit` does.
         keep_fit_when_flat: true,
+        keep_brush_spaces: true,
         ..Default::default()
     }
 }
@@ -17177,6 +17178,34 @@ mod row_effect_transfer_tests {
         let passes = 7 * 64 * 256;
         assert!(vectorcraft_three_d::geometry_work() - before >= 2 * passes);
         assert_eq!(vectorcraft_three_d::within_geometry_work(passes, anchors), 2 * 64);
+    }
+
+    /// A Transform effect moves, turns and copies the brushed paths of placed files without a change to
+    /// the transform that their brush art takes: the art is made along the reshaped paths in the file.
+    #[test]
+    fn a_transform_effect_keeps_the_brush_space_of_placed_strokes() {
+        let placed = Affine::scale(2.0);
+        let mut look = Appearance::default_art();
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.brush_placement, stroke.brush_space) = (Some("Nib".into()), Some("file".into()), Some(Box::new(placed)));
+        let square = |id: u64| {
+            let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            Arc::new(Node::path(NodeId(id), path, look.clone()))
+        };
+        for (params, objects, strokes) in [
+            (serde_json::json!({"rotate": 30, "strokes": true}), vec![square(2)], 1),
+            (serde_json::json!({"rotate": 30, "copies": 2}), vec![square(2)], 3),
+            (serde_json::json!({"rotate": 30, "copies": 2, "strokes": true}), vec![square(2)], 3),
+            (serde_json::json!({"rotate": 30, "copies": 2}), vec![square(2), square(3)], 6),
+        ] {
+            let what = format!("{params} on {} paths", objects.len());
+            let effect = Effect { id: "distort.transform".into(), params, visible: true };
+            let mut art = Node::group(NodeId(1), objects);
+            reshape_leaves(&mut art, &[&effect], &[], None);
+            let mut spaces = vec![];
+            art.walk(&mut |n| spaces.extend(n.appearance.stroke().and_then(|s| s.brush_space.as_deref().copied())));
+            assert_eq!(spaces, vec![placed; strokes], "{what}");
+        }
     }
 
     /// A Transform effect that moves or copies paths, whole objects, whole art and images as objects

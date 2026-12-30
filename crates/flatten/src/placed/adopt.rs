@@ -1909,7 +1909,7 @@ fn point_at_placed_brushes(dst: &Document, root: &mut Node, found: &mut BTreeMap
         for st in own_strokes(n) {
             if let Some((key, name)) = placed_brush(dst, st) {
                 let mounted = format!("{RESOURCE_PREFIX}{key}/{name}");
-                (st.brush, st.brush_placement) = (Some(mounted.clone()), None);
+                (st.brush, st.brush_placement, st.brush_space) = (Some(mounted.clone()), None, None);
                 found.entry(mounted).or_insert((key, name));
             }
         }

@@ -1238,6 +1238,7 @@ impl Node {
         if self.appearance.drawing_gradients().next().is_some() {
             self.appearance.transform_gradients(a);
         }
+        crate::placed_document::move_brush_spaces(self, a, sc);
         if self.appearance.has_svg_filter() {
             self.appearance.transform_svg_filters(a);
         }

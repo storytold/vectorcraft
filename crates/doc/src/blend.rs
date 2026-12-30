@@ -10748,6 +10748,11 @@ pub(crate) fn blend_expand_measured(
             out.push(s);
         }
     }
+    if let Some(own) = keys.iter().find_map(|key| crate::placed_document::laid_out_space(key)) {
+        for n in &mut out {
+            crate::placed_document::keep_laid_out_space(n, &own);
+        }
+    }
     Some(out)
 }
 

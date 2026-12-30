@@ -3770,6 +3770,9 @@ impl RepeatSpec {
             .map(|s| {
                 let mut n = (**s).clone();
                 place_art(&mut n, instance.transform, false);
+                if let Some(own) = crate::placed_document::laid_out_space(s) {
+                    crate::placed_document::keep_laid_out_space(&mut n, &own);
+                }
                 if let Some(paint) = &paint {
                     color_repeat_copy(&mut n, paint);
                 }

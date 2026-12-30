@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
-use vectorcraft_doc::placed_document::FileArt;
+use vectorcraft_doc::placed_document::{FileArt, start_brush_spaces};
 use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, PatternDef, PlacedDocument, Scaling, SymbolBoxes, symbol_overrides};
 
@@ -106,6 +106,7 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
         masks_as_art(&host, &mut art, &drawn, nodes, &mut MaskOwner::any(), (0, None));
     });
     file.show_unsliced(&mut art);
+    start_brush_spaces(&mut art);
     place_from_file(&mut art, file.xf, effect_scale(file.xf));
     art.children_mut()?.pop().map(Arc::unwrap_or_clone)
 }
@@ -150,6 +151,7 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
         art = materialized;
     }
     let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, effects: Some(scale_for_placement), ..Default::default() };
+    start_brush_spaces(&mut art);
     vectorcraft_doc::pattern::place_art(&mut art, file.xf, scaling);
     if resized {
         follow_placement(&mut art, linear, around);
