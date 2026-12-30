@@ -2514,10 +2514,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if let Some((solids, around)) = self.solids_of(n) {
             return Some(with_dot_reach(self.symbols.document(), n, self.grown_extent(self.raster_extent(&solids)?, &around)));
         }
-        // The copies of a live object that carry its raster effects are measured with them in its art.
-        if vectorcraft_doc::live::is_live(n)
+        // The copies of a live object or a symbol instance that carry its raster effects are measured with
+        // them in its art.
+        let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+        if (instance || vectorcraft_doc::live::is_live(n))
             && copies_carry_raster(n)
-            && let Some(art) = self.art_once(n, |p| &p.copied, || reshape(Some(self.symbols.document()), n, None))
+            && (!instance || self.charge_instance().is_some())
+            && let Some(art) = self.art_once(n, |p| &p.copied, || reshape(Some(self.symbols.document()), n, self.shown_symbol_art(n).as_deref()))
         {
             return self.member_extent(&art);
         }
