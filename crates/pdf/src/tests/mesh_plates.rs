@@ -187,8 +187,8 @@ fn separations_warn_about_a_mesh_on_the_artboards_that_print() {
     }
 }
 
-/// A file whose mesh lost its ink gives the warning when a brush on the printed artboard shows it, also when the file is
-/// placed on another artboard too.
+/// A file whose mesh lost its ink gives the warning when a brush on the printed artboard shows it, itself or in a symbol,
+/// also when the file is placed on another artboard too. A stroke with that brush on another artboard gives none.
 #[test]
 fn separations_warn_about_a_mesh_in_a_file_that_a_brush_shows() {
     use std::sync::Arc;
@@ -200,9 +200,13 @@ fn separations_warn_about_a_mesh_in_a_file_that_a_brush_shows() {
         let look = Appearance::basic(paint, Paint::None, 0.0);
         Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look)
     };
-    for (key, brushed, beside, expected) in
-        [("mesh-in-brush", true, false, 1), ("mesh-in-brush-and-beside", true, true, 1), ("mesh-beside", false, true, 0)]
-    {
+    for (key, stroke, in_symbol, beside, expected) in [
+        ("mesh-in-brush", Some(20.0), false, false, 1),
+        ("mesh-in-brush-and-beside", Some(20.0), false, true, 1),
+        ("mesh-in-symbol-in-brush", Some(20.0), true, false, 1),
+        ("mesh-in-brush-elsewhere", Some(1020.0), false, false, 0),
+        ("mesh-beside", None, false, true, 0),
+    ] {
         let mut d = mesh_doc(&Paint::solid(CYAN), &Paint::solid(CYAN), &[("Gold", ORANGE)], None);
         let mut second = d.artboards[0].clone();
         second.id += 1;
@@ -226,11 +230,16 @@ fn separations_warn_about_a_mesh_in_a_file_that_a_brush_shows() {
         placed_document::prime(&placed(0.0), blob.bytes.clone(), (Document::new(20.0, 20.0), art, Rect::new(0.0, 0.0, 20.0, 20.0)));
         d.images.insert(key.into(), blob);
         let file = |id: u64, x: f64| Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed(x))));
-        store(&mut d, &[Brush { name: "Files".into(), kind: BrushKind::Scatter(Scatter { art: file(1, 0.0), ..Default::default() }) }]);
-        if brushed {
+        let mut art = file(1, 0.0);
+        if in_symbol {
+            d.symbols.push(vectorcraft_doc::Symbol { name: "File".into(), art: Arc::new(art), dynamic: false });
+            art = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "File".into(), xf: craft_geom::Affine::IDENTITY });
+        }
+        store(&mut d, &[Brush { name: "Files".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        if let Some(x) = stroke {
             let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
             look.stroke_mut().unwrap().brush = Some("Files".into());
-            let line = Node::path(NodeId(902), shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), look);
+            let line = Node::path(NodeId(902), shapes::line((x, 50.0).into(), (x + 160.0, 50.0).into()), look);
             d.insert(d.default_layer(), 0, line).unwrap();
         }
         if beside {

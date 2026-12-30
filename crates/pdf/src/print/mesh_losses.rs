@@ -6,8 +6,8 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_doc::inks::spot_color;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind};
 
-use super::plates::{converted_spots, used_placed_art_and_brush_files};
-use super::tiles::drawn_patterns;
+use super::plates::{MaskBrushes, converted_spots};
+use super::tiles::{brushed_strokes, drawn_patterns};
 use super::{OutputMode, PrintSettings, layout};
 
 /// The warning for expanded mesh pieces that print without a spot ink that the mesh mixes.
@@ -17,9 +17,8 @@ pub(crate) const MESH_INKS_LOST: &str = "expanded gradient meshes that mix a spo
 /// that mixes an ink with a plate of its own, and is without that ink: a piece in another color
 /// than the mesh gave it ([`vectorcraft_doc::MeshInks::of`]), or art made of such pieces
 /// ([`vectorcraft_doc::NodeExtras::mesh_ink_sources`]). Art outside the artboards that print and
-/// their bleed doesn't count, except for a file in the art of a brush, which counts wherever a stroke
-/// draws with that brush. For In-RIP Separations, the writers report the paths themselves, and only
-/// other art counts here.
+/// their bleed doesn't count. For In-RIP Separations, the writers report the paths themselves, and
+/// only other art counts here.
 pub(super) fn loses_mesh_inks(doc: &Document, set: &PrintSettings) -> bool {
     let converted = converted_spots(doc, set);
     let mut plated: BTreeSet<String> = doc.spot_ink_names().into_iter().filter(|name| !converted.contains(name)).collect();
@@ -29,13 +28,10 @@ pub(super) fn loses_mesh_inks(doc: &Document, set: &PrintSettings) -> bool {
     if plated.iter().any(|name| spot_color(doc, name).is_some()) {
         plated.insert(REGISTRATION.to_string());
     }
-    let find = Losses { doc, plated, paths: set.output.mode == OutputMode::Separations };
-    let (placed, in_brushes) = used_placed_art_and_brush_files(doc);
-    let losing = find.definitions(&placed);
-    if losing.iter().any(|(kind, key)| *kind == Definition::Placed && in_brushes.contains(key)) {
-        return true;
-    }
-    let objects = find.objects(&losing);
+    let brushes = MaskBrushes::new(doc);
+    let placed = brushes.used_placed_art(doc);
+    let find = Losses { doc, brushes: &brushes, plated, paths: set.output.mode == OutputMode::Separations };
+    let objects = find.objects(&find.definitions(&placed));
     !objects.is_empty() && layout::any_prints(doc, set, &objects)
 }
 
@@ -45,6 +41,8 @@ enum Definition {
     Symbol,
     Pattern,
     Placed,
+    /// By its [`MaskBrushes::key`].
+    Brush,
 }
 
 /// The names of the definitions that art draws with.
@@ -52,6 +50,7 @@ type Uses = BTreeSet<(Definition, String)>;
 
 struct Losses<'a> {
     doc: &'a Document,
+    brushes: &'a MaskBrushes,
     /// The inks with a plate of their own.
     plated: BTreeSet<String>,
     /// Do paths count?
@@ -70,8 +69,7 @@ impl<'a> Losses<'a> {
         let shown = |art: &'a [std::sync::Arc<Node>]| art.iter().filter(|n| n.visible).map(|n| &**n).collect();
         let patterns = self.doc.patterns.iter().map(|p| ((Definition::Pattern, p.name.clone()), shown(&p.art)));
         let files = placed.iter().map(|(key, art)| ((Definition::Placed, key.clone()), Some(&**art).filter(|n| n.visible).into_iter().collect()));
-        for (name, art) in symbols.chain(patterns).chain(files) {
-            let art: Vec<&Node> = art;
+        let mut note = |name: (Definition, String), art: Vec<&Node>| {
             let mut uses = Uses::new();
             let mut loses = false;
             for n in art {
@@ -81,8 +79,18 @@ impl<'a> Losses<'a> {
                 waiting.push(name.clone());
             }
             for used in uses {
-                users.entry(used).or_default().push(name.clone());
+                // No stroke in the art of a brush draws with a brush.
+                if (name.0, used.0) != (Definition::Brush, Definition::Brush) {
+                    users.entry(used).or_default().push(name.clone());
+                }
             }
+        };
+        for (name, art) in symbols.chain(patterns).chain(files) {
+            note(name, art);
+        }
+        for (key, art) in self.brushes.keyed_art() {
+            let tiles: Vec<Node> = art.into_iter().filter_map(|tile| vectorcraft_brush::drawn_tile(self.doc, tile)).collect();
+            note((Definition::Brush, key), tiles.iter().collect());
         }
         while let Some(name) = waiting.pop() {
             if names.insert(name.clone()) {
@@ -139,6 +147,10 @@ impl<'a> Losses<'a> {
                 uses.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| (Definition::Symbol, art.symbol.clone())));
             }
             _ => {}
+        }
+        for stroke in brushed_strokes(n).filter(|stroke| stroke.visible && !stroke.paint.is_none()) {
+            let file = stroke.brush_placement.as_deref();
+            uses.extend(stroke.brush.as_deref().map(|name| (Definition::Brush, self.brushes.key(file, name))));
         }
         uses.extend(drawn_patterns(n, |name| self.doc.symbol(name).map(|s| &*s.art)).into_iter().map(|name| (Definition::Pattern, name)));
         (self.paths || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })) && loses(n, &self.plated)
