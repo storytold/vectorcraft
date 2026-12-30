@@ -57,39 +57,13 @@ use std::sync::Arc;
 use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::blend::{
-    Lerp,
-    blend_expand,
-    blend_expand_within,
-    blend_key_transforms,
-    blend_steps,
-    blend_steps_made,
-    counts_by_color,
-    depends_on_start,
-    lies_on_a_line,
-    member_pairs_of,
-    appearance_weight,
-    pairs_read_to_count,
+    Lerp, appearance_weight, blend_expand, blend_expand_within, blend_key_transforms, blend_steps, blend_steps_made, counts_by_color,
+    depends_on_start, lies_on_a_line, member_pairs_of, pairs_read_to_count,
 };
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh, expanded_group_with_children};
 use vectorcraft_doc::{
-    AppearanceItem,
-    AreaOptions,
-    CharStyle,
-    Dash,
-    Document,
-    Knockout,
-    LineCap,
-    Node,
-    NodeId,
-    NodeKind,
-    ParaStyle,
-    PathEffect,
-    StrokeLayer,
-    SymbolOverride,
-    TextKind,
-    TextObject,
-    WrapShape,
-    Appearance,
+    Appearance, AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect,
+    StrokeLayer, SymbolOverride, TextKind, TextObject, WrapShape,
 };
 use vectorcraft_effects::has_geometry;
 

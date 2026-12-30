@@ -9,10 +9,8 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::hit::{drawn_transforms, placed_within};
 use vectorcraft_doc::live::affine_in_front;
 use vectorcraft_doc::pattern::MaskScope;
-use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, RepeaterExtent, Scaling, SymbolBoxes};
-use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, Scaling, SymbolBoxes, TransformedMasks};
-use vectorcraft_tools::distort::{affine_of, bounds_by_art, project_node};
-use vectorcraft_tools::distort::{bounds_by_art, bounds_where_drawn, project_node};
+use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, RepeaterExtent, Scaling, SymbolBoxes, TransformedMasks};
+use vectorcraft_tools::distort::{affine_of, bounds_by_art, bounds_where_drawn, project_node};
 
 use super::edit::{outermost_once, selected_roots};
 use super::oncanvas::{holding, is_drawn, measured_doc};

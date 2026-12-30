@@ -1096,7 +1096,7 @@ mod tests {
         doc.patterns.push(PatternDef::new("Marks", tile));
 
         let budget = super::WrapRefreshBudget { first: 2 * each - 1, ..super::WrapRefreshBudget::after_measurement() };
-        let mut wrap = super::AddedWrap { budget, warning: None };
+        let mut wrap = super::AddedWrap { budget, ..super::AddedWrap::new() };
         let tile = doc.patterns.len() - 1;
         wrap.resolve(&mut doc, |doc, art| {
             art(&mut doc.symbols[0].art);

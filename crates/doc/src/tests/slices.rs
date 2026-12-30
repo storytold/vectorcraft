@@ -6,7 +6,6 @@ use craft_geom::{BezPath, PathData, Point, Rect, shapes};
 use proptest::prelude::*;
 
 use crate::marks::TrimMarks;
-use crate::{Appearance, Document, Node, NodeKind, Slice, SliceOptions, SliceSource};
 use crate::slices::{auto_slices, valid_rect};
 use crate::{Appearance, Document, EnvelopeKind, Node, NodeId, NodeKind, RepeatSpec, Slice, SliceOptions, SliceSource};
 

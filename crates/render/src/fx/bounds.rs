@@ -9,7 +9,8 @@ use super::raster::doc_raster_ppi;
 use super::renderer::MAX_PASS_SPLITS;
 use super::row_images::{Rows, with_row_images};
 use super::{
-    Affine, AppearanceItem, Arc, BezPath, Document, Effect, FillRule, GeomContext, Node, NodeKind, PathEl, Rect, Renderer, SymbolBoxes, effects,
+    Affine, AppearanceItem, Arc, BezPath, Document, Effect, FillRule, GeomContext, Node, NodeKind, PathEl, Rect, Renderer, Shape, SymbolBoxes,
+    effects,
 };
 use crate::node_checks::{paints_past_clip, rasterizes_on_white};
 use crate::view_items::ViewItems;

@@ -789,7 +789,8 @@ impl<'a> Writer<'a> {
     /// ([`Gradient::in_inks`]). `None` when `g` stays as it is.
     fn as_mixed(&self, g: &Gradient) -> Option<Gradient> {
         let cmyk = self.doc.color_mode == ColorMode::Cmyk;
-        let ink = |name: &str| carried(self.clip, name).and_then(inks::swatch_ink).map(|c| self.doc.linked_color(c, true));
+        let held = |name: &str| self.doc.swatches.iter().find(|s| s.name == name);
+        let ink = |name: &str| held(name).and_then(inks::swatch_ink).map(|c| self.doc.linked_color(c, true));
         let mixed = if g.mixes_inks() { SpotInks::among(g, cmyk, ink).and_then(|inks| inks.mixed(g)) } else { None };
         let shown = mixed.as_ref().unwrap_or(g);
         let separated = if cmyk && one_model(shown).is_none() { shown.in_inks(Color::inks) } else { None };

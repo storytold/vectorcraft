@@ -1912,7 +1912,7 @@ pub(crate) struct Imported {
 /// Whether type in `art`, opacity masks included, shows a symbol inline.
 fn shows_inline(art: &Node) -> bool {
     let mut found = false;
-    walk_with_masks(art, &mut |n| {
+    walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
         if let NodeKind::Text(t) = &n.kind {
             found |= t.runs.iter().any(|r| r.inline.is_some());
         }

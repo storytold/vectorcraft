@@ -932,9 +932,7 @@ impl<'a> CharacterOutlines<'a> {
         let mut own_ids = own_ids;
         if let NodeKind::Blend { children, .. } = &node.kind {
             own_ids &= children.iter().any(|key| key_takes_other_shares(key, renewed));
-            if own_ids
-                && let Some(group) = self.blend_as_group(out.as_ref().unwrap_or(node))?
-            {
+            if own_ids && let Some(group) = self.blend_as_group(out.as_ref().unwrap_or(node))? {
                 out = Some(group);
             }
         }

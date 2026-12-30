@@ -19,7 +19,6 @@ mod width;
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Homography, Point, Rect};
 use craft_geom::{Affine, Homography, Point, Rect, Vec2};
 use vectorcraft_doc::live::affine_in_front;
 use vectorcraft_doc::{BlendSpec, Document, Node, NodeKind, RepeaterExtent, Scaling, SymbolBoxes};

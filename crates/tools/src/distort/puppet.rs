@@ -20,14 +20,12 @@
 
 use std::sync::{Arc, Mutex};
 
-use craft_geom::{Affine, BezPath, Point, Rect};
-use craft_geom::{BezPath, Point, Rect, Shape};
+use craft_geom::{Affine, BezPath, Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PuppetPin, PuppetPins, SymbolBoxes, SymbolState};
 
 use super::arap::{self, Mesh, MeshOptions, default_pins};
-use super::{BLUE, collect_points, start_warp_corner_axes, warp_node};
-use super::{BLUE, bounds_as_whole, collect_path, rect_corners, warp_node_with};
+use super::{BLUE, bounds_as_whole, collect_path, rect_corners, start_warp_corner_axes, warp_node};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 /// Outlines and bounds of the given objects (what the mesh is built over).
@@ -36,7 +34,7 @@ pub fn mesh_input(doc: &Document, ids: &[NodeId]) -> Option<(Vec<BezPath>, Rect)
     outlines_of(&nodes, &doc.symbol_boxes())
 }
 
-/// The outlines and bounds of `nodes`. An object that [`warp_node_with`] moves as a whole counts by the
+/// The outlines and bounds of `nodes`. An object that [`warp_node`] moves as a whole counts by the
 /// box it is moved by ([`bounds_as_whole`]), and the paths it is made from do not. Without a path among
 /// the others there are no outlines, so the mesh covers the whole bounds.
 fn outlines_of(nodes: &[&Node], symbols: &SymbolBoxes) -> Option<(Vec<BezPath>, Rect)> {
