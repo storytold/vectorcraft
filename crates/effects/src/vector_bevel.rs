@@ -319,9 +319,11 @@ fn vector_bevel_art_of(d: &Document, n: &Node, made_of: ArtOf) -> Option<Node> {
     g.name = n.name.clone();
     g.extras_mut().mask = n.extras().mask.clone();
     if !after_refs.is_empty() {
-        // The facets and the strokes over them have the id 0, whatever the id of `n` is, so the strokes are
-        // not measured.
-        crate::reshape::reshape_leaves(&mut g, &after_refs, &n.appearance.effects, ArtOf::MEMBERS, Some(d));
+        // The strokes over the facets are not measured, whatever the id of `n` is: they have the id 0. Of the
+        // outlines of type (`made_of` an object), a type path that the bevel leaves as it is counts with its
+        // stroke, so those are measured one group deeper.
+        let of = if made_of == ArtOf::Object { ArtOf::Members(1) } else { ArtOf::MEMBERS };
+        crate::reshape::reshape_leaves(&mut g, &after_refs, &n.appearance.effects, of, Some(d));
     }
     g.appearance.effects = before_raster.into_iter().chain(after_non_geom).collect();
     Some(g)
@@ -1232,6 +1234,29 @@ mod tests {
             let plain = bent(source.clone(), false);
             assert_eq!([bent(source, true), bent(step, true)], [plain, plain], "{what}");
         }
+    }
+
+    /// A Warp after the bevel measures the stroke of an open type path, which the bevel leaves as it is, for
+    /// type with an id and for type with the id 0 that the steps of a blend have.
+    #[test]
+    fn an_effect_after_the_bevel_measures_the_stroke_of_an_open_type_path() {
+        let doc = Document::new(400.0, 400.0);
+        // The outlines of type are pieces with its id.
+        let bent = |id: u64, measured: bool| {
+            let fill = Appearance::basic(Paint::solid(Color::rgb8(60, 120, 200)), Paint::None, 0.0);
+            let letter = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), fill);
+            let line = PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 120.0), Point::new(100.0, 120.0)], false));
+            let line = Node::path(NodeId(id), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0));
+            let mut outlines = Node::group(NodeId(id), vec![Arc::new(line), Arc::new(letter)]);
+            let bevel = json!({"profile": "flat", "direction": "inside", "size": 12.0});
+            let warp = json!({"bend": 50, "version": 1, "strokeBounds": measured});
+            outlines.appearance.effects.push(Effect { id: VECTOR_BEVEL.into(), params: bevel, visible: true });
+            outlines.appearance.effects.push(Effect { id: "warp.arc".into(), params: warp, visible: true });
+            let art = vector_bevel_art_of(&doc, &outlines, ArtOf::Object).expect("a warped bevel");
+            art.geometric_bounds().expect("bounds")
+        };
+        assert_eq!(bent(20, true), bent(0, true));
+        assert_ne!(bent(20, true), bent(20, false), "the stroke of the path counts");
     }
 
     #[test]
