@@ -415,6 +415,7 @@ const MEMBER_KEYS: &[(&str, &str, &[&str])] = &[
     ("paint.lastColor", "meshPoints", &["id", "index", "points"]),
     ("paint.sampleColor", "meshPoints", &["id", "index", "points"]),
     ("transparency.set", "meshPoints", &["id", "index", "points"]),
+    ("swatch.library.add", "meshPoints", &["id", "index", "points"]),
     ("path.setHandle", "with", &["id", "subpath", "anchor", "which"]),
     ("path.setHandle", "follow", &["id", "anchors"]),
     ("path.moveHandles", "follow", &["id", "anchors"]),

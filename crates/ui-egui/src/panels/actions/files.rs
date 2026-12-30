@@ -25,9 +25,9 @@
 //! 12, also in excluded steps and recorded batches, since older builds would ignore the choice. So does
 //! a Window menu step ([`crate::menus::plays_from_window_menu`]), whose params are an object, null or
 //! left out. An `object.repeater.make` step with non-null `createMode` uses version 13, also in excluded
-//! steps and recorded batches, since older builds would fill another object. A paint or transparency
-//! step with `meshPoints` ([`names_painted_points`]) uses version 14 in the same places, since older
-//! builds don't read that list.
+//! steps and recorded batches, since older builds would fill another object. A step that
+//! paints or fades art and has `meshPoints` ([`names_painted_points`]) uses version 14 in the same places,
+//! since older builds don't read that list.
 //! The file holds a new Scribble's angle clockwise, as earlier builds play it, and says which way the
 //! angle of an effect edit turns ([`super::scribble`]).
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
