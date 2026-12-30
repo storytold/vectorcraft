@@ -314,6 +314,27 @@ fn a_document_never_set_up_opens_print_on_the_paper_kept_last() {
     assert_eq!(fields(&app)["media"], default["media"]);
 }
 
+/// The first Print of a document opens on A4 in a metric region and on Letter elsewhere, as the [Default] preset. The
+/// Summary lists neither paper as a changed option.
+#[test]
+fn a_first_print_opens_on_the_paper_of_the_region() {
+    use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
+
+    let summaries = [("de-DE", "a4", 595.28), ("en-US", "letter", 612.0)].map(|(tag, media, width)| {
+        let (mut app, _) = app();
+        app.session.use_print_region(&craft::i18n::Region::from_tag(tag));
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        let f = fields(&app);
+        assert_eq!((&f["media"], &f["preset"]), (&json!(media), &json!(DEFAULT_PRESET)), "{tag}");
+        assert!(f["width"].as_f64().is_some_and(|w| (w - width).abs() < 0.01), "{tag}: {f}");
+        set(&mut app, "section", json!("Summary"));
+        pump(&mut app);
+        options_summary(&mut app)
+    });
+    assert_eq!(summaries[0], summaries[1]);
+}
+
 #[test]
 fn the_done_button_keeps_the_settings_as_done_through_automation_does() {
     let (mut app, jobs) = app();

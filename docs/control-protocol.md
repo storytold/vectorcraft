@@ -1423,7 +1423,7 @@ settings. `ui.inspect` lists it last in `dialogs`, with key null. Its fields are
 `print.printers`, or `PDF File`, with which Print saves the job as a PDF), `printerOptions` (the chosen printer's driver
 options, keyword → choice: `{field: "printerOptions", value: {"InputSlot": "Tray2"}}`), and the UI-only `section`
 (General, Marks and Bleed, Output, Graphics, Color Management, Advanced, Printer Options, Summary) and `sheet` (the page the preview shows, 0-based). `ui.dialog.confirm` (Print) keeps the settings with the
-document (`print.setup`, one undo step; its paper also opens the dialog on a document never set up) and prints them:
+document (`print.setup`, one undo step; its paper also opens the dialog on a document never set up, which with none kept opens on A4 where the system's region is metric and on Letter elsewhere) and prints them:
 through the system's print queue - on Windows as PostScript when Send as PostScript is on (it is offered only for a
 printer whose driver reads PostScript; off by default), so named inks such as `CutContour` reach its RIP, and as the
 PDF otherwise (a printer whose driver reads no PostScript always gets the PDF; macOS and Linux always send the PDF; a

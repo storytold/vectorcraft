@@ -9217,6 +9217,7 @@ dependencies = [
  "craft-font-store",
  "craft-geom",
  "craft-html",
+ "craft-i18n",
  "craft-image-codecs",
  "craft-jxl",
  "craft-material-source",

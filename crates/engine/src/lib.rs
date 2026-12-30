@@ -152,6 +152,8 @@ pub struct Session {
     /// EMF of the copied objects and, for simple paths, the Windows legacy vector format.
     /// Off by default.
     pub clipboard_metafile: bool,
+    /// The paper a first print starts on when none was kept ([`Session::use_print_region`]); not saved.
+    pub(crate) region_paper: vectorcraft_pdf::Media,
     /// Executed commands (for actions and debugging), the most recent ones kept ([`Journal`]).
     pub journal: Journal,
     /// About the most memory the undo steps of all the open documents may keep together

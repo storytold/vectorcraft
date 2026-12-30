@@ -640,6 +640,8 @@ pub type PrintTilingCache = (PrintTilingInputs, Arc<Vec<vectorcraft_pdf::TilingP
 pub struct PrintTilingInputs {
     /// The document uid and revision, PPD stamp, stroke trimming, plug-ins and font layout.
     pub(crate) key: ((u64, u64), Option<crate::print::PpdStamp>, [u64; 3]),
+    /// The paper, its width and its height that a document never set up takes from the session.
+    pub(crate) first_paper: Option<(vectorcraft_pdf::Media, f64, f64)>,
     /// The process-wide read revision at which the document's placed reads were last checked.
     pub(crate) checked_reads: u64,
     /// The document's full parsed files, including the files that they place.
