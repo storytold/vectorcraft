@@ -539,7 +539,7 @@ pub(crate) fn expand_live_taking(n: &Node, take: &dyn Fn(&Node, bool) -> bool) -
                 NodeKind::Path { clipping: false, guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_)
             ) || crate::has_solid(n)
                 || crate::has_revolve(n)
-                || crate::bake::bakes_container(n)
+                || crate::bake::bakes_container(None, n)
         };
         let clips = |n: &Node| match n.kind {
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => true,

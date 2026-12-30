@@ -5937,6 +5937,48 @@ fn the_effects_of_a_blends_instance_steps_run_before_its_own_as_those_of_its_pat
     }
 }
 
+/// The effects of a symbol instance in a blend and a repeat run in the order they have outside one: a
+/// 100 pt square halved by the Transform effect of the instance takes part 50 pt wide with the Offset
+/// Path of the instance's fill still on it, and a Pathfinder effect takes it 70 pt wide.
+#[test]
+fn a_live_objects_instance_runs_its_own_effects_before_those_of_its_fill() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatSpec};
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())]))]);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let instance = |id: u64, x: f64| {
+        let xf = craft_geom::Affine::translate((x, 0.0));
+        let mut n = with_effect(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "s".into(), xf }), scaled(50.0));
+        let mut fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+        fill.effects_mut().push(offset_10());
+        n.appearance.items = vec![fill];
+        n
+    };
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let keys = vec![Arc::new(instance(7, 0.0)), Arc::new(instance(8, 400.0))];
+    let repeat = NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(instance(6, 0.0))], 200.0, 200.0));
+    for (what, n) in [
+        ("outside", instance(6, 0.0)),
+        ("blend", Node::new(NodeId(11), NodeKind::Blend { children: keys, spec })),
+        ("repeat", Node::new(NodeId(12), repeat)),
+    ] {
+        let taken = member_leaves(Some(&doc), &n, Some(&hook));
+        assert!(!taken.is_empty(), "{what}");
+        for l in &taken {
+            let live: Vec<&str> = l.appearance.items.iter().flat_map(|i| i.effects()).map(|e| e.id.as_str()).collect();
+            assert_eq!(live, ["path.offsetPath"], "{what}");
+            let width = l.geometric_bounds().unwrap().width();
+            assert!((width - 50.0).abs() < 1e-6, "{what}: {width}");
+        }
+        let group = with_effect(Node::group(NodeId(91), vec![Arc::new(n)]), effect("pathfinder.trim", serde_json::json!({})));
+        let made = pathfinder_children(Some(&doc), &group, Some(&hook)).unwrap();
+        assert_eq!(made.len(), taken.len(), "{what}");
+        for m in &made {
+            let width = drawn_bounds(m).unwrap().width();
+            assert!((width - 70.0).abs() < 1e-3, "{what}: {width}");
+        }
+    }
+}
+
 /// A Pathfinder effect on a symbol instance does nothing, also beside an offset when the instance is in
 /// a group with an effect in a symbol or a repeat: the two overlapping squares of its symbol take part
 /// as two shapes, in the same places as without it.
@@ -10030,6 +10072,80 @@ fn a_member_without_points_takes_no_part_in_a_compound_shape() {
     }
 }
 
+/// A compound shape whose shape modes leave nothing of two squares apart takes part in the operation
+/// around it as a shape without area: Intersect with it and Subtract from it leave nothing, and
+/// Subtract with it in front and Add leave the other square. So it does in a plain group and in a group
+/// with a Transform effect. One whose members have no points, or are hidden, takes no part.
+#[test]
+fn a_compound_shape_whose_modes_leave_no_area_takes_part_without_one() {
+    let shape = |members: Vec<Arc<Node>>| {
+        let mut shape = Node::group(NodeId(13), members);
+        shape.extras_mut().compound_shape = true;
+        Arc::new(shape)
+    };
+    let mut apart = sq(3, 50.0, Color::BLACK);
+    Arc::make_mut(&mut apart).extras_mut().shape_mode = ShapeMode::Intersect;
+    let empty = || shape(vec![sq(2, 0.0, Color::BLACK), apart.clone()]);
+    let grouped = Arc::new(Node::group(NodeId(12), vec![empty()]));
+    let square = || sq(1, 0.0, Color::BLACK);
+    for (what, member) in [("alone", empty()), ("in a group", grouped), ("in a moved group", Arc::new(moved_group(vec![empty()], 5.0, 0.0)))] {
+        assert!(takes_part_without_area(&member), "{what}");
+        for (op, members, want) in [
+            ("pathfinder.intersect", [square(), member.clone()], 0.0),
+            ("pathfinder.subtract", [member.clone(), square()], 0.0),
+            ("pathfinder.subtract", [square(), member.clone()], 100.0),
+            ("pathfinder.add", [square(), member.clone()], 100.0),
+        ] {
+            let (got, _) = combined(members.into(), op);
+            assert!((got - want).abs() < 0.01, "{what}, {op}: {got}, not {want}");
+        }
+    }
+    let mut hidden = sq(2, 50.0, Color::BLACK);
+    Arc::make_mut(&mut hidden).visible = false;
+    let point_free = Arc::new(Node::path(NodeId(2), PathData::default(), black()));
+    for (what, member) in [("without points", point_free), ("hidden", hidden)] {
+        for member in [shape(vec![member.clone()]), Arc::new(moved_group(vec![shape(vec![member.clone()])], 5.0, 0.0))] {
+            let (got, _) = combined(vec![square(), member], "pathfinder.intersect");
+            assert!((got - 100.0).abs() < 0.01, "{what}: {got}");
+        }
+    }
+}
+
+/// A compound shape whose members the path operations refuse to combine, here one too far from the
+/// origin to tell its sides apart, takes part as its members and leaves the evaluation incomplete,
+/// also in a group with a Transform effect and with one of its own. The original shapes of a Shaper group
+/// take no part.
+#[test]
+fn a_compound_shape_that_cannot_be_combined_takes_part_as_its_members() {
+    let far = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(1e14, 1e14, 1e14 + 100.0, 1e14 + 100.0)), black()));
+    let shape = compound_of(13, vec![far.clone()]);
+    let moved = moved_group(vec![Arc::new(shape.clone())], 500.0, 0.0);
+    let with_own = with_effect(shape.clone(), moved_by_1());
+    let originals = Node::group(NodeId(14), vec![sq(1, 0.0, Color::BLACK)]);
+    let mut shaper = compound_of(15, vec![Arc::new(originals), far]);
+    shaper.extras_mut().shaper = Some(Box::default());
+    for (what, member) in [("alone", shape), ("in a moved group", moved), ("with a Transform effect", with_own), ("a Shaper group", shaper)] {
+        let ids: Vec<NodeId> = member_leaves(None, &member, None).iter().map(|l| l.id).collect();
+        assert_eq!(ids, [NodeId(2)], "{what}");
+        assert_eq!(crate::try_whole_effects(|| member_leaves(None, &member, None).len()), Err(crate::IncompleteEffect), "{what}");
+    }
+}
+
+/// A refused path takes part once through all its enclosing compound shapes, and the effect is incomplete.
+#[test]
+fn nested_compound_shapes_keep_a_refused_member_without_walking_it_again() {
+    let far = shapes::rectangle(Rect::new(1e14, 1e14, 1e14 + 100.0, 1e14 + 100.0));
+    let mut member = Node::path(NodeId(2), far, black());
+    for id in 10..18 {
+        member = compound_of(id, vec![Arc::new(member)]);
+    }
+    let ((leaves, walked), incomplete) = crate::noting_incomplete_effects(|| counting_walked(|| member_leaves(None, &member, None)));
+    assert_eq!(leaves.len(), 1);
+    assert_eq!(leaves[0].id, NodeId(2));
+    assert_eq!(walked, member.count());
+    assert!(incomplete);
+}
+
 /// A symbol instance whose art has no points takes no part in a compound shape. A bounded placement is
 /// charged for that art once, and not again for the look at whether it had geometry, for an instance
 /// with an effect of its own too.
@@ -10419,6 +10535,75 @@ fn a_nested_compound_shape_without_an_operation_takes_part_as_its_area() {
 fn with_green_fill(mut n: Node) -> Node {
     n.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0))))];
     n
+}
+
+/// The fill of a nested group paints the open outlines that the group's Outline effect leaves, so a
+/// Divide around the group takes the area it fills in them: that of two squares that share a quarter,
+/// also in a plain group and in one with a Transform effect. A clip group around it leaves the part of
+/// that area that its clipping path shows. The outlines still cut that area. A fill
+/// for closed contours leaves the outlines unpainted. An open path of the group cuts as a line.
+#[test]
+fn divide_takes_the_fill_of_a_nested_group_in_its_open_outlines() {
+    let square = |id: u64, at: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0)), black()));
+    let outlined = with_effect(Node::group(NodeId(11), vec![square(1, 0.0), square(2, 5.0)]), effect("pathfinder.outline", serde_json::json!({})));
+    let bent = PathData::from_bezpath(&BezPath::from_svg("M20 0 L30 0 L30 10").unwrap());
+    let open = Arc::new(Node::path(NodeId(3), bent, Appearance::default()));
+    let plain = Arc::new(Node::group(NodeId(13), vec![Arc::new(outlined.clone()), open.clone()]));
+    let nested = Arc::new(with_green_fill(Node::group(NodeId(14), vec![plain])));
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let mut closed = FillLayer::new(Paint::solid(red));
+    closed.effects.push(effect(open_fills::CLOSED_PARTS, serde_json::Value::Null));
+    let outlined = || {
+        let mut n = with_green_fill(outlined.clone());
+        n.appearance.items.push(AppearanceItem::Fill(closed.clone()));
+        Arc::new(n)
+    };
+    let green = Some(Color::rgb(0.0, 1.0, 0.0));
+    // The Transform effect of the fill moves the area that the fill paints, and not the outlines.
+    let mut shifted = (*outlined()).clone();
+    shifted.appearance.items[0].effects_mut().push(moved_by_1());
+    let shifted = Arc::new(shifted);
+    // The clipping path shows the 80 of one square and the 30 of the other left of 8, which share 15.
+    let clip = Node::path(NodeId(15), shapes::rectangle(Rect::new(-1.0, -1.0, 8.0, 20.0)), Appearance::default());
+    let clipped = Node::new(NodeId(16), NodeKind::Group { children: vec![Arc::new(clip), outlined()], clip: true });
+    for (what, member, want) in [
+        ("alone", outlined(), 175.0),
+        ("in a group", Arc::new(Node::group(NodeId(12), vec![outlined()])), 175.0),
+        ("in a moved group", Arc::new(moved_group(vec![outlined()], 3.0, 0.0)), 175.0),
+        ("through a plain group in a moved group", Arc::new(moved_group(vec![nested], 3.0, 0.0)), 175.0),
+        ("with a moved fill", shifted.clone(), 175.0),
+        ("with a moved fill in a moved group", Arc::new(moved_group(vec![shifted], 3.0, 0.0)), 175.0),
+        ("in a clip group", Arc::new(clipped), 95.0),
+    ] {
+        let g = with_effect(Node::group(NodeId(10), vec![member]), effect("pathfinder.divide", serde_json::json!({})));
+        let made = pathfinder_children(None, &g, None).unwrap();
+        assert!(!made.is_empty(), "{what}");
+        assert!(made.iter().flat_map(|n| &n.appearance.items).all(|i| !i.is_fill() || i.paint().color() != Some(red)), "{what}");
+        let filled: Vec<f64> = made.iter().filter(|n| n.appearance.fill_paint().color() == green).map(|n| area(n)).collect();
+        let total: f64 = filled.iter().sum();
+        assert!((total - want).abs() < 0.01, "{what}: {total}, not {want}");
+        assert!(filled.len() > 1, "{what}: cut along the outlines");
+    }
+    let group = Arc::new(with_green_fill(Node::group(NodeId(11), vec![square(1, 0.0), open])));
+    let (got, _) = combined(vec![group], "pathfinder.divide");
+    assert!((got - 100.0).abs() < 0.01, "the square alone: {got}");
+}
+
+/// An open outline takes part in Divide as the area its fill paints also when its lobes run in opposite
+/// directions, so that its signed area is zero, and as a line when it encloses nothing.
+#[test]
+fn an_open_outline_with_a_fill_is_closed_where_it_encloses_an_area() {
+    for (what, svg, closed) in
+        [("a triangle", "M0 0 L10 0 L10 10", true), ("a bow tie", "M0 0 L10 10 L10 0 L0 10", true), ("a line", "M0 0 L5 0 L10 0", false)]
+    {
+        let path = PathData::from_bezpath(&BezPath::from_svg(svg).unwrap());
+        let mut leaf = with_green_fill(Node::path(NodeId(1), path, Appearance::default()));
+        let is_closed = |l: &Node, lines: bool| operand_geometry(l, lines).unwrap().0.subpaths[0].closed;
+        assert!(!is_closed(&leaf, true), "{what}: without the mark");
+        leaf.extras_mut().open_outline = true;
+        assert_eq!(is_closed(&leaf, true), closed, "{what}");
+        assert!(!is_closed(&leaf, false), "{what}: for an operation that does not cut along lines");
+    }
 }
 
 /// A square from `x` to `x + 10` without a fill or stroke.

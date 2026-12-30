@@ -710,6 +710,7 @@ impl From<NodeWire> for Node {
             clip_type_paint: false,
             shape_source: None,
             paint_row_of: None,
+            open_outline: false,
             woven: vec![],
             hidden_text_strokes: false,
             converted_type: false,

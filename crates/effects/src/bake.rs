@@ -5265,7 +5265,7 @@ pub fn bake_container_appearance(doc: Option<&Document>, n: &Node, visible_only:
         return Some(root);
     }
 
-    if !bakes_container(n) || !reserve_placement_work(|| 0) {
+    if !bakes_container(doc, n) || !reserve_placement_work(|| 0) {
         return None;
     }
     // The geometry effects of `n` reshape its live members, which are then no live objects that the
@@ -5279,20 +5279,53 @@ pub fn bake_container_appearance(doc: Option<&Document>, n: &Node, visible_only:
     Some(art)
 }
 
-/// Is `n` a group or layer that [`bake_container_appearance`] makes art of?
-pub(crate) fn bakes_container(n: &Node) -> bool {
+/// Is `n` a group or layer that [`bake_container_appearance`] makes art of, given `doc`?
+pub(crate) fn bakes_container(doc: Option<&Document>, n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
-        && !(is_undistorted_group(n) || crate::has_solid(n) || crate::has_revolve(n) || is_plain_compound_shape(n))
+        && !(is_undistorted_group(n) || crate::has_solid(n) || crate::has_revolve(n) || is_plain_compound_shape(doc, n))
         && (!crate::reshape::geometry_effects(n).is_empty() || has_pathfinder(n) || has_own_paint(n))
 }
 
-/// Is `n` a compound shape without effects of its own that paints solid fills only? An envelope bends
-/// its members, which then combine to the same bent shape, so it stays a compound shape.
-fn is_plain_compound_shape(n: &Node) -> bool {
+/// Is `n` a compound shape without effects of its own that paints solid fills only, of members that
+/// [`bakes_to_its_shape`] tells? An envelope bends its members, which then combine to the same bent
+/// shape, so it stays a compound shape.
+fn is_plain_compound_shape(doc: Option<&Document>, n: &Node) -> bool {
     let plain = |i: &AppearanceItem| {
         !crate::paints(i) || matches!(i, AppearanceItem::Fill(f) if f.effects.is_empty() && matches!(f.paint, Paint::Solid { .. }))
     };
-    n.is_compound_shape() && !n.appearance.effects.iter().any(|e| e.visible) && n.appearance.items.iter().all(plain)
+    let members = || n.children().into_iter().flatten().all(|c| bakes_to_its_shape(doc, c));
+    n.is_compound_shape() && !n.appearance.effects.iter().any(|e| e.visible) && n.appearance.items.iter().all(plain) && members()
+}
+
+/// Does `n`, in a compound shape, take part with the same shape once Distort Appearance has baked its
+/// appearance? A path does without a stroke or a geometry effect of a fill, which become filled paths, and
+/// without a pattern fill, whose tiles take part whole once Distort Pattern Fills makes art of them. So do
+/// groups and Intertwine groups of such paths without a Pathfinder effect or such a fill or stroke of their
+/// own. None of them does with a 3D effect, whose faces would take part in place of the outlines, nor does
+/// a path that draws nothing and has a geometry effect, of which the bake leaves no shape. The copy of a
+/// raised member ([`vectorcraft_doc::NodeExtras::raised_copy`]) adds no shapes. The art of other
+/// objects can hold strokes, so they do not. A symbol instance has no art without `doc`: the envelope then
+/// bends what its outline hook gives.
+fn bakes_to_its_shape(doc: Option<&Document>, n: &Node) -> bool {
+    let tiled = |i: &AppearanceItem| matches!(i.paint(), Paint::Pattern { .. });
+    let plain = |i: &AppearanceItem| !crate::draws(i) || (i.is_fill() && !tiled(i) && !crate::has_geometry(i.effects()));
+    let fills_only = || n.appearance.items.iter().all(plain) && !crate::has_solid(n) && !crate::has_revolve(n);
+    if !n.visible || n.extras().raised_copy {
+        return true;
+    }
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let items = &n.appearance.items;
+            let reshaped = has_geometry(&n.appearance.effects) || items.iter().any(|i| has_geometry(item_effects(i)));
+            fills_only() && (!reshaped || items.iter().any(makes_piece))
+        }
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Intertwine { children } => {
+            let operates = n.appearance.effects.iter().any(|e| e.visible && crate::is_pathfinder(&e.id));
+            !operates && fills_only() && children.iter().all(|c| bakes_to_its_shape(doc, c))
+        }
+        NodeKind::SymbolInstance { .. } => doc.is_none(),
+        _ => false,
+    }
 }
 
 /// The filled outline of a stroke along a path; `None` for a stroke that stays a stroke.
