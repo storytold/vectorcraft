@@ -27,13 +27,17 @@ const RESULT_ENV: &str = "LIGHT_TESTS_RESULT";
 /// that a slower runner takes, it stays under the 60 minutes of the job in light-tests.yml.
 const MAX_MINUTES: usize = 40;
 
+/// The groups of ci.yml with the crates that take longest: the engine, the interface and their test
+/// crates.
+const LARGE_GROUPS: [&str; 4] = ["interface", "interface-tests", "engine", "engine-tests"];
+
 /// About how many minutes the build and the tests of `krate` take on GitHub's runner. In CI run
-/// 52672526620 of 2026-12-29 the job `engine` took 55 minutes for its 6 crates and `interface` 43
-/// for its 4, so a crate of those two groups counts as 10. `rest` took 25 for all its crates
-/// together, so any other crate counts as 1.
+/// 52672526620 of 2026-12-29 one job took 55 minutes for the engine and its 5 test crates, and one
+/// took 43 for the interface and its 3, so a crate of [`LARGE_GROUPS`] counts as 10. A third job took
+/// 25 for all the other crates together, so any other crate counts as 1.
 fn minutes(krate: &str) -> usize {
-    let large = |g: &Group| matches!(g, Group::Targets(lists) if lists.iter().any(|(_, crates)| crates.contains(&krate)));
-    if GATE_GROUPS.iter().any(|g| large(&g.group)) { 10 } else { 1 }
+    let names = |g: &Group| matches!(g, Group::Targets(lists) if lists.iter().any(|(_, crates)| crates.contains(&krate)));
+    if GATE_GROUPS.iter().any(|g| LARGE_GROUPS.contains(&g.name) && names(&g.group)) { 10 } else { 1 }
 }
 
 /// What the changes of a pull request need.
@@ -367,7 +371,9 @@ mod tests {
         let files: Vec<&str> = files.iter().map(String::as_str).collect();
         assert_eq!(chosen(&files[1..], &ws).len(), MAX_MINUTES);
         assert_eq!(planned(&files, &ws), Plan::FullCi("the change is in 41 crates".into()));
-        assert_eq!(["vectorcraft-engine-tests-draw", "vectorcraft-ui-egui", "vectorcraft-graph"].map(minutes), [10, 10, 1]);
+        let large = ["vectorcraft-engine", "vectorcraft-engine-tests-draw", "vectorcraft-ui-egui", "vectorcraft-ui-egui-tests-canvas"];
+        assert_eq!(large.map(minutes), [10; 4]);
+        assert_eq!(["vectorcraft-graph", "vectorcraft-pdf"].map(minutes), [1, 1]);
     }
 
     #[test]
