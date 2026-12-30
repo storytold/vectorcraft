@@ -368,10 +368,10 @@ pub(crate) struct HeldHover {
 }
 
 impl HeldHover {
-    /// Whether the pointer event numbered `n` takes the pointer from here: a press after a leave,
-    /// or any later event after a move.
+    /// Whether a later pointer event ends the held hover: Down after a leave, or Down, Drag or Up
+    /// after a move.
     fn ends_at(&self, n: u64, kind: PointerKind) -> bool {
-        n >= self.next && (kind == PointerKind::Down || self.moved.is_some())
+        n >= self.next && (kind == PointerKind::Down || (self.moved.is_some() && matches!(kind, PointerKind::Drag | PointerKind::Up)))
     }
 }
 
@@ -1592,8 +1592,8 @@ impl Session {
 
     /// Replays held input in order until another edit starts. If the pointer left, clears the
     /// hover after each event with the button up. If it moved, repeats its last move after the
-    /// replayed events, unless they leave the button held. A later pointer event ends both
-    /// ([`HeldHover::ends_at`]) once it is replayed.
+    /// replayed events, unless they leave the button held. A later Down ends a held leave, and a
+    /// later Down, Drag or Up ends a held move ([`HeldHover::ends_at`]).
     fn replay_held_input(&mut self) -> Result<Vec<UiRequest>> {
         let mut ui = vec![];
         let mut failed = None;

@@ -172,6 +172,14 @@ fn press_key_refuses_unknown_mods() {
     }
     reply(&mut h, "press_key", &json!({"key": "Delete", "mods": null})).unwrap();
     assert!(objects(&h).is_empty(), "Delete removes the rectangle");
+    // `ui.key` takes `command` for `cmd`, and a null `command` leaves `cmd` as given.
+    let node = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+    for keys in [json!({"key": "Z", "command": true}), json!({"key": "Z", "command": null, "cmd": true})] {
+        assert!(h.session.doc().unwrap().doc.node(node).is_none(), "{keys}: deleted before");
+        h.call("ui.key", keys.clone()).unwrap();
+        assert!(h.session.doc().unwrap().doc.node(node).is_some(), "{keys}: undone");
+        reply(&mut h, "redo", &json!({})).unwrap();
+    }
 }
 
 #[test]

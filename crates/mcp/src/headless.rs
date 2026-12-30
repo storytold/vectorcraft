@@ -305,9 +305,12 @@ impl Headless {
     }
 
     fn key(&mut self, p: &Value) -> Result<Value, String> {
-        let key = s(p, "key").ok_or("missing `key`")?;
-        let b = |n: &str| opt_bool(p, n).map(|on| on.unwrap_or(false));
-        let mods = Mods { shift: b("shift")?, alt: b("alt")?, cmd: b("cmd")?, ctrl: b("ctrl")?, ..Mods::default() };
+        let p = craft::automation::protocol::Params(p).only(None, &["key", "shift", "alt", "cmd", "command", "ctrl"])?;
+        let key = s(&p, "key").ok_or("missing `key`")?;
+        let b = |n: &str| opt_bool(&p, n).map(|on| on.unwrap_or(false));
+        let cmd = b("cmd")?;
+        let cmd = opt_bool(&p, "command")?.unwrap_or(cmd);
+        let mods = Mods { shift: b("shift")?, alt: b("alt")?, cmd, ctrl: b("ctrl")?, ..Mods::default() };
         // A character an open on-canvas value box takes (a digit, a decimal sign, a unit's letter)
         // is typed in it, ahead of what the key does otherwise. Shift uppercases letters; a digit
         // or punctuation key produces a different character when shifted and stays out.

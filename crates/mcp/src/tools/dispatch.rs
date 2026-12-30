@@ -160,7 +160,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
         }
         "press_key" => {
             let mut p = json!({"key": req_str(a, "key")?});
-            if let Some(mods) = Mods::from_json(&json!({"mods": a.get("mods")}), &["shift", "alt", "cmd", "ctrl"])? {
+            if let Some(mods) = Mods::from_json(&json!({"mods": a.get("mods")}), false)? {
                 for (name, held) in [("shift", mods.shift), ("alt", mods.alt), ("cmd", mods.cmd), ("ctrl", mods.ctrl)] {
                     p[name] = json!(held);
                 }

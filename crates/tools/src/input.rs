@@ -19,12 +19,13 @@ pub struct Mods {
 }
 
 impl Mods {
-    /// The `mods` of a JSON request (control channel, MCP): `None` when absent or null, and an
-    /// error when it is not an object of booleans or names a key that is not in `takes`.
-    pub fn from_json(request: &Value, takes: &[&str]) -> Result<Option<Self>, String> {
+    /// Reads `mods` from a JSON request, returning `None` when absent or null. Takes boolean
+    /// `shift`, `alt`, `cmd` and `ctrl`, plus `space` if enabled, and rejects other fields.
+    pub fn from_json(request: &Value, space: bool) -> Result<Option<Self>, String> {
         let malformed = || "`mods` must be an object of true or false values".to_owned();
         let Some(given) = request.get("mods").filter(|m| !m.is_null()) else { return Ok(None) };
         let given = given.as_object().ok_or_else(malformed)?;
+        let takes: &[&str] = if space { &["shift", "alt", "cmd", "ctrl", "space"] } else { &["shift", "alt", "cmd", "ctrl"] };
         if let Some(other) = given.keys().find(|name| !takes.contains(&name.as_str())) {
             return Err(format!("`mods` takes only {}, not `{other}`", takes.join(", ")));
         }
@@ -177,7 +178,7 @@ impl PointerEvent {
     /// `None` when absent or null, and an error when it is not an object of booleans or names a key
     /// other than `shift`, `alt`, `cmd`, `ctrl` and `space`.
     pub fn json_mods(v: &Value) -> Result<Option<Mods>, String> {
-        Mods::from_json(v, &["shift", "alt", "cmd", "ctrl", "space"])
+        Mods::from_json(v, true)
     }
     /// The `x` and `y` of a JSON pointer event (control channel, MCP), in the event's own space: an
     /// error when either is absent, null or not a number.

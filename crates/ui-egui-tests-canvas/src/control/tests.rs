@@ -624,6 +624,7 @@ fn synthetic_pointer_rejects_an_unknown_kind_before_any_event_runs() {
         (json!({"kind": "move", "x": 145, "y": 125, "rotation": "90"}), "`rotation` must be a number"),
         (json!({"kind": "move", "x": 145, "y": 125, "space": "screeen"}), "`space` must be doc or screen"),
         (json!({"kind": "move", "x": 145, "y": 125, "space": true}), "`space` must be doc or screen"),
+        (json!({"kind": "move", "x": 145, "y": 125, "mods": {"shfit": true}}), "not `shfit`"),
     ] {
         let events = moves.iter().cloned().chain([last]).collect::<Vec<_>>();
         let r = input_request(&mut app, "ui.pointer", json!({"events": events}));
