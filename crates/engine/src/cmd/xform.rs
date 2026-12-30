@@ -11,6 +11,7 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, RepeaterExtent, Scaling, SymbolBoxes};
 use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, Scaling, SymbolBoxes, TransformedMasks};
 use vectorcraft_tools::distort::{affine_of, bounds_by_art, project_node};
+use vectorcraft_tools::distort::{bounds_by_art, bounds_where_drawn, project_node};
 
 use super::edit::{outermost_once, selected_roots};
 use super::oncanvas::{holding, is_drawn, measured_doc};
@@ -27,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Free Distort",
             [],
             None,
-            "{corners: [[x,y]×4] (TL, TR, BR, BL), from?: [x0,y0,x1,y1] (default: selection bounds; required if exact measurement reaches its work limit), angle?: degrees (counter-clockwise; `from`, or the selection bounds, is then a box in the frame turned by it, as a rotated bounding box is; default 0), drawn?: bool (false; true: the corners and the box are on the canvas, as in object.transform), ids? (an object listed twice is warped once)} projective warp of anchors and handles; an image's four corners go exactly where the warp takes them and its pixels are drawn in perspective between them (an error, and nothing changes, when an image's corners would fold over, fall on one line, cross the warp's horizon or lie too close together for a perspective map); the corners of a type object's or symbol instance's box go exactly where the warp takes them too, and it stays type or an instance, drawn through the warp after any projection it had (the same errors, naming the object); a linked opacity mask's art is warped with its object, an unlinked one stays, except that a graph's marker and column designs take their unlinked masks with them when the graph or an object around it is warped; each warped object's bounding box (the objects inside groups and the art of the masks warped with them too) turns as the warp turns the art at its center (object.resetBoundingBox squares it again); corners where the box already stands change nothing and add no undo step",
+            "{corners: [[x,y]×4] (TL, TR, BR, BL), from?: [x0,y0,x1,y1] (default: selection bounds; required if exact measurement reaches its work limit), angle?: degrees (counter-clockwise; `from`, or the selection bounds, is then a box in the frame turned by it, as a rotated bounding box is; default 0), drawn?: bool (false; true: the corners and the box are on the canvas, as in object.transform), ids? (an object listed twice is warped once)} projective warp of anchors and handles; an image's four corners go exactly where the warp takes them and its pixels are drawn in perspective between them (an error, and nothing changes, when an image's corners would fold over, fall on one line, cross the warp's horizon or lie too close together for a perspective map); the corners of a type object's or symbol instance's box go exactly where the warp takes them too, and it stays type or an instance, drawn through the warp after any projection it had (the same errors, naming the object); a linked opacity mask's art is warped with its object, an unlinked one stays, except that a graph's marker and column designs take their unlinked masks with them when the graph or an object around it is warped; each warped object's bounding box (the objects inside groups and the art of the masks warped with them too) turns as the warp turns the art at its center (object.resetBoundingBox squares it again); an envelope, a repeat or another live object moves as a whole, with the affine map closest to the warp at the center of the art it draws, symbol art past an envelope's own shape included (the envelope counts by its shape when the box of that art, with 1 pt added on each side, reaches past the warp's horizon); corners where the box already stands change nothing and add no undo step",
             has_doc,
             distort
         ),
@@ -156,12 +157,13 @@ impl Projective {
 /// angle follows the warp's affine approximation at that object's own center before the warp (as for
 /// the objects with no editable points); an object with no bounds keeps its angle, and a layer has
 /// none. Returns `n`'s geometric bounds before the warp (none for a layer), gathered from its
-/// children's so that each subtree is measured once. `measure` gives the bounds of the objects that
-/// can be or hold symbol instances: [`distort`] measures the art they draw.
+/// children's so that each subtree is measured once. `measure` gives the bounds, for a warp, of the
+/// objects that can be or hold symbol instances: [`distort`] measures the art they draw
+/// ([`bounds_for_warp`]).
 fn warp_node(
     n: &mut Node,
     pr: &Projective,
-    measure: &dyn Fn(&Node) -> Option<Rect>,
+    measure: &dyn Fn(&Node, &Projective) -> Option<Rect>,
     warp_child: &dyn Fn(&Node) -> bool,
     outer: MaskScope,
 ) -> Result<Option<Rect>> {
@@ -210,13 +212,13 @@ fn warp_node(
         // [`distort`] has checked that the projection stays finite and their corners in front of
         // the horizon.
         NodeKind::Text(_) | NodeKind::SymbolInstance { .. } if pr.is_projective() => {
-            let b = measure(n);
+            let b = measure(n, pr);
             projected = project_node(n, &pr.homography());
             b
         }
         _ => {
             // No editable points: the affine approximation (which maps the gradients too).
-            let b = measure(n);
+            let b = measure(n, pr);
             if let Some(b) = b {
                 distort_whole(n, pr.affine_near(b.center()), warp_child, outer)?;
             }
@@ -240,8 +242,20 @@ fn warp_node(
 pub(super) fn warp_affine_node(n: &mut Node, xf: Affine, warp_child: &dyn Fn(&Node) -> bool) -> Result<()> {
     let [a, d, b, e, c, f] = xf.as_coeffs();
     let pr = Projective { m: [a, b, c, d, e, f, 0.0, 0.0], src: Rect::new(0.0, 0.0, 1.0, 1.0), pre: Affine::IDENTITY };
-    warp_node(n, &pr, &Node::geometric_bounds, warp_child, MaskScope::default())?;
+    warp_node(n, &pr, &|n, _| n.geometric_bounds(), warp_child, MaskScope::default())?;
     Ok(())
+}
+
+/// The bounds of `n` whose center places it in the warp `pr`: those of the art it draws, with a
+/// blend's own keys where the blend draws them. An envelope counts where it draws the art of its
+/// symbol instances, which can be past its own shape. When those bounds, grown by the 1 pt step of
+/// [`Projective::affine_near`], reach past the warp's horizon, every envelope in `n` counts by its own
+/// shape.
+fn bounds_for_warp(n: &Node, pr: &Projective, symbols: &SymbolBoxes) -> Option<Rect> {
+    let placed = placed_within(n);
+    let n = placed.as_ref().unwrap_or(n);
+    let in_front = |b: &Rect| OrientedBox { angle: 0.0, rect: b.inflate(1.0, 1.0) }.corners().iter().all(|p| pr.in_front(*p));
+    bounds_where_drawn(n, symbols).filter(in_front).or_else(|| bounds_by_art(n, symbols))
 }
 
 /// Apply the affine approximation to a whole object. Ordinary transforms can flatten images
@@ -293,13 +307,13 @@ fn reaches_corners(src: OrientedBox, q: [Point; 4]) -> bool {
 fn warp_children(
     children: &mut [Arc<Node>],
     pr: &Projective,
-    measure: &dyn Fn(&Node) -> Option<Rect>,
+    measure: &dyn Fn(&Node, &Projective) -> Option<Rect>,
     warp_child: &dyn Fn(&Node) -> bool,
     scope: MaskScope,
     counts: impl Fn(usize) -> bool,
 ) -> Result<Option<Rect>> {
     children.iter_mut().enumerate().try_fold(None, |acc, (i, c)| {
-        let b = if warp_child(c) { warp_node(Arc::make_mut(c), pr, measure, warp_child, scope)? } else { measure(c) };
+        let b = if warp_child(c) { warp_node(Arc::make_mut(c), pr, measure, warp_child, scope)? } else { measure(c, pr) };
         Ok(if counts(i) { craft_geom::union_opt(acc, b) } else { acc })
     })
 }
@@ -566,9 +580,7 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
         }
         n.geometric_bounds().map(|b| (pr.affine_near(b.center()), Scaling::default()))
     };
-    // Instances count by their symbols' art, and a blend's own keys where it draws them, as in the
-    // source box.
-    let measure = |n: &Node| bounds_by_art(placed_within(n).as_ref().unwrap_or(n), &symbols);
+    let measure = |n: &Node, pr: &Projective| bounds_for_warp(n, pr, &symbols);
     holding(s, ids.iter().copied().filter(|_| drawn), |s| {
         s.edit_with_mesh_effect("Free Distort", super::globaledit::MeshEffect::Distort(&transform_mesh), |d, _| {
             let corners = d.corner_placements(warps.iter().map(|(id, _)| *id));

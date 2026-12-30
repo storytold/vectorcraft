@@ -47,6 +47,7 @@ mod blend_spec;
 mod envelope;
 pub(crate) use envelope::{
     envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds, envelope_part_box, geometric_with_drawn_envelopes,
+    holds_enveloped_instances,
 };
 mod copies;
 pub use copies::copy_room_limited;

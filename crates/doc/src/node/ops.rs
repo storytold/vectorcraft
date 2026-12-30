@@ -842,6 +842,17 @@ impl Node {
         self.geometric(Some(symbols))
     }
 
+    /// [`Node::geometric_bounds_with`] with each envelope, those in groups, blends and repeats too,
+    /// measured where it draws the art of the symbol instances in it. That can be past the envelope's
+    /// own shape, which [`Node::geometric_bounds_with`] measures. Without such an envelope the two are
+    /// the same.
+    pub fn drawn_geometric_bounds_with(&self, symbols: &SymbolBoxes) -> Option<Rect> {
+        if !crate::live::holds_enveloped_instances(self) {
+            return self.geometric_bounds_with(symbols);
+        }
+        crate::live::geometric_with_drawn_envelopes(self, symbols)
+    }
+
     /// [`Node::geometric_bounds_with`] the symbols of `doc` for art that shows a symbol instance, and
     /// [`Node::geometric_bounds`] for any other art and without a document
     /// ([`crate::Document::symbol_boxes_for`]).

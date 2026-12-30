@@ -186,13 +186,25 @@ pub fn bounds_by_art(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
     bounds_without_art(n, symbols, &|c| is_behind(c, symbols))
 }
 
+/// [`bounds_by_art`] with each envelope in `n` measured where it draws the art of its symbol instances,
+/// which can be past its own shape ([`Node::drawn_geometric_bounds_with`]).
+pub fn bounds_where_drawn(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    without_art(n, symbols, &|c| is_behind(c, symbols), |n| n.drawn_geometric_bounds_with(symbols))
+}
+
 /// The geometric bounds of `n` with each symbol instance in it measured by its art from `symbols`, or as
 /// [`Node::geometric_bounds`] measures it where `left_out` holds for it.
 fn bounds_without_art(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
+    without_art(n, symbols, left_out, |n| n.geometric_bounds_with(symbols))
+}
+
+/// What `measure` gives for `n` when the symbol instances in it that `left_out` holds for have no art
+/// in `symbols`.
+fn without_art(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool, measure: impl FnOnce(&Node) -> Option<Rect>) -> Option<Rect> {
     let mut any = false;
     n.walk(&mut |c| any |= left_out(c));
     if !any {
-        return n.geometric_bounds_with(symbols);
+        return measure(n);
     }
     // An instance of a symbol the document does not have is measured as `Node::geometric_bounds`
     // measures every instance.
@@ -202,7 +214,7 @@ fn bounds_without_art(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) 
     }
     let mut n = n.clone();
     leave_out_art(&mut n, left_out, &missing, symbols.document());
-    n.geometric_bounds_with(symbols)
+    measure(&n)
 }
 
 /// Whether `n` is a symbol instance whose projection puts part of its art behind the viewer.
@@ -647,8 +659,8 @@ mod tests {
 
     /// In a repeat, an instance projected partly behind the viewer is measured as the 20 pt square,
     /// hidden or shown, and the instance beside it by its art. An instance that a clip group in the
-    /// repeat clips does not count. An envelope of the two is measured by its own shape, also where it
-    /// draws the art past that shape.
+    /// repeat clips does not count. An envelope of the two is measured by its own shape in perspective, also
+    /// where it draws the art past that shape, and [`bounds_where_drawn`] measures the art.
     #[test]
     fn a_repeat_counts_an_instance_behind_the_viewer_as_a_square_and_an_envelope_as_its_shape() {
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
@@ -683,7 +695,8 @@ mod tests {
             let NodeKind::SymbolInstance { xf, .. } = content[1].kind else { panic!("an instance") };
             let mut without_art = (*content[1]).clone();
             without_art.kind = NodeKind::SymbolInstance { symbol: "None".into(), xf };
-            let want = repeat(vec![content[0].clone(), Arc::new(without_art)]).geometric_bounds_with(&symbols);
+            let beside_square = vec![content[0].clone(), Arc::new(without_art)];
+            let want = repeat(beside_square.clone()).geometric_bounds_with(&symbols);
             assert_ne!(want, both.geometric_bounds(), "the other instance counts by its art");
             assert_eq!(bounds_in_perspective(&both, &symbols), want);
             // Clipped art does not count.
@@ -705,6 +718,12 @@ mod tests {
             let drawn = n.visual_bounds_with(&symbols).unwrap();
             assert!(drawn.x0 < surface.x0 - 1.0 && drawn.x1 > surface.x1 + 1.0, "{drawn:?}: the art is drawn past the surface");
             assert_eq!(bounds_in_perspective(&n, &symbols), Some(surface));
+            // Where it draws, the envelope has the art of the first instance and the square of the other.
+            let mut squared = n.clone();
+            *squared.children_mut().unwrap() = beside_square;
+            let want = squared.drawn_geometric_bounds_with(&symbols);
+            assert_ne!(want, Some(surface));
+            assert_eq!(bounds_where_drawn(&n, &symbols), want);
         }
     }
 }
