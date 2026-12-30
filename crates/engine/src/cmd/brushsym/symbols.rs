@@ -1393,7 +1393,8 @@ impl Settled {
     }
 
     /// A copy of `n` with its instances of `names` expanded at every level. The objects keep their ids, and
-    /// the art of an instance has the text wrap options of the instance. `convert` makes paths of the own
+    /// the art of an instance has the text wrap options of the instance, or its members have them when they
+    /// share options. `convert` makes paths of the own
     /// paint of the groups around the instances ([`before_stored`]). `None` when `n` holds no such instance,
     /// and when the copies would make too many objects or take more than [`MAX_DELETE_ROUNDS`] rounds.
     fn of(&mut self, d: &Document, n: &Node, names: &[String], convert: bool) -> Option<Node> {
@@ -1450,7 +1451,10 @@ fn expand_level(d: &mut Document, n: &mut Node, names: &[String], left: &mut u64
         let Some(mut art) = expanded_instance(d, n, solid) else { return Some(false) };
         // `d` has no layers to find the role of the instance in.
         art.set_clipping_path(n.is_clipping_path());
-        set_wrap_alone(&mut art, n.extras().wrap);
+        // Members that share options take those of the instance when it is expanded in its turn.
+        if !art.replace_shared_text_wrap(n) {
+            set_wrap_alone(&mut art, n.extras().wrap);
+        }
         art.visible &= n.visible;
         art.id = n.id;
         *n = art;
@@ -3040,6 +3044,47 @@ mod tests {
             d.node(id).unwrap().walk(&mut |n| found += usize::from(n.extras().raised_copy));
             assert_eq!(found, marks, "in a compound shape: {compound}");
         }
+    }
+
+    /// Type runs into each of two disks in a nested symbol, but the disks together have too many anchors to
+    /// join. When Delete Symbol expands both symbols, each disk takes the options of the outer instance.
+    #[test]
+    fn deleting_nested_symbols_gives_each_member_the_options_it_supports() {
+        const INTO: vectorcraft_doc::TextWrap = vectorcraft_doc::TextWrap { offset: -5.0, invert: false };
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        s.edit("Store", |d, _| {
+            let mut disk = |x: f64| {
+                let corner = |a: f64| Point::new(x + 40.0 * a.cos(), 100.0 + 40.0 * a.sin());
+                let corners: Vec<Point> = (0..500).map(|i| corner(f64::from(i) / 500.0 * std::f64::consts::TAU)).collect();
+                let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                let mut n = Node::path(d.alloc_id(), craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&corners, true)]), look);
+                n.extras_mut().wrap = Some(NEAR);
+                Arc::new(n)
+            };
+            let disks = vec![disk(100.0), disk(300.0)];
+            let inner = Node::group(d.alloc_id(), disks);
+            let mut instance = |symbol: &str, wrap| {
+                let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+                n.extras_mut().wrap = Some(wrap);
+                n
+            };
+            let (nested, placed) = (instance("Inner", NEAR), instance("Outer", INTO));
+            let outer = Node::group(d.alloc_id(), vec![Arc::new(nested)]);
+            for (name, art) in [("Inner", inner), ("Outer", outer)] {
+                d.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(art) });
+            }
+            d.insert(d.default_layer(), 0, placed).map(drop).map_err(Into::into)
+        })
+        .unwrap();
+
+        let reply = s.execute("symbol.delete", &json!({"names": ["Outer", "Inner"]})).unwrap();
+
+        let mut wraps = vec![];
+        s.doc().unwrap().doc.walk(|n| wraps.extend(n.path_data().map(|_| n.extras().wrap)));
+        assert_eq!(wraps, [Some(INTO); 2]);
+        assert_eq!(reply["warning"], Value::Null);
     }
 
     /// The copies that Delete Symbol measures have the art of each instance under the id of the instance, and
