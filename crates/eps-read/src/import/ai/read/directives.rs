@@ -758,7 +758,7 @@ impl<'a> Reader<'a> {
 
     /// Keep the pattern `sub` read, when it read it `whole`, as a pattern swatch; `v7` when it was
     /// defined in the version 7 form.
-    fn keep_pattern(&mut self, mut sub: Reader<'_>, whole: bool, v7: bool) {
+    fn keep_pattern(&mut self, mut sub: Box<Reader<'_>>, whole: bool, v7: bool) {
         // A placed PDF left out makes the tile incomplete when the page's art can take the place of
         // what the pattern paints. Without page art, that would leave the whole file unread, so the
         // tile is kept without the PDF, with the warning.

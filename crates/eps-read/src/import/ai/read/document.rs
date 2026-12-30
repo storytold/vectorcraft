@@ -1449,7 +1449,7 @@ impl Reader<'_> {
 /// [`super::member_looks::MAX_PAINT_WORK`],
 /// [`super::containers::MAX_TYPE_CUT_WORK`]), which are the layers' reader's, and works out no geometry
 /// effect for one. It reads no placed PDF in a symbol.
-fn reader_aside(data: &[u8]) -> Reader<'_> {
+fn reader_aside(data: &[u8]) -> Box<Reader<'_>> {
     let mut r = Reader::new(data);
     r.make_no_checks();
     r.read_no_symbol_pdfs();
@@ -1571,7 +1571,7 @@ impl<'a> Reader<'a> {
     /// Take the author and custom colors that the header of a program gives (`outer`, from
     /// [`Self::header_of`]), where the editing data's own header gives none: the program of an EPS
     /// whose editing data is kept apart from it.
-    pub(super) fn program_header(&mut self, outer: Reader<'_>) {
+    pub(super) fn program_header(&mut self, outer: Box<Reader<'_>>) {
         if self.author.is_none() {
             self.author = outer.author;
         }
@@ -1594,7 +1594,7 @@ impl<'a> Reader<'a> {
 
     /// A reader that has read the header of the program `ps` (its comment lines up to
     /// `%%EndComments`), its names that aren't UTF-8 read in `names`.
-    pub(super) fn header_of(ps: &[u8], names: NameEncoding) -> Reader<'_> {
+    pub(super) fn header_of(ps: &[u8], names: NameEncoding) -> Box<Reader<'_>> {
         let mut end = 0;
         for line in ps.split_inclusive(|&b| b == b'\n' || b == b'\r') {
             if !line.starts_with(b"%") && !line.trim_ascii().is_empty() {

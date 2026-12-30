@@ -552,12 +552,11 @@ impl From<String> for Unread {
 }
 
 impl<'a> Reader<'a> {
-    /// [`Self::with_program_header`] on the heap, taking `mode` as the color mode when it is given
-    /// ([`with_known_black`]). An included EPS file is read while the reader of the file around it
-    /// waits, one inside another, so a reader isn't kept on the stack.
+    /// [`Self::with_program_header`], taking `mode` as the color mode when it is given
+    /// ([`with_known_black`]).
     #[inline(never)]
     fn boxed(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named], mode: Option<ColorMode>) -> Box<Self> {
-        let mut r = Box::new(Self::with_program_header(data, encoding, program_colors));
+        let mut r = Self::with_program_header(data, encoding, program_colors);
         r.finishes = true;
         r.set_color_model(mode.map(|m| m == ColorMode::Cmyk));
         r
@@ -1713,7 +1712,7 @@ impl<'a> Reader<'a> {
     /// that gives its CMYK values. Names that aren't UTF-8 are read in `encoding`. For editing data kept
     /// apart from its program, `program_colors` are the custom colors of the program's header: they
     /// count after those of the data's own header.
-    fn with_program_header(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named]) -> Self {
+    fn with_program_header(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named]) -> Box<Self> {
         let mut r = Self::new(data);
         let (names, styles, ppi, colors) = swatch_names(data, encoding);
         r.global_names = names;
@@ -1746,14 +1745,18 @@ impl<'a> Reader<'a> {
         self.symbols_own_size && !self.scribble_angles_marked
     }
 
-    fn new(data: &'a [u8]) -> Self {
+    /// A reader at the start of `data`, on the heap: it takes about 16 KB, and an included EPS file is
+    /// read while the readers around it wait, one inside another. Apart, so that the stack it is made on
+    /// is free again before it reads.
+    #[inline(never)]
+    fn new(data: &'a [u8]) -> Box<Self> {
         // An envelope's saved margins and its check against its drawn art measure type by its
         // glyphs, as the app maps it.
         vectorcraft_text::register_envelope_ink();
         let mut doc = Document::new(1.0, 1.0);
         doc.layers.clear();
         let node_room = types::NodeRoom::of(data.len());
-        Self {
+        Box::new(Self {
             lex: Lexer::new(data),
             stack: Vec::new(),
             marks: Vec::new(),
@@ -2034,7 +2037,7 @@ impl<'a> Reader<'a> {
             brushes_unread: 0,
             graph: None,
             multi_mask: None,
-        }
+        })
     }
 
     /// The line end just before `doc`, an included document the lexer has just read: the one that
