@@ -180,7 +180,8 @@ pub(crate) fn effected_path_carrying(doc: &Document, n: &Node, bp: &BezPath) -> 
 /// hidden, and the maps they place the image by, the lowest first ([`effects::stage_maps`]): the
 /// image is made of that node's art on its own pixel grid, then drawn through each map. `None` for
 /// any other object, when a path without those Transform effects is drawn through its art
-/// ([`has_object_fx`]: Crop Marks, a 3D effect…), other than a [`effects::placed_image_group`], for
+/// ([`has_object_fx`]: Crop Marks, a 3D effect…), other than a [`effects::placed_image_group`] or art of
+/// separate objects such as copies ([`effects::images_transform_art`]), for
 /// type, images and instances that [`effects::art_stage_maps`] gives no places, and when the art before the
 /// Transform effects is empty.
 pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Affine>)> {
@@ -194,7 +195,7 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
         let maps = effects::art_stage_maps(Some(doc), &stage, n, &at)?;
         return Some((stage, maps));
     }
-    if has_object_fx(&stage) && effects::placed_image_group(&stage).is_none() {
+    if has_object_fx(&stage) && !effects::images_transform_art(&stage) && effects::placed_image_group(&stage).is_none() {
         return None;
     }
     let bp = node_bezpath(n)?;
@@ -214,9 +215,10 @@ pub(super) fn stages_art(n: &Node) -> bool {
 }
 
 /// The outline of the art in the image of `stage` ([`rasterize_stage`]), that of the art drawn for
-/// type, an image or a symbol instance, with its fill rule.
+/// type, an image, a symbol instance or a path drawn as separate objects
+/// ([`effects::images_transform_art`]), with its fill rule.
 fn stage_outline(symbols: &SymbolBoxes, stage: &Node) -> Option<Outline> {
-    if stages_art(stage) {
+    if stages_art(stage) || effects::images_transform_art(stage) {
         let art = Renderer::new().fx_art(symbols, &Arc::new(stage.clone()), false);
         return painted_outline(symbols, &art, effects::clip_outline_for_output);
     }
@@ -268,6 +270,12 @@ fn white_image_box(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
         return None;
     }
     let doc = symbols.document();
+    // The copies in the image are measured with the raster effects they carry, and the effects from
+    // their Transform effect on paint around all of them.
+    if effects::images_copies(n) {
+        let b = drawn_bounds(symbols, n).map(|b| with_letters_room(symbols, n, b));
+        return effects::white_image_outline(effects::outer_effects(n), b, doc_raster_ppi(doc), n.id.0);
+    }
     let ran = self::ran(doc, n);
     let b = drawn_bounds_ran(symbols, n, Some(&ran), None).map(|b| with_letters_room(symbols, n, b));
     effects::white_image_outline(&ran.appearance.effects, b, doc_raster_ppi(doc), n.id.0)
@@ -369,6 +377,11 @@ fn visual_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<Rect
     if let Some(art) = painted_art(symbols, n) {
         return art.visual_bounds_with(symbols).map(|r| with_raster_reach(symbols, n, r));
     }
+    // A Rasterize image moved or copied by the Transform effects after it reaches as far as the
+    // maps take what the art before them reaches, the image included.
+    if let Some((stage, maps)) = rasterize_stage(symbols.document(), n) {
+        return staged_reach(&maps, visual_bounds_in(symbols, &stage, drawn)?);
+    }
     // Copies that each carry the raster effects listed before their Transform effect reach as far
     // as each copy's raster effects paint, and the raster effects after it spread them all,
     // as do copies whose fills and strokes each carry their own raster effects.
@@ -376,11 +389,6 @@ fn visual_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<Rect
         && let Some(art) = effects::reshape(Some(symbols.document()), n, None)
     {
         return cull_bounds_in(symbols, &art, true, false, false, &OutputWork::measuring(drawn));
-    }
-    // A Rasterize image moved or copied by the Transform effects after it reaches as far as the
-    // maps take what the art before them reaches, the image included.
-    if let Some((stage, maps)) = rasterize_stage(symbols.document(), n) {
-        return staged_reach(&maps, visual_bounds_in(symbols, &stage, drawn)?);
     }
     let bp = node_bezpath(n)?;
     if drawn {
@@ -416,7 +424,11 @@ fn path_shape_bounds(symbols: &SymbolBoxes, n: &Node, g: &BezPath, carry: &effec
 fn reshaped_box(path: &BezPath, item: &AppearanceItem) -> Option<Rect> {
     let drawn = drawn_box(path, item_dots(item))?;
     Some(match item {
-        AppearanceItem::Stroke(s) => drawn.inflate(s.reach(), s.reach()),
+        // The spikes and corners the stroke draws, not the farthest a miter could reach.
+        AppearanceItem::Stroke(_) => {
+            let one = vectorcraft_doc::Appearance { items: vec![item.clone()], ..Default::default() };
+            one.stroked_bounds(drawn, || path.clone())
+        }
         AppearanceItem::Fill(f) => f.paint.contour().map_or(drawn, |contour| painted_box(contour, drawn, || path.clone())),
     })
 }
@@ -668,15 +680,17 @@ pub(crate) fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     drawn_bounds_ran(symbols, n, None, None)
 }
 
-/// The art of `n`, a path or compound path whose copies carry crop marks: a group of the copies and
-/// their marks with the effects around all of them. `None` for any other object: the art that other
-/// objects are measured by has their copies' marks in it. An object with crop marks around its whole
-/// art is drawn and measured as [`effects::crop_marks_art`], and the object in that art has only the
-/// marks that its copies carry.
+/// The art of `n`, a path or compound path whose copies carry crop marks, or carry raster effects into
+/// the image of a later Rasterize effect ([`effects::images_copies`]) that no Transform effect moves:
+/// a group of the copies and their marks with the effects around all of them. `None` for any other
+/// object: the art that other objects are measured by has their copies' marks in it. An object with
+/// crop marks around its whole art is drawn and measured as [`effects::crop_marks_art`], and the object
+/// in that art has only the marks that its copies carry.
 fn marked_path_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let marked = path && effects::has_crop_marks(n) && !effects::has_outer_crop_marks(n);
-    marked.then(|| effects::reshape(Some(symbols.document()), n, None)).flatten()
+    let imaged = || path && effects::images_copies(n) && effects::rasterize_stage(n).is_none() && effects::placed_image_group(n).is_none();
+    (marked || imaged()).then(|| effects::reshape(Some(symbols.document()), n, None)).flatten()
 }
 
 /// [`drawn_bounds`] of `n` without the view `items` in it, which the frame that draws it leaves out.
@@ -1189,8 +1203,8 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
         // reshaped art (type's outlines, and an image and the paths of its own fills and strokes,
         // measured one by one with the effects of those fills and strokes), grown by how far the
         // effects in a symbol's art and a live object's content paint past it. The copies of a live
-        // object that carry its raster effects are measured one by one with all the effects in them,
-        // so they are not grown.
+        // object or a symbol instance that carry its raster effects are measured one by one with all
+        // the effects in them, so they are not grown.
         _ if has_object_fx(n) => {
             let symbol = match &n.kind {
                 NodeKind::SymbolInstance { symbol, .. } => symbols.symbol(symbol).map(|s| dynamic_art(&s.art, n)),
@@ -1199,9 +1213,10 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
             let reshape = || effects::measuring_three_d_members(|| effects::reshape(Some(symbols.document()), n, symbol.as_ref()));
             // [`drawn_art_bounds`] adds the effects on the fills and strokes of type that only they outline.
             let reshaped = if outlined_for_rows(n) { None } else { reshape() };
-            let copied = vectorcraft_doc::live::is_live(n) && effects::copies_carry_raster(n);
+            let separate = vectorcraft_doc::live::is_live(n) || matches!(n.kind, NodeKind::SymbolInstance { .. });
+            let copied = separate && effects::copies_carry_raster(n);
             let art = match &reshaped {
-                Some(r) if has_instance_row_effects(n) => instance_piece_bounds(symbols, r, true),
+                Some(r) if has_instance_row_effects(n) && !copied => instance_piece_bounds(symbols, r, true),
                 Some(r) if matches!(n.kind, NodeKind::Text(_)) || (matches!(n.kind, NodeKind::Image(_)) && !r.clips()) || copied => {
                     r.children().into_iter().flatten().fold(None, |acc, c| craft_geom::union_opt(acc, painted_reach(symbols, c)))
                 }
@@ -1505,11 +1520,11 @@ fn painted_reach_in(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> 
     }
     let ran = ran(symbols.document(), n);
     let b = with_letters_room(symbols, n, drawn_bounds_ran(symbols, n, Some(&ran), piece)?);
-    // The copies of a group, layer or live object that carry its raster effects are measured with them
-    // in `b`.
+    // The copies of a group, layer, live object, type, an image or a symbol instance that carry its
+    // raster effects are measured with them in `b`.
     let own = if is_container(n) {
         effects::container_outer_effects(Some(symbols.document()), n)
-    } else if vectorcraft_doc::live::is_live(n) {
+    } else if vectorcraft_doc::live::is_live(n) || (stages_art(n) && effects::copies_carry_raster(n)) {
         std::borrow::Cow::Borrowed(effects::outer_effects(n))
     } else {
         std::borrow::Cow::Borrowed(ran.appearance.effects.as_slice())

@@ -13856,8 +13856,9 @@ frame of area type, also when that object is a clipping path, and to a group, a 
 symbol instance.
 An image's own fills and strokes draw only when they carry a visible Convert to Shape or Outline Object effect: Convert
 to Shape sizes its shape from the image's box, Outline Object gives the outline of the image's opaque area, the
-effects after it reshape that shape, and the effects before it are left out. The opaque area is the pixels whose alpha
-is at least 50%. Its outline is traced as Image Trace's Black and White mode traces at threshold 128 (Paths and
+effects after it reshape that shape, and the effects before it are left out. A stroke of an image with a weight of 0
+draws as one of a path does when the Rasterize or SVG filter is listed after that effect. The opaque area is the pixels
+whose alpha is at least 50%. Its outline is traced as Image Trace's Black and White mode traces at threshold 128 (Paths and
 Corners at their defaults, no area left out as noise): the edge follows anti-aliased edges to a fraction of a pixel
 and is fitted with curves. Outline Object gives the image's frame when the image has no transparency (a format
 without alpha, or every pixel at least half opaque), when its pixels can't be read, when the outline would take more
@@ -22684,9 +22685,10 @@ When only Transform effects follow Rasterize in the object's effects of a path, 
 symbol instance, they move the image that Rasterize makes of the art before them. When they make copies, with Random
 on or off, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
 where the object is drawn through other art (for example, with a 3D effect or Vector Halftone), Rasterize makes one
-image of the moved art and all its copies. The same holds where an earlier Transform makes copies that carry the
-raster effects listed before it (for example, Drop Shadow or an SVG filter, Transform with copies, Rasterize,
-Transform), for type, images and symbol instances in perspective, for a symbol instance whose active fill or stroke
+image of the moved art and all its copies. Where an earlier Transform makes copies that carry the raster effects
+listed before it (for example, Drop Shadow or an SVG filter, Transform with copies, Rasterize, Transform), the image
+that is moved holds all those copies with their raster effects. Rasterize also makes one image of the moved art for
+type, images and symbol instances in perspective, for a symbol instance whose active fill or stroke
 has a Rasterize effect of its own, and for type whose frame has effects, a brush, transparency, more than one fill
 or stroke, or a hidden one. The Transform effects turn and scale type about the box of its letters and its painted
 frame, without its inline graphics. Where the image is moved as described here, what a raster effect of the object's
@@ -22703,16 +22705,22 @@ effects before its own. Each image can have up to 1,001 places, and the fills an
 outline of the rest of the art, as one area. One past the limits keeps as many of its later images as fit in what the
 earlier fills and strokes leave. One with none that fits is drawn as an image of its moved art, and so is
 each fill and stroke of an object that has a live-effect plug-in, has Outline Stroke on the object or on a fill, or
-has more than one fill or stroke that its own Transform effect copies. A stroke's own Feather, Inner Glow and
-`clippingMask` cut its image to the outline of the stroke with its arrowheads or of its brush art, and the image moves
-with that outline.
+has more than one fill or stroke that its own Transform effect copies. When a Transform before Rasterize in the
+effects of a fill or stroke makes copies that each carry the raster effects listed before it, such as Drop Shadow, the
+image that is moved holds the copies with those effects. Without such effects, a fill or stroke with a gradient,
+arrowheads, an opacity below 100 or the even-odd fill rule is also drawn as an image of its moved art when such a
+Transform makes copies. The same goes for one with Transform Patterns or Scale Strokes & Effects on in a Transform before
+Rasterize, and for a stroke whose copies carry raster effects and that has a Feather, an Inner Glow or `clippingMask` of its own. A stroke's own Feather,
+Inner Glow and `clippingMask` cut its image to the outline of the stroke with its arrowheads or of its brush art, and
+the image moves with that outline.
 After Rasterize on white without `clippingMask`, Feather and Inner Glow follow the edges of the image.
 When Feather, Inner Glow or a second Rasterize with `clippingMask` is listed after a Transform that moves the image of
 an earlier Rasterize in the stroke's effects, and all three are visible, no image is placed, and the stroke's raster
 effects apply to the moved art. A fill's or stroke's own Rasterize on type, an image, a symbol instance, a group or a layer makes its image of the
 moved art.
 Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
-only visible raster effect in the object's own list and the image is within the size limits above.
+only visible raster effect in the object's own list, other than those that the copies in the image carry, and the image
+is within the size limits above.
 The group leaves out a copy that a Transform flattens to a line or a point, such as with `scaleH: 0`; when one place
 is left, the result is that place's image, without a group around it. With `clippingMask`, the image in each place is in a clip group of its own
 with the art's outline, also when one place is left. An image that keeps spot inks is a group of images in each
@@ -22731,8 +22739,7 @@ place, the painted frame or path of type included, count toward the same limits 
 the instance, those in an inline graphic count with the images around its type, and those in the file of a placed
 document count with the images around the placed document. There too, as many of the later images as fit are placed.
 When the copied art can't be painted as one path, as with both a fill and a stroke, each copy is an object of its own
-in that image, and the later Transform effects place the image the same way. With Transform Patterns or Scale Strokes
-& Effects on, Rasterize makes one image of all the copies. The number of anchors in its art does not limit how often
+in that image, and the later Transform effects place the image the same way. The number of anchors in its art does not limit how often
 an image is placed, but the copies stop before one would reach past 1,000,000,000 pt from the origin. Copies of the art
 stop there too, and at 2,000,000 anchors in all; the rest are left out. After a Rasterize with a transparent background,
 Feather, Inner Glow and `clippingMask` follow the outline of the art in the
