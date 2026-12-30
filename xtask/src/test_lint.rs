@@ -1616,20 +1616,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let alternate_modules = alternate_modules(&overrides, sources.iter().map(|(p, s)| (p.as_str(), s.as_str())));
         let (helpers, limits) = (asserting_helpers(&sources), short_limit::limits(&sources));
         let manifests = undeclared_read::Manifests::of(&files, &read_work);
-        let ctx = Ctx {
-            helpers,
-            ci_env,
-            module_cfgs,
-            alternate_modules,
-            sections,
-            params,
-            threads,
-            messages,
-            short_crates,
-            manifests,
-            limits,
-            lints_off,
-        };
+        let ctx =
+            Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, limits, lints_off };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
         hits.extend(dev_dependency::all(&sources, &ctx.module_cfgs, &read_work));
@@ -1746,7 +1734,8 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let (helpers, lints_off) = (asserting_helpers(&beside), lints_off.clone());
     let manifests = undeclared_read::Manifests::of(files, &read_work);
     let limits = short_limit::limits(&beside);
-    let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, limits, lints_off };
+    let ctx =
+        Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, limits, lints_off };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off, moves from report-only to failing, or gains a `plugin-time` hit.
     // The files that code moved out of can be gone from the work tree.
