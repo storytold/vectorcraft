@@ -3730,6 +3730,24 @@ fn adjust_first(d: &mut Document, n: &mut Node, out: &mut Vec<Listed>, raster: &
     Some(true)
 }
 
+/// Give the shown objects in `n` the colors that their own color adjustments make ([`adjust_first`]), those
+/// inside an object before its own. Symbol instances keep theirs, which their art takes when it expands.
+/// `None` when the result does not fit in the budget.
+fn adjust_members(d: &mut Document, n: &mut Node, raster: &mut RasterBudget) -> Option<()> {
+    fn adjusts(n: &Node) -> bool {
+        let own = effects::has_adjustment(n) && !matches!(n.kind, NodeKind::SymbolInstance { .. });
+        n.visible && (own || n.children().into_iter().flatten().any(|c| adjusts(c)))
+    }
+    for member in n.children_mut().into_iter().flatten().filter(|c| adjusts(c)) {
+        let member = Arc::make_mut(member);
+        adjust_members(d, member, raster)?;
+        if effects::has_adjustment(member) {
+            adjust_first(d, member, &mut vec![], raster)?;
+        }
+    }
+    Some(())
+}
+
 /// Apply the adjustments of `n` to `art` when `recolors` is set. Returns an error when the copies
 /// of its images exceed the budget.
 fn recolored_art(d: &mut Document, n: &Node, art: Node, raster: &mut RasterBudget, recolors: bool) -> std::result::Result<Node, OverBudget> {
@@ -3852,6 +3870,11 @@ fn expanded_effects(
         return None;
     };
     if let Some(mut m) = bevel {
+        // The facets of a member keep its adjustments, which a group without any does not apply.
+        if !recolors && adjust_members(d, &mut m, raster).is_none() {
+            leave(d, out, raster);
+            return None;
+        }
         let mut seen = std::collections::HashSet::from([id, NodeId(0)]);
         let inside = m.knocks_out(raster.knocked_out);
         for c in m.children_mut().into_iter().flatten() {
