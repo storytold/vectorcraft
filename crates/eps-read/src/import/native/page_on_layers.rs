@@ -170,12 +170,14 @@ fn left_empty(own: &[Arc<Node>], now: &[Arc<Node>], non_printing: bool) -> bool 
         n.children().map_or(&[], Vec::as_slice)
     }
     layers(own).zip(layers(now)).any(|(own, now)| {
-        if undrawn(own, non_printing) {
-            holds_art(own) && !holds_art(now)
-        } else {
-            left_empty(inside(own), inside(now), non_printing_in(own, non_printing))
-        }
+        if undrawn(own, non_printing) { emptied(own, now) } else { left_empty(inside(own), inside(now), non_printing_in(own, non_printing)) }
     })
+}
+
+/// Did the layer `own` or a sublayer of it have art, and has none in `now`, the same layer with other art?
+fn emptied(own: &Node, now: &Node) -> bool {
+    let sublayers = |n: &Node| n.children().into_iter().flatten().filter(|c| c.is_layer()).cloned().collect::<Vec<_>>();
+    holds_art(own) && !holds_art(now) || sublayers(own).iter().zip(&sublayers(now)).any(|(own, now)| emptied(own, now))
 }
 
 /// Does the layer `n` or a sublayer of it hold an object?
@@ -714,6 +716,22 @@ mod tests {
             let name = name.as_str();
             assert_eq!(names, [Some(name), None, Some("Page piece"), repeats.then_some(name)], "{} bytes", name.len());
         }
+    }
+
+    /// A hidden layer counts as left empty when one of its sublayers has lost its art, though another has art.
+    #[test]
+    fn a_hidden_layer_with_one_empty_sublayer_is_left_empty() {
+        let layer = |name: &str, children: Vec<Arc<Node>>| {
+            let mut layer = Node::layer(NodeId(1), name, vectorcraft_doc::LayerColor::Preset(0));
+            layer.visible = name != "Hidden";
+            *layer.children_mut().unwrap() = children;
+            Arc::new(layer)
+        };
+        let art = || vec![Arc::new(Node::group(NodeId(2), vec![]))];
+        let hidden = |second| [layer("Hidden", vec![layer("A", art()), layer("B", second)])];
+        assert!(left_empty(&hidden(art()), &hidden(vec![]), false));
+        assert!(!left_empty(&hidden(art()), &hidden(art()), false));
+        assert!(!left_empty(&hidden(vec![]), &hidden(vec![]), false), "a sublayer that never had art");
     }
 
     /// The pieces that each page draws of an object form a group of their own.

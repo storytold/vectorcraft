@@ -1163,8 +1163,9 @@ fn read_pages(
         }
         doc.layers.push(Arc::new(layer));
     }
-    // The layers of a `.ai` are the editor's: a blank page adds none to them.
-    if doc.layers.iter().any(|l| !blank_pages.contains(&l.id)) {
+    // The layers of a `.ai` are the editor's: a blank page adds none to them. Without them each page has its
+    // own.
+    if route && doc.layers.iter().any(|l| !blank_pages.contains(&l.id)) {
         doc.layers.retain(|l| !blank_pages.contains(&l.id));
     }
     if full {

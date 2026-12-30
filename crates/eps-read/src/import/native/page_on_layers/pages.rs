@@ -49,13 +49,16 @@ struct PagesArt {
     drawn: Vec<Vec<Arc<Node>>>,
     /// The layers that the pages don't draw.
     undrawn_layers: Vec<Arc<Node>>,
+    /// How many objects have been put on a page.
+    placed: usize,
 }
 
 impl PagesArt {
     /// The art of `layers`, on pages with the boxes `pages`. `None` when a layer that shows has a look of
-    /// its own, or holds one that doesn't show.
+    /// its own, or holds one that doesn't show, or when there are more than [`MAX_PAIRS`] pairs of an object
+    /// and a page.
     fn of(layers: &[Arc<Node>], pages: &[Rect]) -> Option<Self> {
-        let mut art = Self { drawn: vec![vec![]; pages.len()], undrawn_layers: vec![] };
+        let mut art = Self { drawn: vec![vec![]; pages.len()], undrawn_layers: vec![], placed: 0 };
         for layer in layers.iter().filter(|l| holds_art(l)) {
             if undrawn(layer, false) {
                 art.undrawn_layers.push(layer.clone());
@@ -74,6 +77,10 @@ impl PagesArt {
         let mut on = 0;
         for child in layer.children().into_iter().flatten() {
             if !child.is_layer() {
+                self.placed += 1;
+                if self.placed.saturating_mul(pages.len()) > MAX_PAIRS {
+                    return None;
+                }
                 if let Some(page) = child.visual_bounds().and_then(|r| page_with_most(pages, r)) {
                     on = page;
                 }
@@ -117,6 +124,23 @@ fn too_many_page_visits(objects: &[Object], pages: usize) -> bool {
     visits.saturating_mul(pages) > MAX_PAIRS
 }
 
+/// What is left for matching the pages: pairs of objects, and text searches counted as by [`searched`].
+struct Budget {
+    pairs: usize,
+    searched: usize,
+}
+
+impl Budget {
+    /// Takes what matching `art` with `objects` needs. `None`, with nothing taken, when that is more than is
+    /// left or more pairs than [`in_order`] matches.
+    fn take(&mut self, art: &[Object], objects: &[Object]) -> Option<()> {
+        let pairs = art.len().checked_mul(objects.len()).filter(|n| *n <= MAX_PAIRS)?;
+        let left = (self.pairs.checked_sub(pairs)?, self.searched.checked_sub(searched(art, objects))?);
+        (self.pairs, self.searched) = left;
+        Some(())
+    }
+}
+
 /// Put the art of `visible` on the layers of `data`, whose artboards `to_pages` move to the pages of
 /// `visible`, one for each. `texts`: the text document of that data. The art of a page over a quarter of
 /// which doesn't lie on the objects of the layers there comes in on a layer named for the page, over the
@@ -126,14 +150,14 @@ fn too_many_page_visits(objects: &[Object], pages: usize) -> bool {
 /// work limit for all pages together is exceeded.
 pub(super) fn put_pages_on_layers(visible: &mut Document, data: &Structure, texts: Option<&Texts>, to_pages: &[Affine]) -> Option<OnLayers> {
     let pages: Vec<Rect> = visible.artboards.iter().map(|a| a.rect).collect();
-    let PagesArt { drawn, undrawn_layers } = PagesArt::of(&visible.layers, &pages)?;
+    let PagesArt { drawn, undrawn_layers, .. } = PagesArt::of(&visible.layers, &pages)?;
     let (entries, objects) = layers_read(data, texts, Affine::IDENTITY, false);
     if too_many_page_visits(&objects, pages.len()) {
         return None;
     }
     let mut pieces: Vec<Pieces> = objects.iter().map(|_| vec![]).collect();
     let mut unmatched = vec![];
-    let (mut pairs_left, mut search_left) = (MAX_PAGE_PAIRS, MAX_SEARCHED);
+    let mut budget = Budget { pairs: MAX_PAGE_PAIRS, searched: MAX_SEARCHED };
     for (i, ((art, to_page), board)) in drawn.into_iter().zip(to_pages).zip(&data.doc.artboards).enumerate() {
         if art.is_empty() {
             continue;
@@ -141,12 +165,7 @@ pub(super) fn put_pages_on_layers(visible: &mut Document, data: &Structure, text
         let (at, near): (Vec<usize>, Vec<Object>) =
             objects.iter().enumerate().filter(|(_, o)| may_reach(o, board.rect)).map(|(k, o)| (k, moved(o, *to_page))).unzip();
         let of_page: Vec<Object> = art.iter().map(|n| object_of(n, &|n| n.visual_bounds(), &mut |_| None, false)).collect();
-        let left = pairs_left.checked_sub(of_page.len().saturating_mul(near.len())).zip(search_left.checked_sub(searched(&of_page, &near)));
-        let matched = left.and_then(|left| {
-            (pairs_left, search_left) = left;
-            in_order(&of_page, &near)
-        });
-        let Some(matched) = matched else {
+        let Some(matched) = budget.take(&of_page, &near).and_then(|()| in_order(&of_page, &near)) else {
             unmatched.push((i, art));
             continue;
         };
@@ -227,6 +246,28 @@ mod tests {
         let mut layer = Node::layer(NodeId(1), name, LayerColor::Preset(0));
         *layer.children_mut().unwrap() = art;
         Arc::new(layer)
+    }
+
+    /// Objects are put on pages up to a limit on the pairs of an object and a page.
+    #[test]
+    fn too_many_objects_for_the_pages_are_not_placed() {
+        let pages = vec![Rect::ZERO; MAX_PAIRS / 16];
+        assert!(PagesArt::of(&[layer("Art", 16)], &pages).is_some());
+        assert!(PagesArt::of(&[layer("Art", 17)], &pages).is_none());
+    }
+
+    /// A page with too many pairs to match takes nothing from what is left for the others.
+    #[test]
+    fn a_page_that_isnt_matched_takes_nothing_from_the_budget() {
+        let objects = |n: usize| (0..n).map(|_| Object::default()).collect::<Vec<_>>();
+        let mut budget = Budget { pairs: 8 * MAX_PAIRS, searched: 0 };
+        assert!(budget.take(&objects(4001), &objects(4000)).is_none());
+        assert_eq!(budget.pairs, 8 * MAX_PAIRS);
+        assert!(budget.take(&objects(40), &objects(50)).is_some());
+        assert_eq!(budget.pairs, 8 * MAX_PAIRS - 2000);
+        budget.pairs = 1999;
+        assert!(budget.take(&objects(40), &objects(50)).is_none());
+        assert_eq!(budget.pairs, 1999);
     }
 
     /// An object without bounds follows the preceding object onto its page.

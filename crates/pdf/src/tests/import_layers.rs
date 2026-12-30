@@ -1402,7 +1402,7 @@ fn ai_page(content: &str) -> PdfPage {
 }
 
 /// #951: a blank page of a `.ai` adds no layer to those of the file, whether they show or not. A `.ai` whose
-/// pages are all blank and a plain PDF have a layer for each blank page.
+/// pages are all blank or that opens without its layers, and a plain PDF, have a layer for each blank page.
 #[test]
 fn a_blank_page_of_an_ai_file_adds_no_layer() {
     for (config, visible) in [("", true), ("/OFF [{A}]", false)] {
@@ -1415,7 +1415,11 @@ fn a_blank_page_of_an_ai_file_adds_no_layer() {
         assert_eq!((names(&ai), ai.artboards.len()), (vec!["Shapes".to_string()], 3), "{config}");
         assert_eq!((ai.layers[0].visible, colors(&ai.layers[0]).len()), (visible, 2), "{config}");
 
-        assert_eq!(names(&open(&[ai_page(""), ai_page(""), ai_page("")])), ["Page 1", "Page 2", "Page 3"]);
+        let pages = ["Page 1", "Page 2", "Page 3"];
+        assert_eq!(names(&open(&[ai_page(""), ai_page(""), ai_page("")])), pages);
+        let bytes = pdf_with_catalog(&[art(ai_page(content)), ai_page(""), ai_page("")], &[&objs[0], &objs[1]], &catalog, None);
+        let without_layers = ImportOptions { layers: false, ..Default::default() };
+        assert_eq!(names(&import_with_report(&bytes, &without_layers).unwrap().document), pages, "{config}");
         let plain = |content: &str| PdfPage::new(100.0, 100.0, content);
         assert_eq!(names(&open(&[art(plain(content)), plain(""), art(plain(content))])), ["Shapes", "Page 2"], "{config}");
     }
