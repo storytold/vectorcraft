@@ -208,6 +208,9 @@ fn a_document_being_read_keeps_its_place_when_the_list_is_cleared() {
 /// open use the fonts of their folders.
 #[test]
 fn a_font_that_arrived_while_the_document_was_closed_is_used() {
+    if !crate::tests::in_own_process("tests::closed_documents::a_font_that_arrived_while_the_document_was_closed_is_used") {
+        return;
+    }
     let folder = vectorcraft_testkit::TempDir::new("closed-fonts");
     let path = folder.join("type.vectorcraft").to_string_lossy().into_owned();
     let family = "Beside Closed Sans";

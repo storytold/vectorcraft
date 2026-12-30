@@ -169,6 +169,9 @@ mod tests {
     /// trimmed; clearing it takes the folder out again.
     #[test]
     fn the_additional_fonts_folder_joins_the_font_scan() {
+        if !crate::tests::in_own_process("cmd::fonts::tests::the_additional_fonts_folder_joins_the_font_scan") {
+            return;
+        }
         let mut s = Session::new();
         let dir = std::env::temp_dir().join("vectorcraft-fonts-folder-pref");
         s.execute("prefs.set", &json!({"key": "fontsFolder", "value": format!("  {}  ", dir.display())})).unwrap();

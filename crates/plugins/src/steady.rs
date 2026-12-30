@@ -1,6 +1,43 @@
 //! Holding the installed plug-ins and the deferred stages' results steady while a test counts what
 //! a cache keyed on [`crate::registry::revision`] and [`crate::deferred::revision`] keeps: tests run
 //! in parallel, and a count must not include a refresh that another test's install caused.
+//!
+//! Test builds also give the events of tools and event handlers more time ([`EVENT_WALL_TIME_MS`]).
+
+/// The least wall-clock budget above 0 of one tool event or one event handler in a test build, in
+/// milliseconds. The app's budgets ([`crate::tool::WALL_TIME_MS`],
+/// [`crate::events::EVENT_WALL_TIME_MS`]) can pass on a machine that also compiles or runs other
+/// tests. A plug-in that never returns still ends with its instruction budget.
+pub const EVENT_WALL_TIME_MS: u64 = 60_000;
+
+/// The time an event with a budget of `wall_time_ms` gets in a test build: at least
+/// [`EVENT_WALL_TIME_MS`], and none for a budget of 0, with which a test runs out of time.
+pub(crate) fn event_wall_time_ms(wall_time_ms: u64) -> u64 {
+    if wall_time_ms == 0 { 0 } else { wall_time_ms.max(EVENT_WALL_TIME_MS) }
+}
+
+std::thread_local! {
+    /// How far [`with_time_passed`] has moved the clock of this thread's runs, in milliseconds.
+    static TIME_PASSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Calls `f` with each plug-in run on this thread `ms` milliseconds older than it is when its time
+/// budget is checked, as on a machine that is busy with something else.
+pub fn with_time_passed<R>(ms: u64, f: impl FnOnce() -> R) -> R {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TIME_PASSED.with(|t| t.set(self.0));
+        }
+    }
+    let _restore = Restore(TIME_PASSED.with(|t| t.replace(ms)));
+    f()
+}
+
+/// The time [`with_time_passed`] adds to the runs on this thread.
+pub(crate) fn time_passed() -> std::time::Duration {
+    std::time::Duration::from_millis(TIME_PASSED.with(std::cell::Cell::get))
+}
 
 /// Who holds [`SteadyPlugins`] and who changes the revisions ([`plugin_change`]), guarded by
 /// [`steadiness`] and signaled through [`STEADINESS_CHANGED`].

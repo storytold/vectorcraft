@@ -221,6 +221,11 @@ fn an_ai_save_keeps_the_graph_values_of_its_data_sets() {
 fn a_document_folder_face_does_not_discard_an_imported_subset() {
     use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
 
+    // A package that a test beside this one makes keeps the fonts registered for any document, and
+    // the fonts change for every session of the process when it lets go of them.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::a_document_folder_face_does_not_discard_an_imported_subset") {
+        return;
+    }
     let family = "Import Folder Precedence";
     let postscript = "ImportFolderPrecedence-Regular";
     let outline = kurbo::Shape::to_path(&kurbo::Rect::new(20.0, 0.0, 300.0, 650.0), 0.1);
@@ -233,7 +238,6 @@ fn a_document_folder_face_does_not_discard_an_imported_subset() {
     // without its PDF part.
     let art = Some([0.0, 0.0, 100.0, 100.0]);
     let file = carried_font_pdf(CARRIED_FONT_TEXT, art, &typed_document(postscript), &build(postscript, &['H', 'i']), &"400 ".repeat(95), postscript);
-    let _fonts = crate::adding_fonts();
     let dir = vectorcraft_testkit::temp_dir("import-font-folder-precedence");
     let db = FontDb::global();
     // Open documents count their font users from 1.
@@ -889,6 +893,10 @@ fn a_threaded_story_in_a_font_the_file_carries_flows_and_stays_in_it() {
 fn a_document_folder_font_does_not_replace_a_threads_embedded_font() {
     use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
 
+    // Its font is registered for a document, as in the test above of a font in the document's folder.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::a_document_folder_font_does_not_replace_a_threads_embedded_font") {
+        return;
+    }
     let family = "Thread Folder Precedence Fixture";
     let story = "wide letters fill the frame ".repeat(6);
     let (mut expected, a, b) = thread_with_named_carried_font(&story, family);
@@ -901,7 +909,6 @@ fn a_document_folder_font_does_not_replace_a_threads_embedded_font() {
     let info = FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
     let outline = kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 0.0, 250.0, 700.0), 0.1);
     std::fs::write(&path, build_file_font(&info, &[FileGlyph { ch: 'x', outline, advance: 300.0 }]).unwrap()).unwrap();
-    let _fonts = crate::adding_fonts();
     let db = FontDb::global();
     // Open documents count their font users from 1.
     let user = u64::MAX;

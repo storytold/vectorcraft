@@ -95,6 +95,9 @@ fn package_copies_distinct_font_versions_with_the_same_file_name() {
     use vectorcraft_doc::{NodeId, NodeKind};
     use vectorcraft_text::test_fonts::named_copy;
 
+    if !super::in_own_process("tests::package::package_copies_distinct_font_versions_with_the_same_file_name") {
+        return;
+    }
     let dir = Folder::new("package-font-versions");
     let mut s = session();
     let family = "Package Versioned Sans";
@@ -138,6 +141,9 @@ fn package_copies_the_font_used_only_in_a_graph_design() {
     use std::sync::Arc;
     use vectorcraft_doc::{CharStyle, GraphDesign, Node, NodeId, NodeKind, TextObject};
 
+    if !super::in_own_process("tests::package::package_copies_the_font_used_only_in_a_graph_design") {
+        return;
+    }
     let dir = Folder::new("package-graph-font");
     let family = "Package Graph Label Sans";
     let bytes = vectorcraft_text::test_fonts::named_copy(false, (family, "Regular", "Version 1.000", "PackageGraphLabelSans-Regular")).unwrap();
