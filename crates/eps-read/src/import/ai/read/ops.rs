@@ -1,5 +1,5 @@
 use super::compound_looks::PartLook;
-use super::containers::{close, drop_waiting_blends, drop_waiting_blends_in_last, look_of, with_parts};
+use super::containers::{close, depth, drop_waiting_blends, drop_waiting_blends_in_last, look_of, with_parts};
 use super::directives::masks_with_text_slot;
 use super::document::{drawn_as, slot_of};
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, last_kept, legacy_data_end};
@@ -1368,7 +1368,8 @@ impl<'a> Reader<'a> {
         // A look with type of its own can't be kept aside, as its type is filled in where the look is, nor
         // can one that the looks of the objects in it can't be put back in or that there is no room for
         // ([`takes_room`]): it stays in the object's place, and the note counts it.
-        let look_stays = waits && (holds_type(look) || masks_with_text_slot(look, 0) || !takes_room(look, &self.masked_looks, &mut self.looks_room));
+        let look_stays = waits
+            && (holds_type(look) || masks_with_text_slot(look, 0) || !takes_room(look, &self.masked_looks, &mut self.looks_room, &self.alpha_masked));
         self.drawn_looks += usize::from(look_stays && hidden);
         let appearance = appearance.filter(|_| !look_stays);
         slots_before_look(f.children.get_mut(at_look..at).unwrap_or_default(), (!hidden).then_some(&mut self.kept_type));
@@ -1408,7 +1409,7 @@ impl<'a> Reader<'a> {
                 && crate::import::ai::envelope::warps(&appearance)
                 && self.warped_type.len() < self.node_room.most
             {
-                let mut saved = with_looks_in_room(look.clone(), &self.masked_looks, &mut self.looks_room);
+                let mut saved = with_looks_in_room(look.clone(), &self.masked_looks, &mut self.looks_room, &self.alpha_masked);
                 // When the object itself is on `%_` lines, every child of its look is too, so the
                 // look's own copies can't be told apart from the rest.
                 if !hidden {
@@ -1431,12 +1432,12 @@ impl<'a> Reader<'a> {
             self.masked_looks.remove(&object.id);
             let (copies, states) = ((&self.hidden_ids, &self.kept_type), (&self.own_states, &self.joined_hidden));
             if waits {
-                let look = waiting_look(&look, &object, (!hidden).then_some(copies), states, &self.masked_looks);
+                let look = waiting_look(&look, &object, (!hidden).then_some(copies), states, &self.masked_looks, &self.alpha_masked);
                 self.masked_looks.insert(object.id, look);
             }
             style_drawn_envelope(&mut self.envelopes_drawn, &object);
             self.part_looks.extend(part_waits.then(|| {
-                let look = waiting_look(&look, &object, Some(copies), states, &std::collections::BTreeMap::new());
+                let look = waiting_look(&look, &object, Some(copies), states, &std::collections::BTreeMap::new(), &self.alpha_masked);
                 (object.id, PartLook { look, boxes: left_out.into_iter().collect() })
             }));
             // Now the object itself, not a copy an enclosing look's `strip` would remove, and so is
@@ -1460,9 +1461,11 @@ impl<'a> Reader<'a> {
         }
         let Some(mut object) = f.children.pop() else { return };
         self.drop_styled_blends((!is_text).then_some(&mut object), hidden);
+        let nesting = self.nesting();
         let Some(f) = self.frames.last_mut() else { return };
         // The look stands for an object other than type, which goes.
         f.wraps.forget_from(f.children.len() + usize::from(is_text));
+        let clips = f.clips.last() == Some(&f.children.len());
         let Some(look) = f.children.last_mut() else { return };
         // As in [`Self::skip_if`].
         self.skipped += usize::from(look.visible || object.visible || in_compound);
@@ -1497,7 +1500,12 @@ impl<'a> Reader<'a> {
             // As many wait as there are checks left, those that later take none among them.
             let dashed = dashed.filter(|(_, brushed)| check_left_for(&self.dashed_type, *brushed, self.dash_checks));
             self.dashed_type.extend(dashed.and_then(|(ap, brushed)| dashed_look(&object, look, ap, type_copies, style, brushed)));
-            if empty || (look.opacity >= 1.0 && look.blend == BlendMode::Normal && !look.isolate && !look.knockout_shape) {
+            // Type used as a clipping path keeps its own mask. When the clipping group has no path,
+            // the last type can clip if its look and type do not need to composite together.
+            // The mask also stays on the type if sharing it exceeds the depth limit.
+            let mask = mask_for_look(look, &object, &self.alpha_masked)
+                .filter(|m| !m.disabled && !empty && !clips && nesting + 1 + depth(look).max(depth(&m.art)) <= vectorcraft_doc::MAX_DEPTH);
+            if empty || (is_opaque(look) && mask.is_none()) {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                     (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
                 if empty && let Some(at) = f.children.len().checked_sub(1) {
@@ -1506,29 +1514,19 @@ impl<'a> Reader<'a> {
                 f.children.push(object);
                 return;
             }
-            // The look and the type go into a group that has the transparency.
-            let Some(mut look) = f.children.pop() else { return };
-            let state = (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
-            (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape) = (1.0, BlendMode::Normal, false, Knockout::Neutral, false);
-            let (visible, locked, slot) = (object.visible, object.locked, object.id);
-            (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
-                (1.0, BlendMode::Normal, false, Knockout::Neutral, false);
-            // The group has the hidden state and the lock, not the look or the type in it.
-            (look.visible, look.locked) = (true, false);
-            object.visible = true;
-            object.locked = false;
-            let mut group = Node::group(self.doc.alloc_id(), vec![Arc::new(look), Arc::new(object)]);
-            (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape) = state;
-            group.visible = visible;
-            group.locked = locked;
+            let Some(look) = f.children.pop() else { return };
+            let slot = object.id;
+            let group = look_and_type(self.doc.alloc_id(), look, object, mask);
             self.text_looks.insert(group.id, slot);
+            // The group shows as the type does, by the type's own state too.
+            let own = self.own_states.get(&slot).map(|own| (group.id, *own));
+            self.own_states.extend(own);
             if let Some(f) = self.frames.last_mut() {
                 f.children.push(group);
                 f.wraps.unplace(f.children.len());
             }
             return;
         }
-        take_group_mask(look, &mut object);
         if let Some(st) = self.styles.get(&style) {
             hide_copies(look, &object, &st.effects, &self.own_states, &self.joined_hidden);
         }
@@ -1541,7 +1539,7 @@ impl<'a> Reader<'a> {
         stand_for(look, &object);
         look.name = name;
         super::perspective::take_plane(look, &object);
-        take_image_mask(look, &object, &self.alpha_masked);
+        take_object_mask(look, &object, &self.alpha_masked);
         if hidden {
             // One that stays in an opacity mask is counted already.
             if !look_stays {
@@ -1660,17 +1658,34 @@ fn type_beside(look: &Node, type_copies: usize, room: &mut usize) -> Vec<NodeId>
     beside
 }
 
-/// The own opacity mask of group `object` can be written on the group and on nothing in its drawn look
-/// `look`, which then takes it.
-fn take_group_mask(look: &mut Node, object: &mut Node) {
-    if matches!(object.kind, NodeKind::Group { .. }) && object.extras().mask.is_some() && !masked(look, 0) {
-        look.extras_mut().mask = object.extras_mut().mask.take();
+/// Groups the look and the type under any shared mask. The group takes the type's visibility and lock.
+/// When the look has transparency, the group takes its compositing settings. Otherwise both members
+/// keep the look's knockout setting.
+fn look_and_type(id: NodeId, mut look: Node, mut object: Node, mask: Option<Box<vectorcraft_doc::OpacityMask>>) -> Node {
+    let defaults = (1.0, BlendMode::Normal, false, Knockout::Neutral, false);
+    let state = if is_opaque(&look) {
+        (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
+            (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
+        defaults
+    } else {
+        let state = (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
+        (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape) = defaults;
+        (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) = defaults;
+        state
+    };
+    if mask.is_some() {
+        object.extras_mut().mask = None;
     }
-}
-
-/// Does `n` or anything in it have an opacity mask? Deeper than [`MAX_DEPTH`] counts as yes.
-fn masked(n: &Node, depth: usize) -> bool {
-    depth > MAX_DEPTH || n.extras().mask.is_some() || n.children().into_iter().flatten().any(|c| masked(c, depth + 1))
+    let (visible, locked) = (object.visible, object.locked);
+    (look.visible, look.locked) = (true, false);
+    (object.visible, object.locked) = (true, false);
+    let mut group = Node::group(id, vec![Arc::new(look), Arc::new(object)]);
+    (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape) = state;
+    (group.visible, group.locked) = (visible, locked);
+    if mask.is_some() {
+        group.extras_mut().mask = mask;
+    }
+    group
 }
 
 /// Does the drawn look `n` have an opacity mask that is on, on itself or on something in it that
@@ -1828,17 +1843,30 @@ pub(crate) fn take_attributes(look: &mut Node, object: &Node) {
     }
 }
 
-/// The opacity mask of an image `object` goes to its drawn look unless the look has its own written
-/// mask or enabled written masks cover all its pieces. Alpha channels are handled separately
-/// ([`written_mask`]).
-fn take_image_mask(look: &mut Node, object: &Node, alpha_masked: &HashSet<NodeId>) {
-    if !matches!(object.kind, NodeKind::Image(_)) || written_mask(look, alpha_masked).is_some() {
-        return;
-    }
+/// The opacity mask of `object` that its drawn look `look` doesn't have and needs: none when the look has
+/// its own written mask or enabled written masks cover all its pieces. The file can write the mask on the
+/// object alone. Alpha channels are handled separately ([`written_mask`]).
+pub(crate) fn mask_for_look(look: &Node, object: &Node, alpha_masked: &HashSet<NodeId>) -> Option<Box<vectorcraft_doc::OpacityMask>> {
+    let mask = written_mask(object, alpha_masked)?;
     // A look that shows nothing is weighed by what it hides.
     let covers = |hidden: bool| covered_by_written_masks(look, alpha_masked, hidden, 0);
-    let mask = written_mask(object, alpha_masked).filter(|_| covers(false).or_else(|| covers(true)) != Some(true));
-    let Some(mask) = mask.cloned().map(Box::new) else { return };
+    let covered = written_mask(look, alpha_masked).is_some() || covers(false).or_else(|| covers(true)) == Some(true);
+    (!covered).then(|| Box::new(mask.clone()))
+}
+
+/// Whether `n` has default compositing apart from any opacity mask.
+pub(super) fn is_opaque(n: &Node) -> bool {
+    n.opacity >= 1.0 && n.blend == BlendMode::Normal && !n.isolate && !n.knockout_shape
+}
+
+/// The opacity mask of `object` goes to its drawn look where the look needs it ([`mask_for_look`]).
+fn take_object_mask(look: &mut Node, object: &Node, alpha_masked: &HashSet<NodeId>) {
+    let Some(mask) = mask_for_look(look, object, alpha_masked) else { return };
+    put_mask(look, mask, alpha_masked);
+}
+
+/// Apply a written mask to the alpha mask's art when the node has an alpha channel.
+pub(crate) fn put_mask(look: &mut Node, mask: Box<vectorcraft_doc::OpacityMask>, alpha_masked: &HashSet<NodeId>) {
     let own_alpha = alpha_masked.contains(&look.id);
     let mut extras = look.extras_mut();
     match &mut extras.mask {
@@ -1855,15 +1883,15 @@ fn written_mask<'a>(n: &'a Node, alpha_masked: &HashSet<NodeId>) -> Option<&'a v
 }
 
 /// Do enabled [`written_mask`]s cover all that `n` draws, as [`draws_art`] tells it: its own mask, or
-/// those of its members? Hidden members count only with `hidden`, and a clipping path only when it
-/// paints. `None` when nothing draws. Art deeper than [`MAX_DEPTH`] counts as covered.
+/// those of its members? Hidden members and what is at 0% opacity count only with `hidden`, and a
+/// clipping path only when it paints. `None` when nothing draws. Art deeper than [`MAX_DEPTH`] counts as covered.
 fn covered_by_written_masks(n: &Node, alpha_masked: &HashSet<NodeId>, hidden: bool, depth: usize) -> Option<bool> {
     if depth > MAX_DEPTH {
         return Some(true);
     }
     let paints = !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
-        || n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
-    let members = n.children().into_iter().flatten().filter(|c| hidden || c.visible);
+        || n.appearance.items.iter().any(|i| i.visible() && (hidden || i.opacity() > 0.0) && !i.paint().is_none());
+    let members = n.children().into_iter().flatten().filter(|c| hidden || (c.visible && c.opacity > 0.0));
     let covered = members
         .filter_map(|c| covered_by_written_masks(c, alpha_masked, hidden, depth + 1))
         .chain(paints.then_some(false))
@@ -2936,12 +2964,14 @@ fn draws_apart(object: &Node, appearance: &Appearance) -> bool {
 /// isn't itself, but with the text slots kept ([`strip`]), shown as `own` and `joined` say
 /// ([`show_look_members`], after [`hide_copies`]), and with the drawn looks in `waiting` of the objects in
 /// it back in their places. What it holds is taken off the room for such looks first ([`takes_room`]).
+/// `alpha_masked` has the images whose alpha channel is their opacity mask.
 fn waiting_look(
     look: &Node,
     object: &Node,
     copies: Option<(&HashSet<NodeId>, &HashSet<NodeId>)>,
     (own, joined): (&HashMap<NodeId, bool>, &HashSet<NodeId>),
     waiting: &std::collections::BTreeMap<NodeId, Node>,
+    alpha_masked: &HashSet<NodeId>,
 ) -> Node {
     let mut look = look.clone();
     if let Some((hidden, kept_type)) = copies {
@@ -2949,7 +2979,7 @@ fn waiting_look(
     }
     hide_copies(&mut look, object, &object.appearance.effects, own, joined);
     show_look_members(&mut look, own, joined);
-    with_looks_back(look, waiting)
+    with_looks_back(look, waiting, alpha_masked)
 }
 
 /// Can `look`, a drawn look, have the drawn looks in `waiting` of the objects in it back in their places,
@@ -2957,9 +2987,10 @@ fn waiting_look(
 /// it ([`takes_looks`]). What the look holds with them is worked out before any of it is copied, and taken
 /// off `room` ([`Reader::looks_room`]). A look can hold an object in several places, in mask art that
 /// others share, and each has a copy of the object's look, which can hold such art too. A look that is too
-/// large for the room takes what is left, so that no more are gone through.
-pub(super) fn takes_room(look: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, room: &mut usize) -> bool {
-    if *room == 0 || !waiting.is_empty() && !takes_looks(look, waiting, 0) {
+/// large for the room takes what is left, so that no more are gone through. `alpha_masked` has the images
+/// whose alpha channel is their opacity mask.
+pub(super) fn takes_room(look: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, room: &mut usize, alpha_masked: &HashSet<NodeId>) -> bool {
+    if *room == 0 || !waiting.is_empty() && !takes_looks(look, waiting, alpha_masked, 0) {
         return false;
     }
     let left = room.checked_sub(weight_with_looks(look, waiting));
@@ -2970,38 +3001,38 @@ pub(super) fn takes_room(look: &Node, waiting: &std::collections::BTreeMap<NodeI
 /// Can another object take the place of each object with a look in `waiting` that `n` or an opacity mask in
 /// it holds, with what holds the object staying what it is? Not where the object clips its group or is a
 /// part of a compound path ([`crate::import::ai::envelope::can_go`]).
-fn takes_looks(n: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, depth: usize) -> bool {
+fn takes_looks(n: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, alpha_masked: &HashSet<NodeId>, depth: usize) -> bool {
     let goes = |at: usize, c: &Node| crate::import::ai::envelope::can_go(n, at) || !waiting.contains_key(&c.id);
-    n.extras().mask.as_deref().is_none_or(|m| object_takes_looks(&m.art, waiting, depth + 1))
-        && n.children().into_iter().flatten().enumerate().all(|(at, c)| goes(at, c) && object_takes_looks(c, waiting, depth + 1))
+    let takes = |c: &Node| object_takes_looks(c, waiting, alpha_masked, depth + 1);
+    n.extras().mask.as_deref().is_none_or(|m| takes(&m.art)) && n.children().into_iter().flatten().enumerate().all(|(at, c)| goes(at, c) && takes(c))
 }
 
 /// [`takes_looks`] for object `n`, which its look in `waiting` replaces when it has one: only the opacity
 /// mask that the look takes over stays then, as [`LooksBack::object`] has it.
-fn object_takes_looks(n: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, depth: usize) -> bool {
+fn object_takes_looks(n: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, alpha_masked: &HashSet<NodeId>, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return true;
     }
     match waiting.get(&n.id) {
-        Some(look) => crate::import::ai::envelope::mask_for(n, look).is_none_or(|m| object_takes_looks(&m.art, waiting, depth + 1)),
-        None => takes_looks(n, waiting, depth),
+        Some(look) => mask_for_look(look, n, alpha_masked).is_none_or(|m| object_takes_looks(&m.art, waiting, alpha_masked, depth + 1)),
+        None => takes_looks(n, waiting, alpha_masked, depth),
     }
 }
 
 /// `look`, the drawn look of warped type, as [`with_looks_back`] gives it. When its objects can't have
 /// their looks in `waiting` in their places, or there is no `room` for that ([`takes_room`]), it is as it
 /// was read: those objects stay, and are compared where the look comes in.
-fn with_looks_in_room(look: Node, waiting: &std::collections::BTreeMap<NodeId, Node>, room: &mut usize) -> Node {
-    if holds_waiting(&look, waiting, 0) && takes_room(&look, waiting, room) {
-        return with_looks_back(look, waiting);
+fn with_looks_in_room(look: Node, waiting: &std::collections::BTreeMap<NodeId, Node>, room: &mut usize, alpha_masked: &HashSet<NodeId>) -> Node {
+    if holds_waiting(&look, waiting, 0) && takes_room(&look, waiting, room, alpha_masked) {
+        return with_looks_back(look, waiting, alpha_masked);
     }
     look
 }
 
 /// `look`, the drawn look of an object, with the drawn looks in `waiting` of the objects in it back in
 /// their places ([`Reader::masked_looks`]).
-fn with_looks_back(look: Node, waiting: &std::collections::BTreeMap<NodeId, Node>) -> Node {
-    LooksBack { waiting, done: HashMap::new() }.within(&look, 0).unwrap_or(look)
+fn with_looks_back(look: Node, waiting: &std::collections::BTreeMap<NodeId, Node>, alpha_masked: &HashSet<NodeId>) -> Node {
+    LooksBack { waiting, alpha_masked, done: HashMap::new() }.within(&look, 0).unwrap_or(look)
 }
 
 /// Is any object that `n` or an opacity mask in it holds in `waiting`?
@@ -3015,6 +3046,8 @@ fn holds_waiting(n: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, d
 struct LooksBack<'a> {
     /// The looks, by the objects' ids.
     waiting: &'a std::collections::BTreeMap<NodeId, Node>,
+    /// The images whose alpha channel is their opacity mask.
+    alpha_masked: &'a HashSet<NodeId>,
     /// The mask art passed so far by its address, held so that no other takes it, and what it became
     /// when that is other art.
     done: HashMap<*const Node, (Arc<Node>, Option<Arc<Node>>)>,
@@ -3037,7 +3070,7 @@ impl LooksBack<'_> {
     /// as [`Self::within`] has it when it has no look.
     fn object(&mut self, n: &Node, depth: usize) -> Option<Node> {
         let Some(mut look) = self.waiting.get(&n.id).cloned() else { return self.within(n, depth) };
-        crate::import::ai::envelope::take_place(&mut look, n);
+        crate::import::ai::envelope::take_place(&mut look, n, self.alpha_masked);
         Some(self.within(&look, depth).unwrap_or(look))
     }
 
@@ -6477,7 +6510,7 @@ mod tests {
     fn a_kept_look_holds_the_looks_of_the_objects_in_it() {
         let red = || Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
         let drawn = |id: u64| Node::group(NodeId(id), vec![square(id + 1, red())]);
-        let waiting = std::collections::BTreeMap::from([1, 2, 6].map(|id| (NodeId(id), drawn(10 * id))));
+        let mut waiting = std::collections::BTreeMap::from([1, 2, 6].map(|id| (NodeId(id), drawn(10 * id))));
         let masked_by = |id: u64, art: u64| {
             let mut art = Node::clone(&square(art, red()));
             art.extras_mut().compact_unlinked_mask = true;
@@ -6485,10 +6518,12 @@ mod tests {
             n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
             n
         };
+        // One piece of this look has a mask and the other has none, so the look needs the object's.
+        waiting.get_mut(&NodeId(1)).unwrap().children_mut().unwrap().push(Arc::new(masked_by(12, 13)));
         let mut faded = masked_by(1, 6);
         faded.opacity = 0.5;
         let look = Node::group(NodeId(4), vec![Arc::new(faded), Arc::new(masked_by(3, 2))]);
-        let kept = waiting_look(&look, &square(9, red()), None, (&HashMap::new(), &HashSet::new()), &waiting);
+        let kept = waiting_look(&look, &square(9, red()), None, (&HashMap::new(), &HashSet::new()), &waiting, &HashSet::new());
         assert_eq!(kept.id, NodeId(4));
         assert!(!holds_waiting(&kept, &waiting, 0));
         let [first, second] = kept.children().unwrap().as_slice() else { panic!("{kept:#?}") };
@@ -6500,6 +6535,35 @@ mod tests {
         assert_eq!((second.id, art(second)), (NodeId(3), (NodeId(20), true)));
     }
 
+    /// Type that is hidden by a state of its own stays hidden in the group that it shares with its drawn look
+    /// for its opacity mask, where the hidden object around the group shows what it holds.
+    #[test]
+    fn a_group_for_the_mask_of_hidden_type_keeps_the_types_own_state() {
+        // GUARDS: the group had no state of its own, and the hidden type showed with it.
+        let black = || Paint::solid(vectorcraft_color::Color::BLACK);
+        for own in [Some(false), None] {
+            let mut reader = Reader::new(&[]);
+            reader.open(Kind::Group, false).unwrap();
+            let mut look = Node::group(NodeId(901), vec![square(902, black())]);
+            let mut slot = Node::clone(&square(903, Paint::None));
+            slot.name = Some(format!("{}7:0", super::super::document::TEXT_SLOT));
+            slot.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::clone(&square(904, black())), true)));
+            (look.visible, slot.visible) = (false, false);
+            reader.hidden_ids.insert(slot.id);
+            reader.own_states.extend(own.map(|own| (slot.id, own)));
+            reader.frames.last_mut().unwrap().children = vec![look, slot];
+            reader.set_after_object(true);
+            reader.style_marker(&[V::Num(1.0), V::Str(b"Unlisted".to_vec())], false);
+            let held = std::mem::take(&mut reader.frames.last_mut().unwrap().children);
+            let [group] = held.as_slice() else { panic!("{held:#?}") };
+            assert_eq!(group.children().unwrap().iter().map(|n| n.id.0).collect::<Vec<_>>(), [901, 903], "{own:?}");
+            let mut outer = Node::group(NodeId(905), held.into_iter().map(Arc::new).collect());
+            outer.visible = false;
+            show_look_members(&mut outer, &reader.own_states, &reader.joined_hidden);
+            assert_eq!(outer.children().unwrap()[0].visible, own.is_none(), "{own:?}");
+        }
+    }
+
     /// A look kept for an object of a mask whose art isn't on `%_` lines leaves out the objects in it that
     /// are, as they are the objects themselves and not their looks.
     #[test]
@@ -6508,7 +6572,7 @@ mod tests {
         let look = Node::group(NodeId(1), vec![square(2, black()), square(3, black())]);
         let (hidden, none) = (HashSet::from([NodeId(3)]), HashSet::new());
         for (copies, want) in [(Some((&hidden, &none)), vec![2]), (None, vec![2, 3])] {
-            let kept = waiting_look(&look, &square(4, black()), copies, (&HashMap::new(), &none), &Default::default());
+            let kept = waiting_look(&look, &square(4, black()), copies, (&HashMap::new(), &none), &Default::default(), &none);
             assert_eq!(kept.children().unwrap().iter().map(|n| n.id.0).collect::<Vec<_>>(), want);
         }
     }
@@ -6527,7 +6591,7 @@ mod tests {
             let mut object = Node::clone(&hidden(Node::group(NodeId(2), vec![member(30)])));
             let params = serde_json::json!({ "moveH": 10.0, "copies": copies });
             object.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
-            let kept = waiting_look(&look, &object, None, (&HashMap::new(), &HashSet::new()), &Default::default());
+            let kept = waiting_look(&look, &object, None, (&HashMap::new(), &HashSet::new()), &Default::default(), &HashSet::new());
             let shown: Vec<(bool, bool)> = kept.children().unwrap().iter().map(|g| (g.visible, g.children().unwrap()[0].visible)).collect();
             assert_eq!(shown, [(true, copies > 0); 2], "{copies}: {kept:#?}");
         }
@@ -6541,7 +6605,7 @@ mod tests {
         const ROOM: usize = 2_000;
         let black = || Paint::solid(vectorcraft_color::Color::BLACK);
         let mut waiting = std::collections::BTreeMap::new();
-        let (mut room, mut held, mut kept) = (ROOM, 0, vec![]);
+        let (mut room, mut held, mut kept, none) = (ROOM, 0, vec![], HashSet::new());
         let mut inner = square(1, black());
         for id in (10..200).step_by(10) {
             let masked = |id: u64| {
@@ -6552,10 +6616,10 @@ mod tests {
             };
             let look = Node::group(NodeId(id), (1..4).map(|i| masked(id + i)).collect());
             let before = room;
-            if !takes_room(&look, &waiting, &mut room) {
+            if !takes_room(&look, &waiting, &mut room, &none) {
                 break;
             }
-            let look = waiting_look(&look, &inner, None, (&HashMap::new(), &HashSet::new()), &waiting);
+            let look = waiting_look(&look, &inner, None, (&HashMap::new(), &none), &waiting, &none);
             let mut objects = 0;
             vectorcraft_doc::swatches::walk_with_masks(&look, &mut |_| objects += 1);
             assert!(objects <= before - room, "{id}: {objects} objects took {}", before - room);
@@ -6570,14 +6634,14 @@ mod tests {
         assert_eq!(kept.get(..3), Some(&[7, 25, 79][..]), "{kept:?}");
         assert!(held <= ROOM && kept.len() < 7, "{kept:?}");
         assert_eq!(room, 0);
-        assert!(!takes_room(&square(300, black()), &waiting, &mut room));
+        assert!(!takes_room(&square(300, black()), &waiting, &mut room, &none));
 
         // The look of warped type stays as it was read, with the objects in it, when there is no room.
         let look = Node::group(NodeId(400), vec![inner.clone()]);
         let first = |look: &Node| look.children().unwrap()[0].id;
-        assert_eq!(first(&with_looks_in_room(look.clone(), &waiting, &mut room)), inner.id);
+        assert_eq!(first(&with_looks_in_room(look.clone(), &waiting, &mut room, &none)), inner.id);
         let mut plenty = MAX_NODES;
-        assert_eq!(first(&with_looks_in_room(look, &waiting, &mut plenty)), waiting[&inner.id].id);
+        assert_eq!(first(&with_looks_in_room(look, &waiting, &mut plenty, &none)), waiting[&inner.id].id);
     }
 
     /// The look of an object is put back in a look only where another object can take its place. An object
@@ -6587,6 +6651,7 @@ mod tests {
     fn looks_are_not_put_back_where_objects_clip_or_are_parts_of_a_compound_path() {
         let black = || Paint::solid(vectorcraft_color::Color::BLACK);
         let waiting = std::collections::BTreeMap::from([(NodeId(1), Node::group(NodeId(10), vec![square(11, black())]))]);
+        let none = HashSet::new();
         let clipped = |ids: [u64; 2]| NodeKind::Group { children: ids.map(|id| square(id, black())).to_vec(), clip: true };
         let compound = NodeKind::Compound { children: vec![square(1, black()), square(2, black())], rule: FillRule::NonZero };
         for (what, kind, want, holds) in [
@@ -6604,9 +6669,9 @@ mod tests {
                     Node::group(NodeId(5), vec![held])
                 };
                 let mut room = MAX_NODES;
-                assert_eq!(takes_room(&look, &waiting, &mut room), !holds, "{what}, {in_mask}");
+                assert_eq!(takes_room(&look, &waiting, &mut room, &none), !holds, "{what}, {in_mask}");
                 assert_eq!(room == MAX_NODES, holds, "{what}, {in_mask}");
-                let back = with_looks_in_room(look, &waiting, &mut room);
+                let back = with_looks_in_room(look, &waiting, &mut room, &none);
                 let child = &back.children().unwrap()[0];
                 let held = if in_mask { &child.extras().mask.as_ref().unwrap().art } else { child };
                 let ids: Vec<u64> = held.children().unwrap().iter().map(|n| n.id.0).collect();
@@ -6623,7 +6688,7 @@ mod tests {
         for (n, takes) in [(clips(6), true), (masked, false)] {
             let look = Node::group(NodeId(5), vec![Arc::new(n)]);
             let mut room = MAX_NODES;
-            assert_eq!(takes_room(&look, &waiting, &mut room), takes, "{look:#?}");
+            assert_eq!(takes_room(&look, &waiting, &mut room, &none), takes, "{look:#?}");
         }
     }
 
@@ -7796,12 +7861,12 @@ mod tests {
         }
     }
 
-    /// The drawn look kept for an image takes the image's opacity mask unless written masks cover it
-    /// entirely. The look takes the written mask on the image's alpha channel art, if present, and
+    /// The drawn look kept for an object takes the object's opacity mask unless written masks cover it
+    /// entirely. The look takes the written mask on an image's alpha channel art, if present, and
     /// puts it beside its own alpha channel.
     #[test]
-    fn the_look_kept_for_an_image_takes_its_opacity_mask() {
-        // GUARDS: the opacity mask of an image went with it when its drawn look was kept.
+    fn the_look_kept_for_an_object_takes_its_opacity_mask() {
+        // GUARDS: the opacity mask of an object went with it when its drawn look was kept.
         let mask = |id: u64, nested: Option<u64>| {
             let mut mask = vectorcraft_doc::OpacityMask::new(Node::group(NodeId(id), vec![]), true);
             if let Some(nested) = nested {
@@ -7829,6 +7894,10 @@ mod tests {
             n.visible = false;
             Arc::new(n)
         };
+        let clear = |mut n: Node| {
+            n.opacity = 0.0;
+            Arc::new(n)
+        };
         // A masked image beside `other`.
         let beside = |other: Arc<Node>| Node::group(NodeId(1), vec![Arc::new(image(5, mask(30, None))), other]);
         // A masked image under a clipping path with `paint`.
@@ -7842,6 +7911,10 @@ mod tests {
         let black = || Paint::solid(vectorcraft_color::Color::BLACK);
         let mut path = Node::clone(&square(3, Paint::None));
         path.extras_mut().mask = mask(20, None);
+        let mut compound = Node::new(NodeId(4), NodeKind::Compound { children: vec![square(3, Paint::None)], rule: FillRule::NonZero });
+        compound.extras_mut().mask = mask(20, None);
+        let mut group = look_of(square(3, Paint::None));
+        group.extras_mut().mask = mask(20, None);
         // Images 10 and 11 have an alpha channel.
         let alpha_masked = HashSet::from([NodeId(10), NodeId(11)]);
         let cases = [
@@ -7853,10 +7926,17 @@ mod tests {
             ("an alpha channel under a mask", image(10, mask(20, Some(21))), pieces(), (Some(21), None)),
             ("alpha in the look", image(10, mask(20, Some(21))), look_of(Arc::new(image(11, mask(30, None)))), (Some(21), None)),
             ("alpha on the look", image(10, mask(20, Some(21))), image(11, mask(30, None)), (Some(30), Some(21))),
-            ("a path", path, pieces(), (None, None)),
+            ("a path", path.clone(), pieces(), (Some(20), None)),
+            ("a path over a masked piece", path, look_of(Arc::new(image(5, mask(30, None)))), (None, None)),
+            ("a compound path", compound, pieces(), (Some(20), None)),
+            ("a group", group.clone(), pieces(), (Some(20), None)),
+            ("a group with one masked member", group.clone(), two_pieces(None), (Some(20), None)),
+            ("a group over an alpha channel", group.clone(), look_of(Arc::new(image(11, mask(30, None)))), (Some(20), None)),
+            ("a group drawn as an image with an alpha channel", group, image(11, mask(30, None)), (Some(30), Some(20))),
             ("one masked piece", image(4, mask(20, None)), two_pieces(None), (Some(20), None)),
             ("two masked pieces", image(4, mask(20, None)), two_pieces(mask(31, None)), (None, None)),
             ("a masked piece and a hidden one", image(4, mask(20, None)), beside(hidden(image(6, None))), (None, None)),
+            ("a masked piece and one at no opacity", image(4, mask(20, None)), beside(clear(image(6, None))), (None, None)),
             ("a masked piece and a group of a hidden one", image(4, mask(20, None)), beside(Arc::new(look_of(hidden(image(6, None))))), (None, None)),
             ("a hidden piece alone", image(4, mask(20, None)), look_of(hidden(image(6, None))), (Some(20), None)),
             ("a hidden masked piece alone", image(4, mask(20, None)), look_of(hidden(image(6, mask(31, None)))), (None, None)),
@@ -7867,7 +7947,7 @@ mod tests {
             ("a disabled mask on the image", image(4, disabled_mask(20)), pieces(), (Some(20), None)),
         ];
         for (what, object, mut look, want) in cases {
-            take_image_mask(&mut look, &object, &alpha_masked);
+            take_object_mask(&mut look, &object, &alpha_masked);
             let own = look.extras().mask.as_deref().map(|m| &m.art);
             let nested = own.and_then(|art| art.extras().mask.as_deref()).map(|m| m.art.id.0);
             assert_eq!((own.map(|art| art.id.0), nested), want, "{what}");
