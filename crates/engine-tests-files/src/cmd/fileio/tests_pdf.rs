@@ -1558,6 +1558,36 @@ fn a_pdf_preset_refuses_tagged() {
 }
 
 #[test]
+fn an_imported_pdf_preset_drops_tagged_and_a_tagged_export_can_use_it() {
+    let mut s = session(1);
+    let file = json!({"format": "vcpdfpresets", "presets": [{"name": "Mine", "settings": {"tagged": true, "createLayers": true}}]});
+    s.execute("pdf.preset.import", &json!({"data": file.to_string()})).unwrap();
+    assert!(!s.prefs.pdf_presets[0].settings.tagged);
+
+    for tagged in [json!(true), json!(null), json!("yes")] {
+        let saved = json!({"pdfPresets": [{"name": "Mine", "settings": {"tagged": tagged, "createLayers": true}}]});
+        let prefs: vectorcraft_engine::Prefs = serde_json::from_value(saved).unwrap();
+        assert!(!prefs.pdf_presets[0].settings.tagged && prefs.pdf_presets[0].settings.create_layers, "{tagged}");
+    }
+
+    // The settings a query gives can be saved as a preset, which refuses `tagged`.
+    let listed = s.execute("pdf.preset.list", &json!({})).unwrap()["presets"].as_array().unwrap().last().unwrap()["settings"].clone();
+    let queried = s.execute("document.pdfSettings", &json!({"preset": "Mine", "tagged": true})).unwrap()["settings"].clone();
+    for (name, mut settings) in [("Listed", listed), ("Queried", queried)] {
+        assert_eq!(settings["createLayers"], true, "{name}");
+        settings["name"] = json!(name);
+        let saved = s.execute("pdf.preset.save", &settings).unwrap();
+        assert_eq!(saved["settings"].get("tagged"), None, "{name}");
+    }
+
+    for tagged in [true, false] {
+        let params = json!({"preset": "Mine", "tagged": tagged});
+        let expanded = pdf::expand_preset(&s, "document.exportPdf", &params).unwrap();
+        assert_eq!((&expanded["tagged"], &expanded["createLayers"]), (&json!(tagged), &json!(true)));
+    }
+}
+
+#[test]
 fn formats_list_the_pdf_options() {
     let mut s = Session::new();
     let v = s.execute("document.formats", &json!({})).unwrap();

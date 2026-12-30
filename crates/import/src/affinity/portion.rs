@@ -26,7 +26,7 @@ const WORK_MEMORY: u64 = 64;
 const PIXEL_MEMORY: u64 = 8;
 
 /// What the reader calls the limits that grow with the chunks and that it refuses a document for.
-const REFUSED_FOR: [&str; 8] = [
+const REFUSED_FOR: [&str; 9] = [
     "archive entry too large",
     "document too large",
     "too many archive entries",
@@ -35,6 +35,7 @@ const REFUSED_FOR: [&str; 8] = [
     "too many values in the document stream",
     "too many layers",
     "too much shared geometry or page data",
+    "embedded images beyond the pixels one document may hold",
 ];
 /// What the reader says of an embedded document it refused for one of the limits in [`REFUSED_FOR`], up to the
 /// name of the limit.
@@ -324,9 +325,11 @@ mod tests {
     fn an_embedded_document_refused_for_a_limit_names_the_free_memory() {
         let short = Portion { chunks: Chunks::default(), short: true };
         let refused = |e: vectorcraft_affinity::Error| format!("embedded documents that could not be read ({e})");
-        let layers = refused(vectorcraft_affinity::Error::Limit("too many layers"));
-        assert!(short.may_have_left_out(&layers));
-        assert!(!two_chunks().may_have_left_out(&layers), "the file got all its limits");
+        for limit in ["too many layers", "embedded images beyond the pixels one document may hold"] {
+            let limited = refused(vectorcraft_affinity::Error::Limit(limit));
+            assert!(short.may_have_left_out(&limited), "{limit}");
+            assert!(!two_chunks().may_have_left_out(&limited), "the file got all its limits: {limit}");
+        }
         assert!(!short.may_have_left_out(&refused(vectorcraft_affinity::Error::Limit("objects nested too deeply"))));
     }
 
