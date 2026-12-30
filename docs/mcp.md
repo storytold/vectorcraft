@@ -16148,7 +16148,15 @@ reads as Add.
 ```
 
 The Eyedropper: `appearance.copyFrom {source}` copies what the Eyedropper Options pick up and apply from `source` to the
-selection (`ids`); `reverse: true` copies the selection's attributes onto `source` (Alt-click), or with nothing selected
+selection (`ids`). With type as `source`, `at` (a byte offset in its text) names the character that gives the character
+and paragraph attributes, the fill and the stroke; without it, the first run and the first paragraph give them. A click
+with the tool on type whose characters or paragraphs differ sends the character under the pointer, or the nearest one in
+that type. When `source` is also a target, `at` gives those attributes to its other characters and paragraphs, or only
+to its highlighted characters when some are highlighted and `ids` is omitted. When type takes its own character's
+attributes, its rows, effects, object opacity and blend mode stay, and each paragraph keeps the number its list starts
+at. A click that changes nothing records no undo step. `at` cannot be combined with `reverse`, and with `append`
+`source` does not change. A Shift-click on type with several colors samples the color of the character there.
+`reverse: true` copies the selection's attributes onto `source` (Alt-click), or with nothing selected
 what the last copy without `reverse` picked up (a copy made then, kept for the session), and `append: true` adds
 the source's fills, strokes and effects on top of each target's stack (Shift+Alt-click); from type to type, except onto a
 graph label, the rows below the source's Characters row go right below the target's Characters row. With or without
@@ -16203,11 +16211,12 @@ sets them; a tree names flags under `appearance` (`transparency`, `fill` `{color
 branch sets all of it. With every fill and stroke attribute picked up and applied, a copy without `append` replaces
 the whole appearance stack of each path, compound path and type object it reaches, whichever Appearance panel row is
 active. A copy onto the selection makes an exception for type with an active object paint row: even a whole copy
-writes its focal rows and keeps its characters' paint of the kinds its stack holds. Any other whole copy from type to
-type, except onto a graph label, gives the characters the fill and stroke of the source's first characters and replaces
-the target's rows and effects with the source's own, its Characters row in the same place, so a stroke behind the
-source's characters stays behind the target's. From an object that isn't type, type with rows of its own gets the picked
-rows below its Characters row, and its characters keep no fill or stroke.
+writes its focal rows and keeps its characters' paint of the kinds its stack holds. Type that takes its own sampled
+character's attributes keeps its rows. Other whole copies between type objects, except onto graph labels, give the
+target characters the fill and stroke of the source's character at `at`, else of its first characters. They replace the
+target's rows and effects with the source's own, keeping the Characters row in the same place. A stroke behind the
+source's characters stays behind the target's. In a whole copy from a non-type source, type with its own rows gets
+the picked rows below its Characters row and loses its character fill and stroke.
 An explicit `ids` whole copy follows that replacement rule and clears the active row on a replaced stack;
 Undo and Redo restore the row with its stack and bring that row's fill or stroke proxy forward. A copy of some
 fill or stroke attributes without `append` onto the selection writes the focal fill and stroke of each selected path, compound path
@@ -27462,7 +27471,7 @@ one undo step. The panels change the frames that are in the edited frame's threa
 hidden frames included, and not a frame that has left it. A caret move or a click ends the story selection.
 one undo step. A caret move or a click ends the story selection. Switching to the Eyedropper keeps the story selected,
 and switching back to a Type tool restores it. `appearance.copyFrom` and `paint.sampleColor` then apply to the text of
-every frame as one undo step, and `appearance.copyFrom` leaves out a frame that is its `source`. While the story stays
+every frame as one undo step, and `appearance.copyFrom` without `at` leaves out a frame that is its `source`. While the story stays
 selected, its frames are the ones threaded with the edited frame at that moment: a frame that `text.thread.add` adds is
 highlighted and takes the edit, and a frame that leaves the thread is not highlighted and keeps its text. The story
 stays selected when a frame added before the edited frame takes all of its text. Once a thread is removed, typing replaces the text of the edited frame only.

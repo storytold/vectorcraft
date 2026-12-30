@@ -296,7 +296,7 @@ pub struct Session {
     pub(crate) appearance_item_writes: u64,
     /// What the Eyedropper picked up last (`appearance.copyFrom`): an Alt-click with nothing
     /// selected puts it on the object clicked (#4382). Not saved.
-    pub(crate) eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
+    pub(crate) eyedropper_sample: Option<cmd::appearance::Sample>,
     /// The last solid colour applied (the toolbar's Color button; `,` applies it again).
     pub last_solid: Color,
     /// The last gradient applied (the toolbar's Gradient button; `.` applies it again).
