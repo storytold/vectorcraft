@@ -83,10 +83,10 @@ fn direction_row() -> Param {
         let cue = match lock {
             Some(CLOCKWISE) => tl!("Locked clockwise"),
             Some(COUNTERCLOCKWISE) => tl!("Locked counterclockwise"),
-            None => match indicated {
+            _ => match indicated {
                 Some(CLOCKWISE) => tl!("Clockwise"),
                 Some(COUNTERCLOCKWISE) => tl!("Counterclockwise"),
-                None => tl!("No direction"),
+                _ => tl!("No direction"),
             },
         };
         let mut clicked: Option<&'static str> = None;
@@ -95,7 +95,7 @@ fn direction_row() -> Param {
             for (id, label) in [(CLOCKWISE, tl!("Clockwise")), (COUNTERCLOCKWISE, tl!("Counterclockwise"))] {
                 let tip = if lock == Some(id) {
                     tl!("Locked: every angle rotates this way. Select again to unlock.")
-                } else if indicated == Some(id) {
+                } else if lock.is_none() && indicated == Some(id) {
                     tl!("The angle rotates this way. Select to lock this direction.")
                 } else {
                     tl!("Select to lock this direction for every angle.")

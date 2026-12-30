@@ -95,7 +95,11 @@ impl Rig {
 
     fn direction(&self) -> String {
         let id = self.id();
-        self.app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(id).and_then(|d| d.fields().text("direction"))).unwrap().to_owned()
+        self.app
+            .dialogs()
+            .unwrap()
+            .with(|h| h.get_by_id::<HostedParamDialog>(id).and_then(|d| d.fields().text("direction")).map(str::to_owned))
+            .unwrap()
     }
 
     fn bounds(&self) -> craft_geom::Rect {
@@ -351,6 +355,8 @@ fn rotate_counterclockwise_lock_uses_the_magnitude_and_lock_change_keeps_it() {
     rig.confirm();
     assert_eq!(rig.last_command().1["angle"], json!(30.0));
 
+    // A fresh rectangle, so the second preview sequence starts unrotated.
+    let mut rig = Rig::new();
     rig.open("object.rotate");
     rig.set("angle", json!(45));
     assert_eq!(rig.bbox_angle(), 45.0);
