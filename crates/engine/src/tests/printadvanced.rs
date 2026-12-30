@@ -2423,13 +2423,15 @@ fn simulated_character_outlines_limit_the_copies_of_marked_type() {
             let (printed, _) = printed.expect("the limit around print takes all of this work");
             (printed, doc == before, around - left)
         };
-        let (printed, unchanged, _) = print(3, 1_000);
+        let (printed, unchanged, reserved) = print(3, 1_000);
         assert_eq!((printed, unchanged), (Ok(()), false), "in an instance: {in_instance}: outlined");
+        // Each copy holds at least one object.
+        assert!(reserved >= 3, "in an instance: {in_instance}: {reserved} objects reserved for three copies");
         let (printed, unchanged, reserved) = print(1000, 100);
         assert!(printed.is_err_and(|error| error.contains("print artwork limit")), "in an instance: {in_instance}");
         assert!(unchanged, "in an instance: {in_instance}: the refused document stays as it was");
-        // Each copy holds at least one object.
-        assert!((1..1000).contains(&reserved), "in an instance: {in_instance}: {reserved} objects reserved for 1,000 copies");
+        // Copies that cannot fit are refused before the first one is made, or after a part of them.
+        assert!(reserved < 1000, "in an instance: {in_instance}: {reserved} objects reserved for 1,000 copies");
     }
 }
 
@@ -2460,8 +2462,9 @@ fn printed_marks_and_fills(doc: &mut Document, fill: &Paint) -> (usize, Vec<Rect
 }
 
 /// The fill of a group in symbol art paints the letters of area type in it, or the region that they clip
-/// to, and not the frame that only Crop Marks draw. The frame keeps its marks, in each of the nine copies
-/// of a repeat too, but for clipping type without characters.
+/// to, and not the frame that only Crop Marks draw. The frame keeps its marks, but for clipping type
+/// without characters. The art of a repeat has a frame in each of its nine copies, and a repeat that stays
+/// live holds the one that it copies.
 #[test]
 fn simulated_character_outlines_leave_marked_type_frames_out_of_group_fills() {
     use vectorcraft_doc::{Effect, RepeatSpec};
@@ -2515,7 +2518,7 @@ fn simulated_character_outlines_leave_marked_type_frames_out_of_group_fills() {
         ("type in an instance without effects", plain, false, false, 1),
         ("type in an inline graphic", inline, false, false, 1),
         ("type in a repeat", repeat, true, false, 9),
-        ("type in a repeat that stays live", repeat, false, false, 9),
+        ("type in a repeat that stays live", repeat, false, false, 1),
     ];
     let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
     for (what, member, effected, empty, marks) in cases {

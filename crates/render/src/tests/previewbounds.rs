@@ -1482,7 +1482,7 @@ fn an_image_leaves_room_for_the_shadow_of_an_images_fill_once() {
 }
 
 /// A Transform effect moves the 20 pt square that a clip group or clipping layer clips to 10 pt to the
-/// right. An image on white holds the moved region and the square.
+/// right. An image on white holds the moved region, and not the place the square had before.
 #[test]
 fn an_image_holds_the_region_of_a_reshaped_clipping_path() {
     for holder in ["a group", "the clip group", "a clipping layer"] {
@@ -1499,7 +1499,7 @@ fn an_image_holds_the_region_of_a_reshaped_clipping_path() {
         clipped.set_clips(true);
         let n = if holder == "a group" { group(&mut d, vec![clipped]) } else { clipped };
         let measured = assert_measured_as_painted(d, with(n, &[rasterize(true, false, 0.0)]), 1e-6, holder);
-        assert!(near(measured, Rect::new(100.0, 100.0, 130.0, 120.0), 1e-6), "{holder}: {measured:?}");
+        assert!(near(measured, Rect::new(110.0, 100.0, 130.0, 120.0), 1e-6), "{holder}: {measured:?}");
     }
 }
 

@@ -5653,7 +5653,9 @@ fn the_svg_filters_in_a_live_object_or_instance_with_the_id_zero_do_not_follow_i
             let mut n = Node::new(NodeId(id), kind.clone());
             let copies = [json!({"scaleH": 200, "scaleV": 200, "copies": 1}), json!({"rotate": 90, "copies": 1})];
             n.appearance.effects = std::iter::once(placed_filter()).chain(copies.map(transform)).collect();
-            filters_in(&crate::reshape(Some(&d), &n, None).unwrap())
+            // An instance is drawn as the art of its symbol.
+            let shown = matches!(n.kind, NodeKind::SymbolInstance { .. }).then_some(&*d.symbols[0].art);
+            filters_in(&crate::reshape(Some(&d), &n, shown).unwrap())
         });
         assert!(named.len() > 4, "{what}: the filters of the four copies and of the objects in them: {named:?}");
         assert_eq!(step, named, "{what}");
@@ -5673,8 +5675,8 @@ fn the_svg_filters_of_copies_beside_crop_marks_are_mapped_with_the_id_zero() {
     for id in [329, 0] {
         let mut instance = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "plain".into(), xf: Affine::IDENTITY });
         instance.appearance.effects = effects.clone();
-        for (what, n) in [("path", square(id, effects.clone())), ("instance", instance)] {
-            let art = crate::reshape(Some(&d), &n, None).unwrap();
+        for (what, n, shown) in [("path", square(id, effects.clone()), None), ("instance", instance, Some(&*d.symbols[0].art))] {
+            let art = crate::reshape(Some(&d), &n, shown).unwrap();
             assert_eq!(marks_in(&art).len(), 2, "{what} {id}: marks around the first two placements and their copies");
             assert!(has_spaces(&art, &want), "{what} {id}: {:?}", filters_in(&art));
         }

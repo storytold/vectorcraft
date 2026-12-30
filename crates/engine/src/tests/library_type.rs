@@ -482,7 +482,8 @@ fn a_library_symbol_past_the_wrap_limit_shows_art_with_nine_slice_guides_inline(
         for (name, art) in [("Button", round), ("Bar", turned), ("Heavy", heavy)] {
             d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
         }
-        d.set_symbol_nine_slice("Button", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        // Both vertical guides lie past the right edge of the art, which then keeps its width.
+        d.set_symbol_nine_slice("Button", vectorcraft_doc::SymbolNineSlice::new(1.5, 0.25, -1.0, 0.25));
     });
     let p = json!({"dataBase64": vectorcraft_format::base64_encode(&bytes), "name": "Heavy.vectorcraft"});
     let lib = run(&mut s, "symbol.loadLibrary", p)["library"].clone();

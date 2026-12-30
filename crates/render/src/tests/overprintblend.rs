@@ -237,11 +237,11 @@ fn moving_the_guides_of_an_overprinting_symbol_moves_its_knockout_shape() {
 }
 
 /// Where an object keeps a translucent fill on the plate and loses its overprinting stroke, the fill knocks out what is
-/// below it once.
+/// below it once. The half of the stroke outside the fill hides the member below it, so the page shows there.
 #[test]
 fn a_translucent_fill_beside_an_overprinting_stroke_without_ink_knocks_out_once() {
     let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.4)), yellow(), 4.0);
-    let mut above = Node::path(NodeId(901), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), look);
+    let mut above = Node::path(NodeId(901), shapes::rectangle(Rect::new(10.0, 0.0, 100.0, 100.0)), look);
     above.appearance.fill_mut().unwrap().opacity = 0.5;
     above.appearance.stroke_mut().unwrap().overprint = true;
     let mut group = over_a_member(blended(above, BlendMode::Multiply));
@@ -253,7 +253,7 @@ fn a_translucent_fill_beside_an_overprinting_stroke_without_ink_knocks_out_once(
     };
     let d = over_inks(group);
     assert_eq!(black_over_a_member(&mut Renderer::new(), &d), plain, "as without the stroke");
-    let stroke = proof::sample_plate(&mut Renderer::new(), &d, &proof::ProofSetup::default(), "Black", Point::new(1.0, 50.0)).unwrap().round();
+    let stroke = proof::sample_plate(&mut Renderer::new(), &d, &proof::ProofSetup::default(), "Black", Point::new(9.0, 50.0)).unwrap().round();
     assert!((49.0..=51.0).contains(&stroke), "the stroke shows the page: {stroke}");
 }
 

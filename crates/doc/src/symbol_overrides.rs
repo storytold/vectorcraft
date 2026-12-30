@@ -2178,7 +2178,11 @@ mod tests {
         let inks = with_source_inks(|| {
             let stained = pieces(&instance_art(&art, &inst));
             assert!(!stained.is_empty() && stained.iter().all(|n| n.extras().mesh_ink_sources.is_none()));
-            assert!(pieces(&art).iter().any(|n| n.extras().mesh_ink_sources.is_some()));
+            // The white corners alone would leave a tint of the ink, which loses nothing.
+            let mut mixed = art.clone();
+            let NodeKind::Mesh(mesh) = &mut Arc::make_mut(&mut mixed.children_mut().unwrap()[0]).kind else { panic!("a mesh") };
+            mesh.points[3].set_paint(&Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
+            assert!(pieces(&mixed).iter().any(|n| n.extras().mesh_ink_sources.is_some()));
             names(&stained)
         });
         assert_eq!(inks, Some(["Ink", "Stain"].map(String::from).into()));

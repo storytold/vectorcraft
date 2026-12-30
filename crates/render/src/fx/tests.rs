@@ -12158,7 +12158,9 @@ fn inner_glow_reaches_the_edges_of_images_on_white_of_fills_and_strokes() {
     }
     for (name, d, paints) in cases {
         let image = Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Art));
-        let corner = image.pixel(20, 33);
+        // The points of the offset path reach farther, and so does the corner of its image.
+        let (x, y) = if name.ends_with("of an offset path") { (19, 35) } else { (20, 33) };
+        let corner = image.pixel(x, y);
         assert_eq!(corner[3] > 128, paints, "{name}: whether the image has a background in its corner: {corner:?}");
         assert_eq!(corner[0] > corner[1].saturating_add(32), paints, "{name}: whether the corner glows: {corner:?}");
     }
