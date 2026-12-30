@@ -852,6 +852,10 @@ fn desktop_titlebar_at_start_respects_the_saved_opt_in() {
         let (forced_desktop, _) = choose(&json!({"appTitleBar": true}), Some("desktop"));
         assert_eq!(forced_desktop.frame, Frame::Native, "{desktop:?}");
         assert_eq!(forced_desktop.overridden, Some(false));
+        let own = |key: &str| (key == "VECTORCRAFT_TITLEBAR").then(|| "desktop".to_owned());
+        assert_eq!(window_frame::titlebar_variable(&forced_desktop, own), Some("VECTORCRAFT_TITLEBAR"));
+        assert_eq!(window_frame::titlebar_variable(&forced_desktop, |_| None), Some("CRAFT_TITLEBAR"));
+        assert_eq!(window_frame::titlebar_variable(&opted_in, own), None, "the preference chose the frame");
         let (unknown_override, _) = choose(&json!({"appTitleBar": "invalid"}), Some("unknown"));
         assert_eq!(unknown_override, default, "invalid values fall back to the saved default");
     }

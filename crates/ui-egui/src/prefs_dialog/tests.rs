@@ -614,7 +614,7 @@ fn labels_are_title_case_and_name_the_platforms_modifier_key() {
         "cmdRulerDragArtboardGuides",
     ];
     let mut labels: Vec<&str> = PREF_SPECS.iter().map(|s| s.label).chain(UI_FIELDS.iter().map(|f| f.2)).collect();
-    labels.push(controls::AUTO_THREADS_LABEL);
+    labels.extend([controls::AUTO_THREADS_LABEL, controls::TITLE_BAR_LABEL]);
     for mac in [true, false] {
         for key in keys {
             let label = controls::modifier_label(key, mac).expect("a label");
@@ -1122,25 +1122,96 @@ fn unread_scratch_disk_and_legacy_clipboard_settings_are_stored_but_not_shown() 
     );
 }
 
+/// What User Interface › Title Bar shows: the id of its choice and its help.
+fn title_bar_row(a: &mut VectorcraftApp) -> (String, String) {
+    use craft::ui::patterns::preferences::RowKind;
+    built_row(a, controls::TITLE_BAR_KEY, |r| match &r.kind {
+        RowKind::Choice { value, options, .. } => {
+            let ids: Vec<&str> = options.iter().filter_map(|o| o.value().copied()).collect();
+            assert_eq!(ids, ["automatic", "system", "app"]);
+            (value.to_string(), r.help.unwrap_or_default().to_string())
+        }
+        _ => panic!("Title Bar is a choice"),
+    })
+}
+
+/// Title Bar reads the two saved preferences, System winning as at startup, and each choice sets both. Opening the
+/// window and applying it without an edit writes neither, and the note says what Automatic does on this desktop.
+#[test]
+fn title_bar_is_one_choice_over_the_two_saved_preferences() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let saved = |a: &VectorcraftApp| (a.session.prefs.system_title_bar, a.session.prefs.app_title_bar);
+    let mut a = app();
+    assert_eq!(saved(&a), (false, false), "Automatic is the default");
+    for (stored, shown) in [((false, false), "automatic"), ((true, false), "system"), ((false, true), "app"), ((true, true), "system")] {
+        a.run("prefs.set", json!({"values": {"systemTitleBar": stored.0, "appTitleBar": stored.1}})).unwrap();
+        open(&mut a, Some("User Interface"));
+        assert_eq!(title_bar_row(&mut a).0, shown, "{stored:?}");
+        confirm(&mut a).unwrap();
+        assert_eq!(saved(&a), stored, "OK without an edit");
+    }
+    for (choice, stored) in [("app", (false, true)), ("system", (true, false)), ("automatic", (false, false))] {
+        open(&mut a, Some("User Interface"));
+        set_in_window(&mut a, controls::TITLE_BAR_KEY, PrefValue::Choice(choice.into()));
+        assert_eq!(title_bar_row(&mut a).0, choice);
+        confirm(&mut a).unwrap();
+        assert_eq!(saved(&a), stored, "{choice}");
+    }
+
+    a.run("prefs.set", json!({"key": "appTitleBar", "value": true})).unwrap();
+    open(&mut a, Some("User Interface"));
+    reset_section(&mut a, "User Interface");
+    assert_eq!(title_bar_row(&mut a).0, "automatic", "Reset Section");
+    for (keeps, note) in
+        [(true, "On this desktop, Automatic uses the desktop's title bar."), (false, "On this desktop, Automatic uses VectorCraft's title bar.")]
+    {
+        a.desktop_keeps_frame = keeps;
+        let help = title_bar_row(&mut a).1;
+        assert!(help.starts_with(&format!("{note}\nApplies the next time VectorCraft starts.")), "{help}");
+    }
+}
+
+/// Where Title Bar shows, the two boxes it stands for do not, and a search for either one's key or name, in English or
+/// in the interface's language, finds it in the window and in the command search. Windows keeps the System Title Bar box.
+#[test]
+fn title_bar_takes_the_place_of_the_two_boxes() {
+    use craft::i18n::Folder;
+    use craft::i18n::matcher::Matcher;
+    use craft::ui::patterns::preferences::matches;
+    let mut a = app();
+    open(&mut a, Some("User Interface"));
+    let shown = [controls::TITLE_BAR_KEY, "systemTitleBar", "appTitleBar"].map(|key| row_state(&mut a, key).is_some());
+    let choice = cfg!(not(any(target_os = "macos", target_os = "windows")));
+    assert_eq!(shown, [choice, cfg!(target_os = "windows"), false]);
+    let de = crate::i18n::Lang::from_code("de").unwrap();
+    let words = model::keywords_in(de, controls::TITLE_BAR_KEY, controls::TITLE_BAR_LABEL);
+    let names = model::row_names(&a, de, controls::TITLE_BAR_KEY);
+    for key in ["systemTitleBar", "appTitleBar"] {
+        let label = spec(key).expect("a preference").label;
+        let german = crate::i18n::tr(de, label);
+        assert_ne!(german, label, "German translates it");
+        for query in [key, label, german] {
+            assert!(matches(&Matcher::new(&Folder::new("de"), query), "", words, ""), "{query}: {words}");
+        }
+        assert_eq!(names.contains(&(label, german)), choice, "{label}: {names:?}");
+    }
+}
+
 /// Rows that depend on another setting are dimmed while it does not hold; a row the platform does
 /// not show is skipped.
 #[test]
 fn dimmed_rows_follow_the_settings_they_depend_on() {
-    // Title bars: the environment variable chooses the frame; System Title Bar takes precedence over the app's.
-    for (from_env, system) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut a = app();
-        a.titlebar_from_env = from_env;
-        open(&mut a, Some("User Interface"));
-        set_field(&mut a, "systemTitleBar", json!(system)).unwrap();
-        if let Some((enabled, help)) = row_state(&mut a, "appTitleBar") {
-            let label = format!("variable {from_env}, system {system}");
-            assert_eq!(enabled, !from_env && !system, "app title bar: {label}");
-            // The note, not the setting's sentence, which names the variable too.
-            let note = help.is_some_and(|h| h.contains("VECTORCRAFT_TITLEBAR environment variable"));
-            assert_eq!(note, from_env, "app title bar note: {label}");
-        }
-        if let Some((enabled, _)) = row_state(&mut a, "systemTitleBar") {
-            assert_eq!(enabled, !from_env, "system title bar: variable {from_env}");
+    // Title bars: the environment variable chooses the frame, and the note under the row names it.
+    for from_env in [None, Some("VECTORCRAFT_TITLEBAR"), Some("CRAFT_TITLEBAR")] {
+        for key in [controls::TITLE_BAR_KEY, "systemTitleBar"] {
+            let mut a = app();
+            a.titlebar_from_env = from_env;
+            open(&mut a, Some("User Interface"));
+            let (enabled, help) = built_row(&mut a, key, |r| (r.enabled, r.help.unwrap_or_default().to_string()));
+            assert_eq!(enabled, from_env.is_none(), "{key}: {from_env:?}");
+            // The note, not the setting's sentence, which can name the variable too.
+            let named = help.strip_prefix("The ").and_then(|h| h.split_once(" environment variable chooses")).map(|(name, _)| name);
+            assert_eq!(named, from_env, "{key}: {help}");
         }
     }
     // A switch row, the setting it depends on, and the values that enable it.

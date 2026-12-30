@@ -649,35 +649,35 @@ A `color` with an alpha part (`#rrggbbaa` or `#rgba`) is an error, and the prefe
 Window title bar: on Windows the window has no OS decorations and the app bar is the title bar. On Linux and the BSDs
 the app bar is the title bar by default only on a Wayland session without server-side decorations, such as GNOME, in a
 window not opened through XWayland. Elsewhere the desktop draws the frame and the app bar has no caption buttons,
-unless VectorCraft Title Bar on Every Desktop or `VECTORCRAFT_TITLEBAR=app` turns the app frame on (see below). The
+unless Title Bar set to VectorCraft or `VECTORCRAFT_TITLEBAR=app` turns the app frame on (see below). The
 caption buttons (Minimize, Maximize/Restore, Close) are 46 pt each. By default all three sit at the bar's right end.
 On Linux and the BSDs, when the desktop leaves the window's frame to the app (a Wayland session without server-side
 decorations, such as GNOME), the window is not opened through XWayland and `VECTORCRAFT_TITLEBAR` is unset, they
 follow the `button-layout` key of `org.gnome.desktop.wm.preferences`, read when the app starts: each button the key
 names goes to the end it is listed on, in the listed order (the first one leftmost), and the buttons it does not name
 are not drawn. When `gsettings` is missing or fails, or the key names none of `minimize`, `maximize` and `close`, all
-three stay at the right end. An app frame turned on by `VECTORCRAFT_TITLEBAR=app` or by VectorCraft Title Bar on Every
-Desktop also keeps all three at the right end. The buttons are window chrome, not commands, so drive them with
+three stay at the right end. An app frame turned on by `VECTORCRAFT_TITLEBAR=app` or by Title Bar set to VectorCraft
+also keeps all three at the right end. The buttons are window chrome, not commands, so drive them with
 `ui.click` if needed. Close runs `app.quit` (the same `saveChanges` questions for modified documents), and empty bar space and the 5 pt window edges move and resize the window. Preferences › User
-Interface › System Title Bar (`systemTitleBar`, read when the app starts) gives the window its OS decorations back
-instead: the OS title then shows the active document (`*name — VectorCraft` with unsaved changes). The app
+Interface › System Title Bar on Windows, or Title Bar set to System on Linux and the BSDs (`systemTitleBar`, read when
+the app starts), gives the window its OS decorations back instead: the OS title then shows the active document (`*name — VectorCraft` with unsaved changes). The app
 bar's own controls start with the VectorCraft icon, the ArtCraft mark and Home in every window frame and in the web
 build; a click on the ArtCraft mark opens About VectorCraft (`help.about`). On macOS the window
 buttons are centred on the app bar; the app bar of the web build has no window buttons.
 
-On Linux and the BSDs, Preferences › User Interface › VectorCraft Title Bar on Every Desktop (`appTitleBar`, read
-when the app starts, off by default) turns off the desktop's frame and uses the app bar as the title bar in the
-sessions where the desktop would draw the frame: X11 sessions, Wayland compositors that draw server-side decorations
-such as KDE Plasma, and a window opened through XWayland. System Title Bar and `VECTORCRAFT_TITLEBAR` (`app`, or
-`system` or `desktop`) take precedence over it. The checkbox is dimmed while either applies, and a note under it names
-each one that applies. `VECTORCRAFT_TITLEBAR` also takes precedence over System Title Bar for the run it is set in:
-`app` keeps the app bar as the title bar with System Title Bar on. Only the values `app`, `system` and `desktop` take
-precedence (case-sensitive, surrounding spaces ignored); any other value, such as `unknown`, is ignored and does not
-override System Title Bar. While the variable is set to one of those values, the Preferences dialog dims
-System Title Bar. The app works out when it starts whether the desktop would draw the frame without VectorCraft Title
-Bar on Every Desktop, so a Linux Display Server change does not change that until the next start. While the variable
-is unset, the desktop would draw the frame and VectorCraft Title Bar on Every Desktop is off in the dialog, a
-note under System Title Bar says that the desktop draws the title bar with System Title Bar on or off.
+On Linux and the BSDs, Preferences › User Interface › Title Bar is one choice over two saved preferences, both read
+when the app starts and off by default. Automatic turns both off. System turns `systemTitleBar` on and `appTitleBar`
+off. VectorCraft turns `appTitleBar` on and `systemTitleBar` off: the app bar is then the title bar also in the sessions
+where the desktop would draw the frame, which are X11 sessions, Wayland compositors that draw server-side decorations
+such as KDE Plasma, and a window opened through XWayland. `prefs.set` and `ui.dialog.set` take the two preferences by
+their keys; with both on, `systemTitleBar` takes precedence and Title Bar shows System. `VECTORCRAFT_TITLEBAR` (`app`,
+or `system` or `desktop`) takes precedence over both for the run it is set in: `app` keeps the app bar as the title bar
+with `systemTitleBar` on. Only the values `app`, `system` and `desktop` take precedence (case-sensitive, surrounding
+spaces ignored); any other value, such as `unknown`, is ignored. While `VECTORCRAFT_TITLEBAR` is unset, `CRAFT_TITLEBAR`
+works the same way. While the variable is set to one of those values, the Preferences dialog dims Title Bar (System
+Title Bar on Windows) and a note under it names the variable. Otherwise the note says whether Automatic uses
+the desktop's title bar or VectorCraft's on this desktop, and that the choice applies at the next start. The app works
+that out when it starts, so a Linux Display Server change does not change the note until the next start.
 
 Fill/Stroke chips and panel shortcuts: the Control bar's and Properties' Fill and Stroke chips bring their proxy
 forward (`paint.toggleActive {fill}`) and open a popover with the Swatches panel (Shift-click: the Color panel's mixer);
