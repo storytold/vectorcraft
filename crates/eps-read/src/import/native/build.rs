@@ -1881,6 +1881,13 @@ struct PageArt {
     stateful_ancestor: bool,
 }
 
+impl PageArt {
+    /// Is it inside `area` and not a clipping path?
+    fn is_in(&self, area: Rect) -> bool {
+        !matches!(self.node.kind, NodeKind::Path { clipping: true, .. }) && inside(self.bounds, area)
+    }
+}
+
 const ART_MARGIN: f64 = 1.0;
 
 pub(super) fn inside(art: Rect, bounds: Rect) -> bool {
@@ -2061,11 +2068,16 @@ impl LiveArt {
         self.objects.sort_by(|a, b| a.x0.total_cmp(&b.x0));
     }
 
-    /// Is a live object inside `area`? Its objects are sorted ([`Self::sort`]).
-    fn is_in(&self, area: Rect) -> bool {
+    /// The bounds in `objects`, which are sorted ([`Self::sort`]), whose left edge is in the width of `area`.
+    fn starting_in(&self, area: Rect) -> &[Rect] {
         let start = self.objects.partition_point(|b| b.x0 < area.x0 - ART_MARGIN);
         let end = self.objects.partition_point(|b| b.x0 <= area.x1 + ART_MARGIN);
-        self.objects[start..end].iter().any(|b| inside(*b, area))
+        &self.objects[start..end.max(start)]
+    }
+
+    /// Is a live object inside `area`?
+    fn is_in(&self, area: Rect) -> bool {
+        self.starting_in(area).iter().any(|b| inside(*b, area))
     }
 }
 
@@ -2886,10 +2898,28 @@ fn starting_in(area: Rect, art: &[PageArt], by_x: &[usize]) -> std::ops::Range<u
 
 /// Returns the page art inside `area`, excluding clipping paths. `by_x` indexes art by its left edge.
 fn page_art_in<'a>(area: Rect, art: &'a [PageArt], by_x: &'a [usize]) -> impl Iterator<Item = &'a PageArt> + 'a {
-    by_x[starting_in(area, art, by_x)]
-        .iter()
-        .map(move |i| &art[*i])
-        .filter(move |a| !matches!(a.node.kind, NodeKind::Path { clipping: true, .. }) && inside(a.bounds, area))
+    by_x[starting_in(area, art, by_x)].iter().map(move |i| &art[*i]).filter(move |a| a.is_in(area))
+}
+
+/// Takes `checks` from `checks_left`. Returns false, with none left, when there are fewer.
+fn spend(checks_left: &mut usize, checks: usize) -> bool {
+    let left = checks_left.checked_sub(checks);
+    *checks_left = left.unwrap_or(0);
+    left.is_some()
+}
+
+/// Does `wanted` accept the bounds of page art inside `area` ([`page_art_in`])? Each piece looked at whose left
+/// edge is in the width of `area`, inside it or not, takes one of `checks_left`. `None` when they run out.
+fn finds_page_art(area: Rect, art: &[PageArt], by_x: &[usize], checks_left: &mut usize, wanted: impl Fn(Rect) -> bool) -> Option<bool> {
+    for a in by_x[starting_in(area, art, by_x)].iter().map(|i| &art[*i]) {
+        if !spend(checks_left, 1) {
+            return None;
+        }
+        if a.is_in(area) && wanted(a.bounds) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Returns the bounds of the art that [`page_art_in`] finds.
@@ -2929,8 +2959,8 @@ fn draws_besides(node: &Node, files: &BTreeSet<NodeId>, non_printing: bool) -> b
 
 /// The other box of each placed file of a group ([`member_boxes`]) that has no page art in its own box and
 /// has some in the other outside the group's `bounds`. A box with an object in `live`, or with page art that
-/// can be a piece of one, is left out. → each box with the id of its file. `by_x`: the places of `art` in the
-/// order of their left edges.
+/// can be a piece of one, is left out, and so is one that takes more comparisons than `checks_left`. → each box
+/// with the id of its file. `by_x`: the places of `art` in the order of their left edges.
 fn with_member_art(
     bounds: Rect,
     members: &[MemberBox],
@@ -2940,9 +2970,10 @@ fn with_member_art(
 ) -> Vec<(NodeId, Rect)> {
     let missed = |file: &&MemberBox| {
         !inside(file.other, bounds)
+            && spend(checks_left, live.starting_in(file.other).len())
             && !live.is_in(file.other)
-            && page_art_bounds_in(file.own, art, by_x).next().is_none()
-            && page_art_bounds_in(file.other, art, by_x).any(|r| !inside(r, bounds))
+            && finds_page_art(file.own, art, by_x, checks_left, |_| true) == Some(false)
+            && finds_page_art(file.other, art, by_x, checks_left, |r| !inside(r, bounds)) == Some(true)
             && is_free(file.other, live.in_pieces.iter().copied(), art, by_x, checks_left)
     };
     members.iter().filter(missed).map(|file| (file.id, file.other)).collect()
@@ -3073,23 +3104,25 @@ impl MemberArt<'_> {
 }
 
 /// Is no page art in `area` inside one of `boxes`? Also false when the comparisons take more than
-/// `checks_left`.
+/// `checks_left`. The page art is looked at only when one of `boxes` overlaps `area`.
 fn is_free(area: Rect, boxes: impl Iterator<Item = Rect>, art: &[PageArt], by_x: &[usize], checks_left: &mut usize) -> bool {
-    let mut spend = |checks: usize| {
-        let left = checks_left.checked_sub(checks);
-        *checks_left = left.unwrap_or(0);
-        left.is_some()
-    };
     let mut near = vec![];
     for b in boxes {
-        if !spend(1) {
+        if !spend(checks_left, 1) {
             return false;
         }
         if b.intersect(area).area() > 0.0 {
             near.push(b);
         }
     }
-    page_art_bounds_in(area, art, by_x).all(|r| spend(near.len()) && !near.iter().any(|b| inside(r, *b)))
+    if near.is_empty() {
+        return true;
+    }
+    by_x[starting_in(area, art, by_x)].iter().map(|i| &art[*i]).all(|a| {
+        let inside_area = a.is_in(area);
+        let checks = if inside_area { 1 + near.len() } else { 1 };
+        spend(checks_left, checks) && !(inside_area && near.iter().any(|b| inside(a.bounds, *b)))
+    })
 }
 
 /// Is a part of `area` on one of the `artboards` that none of the `pages` covers?
@@ -8991,19 +9024,48 @@ mod candidate_tests {
         }
     }
 
-    /// Each box, and each page object compared with a box near it, counts as one comparison. A box that
-    /// takes more of them than are left isn't free.
+    /// The searches for the page art of a placed file count each piece that starts in the width of a box, also
+    /// one above or below it, and each live object there. A file whose searches take more than are left has no
+    /// other box.
+    #[test]
+    fn a_files_page_art_searches_past_the_owner_checks_find_no_box() {
+        let at = |x: f64, y: f64| Rect::new(x, y, x + 10.0, y + 10.0);
+        // Two pieces are below the file's own box, and one is in its other box.
+        let page = page_of_squares(&[SQUARE, at(30.0, 40.0), at(30.0, 60.0), ELSEWHERE]);
+        let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let (art, by_x) = page_art(&frame, &[Affine::IDENTITY]);
+        // One live object is below the other box.
+        let live = LiveArt { objects: vec![at(60.0, 80.0)], in_pieces: vec![] };
+        let file = NodeId(7);
+        let members = [MemberBox { id: file, own: FILE, other: ELSEWHERE }];
+        let found = [5, 4, 3, 2].map(|checks| {
+            let mut left = checks;
+            (with_member_art(SQUARE.union(FILE), &members, (&art, &by_x), &live, &mut left).len(), left)
+        });
+        assert_eq!(found, [(1, 1), (1, 0), (0, 0), (0, 0)]);
+    }
+
+    /// Each box, each page object that starts in the width of the area, and each comparison of one in the area
+    /// with a box near it counts. Page objects don't count without a box near the area. A box that takes more
+    /// than are left isn't free.
     #[test]
     fn a_box_past_the_owner_checks_isnt_free() {
         let page = page_of_squares(&[ELSEWHERE]);
         let node = Arc::clone(&page.layers[0].children().unwrap()[0]);
         let art = [PageArt { node, bounds: ELSEWHERE, page: 0, end: 1, stateful_ancestor: false }];
         let owners = [SQUARE, Rect::new(65.0, 10.0, 80.0, 20.0)];
-        let free = [4, 3, 2, 1].map(|checks| {
+        let free = [5, 4, 3, 2, 1].map(|checks| {
             let mut left = checks;
             (is_free(ELSEWHERE, owners.into_iter(), &art, &[0], &mut left), left)
         });
-        assert_eq!(free, [(true, 1), (true, 0), (false, 0), (false, 0)]);
+        assert_eq!(free, [(true, 1), (true, 0), (false, 0), (false, 0), (false, 0)]);
+        // The page object is above this area, and takes one check there.
+        let below = Rect::new(60.0, 30.0, 70.0, 40.0);
+        let mut left = 2;
+        assert!(is_free(below, std::iter::once(below), &art, &[0], &mut left));
+        assert_eq!(left, 0);
+        let mut left = 1;
+        assert!(is_free(ELSEWHERE, std::iter::once(SQUARE), &art, &[0], &mut left), "no box is near");
     }
 
     /// Where the layers have text slots, the page's type in the other box of a group's placed file can be a

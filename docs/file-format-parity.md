@@ -686,8 +686,9 @@ private editing data. VectorCraft:
   character for some codes. It has no near CMap for `GBT`, `GBT-EUC`, `GBTpc-EUC`, `CNS2` and `KSC-Johab`. Type in
   `GBT-EUC`, `GBTpc-EUC` and `KSC-Johab` keeps its one-byte ASCII characters except `$`, `\` and `~`, in the font named
   without the CMap. Their other characters, and all characters in `GBT` and `CNS2`, are left out with a warning where
-  they would show, and saving over the file then asks. A font whose name ends in `-H` or `-V` without a `TZ` that gives
-  encoding pairs is read with the `H` or `V` CMap.
+  they would show, and saving over the file then asks. Type used as a mask does not clip without all of its characters,
+  and a painted frame or path stays when the type has none. A font whose name ends in `-H` or `-V` without a `TZ` that
+  gives encoding pairs is read with the `H` or `V` CMap.
   Its type in a plain Chinese system font (SimSun, SimHei, Microsoft YaHei and their kin in GBK; MingLiU, DFKaiShu,
   Microsoft JhengHei, LiGothic and their kin in Big5) is read in that font's own encoding when the font's `TZ` gives no
   encoding pairs and turns off the default encoding (#9375). A string with bytes that aren't valid in that encoding and

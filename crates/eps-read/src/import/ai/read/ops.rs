@@ -6012,7 +6012,7 @@ fn are_object_and_look(object: &Node, look: &Node, hidden: bool, hidden_ids: &Ha
 
 /// Whether `n` draws when shown, skipping hidden or fully transparent children of its groups and
 /// fully transparent fills and strokes, regardless of `n`'s own opacity.
-fn draws_shown(n: &Node) -> bool {
+pub(super) fn draws_shown(n: &Node) -> bool {
     match (&n.kind, n.children()) {
         (NodeKind::Group { .. }, Some(children)) => children.iter().any(|c| c.visible && c.opacity > 0.0 && draws_shown(c)),
         (NodeKind::Path { .. } | NodeKind::Compound { .. }, _) => {

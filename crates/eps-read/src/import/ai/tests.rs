@@ -8716,6 +8716,52 @@ fn legacy_type_in_a_cmap_that_cannot_be_read_is_left_out_with_a_warning() {
     assert_eq!(legacy_read(&(shown + &typed("H", "F|"))).warnings, [UNREAD_CMAP]);
 }
 
+/// Legacy type used as a mask clips nothing when some or all of its characters are left out, as their CMap can't be
+/// read: the art shows whole, with a warning of its own. With all its characters it clips.
+#[test]
+fn legacy_type_used_as_a_mask_does_not_clip_without_all_of_its_characters() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    for (cmap, chars, texts, whole) in [("GBT-H", "AB", 0, false), ("GBT-EUC-H", "A\\326\\320", 1, false), ("GBT-EUC-H", "AB", 1, true)] {
+        let mask = point_type("7 Tr", chars).replace("/_Helvetica", &format!("/_Test-W3-{cmap}"));
+        let r = legacy_read(&format!("q\n{mask}{square}Q\n"));
+        let (mut clips, mut found, mut paths) = (0, 0, 0);
+        r.doc.walk(|n| match n.kind {
+            NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => clips += 1,
+            NodeKind::Text(_) => found += 1,
+            NodeKind::Path { .. } => paths += 1,
+            _ => {}
+        });
+        assert_eq!((clips, found, paths), (usize::from(whole), texts, 1), "{cmap} {chars}");
+        let expected = if whole { (None, 0) } else { (Some(super::super::text::UNREAD_CMAP), 2) };
+        assert_eq!((r.warnings.first().map(String::as_str), r.warnings.len()), expected, "{cmap} {chars}: {:?}", r.warnings);
+    }
+}
+
+/// The painted frame of legacy area type, and the painted path of type on a path, stay when the type has no characters
+/// or all of them are left out. An unpainted one goes.
+#[test]
+fn a_painted_frame_of_legacy_type_stays_without_characters() {
+    const UNREAD_CMAP: &str = super::super::text::UNREAD_CMAP;
+    let frame = rect_path(0.0, 0.0, 50.0, 40.0);
+    let red = Some(Color::rgb(1.0, 0.0, 0.0));
+    for (kind, paint, chars, kept, warnings) in [
+        (1, "f", "(AB) Tx\n", true, vec![UNREAD_CMAP]),
+        (2, "f", "(AB) Tx\n", true, vec![UNREAD_CMAP]),
+        (1, "f", "", true, vec![]),
+        (1, "n", "(AB) Tx\n", false, vec![UNREAD_CMAP]),
+    ] {
+        let r =
+            legacy_read(&format!("{kind} To\n1 0 0 1 0 40 0 Tp\n1 0 0 Xa\n{frame}{paint}\nTP\n0 Tr\n0 0 0 1 k\n/_Test-W3-GBT-H 12 Tf\n{chars}TO\n"));
+        let fills: Vec<_> = art_texts(&r.doc)
+            .iter()
+            .map(|t| (t.plain_text(), t.type_path_paint.as_ref().and_then(|paint| paint.fill()).and_then(|fill| fill.paint.color())))
+            .collect();
+        let expected = if kept { vec![(String::new(), red)] } else { vec![] };
+        assert_eq!(fills, expected, "{kind} {paint} {chars}");
+        assert_eq!(r.warnings, warnings, "{kind} {paint} {chars}");
+    }
+}
+
 /// Legacy type in an opacity mask warns that its characters may differ or are left out only when the mask is
 /// enabled.
 #[test]
@@ -14891,6 +14937,33 @@ fn an_instance_keeps_its_changes_to_type_and_to_an_object_after_it() {
     object.extras().mask.as_ref().unwrap().art.walk(&mut |n| masked.extend(matches!(n.kind, NodeKind::SymbolInstance { .. }).then_some(n.id)));
     assert_eq!(masked.len(), 1);
     assert_eq!(r.type_fills, TypeFills::from([(masked[0], [vec![1]].into_iter().collect())]));
+}
+
+/// An instance leaves out, with a note, a change to type whose opaque drawn look shows beside it, as the look is an
+/// object of its own that the change wouldn't reach. It keeps a change to a path after them, and one to type whose
+/// look drew the type alone.
+#[test]
+fn an_instance_leaves_out_a_change_to_type_with_its_drawn_look_beside_it() {
+    let id = |id: &str| art_dictionary(&format!("({id}) /String (AI19SymbolIDKey) ,"));
+    // Type in a symbol's art is placed by the template box.
+    let template = "%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n";
+    let copy = "/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let styles = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", anon_style(1, "0 0 0 2 0 Xy\n0 0 Xd\n"));
+    let bar = format!("{RED}{}f\n", rect_path(-6.0, -2.0, -2.0, 2.0));
+    for (what, drawn, part, kept) in [
+        ("type beside its look", bar.as_str(), "T", None),
+        ("a path after them", &bar, "B", Some(vec![2])),
+        ("type whose look drew it alone", "", "T", Some(vec![0])),
+    ] {
+        let typed = format!("0 Ae\nu\n{copy}{drawn}U\n0 0 Xd\n6 () XW\n{}{}1 (Unlisted) XW\n", commented(&slot_object(0)), id("T"));
+        let label = dynamic_symbol("Label", &format!("{typed}{RED}{}f\n{}", rect_path(2.0, -2.0, 6.0, 2.0), id("B")));
+        let placed = instance("Label", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + &instance_changes(&[(part, 1)]);
+        let r = read_ok(&format!("{template}{}{styles}{}", symbols(&label), layer(&placed)));
+        assert_eq!(r.doc.symbols.len(), 1, "{what}: {:?}", r.warnings);
+        let changes: Vec<_> = art(&r.doc)[0].extras().symbol_overrides.iter().map(|c| (c.path.clone(), c.opacity)).collect();
+        assert_eq!(changes, Vec::from_iter(kept.clone().map(|path| (path, Some(0.0)))), "{what}");
+        assert_eq!(r.warnings.iter().any(|w| w == INSTANCE_CHANGES_LEFT_OUT), kept.is_none(), "{what}: {:?}", r.warnings);
+    }
 }
 
 /// The note that a change was left out, which saving over the file asks about, comes after any

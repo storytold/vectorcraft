@@ -1007,9 +1007,7 @@ impl<'a> Reader<'a> {
         let art = self.copy_from(&read_art, &sub.foreign_groups);
         self.remap_symbol_ids(&read_art, &art, &mut sub, head.pattern_space);
         let named = self.unique_symbol_name(if name.is_empty() { "Symbol" } else { &name });
-        if !head.parts.is_empty() {
-            self.symbol_parts.insert(named.clone(), super::dynamic::part_paths(&read_art, head.parts));
-        }
+        self.keep_symbol_parts(&named, &read_art, head.parts, &sub.looks_beside);
         self.doc.symbols.push(Symbol { name: named.clone(), art: Arc::new(art), dynamic });
         self.mesh_link_bytes = sub.mesh_link_bytes;
         if let Some(reg) = registration.and_then(symbol_registration) {
