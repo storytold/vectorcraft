@@ -854,6 +854,97 @@ fn an_overset_area_text_caret_is_hidden_until_it_returns_to_visible_text() {
     assert!(has_caret(&tool), "returning to the last visible byte shows the caret again");
 }
 
+/// A frame that fits the first of two laid-out lines, but not the second one.
+fn one_line_area(text: &str) -> (Document, NodeId, TypeTool) {
+    let (mut d, id, tool) = editing(text);
+    let t = text_mut(&mut d, id);
+    t.xf = craft_geom::Affine::IDENTITY;
+    t.kind = area_kind(200.0, 500.0);
+    let full = vectorcraft_text::layout(FontDb::global(), t);
+    assert_eq!(full.lines.len(), 2, "setup: both lines fit the tall frame");
+    let bottom = |i: usize| full.lines[i].baseline + full.lines[i].descent;
+    t.kind = area_kind(200.0, (bottom(0) + bottom(1)) * 0.5);
+    (d, id, tool)
+}
+
+fn shows_text_caret(tool: &TypeTool, context: &ToolContext) -> bool {
+    tool.overlays(context).iter().any(|o| matches!(o, Overlay::TextCaret { .. }))
+}
+
+/// #16833: unlike a paragraph return, a soft return is included in the last visible line.
+#[test]
+fn an_overset_caret_hides_at_the_offset_after_a_soft_return() {
+    let text = "Visible\u{2028}Overset";
+    let (mut d, id, mut tool) = one_line_area(text);
+    let visible = vectorcraft_text::layout(FontDb::global(), text_mut(&mut d, id));
+    assert!(visible.overflow);
+    assert_eq!(visible.lines.len(), 1);
+    let before = "Visible".len();
+    let after = "Visible\u{2028}".len();
+    assert_eq!(visible.lines[0].end, after, "the line includes its soft return");
+
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    tool.start_editing(id, before);
+    assert!(shows_text_caret(&tool, &c), "the caret before the soft return is visible");
+    tool.key(&c, ToolKey::Right, Mods::default());
+    assert_eq!(tool.sel(), (after, after));
+    assert!(!shows_text_caret(&tool, &c), "the caret after the soft return is overset");
+    tool.key(&c, ToolKey::Left, Mods::default());
+    assert_eq!(tool.sel(), (before, before));
+    assert!(shows_text_caret(&tool, &c), "Left restores visibility");
+}
+
+/// #16833: a missing empty last paragraph is beyond the frame even without the overflow flag.
+#[test]
+fn a_return_at_the_end_of_a_full_unthreaded_frame_hides_the_caret() {
+    let text = "Visible\n";
+    let (mut d, id, mut tool) = one_line_area(text);
+    let visible = vectorcraft_text::layout(FontDb::global(), text_mut(&mut d, id));
+    assert!(!visible.overflow, "the empty last paragraph has no characters to overflow");
+    assert_eq!(visible.lines.len(), 1);
+    let before = "Visible".len();
+    let after = text.len();
+    assert_eq!(visible.lines[0].end, before);
+
+    let (sel, p) = (Selection::default(), paint());
+    {
+        let c = cx(&d, &sel, &p);
+        tool.start_editing(id, before);
+        assert!(shows_text_caret(&tool, &c));
+        tool.key(&c, ToolKey::Right, Mods::default());
+        assert_eq!(tool.sel(), (after, after));
+        assert!(!shows_text_caret(&tool, &c), "the caret is beyond the frame");
+        tool.key(&c, ToolKey::Left, Mods::default());
+        assert_eq!(tool.sel(), (before, before));
+        assert!(shows_text_caret(&tool, &c));
+    }
+
+    // A following frame is not a terminal overset paragraph.
+    let layer = d.layers[0].id;
+    let next = d.alloc_id();
+    let mut t = TextObject::point(Point::new(300.0, 100.0), "", CharStyle { size: 20.0, ..Default::default() });
+    t.kind = area_kind(200.0, 500.0);
+    d.insert(Some(layer), 0, Node::new(next, NodeKind::Text(Box::new(t)))).unwrap();
+    d.text_threads.push(vec![id, next]);
+    {
+        let c = cx(&d, &sel, &p);
+        tool.start_editing(id, after);
+        assert!(shows_text_caret(&tool, &c), "the frame has a following frame");
+    }
+
+    // In a terminal frame with room for the empty paragraph, its caret remains visible.
+    d.text_threads.clear();
+    let t = text_mut(&mut d, id);
+    t.kind = area_kind(200.0, 500.0);
+    let full = vectorcraft_text::layout(FontDb::global(), t);
+    assert_eq!(full.lines.len(), 2);
+    assert_eq!(full.lines[1].end, after);
+    let c = cx(&d, &sel, &p);
+    tool.start_editing(id, after);
+    assert!(shows_text_caret(&tool, &c));
+}
+
 /// On a path the marks of a split caret and the direction tick are turned with the type.
 #[test]
 fn a_split_caret_on_a_turned_path_draws_both_marks_and_the_tick() {

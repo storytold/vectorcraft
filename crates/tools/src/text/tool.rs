@@ -790,11 +790,24 @@ impl Tool for TypeTool {
             return o;
         };
         let lay = self.layout(&t);
-        let len = t.plain_text().len();
+        let text = t.plain_text();
+        let len = text.len();
         let projection = Self::point_type_projection(cx, id, &t);
         let page = |p| Self::page_point(&t, projection, p);
         let line = |a, b| Some((page(a)?, page(b)?));
-        let caret_is_overset = |at| matches!(&t.kind, TextKind::Area { .. }) && lay.overflow && lay.lines.last().is_none_or(|line| at > line.end);
+        let caret_is_overset = |at| {
+            if !matches!(&t.kind, TextKind::Area { .. }) {
+                return false;
+            }
+            let Some(line) = lay.lines.last() else { return lay.overflow };
+            if lay.overflow {
+                // A soft return is part of its line; the caret just after it belongs to the next line.
+                return at > line.end || (at == line.end && text.get(..line.end).is_some_and(|before| before.ends_with('\u{2028}')));
+            }
+            // The empty paragraph after a final return can have no line without setting overflow.
+            // Only the last frame of a story can have this terminal overset caret.
+            at > line.end && text.get(line.end..) == Some("\n") && cx.doc.story_of(id).last() == Some(&id)
+        };
         let caret_line = |at| {
             if caret_is_overset(at) {
                 return None;
