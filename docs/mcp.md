@@ -19980,7 +19980,9 @@ or an export to a `path` can write artboard files, images or an image map beside
 folder there, counts when it has any extension of an export format (`.jpeg` as well as `.jpg`), `.vctemplate`, `.html` or
 `.map`. So does a file beside it with the same extension, whatever that is, and the name in the `path` with `-` or `_`
 and more after it, as an artboard file has. So does a file named
-as the `path` with an extension added, since a path without one gets it as the step runs. For a `file.package` step with a
+as the `path` with an extension added, since a path without one gets it as the step runs. A `document.save` step without a
+`path`, and Save and Close, save a document over its own file, so a file beside a source file or an open document's file
+that is named as one of its artboard files counts too. For a `file.package` step with a
 `folder`, every file in the package folder there and in its `Links` and `Fonts` folders counts: the folder with its `name`, or without
 one any folder whose name ends in ` Folder`. Without a `name`, every existing file counts when automation may not read the
 step's `folder`, or the folder is there and the system cannot list it. For
