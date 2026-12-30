@@ -1,7 +1,7 @@
 //! The images that raster effects were drawn as images without, as they failed to decode or the
 //! document doesn't hold their pixels, and whether the art that a print job or an export writes
-//! misses one of them. Also the objects that hold more turned images than an export makes, and the
-//! images of raster effects that lose a blend mode.
+//! misses one of them. Also the images of raster effects that lose a blend mode, and the objects that
+//! hold more turned images than an export makes.
 
 use std::collections::{BTreeSet, HashSet};
 use std::collections::{HashMap, HashSet};
@@ -32,13 +32,13 @@ pub(in crate::cmd) struct LostImages {
     by_object: Vec<ObjectLoss>,
     /// The images that staging makes for later effects to draw.
     staged_images: Vec<ImageBlob>,
-    /// The objects with more turned images than staging makes, listed as those of `by_object` are.
-    unturned: BTreeSet<NodeId>,
     /// The images of effects that lose a blend mode.
     pub blends_lost: BlendLosses,
     /// The live objects, and the groups in place of some, whose members have raster effects that the export
     /// had no room for ([`FlattenReport::members_left`]).
     pub members_left: MembersLeft,
+    /// The objects with more turned images than staging makes, listed as those of `by_object` are.
+    unturned: BTreeSet<NodeId>,
     /// [`FlattenReport::unsized_symbols`].
     unsized_symbols: bool,
 }
@@ -59,9 +59,9 @@ impl LostImages {
             which: Some(report.which),
             by_object: std::mem::take(&mut report.lost),
             staged_images: std::mem::take(&mut report.staged_images),
-            unturned: report.take_unturned(),
             blends_lost: report.blends_lost.clone(),
             members_left: std::mem::take(&mut report.members_left),
+            unturned: report.take_unturned(),
             unsized_symbols: report.unsized_symbols,
         }
     }

@@ -94,6 +94,9 @@ pub(super) struct FlattenReport {
     /// Staging leaves the effects, fills and strokes of groups and layers live: in the art of a symbol,
     /// for each instance to apply, and in an object at 0% opacity, which draws none of them.
     pub groups_live: bool,
+    /// The adjusted group whose art [`super::drawn_before_images`] did not make, until the next group is looked
+    /// at: its effects are not evaluated again.
+    pub refused_group: Option<NodeId>,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
     first_new_id: u64,
     pub svg_previews: Option<SvgPreviews>,
@@ -312,6 +315,7 @@ impl FlattenReport {
             placed_rasters: Default::default(),
             placements_left: vectorcraft_doc::live::max_generated(),
             groups_live: false,
+            refused_group: None,
             first_new_id: doc.peek_next_id(),
             svg_previews: None,
             art_left: vectorcraft_render::effects::ArtAllowance::new(vectorcraft_doc::live::max_generated()),
@@ -559,6 +563,13 @@ impl FlattenReport {
     /// How many reductions, objects with lost images, and staging fallbacks are recorded.
     pub fn checkpoint(&self) -> (usize, usize, usize) {
         (self.reductions.len(), self.lost.len(), self.staging_fallbacks.len())
+    }
+
+    /// Drop what was recorded since `checkpoint`, for art that the export does not use.
+    pub fn forget_since(&mut self, (reductions, lost, staging_fallbacks): (usize, usize, usize)) {
+        self.reductions.truncate(reductions);
+        self.lost.truncate(lost);
+        self.staging_fallbacks.truncate(staging_fallbacks);
     }
 
     /// Give the reductions, lost images and staging fallbacks recorded since `checkpoint` on pieces
