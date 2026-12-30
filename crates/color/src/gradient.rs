@@ -1353,6 +1353,15 @@ impl GradientGeom {
         a.abs().clamp(*Self::ASPECT_RANGE.start(), *Self::ASPECT_RANGE.end()).copysign(a)
     }
 
+    /// This placement as a gradient of `kind` uses it. A negative aspect mirrors a conic's sweep.
+    /// For the other kinds, which a file can hold with one, it gives the same extent as its size.
+    pub fn drawn_as(mut self, kind: GradientKind) -> Self {
+        if kind != GradientKind::Conic {
+            self.aspect = self.aspect.abs();
+        }
+        self
+    }
+
     /// Default placement for a bounding box: linear spans the box through the centre at `angle_deg`,
     /// radial and conic are centered with radius = half the larger dimension and their vector at
     /// `angle_deg`, and diamond is centered with its vector at `angle_deg`, its square's edge
@@ -1568,8 +1577,9 @@ impl GradientGeom {
         if self == other && self.aspect.is_sign_negative() == other.aspect.is_sign_negative() {
             return *self;
         }
+        let (one, other) = (self.drawn_as(kind), other.drawn_as(kind));
         let mix = |a: f64, b: f64| a + (b - a) * t;
-        let (u, v) = (self.end - self.start, other.end - other.start);
+        let (u, v) = (one.end - one.start, other.end - other.start);
         let (from, to) = match (u.hypot() > 1e-9, v.hypot() > 1e-9) {
             (true, false) => (u.atan2(), u.atan2()),
             (false, true) => (v.atan2(), v.atan2()),
@@ -1578,11 +1588,11 @@ impl GradientGeom {
         // Vector angles run clockwise on the page, gradient angles counterclockwise.
         let turn = -Self::shorter_turn(-from.to_degrees(), -to.to_degrees()).to_radians();
         let vector = Vec2::from_angle(from + turn * t) * mix(u.hypot(), v.hypot());
-        let mut out = self.with_vector(kind, self.middle(kind).lerp(other.middle(kind), t), vector);
-        out.aspect = mix(self.aspect.abs(), other.aspect.abs()).copysign(if t < 0.5 { self.aspect } else { other.aspect });
-        if self.focal.is_some() || other.focal.is_some() {
+        let mut out = one.with_vector(kind, one.middle(kind).lerp(other.middle(kind), t), vector);
+        out.aspect = mix(one.aspect.abs(), other.aspect.abs()).copysign(if t < 0.5 { one.aspect } else { other.aspect });
+        if one.focal.is_some() || other.focal.is_some() {
             let place = |g: &Self| g.unit_frame().map(|m| m.inverse() * g.focal_point());
-            let (a, b) = (place(self), place(other));
+            let (a, b) = (place(&one), place(&other));
             if let (Some(a), Some(b), Some(m)) = (a.or(b), b.or(a), out.unit_frame()) {
                 out.set_focal(Some(m * a.lerp(b, t)));
             }
@@ -1889,7 +1899,8 @@ impl GradientPaint {
         if !kind.is_centered() {
             return None;
         }
-        let Some(geom) = self.geom.filter(|geom| geom.aspect.is_finite()) else { return self.shape };
+        let Some(geom) = self.geom.filter(|geom| geom.aspect.is_finite()) else { return self.shape.map(|shape| shape.drawn_as(kind)) };
+        let geom = geom.drawn_as(kind);
         let mut shape = GradientGeom { aspect: geom.aspect, ..GradientGeom::fit(kind, Rect::new(0.0, 0.0, 1.0, 1.0), 0.0) };
         shape.keep_focal_from(&geom);
         (shape.aspect != 1.0 || shape.focal.is_some()).then_some(shape)
@@ -2003,14 +2014,14 @@ impl GradientPaint {
     /// The placement the gradient draws with on box `bounds`: its own, or a fit to the box at `angle`
     /// with the aspect ratio and focal point of `shape`.
     pub fn resolve(&self, bounds: Rect) -> GradientGeom {
-        if let Some(geom) = self.geom {
-            return geom;
-        }
         let kind = self.gradient.kind;
+        if let Some(geom) = self.geom {
+            return geom.drawn_as(kind);
+        }
         let mut geom = GradientGeom::fit(kind, bounds, self.angle);
         if let Some(shape) = self.shape.filter(|shape| kind.is_centered() && shape.aspect.is_finite()) {
-            // Only a conic can be mirrored.
-            geom.aspect = if kind == GradientKind::Conic { shape.aspect } else { shape.aspect.abs() };
+            let shape = shape.drawn_as(kind);
+            geom.aspect = shape.aspect;
             geom.keep_focal_from(&shape);
         }
         geom

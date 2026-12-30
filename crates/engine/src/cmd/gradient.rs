@@ -817,7 +817,7 @@ fn edit_contour(paint: &mut GradientPaint, p: &Value) -> Parsed<()> {
     let Some(mut contour) = paint.contour() else {
         return if p.get("contour").is_none() { Ok(()) } else { Err("`contour` settings require a contour gradient".into()) };
     };
-    if ["angle", "aspect", "start", "end", "focal", "freeform"].iter().any(|key| p.get(*key).is_some()) {
+    if ["angle", "aspect", "start", "end", "focal", "focalOffset", "freeform"].iter().any(|key| p.get(*key).is_some()) {
         return Err("a contour gradient follows the shape's outline; use `contour.distance`, `contour.direction` and `contour.corners`".into());
     }
     if str_param(p, "strokeMode").and_then(StrokeGradientMode::parse).is_some_and(|mode| mode != StrokeGradientMode::Within) {
@@ -1082,6 +1082,15 @@ pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
     if matches!(kind, GradientKind::Conic | GradientKind::Diamond) {
         no_focal(&geom)?;
     }
+    let offset = focal_offset_param(g, kind, &geom)?;
+    if geom.vector.is_none() && kind.is_centered() {
+        // Without a vector, each object the gradient fits has the aspect ratio and focal point.
+        let mut shape = GradientGeom { start: Point::ZERO, end: Point::new(1.0, 0.0), aspect: aspect.unwrap_or(1.0), focal: None };
+        if let (Some(at), Some(frame)) = (offset, shape.unit_frame()) {
+            shape.set_focal(Some(frame * at));
+        }
+        gp.shape = (shape.aspect != 1.0 || shape.focal.is_some()).then_some(shape);
+    }
     if let Some((start, end)) = geom.vector {
         let mut g = GradientGeom { start, end, aspect: aspect.unwrap_or(1.0), focal: None };
         // Only a radial gradient has a focal point (as `paint.setGradientGeom` keeps it).
@@ -1100,6 +1109,27 @@ pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
         }
     }
     Ok(gp)
+}
+
+/// The `focalOffset` param of a radial gradient without a vector: where its focal point lies from the
+/// center, in fractions of the radius along the vector and of the radius across it.
+fn focal_offset_param(g: &Value, kind: GradientKind, e: &GeomEdit) -> Parsed<Option<Point>> {
+    let Some(v) = super::given(g, "focalOffset") else { return Ok(None) };
+    if kind != GradientKind::Radial {
+        return Err("`focalOffset` applies to radial gradients".into());
+    }
+    if e.vector.is_some() || e.focal.is_some() {
+        return Err("`focalOffset` applies to a gradient without `start`, `end` and `focal`".into());
+    }
+    let number = |i: usize| v.get(i).and_then(Value::as_f64).filter(|n| n.is_finite());
+    match (v.as_array().map(Vec::len), number(0), number(1)) {
+        (Some(2), Some(along), Some(across)) => {
+            // `set_focal` pulls the point inside the ellipse, and squares it for that.
+            let size = along.abs().max(across.abs()).max(1.0);
+            Ok(Some(Point::new(along / size, across / size)))
+        }
+        _ => Err("`focalOffset` must be [along, across]".into()),
+    }
 }
 
 /// The `aspect` param (a percentage) as a ratio held to [`GradientGeom::ASPECT_RANGE`], its sign
@@ -1153,9 +1183,9 @@ fn swatch_fit_angle(g: &GradientPaint) -> f64 {
     if delta.min(360.0 - delta) > 1e-6 { angle } else { g.angle }
 }
 
-/// Fit a gradient with an `aspect` and no vector to the object's bounds. A gradient swatch fits
-/// those bounds and keeps its vector direction, aspect, and focal point's relative position in
-/// the ellipse.
+/// Fit a gradient with an `aspect` or a `focalOffset` and no vector to the object's bounds. A
+/// gradient swatch fits those bounds and keeps its vector direction, aspect, and focal point's
+/// relative position in the ellipse.
 pub(crate) fn place_paint(paint: &Paint, p: &Value, bounds: Option<Rect>) -> Paint {
     place_as(paint, p, fits_as_swatch(p), bounds)
 }
@@ -1185,10 +1215,19 @@ pub(crate) fn place_as(paint: &Paint, p: &Value, swatch: bool, bounds: Option<Re
         _ => paint,
     };
     let Paint::Gradient(g) = paint else { return paint.clone() };
-    let aspect = match g.geom {
+    let given = g.geom.map(|geom| geom.drawn_as(g.gradient.kind));
+    let aspect = match given {
         Some(geom) if swatch => (geom.aspect != 1.0).then(|| json!(geom.aspect * 100.0)),
         // Freeform points given with the paint stay where they were put.
         _ if g.freeform.is_some() && !swatch => return paint.clone(),
+        // An aspect or a focal point given without a vector.
+        None if g.own_shape().is_some() => {
+            let mut g = g.clone();
+            if let Some(bounds) = bounds {
+                g.pin(bounds);
+            }
+            return Paint::Gradient(g);
+        }
         None => p.get("gradient").and_then(|g| g.get("aspect")).cloned(),
         Some(_) => return paint.clone(),
     };
@@ -1201,7 +1240,7 @@ pub(crate) fn place_as(paint: &Paint, p: &Value, swatch: bool, bounds: Option<Re
         None => fitted,
     };
     if swatch
-        && let Some(orig) = g.geom
+        && let Some(orig) = given
         && let Paint::Gradient(gradient) = &mut fitted
         && let Some(geom) = gradient.geom.as_mut()
     {
@@ -1210,7 +1249,7 @@ pub(crate) fn place_as(paint: &Paint, p: &Value, swatch: bool, bounds: Option<Re
         geom.aspect = orig.aspect;
     }
     if swatch
-        && let (Some(before), Some(bounds), Paint::Gradient(gradient)) = (g.geom, bounds, &mut fitted)
+        && let (Some(before), Some(bounds), Paint::Gradient(gradient)) = (given, bounds, &mut fitted)
         && before.focal.is_some()
     {
         gradient.pin(bounds);
@@ -1331,7 +1370,7 @@ fn apply_gradient_edit_in_model(
         gp.gradient.repeats = n;
     }
     // Angle and aspect edits keep the focal point in its place in the extent ellipse.
-    let before = gp.geom.or(gp.shape);
+    let mut before = gp.geom.or(gp.shape);
     if let Some(a) = p.get("angle").and_then(Value::as_f64) {
         let a = ((a + 180.0).rem_euclid(360.0)) - 180.0;
         gp.angle = a;
@@ -1350,6 +1389,9 @@ fn apply_gradient_edit_in_model(
     }
     if let Some(asp) = aspect_param(p)? {
         let asp = aspect_for(gp.gradient.kind, asp)?;
+        // The new aspect of a kind other than conic is positive, so the focal point is measured in an ellipse with
+        // a positive one too.
+        before = before.map(|g| g.drawn_as(gp.gradient.kind));
         if gp.geom.is_none()
             && let Some(b) = bounds
         {
@@ -2439,7 +2481,7 @@ fn vector_paint(cur: &Paint, e: &GeomEdit, to_doc: Affine, bounds: Option<Rect>,
         }
         g
     };
-    let shown = gp.geom.or_else(|| bounds.map(|b| gp.resolve(b))).map(|g| map(g, to_doc));
+    let shown = gp.geom.map(|g| g.drawn_as(kind)).or_else(|| bounds.map(|b| gp.resolve(b))).map(|g| map(g, to_doc));
     let Some((start, end)) = e.vector.or_else(|| shown.map(|g| (g.start, g.end))) else { return Ok(None) };
     let aspect = edit_aspect.or_else(|| shown.map(|g| g.aspect)).unwrap_or(1.0);
     let mut geom = GradientGeom { start, end, aspect, focal: None };
@@ -2674,5 +2716,46 @@ mod tests {
         let placed = place_paint(&Paint::Gradient(Box::new(paint)), &json!({"swatch": "Thin"}), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
         let Paint::Gradient(g) = placed else { panic!("a gradient") };
         assert_eq!(g.geom.expect("a placed gradient").aspect, 1000.0);
+    }
+
+    /// A gradient of `kind` with the vector `start` to `end` and `focal` in an ellipse that a file gives
+    /// the aspect ratio -0.5.
+    fn negative_aspect(kind: GradientKind, start: (f64, f64), end: (f64, f64), focal: (f64, f64)) -> Paint {
+        let focal = (kind == GradientKind::Radial).then_some(focal.into());
+        let geom = GradientGeom { start: start.into(), end: end.into(), aspect: -0.5, focal };
+        Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient { kind, ..Default::default() }) }))
+    }
+
+    /// A swatch whose stored gradient has a negative aspect ratio gives art the ellipse the swatch shows.
+    #[test]
+    fn a_swatch_with_a_negative_aspect_is_applied_as_it_is_drawn() {
+        let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        for (kind, aspect) in [(GradientKind::Radial, 0.5), (GradientKind::Diamond, 0.5), (GradientKind::Conic, -0.5)] {
+            let swatch = negative_aspect(kind, (0.0, 0.0), (1.0, 0.0), (0.4, 0.1));
+            let Paint::Gradient(g) = place_as(&swatch, &Value::Null, true, Some(bounds)) else { panic!("a gradient") };
+            let geom = g.geom.expect("a placed gradient");
+            assert_eq!(geom.aspect, aspect, "{kind:?}");
+            if kind == GradientKind::Radial {
+                assert!(geom.focal.is_some_and(|f| f.distance(Point::new(70.0, 55.0)) < 1e-9), "{geom:?}");
+            }
+        }
+    }
+
+    /// The first aspect edit of a radial gradient that a file gives a negative aspect ratio leaves the
+    /// focal point on its side of the vector.
+    #[test]
+    fn an_aspect_edit_of_a_negative_aspect_keeps_the_focal_point_on_its_side() {
+        let paint = negative_aspect(GradientKind::Radial, (200.0, 200.0), (300.0, 200.0), (240.0, 210.0));
+        for (percent, focal) in [(50.0, Point::new(240.0, 210.0)), (100.0, Point::new(240.0, 220.0))] {
+            let p = json!({ "aspect": percent });
+            let edited = apply_gradient_edit(&paint, &p, None).unwrap();
+            let placed = vector_paint(&paint, &GeomEdit::parse(&p).unwrap(), Affine::IDENTITY, None, None).unwrap().unwrap();
+            for (command, out) in [("editGradient", edited), ("setGradientGeom", placed)] {
+                let Paint::Gradient(g) = out else { panic!("a gradient") };
+                let geom = g.geom.expect("a placed gradient");
+                assert_eq!(geom.aspect, percent / 100.0, "{command}");
+                assert!(geom.focal.is_some_and(|f| f.distance(focal) < 1e-9), "{command}: {geom:?}");
+            }
+        }
     }
 }

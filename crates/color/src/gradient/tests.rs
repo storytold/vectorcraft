@@ -99,6 +99,24 @@ fn a_shape_gives_a_fitted_gradient_its_aspect_and_focal_point() {
     }
 }
 
+/// A radial or diamond gradient that a file gives a negative aspect ratio is drawn with its size,
+/// and its shape keeps the focal point on the same side of the vector.
+#[test]
+fn a_negative_aspect_from_a_file_draws_as_its_size() {
+    let on = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let geom = GradientGeom { start: on.center(), end: Point::new(100.0, 50.0), aspect: -0.5, focal: Some(Point::new(60.0, 60.0)) };
+    let in_ellipse = |g: &GradientGeom| g.unit_frame().unwrap().inverse() * g.focal.unwrap();
+    for (kind, aspect) in [(GradientKind::Radial, 0.5), (GradientKind::Diamond, 0.5), (GradientKind::Conic, -0.5)] {
+        let placed = GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient { kind, ..Gradient::default() }) };
+        let own = placed.resolve(on);
+        assert_eq!(own, GradientGeom { aspect, ..geom }, "{kind:?}");
+        let fitted = GradientPaint { geom: None, shape: placed.own_shape(), ..placed };
+        let drawn = fitted.resolve(on);
+        assert_eq!(drawn.aspect, aspect, "{kind:?}");
+        assert!((in_ellipse(&drawn) - in_ellipse(&own)).hypot() < 1e-9, "{kind:?}: {drawn:?}");
+    }
+}
+
 /// A linear gradient from `a` to `b`, linked to the swatches "First" and "Second".
 fn two_swatches(a: Color, b: Color) -> Gradient {
     let stop = |c, name: &str, at| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, c) };
@@ -1185,6 +1203,13 @@ fn placements_interpolate_by_middle_angle_and_length() {
     let turned = GradientGeom { focal: Some(Point::new(0.0, 5.0)), ..linear((0.0, 0.0), (0.0, 10.0)) };
     let g = focal.lerp(&turned, GradientKind::Radial, 0.5);
     assert!(g.focal.is_some_and(|f| f.distance(g.start.midpoint(g.end)) < 1e-6), "{g:?}");
+    // Between radials that draw alike, one with a negative aspect from a file, the focal point stays.
+    let round = GradientGeom { aspect: 0.5, focal: Some(Point::new(4.0, 1.0)), ..linear((0.0, 0.0), (10.0, 0.0)) };
+    let negative = GradientGeom { aspect: -0.5, ..round };
+    for (from, to) in [(round, negative), (negative, round)] {
+        let g = from.lerp(&to, GradientKind::Radial, 0.5);
+        assert!(g.aspect == 0.5 && g.focal.is_some_and(|f| close(f, Point::new(4.0, 1.0))), "{g:?}");
+    }
     // Between a conic and its mirror image the sweep turns over without going flat.
     for magnitude in [1.0_f64, 0.0] {
         let original = GradientGeom { aspect: magnitude, ..linear((0.0, 0.0), (10.0, 0.0)) };
