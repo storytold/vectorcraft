@@ -233,9 +233,7 @@ impl Tool for ConnectorTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{
-        HELD_OUTSIDE_INPUTS, cx, doc_masked_by_a_letter, doc_with_live_rect, doc_with_masked_square, hold_outside_inputs, paint,
-    };
+    use crate::testutil::{HELD_OUTSIDE_INPUTS, cx, doc_masked_by_a_letter, doc_with_live_rect, doc_with_masked_square, hold_outside_inputs, paint};
     use craft_geom::{Rect, shapes};
     use vectorcraft_doc::Selection;
     use vectorcraft_doc::connector::Port;
