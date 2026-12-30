@@ -5083,7 +5083,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   document shows the same file in its own colors. While a file that the placed document links to can't be read,
   it keeps the colors it was read in. Once a read finds that file, the canvas draws the placed document again.
   A save makes its stored preview again after changed settings when the file's bytes are loaded, its objects link to
-  one folder and every file it links to can be read. Otherwise the file keeps the earlier preview, so a document
+  one folder, every file it links to can be read, and the documents nested in it come from at most 256 different
+  pairs of a file and the folder of its link. Otherwise the file keeps the earlier preview, so a document
   saved without its linked files and opened again can show a placed document on the canvas in the colors its preview
   was made in. While the document stays open, the canvas reads the file again when its preview was made in other settings.
   Equal files placed from two folders each show the images their links find from their own folder, and each has a stored
@@ -21415,8 +21416,10 @@ that art can change what the look draws; when the bounds of that layer do not re
 left out. The objects of such a layer, or of another group at the top of the clipped art, that lie beside the artboard
 and would lie outside the canvas are left out with a warning when another object of it lies on the artboard. The same
 holds for the groups and sublayers in it that reach the artboard, do not clip, and have no visible effect, fill or
-stroke of their own. A live group, such as a graph or a Live Paint group, keeps all its objects; when they reach
-outside the canvas, the file is not placed. The effects, fills and strokes of the layer are then worked out from the objects that stay, so an
+stroke of their own. A group of any kind in it that draws nothing on the artboard and would reach outside the canvas is
+left out whole, as one object. A live group that reaches the artboard, such as a graph or a Live Paint group, and a group that reaches it and has a
+visible effect, fill or stroke of its own keep all their objects; when these reach outside the canvas, the file is not
+placed. The effects, fills and strokes of the layer are then worked out from the objects that stay, so an
 effect that scales about the center of the layer's art can draw elsewhere than in the file. From any other layer that
 does not clip, such as one with only an opacity or a hidden effect, only the objects directly in it that reach the
 artboard come in; a group that reaches it comes in whole, without the objects that the rule above leaves out.
@@ -24216,7 +24219,9 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   `warnings` includes those that only the artboards' files give, naming up to three artboards
   (`in the files of artboards “A”, “B”: …`), with the number of an artboard whose name another one has too
   (`2 (“A”)`). Warnings about options come after the others. A warning that the master file gives is not repeated
-  for an artboard's file, also where that file gives it about another object. A warning that an artboard's file holds
+  for an artboard's file, also where that file gives it about another object. With `includeLinked`, the warning of
+  placed documents that link to files is given for an artboard's file too when the master file could not look through
+  all of its placed documents. A warning that an artboard's file holds
   only the previews of placed documents or linked images is given for each such file, also when the master file gives
   it (`the file of artboard 1 “A”: …`).
   The save checks every destination before writing. If any destination is a directory, an existing read-only file, or
@@ -24225,7 +24230,7 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
 - `includeLinked: true` keeps linked images' own pixels in the file (they stay linked), not just the previews. Linked
   images in the art of the stored brushes count as those in the layers do, and an image key that the layers or a
   brush's art shows embedded keeps its pixels either way. A placed document's file is kept as it is: the files that
-  its art links to itself, those in template sublayers of groups too, are not included, and a warning says how many
+  its art links to itself, those in template sublayers too, are not included, and a warning says how many
   placed documents link to such files. The save looks through every placed document and the first 256 documents placed
   inside them, less than 8 files deep. A second warning says how many placed documents it could not look through
   completely, those whose stored file cannot be opened included. EPS files with `includeLinkedFiles` do the same.

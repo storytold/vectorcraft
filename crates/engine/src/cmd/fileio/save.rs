@@ -947,7 +947,10 @@ impl ArtboardNotes {
             // The whole file's own note tells of names that were given: an artboard's file finds
             // "Artboard 2" where it has artboard 1.
             let names = text.starts_with("artboard names are left out");
-            if text == STROKE_OUTLINE_LOBES || names || whole.warnings.iter().chain(&whole.setting_notes).any(|w| covers(w, &text)) {
+            let told = |tells: &dyn Fn(&str) -> bool| whole.warnings.iter().chain(&whole.setting_notes).any(|w| tells(w));
+            // The whole file's count of placed documents with links lacks those that it could not look through.
+            let uncounted = holds_all(&text, LINKS_LEFT_OUT) && told(&|w| holds_all(w, LINKS_NOT_LOOKED_FOR));
+            if text == STROKE_OUTLINE_LOBES || names || (!uncounted && told(&|w| covers(w, &text))) {
                 continue;
             }
             match self.0.iter_mut().find(|(t, _)| *t == text) {
@@ -977,16 +980,28 @@ impl ArtboardNotes {
     }
 }
 
+/// Parts of the note that counts the placed documents whose linked files are not included.
+const LINKS_LEFT_OUT: &[&str] = &["placed document", " files that the saved file does not include: where "];
+
+/// Parts of the note that counts the placed documents in which not all links could be looked for.
+const LINKS_NOT_LOOKED_FOR: &[&str] = &["placed document", " may link to files that the saved file does not include"];
+
 /// Parts of the notes that count or list what they are about: RGB colors and images in a CMYK
 /// document, placed documents and linked images written as their previews, placed documents whose linked
-/// files are not included, and missing fonts.
-const COUNTING: [&[&str]; 5] = [
+/// files are not included or may not be, and missing fonts.
+const COUNTING: [&[&str]; 6] = [
     &[vectorcraft_pdf::CMYK_DOCUMENT],
     &["placed document", " output as "],
     &["linked image", " output as "],
-    &["placed document", " files that the saved file does not include"],
+    LINKS_LEFT_OUT,
+    LINKS_NOT_LOOKED_FOR,
     &["that aren't available"],
 ];
+
+/// Whether `note` has all the `parts` of a kind of note.
+fn holds_all(note: &str, parts: &[&str]) -> bool {
+    parts.iter().all(|part| note.contains(part))
+}
 
 /// Whether `whole`, a note of the file of the whole document, says what `note` of an artboard's
 /// file says. One that counts or lists things ([`COUNTING`]) has those on every artboard, one on a
@@ -995,7 +1010,7 @@ const COUNTING: [&[&str]; 5] = [
 fn covers(whole: &str, note: &str) -> bool {
     use vectorcraft_render::effects::{GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED};
     whole == note
-        || COUNTING.iter().any(|parts| parts.iter().all(|part| whole.contains(part) && note.contains(part)))
+        || COUNTING.iter().any(|parts| holds_all(whole, parts) && holds_all(note, parts))
         || (whole.starts_with("on a large canvas, no graphic styles") && note.contains("graphic styles"))
         || (whole == REPEATER_UNDISTORTED && note == GROUP_EFFECTS_LEFT_OUT)
 }

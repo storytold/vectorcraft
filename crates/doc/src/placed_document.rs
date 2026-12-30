@@ -530,7 +530,8 @@ fn prefix(key: &str) -> String {
 
 /// The name in a document of resource `name` of a file placed in it, whose names start with `namespace`
 /// there ([`Document::placed_prefix`]). `name` can be that of a file placed further inside: the names of
-/// nested files have all their [`RESOURCE_PREFIX`]es in front.
+/// nested files have all their [`RESOURCE_PREFIX`]es in front. A resource that the file stores itself
+/// ([`Document::stores_image`]) has `namespace` before its whole name instead.
 pub fn name_within(namespace: &str, name: &str) -> String {
     let local = name.trim_start_matches(RESOURCE_PREFIX);
     let nested = &name[..name.len() - local.len()];
@@ -1679,7 +1680,9 @@ impl ReadDocument {
         self.preview
     }
 
-    /// Whether this read shows earlier art in place of a read that misses a linked file.
+    /// Whether this read shows earlier art, with its inks as they were, in place of a read that misses a
+    /// linked file. Earlier art without inks is right in all color settings: its own read is given for
+    /// it, which is not a stand-in.
     pub fn is_stand_in(&self) -> bool {
         self.inks.stand_in
     }
@@ -5213,6 +5216,12 @@ impl Document {
     /// [`Self::mounted_symbol`] for the pattern swatch `name`.
     pub(crate) fn mounted_pattern(&self, name: &str) -> bool {
         self.placed_reads.mounted.patterns.contains(name)
+    }
+
+    /// Whether the document stores the image or placed file `key` itself, and did not get it from a file
+    /// placed in it ([`Self::with_placed_art`]). The keys of both can start with [`RESOURCE_PREFIX`].
+    pub fn stores_image(&self, key: &str) -> bool {
+        self.images.contains_key(key) && !self.placed_reads.mounted.images.contains(key)
     }
 
     /// Drop the resources [`Self::with_placed_art`] added under its names (what a save leaves out).

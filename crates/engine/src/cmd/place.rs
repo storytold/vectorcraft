@@ -1268,9 +1268,10 @@ fn fitted_bounds(src: &Document, nodes: &mut [Node], clip: Option<Rect>, natural
 
 /// Takes the objects that are neither `on_board` nor `within` the canvas out of `group`, and out of the
 /// groups and sublayers in it that are on the board, do not clip and have no look that depends on all
-/// their objects ([`paints_as_one`]) → how many. A group none of whose objects is on the board keeps
-/// them all, and so does a live group, such as a graph or a Live Paint group, whose objects are the
-/// parts of one object.
+/// their objects ([`paints_as_one`]) → how many. What an object draws, its effects included, decides
+/// whether it is on the board, so any group in `group` that draws nothing there is taken out whole, as
+/// one object. When none of the objects of `group` is on the board, it keeps them all, and so does a
+/// live group, such as a graph or a Live Paint group, whose objects are the parts of one object.
 fn take_out_far(group: &mut Node, on_board: &impl Fn(&Arc<Node>) -> bool, within: &impl Fn(&Node) -> bool) -> usize {
     if super::flatten::is_live_group(group) {
         return 0;

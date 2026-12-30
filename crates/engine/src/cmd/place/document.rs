@@ -1439,7 +1439,12 @@ fn lacks_linked_files(p: &PlacedDocument, blob: &ImageBlob, left: &mut usize) ->
     // The stored bytes alone, with no linked file read.
     let opened = opened_document_art(p.link.name(), ((&blob.bytes).into(), None, false), None, p.page(), p.bounding, p.page_box, "draw");
     let mut opened = opened.ok()?;
-    let art = group(std::mem::take(&mut opened.nodes), opened.clip);
+    // The art of a read has no template sublayers of its layers, only those of its groups.
+    let mut nodes = std::mem::take(&mut opened.nodes);
+    let symbols = opened.doc.symbol_boxes();
+    let on_page = |n: &Node| opened.clip.is_none_or(|page| super::reach(&symbols, n).is_some_and(|b| b.intersect(page).area() > 0.0));
+    add_template_sublayers(&opened.source_layers, &on_page, &mut nodes);
+    let art = group(nodes, opened.clip);
     let used = used_images(&opened.doc, &art);
     let images = &opened.doc.images;
     if used.iter().any(|key| images.get(key).is_some_and(ImageBlob::is_proxy)) {
@@ -1469,6 +1474,17 @@ fn lacks_linked_files(p: &PlacedDocument, blob: &ImageBlob, left: &mut usize) ->
         }
     }
     all_looked_through.then_some(false)
+}
+
+/// Adds to `nodes` the visible template sublayers `on_page` of the visible layers among `layers` that are
+/// not templates themselves, and of the sublayers of these.
+fn add_template_sublayers(layers: &[Arc<Node>], on_page: &impl Fn(&Node) -> bool, nodes: &mut Vec<Node>) {
+    for layer in layers.iter().filter(|layer| super::placeable(layer)) {
+        let NodeKind::Layer { children, .. } = &layer.kind else { continue };
+        let templates = children.iter().filter(|child| child.visible && matches!(child.kind, NodeKind::Layer { template: true, .. }));
+        nodes.extend(templates.filter(|template| on_page(template)).map(|template| (**template).clone()));
+        add_template_sublayers(children, on_page, nodes);
+    }
 }
 
 /// `original` with the files that `full`, its copy for output ([`full_documents`]), got back, for a file
@@ -1643,7 +1659,8 @@ fn equal_files<'a>(places: &EqualPlaces<'a>, key: &str) -> impl Iterator<Item = 
 }
 
 /// For the placed documents of `key`, whose own links lead to no file: an equal file that placed
-/// documents of other keys in `places` link to, with one of those of `key`. At most
+/// documents of other keys in `places` link to, with one of those of `key`. The files that it links to
+/// are looked for in the folder of `key` too ([`LoadedPlacedDocument::look_beside`]). At most
 /// [`MAX_PLACED_READS`] of the others are looked through, with one allowance of reads. With
 /// `remaining`, the allowance of an enclosing file, what is found joins `staged` instead.
 fn load_equal_file<'a>(
@@ -1661,7 +1678,14 @@ fn load_equal_file<'a>(
     let allowance = Some(remaining.unwrap_or(&budget));
     let mut exhausted = false;
     let mut others = equal_files(places, key).filter(|p| p.key != key).take(MAX_PLACED_READS);
-    let file = others.find_map(|p| load_placed_file(p, preview, at, allowance, art, &mut exhausted));
+    let file = others.find_map(|p| load_placed_file(p, preview, at, allowance, art, &mut exhausted)).map(|file| match file {
+        LoadedPlacedFile::Document(mut file) => {
+            file.look_beside(&own.link, at.0);
+            LoadedPlacedFile::Document(file)
+        }
+        // Its link leads to the file that the plates were read with.
+        plates @ LoadedPlacedFile::Plates(_) => plates,
+    });
     match file {
         Some(file) if remaining.is_some() => staged.loaded.push((own.clone(), file)),
         Some(file) => return Some((own, file)),
@@ -1840,11 +1864,27 @@ enum LoadedPlacedFile {
 }
 
 struct LoadedPlacedDocument {
+    /// The files that the document links to are looked for from this link's path first.
     link: LinkInfo,
+    /// Other paths of the document, whether or not it is there: its files are looked for from these next.
+    others: Vec<String>,
     blob: ImageBlob,
     art: DocumentArt,
     remaining: usize,
     primaries: Option<PrimaryPlacements>,
+}
+
+impl LoadedPlacedDocument {
+    /// Look for the files that this document links to also from the places that `original` names, the link of
+    /// a placed document whose own file is missing. A file found there has to show what is stored of it, as
+    /// one beside the file that was read does.
+    fn look_beside(&mut self, original: &LinkInfo, base: LinkBase<'_>) {
+        for place in super::super::links::stored_places(original, base) {
+            if place != self.link.path && !self.others.contains(&place) {
+                self.others.push(place);
+            }
+        }
+    }
 }
 
 /// Read and validate the source together with its path. The general full-bytes cache can supply
@@ -1903,7 +1943,8 @@ fn load_placed_file(
         }
     }
     let blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: preview.proxy.clone(), file_font: Default::default() };
-    Some(LoadedPlacedFile::Document(Box::new(LoadedPlacedDocument { link, blob, art: opened, remaining: remaining.get(), primaries: None })))
+    let (others, remaining) = (vec![], remaining.get());
+    Some(LoadedPlacedFile::Document(Box::new(LoadedPlacedDocument { link, others, blob, art: opened, remaining, primaries: None })))
 }
 
 /// Finish the primary-only traversal of all readable descendants before searching beside any
@@ -1941,7 +1982,7 @@ fn finish_placed_file<'c>(
     use super::super::links::{OutputImageCache, output_linked_images_with_cache};
 
     let _drawing = Drawing::enter()?;
-    let LoadedPlacedDocument { link, blob, art: opened, remaining: saved_remaining, primaries } = file;
+    let LoadedPlacedDocument { link, others, blob, art: opened, remaining: saved_remaining, primaries } = file;
     let budget = Cell::new(saved_remaining);
     let remaining = remaining.unwrap_or(&budget);
     let mut source = opened.doc;
@@ -1950,18 +1991,19 @@ fn finish_placed_file<'c>(
     let primaries = primaries.unwrap_or_else(|| stage_primary_placements(&source, &sources, &link, remaining, art));
     let prepared = {
         let limited = Cell::new(false);
-        let candidates = verified_copy_paths(copies, &link.path, &blob.bytes, base, remaining, &limited);
-        let copies = RefCell::new((Vec::new(), candidates.fuse()));
+        let known = others.iter().chain([&link.path]).cloned().collect();
+        let candidates = verified_copy_paths(copies, known, &blob.bytes, base, remaining, &limited);
+        let copies = RefCell::new((others, candidates.fuse()));
         let alternate = |index| {
-            let (verified, candidates) = &mut *copies.borrow_mut();
-            if index == verified.len() {
+            let (paths, candidates) = &mut *copies.borrow_mut();
+            if index == paths.len() {
                 if let Some(path) = candidates.next() {
-                    verified.push(path);
+                    paths.push(path);
                 } else if base.alternate.is_some_and(|parent| parent.limited.get()) {
                     limited.set(true);
                 }
             }
-            verified.get(index).cloned()
+            paths.get(index).cloned()
         };
         let base = LinkBase { alternate: Some(AlternatePaths { get: &alternate, limited: &limited }), ..LinkBase::file(Some(&link.path)) };
         let mut images = OutputImageCache::for_art(art);
@@ -1986,9 +2028,10 @@ fn finish_placed_file<'c>(
 
 /// Search beside a copy only after a nested link has exhausted the parent's own paths. Both the
 /// copy's saved relative path and its original absolute path can identify the same source bytes.
+/// The paths in `tried` are not given.
 fn verified_copy_paths<'a, 'c: 'a>(
     copies: impl Iterator<Item = &'c PlacedDocument> + 'a,
-    path: &'a str,
+    mut tried: HashSet<String>,
     bytes: &'a [u8],
     base: LinkBase<'a>,
     remaining: &'a Cell<usize>,
@@ -1996,7 +2039,6 @@ fn verified_copy_paths<'a, 'c: 'a>(
 ) -> impl Iterator<Item = String> + 'a {
     use super::super::links::{places, watch_output_file, watch_output_hash};
 
-    let mut tried = HashSet::from([path.to_owned()]);
     let hash = std::cell::OnceCell::new();
     copies
         .flat_map(move |p| places(&p.link, base))

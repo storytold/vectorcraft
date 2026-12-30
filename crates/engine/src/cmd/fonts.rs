@@ -1941,6 +1941,7 @@ impl<'a> Printed<'a> {
     /// The name in [`Self::output`] of resource `name` of the document walked.
     fn output_name(&self, name: &str) -> String {
         match &self.placed_file {
+            Some((_, namespace)) if self.d.stores_image(name) => format!("{namespace}{name}"),
             Some((_, namespace)) => vectorcraft_doc::placed_document::name_within(namespace, name),
             None => name.to_owned(),
         }
@@ -4015,7 +4016,8 @@ mod tests {
     }
 
     /// A preview two files deep has the same key in vectors and in a raster effect, also when a symbol of
-    /// the document has the name that the file inside would take, so that its names get a number.
+    /// the document has the name that the file inside would take, so that its names get a number, and when
+    /// the file inside stores the image under a key that starts as the names of placed files do.
     #[test]
     fn a_preview_in_a_nested_file_has_one_key_in_vectors_and_in_effects() {
         let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
@@ -4037,11 +4039,15 @@ mod tests {
         let mut badge = Document::new(20.0, 20.0);
         let mut photo = ImageBlob::new("image/png", vec![1]);
         photo.proxy = Some(photo.bytes.clone());
-        badge.images.insert("photo".into(), photo);
-        let xf = craft_geom::Affine::IDENTITY;
-        let link = Some("photo.png".into());
-        let image = ImageObject { key: "photo".into(), width: 20, height: 20, xf, link, placement: Default::default(), pixels: None };
-        let badge_art = Node::group(NodeId(900), vec![Arc::new(Node::new(NodeId(901), NodeKind::Image(Box::new(image))))]);
+        // The key of the second photo is one that a file saved for an older version stores.
+        let photos = [("photo", 901), ("placed:asset/photo", 906)].map(|(key, id)| {
+            badge.images.insert(key.into(), photo.clone());
+            let xf = craft_geom::Affine::IDENTITY;
+            let link = Some("photo.png".into());
+            let image = ImageObject { key: key.into(), width: 20, height: 20, xf, link, placement: Default::default(), pixels: None };
+            Arc::new(Node::new(NodeId(id), NodeKind::Image(Box::new(image))))
+        });
+        let badge_art = Node::group(NodeId(900), photos.to_vec());
 
         let mut card = Document::new(20.0, 20.0);
         let (p, node) = placed("key-badge", 902);
@@ -4056,9 +4062,12 @@ mod tests {
         let layer = doc.layers[0].id;
         doc.insert(Some(layer), 0, node.clone()).unwrap();
 
-        for (name, key) in [
-            ("Mark", "placed:placed:key-card/key-badge/photo"),
-            ("placed:placed:key-card/key-badge/Mark", "placed:placed:key-card/key-badge~2/photo"),
+        for (name, keys) in [
+            ("Mark", ["placed:placed:key-card/key-badge/photo", "placed:placed:key-card/key-badge/placed:asset/photo"]),
+            (
+                "placed:placed:key-card/key-badge/Mark",
+                ["placed:placed:key-card/key-badge~2/photo", "placed:placed:key-card/key-badge~2/placed:asset/photo"],
+            ),
         ] {
             let mut doc = doc.clone();
             let art = Arc::new(Node::group(NodeId(905), vec![]));
@@ -4068,7 +4077,7 @@ mod tests {
             let mut walk = Printed::new(&mounted);
             walk.fallbacks = Some(PrintedFallbacks::default());
             walk.children(&mounted.layers, None);
-            let expected = BTreeSet::from([key.to_owned()]);
+            let expected = BTreeSet::from(keys.map(str::to_owned));
             assert_eq!(walk.fallbacks.unwrap().images, expected, "in vectors, with the symbol {name}");
             assert_eq!(rasterized_fallbacks(&mounted, &node).0.images, expected, "in an effect, with the symbol {name}");
         }
