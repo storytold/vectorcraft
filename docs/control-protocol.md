@@ -1365,7 +1365,7 @@ Save for Web: File → Export → Save for Web (Legacy)… (`file.saveForWeb`, C
 dialog on the remembered settings (`webExport.settings`). Its export fields are the settings the dialog shows, under
 the names and values `ui.inspect` lists for it; these differ from `document.exportForWeb`'s parameters in places (for
 example `format` takes `jpeg`, and the size is `size` or `width` and `height` in pixels). Its other fields are `preset`
-(setting it loads a preset), `view` (`original`, `optimized`, `twoUp`, `fourUp`), `zoom` (`fit` or a scale, 1 for
+(setting it loads a preset with its color table), `view` (`original`, `optimized`, `twoUp`, `fourUp`), `zoom` (`fit` or a scale, 1 for
 100%), `kbps` (the download speed the panes' times use), `colorSelection` (the color table's selected colors),
 `path` (the file Save… writes; null until one is set) and `choice` (`save` or `done`). With slices, the size and time
 cover all the image slice files together. The dialog measures those files after showing the picture, and the pane
