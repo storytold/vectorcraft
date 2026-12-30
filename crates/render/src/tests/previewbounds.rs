@@ -1681,6 +1681,34 @@ fn an_image_of_type_has_the_room_of_the_shadows_around_its_letters() {
     }
 }
 
+/// A stroke of no weight draws nothing for its shadow to fall from, so the image that a Rasterize on
+/// white makes of the object has no room for that shadow.
+#[test]
+fn a_shadow_on_a_stroke_of_no_weight_gives_an_image_no_room() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let weightless = || {
+        let mut row = AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(black(), 0.0));
+        *row.effects_mut() = vec![shadow(60.0, 0.0)];
+        row
+    };
+    let mut d = doc();
+    let mut n = square(&mut d, 150.0, 150.0, 40.0);
+    n.appearance.items.push(weightless());
+    let measured = assert_measured_as_painted(d, with(n, &[rasterize(true, false, 0.0)]), 1e-6, "a path");
+    assert!(near(measured, Rect::new(150.0, 150.0, 190.0, 190.0), 1e-6), "a path: {measured:?}");
+
+    let mut t = vectorcraft_doc::TextObject::point(Point::new(150.0, 150.0), "HI", vectorcraft_doc::CharStyle::default());
+    let (layout, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), &t);
+    t.cached_bounds = Some(layout.bounds);
+    t.cached_ink = Some((layout.bounds, ink));
+    let letters = t.xf.transform_rect_bbox(layout.bounds);
+    let mut d = doc();
+    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    n.appearance.items = vec![weightless()];
+    let measured = assert_measured_as_painted(d, with(n, &[rasterize(true, false, 0.0)]), 1.5, "type");
+    assert!(near(measured, letters, 1.5), "type: {measured:?}, not {letters:?}");
+}
+
 /// A stroke of no weight with a Rasterize on white measures as the image it paints, over the box of
 /// the path. Create Clipping Mask clips the image to the stroke's empty outline, and a Rasterize
 /// without a background has nothing to draw.

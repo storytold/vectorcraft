@@ -827,8 +827,9 @@ fn drawn_art_bounds(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
     if is_container(n) || matches!(n.kind, NodeKind::Text(_)) && outlines_type(n) {
         return Some(b);
     }
+    // A stroke of no weight gives its effects nothing to spread, unless they create pixels themselves.
     let mut items =
-        n.appearance.items.iter().enumerate().filter(|(_, i)| paints(i) && !effects::raster_effects(item_effects(i)).is_empty()).peekable();
+        n.appearance.items.iter().enumerate().filter(|(_, i)| effects::draws(i) && !effects::raster_effects(item_effects(i)).is_empty()).peekable();
     if items.peek().is_none() {
         return Some(b);
     }
@@ -872,7 +873,7 @@ fn with_plain_item_alone(n: &Node, item: &AppearanceItem) -> Node {
 /// the box of the type's art. `Some(None)` when nothing in the type draws. `None` for any other object.
 fn type_rows_bounds(symbols: &SymbolBoxes, n: &Node, art: Rect) -> Option<Option<Rect>> {
     let rows = effects::TypeRows::of(symbols, n)?;
-    let painted = n.appearance.items.iter().filter(|i| paints(i)).filter_map(|item| {
+    let painted = n.appearance.items.iter().filter(|i| effects::draws(i)).filter_map(|item| {
         let raster = item_raster(n, item);
         if raster.is_empty() {
             return None;

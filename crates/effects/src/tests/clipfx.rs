@@ -3292,6 +3292,225 @@ fn reshaped_and_mask_art_keeps_the_crop_marks_of_an_unpainted_type_frame() {
     }
 }
 
+/// Reshaped live objects draw Crop Marks on unpainted type frames on the canvas and in print.
+/// A repeat makes copies of the type without IDs. In a filled group those copies carry their marks,
+/// and the group still leaves their frames unpainted.
+#[test]
+fn print_draws_the_crop_marks_of_unpainted_type_frames_in_reshaped_live_objects() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec, Symbol};
+
+    fn check_case(what: &str, inside: Option<&Appearance>, around: Option<&Appearance>, frames: usize, make_kind: impl Fn(Node) -> NodeKind) {
+        let group = |id: u64, look: &Appearance, member: Node| {
+            let mut group = Node::group(NodeId(id), vec![Arc::new(member)]);
+            group.appearance = look.clone().into();
+            group
+        };
+        let mut instance = Node::new(NodeId(10), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        instance.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+        instance.appearance.fill_mut().unwrap().effects.push(fx("distort.transform", json!({"moveH": 3})));
+        let mut letters = vec![];
+        for marked in [true, false] {
+            let what = format!("{what}, marked: {marked}");
+            let mut member = area_type(marked);
+            if let Some(look) = inside {
+                member = group(9, look, member);
+            }
+            let mut live = Node::new(NodeId(8), make_kind(member));
+            live.appearance.effects.push(fx("distort.transform", json!({"moveH": 5})));
+            let source = around.map_or(live.clone(), |look| group(11, look, live));
+            let mut doc = Document::new(200.0, 200.0);
+            doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(source.clone()), dynamic: false });
+
+            let mut canvas = source.clone();
+            crate::add_instance_row_effects(Some(&doc), &instance, &mut canvas);
+            let symbols = doc.symbol_boxes().quick();
+            let transfer = crate::InstanceEffectTransfer::new(&symbols);
+            // Return the print art and the number of objects it uses.
+            let print = |allowed: usize, drawn: bool| {
+                let left = std::cell::Cell::new(allowed);
+                let reserve = |nodes: usize| {
+                    let rest = left.get().checked_sub(nodes);
+                    left.set(rest.unwrap_or(left.get()));
+                    rest.is_some()
+                };
+                let outline = |n: &Node, _: usize, _: usize, _: bool| if drawn { crate::outline_text(n) } else { None };
+                let mut art = source.clone();
+                let kept = transfer.transfer_instance(&instance, &mut art, &reserve, &outline, &std::collections::HashSet::new());
+                (kept.map(|_| art), allowed - left.get())
+            };
+            let (printed, charged) = print(10_000, true);
+            let printed = printed.unwrap_or_else(|| panic!("{what}: print takes the art"));
+            let want = if marked { frames } else { 0 };
+            assert_eq!((marked_frames(&canvas), marked_frames(&printed)), (want, want), "{what}");
+            // Evaluate any enclosing group before comparing paths.
+            let paths = |art: &Node| unmarked_paths(crate::evaluate_container(Some(&doc), art).as_ref().unwrap_or(art));
+            let (drawn, on_canvas) = (paths(&printed), paths(&canvas));
+            assert!(!drawn.is_empty(), "{what}: the letters are drawn");
+            assert_eq!(drawn.len(), on_canvas.len(), "{what}: {drawn:?}, want {on_canvas:?}");
+            for (path, want) in drawn.iter().zip(&on_canvas) {
+                assert!(near_rect(*path, *want), "{what}: {path:?}, want {want:?}");
+            }
+            letters.push(drawn);
+            assert!(print(charged, true).0.is_some(), "{what}: the art fits what it is charged");
+            assert!(print(charged - 1, true).0.is_none(), "{what}: one object too few refuses the art");
+            let deep = print(10_000, false).0.unwrap_or_else(|| panic!("{what}: print takes the art without the type"));
+            assert_eq!(marked_frames(&deep), 0, "{what}: type past the drawing depth has no marks");
+        }
+        assert_eq!(letters[0].len(), letters[1].len(), "{what}: the marks add no shape");
+        for (with, without) in letters[0].iter().zip(&letters[1]) {
+            assert!(near_rect(*with, *without), "{what}: {with:?}, want {without:?}");
+        }
+    }
+
+    let repeat = |member: Node| {
+        let mut repeat = RepeatSpec::grid(vec![Arc::new(member)], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("expected a Repeat grid") };
+        (*rows, *cols) = (1, 1);
+        NodeKind::Repeat(repeat)
+    };
+    let blend = |member: Node| NodeKind::Blend { children: vec![Arc::new(member)], spec: Default::default() };
+    let filled = || Appearance::basic(blue(), Paint::None, 0.0);
+    let pathfinder = || Appearance { effects: vec![fx("pathfinder.add", json!({}))], ..Default::default() };
+    let cases = [
+        ("the type", None, None, (1, 1)),
+        ("a filled group", Some(filled()), None, (1, 1)),
+        ("a Pathfinder group", Some(pathfinder()), None, (0, 0)),
+        ("in a filled group", None, Some(filled()), (1, 1)),
+        ("in a Pathfinder group", None, Some(pathfinder()), (0, 0)),
+    ];
+    for (what, inside, around, (repeat_frames, blend_frames)) in cases {
+        check_case(&format!("Repeat, {what}"), inside.as_ref(), around.as_ref(), repeat_frames, repeat);
+        check_case(&format!("Blend, {what}"), inside.as_ref(), around.as_ref(), blend_frames, blend);
+    }
+}
+
+/// Extrusion leaves out the marked type frame before the inner blend scales the letters.
+#[test]
+fn an_extruded_blend_leaves_crop_marks_out_of_its_scaled_members() {
+    use vectorcraft_doc::Symbol;
+
+    let mut instance = Node::new(NodeId(10), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    instance.appearance.fill_mut().unwrap().effects.push(fx("distort.transform", json!({"moveH": 3})));
+
+    let blend = |id, member, effect| {
+        let mut node = Node::new(NodeId(id), NodeKind::Blend { children: vec![Arc::new(member)], spec: Default::default() });
+        node.appearance.effects.push(effect);
+        node
+    };
+    let [with_marks, without_marks] = [true, false].map(|marked| {
+        let inner = blend(8, area_type(marked), fx("distort.transform", json!({"scaleH": 200})));
+        let source = blend(9, inner, fx("threeD.extrude", json!({"depth": 60, "position": "isometricTop"})));
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(source.clone()), dynamic: false });
+
+        let mut canvas = source.clone();
+        crate::add_instance_row_effects(Some(&doc), &instance, &mut canvas);
+
+        let mut printed = source;
+        let symbols = doc.symbol_boxes().quick();
+        let outline = |n: &Node, _: usize, _: usize, _: bool| crate::outline_text(n);
+        crate::InstanceEffectTransfer::new(&symbols)
+            .transfer_instance(&instance, &mut printed, &|_| true, &outline, &std::collections::HashSet::new())
+            .expect("print takes the art");
+
+        [("canvas", canvas), ("print", printed)].map(|(what, art)| {
+            assert_eq!(marked_frames(&art), 0, "{what}, marked: {marked}");
+            let paths = unmarked_paths(&art);
+            assert!(!paths.is_empty(), "{what}, marked: {marked}: the letters have outlines");
+            paths
+        })
+    });
+    for ((what, with), without) in ["canvas", "print"].into_iter().zip(with_marks).zip(without_marks) {
+        assert_eq!(with.len(), without.len(), "{what}: the marks add no shape");
+        for (with, without) in with.into_iter().zip(without) {
+            assert!(near_rect(with, without), "{what}: {with:?}, want {without:?}");
+        }
+    }
+}
+
+/// Clipping type in a transformed Blend draws the Crop Marks of its frame on the canvas and in print, and
+/// no fill paints the frame, whether the clip group or the group around it has the fill. Type without
+/// characters has no marks in a filled group, and its clip group's own fill paints nothing.
+#[test]
+fn a_blend_does_not_fill_the_crop_mark_frame_of_clipping_type() {
+    use vectorcraft_doc::Symbol;
+
+    /// `n` with the fills of the groups in it as art.
+    fn painted(doc: &Document, n: &Node) -> Node {
+        let mut art = crate::evaluate_container(Some(doc), n).unwrap_or_else(|| n.clone());
+        for c in art.children_mut().into_iter().flatten() {
+            *c = Arc::new(painted(doc, c));
+        }
+        art
+    }
+
+    let mut instance = Node::new(NodeId(10), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    instance.appearance.fill_mut().unwrap().effects.push(fx("distort.transform", json!({"moveH": 3})));
+
+    // Has the group around the clip group a fill, has the clip group one, has the type no characters,
+    // and how many marked frames are drawn.
+    let cases = [
+        (false, false, false, 1),
+        (false, true, false, 1),
+        (true, false, false, 1),
+        (true, true, false, 1),
+        (false, true, true, 1),
+        (true, false, true, 0),
+        (true, true, true, 0),
+    ];
+    for (around, own, empty, frames) in cases {
+        let what = format!("filled group: {around}, filled clip group: {own}, no characters: {empty}");
+        let [with_marks, without_marks] = [true, false].map(|marked| {
+            let mut text = area_type(marked);
+            if empty {
+                let NodeKind::Text(t) = &mut text.kind else { panic!("area type") };
+                t.runs.clear();
+            }
+            let mut clip = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(text)], clip: true });
+            assert_eq!(crate::clip::clip_paints(clip.clipping_path().unwrap()), !empty || marked);
+            if own {
+                clip.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+            }
+            let square = Node::path(NodeId(4), shapes::rectangle(Rect::new(160.0, 60.0, 180.0, 80.0)), Appearance::basic(green(), Paint::None, 0.0));
+            let mut group = Node::group(NodeId(5), vec![Arc::new(clip), Arc::new(square)]);
+            if around {
+                group.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+            }
+            let mut printed = Node::new(NodeId(8), NodeKind::Blend { children: vec![Arc::new(group)], spec: Default::default() });
+            printed.appearance.effects.push(fx("distort.transform", json!({"moveH": 5})));
+            let mut doc = Document::new(200.0, 200.0);
+            doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(printed.clone()), dynamic: false });
+
+            let mut canvas = printed.clone();
+            crate::add_instance_row_effects(Some(&doc), &instance, &mut canvas);
+
+            let symbols = doc.symbol_boxes().quick();
+            let outline = |n: &Node, _: usize, _: usize, _: bool| crate::outline_text(n);
+            crate::InstanceEffectTransfer::new(&symbols)
+                .transfer_instance(&instance, &mut printed, &|_| true, &outline, &std::collections::HashSet::new())
+                .expect("print takes the art");
+            let want = if marked { frames } else { 0 };
+            [("canvas", canvas), ("print", printed)].map(|(place, art)| {
+                let art = painted(&doc, &art);
+                assert_eq!(marked_frames(&art), want, "{what}, {place}, marked: {marked}");
+                let mut paths = unmarked_paths(&art);
+                // The fill of a clip group can come before or after the path that clips.
+                paths.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+                paths
+            })
+        });
+        for ((place, with), without) in ["canvas", "print"].into_iter().zip(with_marks).zip(without_marks) {
+            assert!(!without.is_empty(), "{what}, {place}: the group draws paths");
+            assert_eq!(with.len(), without.len(), "{what}, {place}: {with:?}, want {without:?}");
+            for (with, without) in with.into_iter().zip(without) {
+                assert!(near_rect(with, without), "{what}, {place}: {with:?}, want {without:?}");
+            }
+        }
+    }
+}
+
 /// A clip group inside a clipping path clips by the letters of its type alone when a geometry effect
 /// around it reshapes the region: the frame and the strokes that the type paints are no part of it.
 #[test]

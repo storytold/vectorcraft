@@ -202,12 +202,14 @@ pub(crate) fn shape_masked_image(n: &Node, im: &vectorcraft_doc::ImageObject, re
 
 /// Is opacity mask `m` one path filled with opaque white and nothing else, with Clip on and
 /// Invert off (each piece of an envelope's distorted image with Preserve Shape Using
-/// Transparency)?
+/// Transparency)? The white can be in any color model, with or without a swatch: what counts is that
+/// it shows as white in 8 bits per channel, the depth that [`mask_value`] reads.
 pub(crate) fn white_shape_mask(m: &vectorcraft_doc::OpacityMask) -> bool {
     use vectorcraft_color::{BlendMode, Color, Paint};
     let a = &m.art;
     let shows = |p: &Paint| !matches!(p, Paint::None);
-    let white = |p: &Paint| matches!(p, Paint::Solid { color, tint, .. } if *color == Color::WHITE && *tint >= 1.0);
+    // The color of a linked swatch is the one at its tint.
+    let white = |p: &Paint| matches!(p, Paint::Solid { color, .. } if *color == Color::WHITE || color.to_rgb().iter().all(|v| *v >= 254.5 / 255.0));
     let mut fills = 0;
     for i in &a.appearance.items {
         match i {

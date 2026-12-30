@@ -4138,8 +4138,12 @@ fn fresh_ids_in(
         renamed(old, n.id);
     }
     // The pieces of a member's own effects have ids of their own from here on, in masks too.
+    let own_id = n.id != NodeId(0);
     if let Some(extras) = n.extras_if_any() {
         (extras.drawn_object, extras.drawn_instance) = (false, false);
+        if own_id {
+            extras.clip_apart = false;
+        }
         if let Some(mask) = extras.mask.as_mut() {
             rename_mask_pieces(d, mask, renamed);
         }
