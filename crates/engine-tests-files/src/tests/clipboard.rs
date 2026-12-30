@@ -527,7 +527,7 @@ fn text_pasted_without_formatting_takes_the_documents_normal_styles() {
     let mut s = session();
     let r = swatched_rect(&mut s, "Brand", "#ff0000");
     let t = id_of(&s.execute("text.create", &json!({"x": 20, "y": 90, "text": "One\nTwo", "size": 40, "color": "#00ff00"})).unwrap());
-    s.execute("text.setFormat", &json!({"ids": [t.0], "justify": "center"})).unwrap();
+    s.execute("text.setStyle", &json!({"ids": [t.0], "justify": "center"})).unwrap();
     copy(&mut s, &[r, t]);
 
     // A CMYK document's black, with no redefined style.
