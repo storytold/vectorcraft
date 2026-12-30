@@ -676,13 +676,15 @@ fn clicked_row(app: &mut VectorcraftApp, ctx: &egui::Context, list: egui::Id, ui
     let up = frame.release == Some(PointerButton::Primary);
     let held = pointer::held_press_in(ctx, list).is_some();
     let menu = events.iter().any(|event| matches!(event, PageListEvent::ContextMenu(_)));
+    let ends = |event: &egui::Event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. });
     // Escape or the window losing focus ends the press without a click, also in the frame that brings its release. The
-    // key stage takes an Escape out of egui's events, so it is read from there.
-    let canceled = !keys::escape_places(ctx).is_empty() || ctx.input(|i| i.raw.events.contains(&egui::Event::WindowFocused(false)));
+    // key stage takes an Escape out of egui's events, so it is read from there. Losing the pointer before the release
+    // ends the press too; a touch loses it after its release.
+    let gone = ctx.input(|i| i.raw.events.iter().take_while(|event| !ends(event)).any(|event| matches!(event, egui::Event::PointerGone)));
+    let canceled = gone || !keys::escape_places(ctx).is_empty() || ctx.input(|i| i.raw.events.contains(&egui::Event::WindowFocused(false)));
     // Where the pointer went while the button was down, and where the button came up: a pointer that moves away and back
     // drags the row, and it may move on after the release.
     let mut path: Vec<egui::Pos2> = ctx.input(|i| {
-        let ends = |event: &egui::Event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. });
         let moved = |event: &egui::Event| if let egui::Event::PointerMoved(at) = event { Some(*at) } else { None };
         i.raw.events.iter().take_while(|event| !ends(event)).filter_map(moved).collect()
     });

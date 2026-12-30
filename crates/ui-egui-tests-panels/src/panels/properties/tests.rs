@@ -11,6 +11,19 @@ use crate::tests::synthetic::key_frame;
 
 include!("../../../../ui-egui/src/tests/support/panels/properties/tests.rs");
 
+/// A measuring run of the panel leaves the Eyedropper's options where screen readers read them: inside their group.
+#[test]
+fn a_measured_panel_keeps_the_eyedroppers_options_in_their_group() {
+    let app = || {
+        let mut app = new_app();
+        app.run("tool.select", json!({"tool": "eyedropper"})).unwrap();
+        app
+    };
+    let shown = Panel::new(app(), show).read_out();
+    assert!(shown.iter().any(|line| line.ends_with("Appearance, Eyedropper Picks Up")), "{shown:?}");
+    assert_eq!(Panel::measured(app(), show).read_out(), shown);
+}
+
 #[test]
 fn connect_selected_end_points_follows_join_availability() {
     let mut app = new_app();

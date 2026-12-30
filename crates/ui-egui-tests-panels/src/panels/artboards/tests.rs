@@ -235,7 +235,7 @@ fn the_click_preference_leaves_other_row_gestures_alone() {
     // Escape, or the window losing focus, in the frame that brings the release.
     let none = egui::Modifiers::NONE;
     let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: none };
-    for cancel in [escape, egui::Event::WindowFocused(false)] {
+    for cancel in [escape, egui::Event::WindowFocused(false), egui::Event::PointerGone] {
         let mut panel = click_panel(3, true);
         let pos = panel.rect("Artboard 2").center();
         panel.press("Artboard 2");

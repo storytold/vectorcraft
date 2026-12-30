@@ -218,7 +218,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A container's measuring run shows the strip in an invisible sizing pass with the same id and input before the
     // frame's real run; it leaves the remembered press alone, so the real run's release still finds it.
     if !ui.is_sizing_pass() {
-        let mut pressed_on = ui.ctx().data(|d| d.get_temp::<Option<String>>(press_id)).flatten();
+        let mut pressed_on = super::secondary_press::<String>(ui.ctx(), press_id);
         let secondary_events: Vec<_> = ui.input(|i| {
             i.events
                 .iter()
@@ -240,7 +240,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 picked = keys.iter().position(|x| *x == k).map(|at| (at, true));
             }
         }
-        ui.ctx().data_mut(|d| d.insert_temp(press_id, pressed_on));
+        super::keep_secondary_press(ui.ctx(), press_id, pressed_on);
     }
     if let Some((at, stroke)) = picked
         && let Some(chip) = chips.get(at)

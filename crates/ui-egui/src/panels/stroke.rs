@@ -115,8 +115,9 @@ enum WeightPlace {
     Properties,
 }
 
-/// The Stroke panel's settings in a pop-up ([`super::popup_view`]), with the gestures of the fields drawn there: the
-/// panel drops its own while its options are hidden.
+/// The Stroke panel's settings in a pop-up ([`super::popup_view`]), with the gestures of the fields drawn there.
+/// While its options are hidden, the panel drops the gestures of its own option fields and keeps that of its weight
+/// field, which it still shows.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PopupView {
     hide_options: bool,
@@ -1515,6 +1516,18 @@ mod tests {
         let app = panel.app();
         assert!(app.ui.stroke_panel.properties_weight_gesture.held.is_some(), "the wheel run's target is kept");
         assert!(app.ui.stroke_panel.weight_gesture.held.is_none() && app.ui.stroke_panel.bar_weight_gesture.held.is_none());
+    }
+
+    /// The weight field of a pop-up keeps its gesture apart from the docked panel's.
+    #[test]
+    fn a_pop_ups_weight_field_keeps_its_own_gesture() {
+        let (app, _) = profiled_line(None);
+        let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| super::super::popup_view::show(app, ui, show));
+        panel.wheel_field("Weight", 1);
+        let mut app = panel.app();
+        assert!(app.ui.stroke_panel.weight_gesture.held.is_none(), "the docked panel's field has no gesture");
+        let held = super::super::popup_view::with(&mut app, |app| app.ui.stroke_panel.weight_gesture.held.is_some());
+        assert!(held, "the pop-up's field keeps the wheel run's target");
     }
 
     #[test]
