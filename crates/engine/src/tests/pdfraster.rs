@@ -1281,6 +1281,124 @@ fn pdf_warns_of_a_blended_fill_under_the_objects_inner_glow() {
     }
 }
 
+/// The spot ink of [`stained_blend`].
+fn blend_ink() -> Paint {
+    Paint::Solid { color: Color::rgb(0.8, 0.0, 0.4), swatch: Some("Ink".into()), tint: 1.0 }
+}
+
+/// A document with a spot ink, and a blend of two instances, at `x` and 60 pt to the right of it, of a
+/// symbol painted with `art`. Each instance stains it with the ink at `opacity`.
+fn stained_blend(art: Paint, opacity: f32, x: f64) -> (Document, Node) {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, FillLayer};
+
+    let mut d = Document::new(200.0, 200.0);
+    let swatch = Paint::solid(Color::rgb(0.8, 0.0, 0.4));
+    d.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: swatch, global: true, spot: true });
+    let mut mark = rect(&mut d, Rect::new(0.0, 0.0, 30.0, 30.0), Color::BLACK);
+    mark.appearance = Appearance::basic(art, Paint::None, 0.0).into();
+    d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(mark), dynamic: false });
+    let children = [x, x + 60.0].map(|x| {
+        let xf = Affine::translate((x, 80.0));
+        let mut key = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf });
+        key.appearance.items.push(AppearanceItem::Fill(FillLayer { opacity, ..FillLayer::new(blend_ink()) }));
+        Arc::new(key)
+    });
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: children.to_vec(), spec: Box::new(spec) });
+    (d, blend)
+}
+
+/// An image made of an image that mixes a stain by the amounts of each ink gives the warning in its place
+/// when it keeps the spot ink. A Rasterize effect in grayscale leaves none of the ink.
+#[test]
+fn an_image_made_of_an_image_with_mixed_inks_warns_of_them() {
+    use crate::cmd::rasterfx::{INKS_MIXED, export_pdf_with_report};
+
+    let rasterize = |model: &str| effect(effects::RASTERIZE, json!({"colorModel": model}));
+    let (mut d, blend) = stained_blend(Paint::solid(Color::BLACK), 0.5, 40.0);
+    d.symbols.push(Symbol { name: "Card".into(), art: Arc::new(blend), dynamic: false });
+    let card = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+    // The Transform effect moves the image of the instance, which the effect of the group then draws.
+    let card = with(with(card, rasterize("document")), effect("distort.transform", json!({"moveH": 5})));
+    for (what, around, times) in [("a blur", blur(), 1), ("a grayscale image", rasterize("grayscale"), 0)] {
+        let mut d = d.clone();
+        let group = Node::group(d.alloc_id(), vec![Arc::new(card.clone())]);
+        add(&mut d, with(group, around));
+        let warnings = export_pdf_with_report(&d, &Default::default()).unwrap().warnings;
+        assert_eq!(warnings.iter().filter(|w| *w == INKS_MIXED).count(), times, "{what}: {warnings:?}");
+    }
+}
+
+/// A composite print job warns of the images that mix a stain by the amounts of each ink when it prints
+/// spot inks, and not when it prints all colors in sRGB or as a bitmap.
+#[test]
+fn composite_print_warns_of_mixed_inks_when_it_prints_spot_inks() {
+    use crate::cmd::rasterfx::INKS_MIXED;
+
+    let (mut d, blend) = stained_blend(Paint::solid(Color::BLACK), 0.5, 40.0);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    add(&mut d, with(blend, blur()));
+    let mut s = Session::new();
+    s.add_document(d, None);
+    for (what, p, times) in [
+        ("PDF", json!({"format": "pdf"}), 1),
+        ("PostScript", json!({"format": "postscript"}), 1),
+        ("sRGB", json!({"format": "pdf", "documentColors": "srgb"}), 0),
+        ("bitmap", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true, "bitmapResolution": 72}}}), 0),
+    ] {
+        let warnings = s.execute("file.print", &p).unwrap()["warnings"].clone();
+        let printed = warnings.as_array().unwrap().iter().filter(|w| **w == INKS_MIXED).count();
+        assert_eq!(printed, times, "{what}: {warnings}");
+    }
+}
+
+/// PDF export and print say when an image that they write mixes a partial stain of a symbol in a live
+/// blend by the amounts of each ink, and not when the image is off the page.
+#[test]
+fn pdf_and_print_warn_of_a_blend_whose_stains_mix_two_inks() {
+    use crate::cmd::rasterfx::{INKS_MIXED, export_pdf_with_report};
+
+    for (what, art, opacity, x, warned) in [
+        ("half stains", Paint::solid(Color::BLACK), 0.5, 40.0, true),
+        ("full stains", Paint::solid(Color::BLACK), 1.0, 40.0, false),
+        ("half stains in the ink of the art", blend_ink(), 0.5, 40.0, false),
+        ("half stains off the page", Paint::solid(Color::BLACK), 0.5, 2000.0, false),
+    ] {
+        let (mut d, blend) = stained_blend(art, opacity, x);
+        let blend = with(blend, blur());
+
+        // The same art in a symbol that only an opacity mask shows, which prints no ink.
+        let mut masked = d.clone();
+        masked.symbols.push(Symbol { name: "Mask".into(), art: Arc::new(blend.clone()), dynamic: false });
+        let mut shown = rect(&mut masked, Rect::new(20.0, 60.0, 180.0, 140.0), Color::BLACK);
+        let mask = Node::new(masked.alloc_id(), NodeKind::SymbolInstance { symbol: "Mask".into(), xf: Affine::IDENTITY });
+        shown.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        add(&mut masked, shown);
+
+        add(&mut d, blend);
+        let times = usize::from(warned);
+        let exported = |d: &Document, options: &vectorcraft_pdf::PdfOptions| {
+            let warnings = export_pdf_with_report(d, options).unwrap().warnings;
+            warnings.iter().filter(|w| *w == INKS_MIXED).count()
+        };
+        assert_eq!(exported(&d, &Default::default()), times, "{what}, PDF");
+        // A PDF/A file has the ink in process colors.
+        let mut pdf_a = vectorcraft_pdf::PdfOptions { created: Some(0), ..Default::default() };
+        let standard = vectorcraft_pdf::Standard::PdfA2b;
+        (pdf_a.settings.standard, pdf_a.settings.compatibility) = (standard, standard.version());
+        assert_eq!(exported(&d, &pdf_a), 0, "{what}, PDF/A");
+        assert_eq!(exported(&masked, &Default::default()), 0, "{what} in a mask, PDF");
+        let mut s = Session::new();
+        s.add_document(d, None);
+        for format in ["pdf", "postscript"] {
+            let p = json!({"format": format, "settings": {"output": {"mode": "separations"}}});
+            let warnings = s.execute("file.print", &p).unwrap()["warnings"].clone();
+            let printed = warnings.as_array().unwrap().iter().filter(|w| **w == INKS_MIXED).count();
+            assert_eq!(printed, times, "{what}, print as {format}: {warnings}");
+        }
+    }
+}
+
 /// A blue square, and over it type "H" without paint on its characters or a path.
 fn over_blue_square(on_type: bool) -> (Document, Node) {
     let mut d = Document::new(200.0, 200.0);

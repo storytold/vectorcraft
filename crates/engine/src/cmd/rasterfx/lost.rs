@@ -1,6 +1,7 @@
 //! The images that raster effects were drawn as images without, as they failed to decode or the
 //! document doesn't hold their pixels, and whether the art that a print job or an export writes
-//! misses one of them. Also the images of raster effects that lose a blend mode.
+//! misses one of them. Also the images of raster effects that lose a blend mode, and those that mix a
+//! stain by the amounts of each ink.
 
 use std::collections::HashSet;
 
@@ -29,6 +30,8 @@ pub(in crate::cmd) struct LostImages {
     staged_images: Vec<ImageBlob>,
     /// The images of effects that lose a blend mode.
     pub blends_lost: BlendLosses,
+    /// The images of effects that mix a stain by the amounts of each ink ([`super::INKS_MIXED`]).
+    pub inks_mixed: BlendLosses,
     /// [`FlattenReport::unsized_symbols`].
     unsized_symbols: bool,
 }
@@ -50,6 +53,7 @@ impl LostImages {
             by_object: std::mem::take(&mut report.lost),
             staged_images: std::mem::take(&mut report.staged_images),
             blends_lost: report.blends_lost.clone(),
+            inks_mixed: report.inks_mixed.clone(),
             unsized_symbols: report.unsized_symbols,
         }
     }
