@@ -5,7 +5,7 @@ use super::handlers::{
 };
 use super::{ARTBOARD_PARAMS, Backend, Map, ToolResult, Value, json, writable_format};
 use vectorcraft_doc::resample::{Resample, fitted};
-use vectorcraft_engine::cmd::fileio::MAX_ACKNOWLEDGED;
+use vectorcraft_engine::cmd::fileio::check_acknowledge_loss;
 use vectorcraft_engine::cmd::filter_command_catalog;
 
 /// The `menu` argument of the command listings.
@@ -46,18 +46,6 @@ fn text_wrap_args(a: &Args) -> Result<(bool, Value), String> {
     }
     let release = p.as_object_mut().and_then(|m| m.remove("release")).is_some_and(|v| v == true);
     Ok((release, p))
-}
-
-/// Refuses an `acknowledgeLoss` that is not true or false or, where the tool takes `lists`, a list of
-/// at most [`MAX_ACKNOWLEDGED`] absolute file paths. An omitted or null value is fine.
-fn check_acknowledge_loss(a: &Args, lists: bool) -> Result<(), String> {
-    let absolute = |file: &Value| file.as_str().is_some_and(|file| std::path::Path::new(file).is_absolute());
-    match a.get("acknowledgeLoss") {
-        None | Some(Value::Null | Value::Bool(_)) => Ok(()),
-        Some(Value::Array(files)) if lists && files.len() <= MAX_ACKNOWLEDGED && files.iter().all(absolute) => Ok(()),
-        Some(_) if lists => Err(format!("`acknowledgeLoss` must be true, false or a list of at most {MAX_ACKNOWLEDGED} absolute file paths")),
-        Some(_) => Err("`acknowledgeLoss` must be true or false".into()),
-    }
 }
 
 /// `traceViews`: false when absent.
@@ -204,13 +192,14 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             j(b.call("app.open", p)?)
         }
         "save_file" => {
-            check_acknowledge_loss(a, true)?;
             let mut p = json!({"path": opt_path(b, a)?});
             for k in SAVE_FILE_OPTIONS {
                 if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
                     p[k] = v.clone();
                 }
             }
+            // The app that answers can be an older one, which reads a wrong value as false.
+            check_acknowledge_loss(&p, "save_file", true).map_err(|e| e.to_string())?;
             // The app writes the file before it replies, even with Background Save on, so a failed
             // save is this call's error.
             if b.ui()? {
@@ -283,13 +272,15 @@ fn export(b: &mut dyn Backend, a: &Args) -> Result<Value, String> {
             params.insert((*k).into(), v.clone());
         }
     }
-    check_acknowledge_loss(&params, false)?;
     if let Some(path) = params.get("path").and_then(Value::as_str) {
         let path = absolute_path(b, path)?;
         params.insert("path".into(), json!(path));
     }
     let cmd = if a.get("selection").and_then(Value::as_bool) == Some(true) { "document.exportSelection" } else { "document.export" };
-    exec(b, cmd, Value::Object(params))
+    let params = Value::Object(params);
+    // The app that answers can be an older one, which reads a wrong value as false.
+    check_acknowledge_loss(&params, cmd, false).map_err(|e| e.to_string())?;
+    exec(b, cmd, params)
 }
 
 /// The named `export` arguments passed on to `document.export`. `scale` is raster pixels per

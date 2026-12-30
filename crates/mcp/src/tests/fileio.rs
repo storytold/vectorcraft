@@ -671,6 +671,15 @@ fn export_passes_acknowledge_loss_for_rasters_and_selections() {
     ] {
         assert!(!call_tool(&mut remote, "export", &args).is_error);
     }
+    // A wrong value is refused here: nothing is sent to an app that may not check it.
+    for (tool, args) in [
+        ("save_file", json!({"path": "new.svg", "acknowledgeLoss": "true"})),
+        ("export", json!({"format": "png", "acknowledgeLoss": "true"})),
+        ("export", json!({"format": "svg", "selection": true, "options": {"acknowledgeLoss": 1}})),
+    ] {
+        let r = call_tool(&mut remote, tool, &args);
+        assert!(r.is_error && r.content[0]["text"].as_str().unwrap().contains("`acknowledgeLoss` must be true"), "{tool} {args}: {r:?}");
+    }
     drop(remote);
     let seen: Vec<Value> = app.join().unwrap().into_iter().map(|m| m["params"].clone()).collect();
     let want = [
