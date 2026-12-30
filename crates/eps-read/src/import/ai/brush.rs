@@ -460,7 +460,11 @@ pub(super) type ArtSettings = [f64; 14];
 /// The settings a path's art style gives its stroke's brush.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum PathBrush {
-    Calligraphic(Calligraphic),
+    Calligraphic {
+        settings: Calligraphic,
+        /// Whether all variation codes were recognized.
+        known_variations: bool,
+    },
     Art(ArtSettings),
 }
 
@@ -796,7 +800,7 @@ pub(super) fn note_art(drafts: &[BrushDraft], sections: &HashMap<String, Node>, 
 pub(super) fn own_settings(draft: &BrushDraft, settings: &PathBrush, art: &HashMap<String, BrushArt>) -> Option<Map<String, Value>> {
     let mut own = Map::new();
     match (&draft.kind, settings) {
-        (DraftKind::Calligraphic(d), PathBrush::Calligraphic(c)) => {
+        (DraftKind::Calligraphic(d), PathBrush::Calligraphic { settings: c, .. }) => {
             let angle = Some(c.angle).filter(|a| a.abs() <= 360.0).map(craft_geom::normalize_deg)?;
             let brush_angle = craft_geom::normalize_deg(d.angle);
             let delta = craft_geom::normalize_deg(angle - brush_angle);
@@ -2272,7 +2276,7 @@ impl BrushesRead {
             let shown = matches!(settings, PathBrush::Art(s) if needs_look(s));
             let apart = !own.is_empty() || profile.is_some() || shown || stroked(draft, &self.art);
             checked |= apart || checks_effects(&st.effects, matches!(settings, PathBrush::Art(_)));
-            if let PathBrush::Calligraphic(c) = settings {
+            if let PathBrush::Calligraphic { settings: c, .. } = settings {
                 random |= c.modes().iter().zip(c.variation).any(|(m, by)| *m == Variation::Random && by != 0.0);
             }
             read.push(own);

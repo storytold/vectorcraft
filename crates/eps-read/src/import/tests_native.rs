@@ -2665,6 +2665,23 @@ fn an_ai_graphic_style_library_without_layers_keeps_its_styles() {
 }
 
 #[test]
+fn an_ai_graphic_style_library_without_layers_warns_about_unread_styles() {
+    let effect = "/BasicFilter :\n(Some Effect) 1 0 /Filter ,\n1 /Visible ,\n(Relief) /Title ,\n;\n /Part ,\n";
+    let styles = format!(
+        "%AI9_BeginArtStyles\n{}{}%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Inked)\n(Absent)\n%AI9_EndArtStyleList\n",
+        stroke_art_style("Inked", 2.0, effect),
+        stroke_art_style("Unlisted", 3.0, effect)
+    );
+    let (d, warnings, read) = crate::layered_ai(&private(&native(&styles)), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
+    assert!(!read, "{warnings:?}");
+    let [inked] = d.graphic_styles.as_slice() else { panic!("{:?}", d.graphic_styles) };
+    assert_eq!((inked.name.as_str(), inked.appearance.stroke_width()), ("Inked", 2.0));
+    for (start, end) in [(crate::import::GRAPHIC_STYLES_IN_PART, ": `Inked` (Relief)"), (crate::import::GRAPHIC_STYLES_LEFT_OUT, ": `Absent`")] {
+        assert!(warnings.iter().any(|w| w.starts_with(start) && w.ends_with(end)), "{warnings:?}");
+    }
+}
+
+#[test]
 fn a_graphic_style_with_a_pattern_stroke_comes_in_with_it_or_with_a_note() {
     // GUARDS: a graphic style's pattern stroke left the style out, and one whose stroke isn't read
     // (here a gradient before the pattern, or a style of one paint without its `Xd`) was left out

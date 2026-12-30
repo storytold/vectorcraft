@@ -18,6 +18,7 @@ use super::{
 };
 use crate::ai_ops::keep_read_flat;
 use crate::import::ai::envelope::{Shared, Spent, WeighedStroke, aligns_dashes, show_members};
+use crate::import::ai::style::PartNames;
 use crate::import::ai::type_places::{GradientLook, GradientPlaces, GradientRow, gradient_rows_to_place, type_gradient_places};
 use craft_geom::{PathData, Vec2};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect, StrokeGradientMode};
@@ -942,21 +943,22 @@ impl<'a> Reader<'a> {
     /// [`Reader::arrowheads`] ([`crate::import::ai::arrowhead::head`]), each symbol once. Called
     /// when the styles are read and again when the symbols have all been read ([`Self::check_symbols`]),
     /// for a file that defines its symbols after its styles: a name with no symbol read yet is
-    /// left for then.
-    pub(super) fn read_arrowheads(&mut self) {
+    /// left for then. `listed`: those that the parts read of the listed styles name too
+    /// ([`crate::import::ai::style::ArtStyle::partial`]).
+    pub(super) fn read_arrowheads(&mut self, listed: bool) {
         use crate::import::ai::style::StyleItem;
-        for st in self.styles.values() {
-            for item in &st.items {
-                let StyleItem::Stroke { arrows: Some(arrows), .. } = item else { continue };
-                for name in arrows.symbols() {
-                    if self.arrowheads.contains_key(name) {
-                        continue;
-                    }
-                    let symbol = self.symbol_names.get(name).and_then(|named| self.doc.symbols.iter().find(|s| &s.name == named));
-                    if let Some(s) = symbol {
-                        let head = crate::import::ai::arrowhead::head(name, &s.art).map(Arc::new);
-                        self.arrowheads.insert(name.to_string(), head);
-                    }
+        let partial = self.style_list.iter().filter(|_| listed).filter_map(|raw| self.styles.get(&self.names.quiet(raw))?.partial.as_deref());
+        let items = self.styles.values().flat_map(|st| &st.items).chain(partial.flat_map(|rest| &rest.style.items));
+        for item in items {
+            let StyleItem::Stroke { arrows: Some(arrows), .. } = item else { continue };
+            for name in arrows.symbols() {
+                if self.arrowheads.contains_key(name) {
+                    continue;
+                }
+                let symbol = self.symbol_names.get(name).and_then(|named| self.doc.symbols.iter().find(|s| &s.name == named));
+                if let Some(s) = symbol {
+                    let head = crate::import::ai::arrowhead::head(name, &s.art).map(Arc::new);
+                    self.arrowheads.insert(name.to_string(), head);
                 }
             }
         }
@@ -972,6 +974,38 @@ impl<'a> Reader<'a> {
             self.brushes_kept.taken.resize_with(self.brush_drafts.len(), Default::default);
             self.brushes_kept.read = read;
         }
+    }
+
+    /// The strokes with a brush of the listed art styles, whose brush the Brushes panel keeps and draws
+    /// at the settings that the style gives it ([`super::super::brush::own_settings`]). Call it before
+    /// [`Self::brush_library`], which takes the brushes.
+    pub(super) fn style_brushes(&mut self) -> StyleBrushes {
+        use crate::import::ai::brush::{PathBrush, own_settings};
+        use crate::import::ai::style::StyleItem;
+        self.note_brushes_kept();
+        let mut kept = HashMap::new();
+        for (draft, _) in self.brush_drafts.iter().zip(&self.brushes_kept.kept).filter(|(_, kept)| **kept) {
+            kept.entry(draft.name.as_str()).or_insert(draft);
+        }
+        let own = |item: &StyleItem| {
+            let StyleItem::Stroke { brush: Some((name, settings)), .. } = item else { return None };
+            if matches!(settings, PathBrush::Calligraphic { known_variations: false, .. }) {
+                return None;
+            }
+            own_settings(kept.get(name.as_str())?, settings, &self.brushes_kept.art)
+        };
+        let mut found = StyleBrushes::new();
+        for raw in &self.style_list {
+            let name = self.names.quiet(raw);
+            if found.contains_key(&name) {
+                continue;
+            }
+            let Some(st) = self.styles.get(&name) else { continue };
+            let whole = st.items.iter().map(own).collect();
+            let part = st.partial.iter().flat_map(|rest| &rest.style.items).map(own).collect();
+            found.insert(name, OwnBrushes { whole, part });
+        }
+        found
     }
 
     /// `9 () XW`: the group before it is an object's drawn look. The `XP` that can follow makes the
@@ -5842,18 +5876,117 @@ fn draws_look_outline(
     alike
 }
 
+/// The settings of its own that a stroke has with a brush of the file, by their `brush.options` names.
+type BrushOptions = serde_json::Map<String, serde_json::Value>;
+
+/// The strokes with a brush of the listed art styles, by the style's name ([`Reader::style_brushes`]).
+pub(super) type StyleBrushes = HashMap<String, OwnBrushes>;
+
+/// For each fill and stroke of an art style, the settings of its own that a stroke whose brush is read
+/// has; `None` for a stroke whose brush isn't read, and for the others.
+#[derive(Default)]
+pub(super) struct OwnBrushes {
+    /// For the style's own ones.
+    pub whole: Vec<Option<BrushOptions>>,
+    /// For those of [`crate::import::ai::style::ArtStyle::partial`].
+    pub part: Vec<Option<BrushOptions>>,
+}
+
+/// Resolves a pattern paint from its name, matrix and controls.
+pub(super) type StylePatternPaint<'a> = dyn FnMut(&str, Option<[f64; 6]>, &[f64]) -> Option<Paint> + 'a;
+
+/// What the fills and strokes of a graphic style are made with, on no object.
+pub(super) struct StyleParts<'a> {
+    /// The file's gradients by name.
+    pub gradients: &'a HashMap<String, Gradient>,
+    /// The file's symbols read as arrowheads, by name.
+    pub arrowheads: &'a HashMap<String, Option<Arc<CustomArrowhead>>>,
+    /// The paint of a pattern by its name, matrix and controls ([`style_pattern`]).
+    pub pattern: &'a mut StylePatternPaint<'a>,
+    /// The brushes of the style's strokes ([`OwnBrushes`]).
+    pub brushes: &'a [Option<BrushOptions>],
+}
+
+impl StyleParts<'_> {
+    /// The settings of its own that the brush of stroke `n` has, when that brush is read.
+    fn brush(&self, n: usize) -> Option<&BrushOptions> {
+        self.brushes.get(n)?.as_ref()
+    }
+
+    /// Fill or stroke `item`, number `n` of its style: `None` when it names a gradient, pattern, brush
+    /// or arrowhead that isn't among these.
+    fn layer(&mut self, n: usize, item: &crate::import::ai::style::StyleItem) -> Option<AppearanceItem> {
+        use crate::import::ai::style::StyleItem;
+        let mut layer = match item {
+            StyleItem::Fill(paint) => AppearanceItem::Fill(FillLayer::new(paint.clone())),
+            StyleItem::Stroke { pattern, brush, .. } => {
+                let mut layer = stroke_layer(item, self.arrowheads)?;
+                if let AppearanceItem::Stroke(s) = &mut layer {
+                    if brush.is_some() {
+                        s.brush_options.clone_from(self.brush(n)?);
+                    }
+                    if let Some((name, matrix, controls)) = pattern {
+                        s.paint = (self.pattern)(name, *matrix, controls)?;
+                    }
+                }
+                layer
+            }
+            // Its points are fractions of an object's box, and a graphic style has no object.
+            StyleItem::Freeform(_) => return None,
+            StyleItem::Gradient { name, angle } => AppearanceItem::Fill(FillLayer::new(named_gradient(name.as_deref()?, *angle, self.gradients)?)),
+            StyleItem::Pattern { name, matrix, controls } => AppearanceItem::Fill(FillLayer::new((self.pattern)(name, *matrix, controls)?)),
+        };
+        // A gradient stroke names its swatch (`style::stroke_item`, `style::OnePaint::items`).
+        if let AppearanceItem::Stroke(s) = &mut layer
+            && let Paint::Gradient(g) = &s.paint
+        {
+            s.paint = named_gradient(g.swatch.as_deref()?, g.angle, self.gradients)?;
+        }
+        Some(layer)
+    }
+
+    /// Fill or stroke `item`, number `n` of its style ([`Self::layer`]), a stroke without the brush or the
+    /// arrowheads that aren't read. Adds what it goes without to `left_out`.
+    fn layer_in_part(&mut self, n: usize, item: &crate::import::ai::style::StyleItem, left_out: &mut PartNames) -> Option<AppearanceItem> {
+        use crate::import::ai::style::{A_FILL, A_STROKE, AN_ARROWHEAD, StyleItem};
+        let mut item = item.clone();
+        let mut without = vec![];
+        let stroked = matches!(item, StyleItem::Stroke { .. });
+        if let StyleItem::Stroke { brush, arrows, width, .. } = &mut item {
+            if let Some((name, _)) = brush.take_if(|_| self.brush(n).is_none()) {
+                without.push(format!("brush `{name}`"));
+            }
+            for end in arrows.iter_mut().flat_map(|arrows| [&mut arrows.start, &mut arrows.end]) {
+                if arrowhead(end, line_width(*width), self.arrowheads).is_none() {
+                    *end = None;
+                    without.push(AN_ARROWHEAD.to_string());
+                }
+            }
+        }
+        let layer = self.layer(n, &item);
+        if layer.is_none() {
+            without = vec![if stroked { A_STROKE } else { A_FILL }.to_string()];
+        }
+        without.into_iter().for_each(|part| left_out.add(part));
+        layer
+    }
+}
+
+/// Give `layer`, fill or stroke `n` of art style `st`, its own visibility, transparency, effects and
+/// overprint.
+fn with_look_of(layer: &mut AppearanceItem, st: &crate::import::ai::style::ArtStyle, n: usize) {
+    if let Some(look) = st.looks.get(n) {
+        with_look(layer, look);
+        *layer.overprint_mut() = look.overprint;
+    }
+}
+
 /// A graphic style's appearance from art style `st`, on no object: `None` when the style isn't one
-/// this reads or names a gradient or pattern the file does not define.
+/// this reads or names a gradient, pattern, brush or arrowhead that `parts` doesn't have.
 /// A style that is one paint is its fill and stroke ([`crate::import::ai::style::ArtStyle::one_paint`]).
 /// A style keeps only its gradients' names and angles, so each one's gradient, by VectorCraft's own
 /// rule, is fitted to the bounds of whatever object the style is applied to, at its angle.
-pub(super) fn appearance_from_art_style(
-    st: &crate::import::ai::style::ArtStyle,
-    gradients: &HashMap<String, Gradient>,
-    arrowheads: &HashMap<String, Option<Arc<CustomArrowhead>>>,
-    mut pattern: impl FnMut(&str, Option<[f64; 6]>, &[f64]) -> Option<Paint>,
-) -> Option<Appearance> {
-    use crate::import::ai::style::StyleItem;
+pub(super) fn appearance_from_art_style(st: &crate::import::ai::style::ArtStyle, parts: &mut StyleParts<'_>) -> Option<Appearance> {
     if !st.plain {
         return None;
     }
@@ -5863,35 +5996,49 @@ pub(super) fn appearance_from_art_style(
     };
     let mut items = vec![];
     for (n, item) in style_items.iter().enumerate() {
-        let mut layer = match item {
-            StyleItem::Fill(paint) => AppearanceItem::Fill(FillLayer::new(paint.clone())),
-            // A graphic style's brush isn't checked against the file's brushes: it is left out.
-            StyleItem::Stroke { brush: Some(_), .. } => return None,
-            StyleItem::Stroke { pattern: stroke_pattern, .. } => {
-                let mut layer = stroke_layer(item, arrowheads)?;
-                if let (AppearanceItem::Stroke(s), Some((name, matrix, controls))) = (&mut layer, stroke_pattern) {
-                    s.paint = pattern(name, *matrix, controls)?;
-                }
-                layer
-            }
-            // Its points are fractions of an object's box, and a graphic style has no object.
-            StyleItem::Freeform(_) => return None,
-            StyleItem::Gradient { name, angle } => AppearanceItem::Fill(FillLayer::new(named_gradient(name.as_deref()?, *angle, gradients)?)),
-            StyleItem::Pattern { name, matrix, controls } => AppearanceItem::Fill(FillLayer::new(pattern(name, *matrix, controls)?)),
-        };
-        // A gradient stroke names its swatch (`style::stroke_item`, `style::OnePaint::items`).
-        if let AppearanceItem::Stroke(s) = &mut layer
-            && let Paint::Gradient(g) = &s.paint
-        {
-            s.paint = named_gradient(g.swatch.as_deref()?, g.angle, gradients)?;
-        }
-        if let Some(look) = st.looks.get(n) {
-            with_look(&mut layer, look);
-            *layer.overprint_mut() = look.overprint;
-        }
+        let mut layer = parts.layer(n, item)?;
+        with_look_of(&mut layer, st, n);
         items.push(layer);
     }
     Some(Appearance { items, effects: st.effects.clone(), contents_index: st.contents_index })
+}
+
+/// What can be read of a graphic style that [`appearance_from_art_style`] doesn't read, and what it
+/// goes without: the fills, strokes and effects that aren't read, and the brushes and arrowheads that
+/// `parts` doesn't have. `None` when nothing is left, or only effects without the fills and strokes
+/// that they are drawn with.
+pub(super) fn part_of_art_style(st: &crate::import::ai::style::ArtStyle, parts: &mut StyleParts<'_>) -> Option<(Appearance, Vec<String>)> {
+    let mut left_out = PartNames::default();
+    let (st, mut paint_left_out) = match &st.partial {
+        Some(rest) => {
+            rest.left_out.iter().for_each(|part| left_out.add(part.as_str()));
+            (&rest.style, rest.paint_left_out)
+        }
+        None if st.plain => (st, false),
+        None => return None,
+    };
+    let style_items = match &st.one_paint {
+        Some(one) => one.as_ref().ok()?,
+        None => &st.items,
+    };
+    let mut items = vec![];
+    // How many of the fills and strokes that are read paint below the contents.
+    let mut below = 0;
+    for (n, item) in style_items.iter().enumerate() {
+        let Some(mut layer) = parts.layer_in_part(n, item, &mut left_out) else {
+            paint_left_out = true;
+            continue;
+        };
+        with_look_of(&mut layer, st, n);
+        items.push(layer);
+        below += usize::from(st.contents_index.is_some_and(|at| n < at));
+    }
+    if items.is_empty() && (paint_left_out || st.effects.is_empty()) {
+        return None;
+    }
+    let mut appearance = Appearance { items, effects: st.effects.clone(), contents_index: None };
+    appearance.set_contents_at(below);
+    Some((appearance, left_out.names))
 }
 
 /// The gradient of `gradients` named `name` at `angle` degrees, fitted to the bounds of the object it
@@ -6036,13 +6183,15 @@ pub fn read_parsed_style(
         return None;
     }
     let (v7, names) = (HashSet::new(), ShownNames::default());
-    let pattern = |name: &str, matrix, controls: &[f64]| {
+    let mut pattern = |name: &str, matrix: Option<[f64; 6]>, controls: &[f64]| {
         let (tiles, space) = tiles?;
         style_pattern(name, matrix, controls, tiles, &v7, &names, space)
     };
     // No gradient is taken by name: on an object, one that isn't its own is placed where its drawn
     // look has it.
-    let mut appearance = appearance_from_art_style(&st, &HashMap::new(), &HashMap::new(), pattern)?;
+    let (gradients, arrowheads) = (HashMap::new(), HashMap::new());
+    let mut parts = StyleParts { gradients: &gradients, arrowheads: &arrowheads, pattern: &mut pattern, brushes: &[] };
+    let mut appearance = appearance_from_art_style(&st, &mut parts)?;
     for (item, (brush, paint)) in appearance.items.iter_mut().zip(strokes) {
         if let AppearanceItem::Stroke(s) = item {
             if let Some(brush) = brush {
@@ -6066,11 +6215,9 @@ pub fn read_parsed_style(
     })
 }
 
-/// The appearance and transparency of the graphic style the reader makes of listed art style
-/// `parsed` ([`appearance_from_art_style`]), before a pattern takes the name it is shown with:
-/// `gradient` gives the file's gradient of a name, `tiles` holds the tiles of the file's patterns by
-/// name, and `space` takes art space to the document. `None` when the style isn't read, or names a
-/// gradient or pattern these don't have.
+/// Reads a listed style's appearance and transparency before pattern names are assigned.
+/// This is stricter than import and reads no style in part. Returns `None` for a style with an
+/// arrowhead symbol, a brush, or an unresolved gradient or pattern.
 pub fn read_panel_style(
     parsed: &ParsedStyle,
     gradient: impl Fn(&str) -> Option<Gradient>,
@@ -6096,8 +6243,10 @@ pub fn read_panel_style(
     };
     let gradients: HashMap<String, Gradient> = style_items.iter().filter_map(named).collect();
     let (v7, names) = (HashSet::new(), ShownNames::default());
-    let pattern = |name: &str, matrix, controls: &[f64]| style_pattern(name, matrix, controls, tiles, &v7, &names, space);
-    Some((appearance_from_art_style(st, &gradients, &HashMap::new(), pattern)?, st.transparency))
+    let mut pattern = |name: &str, matrix: Option<[f64; 6]>, controls: &[f64]| style_pattern(name, matrix, controls, tiles, &v7, &names, space);
+    let arrowheads = HashMap::new();
+    let mut parts = StyleParts { gradients: &gradients, arrowheads: &arrowheads, pattern: &mut pattern, brushes: &[] };
+    Some((appearance_from_art_style(st, &mut parts)?, st.transparency))
 }
 
 /// Is art style `parsed` read on `object` as far as an effect that moves the outline goes: the style
@@ -6125,15 +6274,23 @@ fn stroke_layer(item: &crate::import::ai::style::StyleItem, arrowheads: &HashMap
     layer.brush = brush.as_ref().map(|(name, _)| name.clone());
     layer.brush_uses_width_profile = layer.brush.is_some() && layer.profile.is_some();
     if let Some(arrows) = arrows {
-        let head = |end: &Option<(String, f64)>| -> Option<(Option<Arrowhead>, f64)> {
-            let Some((name, pct)) = end else { return Some((None, 100.0)) };
-            let head = arrowheads.get(name)?.clone()?;
-            (layer.width * pct / 100.0 >= StrokeLayer::LEAST_ARROW_WEIGHT).then_some((Some(Arrowhead::Custom(head)), *pct))
-        };
+        let head = |end| arrowhead(end, layer.width, arrowheads);
         let ((start, start_pct), (end, end_pct)) = (head(&arrows.start)?, head(&arrows.end)?);
         (layer.start_arrow, layer.end_arrow, layer.arrow_scale, layer.arrow_align) = (start, end, (start_pct, end_pct), ArrowAlign::Tip);
     }
     Some(AppearanceItem::Stroke(layer))
+}
+
+/// The head and the scale, in percent, that `end` of a stroke `width` wide has, by its symbol's name and
+/// scale: `None` as [`stroke_layer`] says, and no head for an end without one.
+fn arrowhead(
+    end: &Option<(String, f64)>,
+    width: f64,
+    arrowheads: &HashMap<String, Option<Arc<CustomArrowhead>>>,
+) -> Option<(Option<Arrowhead>, f64)> {
+    let Some((name, pct)) = end else { return Some((None, 100.0)) };
+    let head = arrowheads.get(name)?.clone()?;
+    (width * pct / 100.0 >= StrokeLayer::LEAST_ARROW_WEIGHT).then_some((Some(Arrowhead::Custom(head)), *pct))
 }
 
 /// Give `layer` a fill's or stroke's own visibility, transparency and effects.
@@ -6229,7 +6386,7 @@ fn follows_pen(st: &crate::import::ai::style::ArtStyle) -> bool {
     use crate::import::ai::brush::PathBrush;
     use crate::import::ai::style::StyleItem;
     st.items.iter().any(|i| match i {
-        StyleItem::Stroke { brush: Some((_, PathBrush::Calligraphic(c))), .. } => {
+        StyleItem::Stroke { brush: Some((_, PathBrush::Calligraphic { settings: c, .. })), .. } => {
             c.modes().iter().zip(c.variation).any(|(m, v)| m.follows_pen() && v != 0.0)
         }
         StyleItem::Stroke { brush: Some((_, PathBrush::Art(s))), profile: None, .. } => crate::import::ai::brush::follows_pen(s),

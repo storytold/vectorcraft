@@ -130,8 +130,8 @@
 //!
 //! - Graphic styles: the style list (`%AI9_BeginArtStyleList`), one `(name)` per style in the
 //!   panel's order, each the name of an art style. The listed styles whose appearance reads
-//!   ([`appearance_from_art_style`](ops::appearance_from_art_style)) replace the default graphic
-//!   styles, and an object read as itself with a listed style (`1 (name) XW`) that has the
+//!   ([`appearance_from_art_style`](ops::appearance_from_art_style), or in part
+//!   [`part_of_art_style`](ops::part_of_art_style)) replace the default graphic styles, and an object read as itself with a listed style (`1 (name) XW`) that has the
 //!   style's appearance and transparency is linked to it. A `1` naming a style the list doesn't
 //!   have is the object's own appearance, not a link.
 //!

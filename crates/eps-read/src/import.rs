@@ -642,6 +642,12 @@ fn finish(mut art: Art) -> Imported {
 pub(crate) const GRAPHIC_STYLE_TILE_UNREAD: &str = "Could not read the pattern tile in a graphic style";
 pub(crate) const GRAPHIC_STYLE_LOOK_UNREAD: &str = "Could not restore the pattern appearance of a graphic style";
 
+/// The start of the note that names the graphic styles read without some of their parts, and what
+/// each goes without.
+pub(crate) const GRAPHIC_STYLES_IN_PART: &str = "Some graphic styles came in without parts that could not be read";
+/// The start of the note that names the listed graphic styles that aren't read.
+pub(crate) const GRAPHIC_STYLES_LEFT_OUT: &str = "Some graphic styles could not be read and were left out";
+
 /// Whether a listed graphic style lost its pattern tile or the appearance drawn with it.
 pub fn is_graphic_style_tile_loss(warning: &str) -> bool {
     warning.starts_with(GRAPHIC_STYLE_TILE_UNREAD) || warning.starts_with(GRAPHIC_STYLE_LOOK_UNREAD)
