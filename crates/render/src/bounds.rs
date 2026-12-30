@@ -605,6 +605,14 @@ fn bounds_without_items(symbols: &SymbolBoxes, n: &Node, items: crate::view_item
     craft_geom::union_opt(drawn, fx::brush_art_bounds_without(symbols, n, items))
 }
 
+/// The bounds of the brush art that `n` draws, including brush art in its members, symbol instances and
+/// placed documents and the raster effects on that art. For a clip group, only the clipping path counts.
+/// If `n` can draw a brush and has a 3D effect such as Revolve, all of the effect's art counts.
+/// `None` when there is no art to measure.
+pub fn brush_art_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    fx::brush_art_bounds_without(symbols, n, crate::view_items::ViewItems::EXPORT)
+}
+
 /// Does the brush art of `n` meet `meets_area`? The gaps between plain group members are empty.
 pub fn brush_art_meets_with(symbols: &SymbolBoxes, n: &Node, meets_area: impl Fn(Rect) -> bool) -> bool {
     fx::brush_art_meets_without(symbols, n, crate::view_items::ViewItems::EXPORT, meets_area)
