@@ -245,7 +245,7 @@ private editing data. VectorCraft:
   stroke changes to type that the copy holds as outlines are not reproduced (opacity and blend changes are), and
   when the copy leaves out an earlier part, such as an empty path, a change applies to a different part or to none. When an instance's
   changes together take more than 1 MiB, none of them is written, without a warning. Paths, compound paths and groups with live effects keep them as art styles: the drawn look, the object
-  itself and the style it names, for fills and strokes in solid colors and gradient fills of different gradients (a stroke
+  itself and the style it names, for fills and strokes in solid colors and gradient fills of different gradients (a stroke on a path or compound path
   with its variable-width profile and its alignment inside or outside the path), filled by the non-zero or the even-odd rule, with Drop Shadow, Inner Glow, Outer Glow, Feather,
   Round Corners, Scribble, Convert to Shape, Offset Path, Outline Object or Outline Stroke, and groups with a
   [Pathfinder effect](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/combine-objects-using-pathfinder-effects.html)
