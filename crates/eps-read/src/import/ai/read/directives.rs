@@ -610,7 +610,8 @@ impl<'a> Reader<'a> {
 
     /// A pattern's definition (`section`: what follows `%AI3_BeginPattern`), read by a reader of its
     /// own into a pattern swatch, its art in the pattern's space (y down). Type in its art is kept as
-    /// empty text slots, which the import fills from the file's text document. A definition it can't
+    /// empty text slots, which the import fills from the file's text document, and type in the legacy
+    /// format (`To` … `TO`) as text objects. A definition it can't
     /// read whole (an operator it doesn't know, type it can't place, a pattern it doesn't have,
     /// unbalanced groups, no tile) isn't kept: art
     /// filled with it can't be read.
@@ -660,6 +661,7 @@ impl<'a> Reader<'a> {
             && sub.unknown.is_empty()
             && sub.unread.is_empty()
             && sub.hidden_unread.is_empty()
+            && sub.text.is_none()
             && sub.frames.len() == 1;
         self.keep_pattern(sub, whole, false);
     }
@@ -707,6 +709,8 @@ impl<'a> Reader<'a> {
     /// One layer of a definition in the version 7 form, read into the definition's group.
     fn pattern_layer(&mut self, layer: &'a LegacyLayer, tile: Rect) -> Result<(), String> {
         self.gs = self.fresh_state();
+        // The default type attributes, with the fonts and encodings of the file.
+        self.type_state = self.type_state.lend();
         self.pending_fill = None;
         self.pending_stroke = None;
         self.pending_unread_fill = false;
@@ -850,8 +854,9 @@ impl<'a> Reader<'a> {
         // the name it shows.
         let tile = FLIP.transform_rect_bbox(tile);
         // A graph's design draws what reaches past the tile too. The import fills the type of the
-        // pattern's art, not that of a graph's copies of it, so art with type is no design.
-        if !art.iter().any(|n| holds_text_slot(n, 0) || masks_with_text_slot(n, 0)) {
+        // pattern's art, not that of a graph's copies of it, so art with type, in its opacity masks
+        // too, is no design.
+        if !art.iter().any(|n| holds_text_slot(n, 0) || masks_with_text_slot(n, 0) || holds_text_object(n, 0)) {
             self.design_art.insert(head.name.clone(), (art.clone(), tile));
         }
         let art = self.cut_to_tile(art, tile);
@@ -1438,18 +1443,18 @@ impl<'a> Reader<'a> {
     /// path's own settings, the colors of drawn looks, groups with drawn looks put back in them and
     /// groups whose own paint goes over live blends, envelopes or masked objects, listing the type
     /// beside type that lost its look, finding the areas that compound paths with type clip to, keeping
-    /// placed PDFs in symbols, cutting type into horizontal blocks, the styles of its runs, the
-    /// swatch names of gradient mesh points and what geometry effects make for the comparisons with
+    /// placed PDFs in symbols, cutting type into horizontal blocks, the styles of its runs, its
+    /// characters, the swatch names of gradient mesh points and what geometry effects make for the comparisons with
     /// drawn looks ([`Reader::take_back_budgets`] takes back what is left; only a kept definition
     /// commits its mesh link bytes), with the scale to compare the outlines at and the patterns and spot
-    /// inks kept from placed PDFs, the room for objects, and whether VectorCraft wrote the file's type.
+    /// inks kept from placed PDFs, the room for objects, whether VectorCraft wrote the file's type, and
+    /// the encodings and fonts that legacy type is read with ([`super::legacy_text::TypeState::lend`]).
     /// What it reads is finished with what this reader reads.
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.finishes = self.finishes;
         sub.node_room = self.node_room;
         sub.mesh_link_bytes = self.mesh_link_bytes;
-        sub.type_state.totals = self.type_state.totals;
-        sub.type_state.own_file = self.type_state.own_file;
+        sub.type_state = self.type_state.lend();
         sub.type_beside = self.type_beside;
         sub.blend_budget = self.blend_budget;
         sub.live_paint.work = std::mem::take(&mut self.live_paint.work);
@@ -1516,7 +1521,7 @@ impl<'a> Reader<'a> {
         self.left_out_shared.merge(sub.left_out_shared);
         self.cmyk_black_set |= sub.cmyk_black_set;
         self.rgb_black_set |= sub.rgb_black_set;
-        self.type_state.totals = sub.type_state.totals;
+        self.type_state.take_back(&mut sub.type_state);
         self.type_beside = sub.type_beside;
         self.blend_budget = sub.blend_budget;
         self.live_paint.work = std::mem::take(&mut sub.live_paint.work);
@@ -1886,6 +1891,14 @@ pub(super) fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
     }
     n.extras().mask.as_ref().is_some_and(|m| holds_text_slot(&m.art, depth + 1) || masks_with_text_slot(&m.art, depth + 1))
         || n.children().into_iter().flatten().any(|c| masks_with_text_slot(c, depth + 1))
+}
+
+/// Whether `n`, an object in it or one in the art of their opacity masks is a text object.
+fn holds_text_object(n: &Node, depth: usize) -> bool {
+    depth > MAX_DEPTH
+        || matches!(n.kind, NodeKind::Text(_))
+        || n.extras().mask.as_ref().is_some_and(|m| holds_text_object(&m.art, depth + 1))
+        || n.children().into_iter().flatten().any(|c| holds_text_object(c, depth + 1))
 }
 
 /// Each id of `old` and its descendants → the ids of the objects in its places in `new`, a copy of

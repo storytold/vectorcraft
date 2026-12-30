@@ -2597,7 +2597,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Is the open container the art of a symbol, a pattern or a brush itself, where no path clips?
-    fn right_in_definition(&self) -> bool {
+    pub(super) fn right_in_definition(&self) -> bool {
         (self.symbol.is_some() || self.pattern.is_some()) && self.frames.iter().filter(|f| !is_legacy_text(f)).count() == 1
     }
 
