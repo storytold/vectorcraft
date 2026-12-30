@@ -935,6 +935,65 @@ A file counts as loaded when a target of the package leads to it. The targets ar
 
 The rule does not follow a `mod $name;` in a macro. For a file that is loaded in such a way, write `// test-lint: allow unloaded-file <reason>` on its first line.
 
+## When CI runs
+
+Opening a pull request, pushing to it or reopening it starts the `gate / lint` check (`cargo xtask ci checks`), the
+[light tests](#light-tests) and the checks that take a minute or two and build no part of the app: `advisories.yml`,
+`house-rules.yml`, `nightly-check.yml`, `nix.yml`, `packaging-lint.yml` and `release-rpm-smoke.yml`, each for the
+files it covers.
+
+The other builds and the full tests start when a person with triage access to the repository adds a label:
+
+| Label | What it starts |
+|---|---|
+| `run-ci` | The tests of the crates that the changes reach, and the platform workflows whose files the pull request changes |
+| `full-ci` | The tests of every crate, the same platform workflows, and the macOS nightly build |
+
+1. The author answers the review, and every review thread is resolved. An outdated thread also has to be resolved.
+2. The person adds the label. The check `start / review threads` fails when a thread is unresolved or the threads
+   cannot be read, and then no test starts. Its log has the number of unresolved threads and a link to each one, or
+   the reason why they could not be read.
+3. To start the tests again, for example after a new push or after resolving the last thread, remove the label and
+   add it again. While `full-ci` is on the pull request, `run-ci` also tests every crate.
+
+A push cancels the tests of the older commit, and does not start them for the new commit. Until they are
+started, the checks have names such as `gate (not started)`, and there is no check named `gate / gate (ubuntu-24.04)`.
+GitHub starts nothing for the label when the message of the pull request's last commit has `[skip ci]`; push a commit
+without it first.
+
+Pushes to `main`, the scheduled runs, the release branches and the runs started by hand on the Actions page do not wait
+for a label. A new workflow that builds or tests pull requests calls `.github/workflows/start-ci.yml` in a job named
+`start`, and its other jobs need that job. `packaging/check-app-specific.sh` fails when one does not.
+
+### Light tests
+
+The light tests are the tests of the crates that a pull request changes, on its head merged with the newest base. A
+crate counts as changed when it owns a changed file, or reads one that `[package.metadata.craft] reads` in its
+`Cargo.toml` names. The crates that depend on it are left to the full tests, so a pass here does not replace the check
+`gate / gate (ubuntu-24.04)`.
+
+- Every push to a pull request, from a fork too, starts them as the check
+  `light tests / changed crates (ubuntu-24.04)`. The summary of the run says how many tests passed, or names the
+  ones that failed. The label that starts the full tests skips them, and the check is then called
+  `light tests (not started)`.
+- A push whose last commit message has `[skip ci]` starts nothing. A person who can start workflows then runs the lint
+  checks and the light tests by hand. The results are the commit statuses `lint` and `tests` of the head commit:
+
+  ```sh
+  gh workflow run lint.yml -f pr=<number>
+  gh workflow run pr-tests.yml -f pr=<number>
+  ```
+
+- A head that conflicts with the base is tested alone when the tests are started by hand, and the status says so.
+- A change of the documentation, the workflows or the assets runs no test and passes, unless a crate reads the file.
+- A change of the root `Cargo.toml`, the toolchain, `.cargo` or `.config`, or in more crates than the job has time for,
+  also runs no test here. The check passes, and its result says that the full CI tests the change. A crate that only
+  reads a changed file is left out when it does not fit beside the others. `xtask/src/changed.rs` has the limit.
+
+`cargo xtask ci changed upstream/main` runs the same tests on your computer, for the committed and the uncommitted
+changes of tracked files. With `list` after it, the command only prints the crates. It needs
+[cargo-nextest](https://nexte.st).
+
 ## Tests
 
 Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifiers. `Mods::CMD` is the platform command key, and `Mods::CTRL` is physical Control. Use the fixture context's platform when simulating another operating system. Test both macOS and Windows when a shortcut distinguishes the two keys.
@@ -945,16 +1004,16 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   doesn't run. `cargo xtask ci` runs the same two as its `test` and `doctests` steps. nextest ends a
   test that runs for 30 minutes as failed (`slow-timeout` in `.config/nextest.toml`); `cargo test` has
   no such limit.
-- On a pull request and on main, CI builds the tests in one job for each group of crates in
-  `xtask/src/gate_groups.rs`: `interface` (`vectorcraft-ui-egui`), `interface-tests` (its test
+- On main, and on a pull request [once a label starts them](#when-ci-runs), CI builds the tests in
+  one job for each group of crates in `xtask/src/gate_groups.rs`: `interface` (`vectorcraft-ui-egui`), `interface-tests` (its test
   crates), `engine` (`vectorcraft-engine`), `engine-tests` (its test crates and
   `vectorcraft-engine-test-support`), `formats` (`vectorcraft-effects`, `-eps`, `-eps-read`, `-js`,
   `-pdf`, `-render`, `-svg`, `-three-d` and `-trace`, which need neither the engine nor the
   interface) and `rest`,
   which has every crate that no other group
   names. The job of `rest` is called `gate / build (ubuntu-24.04)`. Each job runs its tests as soon as
-  its own build ends. On a pull request a job tests the crates of its group that the changes reach,
-  and passes without a build when they reach none. `gate / gate (ubuntu-24.04)` passes when all six
+  its own build ends. With the label `run-ci` a job tests the crates of its group that the changes
+  reach, and passes without a build when they reach none. `gate / gate (ubuntu-24.04)` passes when all six
   passed. On main, once `gate / build` has passed, `gate / cache replace` shows a warning when
   the branch has no gate cache entry from after that job's start.
 - The test helpers that do not need `vectorcraft-engine` are in `crates/testkit-core`, and those that
