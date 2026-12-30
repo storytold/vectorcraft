@@ -2138,7 +2138,8 @@ fn web_output(run: &Run<'_>, params: &Value, doc: &vectorcraft_doc::Document) ->
 }
 
 /// The format a save or export step writes: its command's own, else its `format`. `None` when it
-/// gives none.
+/// gives none. A step whose command refuses its `format` gets the format that the command writes
+/// for it in a saved step ([`super::export::own_format`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn step_format<'a>(id: &str, step: &'a Value) -> Option<&'a str> {
     let format = step.get("params").and_then(|p| p.get("format")).and_then(Value::as_str).filter(|f| !f.is_empty());
@@ -4447,7 +4448,7 @@ mod tests {
     }
 
     #[test]
-    fn a_step_writes_the_format_of_its_command_whatever_format_it_gives() {
+    fn a_step_is_named_after_the_format_of_its_command_whatever_format_it_gives() {
         let format = |id: &str, params: Value| step_format(id, &json!({"command": id, "params": params})).map(str::to_string);
         for (id, given, want) in [
             ("document.exportPdf", "svg", "pdf"),
