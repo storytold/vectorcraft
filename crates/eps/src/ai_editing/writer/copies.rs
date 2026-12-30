@@ -301,7 +301,9 @@ pub(in crate::ai_editing) fn without_long_names(doc: &Document) -> (Cow<'_, Docu
     }
     for (i, s) in doc.symbols.iter().enumerate() {
         if let Some(n) = shortened(&s.art, false, &mut stand_ins) {
-            short.to_mut().symbols[i].art = n;
+            let short = short.to_mut();
+            short.keep_inline_sizes_of(doc);
+            short.symbols[i].art = n;
         }
     }
     for (i, p) in doc.patterns.iter().enumerate() {

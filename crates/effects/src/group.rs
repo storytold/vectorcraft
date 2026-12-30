@@ -5091,9 +5091,7 @@ fn evaluate_for_solid(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// where `carry` has them, unless it has kept them. They go on the clip group in it that
 /// [`crate::reshape::painted_clip_inner`] finds, if any.
 fn keep_solid_paint(art: &mut Node, own: &Node, carry: &crate::Carry) {
-    let inner = crate::reshape::painted_clip_inner(art).map(|inner| inner.id);
-    let at = inner.and_then(|id| art.children()?.iter().position(|c| c.clips() && c.id == id));
-    let painted = match at {
+    let painted = match crate::reshape::painted_clip_inner_at(art) {
         Some(at) => art.children_mut().and_then(|children| children.get_mut(at)).map(|c| &mut Arc::make_mut(c).appearance),
         None => Some(&mut art.appearance),
     };

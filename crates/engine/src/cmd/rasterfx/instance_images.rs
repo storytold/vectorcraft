@@ -191,7 +191,7 @@ pub(super) fn shared(
 ) -> Option<Vec<Node>> {
     let Some(slot) = report.instance_images.next_slot() else { return make(d, report) };
     if let Some(images) = report.instance_images.get(&slot) {
-        return Some(images.iter().map(|image| d.reid(image)).collect());
+        return Some(images.iter().map(|image| d.reid_drawn(image.clone())).collect());
     }
     let warnings = || {
         let drawn = (vectorcraft_render::decode_failures(), vectorcraft_render::rasterize_band_fallbacks(), super::uncut_strokes());
@@ -224,13 +224,13 @@ fn instance_moves_whole(n: &Node) -> bool {
     (rest.repeater_color, rest.plate_repeater_color, rest.plate_stain) = (None, None, None);
     (rest.plate_override_strokes, rest.plate_override_fills) = (None, None);
     (rest.art_stroke_scale, rest.image_marks) = (None, None);
-    rest == NodeExtras::default()
+    rest.only_ports()
 }
 
 fn looks_move_whole(n: &Node) -> bool {
     let mut rest = n.extras().clone();
     clear_undrawn(&mut rest);
-    rest == NodeExtras::default() && appearance_moves_whole(n)
+    rest.only_ports() && appearance_moves_whole(n)
 }
 
 /// Unset the extras that no image shows: the graphic style last applied, the Attributes panel's, slice

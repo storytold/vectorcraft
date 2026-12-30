@@ -505,7 +505,7 @@ const ROWS: &[Row] = &[
             },
             Keep {
                 file: "crates/engine/src/cmd/fonts.rs",
-                function: "Printed::new",
+                function: "Printed::for_layers",
                 why: "the document of an output has no layer of an edited mask, and the writers draw that of an edited pattern in the page's group",
             },
             Keep { file: "crates/engine/src/cmd/library.rs", function: "document_notes", why: "it reads the setting of the page" },
@@ -732,7 +732,7 @@ const REID_KEEPS: &[Keep] = &[
     Keep { file: "crates/engine/src/cmd/place/pictures.rs", function: "drawn", why: "it copies a picture of a placed file, which has no connectors" },
     Keep {
         file: "crates/engine/src/cmd/printadvanced.rs",
-        function: "CharacterOutlines::replace",
+        function: "CharacterOutlines::replace_parts",
         why: "it copies art into the document of a print, which is not edited",
     },
     Keep { file: "crates/engine/src/cmd/rasterfx.rs", function: "rasterize_effect_image", why: "it copies one image" },
@@ -743,12 +743,6 @@ const REID_KEEPS: &[Keep] = &[
     Keep { file: "crates/flatten/src/analysis.rs", function: "Scratch::tiles_expanded", why: "it copies one object to measure it" },
     Keep { file: "crates/flatten/src/apply.rs", function: "take_hidden", why: "it copies a layer without its members" },
     Keep { file: "crates/flatten/src/apply.rs", function: "take_unflattened", why: "it copies a layer without its members" },
-    Keep { file: "crates/flatten/src/expand.rs", function: "expand_pieces", why: "it copies the art of one path" },
-    Keep {
-        file: "crates/flatten/src/outline.rs",
-        function: "outline_beside_images",
-        why: "it copies the art of one path whose strokes stay strokes",
-    },
     Keep { file: "crates/flatten/src/outline.rs", function: "styled_copy", why: "it copies one path" },
     Keep { file: "crates/graph/src/columns.rs", function: "column_art", why: "it copies the type of a total" },
     Keep { file: "crates/graph/src/labels.rs", function: "shadow_of", why: "it copies one shape that a graph draws" },

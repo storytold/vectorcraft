@@ -2802,8 +2802,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
                     b = union_opt(union_opt(b, region), painted);
                 }
                 let paint = art.clipping_path().filter(|c| c.visible).map(|c| c.clip_paint()).unwrap_or_default();
-                for part in [paint.background, paint.stroke].iter().flatten() {
-                    b = union_opt(b, self.brush_extent(part));
+                for mut part in [paint.background, paint.stroke].into_iter().flatten() {
+                    crate::reshape::mark_clip_paint(&mut part);
+                    b = union_opt(b, self.brush_extent(&part));
                 }
                 crate::clip_paint_effects(art).iter().fold(b, |b, part| union_opt(b, self.member_extent(part)))
             }),

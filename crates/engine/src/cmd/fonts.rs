@@ -4487,11 +4487,13 @@ pub(crate) fn measure_again(s: &mut Session, before: Option<(NodeId, usize, usiz
 
 /// Add the font reflow warnings to a command reply.
 pub(crate) fn include_reflow_warnings(reply: &mut Value, warnings: &[&str]) {
-    if !warnings.is_empty() {
-        reply["warning"] = json!(warnings.join("; "));
-    }
-    if warnings.len() > 1 {
-        reply["warningDetails"] = json!(warnings);
+    match warnings {
+        [] => {}
+        [warning] => reply["warning"] = json!(warning),
+        _ => {
+            reply["warning"] = json!(warnings.join("; "));
+            reply["warningDetails"] = json!(warnings);
+        }
     }
 }
 

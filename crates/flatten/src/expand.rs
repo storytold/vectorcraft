@@ -257,14 +257,15 @@ pub(crate) fn drawn_pieces(d: &mut Document, l: &Node) -> Option<Node> {
 }
 
 /// `art`, which the canvas draws for a path or compound shape, with new ids so that it can take the
-/// place of that object ([`Document::reid_drawn`]). Random in a Transform effect takes its seed from the id, so the ones in the
-/// paths of `art` get the values they have there, with Random off. The opacity mask of `art` moves to
-/// the new art as it is, with the ids and the Random of its objects.
+/// place of that object ([`Document::reid_drawn`]). Random in a Transform effect takes its seed from the
+/// id, so the ones in the paths of `art` get the values they have there, with Random off. The opacity mask
+/// of `art` moves to the new art as it is, with the ids and the Random of its objects.
 pub(crate) fn with_own_ids(d: &mut Document, mut art: Node) -> Node {
     fn settle(n: &mut Node) {
         settle_own(n);
-        // The members of a compound path draw nothing of their own.
-        if !matches!(n.kind, NodeKind::Compound { .. }) {
+        // The members of a compound path draw nothing of their own. The steps of a blend and the copies of a
+        // repeat are drawn with the id 0, whatever the values of their keys and sources are.
+        if !matches!(n.kind, NodeKind::Compound { .. } | NodeKind::Blend { .. } | NodeKind::Repeat(_)) {
             n.children_mut().into_iter().flatten().for_each(|c| settle(Arc::make_mut(c)));
         }
     }
