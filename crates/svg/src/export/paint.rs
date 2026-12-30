@@ -1755,8 +1755,8 @@ impl<'a> Writer<'a> {
 
     /// Open one `<g filter>` per visible raster effect of `n`, or of its fill or stroke `item`,
     /// outermost last effect, or the groups of an effect that starts at the outline of `n`
-    /// ([`Self::open_outlined`]). The outermost one takes `fade`, the opacity and
-    /// blend mode of `n` ([`Self::open_effect`]); it is left when no effect is written. Each has
+    /// ([`Self::open_outlined`]). The outermost one takes `fade`, the opacity and blend mode of `n` or
+    /// the blend mode of `item` ([`Self::open_effect`]); it is left when no effect is written. Each has
     /// the attribute `mixes` ([`Self::wrapper_mixes`]). Returns the groups to close
     /// ([`Self::close_effects`]) and whether a live SVG filter was written.
     pub(super) fn open_filters(

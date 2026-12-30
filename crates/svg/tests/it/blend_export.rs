@@ -1119,7 +1119,7 @@ fn type_painted_as(d: &mut Document, r: Rect, look: &Node, framed: bool) -> Node
 fn a_blend_mode_that_stays_in_an_object_that_svg_isolates_is_reported() {
     let warning = "blend modes inside some translucent, clipped or filtered objects do not blend with the art below the object";
     let r = Rect::new(0.0, 0.0, 20.0, 20.0);
-    for case in ["half group", "clip group", "shadowed group", "half path", "half type", "half type in a frame"] {
+    for case in ["half group", "clip group", "shadowed group", "half path", "half path with a shadowed fill", "half type", "half type in a frame"] {
         for isolate in [false, true] {
             let mut d = Document::new(20.0, 20.0);
             let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
@@ -1128,6 +1128,8 @@ fn a_blend_mode_that_stays_in_an_object_that_svg_isolates_is_reported() {
                 let stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
                 top.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
                 top
+            } else if case == "half path with a shadowed fill" {
+                multiply_with_effects(top, &[drop_shadow()])
             } else if case.starts_with("half type") {
                 multiply_fills(&mut top);
                 type_painted_as(&mut d, r, &top, case == "half type in a frame")
@@ -1154,6 +1156,180 @@ fn a_blend_mode_that_stays_in_an_object_that_svg_isolates_is_reported() {
             let want: &[&str] = if isolate { &[] } else { &[warning] };
             assert_eq!(warnings, want, "{case}, isolated {isolate}: {svg}");
         }
+    }
+}
+
+/// `n` with Multiply and `effects` on its lowest fill or stroke.
+fn multiply_with_effects(mut n: Node, effects: &[vectorcraft_doc::Effect]) -> Node {
+    let item = &mut n.appearance.items[0];
+    item.effects_mut().extend(effects.iter().cloned());
+    match item {
+        vectorcraft_doc::AppearanceItem::Fill(f) => f.blend = BlendMode::Multiply,
+        vectorcraft_doc::AppearanceItem::Stroke(s) => s.blend = BlendMode::Multiply,
+    }
+    n
+}
+
+/// A Multiply fill or stroke with a blur or a Feather of its own blends with the art below in the file:
+/// its blend mode is on the group of its outermost filter.
+#[test]
+fn a_blending_fill_or_stroke_with_a_blur_of_its_own_reaches_the_art_below() {
+    let effect = |id: &str| Effect { id: id.into(), params: serde_json::json!({"radius": 1}), visible: true };
+    let (blur, feather) = (effect("blur.gaussian"), effect("stylize.feather"));
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    // What has the blue Multiply paint, its effects, and its color over the yellow.
+    let cases = [
+        ("fill", vec![blur.clone()], [0, 0, 0]),
+        ("fill", vec![feather.clone()], [0, 0, 0]),
+        ("fill", vec![feather, blur.clone()], [0, 0, 0]),
+        ("half fill", vec![blur.clone()], [128, 128, 0]),
+        ("compound fill", vec![blur.clone()], [0, 0, 0]),
+        ("stroke", vec![blur], [0, 0, 0]),
+    ];
+    for (case, effects, want) in cases {
+        let mut d = Document::new(20.0, 20.0);
+        let (yellow, mut blue) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [0, 0, 255]));
+        match case {
+            "half fill" => blue.appearance.fill_mut().unwrap().opacity = 0.5,
+            "compound fill" => {
+                let look = blue.appearance.clone();
+                blue = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![blue.into()], rule: craft_geom::FillRule::NonZero });
+                blue.appearance = look;
+            }
+            "stroke" => {
+                let line = shapes::line(Point::new(0.0, 10.0), Point::new(20.0, 10.0));
+                blue = Node::path(d.alloc_id(), line, Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 0, 255)), 12.0));
+                blue.appearance.items.retain(|i| !i.is_fill());
+            }
+            _ => {}
+        }
+        let filters = effects.len();
+        add(&mut d, yellow);
+        add(&mut d, multiply_with_effects(blue, &effects));
+        let (warnings, svg) = lost_blends(&d);
+        let case = format!("{case} with {filters} effects");
+        assert_eq!(warnings, Vec::<String>::new(), "{case}: {svg}");
+        assert!(!svg.contains("data-vc-blend-through"), "{case}: {svg}");
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let blended = |e: &roxmltree::Node| e.attributes().any(|a| a.value().contains("mix-blend-mode"));
+        let holders: Vec<_> = xml.descendants().filter(blended).map(|e| e.descendants().filter(|e| e.has_attribute("filter")).count()).collect();
+        assert_eq!(holders, [filters], "{case}, the filter groups from the one that blends: {svg}");
+        let back = vectorcraft_svg::import(&svg).unwrap();
+        for (what, image) in [("canvas", render_artboard(&d)), ("file", resvg_render(&svg, 20, 20)), ("reopened", render_artboard(&back))] {
+            let got = image.over_white(10, 10);
+            assert!(within(got, want, 4), "{case}, {what}: {got:?}, want {want:?}\n{svg}");
+        }
+    }
+}
+
+/// The blend mode of a blurred fill is on its filter's group in an exported file, and in SVG Source on the
+/// element of the fill inside that group.
+#[test]
+fn svg_source_keeps_the_blend_mode_on_the_element_of_a_blurred_fill() {
+    let blur = Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true };
+    let mut d = Document::new(20.0, 20.0);
+    let fill = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [0, 0, 255]);
+    add(&mut d, multiply_with_effects(fill, &[blur]));
+    for (editor_markers, want) in [(false, [(true, 1)]), (true, [(false, 1)])] {
+        let svg = export(&d, &ExportOptions { editor_markers, ..ExportOptions::default() });
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let blended = |e: &roxmltree::Node| e.attributes().any(|a| a.value().contains("mix-blend-mode"));
+        // Whether each element that blends has the filter, and how many filters there are from it up.
+        let holders: Vec<_> = xml
+            .descendants()
+            .filter(blended)
+            .map(|e| (e.has_attribute("filter"), e.ancestors().filter(|e| e.has_attribute("filter")).count()))
+            .collect();
+        assert_eq!(holders, want, "SVG Source {editor_markers}: {svg}");
+    }
+}
+
+/// The object of `case` in [`a_blending_fill_with_a_shadow_of_its_own_is_reported`]: it has a Multiply
+/// fill with `effect`, over the 20 × 20 page.
+fn shadowed_object(d: &mut Document, case: &str, effect: Effect) -> Node {
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let (yellow, cyan) = (rect(d, r, YELLOW), rect(d, r, [0, 255, 255]));
+    let mut object = multiply_with_effects(cyan, &[effect]);
+    match case {
+        "type frame" | "isolated type frame" => object = type_painted_as(d, r, &object, true),
+        "isolated instance of a type frame" => {
+            let art = type_painted_as(d, r, &object, true);
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+            object = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+        }
+        "blurred fill" => {
+            let blur = Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true };
+            object.appearance.items[0].effects_mut().push(blur);
+        }
+        "isolated type over its characters" => object = type_painted_as(d, r, &object, false),
+        "isolated type without character paint" | "isolated type over its frame alone" => {
+            let framed = case == "isolated type over its frame alone";
+            let mut t = type_painted_as(d, r, &yellow, framed);
+            t.appearance = object.appearance.clone();
+            object = t;
+            let NodeKind::Text(t) = &mut object.kind else { panic!("type") };
+            t.runs.iter_mut().for_each(|run| run.style.fill = Paint::None);
+        }
+        "only member of an isolated group" => object = Node::group(d.alloc_id(), vec![object.into()]),
+        "member of an isolated knockout group" => {
+            object = Node::group(d.alloc_id(), vec![yellow.into(), object.into()]);
+            object.knockout = vectorcraft_doc::Knockout::On;
+        }
+        "fill over another in an isolated path" => object.appearance.items.insert(0, yellow.appearance.items[0].clone()),
+        "path without points" => {
+            let NodeKind::Path { path, .. } = &mut object.kind else { panic!("a path") };
+            *path = Default::default();
+        }
+        "clear fill" => object.appearance.fill_mut().unwrap().opacity = 0.0,
+        "hidden fill" => object.appearance.fill_mut().unwrap().visible = false,
+        _ => {}
+    }
+    object.isolate = case.contains("isolated");
+    object
+}
+
+/// The canvas draws the shadow or glow of a fill in a mode of its own beside the paint. SVG isolates the two
+/// together, so the export warns, unless the fill has nothing below it or doesn't show. The fill of
+/// isolated type can be over its frame or its characters. A blurred fill that also has a transparent Bitmap
+/// Rasterize is reported too.
+#[test]
+fn a_blending_fill_with_a_shadow_of_its_own_is_reported() {
+    let warning = "blend modes of some fills and strokes with effects of their own do not blend with the art below them";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let effect = |id: &str| Effect { id: id.into(), params: serde_json::json!({}), visible: true };
+    let bitmap = Effect { params: serde_json::json!({"colorModel": "bitmap", "background": "transparent"}), ..effect("rasterize") };
+    for (case, effect, lost) in [
+        ("blurred fill", bitmap, true),
+        ("isolated type over its frame alone", drop_shadow(), true),
+        ("isolated instance of a type frame", drop_shadow(), false),
+        ("member of an isolated knockout group", drop_shadow(), false),
+        ("path without points", drop_shadow(), false),
+        ("fill", drop_shadow(), true),
+        ("fill", effect("stylize.outerGlow"), true),
+        ("fill", effect("stylize.innerGlow"), true),
+        ("blurred fill", drop_shadow(), true),
+        ("isolated type over its characters", drop_shadow(), true),
+        ("isolated type without character paint", drop_shadow(), false),
+        ("type frame", drop_shadow(), true),
+        ("isolated fill", drop_shadow(), false),
+        ("isolated type frame", drop_shadow(), false),
+        ("only member of an isolated group", drop_shadow(), false),
+        ("fill over another in an isolated path", drop_shadow(), true),
+        ("clear fill", drop_shadow(), false),
+        ("hidden fill", drop_shadow(), false),
+        ("fill", Effect { visible: false, ..drop_shadow() }, false),
+    ] {
+        let mut d = Document::new(20.0, 20.0);
+        let yellow = rect(&mut d, r, YELLOW);
+        let what = format!("{case}, {}, shown {}", effect.id, effect.visible);
+        let object = shadowed_object(&mut d, case, effect);
+        add(&mut d, yellow);
+        add(&mut d, object);
+        let (warnings, svg) = lost_blends(&d);
+        let want: &[&str] = if lost { &[warning] } else { &[] };
+        assert_eq!(warnings, want, "{what}: {svg}");
+        // An instance written as a shared definition takes the warnings kept for that definition.
+        assert_eq!(svg.contains("<use "), case.contains("instance"), "{what}: {svg}");
     }
 }
 
