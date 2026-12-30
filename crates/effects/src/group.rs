@@ -2271,7 +2271,8 @@ fn member_area(members: &[(po::BoolOp, usize)], parts: &[(PathData, FillRule)]) 
 fn close_member_gaps(members: &[(po::BoolOp, usize)], parts: &mut [(PathData, FillRule)]) -> Result<(), TooManyEdges> {
     let leaves = |members: &[(po::BoolOp, usize)]| members.iter().map(|(_, count)| count).sum::<usize>();
     let mut segments_left = PATHFINDER_MAX_SEGMENTS;
-    let (mut so_far, mut behind): (Vec<(po::BoolOp, usize)>, Vec<(PathData, FillRule)>) = (vec![], vec![]);
+    let mut so_far: Vec<(po::BoolOp, usize)> = vec![];
+    let mut behind: Vec<(PathData, FillRule)> = vec![];
     let mut rest = &*parts;
     let mut closed = vec![];
     // Each run is a member that cuts, or the backmost one, and those in front of it that are added or excluded.
