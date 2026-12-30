@@ -13,7 +13,7 @@ use craft_geom::{Affine, FillRule, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, NodeKind};
 use vectorcraft_engine_base::bad;
-use vectorcraft_tools::addons::box3d::CustomShape;
+use vectorcraft_tools::addons::box3d::{CustomShape, spans_full_turn};
 
 use super::super::create::{insert_look, insert_shape};
 use super::super::{CommandSpec, Result, Session, bool_or, check_numbers, check_switches, cmd, f64_or, f64_req, has_doc, has_selection, targets};
@@ -84,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Configure Shape",
             [],
             None,
-            "{ids?, radius?: pt in the document (0 or more; a larger one is fitted to what leaves the neighboring corners as much room: half the rectangle's shorter side at a right angle; a corner keeps a radius it already has), corners?: [0 to 3…] (the corners radius sets, tl 0, tr 1, br 2, bl 3; all four when left out; not with radii; the others keep theirs, or become square with reset), radii?: [tl,tr,br,bl] (each as radius), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, cutWhole?: bool (default false; true cuts each whole shape to a pie unless its resulting angles span a full turn; requires an angle and cannot be combined with arcMode or reset), sides?: a whole number 3 to 1000 (2 only if every polygon or star receiving sides ends up a star), isStar? (a star made a polygon keeps its ratio, and true without spokeRatio gives it back), spokeRatio?: 0.01 to 1 (applied after isStar, and makes a polygon a star), rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool (keeps sides, points, an ellipse's anchor count and a star's ratio)} an omitted value keeps each shape's setting; a shape that was moved, turned, scaled, skewed or mirrored is drawn where it is now (one drawn as a single straight line only when it was moved), and one whose anchors or handles were edited is a plain path that stays as it is; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
+            "{ids?, radius?: pt in the document (0 or more; a larger one is fitted to what leaves the neighboring corners as much room: half the rectangle's shorter side at a right angle; a corner keeps a radius it already has), corners?: [0 to 3…] (the corners radius sets, tl 0, tr 1, br 2, bl 3; all four when left out; not with radii; the others keep theirs, or become square with reset), radii?: [tl,tr,br,bl] (each as radius), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc (Whole keeps angles that leave a gap for a later cut. If arcMode changes the mode or is given with an angle, angles that leave no gap become 0 and 360 for whole or 0 and 270 for the other modes), cutWhole?: bool (default false; true cuts each whole shape to a pie unless its resulting angles span a full turn; requires an angle and cannot be combined with arcMode or reset), sides?: a whole number 3 to 1000 (2 only if every polygon or star receiving sides ends up a star), isStar? (a star made a polygon keeps its ratio, and true without spokeRatio gives it back), spokeRatio?: 0.01 to 1 (applied after isStar, and makes a polygon a star), rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool (keeps sides, points, an ellipse's anchor count and a star's ratio)} an omitted value keeps each shape's setting; a shape that was moved, turned, scaled, skewed or mirrored is drawn where it is now (one drawn as a single straight line only when it was moved), and one whose anchors or handles were edited is a plain path that stays as it is; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
             has_selection,
             configure
         ),
@@ -100,8 +100,7 @@ fn parse_arc_params(p: &Value, cmd: &str) -> Result<((f64, f64), shapes::Ellipse
     let start = f64_or(p, "startAngle", 0.0);
     let end = f64_or(p, "endAngle", 360.0);
     let mode = arc_mode(p, cmd)?.unwrap_or(shapes::EllipseMode::Whole);
-    let span = (end - start).rem_euclid(360.0);
-    let pie = if mode == shapes::EllipseMode::Whole && (span < 1e-6 || (span - 360.0).abs() < 1e-6) { (0.0, 360.0) } else { (start, end) };
+    let pie = if mode == shapes::EllipseMode::Whole && spans_full_turn((start, end)) { (0.0, 360.0) } else { (start, end) };
     Ok((pie, mode))
 }
 
