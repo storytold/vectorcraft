@@ -3262,14 +3262,8 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
 
     let symbols: Vec<(String, Arc<Node>)> = out.symbols.iter().map(|s| (s.name.clone(), s.art.clone())).collect();
     let tiles: Vec<(String, Arc<Node>)> = out.patterns.iter().flat_map(|p| p.art.iter().map(|art| (p.name.clone(), art.clone()))).collect();
-    let symbols: Vec<Option<Arc<Node>>> = symbols
-        .iter()
-        .map(|(name, art)| {
-            report.keeps_parts = report.overridden_symbols.contains(name);
-            report.in_definition(false, name, |report| symbol(&mut *out, art, report)).map(Arc::new)
-        })
-        .collect();
-    report.keeps_parts = false;
+    let symbols: Vec<Option<Arc<Node>>> =
+        symbols.iter().map(|(name, art)| report.in_definition(false, name, |report| symbol(&mut *out, art, report)).map(Arc::new)).collect();
     let painted = masks.map(|masks| {
         let held = out.symbols.clone();
         put(&mut out.symbols, &symbols);

@@ -310,7 +310,8 @@ impl FlattenReport {
         self.placed_rasters.clear();
         self.clear_prepared_masks();
         let enclosing = (self.defining, self.keeps_parts);
-        (self.defining, self.keeps_parts) = (true, self.overridden_symbols.contains(name));
+        // A pattern can have the name of a symbol.
+        (self.defining, self.keeps_parts) = (true, !pattern && self.overridden_symbols.contains(name));
         let source = if self.staging && !pattern { self.sized_from.get(name) } else { None };
         let definition = Definition { staged: self.staging, key: (pattern, source.map_or_else(|| name.to_owned(), String::clone)) };
         let around = self.definition.replace(definition);

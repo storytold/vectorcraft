@@ -228,6 +228,15 @@ struct KnockoutArea {
     area: Option<Rect>,
 }
 
+/// Art in a knockout group that is written for the PDF layers in it and paints nothing on the page: a
+/// hidden layer, or art off the page ([`Exporter::carries_layers`]).
+struct Unshown<'a> {
+    /// How many elements of the group are below it.
+    below: usize,
+    node: &'a Node,
+    measured: Measured,
+}
+
 /// An image whose opacity mask shares its corners.
 struct MaskedImage {
     /// The image with the mask written into it as its alpha, when it could be, and that alpha.
@@ -685,13 +694,37 @@ impl Exporter<'_> {
     fn knockout_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect, isolated: bool, fill: Option<&mut ClipFill>) {
         let mut members = vec![];
         self.knockout_members(children, &mut vec![], &mut members);
-        let (elements, others): (Vec<(&Node, Measured)>, Vec<_>) = members.into_iter().partition(|(c, m)| c.visible && on_page(m, page));
         // The PDF layers that are hidden or off the page are written for their content. They paint nothing
         // on the page, so they are no elements of the group and count toward none of its limits.
-        for (c, m) in others.iter().filter(|(c, _)| self.carries_layers(c)).collect::<Vec<_>>() {
-            self.in_pdf_layers(s, c, m, &m.layers, &mut |ex, s| ex.measured_node(s, c, page, false, Some(m)));
+        let (mut elements, mut unshown): (Vec<(&Node, Measured)>, Vec<Unshown>) = (vec![], vec![]);
+        for (node, measured) in members {
+            if node.visible && on_page(&measured, page) {
+                elements.push((node, measured));
+            } else if self.carries_layers(node) {
+                unshown.push(Unshown { below: elements.len(), node, measured });
+            }
         }
-        self.knockout_on_page(s, elements, page, isolated, fill);
+        self.knockout_on_page(s, elements, unshown, page, isolated, fill);
+    }
+
+    /// Draw those of `unshown` that are below element `i` of their knockout group, and leave the others in
+    /// it. `several`: in a PDF knockout group, where each one is one element once a reader shows it.
+    #[inline(never)]
+    fn draw_unshown(&mut self, s: &mut Surface, unshown: &mut &[Unshown], i: usize, page: Rect, several: bool) {
+        let all = *unshown;
+        let (now, rest) = all.split_at(all.partition_point(|u| u.below <= i));
+        *unshown = rest;
+        for Unshown { node, measured, .. } in now {
+            let unit = several && needs_unit(node);
+            if unit {
+                let all = constant_mask(s, page, 1.0);
+                s.push_mask(all);
+            }
+            self.in_pdf_layers(s, node, measured, &measured.layers, &mut |ex, s| ex.measured_node(s, node, page, false, Some(measured)));
+            if unit {
+                s.pop();
+            }
+        }
     }
 
     /// Add the elements of a knockout group of `children` ([`Node::knockout_elements`]) to `out`, with
@@ -724,24 +757,38 @@ impl Exporter<'_> {
     }
 
     /// Draw the `elements` of a knockout group that are on the page ([`Self::knockout_children`]), over
-    /// `fill`.
+    /// `fill`, with `unshown` at their places among them.
     #[inline(never)]
-    fn knockout_on_page(&mut self, s: &mut Surface, elements: Vec<(&Node, Measured)>, page: Rect, isolated: bool, fill: Option<&mut ClipFill>) {
+    fn knockout_on_page(
+        &mut self,
+        s: &mut Surface,
+        elements: Vec<(&Node, Measured)>,
+        mut unshown: Vec<Unshown>,
+        page: Rect,
+        isolated: bool,
+        fill: Option<&mut ClipFill>,
+    ) {
         let mut elements: Vec<(&Node, Measured)> = elements;
         let pieces = !elements.is_empty() && elements.iter().all(|(c, _)| c.knockout_outline().is_some());
         let mut fill = fill.filter(|f| f.node.visible);
         if !pieces {
             let lowest = fill.as_deref().map(|f| (f.node, self.measure(f.node))).filter(|(_, m)| on_page(m, page));
             match lowest {
-                Some(element) => elements.insert(0, element),
+                Some(element) => {
+                    elements.insert(0, element);
+                    unshown.iter_mut().for_each(|u| u.below += 1);
+                }
                 None => fill = None,
             }
         }
-        if elements.is_empty() {
-            return;
-        }
-        if pieces {
-            return self.image_pieces(s, elements, page, isolated, fill);
+        if elements.is_empty() || pieces {
+            // The pieces of an image are drawn together, so what is above any of them goes over them all.
+            let mut left = unshown.as_slice();
+            self.draw_unshown(s, &mut left, 0, page, false);
+            if pieces {
+                self.image_pieces(s, elements, page, isolated, fill);
+            }
+            return self.draw_unshown(s, &mut left, usize::MAX, page, false);
         }
         let areas: Vec<_> =
             elements.iter().map(|(c, m)| KnockoutArea { clear: self.shows_nothing(c), area: m.bounds.filter(|_| !self.brushed(c)) }).collect();
@@ -753,11 +800,11 @@ impl Exporter<'_> {
         // those masks hold no more than [`MAX_KNOCKOUT_MASK_OBJECTS`] objects and no brushed stroke.
         if several && self.needs_element_masks(s, &elements, fill.is_some()) {
             let warned = self.warnings.len();
-            if let Some(masks) = self.element_masks(s, &elements, &areas, page) {
+            if let Some(masks) = self.element_masks(s, &elements, &unshown, &areas, page) {
                 if isolated {
                     s.push_isolated();
                 }
-                self.draw_masked(s, &elements, &areas, masks, page, fill);
+                self.draw_masked(s, (elements.as_slice(), unshown.as_slice()), &areas, masks, page, fill);
                 if isolated {
                     s.pop();
                 }
@@ -774,7 +821,8 @@ impl Exporter<'_> {
                 self.clip_fill(s, fill, page, None);
                 // The fill is the lowest element.
                 elements.remove(0);
-                self.knockout_on_page(s, elements, page, isolated, None);
+                unshown.iter_mut().for_each(|u| u.below -= 1);
+                self.knockout_on_page(s, elements, unshown, page, isolated, None);
                 return;
             }
         }
@@ -782,12 +830,10 @@ impl Exporter<'_> {
         if group {
             s.push_group(krilla::blend::GroupOptions { isolated, knockout: several });
         }
+        let mut left = unshown.as_slice();
         for (i, (c, _)) in elements.iter().enumerate() {
-            // In a PDF knockout group each painting operation knocks out the ones before it. An
-            // element drawn with several is one non-isolated group (drawn through a full alpha
-            // mask), so that its own fills and strokes don't knock each other out; its opacity
-            // or opacity mask makes it one already.
-            let unit = several && !one_paint(c) && c.opacity >= 1.0 && c.extras().mask.as_deref().is_none_or(|m| m.disabled);
+            self.draw_unshown(s, &mut left, i, page, several);
+            let unit = several && needs_unit(c);
             if unit {
                 let all = constant_mask(s, page, 1.0);
                 s.push_mask(all);
@@ -797,6 +843,7 @@ impl Exporter<'_> {
                 s.pop();
             }
         }
+        self.draw_unshown(s, &mut left, usize::MAX, page, several);
         if group {
             s.pop();
         }
@@ -879,12 +926,12 @@ impl Exporter<'_> {
     }
 
     /// Draw the elements of a knockout group (with their boxes, and what they show in `areas`) through
-    /// `masks`, the lowest one as `fill` when it is that one.
+    /// `masks`, the lowest one as `fill` when it is that one, with `unshown` at their places among them.
     #[inline(never)]
     fn draw_masked(
         &mut self,
         s: &mut Surface,
-        elements: &[(&Node, Measured)],
+        (elements, mut unshown): (&[(&Node, Measured)], &[Unshown]),
         areas: &[KnockoutArea],
         masks: ElementMasks,
         page: Rect,
@@ -892,21 +939,29 @@ impl Exporter<'_> {
     ) {
         let ElementMasks { masks, tiled } = masks;
         for (i, mask) in masks.into_iter().enumerate() {
+            // Each element leaves the ones still to be drawn room for the tiles that the masks
+            // below them were cut to, and for those of the masks inside them.
+            let from = |i: usize| tiled.get(i..).unwrap_or_default();
+            self.with_tiles_kept(from(i), |ex| ex.draw_unshown(s, &mut unshown, i, page, false));
             let masked = mask.is_some();
             if let Some(mask) = mask {
                 s.push_mask(mask);
             }
-            // Each element leaves the ones still to be drawn room for the tiles that the masks
-            // below them were cut to, and for those of the masks inside them.
-            let [art, inner] = self.tiles_needed(tiled.get(i + 1..).unwrap_or_default());
-            let (art, inner) = (keep_back(&mut self.tile_work, art), keep_back(&mut self.mask_tile_work, inner));
-            self.knockout_element(s, elements, areas, i, page, fill.as_deref_mut());
-            self.tile_work.give_back(self.tile_work.left() + art);
-            self.mask_tile_work.give_back(self.mask_tile_work.left() + inner);
+            self.with_tiles_kept(from(i + 1), |ex| ex.knockout_element(s, elements, areas, i, page, fill.as_deref_mut()));
             if masked {
                 s.pop();
             }
         }
+        self.draw_unshown(s, &mut unshown, usize::MAX, page, false);
+    }
+
+    /// Draw with `draw` while the room that elements whose tiles hold `tiled` need is kept back.
+    fn with_tiles_kept(&mut self, tiled: &[Tiled], draw: impl FnOnce(&mut Self)) {
+        let [art, inner] = self.tiles_needed(tiled);
+        let (art, inner) = (keep_back(&mut self.tile_work, art), keep_back(&mut self.mask_tile_work, inner));
+        draw(self);
+        self.tile_work.give_back(self.tile_work.left() + art);
+        self.mask_tile_work.give_back(self.mask_tile_work.left() + inner);
     }
 
     /// Draw the fill of a clipping path under the pieces of a mesh-warped image (`elements`), through a
@@ -1131,9 +1186,17 @@ impl Exporter<'_> {
     }
 
     /// The soft mask each element of a knockout group is drawn through (`None` for one that needs
-    /// none), or no masks, with a warning, when the group is written as a PDF knockout group.
+    /// none), or no masks, with a warning, when the group is written as a PDF knockout group. `unshown` is
+    /// drawn among the elements.
     #[inline(never)]
-    fn element_masks(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], areas: &[KnockoutArea], page: Rect) -> Option<ElementMasks> {
+    fn element_masks(
+        &mut self,
+        s: &mut Surface,
+        elements: &[(&Node, Measured)],
+        unshown: &[Unshown],
+        areas: &[KnockoutArea],
+        page: Rect,
+    ) -> Option<ElementMasks> {
         let planned = {
             let under = self.piece_image.as_ref().and_then(super::images::PieceImage::piece_alpha);
             knockout_masks(self.brush_search(), elements, under.as_ref(), self.downsampled())
@@ -1201,7 +1264,10 @@ impl Exporter<'_> {
         if left != budget
             && let Some(left) = left
         {
-            let cost = elements.iter().fold(0, |sum: usize, (c, _)| sum.saturating_add(self.placed_art_cost(c, page)));
+            // A hidden layer costs what its members do.
+            let members = unshown.iter().filter_map(|u| u.node.children()).flatten().map(|c| &**c);
+            let drawn = elements.iter().map(|(c, _)| *c).chain(members);
+            let cost = drawn.fold(0, |sum: usize, c| sum.saturating_add(self.placed_art_cost(c, page)));
             self.mask_art_left_out |= cost > left;
         }
         // They need as much room for their own tiles too, and for those of the masks of the knockout
@@ -1413,6 +1479,10 @@ impl Exporter<'_> {
             let (room, nested) = (self.tile_work.left(), self.nested_mask_tiles);
             let KnockoutShape { node: c, measured, .. } = element;
             let shape = shape_art(c);
+            // The copy is in the PDF layers that the element is written in, its own included, so that an
+            // element of a layer that a reader hides knocks out nothing.
+            let layers: Vec<usize> = measured.layers.iter().copied().chain(self.written_layer(c)).collect();
+            let whole = measured;
             // The outline of a piece of a mesh-warped image has a box of its own.
             let measured = c.knockout_outline().is_none().then_some(measured);
             let alpha = {
@@ -1423,7 +1493,7 @@ impl Exporter<'_> {
                 let overprint = std::mem::take(&mut self.overprint);
                 let tagging = std::mem::take(&mut self.tagging);
                 if let Some(shape) = &shape {
-                    self.measured_node(&mut als, shape, page, false, measured);
+                    self.in_pdf_layers(&mut als, shape, whole, &layers, &mut |ex, s| ex.measured_node(s, shape, page, false, measured));
                 }
                 self.tagging = tagging;
                 self.overprint = overprint;
@@ -1779,6 +1849,15 @@ impl Exporter<'_> {
                 && !self.draws_something(n))
     }
 
+    /// The index of the PDF layer that `n` is written as, when it is one.
+    fn written_layer(&self, n: &Node) -> Option<usize> {
+        let NodeKind::Layer { printable, .. } = n.kind else { return None };
+        if !self.layers || !(printable || self.non_printing) {
+            return None;
+        }
+        self.layer_index.get(&address(n)).copied()
+    }
+
     /// Is `n` written as a PDF layer, or is it a clip group with a member that is? A layer is written
     /// also where the page shows none of it, so that it has its content. A clip group's clipping path
     /// clips the layers in it where they are used.
@@ -1813,11 +1892,8 @@ impl Exporter<'_> {
 
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.
     fn measured_node(&mut self, s: &mut Surface, n: &Node, page: Rect, force: bool, measured: Option<&Measured>) {
-        if self.layers
-            && self.in_layer != address(n)
-            && let NodeKind::Layer { printable, .. } = n.kind
-            && (printable || self.non_printing)
-            && let Some(&i) = self.layer_index.get(&address(n))
+        if self.in_layer != address(n)
+            && let Some(i) = self.written_layer(n)
         {
             self.pdf_layer(s, n, i, page, measured);
             return;
@@ -4367,6 +4443,14 @@ fn one_paint(n: &Node) -> bool {
         plain && i.effects().is_empty() && matches!(i.paint(), Paint::Solid { .. })
     });
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.effects.is_empty() && simple && items.next().is_none()
+}
+
+/// Whether element `c` is to be drawn as one non-isolated group (through a full alpha mask) in a PDF
+/// knockout group, where each painting operation knocks out the ones before it: it is drawn with several,
+/// and its own fills and strokes don't knock each other out. Its opacity or opacity mask makes it a group
+/// already.
+fn needs_unit(c: &Node) -> bool {
+    !one_paint(c) && c.opacity >= 1.0 && c.extras().mask.as_deref().is_none_or(|m| m.disabled)
 }
 
 /// Whether the clipping path of `piece` paints opaquely wherever it paints outside the clip: its

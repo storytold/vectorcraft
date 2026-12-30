@@ -1048,6 +1048,71 @@ fn a_layers_form_takes_in_its_hidden_sublayers() {
     assert_eq!(boxes, ["10 60 120 90", "90 60 120 90"]);
 }
 
+/// A layer "Main" of `members`, bottom first, that knock each other out.
+fn knockout_layer(members: impl FnOnce(&mut Document) -> Vec<Node>) -> Document {
+    let mut d = Document::new(200.0, 100.0);
+    d.layers.clear();
+    let members = members(&mut d);
+    let mut main = layer_of(&mut d, "Main", members);
+    main.knockout = Knockout::On;
+    d.layers.push(main.into());
+    d
+}
+
+/// A hidden sublayer of a knockout layer is written between the objects below and above it, in a PDF
+/// knockout group and where the objects are drawn through masks, so that a reader that shows it paints it
+/// there.
+#[test]
+fn a_hidden_sublayer_keeps_its_place_in_a_knockout_layer() {
+    let file = |opacity: f32| {
+        let d = knockout_layer(|d| {
+            let art = vec![rect(d, 20.0, BLUE)];
+            let sub = Node { visible: false, ..layer_of(d, "Sub", art) };
+            let mut top = rect(d, 30.0, GREEN);
+            top.opacity = opacity;
+            top.appearance.fill_mut().unwrap().opacity = opacity;
+            vec![rect(d, 10.0, RED), sub, top]
+        });
+        String::from_utf8_lossy(&with_layers(&d)).replace(' ', "")
+    };
+    let opaque = file(1.0);
+    let (_, group) = opaque.split_once("/Ktrue").expect("a PDF knockout group");
+    let group = group.split("endstream").next().unwrap();
+    let (below, above) = group.split_once("Do").expect("the sublayer is in the group");
+    assert_eq!([below, above].map(|part| part.matches("\nf\n").count()), [1, 1], "{group}");
+
+    let masked = file(0.5);
+    assert!(!masked.contains("/Ktrue"));
+    let (before, after) = masked.split_once("/OC/VCoc1BDC").expect("the sublayer's content");
+    let (_, below) = before.rsplit_once("stream\n").unwrap();
+    let (_, above) = after.split_once("EMC").unwrap();
+    let above = above.split("endstream").next().unwrap();
+    // Each object is in a group of its own: one has a mask and the other its opacity.
+    assert_eq!([below, above].map(|part| part.matches("Do").count()), [1, 1], "{below}\n{above}");
+}
+
+/// The mask that keeps an object of a knockout layer from showing through a translucent one above it holds
+/// that one as content of its sublayer too, so that hiding the sublayer in a reader leaves no hole. The
+/// opacity is on the object, or on the sublayer.
+#[test]
+fn a_knockout_mask_holds_the_art_of_a_sublayer_in_its_pdf_layer() {
+    for on_layer in [false, true] {
+        let d = knockout_layer(|d| {
+            let mut art = rect(d, 20.0, GREEN);
+            art.appearance.fill_mut().unwrap().opacity = 0.5;
+            art.opacity = if on_layer { 1.0 } else { 0.5 };
+            let mut sub = layer_of(d, "Sub", vec![art]);
+            sub.opacity = if on_layer { 0.5 } else { 1.0 };
+            vec![rect(d, 10.0, RED), sub]
+        });
+        let bytes = with_layers(&d);
+        let text = String::from_utf8_lossy(&bytes).replace(' ', "");
+        assert!(text.contains("/S/Luminosity"), "opacity on the layer: {on_layer}");
+        let uses = text.matches("/OC/VCoc1BDC").count();
+        assert!(uses > 1, "the visible art and its copy in the mask, opacity on the layer: {on_layer}, {uses}");
+    }
+}
+
 /// An enclosing clip narrows a sublayer's form box. The next layer uses the page again.
 #[test]
 fn a_sublayers_form_ends_at_its_enclosing_clip() {
