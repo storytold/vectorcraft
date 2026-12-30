@@ -1,5 +1,6 @@
 //! PDF export warns once per object when the 64 million pixel cap or the 32,768 pixel side limit
 //! reduces an image below the document's raster effects resolution or a Rasterize effect's finer resolution.
+//! It also warns about live objects and symbol instances that hold more turned images than the export can make.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -42,12 +43,28 @@ pub(super) struct FlattenReport {
     /// The symbol instance whose art is being looked at in its place ([`Self::in_instance`]).
     instance: Option<NodeId>,
     reductions: Vec<Reduction>,
+    staging_fallbacks: Vec<NodeId>,
     /// The keys of the images made at the resolution of an object's own Rasterize effect.
     own_resolution: BTreeSet<String>,
     /// The images that failed to decode in the raster effects of each object that lost any.
     pub lost: Vec<(NodeId, DecodeFailures)>,
     /// The images that staging makes for later effects to draw.
     pub staged_images: Vec<ImageBlob>,
+    /// How many more objects staging may make of the blends, repeats and Intertwine groups in the
+    /// document, those inside others included ([`super::live_images_group`]).
+    pub live_left: usize,
+    /// The raster work left for staging members of live objects in this export.
+    pub live_raster: LiveRasterBudget,
+    /// The symbols whose art takes the place of a recolored instance around the object that is staged now,
+    /// outermost first ([`super::recolored_instance`]).
+    pub recolored_symbols: Vec<String>,
+    /// The symbols whose instances change parts of their art ([`super::overridden_symbols`]).
+    pub overridden_symbols: BTreeSet<String>,
+    /// Whether the art of a symbol or pattern is prepared ([`Self::in_definition`]).
+    pub defining: bool,
+    /// Whether that is the art of one of `overridden_symbols`, whose instances name its parts by their
+    /// place and give them other paints: staging keeps its adjusted and live objects.
+    pub keeps_parts: bool,
     /// The last images that Transform effects place, for copies of the same shape to share.
     pub placed_rasters: PlacedRasters,
     /// The objects that the placements of images can still add, of the limit on generated objects that
@@ -64,6 +81,9 @@ pub(super) struct FlattenReport {
     /// Whether the art being looked at keeps its geometry effects live: that of a symbol, and the tiles
     /// of a pattern that nothing drawn uses.
     pub keeps_live: bool,
+    /// Whether the object being looked at is a member of an object whose own live effects reshape its
+    /// members ([`super::reshapes_outlines`]).
+    pub reshaping: bool,
     pub blends_lost: BlendLosses,
     /// The object being staged whose image has nothing under it in an object that isolates its
     /// blending, so that it loses no blend mode.
@@ -82,6 +102,18 @@ struct PreparedMask {
     _source: Weak<Node>,
     art: Option<Arc<Node>>,
     losses: (u64, u64, u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct LiveRasterBudget {
+    pub images: usize,
+    pub pixels: u64,
+    /// The remaining placements of staged images in the exported art.
+    pub placements: usize,
+    /// Can the images hold ink amounts, whose transparency is an opacity mask of its own?
+    pub inks: bool,
+    /// Does staging make the images in opacity masks ([`Which::writes_masks`])?
+    pub masks: bool,
 }
 
 #[derive(Default)]
@@ -198,9 +230,22 @@ impl FlattenReport {
             definition: None,
             instance: None,
             reductions: vec![],
+            staging_fallbacks: vec![],
             own_resolution: Default::default(),
             lost: vec![],
             staged_images: vec![],
+            live_left: vectorcraft_doc::live::max_generated(),
+            live_raster: LiveRasterBudget {
+                images: super::effects::MAX_IMAGE_DRAWS,
+                pixels: super::super::menucmds::MAX_PIXELS as u64,
+                placements: super::effects::MAX_IMAGE_DRAWS,
+                inks: which == Which::All,
+                masks: which.writes_masks(),
+            },
+            recolored_symbols: vec![],
+            overridden_symbols: Default::default(),
+            defining: false,
+            keeps_parts: false,
             placed_rasters: Default::default(),
             placements_left: vectorcraft_doc::live::max_generated(),
             groups_live: false,
@@ -208,6 +253,7 @@ impl FlattenReport {
             svg_previews: None,
             art_left: vectorcraft_render::effects::ArtAllowance::new(vectorcraft_doc::live::max_generated()),
             keeps_live: false,
+            reshaping: false,
             blends_lost: Default::default(),
             alone: None,
             prepared_masks: HashMap::new(),
@@ -224,10 +270,13 @@ impl FlattenReport {
     pub fn in_definition<T>(&mut self, pattern: bool, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
         self.placed_rasters.clear();
         self.clear_prepared_masks();
+        let enclosing = (self.defining, self.keeps_parts);
+        (self.defining, self.keeps_parts) = (true, !pattern && self.overridden_symbols.contains(name));
         let source = if self.staging && !pattern { self.sized_from.get(name) } else { None };
         let definition = Definition { staged: self.staging, key: (pattern, source.map_or_else(|| name.to_owned(), String::clone)) };
         let around = self.definition.replace(definition);
         let made = if self.mask_definitions.contains(name) { self.without_reductions(|report| report.in_mask(make)) } else { make(self) };
+        (self.defining, self.keeps_parts) = enclosing;
         self.definition = around;
         made
     }
@@ -259,23 +308,27 @@ impl FlattenReport {
     }
 
     /// Run `make` on the art of an opacity mask, which no plate separates: its images show it as the
-    /// canvas does. The mask is no element of a knockout group around the masked object.
+    /// canvas does. The mask is no element of a knockout group around the masked object, and the effects
+    /// around that object do not reshape it.
     pub fn in_mask<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
         let spot_plates = std::mem::take(&mut self.spot_plates);
         let enclosing = std::mem::replace(&mut self.knocked_out, false);
+        let reshaping = std::mem::replace(&mut self.reshaping, false);
         let placed_rasters = std::mem::take(&mut self.placed_rasters);
         let made = make(self);
         self.placed_rasters = placed_rasters;
+        self.reshaping = reshaping;
         self.knocked_out = enclosing;
         self.spot_plates = spot_plates;
         made
     }
 
     /// Reuse the result when several separated paint parts draw the same mask. Each pass uses
-    /// fixed definitions. A result with new warnings or changed generation budget stays per use.
+    /// fixed definitions. A result with new warnings or changed generation budget stays per use, as does
+    /// a mask in the art of a recolored instance, where instances of the same symbol stay instances.
     pub fn prepare_mask(&mut self, mask: &OpacityMask, make: impl FnOnce(&mut Self) -> Option<Node>) -> Option<Arc<Node>> {
         let with_visibility = |art| Arc::new(Node { visible: mask.art.visible, ..art });
-        if vectorcraft_doc::live::copy_room_limited() {
+        if vectorcraft_doc::live::copy_room_limited() || !self.recolored_symbols.is_empty() {
             return self.in_mask(make).map(with_visibility);
         }
         let work = super::effects::raster_staging_work();
@@ -284,10 +337,11 @@ impl FlattenReport {
             super::effects::replay_raster_staging_losses(prepared.losses);
             return prepared.art.clone();
         }
-        let before = (self.checkpoint(), self.art_left, work);
+        let before = (self.checkpoint(), self.art_left, self.live_left, self.live_raster, work);
         let losses = super::effects::raster_staging_losses();
         let art = self.in_mask(make).map(with_visibility);
-        if before == (self.checkpoint(), self.art_left, super::effects::raster_staging_work()) && !vectorcraft_doc::cancel::is_cancelled() {
+        let after = (self.checkpoint(), self.art_left, self.live_left, self.live_raster, super::effects::raster_staging_work());
+        if before == after && !vectorcraft_doc::cancel::is_cancelled() {
             if self.mask_order.len() == 256
                 && let Some(oldest) = self.mask_order.pop_front()
             {
@@ -406,16 +460,23 @@ impl FlattenReport {
         }
     }
 
-    /// How many reductions and objects with lost images are recorded.
-    pub fn checkpoint(&self) -> (usize, usize) {
-        (self.reductions.len(), self.lost.len())
+    pub fn record_staging_fallback(&mut self, original: &Node) {
+        if !vectorcraft_doc::cancel::is_cancelled() {
+            self.staging_fallbacks.push(original.id);
+        }
     }
 
-    /// Give the reductions and lost images recorded since `checkpoint` on pieces the flattening
-    /// made to `original`, a document object (the innermost one, as the walk returns from it). A
-    /// reduction on a piece with the id of `original` but no name takes its name. So do the symbol
-    /// instances that the reductions note, when `original` is not in the art of one.
-    pub fn attribute_since(&mut self, (reductions, lost): (usize, usize), original: &Node) {
+    /// How many reductions, objects with lost images, and staging fallbacks are recorded.
+    pub fn checkpoint(&self) -> (usize, usize, usize) {
+        (self.reductions.len(), self.lost.len(), self.staging_fallbacks.len())
+    }
+
+    /// Give the reductions, lost images and staging fallbacks recorded since `checkpoint` on pieces
+    /// the flattening made to `original`, a document object (the innermost one, as the walk returns
+    /// from it). A reduction on a piece with the id of `original` but no name takes its name. The
+    /// symbol instances that the reductions note also become `original`, when it is not in the art
+    /// of one.
+    pub fn attribute_since(&mut self, (reductions, lost, staging_fallbacks): (usize, usize, usize), original: &Node) {
         let first_new_id = self.first_new_id;
         if original.id.0 >= first_new_id {
             return;
@@ -433,10 +494,14 @@ impl FlattenReport {
         for (id, _) in self.lost.iter_mut().skip(lost).filter(|(id, _)| id.0 >= first_new_id) {
             *id = original.id;
         }
+        for id in self.staging_fallbacks.iter_mut().skip(staging_fallbacks).filter(|id| id.0 >= first_new_id) {
+            *id = original.id;
+        }
     }
 
     /// A warning for each object with a reduced image, about the image that got the smallest share of
-    /// the resolution it was asked for, and one when images lose a blend mode.
+    /// the resolution it was asked for, one when images lose a blend mode, and one for the live objects
+    /// whose images are not staged.
     pub fn warnings(self) -> Vec<String> {
         let mut lowest: Vec<Reduction> = vec![];
         for reduction in self.reductions {
@@ -449,7 +514,7 @@ impl FlattenReport {
             }
         }
         let unsized_symbols = self.unsized_symbols.then(|| UNSIZED_SYMBOLS.to_owned());
-        lowest
+        let mut warnings: Vec<_> = lowest
             .into_iter()
             .map(|r| {
                 // The id and the name are one value of the message, so a catalog can match it.
@@ -462,7 +527,21 @@ impl FlattenReport {
             })
             .chain(unsized_symbols)
             .chain((!self.blends_lost.is_empty()).then(|| super::BLENDS_LOST.to_string()))
-            .collect()
+            .collect();
+        let count = self.staging_fallbacks.into_iter().collect::<BTreeSet<_>>().len();
+        match count {
+            0 => {}
+            1 => warnings.push(
+                "One object holds more turned images than the export can make, so its Transform effects move the art \
+                 and its images are left out or stay unturned."
+                    .into(),
+            ),
+            _ => warnings.push(format!(
+                "{count} objects hold more turned images than the export can make, so their Transform effects move the art \
+                 and their images are left out or stay unturned."
+            )),
+        }
+        warnings
     }
 }
 
@@ -496,6 +575,16 @@ mod tests {
         let (limited, _) =
             vectorcraft_doc::live::with_copy_room(10, || report.prepare_mask(&mask, |_| Some(Node::group(NodeId(5), vec![]))).unwrap());
         assert_eq!(limited.id, NodeId(5));
+    }
+
+    /// A pattern with the name of a symbol whose instances change its parts does not keep its parts.
+    #[test]
+    fn a_pattern_named_like_an_overridden_symbol_does_not_keep_its_parts() {
+        let mut report = FlattenReport::new(Which::All, &Document::new(10.0, 10.0));
+        report.overridden_symbols.insert("Mark".into());
+        assert!(report.in_definition(false, "Mark", |report| report.keeps_parts));
+        assert!(!report.in_definition(true, "Mark", |report| report.keeps_parts));
+        assert!(!report.keeps_parts);
     }
 
     #[test]
@@ -621,7 +710,7 @@ mod tests {
         let mut report = FlattenReport::new(Which::All, &doc);
 
         report.record(&doc, &generated, &image(36.0));
-        report.attribute_since((0, 0), original);
+        report.attribute_since((0, 0, 0), original);
 
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 1);
@@ -641,7 +730,7 @@ mod tests {
 
         report.record(&doc, &other, &image(150.0));
         report.record(&doc, &Node::group(id, vec![]), &image(72.0));
-        report.attribute_since((0, 0), &original);
+        report.attribute_since((0, 0, 0), &original);
 
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 2, "{warnings:?}");
@@ -660,9 +749,9 @@ mod tests {
         let generated = NodeId(doc.peek_next_id());
         report.in_instance(generated, |report| {
             report.in_instance(NodeId(generated.0 + 1), |report| report.record(&doc, &member, &image(36.0)));
-            report.attribute_since((0, 0), &member);
+            report.attribute_since((0, 0, 0), &member);
         });
-        report.attribute_since((0, 0), &object);
+        report.attribute_since((0, 0, 0), &object);
 
         report.keep_reductions(|id, definition| id == object.id && definition.is_none());
 

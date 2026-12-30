@@ -2979,6 +2979,58 @@ fn the_turned_image_of_type_in_an_instance_with_a_raster_effect_stays_turned() {
     assert_same_picture(&draw(&d, 4.0, 300), &draw(&want, 4.0, 300), "a shadow");
 }
 
+/// Type with Rasterize and then Transform in a blend with Knockout Group off, a repeat or an Intertwine
+/// group with a Drop Shadow, or with Invert Colors and a Drop Shadow, is drawn as in a group with those
+/// effects around the object without them: the white image is turned, so the lower left corner of the box
+/// of the turned letter stays empty. The image is as tall as the line of type, so it covers the upper left
+/// corner. The blend with the default Knockout Group is a regression check: the canvas
+/// draws its steps live.
+#[test]
+fn the_turned_image_of_type_in_a_live_object_with_a_raster_effect_stays_turned() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Knockout, NodeKind, RepeatSpec};
+
+    let turn = || ("distort.transform", json!({"rotate": 45}));
+    let bare = art_doc(Art::Type, &[vec![turn()]]);
+    let b = crate::drawn_bounds(&bare, &first(&bare)).unwrap();
+    let typed = art_doc(Art::Type, &[vec![("rasterize", hard(json!({"background": "white"}))), turn()]]);
+    let mut letter = first(&typed);
+    let NodeKind::Text(t) = &mut letter.kind else { panic!("type") };
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+    for what in ["a blend", "a neutral blend", "a repeat", "an Intertwine group"] {
+        let mut plain = typed.clone();
+        let mut at = |x: f64| {
+            let mut n = letter.clone();
+            n.id = plain.alloc_id();
+            n.transform(Affine::translate((x, 10.0)), false);
+            Arc::new(n)
+        };
+        let kind = match what {
+            "a blend" | "a neutral blend" => {
+                let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+                NodeKind::Blend { children: vec![at(10.0), at(70.0)], spec }
+            }
+            "a repeat" => NodeKind::Repeat(RepeatSpec::grid(vec![at(10.0)], 20.0, 20.0)),
+            _ => NodeKind::Intertwine { children: vec![at(10.0), at(70.0)] },
+        };
+        let mut live = Node::new(first(&typed).id, kind);
+        if what == "a blend" {
+            live.knockout = Knockout::Off;
+        }
+        *first_mut(&mut plain) = live;
+        for around in [vec![hard_shadow()], vec![("addon.color.invert", json!({})), hard_shadow()]] {
+            let what = format!("{what}, {}", around[0].0);
+            let mut dressed = plain.clone();
+            first_mut(&mut dressed).appearance.effects =
+                around.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+            let r = draw(&dressed, 4.0, 400);
+            assert_same_picture(&r, &draw(&grouped(plain.clone(), &around), 4.0, 400), &what);
+            // Only an upright image covers it.
+            let corner = Point::new(b.x0 + 10.0 + 2.0, b.y1 + 10.0 - 2.0);
+            assert_eq!(pixel(&r, (corner.x * 4.0) as usize, (corner.y * 4.0) as usize)[3], 0, "{what}: the corner is empty");
+        }
+    }
+}
+
 /// The image of type in the art of a symbol instance counts the images around the instance. Eight leave
 /// room for one more: a Transform effect turns the white image. With nine, it turns the type, and the
 /// image is upright.
