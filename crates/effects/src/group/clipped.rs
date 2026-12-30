@@ -9,20 +9,8 @@ use vectorcraft_doc::{Document, Node, NodeKind};
 use vectorcraft_three_d::{spend_boolean_work, spend_geometry_work};
 
 use super::{
-    ON_SHAPES_ONLY,
-    OwnPaint,
-    PATHFINDER_EFFECT_PRECISION,
-    PATHFINDER_MAX_SEGMENTS,
-    close_for_divide,
-    discard_closed_fills,
-    fills_open_subpaths,
-    geometry,
-    has_no_points,
-    reshapes,
-    shape_node,
-    shaped_leaf,
-    shows_shape,
-    top_painting_fill,
+    ON_SHAPES_ONLY, OwnPaint, PATHFINDER_EFFECT_PRECISION, PATHFINDER_MAX_SEGMENTS, close_for_divide, discard_closed_fills, fills_open_subpaths,
+    geometry, has_no_points, reshapes, shape_node, shaped_leaf, shows_shape, top_painting_fill,
 };
 use crate::open_operands::{close_outline, subpath_without_area};
 use crate::reshape::SymbolNodes;

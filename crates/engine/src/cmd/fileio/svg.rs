@@ -339,8 +339,7 @@ fn encode_flattening(
     if !links && !warnings.is_empty() {
         let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
         let written = over.as_ref().unwrap_or(doc);
-        let tiny = (opts.profile == vectorcraft_svg::Profile::Tiny12)
-            .then(|| crate::cmd::links::without_svg_tiny_masks(written, opts.hidden_layers));
+        let tiny = (opts.profile == vectorcraft_svg::Profile::Tiny12).then(|| crate::cmd::links::without_svg_tiny_masks(written, opts.hidden_layers));
         warnings = crate::cmd::fonts::drawn_preview_warnings(&warnings, tiny.as_ref().unwrap_or(written), &[], None, hidden);
     }
     // Inspect the original text that the file holds before effects are flattened. Some SVG export

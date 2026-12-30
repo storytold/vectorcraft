@@ -1308,7 +1308,7 @@ mod tests {
         let levels = json!({"outputWhite": 128});
         group.appearance.effects.push(Effect { id: "adjust.levels".into(), params: levels.clone(), visible: true });
 
-        let out = adjust(&group, None, &|_| None, &mut |_, _, _| None, &|_| true).unwrap();
+        let out = adjust(&group, &[], &|_| None, &mut |_, _, _| None, &|_| true).unwrap();
         let frame = out.children().unwrap()[0].type_path_shape().unwrap();
         let invert = map("addon.color.invert", json!({}));
         let levels = map("adjust.levels", levels);

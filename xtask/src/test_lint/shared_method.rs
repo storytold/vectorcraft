@@ -675,7 +675,11 @@ const OVERLAP_KEEPS: &[Keep] = &[
     Keep { file: "crates/doc/src/blend.rs", function: "matching_copy_points", why: "it compares the marks of two groups" },
     Keep { file: "crates/doc/src/blend.rs", function: "with_whole_overlaps", why: "it looks at each group in the key by itself" },
     Keep { file: "crates/doc/src/intertwine.rs", function: "Comparison::holds_alike", why: "it compares the marks of two groups" },
-    Keep { file: "crates/effects/src/reshape.rs", function: "is_overlap_group", why: "the effects of a group reshape the overlap of its own members" },
+    Keep {
+        file: "crates/effects/src/reshape.rs",
+        function: "is_overlap_group",
+        why: "the effects of a group reshape the overlap of its own members",
+    },
     Keep {
         file: "crates/engine/src/cmd/effectcmd.rs",
         function: "clip_region_holds_plugin_effect",

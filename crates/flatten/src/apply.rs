@@ -1265,8 +1265,7 @@ fn plan_keeping(
         let knocked_out = in_knockout(place);
         let shapes_by_alpha = |e: &&Node| e.knockout_shape || (knocked_out && hides_as_it_paints(e));
         let mut clear = g.iter().filter(|&&i| see_through[i]).peekable();
-        let by_alpha =
-            clear.peek().is_some() && clear.all(|&i| src.node(roots[i]).is_some_and(|n| elements_of(n).iter().all(shapes_by_alpha)));
+        let by_alpha = clear.peek().is_some() && clear.all(|&i| src.node(roots[i]).is_some_and(|n| elements_of(n).iter().all(shapes_by_alpha)));
         let (place, outlines) = (roots[place], outlines(&g));
         let regions = flat_regions;
         out.flat.push(Flat {

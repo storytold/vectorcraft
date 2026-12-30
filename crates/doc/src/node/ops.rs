@@ -1268,7 +1268,7 @@ impl Node {
     /// a path stands for between 9-slice guides and in a repeat, the box and the art that its
     /// gradients follow, the group whose bounds its effects use, and the transform an open parametric
     /// slice keeps in its object data.
-    fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
+    fn transform_extras(&mut self, a: Affine, sc: &Scaling, masks: &mut TransformedMasks) {
         let Some(e) = self.extras_if_any() else { return };
         if let Some(graph) = &mut e.graph {
             graph.transform_axes(a);
@@ -1292,7 +1292,7 @@ impl Node {
             Arc::make_mut(art).transform(a, true);
         }
         if let Some(whole) = &mut e.measured_as {
-            Arc::make_mut(whole).transform_scaled(a, sc, &mut PlacedSources::default());
+            Arc::make_mut(whole).transform_scaled(a, sc, masks);
         }
     }
 
@@ -1398,7 +1398,7 @@ impl Node {
         let whole = sc.with_repeaters_whole();
         let sc = if self.extras().graph.is_some() { &whole } else { sc };
         self.transform_port_frame(a);
-        self.transform_extras(a, sc);
+        self.transform_extras(a, sc, placed);
         // The path the objects are attached to, before it is transformed.
         let on_path_before = self.on_path_data().cloned();
         // A distorted image's placement nearest its corners, before they are transformed (`None`

@@ -2020,8 +2020,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                     if keep_empty {
                         unite_sources.truncate(first_source);
                     }
-                    let empty_line_group =
-                        keep_empty && parts.iter().all(|(_, p, r)| fills_nothing(p, *r) && has_open_subpath_without_area(p, *r));
+                    let empty_line_group = keep_empty && parts.iter().all(|(_, p, r)| fills_nothing(p, *r) && has_open_subpath_without_area(p, *r));
                     let name = n.name.clone().or_else(|| parts.iter().find_map(|(l, ..)| l.name.clone()));
                     push(united, FillRule::NonZero, top, name, None, keep_empty, empty_line_group)?;
                 } else {

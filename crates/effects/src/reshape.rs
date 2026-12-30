@@ -11234,7 +11234,7 @@ fn reshape_linked_leaves(
         let index = owner.iter().position(|x| std::ptr::eq(x, *e));
         let as_listed: &Effect = index.and_then(|i| applied.get(i)).unwrap_or(e);
         let (bounds, params) = measured
-            .reference(&applied, as_listed, seed, doc, letters_box)
+            .reference(&applied, as_listed, seed, doc, of == ArtOf::Type)
             .unwrap_or_else(|| (bounds, params_on(&applied, as_listed, art, seed, measure)));
         // Where a live-effect plug-in sits, which it is listed by when it is deferred.
         let effect = index.or_else(|| listed.iter().position(|x| std::ptr::eq(*x, *e)));
@@ -11299,7 +11299,7 @@ fn reshape_linked_leaves(
             crate::raster::leave_out(applied.to_mut(), i);
             whole.skip(i);
         } else if i + 1 < fx.len() {
-            measured.follow(e, &applied, doc);
+            measured.follow(e, &applied, made_of, doc);
             measured.keep_with_equal_copies(before_copies, art);
         }
         if let Some(carry) = ran.whole {
@@ -11381,10 +11381,11 @@ impl MeasuredArt {
         Some((bounds, params_on(list, e, whole, seed, measure)))
     }
 
-    /// Runs effect `e` of `owner` on the art, on a budget of its own.
-    pub(crate) fn follow(&mut self, e: &Effect, owner: &[Effect], doc: Option<&Document>) {
+    /// Runs effect `e` of `owner` on the art, which is made `of` the same as the art it measures, on a
+    /// budget of its own.
+    pub(crate) fn follow(&mut self, e: &Effect, owner: &[Effect], of: ArtOf, doc: Option<&Document>) {
         if let Some(whole) = &mut self.0 {
-            crate::marks::outside_copy_room(|| reshape_leaves(Arc::make_mut(whole), &[e], owner, doc));
+            crate::marks::outside_copy_room(|| reshape_leaves(Arc::make_mut(whole), &[e], owner, of, doc));
         }
     }
 }
@@ -16564,7 +16565,7 @@ mod review11_marks {
     fn copies_of_a_clip_group_taken_apart_each_find_their_clip_group() {
         let mut art = separate_clip(&clipped(0, 0, 6.0)).unwrap();
         let room = copy_room(&art);
-        copy_art(&mut art, Affine::translate((100.0, 0.0)), 2, vectorcraft_doc::Scaling::default(), Budget::EFFECTS, &room);
+        copy_art(&mut art, Affine::translate((100.0, 0.0)), 2, vectorcraft_doc::Scaling::default(), Budget::EFFECTS, &room, false);
         assert!(!art.extras().clip_apart, "the group around the copies");
         let inner: Vec<_> = art.children().unwrap().iter().map(|copy| (copy.extras().clip_apart, painted_clip_inner_at(copy))).collect();
         assert_eq!(inner, [(true, Some(0)); 3], "two copies and the original");
@@ -16637,7 +16638,7 @@ mod review11_marks {
         let mut art = told_apart_with_new_ids();
         let room = Cell::new(1000);
         let scaling = vectorcraft_doc::Scaling::default();
-        copy_art(&mut art, Affine::translate((200.0, 0.0)), 2, scaling, Budget::EFFECTS, &room);
+        copy_art(&mut art, Affine::translate((200.0, 0.0)), 2, scaling, Budget::EFFECTS, &room, false);
         let found: Vec<Option<usize>> = art.children().unwrap().iter().map(|copy| painted_clip_inner_at(copy)).collect();
         assert_eq!(found, [Some(0); 3], "the original and two copies");
         assert!(!art.extras().told_pieces, "the group of the copies");
@@ -19470,7 +19471,7 @@ mod row_effect_transfer_tests {
             let what = format!("{params} on {} paths", objects.len());
             let effect = Effect { id: "distort.transform".into(), params, visible: true };
             let mut art = Node::group(NodeId(1), objects);
-            reshape_leaves(&mut art, &[&effect], &[], None);
+            reshape_leaves(&mut art, &[&effect], &[], ArtOf::MEMBERS, None);
             let mut spaces = vec![];
             art.walk(&mut |n| spaces.extend(n.appearance.stroke().and_then(|s| s.brush_space.as_deref().copied())));
             assert_eq!(spaces, vec![placed; strokes], "{what}");

@@ -932,6 +932,7 @@ fn painted_along(paint: &Appearance, closed: bool, n: &Node, m: &Measure) -> Dra
     if matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. }) {
         return painted_along_clip(paint, closed, n, m);
     }
+    let symbols = m.symbols;
     let joined = open_fills::joins_members(Some(symbols.document()), n);
     if matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) && !joined {
         // The original shapes of a Shaper group, which draw nothing themselves, are painted too.
@@ -940,7 +941,6 @@ fn painted_along(paint: &Appearance, closed: bool, n: &Node, m: &Measure) -> Dra
     if closed && !open_fills::has_closed_part(n) {
         return Drawn::Nothing;
     }
-    let symbols = m.symbols;
     if let Some(area) = m.compound_area(n) {
         return m.drawn(painted_along_path(paint, false, &area, m));
     }

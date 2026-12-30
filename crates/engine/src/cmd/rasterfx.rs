@@ -3196,7 +3196,7 @@ fn reserve_stage_images(
     // Recoloring can add spot plates to the images that staging makes.
     let recolored = if is_container(n) && effects::has_adjustment(n) && holds_stage(n) {
         let swatches = |name: &str| effects::addons::duotone::swatch_kind(out, name);
-        effects::adjust(n, None, &swatches, &mut |_, _, _| None, &|key| out.images.contains_key(key))
+        effects::adjust(n, &[], &swatches, &mut |_, _, _| None, &|key| out.images.contains_key(key))
     } else {
         None
     };

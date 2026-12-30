@@ -1424,7 +1424,7 @@ fn reshape_overlap(p: &mut Node, n: &Node, whole: &Node) {
     {
         p.appearance.items.push(crate::reshape::hidden_stroke(stroke));
     }
-    crate::reshape::reshape_leaves(p, &crate::reshape::geometry_effects(n), &n.appearance.effects, None);
+    crate::reshape::reshape_leaves(p, &crate::reshape::geometry_effects(n), &n.appearance.effects, crate::reshape::ArtOf::MEMBERS, None);
     // It is still there when no effect ran.
     crate::reshape::MeasuredArt::take(p);
     crate::reshape::for_each_leaf(p, &mut |piece| {

@@ -25,8 +25,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::Rng;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OrientedBox, Scaling, Selection, SymbolBoxes};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OrientedBox, SymbolBoxes, TransformedMasks};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OrientedBox, Scaling, Selection, SymbolBoxes, TransformedMasks};
 use vectorcraft_render::effects::{self, preview::BrushBoxes};
 
 use super::super::appearance::series_children_in_paint_order;

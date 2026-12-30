@@ -3,8 +3,9 @@ use super::document::{BindingRef, holds_wrap_object, is_wrap_object, slot_frame,
 use super::legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT, holds_art, is_legacy_text, join_left_out, last_kept, only_kept};
 use super::legacy_text::{MASK_NOT_CLIPPED, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, is_painted};
 use super::masks::{copy_weight, fill_weight};
-use super::ops::{check_left_for, draws_opaque, item_shows, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
-use super::ops::{check_left_for, is_opaque, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
+use super::ops::{
+    check_left_for, draws_opaque, is_opaque, item_shows, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room,
+};
 use super::profile::{Foreign, ForeignColors};
 use super::types::{
     AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_TAGS, PartState, PathsMasks, PendingEnvelope, PluginEnded,

@@ -15,10 +15,10 @@ use craft_geom::path::MAX_READ_ANCHORS;
 use craft_geom::{Affine, Rect};
 use vectorcraft_doc::pattern::{MaskScope, place_unlinked_masks, transform_pattern_paints};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ChangedMasks, CornerPieces, Document, InstancePieces, LiveShape, NineSliceMap, Node, NodeId, NodeKind,
-    SYMBOL_HALF, Scaling, SliceCell, SymbolBoxes, SymbolNineSlice, TransformedMasks, name_template_sources_in_with, name_template_sources_with,
+    Appearance, AppearanceItem, ChangedMasks, CornerPieces, Document, InstancePieces, LiveShape, NineSliceMap, Node, NodeId, NodeKind, SYMBOL_HALF,
+    Scaling, SliceCell, SymbolBoxes, SymbolNineSlice, TransformedMasks, name_template_sources_in_with, name_template_sources_with,
 };
-use vectorcraft_engine_art::{each_mut_with, is_tiled, overrides_tiles, place_override_tiles};
+use vectorcraft_engine_art::{each_mut, each_mut_with, is_tiled, overrides_tiles, place_override_tiles};
 use vectorcraft_engine_base::{Result, bad};
 use vectorcraft_render::effects::scale_effect;
 

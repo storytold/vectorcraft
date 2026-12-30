@@ -6550,12 +6550,13 @@ mod tests {
         let path = |outline| Arc::new(Node::path(NodeId(0), outline, look()));
         let below = path(square(5.0));
         let (symbols, brushes) = (d.symbol_boxes(), vectorcraft_brush::BrushLookup::default());
-        let measured = || Measured { bounds: Some(Rect::new(-5.0, -5.0, 5.0, 5.0)), members: vec![] };
+        let periods = PeriodCopies::default();
+        let measured = || Measured { bounds: Some(Rect::new(-5.0, -5.0, 5.0, 5.0)), members: vec![], layers: vec![] };
         for (outline, above) in [(square(3.0), vec![vec![1], vec![]]), (craft_geom::PathData::default(), vec![vec![], vec![]])] {
             let mut piece = Node::new(NodeId(0), NodeKind::Group { children: vec![path(outline), path(square(4.0))], clip: true });
             piece.extras_mut().warp_piece = true;
             let elements = [(&*below, measured()), (&piece, measured())];
-            let masks = knockout_masks(BrushSearch::new(&symbols, &brushes), &elements, None, false);
+            let masks = knockout_masks(BrushSearch::new(&symbols, &brushes, &periods), &elements, None, false);
             assert_eq!(masks.map(|m| m.above), Ok(above));
         }
     }

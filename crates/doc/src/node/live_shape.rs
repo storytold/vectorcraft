@@ -725,6 +725,7 @@ impl Scaling {
                 keep_type_strokes,
                 symbol_art_strokes,
                 keep_corners,
+                stretch_corners,
                 patterns,
                 pattern_frame: _,
                 keep_fit_when_flat,
@@ -733,10 +734,11 @@ impl Scaling {
                 stroke_scale: _,
                 keep_box_angle,
                 start_corner_axes,
+                keep_brush_spaces,
             } = *s;
-            let switches =
-                [strokes, keep_type_strokes, symbol_art_strokes, keep_corners, patterns, keep_fit_when_flat, keep_box_angle, start_corner_axes];
-            (effects, (switches, repeater_extent, repeater_choice))
+            let sizes = [strokes, keep_type_strokes, symbol_art_strokes, keep_corners, stretch_corners];
+            let places = [patterns, keep_fit_when_flat, keep_box_angle, start_corner_axes, keep_brush_spaces];
+            (effects, (sizes, places, repeater_extent, repeater_choice))
         };
         let ((effects, rest), (other_effects, other_rest)) = (parts(self), parts(other));
         let same_effects = match (effects, other_effects) {

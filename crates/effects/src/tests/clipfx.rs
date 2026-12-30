@@ -3713,7 +3713,8 @@ fn effects_after_limited_copies_of_clipping_pieces_use_what_is_drawn() {
     // squares are half as wide about the center of 0..820, 0..220 and 120..520.
     for (room, expected) in [(1000, vec![265.0, 415.0, 565.0]), (0, vec![115.0]), (4, vec![220.0, 370.0])] {
         let mut art = strokes.clone();
-        vectorcraft_doc::live::with_copy_room(room, || crate::reshape::reshape_leaves(&mut art, &listed, &effects, None));
+        let of = crate::reshape::ArtOf::MEMBERS;
+        vectorcraft_doc::live::with_copy_room(room, || crate::reshape::reshape_leaves(&mut art, &listed, &effects, of, None));
         // The copies of a painted path are the members of a compound path.
         let mut found: Vec<Rect> = vec![];
         art.walk(&mut |c| {

@@ -704,8 +704,14 @@ impl KnockoutShapes<'_, '_> {
             Definition::Placed => one(&self.placed),
             Definition::Pattern => self.patterns.get(&name.1).cloned().unwrap_or_default(),
         };
-        // On a PostScript plate the tiles of an overprinting pattern also lose paint that does not overprint.
-        let tiles = name.0 == Definition::Pattern && self.separator.overprinting_tiles.contains(&name.1);
+        // On a PostScript plate the tiles of an overprinting pattern, and the files that they place, also lose
+        // paint that does not overprint.
+        let copies = &self.separator.overprinting_tiles;
+        let tiles = match name.0 {
+            Definition::Pattern => copies.patterns.values().any(|copy| *copy == name.1),
+            Definition::Placed => copies.files.contains(&name.1),
+            Definition::Symbol => false,
+        };
         let forced = name.0 == Definition::Symbol;
         let marked = |n: &Node| self.separator.mark_inkless_tile_art(self.plate, &mut n.clone(), self.discard_white, &self.defer_stroke);
         let loses = art.iter().any(|n| self.without_lost_paint(n, false, depth, name.2, forced).is_some() || (tiles && marked(n)));

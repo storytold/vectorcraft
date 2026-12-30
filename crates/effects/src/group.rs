@@ -45,8 +45,7 @@ use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
 
 use crate::member_images::without_places;
 use crate::open_operands::close_filled;
-use crate::reshape::{MarkedCharacterStrokes, MeasuredArt, SymbolNodes};
-use crate::reshape::{ArtOf, MarkedCharacterStrokes, SymbolNodes};
+use crate::reshape::{ArtOf, MarkedCharacterStrokes, MeasuredArt, SymbolNodes};
 
 mod clipped;
 mod three_d;
@@ -4683,7 +4682,7 @@ fn closed_shapes(doc: Option<&Document>, n: &Node, mut m: Node) -> Vec<(PathData
             carry.hide_skipped(&mut ran);
             // The Transform effects left out are hidden now.
             for e in places.iter().filter_map(|&i| ran.get(i)).filter(|e| e.visible) {
-                measured.follow(e, &ran, doc);
+                measured.follow(e, &ran, ArtOf::MEMBERS, doc);
             }
             measured.keep_with_equal_copies(before, m);
         }
@@ -4948,7 +4947,7 @@ fn draw_container_paint_members(
             let _letters = apart.then(|| LettersAlone::enter(&art));
             draw_container_members(doc, owner, &mut art, pathfinder);
         }
-        crate::reshape::reshape_leaves_as(&mut art, drawn.clone(), fx, &owner.appearance.effects, doc);
+        crate::reshape::reshape_leaves_as(&mut art, drawn.clone(), fx, &owner.appearance.effects, ArtOf::MEMBERS, doc);
         if stroked { (member_stroke_shapes(doc, &art), vec![]) } else { shapes_for_container_paint(doc, &[&art]) }
     };
     let reshaped = |stroked: bool| before.again(|| without_places(|| shapes(stroked)));
@@ -5563,7 +5562,7 @@ pub fn each_own_paint_art_in(doc: Option<&Document>, n: &Node, art: &Node, f: &m
         }
         // `art` counts toward the budgets already.
         let told = Charged::now().again(|| evaluate_container(doc, &marked));
-        if let Some(rows) = told.and_then(|told| own_paint_art(n, art, &told)) {
+        if let Some(rows) = told.and_then(|told| own_rows_told_apart(n, art, &told)) {
             return rows.into_iter().for_each(|(row, c)| f(row, c));
         }
     }
@@ -5572,11 +5571,11 @@ pub fn each_own_paint_art_in(doc: Option<&Document>, n: &Node, art: &Node, f: &m
 
 /// The art of each own fill and stroke of `n` in `art`, with its place among them: what differs in `told`, the
 /// art of `n` with other own fills and strokes. `None` when the two are not made alike.
-fn own_paint_art<'a>(n: &Node, art: &'a Node, told: &Node) -> Option<Vec<(usize, &'a Node)>> {
+fn own_rows_told_apart<'a>(n: &Node, art: &'a Node, told: &Node) -> Option<Vec<(usize, &'a Node)>> {
     // The crop marks beside a copy are no paint of it.
     if let Some((copy, _)) = crate::marks::copy_in_marks(art) {
         let (told, _) = crate::marks::copy_in_marks(told)?;
-        return own_paint_art(n, copy, told);
+        return own_rows_told_apart(n, copy, told);
     }
     let (members, others) = match (art.children(), told.children()) {
         (Some(members), Some(others)) if members.len() == others.len() => (members, others),
@@ -5585,7 +5584,7 @@ fn own_paint_art<'a>(n: &Node, art: &'a Node, told: &Node) -> Option<Vec<(usize,
     };
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
         let before = in_each_copy(n, t);
-        let copies = members.iter().zip(others).map(|(copy, told)| own_paint_art(&before, copy, told));
+        let copies = members.iter().zip(others).map(|(copy, told)| own_rows_told_apart(&before, copy, told));
         return copies.collect::<Option<Vec<_>>>().map(|copies| copies.into_iter().flatten().collect());
     }
     let mut rows = vec![];

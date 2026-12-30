@@ -9,8 +9,7 @@ use std::sync::Arc;
 
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
 
-use crate::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind};
-use crate::{Document, ImageBlob, Node, NodeId, NodeKind, StrokeLayer};
+use crate::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind, StrokeLayer};
 
 /// `Document.unknown` key of files from before per-fill/stroke overprint: the ids of objects
 /// marked Overprint Black ([`Document::migrate_overprint_black`]).

@@ -8330,9 +8330,9 @@ mod candidate_tests {
         let mut refs = vec![bind("v_image", "linked"), bind("v_text", "slot"), bind("v_shown", "styled")];
         refs.extend((0..20).map(|i| bind("v_image", &format!("gone{i}"))));
         let filled = [(slot, Filled { text: vec![hidden_type], objects: vec![hidden_type] })].into();
-        let (text_looks, retyped) = ([(styled, group)].into(), [(hidden_type, typed)].into());
+        let (text_looks, retyped, beside) = ([(styled, group)].into(), [(hidden_type, typed)].into(), HashMap::new());
         let walks = vectorcraft_doc::tree_walks();
-        let (skipped, held) = bind_variables(&mut doc, &refs, 0, &ids, &filled, [&text_looks, &retyped]);
+        let (skipped, held) = bind_variables(&mut doc, &refs, 0, &ids, &filled, [&text_looks, &retyped, &beside]);
         assert_eq!(vectorcraft_doc::tree_walks() - walks, 1, "walks of the document");
         assert_eq!(doc.variables.objects_of("v_image"), [linked]);
         assert_eq!(doc.variables.objects_of("v_text"), [typed]);

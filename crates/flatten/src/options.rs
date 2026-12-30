@@ -631,7 +631,8 @@ impl<'a> Painters<'a> {
             converted_spots,
             symbols: d.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
         };
-        for layer in d.layers.iter().filter(|l| !draws_nothing(l, d.page_knockout)) {
+        let knocks = d.layers_in_knockout_page();
+        for layer in d.layers.iter().filter(|l| !draws_nothing(l, knocks(l.id))) {
             out.add(layer, transparent, None);
         }
         out.columns = tiers(&out.art, |r| (r.x0, r.x1 - r.x0));
