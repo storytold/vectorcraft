@@ -1436,6 +1436,10 @@ fn shape_modes_report_lines_that_enclose_no_area() {
     fn line_of(s: &mut Session) -> NodeId {
         id_of(s.execute("shape.line", &json!({"x1": 20, "y1": 50, "x2": 80, "y2": 50})).unwrap())
     }
+    fn line_with_end_handles_of(s: &mut Session) -> NodeId {
+        let anchors = json!([{"x": 20, "y": 50, "in": [20, 190]}, {"x": 80, "y": 50, "out": [80, 190]}]);
+        id_of(s.execute("path.create", &json!({ "anchors": anchors })).unwrap())
+    }
     fn vee_of(s: &mut Session) -> NodeId {
         let anchors = json!([{"x": 20, "y": 50}, {"x": 50, "y": 150}, {"x": 80, "y": 50}]);
         id_of(s.execute("path.create", &json!({ "anchors": anchors })).unwrap())
@@ -1466,8 +1470,9 @@ fn shape_modes_report_lines_that_enclose_no_area() {
     type Build = fn(&mut Session) -> NodeId;
     // (case, command, the other object, whether it goes behind the 100 pt square, warned, area drawn)
     type Case = (&'static str, &'static str, Build, bool, bool, Option<f64>);
-    let cases: [Case; 12] = [
+    let cases: [Case; _] = [
         ("a line", "unite", line_of, false, true, Some(10_000.0)),
+        ("a line with handles past its ends", "unite", line_with_end_handles_of, false, true, Some(10_000.0)),
         ("a line in front", "minusFront", line_of, false, true, Some(10_000.0)),
         ("a line", "exclude", line_of, false, true, Some(10_000.0)),
         ("a line behind", "minusBack", line_of, true, true, Some(10_000.0)),

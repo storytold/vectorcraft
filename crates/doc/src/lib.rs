@@ -83,6 +83,7 @@ pub mod objects_on_path;
 pub mod open_fills;
 pub mod orient;
 pub mod overprint;
+pub mod path_outline;
 pub mod pattern;
 pub mod perspective;
 mod pixels;

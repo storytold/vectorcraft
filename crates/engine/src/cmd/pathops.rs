@@ -12,6 +12,7 @@ use craft_pathops::{BoolOp, PathfinderOp};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
+use vectorcraft_doc::path_outline::{self, subpath_control_bounds as unite_control_bounds};
 use vectorcraft_doc::{
     AnchorRef, Appearance, Document, Effect, Knockout, LockedArtboards, Node, NodeId, NodeKind, OpacityMask, SegmentRef, TextObject,
 };
@@ -322,7 +323,7 @@ fn fills_nothing(path: &PathData, rule: FillRule) -> bool {
     po::try_area(path, rule).map_or_else(|e| e == po::PathOpsError::NonFinite, |area| area <= 0.0)
 }
 
-/// Closes the open subpaths of `path`, a filled operand of Divide, so they keep their implicit closing edge:
+/// Closes the open subpaths of `path`, a filled operand of Divide, so they keep the straight line that closes their fill:
 /// those that fill an area under `rule`, such as one that crosses itself and whose signed area is zero, and
 /// those that are too complex to measure. One that fills nothing, such as a line or an evenodd contour traced
 /// twice, stays an open cutter. If every subpath is open and their measured fill area is zero, they all
@@ -332,7 +333,9 @@ fn close_filled(path: &mut PathData, rule: FillRule) {
         return;
     }
     for sub in path.subpaths.iter_mut().filter(|sp| !sp.closed) {
-        sub.closed = !subpath_without_area(sub, rule);
+        if !subpath_without_area(sub, rule) {
+            *sub = sub.closed_for_fill();
+        }
     }
 }
 
@@ -960,13 +963,13 @@ impl Clip {
     }
 
     fn is_subprecision_nested(&self, precision: f64) -> bool {
-        self.nested && self.path.control_bounds().is_some_and(|bounds| unite_bounds_below_precision(bounds, precision))
+        self.nested && path_outline::control_bounds(&self.path).is_some_and(|bounds| unite_bounds_below_precision(bounds, precision))
     }
 }
 
-/// Does `path` have an anchor or handle that isn't a finite number?
+/// Does the outline use any nonfinite coordinates?
 fn has_invalid_coordinates(path: &PathData) -> bool {
-    path.subpaths.iter().flat_map(|sp| &sp.anchors).any(|a| [a.p, a.h_in, a.h_out].iter().any(|q| !(q.x.is_finite() && q.y.is_finite())))
+    path.subpaths.iter().flat_map(path_outline::control_points).any(|p| !p.is_finite())
 }
 
 /// A Pathfinder operation's leaf shape ([`pf_leaves`]) with the region its clip groups show it
@@ -1034,13 +1037,14 @@ fn clip_region(first: &Node, outer: Option<&Clip>, precision: f64) -> Result<Cli
 
 /// `path`, filled by `rule`, where `clip` shows it: its area intersected with the region, filled
 /// non-zero, and with `lines` (Divide, whose open contours cut) its open contours' parts inside the
-/// region, so their hidden parts cut nothing.
+/// region, so their hidden parts cut nothing. Coordinates of its outline that are not finite are an error.
 fn clipped(path: PathData, rule: FillRule, clip: &Clip, lines: bool, precision: f64) -> Result<(PathData, FillRule)> {
     if has_invalid_coordinates(&path) {
-        // Left as it is for the operation to refuse ("paths contain invalid coordinates").
-        return Ok((path, rule));
+        return Err(EngineError::Other("paths contain invalid coordinates".into()));
     }
-    let (Some(within), Some(bounds)) = (clip.path.control_bounds(), path.control_bounds()) else { return Ok((PathData::default(), rule)) };
+    let (Some(within), Some(bounds)) = (path_outline::control_bounds(&clip.path), path_outline::control_bounds(&path)) else {
+        return Ok((PathData::default(), rule));
+    };
     if within.intersect(bounds).is_zero_area() && !bounds.is_zero_area() {
         // Wholly outside the region (a line's bounds may be flat, so only an area's are trusted).
         return Ok((PathData::default(), rule));
@@ -1618,15 +1622,6 @@ fn unite_contours(paths: &[(&PathData, FillRule)], axes: Affine) -> Vec<UniteCon
         .collect()
 }
 
-fn unite_control_bounds(sub: &SubPath, axes: Affine) -> Option<Rect> {
-    if axes == Affine::IDENTITY {
-        return sub.anchors.control_bounds();
-    }
-    let mut points = sub.anchors.iter().flat_map(|a| [a.p, a.h_in, a.h_out]).map(|p| axes * p);
-    let first = points.next()?;
-    Some(points.fold(Rect::from_points(first, first), |bounds, p| bounds.union_pt(p)))
-}
-
 /// Split the projections on the first axis, then on the second within each band.
 fn unite_bands<T>(bounds: &mut [T], rect: fn(&T) -> Rect, gap: f64) -> Vec<&mut [T]> {
     if bounds.iter().any(|c| !rect(c).is_finite()) {
@@ -1778,7 +1773,7 @@ struct UniteOutline<'a> {
 impl UniteOutline<'_> {
     fn contributes(&self, source: &UniteSource<'_>) -> std::result::Result<bool, po::PathOpsError> {
         let Some((path, rule)) = &source.clipped else { return Ok(true) };
-        let Some(bounds) = path.control_bounds() else { return Ok(false) };
+        let Some(bounds) = path_outline::control_bounds(path) else { return Ok(false) };
         let index = self.contours.get_or_init(|| UniteContourIndex::new(&mut unite_contours(&[(self.path, FillRule::NonZero)], Affine::IDENTITY)));
         let mut nearby = Vec::new();
         if let Some(index) = index {
@@ -1806,9 +1801,9 @@ fn discard_isolated_unite_clips(prepared: &mut [(&Node, Vec<ClippedLeaf>)], prec
         .flat_map(|(_, leaves)| leaves)
         .filter_map(|(leaf, clip)| {
             let (path, _) = node_path(leaf)?;
-            let art = path.control_bounds()?;
+            let art = path_outline::control_bounds(&path)?;
             let visible = match clip {
-                Some(region) => art.intersect(region.path.control_bounds()?),
+                Some(region) => art.intersect(path_outline::control_bounds(&region.path)?),
                 None => art,
             };
             Some((clip, visible))
@@ -3903,6 +3898,44 @@ mod unite_tests {
         assert!((po::area(&path, rule).abs() - 400.0).abs() < 0.1);
     }
 
+    #[test]
+    fn clipping_ignores_only_unused_open_handles() {
+        let rule = FillRule::NonZero;
+        let clip = Clip { path: craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), rule, nested: false };
+        let open = SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(Point::from), false);
+        let invalid = Point::new(f64::INFINITY, 0.0);
+        let mut unused = open.clone();
+        unused.anchors[0].h_in = invalid;
+        unused.anchors[2].h_out = invalid;
+        let (shown, _) = clipped(PathData::single(unused.clone()), rule, &clip, false, UNITE_RUN_PRECISION).unwrap();
+        assert!(shown.is_empty());
+
+        let mut used = open;
+        used.anchors[0].h_out = invalid;
+        unused.closed = true;
+        for sub in [used, unused] {
+            let e = clipped(PathData::single(sub), rule, &clip, false, UNITE_RUN_PRECISION).map(|_| ()).unwrap_err();
+            assert_eq!(e.to_string(), "paths contain invalid coordinates");
+        }
+    }
+
+    #[test]
+    fn unite_bounds_follow_the_straight_closing_chord_in_both_axes() {
+        let mut open = SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(Point::from), false);
+        open.anchors[0].h_out = Point::new(0.0, -20.0);
+        open.anchors[0].h_in = Point::new(-100.0, 0.0);
+        open.anchors[2].h_out = Point::new(100.0, 0.0);
+        let straight = open.closed_for_fill();
+        let mut curved = open.clone();
+        curved.closed = true;
+        for axes in [Affine::IDENTITY, Affine::rotate(0.5)] {
+            let bounds = unite_control_bounds(&open, axes).unwrap();
+            assert_eq!(bounds, unite_control_bounds(&straight, axes).unwrap());
+            assert_eq!(bounds.union_pt(axes * open.anchors[0].h_out), bounds);
+            assert!(unite_control_bounds(&curved, axes).unwrap().width() > bounds.width());
+        }
+    }
+
     /// An open path that crosses itself too often to be measured is not taken for a line, which fills nothing.
     #[test]
     fn an_open_path_too_complex_to_measure_does_not_count_as_one_without_area() {
@@ -3971,6 +4004,18 @@ mod unite_tests {
         close_filled(&mut path, rule);
         assert_eq!([path.subpaths[0].closed, path.subpaths[1].closed], [true, true]);
         assert_eq!(po::try_area(&path, rule), Ok(0.0));
+    }
+
+    /// Divide closes a filled open path with a straight line, whatever handles its end anchors have.
+    #[test]
+    fn end_handles_of_a_filled_open_path_do_not_bend_its_closing_edge() {
+        let mut path = PathData::single(SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(Point::from), false));
+        path.subpaths[0].anchors[0].h_in = Point::new(-10.0, 10.0);
+        path.subpaths[0].anchors[2].h_out = Point::new(0.0, 20.0);
+        close_filled(&mut path, FillRule::NonZero);
+        let closed = &path.subpaths[0];
+        assert!(closed.closed && closed.segment_is_line(2), "{closed:?}");
+        assert!((po::area(&path, FillRule::NonZero) - 50.0).abs() < 1e-9);
     }
 
     #[test]

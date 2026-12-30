@@ -1280,6 +1280,31 @@ fn shaper_strokes_only_the_drawn_outline_of_a_filled_open_path() {
     assert!(drawn(10.0, &points), "{points:?}");
 }
 
+#[test]
+fn shaper_face_uses_the_chord_despite_handles_past_the_ends() {
+    let mut s = session();
+    let triangle = open_path(&mut s, &[(0.0, 0.0), (200.0, 50.0), (0.0, 100.0)], Paint::solid(Color::BLACK));
+    s.edit("Set end handles", |d, _| {
+        let path = d.node_mut(triangle).unwrap().path_data_mut().unwrap();
+        path.subpaths[0].anchors[0].h_in = Point::new(-100.0, 0.0);
+        path.subpaths[0].anchors[2].h_out = Point::new(-100.0, 100.0);
+        Ok(())
+    })
+    .unwrap();
+    let other = rectangle(&mut s, 300.0, "#ff0000");
+    let v = s.execute("shaper.scribble", &json!({"points": [[325, 40], [325, 60]], "ids": [triangle.0, other.0]})).unwrap();
+    let g = NodeId(v["id"].as_u64().unwrap());
+    let check = |s: &Session, dx: f64| {
+        assert_eq!(fill(s, g, dx + 2.0, 50.0).as_deref(), Some("#000000"));
+        assert_eq!(fill(s, g, dx - 2.0, 50.0), None);
+        assert!(!stroke(s, g, dx, 50.0));
+        assert!(stroke(s, g, dx + 100.0, 25.0));
+    };
+    check(&s, 0.0);
+    move_source(&mut s, triangle, 10.0);
+    check(&s, 10.0);
+}
+
 /// Another shape divides the closing line of an open path. None of its pieces is stroked, and the
 /// strokes of the other shape stay.
 #[test]
