@@ -32,6 +32,55 @@ fn builtin_rgb_spaces_encode_under_their_names() {
     assert!(matches!(icc_bytes("No Such Profile"), Err(CmsError::UnknownProfile(_))));
 }
 
+/// Apple RGB and ColorMatch RGB follow ProPhoto RGB in the list, and their profiles hold the
+/// published primaries and white points with a γ 1.8 curve (Bruce Lindbloom's RGB working space
+/// table, http://www.brucelindbloom.com/WorkingSpaceInfo.html).
+#[test]
+fn apple_and_colormatch_rgb_hold_their_published_primaries() {
+    let rgb: Vec<String> = profiles().into_iter().filter(|p| p.kind == ProfileKind::Rgb && p.builtin).map(|p| p.name).collect();
+    assert_eq!(rgb, [SRGB, WIDE_GAMUT_RGB, DISPLAY_P3, PROPHOTO_RGB, APPLE_RGB, COLORMATCH_RGB]);
+    let xy = |c: [f64; 3]| {
+        let sum = c[0] + c[1] + c[2];
+        [c[0] / sum, c[1] / sum]
+    };
+    // The largest difference of a channel.
+    let off = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs());
+    for (name, primaries, white, adapted) in [
+        (APPLE_RGB, [[0.625, 0.340], [0.280, 0.595], [0.155, 0.070]], [0.3127, 0.3290], true),
+        (COLORMATCH_RGB, [[0.630, 0.340], [0.295, 0.605], [0.150, 0.075]], [0.3457, 0.3585], false),
+    ] {
+        let p = parse(&icc_bytes(name).unwrap());
+        assert_eq!((p.description.as_str(), p.copyright.as_str()), (name, "No copyright, use freely"));
+        assert_eq!((p.class, p.color_space, p.pcs), (craft_cms::ProfileClass::Display, craft_cms::ColorSpace::Rgb, craft_cms::Pcs::Xyz));
+        let Some([r, g, b]) = &p.trc else { panic!("{name}: no tone curves") };
+        for curve in [r, g, b] {
+            assert!(matches!(curve, craft_cms::Curve::Gamma(v) if (v - 1.8).abs() < 1e-3), "{name}: {curve:?}");
+        }
+        // Undo the adaptation to D50 to read the colorants under the space's own white.
+        assert_eq!(p.chad.is_some(), adapted, "{name}");
+        let m = p.matrix.unwrap();
+        let m = match p.chad {
+            Some(chad) => craft_cms::math::mul(&craft_cms::math::invert(&chad).unwrap(), &m),
+            None => m,
+        };
+        for (i, want) in primaries.iter().enumerate() {
+            let got = xy([m[0][i], m[1][i], m[2][i]]);
+            assert!((got[0] - want[0]).abs() < 1e-3 && (got[1] - want[1]).abs() < 1e-3, "{name} primary {i}: {got:?}, not {want:?}");
+        }
+        let got = xy(craft_cms::math::apply(&m, [1.0; 3]));
+        assert!((got[0] - white[0]).abs() < 1e-3 && (got[1] - white[1]).abs() < 1e-3, "{name} white: {got:?}");
+        // White stays white, grays stay gray, and a γ 1.8 mid gray is lighter than sRGB's.
+        let cms = Cms::new(&ColorSettings { rgb: name.into(), ..Default::default() }).unwrap();
+        let white = cms.rgb_to_srgb([1.0; 3]);
+        assert!(off(white, [1.0; 3]) < 2e-3, "{name}: {white:?}");
+        let gray = cms.rgb_to_srgb([0.5; 3]);
+        assert!(off(gray, [gray[0]; 3]) < 2e-3 && gray[0] > 0.5, "{name}: {gray:?}");
+        let color = [0.3, 0.6, 0.2];
+        let back = cms.srgb_to_rgb(cms.rgb_to_srgb(color));
+        assert!(off(color, back) < 2e-3, "{name}: {back:?}");
+    }
+}
+
 #[test]
 fn cmyk_profiles_convert_like_the_cms() {
     for name in BUILTIN_CMYK {

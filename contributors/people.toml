@@ -236,3 +236,8 @@ sync_github_name = true
 real_name = "Pedro Ferreira"
 display_name = "sirj0k3r"
 sync_github_name = false
+
+[people.ham9zah]
+real_name = "Hamzah Al-Shatri"
+display_name = "Hamzah Al-Shatri (ham9zah)"
+sync_github_name = false

@@ -1086,9 +1086,60 @@ fn rgb_space(name: &str) -> Option<Profile> {
         super::DISPLAY_P3 => Builtin::DisplayP3,
         super::PROPHOTO_RGB => Builtin::ProPhotoCompat,
         super::SRGB => Builtin::Srgb,
+        super::APPLE_RGB => return Profile::parse(&gamma_rgb(APPLE_PRIMARIES, D65, 1.8)?.to_bytes()).ok(),
+        super::COLORMATCH_RGB => return Profile::parse(&gamma_rgb(COLORMATCH_PRIMARIES, craft_cms::math::D50, 1.8)?.to_bytes()).ok(),
         _ => return None,
     };
     Profile::parse(&space.profile().to_bytes()).ok()
+}
+
+/// The ICC D65 white (chromaticity 0.3127, 0.3290), as `craft-cms` uses for its RGB spaces.
+const D65: [f64; 3] = craft_cms::math::xy_to_xyz(craft_cms::math::D65_XY);
+
+/// Apple RGB's red, green and blue chromaticities (xy), as published in Bruce Lindbloom's RGB
+/// working space table (<http://www.brucelindbloom.com/WorkingSpaceInfo.html>). White D65, γ 1.8.
+const APPLE_PRIMARIES: [[f64; 2]; 3] = [[0.625, 0.340], [0.280, 0.595], [0.155, 0.070]];
+
+/// ColorMatch RGB's red, green and blue chromaticities (xy), from the same table. White D50, γ 1.8.
+const COLORMATCH_PRIMARIES: [[f64; 2]; 3] = [[0.630, 0.340], [0.295, 0.605], [0.150, 0.075]];
+
+/// A matrix/shaper RGB display profile with primaries `primaries` (xy), white `white` (XYZ, Y = 1)
+/// and a pure gamma tone curve, built as `craft-cms` builds its own RGB spaces: the colorants
+/// adapted to D50 with Bradford (kept in a `chad` tag) unless the white is D50 already, rounded to
+/// s15Fixed16, and nudged so that RGB (1, 1, 1) is exactly the profile's D50 white, which keeps
+/// neutrals neutral. `None` when the primaries are not independent.
+fn gamma_rgb(primaries: [[f64; 2]; 3], white: [f64; 3], gamma: f64) -> Option<Profile> {
+    use craft_cms::math;
+    let [r, g, b] = primaries;
+    let m = math::rgb_to_xyz_matrix(r, g, b, white)?;
+    let d50 = math::d50_quantized();
+    let at_d50 = (white[0] - math::D50[0]).abs() < 1e-3 && (white[2] - math::D50[2]).abs() < 1e-3;
+    let adapt = if at_d50 { None } else { Some(math::bradford_checked(white, math::D50)?) };
+    let m50 = match &adapt {
+        Some(a) => math::mul(a, &m),
+        None => {
+            let sums = math::apply(&m, [1.0; 3]);
+            let mut o = m;
+            for (row, (sum, target)) in o.iter_mut().zip(sums.iter().zip(math::D50)) {
+                if sum.abs() < 1e-9 {
+                    return None;
+                }
+                row.iter_mut().for_each(|v| *v *= target / sum);
+            }
+            o
+        }
+    };
+    let mut q = m50.map(|row| row.map(math::s15f16_round));
+    for (row, target) in q.iter_mut().zip(d50) {
+        let err = target - row.iter().sum::<f64>();
+        let k = (0..3).max_by(|a, b| row[*a].abs().total_cmp(&row[*b].abs())).unwrap_or(0);
+        row[k] = math::s15f16_round(row[k] + err);
+    }
+    let mut p = Builtin::Srgb.profile().clone();
+    p.matrix = Some(q);
+    p.chad = adapt.map(|a| a.map(|row| row.map(math::s15f16_round)));
+    p.trc = Some([Curve::Gamma(gamma), Curve::Gamma(gamma), Curve::Gamma(gamma)]);
+    Some(p.with_encoded_bytes())
 }
 
 /// Built-in RGB working spaces from `craft-cms`'s standard primaries. Each is the profile
