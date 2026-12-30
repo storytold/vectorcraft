@@ -3688,7 +3688,8 @@ fn export_fonts(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, hidd
     walk.fonts
 }
 
-/// The fonts in the visible backdrop within the outline of a flattened image.
+/// The fonts that the pixels of a flattened image show: those of its backdrop within its outline `clip` and
+/// of its opacity mask. `d` ends with the image.
 pub(super) fn flattened_image_fonts(d: &Document, clip: &PathData) -> BTreeSet<UsedFont> {
     let Some(bounds) = clip.bounds() else { return BTreeSet::new() };
     let bounds = d.artboards.first().map_or(bounds, |a| bounds.intersect(a.rect));

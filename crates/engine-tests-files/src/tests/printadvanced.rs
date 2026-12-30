@@ -355,6 +355,38 @@ fn a_file_with_an_editing_copy_warns_once_of_an_incomplete_effect() {
     }
 }
 
+/// A legacy .ai warns of an incomplete effect only when it holds the object with it: a hidden object that
+/// `hiddenObjects` leaves out gives no warning, but one on a hidden layer, which is written, does.
+#[test]
+fn a_legacy_ai_warns_of_an_incomplete_effect_only_for_the_objects_it_holds() {
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 40, "width": 20, "height": 20})).unwrap();
+    s.execute("layer.new", &json!({"name": "Other"})).unwrap();
+    let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 20, "height": 20})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let layer = s.doc().unwrap().doc.layer_of(id).unwrap();
+    let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+    // The object and its layer visible or not, and the warnings with hidden objects kept and left out.
+    for (object, on, kept, omitted) in [(true, true, 1, 1), (false, true, 1, 0), (false, false, 1, 1), (true, false, 1, 1)] {
+        s.edit("Set Up", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            n.visible = object;
+            n.appearance.effects = vec![absent.clone()];
+            d.node_mut(layer).unwrap().visible = on;
+            Ok(())
+        })
+        .unwrap();
+        for (hidden, want) in [("layer", kept), ("omit", omitted)] {
+            let out = s.execute("document.export", &json!({"format": "ai", "aiVersion": "7", "hiddenObjects": hidden})).unwrap();
+            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+            let got = warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count();
+            assert_eq!(got, want, "the object visible: {object}, its layer visible: {on}, hidden objects: {hidden}");
+        }
+    }
+}
+
 /// A group whose effects are applied before an image in it is moved by a Transform effect has no live
 /// effects left when the document is baked. The warning of one left incomplete stays.
 #[test]

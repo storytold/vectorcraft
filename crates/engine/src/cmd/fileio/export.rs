@@ -1064,23 +1064,28 @@ fn is_plain_container(n: &Node) -> bool {
 /// none, because the two share a limit. Art baked after it takes nothing from it.
 /// Template layers are excluded. An empty region list checks the whole document.
 pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
-    use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
-    use vectorcraft_render::effects::{WrittenLayers, leaves_effect_incomplete};
-
-    let count = uncut_strokes();
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
-    // Each document baked has only the art to check, so all of it is baked.
-    let written = WrittenLayers { hidden: true, non_printing: true, hidden_objects: true, masks: held.masks, tiles: held.tiles };
-    let incomplete = |d: &Document| vectorcraft_render::without_rasterize_band_fallbacks(|| leaves_effect_incomplete(d, written));
     let over = raster_art_over_any(&scoped, regions);
     let mut shown = shown_art(&over, &[], held.hidden);
     if let Some(layers) = super::pdf::without_left_out(&shown.layers, held.non_printing) {
         shown.layers = layers;
     }
-    let shows = incomplete(&shown) || {
-        let ids = ids_with_masks(&shown);
-        let mut baked = Document::clone(&scoped);
-        baked.layers = through_last(&scoped.layers, &ids);
+    loses_effect_in(&scoped, &shown, held)
+}
+
+/// [`shows_incomplete_effect`] for the art `shown` of `doc`, whose placed files have their brushes in it.
+pub(super) fn loses_effect_in(doc: &Document, shown: &Document, held: HeldArt) -> bool {
+    use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
+    use vectorcraft_render::effects::{WrittenLayers, leaves_effect_incomplete};
+
+    let count = uncut_strokes();
+    // Each document baked has only the art to check, so all of it is baked.
+    let written = WrittenLayers { hidden: true, non_printing: true, hidden_objects: true, masks: held.masks, tiles: held.tiles };
+    let incomplete = |d: &Document| vectorcraft_render::without_rasterize_band_fallbacks(|| leaves_effect_incomplete(d, written));
+    let shows = incomplete(shown) || {
+        let ids = ids_with_masks(shown);
+        let mut baked = doc.clone();
+        baked.layers = through_last(&doc.layers, &ids);
         incomplete(&baked) && {
             baked.layers = objects_besides(&baked.layers, &ids);
             !incomplete(&baked)
