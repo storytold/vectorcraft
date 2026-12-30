@@ -483,12 +483,13 @@ pub(super) fn build_from(
     trust: bool,
     unit: f64,
 ) -> Result<(Document, Vec<String>), String> {
-    build_weighing(structure, data, visible, None, page, outlined, trust, unit, &mut None, &mut ReadText::default(), &mut false, &mut false).map(
-        |(mut doc, notes)| {
-            clear_compact_masks(&mut doc);
-            (doc, notes)
-        },
-    )
+    let text = &mut ReadText::default();
+    // Changed where it is: a copy of the document would take stack while a file placed in it is read.
+    let mut built = build_weighing(structure, data, visible, None, page, outlined, trust, unit, &mut None, text, &mut false, &mut false);
+    if let Ok((doc, _)) = &mut built {
+        clear_compact_masks(doc);
+    }
+    built
 }
 
 /// Report page sizes in points and their ratio when both dimensions are proportional.

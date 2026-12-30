@@ -2010,13 +2010,31 @@ fn load_through(
         }
         _ => None,
     };
-    let load = |read| loaded(format, source, &reading, read, &raster_inks, fonts_generation, original_len);
     if read.is_some() || !matches!(format.id, "pdf" | "ai" | "ait") {
-        return load(read);
+        return loaded(format, source, &reading, read, &raster_inks, fonts_generation, original_len);
     }
+    loaded_noting_inks(format, source, &reading, &raster_inks, fonts_generation, original_len)
+}
+
+/// [`loaded`] for a PDF or `.ai` file, with the inks of its art noted ([`importing_drawing`]). It is apart
+/// from [`load_through`], which waits while an EPS file reads the files placed in it: the documents
+/// passed on here would take stack at each level.
+#[inline(never)]
+fn loaded_noting_inks(
+    format: &'static Format,
+    source: FileSource<'_>,
+    reading: &Reading<'_>,
+    raster_inks: &std::sync::Arc<Cms>,
+    fonts_generation: u64,
+    original_len: Option<u64>,
+) -> Result<Loaded> {
     let mut noted = None;
-    let loaded = importing_drawing(&mut noted, through, || load(None))?;
-    Ok(Loaded { inks: noted, ..loaded })
+    let mut read =
+        importing_drawing(&mut noted, reading.through, || loaded(format, source, reading, None, raster_inks, fonts_generation, original_len));
+    if let Ok(loaded) = &mut read {
+        loaded.inks = noted;
+    }
+    read
 }
 
 /// What a [`Reader::Source`] made of a file, with the file's format when it is another one.
