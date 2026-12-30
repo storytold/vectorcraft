@@ -651,11 +651,12 @@ pub type GlyphFormFacesCache = ((u64, u64, u64, Option<(NodeId, usize, usize)>, 
 pub type CharacterQuadsCache = ((u64, u64, NodeId, usize, usize), (Vec<[Point; 4]>, bool));
 
 /// The Task Bar's layout and geometry for one document snapshot, text object and layout-input stamp.
+pub type TaskBarTextPoints = Option<((usize, usize, usize), Option<Arc<[Point]>>)>;
 pub struct TaskBarTextAnchorCache {
     pub(crate) key: (u64, u64, NodeId, u64),
     // A weak reference distinguishes a restored revision without keeping the old document alive.
     pub(crate) snapshot: std::sync::Weak<vectorcraft_doc::Document>,
-    pub(crate) points: Option<((usize, usize, usize), Option<Arc<[Point]>>)>,
+    pub(crate) points: TaskBarTextPoints,
     pub(crate) fallback_layout: Option<(vectorcraft_doc::TextObject, std::sync::Arc<vectorcraft_text::TextLayout>)>,
 }
 

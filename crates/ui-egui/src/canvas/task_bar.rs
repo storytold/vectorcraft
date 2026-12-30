@@ -299,10 +299,29 @@ fn text_selection_points(
     text_points_on_page(vectorcraft_text::selection_quads(layout, start, end), text.xf, projection)
 }
 
+/// Whether the memoized text anchor can still be used: the setting is on and the Type tool still
+/// edits characters of a text object. [`offered`] clears the cache when this stops holding, so a
+/// route that never reaches [`selected_text_anchor`] (artboard or blank anchoring, no offer) does
+/// not leave a stale layout behind.
+fn text_anchor_applies(app: &VectorcraftApp) -> bool {
+    app.session.prefs.task_bar_follows_text
+        && crate::panels::character::text_editing_shown(app).is_some_and(|(id, start, end)| {
+            start < end && app.session.active().is_some_and(|st| st.doc.node(id).is_some_and(|node| matches!(node.kind, NodeKind::Text(_))))
+        })
+}
+
 /// The selected characters, or the active end of a multiline selection, while the Type tool edits it.
 fn selected_text_anchor(app: &mut VectorcraftApp) -> Option<Arc<[Point]>> {
-    let (id, start, end) = crate::panels::character::text_editing_shown(app)?;
+    if !app.session.prefs.task_bar_follows_text {
+        app.canvas.task_bar_text_anchor = None;
+        return None;
+    }
+    let Some((id, start, end)) = crate::panels::character::text_editing_shown(app) else {
+        app.canvas.task_bar_text_anchor = None;
+        return None;
+    };
     if start >= end {
+        app.canvas.task_bar_text_anchor = None;
         return None;
     }
     let caret = app
@@ -313,9 +332,18 @@ fn selected_text_anchor(app: &mut VectorcraftApp) -> Option<Arc<[Point]>> {
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(end)
         .clamp(start, end);
-    let st = app.session.active()?;
-    let node = st.doc.node(id)?;
-    let NodeKind::Text(text) = &node.kind else { return None };
+    let Some(st) = app.session.active() else {
+        app.canvas.task_bar_text_anchor = None;
+        return None;
+    };
+    let Some(node) = st.doc.node(id) else {
+        app.canvas.task_bar_text_anchor = None;
+        return None;
+    };
+    let NodeKind::Text(text) = &node.kind else {
+        app.canvas.task_bar_text_anchor = None;
+        return None;
+    };
     let key = (st.uid, st.revision, id, vectorcraft_text::layout_inputs());
     let slot = &mut app.canvas.task_bar_text_anchor;
     if slot.as_ref().is_some_and(|cache| cache.key != key || cache.snapshot.as_ptr() != Arc::as_ptr(&st.doc)) {
@@ -352,10 +380,7 @@ fn anchor(app: &mut VectorcraftApp, view: &CanvasView, on_artboards: bool, blank
         let shown = board.filter(|b| egui::Rect::from_points(&view.quad(*b)).intersects(view.rect));
         return shown.map_or_else(|| Arc::from([view.to_doc(view.rect.center())]), |r| Arc::from(corners(r)));
     }
-    if !on_artboards
-        && app.session.prefs.task_bar_follows_text
-        && let Some(points) = selected_text_anchor(app)
-    {
+    if !on_artboards && let Some(points) = selected_text_anchor(app) {
         return points;
     }
     let bounds = if on_artboards { picked_artboards_bounds(app) } else { app.selection_bounds() };
@@ -613,6 +638,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
 
 /// What the bar offers and where it hangs, for this canvas view; `None` where it shows no bar.
 pub(crate) fn offered(app: &mut VectorcraftApp) -> Option<Offer> {
+    if !text_anchor_applies(app) {
+        app.canvas.task_bar_text_anchor = None;
+    }
     let view = app.canvas_view()?;
     let (mut images, mut smooth) = (app.canvas.images_with_other_art, app.canvas.smooth_paths);
     let offer = offer(app, &mut images, &mut smooth);
@@ -1179,7 +1207,9 @@ mod tests {
     fn a_stationary_text_range_refreshes_after_layout_inputs_change() {
         use super::{VectorcraftApp, json, selected_text_anchor};
 
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        app.session.prefs.task_bar_follows_text = true;
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
         let id = app.run("text.create", json!({"x": 60, "y": 80, "text": "one two"})).unwrap()["id"].as_u64().unwrap();
         app.session.select_tool("type", Default::default()).unwrap();
@@ -1200,6 +1230,26 @@ mod tests {
         assert_eq!((cache.key.0, cache.key.1, cache.key.2), (previous.0, previous.1, previous.2));
         assert_eq!(cache.points.as_ref().unwrap().0, range);
         assert_ne!(cache.key.3, previous.3, "the real layout inputs invalidated the cache");
+
+        app.session.prefs.task_bar_follows_text = false;
+        assert!(selected_text_anchor(&mut app).is_none(), "the setting off releases the anchor");
+        assert!(app.canvas.task_bar_text_anchor.is_none(), "the setting off clears the memoized layout");
+        app.session.prefs.task_bar_follows_text = true;
+        let rebuilt = selected_text_anchor(&mut app).expect("editing again rebuilds the anchor");
+        assert!(app.canvas.task_bar_text_anchor.is_some(), "active editing repopulates the cache");
+        let rebuilt_again = selected_text_anchor(&mut app).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&rebuilt, &rebuilt_again), "unchanged active editing still reuses the point slice");
+
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 3, "caret": 3}));
+        assert!(selected_text_anchor(&mut app).is_none(), "a caret with no characters selected releases the anchor");
+        assert!(app.canvas.task_bar_text_anchor.is_none(), "no characters selected clears the memoized layout");
+
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+        assert!(selected_text_anchor(&mut app).is_some(), "editing again repopulates the anchor");
+        assert!(app.canvas.task_bar_text_anchor.is_some(), "active editing repopulates the cache");
+        app.session.set_tool_option("stopEditing", &json!(true));
+        assert!(selected_text_anchor(&mut app).is_none(), "ending editing releases the anchor");
+        assert!(app.canvas.task_bar_text_anchor.is_none(), "ending editing clears the memoized layout");
     }
 
     #[test]

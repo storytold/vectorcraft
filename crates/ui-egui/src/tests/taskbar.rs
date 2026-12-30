@@ -573,6 +573,31 @@ fn opt_in_task_bar_tracks_selected_text_range_across_lines() {
 }
 
 #[test]
+fn ending_editing_and_switching_to_artboard_clears_the_text_anchor_cache_without_the_text_route() {
+    let mut app = app();
+    let id = app.run("text.create", json!({"x": 60, "y": 80, "text": "one two", "size": 20})).unwrap()["id"].as_u64().unwrap();
+    select(&mut app, &[id]);
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.run("prefs.set", json!({"key": "taskBarFollowsText", "value": true})).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+    assert!(offer(&mut app).is_some(), "the bar hangs under the selected text");
+    assert!(app.canvas.task_bar_text_anchor.is_some(), "the real anchor route memoizes the text layout");
+
+    app.session.set_tool_option("stopEditing", &json!(true));
+    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    offer(&mut app);
+    assert!(app.canvas.task_bar_text_anchor.is_none(), "the artboard route, which never asks for a text anchor, clears the memoized layout");
+
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+    assert!(offer(&mut app).is_some(), "editing again hangs the bar under the selected text");
+    assert!(app.canvas.task_bar_text_anchor.is_some(), "active editing memoizes the layout again");
+    app.ui.task_bar = false;
+    on_canvas(&mut app, |rig| rig.fx.settle());
+    assert!(app.canvas.task_bar_text_anchor.is_none(), "dismissing the bar clears the memoized layout without the text route");
+}
+
+#[test]
 fn opt_in_task_bar_tracks_a_soft_return_at_the_forward_caret() {
     let mut app = app();
     let text = "first\u{2028}second";
