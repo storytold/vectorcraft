@@ -2612,6 +2612,32 @@ mod tests {
         }
     }
 
+    /// The preview and OK of a recorded Transform send the stacking order that the entry gives, the default one included,
+    /// and none for an entry without one.
+    #[test]
+    fn effect_settings_previews_the_recorded_stacking_order() {
+        for order in [None, Some("below"), Some("above")] {
+            let effect = "distort.transform";
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+            run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+            run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+            run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+            let mut params = json!({ "copies": 2, "moveH": 10 });
+            if let Some(order) = order {
+                params["stackOrder"] = json!(order);
+            }
+            run(&mut app, "effect.apply", json!({ "effect": effect, "params": params }));
+            let entry = entry_ids(&app, "effect.apply")[0];
+            let recorded = app.session.active().unwrap().action_studio.find_entry(entry).unwrap().params.clone();
+            crate::dialogs::effect::open_for_action_studio(&mut app, entry, effect, recorded).unwrap();
+            let dialog = app.effect_dialogs.effect.as_ref().unwrap().id;
+            let previewed = previewed_with(&mut app, dialog, "copies", json!(3));
+            assert_eq!(previewed["params"].get("stackOrder").and_then(Value::as_str), order, "the preview");
+            let updated = confirm_with(&mut app, dialog, entry, "copies", json!(4));
+            assert_eq!(updated["params"].get("stackOrder").and_then(Value::as_str), order, "the entry");
+        }
+    }
+
     /// A drawing with a recorded `object.vectorHalftone` entry of `params`, and a rectangle selected for its preview.
     fn recorded_halftone(params: Value) -> (VectorcraftApp, u64) {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));

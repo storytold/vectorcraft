@@ -88,6 +88,26 @@ fn an_edge_under_the_pointer_is_searched_for_once() {
     assert_eq!(hover(&edited, 0.6), (1, 2));
 }
 
+/// After the view pans, the edge that was under the pointer is not marked until the pointer finds it again.
+#[test]
+fn a_pan_ends_the_mark_of_the_edge_under_the_pointer() {
+    let (d, arch) = arch_doc();
+    let at = craft_geom::ParamCurve::eval(&d.node(arch).unwrap().path_data().unwrap().subpaths[0].segment(0), 0.5);
+    let (none, p) = (Selection::default(), paint());
+    let view = |x: f64| {
+        let (right, down) = (Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0));
+        let screen = crate::ScreenFrame { origin: Point::new(x, 0.0), right, down, size: (400.0, 400.0), bars: (0.0, 0.0) };
+        ToolContext { screen: Some(screen), ..cx(&d, &none, &p) }
+    };
+    let (before, after) = (view(0.0), view(50.0));
+    let mut t = DirectSelectionTool::shared_points();
+    let marks = |t: &DirectSelectionTool, c: &ToolContext| t.overlays(c).iter().filter(|o| matches!(o, Overlay::Path { .. })).count();
+    t.pointer(&before, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+    assert_eq!((marks(&t, &before), marks(&t, &after)), (1, 0));
+    t.pointer(&after, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+    assert_eq!(marks(&t, &after), 1);
+}
+
 /// The pointer over a corner on another shape's edge marks that edge, which a drag from there adds an anchor to, and
 /// searches for it once. A modifier, hidden edges, a shape selected whole and Direct Selection mark nothing there.
 #[test]
@@ -2554,6 +2574,26 @@ fn frame_squares(t: &DirectSelectionTool, c: &ToolContext) -> (Vec<Point>, Vec<P
         }
     }
     out
+}
+
+/// With a ruler guide selected too, a fill drag moves the whole blend and the guide, not the picked spine points.
+#[test]
+fn a_shared_points_fill_drag_with_a_ruler_guide_moves_the_blend() {
+    let (mut d, blend) = blend_doc_with_three_spine_points();
+    let layer = d.layers[0].id;
+    let guide = d.alloc_id();
+    let kind = NodeKind::RulerGuide { vertical: true, pos: 500.0, angle: 0.0, artboard: None };
+    d.insert(Some(layer), usize::MAX, Node::new(guide, kind)).unwrap();
+    let (mut selection, paint) = (Selection::default(), paint());
+    selection.set([blend]);
+    let mut t = DirectSelectionTool::shared_points();
+    spine_marquee(&mut t, &cx(&d, &selection, &paint), (230.0, 330.0), (160.0, 290.0), Mods::default());
+    selection.guides.push(guide);
+    let c = cx(&d, &selection, &paint);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)).is_empty());
+    let out = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 170.0, 165.0));
+    let [Action::Begin(label), Action::Preview(command, _)] = out.as_slice() else { panic!("{out:?}") };
+    assert_eq!((label.as_str(), command.as_str()), ("Move", "object.transform"));
 }
 
 /// Dragging another object's fill moves the picked anchors of the only selected type frame.

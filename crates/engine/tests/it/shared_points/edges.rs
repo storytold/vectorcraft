@@ -2,7 +2,8 @@
 //! it, and a press after a move acts on what is pressed.
 
 use super::*;
-use craft_geom::{ParamCurve, PathData};
+use craft_geom::{Affine, ParamCurve, PathData};
+use vectorcraft_doc::{LiveShape, NodeKind};
 
 const SHIFT: Mods = Mods { alt: false, shift: true, cmd: false, ctrl: false, space: false };
 
@@ -738,6 +739,56 @@ fn followers_are_renumbered_after_a_live_corner_straightens() {
     near(anchor(&s, live, 1).p, (150.0, 150.0));
     near(anchor(&s, live, 2).p, (200.0, 200.0));
     near(anchor(&s, live, 3).p, (250.0, 250.0));
+}
+
+/// The two ends of a Live Corner's arc lie on two edges. The corner goes along once, whether both edges move or one.
+#[test]
+fn both_ends_of_a_live_corner_move_it_once() {
+    for moved in [[true, true], [true, false], [false, true]] {
+        let mut s = session();
+        let live = line(&mut s, &[(100.0, 100.0), (200.0, 100.0), (200.0, 200.0), (300.0, 200.0)]);
+        run(&mut s, "object.setLiveShape", json!({"id": live, "radius": 10, "corners": [1]}));
+        near(anchor(&s, live, 1).p, (190.0, 100.0));
+        near(anchor(&s, live, 2).p, (200.0, 110.0));
+        let hosts = [line(&mut s, &[(140.0, 100.0), (240.0, 100.0)]), line(&mut s, &[(200.0, 60.0), (200.0, 160.0)])];
+        let ends = |id: &NodeId| json!({"id": id, "anchors": [[0, 0], [0, 1]]});
+        let items: Vec<Value> = hosts.iter().zip(moved).filter(|(_, moves)| *moves).map(|(id, _)| ends(id)).collect();
+        run(&mut s, "select.anchorsMany", json!({"items": items}));
+        let with = json!([{"id": live, "onEdges": [[0, 1, hosts[0], 0, 0], [0, 2, hosts[1], 0, 0]], "select": false}]);
+        run(&mut s, "path.moveAnchors", json!({"dx": 5, "dy": 0, "with": with}));
+        let node = s.doc().unwrap().doc.node(live).unwrap();
+        let NodeKind::Path { live: Some(shape), .. } = &node.kind else { panic!("the corner stays live") };
+        let LiveShape::Path { base, .. } = &**shape else { panic!("a path with Live Corners") };
+        near(base.subpaths[0].anchors[1].p, (205.0, 100.0));
+        near(base.subpaths[0].anchors[2].p, (200.0, 200.0));
+    }
+}
+
+/// A rectangle saved with an uneven scale loses its Live Corners when an end of an arc moves, and each end then goes
+/// along with its own edge.
+#[test]
+fn both_ends_of_a_corner_that_cannot_stay_live_move_with_their_edges() {
+    let mut s = session();
+    let live = NodeId(run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100, "radius": 10}))["id"].as_u64().unwrap());
+    s.edit("Scale the rectangle as an older file has it", |d, _| {
+        let NodeKind::Path { path, live: Some(shape), .. } = &mut d.node_mut(live).unwrap().kind else { panic!("a live rectangle") };
+        let LiveShape::Rectangle { w, xf, .. } = &mut **shape else { panic!("a live rectangle") };
+        *w = 50.0;
+        *xf = Affine::new([2.0, 0.0, 0.0, 1.0, 100.0, 100.0]);
+        *path = shape.to_path();
+        Ok(())
+    })
+    .unwrap();
+    let ends: Vec<(usize, Point)> =
+        path(&s, live).anchors().filter(|(_, _, a)| a.p.distance(Point::new(200.0, 100.0)) < 25.0).map(|(_, ai, a)| (ai, a.p)).collect();
+    let [(first, p), (second, q)] = ends.as_slice() else { panic!("the two ends of the arc: {ends:?}") };
+    let hosts = [p, q].map(|at| line(&mut s, &[(at.x - 50.0, at.y), (at.x + 50.0, at.y)]));
+    let items = hosts.map(|id| json!({"id": id, "anchors": [[0, 0], [0, 1]]}));
+    run(&mut s, "select.anchorsMany", json!({"items": items}));
+    let with = json!([{"id": live, "onEdges": [[0, first, hosts[0], 0, 0], [0, second, hosts[1], 0, 0]], "select": false}]);
+    run(&mut s, "path.moveAnchors", json!({"dx": 5, "dy": 0, "with": with}));
+    near(anchor(&s, live, *first).p, (p.x + 5.0, p.y));
+    near(anchor(&s, live, *second).p, (q.x + 5.0, q.y));
 }
 
 /// Zero moves validate split positions without adding an anchor or making an undo step.

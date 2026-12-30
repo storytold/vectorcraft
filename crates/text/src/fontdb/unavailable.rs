@@ -247,8 +247,10 @@ impl FontDb {
             fonts
                 .iter()
                 .map(|&(family, style)| {
-                    let names = kept.get(&(family, style)).into_iter().flatten().copied();
-                    let found = names.map(Some).chain([None]).find_map(|name| self.unread_type1(&type1, family, style, name, false));
+                    // Every kept name is looked up before the family and style, which another font can answer.
+                    let mut names = kept.get(&(family, style)).into_iter().flatten().copied();
+                    let by_name = names.find_map(|name| self.unread_type1(&type1, family, style, Some(name), true));
+                    let found = by_name.or_else(|| self.unread_type1(&type1, family, style, None, false));
                     found.map(|font| font.postscript.clone())
                 })
                 .collect()
@@ -829,6 +831,34 @@ mod tests {
         let names = db.type1_names(&d, &asked);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(names, [Some("UnavtestMachine-Bold".into()), Some("UnavtestOtherName".into()), None, None]);
+    }
+
+    /// Type in one family and style that kept two PostScript names is given the font that one of them names, also when
+    /// the first name has no font and another font answers the family and style.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn each_kept_postscript_name_comes_before_the_family_and_style() {
+        let dir = std::env::temp_dir().join(format!("vc-unavailable-type1-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, postscript, family) in
+            [("family.pfb", "UnavtestShared-Bold", "Unavtest Shared"), ("original.pfb", "UnavtestZOriginal-Bold", "Unavtest Original")]
+        {
+            std::fs::write(dir.join(file), type1_font(postscript, family, "", true)).unwrap();
+        }
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let asked = ("Unavtest Shared", "Bold");
+        let name = |kept: [&str; 2]| {
+            let mut d = document(&[(asked.0, asked.1, "One"), (asked.0, asked.1, "Two")]);
+            for (layer, name) in d.layers.iter_mut().zip(kept) {
+                let NodeKind::Text(t) = &mut Arc::make_mut(layer).kind else { panic!("text") };
+                t.runs[0].style.font_postscript = Some(name.into());
+            }
+            db.type1_names(&d, &[asked])
+        };
+        let names = [name(["UnavtestAAbsent-Bold", "UnavtestZOriginal-Bold"]), name(["UnavtestAAbsent-Bold", "UnavtestBAbsent-Bold"])];
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, [[Some("UnavtestZOriginal-Bold".to_string())], [Some("UnavtestShared-Bold".to_string())]]);
     }
 
     /// Type whose PostScript name an installed OpenType face has is not named in the Type 1 note,

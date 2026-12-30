@@ -74,7 +74,7 @@ fn palette_take(host: &Host, _: &[Data]) -> Result<Data, HostError> {
     let engine = palette_engine(host)?;
     let taken = host.session.borrow_mut().script_palettes.take_for(&engine);
     let (data, actions) = match taken {
-        Some((queued, actions)) => (event_data(queued), Some(actions)),
+        Some((queued, actions)) => (event_data(queued), Some(Rc::new(actions))),
         None => (Data::Null, None),
     };
     *host.palette_actions.borrow_mut() = actions;

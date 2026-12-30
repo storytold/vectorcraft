@@ -4473,11 +4473,12 @@ impl DirectSelectionTool {
     }
 
     /// After a press on a fill ([`Self::press_fill`]), the spine points picked before it stay picked: `held`, and `more`
-    /// of the same spine. When only their blend is selected, a drag moves them instead of the blend.
+    /// of the same spine. When only their blend is selected, and no ruler guide, a drag moves them instead of the blend.
     fn hold_spine_points(&mut self, cx: &ToolContext, p: Point, held: Option<(NodeId, usize)>, more: Vec<usize>) {
         let Some(sel) = held.filter(|_| self.fill_press.is_some()) else { return };
         self.pick_spine_points(cx, held, more);
         if cx.selection.objects == [sel.0]
+            && cx.selection.guides.is_empty()
             && matches!(self.state, State::MoveObject { .. })
             && let Some(a) = spine_anchor(cx, sel)
         {

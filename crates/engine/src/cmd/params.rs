@@ -1297,7 +1297,8 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         super::switch_or(params, "selectShapesOnly", false, id)?;
     }
     if UNCHECKED.contains(&id) {
-        return check_file_values(id, spec.params, params);
+        check_file_values(id, spec.params, params)?;
+        return check_member_keys(id, params);
     }
     check_keys(id, spec.params, params)?;
     check_file_values(id, spec.params, params)?;

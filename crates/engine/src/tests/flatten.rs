@@ -898,10 +898,12 @@ fn a_layer_at_no_opacity_flattens_with_the_art_below_it_only_on_a_knockout_page(
         let options = crate::cmd::FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
         let flat = crate::cmd::flatten::flatten_document(doc, &options).unwrap().unwrap();
         assert_eq!(flat.node(NodeId(blue)).is_some(), !knockout, "knockout {knockout}: whether the art below stays as it is");
-        let shown = picture(&s);
+        let flattened = Renderer::new().render_region(&flat, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
         let inside = if knockout { [255, 255, 255] } else { [0, 0, 255] };
-        assert_eq!(pixel(&shown, Point::new(80.5, 80.5)), inside, "knockout {knockout}: the canvas under the layer");
-        assert_eq!(pixel(&shown, Point::new(20.5, 20.5)), [0, 0, 255], "knockout {knockout}: the canvas beside the layer");
+        for (what, shown) in [("the canvas", picture(&s)), ("the flattened page", flattened)] {
+            assert_eq!(pixel(&shown, Point::new(80.5, 80.5)), inside, "knockout {knockout}: {what} under the layer");
+            assert_eq!(pixel(&shown, Point::new(20.5, 20.5)), [0, 0, 255], "knockout {knockout}: {what} beside the layer");
+        }
     }
 }
 

@@ -936,6 +936,34 @@ fn an_svg_filter_origin_off_a_line_plays_back_at_the_same_distance() {
     }
 }
 
+/// An origin that an earlier version saved in two numbers is relative to the box with the stroke while Use Preview
+/// Bounds is on, as it was there. A new one has four numbers, relative to the path alone.
+#[test]
+fn a_saved_svg_filter_origin_of_two_numbers_keeps_its_box() {
+    let recorded = json!([-0.5, -0.5, 0.0, 0.0]);
+    for (preview_bounds, saved, expected) in [
+        (false, json!([-0.5, -0.5]), [10.0, 20.0]),
+        (true, json!([-0.5, -0.5]), [5.0, 15.0]),
+        (false, recorded.clone(), [10.0, 20.0]),
+        (true, recorded.clone(), [10.0, 20.0]),
+    ] {
+        let mut s = session_with_doc();
+        s.prefs.use_preview_bounds = preview_bounds;
+        s.execute("shape.rectangle", &json!({ "x": 10, "y": 20, "width": 40, "height": 40 })).unwrap();
+        s.execute("paint.setStroke", &json!({ "color": "#000000" })).unwrap();
+        s.execute("stroke.set", &json!({ "weight": 10 })).unwrap();
+        let mut step = json!({ "effect": "svg.filter", "params": { "originRel": saved } });
+        crate::cmd::actionstudio::resolve_effect_origin(&s, &mut step);
+        let origin = step["params"]["origin"].as_array().unwrap();
+        let [x, y] = [0, 1].map(|i| origin[i].as_f64().unwrap());
+        let near = (x - expected[0]).abs() < 1e-6 && (y - expected[1]).abs() < 1e-6;
+        assert!(near, "{saved} with Use Preview Bounds {preview_bounds}: [{x}, {y}]");
+        let given = json!({ "params": { "origin": [10.0, 20.0] } });
+        let new = crate::cmd::actionstudio::relative_effect_params(&s, "effect.setParams", &given).unwrap();
+        assert_eq!(new["params"], json!({ "originRel": recorded }), "Use Preview Bounds {preview_bounds}");
+    }
+}
+
 /// Two edits in one undo step that set different parameters of an effect both stay in the list, and a
 /// later value of the same parameter takes the place of the earlier one.
 #[test]

@@ -55,7 +55,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, N
 use super::color::{indicator_paint, printable_paint};
 use super::stroke::{self, WeightTarget};
 // PLAN: hub-w2 declares `mod effect_params` private to `dialogs`; Appearance's inline editor (ef.C3: "built one way for the dialog, the gallery catalog and Appearance A3") needs `pub(crate) mod effect_params`.
-use crate::dialogs::effect::{keep_chosen_stack_order, params_of_rows, take_warp_style};
+use crate::dialogs::effect::{keep_chosen_stack_order, params_of_rows, stored_stack_order, take_warp_style};
 use crate::dialogs::effect_params::{EffectCx, effect_params, on_art_row, stored_params};
 use crate::dialogs::form::fields_of;
 use crate::dialogs::raster_effects;
@@ -1198,7 +1198,8 @@ fn effect_editor<'r>(
     // A plug-in effect's editor is named as its row is, by the plug-in's name in the UI language.
     let name = crate::dialogs::plugin::effect_name(&e.id).unwrap_or_else(|| effect_label(&e.id));
     let id = e.id.clone();
-    let stored_stack_order = e.params.get("stackOrder").and_then(Value::as_str).map(str::to_owned);
+    let stored_stack_order =
+        if id == "distort.transform" { stored_stack_order(app, &aligned(app, json!({"item": item, "index": k})), k) } else { None };
     move |ui| {
         if free_distort {
             // The button keeps its own name: the label says what it edits.
