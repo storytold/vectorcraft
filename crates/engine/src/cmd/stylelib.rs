@@ -184,7 +184,7 @@ fn bring_pattern(
 }
 
 fn copy_tile_art(d: &mut Document, art: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    art.iter().map(|node| Arc::new(d.reid(node))).collect()
+    d.reid_connector_parts(art).into_iter().map(Arc::new).collect()
 }
 
 fn tile_options(pattern: &PatternDef) -> PatternDef {
@@ -193,7 +193,9 @@ fn tile_options(pattern: &PatternDef) -> PatternDef {
 
 /// `art` as a library holds it, unlinked from swatches and graphic styles, without what does not change its look.
 fn tile_art_for_comparison(art: &[Arc<Node>], doc: Option<&Document>) -> Vec<Arc<Node>> {
-    let mut art = clipping_paths_on_top(&copy_tile_art(&mut Document::new(1.0, 1.0), art));
+    // The copies are numbered in one order wherever the clipping paths were: a connector names its
+    // objects by id, also those in another object of the tile.
+    let mut art = copy_tile_art(&mut Document::new(1.0, 1.0), &clipping_paths_on_top(art));
     art.iter_mut().for_each(|node| style_libs::unlink_art_with_inks(Arc::make_mut(node), doc));
     art.iter().map(|node| Arc::new(vectorcraft_doc::comparable_art(node))).collect()
 }

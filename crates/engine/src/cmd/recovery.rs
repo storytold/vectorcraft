@@ -996,7 +996,7 @@ fn keep_hold(s: &mut Session) -> Vec<u64> {
         }
     }
     s.recovery.own = None;
-    // Best effort: when no area can be taken now, the next recovery save says why.
+    // test-lint: allow dropped-edit when no area can be taken now, the next recovery save says why
     let _ = claim(s, &store);
     lost
 }

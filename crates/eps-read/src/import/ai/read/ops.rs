@@ -1500,6 +1500,9 @@ impl<'a> Reader<'a> {
             if empty || (look.opacity >= 1.0 && look.blend == BlendMode::Normal && !look.isolate && !look.knockout_shape) {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                     (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
+                // The look shows and locks as its object does, wherever the file writes the object's state.
+                (look.visible, look.locked) = (object.visible, object.locked);
+                self.looks_beside.insert(object.id, look.id);
                 if empty && let Some(at) = f.children.len().checked_sub(1) {
                     super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
                 }
@@ -2299,7 +2302,7 @@ fn placed_paints(
 }
 
 /// Is fill or stroke `item` shown, with an opacity above 0?
-fn item_shows(item: &AppearanceItem) -> bool {
+pub(super) fn item_shows(item: &AppearanceItem) -> bool {
     item.visible() && item.opacity() > 0.0
 }
 
@@ -6112,7 +6115,7 @@ fn draws_with(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
 
 /// [`draws_with`], without the objects at 0% opacity in the groups of `n` and the fills and strokes at
 /// 0% opacity of paths and compound paths.
-fn draws_opaque(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
+pub(super) fn draws_opaque(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
     match (&n.kind, n.children()) {
         (NodeKind::Group { .. }, Some(children)) if !hidden.contains(&n.id) => {
             children.iter().any(|c| (all || c.visible) && c.opacity > 0.0 && draws_opaque(c, hidden, all))
@@ -6163,7 +6166,7 @@ fn are_object_and_look(object: &Node, look: &Node, hidden: bool, hidden_ids: &Ha
 
 /// Whether `n` draws when shown, skipping hidden or fully transparent children of its groups and
 /// fully transparent fills and strokes, regardless of `n`'s own opacity.
-fn draws_shown(n: &Node) -> bool {
+pub(super) fn draws_shown(n: &Node) -> bool {
     match (&n.kind, n.children()) {
         (NodeKind::Group { .. }, Some(children)) => children.iter().any(|c| c.visible && c.opacity > 0.0 && draws_shown(c)),
         (NodeKind::Path { .. } | NodeKind::Compound { .. }, _) => {

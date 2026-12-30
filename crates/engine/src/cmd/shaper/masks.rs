@@ -435,6 +435,20 @@ mod tests {
         Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0)
     }
 
+    /// The fill of an open bow tie covers the lobe that the closing edge bounds, although the signed areas
+    /// of its lobes cancel.
+    #[test]
+    fn a_filled_open_bow_tie_covers_both_lobes() {
+        let corners = [(0.0, 0.0), (100.0, 100.0), (100.0, 0.0), (0.0, 100.0)].map(Point::from);
+        let mut source = Node::path(NodeId(1), PathData::single(SubPath::polyline(&corners, false)), filled());
+        let lobes = [Point::new(10.0, 50.0), Point::new(90.0, 50.0)];
+        assert_eq!(lobes.map(|p| covers(&source, p)), [true, true]);
+        assert!(!covers(&source, Point::new(50.0, 10.0)), "a point between the lobes");
+        // Without a fill nothing closes the path.
+        source.appearance.set_fill(Paint::None);
+        assert!(!covers(&source, lobes[0]));
+    }
+
     /// A scribble that a mask cuts into more stretches than the limit is refused.
     #[test]
     fn a_scribble_cut_into_too_many_parts_is_refused() {

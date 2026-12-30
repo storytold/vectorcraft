@@ -78,7 +78,8 @@ pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
 }
 
 /// The area the members of `art`, plain art or a group without an appearance of its own, paint
-/// ([`painted_area`]), inside the region it clips to when it is a clip group.
+/// ([`painted_area`]), inside the region it clips to when it is a clip group. Art that crosses the
+/// region's outline too often to be cut is left out: what of it shows is not known.
 fn members_area(symbols: &SymbolBoxes, art: &Node) -> Option<PathData> {
     let children = art.children()?;
     if !art.clips() {
@@ -93,8 +94,11 @@ fn members_area(symbols: &SymbolBoxes, art: &Node) -> Option<PathData> {
     let Some((clip, rule)) = effects::clip_outline(clip_path) else {
         return background;
     };
-    let clipped = unite(rest.filter_map(|c| painted_area(symbols, c)).chain(own(paint.fill)).collect())
-        .and_then(|inside| nonempty(po::boolean(&inside, FillRule::NonZero, &PathData::from_bezpath(&clip), rule, po::BoolOp::Intersect)));
+    let clip = PathData::from_bezpath(&clip);
+    let shown = |inside: PathData| {
+        po::try_boolean(&inside, FillRule::NonZero, &clip, rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION).ok().and_then(nonempty)
+    };
+    let clipped = unite(rest.filter_map(|c| painted_area(symbols, c)).chain(own(paint.fill)).collect()).and_then(shown);
     unite(clipped.into_iter().chain(own(paint.stroke)).chain(background).collect())
 }
 
@@ -106,6 +110,8 @@ fn unclipped(mut n: Node) -> Node {
     n
 }
 
+/// The area `parts` cover together. A part that crosses itself too often to resolve is left out, and
+/// there is no area when the parts cross each other too often.
 fn unite(parts: Vec<PathData>) -> Option<PathData> {
     let parts: Vec<PathData> = parts.into_iter().filter(|p| !p.is_empty()).collect();
     match parts.len() {
@@ -118,9 +124,13 @@ fn unite(parts: Vec<PathData>) -> Option<PathData> {
 /// Areas smaller than this (pt²) are what a boolean leaves of an area taken from itself.
 pub const SLIVER: f64 = 1e-3;
 
-/// `p`, unless it is empty or a sliver.
+/// `p`, unless it is empty or a sliver. A path too complex to measure is neither.
 pub fn nonempty(p: PathData) -> Option<PathData> {
-    (!p.is_empty() && po::area(&p, FillRule::NonZero).abs() > SLIVER).then_some(p)
+    let shows = || match po::try_area(&p, FillRule::NonZero) {
+        Ok(area) => area.abs() > SLIVER,
+        Err(e) => e == po::PathOpsError::TooComplex,
+    };
+    (!p.is_empty() && shows()).then_some(p)
 }
 
 /// Does area `a` (filled non-zero) contain `p`?
@@ -606,6 +616,23 @@ mod tests {
         let area = clipped(Node::new(NodeId(1), NodeKind::Compound { children: parts, rule: FillRule::NonZero }));
         assert!(contains(&area, Point::new(5.0, 5.0)) && contains(&area, Point::new(35.0, 5.0)));
         assert!(!contains(&area, Point::new(20.0, 5.0)));
+    }
+
+    /// Art that a clipping path is too complex to cut has no area, since a part of it that the path hides
+    /// must not count as an overlap. An area too complex to measure stays one.
+    #[test]
+    fn art_that_cannot_be_cut_to_its_clip_group_has_no_area() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bars = (0..1100)
+            .map(|i| f64::from(i) * 0.5)
+            .flat_map(|at| [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)])
+            .flat_map(|r| shapes::rectangle(r).subpaths)
+            .collect();
+        let bars = PathData::new(bars);
+        let clip = Node::path(NodeId(1), bars.clone(), Appearance::default());
+        let group = Node::new(NodeId(9), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(bar(2, 0.0, 60.0))], clip: true });
+        assert!(painted_area(&Document::new(100.0, 100.0).symbol_boxes(), &group).is_none());
+        assert!(nonempty(bars.clone()) == Some(bars));
     }
 
     #[test]

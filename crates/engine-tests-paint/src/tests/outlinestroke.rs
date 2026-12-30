@@ -688,15 +688,16 @@ fn flatten_transparency_skips_outline_failure_at_zero_object_opacity() {
     assert_eq!(error.to_string(), "Outline Stroke: the stroke is too complex to outline", "at 50%");
     s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 0})).unwrap();
 
-    s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
-
-    assert_flattened_to_nothing(&s, id);
+    assert_flattening_keeps_unseen(&mut s, id);
 }
 
-/// Flattening took the object `id`, which showed nothing, out of the document of `s`, and the page
-/// still shows nothing.
-fn assert_flattened_to_nothing(s: &Session, id: NodeId) {
-    assert!(s.doc().unwrap().doc.node(id).is_none(), "the object was flattened");
+/// Flatten Transparency keeps the object `id`, which draws nothing, as it is, and the page shows nothing.
+fn assert_flattening_keeps_unseen(s: &mut Session, id: NodeId) {
+    let before = s.doc().unwrap().doc.node(id).unwrap().clone();
+
+    s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+
+    assert_eq!(s.doc().unwrap().doc.node(id), Some(&before));
     assert!(render(s).pixels == vec![255; 400 * 300 * 4], "the page stays white");
 }
 
@@ -712,9 +713,7 @@ fn flatten_transparency_skips_outline_failure_in_a_knockout_group_inside_a_zero_
     assert_eq!(error.to_string(), "Outline Stroke: the stroke is too complex to outline", "at 50%");
     s.execute("transparency.set", &json!({"ids": [outer], "opacity": 0})).unwrap();
 
-    s.execute("object.flattenTransparency", &json!({"ids": [outer]})).unwrap();
-
-    assert_flattened_to_nothing(&s, NodeId(outer));
+    assert_flattening_keeps_unseen(&mut s, NodeId(outer));
 }
 
 #[test]
@@ -767,6 +766,35 @@ fn flatten_transparency_keeps_a_hidden_path_with_a_complex_stroke() {
         assert!(out["vector"].as_u64().unwrap() > 0);
         assert_eq!(s.doc().unwrap().doc.node(id), Some(&node));
     }
+}
+
+/// With every stroke outlined, a path at 0% opacity in a kept group stays as it is when its stroke cannot be
+/// outlined, and the stroke of the path that shows beside it becomes an outline.
+#[test]
+fn flatten_transparency_outlines_the_strokes_beside_a_kept_path_at_zero_opacity() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 0})).unwrap();
+    let visible = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [visible], "color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [visible], "weight": 4})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, visible]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let node = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let before = render(&s);
+    assert_eq!(before.pixel(40, 20), [0, 0, 0, 255], "the stroke shows");
+
+    let out = s.execute("object.flattenTransparency", &json!({"ids": [group], "strokesToOutlines": true})).unwrap();
+
+    assert_eq!(out["ids"], json!([group]), "the group is kept");
+    assert_eq!(differing(&before, &render(&s), 8), 0, "the outline looks like the stroke");
+    assert_eq!(s.doc().unwrap().doc.node(id), Some(&node));
+    let mut stroked = vec![];
+    s.doc().unwrap().doc.node(NodeId(group)).unwrap().walk(&mut |n| {
+        if n.appearance.stroke().is_some_and(|stroke| !stroke.paint.is_none()) {
+            stroked.push(n.id);
+        }
+    });
+    assert_eq!(stroked, [id], "the other stroke is an outline");
 }
 
 #[test]

@@ -1102,7 +1102,8 @@ impl DocState {
     fn measure_art_to_fit(&self, indices: &[usize]) -> bool {
         let art = self.doc.without_template_sublayers();
         let unlocked = indices.iter().filter_map(|i| art.artboards.get(*i)).filter(|a| !a.locked);
-        vectorcraft_render::encode::has_art_on_any(&art, unlocked.map(|a| a.rect))
+        let mut rects = unlocked.map(|a| a.rect).peekable();
+        rects.peek().is_some() && vectorcraft_render::encode::has_art_on_any(&vectorcraft_render::encode::sized_document(&art), rects)
     }
     /// The bounds Fit to Selected Art fits an artboard to: those of the selected objects
     /// ([`objects_art_bounds`]). `None` when they have none.

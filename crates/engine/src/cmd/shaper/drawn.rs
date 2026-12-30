@@ -2,9 +2,10 @@
 //! path bounds faces like the path's own outline, but no stroke runs along it.
 use std::collections::BTreeSet;
 
-use craft_geom::{CubicBez, Line, ParamCurve as _, PathData, Point, Rect, Shape as _, SubPath};
+use craft_geom::{Affine, CubicBez, Line, ParamCurve as _, PathData, Point, Rect, Shape as _, SubPath};
 use craft_pathops as po;
 use kurbo::ParamCurveNearest as _;
+use vectorcraft_doc::path_outline;
 
 /// How far, in points, an edge can lie from an outline and still follow it: five times the 0.01 points
 /// that the planar map works to.
@@ -108,7 +109,7 @@ impl Drawn {
     /// the edge is cut at the `ends` it passes.
     fn parts(&self, front: usize, edge: &SubPath, ends: &[Point], pieces: &[Vec<&PathData>]) -> Vec<(Option<usize>, SubPath)> {
         let mut cut = edge.clone();
-        let area = edge.anchors.control_bounds().map(|bounds| bounds.inflate(SNAP, SNAP));
+        let area = path_outline::subpath_control_bounds(edge, Affine::IDENTITY).map(|bounds| bounds.inflate(SNAP, SNAP));
         for end in ends.iter().filter(|end| area.is_some_and(|area| area.contains(**end))) {
             add_anchor(&mut cut, *end);
         }
@@ -137,7 +138,8 @@ impl Drawn {
         self.0.iter().zip(pieces).take(front).rposition(|(outline, paths)| {
             outline.drawn_along(&points)
                 && !paths.iter().any(|path| {
-                    path.control_bounds().is_some_and(|bounds| bounds.inflate(SNAP, SNAP).contains_rect(samples)) && follows(path, &points)
+                    path_outline::control_bounds(path).is_some_and(|bounds| bounds.inflate(SNAP, SNAP).contains_rect(samples))
+                        && follows(path, &points)
                 })
         })
     }

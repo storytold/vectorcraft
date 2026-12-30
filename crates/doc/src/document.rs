@@ -475,6 +475,11 @@ impl Document {
         self.next_id
     }
 
+    /// How many ids are left to give out.
+    pub fn ids_left(&self) -> u64 {
+        MAX_NEXT_ID.saturating_sub(self.next_id)
+    }
+
     /// Makes the next id at least `id`, so ids below it are not given out again.
     pub fn raise_next_id(&mut self, id: u64) {
         self.next_id = self.next_id.max(id);

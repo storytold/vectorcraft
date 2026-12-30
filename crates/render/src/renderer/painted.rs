@@ -267,9 +267,9 @@ impl Renderer {
         let outline = effects::clip_outline_for_output(&effects::without_carried_marks(&group));
         let region = match (outline, effects::clip_outline(cell)) {
             (Some(outline), Some(cell)) => effects::intersect_regions(&[outline, cell]),
-            _ => BezPath::new(),
+            _ => (BezPath::new(), FillRule::NonZero),
         };
-        Some(outline_node(art, (region, FillRule::NonZero)))
+        Some(outline_node(art, region))
     }
 
     /// The outline of member `art` as one path, when effects draw it as art of its own and it holds what

@@ -175,7 +175,7 @@ fn drawn_parts<'a>(n: &'a Node, fills: &mut Vec<Drawn<'a>>, strokes: &mut Vec<Dr
         AppearanceItem::Fill(f) => !f.effects.is_empty(),
         AppearanceItem::Stroke(s) => !s.effects.is_empty(),
     });
-    if !n.visible || effects || !n.appearance.effects.is_empty() || *n.extras() != Default::default() {
+    if !n.visible || effects || !n.appearance.effects.is_empty() || !n.extras().only_ports() {
         return None;
     }
     let (mut fill, mut stroke) = (false, false);
@@ -961,9 +961,14 @@ mod tests {
         assert!(drawn_parts(&reversed, &mut vec![], &mut vec![]).is_none());
 
         let ordered = node(vec![fill, stroke, AppearanceItem::Fill(hidden)]);
-        let (mut fills, mut strokes) = (vec![], vec![]);
-        assert!(drawn_parts(&ordered, &mut fills, &mut strokes).is_some());
-        assert_eq!((fills.len(), strokes.len()), (1, 1));
+        // Scaling a path sets the axes of its connector ports, which draw nothing.
+        let mut scaled = ordered.clone();
+        scaled.transform(kurbo::Affine::scale(2.0), false);
+        for art in [ordered, scaled] {
+            let (mut fills, mut strokes) = (vec![], vec![]);
+            assert!(drawn_parts(&art, &mut fills, &mut strokes).is_some());
+            assert_eq!((fills.len(), strokes.len()), (1, 1));
+        }
     }
 
     #[test]

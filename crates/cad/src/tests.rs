@@ -2794,6 +2794,27 @@ fn what_a_path_without_an_outline_clips_is_left_out() {
     }
 }
 
+/// The strokes of two rectangles that clip by their overlap are written when they overlap. Apart they clip
+/// to nothing, and their strokes are left out, whether the drawing is cropped or not.
+#[test]
+fn strokes_of_clipping_pieces_apart_are_left_out() {
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    for (second, overlap) in [(20.0, true), (50.0, false)] {
+        let d = doc_with(|d| {
+            let parts =
+                [10.0, second].map(|x| Arc::new(path(d, shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0)), Paint::None, blue.clone(), 2.0)));
+            let mut clip = Node::group(d.alloc_id(), parts.to_vec());
+            clip.extras_mut().clip_pieces = true;
+            clip.extras_mut().clip_intersect = true;
+            vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip)], clip: true })]
+        });
+        for crop in [true, false] {
+            let out = export(&d, &DxfOptions { crop, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), overlap, "second from {second}, crop={crop}: {:?}", kinds(&out));
+        }
+    }
+}
+
 /// An open clipping path of three points on the region clips a rectangle. With the points on one
 /// line the path encloses no area, and the rectangle is left out without the note about clipping
 /// masks, whether the drawing is cropped or not. With a bend it is written.

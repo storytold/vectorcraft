@@ -154,6 +154,15 @@ impl UpdateJob {
         }
     }
 
+    /// Leaves out the objects that `keep` does not accept, of those the call names.
+    #[must_use]
+    pub fn only(mut self, keep: impl Fn(u64) -> bool) -> Self {
+        if let Some(ids) = &mut self.ids {
+            ids.retain(|id| keep(id.0));
+        }
+        self
+    }
+
     /// Finds, reads and decodes the files. The command reports those that are missing.
     pub fn read(self) -> Result<UpdateRead> {
         let Self { ids, links, doc, paths, policies } = self;
@@ -191,6 +200,12 @@ impl UpdateRead {
         self.links.as_ref()
     }
 
+    /// Whether the call still updates something in `st`: it names no objects, or one of those it named
+    /// still has its link.
+    pub fn has_targets(&self, st: &crate::DocState) -> bool {
+        self.links.as_ref().is_none_or(|links| !links.left_in(st).is_empty())
+    }
+
     /// Whether the files were looked for and read as a call for objects `ids` in the document of `st`
     /// does now, whose policies are `policies`.
     pub(super) fn follows(&self, st: &crate::DocState, policies: &fileio::ImagePolicies, ids: Option<&[NodeId]>) -> bool {
@@ -217,7 +232,13 @@ impl UpdateRead {
     /// A job for reads that no longer match the document's links, color settings, or link base.
     /// For explicit ids, it keeps only objects that still have their links. No file lookup runs here.
     pub fn again(&self, st: &crate::DocState) -> Option<UpdateJob> {
-        let ids = self.links.as_ref().map(|links| links.left_in(st));
+        self.again_except(st, &BTreeSet::new())
+    }
+
+    /// [`Self::again`] without the objects of `left_out`, when the call named its objects.
+    pub fn again_except(&self, st: &crate::DocState, left_out: &BTreeSet<u64>) -> Option<UpdateJob> {
+        let left = |links: &EmbedLinks| links.left_in(st).into_iter().filter(|id| !left_out.contains(&id.0)).collect::<Vec<_>>();
+        let ids = self.links.as_ref().map(left);
         if ids.as_ref().is_some_and(Vec::is_empty) {
             return None;
         }

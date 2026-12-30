@@ -76,6 +76,8 @@ pub(crate) struct WebExport {
     optimized: Option<Value>,
     /// The engine's `colorTable` value: the edits the colour table's buttons made.
     table: Value,
+    /// The color tables of the presets the dialog lists, by name, as they were when it got the list.
+    preset_tables: Vec<(String, Value)>,
     /// The art ([`art_key`]) at the last pass.
     art: Option<String>,
     /// The sizes of the slice files for the panes.
@@ -339,9 +341,11 @@ fn remembered(app: &VectorcraftApp) -> WebSettings {
     s
 }
 
-/// The saved presets and the built-in ones as the dialog lists them; the built-in ones come first.
-fn dialog_presets(app: &VectorcraftApp) -> Vec<WebPreset> {
+/// The saved presets and the built-in ones as the dialog lists them; the built-in ones come first. Their color tables,
+/// which the dialog's presets lack, are kept beside them ([`WebExport::preset_tables`]).
+fn dialog_presets(app: &mut VectorcraftApp) -> Vec<WebPreset> {
     let all = app.session.web_presets();
+    app.web_export.preset_tables = all.iter().map(|p| (p.name.clone(), serde_json::to_value(&p.settings.color_table).unwrap_or_default())).collect();
     let built_in = all.len().saturating_sub(app.session.prefs.web_export_presets.len());
     all.iter()
         .enumerate()
@@ -530,6 +534,13 @@ pub(super) fn optimized_result<'a>(optimized: &'a Option<Value>, art: &str) -> O
     optimized.as_ref().filter(|r| r["art"] == json!(art))
 }
 
+/// Drops the Optimize to File Size result, if there is one, here and in the dialog's result line.
+fn forget_optimized(app: &mut VectorcraftApp, host: &craft::ui::shell::WindowDialogs) {
+    if app.web_export.optimized.take().is_some() {
+        on_dialog(host, HostedSaveForWeb::forget_optimized);
+    }
+}
+
 /// The active document, its revision, selected objects, slices, targeted layer slice, [`Look`] and the
 /// fonts now, while it can't be laid out in them, for an Optimize to File Size result and the panes'
 /// refresh. The selection decides the slices Save writes with `slices: selected` and the slice Current
@@ -672,9 +683,16 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         output_settings::open(app, asked.id);
     }
     if let Some(reason) = document_problem(app) {
-        let restore = asked.tables.iter().any(|event| matches!(event.edit, ColorTableEdit::Restore));
+        let restore = asked.tables.iter().any(|event| replaces_table(&event.edit));
         if restore {
-            color_table::restore(&mut app.web_export.table);
+            let before = app.web_export.table.clone();
+            replace_table(app, &asked.tables);
+            if app.web_export.table != before {
+                forget_optimized(app, &host);
+                if asked.tables.iter().any(|event| matches!(event.edit, ColorTableEdit::Preset(_))) {
+                    clear_color_selection(ctx, &host, asked.id);
+                }
+            }
             let marks = color_table::marks(&app.web_export.table);
             on_dialog(&host, |dialog| dialog.set_marks(marks));
         }
@@ -682,7 +700,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             || asked.browser
             || asked.optimize_open
             || asked.optimize.is_some()
-            || asked.tables.iter().any(|event| !matches!(event.edit, ColorTableEdit::Restore));
+            || asked.tables.iter().any(|event| !replaces_table(&event.edit));
         update_presets(app, &host, asked.presets, restore);
         if requested {
             on_dialog(&host, HostedSaveForWeb::cancel_requests);
@@ -695,12 +713,15 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let page_view = app.session.last_web_settings().output_settings.page_view;
     let page_changed = std::mem::replace(&mut app.web_export.page_view, page_view) != page_view;
     // The page view decides which images a save writes, so a result measured for another one no longer holds.
-    if app.web_export.optimized.is_some() && (page_changed || optimized_result(&app.web_export.optimized, &art).is_none()) {
-        on_dialog(&host, HostedSaveForWeb::forget_optimized);
-        app.web_export.optimized = None;
+    if page_changed || optimized_result(&app.web_export.optimized, &art).is_none() {
+        forget_optimized(app, &host);
     }
     if !asked.tables.is_empty() {
+        let before = app.web_export.table.clone();
         edit_table(app, ctx, &host, &asked);
+        if app.web_export.table != before {
+            forget_optimized(app, &host);
+        }
     }
     let marks = color_table::marks(&app.web_export.table);
     on_dialog(&host, |d| d.set_marks(marks));
@@ -797,23 +818,80 @@ fn answer_original(app: &mut VectorcraftApp, ctx: &egui::Context, host: &craft::
     }
 }
 
-/// Applies the colour table edits the dialog filed. A Delete clears the dialog's colour selection.
-fn edit_table(app: &mut VectorcraftApp, ctx: &egui::Context, host: &craft::ui::shell::WindowDialogs, asked: &Asked) {
-    let shown = match shown_colors(app, &asked.options) {
-        Ok(shown) => shown,
-        Err(e) => return app.status(e),
-    };
-    let mut deleted = false;
-    for event in &asked.tables {
-        match color_table::apply(&mut app.web_export.table, &event.edit, &event.colors, &shown) {
-            Ok(()) => deleted |= matches!(event.edit, ColorTableEdit::Delete),
-            Err(e) => app.status(e),
+/// Whether `edit` replaces the color table whatever the document shows: Restore Generated Table and a picked preset.
+fn replaces_table(edit: &ColorTableEdit) -> bool {
+    matches!(edit, ColorTableEdit::Restore | ColorTableEdit::Preset(_))
+}
+
+/// Applies the `events` that [`replaces_table`] names, in order. A preset's table takes the place of the whole table.
+fn replace_table(app: &mut VectorcraftApp, events: &[ColorTableEvent]) {
+    for event in events {
+        match &event.edit {
+            ColorTableEdit::Restore => color_table::restore(&mut app.web_export.table),
+            ColorTableEdit::Preset(name) => {
+                if let Some((_, table)) = app.web_export.preset_tables.iter().find(|(listed, _)| listed == name) {
+                    app.web_export.table = table.clone();
+                }
+            }
+            _ => {}
         }
     }
-    if deleted {
-        let id = asked.id;
-        host.with(|h| h.set_json_field(ctx, id, "colorSelection", json!([])).ok());
+}
+
+/// Applies the color table edits the dialog filed. A Delete, and a preset with another table, clear the dialog's color
+/// selection, which names cells by their place.
+fn edit_table(app: &mut VectorcraftApp, ctx: &egui::Context, host: &craft::ui::shell::WindowDialogs, asked: &Asked) {
+    let applied = apply_table_events(app, &asked.options, &asked.tables);
+    if applied.moves_cells {
+        clear_color_selection(ctx, host, asked.id);
     }
+    if let Some(reason) = applied.refused {
+        app.status(reason);
+    }
+}
+
+/// Selects no cell of the color table in the dialog `id`.
+fn clear_color_selection(ctx: &egui::Context, host: &craft::ui::shell::WindowDialogs, id: DialogId) {
+    host.with(|h| h.set_json_field(ctx, id, "colorSelection", json!([])).ok());
+}
+
+/// What [`apply_table_events`] did.
+#[derive(Default)]
+struct AppliedEdits {
+    /// Whether a color was deleted or a preset brought another table.
+    moves_cells: bool,
+    /// Why the last refused edit was refused.
+    refused: Option<String>,
+}
+
+/// Applies `events` in order to the color table of a dialog with `options`. An edit of selected colors reads the
+/// palette that the table shows once the last event before it that [`replaces_table`] names has been applied. A refused
+/// edit does not stop the ones after it.
+fn apply_table_events(app: &mut VectorcraftApp, options: &SaveForWebOptions, events: &[ColorTableEvent]) -> AppliedEdits {
+    let mut shown: Option<Vec<[u8; 3]>> = None;
+    let mut applied = AppliedEdits::default();
+    for event in events {
+        if replaces_table(&event.edit) {
+            let before = app.web_export.table.clone();
+            replace_table(app, std::slice::from_ref(event));
+            applied.moves_cells |= matches!(event.edit, ColorTableEdit::Preset(_)) && app.web_export.table != before;
+            shown = None;
+            continue;
+        }
+        let colors = match shown.take().map_or_else(|| shown_colors(app, options), Ok) {
+            Ok(colors) => colors,
+            Err(e) => {
+                applied.refused = Some(e);
+                continue;
+            }
+        };
+        match color_table::apply(&mut app.web_export.table, &event.edit, &event.colors, &colors) {
+            Ok(()) => applied.moves_cells |= matches!(event.edit, ColorTableEdit::Delete),
+            Err(e) => applied.refused = Some(e),
+        }
+        shown = Some(colors);
+    }
+    applied
 }
 
 /// The source colours of the palette the dialog's settings `options` show, with the table as it stands.
@@ -843,9 +921,13 @@ pub(crate) fn take_palette_pick(app: &mut VectorcraftApp, parent: DialogId, key:
         [r, g, b]
     };
     let edit = ColorTableEdit::Shift(rgb(to));
+    let before = app.web_export.table.clone();
     let shifted = shown_colors(app, &options).and_then(|shown| color_table::apply(&mut app.web_export.table, &edit, &[rgb(from)], &shown));
     if let Err(e) = shifted {
         app.status(e);
+    }
+    if app.web_export.table != before {
+        forget_optimized(app, &host);
     }
     true
 }
@@ -1001,7 +1083,10 @@ fn ask_path(app: &mut VectorcraftApp, host: &craft::ui::shell::WindowDialogs, id
 
 /// Gives the dialog `id` the path its request `key` asked for.
 fn answer_path(app: &mut VectorcraftApp, id: DialogId, key: &str, path: PathBuf) {
-    let approved = !io::is_web(app) && path.to_str().is_some_and(|path| app.services.exists.as_ref().is_some_and(|exists| exists(path)));
+    // The panel asked about a file that was there when it closed.
+    let approved = !io::is_web(app)
+        && !app.file_asks.unasked()
+        && path.to_str().is_some_and(|path| app.services.exists.as_ref().is_some_and(|exists| exists(path)));
     app.web_export.panel = Some((path.clone(), approved));
     if let Some(host) = app.dialogs() {
         app.web_export.answered = host.with(|h| h.get_mut_by_id::<HostedSaveForWeb>(id).map(|d| d.answer_path(key, path))).is_some();
@@ -1017,9 +1102,16 @@ fn finish(app: &mut VectorcraftApp, result: SaveForWebResult) {
 }
 
 /// The settings are remembered, and with a path the files are written. Failures show in the status line; the dialog has
-/// closed.
+/// closed. A refused color table edit is one of them: nothing is remembered or written without it.
 fn finish_in_scope(app: &mut VectorcraftApp, result: SaveForWebResult) {
-    let problem = document_problem(app).filter(|_| result.path.is_some());
+    let mut problem = document_problem(app).map(str::to_owned);
+    // The edits that no pass took before the dialog closed. The other document has none of the selected colors.
+    if problem.is_some() {
+        replace_table(app, &result.table_events);
+        problem = problem.filter(|_| result.path.is_some());
+    } else {
+        problem = apply_table_events(app, &result.options, &result.table_events).refused;
+    }
     let table = std::mem::take(&mut app.web_export.table);
     let panel = app.web_export.panel.take();
     app.web_export = WebExport::default();

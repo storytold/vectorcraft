@@ -183,16 +183,42 @@ fn to_objects(clip: &Clipboard) -> Payload {
     to_objects_with_limit(clip, usize::MAX).unwrap()
 }
 
-/// The copy as a craft-objects payload, `None` when its stored images are over `offer_limit` bytes or
-/// it would hold the opacity masks that the objects share too many times
-/// ([`Clipboard::check_document_masks`]).
-pub(super) fn to_objects_with_limit(clip: &Clipboard, offer_limit: usize) -> Option<Payload> {
-    clip.check_document_masks().ok()?;
+/// [`payload_or_note`]'s payload.
+#[cfg(test)]
+fn to_objects_with_limit(clip: &Clipboard, offer_limit: usize) -> Option<Payload> {
+    payload_or_note(clip, offer_limit).ok()
+}
+
+/// What Copy says when the art is more than this format or the clipboard takes.
+pub(super) const TOO_MUCH_FOR_OBJECTS: &str = "The art is too large to copy as objects for the other Craft apps: they paste a different format of it";
+/// What Copy says when an object that the format can't carry has no fallback either.
+pub(super) const NO_FALLBACK_FOR_OBJECTS: &str =
+    "The format that the Craft apps share can't show one of the objects: the other Craft apps paste a different format of the art";
+/// What Copy says when the encoder refuses the objects for a reason other than their size.
+const NOT_MADE_FOR_OBJECTS: &str = "The art could not be copied as objects for the other Craft apps: they paste a different format of it";
+
+/// What Copy says when the encoder refuses the objects with `e`. A bundle that can't be written is over one of the
+/// bundle's own limits.
+pub(super) fn encode_note(e: &craft_objects::Error) -> &'static str {
+    match e {
+        craft_objects::Error::Limit { .. } | craft_objects::Error::Bundle(_) => TOO_MUCH_FOR_OBJECTS,
+        _ => NOT_MADE_FOR_OBJECTS,
+    }
+}
+
+/// The copy as a craft-objects payload. The note a Copy gives instead when its stored images are over
+/// `offer_limit` bytes, its fallbacks draw too much symbol art, an object that needs a fallback has
+/// none, or it would hold the opacity masks that the objects share too many times
+/// ([`Clipboard::mask_note`]).
+pub(super) fn payload_or_note(clip: &Clipboard, offer_limit: usize) -> Result<Payload, String> {
+    if let Some(note) = clip.mask_note() {
+        return Err(note);
+    }
     // Another app draws the objects as their document does (VectorCraft's own copy keeps the fills).
     let drawn = clip.dont_fill_open_paths.then(|| clip.with_document(&clip.own_document().with_open_fills_hidden()));
     let writer = write::Writer::new(drawn.as_ref().unwrap_or(clip), offer_limit);
     let _profiles = vectorcraft_render::keep_cmyk_profiles();
-    vectorcraft_color::cms::with_active(writer.color_spaces(), || writer.payload())
+    vectorcraft_color::cms::with_active(writer.color_spaces(), || writer.payload()).map_err(String::from)
 }
 
 /// The engine snapshot a craft-objects payload pastes as, and what the paste drops or replaces:

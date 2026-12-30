@@ -311,6 +311,7 @@ fn preferences_body(p: &mut PreferencesProps<'_>, ui: &mut Ui) {
     tests::count_run();
     Field::new(tl!("Keyboard Increment")).show(ui, |ui, _| {
         // The engine's own range for the preference (`prefscmds.rs`): a larger value is an error.
+        // test-lint: allow untargeted-field a preference, which no selection changes
         let out = NumberField::length(tl!("Keyboard Increment"), Bind::given(Some(p.increment)), p.lengths).range(0.001..=1296.0).show(ui);
         for event in out.edit.events.iter() {
             p.picked.send(PreferencePick::Number("keyboardIncrement", event.clone()));
@@ -318,6 +319,7 @@ fn preferences_body(p: &mut PreferencesProps<'_>, ui: &mut Ui) {
     });
     Field::new(tl!("Constrain Angle")).show(ui, |ui, _| {
         // The engine's own range for the preference, and the decimals its Preferences row commits.
+        // test-lint: allow untargeted-field a preference, which no selection changes
         let field = NumberField::new(tl!("Constrain Angle"), Bind::given(Some(p.angle)))
             .unit_kind(UnitKind::Degrees)
             .range(-360.0..=360.0)

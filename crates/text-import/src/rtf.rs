@@ -1187,7 +1187,6 @@ impl Reader {
             "ftnalt" => {
                 if let Some(note) = self.note.as_mut().filter(|n| n.number.is_none()) {
                     note.kind = 1;
-                    self.lists.in_endnote();
                 }
             }
             "chftn" => self.note_mark(),

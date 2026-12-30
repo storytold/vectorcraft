@@ -320,6 +320,21 @@ fn each_check_finds_and_fixes_its_issue_and_leaves_clean_art_alone() {
     }
 }
 
+/// Filled Open Paths closes a path along the line its fill ends at, also when its end anchors have
+/// handles on the side away from it, so the fill looks the same.
+#[test]
+fn closing_a_filled_open_path_keeps_the_area_of_its_fill() {
+    let mut s = session();
+    let anchors = vec![json!({"x": 10, "y": 150, "in": [-70, 240]}), json!({"x": 50, "y": 150}), json!({"x": 50, "y": 190, "out": [-40, 280]})];
+    let id = path(&mut s, anchors.into(), false);
+    change(&mut s, id, |n| n.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 1.0).into());
+    let fixed = s.execute("addon.cleanup.fix", &json!({"kinds": ["filledOpenPaths"], "scope": "document"})).unwrap();
+    assert_eq!(fixed["fixed"]["filledOpenPaths"], 1, "{fixed}");
+    let closed = node(&s, id).unwrap().path_data().unwrap().subpaths[0].clone();
+    assert!(closed.closed && closed.segment_is_line(2), "{closed:?}");
+    assert!((closed.area().abs() - 800.0).abs() < 1e-9, "{}", closed.area());
+}
+
 /// With Don't Fill Open Paths on, a fill that is not drawn is no issue, and closing the path would
 /// make it draw. The path stays in the document, since it keeps the fill.
 #[test]

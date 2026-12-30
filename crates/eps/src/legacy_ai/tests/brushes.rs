@@ -1,15 +1,16 @@
 //! Brushed strokes in the art a version 7 file writes: that of live objects, pattern tiles and
 //! placed files. [`write`] compares the page each file prints with the canvas.
 
+use vectorcraft_color::BlendMode;
 use vectorcraft_doc::live::EnvelopeKind;
 use vectorcraft_doc::pattern::{PatternDef, RepeatKind, TileType, pattern_paint};
-use vectorcraft_doc::{Document, Node, NodeKind, RepeatSpec, Symbol};
+use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, RepeatSpec, StrokeLayer, Symbol};
 
 use super::{
-    Affine, Arc, DEEP_ART, HiddenObjects, LegacyAiOptions, MAX_NEST, Paint, RASTER_FX, Rect, STROKES, Writer, export_legacy_ai, red, shape, shapes,
-    write,
+    Affine, Arc, DEEP_ART, HiddenObjects, LegacyAiOptions, MAX_NEST, Paint, RASTER_FX, Rect, STROKES, TILES_KNOCK_OUT, Writer, export_legacy_ai, red,
+    shape, shapes, write,
 };
-use crate::brush_samples::{brushed, place, put, with_nibs};
+use crate::brush_samples::{brushed, place, placed, put, with_nibs};
 
 /// The live objects that [`live`] makes.
 const LIVE: [&str; 3] = ["envelope", "blend", "repeat"];
@@ -281,6 +282,169 @@ fn the_symbols_in_brush_art_count_as_their_own_art() {
         assert!(!w.warnings.iter().any(|w| w == DEEP_ART), "{what}");
         // The room is what is left once the art of the symbols is written.
         assert_eq!(room - w.brush_room >= 200, !outlined, "{what}");
+    }
+}
+
+/// Instance of the symbol `name` where its art is.
+fn instance(name: &str) -> Node {
+    Node::new(vectorcraft_doc::NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })
+}
+
+/// An envelope that bends `content` and the pattern tiles in it.
+fn bent(content: Vec<Arc<Node>>) -> Node {
+    let envelope = NodeKind::Envelope {
+        content,
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        fidelity: 100.0,
+        editing: false,
+        options: vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() },
+        frame: Box::new(Affine::IDENTITY),
+    };
+    Node::new(vectorcraft_doc::NodeId(0), envelope)
+}
+
+/// Brush art for `doc` as `case` says: the art of its symbols is blue and its other art red. A placed
+/// file in it has the key `key`.
+fn stamp(doc: &mut Document, case: &str, key: &str) -> Node {
+    let area = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let square = shape(doc, shapes::rectangle(area), red(), Paint::None);
+    let blue = shape(doc, shapes::rectangle(area), Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0)), Paint::None);
+    let both = |other: Node| vec![Arc::new(square.clone()), Arc::new(other)];
+    let symbol = |name: &str, art: Node| Symbol { dynamic: false, name: name.into(), art: Arc::new(art) };
+    doc.symbols.push(symbol("Square", blue.clone()));
+    match case {
+        "symbol" => instance("Square"),
+        "mesh in a symbol" => {
+            let at = |u, v| craft_geom::Point::new(10.0 * u, 10.0 * v);
+            let mesh = vectorcraft_doc::live::GradientMesh::from_surface(1, 1, &at, &|_, _| vectorcraft_color::Color::rgb(0.0, 0.0, 1.0));
+            doc.symbols.push(symbol("Mesh", Node::new(vectorcraft_doc::NodeId(0), NodeKind::Mesh(mesh))));
+            instance("Mesh")
+        }
+        "repeated symbol" => Node::new(vectorcraft_doc::NodeId(0), NodeKind::Repeat(RepeatSpec::grid(both(instance("Square")), 5.0, 5.0))),
+        "hidden symbol" => {
+            let mut hidden = instance("Square");
+            hidden.visible = false;
+            Node::group(vectorcraft_doc::NodeId(0), both(hidden))
+        }
+        "bent symbol" => bent(both(instance("Square"))),
+        "file" => placed(doc, with_nibs(&[]), vec![square], key),
+        "file in a symbol" => {
+            let file = placed(doc, with_nibs(&[]), vec![square], key);
+            doc.symbols.push(symbol("File", file));
+            instance("File")
+        }
+        "symbol in a file" => {
+            let mut source = with_nibs(&[]);
+            source.symbols.push(symbol("Own", blue));
+            placed(doc, source, vec![instance("Own")], key)
+        }
+        "tile" | "tile and symbol" | "bent tile" => {
+            let art = if case == "tile" { both(instance("Square")) } else { vec![Arc::new(square)] };
+            doc.patterns.push(PatternDef { tile: area, ..PatternDef::new("Squares", art) });
+            let filled = shape(doc, shapes::rectangle(area), pattern_paint("Squares"), Paint::None);
+            match case {
+                "tile" => filled,
+                "bent tile" => bent(vec![Arc::new(filled)]),
+                _ => Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(filled), Arc::new(instance("Square"))]),
+            }
+        }
+        other => panic!("no brush art {other}"),
+    }
+}
+
+/// Whether a filled path is on a visible layer, its color (blue, or else red) and whether its fill
+/// overprints.
+type Fill = (bool, &'static str, bool);
+
+/// The filled paths in the version 7 file of `doc`, every combination once and in order.
+fn fill_overprints(doc: &Document) -> Vec<Fill> {
+    let out = export_legacy_ai(doc, &LegacyAiOptions::default()).unwrap();
+    let mut found = vec![];
+    for layer in &crate::import(&out.bytes).unwrap().document.layers {
+        layer.walk(&mut |n: &Node| {
+            if matches!(n.kind, NodeKind::Path { clipping: false, .. })
+                && let Some(fill) = n.appearance.fill()
+                && let Some(color) = fill.paint.color()
+            {
+                let [red, _, blue] = vectorcraft_color::cms::active().display_rgb(&color);
+                found.push((layer.visible, if blue > red { "blue" } else { "red" }, fill.overprint));
+            }
+        });
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The art of an overprinting stroke's brush overprints also where a symbol or a placed file holds it,
+/// one in the other, in a live object or as a mesh too, and where a hidden symbol in it is written on the
+/// hidden layer. The tiles of a pattern in the art overprint as those of an overprinting fill do: not when
+/// they hold a symbol, whose art could blend. A stroke that knocks out, or in a blending mode, leaves the
+/// art as it is.
+#[test]
+fn the_symbols_and_placed_files_in_brush_art_overprint_with_their_stroke() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    // The fills of each case, in order, with whether they follow the stroke in place of the overprint.
+    let cases: [(&str, &[Fill]); _] = [
+        ("symbol", &[(true, "blue", true)]),
+        ("hidden symbol", &[(false, "blue", true), (true, "red", true)]),
+        ("bent symbol", &[(true, "blue", true), (true, "red", true)]),
+        ("repeated symbol", &[(true, "blue", true), (true, "red", true)]),
+        ("mesh in a symbol", &[(true, "blue", true)]),
+        ("file", &[(true, "red", true)]),
+        ("file in a symbol", &[(true, "red", true)]),
+        ("symbol in a file", &[(true, "blue", true)]),
+        ("tile", &[(true, "blue", false), (true, "red", false)]),
+        ("tile and symbol", &[(true, "blue", true), (true, "red", true)]),
+        ("bent tile", &[(true, "red", false)]),
+    ];
+    for (case, fills) in cases {
+        for (overprint, blend) in [(true, BlendMode::Normal), (false, BlendMode::Normal), (true, BlendMode::Multiply)] {
+            let mut doc = with_nibs(&[]);
+            let art = stamp(&mut doc, case, &format!("legacy-ai-stamps-{case}-{overprint}-{blend:?}"));
+            let scatter = Scatter { art, spacing: (50.0, 50.0), colorization: Colorization::None, ..Default::default() };
+            vectorcraft_brush::store(&mut doc, &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(scatter) }]);
+            let mut node = brushed(&mut doc, "Stamps", 20.0);
+            let stroke = node.appearance.stroke_mut().unwrap();
+            (stroke.overprint, stroke.blend) = (overprint, blend);
+            put(&mut doc, node);
+            let marked = overprint && blend == BlendMode::Normal;
+            let expected: Vec<_> = fills.iter().map(|&(visible, color, follows)| (visible, color, follows && marked)).collect();
+            assert_eq!(fill_overprints(&doc), expected, "{case}, overprint {overprint}, {blend:?}");
+        }
+    }
+}
+
+/// Pattern tiles overprint with their fill or stroke in Normal mode. Overlapping colors in a tile can knock out.
+#[test]
+fn tiles_overprint_with_their_fill() {
+    let normal = BlendMode::Normal;
+    for (at, stroke, overprint, blend, blue_overprints, red_overprints) in [
+        (20.0, false, true, normal, true, true),
+        (20.0, false, false, normal, false, false),
+        (5.0, false, true, normal, false, true),
+        (20.0, true, true, normal, true, true),
+        (20.0, true, true, BlendMode::Multiply, false, false),
+    ] {
+        let mut doc = with_nibs(&[]);
+        let red_square = shape(&mut doc, shapes::rectangle(Rect::new(2.0, 2.0, 12.0, 12.0)), red(), Paint::None);
+        let blue = Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0));
+        let blue_square = shape(&mut doc, shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0)), blue, Paint::None);
+        let tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+        doc.patterns.push(PatternDef { tile, ..PatternDef::new("Squares", vec![Arc::new(red_square), Arc::new(blue_square)]) });
+        let paint = pattern_paint("Squares");
+        let item = if stroke {
+            AppearanceItem::Stroke(StrokeLayer { overprint, blend, ..StrokeLayer::new(paint, 40.0) })
+        } else {
+            AppearanceItem::Fill(FillLayer { overprint, blend, ..FillLayer::new(paint) })
+        };
+        let mut n = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 100.0)), Paint::None, Paint::None);
+        n.appearance.items = vec![item];
+        put(&mut doc, n);
+        let what = format!("blue at {at}, stroke {stroke}, overprint {overprint}, {blend:?}");
+        assert_eq!(fill_overprints(&doc), [(true, "blue", blue_overprints), (true, "red", red_overprints)], "{what}");
+        let warnings = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap().warnings;
+        assert_eq!(warnings.contains(&TILES_KNOCK_OUT.to_owned()), blue_overprints != red_overprints, "{what}: {warnings:?}");
     }
 }
 

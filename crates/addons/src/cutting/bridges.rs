@@ -129,7 +129,7 @@ impl<'a> CutPaint<'a> {
                     }
                 } else if !exported_stops_paint(&exported, low, high) {
                     Self::Absent
-                } else if g.gradient.kind == GradientKind::Radial && g.geom.is_some_and(|geom| geom.aspect < SVG_MIN_ASPECT) {
+                } else if g.gradient.kind == GradientKind::Radial && g.geom.is_some_and(|geom| geom.aspect.abs() < SVG_MIN_ASPECT) {
                     Self::Unverified
                 } else if gradient_has_transparency(g) || exported.iter().any(|&(_, opacity)| opacity <= 0.0) {
                     Self::Gradient { paint: g, follows_cut }
@@ -934,8 +934,8 @@ struct Band {
 /// SVG rounds can give `point`, with the stop offsets and opacities SVG writes. `None` when the
 /// vector is degenerate, the parameters are not finite, or they can span half a run of a repeat.
 fn gradient_band(g: &GradientPaint, point: Point) -> Option<Band> {
-    let geom = g.geom?;
     let kind = g.gradient.kind;
+    let geom = g.geom?.drawn_as(kind);
     let (spread, runs) = g.gradient.painted_spread();
     let runs = f64::from(runs);
     let length = geom.length();
@@ -1849,6 +1849,28 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(check_hpgl_bridges(&open), Err(CUT_BELOW_HPGL_STEP));
+    }
+
+    /// A radial gradient with a negative aspect ratio, which a file can hold, is checked as the ellipse
+    /// it draws: clear inside half its radius of 100 pt along the vector and 50 pt across it.
+    #[test]
+    fn a_negative_radial_aspect_is_checked_as_its_size() {
+        use vectorcraft_color::{GradientGeom, GradientStop};
+        let radial = |aspect: f64| {
+            let stop = |offset, opacity| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) };
+            let mut g = GradientPaint::new(Gradient::new(GradientKind::Radial, vec![stop(0.0, 0.0), stop(0.4, 0.0), stop(0.6, 1.0), stop(1.0, 1.0)]));
+            g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect, focal: None });
+            g
+        };
+        let band = |y: f64| gradient_band(&radial(-0.5), Point::new(0.0, y)).map(|band| (band.clear, band.painted));
+        assert_eq!([band(10.0), band(45.0)], [Some((true, false)), Some((false, true))]);
+
+        let doc = Document::new(200.0, 200.0);
+        let thin = [-0.5, -0.001].map(|aspect| {
+            let paint = Paint::Gradient(Box::new(radial(aspect)));
+            matches!(CutPaint::new(&doc, &paint, None, false), CutPaint::Unverified)
+        });
+        assert_eq!(thin, [false, true]);
     }
 
     #[test]

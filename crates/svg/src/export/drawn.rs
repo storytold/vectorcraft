@@ -4,8 +4,9 @@
 
 use super::glow::written_opacity;
 use super::nodes::{item_paints, node_appearances};
-use super::{AppearanceItem, Arc, CharStyle, HashMap, Node, NodeKind, Paint, Writer};
+use super::{AppearanceItem, Arc, CharStyle, HashMap, Node, NodeId, NodeKind, Paint, PathData, Writer};
 use std::cell::RefCell;
+use vectorcraft_doc::{Appearance, StandIn};
 
 /// How deep opacity masks may sit in one another's art to be looked at.
 const MAX_MASK_NEST: u32 = 8;
@@ -14,7 +15,7 @@ const MAX_MASK_NEST: u32 = 8;
 #[derive(Clone, Copy, Default)]
 pub(super) struct DrawnPlace {
     /// How many pattern tiles it is in.
-    patterns: u32,
+    pub(super) patterns: u32,
     /// How many opacity masks it is in.
     masks: u32,
     /// Whether it is in a brush tile, whose strokes are drawn without brushes of their own.
@@ -125,10 +126,25 @@ impl Writer<'_> {
         self.pattern_draws(i.paint(), at, search)
     }
 
-    /// [`Self::draws`] for the tile of a pattern `paint`. One nested too deep is written as one color.
+    /// The one paint that `paint`, a pattern drawn `at`, is written as ([`Self::written_stand_in`]).
+    /// `None` for other paints and for a pattern written as its tiles.
+    pub(super) fn pattern_stand_in(&self, paint: &Paint, at: DrawnPlace) -> Option<StandIn> {
+        let Paint::Pattern { pattern, xf } = paint else { return None };
+        self.written_stand_in(self.doc.pattern(pattern)?, *xf, at)
+    }
+
+    /// [`Self::draws`] for the tile of a pattern `paint`, or for the one paint it is written as.
     fn pattern_draws(&self, paint: &Paint, at: DrawnPlace, search: &DrawnSearch) -> bool {
-        let Paint::Pattern { pattern, xf } = paint else { return false };
-        let Some(def) = self.doc.pattern(pattern).filter(|def| !def.nests_too_deep(*xf, self.pattern_nest + at.patterns)) else { return false };
+        let Paint::Pattern { pattern, .. } = paint else { return false };
+        let Some(def) = self.doc.pattern(pattern) else { return false };
+        if let Some(found) = self.pattern_stand_in(paint, at) {
+            if found.paint.is_none() || written_opacity(found.opacity) <= 0.0 {
+                return false;
+            }
+            let mut one = Node::path(NodeId(0), PathData::default(), Appearance::basic(found.paint, Paint::None, 0.0));
+            one.opacity = found.opacity;
+            return (search.found)(&one, at);
+        }
         let inside = DrawnPlace { patterns: at.patterns + 1, ..at };
         search.enters(SharedArt::Pattern(pattern.clone(), at.in_brush, at.in_mask()), inside)
             && def.art.iter().any(|tile| self.draws_in(tile, inside, search))

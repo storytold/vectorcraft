@@ -229,7 +229,7 @@ pub fn outlined_stroke(
             1 => pieces.remove(0),
             _ => Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect()),
         };
-        let art = d.reid(&art);
+        let art = d.reid_drawn(art);
         let mut art = with_transparency(d, art, st.opacity, blend);
         if !st.effects.is_empty() {
             if !art.appearance.effects.is_empty() {
@@ -409,7 +409,7 @@ fn outline_reshaped(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sour
     let Some(mut art) = vectorcraft_render::effects::reshape(Some(&*d), source, None) else { return Ok(None) };
     stand_in_once(&mut art, source);
     outline_member_strokes(d, brushes, &mut art)?;
-    Ok(Some(d.reid(&art)))
+    Ok(Some(d.reid_drawn(art)))
 }
 
 /// [`outline_strokes`] of path `source`, which its Transform effects make into art of separate objects
@@ -617,7 +617,7 @@ pub fn try_outline_compound_shape(d: &mut Document, brushes: &[vectorcraft_brush
     art.extras_mut().compound_shape = false;
     stand_in_once(&mut art, n);
     outline_member_strokes(d, brushes, &mut art)?;
-    Ok(Some(d.reid(&art)))
+    Ok(Some(d.reid_drawn(art)))
 }
 
 /// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]). The

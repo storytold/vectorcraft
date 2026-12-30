@@ -1831,7 +1831,7 @@ impl LegendFill {
     /// `name`, as a graph keeps it.
     fn given(styles: &TypeStyles, para: Option<&str>, name: Option<&str>) -> Option<vectorcraft_color::Paint> {
         let sets = styles.attrs_over_normal(para, name).contains_key("fill");
-        sets.then(|| super::gradient::unplaced(&styles.layered(para, name).fill))
+        sets.then(|| super::gradient::unplaced_in_shape(&styles.layered(para, name).fill))
     }
 
     /// After an edit of the styles of legend labels that kept `self` and now keep `l`, from the styles `was` to `now`,
@@ -1932,7 +1932,8 @@ pub(crate) fn with_style_placement(styles: &TypeStyles, para: Option<&str>, kept
     if [&st.fill, &st.stroke].into_iter().any(|paint| matches!(paint, vectorcraft_color::Paint::Gradient(_))) {
         let look = styles.layered(para, st.style_name.as_deref());
         for (own, given) in [(&mut st.fill, &look.fill), (&mut st.stroke, &look.stroke)] {
-            if super::gradient::unplaced(given) == *own {
+            // A graph of an older file kept the gradient without its aspect ratio and focal point.
+            if super::gradient::unplaced_in_shape(given) == *own || super::gradient::unplaced(given) == *own {
                 own.clone_from(given);
             }
         }
@@ -1970,11 +1971,11 @@ fn fit_new_gradients(t: &mut TextObject, before: &[vectorcraft_doc::TextRun]) {
 }
 
 /// Take the placement off the gradients of `st` that differ from those of `kept`, the style a graph keeps for its
-/// labels, so that they fit each label.
+/// labels, so that they fit each label with the aspect ratio and focal point they have.
 pub(crate) fn without_new_placement(st: &mut CharStyle, kept: &CharStyle) {
     for (own, was) in [(&mut st.fill, &kept.fill), (&mut st.stroke, &kept.stroke)] {
         if own != was {
-            *own = super::gradient::unplaced(own);
+            *own = super::gradient::unplaced_in_shape(own);
         }
     }
 }

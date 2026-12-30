@@ -27,6 +27,7 @@ use craft_svg::write::SvgWriter;
 use crate::css::{self, Props, blend_css, css_string};
 
 mod drawn;
+mod filter_box;
 mod glow;
 mod images;
 mod nodes;
@@ -39,7 +40,7 @@ mod variables;
 pub(crate) use glow::GLOW_OVER_ART;
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-use nodes::{BlendSearch, BlendsInside, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
+use nodes::{BlendSearch, BlendsInside, ClipRegions, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 pub(crate) use outlined::{FEATHER, GLOW, OUTLINED, outlined_as};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
@@ -248,6 +249,8 @@ fn write(
         names: HashMap::new(),
         depth: 1,
         patterns: HashMap::new(),
+        period_room: Default::default(),
+        period_copies: Default::default(),
         gradients: HashMap::new(),
         pattern_nest: 0,
         pattern_reach: 0,
@@ -266,6 +269,7 @@ fn write(
         definition_blends: None,
         shared_blends: HashMap::new(),
         blends_inside: Default::default(),
+        clip_regions: Default::default(),
         changed_paths: Default::default(),
         symbol_blends: Default::default(),
         blend_search: Default::default(),
@@ -313,6 +317,8 @@ fn write(
         images: ImageLog::default(),
         colorized: HashMap::new(),
         layer_nest: 0,
+        wrapped_layer: None,
+        guide_marks: HashMap::new(),
         non_latin1_names: false,
         foreign_ns: BTreeMap::new(),
         bound: HashMap::new(),
@@ -322,6 +328,7 @@ fn write(
         noted_sources: paint::SourceInkLists::default(),
     };
     w.assign_name_ids();
+    w.assign_guide_marks();
     w.assign_bound_ids(source);
     // Page Isolated Blending / Page Knockout Group: the page content is one isolated group.
     let page_group = doc.page_isolate || doc.page_knockout;
@@ -766,6 +773,10 @@ struct Writer<'a> {
     depth: usize,
     /// `<pattern>` defs by pattern name + placement.
     patterns: HashMap<String, Vec<WrittenPattern>>,
+    /// What the `<pattern>` defs that count ([`Self::period_copies`]) may still hold.
+    period_room: std::cell::RefCell<paint::PeriodRoom>,
+    /// How many copies of its art the def of each pattern holds.
+    period_copies: vectorcraft_effects::PeriodCopies,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
     /// Pattern tiles being written inside one another.
@@ -797,7 +808,7 @@ struct Writer<'a> {
     /// Whether a group that SVG isolates, such as a `<g mask>`, was opened only for the object
     /// written next, which then has nothing below it. [`Writer::node_body`] takes it.
     wrapped: bool,
-    /// Whether the object being written is hidden or a guide, or in one that is. The art of a shared
+    /// Whether the object being written is hidden, a guide or at 0% opacity, or in one that is. The art of a shared
     /// definition starts as visible ([`Writer::shared_art`]).
     hidden: bool,
     /// While the art of a shared definition is written: whether the definition paints nothing below
@@ -812,6 +823,8 @@ struct Writer<'a> {
     /// What [`Writer::blends_of`] found in each container, by address and whether all brush tiles
     /// count. The container is kept with the result to preserve its address.
     blends_inside: std::cell::RefCell<HashMap<(usize, bool), ContainerBlends>>,
+    /// Which groups of clipping pieces have a region to clip to.
+    clip_regions: ClipRegions,
     /// Whether blend detection is visiting members whose stroke paths can differ when drawn.
     changed_paths: std::cell::Cell<bool>,
     /// What [`Writer::art_blends`] found in the art of each symbol it looked at, with the overrides on
@@ -926,6 +939,11 @@ struct Writer<'a> {
     colorized: HashMap<ColorizedKey, (ImageTag, bool)>,
     /// Layers being written inside one another (more than one: a sublayer).
     layer_nest: usize,
+    /// The layer whose identity is being written inside a mask or filter.
+    wrapped_layer: Option<NodeId>,
+    /// The layers that hold saved ruler guides and have no name of their own in the file, each with the
+    /// number that marks it ([`crate::import::GUIDE_LAYER`]).
+    guide_marks: HashMap<NodeId, usize>,
     /// An emitted attribute name requires an encoding wider than Latin-1.
     non_latin1_names: bool,
     /// The prefix written for each namespace of other applications' attributes, by its URI

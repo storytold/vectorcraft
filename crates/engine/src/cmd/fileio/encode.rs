@@ -2201,12 +2201,19 @@ fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Resul
     let contours = crate::cmd::rasterfx::contour_counts();
     let left_out = crate::cmd::rasterfx::LeftOut::so_far();
     let uncut_before = uncut_strokes();
-    let (encoded, fallback) = with_lobe_fallback(encode);
+    let ((encoded, fallback), opened_clips) = crate::cmd::rasterfx::with_opened_clip_warning(|| with_lobe_fallback(encode));
     let mut enc = encoded?;
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
     vectorcraft_doc::cancel::check()?;
     if fallback && !enc.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
         enc.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    // A native file has no page the size of its art: only its PDF copy can have one. EPS gives this warning
+    // itself, and not for a drawing without art.
+    if let Some(w) = opened_clips.filter(|_| !writes_native(f) && f.id != "eps")
+        && !enc.warnings.iter().any(|note| note == w)
+    {
+        enc.warnings.push(w.into());
     }
     // An image the renderer couldn't decode draws nothing: say so rather than write a picture
     // that silently lacks it. The other formats draw effects as pictures, which lack an image whose

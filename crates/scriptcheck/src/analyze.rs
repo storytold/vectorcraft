@@ -165,8 +165,9 @@ pub(crate) type Braced = (usize, String);
 /// characters they stand for (ECMA-262, Names and Keywords), and `src` itself when no name has one,
 /// with the `\u{…}` escapes read, each listed once per line in a row. An escape for a character a
 /// name may not hold where the escape stands stays as written, and so does a private name that
-/// starts a line where the name it spells would start a preprocessor line. Line breaks don't
-/// change, so every line keeps its number.
+/// starts a line where the name it spells would start a preprocessor line. A name after `export`
+/// that spells a word of a module's declaration stays too: with an escape it is a name and not that
+/// word. Line breaks don't change, so every line keeps its number.
 pub(crate) fn unescaped<'a>(src: Cow<'a, str>, acc: &mut Acc) -> (Cow<'a, str>, Vec<Braced>) {
     let mut braced = vec![];
     match unescape_names(&src, acc, &mut braced) {
@@ -186,6 +187,8 @@ fn unescape_names(src: &str, acc: &mut Acc, braced: &mut Vec<Braced>) -> Option<
     let room = acc.limits.entries.saturating_add(1);
     // Only blanks since the last line break (or the start).
     let mut line_start = true;
+    // The last token that is no blank, line break or comment is `export`.
+    let mut exporting = false;
     let mut found = vec![];
     while let Some(t) = lexer.next() {
         // A private name is `#` and a name.
@@ -196,6 +199,10 @@ fn unescape_names(src: &str, acc: &mut Acc, braced: &mut Vec<Braced>) -> Option<
         };
         let starts_line = line_start;
         line_start = t.kind == T::Newline || (line_start && t.kind == T::Space);
+        let exported = exporting;
+        if !matches!(t.kind, T::Space | T::Newline | T::Comment) {
+            exporting = t.kind == T::Ident && t.text == "export";
+        }
         if name.contains("\\u") {
             found.clear();
             let written = unescape_name(name, t.line, &mut found, room);
@@ -206,7 +213,8 @@ fn unescape_names(src: &str, acc: &mut Acc, braced: &mut Vec<Braced>) -> Option<
             }
             // A private name that starts a line stays as written where the name it spells would
             // start a preprocessor line.
-            if mark == "#" && starts_line && !lexer.private_line(&written) {
+            let private = mark == "#" && starts_line && !lexer.private_line(&written);
+            if private || (mark.is_empty() && exported && features::declares(&written)) {
                 out.push_str(t.text);
                 continue;
             }
@@ -808,7 +816,7 @@ struct Analyzer<'s, 'a, 'l> {
     /// The bracket depth of the `var` statement being read.
     var_depth: Option<usize>,
     pending: Pending<'s>,
-    module_candidate: bool,
+    module_candidate: features::ModuleStart,
     module: bool,
     includes: Vec<IncludeRef>,
     /// The folders the last `#includepath` named.
@@ -880,7 +888,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             assign: None,
             var_depth: None,
             pending: Pending::None,
-            module_candidate: false,
+            module_candidate: features::ModuleStart::None,
             module: false,
             includes: vec![],
             paths,
@@ -944,6 +952,15 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     fn token(&mut self, mut t: Sig<'s>) {
         self.acc.steps = self.acc.steps.saturating_add(1);
         self.code_seen = true;
+        // An engine statement's name list appears in token history as a semicolon.
+        if self.module_check(&t) {
+            if is(self.h[0], ";") {
+                return;
+            }
+            self.h = [None; 4];
+            self.h4 = None;
+            t = Sig { kind: T::Punct, text: ";", ..t };
+        }
         self.closed_body = None;
         // The name of a grouped value whose last `)` was read, or of a value without parentheses that
         // `t` ends, holds the value, or nothing the check follows, before `t` starts a member chain or
@@ -977,7 +994,6 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         self.object_key(&t, before);
         self.features(&t);
         self.newer(&t);
-        self.module_check(&t);
         self.h4 = self.h[3];
         self.h = [Some(t), self.h[0], self.h[1], self.h[2]];
     }
@@ -1984,7 +2000,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
         self.end_groups();
         self.settle_pending();
-        let module = self.module || self.module_candidate;
+        let module = self.module || (self.depth() == 0 && self.module_candidate.module_at_end());
         for (bracket, line) in std::mem::take(&mut self.brackets.open) {
             self.acc.steps = self.acc.steps.saturating_add(1);
             let mut buf = [0; 4];

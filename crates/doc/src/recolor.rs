@@ -171,6 +171,24 @@ pub fn map_links(p: &mut Paint, f: &dyn Fn(&mut Color, &mut Option<String>, &mut
     changed
 }
 
+/// [`map_links`] for an `f` that gives the paint other colors: each gradient stop that `f` changes also
+/// loses its process plates, which belong to the color it had and are not in the color it shows now.
+pub fn replace_links(p: &mut Paint, f: &dyn Fn(&mut Color, &mut Option<String>, &mut f32) -> bool) -> bool {
+    // Whether `f` changed each color. The stops come first, in their order.
+    let replaced = std::cell::RefCell::new(vec![]);
+    let changed = map_links(p, &|c, l, t| {
+        let new = f(c, l, t);
+        replaced.borrow_mut().push(new);
+        new
+    });
+    if let Paint::Gradient(g) = p {
+        for (stop, _) in g.gradient.stops.iter_mut().zip(replaced.into_inner()).filter(|(_, new)| *new) {
+            stop.plates = None;
+        }
+    }
+    changed
+}
+
 /// Apply `f` to a paint's colours; a colour that changes loses its swatch link. Returns whether
 /// anything changed.
 pub fn map_paint(p: &mut Paint, f: &dyn Fn(Color) -> Color) -> bool {
@@ -189,6 +207,31 @@ pub fn map_paint(p: &mut Paint, f: &dyn Fn(Color) -> Color) -> bool {
 mod tests {
     use super::*;
     use crate::{Appearance, CharStyle, NodeId, text::TextObject};
+
+    /// The process plates of a gradient stop go with the color they were printed beside, and stay on
+    /// a stop whose color stays.
+    #[test]
+    fn a_replaced_gradient_stop_loses_its_plates() {
+        use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+        let plates = Some([0.1, 0.0, 0.0, 0.0]);
+        let stop = |at, color| GradientStop { swatch: Some("Ink".into()), plates, ..GradientStop::new(at, color) };
+        let gradient = Gradient::new(GradientKind::Linear, vec![stop(0.0, Color::WHITE), stop(1.0, Color::BLACK)]);
+        let linked = GradientPaint { swatch: Some("Dusk".into()), ..GradientPaint::new(gradient) };
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        for (from, kept) in [(Color::BLACK, vec![plates, None]), (red, vec![plates, plates])] {
+            let mut paint = Paint::Gradient(Box::new(linked.clone()));
+            let changed = replace_links(&mut paint, &|c, _, _| {
+                let hit = *c == from;
+                if hit {
+                    *c = red;
+                }
+                hit
+            });
+            let Paint::Gradient(g) = &paint else { panic!("no gradient") };
+            assert_eq!(g.gradient.stops.iter().map(|s| s.plates).collect::<Vec<_>>(), kept);
+            assert_eq!((changed, g.swatch.is_none()), (from == Color::BLACK, from == Color::BLACK));
+        }
+    }
 
     #[test]
     fn recolor_reaches_kept_fills_in_appearance_and_type_path_rows() {

@@ -1611,7 +1611,9 @@ impl RunPaint {
             (Paint::Gradient(given), Paint::Gradient(stored)) => {
                 let placed = super::gradient::place_run_paint(&self.paint, &self.given, xf, bounds);
                 let inline = self.given.get("gradient").filter(|_| !super::paint::names_swatch(&self.given));
-                if inline.is_some_and(|g| ["angle", "aspect", "start", "end", "focal", "freeform"].into_iter().any(|k| g.get(k).is_some())) {
+                if inline
+                    .is_some_and(|g| ["angle", "aspect", "start", "end", "focal", "focalOffset", "freeform"].into_iter().any(|k| g.get(k).is_some()))
+                {
                     return placed == *now;
                 }
                 let Paint::Gradient(placed) = placed else { return false };

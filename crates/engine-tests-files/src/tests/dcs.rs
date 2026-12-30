@@ -672,6 +672,27 @@ fn the_link_watch_reads_the_link_again_when_only_a_plate_file_changes() {
     assert_eq!(s.doc().unwrap().doc.images[&im.key].separated().unwrap().plates[0].data, [0, 0, 0, 255]);
 }
 
+/// A changed plate file that `links.update` read is no change for the next look. A later change of the plate file
+/// still counts.
+#[test]
+fn the_link_watch_leaves_out_a_plate_file_that_a_command_read() {
+    let dir = temp_dir("plate-watch-read");
+    write(&dir, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let path = write(&dir, "pic.eps", main.as_bytes());
+    let mut s = session();
+    let r = s.execute("file.place", &json!({ "path": path })).unwrap();
+    let id = image_of(&s, &r["ids"][0]).id;
+    assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([]));
+    write(&dir, "pic.C", format!("{}% more\n", plate_eps([255, 255, 255, 0])).as_bytes());
+    assert_eq!(s.execute("links.update", &json!({"ids": [id.0]})).unwrap()["updated"], json!([id.0]));
+    let steps = s.doc().unwrap().history.undo.len();
+    assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([]));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    write(&dir, "pic.C", format!("{}% even more\n", plate_eps([0, 0, 255, 255])).as_bytes());
+    assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([id.0]));
+}
+
 /// The plates of a DCS file found by its name beside the document are watched where they are now. A
 /// second DCS file of that folder that names the same plate file, and is away when the plate
 /// changes, is read again once it is back.

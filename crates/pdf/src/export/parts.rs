@@ -330,13 +330,14 @@ impl Exporter<'_> {
     /// the blend mode of its stand-in paint ([`Self::one_paint_pattern`]).
     fn pattern_has_parts(&self, name: &str, xf: Affine, parts: &mut Parts) -> bool {
         let Some(def) = self.doc.pattern(name) else { return false };
-        if def.nests_too_deep(xf, self.pattern_depth) {
+        let tiling = writes_tiling(def, xf);
+        if def.nests_too_deep(xf, self.pattern_depth) || (tiling && self.may_be_one_paint(def)) {
             return !parts.spend(def.stand_in_work())
                 || def
                     .stand_in_paint(self.brush_plate.is_some(), &|st| self.brushes.stroke(self.doc, st).is_some())
                     .is_some_and(|found| !found.paint.is_none() && found.blend != BlendMode::Normal);
         }
-        !writes_tiling(def, xf)
+        !tiling
     }
 
     /// Adds what type object `n` (`t`) paints to `parts`: the type path, the fills and strokes of the
@@ -644,6 +645,27 @@ mod tests {
             ex.object_group(&n, false, false)
         };
         assert_eq!(["Screen", "Normal"].map(group), [Whole::Open, Whole::No]);
+    }
+
+    /// A pattern whose art crosses many of its tiles may be written as its stand-in, which keeps the
+    /// blend mode of the art.
+    #[test]
+    fn a_pattern_that_may_be_one_paint_keeps_its_own_blend() {
+        let mut d = Document::new(100.0, 100.0);
+        for (name, side, blend) in [("Wide", 0.1, BlendMode::Screen), ("Normal", 0.1, BlendMode::Normal), ("Near", 10.0, BlendMode::Screen)] {
+            let mut art = square();
+            art.appearance.fill_mut().unwrap().blend = blend;
+            let tile = Rect::new(0.0, 0.0, side, side);
+            d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(name, vec![Arc::new(art)]) });
+        }
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        let group = |name: &str| {
+            let mut n = Node { blend: BlendMode::Multiply, ..square() };
+            n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+            ex.object_group(&n, false, false)
+        };
+        assert_eq!(["Wide", "Normal", "Near"].map(group), [Whole::Open, Whole::No, Whole::No]);
     }
 
     #[test]

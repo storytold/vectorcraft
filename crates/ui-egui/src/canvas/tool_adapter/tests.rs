@@ -755,7 +755,9 @@ fn finger_after_pen_with_shift_space_pans_instead_of_rotating() {
     run_app(&mut app, &ctx, vec![egui::Event::ModifiersChanged(shift)]);
     run_app(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
     let during = run_app(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
-    assert_eq!(app.canvas_view().unwrap().rotation, before.rotation, "finger after pen must not rotate");
+    let after = app.canvas_view().unwrap();
+    assert_eq!(after.rotation, before.rotation, "finger after pen must not rotate");
+    assert_ne!(after.center, before.center, "finger after pen must pan the view");
     assert!(pivot_readouts(&during, center).is_empty(), "finger after pen must not show angle guide");
     run_app(&mut app, &ctx, vec![button(end, false), egui::Event::ModifiersChanged(none), key(egui::Key::Space, false, none)]);
 }

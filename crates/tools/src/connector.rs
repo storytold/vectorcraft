@@ -7,6 +7,7 @@ use vectorcraft_doc::hit::{HitOptions, shaper_hides, shaper_hides_object};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use crate::builder::{masks_around, masks_key};
+use crate::select::hover_inputs;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 pub const ID: &str = "smartConnector";
@@ -41,13 +42,15 @@ impl End {
 /// Last document and view whose usable ports were measured, ordered front to back.
 struct PortTargets {
     revision: (u64, u64),
+    /// The fonts, plug-ins and placed files as they were, which the box of a symbol instance depends on.
+    inputs: (u64, u64),
     isolation: Option<NodeId>,
     ports: Vec<End>,
 }
 
 impl PortTargets {
     fn gather(cx: &ToolContext) -> Self {
-        let doc = cx.doc;
+        let (doc, inputs) = (cx.doc, hover_inputs());
         let symbols = doc.symbol_boxes();
         let editable = doc.editable();
         // Ports can be reached even where the shape paints nothing, such as an empty rectangle's center.
@@ -66,11 +69,11 @@ impl PortTargets {
                 walk_port_objects(layer, cx.isolation, &mut collect);
             }
         }
-        Self { revision: cx.revision, isolation: cx.isolation, ports }
+        Self { revision: cx.revision, inputs, isolation: cx.isolation, ports }
     }
 
     fn is_current(&self, cx: &ToolContext) -> bool {
-        self.revision == cx.revision && self.isolation == cx.isolation
+        self.revision == cx.revision && self.isolation == cx.isolation && self.inputs == hover_inputs()
     }
 }
 
@@ -230,10 +233,29 @@ impl Tool for ConnectorTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{cx, doc_masked_by_a_letter, doc_with_live_rect, doc_with_masked_square, paint};
+    use crate::testutil::{HELD_OUTSIDE_INPUTS, cx, doc_masked_by_a_letter, doc_with_live_rect, doc_with_masked_square, hold_outside_inputs, paint};
     use craft_geom::{Rect, shapes};
     use vectorcraft_doc::Selection;
     use vectorcraft_doc::connector::Port;
+
+    /// The ports measured for a pointer move serve the next ones, until the fonts, plug-ins or placed files
+    /// change, which can change the box of a symbol instance.
+    #[test]
+    fn ports_are_measured_again_after_a_change_outside_the_document() {
+        let _held = hold_outside_inputs();
+        let (doc, _) = doc_with_live_rect();
+        let (selection, paint) = (Selection::default(), paint());
+        let cx = cx(&doc, &selection, &paint);
+        let mut tool = ConnectorTool::default();
+        let mut bound = |inputs: u64, forget: bool| {
+            HELD_OUTSIDE_INPUTS.set(Some((inputs, 0)));
+            if forget && let Some(targets) = &mut tool.targets {
+                targets.ports.clear();
+            }
+            tool.snap(&cx, Point::new(150.0, 150.0)).binding.is_some()
+        };
+        assert_eq!([bound(1, false), bound(1, true), bound(2, false)], [true, false, true]);
+    }
 
     #[test]
     fn revision_held_start_tracks_edits_and_cancels_deleted_targets() {

@@ -12,6 +12,7 @@ use vectorcraft_doc::{
 
 use super::*;
 
+mod brush_overprint;
 mod copies;
 mod effect_pixels;
 mod expanded;
@@ -6780,6 +6781,34 @@ fn a_pattern_whose_art_reaches_past_its_tile_is_defined_by_one_repeat() {
     writer::FOLD_LIMIT.with(|l| l.set(limit));
     assert_eq!(out.warnings, [writer::PATTERNS]);
     assert!(!text.contains("%AI3_BeginPattern"));
+}
+
+/// An opaque path that lies exactly on a copy of another one is written once, also when the paths have
+/// different connector port axes after scaling.
+#[test]
+fn a_scaled_path_hides_the_equal_copy_under_it_in_a_pattern() {
+    let tiled = |scaled: [bool; 2]| {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut art = [0.0, 20.0].map(|x| square(&mut doc, Rect::new(x, 4.0, x + 12.0, 16.0), Color::rgb(1.0, 0.0, 0.0)));
+        for (n, scaled) in art.iter_mut().zip(scaled) {
+            if scaled {
+                n.transform(Affine::scale(0.5), false);
+                n.transform(Affine::scale(2.0), false);
+            }
+            assert_eq!(n.extras().port_frame.is_some(), scaled);
+        }
+        let mut def = vectorcraft_doc::PatternDef::new("Twice", art.map(Arc::new).to_vec());
+        def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        doc.patterns.push(def);
+        filled_with(&mut doc, "Twice", Rect::new(20.0, 20.0, 180.0, 80.0));
+        let text = program(&doc);
+        let (_, definition) = text.split_once("%AI3_BeginPattern: (Twice)").unwrap();
+        definition.split_once("%AI3_EndPattern").unwrap().0.to_owned()
+    };
+    let plain = tiled([false, false]);
+    for scaled in [[true, true], [true, false], [false, true]] {
+        assert_eq!(tiled(scaled), plain, "{scaled:?}");
+    }
 }
 
 /// A document with a pattern "Weave" of a 63 pt tile holding `png` (7 × 7 pixels) at 70 × 70 pt
@@ -13825,7 +13854,7 @@ fn paragraph_styles_of_a_large_canvas_match_their_type() {
     assert!(decoded.contains("/5 << /2 4.0 /5 0.5 >> /6 0 ") && decoded.contains("/5 << >> /6 1 "), "{decoded}");
     let back = read_back(&doc);
     let read = first_type(&back);
-    // The reader may keep the canvas's scale in the type's matrix.
+    // The type is drawn with an indent of 40 points.
     assert_eq!((read.para.style_name.as_deref(), r3(read.para.left_indent * read.xf.as_coeffs()[0])), (Some("Body"), r3(40.0)));
     let defined = |key: &str| r3(paragraph_style_attr(&back, "Body", key).as_f64().unwrap());
     assert_eq!((defined("left_indent"), defined("space_after")), (r3(read.para.left_indent), r3(read.para.space_after)));
@@ -13842,6 +13871,54 @@ fn paragraph_styles_of_a_large_canvas_match_their_type() {
     let (on_page, _) = crate::ai_alone_on_page(&p.data, (20_000.0, 10_000.0), 1.389, crate::NameEncoding::default()).unwrap();
     for read in [beside, on_page, read_back(&doc)] {
         assert_eq!(r3(paragraph_style_attr(&read, "Body", "left_indent").as_f64().unwrap()), r3(40.0));
+    }
+}
+
+/// The styles that type of a large canvas is in come back at the document's size, and so do the
+/// lengths of the type, whether it is read beside its page or without one: type put in a style later
+/// has the size of the type that is in it. So do those of a smaller canvas whose pages are in units
+/// of ten points, where its layers open without the pages.
+#[test]
+fn styles_of_a_large_canvas_and_their_type_come_back_at_its_size() {
+    use serde_json::json;
+    use vectorcraft_doc::{CharStyle, ParaStyle};
+    let size = (20_000.0, 10_000.0);
+    // The document drawn `k` times as large, without its paragraph style, and that style.
+    let styled = |k: f64| {
+        let size = (size.0 * k, size.1 * k);
+        let run = CharStyle { style_name: Some("Large".into()), size: 180.0 * k, ..CharStyle::default() };
+        let mut doc = in_character_styles(size, &[("Large", json!({"size": 180.0 * k}))], vec![run]);
+        let id = doc.layers[0].children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap().id;
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            t.set_paragraph_styles(vec![ParaStyle { style_name: Some("Body".into()), left_indent: 40.0 * k, ..ParaStyle::default() }]);
+        }
+        (doc, in_paragraph_styles(size, &[("Body", json!({"left_indent": 40.0 * k}))], &[]).para_styles)
+    };
+    let (mut small, body) = styled(0.1);
+    // Ten times 1.11 has noise in its last digits.
+    let narrow = in_paragraph_styles(size, &[("Narrow", json!({"left_indent": 1.11}))], &[]).para_styles;
+    small.para_styles = body.iter().chain(narrow.iter()).cloned().collect::<Vec<_>>().into();
+    let (p, _) = private_data(&small, &opts()).unwrap();
+    let Ok((in_units, _)) = crate::ai_layers_alone(&p.data, &[size], 10.0, crate::NameEncoding::default(), Default::default()) else {
+        panic!("the layers wait for the pages")
+    };
+    assert_eq!(paragraph_style_attr(&in_units, "Narrow", "left_indent"), json!(11.1));
+
+    let (mut doc, body) = styled(1.0);
+    let page = doc.clone();
+    doc.para_styles = body;
+    let (p, _) = private_data(&doc, &opts()).unwrap();
+    let (beside, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, true, 1.389).unwrap();
+    assert!(layers, "{notes:?}");
+    let (on_page, _) = crate::ai_alone_on_page(&p.data, size, 1.389, crate::NameEncoding::default()).unwrap();
+    let alone = read_back(&doc);
+    for (how, read) in [("beside its page", beside), ("on a page of its size", on_page), ("alone", alone), ("in the units of its pages", in_units)] {
+        assert_eq!(character_style_number(&read, "Large", "size"), r3(180.0), "{how}");
+        assert_eq!(r3(paragraph_style_attr(&read, "Body", "left_indent").as_f64().unwrap()), r3(40.0), "{how}");
+        let text = first_type(&read);
+        let run = &text.runs[0].style;
+        assert_eq!((run.style_name.as_deref(), text.para.style_name.as_deref()), (Some("Large"), Some("Body")), "{how}");
+        assert_eq!((r3(run.size), r3(text.para.left_indent), r3(text.xf.as_coeffs()[0])), (r3(180.0), r3(40.0), r3(1.0)), "{how}");
     }
 }
 
@@ -14659,6 +14736,56 @@ fn a_character_style_with_a_stroke_alone_leaves_the_weight_to_the_styles_under_i
 
     let doc = in_character_styles((200.0, 100.0), &[(NORMAL_CHARACTER, json!({"stroke": blue}))], vec![]);
     assert_eq!(character_style_number(&read_back(&doc), NORMAL_CHARACTER, "stroke_width"), r3(0.0));
+}
+
+/// Over a paragraph style that turns the stroke off without a weight, a style with a stroke alone comes back
+/// with the weight of the Normal character style, which the type in it has. Where the paragraph style gives
+/// the weight 0, it comes back without one.
+#[test]
+fn a_style_with_a_stroke_alone_has_normals_weight_over_a_stroke_turned_off() {
+    use serde_json::json;
+    let [blue, red] = [Color::rgb(0.0, 0.0, 1.0), Color::rgb(1.0, 0.0, 0.0)].map(solid);
+    let (normal, set) = (json!({"stroke": blue, "stroke_width": 3.0}), json!({"stroke": red}));
+    let widths = |doc: &Document| first_type(doc).runs.iter().map(|r| r3(r.style.stroke_width)).collect::<Vec<_>>();
+    for (off, own, given) in
+        [(json!({"stroke": Paint::None}), [3.0, 3.0], Some(json!(r3(3.0)))), (json!({"stroke": Paint::None, "stroke_width": 0.0}), [0.0, 1.5], None)]
+    {
+        let styles = [(Some("Off"), Some("Red")), (Some("Off"), Some("Red")), (None, Some("Red"))];
+        let doc = stroked_by_styles(&[("Off", off.clone())], &[(NORMAL_CHARACTER, normal.clone()), ("Red", set.clone())], styles);
+        assert_eq!(widths(&doc), [own[0], own[1], 3.0].map(r3), "{off}");
+        let back = strokes_read_back(&doc, styles, &off);
+        assert_eq!(set_attributes(&back.char_styles, "Red").get("stroke_width"), given.as_ref(), "{off}");
+
+        let styles = [(Some("Body"), None); 3];
+        let paras = [(NORMAL_PARAGRAPH, off.clone()), ("Body", set.clone())];
+        let doc = stroked_by_styles(&paras, &[(NORMAL_CHARACTER, normal.clone())], styles);
+        assert_eq!(widths(&doc), [own[0], own[1], own[0]].map(r3), "{off}");
+        let back = strokes_read_back(&doc, styles, &off);
+        assert_eq!(type_attributes(&back, "Body").get("stroke_width"), given.as_ref(), "{off}");
+    }
+}
+
+/// Beside a paragraph style that gives a weight, a character style with a stroke alone comes back with the weight of the
+/// Normal character style only when type in it is over a stroke turned off. A paragraph style that no such type is in
+/// changes nothing.
+#[test]
+fn a_stroke_turned_off_elsewhere_leaves_the_weight_to_the_paragraph_style() {
+    use serde_json::json;
+    let [blue, red] = [Color::rgb(0.0, 0.0, 1.0), Color::rgb(1.0, 0.0, 0.0)].map(solid);
+    let paras = [("Off", json!({"stroke": Paint::None})), ("Heavy", json!({"stroke_width": 5.0}))];
+    let chars = [(NORMAL_CHARACTER, json!({"stroke": blue, "stroke_width": 3.0})), ("Red", json!({"stroke": red}))];
+    let (off, heavy) = ((Some("Off"), Some("Red")), (Some("Heavy"), Some("Red")));
+    for (what, styles, own, given) in [
+        ("unused", [heavy, heavy, heavy], [5.0, 5.0, 5.0], None),
+        ("used by other type", [heavy, (Some("Off"), None), heavy], [5.0, 3.0, 5.0], None),
+        ("under the style", [(None, Some("Red")), (None, None), off], [3.0, 3.0, 3.0], Some(json!(r3(3.0)))),
+    ] {
+        let doc = stroked_by_styles(&paras, &chars, styles);
+        let widths: Vec<_> = first_type(&doc).runs.iter().map(|r| r3(r.style.stroke_width)).collect();
+        assert_eq!(widths, own.map(r3), "{what}");
+        let back = strokes_read_back(&doc, styles, &json!(what));
+        assert_eq!(set_attributes(&back.char_styles, "Red").get("stroke_width"), given.as_ref(), "{what}");
+    }
 }
 
 /// The line end that closes a story whose type ends in one is in the empty last paragraph: it keeps the
@@ -28385,7 +28512,12 @@ fn graphic_styles_with_gradients_and_patterns_the_data_cant_hold_are_left_out() 
     perceptual.gradient.method = vectorcraft_color::gradient::GradientMethod::Perceptual;
     let mut over_missing = filled(Paint::Gradient(Box::new(perceptual)));
     over_missing.items.insert(0, AppearanceItem::Fill(FillLayer::new(pattern("Missing"))));
+    let mut oval = fitted_gradient(GradientKind::Radial, 0.0);
+    oval.shape = Some(vectorcraft_color::gradient::GradientGeom { start: (0.0, 0.0).into(), end: (1.0, 0.0).into(), aspect: 0.5, focal: None });
+    let oval = Paint::Gradient(Box::new(oval));
     for (what, ap) in [
+        ("a fitted gradient with an aspect ratio", filled(oval.clone())),
+        ("a stroke with that gradient", Appearance::basic(black_fill(), oval, 2.0)),
         ("a placed gradient under a fitted one", stack),
         ("a freeform gradient", filled(graded(GradientKind::Freeform))),
         ("a conic gradient", filled(graded(GradientKind::Conic))),
@@ -29320,11 +29452,11 @@ fn a_cmyk_documents_default_graph_lines_stay_live() {
     }
 }
 
-/// In a CMYK document's file, markers in a color that shows near the default one of their series are
-/// taken for it beside a line in the default color, and keep their own color without a line. Markers in
-/// the CMYK equivalent of the default color are the graph's own either way.
+/// In a CMYK document's file, markers and a line in a color that shows near the default one of their
+/// series keep it, together and each beside the other in the CMYK equivalent of the default color. That
+/// equivalent is the graph's own color.
 #[test]
-fn a_cmyk_documents_markers_without_a_line_keep_a_color_near_the_default_one() {
+fn a_cmyk_documents_markers_and_lines_keep_a_color_near_the_default_one() {
     use crate::ai_graph::sample;
     use vectorcraft_doc::{ColorMode, default_series_color};
 
@@ -29332,19 +29464,25 @@ fn a_cmyk_documents_markers_without_a_line_keep_a_color_near_the_default_one() {
     let default = default_series_color(1, ColorMode::Rgb);
     let Color::Cmyk { c, m, y, k } = crate::ai_ops::in_mode(default, ColorMode::Cmyk) else { panic!("{default:?} isn't converted") };
     let near = Color::cmyk(c + 0.01, m + 0.01, y + 0.01, k + 0.01);
-    for (fill, line, kept) in [(near, true, false), (near, false, true), (default, true, false), (default, false, false)] {
-        let what = format!("{fill:?}, with a line: {line}");
+    let cases = [(near, Some(default)), (near, Some(near)), (default, Some(near)), (near, None), (default, Some(default)), (default, None)];
+    for (fill, line) in cases {
+        let what = format!("{fill:?}, line: {line:?}");
         let mut doc = sample_graph("line with markers");
         doc.color_mode = ColorMode::Cmyk;
         let graph = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
-        graph.extras_mut().graph.as_mut().unwrap().connect_points = line;
+        graph.extras_mut().graph.as_mut().unwrap().connect_points = line.is_some();
         let series = graph.children_mut().unwrap().iter_mut().filter(|c| c.extras().series_index.is_some());
         for (s, group) in series.enumerate() {
             let marks = Arc::make_mut(group).children_mut().unwrap();
-            marks.retain(|p| line || p.appearance.fill_paint().color().is_some());
-            let marker = marks.last_mut().unwrap();
-            if s == 1 {
-                Arc::make_mut(marker).appearance = Appearance::basic(solid(fill), Paint::None, 0.0).into();
+            marks.retain(|p| line.is_some() || p.appearance.fill_paint().color().is_some());
+            for mark in marks.iter_mut().filter(|_| s == 1) {
+                let filled = mark.appearance.fill_paint().color().is_some();
+                let look = if filled {
+                    Appearance::basic(solid(fill), Paint::None, 0.0)
+                } else {
+                    Appearance::basic(Paint::None, line.map_or(Paint::None, solid), 1.0)
+                };
+                Arc::make_mut(mark).appearance = look.into();
             }
         }
         let out = export_ai_editing(&doc, &opts()).unwrap();
@@ -29352,8 +29490,10 @@ fn a_cmyk_documents_markers_without_a_line_keep_a_color_near_the_default_one() {
         let read = sample::graphs(&read_back(&doc));
         assert_eq!(read.len(), 1, "{what}");
         let slot = &read[0].0.series_paints[1];
-        assert_eq!(slot.fill.is_some(), kept, "{what}: {slot:?}");
-        if let Some(read) = slot.fill.as_ref().and_then(Paint::color) {
+        let kept = [slot.fill.is_some(), slot.stroke.is_some()];
+        assert_eq!(kept, [fill == near, line == Some(near)], "{what}: {slot:?}");
+        assert_eq!((slot.stroke_width, &slot.stroke_style), (None, &None), "{what}: the line has the default width and style");
+        for read in [&slot.fill, &slot.stroke].into_iter().flatten().filter_map(Paint::color) {
             let off = read.to_rgb().iter().zip(near.to_rgb()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert!(off < 1e-3, "{what}: {read:?}");
         }
@@ -34124,6 +34264,20 @@ fn same_appearance_tells_appearances_apart() {
     let feathered = |params| Appearance { effects: vec![fx("stylize.feather", params)], ..base() };
     assert!(same(&feathered(json!({"radius": 4.0, "wide": true})), &feathered(json!({"radius": 4.0}))));
     assert!(!same(&feathered(json!({"radius": 4.0, "wide": true})), &feathered(json!({"radius": 5.0}))));
+    // Transform stackOrder: "below" matches omitted without a brushed stroke, but differs with one;
+    // "above" always differs from omitted.
+    let transformed = |brushed: bool, params| {
+        let mut ap = base();
+        if brushed && let Some(AppearanceItem::Stroke(st)) = ap.items.iter_mut().find(|i| matches!(i, AppearanceItem::Stroke(_))) {
+            st.brush = Some("Charcoal".into());
+        }
+        ap.effects = vec![fx("distort.transform", params)];
+        ap
+    };
+    assert!(same(&transformed(false, json!({"copies": 2, "stackOrder": "below"})), &transformed(false, json!({"copies": 2}))));
+    assert!(!same(&transformed(false, json!({"copies": 2, "stackOrder": "above"})), &transformed(false, json!({"copies": 2}))));
+    assert!(!same(&transformed(true, json!({"copies": 2, "stackOrder": "below"})), &transformed(true, json!({"copies": 2}))));
+    assert!(!same(&transformed(true, json!({"copies": 2, "stackOrder": "above"})), &transformed(true, json!({"copies": 2}))));
     // A width profile draws unless the stroke's brush doesn't follow it.
     let profiled = |brush: Option<&str>, follows: bool, profile: bool| {
         let mut st = StrokeLayer::new(black_fill(), 4.0);
@@ -42676,10 +42830,17 @@ fn a_graph_with_a_changed_link_to_a_graphic_style_opens_live() {
         let out = export_ai_editing(&doc, &opts()).unwrap();
         assert_eq!(out.warnings.iter().any(|w| w == writer::GRAPHS), !live, "{what}: {:?}", out.warnings);
         assert!(!live || out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{what}: {:?}", out.warnings);
-        let (written, graphs) = (sample::graphs(&doc), sample::graphs(&read_back(&doc)));
+        let back = read_back(&doc);
+        let (written, graphs) = (sample::graphs(&doc), sample::graphs(&back));
         assert_eq!(graphs.len(), usize::from(live), "{what}");
         for (was, back) in written.iter().zip(&graphs) {
             assert!(sample::same(&was.0, &back.0), "{what}: {:#?}\n{:#?}", was.0, back.0);
+        }
+        if live {
+            let legend = back.layers[0].children().unwrap()[0].children().unwrap().last().unwrap();
+            let swatch = &legend.children().unwrap()[0];
+            assert_eq!(swatch.appearance.fill_paint(), solid(LEAF), "{what}: {swatch:?}");
+            assert!((swatch.opacity - 1.0).abs() < 1e-3, "{what}: {swatch:?}");
         }
     }
 }

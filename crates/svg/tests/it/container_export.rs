@@ -47,6 +47,29 @@ fn a_group_fill_exports_as_paths_over_or_under_the_members() {
     assert!(green < svg.find("#ff0000").unwrap(), "{svg}");
 }
 
+/// The strokes of two squares that clip by their overlap are written when they overlap. Apart they clip to
+/// nothing, and their strokes are left out.
+#[test]
+fn strokes_of_clipping_pieces_apart_are_not_written() {
+    for (second, overlap) in [(30.0, true), (100.0, false)] {
+        let mut d = Document::new(200.0, 200.0);
+        let blue = Paint::solid(Color::from_hex("#0000ff").unwrap());
+        let look = Appearance::basic(Paint::None, blue, 2.0);
+        let parts = [20.0, second].map(|x| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 20.0, x + 40.0, 60.0)), look.clone())));
+        let mut clip = Node::group(d.alloc_id(), parts.to_vec());
+        clip.extras_mut().clip_pieces = true;
+        clip.extras_mut().clip_intersect = true;
+        let red = Paint::solid(Color::from_hex("#ff0000").unwrap());
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::basic(red, Paint::None, 0.0));
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+        group.set_clips(true);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(svg.matches("stroke=\"#0000ff\"").count(), if overlap { 2 } else { 0 }, "{svg}");
+    }
+}
+
 #[test]
 fn group_effects_bake_into_the_members_and_filter_the_group() {
     let fx = |id: &str, params| Effect { id: id.into(), params, visible: true };

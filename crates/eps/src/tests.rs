@@ -3480,6 +3480,28 @@ fn a_contour_gradient_leaves_its_zero_ink_cells_clear_only_when_overprinting() {
     assert!(!page(false).contains("/ImageType 4"), "the same cells knock out without overprint");
 }
 
+/// The noise of a dithered contour gradient puts no ink on a plate where the gradient has none: one that
+/// is white throughout and overprints has no image, and the art below it stays.
+#[test]
+fn a_dithered_contour_gradient_adds_no_ink_to_a_plate() {
+    let page = |end| {
+        let mut d = doc_with(|d| {
+            let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, end)];
+            let gradient = Gradient { dither: true, ..Gradient::new(GradientKind::Contour, stops) };
+            let shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+            let mut node = path(d, shape, Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None, 0.0);
+            if let Some(AppearanceItem::Fill(fill)) = node.appearance.items.first_mut() {
+                fill.overprint = true;
+            }
+            vec![node]
+        });
+        d.setup.discard_white_overprint = false;
+        let o = EpsOptions { level: Level::Three, ..opts(&d) };
+        crate::scene::Scene::new(&d, &o).on_plate(true).run().body
+    };
+    assert_eq!([Color::BLACK, Color::WHITE].map(|end| page(end).contains("/ImageType ")), [true, false]);
+}
+
 /// A contour gradient on a page that has no room for its whole image takes a coarser one, which stays
 /// within the page. Only a page without room for that takes the gradient's first color.
 #[test]

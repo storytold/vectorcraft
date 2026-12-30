@@ -128,6 +128,12 @@ struct Letter {
     matches: Vec<GlyphMatch>,
 }
 
+impl Letter {
+    fn is_centered_in(&self, area: Option<Rect>) -> bool {
+        area.is_none_or(|area| area.contains(self.path.bounding_box().center()))
+    }
+}
+
 /// A part read as letters, from the left.
 pub(super) struct Touching {
     /// The part's number among the pieces.
@@ -140,6 +146,16 @@ impl Touching {
     /// Piece number `piece` read as `letters`, each with its ink and the glyphs it matches.
     pub(super) fn new(piece: usize, letters: Vec<(BezPath, Vec<GlyphMatch>)>, conversion_face: u32) -> Self {
         Touching { piece, letters: letters.into_iter().map(|(path, matches)| Letter { path, matches }).collect(), conversion_face }
+    }
+
+    /// The part's number among the pieces.
+    pub(super) fn piece(&self) -> usize {
+        self.piece
+    }
+
+    /// The number of letters whose centers lie in `area`, when one is given.
+    pub(super) fn centered_letters(&self, area: Option<Rect>) -> usize {
+        self.letters.iter().filter(|letter| letter.is_centered_in(area)).count()
     }
 }
 
@@ -180,6 +196,15 @@ impl Room {
         let taken = wanted.min(self.pieces);
         self.pieces -= taken;
         taken
+    }
+
+    /// Takes `letters` more pieces when the room holds all of them beside the `kept` pieces that are still to come.
+    pub(super) fn take_beside(&mut self, letters: usize, kept: usize) -> bool {
+        let fits = letters <= self.pieces.saturating_sub(kept);
+        if fits {
+            self.pieces -= letters;
+        }
+        fits
     }
 }
 
@@ -1440,7 +1465,7 @@ pub(super) fn separated(pieces: Vec<Piece>, read: Vec<Touching>, area: Option<Re
         out.conversion_faces.insert(i, conversion_face);
         let split = letters.len() > 1;
         if split {
-            letters.retain(|letter| area.is_none_or(|area| area.contains(letter.path.bounding_box().center())));
+            letters.retain(|letter| letter.is_centered_in(area));
             if letters.is_empty() {
                 out.outside.push(i);
             }

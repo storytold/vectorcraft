@@ -11,3 +11,9 @@ slow-timeout = { period = "60s", terminate-after = 30 }
 # windows-tests.yml selects it with NEXTEST_PROFILE, and so does ci.yml outside pull requests.
 [profile.all-failures]
 fail-fast = false
+
+# Also runs every test, and writes a report that `cargo xtask ci changed` counts the tests from
+# (target/nextest/changed-crates/junit.xml).
+[profile.changed-crates]
+fail-fast = false
+junit = { path = "junit.xml", store-failure-output = false }

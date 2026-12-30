@@ -4,9 +4,10 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, PathData, Rect};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, StrokeLayer};
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, MAX_TILE_WORK, PatternDef, art_size, place_art};
+use vectorcraft_doc::tile_overprint::{can_overprint, overprint_tiles};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling};
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::{PlacedImage, is_id_seeded as seeded};
@@ -743,7 +744,8 @@ fn expand_live_with_transparent_image_patterns(
         } else {
             effects::take_live_effects(d, &mut g, n, clipping);
         }
-        fresh_ids(d, &mut g);
+        d.with_connectors_kept(&mut g, fresh_ids);
+        d.release_moved_connector_ends(&mut g);
         *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = g;
         count += 1;
     }
@@ -954,9 +956,9 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
                 full = true;
                 return None;
             };
-            (!t.is_empty()).then_some((f, fl, t, def))
+            (!t.nodes.is_empty()).then_some((f, fl, t, def))
         });
-        let art = placed.or_else(|| tiles.and_then(|(f, fl, t, def)| tile_art(d, &fl, f, &t, &def)));
+        let art = placed.or_else(|| tiles.and_then(|(f, fl, t, def)| tile_art(d, &fl, f, t, &def)));
         full |= art.as_ref().is_some_and(|a| a.count_with_masks() > room);
         let Some(art) = art.filter(|a| a.count_with_masks() <= room) else {
             definitions.restore(d);
@@ -981,6 +983,15 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
     assemble(d, l, parts)
 }
 
+/// Copies of the art of a pattern ([`pattern_tiles`]).
+#[derive(Default)]
+struct Tiles {
+    /// A node for each one of `art`, for one tile after the other, without ids.
+    nodes: Vec<Node>,
+    /// The art that the tiles are copies of, with its ids: the pattern's, or what it was baked into.
+    art: Vec<Arc<Node>>,
+}
+
 /// The tiles pattern `def` placed by `xf` lays over `bounds` in document `d`, as the canvas draws
 /// them: their stroke weights and effects scale with the pattern, and when it also turns, flips,
 /// stretches or shears them, the strokes (brushed ones included) and geometry effects of their
@@ -996,16 +1007,16 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
 /// hold more than [`MAX_TILE_WORK`] objects and points. The patterns in the art that are drawn in one
 /// paint for their depth keep it ([`tile_depth::keep_depth`](crate::tile_depth::keep_depth)).
 /// `None` when the tiles would hold more than `budget` objects.
-fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, budget: usize) -> Option<Vec<Node>> {
+fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, budget: usize) -> Option<Tiles> {
     if !moves_only(xf) && def.art.iter().any(|a| has_instances(a)) {
-        return Some(vec![]);
+        return Some(Tiles::default());
     }
     let Some(def) = seeds_baked(d, def) else {
-        return Some(vec![]);
+        return Some(Tiles::default());
     };
     let brushes = vectorcraft_brush::library(d);
     let Some(def) = random_brushes_baked(d, &brushes, def) else {
-        return Some(vec![]);
+        return Some(Tiles::default());
     };
     let def = &*def;
     let per_tile = def.art.iter().map(|a| a.count_with_masks()).sum::<usize>();
@@ -1014,16 +1025,16 @@ fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, b
         return None;
     }
     if !def.copies_fit(count) {
-        return Some(vec![]);
+        return Some(Tiles::default());
     }
     let scaling = Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), patterns: true, ..Scaling::default() };
     if scales_evenly(xf) && (moves_only(xf) || !def.art.iter().any(|a| has_geometry_effects(a))) {
-        let mut tiles = def.instances_in_with(xf, bounds, scaling);
-        keep_depth(d, &mut tiles);
-        return Some(tiles);
+        let mut nodes = def.instances_in_with(xf, bounds, scaling);
+        keep_depth(d, &mut nodes);
+        return Some(Tiles { nodes, art: def.art.clone() });
     }
     if def.art.iter().any(|a| has_unbakeable_effects(a)) {
-        return Some(vec![]);
+        return Some(Tiles::default());
     }
     let placed = Scaling { patterns: true, ..Scaling::default() };
     let mut tiles = def.instances_in_with(Affine::IDENTITY, xf.inverse().transform_rect_bbox(bounds), placed);
@@ -1031,18 +1042,18 @@ fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, b
     let (mut left, mut work) = (budget, MAX_TILE_WORK);
     for t in &mut tiles {
         let Some(art) = prepared(d, &brushes, t) else {
-            return Some(vec![]);
+            return Some(Tiles::default());
         };
         *t = art;
         left = left.checked_sub(t.count_with_masks())?;
         let Some(rest) = work.checked_sub(art_size(t)) else {
-            return Some(vec![]);
+            return Some(Tiles::default());
         };
         work = rest;
         place_art(t, xf, scaling);
     }
     keep_depth(d, &mut tiles);
-    Some(tiles)
+    Some(Tiles { nodes: tiles, art: def.art.clone() })
 }
 
 /// Pattern `def` with each path in its art (opacity masks included) that has a random Transform
@@ -1270,12 +1281,13 @@ fn baked(d: &Document, n: &Node) -> Option<Node> {
 /// their blending (as the canvas draws a tile on its own), with the fill's opacity, blend mode and
 /// effects other than geometry effects ([`fill_effects`]). `def`: their pattern. The tiles of an
 /// overprinting fill overprint in a group that is not isolated, as an isolated group knocks out
-/// ([`overprint_tiles`]), unless art in them could blend with what is under the object.
-fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node], def: &PatternDef) -> Option<Node> {
+/// ([`overprint_tiles`]), unless art in them could blend with what is under the object. The connectors
+/// in a tile stay attached to its objects ([`Document::release_moved_connector_ends`]).
+fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: Tiles, def: &PatternDef) -> Option<Node> {
     let mut clip = styled_copy(d, l, vec![]);
     as_clipping_path(&mut clip).ok()?;
-    let mut tiles: Vec<Node> = tiles.iter().map(|t| d.reid(t)).collect();
-    let overprints = f.overprint && f.blend == BlendMode::Normal && !tiles.iter().take(def.art.len()).any(may_blend_through);
+    let mut tiles = d.reid_placed_parts(&tiles.art, tiles.nodes);
+    let overprints = can_overprint(f, &tiles[..def.art.len().min(tiles.len())]);
     if overprints {
         overprint_tiles(&mut tiles, def);
     }
@@ -1284,178 +1296,6 @@ fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node], def: &Pat
     art.isolate = !overprints;
     let mut art = with_transparency(d, art, f.opacity, f.blend);
     art.appearance.effects = fill_effects(l, f);
+    d.release_moved_connector_ends(&mut art);
     Some(art)
-}
-
-/// Can tile art `n` blend with the art under the object: with a blend mode of its own, or one that
-/// a symbol, a placed document, a brush or a visible effect in it can have?
-fn may_blend_through(n: &Node) -> bool {
-    if !n.visible {
-        return false;
-    }
-    let mut may = false;
-    n.walk(&mut |c| {
-        let shown = |e: &[vectorcraft_doc::Effect]| e.iter().any(|e| e.visible);
-        let frame = match &c.kind {
-            NodeKind::Text(t) => t.type_path_paint.as_deref(),
-            _ => None,
-        };
-        let mut items = c.appearance.items.iter().chain(frame.into_iter().flat_map(|a| &a.items)).filter(|i| i.visible());
-        may = may
-            || matches!(c.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
-            || matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
-            || shown(&c.appearance.effects)
-            || frame.is_some_and(|a| shown(&a.effects))
-            || items.any(|i| {
-                let brushed = matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
-                shown(i.effects()) || (!i.paint().is_none() && (brushed || i.blend() != BlendMode::Normal))
-            });
-    });
-    may || n.blend != BlendMode::Normal || (!n.isolate && n.blends_through())
-}
-
-/// Make `tiles`, the placed art of pattern `def`, overprint what is under them as the pattern fill
-/// does. A fill overprints as one, so the colors of the tiles don't mix with each other: a paint
-/// over a different paint of its tile keeps knocking out, unless it would look the same ([`hides`]).
-/// Where the art of a tile can reach the next tile, so does each paint that differs from another one
-/// of the tile. Every tile gets the same overprints.
-fn overprint_tiles(tiles: &mut [Node], def: &PatternDef) {
-    let (first, others) = tiles.split_at_mut(def.art.len().min(tiles.len()));
-    if first.is_empty() {
-        return;
-    }
-    let mut under = vec![];
-    // The instance at no offset draws the art moved by the tile's origin. Brushes and effects, which
-    // can be plain art in `tiles` already, reach past the box of what they are on.
-    let art = def.art.iter().filter_map(|a| a.visual_bounds()).reduce(|a, b| a.union(b)).map(|b| b - def.tile.origin().to_vec2());
-    if def.art.iter().any(|a| may_blend_through(a)) || art.is_none_or(|art| def.offsets_covering(art).len() != 1) {
-        for n in first.iter() {
-            overprint_art(&mut n.clone(), &mut under);
-        }
-        let anywhere = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
-        under.iter_mut().for_each(|(b, _)| *b = anywhere);
-    }
-    for n in first.iter_mut() {
-        overprint_art(n, &mut under);
-    }
-    for tile in others.chunks_mut(first.len()) {
-        tile.iter_mut().zip(first.iter()).for_each(|(n, marked)| copy_overprints(marked, n));
-    }
-}
-
-/// [`overprint_tiles`] for `n`, art over the paints `under`, to which its own are added: the box of
-/// each and its color, `None` for one that is not a flat opaque color.
-fn overprint_art(n: &mut Node, under: &mut Vec<(Rect, Option<Paint>)>) {
-    if !n.visible {
-        return;
-    }
-    let Some(b) = n.visual_bounds() else { return };
-    if !n.has_default_transparency() {
-        under.push((b, None));
-        return;
-    }
-    let below = n.appearance.contents_at();
-    overprint_items(&mut n.appearance.items[..below], b, under);
-    match &mut n.kind {
-        // A compound path paints its outline with its own fills and strokes alone.
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => {}
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            for c in children {
-                overprint_art(Arc::make_mut(c), under);
-            }
-        }
-        NodeKind::Text(t) => {
-            if let Some(frame) = t.type_path_paint.as_deref_mut() {
-                overprint_items(&mut frame.items, b, under);
-            }
-            let mut own = vec![];
-            for style in t.runs.iter_mut().map(|r| &mut r.style) {
-                let (fills, strokes) = (!style.fill.is_none(), style.has_stroke());
-                style.overprint_fill |= fills && overprints_over(&style.fill, b, under);
-                style.overprint_stroke |= strokes && overprints_over(&style.stroke, b, under) && (!fills || hides(&style.stroke, &style.fill));
-                for paint in [fills.then_some(&style.fill), strokes.then_some(&style.stroke)].into_iter().flatten() {
-                    if !own.contains(paint) {
-                        own.push(paint.clone());
-                    }
-                }
-            }
-            under.extend(own.into_iter().map(|p| (b, flat_color(&p))));
-        }
-        NodeKind::Image(_) => {
-            // The color fades with the pixels: it hides nothing, and no color over it is known to hide it.
-            if n.extras().colorize.as_deref().is_some_and(|p| !p.is_none()) && !under.iter().any(|(r, _)| overlap(*r, b)) {
-                n.extras_mut().colorize_overprint = true;
-            }
-            under.push((b, None));
-        }
-        _ => under.push((b, None)),
-    }
-    overprint_items(&mut n.appearance.items[below..], b, under);
-}
-
-/// `paint` when it is one color everywhere.
-fn flat_color(paint: &Paint) -> Option<Paint> {
-    matches!(paint, Paint::Solid { .. }).then(|| paint.clone())
-}
-
-/// [`overprint_art`] for the fills and strokes `items` of an object that paints inside `b`.
-fn overprint_items(items: &mut [AppearanceItem], b: Rect, under: &mut Vec<(Rect, Option<Paint>)>) {
-    for i in items {
-        if !i.visible() || i.paint().is_none() || matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0) {
-            continue;
-        }
-        if overprints_over(i.paint(), b, under) {
-            *i.overprint_mut() = true;
-        }
-        under.push((b, flat_color(i.paint()).filter(|_| i.opacity() >= 1.0)));
-    }
-}
-
-/// Does `paint`, drawn inside `b`, look the same over the paints `under` when it overprints them?
-fn overprints_over(paint: &Paint, b: Rect, under: &[(Rect, Option<Paint>)]) -> bool {
-    under.iter().all(|(r, p)| !overlap(*r, b) || p.as_ref().is_some_and(|p| hides(paint, p)))
-}
-
-/// Do `a` and `b` share an area?
-fn overlap(a: Rect, b: Rect) -> bool {
-    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
-}
-
-/// Does flat color `top` cover all of flat color `under` when it overprints it: the same paint, or
-/// colors without a swatch of which `top` has at least as much of every ink? The inks of different
-/// RGB colors depend on the color settings.
-fn hides(top: &Paint, under: &Paint) -> bool {
-    if top == under {
-        return true;
-    }
-    let (Paint::Solid { color: top, swatch: None, .. }, Paint::Solid { color: under, swatch: None, .. }) = (top, under) else { return false };
-    match (*top, *under) {
-        (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: c2, m: m2, y: y2, k: k2 }) => c >= c2 && m >= m2 && y >= y2 && k >= k2,
-        (Color::Gray { k }, Color::Gray { k: k2 }) => k >= k2,
-        _ => false,
-    }
-}
-
-/// Give the paints of `to` and of the art in it the overprint of those of `from`, another copy of
-/// the same art.
-fn copy_overprints(from: &Node, to: &mut Node) {
-    for (i, marked) in to.appearance.items.iter_mut().zip(&from.appearance.items) {
-        *i.overprint_mut() = marked.overprint();
-    }
-    if from.extras().colorize_overprint && !to.extras().colorize_overprint {
-        to.extras_mut().colorize_overprint = true;
-    }
-    if let (NodeKind::Text(marked), NodeKind::Text(t)) = (&from.kind, &mut to.kind) {
-        if let (Some(marked), Some(frame)) = (&marked.type_path_paint, t.type_path_paint.as_deref_mut()) {
-            for (i, marked) in frame.items.iter_mut().zip(&marked.items) {
-                *i.overprint_mut() = marked.overprint();
-            }
-        }
-        for (r, marked) in t.runs.iter_mut().zip(&marked.runs) {
-            (r.style.overprint_fill, r.style.overprint_stroke) = (marked.style.overprint_fill, marked.style.overprint_stroke);
-        }
-    }
-    for (c, marked) in to.children_mut().into_iter().flatten().zip(from.children().into_iter().flatten()) {
-        copy_overprints(marked, Arc::make_mut(c));
-    }
 }

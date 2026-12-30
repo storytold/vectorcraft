@@ -1306,7 +1306,7 @@ fn woven_traps_between(
         if o.remove_redundant {
             band = po::remove_redundant_points(&band, o.precision);
         }
-        if band.is_empty() || po::area(&band, FillRule::NonZero) <= 1e-9 {
+        if covers_nothing(&band) {
             continue;
         }
         let spreads = if from == i { &held_i } else { &held_j };
@@ -1325,6 +1325,11 @@ fn woven_traps_between(
         out.push(TrapPiece { path: band, paint, opacity, from, into });
     }
     Ok(out)
+}
+
+/// Whether the trap `band` is empty or has no area worth a trap. One too complex to measure is still drawn.
+fn covers_nothing(band: &PathData) -> bool {
+    band.is_empty() || po::try_area(band, FillRule::NonZero).is_ok_and(|area| area <= 1e-9)
 }
 
 /// A trap's appearance: one overprinting fill of `paint` at `opacity`, no stroke.
@@ -1369,6 +1374,22 @@ mod tests {
 
     fn abutting() -> Vec<TrapSource> {
         vec![src(Rect::new(0.0, 0.0, 50.0, 40.0), yellow()), src(Rect::new(50.0, 0.0, 100.0, 40.0), blue())]
+    }
+
+    /// A band too complex to measure is kept as a trap; an empty one and one without area are not.
+    #[test]
+    fn a_band_too_complex_to_measure_is_still_a_trap() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bars = |i: u32| {
+            let at = f64::from(i) * 0.5;
+            [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)]
+        };
+        let grid = PathData::new((0..1100).flat_map(bars).flat_map(|bar| rectangle(bar).subpaths).collect());
+        assert_eq!(po::try_area(&grid, FillRule::NonZero), Err(po::PathOpsError::TooComplex));
+        assert!(!covers_nothing(&grid));
+        assert!(!covers_nothing(&rectangle(Rect::new(0.0, 0.0, 10.0, 0.25))));
+        assert!(covers_nothing(&PathData::default()));
+        assert!(covers_nothing(&rectangle(Rect::new(0.0, 0.0, 10.0, 0.0))));
     }
 
     /// A trap counts as steps of 3D geometry before it is cut; past the steps left there are none.

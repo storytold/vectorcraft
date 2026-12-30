@@ -261,7 +261,7 @@ fn open_dialog(app: &mut VectorcraftApp, dialog: HostedPdfExport, job: Option<Sa
 /// holds and the export needs.
 fn settings_json(s: &PdfSettings) -> Map<String, Value> {
     // A plain settings struct always serializes; an empty object only stands in for the impossible.
-    let Ok(Value::Object(mut m)) = serde_json::to_value(s) else { return Map::new() };
+    let Ok(Value::Object(mut m)) = pdf::settings_value(s) else { return Map::new() };
     if let Some(Value::Object(security)) = m.get_mut("security") {
         for (key, password) in [("openPassword", &s.security.open_password), ("permissionsPassword", &s.security.permissions_password)] {
             if !password.is_empty() {
