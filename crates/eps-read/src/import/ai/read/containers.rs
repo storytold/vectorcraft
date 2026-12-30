@@ -96,7 +96,7 @@ pub(crate) const GROUPED_TYPE_TAGS: &str =
     "some type that clips a group is in groups with more object tags than it can take on: the last ones are left out";
 
 /// The note for painted type that goes out of wraparound text with a transparency of its own ([`Reader::end_wraparound`]).
-const WRAPAROUND_TRANSPARENCY: &str =
+pub(crate) const WRAPAROUND_TRANSPARENCY: &str =
     "some wraparound text used as a mask has group transparency: the painted parts blend separately, which can change how they overlap";
 
 /// The note when a clipping path stays in wraparound text as painted type moves out.
@@ -1201,7 +1201,7 @@ impl<'a> Reader<'a> {
         let rest_clips: Vec<usize> = rest.iter().enumerate().filter(|(_, (i, _))| clip_indices.contains(i)).map(|(at, _)| at).collect();
         let painted = |n: &Node| n.visible && (paints_wraparound_mask(n) || self.type_paints.contains_key(&n.id));
         if rest_clips.len() > paths.len() && masks.iter().any(|(_, n)| painted(n)) {
-            self.warn(WRAPAROUND_PAINT_CLIP);
+            self.warn_once_shown(WRAPAROUND_PAINT_CLIP);
         }
         let alone = rest.is_empty();
         let rest = rest.into_iter().map(|(_, n)| n).collect();
@@ -1241,7 +1241,7 @@ impl<'a> Reader<'a> {
             paint.stroke.is_some() || (i < last && paint.fill.is_some())
         });
         if cut {
-            self.warn(WRAPAROUND_PATH_PAINT_CUT);
+            self.warn_once_shown(WRAPAROUND_PATH_PAINT_CUT);
         }
         let mut copies = Vec::with_capacity(paths.len());
         for (i, kid) in kids.iter().enumerate().filter(|(i, _)| paths.contains(i)) {
@@ -1332,7 +1332,7 @@ impl<'a> Reader<'a> {
                 // Active masks need separate objects when the outer mask shows what is outside its art.
                 Some(_) if !mask.disabled && (!mask.clip || mask.invert) => {
                     if n.visible {
-                        self.warn(LEGACY_MASK_LEFT_OUT);
+                        self.warn_once_shown(LEGACY_MASK_LEFT_OUT);
                     }
                     continue;
                 }
@@ -1373,7 +1373,7 @@ impl<'a> Reader<'a> {
         let part_blends = isolate && self.type_paints.get_mut(&n.id).is_some_and(|paint| paint.isolate_blends(blend, shared));
         // Isolation limits the type's own blending to the objects inside the group.
         if n.visible && shared && (group_blends || (isolate && (n.blend != BlendMode::Normal || part_blends))) {
-            self.warn(WRAPAROUND_TRANSPARENCY);
+            self.warn_once_shown(WRAPAROUND_TRANSPARENCY);
         }
         take_transparency(n, state);
         if isolate {

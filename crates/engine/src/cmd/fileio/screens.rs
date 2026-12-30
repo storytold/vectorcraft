@@ -33,8 +33,10 @@ use super::{
 };
 
 mod covered;
+mod placed;
 
 use covered::covered_area;
+use placed::{Found, Placed, holders, is_dressed, objects_of};
 
 const C: &str = "document.exportForScreens";
 /// The Asset Export panel's export, which exports through [`export`].
@@ -689,19 +691,8 @@ fn home_board(doc: &Document, crops: &OutputCrops, ids: &[NodeId], art: Rect) ->
     if boards.is_empty() {
         return None;
     }
-    let objects: Vec<(NodeId, Vec<Arc<Node>>)> = ids
-        .iter()
-        .filter_map(|id| {
-            let mut objects = vec![];
-            objects_in(doc.node_arc(*id)?, &mut objects);
-            (!objects.is_empty()).then_some((*id, objects))
-        })
-        .collect();
-    let held_by = |id: NodeId, test: &dyn Fn(&Node) -> bool| {
-        doc.ancestry(id).into_iter().flatten().any(|holder| holder != id && doc.node(holder).is_some_and(test))
-    };
-    let dressed = |n: &Node| n.appearance.effects.iter().any(|e| e.visible) || vectorcraft_render::effects::has_container_appearance(n);
-    let parts: Vec<Rect> = if objects.iter().map(|(_, objects)| objects.len()).sum::<usize>() < 2 {
+    let found = objects_of(doc, ids);
+    let parts: Vec<Rect> = if found.iter().flat_map(|of| &of.objects).map(Placed::places).sum::<usize>() < 2 {
         vec![art]
     } else {
         // The gaps between the objects are on no artboard, so each counts by its own bounds. What the groups and layers
@@ -709,14 +700,16 @@ fn home_board(doc: &Document, crops: &OutputCrops, ids: &[NodeId], art: Rect) ->
         let drawn_doc = doc.without_template_sublayers();
         let symbols = drawn_doc.symbol_boxes();
         let drawn = |n: &Arc<Node>| vectorcraft_render::encode::output_bounds_of(&symbols, std::slice::from_ref(n));
-        let shown = |(id, objects): &(NodeId, Vec<Arc<Node>>)| {
-            if held_by(*id, &dressed) {
-                return crops.crop(&[*id]).into_iter().collect::<Vec<_>>();
+        let shown = |of: &Found| {
+            if !of.measured {
+                return crops.crop(&[of.id]).into_iter().collect::<Vec<_>>();
             }
-            let inside = if held_by(*id, &Node::clips) { crops.crop(&[*id]) } else { Some(art) };
-            objects.iter().filter_map(|n| overlap(drawn(n)?, inside?)).collect()
+            let cut = holders(doc, of.id).any(|holder| holder.clips() || is_dressed(holder));
+            let Some(inside) = (if cut { crops.crop(&[of.id]) } else { Some(art) }) else { return vec![] };
+            let boxes = of.objects.iter().filter_map(|o| Some(o.boxes(drawn(&o.node)?)));
+            boxes.flatten().filter_map(|part| overlap(part, inside)).collect()
         };
-        objects.iter().flat_map(shown).collect()
+        found.iter().flat_map(shown).collect()
     };
     if let [only] = boards[..] {
         return parts.iter().any(|part| overlap(*part, only).is_some()).then_some(only);
@@ -731,19 +724,6 @@ fn home_board(doc: &Document, crops: &OutputCrops, ids: &[NodeId], art: Rect) ->
         }
     }
     best.map(|(_, board)| board)
-}
-
-/// Adds the visible objects that `n` is made of to `out`: `n` itself, or those in it when it is a group that neither
-/// clips nor has an appearance of its own, and is no Shaper group.
-fn objects_in(n: &Arc<Node>, out: &mut Vec<Arc<Node>>) {
-    if !n.visible || n.is_template() || n.opacity <= 0.0 {
-        return;
-    }
-    let plain = n.appearance.items.is_empty() && n.appearance.effects.is_empty() && n.extras().shaper.is_none();
-    match &n.kind {
-        NodeKind::Group { children, clip: false } if plain => children.iter().for_each(|c| objects_in(c, out)),
-        _ => out.push(n.clone()),
-    }
 }
 
 /// The objects that the file of layer `id` of `doc` holds, with hidden and template sublayers kept whole for editing.

@@ -24,7 +24,7 @@
 //! `%AI3_TemplateBox` ([`type_center`]). A story without a layout has its point type's anchor at its
 //! frame's point. See [`Story::place`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_eps::ai_lex::{Lexer, Tok};
@@ -1114,11 +1114,18 @@ impl Texts {
     /// sheets it is based on set ([`set_by`]), at the values type in the style has and the scales
     /// [`Self::paragraph_style_defs`] takes, in data that VectorCraft wrote or not (`own_data`).
     pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64, own_data: bool) -> Vec<TextStyleDef> {
-        let inherits_weight = self.styles_inherit_weights(own_data, self.para_sheets.iter().any(turns_stroke_off));
+        let weights: Vec<_> = self.para_sheets.iter().map(|sheet| ParaWeight::of(&self.para_characters(Some(sheet)))).collect();
+        let [turned_off, given] = [ParaWeight::TurnedOff, ParaWeight::Given].map(|weight| weights.contains(&Some(weight)));
+        // Any paragraph style can be under a character style. Where some give a weight, a style that sets one itself
+        // would hide it, so only the styles of type over a stroke turned off do.
+        let over = if turned_off && given { self.char_sheets_over_stroke_off() } else { HashSet::new() };
+        let inherits = [false, true].map(|turned_off| self.styles_inherit_weights(own_data, turned_off));
         self.char_sheets
             .iter()
             .zip(&self.char_style_names)
-            .filter_map(|(sheet, name)| {
+            .enumerate()
+            .filter_map(|(index, (sheet, name))| {
+                let inherits_weight = inherits[usize::from(turned_off && (!given || over.contains(&index)))];
                 let name = name.as_ref()?;
                 let set = set_by(sheet, &self.char_sheets, MAX_SHEETS_BASED_ON, "6", |s| sheet_index(based_on_char(s), &self.char_sheets));
                 let style = self.character_style(Some(sheet), MAX_SHEETS_BASED_ON, &[]);
@@ -1130,11 +1137,42 @@ impl Texts {
             .collect()
     }
 
+    /// The places of the character sheets that type has in paragraphs that turn its stroke off
+    /// ([`ParaWeight::TurnedOff`]), in any story.
+    fn char_sheets_over_stroke_off(&self) -> HashSet<usize> {
+        let turned_off = |run: Option<&Val>| ParaWeight::of(&self.para_characters(run)) == Some(ParaWeight::TurnedOff);
+        // Characters past the last paragraph run have the Normal paragraph style's attributes.
+        let normal = turned_off(None);
+        let mut found = HashSet::new();
+        for story in &self.stories {
+            let Some(text) = story.get("0").and_then(|s| s.get("0")).and_then(Val::str) else { continue };
+            let (Some(paras), Some(runs)) = (run_entries(story, "5"), run_entries(story, "6")) else { continue };
+            let mut paras = paras.into_iter().filter(|(n, _)| *n > 0).map(|(n, run)| (n, turned_off(run)));
+            let (mut left, mut off) = paras.next().unwrap_or((usize::MAX, normal));
+            // Runs stop at the end of the text, and the last one takes what is left of it ([`Self::char_runs`]).
+            let (mut remaining, last) = (text.chars().count(), runs.len().saturating_sub(1));
+            for (at, (n, run)) in runs.into_iter().enumerate() {
+                let mut rest = if at == last { remaining } else { n.min(remaining) };
+                remaining -= rest;
+                let sheet = run.and_then(|run| sheet_index(based_on_char(run), &self.char_sheets));
+                while rest > 0 {
+                    if left == 0 {
+                        (left, off) = paras.next().unwrap_or((usize::MAX, normal));
+                    }
+                    found.extend(sheet.filter(|_| off));
+                    let piece = rest.min(left);
+                    (rest, left) = (rest - piece, left - piece);
+                }
+            }
+        }
+        found
+    }
+
     /// Does a style whose sheet gives a stroke without a weight leave the weight to the styles under it? In
     /// other apps' files Normal's sheet gives such type a weight that the Normal style may lack
     /// ([`Self::normal_style_has_weight`]): the style then gets the weight itself. So it does over a paragraph
-    /// style that takes the weight of the Normal style away (`turned_off`: [`turns_stroke_off`] of one that can
-    /// be under it).
+    /// style that takes the weight of the Normal style away (`turned_off`: [`ParaWeight::TurnedOff`] of one that
+    /// is under it, or can be).
     fn styles_inherit_weights(&self, own_data: bool, turned_off: bool) -> bool {
         let normal = self.normal_style_has_weight();
         if turned_off { own_data && !normal } else { own_data || normal }
@@ -1157,7 +1195,8 @@ impl Texts {
     pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64, own_data: bool) -> Vec<TextStyleDef> {
         let normal = self.para(None);
         // A paragraph style is over the Normal one alone.
-        let inherits_weight = self.styles_inherit_weights(own_data, self.para_sheets.first().is_some_and(turns_stroke_off));
+        let turned_off = ParaWeight::of(&self.para_characters(None)) == Some(ParaWeight::TurnedOff);
+        let inherits_weight = self.styles_inherit_weights(own_data, turned_off);
         let single_word = |para: &Para| para_style(para, 1.0).justification.single_word;
         self.para_sheets
             .iter()
@@ -1548,11 +1587,8 @@ impl Texts {
         // The story's paragraph runs (key 5) or character runs (key 6): the characters of each and its
         // entry, or one without an entry over the whole text.
         let entries = |key: &str| -> Option<Vec<Entry<'_>>> {
-            let list = s.get("0")?.get(key).and_then(|p| p.get("0")).map(Val::list).unwrap_or_default();
-            if list.is_empty() {
-                return Some(vec![(text.chars().count(), None)]);
-            }
-            list.iter().map(|run| Some((run.get("1").and_then(Val::num)? as usize, run.get("0").and_then(|r| r.get("0"))))).collect()
+            let runs = run_entries(s, key)?;
+            Some(if runs.is_empty() { vec![(text.chars().count(), None)] } else { runs })
         };
         let mut budget = MAX_STORY_TABS;
         let mut tabs_left_out = false;
@@ -3735,12 +3771,31 @@ fn set_by<'a>(sheet: &'a Val, sheets: &'a [Val], max: usize, attributes: &str, b
     set
 }
 
-/// Does the paragraph sheet `sheet` turn the stroke of its type off without the weight 0? The style then sets
-/// that weight ([`set_char_attrs`]), but stroked type over it has the one that the sheets give, so a style with
-/// a stroke over it has to set the weight.
-fn turns_stroke_off(sheet: &Val) -> bool {
-    let characters = sheet.get("5").and_then(|features| features.get("32"));
-    characters.is_some_and(|c| matches!(c.get("57"), Some(Val::Bool(false))) && c.get("63").and_then(Val::num) != Some(0.0))
+/// What the character attributes that a paragraph gives its type say of the weight of a stroke.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ParaWeight {
+    /// They turn the stroke off without the weight 0. The style then sets that weight ([`set_char_attrs`]), but
+    /// stroked type over it has the one that the sheets give, so a style with a stroke over it has to set the weight.
+    TurnedOff,
+    /// They give a weight, which a style with a stroke alone over them leaves to them.
+    Given,
+}
+
+impl ParaWeight {
+    /// That of the attributes `given`, the nearest first ([`Texts::para_characters`]). `None` when they say nothing of it.
+    fn of(given: &[&Val]) -> Option<Self> {
+        given.iter().find_map(|c| {
+            let weight = c.get("63").and_then(Val::num);
+            let turned_off = matches!(c.get("57"), Some(Val::Bool(false))) && weight != Some(0.0);
+            if turned_off { Some(Self::TurnedOff) } else { weight.map(|_| Self::Given) }
+        })
+    }
+}
+
+/// The paragraph runs (key 5) or character runs (key 6) of the story `story`: the characters of each and its entry.
+fn run_entries<'a>(story: &'a Val, key: &str) -> Option<Vec<Entry<'a>>> {
+    let list = story.get("0")?.get(key).and_then(|p| p.get("0")).map(Val::list).unwrap_or_default();
+    list.iter().map(|run| Some((run.get("1").and_then(Val::num)? as usize, run.get("0").and_then(|r| r.get("0"))))).collect()
 }
 
 /// The attributes ([`CHAR_STYLE_ATTRS`]) that a style sets whose sheets hold the character attributes
@@ -4844,6 +4899,23 @@ mod tests {
             let what = format!("{defaults}, {normal}, {normal_paragraph}");
             assert_eq!(characters.last().map(|def| json!(def.attrs)).as_ref(), Some(attrs), "{what}");
             assert_eq!(paragraphs.last().map(|def| json!(def.char_attrs)).as_ref(), Some(attrs), "{what}");
+        }
+        // Beside a paragraph style that gives a weight, only type in the style over a stroke turned off makes it set the
+        // weight. The first paragraph is Heavy and the second Off. The last run takes the rest of the text.
+        for (text, runs, attrs) in [
+            ("ab", "<< /0 << /0 1 >> /1 1 >>", &set),
+            ("ab", "<< /0 << /0 1 >> /1 1 >> << /0 << /0 0 >> /1 1 >>", &left),
+            ("ab", "<< /0 << /0 0 >> /1 1 >> << /0 << /0 1 >> /1 1 >>", &set),
+            ("a", "<< /0 << /0 1 >> /1 2 >>", &left),
+        ] {
+            let sheets = [("Normal", ""), ("Heavy", "/5 << /32 << /63 5 >> >> /6 0"), ("Off", "/5 << /32 << /57 false >> >> /6 0")];
+            let mut texts = with_para_sheets(weighed, &sheets, "/32 << /38 0 >>");
+            let paras = "<< /0 << /0 1 >> /1 1 >> << /0 << /0 2 >> /1 1 >>";
+            texts.stories = vec![read(format!("/0 << /0 ({text}) /5 << /0 [ {paras} ] >> /6 << /0 [ {runs} ] >> >>").as_bytes()).unwrap()];
+            texts.char_sheets.push(read(format!("/0 (Own) /5 0 /6 << {stroke} >>").as_bytes()).unwrap());
+            texts.char_style_names.push(Some("Own".to_string()));
+            let characters = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false);
+            assert_eq!(characters.last().map(|def| json!(def.attrs)).as_ref(), Some(attrs), "{text}, {runs}");
         }
 
         // Normal's own Tate-chu-yoko and rotated baseline direction are the document's.

@@ -11391,6 +11391,29 @@ fn legacy_wraparound_type_used_as_a_mask_takes_an_active_group_mask() {
     assert!(!r.warnings.iter().any(|w| w == read::LEGACY_MASK_LEFT_OUT), "{:?}", r.warnings);
 }
 
+/// What wraparound text used as a mask loses in the art of an opacity mask gives a note when the mask is enabled, and
+/// none when it is disabled, which the file says after the art.
+#[test]
+fn wraparound_text_in_a_disabled_opacity_mask_gives_no_notes() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let (area, painted) = (wrapped_area("0"), wrapped_area("4"));
+    let stroked = format!("1 0 0 XA\n4 w\n{}h\nW\ns\n", rect_path(20.0, 20.0, 40.0, 40.0));
+    let clip = clip_rect([0.0, 0.0, 40.0, 40.0], false);
+    let (own, group) = (wraparound_opacity_mask(true, false), wraparound_opacity_mask(false, false));
+    for (note, art) in [
+        (read::WRAPAROUND_PATH_PAINT_CUT, format!("q\nu\n*w\n{area}{stroked}*W\nU\n{square}Q\n")),
+        (read::WRAPAROUND_PAINT_CLIP, format!("*w\n{painted}{clip}{square}*W\n{square}")),
+        (read::LEGACY_MASK_LEFT_OUT, format!("q\n*w\n{painted}{own}*W\n{group}{square}Q\n")),
+        (read::WRAPAROUND_TRANSPARENCY, format!("q\n*w\n{painted}{painted}*W\n0 0.5 0 0 0 Xy\n{square}Q\n")),
+    ] {
+        let mask = mask_dictionary(&art);
+        for (mask, noted) in [(disabled_mask(&mask), false), (mask, true)] {
+            let r = read_ok(&layer(&format!("{square}{mask}")));
+            assert_eq!(r.warnings.iter().any(|w| w == note), noted, "{note}: {:?}", r.warnings);
+        }
+    }
+}
+
 /// A stand-in's name, tags and XML id go on the story's first frame, which is above the other frame.
 #[test]
 fn legacy_wraparound_type_used_as_a_mask_names_the_first_linked_frame() {
@@ -34323,7 +34346,7 @@ fn a_multi_layer_mask_of_type_without_all_of_its_characters_masks_nothing() {
 /// In a clipping group, type that doesn't clip is the multi-layer mask where type that clips would be: in a group that
 /// its clipping paths go out of, and after a path in the same wraparound text, whose copy clips the clipping group. Area
 /// type that stays in its wraparound text, after wrap objects, leaves the path before it as the mask. So does type in a
-/// clipping group of its own in a compound path.
+/// group of its own in a compound path, clipping or not.
 #[test]
 fn a_multi_layer_mask_of_unread_type_in_a_clipping_group_masks_nothing() {
     let part = unread_mask_type("GBT-EUC-H", "A\\326\\320");
@@ -34338,7 +34361,9 @@ fn a_multi_layer_mask_of_unread_type_in_a_clipping_group_masks_nothing() {
         ("area type after wrap objects", &format!("*w\n{square}*W\n"), format!("{path}*w\n{area}*W\n"), "g[g[p] k[c g[t] p] p]"),
         ("frameless type after wrap objects", &format!("*w\n{square}*W\n"), format!("*w\n{frameless}*W\n"), "g[g[p] g[t] p p]"),
         ("frameless type without characters", &format!("*w\n{square}*W\n"), format!("{path}*w\n{none}*W\n"), "k[c g[p] g[] p p]"),
-        ("type in a group in a compound path", "", format!("{path}*u\n{square}q\n{part}Q\n*U\n"), "g[k[c g[o g[t]] p] p]"),
+        ("type in a clipping group in a compound path", "", format!("{path}*u\n{square}q\n{part}Q\n*U\n"), "g[k[c g[o g[t]] p] p]"),
+        ("type in a group in a compound path", "", format!("{path}*u\n{square}u\n{part}U\n*U\n"), "g[k[c g[o g[t]] p] p]"),
+        ("type alone in a group in a compound path", "", format!("*u\n{square}u\n{part}U\n*U\n"), "g[g[o g[t]] p p]"),
     ] {
         let r = read7(&format!("{}q\n{before}Mb\n{mask}Md\n{square}MB\n{square}Q\n{END7}", begin7("A", 1)));
         assert_eq!(layer_trees(&r.doc), [("A".to_string(), tree.to_string(), false)], "{what}: {:?}", r.warnings);

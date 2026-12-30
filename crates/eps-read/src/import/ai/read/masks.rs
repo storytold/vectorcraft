@@ -199,8 +199,7 @@ impl Reader<'_> {
             stays |= matches!(f.kind, Kind::Wrap) && (f.gs.hidden || (area && around.wraps.any()));
             around = f;
         }
-        let in_compound = inner.iter().find(|f| !matches!(f.kind, Kind::Wrap)).is_none_or(|f| matches!(f.kind, Kind::Compound));
-        let is_mask = in_compound && !stays && !inner.iter().any(|f| matches!(f.kind, Kind::Clip));
+        let is_mask = !stays && inner.iter().all(holds_mask);
         let goes_out = in_clip && !stays && inner.iter().all(|f| matches!(f.kind, Kind::Group | Kind::Wrap));
         let in_group = goes_out || inner.first().is_some_and(holds_mask);
         let id = is_mask.then(|| self.doc.alloc_id());

@@ -14764,6 +14764,29 @@ fn a_style_with_a_stroke_alone_has_normals_weight_over_a_stroke_turned_off() {
     }
 }
 
+/// Beside a paragraph style that gives a weight, a character style with a stroke alone comes back with the weight of the
+/// Normal character style only when type in it is over a stroke turned off. A paragraph style that no such type is in
+/// changes nothing.
+#[test]
+fn a_stroke_turned_off_elsewhere_leaves_the_weight_to_the_paragraph_style() {
+    use serde_json::json;
+    let [blue, red] = [Color::rgb(0.0, 0.0, 1.0), Color::rgb(1.0, 0.0, 0.0)].map(solid);
+    let paras = [("Off", json!({"stroke": Paint::None})), ("Heavy", json!({"stroke_width": 5.0}))];
+    let chars = [(NORMAL_CHARACTER, json!({"stroke": blue, "stroke_width": 3.0})), ("Red", json!({"stroke": red}))];
+    let (off, heavy) = ((Some("Off"), Some("Red")), (Some("Heavy"), Some("Red")));
+    for (what, styles, own, given) in [
+        ("unused", [heavy, heavy, heavy], [5.0, 5.0, 5.0], None),
+        ("used by other type", [heavy, (Some("Off"), None), heavy], [5.0, 3.0, 5.0], None),
+        ("under the style", [(None, Some("Red")), (None, None), off], [3.0, 3.0, 3.0], Some(json!(r3(3.0)))),
+    ] {
+        let doc = stroked_by_styles(&paras, &chars, styles);
+        let widths: Vec<_> = first_type(&doc).runs.iter().map(|r| r3(r.style.stroke_width)).collect();
+        assert_eq!(widths, own.map(r3), "{what}");
+        let back = strokes_read_back(&doc, styles, &json!(what));
+        assert_eq!(set_attributes(&back.char_styles, "Red").get("stroke_width"), given.as_ref(), "{what}");
+    }
+}
+
 /// The line end that closes a story whose type ends in one is in the empty last paragraph: it keeps the
 /// attributes of the last run there, over those that paragraph's style gives.
 #[test]
