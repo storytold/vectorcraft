@@ -8717,11 +8717,18 @@ fn legacy_type_in_a_cmap_that_cannot_be_read_is_left_out_with_a_warning() {
 }
 
 /// Legacy type used as a mask clips nothing when some or all of its characters are left out, as their CMap can't be
-/// read: the art shows whole, with a warning of its own. With all its characters it clips.
+/// read: the art shows whole, with a warning of its own. With all its characters it clips. The characters left out can be
+/// in another rendering mode than those that make it a mask.
 #[test]
 fn legacy_type_used_as_a_mask_does_not_clip_without_all_of_its_characters() {
     let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
-    for (cmap, chars, texts, whole) in [("GBT-H", "AB", 0, false), ("GBT-EUC-H", "A\\326\\320", 1, false), ("GBT-EUC-H", "AB", 1, true)] {
+    for (cmap, chars, texts, whole) in [
+        ("GBT-H", "AB", 0, false),
+        ("GBT-EUC-H", "A\\326\\320", 1, false),
+        ("GBT-EUC-H", "AB", 1, true),
+        ("GBT-EUC-H", "A) Tx\n0 Tr\n(\\326\\320", 1, false),
+        ("GBT-EUC-H", "\\326\\320) Tx\n0 Tr\n(A", 1, false),
+    ] {
         let mask = point_type("7 Tr", chars).replace("/_Helvetica", &format!("/_Test-W3-{cmap}"));
         let r = legacy_read(&format!("q\n{mask}{square}Q\n"));
         let (mut clips, mut found, mut paths) = (0, 0, 0);

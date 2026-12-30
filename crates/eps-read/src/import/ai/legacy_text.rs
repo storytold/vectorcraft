@@ -214,8 +214,8 @@ pub(super) struct LegacyText {
     near_cmap: bool,
     /// Characters were left out, as their CMap can't be read ([`TypeState::unread_cmap`]).
     unread_cmap: bool,
-    /// Some of those were set in a mask rendering mode: the letters that stay aren't the whole mask.
-    unread_clip: bool,
+    /// Characters were left out so in any rendering mode: the letters that stay aren't the whole mask ([`Self::unread_mask`]).
+    left_out: bool,
     /// `Tv` (true: vertical) at each character of `runs`, by how many in a row have the same.
     directions: Vec<(bool, usize)>,
     /// A manual kerning value (`Tk`, `TK`) read at the start of a line, in 1/1000 em: the space
@@ -302,6 +302,11 @@ impl LegacyText {
             1 => usize::MAX,
             _ => 1,
         }
+    }
+
+    /// Is it a mask that some of its characters were left out of? They are part of the mask in any rendering mode (§5.7).
+    fn unread_mask(&self) -> bool {
+        self.clips && self.left_out
     }
 
     /// Was one of its frames, or its path, painted, with a pattern that isn't read too?
@@ -1547,9 +1552,10 @@ impl Reader<'_> {
         let decoded = match &self.type_state.unread_cmap {
             Some(cmap) => {
                 let (text, left_out) = predefined_cmap::unread_text(cmap, &bytes);
-                // Render mode 3 paints nothing and doesn't clip.
+                // Render mode 3 paints nothing and doesn't make the text object a mask.
                 t.unread_cmap |= left_out && self.type_state.render != 3;
-                t.unread_clip |= left_out && (4..=7).contains(&self.type_state.render);
+                t.left_out |= left_out;
+                t.clips |= left_out && (4..=7).contains(&self.type_state.render);
                 text
             }
             None => self.type_state.decode(&bytes),
@@ -1734,7 +1740,7 @@ impl Reader<'_> {
             return true;
         }
         if !t.paints_frame() {
-            if t.unread_clip {
+            if t.unread_mask() {
                 self.note_unclipped(true);
             }
             return false;
@@ -1894,9 +1900,9 @@ impl Reader<'_> {
         let mut around = self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Clip | Kind::Mask | Kind::Layer(_)));
         let in_compound = around.any(|f| matches!(f.kind, Kind::Compound));
         let one_clip = frames.len() == 1 || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some());
-        let clips = t.clips && !t.unread_clip && one_clip && !areas_left_out && (!in_compound || self.in_plain_compound());
-        if (t.clips || t.unread_clip) && !clips {
-            self.note_unclipped(t.unread_clip);
+        let clips = t.clips && !t.unread_mask() && one_clip && !areas_left_out && (!in_compound || self.in_plain_compound());
+        if t.clips && !clips {
+            self.note_unclipped(t.unread_mask());
         }
         if clips && let [first, _, ..] = frames.as_slice() {
             self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));
