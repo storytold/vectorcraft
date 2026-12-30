@@ -208,6 +208,18 @@ pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
     doc.layers.iter().any(|l| covers(&measure, l, r))
 }
 
+/// Does one of `nodes`, objects of `doc`, reach into an area that prints with `set`: an artboard picked with its bleed, or
+/// all the art? They do too where no area can be told, as the job then says why.
+pub(super) fn any_prints(doc: &Document, set: &PrintSettings, nodes: &[&Node]) -> bool {
+    let Ok(areas) = regions(doc, &PrintSettings { skip_blank: false, ..set.clone() }) else { return true };
+    let [top, bottom, left, right] = crate::page_bleed(&set.bleed, doc);
+    let measure = Measure::new(doc);
+    areas.iter().any(|(_, r)| {
+        let r = Rect::new(r.x0 - left, r.y0 - top, r.x1 + right, r.y1 + bottom);
+        nodes.iter().any(|n| covers(&measure, n, r))
+    })
+}
+
 /// Does the box of `n`, or of an object in it, reach into `r`, the art brushes draw included? The room
 /// for brush art tells which objects to measure it for, and stands in for it where it can't be
 /// measured.

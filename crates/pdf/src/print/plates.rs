@@ -676,11 +676,8 @@ impl KnockoutShapes<'_, '_> {
                 }
                 _ => {}
             }
-            for paint in node_paints(c).chain(override_paints(c)) {
-                if let Paint::Pattern { pattern, .. } = paint {
-                    names.push((Definition::Pattern, pattern.clone(), inline));
-                }
-            }
+            let patterns = super::tiles::drawn_patterns(c, |name| self.symbols.get(name).map(|art| &**art));
+            names.extend(patterns.into_iter().map(|name| (Definition::Pattern, name, inline)));
             nodes.extend(c.children().into_iter().flatten().rev().map(|child| (child.as_ref(), false)));
         }
         names.into_iter().any(|name| self.definition_loses_paint(name, depth + 1))

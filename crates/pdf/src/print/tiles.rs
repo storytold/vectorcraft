@@ -182,6 +182,32 @@ fn rows(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
     n.appearance.items.iter().chain(frame.into_iter().flat_map(|a| &a.items))
 }
 
+/// The patterns that `n` itself draws with: those of its shown rows and its characters, and, where it is a symbol
+/// instance, those that its overrides give the shown rows of the objects in the art of its symbol. `symbol` finds that art.
+pub(super) fn drawn_patterns<'a>(n: &Node, symbol: impl FnOnce(&str) -> Option<&'a Node>) -> BTreeSet<String> {
+    fn add(n: &Node, names: &mut BTreeSet<String>) {
+        let runs = if let NodeKind::Text(t) = &n.kind { t.runs.as_slice() } else { &[] };
+        let characters = runs.iter().flat_map(|r| [Some(&r.style.fill), r.style.has_stroke().then_some(&r.style.stroke)]).flatten();
+        let extras = [&n.extras().colorize, &n.extras().repeater_color].into_iter().filter_map(|p| p.as_deref());
+        for paint in rows(n).filter(|i| i.visible()).map(AppearanceItem::paint).chain(characters).chain(extras) {
+            if let Paint::Pattern { pattern, .. } = paint {
+                names.insert(pattern.clone());
+            }
+        }
+    }
+    let mut names = BTreeSet::new();
+    add(n, &mut names);
+    if let NodeKind::SymbolInstance { symbol: name, .. } = &n.kind
+        && overrides_with_pattern(n)
+        && let Some(art) = symbol(name)
+    {
+        for part in vectorcraft_doc::symbol_overrides::changed_parts(art, &n.extras().symbol_overrides) {
+            add(&part, &mut names);
+        }
+    }
+    names
+}
+
 /// The strokes of `n` that name a brush.
 fn brushed_strokes(n: &Node) -> impl Iterator<Item = &StrokeLayer> {
     rows(n).filter_map(|i| match i {

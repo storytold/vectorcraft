@@ -1409,6 +1409,44 @@ fn a_plate_counts_paint_lost_from_a_hidden_symbol_root() {
     assert_eq!([shapes(art), shapes(hidden_child)], [1, 0]);
 }
 
+/// A symbol gets a knockout shape for the paint its art loses only when that art draws it: the tiles of a hidden row, also
+/// one that an instance gives another pattern, draw nothing.
+#[test]
+fn a_plate_leaves_out_paint_lost_in_the_tiles_of_a_hidden_row() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    use vectorcraft_doc::{AppearanceItem, FillLayer, Knockout, NodeId, Symbol};
+
+    let square = |id: u64, fill: FillLayer| {
+        let look = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() };
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), look)
+    };
+    let process = |yellow: f32, black: f32| FillLayer::new(Paint::solid(Color::cmyk(0.0, 0.0, yellow, black)));
+    let tiles = |name: &str| Paint::Pattern { pattern: name.into(), xf: Default::default() };
+    let shapes = |shown: bool, row: &str, given: Option<&str>| {
+        let mut d = doc(100.0, 100.0, &[]);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let lost = FillLayer { overprint: true, ..process(1.0, 0.0) };
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Yellow", vec![Arc::new(square(920, lost))]));
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Black", vec![Arc::new(square(921, process(0.0, 1.0)))]));
+        let mut art = square(910, FillLayer { opacity: 0.5, ..process(0.0, 1.0) });
+        art.appearance.items.push(AppearanceItem::Fill(FillLayer { visible: shown, ..FillLayer::new(tiles(row)) }));
+        d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: true });
+        let mut instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Default::default() });
+        if let Some(name) = given {
+            instance.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(tiles(name)), ..Default::default() });
+        }
+        let mut group = Node::group(NodeId(900), vec![Arc::new(instance)]);
+        group.knockout = Knockout::On;
+        d.insert(d.default_layer(), 0, group).unwrap();
+        let black = crate::print::separate_prepared_art(&d, &settings(json!({"output":{"mode":"separations"}})), "Black");
+        let mut count = 0;
+        black.layers[0].walk(&mut |n| count += usize::from(vectorcraft_doc::overprint::only_knocks_out(n)));
+        count
+    };
+    assert_eq!([true, false].map(|shown| shapes(shown, "Yellow", None)), [1, 0]);
+    assert_eq!([true, false].map(|shown| shapes(shown, "Black", Some("Yellow"))), [1, 0]);
+}
+
 /// On a spot plate Difference is Normal: art without the ink knocks out the ink below it, unless it
 /// overprints. Multiply leaves the ink.
 #[test]

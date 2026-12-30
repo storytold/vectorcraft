@@ -395,6 +395,8 @@ struct ClipPaints {
     open: Option<Rect>,
     /// The fill to draw as the lowest element of the knockout group of the artwork.
     fill: Option<Arc<Node>>,
+    /// The fill that is drawn already, below the artwork.
+    painted: Option<Arc<Node>>,
     /// The strokes to draw over the artwork.
     stroke: Option<Arc<Node>>,
     /// The opacity masks that the parts share.
@@ -416,6 +418,14 @@ struct ClipFill<'a> {
     shared: &'a mut SharedMasks,
     /// How the strokes of the clipping path are tagged, once its fill is drawn.
     stroke_tagging: Option<StrokeTags>,
+}
+
+/// The fill of the clipping path that a knockout group is in ([`Exporter::knockout_children`]).
+enum GroupFill<'f, 'n> {
+    /// Drawn already, below the group.
+    Painted(&'f Node),
+    /// To draw as the lowest element of the group.
+    Lowest(&'f mut ClipFill<'n>),
 }
 
 /// How the type in the strokes that a clipping path paints is tagged, after its fills.
@@ -793,9 +803,9 @@ impl Exporter<'_> {
     }
 
     /// The children of a knockout group ([`Self::measured_children`]), over `fill`, the fill of the
-    /// clipping path they are in, as its lowest element.
+    /// clipping path they are in.
     #[inline(never)]
-    fn knockout_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect, isolated: bool, fill: Option<&mut ClipFill>) {
+    fn knockout_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect, isolated: bool, fill: Option<GroupFill>) {
         let mut members = vec![];
         self.knockout_members(children, &mut vec![], &mut members);
         let (mut elements, mut hidden) = (vec![], vec![]);
@@ -890,11 +900,15 @@ impl Exporter<'_> {
         mut hidden: Vec<HiddenLayer>,
         page: Rect,
         isolated: bool,
-        fill: Option<&mut ClipFill>,
+        fill: Option<GroupFill>,
     ) {
         let mut elements: Vec<(&Node, Measured)> = elements;
         let pieces = !elements.is_empty() && elements.iter().all(|(c, _)| c.knockout_outline().is_some());
-        let mut fill = fill.filter(|f| f.node.visible);
+        let (painted, mut fill) = match fill {
+            Some(GroupFill::Painted(node)) => (Some(node).filter(|n| n.visible), None),
+            Some(GroupFill::Lowest(fill)) => (None, Some(fill).filter(|f| f.node.visible)),
+            None => (None, None),
+        };
         if !pieces {
             let lowest = fill.as_deref().map(|f| (f.node, self.measure(f.node))).filter(|(_, m)| on_page(m, page));
             match lowest {
@@ -906,7 +920,7 @@ impl Exporter<'_> {
             }
         }
         let fill_below = fill.as_deref().filter(|_| pieces).map(|f| f.node);
-        if self.hidden_layers_knock_out(&elements, &hidden, fill_below) {
+        if self.hidden_layers_knock_out(&elements, &hidden, fill_below.or(painted)) {
             self.warn(KNOCKOUT_HIDDEN);
         }
         let around = isolated && hidden.iter().any(|h| self.mixes_below(h.node));
@@ -955,7 +969,8 @@ impl Exporter<'_> {
     /// Whether one of the `hidden` layers of a knockout group, turned on in a reader, would knock out more
     /// of the art below it than it does drawn over that, or one of the `elements` above would knock out more
     /// of it. Art is below other art where their boxes meet ([`PartsBelow`]). The visible clipping path fill
-    /// under pieces of a mesh-warped image (`fill_below`) counts as art below all the elements.
+    /// that is no element of the group (`fill_below`), under pieces of a mesh-warped image or drawn before the
+    /// group, counts as art below all the elements.
     #[inline(never)]
     fn hidden_layers_knock_out(&self, elements: &[(&Node, Measured)], hidden: &[HiddenLayer], fill_below: Option<&Node>) -> bool {
         if hidden.is_empty() {
@@ -1937,7 +1952,9 @@ impl Exporter<'_> {
         }
         // Its painted parts use its link state. The clipped art uses the enclosing state.
         let own = self.linked.enter(outside);
-        let Some(ClipPaints { open, fill, stroke, mut shared, mut stroke_tagging }) = self.open_clip(s, (clip, own), &rest, page) else { return };
+        let Some(ClipPaints { open, fill, painted, stroke, mut shared, mut stroke_tagging }) = self.open_clip(s, (clip, own), &rest, page) else {
+            return;
+        };
         if let Some(area) = open {
             // Opacity mask art shows only in the clip, so only what the page shows there matters. An
             // object whose brush art can reach into the clip from outside it isn't left out.
@@ -1952,8 +1969,10 @@ impl Exporter<'_> {
                 let page = if narrow { page.intersect(area) } else { page };
                 if let Some(fill) = &fill {
                     let mut fill = ClipFill { node: fill, own, clip, stroked: stroke.is_some(), shared: &mut shared, stroke_tagging: None };
-                    self.knockout_children(s, &rest, page, false, Some(&mut fill));
+                    self.knockout_children(s, &rest, page, false, Some(GroupFill::Lowest(&mut fill)));
                     stroke_tagging = fill.stroke_tagging;
+                } else if let Some(fill) = painted.as_deref().filter(|_| self.knockout) {
+                    self.knockout_children(s, &rest, page, false, Some(GroupFill::Painted(fill)));
                 } else {
                     self.children(s, &rest, page);
                 }
@@ -2060,14 +2079,14 @@ impl Exporter<'_> {
             let drawn = self.clipped_in_parts(s, &outline, rest, page);
             self.art_clips.pop();
             if drawn {
-                return Some(ClipPaints { open: None, fill: None, stroke, shared, stroke_tagging: None });
+                return Some(ClipPaints { open: None, fill: None, painted: None, stroke, shared, stroke_tagging: None });
             }
         }
         self.push_clip(s, (&outline.0, &p), rule(outline.1), page);
         let open = Some(outline.0.bounding_box());
         if fill.is_some() && self.knockout && self.knocks_out_fill(rest) {
             self.art_clips.push(art_clip);
-            return Some(ClipPaints { open, fill, stroke, shared, stroke_tagging: None });
+            return Some(ClipPaints { open, fill, painted: None, stroke, shared, stroke_tagging: None });
         }
         let mut stroke_tagging = None;
         if let Some(fill) = &fill {
@@ -2076,7 +2095,7 @@ impl Exporter<'_> {
             stroke_tagging = fill.stroke_tagging;
         }
         self.art_clips.push(art_clip);
-        Some(ClipPaints { open, fill: None, stroke, shared, stroke_tagging })
+        Some(ClipPaints { open, fill: None, painted: fill, stroke, shared, stroke_tagging })
     }
 
     /// Whether `clip` clips opacity mask art and is past the coordinates `s` can hold. It is noted

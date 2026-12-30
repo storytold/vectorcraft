@@ -340,6 +340,29 @@ fn a_hidden_sublayer_in_a_pdf_knockout_group_warns() {
     assert!(!sublayers.contains(&("B".to_string(), false, 1)), "{sublayers:?}");
 }
 
+/// See-through art of a hidden sublayer over the fill of the layer's clipping path warns also when the layer shows no
+/// see-through art, and the fill is drawn before the group. Opaque art doesn't, nor does art over a hidden fill.
+#[test]
+fn a_hidden_sublayer_over_a_painted_clipping_path_fill_warns() {
+    for (opacity, filled, warns) in [(0.5, true, true), (1.0, true, false), (0.5, false, false)] {
+        let mut d = Document::new(100.0, 50.0);
+        let fill = if filled { Paint::solid(RED) } else { Paint::None };
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(5.0, 5.0, 95.0, 45.0)), Appearance::basic(fill, Paint::None, 0.0));
+        clip.set_clipping_path(true);
+        let shown = square(&mut d, 10.0, GREEN);
+        let shown = layer(&mut d, "Shown", true, vec![shown]);
+        let off = Node { opacity, ..square(&mut d, 60.0, BLUE) };
+        let off = layer(&mut d, "Hidden", false, vec![off]);
+        let mut main = layer(&mut d, "Main", true, vec![clip, shown, off]);
+        if let NodeKind::Layer { clip, .. } = &mut main.kind {
+            *clip = true;
+        }
+        let report = report_of(d, main);
+        let warned = report.warnings.iter().any(|w| w == crate::export::KNOCKOUT_HIDDEN);
+        assert_eq!(warned, warns, "opacity {opacity}, filled {filled}: {:?}", report.warnings);
+    }
+}
+
 /// A hidden sublayer of a layer with a filled clipping path is written over the fill and below the
 /// sublayer above it, where the fill is cut out with a soft mask and where it is written below the group.
 #[test]

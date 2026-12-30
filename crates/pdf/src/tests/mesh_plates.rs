@@ -160,6 +160,33 @@ fn separations_warn_about_a_mesh_that_a_3d_effect_recolors() {
     }
 }
 
+/// The warning is about art that the job prints: a mesh on an artboard outside the print range, or in a symbol placed
+/// there, gives none. One that reaches into the bleed of a printed artboard does.
+#[test]
+fn separations_warn_about_a_mesh_on_the_artboards_that_print() {
+    let extrude = Effect { id: "threeD.extrude".into(), params: json!({}), visible: true };
+    let range = |range: &str, bleed: f64| -> PrintSettings {
+        let bleed = json!({"useDocument": false, "top": 0, "bottom": 0, "left": 0, "right": bleed});
+        serde_json::from_value(json!({"output": {"mode": "separations"}, "artboards": "range", "range": range, "bleed": bleed})).unwrap()
+    };
+    let mut direct = mesh_doc(&linked("Gold", ORANGE), &Paint::solid(CYAN), &[("Gold", ORANGE)], Some(extrude));
+    let mut second = direct.artboards[0].clone();
+    // The mesh is on the first artboard, which starts where this one ends, with its spot ink on that side.
+    second.id += 1;
+    second.rect = Rect::new(-200.0, 0.0, 0.0, 100.0);
+    direct.artboards.push(second);
+    let mut placed = direct.clone();
+    let art = placed.remove(NodeId(900)).unwrap();
+    placed.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art, dynamic: false });
+    let instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+    placed.insert(placed.default_layer(), 0, instance).unwrap();
+    for (what, d) in [("on the layer", &direct), ("in a symbol", &placed)] {
+        for (set, expected) in [(range("1", 0.0), 1), (range("2", 0.0), 0), (range("1-2", 0.0), 1), (range("2", 72.0), 1)] {
+            assert_eq!(ink_warnings(d, &set), expected, "{what}, range {}, bleed {:?}", set.range, set.bleed);
+        }
+    }
+}
+
 /// A 3D effect on an instance, or on a group that holds it, draws a stained mesh, which has no spot
 /// ink to lose. An unstained instance beside it still loses the ink of its mesh.
 #[test]
